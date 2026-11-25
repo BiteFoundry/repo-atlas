@@ -48,8 +48,10 @@ cargo build --release --manifest-path desktop/Cargo.toml
 ```
 
 - 여는 파일: atlas JSON(검사한 뒤 메모리에서 패킹) 또는 `repo-atlas pack`이 만든 HTML. 인자가 없으면 창에서 고르고, 창에 끌어다 놓아도 열림. 열지 못하면 이유를 창에 보임
+- 파일 메뉴: 열기(Ctrl+O, 파일을 고르는 화면으로 감. 그 화면에서 경로를 적어 열 수도 있음), 최근 파일(마지막으로 연 8개, 없어진 파일은 흐리게), 다시 불러오기(Ctrl+R, 보고 있는 파일을 다시 읽음), 끝내기(Ctrl+Q)
+- 최근 파일 목록은 앱 설정 폴더(Tauri의 `app_config_dir`, Linux는 `~/.config/dev.repo-atlas.desktop/recent.json`)에 JSON으로 둠. 인자, 끌어다 놓기, 경로 입력, 최근 파일로 연 파일이 들어감. 고르는 화면의 "파일 열기" 단추로 고른 파일은 웹뷰가 경로를 주지 않아 들어가지 않음
 - 페이지는 앱 주소(`atlas://localhost/`, Windows는 `http://atlas.localhost/`)로 메모리에서 내보냄
-- JSON 파일에서 만든 페이지는 OS 캐시 폴더(Tauri의 `app_cache_dir`, Linux는 `~/.cache/dev.repo-atlas.desktop/pages/`)에 파일 경로마다 하나씩 둠. 같은 파일(경로, 크기, 수정 시각)을 같은 빌드의 앱으로 다시 열면 읽기, 검사, 패킹을 건너뜀. 폴더를 지워도 됨
+- JSON 파일에서 만든 페이지는 OS 캐시 폴더(Tauri의 `app_cache_dir`, Linux는 `~/.cache/dev.repo-atlas.desktop/pages/`)에 파일 경로마다 하나씩 둠. 같은 파일(경로, 크기, 수정 시각)을 같은 빌드의 앱으로 다시 열면 읽기, 검사, 패킹을 건너뜀. 키가 달라진 페이지는 그 경로를 다시 열 때 지움. 폴더는 페이지 16개, 1GB를 넘지 않게 가장 오래전에 쓴 페이지부터 지움(시험용으로 `REPO_ATLAS_CACHE_PAGES`, `REPO_ATLAS_CACHE_BYTES`). 폴더를 지워도 됨
 - 설치 파일(`.deb`, `.dmg`, `.msi`)은 만들지 않음. Linux에서만 빌드하고 확인함
 - `REPO_ATLAS_PROBE`, `REPO_ATLAS_PROBE_OUT`: 시험용. 페이지마다 스크립트를 돌리고, 값이 나오면 그 값과 시각을 파일에 쓰고 끝냄
 

@@ -20,6 +20,10 @@ input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px }
 #status { margin: 16px 0 0; color: var(--fg) }
 #status:empty { display: none }
 #status.bad { color: var(--bad); background: var(--bad-soft); padding: 10px 12px; border-radius: 6px; white-space: pre-wrap; font: 13px/1.5 var(--f-mono) }
+form.path { display: flex; gap: 8px; margin-top: 16px }
+form.path input { flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: 13px var(--f-mono) }
+form.path button { padding: 8px 14px; border: 1px solid var(--accent); border-radius: 6px; background: var(--accent-soft); color: var(--accent); font: 600 14px var(--f-ui); cursor: pointer }
+a.back { display: inline-block; margin-top: 16px; color: var(--accent); font-size: 14px }
 </style>
 </head>
 <body>
@@ -28,22 +32,33 @@ input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px }
 <p>커맨드에서 함수까지의 호출 지도를 봅니다. <code>repo-atlas build</code>가 만든 <code>atlas-data.json</code>이나 <code>repo-atlas pack</code>이 만든 HTML 파일을 여세요.</p>
 <label class="pick">파일 열기<input type="file" id="file" accept=".json,.html,application/json,text/html"></label>
 <div class="drop">파일을 이 창에 끌어다 놓아도 됩니다</div>
+<form class="path" id="path-form"><input id="path" type="text" placeholder="또는 파일 경로" aria-label="파일 경로" autocomplete="off" spellcheck="false"><button type="submit">경로로 열기</button></form>
 <p id="status" role="status"><!--STATUS--></p>
+<!--BACK-->
 </main>
 <script>
 const status = document.getElementById('status');
 if (status.textContent.trim()) status.className = 'bad';
-document.getElementById('file').addEventListener('change', async e => {
-  const f = e.target.files[0];
-  if (!f) return;
-  status.className = ''; status.textContent = f.name + ' 여는 중';
+async function open(name, url, init) {
+  status.className = ''; status.textContent = name + ' 여는 중';
   try {
-    const r = await fetch('/open', { method: 'POST', headers: { 'x-file-name': encodeURIComponent(f.name) }, body: await f.arrayBuffer() });
+    const r = await fetch(url, init);
     if (r.ok) { location.replace('/'); return; }
     status.className = 'bad'; status.textContent = await r.text();
   } catch (err) {
     status.className = 'bad'; status.textContent = String(err);
   }
+}
+document.getElementById('file').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  // a file chosen here comes without its path, so it is not among the recent files
+  await open(f.name, '/open', { method: 'POST', headers: { 'x-file-name': encodeURIComponent(f.name) }, body: await f.arrayBuffer() });
+});
+document.getElementById('path-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const p = document.getElementById('path').value.trim();
+  if (p) open(p, '/open-path', { method: 'POST', body: p });
 });
 </script>
 </body>
