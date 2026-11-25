@@ -31,6 +31,7 @@ cargo build --release
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
 - `tui <파일>`: 터미널 화면. 왼쪽부터 커맨드 목록, 가운데 칸(호출 트리 또는 영향 범위), 선택한 함수(촌수, 경로, 호출하는 곳과 대상, 바뀐 코드, 코드). 웹 화면처럼 마지막 커밋을 바로 앞 커밋과 비교한 상태로 열림. `r`로 비교할 커밋을 고르고, `o`로 같은 커맨드, 함수, 비교 구간의 웹 화면(그래프 지도)을 브라우저로 엶(처음 한 번 임시 폴더에 패킹함, `BROWSER`로 브라우저 지정). 키보드로만 다루고, 폭이 110칸보다 좁으면 한 칸씩 보임. `?`로 키 목록. 비교 구간을 바꾸면(히스토리에서 고르기, `[` `]`, `d`) 계산은 다른 스레드에서 하고, 그동안 머리줄에 "계산 중"이 보이며 다른 키도 받음
+- `node scripts/watch.mjs`: 공개 Rust 저장소 넷(`watch/targets.json`)을 고정한 커밋에서 `build`로 돌리고 수치를 `watch/baseline.json`과 비교함. 종료 코드는 0 기준 안, 1 바뀐 수치, 2 오류. `--update`로 기준을 다시 씀. CI는 `.github/workflows/watch.yml`(주 1회). 자세한 것은 `docs/BUILD-GUIDE.md` 7장
 - `pack --template viewer/template.html`: 실행 파일 안의 뷰어 대신 저장소의 템플릿과 `viewer/dist/`를 씀. 템플릿을 고친 뒤 다시 빌드하지 않고 확인할 때
 
 뷰어(`viewer/template.html`, `viewer/dist/`)와 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
@@ -124,6 +125,8 @@ cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   
 | `scripts/build-viewer.sh` | `viewer/dist/` 만들기 |
 | `scripts/check.sh` | 확인 명령 묶음 |
 | `scripts/check-desktop.sh` | 데스크톱 앱의 형식, clippy, 빌드 |
+| `scripts/watch.mjs`, `watch/` | 실제 저장소 감시: 대상 목록, 기준 수치, 비교 스크립트 |
+| `.github/workflows/watch.yml` | 실제 저장소 감시 CI(주 1회, 손으로도) |
 | `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1, 본문은 `vendor/fonts/OFL.txt`) |
 | `THIRD-PARTY-NOTICES.md` | 라이선스 고지 (아래 "라이선스 고지") |
 | `scripts/third-party-notices.mjs` | `THIRD-PARTY-NOTICES.md` 만들기 |

@@ -148,3 +148,70 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 질문 세트 top-5 적중률 80% 이상
 - 네트워크 차단 상태에서 콘솔 에러 0, 외부 요청 0
 - 로컬에서 첫 화면 3초 이내, 노드 클릭 반응 100ms 이내
+
+## 7. 실제 저장소 감시
+
+공개 Rust 저장소 몇 개를 고정한 커밋에서 `repo-atlas build`로 돌리고, 수치를 기준과 비교한다. 커밋이 고정되어 있으므로 수치가 바뀌면 추출기(어댑터, 엣지 규칙, 테스트 찾기)나 툴체인이 바뀐 것이다.
+
+| 파일 | 내용 |
+|---|---|
+| `watch/targets.json` | 대상 목록(이름, 저장소 주소, 40자리 커밋, cargo workspace 폴더, 보는 어댑터)과 허용 범위 |
+| `watch/baseline.json` | 대상마다 기준 커밋, 기준을 만든 도구(repo-atlas 커밋, 툴체인, rust-analyzer), 수치, 커맨드 id 목록 |
+| `scripts/watch.mjs` | 받기, 색인, 비교. Node만 씀(npm 패키지 없음) |
+| `.github/workflows/watch.yml` | 월요일 04:23 UTC와 손으로 돌리는 CI 작업 |
+
+### 7.1 대상
+
+| 이름 | 저장소 | 커밋 | 폴더 | 보는 것 |
+|---|---|---|---|---|
+| mdbook | rust-lang/mdBook | `cca0f83` (2026-11-10) | `.` | clap 빌더, axum 인라인 핸들러, spawn, 채널 |
+| rust-playground | rust-lang/rust-playground | `6e39b19` (2026-10-28) | `ui` | axum 라우트 17개, 미들웨어, spawn |
+| tokio-console | tokio-rs/console | `b59758e` (2026-08-07) | `.` | tonic 서비스 메서드 5개, gRPC 클라이언트 `net` 엣지 |
+| rustypaste | orhun/rustypaste | `f7e20aa` (2026-11-09) | `.` | actix-web 속성 라우트, 미들웨어 |
+
+- 커밋은 2026-11-11 이전 것으로 고정함. 대상 저장소의 의존성은 그 저장소의 `Cargo.lock`을 그대로 쓰고, 이 저장소의 2주 규칙은 적용하지 않음
+- 대상을 더하려면 `targets.json`에 항목을 넣고 `--only <이름> --update`로 그 대상의 기준만 만듦. 색인이 몇 분 안에 끝나는 크기가 좋음
+
+### 7.2 돌리기
+
+```
+cargo build --release -p atlas-cli
+node scripts/watch.mjs                        # 전부. 저장소는 ~/.cache/repo-atlas-watch 아래에 받음
+node scripts/watch.mjs --only mdbook --all    # 하나만, 같은 항목도 표에 보임
+node scripts/watch.mjs --commit mdbook=<sha>  # 이번만 다른 커밋으로
+node scripts/watch.mjs --update               # 기준 수치를 이번 결과로 고쳐 씀
+```
+
+대상마다 하는 일:
+
+1. 받기: 작업 폴더(`--work`, 기본 `$XDG_CACHE_HOME/repo-atlas-watch`)의 `repos/<이름>`에 빈 저장소를 만들고 `git fetch --depth 1`로 그 커밋만 받음. 이미 있으면 받지 않고 checkout만 함
+2. 의존성: `cargo fetch --locked`. 대상 저장소의 `target/`은 지우지 않아 두 번째부터 빌드 스크립트와 proc-macro를 다시 빌드하지 않음
+3. 색인과 추출: `repo-atlas build <폴더> --report`. 툴체인은 이 저장소 `rust-toolchain.toml`의 channel을 `RUSTUP_TOOLCHAIN`으로 줘서, 대상 저장소의 툴체인 파일 대신 씀(`--toolchain`으로 바꿈)
+4. 검사: `repo-atlas validate --format json`으로 경고를 코드별로 셈
+
+- cargo와 git은 `CARGO_HTTP_USER_AGENT="repo-atlas-build (generic client)"`로 돎
+- 작업 폴더나 결과 폴더가 이 저장소 안이면 시작하지 않음(종료 2). 대상 저장소의 코드가 커밋되지 않게 하려는 것
+- `--reuse`: 결과 폴더에 같은 커밋으로 만든 데이터와 보고서가 있으면 색인하지 않고 비교만 함. 허용 범위를 고쳐 볼 때 씀
+
+### 7.3 수치와 허용 범위
+
+| 키 | 출처 |
+|---|---|
+| `files`, `functions`, `edges.<종류>`, `inferredEdges`, `commands`, `tests`, `testsWithoutEntry`, `summaryMissing`, `traitDeclarations`, `hubThreshold` | `build --report` |
+| `hubs`, `unreadable`, `unparsed`, `handlerCandidates`, `configMissingRoots`, `adapters.unmatchedRequests`, `adapters.inlineHandlers` | 보고서 목록의 길이 |
+| `adapters.routes`, `adapters.rpcs`, `adapters.subcommands`, `adapters.exports`, `adapters.unknownMessages` | 보고서 `adapters` |
+| `commandGroups.<묶음>`, `testKinds.<종류>`, `condEdges`(조건이 붙은 엣지) | 데이터에서 셈 |
+| `validate.errors`, `validate.warnings.<코드>` | `validate --format json` |
+| `commandIds` | 기준과 지금의 커맨드 id 집합에서 더해지고 빠진 수 |
+
+- 걸린 시간은 수치에 넣지 않음(부하에 따라 바뀜). 표에만 보임
+- 허용 범위는 `targets.json`의 `thresholds`. 키 그대로인 항목이 먼저, 없으면 `edges.*`처럼 `*`로 끝나는 것 중 가장 긴 것, 그것도 없으면 0. 대상 항목에 `thresholds`를 두면 그 대상만 덮어씀
+- 차이의 절댓값이 `abs` 이하이거나 기준값의 `rel` 배 이하이면 "허용", 넘으면 "바뀜". 지금 값: 커맨드, 커맨드 묶음, 커맨드 id, 어댑터, 테스트, 검사 오류, 공통 유틸 기준은 0. 엣지는 3 또는 1%, 나머지는 2 또는 1%
+- 기준을 만든 커밋과 지금 커밋이 다르면 그것도 "바뀜" 한 줄로 셈
+- 종료 코드: 0 모두 기준 안, 1 바뀐 대상이 있음, 2 오류(받기, 의존성, 빌드 실패, 기준 수치 없음, 잘못된 인자). 오류와 바뀜이 함께 있으면 2
+
+### 7.4 결과와 기준 고치기
+
+- 화면에는 대상마다 같지 않은 항목의 표(항목, 키, 기준, 지금, 차이, 허용, 판정), 더해지거나 빠진 커맨드 id, 대상별 요약, 단계별 시간(받기, 의존성, 색인, 추출, build 전체)이 나옴
+- 결과 폴더(`--out`, 기본 `<work>/out`): `watch-report.md`(같은 표), `watch-report.json`(수치와 시간 전부), 대상마다 데이터 `<이름>.json`, 보고서 `<이름>.report.json`, 명령 기록 `<이름>.log`. CI는 `watch-report.md`를 작업 요약에도 붙이고, 데이터 JSON(대상 코드가 들어 있음)은 빼고 올림
+- 추출기를 일부러 바꾼 커밋에서는 `--update`로 기준을 다시 쓰고, `watch/baseline.json`의 바뀐 수치마다 이유를 그 커밋의 결과 문서에 씀

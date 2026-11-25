@@ -1,0 +1,72 @@
+# 실제 저장소 감시 (docs/BUILD-GUIDE.md 7장). 주 1회 돌고, Actions 탭에서 손으로도 돌릴 수 있음.
+# watch/targets.json의 저장소를 고정한 커밋에서 repo-atlas build로 돌리고 watch/baseline.json과 비교한다.
+# 수치가 허용 범위를 넘으면 실패(종료 1), 받기나 빌드가 안 되면 실패(종료 2). 표는 작업 요약과 올린 파일에 있음.
+name: watch
+
+on:
+  schedule:
+    - cron: "23 4 * * 1" # 월요일 04:23 UTC
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "이 대상만 (쉼표로 구분, 비우면 전부)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_HTTP_USER_AGENT: "repo-atlas-build (generic client)"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml의 channel과 components(rust-analyzer, rust-src 포함)를 설치
+      - name: Rust 툴체인
+        run: |
+          rustup toolchain install --no-self-update
+          rustup show active-toolchain
+          rust-analyzer --version
+          node --version
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: watch-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: watch-${{ runner.os }}-
+
+      - name: repo-atlas (release)
+        run: cargo build --release --locked -p atlas-cli
+
+      # 대상 저장소는 RUNNER_TEMP 아래에 받음. 이 저장소 안에는 받지 않음
+      - name: 감시
+        env:
+          ONLY: ${{ inputs.only }}
+        run: |
+          node scripts/watch.mjs --work "$RUNNER_TEMP/watch" --out "$RUNNER_TEMP/watch-out" ${ONLY:+--only "$ONLY"}
+
+      - name: 보고서 올리기
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: watch-report
+          path: |
+            ${{ runner.temp }}/watch-out/watch-report.md
+            ${{ runner.temp }}/watch-out/watch-report.json
+            ${{ runner.temp }}/watch-out/*.report.json
+            ${{ runner.temp }}/watch-out/*.log
+          if-no-files-found: warn
+          retention-days: 30

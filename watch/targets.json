@@ -1,0 +1,92 @@
+{
+  "about": "repo-atlas 실제 저장소 감시 대상. 규칙과 쓰는 법은 docs/BUILD-GUIDE.md 7장. 커밋은 2026-11-11 이전 것으로 고정한다",
+  "thresholds": {
+    "*": {
+      "abs": 2,
+      "rel": 0.01
+    },
+    "edges.*": {
+      "abs": 3,
+      "rel": 0.01
+    },
+    "commands": {
+      "abs": 0,
+      "rel": 0
+    },
+    "commandGroups.*": {
+      "abs": 0,
+      "rel": 0
+    },
+    "commandIds": {
+      "abs": 0,
+      "rel": 0
+    },
+    "adapters.*": {
+      "abs": 0,
+      "rel": 0
+    },
+    "tests": {
+      "abs": 0,
+      "rel": 0
+    },
+    "testKinds.*": {
+      "abs": 0,
+      "rel": 0
+    },
+    "validate.errors": {
+      "abs": 0,
+      "rel": 0
+    },
+    "hubThreshold": {
+      "abs": 0,
+      "rel": 0
+    }
+  },
+  "targets": [
+    {
+      "name": "mdbook",
+      "url": "https://github.com/rust-lang/mdBook",
+      "commit": "cca0f83415e7cb485f49329a55d28927468c623d",
+      "dir": ".",
+      "adapters": [
+        "clap 빌더",
+        "axum(인라인 핸들러)",
+        "spawn",
+        "채널"
+      ]
+    },
+    {
+      "name": "rust-playground",
+      "url": "https://github.com/rust-lang/rust-playground",
+      "commit": "6e39b1942410a962c41ec2e1cfdc09792a5a7b45",
+      "dir": "ui",
+      "adapters": [
+        "axum",
+        "미들웨어(mw)",
+        "spawn"
+      ]
+    },
+    {
+      "name": "tokio-console",
+      "url": "https://github.com/tokio-rs/console",
+      "commit": "b59758e5a6effe3a9df3ec84a2f28d319d178234",
+      "dir": ".",
+      "adapters": [
+        "tonic",
+        "gRPC 클라이언트(net)",
+        "spawn"
+      ]
+    },
+    {
+      "name": "rustypaste",
+      "url": "https://github.com/orhun/rustypaste",
+      "commit": "f7e20aac23d46e1eeef8b95036a7c7d34f657193",
+      "dir": ".",
+      "adapters": [
+        "actix-web",
+        "미들웨어(mw)",
+        "spawn"
+      ]
+    }
+  ]
+}
