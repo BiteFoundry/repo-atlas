@@ -124,7 +124,7 @@ function metricsOf(report, data, checked) {
   m.unparsed = report.unparsed.length;
   m.handlerCandidates = report.handlerCandidates.length;
   const a = report.adapters ?? {};
-  for (const k of ['routes', 'rpcs', 'subcommands', 'exports', 'unknownMessages']) m['adapters.' + k] = a[k] ?? 0;
+  for (const k of ['routes', 'rpcs', 'subcommands', 'exports', 'timers', 'unknownMessages']) m['adapters.' + k] = a[k] ?? 0;
   m['adapters.unmatchedRequests'] = (a.unmatchedRequests ?? []).length;
   m['adapters.inlineHandlers'] = (a.inlineHandlers ?? []).length;
   m.configMissingRoots = (report.configMissingRoots ?? []).length;
@@ -156,6 +156,7 @@ const LABELS = {
   'adapters.rpcs': 'gRPC 메서드',
   'adapters.subcommands': 'CLI 서브커맨드',
   'adapters.exports': 'FFI 내보내기',
+  'adapters.timers': '주기 작업',
   'adapters.unknownMessages': '채널 메시지 타입 모름',
   'adapters.unmatchedRequests': '맞는 라우트 없는 요청',
   'adapters.inlineHandlers': '인라인 핸들러',

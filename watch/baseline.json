@@ -5,7 +5,7 @@
       "commit": "cca0f83415e7cb485f49329a55d28927468c623d",
       "date": "2026-11-10T23:37:26+00:00",
       "tool": {
-        "repoAtlas": "272ec77efa29",
+        "repoAtlas": "2d98959ac425",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -15,6 +15,7 @@
         "adapters.routes": 0,
         "adapters.rpcs": 0,
         "adapters.subcommands": 6,
+        "adapters.timers": 0,
         "adapters.unknownMessages": 0,
         "adapters.unmatchedRequests": 0,
         "commandGroups.CLI": 6,
@@ -63,7 +64,7 @@
       "commit": "6e39b1942410a962c41ec2e1cfdc09792a5a7b45",
       "date": "2026-10-28T10:26:04-04:00",
       "tool": {
-        "repoAtlas": "272ec77efa29",
+        "repoAtlas": "2d98959ac425",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -73,6 +74,7 @@
         "adapters.routes": 17,
         "adapters.rpcs": 0,
         "adapters.subcommands": 0,
+        "adapters.timers": 0,
         "adapters.unknownMessages": 6,
         "adapters.unmatchedRequests": 0,
         "commandGroups.HTTP API": 17,
@@ -127,7 +129,7 @@
       "commit": "b59758e5a6effe3a9df3ec84a2f28d319d178234",
       "date": "2026-08-07T21:36:07-04:00",
       "tool": {
-        "repoAtlas": "272ec77efa29",
+        "repoAtlas": "2d98959ac425",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -137,6 +139,7 @@
         "adapters.routes": 0,
         "adapters.rpcs": 5,
         "adapters.subcommands": 0,
+        "adapters.timers": 0,
         "adapters.unknownMessages": 3,
         "adapters.unmatchedRequests": 0,
         "commandGroups.gRPC": 5,
@@ -181,7 +184,7 @@
       "commit": "f7e20aac23d46e1eeef8b95036a7c7d34f657193",
       "date": "2026-11-09T12:56:41+00:00",
       "tool": {
-        "repoAtlas": "272ec77efa29",
+        "repoAtlas": "2d98959ac425",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -191,6 +194,7 @@
         "adapters.routes": 11,
         "adapters.rpcs": 0,
         "adapters.subcommands": 0,
+        "adapters.timers": 0,
         "adapters.unknownMessages": 1,
         "adapters.unmatchedRequests": 0,
         "commandGroups.HTTP API": 7,
