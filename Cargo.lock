@@ -96,6 +96,7 @@ dependencies = [
  "atlas-engine",
  "atlas-extract",
  "atlas-model",
+ "atlas-pack",
  "atlas-tui",
  "base64",
  "clap",
@@ -152,6 +153,20 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "atlas-pack"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "atlas-model",
+ "base64",
+ "clap",
+ "flate2",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

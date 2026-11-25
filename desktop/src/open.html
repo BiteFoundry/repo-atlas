@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Repo Atlas</title>
+<style>
+:root { --bg:#f3f5f8; --panel:#ffffff; --line:#dce2ea; --fg:#18202b; --muted:#5a6575; --accent:#2a50c8; --accent-soft:#e7ecfb; --bad:#c23a2e; --bad-soft:#fbe6e3;
+  --f-ui:"IBM Plex Sans KR", "Pretendard", "Noto Sans KR", system-ui, sans-serif; --f-mono:"JetBrains Mono", ui-monospace, monospace; color-scheme: light }
+@media (prefers-color-scheme: dark) { :root { --bg:#0d1218; --panel:#131921; --line:#253040; --fg:#e1e6ed; --muted:#9aa5b4; --accent:#86a2ff; --accent-soft:#1b2747; --bad:#f08a7e; --bad-soft:#3a1714; color-scheme: dark } }
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--bg); color: var(--fg); font: 15px/1.6 var(--f-ui); padding: 24px }
+main { width: min(560px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 32px 36px }
+h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: -0.01em }
+p { margin: 0 0 16px; color: var(--muted) }
+code { font: 13px var(--f-mono); color: var(--fg) }
+label.pick { display: inline-block; margin-top: 8px; padding: 9px 18px; border-radius: 6px; background: var(--accent); color: var(--panel); font-weight: 600; cursor: pointer }
+label.pick:focus-within { outline: 2px solid var(--accent); outline-offset: 3px }
+input[type=file] { position: absolute; opacity: 0; width: 1px; height: 1px }
+.drop { margin-top: 20px; padding: 14px; border: 1.5px dashed var(--line); border-radius: 8px; text-align: center; color: var(--muted); font-size: 14px }
+#status { margin: 16px 0 0; color: var(--fg) }
+#status:empty { display: none }
+#status.bad { color: var(--bad); background: var(--bad-soft); padding: 10px 12px; border-radius: 6px; white-space: pre-wrap; font: 13px/1.5 var(--f-mono) }
+</style>
+</head>
+<body>
+<main>
+<h1>Repo Atlas</h1>
+<p>커맨드에서 함수까지의 호출 지도를 봅니다. <code>repo-atlas build</code>가 만든 <code>atlas-data.json</code>이나 <code>repo-atlas pack</code>이 만든 HTML 파일을 여세요.</p>
+<label class="pick">파일 열기<input type="file" id="file" accept=".json,.html,application/json,text/html"></label>
+<div class="drop">파일을 이 창에 끌어다 놓아도 됩니다</div>
+<p id="status" role="status"><!--STATUS--></p>
+</main>
+<script>
+const status = document.getElementById('status');
+if (status.textContent.trim()) status.className = 'bad';
+document.getElementById('file').addEventListener('change', async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  status.className = ''; status.textContent = f.name + ' 여는 중';
+  try {
+    const r = await fetch('/open', { method: 'POST', headers: { 'x-file-name': encodeURIComponent(f.name) }, body: await f.arrayBuffer() });
+    if (r.ok) { location.replace('/'); return; }
+    status.className = 'bad'; status.textContent = await r.text();
+  } catch (err) {
+    status.className = 'bad'; status.textContent = String(err);
+  }
+});
+</script>
+</body>
+</html>

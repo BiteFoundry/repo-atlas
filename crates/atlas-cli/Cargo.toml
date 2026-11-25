@@ -15,6 +15,7 @@ atlas-model.workspace = true
 atlas-engine.workspace = true
 atlas-extract.workspace = true
 atlas-tui.workspace = true
+atlas-pack = { workspace = true, features = ["clap"] }
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true

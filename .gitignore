@@ -1,5 +1,8 @@
 # build output
 /target/
+/desktop/target/
+# written by tauri-build on every build
+/desktop/gen/
 node_modules/
 /repo-atlas.html
 *.log

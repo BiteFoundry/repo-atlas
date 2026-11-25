@@ -1,0 +1,23 @@
+[package]
+name = "atlas-pack"
+description = "one offline HTML page: the viewer, its engine and the atlas data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+clap = ["dep:clap"]
+
+[dependencies]
+atlas-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+flate2.workspace = true
+base64.workspace = true
+anyhow.workspace = true
+clap = { workspace = true, optional = true }
+
+[lints]
+workspace = true

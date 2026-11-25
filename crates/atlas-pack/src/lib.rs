@@ -1,5 +1,6 @@
 //! One offline HTML file: viewer template + engine script + WebAssembly engine + screen script +
 //! atlas data + fonts. The engine files come from viewer/dist/ (scripts/build-viewer.sh).
+//! `repo-atlas pack` and the desktop app (desktop/) both make their pages here.
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -12,7 +13,8 @@ use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
 
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 pub enum Encoding {
     /// the packed form (atlas_model::packed): the structure gzip + base64, the code bodies in
     /// chunks, each gzip + base64 and unpacked only when a body in it is shown
@@ -22,7 +24,7 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Packed => "packed",
             Self::Json => "json",
@@ -113,12 +115,24 @@ fn font_faces() -> String {
         .join("\n")
 }
 
+/// How hard gzip works. `repo-atlas pack` makes a file to keep and send, so it takes the
+/// smallest; the desktop app packs each time it opens a file, so it takes the quickest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Smallest,
+    Quickest,
+}
+
 /// gzip with a fixed header (no file name, mtime 0) so the same data always packs to the same bytes.
-fn gzip(bytes: &[u8]) -> Vec<u8> {
+fn gzip(bytes: &[u8], level: Level) -> Vec<u8> {
+    let level = match level {
+        Level::Smallest => Compression::best(),
+        Level::Quickest => Compression::fast(),
+    };
     let mut enc = GzBuilder::new()
         .mtime(0)
         .operating_system(3)
-        .write(Vec::new(), Compression::best());
+        .write(Vec::new(), level);
     enc.write_all(bytes).expect("writing to memory");
     enc.finish().expect("writing to memory")
 }
@@ -131,7 +145,70 @@ fn swap(src: &mut String, from: &str, to: &str, what: &str) -> anyhow::Result<()
     Ok(())
 }
 
+/// The data in the packed form: the two script elements and how many bytes went into them.
+fn packed_tag(atlas: &atlas_model::Atlas, level: Level) -> anyhow::Result<(String, usize)> {
+    let (structure, code) = atlas_model::packed::encode(atlas);
+    let (_, lens) = atlas_model::packed::decode(&structure).context("묶은 데이터 확인 실패")?;
+    let chunks: Vec<Vec<u8>> = atlas_model::packed::code_chunks(&lens, &code)
+        .context("묶은 데이터 확인 실패")?
+        .into_iter()
+        .map(|c| gzip(c, level))
+        .collect();
+    let s = gzip(&structure, level);
+    let tag = format!(
+        "{}\n{}",
+        format_args!(
+            r#"<script id="atlas-data" type="application/octet-stream" data-encoding="packed+gzip+base64">{}</script>"#,
+            BASE64.encode(&s)
+        ),
+        format_args!(
+            r#"<script id="atlas-code" type="application/octet-stream" data-encoding="chunks+gzip+base64">{}</script>"#,
+            chunks
+                .iter()
+                .map(|c| BASE64.encode(c))
+                .collect::<Vec<_>>()
+                .join(".")
+        ),
+    );
+    let c: usize = chunks.iter().map(Vec::len).sum();
+    Ok((tag, s.len() + c))
+}
+
+/// The page `repo-atlas pack` writes.
 pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result<Packed> {
+    let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;
+    let (tag, embedded) = match encoding {
+        Encoding::Packed => {
+            let atlas = atlas_model::Atlas::deserialize(data).context("데이터 읽기 실패")?;
+            packed_tag(&atlas, Level::Smallest)?
+        }
+        Encoding::Json => (
+            format!(
+                r#"<script id="atlas-data" type="application/json">{}</script>"#,
+                minified.replace('<', LT_ESCAPE)
+            ),
+            minified.len(),
+        ),
+    };
+    Ok(Packed {
+        html: page(viewer, &tag, Level::Smallest)?,
+        raw_len: minified.len(),
+        gzip_len: embedded,
+    })
+}
+
+/// A page for data already read, in the packed form.
+pub fn pack_atlas(
+    viewer: &Viewer,
+    atlas: &atlas_model::Atlas,
+    level: Level,
+) -> anyhow::Result<String> {
+    let (tag, _) = packed_tag(atlas, level)?;
+    page(viewer, &tag, level)
+}
+
+/// The page with `tag` (the data script elements) in the data's place.
+fn page(viewer: &Viewer, tag: &str, level: Level) -> anyhow::Result<String> {
     let mut src = viewer
         .template
         .strip_prefix("<meta charset=\"utf-8\">\n")
@@ -172,54 +249,15 @@ pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result
         r#"<script id="atlas-wasm" type="application/octet-stream"></script>"#,
         &format!(
             r#"<script id="atlas-wasm" type="application/octet-stream" data-encoding="gzip+base64">{}</script>"#,
-            BASE64.encode(gzip(&viewer.wasm))
+            BASE64.encode(gzip(&viewer.wasm, level))
         ),
         "atlas-wasm",
     )?;
 
-    let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;
-    let (tag, embedded) = match encoding {
-        Encoding::Packed => {
-            let atlas = atlas_model::Atlas::deserialize(data).context("데이터 읽기 실패")?;
-            let (structure, code) = atlas_model::packed::encode(&atlas);
-            let (_, lens) =
-                atlas_model::packed::decode(&structure).context("묶은 데이터 확인 실패")?;
-            let chunks: Vec<Vec<u8>> = atlas_model::packed::code_chunks(&lens, &code)
-                .context("묶은 데이터 확인 실패")?
-                .into_iter()
-                .map(gzip)
-                .collect();
-            let s = gzip(&structure);
-            let tag = format!(
-                "{}\n{}",
-                format_args!(
-                    r#"<script id="atlas-data" type="application/octet-stream" data-encoding="packed+gzip+base64">{}</script>"#,
-                    BASE64.encode(&s)
-                ),
-                format_args!(
-                    r#"<script id="atlas-code" type="application/octet-stream" data-encoding="chunks+gzip+base64">{}</script>"#,
-                    chunks
-                        .iter()
-                        .map(|c| BASE64.encode(c))
-                        .collect::<Vec<_>>()
-                        .join(".")
-                ),
-            );
-            let c: usize = chunks.iter().map(Vec::len).sum();
-            (tag, s.len() + c)
-        }
-        Encoding::Json => (
-            format!(
-                r#"<script id="atlas-data" type="application/json">{}</script>"#,
-                minified.replace('<', LT_ESCAPE)
-            ),
-            minified.len(),
-        ),
-    };
     swap(
         &mut src,
         r#"<script id="atlas-data" type="application/json">__ATLAS_DATA__</script>"#,
-        &tag,
+        tag,
         "atlas-data",
     )?;
 
@@ -243,9 +281,5 @@ pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result
     let html = format!(
         "<!doctype html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<style>body{{margin:0}}[hidden]{{display:none!important}}</style>\n{body}\n</body>\n</html>\n"
     );
-    Ok(Packed {
-        html,
-        raw_len: minified.len(),
-        gzip_len: embedded,
-    })
+    Ok(html)
 }

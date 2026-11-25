@@ -1,0 +1,33 @@
+[package]
+name = "repo-atlas-desktop"
+description = "Repo Atlas desktop app: the web viewer in the system's webview (Tauri 2)"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+# its own workspace: Tauri brings a few hundred crates that the command line tools don't need
+[workspace]
+
+[[bin]]
+name = "repo-atlas-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "=2.7.4", default-features = false }
+
+[dependencies]
+tauri = { version = "=2.12.5", default-features = false, features = ["wry", "common-controls-v6"] }
+atlas-model = { path = "../crates/atlas-model" }
+atlas-pack = { path = "../crates/atlas-pack" }
+serde = "1.0.229"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+anyhow = "1.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

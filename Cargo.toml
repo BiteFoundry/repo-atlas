@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/atlas-model", "crates/atlas-engine", "crates/atlas-layout", "crates/atlas-wasm", "crates/atlas-extract", "crates/atlas-cli", "crates/atlas-tui"]
+members = ["crates/atlas-model", "crates/atlas-engine", "crates/atlas-layout", "crates/atlas-wasm", "crates/atlas-extract", "crates/atlas-cli", "crates/atlas-tui", "crates/atlas-pack"]
+# the desktop app is its own workspace (desktop/Cargo.toml) so its many crates stay out of this lock file
+exclude = ["desktop"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +16,7 @@ atlas-engine = { path = "crates/atlas-engine" }
 atlas-extract = { path = "crates/atlas-extract" }
 atlas-layout = { path = "crates/atlas-layout" }
 atlas-tui = { path = "crates/atlas-tui" }
+atlas-pack = { path = "crates/atlas-pack" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 indexmap = { version = "2.14", features = ["serde"] }

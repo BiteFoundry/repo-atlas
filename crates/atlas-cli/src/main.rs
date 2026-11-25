@@ -4,10 +4,10 @@
 
 mod build;
 mod diff;
-mod pack;
 
 use anyhow::Context;
 use atlas_model::{Report, validate};
+use atlas_pack as pack;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::io::Write;

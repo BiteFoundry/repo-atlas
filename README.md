@@ -34,6 +34,22 @@ cargo build --release
 
 뷰어(`viewer/template.html`, `viewer/dist/`)와 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
 
+## 데스크톱 앱 (`desktop/`)
+
+같은 웹 화면을 OS의 웹뷰(Linux WebKitGTK, macOS WKWebView, Windows WebView2)로 띄우는 Tauri 2 앱. 페이지는 `repo-atlas pack`이 만드는 것과 같고, 계산도 웹뷰 안의 WebAssembly 엔진이 한다. Tauri가 가져오는 crate가 400개가 넘어서 `desktop/`은 따로 workspace를 두고, 루트의 `cargo build`와 `check.sh`에는 들어가지 않는다.
+
+```
+sudo apt install libwebkit2gtk-4.1-dev libxdo-dev                      # Debian, Ubuntu
+cargo build --release --manifest-path desktop/Cargo.toml
+./desktop/target/release/repo-atlas-desktop fixtures/strata/atlas-data.json
+./scripts/check-desktop.sh                                            # 형식, clippy, 빌드
+```
+
+- 여는 파일: atlas JSON(검사한 뒤 메모리에서 패킹) 또는 `repo-atlas pack`이 만든 HTML. 인자가 없으면 창에서 고르고, 창에 끌어다 놓아도 열림. 열지 못하면 이유를 창에 보임
+- 페이지는 앱 주소(`atlas://localhost/`, Windows는 `http://atlas.localhost/`)로 메모리에서 내보냄. 디스크에 쓰는 파일 없음
+- 설치 파일(`.deb`, `.dmg`, `.msi`)은 만들지 않음. Linux에서만 빌드하고 확인함
+- `REPO_ATLAS_PROBE`, `REPO_ATLAS_PROBE_OUT`: 시험용. 페이지마다 스크립트를 돌리고, 값이 나오면 그 값과 시각을 파일에 쓰고 끝냄
+
 ## 뷰어의 계산 엔진
 
 뷰어는 `crates/atlas-engine`을 WebAssembly로 컴파일해 쓴다(`crates/atlas-wasm`). 데이터는 엔진이 들고, `viewer/src/engine.ts`는 화면이 묻는 함수, 엣지, 커맨드를 하나씩 받아 화면이 쓰는 객체로 바꾼다. 줄 단위 코드 비교(`lineDiff`)만 TypeScript에 남아 있다.
@@ -81,8 +97,10 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `crates/atlas-layout` | 그래프 지도의 계층 배치: 층, 교차 줄이기, crate 영역 열, 엣지 경로 |
 | `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, clap, wasm_bindgen)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
 | `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `tui`, `pack` |
+| `crates/atlas-pack` | 오프라인 HTML 한 장 만들기(뷰어, 엔진, 데이터, 글꼴). `pack`과 데스크톱 앱이 같이 씀 |
 | `crates/atlas-tui` | 터미널 화면(ratatui). 키 입력별 화면 정답 파일은 `tests/screens/`, 다시 쓰기는 `UPDATE_SCREENS=1 cargo test -p atlas-tui` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
+| `desktop/` | 데스크톱 앱(Tauri 2). 따로 workspace, `Cargo.lock`도 따로 |
 | `viewer/template.html` | 화면의 HTML과 CSS. 저장소 데이터 없음 |
 | `viewer/src/` | 엔진 어댑터(`engine.ts`), 데이터 타입(`schema.ts`), 화면(`app/`). TypeScript strict |
 | `viewer/dist/` | 빌드 결과: `engine.js`, `app.js`, `atlas.wasm`. 커밋함 |
@@ -94,6 +112,7 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `scripts/golden.mjs` | 뷰어 엔진과 `hash.mjs`를 정답 파일과 대조 |
 | `scripts/build-viewer.sh` | `viewer/dist/` 만들기 |
 | `scripts/check.sh` | 확인 명령 묶음 |
+| `scripts/check-desktop.sh` | 데스크톱 앱의 형식, clippy, 빌드 |
 | `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1) |
 | `docs/DATA-SCHEMA.md` | 데이터 형식 |
 | `docs/BUILD-GUIDE.md` | 실제 저장소로 만드는 방법 |
