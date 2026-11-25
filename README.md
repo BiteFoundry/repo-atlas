@@ -30,7 +30,7 @@ cargo build --release
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
 - `pack --template viewer/template.html`: 실행 파일 안의 뷰어 대신 저장소의 템플릿과 `viewer/dist/`를 씀. 템플릿을 고친 뒤 다시 빌드하지 않고 확인할 때
 
-뷰어(`viewer/template.html`, `viewer/dist/`), dagre, 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
+뷰어(`viewer/template.html`, `viewer/dist/`)와 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
 
 ## 뷰어의 계산 엔진
 
@@ -74,7 +74,8 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | 경로 | 내용 |
 |---|---|
 | `crates/atlas-model` | 데이터 형식, 본문 해시, 커밋 재생, 검사 |
-| `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색. 정답 파일을 쓰는 example |
+| `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색, 그래프 지도에 그릴 것(400개에서 자르기, crate로 접기). 정답 파일을 쓰는 example |
+| `crates/atlas-layout` | 그래프 지도의 계층 배치: 층, 교차 줄이기, crate 영역 열, 엣지 경로 |
 | `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, clap, wasm_bindgen)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
 | `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `pack` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
@@ -89,7 +90,7 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `scripts/golden.mjs` | 뷰어 엔진과 `hash.mjs`를 정답 파일과 대조 |
 | `scripts/build-viewer.sh` | `viewer/dist/` 만들기 |
 | `scripts/check.sh` | 확인 명령 묶음 |
-| `vendor/` | dagre 0.8.5 (MIT), JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1) |
+| `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1) |
 | `docs/DATA-SCHEMA.md` | 데이터 형식 |
 | `docs/BUILD-GUIDE.md` | 실제 저장소로 만드는 방법 |
 | `docs/AGENT-PROMPT.md` | 다른 에이전트에게 줄 프롬프트 |
@@ -109,4 +110,4 @@ python3 -m http.server 8000
 # http://localhost:8000/viewer/template.html?data=../fixtures/strata/atlas-data.json
 ```
 
-이 방식은 dagre와 글꼴을 CDN에서 받으므로 인터넷이 필요하다. 엔진은 `viewer/dist/atlas.wasm`을 읽는다. 오프라인 확인은 패킹한 파일로 한다.
+이 방식은 글꼴을 CDN에서 받으므로 글꼴만 인터넷이 필요하다. 엔진은 `viewer/dist/atlas.wasm`을 읽는다. 오프라인 확인은 패킹한 파일로 한다.

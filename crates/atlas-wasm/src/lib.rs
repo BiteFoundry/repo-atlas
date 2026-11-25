@@ -315,6 +315,104 @@ impl Session {
         Ok(json!(out).to_string())
     }
 
+    /// What the graph map draws for a command: `{nodes: [[kind, ref, region, rank, count]],
+    /// regions: [[kind, crate]], edges: [[from, to, kind, arc, count]], shown, total}`. Kinds are
+    /// `cmd`, `fn`, `more`, `crate`, `group`; `arc` places an edge of the snapshot in its
+    /// source's list. Null when there is no such command.
+    pub fn scene(&mut self, key: &str, command: &str, limit: usize) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        Ok(view
+            .command_scene(command, limit)
+            .map_or(Value::Null, |s| Self::scene_json(&s))
+            .to_string())
+    }
+
+    /// The same for the whole repository, folded by crate past `limit` functions.
+    pub fn repo_scene(&mut self, key: &str, limit: usize) -> Result<String, String> {
+        self.current(key)?;
+        Ok(Self::scene_json(&self.cur().view().repo_scene(limit)).to_string())
+    }
+
+    fn scene_json(s: &atlas_engine::Scene<'_>) -> Value {
+        use atlas_engine::{Item, Region};
+        let nodes: Vec<Value> = s
+            .nodes
+            .iter()
+            .map(|n| {
+                let (kind, r, count) = match &n.item {
+                    Item::Command(id) => ("cmd", *id, Value::Null),
+                    Item::Function(id) => ("fn", *id, Value::Null),
+                    Item::More { krate, count } => ("more", *krate, json!(count)),
+                    Item::Crate { krate, count } => ("crate", *krate, json!(count)),
+                    Item::Group { group, count } => ("group", *group, json!(count)),
+                };
+                json!([kind, r, n.region, n.rank, count])
+            })
+            .collect();
+        let regions: Vec<Value> = s
+            .regions
+            .iter()
+            .map(|r| match r {
+                Region::Commands => json!(["cmd", Value::Null]),
+                Region::Crate(k) => json!(["crate", k]),
+                Region::Crates => json!(["crates", Value::Null]),
+            })
+            .collect();
+        let edges: Vec<Value> = s
+            .edges
+            .iter()
+            .map(|e| json!([e.from, e.to, e.kind, e.arc, e.count]))
+            .collect();
+        json!({"nodes": nodes, "regions": regions, "edges": edges, "shown": s.shown, "total": s.total})
+    }
+
+    /// Lays out a graph: `{nodes: [[w, h, rank, region]], edges: [[from, to]], regions: n}` to
+    /// `{nodes: [[x, y]], regions: [{rects: [[x, y, w, h]], titles: [[x, y]]}], edges: [[x, y,
+    /// x, y, …]], w, h}` (node centers; region rects and title places by their top-left corner;
+    /// see atlas-layout).
+    pub fn layout(input: &str) -> Result<String, String> {
+        #[derive(serde::Deserialize)]
+        struct In {
+            nodes: Vec<(f64, f64, u32, u32)>,
+            edges: Vec<(u32, u32)>,
+            regions: usize,
+        }
+        let inp: In = serde_json::from_str(input).map_err(|e| e.to_string())?;
+        let n = inp.nodes.len() as u32;
+        if let Some(&(a, b)) = inp.edges.iter().find(|&&(a, b)| a >= n || b >= n) {
+            return Err(format!("edge {a}->{b} names a node past {n}"));
+        }
+        let nodes: Vec<atlas_layout::Node> = inp
+            .nodes
+            .iter()
+            .map(|&(w, h, rank, cluster)| atlas_layout::Node {
+                w,
+                h,
+                rank,
+                cluster,
+            })
+            .collect();
+        let l = atlas_layout::layout(
+            &nodes,
+            &inp.edges,
+            inp.regions,
+            &atlas_layout::Options::default(),
+        );
+        let r1 = |v: f64| (v * 10.0).round() / 10.0;
+        Ok(json!({
+            "nodes": l.nodes.iter().map(|p| [r1(p.x), r1(p.y)]).collect::<Vec<_>>(),
+            "regions": l.clusters.iter().map(|c| json!({
+                "rects": c.rects.iter().map(|c| [r1(c.x), r1(c.y), r1(c.w), r1(c.h)]).collect::<Vec<_>>(),
+                "titles": c.titles.iter().map(|p| [r1(p.x), r1(p.y)]).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "edges": l.edges.iter().map(|pts| pts.iter().flat_map(|p| [r1(p.x), r1(p.y)]).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            "w": r1(l.width),
+            "h": r1(l.height),
+        })
+        .to_string())
+    }
+
     /// Each commit's verdict against the one before it (null for the base).
     pub fn verdicts(&self) -> String {
         json!(
@@ -459,6 +557,21 @@ impl JsSession {
 
     pub fn verdicts(&self) -> String {
         self.0.verdicts()
+    }
+
+    pub fn scene(&mut self, key: &str, command: &str, limit: usize) -> Result<String, JsError> {
+        self.0
+            .scene(key, command, limit)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen(js_name = repoScene)]
+    pub fn repo_scene(&mut self, key: &str, limit: usize) -> Result<String, JsError> {
+        self.0.repo_scene(key, limit).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn layout(input: &str) -> Result<String, JsError> {
+        Session::layout(input).map_err(|e| JsError::new(&e))
     }
 
     pub fn kinship(&mut self, key: &str, id: &str) -> Result<String, JsError> {

@@ -14,12 +14,15 @@
     fnOps: () => fnOps,
     init: () => init,
     kinship: () => kinship,
+    layout: () => layout,
     lineDiff: () => lineDiff,
     load: () => load,
     nearestCmd: () => nearestCmd,
     pathTo: () => pathTo,
     reachAll: () => reachAll,
     reaching: () => reaching,
+    repoScene: () => repoScene,
+    scene: () => scene,
     search: () => search,
     shortest: () => shortest,
     stats: () => stats,
@@ -168,6 +171,31 @@
       }
     }
     /**
+     * @param {string} input
+     * @returns {string}
+     */
+    static layout(input) {
+      let deferred3_0;
+      let deferred3_1;
+      try {
+        const ptr0 = passStringToWasm0(input, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_layout(ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+          ptr2 = 0;
+          len2 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+      } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+      }
+    }
+    /**
      * @returns {number}
      */
     get length() {
@@ -303,6 +331,74 @@
           throw e;
         }
         const ret = wasm.session_reaching(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+          ptr4 = 0;
+          len4 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+      } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @param {number} limit
+     * @returns {string}
+     */
+    repoScene(key, limit) {
+      let deferred4_0;
+      let deferred4_1;
+      try {
+        const val2 = +limit;
+        const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_repoScene(this.__wbg_ptr, ptr0, len0, val2);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+          ptr3 = 0;
+          len3 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+      } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @param {string} command
+     * @param {number} limit
+     * @returns {string}
+     */
+    scene(key, command, limit) {
+      let deferred5_0;
+      let deferred5_1;
+      try {
+        const val3 = +limit;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(command, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_scene(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
         var ptr4 = ret[0];
         var len4 = ret[1];
         if (ret[3]) {
@@ -738,6 +834,27 @@
   function reaching(snap, id, entries) {
     const { session, key } = viewOf(snap);
     return JSON.parse(session.reaching(key, id, JSON.stringify(entries)));
+  }
+  function sceneOf(raw) {
+    const j = JSON.parse(raw);
+    return {
+      nodes: j.nodes.map((n) => ({ kind: n[0], ref: n[1], region: n[2], rank: n[3], count: n[4] || 0 })),
+      regions: j.regions.map((r) => ({ kind: r[0], cr: r[1] })),
+      edges: j.edges.map((e) => ({ from: e[0], to: e[1], kind: e[2], arc: e[3], count: e[4] })),
+      shown: j.shown,
+      total: j.total
+    };
+  }
+  function scene(snap, cmdId, limit) {
+    const { session, key } = viewOf(snap), raw = session.scene(key, cmdId, limit);
+    return raw === "null" ? null : sceneOf(raw);
+  }
+  function repoScene(snap, limit) {
+    const { session, key } = viewOf(snap);
+    return sceneOf(session.repoScene(key, limit));
+  }
+  function layout(nodes, edges, regions) {
+    return JSON.parse(Session.layout(JSON.stringify({ nodes, edges, regions })));
   }
   function reachAll(snap, start) {
     const { session, key } = viewOf(snap), r = JSON.parse(session.reachAll(key, start));

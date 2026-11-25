@@ -98,6 +98,37 @@ export function reaching(snap: Snap, id: string, entries: string[]): boolean[] {
   const { session, key } = viewOf(snap);
   return JSON.parse(session.reaching(key, id, JSON.stringify(entries)));
 }
+/** What the graph map draws (see atlas_engine::Scene). */
+export interface Scene {
+  nodes: { kind: 'cmd' | 'fn' | 'more' | 'crate' | 'group'; ref: string; region: number; rank: number; count: number }[];
+  regions: { kind: 'cmd' | 'crate' | 'crates'; cr: string | null }[];
+  edges: { from: number; to: number; kind: string; arc: number | null; count: number }[];
+  shown: number; total: number;
+}
+function sceneOf(raw: string): Scene {
+  const j = JSON.parse(raw);
+  return {
+    nodes: j.nodes.map((n: [Scene['nodes'][0]['kind'], string, number, number, number | null]) => ({ kind: n[0], ref: n[1], region: n[2], rank: n[3], count: n[4] || 0 })),
+    regions: j.regions.map((r: [Scene['regions'][0]['kind'], string | null]) => ({ kind: r[0], cr: r[1] })),
+    edges: j.edges.map((e: [number, number, string, number | null, number]) => ({ from: e[0], to: e[1], kind: e[2], arc: e[3], count: e[4] })),
+    shown: j.shown, total: j.total,
+  };
+}
+/** One command's map: its functions up to `limit`, a "more" node per crate past it. */
+export function scene(snap: Snap, cmdId: string, limit: number): Scene | null {
+  const { session, key } = viewOf(snap), raw = session.scene(key, cmdId, limit);
+  return raw === 'null' ? null : sceneOf(raw);
+}
+/** The whole repository's map, folded by crate past `limit` functions. */
+export function repoScene(snap: Snap, limit: number): Scene {
+  const { session, key } = viewOf(snap);
+  return sceneOf(session.repoScene(key, limit));
+}
+export interface Placed { nodes: [number, number][]; regions: { rects: [number, number, number, number][]; titles: [number, number][] }[]; edges: number[][]; w: number; h: number }
+/** Lays out nodes ([w, h, rank, region]) and edges (atlas-layout). */
+export function layout(nodes: [number, number, number, number][], edges: [number, number][], regions: number): Placed {
+  return JSON.parse(Session.layout(JSON.stringify({ nodes, edges, regions })));
+}
 export function reachAll(snap: Snap, start: string): Set<string> {
   const { session, key } = viewOf(snap), r: string[] = JSON.parse(session.reachAll(key, start));
   return new Set(r.length ? r : [start]);

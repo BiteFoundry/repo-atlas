@@ -1,5 +1,5 @@
 //! One offline HTML file: viewer template + engine script + WebAssembly engine + screen script +
-//! atlas data + dagre + fonts. The engine files come from viewer/dist/ (scripts/build-viewer.sh).
+//! atlas data + fonts. The engine files come from viewer/dist/ (scripts/build-viewer.sh).
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -33,7 +33,6 @@ mod assets {
     pub const ENGINE: &str = include_str!("../../../viewer/dist/engine.js");
     pub const APP: &str = include_str!("../../../viewer/dist/app.js");
     pub const WASM: &[u8] = include_bytes!("../../../viewer/dist/atlas.wasm");
-    pub const DAGRE: &str = include_str!("../../../vendor/dagre-0.8.5.min.js");
     pub const MONO: &[u8] = include_bytes!("../../../vendor/fonts/JetBrainsMono-latin.woff2");
     pub const GROTESK: &[u8] = include_bytes!("../../../vendor/fonts/SpaceGrotesk-latin.woff2");
 }
@@ -145,15 +144,6 @@ pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result
         "<style>\n",
         &format!("<style>\n{}\n", font_faces()),
         "style",
-    )?;
-    swap(
-        &mut src,
-        r#"<script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>"#,
-        &format!(
-            "<script>/* dagre 0.8.5 · MIT License · github.com/dagrejs/dagre */\n{}\n</script>",
-            assets::DAGRE
-        ),
-        "dagre",
     )?;
     swap(
         &mut src,

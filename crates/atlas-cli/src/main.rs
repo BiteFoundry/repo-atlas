@@ -78,7 +78,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
-    /// 검사를 통과한 데이터를 뷰어, dagre, 글꼴과 함께 HTML 한 파일로 묶는다
+    /// 검사를 통과한 데이터를 뷰어, 글꼴과 함께 HTML 한 파일로 묶는다
     Pack {
         /// atlas-data JSON 파일
         file: PathBuf,

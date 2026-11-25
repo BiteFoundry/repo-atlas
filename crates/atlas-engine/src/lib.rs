@@ -7,11 +7,13 @@
 //! - [`Graph`]: one snapshot as an indexed graph, with breadth-first shortest paths
 //! - [`View`]: kinship, paths, callers and search over one snapshot
 //! - [`Engine::diff`]: two snapshots compared: changed functions, impact, test selection, verdict
+//! - [`Scene`]: what the graph map draws for a command or the whole repository
 #![forbid(unsafe_code)]
 
 mod diff;
 pub mod golden;
 mod graph;
+mod scene;
 mod search;
 mod view;
 
@@ -20,5 +22,6 @@ pub use diff::{
     SelectedTest, SkippedTest, Verdict, changes,
 };
 pub use graph::{Graph, Ids, Nearest, Node, Reach, Step, Toward};
+pub use scene::{Item, LIMIT, Region, Scene, SceneEdge, SceneNode};
 pub use search::{SearchHit, search, tokens};
 pub use view::{Kin, View};

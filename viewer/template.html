@@ -206,13 +206,16 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
 }
 #gsvg { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; user-select: none; }
 #gsvg.dragging { cursor: grabbing; }
-.gmsg { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 24px; text-align: center; color: var(--muted); background: var(--panel); }
 .ghint { position: absolute; left: 10px; bottom: 8px; font-size: 11.5px; color: var(--faint); background: var(--panel); padding: 2px 8px; border-radius: 6px; pointer-events: none; }
-.gcl .area { fill: var(--sunk); stroke: var(--line); }
+.gcl .area { fill: var(--sunk); stroke: none; }
 .gcl-cmd .area { fill: var(--accent-soft); stroke: var(--accent); stroke-opacity: .35; }
 .gcl text { fill: var(--muted); font: 600 11px var(--f-ui); letter-spacing: .06em; }
 .gn { cursor: pointer; transition: opacity .2s; }
 .gn .box { fill: var(--panel); stroke: var(--line-strong); stroke-width: 1; }
+.moren .box { fill: var(--sunk); stroke-dasharray: 4 3; }
+.moren text { fill: var(--muted); }
+.grpn .box { fill: var(--accent-soft); stroke: var(--accent); stroke-opacity: .5; }
+.craten, .grpn { cursor: default; }
 .gn text { fill: var(--fg); font: 500 12px var(--f-mono); }
 .gn .dn { fill: var(--faint); font-size: 10.5px; }
 .gn .vb { fill: var(--accent); font-size: 10.5px; }
@@ -420,7 +423,6 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
       <div class="gwrap">
         <svg id="gsvg" role="img" aria-label="호출 그래프 지도"></svg>
         <svg id="gmini" aria-label="미니맵: 눌러서 그 위치로 이동"></svg>
-        <p class="gmsg" id="gmsg" hidden>그래프 배치 라이브러리(dagre)를 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 새로고침하세요.</p>
         <div class="ghint">드래그로 이동, 휠로 확대. 노드를 누르면 오른쪽에 상세가 열립니다</div>
       </div>
     </div>
@@ -428,7 +430,6 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
   <aside class="col insp" id="insp" aria-label="선택한 함수"></aside>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>
 <script src="dist/engine.js"></script>
 <script id="atlas-wasm" type="application/octet-stream"></script>
 <script id="atlas-data" type="application/json">__ATLAS_DATA__</script>

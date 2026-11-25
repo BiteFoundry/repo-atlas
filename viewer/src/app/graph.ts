@@ -1,31 +1,29 @@
-// The graph map: dagre lays out the call graph with crates as regions, and the SVG is written by
-// hand. Pan, zoom and the minimap work on the drawn SVG; selection only changes classes.
-import { ctx, snap, cur, diff, inspected, view, gScope, gEmph, shortest, reachAll, kinship, type Cmd } from './store';
+// The graph map: the engine picks what to draw (atlas_engine::Scene: a command's nearest 400
+// functions, or the repository folded by crate) and lays it out (atlas-layout) with crates as
+// regions, and the SVG is written by hand. Pan, zoom and the minimap work on the drawn SVG;
+// selection only changes classes.
+import { ENG, ctx, snap, cur, diff, inspected, view, gScope, gEmph, shortest, kinship, type Cmd } from './store';
 import { dlabel, esc } from './text';
 
-interface DagreGraph {
-  setGraph(o: object): void; graph(): { width: number; height: number };
-  setDefaultEdgeLabel(f: () => object): void;
-  setNode(id: string, o: object): void; setParent(id: string, p: string): void; setEdge(v: string, w: string, o: object, name: string): void;
-  nodes(): string[]; node(v: string): { x: number; y: number; width: number; height: number; title?: string; cr?: string; kind?: 'cmd' | 'fn'; c?: Cmd };
-  edges(): { v: string; w: string }[]; edge(e: { v: string; w: string }): { k: string; cond?: string; dd?: string; points: { x: number; y: number }[] };
-}
-declare global {
-  // loaded by its own script tag (vendor/dagre-0.8.5.min.js when packed); missing when offline in development
-  var dagre: { graphlib: { Graph: new (o: object) => DagreGraph }; layout(g: DagreGraph): void } | undefined;
-}
-
-interface GNode { id: string; kind: 'cmd' | 'fn'; c?: Cmd; x: number; y: number; w: number; h: number }
+type Kind = 'cmd' | 'fn' | 'more' | 'crate' | 'group';
+interface GNode { id: string; kind: Kind; c?: Cmd; ref: string; label: string; count: number; x: number; y: number; w: number; h: number }
 interface Layout {
-  nodes: GNode[]; clusters: { id: string; title: string; cr?: string; x: number; y: number; w: number; h: number }[];
-  edges: { v: string; w: string; k: string; cond?: string; dd: string; pts: { x: number; y: number }[] }[];
+  nodes: GNode[]; clusters: { id: string; title: string; cr?: string; rects: [number, number, number, number][]; titles: [number, number][] }[];
+  edges: { v: string; w: string; k: string; cond?: string; dd: string; n: number; pts: { x: number; y: number }[] }[];
   w: number; h: number; pos: Record<string, GNode>;
 }
 
 let vp = { x: 0, y: 0, k: 1 }, GL: Layout | null = null;
 const LAYOUTS: Record<string, Layout> = {};
+/** Functions a map draws before it cuts; "more" nodes raise it for their map. */
+const LIMIT = 400, LIMITS: Record<string, number> = {};
 /** Layouts belong to one snapshot: drop them when it changes (or when the fonts arrive). */
-export function clearLayouts(): void { for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k]; GL = null; }
+export function clearLayouts(): void { for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k]; for (const k of Object.keys(LIMITS)) delete LIMITS[k]; GL = null; }
+/** Draws the next 400 functions of the current map. */
+export function expandMap(): void {
+  const key = gScope() === 'all' ? 'all' : cur();
+  LIMITS[key] = (LIMITS[key] || LIMIT) + LIMIT; delete LAYOUTS[key]; renderGraph(true);
+}
 export const clearCachedLayouts = (): void => { for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k]; };
 
 const $ = <T extends Element = HTMLElement>(s: string): T => document.querySelector(s) as T;
@@ -36,27 +34,33 @@ function tw(s: string, font?: string): number { if (!mctx) return s.length * 7.3
 
 function buildLayout(key: string): Layout {
   const cached = LAYOUTS[key]; if (cached) return cached;
-  const D = globalThis.dagre as NonNullable<typeof globalThis.dagre>, S = snap(), F = S.F, E = S.E, CR = ctx().CR;
-  const g = new D.graphlib.Graph({ compound: true, multigraph: true });
-  g.setGraph({ rankdir: 'TB', nodesep: 18, ranksep: 44, edgesep: 12, marginx: 40, marginy: 54 });
-  g.setDefaultEdgeLabel(function () { return {}; });
-  const cmds = key === 'all' ? S.CMDS : [S.CMD[key]];
-  const fset = key === 'all' ? Object.keys(F) : [...reachAll(S.CMD[key].root)];
-  const inSet = new Set(fset), crates = [...new Set(fset.map(id => F[id].cr))], showD = key !== 'all';
-  g.setNode('cl:cmd', { title: '외부 커맨드' });
-  for (const cr of crates) g.setNode('cl:' + cr, { title: CR[cr], cr });
-  for (const c of cmds) { const id = 'cmd:' + c.id;
-    g.setNode(id, { kind: 'cmd', c, width: tw(c.verb, MONO_S) + tw(c.label) + 44, height: 34 }); g.setParent(id, 'cl:cmd'); }
-  for (const id of fset) { g.setNode(id, { kind: 'fn', width: tw(F[id].name) + (showD ? 50 : 30), height: 30 }); g.setParent(id, 'cl:' + F[id].cr); }
-  let n = 0;
-  for (const c of cmds) g.setEdge('cmd:' + c.id, c.root, { k: 'entry' }, 'e' + (n++));
-  for (const id of fset) for (const e of E[id] || []) if (inSet.has(e.to)) g.setEdge(id, e.to, { k: e.k, cond: e.cond, dd: e.d || '' }, 'e' + (n++));
-  D.layout(g);
-  const L: Layout = { nodes: [], clusters: [], edges: [], w: g.graph().width, h: g.graph().height, pos: {} };
-  for (const v of g.nodes()) { const d = g.node(v);
-    if (v.indexOf('cl:') === 0) L.clusters.push({ id: v, title: d.title || '', cr: d.cr, x: d.x, y: d.y, w: d.width, h: d.height });
-    else { const o: GNode = { id: v, kind: d.kind || 'fn', c: d.c, x: d.x, y: d.y, w: d.width, h: d.height }; L.nodes.push(o); L.pos[v] = o; } }
-  for (const e of g.edges()) { const d = g.edge(e); L.edges.push({ v: e.v, w: e.w, k: d.k, cond: d.cond, dd: d.dd || '', pts: d.points }); }
+  const S = snap(), F = S.F, E = S.E, CR = ctx().CR, limit = LIMITS[key] || LIMIT, showD = key !== 'all';
+  const sc = key === 'all' ? ENG.repoScene(S, limit) : ENG.scene(S, key, limit);
+  const L: Layout = { nodes: [], clusters: [], edges: [], w: 0, h: 0, pos: {} };
+  if (!sc) return L;
+  const nodes: GNode[] = sc.nodes.map(n => {
+    const base = { kind: n.kind, ref: n.ref, count: n.count, x: 0, y: 0 };
+    switch (n.kind) {
+      case 'cmd': { const c = S.CMD[n.ref]; return { ...base, id: 'cmd:' + n.ref, c, label: c.label, w: tw(c.verb, MONO_S) + tw(c.label) + 44, h: 34 }; }
+      case 'fn': return { ...base, id: n.ref, label: F[n.ref].name, w: tw(F[n.ref].name) + (showD ? 50 : 30), h: 30 };
+      case 'more': { const label = '+' + n.count.toLocaleString() + '개 더'; return { ...base, id: 'more:' + n.ref, label, w: tw(label) + 30, h: 30 }; }
+      case 'crate': { const label = (CR[n.ref] || n.ref) + ' · 함수 ' + n.count.toLocaleString() + '개'; return { ...base, id: 'cr:' + n.ref, label, w: tw(label) + 30, h: 30 }; }
+      default: { const label = n.ref + ' · 커맨드 ' + n.count.toLocaleString() + '개'; return { ...base, id: 'grp:' + n.ref, label, w: tw(label) + 30, h: 34 }; }
+    }
+  });
+  const placed = ENG.layout(nodes.map((n, i) => [n.w, n.h, sc.nodes[i].rank, sc.nodes[i].region]), sc.edges.map(e => [e.from, e.to]), sc.regions.length);
+  nodes.forEach((n, i) => { [n.x, n.y] = placed.nodes[i]; L.nodes.push(n); L.pos[n.id] = n; });
+  sc.regions.forEach((r, i) => {
+    const { rects, titles } = placed.regions[i]; if (!rects.length) return;
+    const title = r.kind === 'cmd' ? '외부 커맨드' : r.kind === 'crates' ? 'crate (함수가 많아 crate 단위로 접음)' : CR[r.cr as string];
+    L.clusters.push({ id: r.kind === 'cmd' ? 'cl:cmd' : r.kind === 'crates' ? 'cl:crates' : 'cl:' + r.cr, title, cr: r.cr || undefined, rects, titles });
+  });
+  sc.edges.forEach((e, i) => {
+    const v = nodes[e.from].id, w = nodes[e.to].id, se = e.arc !== null ? E[v][e.arc] : null, p = placed.edges[i], pts: { x: number; y: number }[] = [];
+    for (let j = 0; j < p.length; j += 2) pts.push({ x: p[j], y: p[j + 1] });
+    L.edges.push({ v, w, k: se ? se.k : e.kind, cond: se ? se.cond : undefined, dd: se ? se.d || '' : '', n: e.count, pts });
+  });
+  L.w = placed.w; L.h = placed.h;
   return (LAYOUTS[key] = L);
 }
 const fx = (v: number): string => v.toFixed(1);
@@ -69,7 +73,11 @@ function pathD(p: { x: number; y: number }[]): string {
   }
   return d;
 }
-function nodeName(id: string): string { const S = snap(); if (id.indexOf('cmd:') === 0) { const c = S.CMD[id.slice(4)]; return c.verb + ' ' + c.label; } return S.F[id].name; }
+function nodeName(id: string): string {
+  const S = snap(), n = GL && GL.pos[id];
+  if (id.indexOf('cmd:') === 0) { const c = S.CMD[id.slice(4)]; return c.verb + ' ' + c.label; }
+  return n && n.kind !== 'fn' ? n.label : S.F[id].name;
+}
 /** The add/mod/del mark on a node, only while a comparison is shown. */
 function dmark(d: string | undefined, w: number): string {
   if (!diff() || !d) return '';
@@ -79,23 +87,27 @@ function dmark(d: string | undefined, w: number): string {
 
 export function renderGraph(keepVP: boolean): void {
   const svg = $('#gsvg');
-  if (typeof globalThis.dagre === 'undefined') { $('#gmsg').hidden = false; svg.innerHTML = ''; return; }
   const S = snap(), F = S.F, CRI = ctx().CRI;
   const L = GL = buildLayout(gScope() === 'all' ? 'all' : cur()), sp = gScope() === 'cmd' ? shortest(cur()) : null;
   let s = '<defs>' + KINDS.map(k => '<marker id="ar-' + k + '" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" class="mk-' + k + '"/></marker>').join('') + '</defs><g id="vp">';
+  // a region is a band per layer, joined where consecutive bands overlap; each separate piece has a title
   for (const c of L.clusters) {
-    const x = c.x - c.w / 2 - 14, y = c.y - c.h / 2 - 32, w = c.w + 28, h = c.h + 46;
-    s += '<g class="gcl' + (c.id === 'cl:cmd' ? ' gcl-cmd' : '') + '"><rect class="area" x="' + fx(x) + '" y="' + fx(y) + '" width="' + fx(w) + '" height="' + fx(h) + '" rx="12"/>' +
-      (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 12) + '" width="8" height="8" rx="2" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : '') +
-      '<text x="' + fx(x + (c.cr ? 26 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + '</text></g>';
+    s += '<g class="gcl' + (c.id === 'cl:cmd' ? ' gcl-cmd' : '') + '">' + c.rects.map(([rx, ry, rw, rh]) => '<rect class="area" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '" rx="' + (rh > 20 ? 10 : 0) + '"/>').join('') +
+      c.titles.map(([x, y]) => (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 12) + '" width="8" height="8" rx="2" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : '') +
+        '<text x="' + fx(x + (c.cr ? 26 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + '</text>').join('') + '</g>';
   }
-  for (const e of L.edges) s += '<path class="ge k-' + e.k + (e.dd ? ' d-' + e.dd : '') + '" data-k="' + e.k + '" data-dd="' + e.dd + '" data-v="' + e.v + '" data-w="' + e.w + '" d="' + pathD(e.pts) + '" marker-end="url(#ar-' + (e.dd ? 'd' + e.dd : e.k) + ')"><title>' + esc(nodeName(e.v) + ' → ' + nodeName(e.w) + (e.cond ? ' ' + e.cond : '')) + '</title></path>';
+  for (const e of L.edges) s += '<path class="ge k-' + e.k + (e.dd ? ' d-' + e.dd : '') + '" data-k="' + e.k + '" data-dd="' + e.dd + '" data-v="' + e.v + '" data-w="' + e.w + '" d="' + pathD(e.pts) + '" marker-end="url(#ar-' + (e.dd ? 'd' + e.dd : e.k) + ')"><title>' + esc(nodeName(e.v) + ' → ' + nodeName(e.w) + (e.cond ? ' ' + e.cond : '') + (e.n > 1 ? ' · 호출 ' + e.n.toLocaleString() + '개' : '')) + '</title></path>';
   for (const n of L.nodes) {
     const x = n.x - n.w / 2, y = n.y - n.h / 2, ty = n.h / 2 + 4;
     if (n.kind === 'cmd' && n.c) { const c = n.c;
       s += '<g class="gn cmdn' + (c.d ? ' d-' + c.d : '') + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(c.verb + ' ' + c.label + ' · ' + c.desc) + '</title>' +
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="17"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text>' +
         '<g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + '</g>';
+    } else if (n.kind !== 'fn') {
+      const cls = n.kind === 'more' ? ' moren' : n.kind === 'crate' ? ' craten' : ' grpn', tip = n.kind === 'more' ? '이 crate에서 지도에 다 그리지 않은 함수 ' + n.count.toLocaleString() + '개. 누르면 400개 더 그립니다' : n.label;
+      s += '<g class="gn' + cls + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(tip) + '</title>' +
+        '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/>' + (n.kind === 'crate' ? '<rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : '') +
+        '<text x="16" y="' + ty + '">' + esc(n.label) + '</text></g>';
     } else { const f = F[n.id], st = sp && sp.get(n.id);
       s += '<g class="gn' + (f.d ? ' d-' + f.d : '') + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(f.name + ' · ' + f.sum) + '</title>' +
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/><rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[f.cr] + ')"/>' +
@@ -141,7 +153,7 @@ function renderMini(): void {
   const m = $('#gmini'); if (!GL) { m.innerHTML = ''; return; }
   m.setAttribute('viewBox', '0 0 ' + fx(GL.w) + ' ' + fx(GL.h)); m.setAttribute('preserveAspectRatio', 'xMidYMid meet');
   let s = '';
-  for (const c of GL.clusters) s += '<rect class="mini-cl" x="' + fx(c.x - c.w / 2 - 14) + '" y="' + fx(c.y - c.h / 2 - 32) + '" width="' + fx(c.w + 28) + '" height="' + fx(c.h + 46) + '" rx="12"/>';
+  for (const c of GL.clusters) for (const [rx, ry, rw, rh] of c.rects) s += '<rect class="mini-cl" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '"/>';
   for (const n of GL.nodes) s += '<rect class="mini-n" data-id="' + n.id + '" x="' + fx(n.x - n.w / 2) + '" y="' + fx(n.y - n.h / 2) + '" width="' + fx(n.w) + '" height="' + n.h + '" rx="6"/>';
   m.innerHTML = s + '<rect class="mini-vp" id="minivp"/>';
 }

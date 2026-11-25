@@ -6,7 +6,7 @@ import {
   diffOn, setDiffOn, hb, setHb, hh, setHh, setResults, setResultsOpen, shortest, pathTo, nearestCmd, type View,
 } from './store';
 import { renderTree, openPath, markSelected, setDepth } from './tree';
-import { renderGraph, applyHighlight, clearLayouts, focusSel } from './graph';
+import { renderGraph, applyHighlight, clearLayouts, expandMap, focusSel } from './graph';
 
 const $ = (s: string): HTMLElement => document.querySelector(s) as HTMLElement;
 
@@ -65,6 +65,8 @@ export const chooseDepth = (d: number): void => setDepth(d, inspected());
 
 export function graphPick(id: string): void {
   if (id.indexOf('cmd:') === 0) return selectCmd(id.slice(4));
+  if (id.indexOf('more:') === 0) return expandMap();
+  if (id.indexOf('cr:') === 0 || id.indexOf('grp:') === 0) return;
   if (shortest(cur()).has(id)) reveal(cur(), id, false); else inspect(id);
 }
 

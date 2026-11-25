@@ -358,6 +358,11 @@ impl<'s> Graph<'s> {
         self.ids[n as usize]
     }
 
+    /// Whether `n` is a function of the snapshot (and not only the target of an edge).
+    pub fn is_function(&self, n: Node) -> bool {
+        (n as usize) < self.functions
+    }
+
     /// Function nodes, in snapshot order.
     pub fn functions(&self) -> impl Iterator<Item = Node> + '_ {
         (0..self.functions).map(|n| n as Node)
