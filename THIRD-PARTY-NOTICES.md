@@ -38,7 +38,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 
 | 라이선스 | crate 수 |
 |---|---|
-| MIT OR Apache-2.0 | 201 |
+| MIT OR Apache-2.0 | 195 |
 | MIT | 94 |
 | Apache-2.0 OR MIT | 28 |
 | Unicode-3.0 | 18 |
@@ -48,11 +48,11 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | MPL-2.0 | 6 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 5 |
 | Apache-2.0 | 4 |
-| Zlib | 3 |
 | Apache-2.0/MIT | 2 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
 | MIT OR Zlib OR Apache-2.0 | 2 |
 | Unlicense/MIT | 2 |
+| Zlib | 2 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
 | 0BSD OR MIT OR Apache-2.0 | 1 |
 | Apache-2.0 / MIT | 1 |
@@ -74,8 +74,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | anstyle-parse | 1.0.0 | MIT OR Apache-2.0 | R | https://github.com/rust-cli/anstyle.git |
 | anstyle-query | 1.1.5 | MIT OR Apache-2.0 | R | https://github.com/rust-cli/anstyle.git |
 | anstyle-wincon | 3.0.11 | MIT OR Apache-2.0 | R | https://github.com/rust-cli/anstyle.git |
-| anyhow | 1.0.104 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/anyhow |
-| anyhow | 1.0.105 | MIT OR Apache-2.0 | R | https://github.com/dtolnay/anyhow |
+| anyhow | 1.0.104 | MIT OR Apache-2.0 | R D | https://github.com/dtolnay/anyhow |
 | approx | 0.5.1 | Apache-2.0 | R | https://github.com/brendanzab/approx |
 | atk | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
 | atk-sys | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
@@ -104,9 +103,9 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | cfb | 0.14.0 | MIT | D | https://github.com/mdsteele/rust-cfb |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/cfg-if |
 | chrono | 0.4.45 | MIT OR Apache-2.0 | D | https://github.com/chronotope/chrono |
-| clap | 4.6.10 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
-| clap_builder | 4.6.10 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
-| clap_lex | 1.1.2 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
+| clap | 4.6.7 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
+| clap_builder | 4.6.7 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
+| clap_lex | 1.1.1 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 | R | https://github.com/rust-cli/anstyle.git |
 | combine | 4.6.9 | MIT | D | https://github.com/Marwes/combine |
 | compact_str | 0.9.1 | MIT | R | https://github.com/ParkMyCar/compact_str |
@@ -118,8 +117,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | core-graphics-types | 0.2.0 | MIT OR Apache-2.0 | D | https://github.com/servo/core-foundation-rs |
 | cpufeatures | 0.2.17 | MIT OR Apache-2.0 | D | https://github.com/RustCrypto/utils |
 | cpufeatures | 0.3.1 | MIT OR Apache-2.0 | R D | https://github.com/RustCrypto/utils |
-| crc32fast | 1.5.5 | MIT OR Apache-2.0 | D | https://github.com/srijs/rust-crc32fast |
-| crc32fast | 1.5.6 | MIT OR Apache-2.0 | R W | https://github.com/srijs/rust-crc32fast |
+| crc32fast | 1.5.5 | MIT OR Apache-2.0 | R D W | https://github.com/srijs/rust-crc32fast |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 | D | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | D | https://github.com/crossbeam-rs/crossbeam |
 | crossterm | 0.29.0 | MIT | R | https://github.com/crossterm-rs/crossterm |
@@ -186,8 +184,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | gtk | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
 | gtk-sys | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
 | hashbrown | 0.12.3 | MIT OR Apache-2.0 | D | https://github.com/rust-lang/hashbrown |
-| hashbrown | 0.17.1 | MIT OR Apache-2.0 | D | https://github.com/rust-lang/hashbrown |
-| hashbrown | 0.17.2 | MIT OR Apache-2.0 | R W | https://github.com/rust-lang/hashbrown |
+| hashbrown | 0.17.1 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/hashbrown |
 | heck | 0.4.1 | MIT OR Apache-2.0 | D | https://github.com/withoutboats/heck |
 | heck | 0.5.0 | MIT OR Apache-2.0 | D | https://github.com/withoutboats/heck |
 | hex | 0.4.3 | MIT OR Apache-2.0 | D | https://github.com/KokaKiwi/rust-hex |
@@ -321,12 +318,9 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | redox_syscall | 0.5.18 | MIT | R D | https://gitlab.redox-os.org/redox-os/syscall |
 | redox_users | 0.5.3 | MIT | D | https://gitlab.redox-os.org/redox-os/users |
 | ref-cast | 1.0.27 | MIT OR Apache-2.0 | D | https://github.com/dtolnay/ref-cast |
-| regex | 1.13.1 | MIT OR Apache-2.0 | D | https://github.com/rust-lang/regex |
-| regex | 1.13.2 | MIT OR Apache-2.0 | R W | https://github.com/rust-lang/regex |
-| regex-automata | 0.4.18 | MIT OR Apache-2.0 | D | https://github.com/rust-lang/regex |
-| regex-automata | 0.4.19 | MIT OR Apache-2.0 | R W | https://github.com/rust-lang/regex |
-| regex-syntax | 0.8.11 | MIT OR Apache-2.0 | D | https://github.com/rust-lang/regex |
-| regex-syntax | 0.8.12 | MIT OR Apache-2.0 | R W | https://github.com/rust-lang/regex |
+| regex | 1.13.1 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/regex |
+| regex-automata | 0.4.18 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/regex |
+| regex-syntax | 0.8.11 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/regex |
 | reqwest | 0.13.5 | MIT OR Apache-2.0 | D | https://github.com/seanmonstar/reqwest |
 | rustc-hash | 2.1.3 | Apache-2.0 OR MIT | D | https://github.com/rust-lang/rustc-hash |
 | rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | R | https://github.com/bytecodealliance/rustix |
@@ -472,6 +466,5 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | zerotrie | 0.2.5 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
 | zerovec | 0.11.9 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
 | zerovec-derive | 0.11.7 | Unicode-3.0 | D | https://github.com/unicode-org/icu4x |
-| zlib-rs | 0.6.8 | Zlib | D | https://github.com/trifectatechfoundation/zlib-rs |
-| zlib-rs | 0.6.9 | Zlib | R W | https://github.com/trifectatechfoundation/zlib-rs |
+| zlib-rs | 0.6.8 | Zlib | R D W | https://github.com/trifectatechfoundation/zlib-rs |
 | zmij | 1.0.23 | MIT | R D W | https://github.com/dtolnay/zmij |
