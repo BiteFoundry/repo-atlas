@@ -5,6 +5,8 @@ use atlas_model::Atlas;
 use atlas_model::schema::{Command, Edge, Function};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 /// Rows past this many are not drawn; the tree says so at its end.
 pub const MAX_ROWS: usize = 5000;
@@ -54,7 +56,7 @@ pub enum Cur<'a> {
 }
 
 impl<'a> Cur<'a> {
-    fn new(engine: &Engine<'a>, on: bool, base: usize, head: usize) -> Self {
+    pub fn new(engine: &Engine<'a>, on: bool, base: usize, head: usize) -> Self {
         if on {
             Cur::Compare {
                 merged: Box::new(engine.merged(base, head)),
@@ -63,6 +65,52 @@ impl<'a> Cur<'a> {
         } else {
             Cur::Plain(Box::new(engine.view(head)))
         }
+    }
+}
+
+/// A comparison to show: `seq` counts the requests, so a result for an older one is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub seq: u64,
+    pub on: bool,
+    pub base: usize,
+    pub head: usize,
+}
+
+/// What showing a comparison needs that takes long on a large atlas: the merged snapshot and the
+/// diff, the command list's numbers, the search index and the crate numbers. Made by [`compute`],
+/// on any thread, and put on screen by [`App::apply`].
+pub struct Ready<'a> {
+    pub req: Request,
+    cur: Cur<'a>,
+    stats: Vec<(u32, u32)>,
+    node_crate: Vec<u32>,
+    crate_count: usize,
+}
+
+/// Work for the worker thread (see [`crate::worker`]).
+pub enum Job<'a> {
+    Compute(Request),
+    /// The comparison that was on screen: freeing a large one takes tens of milliseconds
+    Free(Cur<'a>),
+}
+
+/// The slow part of changing the comparison.
+pub fn compute<'a>(engine: &Engine<'a>, req: Request) -> Ready<'a> {
+    let cur = Cur::new(engine, req.on, req.base, req.head);
+    let view = match &cur {
+        Cur::Plain(v) => v,
+        Cur::Compare { merged, .. } => &merged.view,
+    };
+    let stats = view.reach_counts();
+    view.search(""); // builds the search index here rather than on the first query
+    let (node_crate, crate_count) = node_crates(view);
+    Ready {
+        req,
+        cur,
+        stats,
+        node_crate,
+        crate_count,
     }
 }
 
@@ -125,7 +173,13 @@ pub enum Link<'a> {
 
 pub struct App<'a> {
     pub atlas: &'a Atlas,
-    pub engine: Engine<'a>,
+    pub engine: Arc<Engine<'a>>,
+    /// With a worker, a new comparison is sent there and the screen keeps the old one until
+    /// [`App::apply`] gets the result; without one it is made at once
+    pub worker: Option<Sender<Job<'a>>>,
+    /// The comparison asked for and not shown yet
+    pub pending: Option<Request>,
+    requests: u64,
     pub crate_names: HashMap<&'a str, &'a str>,
     /// The comparison: on or off, and its base and head snapshots (head alone when off)
     pub diff_on: bool,
@@ -269,7 +323,10 @@ impl<'a> App<'a> {
             node_crate,
             crate_count,
             atlas,
-            engine,
+            engine: Arc::new(engine),
+            worker: None,
+            pending: None,
+            requests: 0,
             crate_names,
             diff_on,
             base,
@@ -374,8 +431,17 @@ impl<'a> App<'a> {
             .collect()
     }
 
+    /// The comparison the next key works from: the one asked for when it is not shown yet.
+    pub fn target(&self) -> (bool, usize, usize) {
+        match self.pending {
+            Some(r) => (r.on, r.base, r.head),
+            None => (self.diff_on, self.base, self.head),
+        }
+    }
+
     /// Shows another comparison (or one snapshot when `on` is false), keeping the command and the
-    /// function when the new snapshot has them.
+    /// function when the new snapshot has them. With a worker the screen changes when the result
+    /// comes back (see [`App::apply`]).
     pub fn set_range(&mut self, on: bool, base: usize, head: usize) {
         let last = self.engine.history().len() - 1;
         let head = head.min(last);
@@ -385,16 +451,44 @@ impl<'a> App<'a> {
         } else {
             base.min(head)
         };
+        self.requests += 1;
+        let req = Request {
+            seq: self.requests,
+            on,
+            base,
+            head,
+        };
+        if let Some(w) = &self.worker
+            && w.send(Job::Compute(req)).is_ok()
+        {
+            self.pending = Some(req);
+            return;
+        }
+        self.pending = Some(req);
+        let ready = compute(&self.engine, req);
+        self.apply(ready);
+    }
+
+    /// Puts a computed comparison on screen, unless a newer one was asked for since. Returns
+    /// whether it did.
+    pub fn apply(&mut self, ready: Ready<'a>) -> bool {
+        if self.pending != Some(ready.req) {
+            return false;
+        }
+        self.pending = None;
+        let Request { on, base, head, .. } = ready.req;
         let cmd_id = self.command().id.as_str();
         let insp = self.inspected;
         self.diff_on = on;
         self.base = base;
         self.head = head;
-        self.cur = Cur::new(&self.engine, on, base, head);
-        let stats = self.view().reach_counts();
-        self.view().search("");
-        self.stats = stats;
-        (self.node_crate, self.crate_count) = node_crates(self.view());
+        let old = std::mem::replace(&mut self.cur, ready.cur);
+        if let Some(w) = &self.worker {
+            // sending gives it back when the worker has ended; then it is freed here
+            let _ = w.send(Job::Free(old));
+        }
+        self.stats = ready.stats;
+        (self.node_crate, self.crate_count) = (ready.node_crate, ready.crate_count);
         self.impact = Scroll::default();
         let ci = self.command_index(cmd_id).unwrap_or(0);
         self.set_command(ci);
@@ -407,6 +501,7 @@ impl<'a> App<'a> {
             .position(|&i| i == ci)
             .unwrap_or(0);
         self.cmds.follow = true;
+        true
     }
 
     /// The web viewer's commit click: the commit against the one before it (the base alone).
@@ -421,7 +516,8 @@ impl<'a> App<'a> {
     pub fn choose_base(&mut self, b: usize) {
         let last = self.engine.history().len() - 1;
         let b = b.min(last.saturating_sub(1));
-        let h = if b >= self.head { b + 1 } else { self.head };
+        let (_, _, head) = self.target();
+        let h = if b >= head { b + 1 } else { head };
         self.set_range(true, b, h);
     }
 
@@ -429,16 +525,18 @@ impl<'a> App<'a> {
         if h == 0 {
             return self.choose_commit(0);
         }
-        let b = if self.base >= h { h - 1 } else { self.base };
+        let (_, base, _) = self.target();
+        let b = if base >= h { h - 1 } else { base };
         self.set_range(true, b, h);
     }
 
     pub fn toggle_diff(&mut self) {
-        if self.diff_on {
-            self.set_range(false, self.base, self.head);
+        let (on, base, head) = self.target();
+        if on {
+            self.set_range(false, base, head);
         } else {
-            let h = self.head.max(1);
-            self.set_range(true, self.base.min(h - 1), h);
+            let h = head.max(1);
+            self.set_range(true, base.min(h - 1), h);
         }
     }
 
@@ -837,16 +935,16 @@ impl<'a> App<'a> {
             KeyCode::Char('r') => {
                 self.mode = Mode::History {
                     sc: Scroll {
-                        cursor: self.head,
+                        cursor: self.target().2,
                         offset: 0,
                         follow: true,
                     },
                 }
             }
             KeyCode::Char('d') => self.toggle_diff(),
-            KeyCode::Char('[') if self.head > 0 => self.choose_commit(self.head - 1),
-            KeyCode::Char(']') if self.head + 1 < self.engine.history().len() => {
-                self.choose_commit(self.head + 1)
+            KeyCode::Char('[') if self.target().2 > 0 => self.choose_commit(self.target().2 - 1),
+            KeyCode::Char(']') if self.target().2 + 1 < self.engine.history().len() => {
+                self.choose_commit(self.target().2 + 1)
             }
             KeyCode::Char('o') => return Action::Open(self.web_hash()),
             KeyCode::Char('y') => match self.diff() {

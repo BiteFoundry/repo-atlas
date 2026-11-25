@@ -2,7 +2,7 @@
 //! `UPDATE_SCREENS=1 cargo test -p atlas-tui` writes the files again; review them with git diff.
 
 use atlas_model::Atlas;
-use atlas_tui::{App, screen};
+use atlas_tui::{App, Job, compute, screen, worker};
 use pretty_assertions::assert_eq;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
@@ -81,6 +81,20 @@ const CASES: &[(&str, u16, u16, &[&str])] = &[
 
 fn record(fixture: &str, cases: &[(&str, u16, u16, &[&str])]) {
     let atlas = load(fixture);
+    record_with(&atlas, fixture, cases, false);
+    // as `repo-atlas tui` runs: comparisons made on a worker thread, each step's screen taken
+    // once the last one asked for is shown. The screens must be the same.
+    if std::env::var_os("UPDATE_SCREENS").is_none() {
+        record_with(&atlas, fixture, cases, true);
+    }
+}
+
+fn record_with(
+    atlas: &Atlas,
+    fixture: &str,
+    cases: &[(&str, u16, u16, &[&str])],
+    background: bool,
+) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/screens")
         .join(fixture);
@@ -94,13 +108,26 @@ fn record(fixture: &str, cases: &[(&str, u16, u16, &[&str])]) {
         .unwrap_or_default();
     let mut failed = Vec::new();
     for &(name, w, h, steps) in cases {
-        let mut app = App::new(&atlas).expect("app");
+        let mut app = App::new(atlas).expect("app");
         let mut out = String::new();
-        for step in steps {
-            press(&mut app, step, &sample);
-            out.push_str(&format!("── keys: {step}\n"));
-            out.push_str(&screen(&mut app, w, h));
-        }
+        std::thread::scope(|s| {
+            let done = background.then(|| {
+                let (tx, done) = worker(s, app.engine.clone());
+                app.worker = Some(tx);
+                done
+            });
+            for step in steps {
+                press(&mut app, step, &sample);
+                if let Some(done) = &done {
+                    while app.pending.is_some() {
+                        app.apply(done.recv().expect("worker"));
+                    }
+                }
+                out.push_str(&format!("── keys: {step}\n"));
+                out.push_str(&screen(&mut app, w, h));
+            }
+            app.worker = None;
+        });
         let path = dir.join(format!("{name}.txt"));
         if update {
             std::fs::create_dir_all(&dir).expect("dir");
@@ -111,7 +138,7 @@ fn record(fixture: &str, cases: &[(&str, u16, u16, &[&str])]) {
         if want != out {
             failed.push(name);
             if failed.len() == 1 {
-                assert_eq!(want, out, "{fixture}/{name}");
+                assert_eq!(want, out, "{fixture}/{name} (worker: {background})");
             }
         }
     }
@@ -131,4 +158,44 @@ fn synth_small() {
 #[test]
 fn extract_mini() {
     record("extract-mini", CASES);
+}
+
+/// While a comparison is being made the old screen stays with a mark in the header; a result for
+/// a range asked for before the last one is not shown.
+#[test]
+fn pending_comparison() {
+    let atlas = load("synth-small");
+    let mut sync = App::new(&atlas).expect("app");
+    press(&mut sync, "[ [", "");
+    let want = screen(&mut sync, 140, 40);
+
+    let mut app = App::new(&atlas).expect("app");
+    let before = screen(&mut app, 140, 40);
+    let (tx, jobs) = std::sync::mpsc::channel();
+    app.worker = Some(tx);
+    press(&mut app, "[ [", "");
+    let reqs: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::Compute(r) => Some(r),
+            Job::Free(_) => None,
+        })
+        .collect();
+    assert_eq!(reqs.len(), 2);
+    let busy = screen(&mut app, 140, 40);
+    let head = busy.lines().next().unwrap();
+    assert!(head.contains("계산 중"), "{head}");
+    // apart from the header the old comparison stays on screen
+    assert_eq!(
+        busy.lines().skip(1).collect::<Vec<_>>(),
+        before.lines().skip(1).collect::<Vec<_>>()
+    );
+    assert!(
+        !app.apply(compute(&app.engine, reqs[0])),
+        "stale result shown"
+    );
+    assert!(app.pending.is_some());
+    assert!(app.apply(compute(&app.engine, reqs[1])));
+    assert_eq!(app.pending, None);
+    assert_eq!(screen(&mut app, 140, 40), want);
 }

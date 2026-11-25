@@ -183,6 +183,17 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
     if let Some(t) = title {
         spans.push(Span::raw(format!(" {t}")));
     }
+    if let Some(r) = app.pending {
+        let want = if r.on {
+            format!("{}..{}", h.sha(r.base), h.sha(r.head))
+        } else {
+            h.sha(r.head).to_string()
+        };
+        spans.push(Span::styled(
+            format!("  계산 중 {want}…"),
+            Style::new().fg(Color::Black).bg(Color::Yellow),
+        ));
+    }
     spans.push(Span::styled("  │  ", dim()));
     spans.push(Span::raw(format!(
         "함수 {} · 커맨드 {}",

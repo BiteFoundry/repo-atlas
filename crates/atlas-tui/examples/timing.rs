@@ -1,13 +1,22 @@
 //! Times the terminal app on a large atlas: loading, the first screen, and each key with its
 //! redraw (drawn to memory, as a terminal of the given size would show it).
+//!
+//! Keys that change the comparison are sent to a worker thread as `repo-atlas tui` does: for them
+//! "key" is the key and the redraw that shows "계산 중", "shown" the time from the key until the
+//! result is on screen, and "apply" the app thread's part of that (taking the result and the
+//! redraw), which is when the screen does not answer keys.
 //! usage: cargo run --release -p atlas-tui --example timing -- <atlas-data.json> [width height]
 use atlas_model::Atlas;
-use atlas_tui::{App, screen};
+use atlas_tui::{App, screen, worker};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Instant;
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
+}
+
+fn max(v: &[f64]) -> f64 {
+    v.iter().cloned().fold(0.0, f64::max)
 }
 
 fn main() {
@@ -83,10 +92,29 @@ fn main() {
             "history: choose commit",
             vec![KeyCode::Char('r'), KeyCode::Up, KeyCode::Enter],
         ),
+        (
+            "history: base (b)",
+            vec![
+                KeyCode::Char('r'),
+                KeyCode::Up,
+                KeyCode::Up,
+                KeyCode::Char('b'),
+            ],
+        ),
+        (
+            "history: head (h)",
+            vec![KeyCode::Char('r'), KeyCode::Down, KeyCode::Char('h')],
+        ),
         ("commit: previous ([)", vec![KeyCode::Char('[')]),
+        ("commit: next (])", vec![KeyCode::Char(']')]),
         (
             "comparison off/on (d)",
             vec![KeyCode::Char('d'), KeyCode::Char('d')],
+        ),
+        // the second key comes while the first comparison is being made: only the last is shown
+        (
+            "[ [ [ at once",
+            vec![KeyCode::Char('['), KeyCode::Char('['), KeyCode::Char('[')],
         ),
         (
             "commands: filter",
@@ -96,25 +124,55 @@ fn main() {
                 .collect(),
         ),
     ];
-    let mut all = Vec::new();
-    for (name, keys) in script {
-        let mut times = Vec::new();
-        for c in keys {
-            let t = Instant::now();
-            app.key(k(c));
-            screen(&mut app, w, h);
-            times.push(ms(t));
+    std::thread::scope(|s| {
+        let (tx, done) = worker(s, app.engine.clone());
+        app.worker = Some(tx);
+        let mut all = Vec::new();
+        let (mut shown, mut apply) = (Vec::new(), Vec::new());
+        for (name, keys) in script {
+            let mut times = Vec::new();
+            let mut start = None;
+            for c in keys {
+                let t = Instant::now();
+                app.key(k(c));
+                screen(&mut app, w, h);
+                times.push(ms(t));
+                if app.pending.is_some() {
+                    start.get_or_insert(t);
+                }
+            }
+            print!("{name:<32} {} keys, max {:.1} ms", times.len(), max(&times));
+            if let Some(t) = start {
+                // wait for the result as the event loop does, then draw it
+                let (s1, a1) = loop {
+                    let r = done.recv().expect("worker");
+                    let ta = Instant::now();
+                    if app.apply(r) {
+                        screen(&mut app, w, h);
+                        break (ms(t), ms(ta));
+                    }
+                };
+                print!(", shown after {s1:.0} ms (apply+draw {a1:.1} ms)");
+                shown.push(s1);
+                apply.push(a1);
+            }
+            println!();
+            all.extend(times);
         }
-        let max = times.iter().cloned().fold(0.0, f64::max);
-        println!("{name:<32} {} keys, max {max:.1} ms", times.len());
-        all.extend(times);
-    }
-    all.sort_by(|a, b| a.total_cmp(b));
-    println!(
-        "all keys: {} , median {:.1} ms, max {:.1} ms",
-        all.len(),
-        all[all.len() / 2],
-        all[all.len() - 1]
-    );
+        all.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "all keys: {} , median {:.1} ms, max {:.1} ms",
+            all.len(),
+            all[all.len() / 2],
+            all[all.len() - 1]
+        );
+        println!(
+            "comparison changes: {}, shown after max {:.0} ms, apply+draw max {:.1} ms",
+            shown.len(),
+            max(&shown),
+            max(&apply)
+        );
+        app.worker = None;
+    });
     println!("tree rows {}", app.rows.len());
 }
