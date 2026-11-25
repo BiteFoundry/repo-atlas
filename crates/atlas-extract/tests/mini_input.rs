@@ -1,6 +1,6 @@
 //! The fixed case fixtures/extract-mini, shared by tests/mini.rs and examples/mini-index.rs.
 #![allow(dead_code)]
-use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
+use atlas_extract::{BuildReport, Input, config::Config, index::Index, workspace::Workspace};
 use atlas_model::schema::{Atlas, BaseCommit, Repo};
 use std::path::PathBuf;
 
@@ -10,6 +10,9 @@ pub fn dir() -> PathBuf {
 
 pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
     let root = dir();
+    let config =
+        Config::from_toml(&std::fs::read_to_string(root.join("atlas.toml")).expect("atlas.toml"))
+            .expect("config");
     let read = move |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
     atlas_extract::extract(&Input {
         index,
@@ -27,6 +30,7 @@ pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
             pr: None,
             merged_at: None,
         },
+        config: &config,
     })
 }
 

@@ -18,6 +18,7 @@ protobuf = "=3.7.2"
 syn = { version = "2.0.119", default-features = false, features = ["full", "visit", "parsing", "printing"] }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0"
+toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
 pretty_assertions.workspace = true

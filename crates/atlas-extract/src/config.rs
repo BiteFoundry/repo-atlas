@@ -1,0 +1,181 @@
+//! `atlas.toml`: what extraction cannot find out by itself. Every part is optional.
+//!
+//! ```toml
+//! [repo]
+//! name = "mdbook"
+//! badge = "내부 문서용"
+//!
+//! exclude = ["crates/xtask/"]          # path prefixes left out of the map
+//!
+//! [policy]                             # default: Cargo.lock, Cargo.toml, build.rs, .proto, migrations
+//! full_run_paths = ['(^|/)Cargo\.lock$', '^theme/']
+//! full_run_label = "Cargo.lock, theme/"
+//!
+//! [[couplings]]                        # functions that share data the call graph does not show
+//! id = "config"
+//! label = "book.toml 설정"
+//! functions = ["mdbook_core::config::Config::from_str", "mdbook_driver::mdbook::MDBook::load"]
+//!
+//! [[commands]]                         # entry points no adapter finds
+//! id = "reload"
+//! group = "내부 트리거"
+//! verb = "TIMER"
+//! label = "reload loop"
+//! root = "mdbook::cmd::watch::poller::rebuild_on_change"
+//!
+//! [ui]
+//! samples = ["책을 빌드하면 무엇이 실행되나?"]
+//! start = { command = "mdbook build" }
+//! ```
+use atlas_model::schema::{Command, Coupling, Policy, Ui, UiStart};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub repo: RepoConfig,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    pub policy: Option<PolicyConfig>,
+    #[serde(default)]
+    pub couplings: Vec<CouplingConfig>,
+    #[serde(default)]
+    pub commands: Vec<CommandConfig>,
+    pub ui: Option<UiConfig>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoConfig {
+    pub name: Option<String>,
+    pub badge: Option<String>,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    pub full_run_paths: Vec<String>,
+    pub full_run_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CouplingConfig {
+    pub id: String,
+    pub label: String,
+    pub functions: Vec<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandConfig {
+    pub id: String,
+    pub group: String,
+    pub verb: String,
+    pub label: String,
+    pub root: String,
+    pub desc: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiConfig {
+    pub start: Option<StartConfig>,
+    pub samples: Option<Vec<String>>,
+    pub search_placeholder: Option<String>,
+    pub catalog_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartConfig {
+    pub command: Option<String>,
+    pub function: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("atlas.toml: {0}")]
+pub struct ConfigError(#[from] toml::de::Error);
+
+impl Config {
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        Ok(toml::from_str(text)?)
+    }
+
+    pub fn excluded(&self, path: &str) -> bool {
+        self.exclude.iter().any(|p| path.starts_with(p.as_str()))
+    }
+
+    pub fn policy(&self) -> Option<Policy> {
+        self.policy.as_ref().map(|p| Policy {
+            full_run_paths: p.full_run_paths.clone(),
+            full_run_label: p.full_run_label.clone(),
+        })
+    }
+
+    pub fn couplings(&self) -> Option<Vec<Coupling>> {
+        (!self.couplings.is_empty()).then(|| {
+            self.couplings
+                .iter()
+                .map(|c| Coupling {
+                    id: c.id.clone(),
+                    label: c.label.clone(),
+                    functions: c.functions.clone(),
+                    note: c.note.clone(),
+                })
+                .collect()
+        })
+    }
+
+    pub fn commands(&self) -> Vec<Command> {
+        self.commands
+            .iter()
+            .map(|c| Command {
+                id: c.id.clone(),
+                group: c.group.clone(),
+                verb: c.verb.clone(),
+                label: c.label.clone(),
+                root: c.root.clone(),
+                desc: c.desc.clone(),
+                reg: Some("atlas.toml".into()),
+            })
+            .collect()
+    }
+
+    pub fn ui(&self) -> Option<Ui> {
+        self.ui.as_ref().map(|u| Ui {
+            start: u.start.as_ref().map(|s| UiStart {
+                command: s.command.clone(),
+                function: s.function.clone(),
+            }),
+            samples: u.samples.clone(),
+            search_placeholder: u.search_placeholder.clone(),
+            catalog_note: u.catalog_note.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_every_part_and_rejects_typos() {
+        let c = Config::from_toml(
+            "exclude = [\"crates/xtask/\"]\n[repo]\nname = \"x\"\n[policy]\nfull_run_paths = ['^a$']\n[[couplings]]\nid = \"c\"\nlabel = \"l\"\nfunctions = [\"f\"]\n[[commands]]\nid = \"t\"\ngroup = \"g\"\nverb = \"TIMER\"\nlabel = \"t\"\nroot = \"f\"\n[ui]\nstart = { command = \"t\" }\n",
+        )
+        .expect("config");
+        assert!(c.excluded("crates/xtask/src/main.rs") && !c.excluded("src/main.rs"));
+        assert_eq!(c.repo.name.as_deref(), Some("x"));
+        assert_eq!(
+            c.policy().map(|p| p.full_run_paths),
+            Some(vec!["^a$".to_string()])
+        );
+        assert_eq!(c.commands()[0].reg.as_deref(), Some("atlas.toml"));
+        assert!(Config::from_toml("[repo]\nnmae = \"x\"\n").is_err());
+        assert_eq!(Config::from_toml("").expect("empty"), Config::default());
+    }
+}

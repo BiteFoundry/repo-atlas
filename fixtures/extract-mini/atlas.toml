@@ -1,0 +1,20 @@
+# repo-atlas build가 읽는 설정 (crates/atlas-extract/src/config.rs)
+
+[[couplings]]
+id = "store-file"
+label = "가게 파일 형식"
+functions = ["shop_core::<FileStore as Store>::put", "shop_core::parse_line"]
+note = "put이 쓰는 줄 형식을 parse_line이 읽는다"
+
+[[commands]]
+id = "audit"
+group = "내부 트리거"
+verb = "CHAN"
+label = "감사 로그 루프"
+root = "shop_api::audit_loop"
+desc = "채널로 들어오는 감사 이벤트를 기록"
+
+[ui]
+samples = ["상품 추가", "감사 로그", "가격 계산"]
+start = { command = "POST /v1/items" }
+search_placeholder = "가게 코드에 대해 질문하세요"

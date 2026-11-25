@@ -221,6 +221,7 @@ fn commands_from_routes_subcommands_and_binaries() {
                 "shop_cli::main",
                 Some("crates/shop-cli/src/main.rs:24")
             ),
+            ("audit", "shop_api::audit_loop", Some("atlas.toml")),
         ]
     );
     let shop_add = a
@@ -285,4 +286,27 @@ fn boundary_edges_and_conditions() {
         e("shop_cli::main", "shop_cli::list"),
         Some(("call", false, Some("[cli.command = Command::List]"), None))
     );
+}
+
+#[test]
+fn the_config_adds_couplings_commands_and_screen_text() {
+    let (a, r) = built();
+    let c = a.couplings.as_deref().unwrap_or_default();
+    assert_eq!(c.len(), 1);
+    assert_eq!(
+        c[0].functions,
+        [
+            "shop_core::<FileStore as Store>::put",
+            "shop_core::parse_line"
+        ]
+    );
+    let ui = a.ui.as_ref().expect("ui");
+    assert_eq!(
+        ui.start.as_ref().and_then(|s| s.command.as_deref()),
+        Some("POST /v1/items")
+    );
+    assert_eq!(ui.samples.as_ref().map(Vec::len), Some(3));
+    assert!(r.config_missing_roots.is_empty());
+    // the default policy stays when the config has none
+    assert_eq!(a.policy.as_ref().map(|p| p.full_run_paths.len()), Some(3));
 }

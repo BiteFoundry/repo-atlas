@@ -46,6 +46,15 @@ enum Command {
         /// rust-analyzer 명령. 인자를 붙여도 됨: "rustup run 1.99.1 rust-analyzer"
         #[arg(long, default_value = "rust-analyzer")]
         rust_analyzer: String,
+        /// 설정 파일. 기본은 폴더 안의 atlas.toml (있으면)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// 커밋 범위 A..B: A를 기준 스냅샷으로, B까지 first-parent 커밋마다 다시 색인해 변경분을 만든다
+        #[arg(long, conflicts_with = "last")]
+        commits: Option<String>,
+        /// 마지막 N개 커밋 (HEAD~N..HEAD)
+        #[arg(long)]
+        last: Option<usize>,
     },
     /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
     Validate {
@@ -161,12 +170,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
             name,
             report,
             rust_analyzer,
+            config,
+            commits,
+            last,
         } => {
             let built = build::run(&build::Options {
                 dir,
                 scip,
                 name,
                 rust_analyzer,
+                config,
+                commits,
+                last,
             })?;
             let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
             let checked = validate(&data);

@@ -79,6 +79,14 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - `repo-atlas pack`이 이 과정을 맡음. 검사를 먼저 돌리고, 오류가 있거나 패킹 후 외부 리소스 태그가 남아 있으면 실패로 처리
 - 데이터 형식은 `docs/DATA-SCHEMA.md` (repo-atlas/1). 함수 본문 해시는 `atlas_model::hash::body_hash`를 추출 파이프라인과 같이 씀
 
+### 2.7 히스토리와 설정
+
+- `repo-atlas build <폴더> --last 10`(또는 `--commits A..B`): A를 기준 스냅샷으로 두고, B까지 first-parent 커밋마다 임시 git worktree에서 다시 색인하고 추출함. 앞 스냅샷과 비교해 변경분(DATA-SCHEMA 6장의 `delta`), `git diff --numstat`의 바뀐 파일, 테스트가 처음 나온 커밋(`since`)을 씀
+- 함수 레코드는 통째로 비교함. 본문은 그대로이고 줄 번호만 바뀐 함수도 `modified`에 들어가고, 화면과 `diff`는 해시가 바뀐 것만 변경으로 셈
+- 커밋마다 색인하므로 시간은 커밋 수에 비례함. CI에서는 머지마다 그 커밋 하나만 색인해 앞 데이터에 붙이는 방식이 맞음(아직 없음)
+- `atlas.toml`(선택): 추출이 스스로 알 수 없는 것을 적음. `[repo]` 이름과 배지, `exclude` 경로 접두어, `[policy]` 전체 실행 규칙, `[[couplings]]` 호출 그래프에 안 보이는 데이터 결합, `[[commands]]` 어댑터가 못 찾는 진입점(주기 작업 등), `[ui]` 시작 커맨드와 예시 질문. 모르는 키는 오류. 형식은 `crates/atlas-extract/src/config.rs` 맨 위 주석
+- 히스토리를 만들 때 `atlas.toml`은 커밋마다 읽지 않고 지금 폴더의 것 하나를 모든 스냅샷에 씀
+
 ## 3. 1.2M줄 규모 대응
 
 | 항목 | 추정치 | 근거 |

@@ -15,7 +15,9 @@
 #![forbid(unsafe_code)]
 
 mod adapters;
+pub mod config;
 pub mod git;
+pub mod history;
 pub mod index;
 pub mod source;
 pub mod symbol;
@@ -40,6 +42,7 @@ pub struct Input<'a> {
     pub read: &'a dyn Fn(&str) -> Option<String>,
     pub repo: Repo,
     pub commit: BaseCommit,
+    pub config: &'a config::Config,
 }
 
 /// Numbers about the result, for judging its quality (BUILD-GUIDE 6장).
@@ -66,6 +69,8 @@ pub struct BuildReport {
     /// `pub async fn` that nothing calls and no command starts from
     pub handler_candidates: Vec<String>,
     pub adapters: adapters::AdapterReport,
+    /// commands in atlas.toml whose root function does not exist
+    pub config_missing_roots: Vec<String>,
 }
 
 /// Fewest call sites for a hub, and the share of called functions above it at most.
@@ -149,7 +154,8 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             || ["benches/", "examples/"]
                 .iter()
                 .any(|p| inner.starts_with(p))
-            || inner == "build.rs";
+            || inner == "build.rs"
+            || input.config.excluded(&d.path);
         skip_doc[di] = outside;
         texts.push(if outside { None } else { (input.read)(&d.path) });
     }
@@ -459,6 +465,16 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
 
     let mut commands = found.commands;
     commands.extend(bin_commands(ws, &functions));
+    let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
+    for c in input.config.commands() {
+        if fn_ids.contains(c.root.as_str()) {
+            commands.push(c);
+        } else {
+            report
+                .config_missing_roots
+                .push(format!("{} → {}", c.id, c.root));
+        }
+    }
     let mut seen_cmd = HashSet::new();
     commands.retain(|c| seen_cmd.insert(c.id.clone()));
     let roots: HashSet<&str> = commands.iter().map(|c| c.root.as_str()).collect();
@@ -491,9 +507,16 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     report.functions = functions.len();
     report.commands = commands.len();
     report.tests = tests.len();
+    let cfg = input.config;
+    let mut repo = input.repo.clone();
+    if let Some(n) = &cfg.repo.name {
+        repo.name = n.clone();
+    }
+    repo.badge = cfg.repo.badge.clone().or(repo.badge);
+    repo.version = cfg.repo.version.clone().or(repo.version);
     let atlas = Atlas {
         schema: atlas_model::SCHEMA.into(),
-        repo: input.repo.clone(),
+        repo,
         crates,
         base: Base {
             commit: input.commit.clone(),
@@ -503,9 +526,9 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         },
         commits: None,
         tests: (!tests.is_empty()).then_some(tests),
-        couplings: None,
-        policy: Some(default_policy()),
-        ui: None,
+        couplings: cfg.couplings(),
+        policy: Some(cfg.policy().unwrap_or_else(default_policy)),
+        ui: cfg.ui(),
     };
     (atlas, report)
 }

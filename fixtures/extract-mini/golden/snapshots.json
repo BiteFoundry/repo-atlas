@@ -76,7 +76,8 @@
    "shop add",
    "shop price",
    "bin:shop-api",
-   "bin:shop"
+   "bin:shop",
+   "audit"
   ],
   "shortest": {
    "GET /health": [
@@ -594,6 +595,26 @@
      0,
      "shop_core::validate"
     ]
+   ],
+   "audit": [
+    [
+     "shop_api::audit_loop",
+     1,
+     0,
+     null
+    ],
+    [
+     "shop_api::write_audit",
+     2,
+     0,
+     "shop_api::audit_loop"
+    ],
+    [
+     "shop_core::log::event",
+     3,
+     0,
+     "shop_api::write_audit"
+    ]
    ]
   },
   "kinship": {
@@ -779,6 +800,12 @@
    ],
    "shop_api::audit_loop": [
     [
+     "audit",
+     1,
+     0,
+     []
+    ],
+    [
      "bin:shop-api",
      2,
      1,
@@ -814,6 +841,12 @@
     ]
    ],
    "shop_api::write_audit": [
+    [
+     "audit",
+     2,
+     0,
+     []
+    ],
     [
      "bin:shop-api",
      3,
@@ -1210,6 +1243,12 @@
     ],
     [
      "shop add",
+     3,
+     0,
+     []
+    ],
+    [
+     "audit",
      3,
      0,
      []
