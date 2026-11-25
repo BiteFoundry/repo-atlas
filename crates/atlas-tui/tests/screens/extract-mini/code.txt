@@ -1,5 +1,5 @@
 ── keys: 2 down c
- Repo Atlas extract-mini 추출 고정 사례  │  0000000 고정 사례  │  함수 27 · 커맨드 10
+ Repo Atlas extract-mini 추출 고정 사례  │  보는 중 0000000 고정 사례  │  함수 27 · 커맨드 10
 ┌ validate  crates/shop-core/src/lib.rs:86  shop-core ─────────────────────────────────────────────────────────────────────────────────────┐
 │ 86 │ pub fn validate(item: &Item) -> Result<(), String> {                                                                                │
 │ 87 │     if item.name.trim().is_empty() {                                                                                                │
@@ -40,7 +40,7 @@
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ PgUp PgDn 넘기기  g G 처음/끝  Esc 닫기
 ── keys: pgdn
- Repo Atlas extract-mini 추출 고정 사례  │  0000000 고정 사례  │  함수 27 · 커맨드 10
+ Repo Atlas extract-mini 추출 고정 사례  │  보는 중 0000000 고정 사례  │  함수 27 · 커맨드 10
 ┌ validate  crates/shop-core/src/lib.rs:86  shop-core ─────────────────────────────────────────────────────────────────────────────────────┐
 │ 86 │ pub fn validate(item: &Item) -> Result<(), String> {                                                                                │
 │ 87 │     if item.name.trim().is_empty() {                                                                                                │

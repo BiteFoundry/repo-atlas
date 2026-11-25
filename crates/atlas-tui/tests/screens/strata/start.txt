@@ -1,41 +1,41 @@
 ── keys: 
- Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
-┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
-│ HTTP API  6                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
-│▶● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ Wal::append                                       │
-│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-storage/src/wal.rs:61  strata-storag│
-│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
-│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 32개 · 거치는 crate 5개 ·           ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
-│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││ 때까지 기다린다.                                  │
-│   객체 삭제 · 함수 31개 · 최대…││                                                   ││                                                   │
-│   POST /v1/buckets             ││ ▾ 1 put_object strata-api                         ││ 커맨드와의 촌수                                   │
-│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││▷   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
-│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
-│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││    3촌 gRPC Replication.AppendEntries  직접       │
-│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││    5촌 CLI strata put  간접 · HTTP                │
-│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││   호출 경로가 없는 커맨드 9개                     │
-│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││                                                   │
-│   gRPC Admin.Compact           ││     2 Quota::check strata-core [버킷에 쿼터가 있을││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
-│   수동 컴팩션 (운영자용) · 함… ││   ▾ 2 Engine::put strata-core                     ││ put_object → Engine::put → Wal::append            │
-│   gRPC Replication.AppendEntri…││▷    ▸ 3 Wal::append strata-storage                ││                                                   │
-│   노드 간 복제 (피어 전용) · … ││     ▸ 3 <dyn Store>::write strata-storage         ││ 호출하는 곳 3                                     │
-│ CLI  4                         ││     ▸ 3 Replicator::enqueue strata-repl           ││   Engine::put strata-core                         │
-│   CLI strata put               ││     2 metrics::record strata-core 공통 유틸       ││   Engine::delete strata-core                      │
-│   파일 업로드 · 함수 35개 · 최…││     2 ApiError::into_response strata-api [쿼터 초 ││   Engine::apply_replicated strata-core            │
-│   CLI strata get               ││                                                   ││ 호출하는 대상 1                                   │
-│   객체 내려받기 · 함수 17개 · …││                                                   ││   GroupCommit::wait strata-storage                │
-│   CLI strata compact           ││                                                   ││                                                   │
-│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 코드                                              │
-│   CLI strata migrate           ││                                                   ││ 61 impl Wal {                                     │
-│   오프라인 데이터 마이그레이션…││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
-│ 내부 트리거  1                 ││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
-│   TIMER compaction_timer (10분)││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
-│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 65         if d == Durability::Sync {             │
-│                                ││                                                   ││ 66             // fsync를 요청마다 하지 않고 그룹 │
-│                                ││                                                   ││ 67             self.group.wait(seq).await?;       │
-│                                ││                                                   ││ 68         }                                      │
-│                                ││                                                   ││ 69         Ok(seq)                                │
-│                                ││                                                   ││ 70     }                                          │
-│                                ││                                                   ││ 71 }                                              │
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  비교 9e4b7d2..f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드
+┌ 커맨드 13/13 ──────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  6                    ││ 커밋 1개                                          ││ 선택한 함수                                       │
+│▶● PUT /v1/objects/{bucket}/{ke…││ WAL fsync를 그룹 커밋으로 묶기                    ││ Wal::append [수정]                                │
+│   [영향 3촌 · 직접] 객체 업로… ││ 9e4b7d2..f60d1e3 · PR #434 · 11월 25일 머지 · 파일││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   GET /v1/objects/{bucket}/{ke…││ 2개                                               ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   객체 조회 · 함수 15개 · 최대…││                                                   ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
+│   DELETE /v1/objects/{bucket}/…││ PR 단계 테스트 판정                               ││ 때까지 기다린다.                                  │
+│   [영향 3촌 · 직접] 객체 삭제 …││ 선택 실행                                         ││                                                   │
+│   POST /v1/buckets             ││ 영향받는 테스트만 돌려도 됩니다. 걸린 규칙이      ││ 이번 비교에서 바뀐 코드 [수정]                    │
+│   버킷 생성 · 함수 22개 · 최대…││ 없습니다.                                         ││ f60d1e3 WAL fsync를 그룹 커밋으로 묶기            │
+│   GET /v1/health               ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ crates/strata-storage/src/wal.rs:61  +2 −1        │
+│   상태 확인 (인증 없음) · 함수…││ +2 −1 · 영향받는 커맨드 4 / 13 · 실행할 테스트 10 ││ 61  impl Wal {                                    │
+│   GET /v1/buckets              ││ / 20                                              ││ 62      pub async fn append(&self, rec: Record<'_>│
+│   버킷 목록 · 함수 6개 · 최대 …││                                                   ││ 63          let seq = self.next_seq.fetch_add(1, O│
+│ gRPC  2                        ││ 영향받는 외부 커맨드 4                            ││ 64          self.writer.lock().await.write_all(&re│
+│   gRPC Admin.Compact           ││▷ 3촌 PUT /v1/objects/{bucket}/{key} [직접]        ││ 65          if d == Durability::Sync {            │
+│   수동 컴팩션 (운영자용) · 함… ││     put_object → Engine::put → Wal::append        ││ 66 -            self.fsync().await?;              │
+│   gRPC Replication.AppendEntri…││     바뀐 함수 Wal::append까지 호출로 바로         ││ 66 +            // fsync를 요청마다 하지 않고 그룹│
+│   [영향 3촌 · 직접] 노드 간 복…││     닿습니다.                                     ││ 67 +            self.group.wait(seq).await?;      │
+│ CLI  4                         ││  3촌 DELETE /v1/objects/{bucket}/{key} [직접]     ││ 68          }                                     │
+│   CLI strata put               ││     delete_object → Engine::delete → Wal::append  ││ 69          Ok(seq)                               │
+│   [영향 5촌 · 간접] 파일 업로… ││     바뀐 함수 Wal::append까지 호출로 바로         ││ 70      }                                         │
+│   CLI strata get               ││     닿습니다.                                     ││ 71  }                                             │
+│   객체 내려받기 · 함수 17개 · …││  3촌 gRPC Replication.AppendEntries [직접]        ││ 이 함수에 닿는 테스트 10                          │
+│   CLI strata compact           ││     ReplicationService::append_entries →          ││ wal::tests::append_then_replay,                   │
+│   수동 컴팩션 요청 · 함수 17개…││     Engine::apply_replicated → Wal::append        ││ wal::tests::fsync_on_sync_durability,             │
+│   CLI strata migrate           ││     바뀐 함수 Wal::append까지 호출로 바로         ││ wal::tests::group_commit_batches,                 │
+│   오프라인 데이터 마이그레이션…││     닿습니다.                                     ││ engine::tests::put_get_roundtrip,                 │
+│ 내부 트리거  1                 ││  5촌 CLI strata put [간접]                        ││ engine::tests::delete_writes_tombstone,           │
+│   TIMER compaction_timer (10분)││     cmd::put::run → StrataClient::put HTTP ⇢      ││ engine::tests::apply_skips_old_seq,               │
+│   백그라운드 주기 컴팩션 · 함… ││     put_object → Engine::put → Wal::append        ││ http::put_then_get, http::delete_then_get_404,    │
+│                                ││     바뀐 함수 Wal::append까지 채널이나 네트워크를 ││ repl::follower_catches_up, cli::put_get_roundtrip │
+│                                ││     건너 닿습니다.                                ││                                                   │
+│                                ││                                                   ││ 커맨드와의 촌수                                   │
+│                                ││ 다시 돌릴 테스트 10개                             ││▷   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│                                ││   wal::tests::append_then_replay  단위  → Wal::app││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│                                ││   wal::tests::fsync_on_sync_durability  단위  → Wa││    3촌 gRPC Replication.AppendEntries  직접       │
 └────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
- ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  c 코드  ? 도움말  q 끝
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ? 도움말  q 끝

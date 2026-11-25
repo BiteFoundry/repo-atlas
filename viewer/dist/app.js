@@ -2526,9 +2526,22 @@
       PER_COMMIT: atlas.verdicts(),
       SAMPLES: DATA.ui && DATA.ui.samples || []
     });
+    const H0 = (location.hash || "").slice(1), P = H0.includes("=") ? new URLSearchParams(H0) : null;
     setHh(COMMITS.length - 1);
     setHb(Math.max(0, COMMITS.length - 2));
     setDiffOn(COMMITS.length > 1);
+    if (P) {
+      const at = (sha) => sha === null ? -1 : COMMITS.findIndex((c) => c.sha === sha);
+      const h = at(P.get("h")), b = at(P.get("b"));
+      if (h >= 0 && b >= 0 && b < h) {
+        setHb(b);
+        setHh(h);
+        setDiffOn(true);
+      } else if (h >= 0 && P.get("b") === null) {
+        setHh(h);
+        setDiffOn(false);
+      }
+    }
     loadFirst();
     createRoot(() => {
       render(Catalog, $3("#catalog"));
@@ -2612,7 +2625,7 @@
         if (view() === "graph") fit();
       }, 150);
     });
-    const H0 = (location.hash || "").slice(1), UI0 = DATA.ui || {}, HAS_HIST = COMMITS.length > 1;
+    const V0 = P ? P.get("v") || "" : H0, UI0 = DATA.ui || {}, HAS_HIST = COMMITS.length > 1;
     document.title = "Repo Atlas · " + DATA.repo.name;
     $3("#reponame").textContent = DATA.repo.name;
     if (DATA.repo.badge) {
@@ -2626,10 +2639,12 @@
     }
     $3("#hist").hidden = !HAS_HIST;
     $3("#vt-impact").hidden = !HAS_HIST;
-    const S = snap(), START = UI0.start || {}, C0 = START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
+    const S = snap(), START = UI0.start || {}, pc = P && P.get("c"), pf = P && P.get("f");
+    const C0 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
+    const F0 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : S.CMD[C0].root;
     selectCmd(C0, true);
-    reveal(C0, START.function && S.F[START.function] ? START.function : S.CMD[C0].root, false);
-    setView(H0 === "tree" ? "tree" : H0 === "graph" || H0 === "graph-all" || !HAS_HIST ? "graph" : "impact", H0 === "graph-all" ? "all" : "cmd");
+    reveal(C0, F0, false);
+    setView(V0 === "tree" ? "tree" : V0 === "graph" || V0 === "graph-all" || !HAS_HIST ? "graph" : "impact", V0 === "graph-all" ? "all" : "cmd");
     window.atlas = {
       DATA,
       computeDiff: (bi, hi) => atlas.diff(bi, hi),

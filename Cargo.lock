@@ -163,6 +163,7 @@ dependencies = [
  "pretty_assertions",
  "ratatui",
  "regex",
+ "serde_json",
  "unicode-width",
 ]
 

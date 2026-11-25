@@ -1,36 +1,36 @@
 ── keys: 2 down c
- Repo Atlas synth  │  100d889 합성 커밋 7  │  함수 156 · 커맨드 10
-┌ m1::f1  crates/c1/src/m1.rs:32  synth-1 ─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 32 │ pub fn f1(ctx: &mut Ctx, input: &[u8]) -> Result<u64, Error> {                                                                      │
-│ 33 │     let v0 = ctx.read(input, 615).await?; // step 0                                                                                 │
-│ 34 │     if v0 > 62 { ctx.metrics.inc("f1.1"); }                                                                                         │
-│ 35 │     /* checked */ let w2 = v0 .wrapping_mul(19);                                                                                    │
-│ 36 │     tracing::debug!("f1 {}", w2);                                                                                                   │
-│ 37 │     let v4 = ctx.read(input, 34).await?; // step 4                                                                                  │
-│ 38 │     if v4 > 80 { ctx.metrics.inc("f1.5"); }                                                                                         │
-│ 39 │     /* checked */ let w6 = v4 .wrapping_mul(18);                                                                                    │
-│ 40 │     tracing::debug!("f1 {}", w6);                                                                                                   │
-│ 41 │     let v8 = ctx.read(input, 807).await?; // step 8                                                                                 │
-│ 42 │     if v8 > 95 { ctx.metrics.inc("f1.9"); }                                                                                         │
-│ 43 │     /* checked */ let w10 = v8 .wrapping_mul(32);                                                                                   │
-│ 44 │     tracing::debug!("f1 {}", w10);                                                                                                  │
-│ 45 │     let v12 = ctx.read(input, 371).await?; // step 12                                                                               │
-│ 46 │     if v12 > 118 { ctx.metrics.inc("f1.13"); }                                                                                      │
-│ 47 │     /* checked */ let w14 = v12 .wrapping_mul(37);                                                                                  │
-│ 48 │     tracing::debug!("f1 {}", w14);                                                                                                  │
-│ 49 │     Ok(0)                                                                                                                           │
-│ 50 │ }                                                                                                                                   │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
+ Repo Atlas synth  │  비교 100b99a..100d889 합성 커밋 7  │  함수 157 · 커맨드 10
+┌ m0::f0  crates/c0/src/m0.rs:1  synth-0 ──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│  1 │ pub fn f0(ctx: &mut Ctx, input: &[u8]) -> Result<u64, Error> {                                                                      │
+│  2 │     let v0 = ctx.read(input, 408).await?; // step 0                                                                                 │
+│  3 │     if v0 > 35 { ctx.metrics.inc("f0.1"); }                                                                                         │
+│  4 │     /* checked */ let w2 = v0 .wrapping_mul(27);                                                                                    │
+│  5 │     tracing::debug!("f0 {}", w2);                                                                                                   │
+│  6 │     let v4 = ctx.read(input, 710).await?; // step 4                                                                                 │
+│  7 │     if v4 > 77 { ctx.metrics.inc("f0.5"); }                                                                                         │
+│  8 │     /* checked */ let w6 = v4 .wrapping_mul(29);                                                                                    │
+│  9 │     tracing::debug!("f0 {}", w6);                                                                                                   │
+│ 10 │     let v8 = ctx.read(input, 77).await?; // step 8                                                                                  │
+│ 11 │     if v8 > 15 { ctx.metrics.inc("f0.9"); }                                                                                         │
+│ 12 │     /* checked */ let w10 = v8 .wrapping_mul(30);                                                                                   │
+│ 13 │     tracing::debug!("f0 {}", w10);                                                                                                  │
+│ 14 │     let v12 = ctx.read(input, 932).await?; // step 12                                                                               │
+│ 15 │     if v12 > 37 { ctx.metrics.inc("f0.13"); }                                                                                       │
+│ 16 │     /* checked */ let w14 = v12 .wrapping_mul(10);                                                                                  │
+│ 17 │     tracing::debug!("f0 {}", w14);                                                                                                  │
+│ 18 │     let v16 = ctx.read(input, 998).await?; // step 16                                                                               │
+│ 19 │     if v16 > 28 { ctx.metrics.inc("f0.17"); }                                                                                       │
+│ 20 │     /* checked */ let w18 = v16 .wrapping_mul(18);                                                                                  │
+│ 21 │     tracing::debug!("f0 {}", w18);                                                                                                  │
+│ 22 │     let v20 = ctx.read(input, 170).await?; // step 20                                                                               │
+│ 23 │     if v20 > 20 { ctx.metrics.inc("f0.21"); }                                                                                       │
+│ 24 │     /* checked */ let w22 = v20 .wrapping_mul(20);                                                                                  │
+│ 25 │     tracing::debug!("f0 {}", w22);                                                                                                  │
+│ 26 │     let v24 = ctx.read(input, 94).await?; // step 24                                                                                │
+│ 27 │     if v24 > 50 { ctx.metrics.inc("f0.25"); }                                                                                       │
+│ 28 │     /* checked */ let w26 = v24 .wrapping_mul(26);                                                                                  │
+│ 29 │     Ok(0)                                                                                                                           │
+│ 30 │ }                                                                                                                                   │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │
@@ -40,38 +40,38 @@
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
  ↑↓ PgUp PgDn 넘기기  g G 처음/끝  Esc 닫기
 ── keys: pgdn
- Repo Atlas synth  │  100d889 합성 커밋 7  │  함수 156 · 커맨드 10
-┌ m1::f1  crates/c1/src/m1.rs:32  synth-1 ─────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 32 │ pub fn f1(ctx: &mut Ctx, input: &[u8]) -> Result<u64, Error> {                                                                      │
-│ 33 │     let v0 = ctx.read(input, 615).await?; // step 0                                                                                 │
-│ 34 │     if v0 > 62 { ctx.metrics.inc("f1.1"); }                                                                                         │
-│ 35 │     /* checked */ let w2 = v0 .wrapping_mul(19);                                                                                    │
-│ 36 │     tracing::debug!("f1 {}", w2);                                                                                                   │
-│ 37 │     let v4 = ctx.read(input, 34).await?; // step 4                                                                                  │
-│ 38 │     if v4 > 80 { ctx.metrics.inc("f1.5"); }                                                                                         │
-│ 39 │     /* checked */ let w6 = v4 .wrapping_mul(18);                                                                                    │
-│ 40 │     tracing::debug!("f1 {}", w6);                                                                                                   │
-│ 41 │     let v8 = ctx.read(input, 807).await?; // step 8                                                                                 │
-│ 42 │     if v8 > 95 { ctx.metrics.inc("f1.9"); }                                                                                         │
-│ 43 │     /* checked */ let w10 = v8 .wrapping_mul(32);                                                                                   │
-│ 44 │     tracing::debug!("f1 {}", w10);                                                                                                  │
-│ 45 │     let v12 = ctx.read(input, 371).await?; // step 12                                                                               │
-│ 46 │     if v12 > 118 { ctx.metrics.inc("f1.13"); }                                                                                      │
-│ 47 │     /* checked */ let w14 = v12 .wrapping_mul(37);                                                                                  │
-│ 48 │     tracing::debug!("f1 {}", w14);                                                                                                  │
-│ 49 │     Ok(0)                                                                                                                           │
-│ 50 │ }                                                                                                                                   │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
-│                                                                                                                                          │
+ Repo Atlas synth  │  비교 100b99a..100d889 합성 커밋 7  │  함수 157 · 커맨드 10
+┌ m0::f0  crates/c0/src/m0.rs:1  synth-0 ──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│  1 │ pub fn f0(ctx: &mut Ctx, input: &[u8]) -> Result<u64, Error> {                                                                      │
+│  2 │     let v0 = ctx.read(input, 408).await?; // step 0                                                                                 │
+│  3 │     if v0 > 35 { ctx.metrics.inc("f0.1"); }                                                                                         │
+│  4 │     /* checked */ let w2 = v0 .wrapping_mul(27);                                                                                    │
+│  5 │     tracing::debug!("f0 {}", w2);                                                                                                   │
+│  6 │     let v4 = ctx.read(input, 710).await?; // step 4                                                                                 │
+│  7 │     if v4 > 77 { ctx.metrics.inc("f0.5"); }                                                                                         │
+│  8 │     /* checked */ let w6 = v4 .wrapping_mul(29);                                                                                    │
+│  9 │     tracing::debug!("f0 {}", w6);                                                                                                   │
+│ 10 │     let v8 = ctx.read(input, 77).await?; // step 8                                                                                  │
+│ 11 │     if v8 > 15 { ctx.metrics.inc("f0.9"); }                                                                                         │
+│ 12 │     /* checked */ let w10 = v8 .wrapping_mul(30);                                                                                   │
+│ 13 │     tracing::debug!("f0 {}", w10);                                                                                                  │
+│ 14 │     let v12 = ctx.read(input, 932).await?; // step 12                                                                               │
+│ 15 │     if v12 > 37 { ctx.metrics.inc("f0.13"); }                                                                                       │
+│ 16 │     /* checked */ let w14 = v12 .wrapping_mul(10);                                                                                  │
+│ 17 │     tracing::debug!("f0 {}", w14);                                                                                                  │
+│ 18 │     let v16 = ctx.read(input, 998).await?; // step 16                                                                               │
+│ 19 │     if v16 > 28 { ctx.metrics.inc("f0.17"); }                                                                                       │
+│ 20 │     /* checked */ let w18 = v16 .wrapping_mul(18);                                                                                  │
+│ 21 │     tracing::debug!("f0 {}", w18);                                                                                                  │
+│ 22 │     let v20 = ctx.read(input, 170).await?; // step 20                                                                               │
+│ 23 │     if v20 > 20 { ctx.metrics.inc("f0.21"); }                                                                                       │
+│ 24 │     /* checked */ let w22 = v20 .wrapping_mul(20);                                                                                  │
+│ 25 │     tracing::debug!("f0 {}", w22);                                                                                                  │
+│ 26 │     let v24 = ctx.read(input, 94).await?; // step 24                                                                                │
+│ 27 │     if v24 > 50 { ctx.metrics.inc("f0.25"); }                                                                                       │
+│ 28 │     /* checked */ let w26 = v24 .wrapping_mul(26);                                                                                  │
+│ 29 │     Ok(0)                                                                                                                           │
+│ 30 │ }                                                                                                                                   │
 │                                                                                                                                          │
 │                                                                                                                                          │
 │                                                                                                                                          │

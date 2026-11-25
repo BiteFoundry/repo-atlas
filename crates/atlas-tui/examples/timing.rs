@@ -64,6 +64,31 @@ fn main() {
                 .collect(),
         ),
         (
+            "impact: show, down",
+            vec![KeyCode::Char('i'), KeyCode::Down, KeyCode::Down],
+        ),
+        (
+            "impact: end, page",
+            vec![KeyCode::Char('G'), KeyCode::PageUp],
+        ),
+        (
+            "impact: follow command",
+            vec![KeyCode::Home, KeyCode::Enter],
+        ),
+        (
+            "history: open, move, close",
+            vec![KeyCode::Char('r'), KeyCode::Up, KeyCode::Esc],
+        ),
+        (
+            "history: choose commit",
+            vec![KeyCode::Char('r'), KeyCode::Up, KeyCode::Enter],
+        ),
+        ("commit: previous ([)", vec![KeyCode::Char('[')]),
+        (
+            "comparison off/on (d)",
+            vec![KeyCode::Char('d'), KeyCode::Char('d')],
+        ),
+        (
             "commands: filter",
             "f1".chars()
                 .map(KeyCode::Char)

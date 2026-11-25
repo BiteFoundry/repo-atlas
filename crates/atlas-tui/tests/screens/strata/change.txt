@@ -1,0 +1,82 @@
+── keys: 2 G enter
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  비교 9e4b7d2..f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드
+┌ 커맨드 13/13 ──────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · GroupCommit::wait ─────────────────────────┐
+│ HTTP API  6                    ││ lsm::tests::compaction_purges_expired_tombstones, ││ GroupCommit::wait [추가]                          │
+│▷● PUT /v1/objects/{bucket}/{ke…││ lsm::tests::merge_keeps_newest,                   ││ crates/strata-storage/src/wal.rs:118  strata-stora│
+│   [영향 3촌 · 직접] 객체 업로… ││ mem::tests::tombstone_hides_value,                ││ seq까지 디스크에 남을 때까지 기다린다. 2ms가      │
+│   GET /v1/objects/{bucket}/{ke…││ bucket::tests::create_rejects_bad_names,          ││ 지나거나 32건이 모이면 한 번에 fsync한다.         │
+│   객체 조회 · 함수 15개 · 최대…││ auth::tests::expired_token_rejected,              ││                                                   │
+│   DELETE /v1/objects/{bucket}/…││ http::missing_token_401, http::health_ok,         ││ 이번 비교에서 바뀐 코드 [추가]                    │
+│   [영향 3촌 · 직접] 객체 삭제 …││ http::list_buckets, cli::migrate_v2_to_v3         ││ f60d1e3 WAL fsync를 그룹 커밋으로 묶기            │
+│   POST /v1/buckets             ││   cargo nextest run -E 'test(=wal::tests::append_t││ crates/strata-storage/src/wal.rs:118  추가        │
+│   버킷 생성 · 함수 22개 · 최대…││     test(=wal::tests::fsync_on_sync_durability) | ││ 118 +impl GroupCommit {                           │
+│   GET /v1/health               ││     test(=wal::tests::group_commit_batches) |     ││ 119 +    /// seq까지 디스크에 남을 때까지 기다린다│
+│   상태 확인 (인증 없음) · 함수…││     test(=engine::tests::put_get_roundtrip) |     ││ 120 +    pub async fn wait(&self, seq: u64) -> Res│
+│   GET /v1/buckets              ││     test(=engine::tests::delete_writes_tombstone) ││ 121 +        let mut rx = self.synced.subscribe();│
+│   버킷 목록 · 함수 6개 · 최대 …││     test(=engine::tests::apply_skips_old_seq) |   ││ 122 +        if self.pending.fetch_add(1, Ordering│
+│ gRPC  2                        ││     test(=http::put_then_get) |                   ││ 123 +            self.wal.fsync().await?;         │
+│   gRPC Admin.Compact           ││     test(=http::delete_then_get_404) |            ││ 124 +        }                                    │
+│   수동 컴팩션 (운영자용) · 함… ││     test(=repl::follower_catches_up) |            ││ 125 +        while *rx.borrow() < seq {           │
+│   gRPC Replication.AppendEntri…││     test(=cli::put_get_roundtrip)'                ││ 126 +            tokio::select! {                 │
+│   [영향 3촌 · 직접] 노드 간 복…││   y 키로 복사                                     ││ 127 +                _ = rx.changed() => {}       │
+│ CLI  4                         ││                                                   ││ 128 +                _ = tokio::time::sleep(BATCH_│
+│   CLI strata put               ││ 판정 규칙                                         ││ 129 +            }                                │
+│   [영향 5촌 · 간접] 파일 업로… ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││ 130 +        }                                    │
+│   CLI strata get               ││     Cargo.lock, Cargo.toml, build.rs, .proto,     ││ 131 +        Ok(())                               │
+│   객체 내려받기 · 함수 17개 · …││     migrations 변경 없음                          ││ 132 +    }                                        │
+│   CLI strata compact           ││   [해당 없음] 데이터로 결합된 코드 변경           ││ 133 +}                                            │
+│   수동 컴팩션 요청 · 함수 17개…││     등록된 데이터 결합(툼스톤 형식)에 닿는 변경   ││ 이 함수에 닿는 테스트 10                          │
+│   CLI strata migrate           ││     없음                                          ││ wal::tests::append_then_replay,                   │
+│   오프라인 데이터 마이그레이션…││   [해당 없음] 공통 유틸 변경                      ││ wal::tests::fsync_on_sync_durability,             │
+│ 내부 트리거  1                 ││     공통 유틸로 표시된 함수 변경 없음             ││ wal::tests::group_commit_batches,                 │
+│   TIMER compaction_timer (10분)││   [해당 없음] dyn 구현체를 거치는 경로            ││ engine::tests::put_get_roundtrip,                 │
+│   백그라운드 주기 컴팩션 · 함… ││     영향 경로에 dyn 호출 없음                     ││ engine::tests::delete_writes_tombstone,           │
+│                                ││                                                   ││ engine::tests::apply_skips_old_seq,               │
+│                                ││ 바뀐 파일과 함수                                  ││ http::put_then_get, http::delete_then_get_404,    │
+│                                ││   crates/strata-storage/src/wal.rs +48 −6         ││ repl::follower_catches_up, cli::put_get_roundtrip │
+│                                ││   crates/strata-storage/src/wal/tests.rs +31 −0   ││                                                   │
+│                                ││   [수정] Wal::append                              ││ 커맨드와의 촌수                                   │
+│                                ││▶  [추가] GroupCommit::wait                        ││▷   4촌 PUT /v1/objects/{bucket}/{key}  직접       │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 커맨드와 함수  Enter 트리에서 보기  y 테스트 명령 복사  r 히스토리  t 호출 트리  o 브라우저  ? 도움말  q 끝
+── keys: 3 pgdn
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  비교 9e4b7d2..f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드
+┌ 커맨드 13/13 ──────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · GroupCommit::wait ─────────────────────────┐
+│ HTTP API  6                    ││ lsm::tests::compaction_purges_expired_tombstones, ││ http::put_then_get, http::delete_then_get_404,    │
+│▷● PUT /v1/objects/{bucket}/{ke…││ lsm::tests::merge_keeps_newest,                   ││ repl::follower_catches_up, cli::put_get_roundtrip │
+│   [영향 3촌 · 직접] 객체 업로… ││ mem::tests::tombstone_hides_value,                ││                                                   │
+│   GET /v1/objects/{bucket}/{ke…││ bucket::tests::create_rejects_bad_names,          ││ 커맨드와의 촌수                                   │
+│   객체 조회 · 함수 15개 · 최대…││ auth::tests::expired_token_rejected,              ││▶   4촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   DELETE /v1/objects/{bucket}/…││ http::missing_token_401, http::health_ok,         ││    4촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   [영향 3촌 · 직접] 객체 삭제 …││ http::list_buckets, cli::migrate_v2_to_v3         ││    4촌 gRPC Replication.AppendEntries  직접       │
+│   POST /v1/buckets             ││   cargo nextest run -E 'test(=wal::tests::append_t││    6촌 CLI strata put  간접 · HTTP                │
+│   버킷 생성 · 함수 22개 · 최대…││     test(=wal::tests::fsync_on_sync_durability) | ││   호출 경로가 없는 커맨드 9개                     │
+│   GET /v1/health               ││     test(=wal::tests::group_commit_batches) |     ││                                                   │
+│   상태 확인 (인증 없음) · 함수…││     test(=engine::tests::put_get_roundtrip) |     ││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
+│   GET /v1/buckets              ││     test(=engine::tests::delete_writes_tombstone) ││ put_object → Engine::put → Wal::append →          │
+│   버킷 목록 · 함수 6개 · 최대 …││     test(=engine::tests::apply_skips_old_seq) |   ││ GroupCommit::wait                                 │
+│ gRPC  2                        ││     test(=http::put_then_get) |                   ││                                                   │
+│   gRPC Admin.Compact           ││     test(=http::delete_then_get_404) |            ││ 호출하는 곳 1                                     │
+│   수동 컴팩션 (운영자용) · 함… ││     test(=repl::follower_catches_up) |            ││   Wal::append strata-storage                      │
+│   gRPC Replication.AppendEntri…││     test(=cli::put_get_roundtrip)'                ││ 호출하는 대상 1                                   │
+│   [영향 3촌 · 직접] 노드 간 복…││   y 키로 복사                                     ││   Wal::fsync strata-storage                       │
+│ CLI  4                         ││                                                   ││                                                   │
+│   CLI strata put               ││ 판정 규칙                                         ││ 코드                                              │
+│   [영향 5촌 · 간접] 파일 업로… ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││ 118 impl GroupCommit {                            │
+│   CLI strata get               ││     Cargo.lock, Cargo.toml, build.rs, .proto,     ││ 119     /// seq까지 디스크에 남을 때까지 기다린다.│
+│   객체 내려받기 · 함수 17개 · …││     migrations 변경 없음                          ││ 120     pub async fn wait(&self, seq: u64) -> Resu│
+│   CLI strata compact           ││   [해당 없음] 데이터로 결합된 코드 변경           ││ 121         let mut rx = self.synced.subscribe(); │
+│   수동 컴팩션 요청 · 함수 17개…││     등록된 데이터 결합(툼스톤 형식)에 닿는 변경   ││ 122         if self.pending.fetch_add(1, Ordering:│
+│   CLI strata migrate           ││     없음                                          ││ 123             self.wal.fsync().await?;          │
+│   오프라인 데이터 마이그레이션…││   [해당 없음] 공통 유틸 변경                      ││ 124         }                                     │
+│ 내부 트리거  1                 ││     공통 유틸로 표시된 함수 변경 없음             ││ 125         while *rx.borrow() < seq {            │
+│   TIMER compaction_timer (10분)││   [해당 없음] dyn 구현체를 거치는 경로            ││ 126             tokio::select! {                  │
+│   백그라운드 주기 컴팩션 · 함… ││     영향 경로에 dyn 호출 없음                     ││ 127                 _ = rx.changed() => {}        │
+│                                ││                                                   ││ 128                 _ = tokio::time::sleep(BATCH_W│
+│                                ││ 바뀐 파일과 함수                                  ││ 129             }                                 │
+│                                ││   crates/strata-storage/src/wal.rs +48 −6         ││ 130         }                                     │
+│                                ││   crates/strata-storage/src/wal/tests.rs +31 −0   ││ 131         Ok(())                                │
+│                                ││   [수정] Wal::append                              ││ 132     }                                         │
+│                                ││▷  [추가] GroupCommit::wait                        ││ 133 }                                             │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝

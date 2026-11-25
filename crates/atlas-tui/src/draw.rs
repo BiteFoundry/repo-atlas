@@ -1,9 +1,11 @@
 //! Drawing: three panes side by side on a wide terminal (commands, call tree, the function), one
 //! pane at a time on a narrow one, with the header, the key line and the overlays.
 
-use crate::app::{App, Focus, MAX_ROWS, Mode, Scroll, TreeRow};
+use crate::app::{App, Focus, MAX_ROWS, Middle, Mode, Scroll, TreeRow, line_diff};
 use crate::code;
+use crate::impact::{change_chip, commit_title, history, impact};
 use crate::text::{fit, width, wrap};
+use atlas_engine::{Change, ImpactKind};
 use atlas_model::schema::{Command, Edge, EdgeKind, Function};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -15,33 +17,33 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 const WIDE: u16 = 110;
 
 /// A pane's row: its lines, and whether the cursor stops on it.
-struct Row {
-    lines: Vec<Line<'static>>,
-    pick: bool,
+pub(crate) struct Row {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) pick: bool,
 }
 
 impl Row {
-    fn text(lines: Vec<Line<'static>>) -> Self {
+    pub(crate) fn text(lines: Vec<Line<'static>>) -> Self {
         Self { lines, pick: false }
     }
-    fn pick(lines: Vec<Line<'static>>) -> Self {
+    pub(crate) fn pick(lines: Vec<Line<'static>>) -> Self {
         Self { lines, pick: true }
     }
 }
 
-fn dim() -> Style {
+pub(crate) fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
 }
-fn label(s: impl Into<String>) -> Line<'static> {
+pub(crate) fn label(s: impl Into<String>) -> Line<'static> {
     Line::styled(
         s.into(),
         Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD),
     )
 }
-fn blank() -> Row {
+pub(crate) fn blank() -> Row {
     Row::text(vec![Line::raw("")])
 }
-fn wrapped(s: &str, w: usize, style: Style) -> Row {
+pub(crate) fn wrapped(s: &str, w: usize, style: Style) -> Row {
     Row::text(
         wrap(s, w)
             .into_iter()
@@ -50,7 +52,7 @@ fn wrapped(s: &str, w: usize, style: Style) -> Row {
     )
 }
 
-fn verb(v: &str) -> Span<'static> {
+pub(crate) fn verb(v: &str) -> Span<'static> {
     let c = match v {
         "GET" => Color::Cyan,
         "POST" | "PUT" => Color::Yellow,
@@ -66,7 +68,7 @@ fn verb(v: &str) -> Span<'static> {
 }
 
 /// The web viewer's edge tags (text.ts `EK`): the edge's own name, else the kind's.
-fn edge_tag(e: Option<&Edge>) -> Option<Span<'static>> {
+pub(crate) fn edge_tag(e: Option<&Edge>) -> Option<Span<'static>> {
     let e = e?;
     let (name, c) = match e.kind {
         EdgeKind::Mw => ("미들웨어", Color::Blue),
@@ -102,12 +104,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ])
         .areas(body);
         commands(f, a, app);
-        tree(f, b, app);
+        middle(f, b, app);
         detail(f, c, app);
     } else {
         match app.focus {
             Focus::Commands => commands(f, body, app),
-            Focus::Tree => tree(f, body, app),
+            Focus::Tree => middle(f, body, app),
             Focus::Detail => detail(f, body, app),
         }
     }
@@ -116,28 +118,37 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Results { .. } => results(f, body, app),
         Mode::Code { .. } => code_view(f, body, app),
         Mode::Help => help(f, body),
+        Mode::History { .. } => history(f, body, app),
         _ => {}
+    }
+}
+
+fn middle(f: &mut Frame, area: Rect, app: &mut App) {
+    match app.middle {
+        Middle::Tree => tree(f, area, app),
+        Middle::Impact => impact(f, area, app),
     }
 }
 
 fn header(f: &mut Frame, area: Rect, app: &App) {
     let a = app.atlas;
     let h = app.engine.history();
-    let title = if app.head == 0 {
-        a.base.commit.title.clone()
-    } else {
-        a.commits()[app.head - 1].title.clone()
-    };
+    let title = commit_title(app, app.head);
     let mut spans = Vec::new();
     if area.width < WIDE {
         for (i, (fo, name)) in [
             (Focus::Commands, "커맨드"),
-            (Focus::Tree, "호출 트리"),
+            (Focus::Tree, ""),
             (Focus::Detail, "함수"),
         ]
         .into_iter()
         .enumerate()
         {
+            let name = match (fo, app.middle) {
+                (Focus::Tree, Middle::Tree) => "호출 트리",
+                (Focus::Tree, Middle::Impact) => "영향 범위",
+                _ => name,
+            };
             let s = format!(" {} {name} ", i + 1);
             spans.push(if fo == app.focus {
                 Span::styled(s, Style::new().add_modifier(Modifier::REVERSED))
@@ -156,18 +167,27 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(format!(" {b}"), dim()));
     }
     spans.push(Span::styled("  │  ", dim()));
-    spans.push(Span::styled(
-        h.sha(app.head).to_string(),
-        Style::new().fg(Color::Yellow),
-    ));
+    if app.diff_on {
+        spans.push(Span::styled("비교 ", dim()));
+        spans.push(Span::styled(
+            format!("{}..{}", h.sha(app.base), h.sha(app.head)),
+            Style::new().fg(Color::Yellow),
+        ));
+    } else {
+        spans.push(Span::styled("보는 중 ", dim()));
+        spans.push(Span::styled(
+            h.sha(app.head).to_string(),
+            Style::new().fg(Color::Yellow),
+        ));
+    }
     if let Some(t) = title {
         spans.push(Span::raw(format!(" {t}")));
     }
     spans.push(Span::styled("  │  ", dim()));
     spans.push(Span::raw(format!(
         "함수 {} · 커맨드 {}",
-        app.view.snapshot.functions.len(),
-        app.view.snapshot.commands.len()
+        app.view().snapshot.functions.len(),
+        app.view().snapshot.commands.len()
     )));
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -204,6 +224,17 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
             ("Esc", "닫기"),
         ]),
         Mode::Help => keys(&[("아무 키", "닫기")]),
+        Mode::History { .. } => keys(&[
+            ("↑↓", "이동"),
+            ("Enter", "이 커밋 하나 비교"),
+            ("b", "기준으로"),
+            ("h", "비교 끝으로"),
+            ("Esc", "닫기"),
+        ]),
+        Mode::Normal if app.status.is_some() => Line::from(Span::styled(
+            format!(" {}", app.status.as_deref().unwrap_or("")),
+            Style::new().fg(Color::Yellow),
+        )),
         Mode::Normal => match app.focus {
             Focus::Commands => keys(&[
                 ("↑↓", "이동"),
@@ -211,7 +242,18 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
                 ("f", "거르기"),
                 ("/", "검색"),
                 ("Tab", "다음 칸"),
-                ("c", "코드"),
+                ("r", "히스토리"),
+                ("o", "브라우저"),
+                ("?", "도움말"),
+                ("q", "끝"),
+            ]),
+            Focus::Tree if app.middle == Middle::Impact => keys(&[
+                ("↑↓", "커맨드와 함수"),
+                ("Enter", "트리에서 보기"),
+                ("y", "테스트 명령 복사"),
+                ("r", "히스토리"),
+                ("t", "호출 트리"),
+                ("o", "브라우저"),
                 ("?", "도움말"),
                 ("q", "끝"),
             ]),
@@ -219,8 +261,9 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
                 ("↑↓", "이동"),
                 ("→←", "펼치기/접기"),
                 ("/", "검색"),
-                ("Tab", "다음 칸"),
-                ("c", "코드"),
+                ("i", "영향 범위"),
+                ("r", "히스토리"),
+                ("o", "브라우저"),
                 ("?", "도움말"),
                 ("q", "끝"),
             ]),
@@ -242,7 +285,14 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
 
 /// Draws `rows` in a bordered pane and keeps the cursor's row in sight. The cursor's first line
 /// starts with ▶ in the focused pane and ▷ in the others.
-fn pane(f: &mut Frame, area: Rect, title: String, rows: &[Row], sc: &mut Scroll, focused: bool) {
+pub(crate) fn pane(
+    f: &mut Frame,
+    area: Rect,
+    title: String,
+    rows: &[Row],
+    sc: &mut Scroll,
+    focused: bool,
+) {
     let border = if focused {
         Style::new().fg(Color::Cyan)
     } else {
@@ -305,7 +355,7 @@ fn pane(f: &mut Frame, area: Rect, title: String, rows: &[Row], sc: &mut Scroll,
 fn commands(f: &mut Frame, area: Rect, app: &mut App) {
     let w = usize::from(area.width.saturating_sub(3));
     let vis = app.visible_commands();
-    let s = &app.view.snapshot;
+    let s = &app.view().snapshot;
     let mut rows = Vec::new();
     if !app.filter.is_empty() || matches!(app.mode, Mode::Filter) {
         rows.push(Row::text(vec![Line::from(vec![
@@ -337,7 +387,31 @@ fn commands(f: &mut Frame, area: Rect, app: &mut App) {
                 Span::raw(" "),
                 Span::raw(fit(&c.label, w.saturating_sub(3 + width(&c.verb)))),
             ]),
-            Line::styled(fit(&format!("  {desc}함수 {n}개 · 최대 {far}촌"), w), dim()),
+            {
+                let mut l2 = vec![Span::raw("  ")];
+                let badge = app
+                    .diff()
+                    .and_then(|d| d.impact.iter().find(|x| x.command == c.id));
+                if let Some(x) = badge {
+                    let t = match x.kind {
+                        ImpactKind::New => "새 커맨드".to_string(),
+                        k => format!("영향 {}촌 · {}", x.d, crate::impact::kind_label(k)),
+                    };
+                    l2.push(Span::styled(
+                        format!("[{t}] "),
+                        Style::new().fg(Color::LightMagenta),
+                    ));
+                }
+                let used = width(&l2.iter().map(|s| s.content.as_ref()).collect::<String>());
+                l2.push(Span::styled(
+                    fit(
+                        &format!("{desc}함수 {n}개 · 최대 {far}촌"),
+                        w.saturating_sub(used),
+                    ),
+                    dim(),
+                ));
+                Line::from(l2)
+            },
         ]));
     }
     if vis.is_empty() {
@@ -364,7 +438,7 @@ fn summary(app: &mut App) -> (usize, usize) {
     {
         return (k, b);
     }
-    let v = &app.view;
+    let v = &app.view();
     let g = &v.graph;
     let mut seen = vec![false; app.crate_count];
     let (mut crates, mut bounds) = (0, 0);
@@ -400,14 +474,26 @@ fn tree_line(app: &App, r: &TreeRow) -> Line<'static> {
         spans.push(t);
         spans.push(Span::raw(" "));
     }
-    spans.push(Span::styled(
-        f.name.clone(),
-        Style::new().add_modifier(Modifier::BOLD),
-    ));
+    let gone = r.edge.and_then(|e| app.edge_mark(e)) == Some("del");
+    let name_style = if gone {
+        Style::new().add_modifier(Modifier::BOLD | Modifier::CROSSED_OUT)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    };
+    spans.push(Span::styled(f.name.clone(), name_style));
+    if let Some(ch) = app.change(r.id) {
+        spans.push(Span::raw(" "));
+        spans.push(change_chip(ch));
+    }
     spans.push(Span::styled(
         format!(" {}", app.crate_name(&f.krate)),
         dim(),
     ));
+    match r.edge.and_then(|e| app.edge_mark(e)) {
+        Some("add") => spans.push(Span::styled(" [호출 추가]", Style::new().fg(Color::Green))),
+        Some(_) => spans.push(Span::styled(" [호출 삭제]", Style::new().fg(Color::Red))),
+        None => {}
+    }
     if let Some(c) = r.edge.and_then(|e| e.cond.as_ref()) {
         spans.push(Span::styled(
             format!(" {c}"),
@@ -429,7 +515,7 @@ fn tree(f: &mut Frame, area: Rect, app: &mut App) {
     let w = usize::from(area.width.saturating_sub(3));
     let (crates, bounds) = summary(app);
     let c = app.command();
-    let s = &app.view.snapshot;
+    let s = &app.view().snapshot;
     let mut rows = vec![Row::text(vec![Line::from(vec![
         verb(&c.verb),
         Span::raw(" "),
@@ -485,6 +571,100 @@ fn tree(f: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
+/// What the comparison changed in the function: the commits, the line diff, and the selected tests
+/// that reach it (the web viewer's DiffSection).
+fn diff_section(app: &App, func: &Function, w: usize, rows: &mut Vec<Row>) {
+    let (Some(d), Some(ch)) = (app.diff(), app.change(&func.id)) else {
+        return;
+    };
+    rows.push(blank());
+    rows.push(Row::text(vec![Line::from(vec![
+        Span::styled(
+            "이번 비교에서 바뀐 코드 ",
+            Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD),
+        ),
+        change_chip(ch),
+    ])]));
+    let by: Vec<String> = app
+        .touched(&func.id)
+        .into_iter()
+        .map(|k| {
+            let c = &app.atlas.commits()[k - 1];
+            format!("{} {}", c.sha, c.title.as_deref().unwrap_or(""))
+        })
+        .collect();
+    if !by.is_empty() {
+        rows.push(wrapped(&by.join(", "), w, dim()));
+    }
+    let prev = app.merged().and_then(|m| m.previous.get(func.id.as_str()));
+    let ops: Vec<(char, &str, Option<usize>, Option<usize>)> = match ch {
+        Change::Modified => line_diff(prev.map_or("", |p| p.code.as_str()), &func.code),
+        Change::Added => func
+            .code
+            .split('\n')
+            .enumerate()
+            .map(|(i, l)| ('+', l, Some(i), Some(i)))
+            .collect(),
+        Change::Removed => func
+            .code
+            .split('\n')
+            .enumerate()
+            .map(|(i, l)| ('-', l, Some(i), Some(i)))
+            .collect(),
+    };
+    let count = |c: char| ops.iter().filter(|o| o.0 == c).count();
+    let tally = match ch {
+        Change::Modified => format!("+{} −{}", count('+'), count('-')),
+        _ => crate::impact::change_label(ch).to_string(),
+    };
+    rows.push(Row::text(vec![Line::from(vec![
+        Span::styled(
+            format!("{}:{}", func.file, func.line),
+            Style::new().fg(Color::Yellow),
+        ),
+        Span::styled(format!("  {tally}"), dim()),
+    ])]));
+    let last = func.line as usize + ops.len();
+    let digits = width(&last.to_string());
+    for (op, l, i, j) in &ops {
+        let n = func.line as usize + j.or(*i).unwrap_or(0);
+        let (mark, st) = match op {
+            '+' => ("+", Style::new().fg(Color::Green)),
+            '-' => ("-", Style::new().fg(Color::Red)),
+            _ => (" ", Style::new()),
+        };
+        let mut spans = vec![Span::styled(format!("{n:>digits$} {mark}"), dim())];
+        spans.extend(code::spans(l, st));
+        rows.push(Row::text(vec![Line::from(spans)]));
+    }
+    // selected tests whose entry functions reach this one
+    let g = &app.view().graph;
+    let tests = app.atlas.tests.as_deref().unwrap_or_default();
+    if let Some(n) = g.node(&func.id) {
+        let seen = g.reaches(n);
+        let hit: Vec<&str> = d
+            .tests
+            .iter()
+            .filter(|t| {
+                tests.get(t.index).is_some_and(|t| {
+                    t.entry
+                        .iter()
+                        .flatten()
+                        .any(|en| g.node(en).is_some_and(|e| seen[e as usize]))
+                })
+            })
+            .map(|t| t.name.as_str())
+            .collect();
+        if !hit.is_empty() {
+            rows.push(Row::text(vec![label(format!(
+                "이 함수에 닿는 테스트 {}",
+                hit.len()
+            ))]));
+            rows.push(wrapped(&hit.join(", "), w, Style::new()));
+        }
+    }
+}
+
 fn fn_row(app: &App, e: Option<&Edge>, id: &str) -> Row {
     let f = app.function(id);
     let mut spans = vec![Span::raw("  ")];
@@ -517,12 +697,18 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
         );
         return;
     };
-    let v = &app.view;
+    let v = &app.view();
     let mut rows = vec![
         Row::text(vec![label("선택한 함수")]),
-        Row::text(vec![Line::styled(
-            func.name.clone(),
-            Style::new().add_modifier(Modifier::BOLD).fg(Color::White),
+        Row::text(vec![Line::from(
+            [Span::styled(
+                func.name.clone(),
+                Style::new().add_modifier(Modifier::BOLD).fg(Color::White),
+            )]
+            .into_iter()
+            .chain(app.change(id).map(|_| Span::raw(" ")))
+            .chain(app.change(id).map(change_chip))
+            .collect::<Vec<_>>(),
         )]),
         Row::text(vec![Line::from(vec![
             Span::styled(
@@ -541,6 +727,7 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some(n) = &func.note {
         rows.push(wrapped(n, w, Style::new().fg(Color::Yellow)));
     }
+    diff_section(app, func, w, &mut rows);
     rows.push(blank());
     rows.push(Row::text(vec![label("커맨드와의 촌수")]));
     let kin = v.kinship(id);
@@ -656,7 +843,7 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
 
 /// Clears `r` for an overlay. A two-column character just left of it would cover the overlay's
 /// left border (terminals skip the cell a wide character covers), so that one becomes a space.
-fn clear(f: &mut Frame, r: Rect) {
+pub(crate) fn clear(f: &mut Frame, r: Rect) {
     f.render_widget(Clear, r);
     if r.x == 0 {
         return;
@@ -670,7 +857,7 @@ fn clear(f: &mut Frame, r: Rect) {
     }
 }
 
-fn overlay(area: Rect, w: u16, h: u16) -> Rect {
+pub(crate) fn overlay(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
     let h = h.min(area.height);
     Rect::new(
@@ -784,7 +971,16 @@ fn help(f: &mut Frame, area: Rect) {
     let text = [
         (
             "Tab / Shift-Tab, 1 2 3",
-            "칸 옮기기: 커맨드, 호출 트리, 함수",
+            "칸 옮기기: 커맨드, 가운데(트리나 영향 범위), 함수",
+        ),
+        ("t / i", "가운데 칸: 호출 트리 / 영향 범위"),
+        ("r", "히스토리: Enter 커밋 하나, b 기준, h 비교 끝"),
+        ("[ ]", "앞 커밋, 뒤 커밋 하나 비교"),
+        ("d", "비교 켜기와 끄기"),
+        ("y", "다시 돌릴 테스트의 nextest 명령 복사 (OSC 52)"),
+        (
+            "o",
+            "브라우저로 열기: 같은 커맨드, 함수, 비교의 그래프 지도",
         ),
         ("↑ ↓ / j k, PgUp PgDn, g G", "이동"),
         ("Enter", "커맨드 고르기, 트리 펼치기/접기, 링크 따라가기"),
@@ -805,12 +1001,12 @@ fn help(f: &mut Frame, area: Rect) {
         .collect();
     lines.push(Line::raw(""));
     for l in wrap(
-        "촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다. 그래프 지도는 웹 화면에서 봅니다.",
+        "촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다. 그래프 지도는 o 키로 연 웹 화면에서 봅니다.",
         70,
     ) {
         lines.push(Line::styled(format!(" {l}"), dim()));
     }
-    let box_ = overlay(area, 84, lines.len() as u16 + 2);
+    let box_ = overlay(area, 90, lines.len() as u16 + 2);
     clear(f, box_);
     let block = Block::bordered()
         .title(Span::styled(

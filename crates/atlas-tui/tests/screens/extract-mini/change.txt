@@ -1,0 +1,82 @@
+── keys: 2 G enter
+ Repo Atlas extract-mini 추출 고정 사례  │  보는 중 0000000 고정 사례  │  함수 27 · 커맨드 10
+┌ 커맨드 10/10 ──────────────────┐┌ 호출 트리 11줄 ───────────────────────────────────┐┌ 함수 · require_key ───────────────────────────────┐
+│ HTTP API  4                    ││ POST /v1/items                                    ││ 선택한 함수                                       │
+│   GET /health                  ││ Stores a new item after checking it, and records  ││ require_key                                       │
+│   Liveness check. · 함수 1개 ·…││ it in the audit log.                              ││ crates/shop-api/src/main.rs:51  shop-api          │
+│   GET /v1/items                ││ 등록 위치 crates/shop-api/src/main.rs:45 · 핸들러 ││ Rejects requests without the x-key header.        │
+│   Every item. · 함수 6개 · 최… ││ add_item                                          ││                                                   │
+│▷● POST /v1/items               ││ 도달하는 함수 11개 · 거치는 crate 2개 ·           ││ 커맨드와의 촌수                                   │
+│   Stores a new item after chec…││ 비동기·네트워크 경계 1곳                          ││▷   2촌 GET /v1/items  직접                        │
+│   GET /v1/items/{id}           ││                                                   ││    2촌 POST /v1/items  직접                       │
+│   One item, or 404. · 함수 7개…││ ▾ 1 add_item shop-api                             ││    2촌 GET /v1/items/{id}  직접                   │
+│ CLI  3                         ││   ▾ 2 validate shop-core                          ││    3촌 CLI shop add  간접 · POST /v1/items        │
+│   CLI shop list                ││       3 event shop-core [item.name.trim().is_empty││    3촌 CLI shop price  간접 · GET /v1/items/{id}  │
+│   Lists every item · 함수 8개 …││   ▾ 2 notify_big_item shop-api [item.cents > 1_000││    4촌 CLI shop list  간접 · GET /v1/items        │
+│   CLI shop add                 ││     ▸ 3 [AuditEvent 채널 ⇢] audit_loop shop-api   ││    4촌 BIN shop  간접 · POST /v1/items            │
+│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││   호출 경로가 없는 커맨드 3개                     │
+│   CLI shop price               ││       3 event shop-core 공통 유틸 위에도 나옴     ││                                                   │
+│   Shows the price with tax · … ││   ▾ 2 [dyn 구현체] FileStore::put shop-core       ││ POST /v1/items 에서 오는 경로                     │
+│ 실행 파일  2                   ││       3 event shop-core 공통 유틸 위에도 나옴     ││ add_item → require_key                            │
+│   BIN shop-api                 ││     ▸ 3 FileStore::read_all shop-core             ││                                                   │
+│   함수 6개 · 최대 4촌          ││▶    2 [미들웨어] require_key shop-api             ││ 호출하는 곳 3                                     │
+│   BIN shop                     ││                                                   ││   [미들웨어] list_items shop-api                  │
+│   함수 23개 · 최대 6촌         ││                                                   ││   [미들웨어] get_item shop-api                    │
+│ 내부 트리거  1                 ││                                                   ││   [미들웨어] add_item shop-api                    │
+│   CHAN 감사 로그 루프          ││                                                   ││ 호출하는 대상 0                                   │
+│   채널로 들어오는 감사 이벤트… ││                                                   ││   없음                                            │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 51 async fn require_key(headers: HeaderMap, req: a│
+│                                ││                                                   ││ 52     if headers.get("x-key").is_none() {        │
+│                                ││                                                   ││ 53         return Err(StatusCode::UNAUTHORIZED);  │
+│                                ││                                                   ││ 54     }                                          │
+│                                ││                                                   ││ 55     Ok(next.run(req).await)                    │
+│                                ││                                                   ││ 56 }                                              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  →← 펼치기/접기  / 검색  i 영향 범위  r 히스토리  o 브라우저  ? 도움말  q 끝
+── keys: 3 pgdn
+ Repo Atlas extract-mini 추출 고정 사례  │  보는 중 0000000 고정 사례  │  함수 27 · 커맨드 10
+┌ 커맨드 10/10 ──────────────────┐┌ 호출 트리 11줄 ───────────────────────────────────┐┌ 함수 · require_key ───────────────────────────────┐
+│ HTTP API  4                    ││ POST /v1/items                                    ││ 선택한 함수                                       │
+│   GET /health                  ││ Stores a new item after checking it, and records  ││ require_key                                       │
+│   Liveness check. · 함수 1개 ·…││ it in the audit log.                              ││ crates/shop-api/src/main.rs:51  shop-api          │
+│   GET /v1/items                ││ 등록 위치 crates/shop-api/src/main.rs:45 · 핸들러 ││ Rejects requests without the x-key header.        │
+│   Every item. · 함수 6개 · 최… ││ add_item                                          ││                                                   │
+│▷● POST /v1/items               ││ 도달하는 함수 11개 · 거치는 crate 2개 ·           ││ 커맨드와의 촌수                                   │
+│   Stores a new item after chec…││ 비동기·네트워크 경계 1곳                          ││▶   2촌 GET /v1/items  직접                        │
+│   GET /v1/items/{id}           ││                                                   ││    2촌 POST /v1/items  직접                       │
+│   One item, or 404. · 함수 7개…││ ▾ 1 add_item shop-api                             ││    2촌 GET /v1/items/{id}  직접                   │
+│ CLI  3                         ││   ▾ 2 validate shop-core                          ││    3촌 CLI shop add  간접 · POST /v1/items        │
+│   CLI shop list                ││       3 event shop-core [item.name.trim().is_empty││    3촌 CLI shop price  간접 · GET /v1/items/{id}  │
+│   Lists every item · 함수 8개 …││   ▾ 2 notify_big_item shop-api [item.cents > 1_000││    4촌 CLI shop list  간접 · GET /v1/items        │
+│   CLI shop add                 ││     ▸ 3 [AuditEvent 채널 ⇢] audit_loop shop-api   ││    4촌 BIN shop  간접 · POST /v1/items            │
+│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││   호출 경로가 없는 커맨드 3개                     │
+│   CLI shop price               ││       3 event shop-core 공통 유틸 위에도 나옴     ││                                                   │
+│   Shows the price with tax · … ││   ▾ 2 [dyn 구현체] FileStore::put shop-core       ││ POST /v1/items 에서 오는 경로                     │
+│ 실행 파일  2                   ││       3 event shop-core 공통 유틸 위에도 나옴     ││ add_item → require_key                            │
+│   BIN shop-api                 ││     ▸ 3 FileStore::read_all shop-core             ││                                                   │
+│   함수 6개 · 최대 4촌          ││▷    2 [미들웨어] require_key shop-api             ││ 호출하는 곳 3                                     │
+│   BIN shop                     ││                                                   ││   [미들웨어] list_items shop-api                  │
+│   함수 23개 · 최대 6촌         ││                                                   ││   [미들웨어] get_item shop-api                    │
+│ 내부 트리거  1                 ││                                                   ││   [미들웨어] add_item shop-api                    │
+│   CHAN 감사 로그 루프          ││                                                   ││ 호출하는 대상 0                                   │
+│   채널로 들어오는 감사 이벤트… ││                                                   ││   없음                                            │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 51 async fn require_key(headers: HeaderMap, req: a│
+│                                ││                                                   ││ 52     if headers.get("x-key").is_none() {        │
+│                                ││                                                   ││ 53         return Err(StatusCode::UNAUTHORIZED);  │
+│                                ││                                                   ││ 54     }                                          │
+│                                ││                                                   ││ 55     Ok(next.run(req).await)                    │
+│                                ││                                                   ││ 56 }                                              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝

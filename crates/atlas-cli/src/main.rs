@@ -123,6 +123,59 @@ fn read_json(path: &Path) -> anyhow::Result<Value> {
     serde_json::from_str(&text).with_context(|| format!("{} JSON 형식 오류", path.display()))
 }
 
+/// Packs `file` with the embedded viewer into the temporary folder, once per run of `tui`.
+fn pack_for_browser(file: &Path) -> anyhow::Result<PathBuf> {
+    let data = read_json(file)?;
+    let built = pack::pack(&pack::Viewer::embedded(), &data, pack::Encoding::Packed)?;
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("atlas");
+    let out = std::env::temp_dir().join(format!("repo-atlas-{stem}-{}.html", std::process::id()));
+    std::fs::write(&out, &built.html).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    Ok(out)
+}
+
+/// Opens `page` at `#hash` in the browser. Some systems drop the part after `#` of a file
+/// address they hand to the browser, so the browser gets a small page beside it that moves on to
+/// the address with the hash; each open gets its own (`n`), so a browser slow to read one still
+/// finds the state it was sent. `BROWSER` picks the browser; otherwise the system's opener.
+fn open_page(page: &Path, hash: &str, n: u32) -> anyhow::Result<PathBuf> {
+    let name = page
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("파일 이름")?;
+    let link = page.with_extension(format!("open{n}.html"));
+    let target = serde_json::to_string(&format!("{name}#{hash}")).context("주소")?;
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>Repo Atlas</title><script>location.replace({target})</script>\n"
+    );
+    std::fs::write(&link, html).with_context(|| format!("{} 쓰기 실패", link.display()))?;
+    let browser = std::env::var("BROWSER").ok().and_then(|b| {
+        b.split(':')
+            .next()
+            .map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>())
+    });
+    let mut cmd = match browser.as_deref() {
+        Some([prog, args @ ..]) => {
+            let mut c = std::process::Command::new(prog);
+            c.args(args);
+            c
+        }
+        _ if cfg!(target_os = "macos") => std::process::Command::new("open"),
+        _ if cfg!(windows) => {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "start", ""]);
+            c
+        }
+        _ => std::process::Command::new("xdg-open"),
+    };
+    cmd.arg(&link)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("브라우저 실행")?;
+    Ok(link)
+}
+
 /// The data in `path` when it passes validation; errors go to stderr.
 fn read_checked(path: &Path) -> Result<atlas_model::Atlas, Failure> {
     let data = read_json(path)?;
@@ -256,7 +309,22 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Tui { file } => {
             let atlas = read_checked(&file)?;
-            atlas_tui::run(&atlas).context("터미널")?;
+            let mut page: Option<PathBuf> = None;
+            let mut opened = 0;
+            let mut open = |hash: &str| -> Result<String, String> {
+                let p = match &page {
+                    Some(p) => p.clone(),
+                    None => {
+                        let p = pack_for_browser(&file).map_err(|e| format!("{e:#}"))?;
+                        page = Some(p.clone());
+                        p
+                    }
+                };
+                opened += 1;
+                let link = open_page(&p, hash, opened).map_err(|e| format!("{e:#}"))?;
+                Ok(format!("브라우저로 엶: {}", link.display()))
+            };
+            atlas_tui::run(&atlas, &mut open).context("터미널")?;
             Ok(())
         }
         Command::Pack {

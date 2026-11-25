@@ -18,7 +18,7 @@ mod search;
 mod view;
 
 pub use diff::{
-    Change, Diff, Engine, Impact, ImpactKind, Merged, Reason, Rule, RuleId, RuleLevel,
+    Change, Diff, Engine, Evidence, Impact, ImpactKind, Merged, Reason, Rule, RuleId, RuleLevel,
     SelectedTest, SkippedTest, Verdict, changes,
 };
 pub use graph::{Graph, Ids, Nearest, Node, Reach, Step, Toward};

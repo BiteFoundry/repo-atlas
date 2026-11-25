@@ -1,164 +1,164 @@
 ── keys: / $sample
- Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
-┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
-│ HTTP API  6                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
-│▶● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ Wal::append                                       │
-│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-storage/src/wal.rs:61  strata-storag│
-│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
-│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 32개 · 거치는 crate 5개 ·           ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
-│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││ 때까지 기다린다.                                  │
-│   객체 삭제 · 함수 31개 · 최대…││                                                   ││                                                   │
-│   POST /v1/buckets             ││ ▾ 1 put_object strata-api                         ││ 커맨드와의 촌수                                   │
-│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││▷   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
-│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
-│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││    3촌 gRPC Replication.AppendEntries  직접       │
-│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││    5촌 CLI strata put  간접 · HTTP                │
-│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││   호출 경로가 없는 커맨드 9개                     │
-│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││                                                   │
-│   gRPC Admin.Compact           ││     2 Quota::check strata-core [버킷에 쿼터가 있을││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
-│   수동 컴팩션 (운영자용) · 함… ││   ▾ 2 Engine::put strata-core                     ││ put_object → Engine::put → Wal::append            │
-│   gRPC Replication.AppendEntri…││▷    ▸ 3 Wal::append strata-storage                ││                                                   │
-│   노드 간 복제 (피어 전용) · … ││     ▸ 3 <dyn Store>::write strata-storage         ││ 호출하는 곳 3                                     │
-│ CLI  4                         ││     ▸ 3 Replicator::enqueue strata-repl           ││   Engine::put strata-core                         │
-│   CLI strata put               ││     2 metrics::record strata-core 공통 유틸       ││   Engine::delete strata-core                      │
-│   파일 업로드 · 함수 35개 · 최…││     2 ApiError::into_response strata-api [쿼터 초 ││   Engine::apply_replicated strata-core            │
-│   CLI strata get               ││                                                   ││ 호출하는 대상 1                                   │
-│   객체 내려받기 · 함수 17개 · …││                                                   ││   GroupCommit::wait strata-storage                │
-│   CLI strata compact           ││                                                   ││                                                   │
-│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 코드                                              │
-│   CLI strata migrate           ││                                                   ││ 61 impl Wal {                                     │
-│   오프라인 데이터 마이그레이션…││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
-│ 내부 트리거  1                 ││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
-│   TIMER compaction_timer (10분)││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
-│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 65         if d == Durability::Sync {             │
-│                                ││                                                   ││ 66             // fsync를 요청마다 하지 않고 그룹 │
-│                                ││                                                   ││ 67             self.group.wait(seq).await?;       │
-│                                ││                                                   ││ 68         }                                      │
-│                                ││                                                   ││ 69         Ok(seq)                                │
-│                                ││                                                   ││ 70     }                                          │
-│                                ││                                                   ││ 71 }                                              │
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  비교 9e4b7d2..f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드
+┌ 커맨드 13/13 ──────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  6                    ││ 커밋 1개                                          ││ 선택한 함수                                       │
+│▶● PUT /v1/objects/{bucket}/{ke…││ WAL fsync를 그룹 커밋으로 묶기                    ││ Wal::append [수정]                                │
+│   [영향 3촌 · 직접] 객체 업로… ││ 9e4b7d2..f60d1e3 · PR #434 · 11월 25일 머지 · 파일││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   GET /v1/objects/{bucket}/{ke…││ 2개                                               ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   객체 조회 · 함수 15개 · 최대…││                                                   ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
+│   DELETE /v1/objects/{bucket}/…││ PR 단계 테스트 판정                               ││ 때까지 기다린다.                                  │
+│   [영향 3촌 · 직접] 객체 삭제 …││ 선택 실행                                         ││                                                   │
+│   POST /v1/buckets             ││ 영향받는 테스트만 돌려도 됩니다. 걸린 규칙이      ││ 이번 비교에서 바뀐 코드 [수정]                    │
+│   버킷 생성 · 함수 22개 · 최대…││ 없습니다.                                         ││ f60d1e3 WAL fsync를 그룹 커밋으로 묶기            │
+│   GET /v1/health               ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ crates/strata-storage/src/wal.rs:61  +2 −1        │
+│   상태 확인 (인증 없음) · 함수…││ +2 −1 · 영향받는 커맨드 4 / 13 · 실행할 테스트 10 ││ 61  impl Wal {                                    │
+│   GET /v1/buckets              ││ / 20                                              ││ 62      pub async fn append(&self, rec: Record<'_>│
+│   버킷 목록 · 함수 6개 · 최대 …││                                                   ││ 63          let seq = self.next_seq.fetch_add(1, O│
+│ gRPC  2                        ││ 영향받는 외부 커맨드 4                            ││ 64          self.writer.lock().await.write_all(&re│
+│   gRPC Admin.Compact           ││▷ 3촌 PUT /v1/objects/{bucket}/{key} [직접]        ││ 65          if d == Durability::Sync {            │
+│   수동 컴팩션 (운영자용) · 함… ││     put_object → Engine::put → Wal::append        ││ 66 -            self.fsync().await?;              │
+│   gRPC Replication.AppendEntri…││     바뀐 함수 Wal::append까지 호출로 바로         ││ 66 +            // fsync를 요청마다 하지 않고 그룹│
+│   [영향 3촌 · 직접] 노드 간 복…││     닿습니다.                                     ││ 67 +            self.group.wait(seq).await?;      │
+│ CLI  4                         ││  3촌 DELETE /v1/objects/{bucket}/{key} [직접]     ││ 68          }                                     │
+│   CLI strata put               ││     delete_object → Engine::delete → Wal::append  ││ 69          Ok(seq)                               │
+│   [영향 5촌 · 간접] 파일 업로… ││     바뀐 함수 Wal::append까지 호출로 바로         ││ 70      }                                         │
+│   CLI strata get               ││     닿습니다.                                     ││ 71  }                                             │
+│   객체 내려받기 · 함수 17개 · …││  3촌 gRPC Replication.AppendEntries [직접]        ││ 이 함수에 닿는 테스트 10                          │
+│   CLI strata compact           ││     ReplicationService::append_entries →          ││ wal::tests::append_then_replay,                   │
+│   수동 컴팩션 요청 · 함수 17개…││     Engine::apply_replicated → Wal::append        ││ wal::tests::fsync_on_sync_durability,             │
+│   CLI strata migrate           ││     바뀐 함수 Wal::append까지 호출로 바로         ││ wal::tests::group_commit_batches,                 │
+│   오프라인 데이터 마이그레이션…││     닿습니다.                                     ││ engine::tests::put_get_roundtrip,                 │
+│ 내부 트리거  1                 ││  5촌 CLI strata put [간접]                        ││ engine::tests::delete_writes_tombstone,           │
+│   TIMER compaction_timer (10분)││     cmd::put::run → StrataClient::put HTTP ⇢      ││ engine::tests::apply_skips_old_seq,               │
+│   백그라운드 주기 컴팩션 · 함… ││     put_object → Engine::put → Wal::append        ││ http::put_then_get, http::delete_then_get_404,    │
+│                                ││     바뀐 함수 Wal::append까지 채널이나 네트워크를 ││ repl::follower_catches_up, cli::put_get_roundtrip │
+│                                ││     건너 닿습니다.                                ││                                                   │
+│                                ││                                                   ││ 커맨드와의 촌수                                   │
+│                                ││ 다시 돌릴 테스트 10개                             ││▷   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│                                ││   wal::tests::append_then_replay  단위  → Wal::app││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│                                ││   wal::tests::fsync_on_sync_durability  단위  → Wa││    3촌 gRPC Replication.AppendEntries  직접       │
 └────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
  코드 검색: 객체를 삭제하면 디스크에서 실제로 지워지는 곳이 어디야?▏  Enter 찾기  Esc 닫기
 ── keys: enter
- Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
-┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  비교 9e4b7d2..f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드
+┌ 커맨드 13/13 ──────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
 │ HTTP API  6 ┌ "객체를 삭제하면 디스크에서 실제로 지워지는 곳이 어디야?" 결과 6개 ──────────────────────────────────────────┐             │
 │▶● PUT /v1/ob│▶Tombstone::purge ■■■■■■■■                                                                                    │             │
-│   객체 업로 │   버킷별 유예 기간이 지난 툼스톤이면 true를 돌려준다. 그러면 merge가 그 키를 새 파일에 쓰지 않아서, 삭제된 … │strata-storag│
+│   [영향 3촌 │   버킷별 유예 기간이 지난 툼스톤이면 true를 돌려준다. 그러면 merge가 그 키를 새 파일에 쓰지 않아서, 삭제된 … │strata-storag│
 │   GET /v1/ob│   가장 가까운 커맨드 gRPC Admin.Compact · 4촌                                                                │번호를       │
 │   객체 조회 │ delete_object ■■■□□□□□                                                                                       │ 이 fsync할  │
 │   DELETE /v1│   객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에 툼스톤 기록을 요청한다.                                 │             │
-│   객체 삭제 │   가장 가까운 커맨드 DELETE /v1/objects/{bucket}/{key} · 1촌                                                 │             │
+│   [영향 3촌 │   가장 가까운 커맨드 DELETE /v1/objects/{bucket}/{key} · 1촌                                                 │             │
 │   POST /v1/b│ Engine::delete ■■■□□□□□                                                                                      │             │
-│   버킷 생성 │   삭제를 툼스톤 레코드로 기록한다. 이 시점에는 디스크의 데이터가 그대로 남는다.                              │  직접       │
-│   GET /v1/he│   가장 가까운 커맨드 DELETE /v1/objects/{bucket}/{key} · 2촌                                                 │ey}  직접    │
-│   상태 확인 │ Wal::fsync ■■■□□□□□                                                                                          │  직접       │
-│   GET /v1/bu│   WAL 파일을 fsync한다. 쓰기 요청이 디스크에 확실히 남는 지점.                                               │             │
-│   버킷 목록 │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 5촌                                                    │             │
-│ gRPC  2     │ GroupCommit::wait ■■■□□□□□                                                                                   │             │
-│   gRPC Admin│   seq까지 디스크에 남을 때까지 기다린다. 2ms가 지나거나 32건이 모이면 한 번에 fsync한다.                     │ 는 경로     │
-│   수동 컴팩 │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 4촌                                                    │d            │
-│   gRPC Repli│ put_object ■□□□□□□□                                                                                          │             │
-│   노드 간 복│   객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.      │             │
+│   버킷 생성 │   삭제를 툼스톤 레코드로 기록한다. 이 시점에는 디스크의 데이터가 그대로 남는다.                              │             │
+│   GET /v1/he│   가장 가까운 커맨드 DELETE /v1/objects/{bucket}/{key} · 2촌                                                 │+2 −1        │
+│   상태 확인 │ Wal::fsync ■■■□□□□□                                                                                          │             │
+│   GET /v1/bu│   WAL 파일을 fsync한다. 쓰기 요청이 디스크에 확실히 남는 지점.                                               │c: Record<'_>│
+│   버킷 목록 │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 5촌                                                    │etch_add(1, O│
+│ gRPC  2     │ GroupCommit::wait ■■■□□□□□                                                                                   │write_all(&re│
+│   gRPC Admin│   seq까지 디스크에 남을 때까지 기다린다. 2ms가 지나거나 32건이 모이면 한 번에 fsync한다.                     │{            │
+│   수동 컴팩 │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 4촌                                                    │             │
+│   gRPC Repli│ put_object ■□□□□□□□                                                                                          │ 지 않고 그룹│
+│   [영향 3촌 │   객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.      │await?;      │
 │ CLI  4      │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 1촌                                                    │             │
 │   CLI strata│                                                                                                              │             │
-│   파일 업로 │ 키워드 일치로 순위를 매깁니다(웹 화면의 검색과 같은 규칙).                                                   │e            │
+│   [영향 5촌 │ 키워드 일치로 순위를 매깁니다(웹 화면의 검색과 같은 규칙).                                                   │             │
 │   CLI strata│                                                                                                              │             │
 │   객체 내려 │                                                                                                              │             │
 │   CLI strata│                                                                                                              │             │
 │   수동 컴팩 │                                                                                                              │             │
 │   CLI strata│                                                                                                              │             │
-│   오프라인  │                                                                                                              │: Record<'_>,│
-│ 내부 트리거 │                                                                                                              │tch_add(1, Or│
-│   TIMER comp│                                                                                                              │rite_all(&rec│
-│   백그라운드│                                                                                                              │             │
-│             │                                                                                                              │지 않고 그룹 │
-│             │                                                                                                              │wait?;       │
+│   오프라인  │                                                                                                              │             │
+│ 내부 트리거 │                                                                                                              │e,           │
+│   TIMER comp│                                                                                                              │             │
+│   백그라운드│                                                                                                              │_get_404,    │
+│             │                                                                                                              │et_roundtrip │
 │             │                                                                                                              │             │
 │             │                                                                                                              │             │
-│             │                                                                                                              │             │
-│             └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘             │
+│             │                                                                                                              │  직접       │
+│             │                                                                                                              │ey}  직접    │
+│             └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘  직접       │
 └────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
  ↑↓ 이동  Enter 트리에서 보기  / 다시 검색  Esc 닫기
 ── keys: down
- Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
-┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  비교 9e4b7d2..f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드
+┌ 커맨드 13/13 ──────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
 │ HTTP API  6 ┌ "객체를 삭제하면 디스크에서 실제로 지워지는 곳이 어디야?" 결과 6개 ──────────────────────────────────────────┐             │
 │▶● PUT /v1/ob│ Tombstone::purge ■■■■■■■■                                                                                    │             │
-│   객체 업로 │   버킷별 유예 기간이 지난 툼스톤이면 true를 돌려준다. 그러면 merge가 그 키를 새 파일에 쓰지 않아서, 삭제된 … │strata-storag│
+│   [영향 3촌 │   버킷별 유예 기간이 지난 툼스톤이면 true를 돌려준다. 그러면 merge가 그 키를 새 파일에 쓰지 않아서, 삭제된 … │strata-storag│
 │   GET /v1/ob│   가장 가까운 커맨드 gRPC Admin.Compact · 4촌                                                                │번호를       │
 │   객체 조회 │▶delete_object ■■■□□□□□                                                                                       │ 이 fsync할  │
 │   DELETE /v1│   객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에 툼스톤 기록을 요청한다.                                 │             │
-│   객체 삭제 │   가장 가까운 커맨드 DELETE /v1/objects/{bucket}/{key} · 1촌                                                 │             │
+│   [영향 3촌 │   가장 가까운 커맨드 DELETE /v1/objects/{bucket}/{key} · 1촌                                                 │             │
 │   POST /v1/b│ Engine::delete ■■■□□□□□                                                                                      │             │
-│   버킷 생성 │   삭제를 툼스톤 레코드로 기록한다. 이 시점에는 디스크의 데이터가 그대로 남는다.                              │  직접       │
-│   GET /v1/he│   가장 가까운 커맨드 DELETE /v1/objects/{bucket}/{key} · 2촌                                                 │ey}  직접    │
-│   상태 확인 │ Wal::fsync ■■■□□□□□                                                                                          │  직접       │
-│   GET /v1/bu│   WAL 파일을 fsync한다. 쓰기 요청이 디스크에 확실히 남는 지점.                                               │             │
-│   버킷 목록 │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 5촌                                                    │             │
-│ gRPC  2     │ GroupCommit::wait ■■■□□□□□                                                                                   │             │
-│   gRPC Admin│   seq까지 디스크에 남을 때까지 기다린다. 2ms가 지나거나 32건이 모이면 한 번에 fsync한다.                     │ 는 경로     │
-│   수동 컴팩 │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 4촌                                                    │d            │
-│   gRPC Repli│ put_object ■□□□□□□□                                                                                          │             │
-│   노드 간 복│   객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.      │             │
+│   버킷 생성 │   삭제를 툼스톤 레코드로 기록한다. 이 시점에는 디스크의 데이터가 그대로 남는다.                              │             │
+│   GET /v1/he│   가장 가까운 커맨드 DELETE /v1/objects/{bucket}/{key} · 2촌                                                 │+2 −1        │
+│   상태 확인 │ Wal::fsync ■■■□□□□□                                                                                          │             │
+│   GET /v1/bu│   WAL 파일을 fsync한다. 쓰기 요청이 디스크에 확실히 남는 지점.                                               │c: Record<'_>│
+│   버킷 목록 │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 5촌                                                    │etch_add(1, O│
+│ gRPC  2     │ GroupCommit::wait ■■■□□□□□                                                                                   │write_all(&re│
+│   gRPC Admin│   seq까지 디스크에 남을 때까지 기다린다. 2ms가 지나거나 32건이 모이면 한 번에 fsync한다.                     │{            │
+│   수동 컴팩 │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 4촌                                                    │             │
+│   gRPC Repli│ put_object ■□□□□□□□                                                                                          │ 지 않고 그룹│
+│   [영향 3촌 │   객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.      │await?;      │
 │ CLI  4      │   가장 가까운 커맨드 PUT /v1/objects/{bucket}/{key} · 1촌                                                    │             │
 │   CLI strata│                                                                                                              │             │
-│   파일 업로 │ 키워드 일치로 순위를 매깁니다(웹 화면의 검색과 같은 규칙).                                                   │e            │
+│   [영향 5촌 │ 키워드 일치로 순위를 매깁니다(웹 화면의 검색과 같은 규칙).                                                   │             │
 │   CLI strata│                                                                                                              │             │
 │   객체 내려 │                                                                                                              │             │
 │   CLI strata│                                                                                                              │             │
 │   수동 컴팩 │                                                                                                              │             │
 │   CLI strata│                                                                                                              │             │
-│   오프라인  │                                                                                                              │: Record<'_>,│
-│ 내부 트리거 │                                                                                                              │tch_add(1, Or│
-│   TIMER comp│                                                                                                              │rite_all(&rec│
-│   백그라운드│                                                                                                              │             │
-│             │                                                                                                              │지 않고 그룹 │
-│             │                                                                                                              │wait?;       │
+│   오프라인  │                                                                                                              │             │
+│ 내부 트리거 │                                                                                                              │e,           │
+│   TIMER comp│                                                                                                              │             │
+│   백그라운드│                                                                                                              │_get_404,    │
+│             │                                                                                                              │et_roundtrip │
 │             │                                                                                                              │             │
 │             │                                                                                                              │             │
-│             │                                                                                                              │             │
-│             └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘             │
+│             │                                                                                                              │  직접       │
+│             │                                                                                                              │ey}  직접    │
+│             └──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘  직접       │
 └────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
  ↑↓ 이동  Enter 트리에서 보기  / 다시 검색  Esc 닫기
 ── keys: enter
- Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
-┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 12줄 ───────────────────────────────────┐┌ 함수 · delete_object ─────────────────────────────┐
-│ HTTP API  6                    ││ DELETE /v1/objects/{bucket}/{key}                 ││ 선택한 함수                                       │
-│   PUT /v1/objects/{bucket}/{ke…││ 객체 삭제                                         ││ delete_object                                     │
-│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:59 ·    ││ crates/strata-api/src/routes/objects.rs:131  strat│
-│   GET /v1/objects/{bucket}/{ke…││ 핸들러 delete_object                              ││ 객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에│
-│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 툼스톤 기록을 요청한다.                           │
-│▷● DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
-│   객체 삭제 · 함수 31개 · 최대…││                                                   ││ 커맨드와의 촌수                                   │
-│   POST /v1/buckets             ││▶▾ 1 delete_object strata-api                      ││▷   1촌 DELETE /v1/objects/{bucket}/{key}  직접    │
-│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││   호출 경로가 없는 커맨드 12개                    │
-│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││                                                   │
-│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││ DELETE /v1/objects/{bucket}/{key} 에서 오는 경로  │
-│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││ delete_object                                     │
-│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││                                                   │
-│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││ 호출하는 곳 0                                     │
-│   gRPC Admin.Compact           ││   ▾ 2 Engine::delete strata-core                  ││   없음. 외부 커맨드의 핸들러입니다.               │
-│   수동 컴팩션 (운영자용) · 함… ││     ▸ 3 Wal::append strata-storage                ││ 호출하는 대상 5                                   │
-│   gRPC Replication.AppendEntri…││     ▸ 3 <dyn Store>::write strata-storage [값 대신││   [미들웨어] auth::require_token strata-api       │
-│   노드 간 복제 (피어 전용) · … ││     ▸ 3 Replicator::enqueue strata-repl           ││   ObjectKey::from_path strata-core                │
-│ CLI  4                         ││     2 metrics::record strata-core 공통 유틸       ││   BucketRegistry::lookup strata-core              │
-│   CLI strata put               ││                                                   ││   Engine::delete strata-core                      │
-│   파일 업로드 · 함수 35개 · 최…││                                                   ││   metrics::record strata-core                     │
-│   CLI strata get               ││                                                   ││                                                   │
-│   객체 내려받기 · 함수 17개 · …││                                                   ││ 코드                                              │
-│   CLI strata compact           ││                                                   ││ 131 pub async fn delete_object(                   │
-│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 132     State(app): State<AppState>,              │
-│   CLI strata migrate           ││                                                   ││ 133     Path((bucket, key)): Path<(String, String)│
-│   오프라인 데이터 마이그레이션…││                                                   ││ 134 ) -> Result<StatusCode, ApiError> {           │
-│ 내부 트리거  1                 ││                                                   ││ 135     let key = ObjectKey::from_path(&bucket, &k│
-│   TIMER compaction_timer (10분)││                                                   ││ 136     let meta = app.buckets.lookup(&bucket).awa│
-│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 137     // 실제 바이트는 컴팩션 때 제거된다 (Tombs│
-│                                ││                                                   ││ 138     app.engine.delete(key, meta.durability).aw│
-│                                ││                                                   ││ 139     metrics::record("delete", &bucket, 0);    │
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  비교 9e4b7d2..f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드
+┌ 커맨드 13/13 ──────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · delete_object ─────────────────────────────┐
+│ HTTP API  6                    ││ 커밋 1개                                          ││ 선택한 함수                                       │
+│   PUT /v1/objects/{bucket}/{ke…││ WAL fsync를 그룹 커밋으로 묶기                    ││ delete_object                                     │
+│   [영향 3촌 · 직접] 객체 업로… ││ 9e4b7d2..f60d1e3 · PR #434 · 11월 25일 머지 · 파일││ crates/strata-api/src/routes/objects.rs:131  strat│
+│   GET /v1/objects/{bucket}/{ke…││ 2개                                               ││ 객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에│
+│   객체 조회 · 함수 15개 · 최대…││                                                   ││ 툼스톤 기록을 요청한다.                           │
+│▷● DELETE /v1/objects/{bucket}/…││ PR 단계 테스트 판정                               ││                                                   │
+│   [영향 3촌 · 직접] 객체 삭제 …││ 선택 실행                                         ││ 커맨드와의 촌수                                   │
+│   POST /v1/buckets             ││ 영향받는 테스트만 돌려도 됩니다. 걸린 규칙이      ││▷   1촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   버킷 생성 · 함수 22개 · 최대…││ 없습니다.                                         ││   호출 경로가 없는 커맨드 12개                    │
+│   GET /v1/health               ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││                                                   │
+│   상태 확인 (인증 없음) · 함수…││ +2 −1 · 영향받는 커맨드 4 / 13 · 실행할 테스트 10 ││ DELETE /v1/objects/{bucket}/{key} 에서 오는 경로  │
+│   GET /v1/buckets              ││ / 20                                              ││ delete_object                                     │
+│   버킷 목록 · 함수 6개 · 최대 …││                                                   ││                                                   │
+│ gRPC  2                        ││ 영향받는 외부 커맨드 4                            ││ 호출하는 곳 0                                     │
+│   gRPC Admin.Compact           ││▶ 3촌 PUT /v1/objects/{bucket}/{key} [직접]        ││   없음. 외부 커맨드의 핸들러입니다.               │
+│   수동 컴팩션 (운영자용) · 함… ││     put_object → Engine::put → Wal::append        ││ 호출하는 대상 5                                   │
+│   gRPC Replication.AppendEntri…││     바뀐 함수 Wal::append까지 호출로 바로         ││   [미들웨어] auth::require_token strata-api       │
+│   [영향 3촌 · 직접] 노드 간 복…││     닿습니다.                                     ││   ObjectKey::from_path strata-core                │
+│ CLI  4                         ││  3촌 DELETE /v1/objects/{bucket}/{key} [직접]     ││   BucketRegistry::lookup strata-core              │
+│   CLI strata put               ││     delete_object → Engine::delete → Wal::append  ││   Engine::delete strata-core                      │
+│   [영향 5촌 · 간접] 파일 업로… ││     바뀐 함수 Wal::append까지 호출로 바로         ││   metrics::record strata-core                     │
+│   CLI strata get               ││     닿습니다.                                     ││                                                   │
+│   객체 내려받기 · 함수 17개 · …││  3촌 gRPC Replication.AppendEntries [직접]        ││ 코드                                              │
+│   CLI strata compact           ││     ReplicationService::append_entries →          ││ 131 pub async fn delete_object(                   │
+│   수동 컴팩션 요청 · 함수 17개…││     Engine::apply_replicated → Wal::append        ││ 132     State(app): State<AppState>,              │
+│   CLI strata migrate           ││     바뀐 함수 Wal::append까지 호출로 바로         ││ 133     Path((bucket, key)): Path<(String, String)│
+│   오프라인 데이터 마이그레이션…││     닿습니다.                                     ││ 134 ) -> Result<StatusCode, ApiError> {           │
+│ 내부 트리거  1                 ││  5촌 CLI strata put [간접]                        ││ 135     let key = ObjectKey::from_path(&bucket, &k│
+│   TIMER compaction_timer (10분)││     cmd::put::run → StrataClient::put HTTP ⇢      ││ 136     let meta = app.buckets.lookup(&bucket).awa│
+│   백그라운드 주기 컴팩션 · 함… ││     put_object → Engine::put → Wal::append        ││ 137     // 실제 바이트는 컴팩션 때 제거된다 (Tombs│
+│                                ││     바뀐 함수 Wal::append까지 채널이나 네트워크를 ││ 138     app.engine.delete(key, meta.durability).aw│
+│                                ││     건너 닿습니다.                                ││ 139     metrics::record("delete", &bucket, 0);    │
 │                                ││                                                   ││ 140     Ok(StatusCode::NO_CONTENT)                │
-│                                ││                                                   ││ 141 }                                             │
-│                                ││                                                   ││                                                   │
-│                                ││                                                   ││                                                   │
+│                                ││ 다시 돌릴 테스트 10개                             ││ 141 }                                             │
+│                                ││   wal::tests::append_then_replay  단위  → Wal::app││                                                   │
+│                                ││   wal::tests::fsync_on_sync_durability  단위  → Wa││                                                   │
 └────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
- ↑↓ 이동  →← 펼치기/접기  / 검색  Tab 다음 칸  c 코드  ? 도움말  q 끝
+ ↑↓ 커맨드와 함수  Enter 트리에서 보기  y 테스트 명령 복사  r 히스토리  t 호출 트리  o 브라우저  ? 도움말  q 끝

@@ -1,6 +1,6 @@
 //! The app's state and what each key does. Nothing here touches the terminal.
 
-use atlas_engine::{Engine, Kin, View};
+use atlas_engine::{Change, Diff, Engine, Kin, Merged, Verdict, View};
 use atlas_model::Atlas;
 use atlas_model::schema::{Command, Edge, Function};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -26,10 +26,44 @@ impl Focus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
     Quit,
+    /// Open the web viewer at this state (the part after `#`)
+    Open(String),
+    /// Put this text on the clipboard
+    Copy(String),
+}
+
+/// What the middle pane shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Middle {
+    Tree,
+    Impact,
+}
+
+/// The snapshot on screen: one commit, or a comparison shown on the merged snapshot (removed
+/// functions and edges put back and marked), with the engine's diff.
+pub enum Cur<'a> {
+    Plain(Box<View<'a>>),
+    Compare {
+        merged: Box<Merged<'a>>,
+        diff: Box<Diff<'a>>,
+    },
+}
+
+impl<'a> Cur<'a> {
+    fn new(engine: &Engine<'a>, on: bool, base: usize, head: usize) -> Self {
+        if on {
+            Cur::Compare {
+                merged: Box::new(engine.merged(base, head)),
+                diff: Box::new(engine.diff(base, head)),
+            }
+        } else {
+            Cur::Plain(Box::new(engine.view(head)))
+        }
+    }
 }
 
 /// A cursor over a pane's selectable rows and the first line shown.
@@ -75,6 +109,9 @@ pub enum Mode<'a> {
         offset: usize,
     },
     Help,
+    History {
+        sc: Scroll,
+    },
 }
 
 /// What a selectable row of the function panel leads to.
@@ -82,14 +119,25 @@ pub enum Mode<'a> {
 pub enum Link<'a> {
     Command(usize),
     Function(&'a str),
+    /// An affected command and the changed function its path ends at
+    Impact(usize, &'a str),
 }
 
 pub struct App<'a> {
     pub atlas: &'a Atlas,
     pub engine: Engine<'a>,
     pub crate_names: HashMap<&'a str, &'a str>,
+    /// The comparison: on or off, and its base and head snapshots (head alone when off)
+    pub diff_on: bool,
+    pub base: usize,
     pub head: usize,
-    pub view: View<'a>,
+    pub cur: Cur<'a>,
+    /// Each commit's verdict against the one before it
+    pub verdicts: Vec<Option<Verdict>>,
+    pub middle: Middle,
+    pub impact: Scroll,
+    /// A message for the key line, until the next key
+    pub status: Option<String>,
     /// Functions reached and most steps, per command of `view`
     pub stats: Vec<(u32, u32)>,
     pub focus: Focus,
@@ -126,6 +174,67 @@ fn node_crates(view: &View<'_>) -> (Vec<u32>, usize) {
     (out, numbers.len())
 }
 
+/// Percent-encoding for the address part after `#` (read with URLSearchParams).
+fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// One line of a code comparison: `' '`, `'-'` or `'+'`, the text, and its line in the old and
+/// the new body.
+pub type Op<'s> = (char, &'s str, Option<usize>, Option<usize>);
+
+/// Line diff of two code bodies for display, as the web viewer's `lineDiff` (longest common
+/// subsequence; at a tie the old line goes first).
+pub fn line_diff<'s>(a: &'s str, b: &'s str) -> Vec<Op<'s>> {
+    let (x, y): (Vec<&str>, Vec<&str>) = (a.split('\n').collect(), b.split('\n').collect());
+    let (n, m) = (x.len(), y.len());
+    let mut l = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            l[i][j] = if x[i] == y[j] {
+                l[i + 1][j + 1] + 1
+            } else {
+                l[i + 1][j].max(l[i][j + 1])
+            };
+        }
+    }
+    let (mut out, mut i, mut j) = (Vec::new(), 0, 0);
+    while i < n && j < m {
+        if x[i] == y[j] {
+            out.push((' ', x[i], Some(i), Some(j)));
+            i += 1;
+            j += 1;
+        } else if l[i + 1][j] >= l[i][j + 1] {
+            out.push(('-', x[i], Some(i), None));
+            i += 1;
+        } else {
+            out.push(('+', y[j], None, Some(j)));
+            j += 1;
+        }
+    }
+    out.extend(
+        x[i..]
+            .iter()
+            .enumerate()
+            .map(|(k, s)| ('-', *s, Some(i + k), None)),
+    );
+    out.extend(
+        y[j..]
+            .iter()
+            .enumerate()
+            .map(|(k, s)| ('+', *s, None, Some(j + k))),
+    );
+    out
+}
+
 fn up(c: KeyCode) -> bool {
     matches!(c, KeyCode::Up | KeyCode::Char('k'))
 }
@@ -137,26 +246,43 @@ impl<'a> App<'a> {
     pub fn new(atlas: &'a Atlas) -> Result<Self, String> {
         let engine = Engine::new(atlas).map_err(|e| format!("policy 정규식: {e}"))?;
         let head = engine.history().len() - 1;
-        let view = engine.view(head);
+        // as the web viewer opens: the latest commit compared with the one before it
+        let (diff_on, base) = (head > 0, head.saturating_sub(1));
+        let cur = Cur::new(&engine, diff_on, base, head);
+        let view = match &cur {
+            Cur::Plain(v) => v,
+            Cur::Compare { merged, .. } => &merged.view,
+        };
         if view.snapshot.commands.is_empty() {
             return Err("커맨드가 없는 데이터".into());
         }
         let stats = view.reach_counts();
         view.search(""); // builds the search index now rather than on the first query
+        let verdicts = engine.verdicts();
         let crate_names = atlas
             .crates
             .iter()
             .map(|c| (c.id.as_str(), c.name.as_str()))
             .collect();
-        let (node_crate, crate_count) = node_crates(&view);
+        let (node_crate, crate_count) = node_crates(view);
         let mut app = Self {
             node_crate,
             crate_count,
             atlas,
             engine,
             crate_names,
+            diff_on,
+            base,
             head,
-            view,
+            cur,
+            verdicts,
+            middle: if diff_on {
+                Middle::Impact
+            } else {
+                Middle::Tree
+            },
+            impact: Scroll::default(),
+            status: None,
             stats,
             focus: Focus::Commands,
             mode: Mode::Normal,
@@ -180,7 +306,7 @@ impl<'a> App<'a> {
         app.set_command(c0);
         let f0 = start
             .and_then(|s| s.function.as_deref())
-            .and_then(|id| app.view.snapshot.functions.get_key_value(id))
+            .and_then(|id| app.view().snapshot.functions.get_key_value(id))
             .map(|(&k, _)| k);
         if let Some(id) = f0 {
             app.reveal(c0, id);
@@ -194,12 +320,169 @@ impl<'a> App<'a> {
         Ok(app)
     }
 
+    pub fn view(&self) -> &View<'a> {
+        match &self.cur {
+            Cur::Plain(v) => v,
+            Cur::Compare { merged, .. } => &merged.view,
+        }
+    }
+
+    pub fn merged(&self) -> Option<&Merged<'a>> {
+        match &self.cur {
+            Cur::Compare { merged, .. } => Some(merged),
+            Cur::Plain(_) => None,
+        }
+    }
+
+    pub fn diff(&self) -> Option<&Diff<'a>> {
+        match &self.cur {
+            Cur::Compare { diff, .. } => Some(diff),
+            Cur::Plain(_) => None,
+        }
+    }
+
+    /// How the comparison changed a function, if it did.
+    pub fn change(&self, id: &str) -> Option<Change> {
+        self.merged().and_then(|m| m.changes.get(id).copied())
+    }
+
+    /// The comparison's mark for an edge of the merged snapshot: "add" or "del".
+    pub fn edge_mark(&self, e: &Edge) -> Option<&'static str> {
+        self.merged().and_then(|m| m.edge_mark(e))
+    }
+
+    /// The commits after the base, up to the head, that added or changed `id` (wasm `touched`).
+    pub fn touched(&self, id: &str) -> Vec<usize> {
+        if !self.diff_on {
+            return Vec::new();
+        }
+        let commits = self.atlas.commits();
+        (self.base + 1..=self.head)
+            .filter(|&k| {
+                let fx = commits[k - 1]
+                    .delta
+                    .as_ref()
+                    .and_then(|d| d.functions.as_ref());
+                fx.is_some_and(|fx| {
+                    fx.added
+                        .iter()
+                        .flatten()
+                        .chain(fx.modified.iter().flatten())
+                        .any(|f| f.id == id)
+                })
+            })
+            .collect()
+    }
+
+    /// Shows another comparison (or one snapshot when `on` is false), keeping the command and the
+    /// function when the new snapshot has them.
+    pub fn set_range(&mut self, on: bool, base: usize, head: usize) {
+        let last = self.engine.history().len() - 1;
+        let head = head.min(last);
+        let on = on && head > 0;
+        let base = if on {
+            base.min(head - 1)
+        } else {
+            base.min(head)
+        };
+        let cmd_id = self.command().id.as_str();
+        let insp = self.inspected;
+        self.diff_on = on;
+        self.base = base;
+        self.head = head;
+        self.cur = Cur::new(&self.engine, on, base, head);
+        let stats = self.view().reach_counts();
+        self.view().search("");
+        self.stats = stats;
+        (self.node_crate, self.crate_count) = node_crates(self.view());
+        self.impact = Scroll::default();
+        let ci = self.command_index(cmd_id).unwrap_or(0);
+        self.set_command(ci);
+        if let Some((&id, _)) = self.view().snapshot.functions.get_key_value(insp) {
+            self.reveal(ci, id);
+        }
+        self.cmds.cursor = self
+            .visible_commands()
+            .iter()
+            .position(|&i| i == ci)
+            .unwrap_or(0);
+        self.cmds.follow = true;
+    }
+
+    /// The web viewer's commit click: the commit against the one before it (the base alone).
+    pub fn choose_commit(&mut self, i: usize) {
+        if i == 0 {
+            self.set_range(false, 0, 0);
+        } else {
+            self.set_range(true, i - 1, i);
+        }
+    }
+
+    pub fn choose_base(&mut self, b: usize) {
+        let last = self.engine.history().len() - 1;
+        let b = b.min(last.saturating_sub(1));
+        let h = if b >= self.head { b + 1 } else { self.head };
+        self.set_range(true, b, h);
+    }
+
+    pub fn choose_head(&mut self, h: usize) {
+        if h == 0 {
+            return self.choose_commit(0);
+        }
+        let b = if self.base >= h { h - 1 } else { self.base };
+        self.set_range(true, b, h);
+    }
+
+    pub fn toggle_diff(&mut self) {
+        if self.diff_on {
+            self.set_range(false, self.base, self.head);
+        } else {
+            let h = self.head.max(1);
+            self.set_range(true, self.base.min(h - 1), h);
+        }
+    }
+
+    /// The state as the web viewer's address part after `#`: map view, command, function, and the
+    /// compared commits (`h` alone when the comparison is off).
+    pub fn web_hash(&self) -> String {
+        let h = self.engine.history();
+        let mut s = format!(
+            "v=graph&c={}&f={}",
+            enc(&self.command().id),
+            enc(self.inspected)
+        );
+        if self.diff_on {
+            s.push_str(&format!("&b={}", enc(h.sha(self.base))));
+        }
+        s.push_str(&format!("&h={}", enc(h.sha(self.head))));
+        s
+    }
+
+    /// The selectable rows of the impact pane: affected commands, then changed functions.
+    pub fn impact_links(&self) -> Vec<Link<'a>> {
+        let (Some(d), Some(m)) = (self.diff(), self.merged()) else {
+            return Vec::new();
+        };
+        let s = &self.view().snapshot;
+        let mut out: Vec<Link<'a>> = d
+            .impact
+            .iter()
+            .filter_map(|x| {
+                let ci = self.command_index(&x.command)?;
+                let (&via, _) = s.functions.get_key_value(x.via.as_str())?;
+                Some(Link::Impact(ci, via))
+            })
+            .collect();
+        out.extend(m.changes.keys().map(|&id| Link::Function(id)));
+        out
+    }
+
     pub fn command(&self) -> &'a Command {
-        self.view.snapshot.commands[self.cmd]
+        self.view().snapshot.commands[self.cmd]
     }
 
     pub fn function(&self, id: &str) -> Option<&'a Function> {
-        self.view.snapshot.functions.get(id).copied()
+        self.view().snapshot.functions.get(id).copied()
     }
 
     pub fn crate_name(&self, id: &str) -> &'a str {
@@ -207,11 +490,15 @@ impl<'a> App<'a> {
     }
 
     pub fn command_index(&self, id: &str) -> Option<usize> {
-        self.view.snapshot.commands.iter().position(|c| c.id == id)
+        self.view()
+            .snapshot
+            .commands
+            .iter()
+            .position(|c| c.id == id)
     }
 
     fn index_of(&self, c: &Command) -> usize {
-        self.view
+        self.view()
             .snapshot
             .commands
             .iter()
@@ -224,7 +511,7 @@ impl<'a> App<'a> {
     pub fn visible_commands(&self) -> Vec<usize> {
         let f = self.filter.trim().to_lowercase();
         let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
-        for (i, c) in self.view.snapshot.commands.iter().enumerate() {
+        for (i, c) in self.view().snapshot.commands.iter().enumerate() {
             let text = format!("{} {} {}", c.verb, c.label, c.desc.as_deref().unwrap_or(""));
             if !f.is_empty() && !text.to_lowercase().contains(&f) {
                 continue;
@@ -262,7 +549,7 @@ impl<'a> App<'a> {
     pub fn rebuild(&mut self) {
         let mut rows = Vec::new();
         let mut cut = false;
-        let s = &self.view.snapshot;
+        let s = &self.view().snapshot;
         if let Some((&root, _)) = s.functions.get_key_value(self.command().root.as_str()) {
             let mut walk = Walk {
                 app: self,
@@ -291,12 +578,12 @@ impl<'a> App<'a> {
             self.cmds.follow = true;
         }
         let cmd = self.command().id.as_str();
-        if let Some((ids, edges)) = self.view.path_to(cmd, id) {
+        if let Some((ids, edges)) = self.view().path_to(cmd, id) {
             let mut key = Vec::new();
             for (i, e) in edges.iter().enumerate() {
                 self.open.insert(key.clone(), true);
                 let kids = self
-                    .view
+                    .view()
                     .snapshot
                     .edges
                     .get(ids[i])
@@ -321,9 +608,13 @@ impl<'a> App<'a> {
     /// A function link: under the current command when it reaches it, else under the nearest
     /// command, else only shown in the function panel.
     pub fn inspect_link(&mut self, id: &'a str) {
-        if self.view.path_to(self.command().id.as_str(), id).is_some() {
+        if self
+            .view()
+            .path_to(self.command().id.as_str(), id)
+            .is_some()
+        {
             self.reveal(self.cmd, id);
-        } else if let Some(k) = self.view.nearest_command(id) {
+        } else if let Some(k) = self.view().nearest_command(id) {
             let ci = self.index_of(k.command);
             self.reveal(ci, id);
         } else {
@@ -335,19 +626,19 @@ impl<'a> App<'a> {
     pub fn links(&self) -> Vec<Link<'a>> {
         let id = self.inspected;
         let mut out: Vec<Link<'a>> = self
-            .view
+            .view()
             .kinship(id)
             .iter()
             .map(|k| Link::Command(self.index_of(k.command)))
             .collect();
         out.extend(
-            self.view
+            self.view()
                 .callers(id)
                 .into_iter()
                 .map(|(from, _, _)| Link::Function(from)),
         );
         out.extend(
-            self.view
+            self.view()
                 .snapshot
                 .edges
                 .get(id)
@@ -365,6 +656,10 @@ impl<'a> App<'a> {
                 self.reveal(ci, id);
             }
             Link::Function(x) => self.inspect_link(x),
+            Link::Impact(ci, via) => {
+                self.reveal(ci, via);
+                self.middle = Middle::Tree;
+            }
         }
     }
 
@@ -390,6 +685,7 @@ impl<'a> App<'a> {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             return Action::Quit;
         }
+        self.status = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => return self.normal(k),
             Mode::Help => {}
@@ -413,13 +709,13 @@ impl<'a> App<'a> {
                 KeyCode::Esc => {}
                 KeyCode::Enter if !q.trim().is_empty() => {
                     let hits = self
-                        .view
+                        .view()
                         .search(&q)
                         .into_iter()
                         .map(|h| Hit {
                             f: h.function,
                             score: h.score,
-                            near: self.view.nearest_command(&h.function.id),
+                            near: self.view().nearest_command(&h.function.id),
                         })
                         .collect();
                     self.mode = Mode::Results {
@@ -464,6 +760,22 @@ impl<'a> App<'a> {
                     self.mode = Mode::Results { q, hits, sc };
                 }
             },
+            Mode::History { mut sc } => {
+                let n = self.engine.history().len();
+                match k.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('r') => return Action::None,
+                    KeyCode::Enter => return self.after(|a| a.choose_commit(sc.cursor)),
+                    KeyCode::Char('b') => return self.after(|a| a.choose_base(sc.cursor)),
+                    KeyCode::Char('h') => return self.after(|a| a.choose_head(sc.cursor)),
+                    c if up(c) => sc.cursor = sc.cursor.saturating_sub(1),
+                    c if down(c) => sc.cursor = (sc.cursor + 1).min(n - 1),
+                    KeyCode::Home | KeyCode::Char('g') => sc.cursor = 0,
+                    KeyCode::End | KeyCode::Char('G') => sc.cursor = n - 1,
+                    _ => {}
+                }
+                sc.follow = true;
+                self.mode = Mode::History { sc };
+            }
             Mode::Code { offset } => {
                 let page = usize::from(self.page.max(2)) - 1;
                 let offset = match k.code {
@@ -479,6 +791,11 @@ impl<'a> App<'a> {
                 self.mode = Mode::Code { offset };
             }
         }
+        Action::None
+    }
+
+    fn after(&mut self, f: impl FnOnce(&mut Self)) -> Action {
+        f(self);
         Action::None
     }
 
@@ -509,6 +826,70 @@ impl<'a> App<'a> {
                 self.focus = Focus::Commands;
                 self.mode = Mode::Filter;
             }
+            KeyCode::Char('i') => {
+                self.middle = Middle::Impact;
+                self.focus = Focus::Tree;
+            }
+            KeyCode::Char('t') => {
+                self.middle = Middle::Tree;
+                self.focus = Focus::Tree;
+            }
+            KeyCode::Char('r') => {
+                self.mode = Mode::History {
+                    sc: Scroll {
+                        cursor: self.head,
+                        offset: 0,
+                        follow: true,
+                    },
+                }
+            }
+            KeyCode::Char('d') => self.toggle_diff(),
+            KeyCode::Char('[') if self.head > 0 => self.choose_commit(self.head - 1),
+            KeyCode::Char(']') if self.head + 1 < self.engine.history().len() => {
+                self.choose_commit(self.head + 1)
+            }
+            KeyCode::Char('o') => return Action::Open(self.web_hash()),
+            KeyCode::Char('y') => match self.diff() {
+                Some(d) => return Action::Copy(d.nextest()),
+                None => self.status = Some("비교가 꺼져 있어 복사할 테스트 명령이 없습니다".into()),
+            },
+            c if self.focus == Focus::Tree && self.middle == Middle::Impact => {
+                let n = self.impact_links().len();
+                match c {
+                    c if up(c) => {
+                        self.impact.cursor = self.impact.cursor.saturating_sub(1);
+                        self.impact.follow = true;
+                    }
+                    c if down(c) => {
+                        self.impact.cursor = (self.impact.cursor + 1).min(n.saturating_sub(1));
+                        self.impact.follow = true;
+                    }
+                    KeyCode::PageUp => {
+                        self.impact.offset = self.impact.offset.saturating_sub(page);
+                        self.impact.follow = false;
+                    }
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        self.impact.offset += page;
+                        self.impact.follow = false;
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
+                        self.impact = Scroll {
+                            follow: true,
+                            ..Scroll::default()
+                        };
+                    }
+                    KeyCode::End | KeyCode::Char('G') => {
+                        self.impact.cursor = n.saturating_sub(1);
+                        self.impact.follow = true;
+                    }
+                    KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                        if let Some(&l) = self.impact_links().get(self.impact.cursor) {
+                            self.follow(l);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             c => match self.focus {
                 Focus::Commands => {
                     let n = self.visible_commands().len();
@@ -516,7 +897,13 @@ impl<'a> App<'a> {
                     match c {
                         KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
                             if let Some(&i) = self.visible_commands().get(self.cmds.cursor) {
+                                // the web viewer keeps the function when the new command reaches it
+                                let keep = self.inspected;
                                 self.set_command(i);
+                                if self.view().path_to(&self.command().id, keep).is_some() {
+                                    self.reveal(i, keep);
+                                }
+                                self.middle = Middle::Tree;
                                 self.focus = Focus::Tree;
                             }
                         }
@@ -621,7 +1008,7 @@ impl<'a> Walk<'_, 'a> {
             *self.cut = true;
             return;
         }
-        let s = &self.app.view.snapshot;
+        let s = &self.app.view().snapshot;
         let kids: &[&'a Edge] = s.edges.get(id).map(Vec::as_slice).unwrap_or(&[]);
         let cyc = self.anc.contains(&id);
         let dup = !self.seen.insert(id);

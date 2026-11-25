@@ -59,7 +59,7 @@ const CASES: &[(&str, u16, u16, &[&str])] = &[
         "tree",
         140,
         40,
-        &["tab", "down down", "left", "right", "enter", "G"],
+        &["t", "down down", "left", "right", "enter", "G"],
     ),
     ("detail", 140, 40, &["3", "down down down", "enter", "pgdn"]),
     ("filter", 140, 40, &["f 'zz", "bs bs", "esc"]),
@@ -67,6 +67,16 @@ const CASES: &[(&str, u16, u16, &[&str])] = &[
     ("code", 140, 40, &["2 down c", "pgdn"]),
     ("help", 140, 40, &["?"]),
     ("narrow", 90, 30, &["", "tab", "tab"]),
+    // 7-2: the comparison
+    ("impact", 140, 40, &["2", "down", "enter", "i G", "enter"]),
+    (
+        "history",
+        140,
+        40,
+        &["r", "up up", "enter", "r g b", "r G h"],
+    ),
+    ("toggle", 140, 40, &["d", "d", "[", "]"]),
+    ("change", 140, 40, &["2 G enter", "3 pgdn"]),
 ];
 
 fn record(fixture: &str, cases: &[(&str, u16, u16, &[&str])]) {
