@@ -1,0 +1,604 @@
+//! Entry points and boundary edges that the call graph alone does not show. Which framework call a
+//! site is comes from the SCIP symbol at its name; what it holds (paths, handlers, the message
+//! type) comes from the syntax tree.
+//!
+//! | 어댑터 | 찾는 것 | 결과 |
+//! |---|---|---|
+//! | axum | `Router::route`, `nest`, `merge`, `layer`, `route_layer` | HTTP 커맨드, 핸들러 → 미들웨어 `mw` 엣지 |
+//! | clap 빌더 | `match m.subcommand() { Some(("build", m)) => … }` | CLI 커맨드 |
+//! | clap derive | `#[derive(Subcommand)]` enum과 그 variant로 나뉘는 `match` | CLI 커맨드 |
+//! | FFI | `#[wasm_bindgen]`, `#[no_mangle]` | FFI 커맨드 |
+//! | spawn | `tokio::spawn`, `std::thread::spawn` 등의 인자 안 호출 | `spawn` 엣지 |
+//! | 채널 | `Sender::send(T…)`와 `Receiver<T>`를 `recv`하는 함수 | `chan` 엣지 (inferred) |
+//! | HTTP 클라이언트 | reqwest 요청과 같은 함수 안의 URL 문자열 | 라우트 핸들러로 `net` 엣지 (inferred) |
+use crate::index::{Pos, Range};
+use crate::symbol::Symbol;
+use crate::{Ctx, Site};
+use atlas_model::schema::{Command, EdgeKind};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterReport {
+    pub routes: usize,
+    pub subcommands: usize,
+    pub exports: usize,
+    /// channel sends whose message type could not be read from the argument
+    pub unknown_messages: usize,
+    /// HTTP requests whose URL matched no route
+    pub unmatched_requests: Vec<String>,
+    /// routes and subcommands handled by inline code (a closure) rather than a function
+    pub inline_handlers: Vec<String>,
+}
+
+pub(crate) struct Found {
+    /// reference positions that register a function rather than call it
+    pub skip: HashSet<(usize, Pos)>,
+    /// per document: argument ranges of spawn calls
+    pub spawn: Vec<Vec<Range>>,
+    /// edges the adapters add: (from, site)
+    pub extra: Vec<(usize, Site)>,
+    pub commands: Vec<Command>,
+    pub report: AdapterReport,
+}
+
+const VERBS: [&str; 8] = [
+    "get", "post", "put", "delete", "patch", "head", "options", "any",
+];
+const SPAWN_CRATES: [&str; 6] = ["tokio", "std", "async-std", "smol", "rayon", "actix-rt"];
+const SPAWN_NAMES: [&str; 3] = ["spawn", "spawn_blocking", "spawn_local"];
+const CHAN_CRATES: [&str; 8] = [
+    "tokio",
+    "std",
+    "crossbeam-channel",
+    "flume",
+    "async-channel",
+    "kanal",
+    "futures-channel",
+    "async-broadcast",
+];
+const CHAN_PATHS: [&str; 7] = [
+    "mpsc",
+    "broadcast",
+    "watch",
+    "oneshot",
+    "channel",
+    "flume",
+    "kanal",
+];
+const SEND_NAMES: [&str; 5] = [
+    "send",
+    "try_send",
+    "blocking_send",
+    "send_async",
+    "send_timeout",
+];
+const RECV_NAMES: [&str; 5] = [
+    "recv",
+    "try_recv",
+    "blocking_recv",
+    "recv_async",
+    "recv_timeout",
+];
+const CLIENT_CRATES: [&str; 4] = ["reqwest", "ureq", "surf", "isahc"];
+
+struct Route {
+    doc: usize,
+    verb: String,
+    path: String,
+    /// where the handler is named; nesting and layers are judged from here
+    at: Pos,
+    handler: usize,
+    reg: Pos,
+}
+
+struct Wrap {
+    doc: usize,
+    /// `nest`: the prefix; `merge`: ""
+    prefix: String,
+    /// the nested router expression
+    arg: Range,
+}
+
+struct Layer {
+    doc: usize,
+    /// the router expression the layer wraps
+    receiver: Range,
+    middleware: Vec<usize>,
+}
+
+fn is_channel(raw: &str, sym: &Symbol) -> bool {
+    CHAN_CRATES.contains(&sym.package.as_str()) && CHAN_PATHS.iter().any(|p| raw.contains(p))
+}
+
+/// The path part of a URL as written in code: `{server}/v1/items` → `/v1/items`.
+fn url_path(s: &str) -> Option<String> {
+    let rest = if let Some(i) = s.find("://") {
+        let after = &s[i + 3..];
+        &after[after.find('/')?..]
+    } else if s.starts_with('{') {
+        let close = s.find('}')?;
+        let after = &s[close + 1..];
+        if !after.starts_with('/') {
+            return None;
+        }
+        after
+    } else if s.starts_with('/') {
+        s
+    } else {
+        return None;
+    };
+    let end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let p = &rest[..end];
+    (p.len() > 1 && !p.contains(char::is_whitespace)).then(|| p.to_string())
+}
+
+fn route_matches(route: &str, url: &str) -> bool {
+    let r: Vec<&str> = route.trim_end_matches('/').split('/').collect();
+    let u: Vec<&str> = url.trim_end_matches('/').split('/').collect();
+    r.len() == u.len()
+        && r.iter()
+            .zip(&u)
+            .all(|(a, b)| a == b || a.starts_with(['{', ':', '*']) || b.starts_with('{'))
+}
+
+fn join_path(prefix: &str, path: &str) -> String {
+    if prefix.is_empty() {
+        return path.to_string();
+    }
+    if path == "/" || path.is_empty() {
+        return prefix.to_string();
+    }
+    format!("{}{}", prefix.trim_end_matches('/'), path)
+}
+
+/// The binary a source file belongs to.
+fn bin_of(ctx: &Ctx, file: &str) -> String {
+    let Some(p) = ctx.ws.package_of(file) else {
+        return "?".into();
+    };
+    let bins: Vec<_> = p
+        .targets
+        .iter()
+        .filter(|t| t.kind.iter().any(|k| k == "bin"))
+        .collect();
+    bins.iter()
+        .find(|t| t.src_path == file)
+        .or(bins.first().filter(|_| bins.len() == 1))
+        .map_or_else(|| p.name.clone(), |t| t.name.clone())
+}
+
+pub(crate) fn find(ctx: &Ctx) -> Found {
+    let docs = ctx.ix.documents.len();
+    let mut f = Found {
+        skip: HashSet::new(),
+        spawn: vec![Vec::new(); docs],
+        extra: Vec::new(),
+        commands: Vec::new(),
+        report: AdapterReport::default(),
+    };
+    let mut routes: Vec<Route> = Vec::new();
+    let mut wraps: Vec<Wrap> = Vec::new();
+    let mut layers: Vec<Layer> = Vec::new();
+    let mut sends: Vec<(usize, usize, Pos, String)> = Vec::new();
+    let mut receivers: Vec<usize> = Vec::new();
+    let mut requests: Vec<(usize, usize, Pos, String)> = Vec::new();
+
+    for doc in 0..docs {
+        let Some(syn) = &ctx.syntax[doc] else {
+            continue;
+        };
+        let string_in = |r: Range| {
+            syn.strings
+                .iter()
+                .find(|(at, _)| r.contains(*at))
+                .map(|(_, s)| s.clone())
+        };
+        for c in &syn.calls {
+            let Some(raw) = ctx.symbol_at(doc, c.at) else {
+                continue;
+            };
+            let Some(sym) = Symbol::parse(raw) else {
+                continue;
+            };
+            let name = sym.method().unwrap_or_default();
+            let pkg = sym.package.as_str();
+            if pkg == "axum" {
+                match (name, c.args.as_slice()) {
+                    ("route", [path, router]) => {
+                        let Some(path) = string_in(*path) else {
+                            continue;
+                        };
+                        for m in syn.calls.iter().filter(|m| router.contains(m.at)) {
+                            let Some(mraw) = ctx.symbol_at(doc, m.at) else {
+                                continue;
+                            };
+                            let verb = m.name.as_str();
+                            if !mraw.contains("method_routing") || !VERBS.contains(&verb) {
+                                continue;
+                            }
+                            let Some(arg) = m.args.first() else { continue };
+                            match ctx.functions_in(doc, *arg).first() {
+                                Some(&(at, handler)) => {
+                                    f.skip.insert((doc, at));
+                                    routes.push(Route {
+                                        doc,
+                                        verb: verb.to_uppercase(),
+                                        path: path.clone(),
+                                        at,
+                                        handler,
+                                        reg: c.at,
+                                    });
+                                }
+                                None => f.report.inline_handlers.push(format!(
+                                    "{} {} {}",
+                                    verb.to_uppercase(),
+                                    path,
+                                    ctx.ix.documents[doc].path
+                                )),
+                            }
+                        }
+                    }
+                    ("nest", [path, router]) => {
+                        if let Some(prefix) = string_in(*path) {
+                            wraps.push(Wrap {
+                                doc,
+                                prefix,
+                                arg: *router,
+                            });
+                        }
+                    }
+                    ("merge", [router]) => wraps.push(Wrap {
+                        doc,
+                        prefix: String::new(),
+                        arg: *router,
+                    }),
+                    ("layer" | "route_layer", [arg]) => {
+                        let middleware: Vec<usize> = ctx
+                            .functions_in(doc, *arg)
+                            .into_iter()
+                            .map(|(at, i)| {
+                                f.skip.insert((doc, at));
+                                i
+                            })
+                            .collect();
+                        if !middleware.is_empty() {
+                            layers.push(Layer {
+                                doc,
+                                receiver: Range {
+                                    start: c.range.start,
+                                    end: c.at,
+                                },
+                                middleware,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if SPAWN_CRATES.contains(&pkg)
+                && SPAWN_NAMES.contains(&name)
+                && !raw.contains("process/")
+            {
+                f.spawn[doc].extend(c.args.iter().copied());
+                continue;
+            }
+            if is_channel(raw, &sym) && SEND_NAMES.contains(&name) {
+                if let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
+                    match &c.arg_type {
+                        Some(t) => sends.push((doc, from, c.at, t.clone())),
+                        None => f.report.unknown_messages += 1,
+                    }
+                }
+                continue;
+            }
+            if is_channel(raw, &sym) && RECV_NAMES.contains(&name) {
+                if let Some(g) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
+                    receivers.push(g);
+                }
+                continue;
+            }
+            if CLIENT_CRATES.contains(&pkg)
+                && VERBS[..6].contains(&name)
+                && let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i))
+            {
+                requests.push((doc, from, c.at, name.to_uppercase()));
+            }
+        }
+    }
+
+    // routes: prefixes and middleware from the nests and layers around them, through the functions
+    // that build nested routers
+    let chain = |doc: usize, at: Pos| -> Vec<(usize, Pos)> {
+        let mut out = vec![(doc, at)];
+        let (mut d, mut p) = (doc, at);
+        for _ in 0..8 {
+            let Some(func) = ctx.enclosing(d, p) else {
+                break;
+            };
+            let parent = wraps.iter().find_map(|w| {
+                ctx.functions_in(w.doc, w.arg)
+                    .into_iter()
+                    .find(|&(_, i)| i == func)
+                    .map(|(pos, _)| (w.doc, pos))
+            });
+            let Some((d2, p2)) = parent else { break };
+            if out.contains(&(d2, p2)) {
+                break;
+            }
+            out.push((d2, p2));
+            (d, p) = (d2, p2);
+        }
+        out
+    };
+    let mut route_list: Vec<(String, String, usize)> = Vec::new();
+    for r in &routes {
+        let ch = chain(r.doc, r.at);
+        let mut prefix = String::new();
+        for &(d, p) in ch.iter().rev() {
+            let mut ws: Vec<&Wrap> = wraps
+                .iter()
+                .filter(|w| w.doc == d && w.arg.contains(p))
+                .collect();
+            ws.sort_by_key(|w| w.arg.start);
+            for w in ws {
+                prefix = join_path(&prefix, &w.prefix);
+            }
+        }
+        let label = join_path(&prefix, &r.path);
+        let mut mws: Vec<usize> = Vec::new();
+        for &(d, p) in &ch {
+            for l in layers
+                .iter()
+                .filter(|l| l.doc == d && l.receiver.contains(p))
+            {
+                for &m in &l.middleware {
+                    if !mws.contains(&m) && m != r.handler {
+                        mws.push(m);
+                    }
+                }
+            }
+        }
+        for m in mws {
+            f.extra.push((
+                r.handler,
+                Site {
+                    to: m,
+                    kind: EdgeKind::Mw,
+                    cond: None,
+                    via: None,
+                    inferred: false,
+                },
+            ));
+        }
+        let file = &ctx.ix.documents[r.doc].path;
+        f.commands.push(Command {
+            id: format!("{} {label}", r.verb),
+            group: "HTTP API".into(),
+            verb: r.verb.clone(),
+            label: label.clone(),
+            root: ctx.ids[r.handler].clone(),
+            desc: ctx.summary(r.handler),
+            reg: Some(format!("{file}:{}", r.reg.line + 1)),
+        });
+        route_list.push((r.verb.clone(), label, r.handler));
+        f.report.routes += 1;
+    }
+
+    // clap: subcommand matches (builder) and Subcommand enum variants (derive)
+    let mut variants: HashMap<(String, String), Vec<&crate::syntax::Variant>> = HashMap::new();
+    let mut abouts: HashMap<(String, String), String> = HashMap::new();
+    for doc in 0..docs {
+        let Some(syn) = &ctx.syntax[doc] else {
+            continue;
+        };
+        let pkg = ctx
+            .ws
+            .package_of(&ctx.ix.documents[doc].path)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        for v in &syn.variants {
+            variants
+                .entry((pkg.clone(), v.enum_name.clone()))
+                .or_default()
+                .push(v);
+        }
+        for (n, a) in &syn.abouts {
+            abouts
+                .entry((pkg.clone(), n.clone()))
+                .or_insert_with(|| a.clone());
+        }
+    }
+    for doc in 0..docs {
+        let Some(syn) = &ctx.syntax[doc] else {
+            continue;
+        };
+        let file = &ctx.ix.documents[doc].path;
+        let pkg = ctx
+            .ws
+            .package_of(file)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        // (arm, name, desc) for arms that pick a subcommand
+        let named: Vec<(&crate::syntax::Arm, String, Option<String>)> = syn
+            .arms
+            .iter()
+            .filter_map(|a| {
+                if a.scrutinee.ends_with(".subcommand()")
+                    || a.scrutinee.ends_with(".subcommand_name()")
+                {
+                    let n = a.pat_str.clone()?;
+                    let desc = abouts.get(&(pkg.clone(), n.clone())).cloned();
+                    return Some((a, n, desc));
+                }
+                let [.., e, v] = a.pat_path.as_slice() else {
+                    return None;
+                };
+                let list = variants.get(&(pkg.clone(), e.clone()))?;
+                let var = list.iter().find(|x| &x.ident == v)?;
+                Some((a, var.name.clone(), var.doc.clone()))
+            })
+            .collect();
+        for (a, name, desc) in &named {
+            let parents: Vec<&str> = named
+                .iter()
+                .filter(|(o, _, _)| {
+                    o.body.contains(a.range.start) && o.range.start != a.range.start
+                })
+                .map(|(_, n, _)| n.as_str())
+                .collect();
+            let bin = bin_of(ctx, file);
+            let mut words = vec![bin.clone()];
+            words.extend(parents.iter().map(|s| s.to_string()));
+            words.push(name.clone());
+            let label = words.join(" ");
+            // the arm that holds further subcommands is not a command of its own
+            if named
+                .iter()
+                .any(|(o, _, _)| a.body.contains(o.range.start) && o.range.start != a.range.start)
+            {
+                continue;
+            }
+            let first = if a.inline {
+                None
+            } else {
+                ctx.functions_in(doc, a.body).first().copied()
+            };
+            let Some((_, root)) = first else {
+                f.report.inline_handlers.push(format!("{label} {file}"));
+                continue;
+            };
+            f.commands.push(Command {
+                id: label.clone(),
+                group: "CLI".into(),
+                verb: "CLI".into(),
+                label,
+                root: ctx.ids[root].clone(),
+                desc: desc.clone().or_else(|| ctx.summary(root)),
+                reg: Some(format!("{file}:{}", a.range.start.line + 1)),
+            });
+            f.report.subcommands += 1;
+        }
+    }
+
+    // exports
+    for doc in 0..docs {
+        let Some(syn) = &ctx.syntax[doc] else {
+            continue;
+        };
+        let file = &ctx.ix.documents[doc].path;
+        for e in &syn.exports {
+            let Some(i) = ctx.def_at(doc, e.at) else {
+                continue;
+            };
+            f.commands.push(Command {
+                id: format!("{} {}", e.verb, e.label),
+                group: "FFI".into(),
+                verb: e.verb.into(),
+                label: e.label.clone(),
+                root: ctx.ids[i].clone(),
+                desc: ctx.summary(i),
+                reg: Some(format!("{file}:{}", e.at.line + 1)),
+            });
+            f.report.exports += 1;
+        }
+    }
+
+    // channels: a send of T reaches the functions that receive a channel of T
+    let re = regex::Regex::new(r"(?:Receiver|Sender|channel)\s*(?:::)?<\s*(?:[\w]+::)*(\w+)")
+        .expect("pattern");
+    let mut by_type: HashMap<String, Vec<usize>> = HashMap::new();
+    receivers.sort_unstable();
+    receivers.dedup();
+    for g in receivers {
+        let types: HashSet<String> = re
+            .captures_iter(ctx.code(g))
+            .map(|c| c[1].to_string())
+            .collect();
+        for t in types {
+            by_type.entry(t).or_default().push(g);
+        }
+    }
+    for (doc, from, at, t) in sends {
+        for &g in by_type.get(&t).into_iter().flatten() {
+            if g != from {
+                let cond = ctx.cond_at(doc, at, from);
+                f.extra.push((
+                    from,
+                    Site {
+                        to: g,
+                        kind: EdgeKind::Chan,
+                        cond,
+                        via: Some(format!("{t} 채널 ⇢")),
+                        inferred: true,
+                    },
+                ));
+            }
+        }
+    }
+
+    // HTTP clients: URL strings in the requesting function matched against the routes
+    for (doc, from, at, verb) in requests {
+        let r = ctx.range(from);
+        let urls: Vec<String> = ctx.syntax[doc]
+            .as_ref()
+            .map(|s| {
+                s.strings
+                    .iter()
+                    .filter(|(p, _)| r.contains(*p))
+                    .filter_map(|(_, s)| url_path(s))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let hits: Vec<&(String, String, usize)> = route_list
+            .iter()
+            .filter(|(v, label, _)| {
+                (v == &verb || v == "ANY") && urls.iter().any(|u| route_matches(label, u))
+            })
+            .collect();
+        if hits.is_empty() {
+            f.report.unmatched_requests.push(format!(
+                "{verb} {} ({}:{})",
+                urls.join(" "),
+                ctx.ix.documents[doc].path,
+                at.line + 1
+            ));
+        }
+        for (v, label, handler) in hits {
+            let cond = ctx.cond_at(doc, at, from);
+            f.extra.push((
+                from,
+                Site {
+                    to: *handler,
+                    kind: EdgeKind::Net,
+                    cond,
+                    via: Some(format!("{v} {label} ⇢")),
+                    inferred: true,
+                },
+            ));
+        }
+    }
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_and_routes() {
+        assert_eq!(url_path("{server}/v1/items").as_deref(), Some("/v1/items"));
+        assert_eq!(
+            url_path("http://127.0.0.1:3000/v1/items/{id}?x=1").as_deref(),
+            Some("/v1/items/{id}")
+        );
+        assert_eq!(url_path("items/x"), None);
+        assert!(route_matches("/v1/items/{id}", "/v1/items/{id}"));
+        assert!(route_matches("/v1/items/:id", "/v1/items/42"));
+        assert!(!route_matches("/v1/items", "/v1/items/{id}"));
+        assert_eq!(join_path("/v1", "/items"), "/v1/items");
+        assert_eq!(join_path("/v1", "/"), "/v1");
+    }
+}

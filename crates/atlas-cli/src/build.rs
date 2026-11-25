@@ -32,10 +32,18 @@ fn index_with_rust_analyzer(dir: &Path, ra: &str) -> anyhow::Result<Vec<u8>> {
         .arg(&out_file)
         .current_dir(dir)
         .stdout(std::process::Stdio::null())
-        .status()
+        .output()
         .with_context(|| format!("{ra} 실행 실패. {hint}"))?;
-    if !status.success() {
-        bail!("{ra} scip 실패 ({status}). {hint}");
+    if !status.status.success() {
+        // rust-analyzer logs a lot; the end says what went wrong
+        let log = String::from_utf8_lossy(&status.stderr);
+        let tail: Vec<&str> = log.lines().rev().take(20).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        bail!(
+            "{ra} scip 실패 ({}). {hint}\n{}",
+            status.status,
+            tail.join("\n")
+        );
     }
     let bytes =
         std::fs::read(&out_file).with_context(|| format!("{} 읽기 실패", out_file.display()))?;

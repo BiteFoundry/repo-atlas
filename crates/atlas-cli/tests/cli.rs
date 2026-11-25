@@ -320,7 +320,7 @@ fn build_writes_the_fixed_case() {
     let o = run(&args);
     assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
     assert!(
-        text(&o.stdout).contains("함수 27, 엣지 call 27, dyn 6"),
+        text(&o.stdout).contains("함수 27, 엣지 spawn 1, call 21, dyn 6, mw 3, chan 1, net 3"),
         "{}",
         text(&o.stdout)
     );

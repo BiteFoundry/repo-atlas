@@ -109,11 +109,14 @@ dependencies = [
  "atlas-model",
  "indexmap",
  "pretty_assertions",
+ "proc-macro2",
  "protobuf",
+ "quote",
  "regex",
  "scip",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "thiserror 2.0.21",
 ]
 

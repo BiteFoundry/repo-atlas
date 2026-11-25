@@ -318,7 +318,7 @@
    {
     "from": "shop_api::main",
     "to": "shop_api::audit_loop",
-    "kind": "call"
+    "kind": "spawn"
    },
    {
     "from": "shop_api::main",
@@ -327,32 +327,7 @@
    },
    {
     "from": "shop_api::router",
-    "to": "shop_api::health",
-    "kind": "call"
-   },
-   {
-    "from": "shop_api::router",
     "to": "shop_api::items_router",
-    "kind": "call"
-   },
-   {
-    "from": "shop_api::items_router",
-    "to": "shop_api::list_items",
-    "kind": "call"
-   },
-   {
-    "from": "shop_api::items_router",
-    "to": "shop_api::add_item",
-    "kind": "call"
-   },
-   {
-    "from": "shop_api::items_router",
-    "to": "shop_api::get_item",
-    "kind": "call"
-   },
-   {
-    "from": "shop_api::items_router",
-    "to": "shop_api::require_key",
     "kind": "call"
    },
    {
@@ -368,6 +343,11 @@
     "conf": "inferred"
    },
    {
+    "from": "shop_api::list_items",
+    "to": "shop_api::require_key",
+    "kind": "mw"
+   },
+   {
     "from": "shop_api::get_item",
     "to": "shop_core::<MemStore as Store>::get",
     "kind": "dyn",
@@ -380,6 +360,11 @@
     "conf": "inferred"
    },
    {
+    "from": "shop_api::get_item",
+    "to": "shop_api::require_key",
+    "kind": "mw"
+   },
+   {
     "from": "shop_api::add_item",
     "to": "shop_core::validate",
     "kind": "call"
@@ -387,7 +372,8 @@
    {
     "from": "shop_api::add_item",
     "to": "shop_api::notify_big_item",
-    "kind": "call"
+    "kind": "call",
+    "cond": "[item.cents > 1_000_000]"
    },
    {
     "from": "shop_api::add_item",
@@ -399,6 +385,18 @@
     "from": "shop_api::add_item",
     "to": "shop_core::<FileStore as Store>::put",
     "kind": "dyn",
+    "conf": "inferred"
+   },
+   {
+    "from": "shop_api::add_item",
+    "to": "shop_api::require_key",
+    "kind": "mw"
+   },
+   {
+    "from": "shop_api::notify_big_item",
+    "to": "shop_api::audit_loop",
+    "kind": "chan",
+    "via": "AuditEvent 채널 ⇢",
     "conf": "inferred"
    },
    {
@@ -414,17 +412,20 @@
    {
     "from": "shop_cli::main",
     "to": "shop_cli::list",
-    "kind": "call"
+    "kind": "call",
+    "cond": "[cli.command = Command::List]"
    },
    {
     "from": "shop_cli::main",
     "to": "shop_cli::add",
-    "kind": "call"
+    "kind": "call",
+    "cond": "[cli.command = Command::Add { id, name, cents }]"
    },
    {
     "from": "shop_cli::main",
     "to": "shop_cli::price",
-    "kind": "call"
+    "kind": "call",
+    "cond": "[cli.command = Command::Price { id, rate }]"
    },
    {
     "from": "shop_cli::list",
@@ -432,14 +433,35 @@
     "kind": "call"
    },
    {
+    "from": "shop_cli::fetch_items",
+    "to": "shop_api::list_items",
+    "kind": "net",
+    "via": "GET /v1/items ⇢",
+    "conf": "inferred"
+   },
+   {
     "from": "shop_cli::add",
     "to": "shop_core::validate",
     "kind": "call"
    },
    {
+    "from": "shop_cli::add",
+    "to": "shop_api::add_item",
+    "kind": "net",
+    "via": "POST /v1/items ⇢",
+    "conf": "inferred"
+   },
+   {
     "from": "shop_cli::price",
     "to": "shop_core::price_with_tax",
     "kind": "call"
+   },
+   {
+    "from": "shop_cli::price",
+    "to": "shop_api::get_item",
+    "kind": "net",
+    "via": "GET /v1/items/{id} ⇢",
+    "conf": "inferred"
    },
    {
     "from": "shop_core::<MemStore as Store>::get",
@@ -484,10 +506,74 @@
    {
     "from": "shop_core::validate",
     "to": "shop_core::log::event",
-    "kind": "call"
+    "kind": "call",
+    "cond": "[item.name.trim().is_empty()]"
    }
   ],
   "commands": [
+   {
+    "id": "GET /health",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/health",
+    "root": "shop_api::health",
+    "desc": "Liveness check.",
+    "reg": "crates/shop-api/src/main.rs:38"
+   },
+   {
+    "id": "GET /v1/items",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/v1/items",
+    "root": "shop_api::list_items",
+    "desc": "Every item.",
+    "reg": "crates/shop-api/src/main.rs:45"
+   },
+   {
+    "id": "POST /v1/items",
+    "group": "HTTP API",
+    "verb": "POST",
+    "label": "/v1/items",
+    "root": "shop_api::add_item",
+    "desc": "Stores a new item after checking it, and records it in the audit log.",
+    "reg": "crates/shop-api/src/main.rs:45"
+   },
+   {
+    "id": "GET /v1/items/{id}",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/v1/items/{id}",
+    "root": "shop_api::get_item",
+    "desc": "One item, or 404.",
+    "reg": "crates/shop-api/src/main.rs:46"
+   },
+   {
+    "id": "shop list",
+    "group": "CLI",
+    "verb": "CLI",
+    "label": "shop list",
+    "root": "shop_cli::list",
+    "desc": "Lists every item",
+    "reg": "crates/shop-cli/src/main.rs:27"
+   },
+   {
+    "id": "shop add",
+    "group": "CLI",
+    "verb": "CLI",
+    "label": "shop add",
+    "root": "shop_cli::add",
+    "desc": "Adds an item",
+    "reg": "crates/shop-cli/src/main.rs:28"
+   },
+   {
+    "id": "shop price",
+    "group": "CLI",
+    "verb": "CLI",
+    "label": "shop price",
+    "root": "shop_cli::price",
+    "desc": "Shows the price with tax",
+    "reg": "crates/shop-cli/src/main.rs:29"
+   },
    {
     "id": "bin:shop-api",
     "group": "실행 파일",

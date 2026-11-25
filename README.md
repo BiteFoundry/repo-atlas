@@ -74,7 +74,7 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 |---|---|
 | `crates/atlas-model` | 데이터 형식, 본문 해시, 커밋 재생, 검사 |
 | `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색. 정답 파일을 쓰는 example |
-| `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸, 커맨드를 만듦 |
+| `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, clap, wasm_bindgen)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
 | `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `pack` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
 | `viewer/template.html` | 화면의 HTML과 CSS. 저장소 데이터 없음 |

@@ -50,9 +50,40 @@
 - `id`: 심볼 경로. `mdbook_driver::mdbook::MDBook::build`, trait 구현은 `shop_core::<MemStore as Store>::get`. 실행 파일마다 있는 `main`처럼 같은 경로를 여러 파일이 정의하면 `@파일`을 붙임
 - `name`: `MDBook::build`, `validate`. 같은 이름이 여럿이면 앞에 모듈(`build::execute`, `serve::execute`), trait 구현이면 뒤에 trait(`LineRange::from (From<RangeFull>)`)
 
+### 5-1에서 남긴 것
+
+- 표준 trait을 거치는 호출(`Iterator::next`, `Display::fmt`)은 잇지 않음. 잇는 기준을 정하지 못했음
+
+## 5-2 진입점과 경계
+
+`crates/atlas-extract/src/syntax.rs`(syn 2.0.119로 호출 위치, 인자 범위, 조건식, match 분기, Subcommand enum, 내보낸 함수, 문자열을 읽음)와 `adapters.rs`. 어떤 프레임워크 호출인지는 호출 이름 위치의 SCIP 심볼로 판단한다. syn이 주는 위치는 글자 단위 열이라 SCIP처럼 UTF-8 바이트 열로 바꾼다.
+
+| 어댑터 | 찾는 것 | 결과 |
+|---|---|---|
+| axum | `route`, `nest`, `merge`, `layer`, `route_layer`. 중첩 라우터를 만드는 함수를 따라가 접두어와 미들웨어를 합침 | HTTP 커맨드(`GET /v1/items`), 핸들러 → 미들웨어 `mw` 엣지. 등록 코드의 참조는 호출로 세지 않음 |
+| clap 빌더 | `match ….subcommand() { Some(("build", m)) => … }`. 설명은 `Command::new("build").about(…)` | CLI 커맨드(`mdbook build`) |
+| clap derive | `#[derive(Subcommand)]` enum의 variant로 나뉘는 `match`. 이름은 kebab-case나 `#[command(name)]`, 설명은 variant 문서 주석 | CLI 커맨드(`shop add`) |
+| FFI | `#[wasm_bindgen]` 함수와 impl 블록의 pub 메서드(`js_name`, `constructor`), `#[no_mangle]` | FFI 커맨드(`JsSession.reachAll`) |
+| spawn | `tokio::spawn`, `spawn_blocking`, `std::thread::spawn` 등의 인자 안 호출. `process::Command::spawn`은 제외 | `spawn` 엣지 |
+| 채널 | tokio, std, crossbeam, flume 등의 `send(T…)`와 T 채널을 `recv`하는 함수 | `chan` 엣지, `via: "T 채널 ⇢"`, inferred |
+| HTTP 클라이언트 | reqwest(ureq, surf, isahc)의 get, post 등과 같은 함수 안의 URL 문자열 | 라우트 핸들러로 `net` 엣지, `via: "POST /v1/items ⇢"`, inferred |
+| 조건 | 호출을 감싼 가장 안쪽 `if` 가지나 `match` 분기 | `cond: "[item.cents > 1_000_000]"`, else 가지는 `[… 아님]`, match는 `[대상 = 패턴]`. 같은 함수 쌍의 호출 지점 중 하나라도 조건이 없으면 비움 |
+
+- 실행 파일 커맨드는 서브커맨드가 있어도 남김. 로거 초기화나 인자 정의처럼 시작할 때 도는 코드가 지도에서 빠지지 않게 하려는 것
+- 분기 본문에 코드를 직접 쓴 경우(문장 여러 개인 블록, 그 자리에서 부르는 클로저)는 핸들러 함수가 없어 커맨드를 만들지 않고 보고서 `adapters.inlineHandlers`에 남김
+- `pub async fn`인데 부르는 곳도 없고 커맨드 시작점도 아닌 함수는 보고서 `handlerCandidates`에 남김
+
+### 확인
+
+- 고정 사례: HTTP 커맨드 4, CLI 커맨드 3, 실행 파일 커맨드 2. `mw` 3(`/v1` 아래 핸들러 3개 → `require_key`, `/health`는 제외), `spawn` 1, `chan` 1(`AuditEvent 채널`), `net` 3(CLI의 요청 3개 → 라우트 핸들러), 조건이 붙은 호출 5. `router → health` 같은 등록 참조는 엣지에서 빠짐. 손으로 확인한 값을 `tests/mini.rs`에 적음
+- mdBook: CLI 서브커맨드 7개 중 6개를 커맨드로 만들고, 클로저로 처리하는 `completions`는 인라인으로 보고. `serve`의 웹소켓 라우트도 핸들러가 클로저라 인라인으로 보고. `serve::execute → serve` spawn 엣지, `serve::execute → websocket_connection` 채널 엣지(`tx.send(Message::text("reload"))`와 `rx.recv()`). 조건이 붙은 엣지 191개
+  - 조건 라벨 191개 모두 호출하는 쪽 본문에 그 조건식이 그대로 있음. 무작위 15개는 호출이 실제로 그 분기 안에 있었음
+  - 검사 오류 0, 경고 125
+- 이 저장소: FFI 커맨드 11(`atlas-wasm`의 `JsSession` 메서드와 `tokens`). CLI 서브커맨드 4개는 분기 안에 코드를 직접 써서 인라인으로 보고. 닿지 않는 함수가 67개에서 44개로 줄었음
+- 화면: 고정 사례와 mdBook을 패킹해 커맨드를 고르고 노드를 모두 누름. `POST /v1/items`의 촌수에서 `shop add`가 "2촌, 간접 · POST /v1/items"로 나옴. 콘솔 에러 0, 외부 요청 0
+
 ### 남은 것
 
-- 프레임워크 진입점(clap 서브커맨드, axum 라우트, wasm_bindgen), spawn, 채널, 네트워크 엣지, 조건식: 5-2
-- 라우트 등록 코드(`Router::route(..., get(health))`)는 지금 `router → health` 호출 엣지로 잡힘. 5-2에서 커맨드로 바꾸고 이 엣지는 뺌
-- 표준 trait을 거치는 호출(`Iterator::next`, `Display::fmt`)은 잇지 않음. 잇는 기준을 정하지 못했음
+- actix-web, tonic, 내부 트리거(주기 작업) 어댑터
+- 표준 trait을 거치는 호출
 - 커밋 히스토리와 `atlas.toml`: 5-3

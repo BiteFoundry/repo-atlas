@@ -6,15 +6,20 @@
 //!   workspace trait method becomes a `dyn` edge to each implementation (`conf: inferred`)
 //! - tests: `#[test]` functions; their entry is what they call, through test-only helpers
 //! - hub: functions called from many places
-//! - commands: each binary's `main` (framework adapters come in a later step)
+//! - commands and boundary edges: axum routes (and their middleware), clap subcommands (builder
+//!   and derive), `#[wasm_bindgen]` and `#[no_mangle]` exports, `spawn`, channels, HTTP clients
+//!   matched to routes (see [`adapters`]); each binary's `main` when nothing else covers it
+//! - cond: the `if` condition or `match` arm a call sits in, as written
 //!
 //! The same index and sources always give the same data.
 #![forbid(unsafe_code)]
 
+mod adapters;
 pub mod git;
 pub mod index;
 pub mod source;
 pub mod symbol;
+pub mod syntax;
 pub mod workspace;
 
 use atlas_model::schema::{
@@ -56,6 +61,11 @@ pub struct BuildReport {
     pub trait_declarations: usize,
     /// definitions skipped because their text could not be cut from the source
     pub unreadable: Vec<String>,
+    /// files syn could not parse (their conditions and adapters are missing)
+    pub unparsed: Vec<String>,
+    /// `pub async fn` that nothing calls and no command starts from
+    pub handler_candidates: Vec<String>,
+    pub adapters: adapters::AdapterReport,
 }
 
 /// Fewest call sites for a hub, and the share of called functions above it at most.
@@ -77,6 +87,8 @@ struct Def {
     symbol: String,
     sym: Symbol,
     doc: usize,
+    /// where the name is written
+    at: Pos,
     range: Range,
     item: source::Item,
     role: Role,
@@ -196,6 +208,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 symbol: def.symbol.clone(),
                 sym,
                 doc: di,
+                at: def.at,
                 range: def.range,
                 item,
                 role,
@@ -234,52 +247,48 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         }
     }
 
-    // 3. references → calls, by the innermost function around them
-    let mut per_doc: Vec<Vec<usize>> = vec![Vec::new(); ix.documents.len()];
-    for (i, d) in defs.iter().enumerate() {
-        per_doc[d.doc].push(i);
-    }
-    for v in &mut per_doc {
-        v.sort_by_key(|&i| (defs[i].range.start, std::cmp::Reverse(defs[i].range.end)));
-    }
-    let enclosing = |doc: usize, at: Pos| -> Option<usize> {
-        let v = &per_doc[doc];
-        let n = v.partition_point(|&i| defs[i].range.start <= at);
-        v[..n]
-            .iter()
-            .rev()
-            .copied()
-            .find(|&i| defs[i].range.contains(at))
-    };
-    let resolve = |symbol: &str, doc: usize| -> Option<usize> {
-        let c = by_symbol.get(symbol)?;
-        if c.len() == 1 {
-            return Some(c[0]);
+    // 3. syntax, adapters, then references → calls by the innermost function around them
+    let mut syntax = Vec::with_capacity(ix.documents.len());
+    for (di, t) in texts.iter().enumerate() {
+        let s = t.as_deref().and_then(syntax::parse);
+        if t.is_some() && s.is_none() {
+            report.unparsed.push(ix.documents[di].path.clone());
         }
-        let here = &ix.documents[doc].path;
-        c.iter().copied().max_by_key(|&i| {
-            (
-                defs[i].doc == doc,
-                shared_dirs(&ix.documents[defs[i].doc].path, here),
-                std::cmp::Reverse(i),
-            )
-        })
-    };
-    // per function: (target, kind) in source order
-    let mut out: Vec<Vec<(usize, EdgeKind)>> = vec![Vec::new(); defs.len()];
+        syntax.push(s);
+    }
+    let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax);
+    let found = adapters::find(&ctx);
+
+    let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
     let mut sites: Vec<u64> = vec![0; defs.len()];
     for (di, d) in ix.documents.iter().enumerate() {
         if skip_doc[di] {
             continue;
         }
         for r in &d.refs {
-            let Some(from) = enclosing(di, r.at) else {
+            let Some(from) = ctx.enclosing(di, r.at) else {
                 continue;
             };
-            if let Some(to) = resolve(&r.symbol, di) {
+            if found.skip.contains(&(di, r.at)) {
+                continue;
+            }
+            let cond = ctx.cond_at(di, r.at, from);
+            if let Some(to) = ctx.resolve(&r.symbol, di) {
                 if to != from && defs[to].role != Role::Test {
-                    out[from].push((to, EdgeKind::Call));
-                    if defs[from].role == Role::Graph {
+                    let spawned = found.spawn[di].iter().any(|s| s.contains(r.at));
+                    let kind = if spawned {
+                        EdgeKind::Spawn
+                    } else {
+                        EdgeKind::Call
+                    };
+                    out[from].push(Site {
+                        to,
+                        kind,
+                        cond: cond.clone(),
+                        via: None,
+                        inferred: false,
+                    });
+                    if defs[from].role == Role::Graph && kind == EdgeKind::Call {
                         sites[to] += 1;
                     }
                 }
@@ -295,12 +304,22 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             {
                 for &to in list {
                     if to != from {
-                        out[from].push((to, EdgeKind::Dyn));
+                        out[from].push(Site {
+                            to,
+                            kind: EdgeKind::Dyn,
+                            cond: cond.clone(),
+                            via: None,
+                            inferred: true,
+                        });
                     }
                 }
             }
         }
     }
+    for (from, site) in found.extra {
+        out[from].push(site);
+    }
+    report.adapters = found.report;
 
     // 4. records
     let graph: Vec<usize> = (0..defs.len())
@@ -373,22 +392,36 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         });
     }
 
+    // one edge per (from, to): the first site's kind; a condition only when every site has one
     let mut edges = Vec::new();
+    let mut incoming = vec![0usize; defs.len()];
     for &i in &graph {
-        let mut seen = HashSet::new();
-        for &(to, kind) in &out[i] {
-            if defs[to].role != Role::Graph || !seen.insert(to) {
+        let mut order: Vec<usize> = Vec::new();
+        let mut first: HashMap<usize, (&Site, bool)> = HashMap::new();
+        for s in &out[i] {
+            if defs[s.to].role != Role::Graph {
                 continue;
             }
-            let conf = (kind == EdgeKind::Dyn).then_some(Confidence::Inferred);
-            report.inferred_edges += usize::from(conf.is_some());
-            *report.edges.entry(kind.as_str().to_string()).or_default() += 1;
+            match first.get_mut(&s.to) {
+                Some((_, all_cond)) => *all_cond &= s.cond.is_some(),
+                None => {
+                    order.push(s.to);
+                    first.insert(s.to, (s, s.cond.is_some()));
+                }
+            }
+        }
+        for to in order {
+            let (s, all_cond) = first[&to];
+            let conf = s.inferred.then_some(Confidence::Inferred);
+            report.inferred_edges += usize::from(s.inferred);
+            *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
+            incoming[to] += 1;
             edges.push(Edge {
                 from: ids[i].clone(),
                 to: ids[to].clone(),
-                kind,
-                cond: None,
-                via: None,
+                kind: s.kind,
+                cond: if all_cond { s.cond.clone() } else { None },
+                via: s.via.clone(),
                 conf,
             });
         }
@@ -402,7 +435,8 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         // what the test reaches through test-only helpers
         let (mut entry, mut seen, mut stack) = (Vec::new(), HashSet::from([i]), vec![i]);
         while let Some(f) = stack.pop() {
-            for &(to, _) in &out[f] {
+            for s in &out[f] {
+                let to = s.to;
                 if !seen.insert(to) {
                     continue;
                 }
@@ -423,7 +457,25 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         });
     }
 
-    let commands = bin_commands(ws, &functions);
+    let mut commands = found.commands;
+    commands.extend(bin_commands(ws, &functions));
+    let mut seen_cmd = HashSet::new();
+    commands.retain(|c| seen_cmd.insert(c.id.clone()));
+    let roots: HashSet<&str> = commands.iter().map(|c| c.root.as_str()).collect();
+    for (k, &i) in graph.iter().enumerate() {
+        let signature = defs[i]
+            .item
+            .code
+            .lines()
+            .find(|l| !l.trim_start().starts_with("#["))
+            .unwrap_or("")
+            .trim_start();
+        let async_pub =
+            signature.starts_with("pub async fn") || signature.starts_with("pub(crate) async fn");
+        if async_pub && incoming[i] == 0 && !roots.contains(ids[i].as_str()) {
+            report.handler_candidates.push(functions[k].id.clone());
+        }
+    }
 
     let used: HashSet<&str> = functions.iter().map(|f| f.krate.as_str()).collect();
     let crates = ws
@@ -456,6 +508,154 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         ui: None,
     };
     (atlas, report)
+}
+
+/// One place a function reaches another.
+#[derive(Debug, Clone)]
+pub(crate) struct Site {
+    pub to: usize,
+    pub kind: EdgeKind,
+    pub cond: Option<String>,
+    pub via: Option<String>,
+    pub inferred: bool,
+}
+
+/// What the adapters look things up in.
+pub(crate) struct Ctx<'a> {
+    pub ix: &'a Index,
+    pub ws: &'a Workspace,
+    defs: &'a [Def],
+    pub ids: &'a [String],
+    by_symbol: &'a HashMap<&'a str, Vec<usize>>,
+    pub syntax: Vec<Option<syntax::Syntax>>,
+    /// per document: functions sorted by start
+    per_doc: Vec<Vec<usize>>,
+    /// per document: reference position → symbol
+    refs_at: Vec<HashMap<Pos, &'a str>>,
+    /// (document, name position) → function
+    def_at: HashMap<(usize, Pos), usize>,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(
+        ix: &'a Index,
+        ws: &'a Workspace,
+        defs: &'a [Def],
+        ids: &'a [String],
+        by_symbol: &'a HashMap<&'a str, Vec<usize>>,
+        syntax: Vec<Option<syntax::Syntax>>,
+    ) -> Self {
+        let mut per_doc: Vec<Vec<usize>> = vec![Vec::new(); ix.documents.len()];
+        let mut def_at = HashMap::new();
+        for (i, d) in defs.iter().enumerate() {
+            per_doc[d.doc].push(i);
+            def_at.insert((d.doc, d.at), i);
+        }
+        for v in &mut per_doc {
+            v.sort_by_key(|&i| (defs[i].range.start, std::cmp::Reverse(defs[i].range.end)));
+        }
+        let refs_at = ix
+            .documents
+            .iter()
+            .map(|d| d.refs.iter().map(|r| (r.at, r.symbol.as_str())).collect())
+            .collect();
+        Self {
+            ix,
+            ws,
+            defs,
+            ids,
+            by_symbol,
+            syntax,
+            per_doc,
+            refs_at,
+            def_at,
+        }
+    }
+
+    /// The innermost function whose item holds `at`.
+    pub fn enclosing(&self, doc: usize, at: Pos) -> Option<usize> {
+        let v = &self.per_doc[doc];
+        let n = v.partition_point(|&i| self.defs[i].range.start <= at);
+        v[..n]
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| self.defs[i].range.contains(at))
+    }
+
+    /// The function a symbol names; with several (one per binary), the one nearest `doc`.
+    pub fn resolve(&self, symbol: &str, doc: usize) -> Option<usize> {
+        let c = self.by_symbol.get(symbol)?;
+        if c.len() == 1 {
+            return Some(c[0]);
+        }
+        let here = &self.ix.documents[doc].path;
+        c.iter().copied().max_by_key(|&i| {
+            (
+                self.defs[i].doc == doc,
+                shared_dirs(&self.ix.documents[self.defs[i].doc].path, here),
+                std::cmp::Reverse(i),
+            )
+        })
+    }
+
+    pub fn is_graph(&self, i: usize) -> bool {
+        self.defs[i].role == Role::Graph
+    }
+
+    pub fn symbol_at(&self, doc: usize, at: Pos) -> Option<&'a str> {
+        self.refs_at[doc].get(&at).copied()
+    }
+
+    pub fn def_at(&self, doc: usize, at: Pos) -> Option<usize> {
+        self.def_at
+            .get(&(doc, at))
+            .copied()
+            .filter(|&i| self.is_graph(i))
+    }
+
+    /// Graph functions referenced inside `range`, with where, in source order.
+    pub fn functions_in(&self, doc: usize, range: Range) -> Vec<(Pos, usize)> {
+        let refs = &self.ix.documents[doc].refs;
+        let start = refs.partition_point(|r| r.at < range.start);
+        refs[start..]
+            .iter()
+            .take_while(|r| range.contains(r.at))
+            .filter_map(|r| {
+                self.resolve(&r.symbol, doc)
+                    .filter(|&i| self.is_graph(i))
+                    .map(|i| (r.at, i))
+            })
+            .collect()
+    }
+
+    pub fn code(&self, i: usize) -> &str {
+        &self.defs[i].item.code
+    }
+
+    pub fn range(&self, i: usize) -> Range {
+        self.defs[i].range
+    }
+
+    pub fn summary(&self, i: usize) -> Option<String> {
+        self.ix
+            .symbols
+            .get(&self.defs[i].symbol)
+            .and_then(|s| s.doc.as_deref())
+            .and_then(source::first_sentence)
+    }
+
+    /// The condition label of the innermost `if` branch or `match` arm around `at` inside `func`.
+    pub fn cond_at(&self, doc: usize, at: Pos, func: usize) -> Option<String> {
+        let f = self.defs[func].range;
+        self.syntax[doc]
+            .as_ref()?
+            .conds
+            .iter()
+            .filter(|c| c.range.contains(at) && f.start <= c.range.start && c.range.end <= f.end)
+            .max_by_key(|c| c.range.start)
+            .map(|c| c.label.clone())
+    }
 }
 
 /// The data as the CLI writes it: one-space indentation and a final newline, the same text as

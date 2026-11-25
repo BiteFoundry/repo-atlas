@@ -27,10 +27,11 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 ### 2.1 추출
 
 - `rust-analyzer scip <저장소>`로 SCIP 인덱스 생성. 타입 추론과 매크로 전개를 거친 정의와 참조가 들어 있음
-- tree-sitter-rust로 함수 본문 범위를 구한 뒤, 참조 위치가 어느 함수 본문 안에 있는지로 호출자(caller)를 정함
-- trait 메서드 호출은 trait 선언으로 풀림. SCIP의 구현 관계(is_implementation)로 구현체마다 dyn 엣지를 추가하고 `conf: "inferred"` 표시
+- 함수 범위는 SCIP 정의의 `enclosing_range`. 참조 위치가 어느 함수 범위 안에 있는지로 호출자(caller)를 정함(가장 안쪽 함수)
+- trait 메서드 호출은 trait 선언으로 풀림. rust-analyzer SCIP에는 구현 관계가 없어서, 구현 메서드 심볼(`impl#[타입][Trait]메서드().`)을 trait 이름과 메서드 이름으로 맞춰 구현체마다 dyn 엣지를 추가하고 `conf: "inferred"` 표시
 - build.rs가 만든 코드(prost, tonic 생성 코드)는 `cargo check`로 OUT_DIR을 먼저 채워야 인덱스에 들어감
-- 조건 라벨: 호출이 if, match arm, `if let` 안에 있으면 tree-sitter로 조건식 원문을 잘라 두고 4단계에서 사람 말로 바꿈
+- 조건 라벨: 호출이 if, match arm, `if let` 안에 있으면 syn으로 조건식 원문을 잘라 `cond`에 넣음(`[item.cents > 1_000_000]`). 4단계에서 사람 말로 바꿈
+- `repo-atlas build`가 1~3단계를 맡음(`crates/atlas-extract`). 구문 분석은 tree-sitter 대신 syn을 씀: 대상 저장소가 빌드되는 상태가 전제라 오류 허용 파서가 필요 없고, C 빌드가 없음
 
 ### 2.2 진입점 탐지
 
@@ -46,12 +47,15 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 
 - 어댑터가 못 찾은 핸들러 후보(pub async fn인데 호출자가 없는 함수)를 목록으로 뽑아 사람이 확인
 - 커맨드마다 등록 위치(파일:줄)를 남김
+- `repo-atlas build`가 지금 하는 것: axum(`route`, `nest`, `merge`, `layer`, `route_layer`), clap 빌더(`match m.subcommand() { Some(("build", m)) => … }`)와 derive, `#[wasm_bindgen]`, `#[no_mangle]`, 실행 파일 `main`. 아직 없는 것: actix-web, tonic, 내부 트리거
+- 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(문장 여러 개인 블록, 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 남김. 함수로 빼면 잡힘
 
 ### 2.3 경계 연결
 
 - 채널: `Sender<T>::send`를 부르는 함수와 같은 T의 `Receiver<T>::recv` 루프를 가진 함수를 chan 엣지로 연결
 - spawn: `tokio::spawn(f(...))`의 대상 async fn으로 spawn 엣지
 - 네트워크: 같은 저장소 안의 클라이언트 코드(reqwest URL 패턴, tonic 생성 클라이언트 메서드)를 서버 라우트나 서비스 메서드와 맞춰 net 엣지
+- `repo-atlas build`에서는 어떤 호출인지를 호출 이름 위치의 SCIP 심볼로 판단함(`tokio … task/spawn/spawn().`, `tokio … sync/mpsc/…[Sender<T>]send().`, `reqwest … blocking/get().`). 채널의 T는 `send` 인자의 타입 이름(`AuditEvent { … }`, `Message::text(…)`)과 받는 함수의 `Receiver<T>`, `Sender<T>`, `channel::<T>`를 맞춤. URL은 요청하는 함수 안의 문자열에서 경로 부분(`{server}/v1/items` → `/v1/items`)을 라우트와 맞춤. chan과 net은 `conf: "inferred"`
 - 공통 유틸(hub): 호출자 수 상위 함수를 hub로 표시. 기준값은 보고서에 남김
 
 ### 2.4 의미 보강 (LLM)
@@ -113,7 +117,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 | 사용 프레임워크 목록 | 사용자 | 진입점 어댑터 선택에 필요 |
 | rust-analyzer (scip 서브커맨드) | 에이전트 설치 | 1.2M줄이면 메모리 수 GB 필요 |
 | SCIP 파서 (scip CLI 또는 protobuf 바인딩) | 에이전트 설치 | |
-| tree-sitter, tree-sitter-rust | 에이전트 설치 | 함수 범위, 조건식 추출 |
+| syn (`crates/atlas-extract`의 의존성) | 이 저장소 | 조건식, 진입점 등록, spawn과 채널 인자 추출. 함수 범위는 SCIP에서 옴 |
 | statechart 산출물과 trace.json | 사용자 + 에이전트 | trace.json 초안은 에이전트, 확정은 사람 |
 | LLM 접근 | 사용자 | 요약, 예상 질문, 매핑 초안 |
 | 검증 질문 세트 30~50개와 정답 위치 | 사용자 | 검색 품질을 잴 유일한 기준. 가장 먼저 준비 권장 |

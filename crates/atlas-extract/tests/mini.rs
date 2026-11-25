@@ -89,7 +89,8 @@ fn calls_and_trait_dispatch() {
             .iter()
             .all(|f| !f.id.contains("tests::") && !f.file.contains("/tests/"))
     );
-    assert_eq!(r.inferred_edges, 6);
+    // 6 trait edges, 1 channel, 3 HTTP requests
+    assert_eq!(r.inferred_edges, 10);
     assert_eq!(r.trait_declarations, 3);
 }
 
@@ -174,17 +175,42 @@ fn tests_and_their_entry_functions() {
 }
 
 #[test]
-fn every_binary_is_a_command() {
-    let (a, _) = built();
+fn commands_from_routes_subcommands_and_binaries() {
+    let (a, r) = built();
     let c: Vec<(&str, &str, Option<&str>)> = a
         .base
         .commands
         .iter()
         .map(|c| (c.id.as_str(), c.root.as_str(), c.reg.as_deref()))
         .collect();
+    let api = Some("crates/shop-api/src/main.rs:38");
+    let items = Some("crates/shop-api/src/main.rs:45");
     assert_eq!(
         c,
         [
+            ("GET /health", "shop_api::health", api),
+            ("GET /v1/items", "shop_api::list_items", items),
+            ("POST /v1/items", "shop_api::add_item", items),
+            (
+                "GET /v1/items/{id}",
+                "shop_api::get_item",
+                Some("crates/shop-api/src/main.rs:46")
+            ),
+            (
+                "shop list",
+                "shop_cli::list",
+                Some("crates/shop-cli/src/main.rs:27")
+            ),
+            (
+                "shop add",
+                "shop_cli::add",
+                Some("crates/shop-cli/src/main.rs:28")
+            ),
+            (
+                "shop price",
+                "shop_cli::price",
+                Some("crates/shop-cli/src/main.rs:29")
+            ),
             (
                 "bin:shop-api",
                 "shop_api::main",
@@ -196,5 +222,67 @@ fn every_binary_is_a_command() {
                 Some("crates/shop-cli/src/main.rs:24")
             ),
         ]
+    );
+    let shop_add = a
+        .base
+        .commands
+        .iter()
+        .find(|c| c.id == "shop add")
+        .expect("shop add");
+    assert_eq!(shop_add.desc.as_deref(), Some("Adds an item"));
+    assert_eq!((r.adapters.routes, r.adapters.subcommands), (4, 3));
+    assert!(r.adapters.inline_handlers.is_empty() && r.adapters.unmatched_requests.is_empty());
+}
+
+#[test]
+fn boundary_edges_and_conditions() {
+    let (a, _) = built();
+    let e = |from: &str, to: &str| {
+        a.base
+            .edges
+            .iter()
+            .find(|e| e.from == from && e.to == to)
+            .map(|e| {
+                (
+                    e.kind.as_str(),
+                    e.conf.is_some(),
+                    e.cond.as_deref(),
+                    e.via.as_deref(),
+                )
+            })
+    };
+    // registering a handler is not a call; the middleware runs before each handler under it
+    assert_eq!(e("shop_api::router", "shop_api::health"), None);
+    assert_eq!(e("shop_api::items_router", "shop_api::list_items"), None);
+    for h in ["list_items", "add_item", "get_item"] {
+        assert_eq!(
+            e(&format!("shop_api::{h}"), "shop_api::require_key"),
+            Some(("mw", false, None, None))
+        );
+    }
+    assert_eq!(e("shop_api::health", "shop_api::require_key"), None);
+    assert_eq!(
+        e("shop_api::main", "shop_api::audit_loop"),
+        Some(("spawn", false, None, None))
+    );
+    assert_eq!(
+        e("shop_api::notify_big_item", "shop_api::audit_loop"),
+        Some(("chan", true, None, Some("AuditEvent 채널 ⇢")))
+    );
+    assert_eq!(
+        e("shop_cli::price", "shop_api::get_item"),
+        Some(("net", true, None, Some("GET /v1/items/{id} ⇢")))
+    );
+    assert_eq!(
+        e("shop_cli::add", "shop_api::add_item"),
+        Some(("net", true, None, Some("POST /v1/items ⇢")))
+    );
+    assert_eq!(
+        e("shop_api::add_item", "shop_api::notify_big_item"),
+        Some(("call", false, Some("[item.cents > 1_000_000]"), None))
+    );
+    assert_eq!(
+        e("shop_cli::main", "shop_cli::list"),
+        Some(("call", false, Some("[cli.command = Command::List]"), None))
     );
 }

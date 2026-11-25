@@ -1,0 +1,558 @@
+//! What the extraction needs from a source file's syntax tree (syn): call sites with their argument
+//! ranges, the conditions around code, match arms, clap subcommand enums, exported functions,
+//! string literals and function signatures. Positions are in SCIP's terms (0-based line, UTF-8
+//! byte column) so that they line up with the index.
+use crate::index::{Pos, Range};
+use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
+use quote::ToTokens;
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+
+#[derive(Debug, Clone)]
+pub struct Call {
+    /// the called name (last path segment or method)
+    pub name: String,
+    /// where the name is written
+    pub at: Pos,
+    pub range: Range,
+    pub args: Vec<Range>,
+    /// the type the first argument names: `T { .. }`, `T::new(..)`, `T::Variant`
+    pub arg_type: Option<String>,
+}
+
+/// Code that runs only under a condition: an `if` branch or a `match` arm.
+#[derive(Debug, Clone)]
+pub struct Cond {
+    pub range: Range,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Arm {
+    pub scrutinee: String,
+    /// the first string literal in the pattern: `Some(("build", m))` → `build`
+    pub pat_str: Option<String>,
+    /// path segments of the pattern: `Command::Add { .. }` → `["Command", "Add"]`
+    pub pat_path: Vec<String>,
+    pub body: Range,
+    pub range: Range,
+    /// the arm's code is written in place (a block of several statements, or a closure run on the
+    /// spot) rather than handed to one function
+    pub inline: bool,
+}
+
+/// A variant of a `#[derive(Subcommand)]` enum.
+#[derive(Debug, Clone)]
+pub struct Variant {
+    pub enum_name: String,
+    pub ident: String,
+    /// the name on the command line
+    pub name: String,
+    pub doc: Option<String>,
+}
+
+/// A function other programs call: `#[wasm_bindgen]`, `#[no_mangle]`.
+#[derive(Debug, Clone)]
+pub struct Export {
+    pub at: Pos,
+    pub label: String,
+    pub verb: &'static str,
+}
+
+#[derive(Debug, Default)]
+pub struct Syntax {
+    pub calls: Vec<Call>,
+    pub conds: Vec<Cond>,
+    pub arms: Vec<Arm>,
+    pub variants: Vec<Variant>,
+    pub exports: Vec<Export>,
+    pub strings: Vec<(Pos, String)>,
+    /// `Command::new("name").about("text")`
+    pub abouts: Vec<(String, String)>,
+    /// function name position → signature text
+    pub signatures: Vec<(Pos, String)>,
+}
+
+/// Longest condition label kept, in characters.
+const LABEL_MAX: usize = 60;
+
+struct Walker<'a> {
+    lines: Vec<&'a str>,
+    out: Syntax,
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clip(s: String) -> String {
+    if s.chars().count() <= LABEL_MAX {
+        return s;
+    }
+    let mut t: String = s.chars().take(LABEL_MAX - 1).collect();
+    t.push('…');
+    t
+}
+
+fn kebab(ident: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in ident.chars().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                out.push('-');
+            }
+            out.extend(c.to_lowercase());
+        } else if c == '_' {
+            out.push('-');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn path_segments(p: &syn::Path) -> Vec<String> {
+    p.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+/// The type an expression names, for guessing what goes into a channel.
+fn named_type(e: &syn::Expr) -> Option<String> {
+    let upper = |s: &String| s.chars().next().is_some_and(char::is_uppercase);
+    match e {
+        syn::Expr::Struct(s) => path_segments(&s.path).last().cloned(),
+        syn::Expr::Call(c) => match &*c.func {
+            syn::Expr::Path(p) => {
+                let segs = path_segments(&p.path);
+                match segs.len() {
+                    0 => None,
+                    1 => segs.first().filter(|s| upper(s)).cloned(),
+                    n => segs.get(n - 2).filter(|s| upper(s)).cloned(),
+                }
+            }
+            _ => None,
+        },
+        syn::Expr::Path(p) => {
+            let segs = path_segments(&p.path);
+            (segs.len() >= 2)
+                .then(|| segs[segs.len() - 2].clone())
+                .filter(upper)
+        }
+        syn::Expr::Reference(r) => named_type(&r.expr),
+        syn::Expr::Paren(p) => named_type(&p.expr),
+        _ => None,
+    }
+}
+
+fn attr_is(a: &syn::Attribute, name: &str) -> bool {
+    a.path().segments.last().is_some_and(|s| s.ident == name)
+}
+
+/// `name = "value"` (or `name = ident`, as `js_name` allows) inside an attribute's arguments.
+fn attr_value(a: &syn::Attribute, key: &str) -> Option<String> {
+    let syn::Meta::List(l) = &a.meta else {
+        return None;
+    };
+    let toks: Vec<TokenTree> = l.tokens.clone().into_iter().collect();
+    toks.windows(3).find_map(|w| match w {
+        [TokenTree::Ident(k), TokenTree::Punct(p), v] if k == key && p.as_char() == '=' => {
+            match v {
+                TokenTree::Literal(v) => syn::parse_str::<syn::LitStr>(&v.to_string())
+                    .ok()
+                    .map(|s| s.value()),
+                TokenTree::Ident(i) => Some(i.to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
+}
+
+fn has_flag(a: &syn::Attribute, flag: &str) -> bool {
+    let syn::Meta::List(l) = &a.meta else {
+        return false;
+    };
+    l.tokens
+        .clone()
+        .into_iter()
+        .any(|t| matches!(t, TokenTree::Ident(i) if i == flag))
+}
+
+fn doc_of(attrs: &[syn::Attribute]) -> Option<String> {
+    let lines: Vec<String> = attrs
+        .iter()
+        .filter(|a| attr_is(a, "doc"))
+        .filter_map(|a| match &a.meta {
+            syn::Meta::NameValue(nv) => match &nv.value {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) => Some(s.value().trim().to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    crate::source::first_sentence(&lines.join("\n"))
+}
+
+impl Walker<'_> {
+    fn pos(&self, lc: LineColumn) -> Pos {
+        let line = lc.line.saturating_sub(1);
+        let text = self.lines.get(line).copied().unwrap_or("");
+        let col = text
+            .char_indices()
+            .nth(lc.column)
+            .map_or(text.len(), |(b, _)| b);
+        Pos {
+            line: line as u32,
+            col: col as u32,
+        }
+    }
+
+    fn range(&self, s: Span) -> Range {
+        Range {
+            start: self.pos(s.start()),
+            end: self.pos(s.end()),
+        }
+    }
+
+    fn text(&self, s: Span) -> String {
+        let r = self.range(s);
+        let (a, b) = (r.start.line as usize, r.end.line as usize);
+        if a >= self.lines.len() || b >= self.lines.len() {
+            return String::new();
+        }
+        if a == b {
+            let l = self.lines[a];
+            return l
+                .get(r.start.col as usize..r.end.col as usize)
+                .unwrap_or("")
+                .to_string();
+        }
+        let mut s = self.lines[a]
+            .get(r.start.col as usize..)
+            .unwrap_or("")
+            .to_string();
+        for l in &self.lines[a + 1..b] {
+            s.push('\n');
+            s.push_str(l);
+        }
+        s.push('\n');
+        s.push_str(self.lines[b].get(..r.end.col as usize).unwrap_or(""));
+        s
+    }
+
+    fn strings_in(&mut self, ts: TokenStream) {
+        for t in ts {
+            match t {
+                TokenTree::Group(g) => self.strings_in(g.stream()),
+                TokenTree::Literal(l) => {
+                    if let Ok(s) = syn::parse_str::<syn::LitStr>(&l.to_string()) {
+                        let at = self.pos(l.span().start());
+                        self.out.strings.push((at, s.value()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn call(&mut self, name: &syn::Ident, whole: Span, args: Vec<&syn::Expr>) {
+        let arg_type = args.first().and_then(|e| named_type(e));
+        let args = args.iter().map(|a| self.range(a.span())).collect();
+        self.out.calls.push(Call {
+            name: name.to_string(),
+            at: self.pos(name.span().start()),
+            range: self.range(whole),
+            args,
+            arg_type,
+        });
+    }
+
+    fn signature(&mut self, ident: &syn::Ident, sig: &syn::Signature) {
+        let text = one_line(&self.text(sig.span()));
+        self.out
+            .signatures
+            .push((self.pos(ident.span().start()), text));
+    }
+
+    /// `owner`: the type of a `#[wasm_bindgen] impl` block the function is in.
+    fn exports(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident, owner: Option<&str>) {
+        let wasm = attrs.iter().find(|a| attr_is(a, "wasm_bindgen"));
+        if wasm.is_some() || owner.is_some() {
+            let name = wasm
+                .and_then(|a| attr_value(a, "js_name"))
+                .unwrap_or_else(|| ident.to_string());
+            let label = match owner {
+                Some(t) if wasm.is_some_and(|a| has_flag(a, "constructor")) => format!("new {t}"),
+                Some(t) => format!("{t}.{name}"),
+                None => name,
+            };
+            self.out.exports.push(Export {
+                at: self.pos(ident.span().start()),
+                label,
+                verb: "WASM",
+            });
+        } else if attrs
+            .iter()
+            .any(|a| attr_is(a, "no_mangle") || (attr_is(a, "unsafe") && has_flag(a, "no_mangle")))
+        {
+            self.out.exports.push(Export {
+                at: self.pos(ident.span().start()),
+                label: ident.to_string(),
+                verb: "C",
+            });
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Walker<'_> {
+    fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
+        self.call(&e.method, e.span(), e.args.iter().collect());
+        if e.method == "about"
+            && let Some(syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(about),
+                ..
+            })) = e.args.first()
+        {
+            // walk down the builder chain to Command::new("name")
+            let mut r = &*e.receiver;
+            while let syn::Expr::MethodCall(m) = r {
+                r = &m.receiver;
+            }
+            if let syn::Expr::Call(c) = r
+                && let syn::Expr::Path(p) = &*c.func
+                && p.path.segments.last().is_some_and(|s| s.ident == "new")
+                && let Some(syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(name),
+                    ..
+                })) = c.args.first()
+            {
+                self.out
+                    .abouts
+                    .push((name.value(), one_line(&about.value())));
+            }
+        }
+        visit::visit_expr_method_call(self, e);
+    }
+
+    fn visit_expr_call(&mut self, e: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(p) = &*e.func
+            && let Some(last) = p.path.segments.last()
+        {
+            let ident = last.ident.clone();
+            self.call(&ident, e.span(), e.args.iter().collect());
+        }
+        visit::visit_expr_call(self, e);
+    }
+
+    fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
+        let cond = one_line(&self.text(e.cond.span()));
+        let then = self.range(e.then_branch.span());
+        self.out.conds.push(Cond {
+            range: then,
+            label: clip(format!("[{cond}]")),
+        });
+        if let Some((_, other)) = &e.else_branch
+            && let syn::Expr::Block(b) = &**other
+        {
+            let r = self.range(b.span());
+            self.out.conds.push(Cond {
+                range: r,
+                label: clip(format!("[{cond} 아님]")),
+            });
+        }
+        visit::visit_expr_if(self, e);
+    }
+
+    fn visit_expr_match(&mut self, e: &'ast syn::ExprMatch) {
+        let scrutinee = one_line(&self.text(e.expr.span()));
+        for arm in &e.arms {
+            let mut pat = one_line(&self.text(arm.pat.span()));
+            if let Some((_, g)) = &arm.guard {
+                pat = format!("{pat} if {}", one_line(&self.text(g.span())));
+            }
+            let label = if scrutinee.chars().count() <= 24 {
+                format!("[{scrutinee} = {pat}]")
+            } else {
+                format!("[{pat}]")
+            };
+            let body = self.range(arm.body.span());
+            self.out.conds.push(Cond {
+                range: body,
+                label: clip(label),
+            });
+            let pat_str = arm
+                .pat
+                .to_token_stream()
+                .into_iter()
+                .find_map(|t| first_str(&t));
+            let pat_path = match &arm.pat {
+                syn::Pat::Path(p) => path_segments(&p.path),
+                syn::Pat::TupleStruct(p) => path_segments(&p.path),
+                syn::Pat::Struct(p) => path_segments(&p.path),
+                _ => Vec::new(),
+            };
+            let range = self.range(arm.span());
+            let inline = match &*arm.body {
+                syn::Expr::Closure(_) => true,
+                syn::Expr::Block(b) => b.block.stmts.len() > 1,
+                syn::Expr::Call(c) => {
+                    matches!(&*c.func, syn::Expr::Closure(_))
+                        || matches!(&*c.func, syn::Expr::Paren(p) if matches!(&*p.expr, syn::Expr::Closure(_)))
+                }
+                _ => false,
+            };
+            self.out.arms.push(Arm {
+                scrutinee: scrutinee.clone(),
+                pat_str,
+                pat_path,
+                body,
+                range,
+                inline,
+            });
+        }
+        visit::visit_expr_match(self, e);
+    }
+
+    fn visit_lit_str(&mut self, l: &'ast syn::LitStr) {
+        let at = self.pos(l.span().start());
+        self.out.strings.push((at, l.value()));
+    }
+
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        self.strings_in(m.tokens.clone());
+        visit::visit_macro(self, m);
+    }
+
+    fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
+        let sub = e
+            .attrs
+            .iter()
+            .any(|a| attr_is(a, "derive") && has_flag(a, "Subcommand"));
+        if sub {
+            for v in &e.variants {
+                let rename = v
+                    .attrs
+                    .iter()
+                    .filter(|a| attr_is(a, "command") || attr_is(a, "clap"))
+                    .find_map(|a| attr_value(a, "name"));
+                self.out.variants.push(Variant {
+                    enum_name: e.ident.to_string(),
+                    ident: v.ident.to_string(),
+                    name: rename.unwrap_or_else(|| kebab(&v.ident.to_string())),
+                    doc: doc_of(&v.attrs),
+                });
+            }
+        }
+        visit::visit_item_enum(self, e);
+    }
+
+    fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        self.signature(&f.sig.ident, &f.sig);
+        self.exports(&f.attrs, &f.sig.ident, None);
+        visit::visit_item_fn(self, f);
+    }
+
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        if i.attrs.iter().any(|a| attr_is(a, "wasm_bindgen"))
+            && let syn::Type::Path(tp) = &*i.self_ty
+            && let Some(ty) = tp.path.segments.last().map(|s| s.ident.to_string())
+        {
+            for item in &i.items {
+                if let syn::ImplItem::Fn(f) = item
+                    && matches!(f.vis, syn::Visibility::Public(_))
+                {
+                    self.exports(&f.attrs, &f.sig.ident, Some(&ty));
+                }
+            }
+        }
+        visit::visit_item_impl(self, i);
+    }
+
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        self.signature(&f.sig.ident, &f.sig);
+        visit::visit_impl_item_fn(self, f);
+    }
+
+    fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+        self.signature(&f.sig.ident, &f.sig);
+        visit::visit_trait_item_fn(self, f);
+    }
+}
+
+fn first_str(t: &TokenTree) -> Option<String> {
+    match t {
+        TokenTree::Group(g) => g.stream().into_iter().find_map(|t| first_str(&t)),
+        TokenTree::Literal(l) => syn::parse_str::<syn::LitStr>(&l.to_string())
+            .ok()
+            .map(|s| s.value()),
+        _ => None,
+    }
+}
+
+/// `None` when the file does not parse (syn's grammar is older or newer than the code).
+pub fn parse(text: &str) -> Option<Syntax> {
+    let file = syn::parse_file(text).ok()?;
+    let mut w = Walker {
+        lines: text.lines().collect(),
+        out: Syntax::default(),
+    };
+    w.visit_file(&file);
+    let mut out = w.out;
+    out.calls.sort_by_key(|c| c.at);
+    out.strings.sort_by_key(|s| s.0);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calls_conditions_and_arms() {
+        let src = "fn f(x: u32) {\n    if x > 1 { g(Item { a: 1 }); } else { h(é, \"/v1\") }\n    match cmd.sub() {\n        Some((\"build\", m)) => b(m),\n        _ => {}\n    }\n}\n";
+        let s = parse(src).expect("parse");
+        let names: Vec<&str> = s.calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["g", "h", "sub", "b"]);
+        assert_eq!(s.calls[0].arg_type.as_deref(), Some("Item"));
+        assert_eq!(s.calls[0].at, Pos { line: 1, col: 15 });
+        let labels: Vec<&str> = s.conds.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "[x > 1]",
+                "[x > 1 아님]",
+                "[cmd.sub() = Some((\"build\", m))]",
+                "[cmd.sub() = _]"
+            ]
+        );
+        assert_eq!(s.arms[0].pat_str.as_deref(), Some("build"));
+        assert_eq!(
+            s.strings,
+            [
+                (Pos { line: 1, col: 48 }, "/v1".to_string()),
+                (Pos { line: 3, col: 14 }, "build".to_string())
+            ]
+        );
+        assert_eq!(s.signatures[0].1, "fn f(x: u32)");
+    }
+
+    #[test]
+    fn subcommands_and_exports() {
+        let src = "#[derive(Subcommand)]\nenum Cmd {\n    /// Lists items. More.\n    ListAll,\n    #[command(name = \"rm\")]\n    Remove,\n}\n#[wasm_bindgen]\nimpl S {\n    #[wasm_bindgen(constructor)]\n    pub fn new() -> S { S }\n    #[wasm_bindgen(js_name = reachAll)]\n    pub fn reach_all(&self) {}\n    fn private(&self) {}\n}\n#[unsafe(no_mangle)]\npub extern \"C\" fn ffi() {}\n";
+        let s = parse(src).expect("parse");
+        let v: Vec<(&str, Option<&str>)> = s
+            .variants
+            .iter()
+            .map(|v| (v.name.as_str(), v.doc.as_deref()))
+            .collect();
+        assert_eq!(v, [("list-all", Some("Lists items.")), ("rm", None)]);
+        let e: Vec<(&str, &str)> = s
+            .exports
+            .iter()
+            .map(|e| (e.label.as_str(), e.verb))
+            .collect();
+        assert_eq!(e, [("new S", "WASM"), ("S.reachAll", "WASM"), ("ffi", "C")]);
+    }
+}
