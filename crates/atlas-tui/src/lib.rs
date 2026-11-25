@@ -36,7 +36,7 @@ pub fn worker<'scope, 'a: 'scope>(
     let (done_tx, done_rx) = mpsc::channel();
     scope.spawn(move || {
         // the newest request among the jobs waiting, freeing what comes with them
-        let newest = |mut want: Option<Request>| {
+        let newest = |mut want: Option<Request<'a>>| {
             while let Ok(j) = jobs.try_recv() {
                 match j {
                     Job::Compute(r) => want = Some(r),

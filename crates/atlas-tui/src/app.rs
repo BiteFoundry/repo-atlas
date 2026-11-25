@@ -70,18 +70,20 @@ impl<'a> Cur<'a> {
 
 /// A comparison to show: `seq` counts the requests, so a result for an older one is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Request {
+pub struct Request<'a> {
     pub seq: u64,
     pub on: bool,
     pub base: usize,
     pub head: usize,
+    /// The command on screen when it was asked for: its shortest paths are made with the rest
+    pub command: Option<&'a str>,
 }
 
 /// What showing a comparison needs that takes long on a large atlas: the merged snapshot and the
 /// diff, the command list's numbers, the search index and the crate numbers. Made by [`compute`],
 /// on any thread, and put on screen by [`App::apply`].
 pub struct Ready<'a> {
-    pub req: Request,
+    pub req: Request<'a>,
     cur: Cur<'a>,
     stats: Vec<(u32, u32)>,
     node_crate: Vec<u32>,
@@ -90,13 +92,13 @@ pub struct Ready<'a> {
 
 /// Work for the worker thread (see [`crate::worker`]).
 pub enum Job<'a> {
-    Compute(Request),
+    Compute(Request<'a>),
     /// The comparison that was on screen: freeing a large one takes tens of milliseconds
     Free(Cur<'a>),
 }
 
 /// The slow part of changing the comparison.
-pub fn compute<'a>(engine: &Engine<'a>, req: Request) -> Ready<'a> {
+pub fn compute<'a>(engine: &Engine<'a>, req: Request<'a>) -> Ready<'a> {
     let cur = Cur::new(engine, req.on, req.base, req.head);
     let view = match &cur {
         Cur::Plain(v) => v,
@@ -105,6 +107,9 @@ pub fn compute<'a>(engine: &Engine<'a>, req: Request) -> Ready<'a> {
     let stats = view.reach_counts();
     view.search(""); // builds the search index here rather than on the first query
     let (node_crate, crate_count) = node_crates(view);
+    if let Some(c) = req.command {
+        view.shortest(c);
+    }
     Ready {
         req,
         cur,
@@ -178,7 +183,7 @@ pub struct App<'a> {
     /// [`App::apply`] gets the result; without one it is made at once
     pub worker: Option<Sender<Job<'a>>>,
     /// The comparison asked for and not shown yet
-    pub pending: Option<Request>,
+    pub pending: Option<Request<'a>>,
     requests: u64,
     pub crate_names: HashMap<&'a str, &'a str>,
     /// The comparison: on or off, and its base and head snapshots (head alone when off)
@@ -457,6 +462,7 @@ impl<'a> App<'a> {
             on,
             base,
             head,
+            command: Some(self.command().id.as_str()),
         };
         if let Some(w) = &self.worker
             && w.send(Job::Compute(req)).is_ok()
