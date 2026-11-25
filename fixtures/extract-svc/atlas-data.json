@@ -1,0 +1,512 @@
+{
+ "schema": "repo-atlas/1",
+ "repo": {
+  "name": "extract-svc",
+  "badge": "어댑터 고정 사례",
+  "example": true
+ },
+ "crates": [
+  {
+   "id": "svc-core",
+   "name": "svc-core"
+  },
+  {
+   "id": "svc-grpc",
+   "name": "svc-grpc"
+  },
+  {
+   "id": "svc-web",
+   "name": "svc-web"
+  }
+ ],
+ "base": {
+  "commit": {
+   "sha": "0000000",
+   "title": "고정 사례"
+  },
+  "functions": [
+   {
+    "id": "svc_core::Stock::units",
+    "symbol": "rust-analyzer cargo svc-core 0.1.0 impl#[Stock]units().",
+    "crate": "svc-core",
+    "name": "Stock::units",
+    "file": "crates/svc-core/src/lib.rs",
+    "line": 13,
+    "summary": "Units on hand for a SKU, 0 when it is unknown.",
+    "code": "pub fn units(&self, sku: &str) -> u32 {\n    self.units.lock().expect(\"stock\").get(sku).copied().unwrap_or(0)\n}",
+    "hash": "48994c133a3a5be8"
+   },
+   {
+    "id": "svc_core::Stock::take",
+    "symbol": "rust-analyzer cargo svc-core 0.1.0 impl#[Stock]take().",
+    "crate": "svc-core",
+    "name": "Stock::take",
+    "file": "crates/svc-core/src/lib.rs",
+    "line": 18,
+    "summary": "Takes units out when enough are left, and returns what is left.",
+    "code": "pub fn take(&self, sku: &str, n: u32) -> Result<u32, String> {\n    check_sku(sku)?;\n    let mut units = self.units.lock().expect(\"stock\");\n    let have = units.entry(sku.to_string()).or_default();\n    if *have < n {\n        return Err(format!(\"{sku}: {have} left\"));\n    }\n    *have -= n;\n    Ok(*have)\n}",
+    "hash": "d430d981acbde75d"
+   },
+   {
+    "id": "svc_core::check_sku",
+    "symbol": "rust-analyzer cargo svc-core 0.1.0 check_sku().",
+    "crate": "svc-core",
+    "name": "check_sku",
+    "file": "crates/svc-core/src/lib.rs",
+    "line": 31,
+    "summary": "Checks a SKU: letters, digits and dashes.",
+    "code": "pub fn check_sku(sku: &str) -> Result<(), String> {\n    if sku.is_empty() || !sku.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {\n        return Err(format!(\"bad sku {sku:?}\"));\n    }\n    Ok(())\n}",
+    "hash": "b5bf9dbd10ddb5c9"
+   },
+   {
+    "id": "svc_grpc::<InventoryService as Inventory>::get_stock",
+    "symbol": "rust-analyzer cargo svc-grpc 0.1.0 impl#[InventoryService][Inventory]get_stock().",
+    "crate": "svc-grpc",
+    "name": "InventoryService::get_stock",
+    "file": "crates/svc-grpc/src/main.rs",
+    "line": 18,
+    "summary": "Units on hand for one SKU.",
+    "code": "async fn get_stock(&self, request: Request<StockRequest>) -> Result<Response<StockReply>, Status> {\n    let sku = request.into_inner().sku;\n    Ok(Response::new(reply(&self.stock, &sku)))\n}",
+    "hash": "ac43a340d4bd550f"
+   },
+   {
+    "id": "svc_grpc::<InventoryService as Inventory>::reserve",
+    "symbol": "rust-analyzer cargo svc-grpc 0.1.0 impl#[InventoryService][Inventory]reserve().",
+    "crate": "svc-grpc",
+    "name": "InventoryService::reserve",
+    "file": "crates/svc-grpc/src/main.rs",
+    "line": 24,
+    "summary": "Takes units out of stock for an order.",
+    "code": "async fn reserve(&self, request: Request<ReserveRequest>) -> Result<Response<ReserveReply>, Status> {\n    let r = request.into_inner();\n    match self.stock.take(&r.sku, r.units) {\n        Ok(left) => Ok(Response::new(ReserveReply { left })),\n        Err(e) => Err(Status::failed_precondition(e)),\n    }\n}",
+    "hash": "f2fb5542b9d5581c"
+   },
+   {
+    "id": "svc_grpc::<InventoryService as Inventory>::watch_stock",
+    "symbol": "rust-analyzer cargo svc-grpc 0.1.0 impl#[InventoryService][Inventory]watch_stock().",
+    "crate": "svc-grpc",
+    "name": "InventoryService::watch_stock",
+    "file": "crates/svc-grpc/src/main.rs",
+    "line": 35,
+    "summary": "The count now, as a stream of one reply.",
+    "code": "async fn watch_stock(&self, request: Request<StockRequest>) -> Result<Response<Self::WatchStockStream>, Status> {\n    let first = reply(&self.stock, &request.into_inner().sku);\n    Ok(Response::new(Box::pin(tokio_stream::iter([Ok(first)]))))\n}",
+    "hash": "580959af42287533"
+   },
+   {
+    "id": "svc_grpc::reply",
+    "symbol": "rust-analyzer cargo svc-grpc 0.1.0 reply().",
+    "crate": "svc-grpc",
+    "name": "reply",
+    "file": "crates/svc-grpc/src/main.rs",
+    "line": 41,
+    "code": "fn reply(stock: &Stock, sku: &str) -> StockReply {\n    StockReply { sku: sku.to_string(), units: stock.units(sku) }\n}",
+    "hash": "dbd10edae0a23fe3"
+   },
+   {
+    "id": "svc_grpc::main",
+    "symbol": "rust-analyzer cargo svc-grpc 0.1.0 main().",
+    "crate": "svc-grpc",
+    "name": "main",
+    "file": "crates/svc-grpc/src/main.rs",
+    "line": 45,
+    "code": "#[tokio::main]\nasync fn main() -> Result<(), Box<dyn std::error::Error>> {\n    let addr = \"127.0.0.1:50051\".parse()?;\n    tonic::transport::Server::builder()\n        .add_service(InventoryServer::new(InventoryService::default()))\n        .serve(addr)\n        .await?;\n    Ok(())\n}",
+    "hash": "951b8ff405387227"
+   },
+   {
+    "id": "svc_web::admin::routes",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 admin/routes().",
+    "crate": "svc-web",
+    "name": "admin::routes",
+    "file": "crates/svc-web/src/admin.rs",
+    "line": 7,
+    "code": "pub fn routes(cfg: &mut web::ServiceConfig) {\n    cfg.service(\n        web::scope(\"/admin\")\n            .wrap(from_fn(require_staff))\n            .service(restock)\n            .route(\"/stock/{sku}\", web::delete().to(clear_stock)),\n    );\n}",
+    "hash": "0e0ded85243a82ef"
+   },
+   {
+    "id": "svc_web::admin::require_staff",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 admin/require_staff().",
+    "crate": "svc-web",
+    "name": "require_staff",
+    "file": "crates/svc-web/src/admin.rs",
+    "line": 17,
+    "summary": "Lets only requests with the x-staff header through.",
+    "code": "async fn require_staff(\n    req: ServiceRequest,\n    next: Next<impl MessageBody>,\n) -> Result<ServiceResponse<impl MessageBody>, Error> {\n    if !req.headers().contains_key(\"x-staff\") {\n        return Err(error::ErrorUnauthorized(\"staff only\"));\n    }\n    next.call(req).await\n}",
+    "hash": "1dc0e778b39a4cfb"
+   },
+   {
+    "id": "svc_web::admin::restock",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 admin/restock#",
+    "crate": "svc-web",
+    "name": "restock",
+    "file": "crates/svc-web/src/admin.rs",
+    "line": 28,
+    "summary": "Asks for more units of a SKU.",
+    "code": "#[post(\"/stock\")]\nasync fn restock(sku: String) -> HttpResponse {\n    match svc_core::check_sku(&sku) {\n        Ok(()) => HttpResponse::Accepted().finish(),\n        Err(e) => HttpResponse::BadRequest().body(e),\n    }\n}",
+    "hash": "1716385f28ece9be"
+   },
+   {
+    "id": "svc_web::admin::clear_stock",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 admin/clear_stock().",
+    "crate": "svc-web",
+    "name": "clear_stock",
+    "file": "crates/svc-web/src/admin.rs",
+    "line": 37,
+    "summary": "Forgets a SKU's count.",
+    "code": "async fn clear_stock(sku: web::Path<String>) -> HttpResponse {\n    HttpResponse::Ok().body(format!(\"{sku} cleared\"))\n}",
+    "hash": "25661e6cdcc020bd"
+   },
+   {
+    "id": "svc_web::main",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 main().",
+    "crate": "svc-web",
+    "name": "main",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 13,
+    "code": "#[actix_web::main]\nasync fn main() -> std::io::Result<()> {\n    HttpServer::new(|| App::new().configure(routes))\n        .bind((\"127.0.0.1\", 8080))?\n        .run()\n        .await\n}",
+    "hash": "3ec77e70862f1c26"
+   },
+   {
+    "id": "svc_web::routes",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 routes().",
+    "crate": "svc-web",
+    "name": "routes",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 21,
+    "code": "fn routes(cfg: &mut web::ServiceConfig) {\n    cfg.service(health)\n        .route(\"/version\", web::get().to(version))\n        .service(\n            web::scope(\"/api\")\n                .service(get_order)\n                .service(\n                    web::resource(\"/orders\")\n                        .route(web::get().to(list_orders))\n                        .route(web::post().to(create_order)),\n                )\n                .configure(admin::routes),\n        )\n        .service(web::resource(\"/ping\").to(ping));\n}",
+    "hash": "9df6e087d29fee1e"
+   },
+   {
+    "id": "svc_web::health",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 health#",
+    "crate": "svc-web",
+    "name": "health",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 38,
+    "summary": "Liveness check.",
+    "code": "#[get(\"/health\")]\nasync fn health() -> impl Responder {\n    \"ok\"\n}",
+    "hash": "1c11e059d3c319cb"
+   },
+   {
+    "id": "svc_web::version",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 version().",
+    "crate": "svc-web",
+    "name": "version",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 44,
+    "summary": "The build's version.",
+    "code": "async fn version() -> impl Responder {\n    env!(\"CARGO_PKG_VERSION\")\n}",
+    "hash": "03c0c40e389e5b93"
+   },
+   {
+    "id": "svc_web::ping",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 ping().",
+    "crate": "svc-web",
+    "name": "ping",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 48,
+    "code": "async fn ping() -> HttpResponse {\n    HttpResponse::NoContent().finish()\n}",
+    "hash": "416f3bce3e65316e"
+   },
+   {
+    "id": "svc_web::get_order",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 get_order#",
+    "crate": "svc-web",
+    "name": "get_order",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 53,
+    "summary": "Units on hand for one SKU.",
+    "code": "#[get(\"/orders/{sku}\")]\nasync fn get_order(sku: web::Path<String>) -> HttpResponse {\n    match stock_of(&sku).await {\n        Ok(n) => HttpResponse::Ok().body(format!(\"{sku}: {n}\")),\n        Err(e) => HttpResponse::BadGateway().body(e),\n    }\n}",
+    "hash": "f3e8a925d90f532e"
+   },
+   {
+    "id": "svc_web::list_orders",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 list_orders().",
+    "crate": "svc-web",
+    "name": "list_orders",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 62,
+    "summary": "Every order (none are kept yet).",
+    "code": "async fn list_orders() -> HttpResponse {\n    HttpResponse::Ok().body(\"[]\")\n}",
+    "hash": "854fa93125756440"
+   },
+   {
+    "id": "svc_web::create_order",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 create_order().",
+    "crate": "svc-web",
+    "name": "create_order",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 73,
+    "summary": "Reserves stock for a new order.",
+    "code": "async fn create_order(order: web::Json<NewOrder>) -> HttpResponse {\n    if let Err(e) = check_sku(&order.sku) {\n        return HttpResponse::BadRequest().body(e);\n    }\n    match reserve(&order.sku, order.units).await {\n        Ok(left) => HttpResponse::Created().body(format!(\"{left} left\")),\n        Err(e) => HttpResponse::Conflict().body(e),\n    }\n}",
+    "hash": "89e0613b05ee885f"
+   },
+   {
+    "id": "svc_web::inventory",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 inventory().",
+    "crate": "svc-web",
+    "name": "inventory",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 83,
+    "code": "async fn inventory() -> Result<InventoryClient<Channel>, String> {\n    let channel = Channel::from_static(INVENTORY).connect().await.map_err(|e| e.to_string())?;\n    Ok(InventoryClient::new(channel))\n}",
+    "hash": "5e247bd3978070c8"
+   },
+   {
+    "id": "svc_web::stock_of",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 stock_of().",
+    "crate": "svc-web",
+    "name": "stock_of",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 88,
+    "code": "async fn stock_of(sku: &str) -> Result<u32, String> {\n    let mut client = inventory().await?;\n    let reply = client\n        .get_stock(StockRequest { sku: sku.to_string() })\n        .await\n        .map_err(|s| s.message().to_string())?;\n    Ok(reply.into_inner().units)\n}",
+    "hash": "568770bd291d1e3c"
+   },
+   {
+    "id": "svc_web::reserve",
+    "symbol": "rust-analyzer cargo svc-web 0.1.0 reserve().",
+    "crate": "svc-web",
+    "name": "reserve",
+    "file": "crates/svc-web/src/main.rs",
+    "line": 97,
+    "code": "async fn reserve(sku: &str, units: u32) -> Result<u32, String> {\n    let mut client = inventory().await?;\n    let reply = client\n        .reserve(ReserveRequest { sku: sku.to_string(), units })\n        .await\n        .map_err(|s| s.message().to_string())?;\n    Ok(reply.into_inner().left)\n}",
+    "hash": "0205b9f0b88f7a47"
+   }
+  ],
+  "edges": [
+   {
+    "from": "svc_core::Stock::take",
+    "to": "svc_core::check_sku",
+    "kind": "call"
+   },
+   {
+    "from": "svc_grpc::<InventoryService as Inventory>::get_stock",
+    "to": "svc_grpc::reply",
+    "kind": "call"
+   },
+   {
+    "from": "svc_grpc::<InventoryService as Inventory>::reserve",
+    "to": "svc_core::Stock::take",
+    "kind": "call"
+   },
+   {
+    "from": "svc_grpc::<InventoryService as Inventory>::watch_stock",
+    "to": "svc_grpc::reply",
+    "kind": "call"
+   },
+   {
+    "from": "svc_grpc::reply",
+    "to": "svc_core::Stock::units",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::admin::restock",
+    "to": "svc_core::check_sku",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::admin::restock",
+    "to": "svc_web::admin::require_staff",
+    "kind": "mw"
+   },
+   {
+    "from": "svc_web::admin::clear_stock",
+    "to": "svc_web::admin::require_staff",
+    "kind": "mw"
+   },
+   {
+    "from": "svc_web::main",
+    "to": "svc_web::routes",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::routes",
+    "to": "svc_web::admin::routes",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::get_order",
+    "to": "svc_web::stock_of",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::create_order",
+    "to": "svc_core::check_sku",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::create_order",
+    "to": "svc_web::reserve",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::stock_of",
+    "to": "svc_web::inventory",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::stock_of",
+    "to": "svc_grpc::<InventoryService as Inventory>::get_stock",
+    "kind": "net",
+    "via": "gRPC Inventory.GetStock ⇢",
+    "conf": "inferred"
+   },
+   {
+    "from": "svc_web::reserve",
+    "to": "svc_web::inventory",
+    "kind": "call"
+   },
+   {
+    "from": "svc_web::reserve",
+    "to": "svc_grpc::<InventoryService as Inventory>::reserve",
+    "kind": "net",
+    "via": "gRPC Inventory.Reserve ⇢",
+    "conf": "inferred"
+   }
+  ],
+  "commands": [
+   {
+    "id": "POST /api/admin/stock",
+    "group": "HTTP API",
+    "verb": "POST",
+    "label": "/api/admin/stock",
+    "root": "svc_web::admin::restock",
+    "desc": "Asks for more units of a SKU.",
+    "reg": "crates/svc-web/src/admin.rs:11"
+   },
+   {
+    "id": "DELETE /api/admin/stock/{sku}",
+    "group": "HTTP API",
+    "verb": "DELETE",
+    "label": "/api/admin/stock/{sku}",
+    "root": "svc_web::admin::clear_stock",
+    "desc": "Forgets a SKU's count.",
+    "reg": "crates/svc-web/src/admin.rs:12"
+   },
+   {
+    "id": "GET /health",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/health",
+    "root": "svc_web::health",
+    "desc": "Liveness check.",
+    "reg": "crates/svc-web/src/main.rs:22"
+   },
+   {
+    "id": "GET /version",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/version",
+    "root": "svc_web::version",
+    "desc": "The build's version.",
+    "reg": "crates/svc-web/src/main.rs:23"
+   },
+   {
+    "id": "GET /api/orders/{sku}",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/api/orders/{sku}",
+    "root": "svc_web::get_order",
+    "desc": "Units on hand for one SKU.",
+    "reg": "crates/svc-web/src/main.rs:26"
+   },
+   {
+    "id": "GET /api/orders",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/api/orders",
+    "root": "svc_web::list_orders",
+    "desc": "Every order (none are kept yet).",
+    "reg": "crates/svc-web/src/main.rs:29"
+   },
+   {
+    "id": "POST /api/orders",
+    "group": "HTTP API",
+    "verb": "POST",
+    "label": "/api/orders",
+    "root": "svc_web::create_order",
+    "desc": "Reserves stock for a new order.",
+    "reg": "crates/svc-web/src/main.rs:30"
+   },
+   {
+    "id": "ANY /ping",
+    "group": "HTTP API",
+    "verb": "ANY",
+    "label": "/ping",
+    "root": "svc_web::ping",
+    "reg": "crates/svc-web/src/main.rs:34"
+   },
+   {
+    "id": "gRPC Inventory.GetStock",
+    "group": "gRPC",
+    "verb": "gRPC",
+    "label": "Inventory.GetStock",
+    "root": "svc_grpc::<InventoryService as Inventory>::get_stock",
+    "desc": "Units on hand for one SKU.",
+    "reg": "crates/svc-grpc/src/main.rs:18"
+   },
+   {
+    "id": "gRPC Inventory.Reserve",
+    "group": "gRPC",
+    "verb": "gRPC",
+    "label": "Inventory.Reserve",
+    "root": "svc_grpc::<InventoryService as Inventory>::reserve",
+    "desc": "Takes units out of stock for an order.",
+    "reg": "crates/svc-grpc/src/main.rs:24"
+   },
+   {
+    "id": "gRPC Inventory.WatchStock",
+    "group": "gRPC",
+    "verb": "gRPC",
+    "label": "Inventory.WatchStock",
+    "root": "svc_grpc::<InventoryService as Inventory>::watch_stock",
+    "desc": "The count now, as a stream of one reply.",
+    "reg": "crates/svc-grpc/src/main.rs:35"
+   },
+   {
+    "id": "bin:svc-grpc",
+    "group": "실행 파일",
+    "verb": "BIN",
+    "label": "svc-grpc",
+    "root": "svc_grpc::main",
+    "desc": "The inventory gRPC server",
+    "reg": "crates/svc-grpc/src/main.rs:45"
+   },
+   {
+    "id": "bin:svc-web",
+    "group": "실행 파일",
+    "verb": "BIN",
+    "label": "svc-web",
+    "root": "svc_web::main",
+    "desc": "The shop's web front",
+    "reg": "crates/svc-web/src/main.rs:13"
+   }
+  ]
+ },
+ "tests": [
+  {
+   "name": "tests::taking_more_than_is_left_fails",
+   "crate": "svc-core",
+   "kind": "단위",
+   "entry": [
+    "svc_core::Stock::take"
+   ]
+  }
+ ],
+ "policy": {
+  "fullRunPaths": [
+   "(^|/)(Cargo\\.lock|Cargo\\.toml|build\\.rs)$",
+   "\\.proto$",
+   "(^|/)migrations/"
+  ],
+  "fullRunLabel": "Cargo.lock, Cargo.toml, build.rs, .proto, migrations"
+ },
+ "ui": {
+  "start": {
+   "command": "POST /api/orders"
+  },
+  "samples": [
+   "재고 예약",
+   "관리자 경로",
+   "재고 수"
+  ],
+  "searchPlaceholder": "가게 서비스 코드에 대해 질문하세요"
+ }
+}

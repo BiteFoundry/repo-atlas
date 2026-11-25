@@ -1,0 +1,558 @@
+[
+ {
+  "commit": "0000000",
+  "functions": [
+   "svc_core::Stock::units",
+   "svc_core::Stock::take",
+   "svc_core::check_sku",
+   "svc_grpc::<InventoryService as Inventory>::get_stock",
+   "svc_grpc::<InventoryService as Inventory>::reserve",
+   "svc_grpc::<InventoryService as Inventory>::watch_stock",
+   "svc_grpc::reply",
+   "svc_grpc::main",
+   "svc_web::admin::routes",
+   "svc_web::admin::require_staff",
+   "svc_web::admin::restock",
+   "svc_web::admin::clear_stock",
+   "svc_web::main",
+   "svc_web::routes",
+   "svc_web::health",
+   "svc_web::version",
+   "svc_web::ping",
+   "svc_web::get_order",
+   "svc_web::list_orders",
+   "svc_web::create_order",
+   "svc_web::inventory",
+   "svc_web::stock_of",
+   "svc_web::reserve"
+  ],
+  "edges": [
+   "svc_core::Stock::take>svc_core::check_sku:call",
+   "svc_grpc::<InventoryService as Inventory>::get_stock>svc_grpc::reply:call",
+   "svc_grpc::<InventoryService as Inventory>::reserve>svc_core::Stock::take:call",
+   "svc_grpc::<InventoryService as Inventory>::watch_stock>svc_grpc::reply:call",
+   "svc_grpc::reply>svc_core::Stock::units:call",
+   "svc_web::admin::restock>svc_core::check_sku:call",
+   "svc_web::admin::restock>svc_web::admin::require_staff:mw",
+   "svc_web::admin::clear_stock>svc_web::admin::require_staff:mw",
+   "svc_web::main>svc_web::routes:call",
+   "svc_web::routes>svc_web::admin::routes:call",
+   "svc_web::get_order>svc_web::stock_of:call",
+   "svc_web::create_order>svc_core::check_sku:call",
+   "svc_web::create_order>svc_web::reserve:call",
+   "svc_web::stock_of>svc_web::inventory:call",
+   "svc_web::stock_of>svc_grpc::<InventoryService as Inventory>::get_stock:net",
+   "svc_web::reserve>svc_web::inventory:call",
+   "svc_web::reserve>svc_grpc::<InventoryService as Inventory>::reserve:net"
+  ],
+  "commands": [
+   "POST /api/admin/stock",
+   "DELETE /api/admin/stock/{sku}",
+   "GET /health",
+   "GET /version",
+   "GET /api/orders/{sku}",
+   "GET /api/orders",
+   "POST /api/orders",
+   "ANY /ping",
+   "gRPC Inventory.GetStock",
+   "gRPC Inventory.Reserve",
+   "gRPC Inventory.WatchStock",
+   "bin:svc-grpc",
+   "bin:svc-web"
+  ],
+  "shortest": {
+   "POST /api/admin/stock": [
+    [
+     "svc_core::check_sku",
+     2,
+     0,
+     "svc_web::admin::restock"
+    ],
+    [
+     "svc_web::admin::require_staff",
+     2,
+     0,
+     "svc_web::admin::restock"
+    ],
+    [
+     "svc_web::admin::restock",
+     1,
+     0,
+     null
+    ]
+   ],
+   "DELETE /api/admin/stock/{sku}": [
+    [
+     "svc_web::admin::require_staff",
+     2,
+     0,
+     "svc_web::admin::clear_stock"
+    ],
+    [
+     "svc_web::admin::clear_stock",
+     1,
+     0,
+     null
+    ]
+   ],
+   "GET /health": [
+    [
+     "svc_web::health",
+     1,
+     0,
+     null
+    ]
+   ],
+   "GET /version": [
+    [
+     "svc_web::version",
+     1,
+     0,
+     null
+    ]
+   ],
+   "GET /api/orders/{sku}": [
+    [
+     "svc_core::Stock::units",
+     5,
+     1,
+     "svc_grpc::reply"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::get_stock",
+     3,
+     1,
+     "svc_web::stock_of"
+    ],
+    [
+     "svc_grpc::reply",
+     4,
+     1,
+     "svc_grpc::<InventoryService as Inventory>::get_stock"
+    ],
+    [
+     "svc_web::get_order",
+     1,
+     0,
+     null
+    ],
+    [
+     "svc_web::inventory",
+     3,
+     0,
+     "svc_web::stock_of"
+    ],
+    [
+     "svc_web::stock_of",
+     2,
+     0,
+     "svc_web::get_order"
+    ]
+   ],
+   "GET /api/orders": [
+    [
+     "svc_web::list_orders",
+     1,
+     0,
+     null
+    ]
+   ],
+   "POST /api/orders": [
+    [
+     "svc_core::Stock::take",
+     4,
+     1,
+     "svc_grpc::<InventoryService as Inventory>::reserve"
+    ],
+    [
+     "svc_core::check_sku",
+     2,
+     0,
+     "svc_web::create_order"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::reserve",
+     3,
+     1,
+     "svc_web::reserve"
+    ],
+    [
+     "svc_web::create_order",
+     1,
+     0,
+     null
+    ],
+    [
+     "svc_web::inventory",
+     3,
+     0,
+     "svc_web::reserve"
+    ],
+    [
+     "svc_web::reserve",
+     2,
+     0,
+     "svc_web::create_order"
+    ]
+   ],
+   "ANY /ping": [
+    [
+     "svc_web::ping",
+     1,
+     0,
+     null
+    ]
+   ],
+   "gRPC Inventory.GetStock": [
+    [
+     "svc_core::Stock::units",
+     3,
+     0,
+     "svc_grpc::reply"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::get_stock",
+     1,
+     0,
+     null
+    ],
+    [
+     "svc_grpc::reply",
+     2,
+     0,
+     "svc_grpc::<InventoryService as Inventory>::get_stock"
+    ]
+   ],
+   "gRPC Inventory.Reserve": [
+    [
+     "svc_core::Stock::take",
+     2,
+     0,
+     "svc_grpc::<InventoryService as Inventory>::reserve"
+    ],
+    [
+     "svc_core::check_sku",
+     3,
+     0,
+     "svc_core::Stock::take"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::reserve",
+     1,
+     0,
+     null
+    ]
+   ],
+   "gRPC Inventory.WatchStock": [
+    [
+     "svc_core::Stock::units",
+     3,
+     0,
+     "svc_grpc::reply"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::watch_stock",
+     1,
+     0,
+     null
+    ],
+    [
+     "svc_grpc::reply",
+     2,
+     0,
+     "svc_grpc::<InventoryService as Inventory>::watch_stock"
+    ]
+   ],
+   "bin:svc-grpc": [
+    [
+     "svc_grpc::main",
+     1,
+     0,
+     null
+    ]
+   ],
+   "bin:svc-web": [
+    [
+     "svc_web::admin::routes",
+     3,
+     0,
+     "svc_web::routes"
+    ],
+    [
+     "svc_web::main",
+     1,
+     0,
+     null
+    ],
+    [
+     "svc_web::routes",
+     2,
+     0,
+     "svc_web::main"
+    ]
+   ]
+  },
+  "kinship": {
+   "svc_core::Stock::units": [
+    [
+     "gRPC Inventory.GetStock",
+     3,
+     0,
+     []
+    ],
+    [
+     "gRPC Inventory.WatchStock",
+     3,
+     0,
+     []
+    ],
+    [
+     "GET /api/orders/{sku}",
+     5,
+     1,
+     [
+      "gRPC Inventory.GetStock"
+     ]
+    ]
+   ],
+   "svc_core::Stock::take": [
+    [
+     "gRPC Inventory.Reserve",
+     2,
+     0,
+     []
+    ],
+    [
+     "POST /api/orders",
+     4,
+     1,
+     [
+      "gRPC Inventory.Reserve"
+     ]
+    ]
+   ],
+   "svc_core::check_sku": [
+    [
+     "POST /api/admin/stock",
+     2,
+     0,
+     []
+    ],
+    [
+     "POST /api/orders",
+     2,
+     0,
+     []
+    ],
+    [
+     "gRPC Inventory.Reserve",
+     3,
+     0,
+     []
+    ]
+   ],
+   "svc_grpc::<InventoryService as Inventory>::get_stock": [
+    [
+     "gRPC Inventory.GetStock",
+     1,
+     0,
+     []
+    ],
+    [
+     "GET /api/orders/{sku}",
+     3,
+     1,
+     [
+      "gRPC Inventory.GetStock"
+     ]
+    ]
+   ],
+   "svc_grpc::<InventoryService as Inventory>::reserve": [
+    [
+     "gRPC Inventory.Reserve",
+     1,
+     0,
+     []
+    ],
+    [
+     "POST /api/orders",
+     3,
+     1,
+     [
+      "gRPC Inventory.Reserve"
+     ]
+    ]
+   ],
+   "svc_grpc::<InventoryService as Inventory>::watch_stock": [
+    [
+     "gRPC Inventory.WatchStock",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_grpc::reply": [
+    [
+     "gRPC Inventory.GetStock",
+     2,
+     0,
+     []
+    ],
+    [
+     "gRPC Inventory.WatchStock",
+     2,
+     0,
+     []
+    ],
+    [
+     "GET /api/orders/{sku}",
+     4,
+     1,
+     [
+      "gRPC Inventory.GetStock"
+     ]
+    ]
+   ],
+   "svc_grpc::main": [
+    [
+     "bin:svc-grpc",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::admin::routes": [
+    [
+     "bin:svc-web",
+     3,
+     0,
+     []
+    ]
+   ],
+   "svc_web::admin::require_staff": [
+    [
+     "POST /api/admin/stock",
+     2,
+     0,
+     []
+    ],
+    [
+     "DELETE /api/admin/stock/{sku}",
+     2,
+     0,
+     []
+    ]
+   ],
+   "svc_web::admin::restock": [
+    [
+     "POST /api/admin/stock",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::admin::clear_stock": [
+    [
+     "DELETE /api/admin/stock/{sku}",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::main": [
+    [
+     "bin:svc-web",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::routes": [
+    [
+     "bin:svc-web",
+     2,
+     0,
+     []
+    ]
+   ],
+   "svc_web::health": [
+    [
+     "GET /health",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::version": [
+    [
+     "GET /version",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::ping": [
+    [
+     "ANY /ping",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::get_order": [
+    [
+     "GET /api/orders/{sku}",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::list_orders": [
+    [
+     "GET /api/orders",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::create_order": [
+    [
+     "POST /api/orders",
+     1,
+     0,
+     []
+    ]
+   ],
+   "svc_web::inventory": [
+    [
+     "GET /api/orders/{sku}",
+     3,
+     0,
+     []
+    ],
+    [
+     "POST /api/orders",
+     3,
+     0,
+     []
+    ]
+   ],
+   "svc_web::stock_of": [
+    [
+     "GET /api/orders/{sku}",
+     2,
+     0,
+     []
+    ]
+   ],
+   "svc_web::reserve": [
+    [
+     "POST /api/orders",
+     2,
+     0,
+     []
+    ]
+   ]
+  }
+ }
+]

@@ -1,0 +1,11 @@
+[package]
+name = "svc-proto"
+description = "Messages and tonic service code for inventory.proto"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+tonic.workspace = true
+tonic-prost.workspace = true
+prost.workspace = true

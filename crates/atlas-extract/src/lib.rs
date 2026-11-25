@@ -6,9 +6,10 @@
 //!   workspace trait method becomes a `dyn` edge to each implementation (`conf: inferred`)
 //! - tests: `#[test]` functions; their entry is what they call, through test-only helpers
 //! - hub: functions called from many places
-//! - commands and boundary edges: axum routes (and their middleware), clap subcommands (builder
-//!   and derive), `#[wasm_bindgen]` and `#[no_mangle]` exports, `spawn`, channels, HTTP clients
-//!   matched to routes (see [`adapters`]); each binary's `main` when nothing else covers it
+//! - commands and boundary edges: axum and actix-web routes (and their middleware), tonic service
+//!   methods, clap subcommands (builder and derive), `#[wasm_bindgen]` and `#[no_mangle]` exports,
+//!   `spawn`, channels, HTTP and gRPC clients matched to routes and service methods (see
+//!   [`adapters`]); each binary's `main` when nothing else covers it
 //! - cond: the `if` condition or `match` arm a call sits in, as written
 //!
 //! The same index and sources always give the same data.
@@ -173,13 +174,24 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             }
         }
     }
+    let mut syntax = Vec::with_capacity(ix.documents.len());
+    for (di, t) in texts.iter().enumerate() {
+        let s = t.as_deref().and_then(syntax::parse);
+        if t.is_some() && s.is_none() {
+            report.unparsed.push(ix.documents[di].path.clone());
+        }
+        syntax.push(s);
+    }
     let mut defs: Vec<Def> = Vec::new();
     for (di, d) in ix.documents.iter().enumerate() {
         let Some(text) = &texts[di] else { continue };
         let lines: Vec<&str> = text.lines().collect();
         let integration = ws.in_package(&d.path).starts_with("tests/");
+        let syn = syntax[di].as_ref();
         for def in &d.defs {
-            if !ix.kind(&def.symbol).is_function() {
+            // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
+            let written_as_fn = || syn.is_some_and(|s| s.is_fn_at(def.at));
+            if !ix.kind(&def.symbol).is_function() && !written_as_fn() {
                 continue;
             }
             let Some(sym) = Symbol::parse(&def.symbol) else {
@@ -188,7 +200,10 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             if !members.contains(sym.package.as_str()) {
                 continue;
             }
-            let Some(item) = source::cut(&lines, def.range) else {
+            let range = syn
+                .and_then(|s| s.narrow(def.at, def.range))
+                .unwrap_or(def.range);
+            let Some(item) = source::cut(&lines, range) else {
                 report
                     .unreadable
                     .push(format!("{}:{}", d.path, def.at.line + 1));
@@ -215,7 +230,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 sym,
                 doc: di,
                 at: def.at,
-                range: def.range,
+                range,
                 item,
                 role,
                 integration,
@@ -253,15 +268,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         }
     }
 
-    // 3. syntax, adapters, then references → calls by the innermost function around them
-    let mut syntax = Vec::with_capacity(ix.documents.len());
-    for (di, t) in texts.iter().enumerate() {
-        let s = t.as_deref().and_then(syntax::parse);
-        if t.is_some() && s.is_none() {
-            report.unparsed.push(ix.documents[di].path.clone());
-        }
-        syntax.push(s);
-    }
+    // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax);
     let found = adapters::find(&ctx);
 

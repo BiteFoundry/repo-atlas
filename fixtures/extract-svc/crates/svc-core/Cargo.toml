@@ -1,0 +1,6 @@
+[package]
+name = "svc-core"
+description = "Stock counts shared by the services"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

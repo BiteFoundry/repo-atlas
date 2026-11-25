@@ -47,7 +47,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 
 - 어댑터가 못 찾은 핸들러 후보(pub async fn인데 호출자가 없는 함수)를 목록으로 뽑아 사람이 확인
 - 커맨드마다 등록 위치(파일:줄)를 남김
-- `repo-atlas build`가 지금 하는 것: axum(`route`, `nest`, `merge`, `layer`, `route_layer`), clap 빌더(`match m.subcommand() { Some(("build", m)) => … }`)와 derive, `#[wasm_bindgen]`, `#[no_mangle]`, 실행 파일 `main`. 아직 없는 것: actix-web, tonic, 내부 트리거
+- `repo-atlas build`가 지금 하는 것: axum(`route`, `nest`, `merge`, `layer`, `route_layer`), actix-web(`#[get]` 등의 속성, `route`, `resource`, `scope`, `configure`, `service`, `wrap`), tonic(생성된 `*_server` trait을 구현한 메서드, 생성된 클라이언트 호출의 net 엣지), clap 빌더(`match m.subcommand() { Some(("build", m)) => … }`)와 derive, `#[wasm_bindgen]`, `#[no_mangle]`, 실행 파일 `main`. 아직 없는 것: 내부 트리거
 - 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(문장 여러 개인 블록, 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 남김. 함수로 빼면 잡힘
 
 ### 2.3 경계 연결

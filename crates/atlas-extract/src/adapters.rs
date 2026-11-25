@@ -5,6 +5,9 @@
 //! | 어댑터 | 찾는 것 | 결과 |
 //! |---|---|---|
 //! | axum | `Router::route`, `nest`, `merge`, `layer`, `route_layer` | HTTP 커맨드, 핸들러 → 미들웨어 `mw` 엣지 |
+//! | actix-web | `#[get("/p")]` 등과 `service`, `route`, `resource`, `scope`, `configure`, `wrap` | HTTP 커맨드, 핸들러 → 미들웨어 `mw` 엣지 |
+//! | tonic | 생성된 `*_server` trait을 구현한 impl의 메서드 | gRPC 커맨드(`Inventory.GetStock`) |
+//! | gRPC 클라이언트 | 생성된 `*_client`의 `XClient` 메서드 호출 | 서비스 메서드로 `net` 엣지 (inferred) |
 //! | clap 빌더 | `match m.subcommand() { Some(("build", m)) => … }` | CLI 커맨드 |
 //! | clap derive | `#[derive(Subcommand)]` enum과 그 variant로 나뉘는 `match` | CLI 커맨드 |
 //! | FFI | `#[wasm_bindgen]`, `#[no_mangle]` | FFI 커맨드 |
@@ -12,7 +15,7 @@
 //! | 채널 | `Sender::send(T…)`와 `Receiver<T>`를 `recv`하는 함수 | `chan` 엣지 (inferred) |
 //! | HTTP 클라이언트 | reqwest 요청과 같은 함수 안의 URL 문자열 | 라우트 핸들러로 `net` 엣지 (inferred) |
 use crate::index::{Pos, Range};
-use crate::symbol::Symbol;
+use crate::symbol::{Desc, Symbol};
 use crate::{Ctx, Site};
 use atlas_model::schema::{Command, EdgeKind};
 use serde::Serialize;
@@ -22,11 +25,13 @@ use std::collections::{HashMap, HashSet};
 #[serde(rename_all = "camelCase")]
 pub struct AdapterReport {
     pub routes: usize,
+    /// gRPC service methods (tonic)
+    pub rpcs: usize,
     pub subcommands: usize,
     pub exports: usize,
     /// channel sends whose message type could not be read from the argument
     pub unknown_messages: usize,
-    /// HTTP requests whose URL matched no route
+    /// HTTP requests whose URL matched no route, gRPC calls that matched no service method
     pub unmatched_requests: Vec<String>,
     /// routes and subcommands handled by inline code (a closure) rather than a function
     pub inline_handlers: Vec<String>,
@@ -82,6 +87,17 @@ const RECV_NAMES: [&str; 5] = [
     "recv_timeout",
 ];
 const CLIENT_CRATES: [&str; 4] = ["reqwest", "ureq", "surf", "isahc"];
+/// Methods tonic generates on every client that are not service methods.
+const TONIC_CLIENT_SETUP: [&str; 8] = [
+    "new",
+    "connect",
+    "with_origin",
+    "with_interceptor",
+    "send_compressed",
+    "accept_compressed",
+    "max_decoding_message_size",
+    "max_encoding_message_size",
+];
 
 struct Route {
     doc: usize,
@@ -95,7 +111,7 @@ struct Route {
 
 struct Wrap {
     doc: usize,
-    /// `nest`: the prefix; `merge`: ""
+    /// `nest`, actix-web `scope`: the prefix; `merge`, `configure`, `service`: ""
     prefix: String,
     /// the nested router expression
     arg: Range,
@@ -106,6 +122,51 @@ struct Layer {
     /// the router expression the layer wraps
     receiver: Range,
     middleware: Vec<usize>,
+}
+
+/// A function's route attributes: (verb, path, document, where the attribute is written).
+type AttrRoutes = Vec<(String, String, usize, Pos)>;
+
+/// One actix-web registration, read after every call of the file is known.
+enum ActixReg {
+    /// `.to(handler)` on a route or resource: where its name is written, where its chain starts,
+    /// and its argument
+    To {
+        doc: usize,
+        at: Pos,
+        root: Pos,
+        arg: Range,
+    },
+    /// `.service(handler)` of a function with a route attribute
+    Attr { doc: usize, at: Pos, handler: usize },
+}
+
+/// The outermost method chain built on the call: `web::scope("/v1").service(a).route(…)`.
+fn chain_extent(calls: &[crate::syntax::Call], c: &crate::syntax::Call) -> Range {
+    calls
+        .iter()
+        .filter(|o| o.range.start == c.range.start && o.range.end >= c.range.end)
+        .map(|o| o.range)
+        .max_by_key(|r| r.end)
+        .unwrap_or(c.range)
+}
+
+/// `get_stock` → `GetStock`, the method's name in the .proto file.
+fn camel(name: &str) -> String {
+    name.split('_')
+        .map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// For a symbol inside a module tonic generates (`inventory_server`, `inventory_client`): the
+/// module name without the suffix.
+fn tonic_module<'a>(sym: &'a Symbol, suffix: &str) -> Option<&'a str> {
+    sym.module()?.strip_suffix(suffix).filter(|s| !s.is_empty())
 }
 
 fn is_channel(raw: &str, sym: &Symbol) -> bool {
@@ -184,6 +245,37 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     let mut sends: Vec<(usize, usize, Pos, String)> = Vec::new();
     let mut receivers: Vec<usize> = Vec::new();
     let mut requests: Vec<(usize, usize, Pos, String)> = Vec::new();
+    // actix-web: (doc, range, path) of `route(path, …)` arguments and `resource(path)` chains
+    let mut leaves: Vec<(usize, Range, String)> = Vec::new();
+    let mut actix: Vec<ActixReg> = Vec::new();
+    // gRPC client calls: (doc, from, at, module, service, method)
+    let mut rpc_calls: Vec<(usize, usize, Pos, String, String, String)> = Vec::new();
+
+    // actix-web route attributes: handler → (verb, path, attribute position)
+    let mut attr_routes: HashMap<usize, AttrRoutes> = HashMap::new();
+    for doc in 0..docs {
+        let Some(syn) = &ctx.syntax[doc] else {
+            continue;
+        };
+        for r in &syn.attr_routes {
+            let actix_attr = ctx
+                .symbol_at(doc, r.attr_at)
+                .and_then(Symbol::parse)
+                .is_some_and(|s| s.package.starts_with("actix-web"));
+            let Some(h) = ctx.def_at(doc, r.at).filter(|_| actix_attr) else {
+                continue;
+            };
+            for v in &r.verbs {
+                attr_routes.entry(h).or_default().push((
+                    v.to_uppercase(),
+                    r.path.clone(),
+                    doc,
+                    r.attr_at,
+                ));
+            }
+        }
+    }
+    let mut registered: HashSet<usize> = HashSet::new();
 
     for doc in 0..docs {
         let Some(syn) = &ctx.syntax[doc] else {
@@ -278,6 +370,96 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 }
                 continue;
             }
+            if pkg == "actix-web" {
+                match (name, c.args.as_slice()) {
+                    ("scope", [path]) => {
+                        if let Some(prefix) = string_in(*path) {
+                            wraps.push(Wrap {
+                                doc,
+                                prefix,
+                                arg: chain_extent(&syn.calls, c),
+                            });
+                        }
+                    }
+                    ("resource", [path]) => {
+                        if let Some(p) = string_in(*path) {
+                            leaves.push((doc, chain_extent(&syn.calls, c), p));
+                        }
+                    }
+                    ("route", [path, route]) => {
+                        if let Some(p) = string_in(*path) {
+                            leaves.push((doc, *route, p));
+                        }
+                    }
+                    ("configure" | "service", [arg]) => {
+                        wraps.push(Wrap {
+                            doc,
+                            prefix: String::new(),
+                            arg: *arg,
+                        });
+                        if name == "service" {
+                            for (at, h) in ctx.functions_in(doc, *arg) {
+                                // the argument itself, not a service() further down in it
+                                let nested = syn
+                                    .calls
+                                    .iter()
+                                    .any(|o| arg.contains(o.range.start) && o.range.contains(at));
+                                if attr_routes.contains_key(&h) && !nested {
+                                    f.skip.insert((doc, at));
+                                    registered.insert(h);
+                                    actix.push(ActixReg::Attr {
+                                        doc,
+                                        at,
+                                        handler: h,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ("wrap", [arg]) => {
+                        let middleware: Vec<usize> = ctx
+                            .functions_in(doc, *arg)
+                            .into_iter()
+                            .map(|(at, i)| {
+                                f.skip.insert((doc, at));
+                                i
+                            })
+                            .collect();
+                        if !middleware.is_empty() {
+                            // a wrap covers everything registered on the scope or app, before or after it
+                            layers.push(Layer {
+                                doc,
+                                receiver: chain_extent(&syn.calls, c),
+                                middleware,
+                            });
+                        }
+                    }
+                    ("to", [arg]) => actix.push(ActixReg::To {
+                        doc,
+                        at: c.at,
+                        root: c.range.start,
+                        arg: *arg,
+                    }),
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(module) = tonic_module(&sym, "_client")
+                && let Some((ty, _)) = sym.impl_of()
+                && let Some(service) = crate::symbol::short_type(ty).strip_suffix("Client")
+                && !TONIC_CLIENT_SETUP.contains(&name)
+                && let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i))
+            {
+                rpc_calls.push((
+                    doc,
+                    from,
+                    c.at,
+                    module.to_string(),
+                    service.to_string(),
+                    name.to_string(),
+                ));
+                continue;
+            }
             if SPAWN_CRATES.contains(&pkg)
                 && SPAWN_NAMES.contains(&name)
                 && !raw.contains("process/")
@@ -306,6 +488,87 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             {
                 requests.push((doc, from, c.at, name.to_uppercase()));
             }
+        }
+    }
+
+    // actix-web: each `.to(handler)` takes its path from the `route` or `resource` around it and
+    // its verb from the `web::get()` its chain starts with
+    for reg in actix {
+        match reg {
+            ActixReg::To {
+                doc,
+                at: to,
+                root,
+                arg,
+            } => {
+                let Some(syn) = &ctx.syntax[doc] else {
+                    continue;
+                };
+                let verb = syn
+                    .calls
+                    .iter()
+                    .filter(|v| v.range.start == root && VERBS[..6].contains(&v.name.as_str()))
+                    .find(|v| {
+                        ctx.symbol_at(doc, v.at)
+                            .is_some_and(|raw| raw.ends_with(&format!("web/{}().", v.name)))
+                    })
+                    .map_or_else(|| "ANY".to_string(), |v| v.name.to_uppercase());
+                let Some((_, _, path)) = leaves
+                    .iter()
+                    .filter(|(d, r, _)| *d == doc && r.contains(to))
+                    .max_by_key(|(_, r, _)| r.start)
+                else {
+                    continue;
+                };
+                match ctx.functions_in(doc, arg).first() {
+                    Some(&(at, handler)) => {
+                        f.skip.insert((doc, at));
+                        routes.push(Route {
+                            doc,
+                            verb,
+                            path: path.clone(),
+                            at,
+                            handler,
+                            reg: at,
+                        });
+                    }
+                    None => f
+                        .report
+                        .inline_handlers
+                        .push(format!("{verb} {path} {}", ctx.ix.documents[doc].path)),
+                }
+            }
+            ActixReg::Attr { doc, at, handler } => {
+                for (verb, path, _, _) in &attr_routes[&handler] {
+                    routes.push(Route {
+                        doc,
+                        verb: verb.clone(),
+                        path: path.clone(),
+                        at,
+                        handler,
+                        reg: at,
+                    });
+                }
+            }
+        }
+    }
+    // a function with a route attribute that no service() in the index registers: keep the route
+    // as the attribute writes it, without a prefix
+    let mut unregistered: Vec<(&usize, &AttrRoutes)> = attr_routes
+        .iter()
+        .filter(|(h, _)| !registered.contains(*h))
+        .collect();
+    unregistered.sort_by_key(|(_, v)| v.first().map(|x| (x.2, x.3)));
+    for (&handler, list) in unregistered {
+        for (verb, path, doc, attr_at) in list {
+            routes.push(Route {
+                doc: *doc,
+                verb: verb.clone(),
+                path: path.clone(),
+                at: *attr_at,
+                handler,
+                reg: *attr_at,
+            });
         }
     }
 
@@ -385,6 +648,91 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         });
         route_list.push((r.verb.clone(), label, r.handler));
         f.report.routes += 1;
+    }
+
+    // tonic: the methods of an impl of a generated server trait that take a tonic::Request
+    // (module, service, method) → (label, handler)
+    let mut rpcs: Vec<(String, String, String, String, usize)> = Vec::new();
+    for doc in 0..docs {
+        let Some(syn) = &ctx.syntax[doc] else {
+            continue;
+        };
+        let file = &ctx.ix.documents[doc].path;
+        for ti in &syn.trait_impls {
+            let Some(tr) = ctx.symbol_at(doc, ti.trait_at).and_then(Symbol::parse) else {
+                continue;
+            };
+            let (Some(module), Some(Desc::Type(service))) =
+                (tonic_module(&tr, "_server"), tr.descriptors.last())
+            else {
+                continue;
+            };
+            for (at, method, sig) in &ti.methods {
+                let Some(i) = ctx.def_at(doc, *at) else {
+                    continue;
+                };
+                let refs = &ctx.ix.documents[doc].refs;
+                let from = refs.partition_point(|r| r.at < sig.start);
+                let tonic_request = refs[from..]
+                    .iter()
+                    .take_while(|r| sig.contains(r.at))
+                    .filter_map(|r| Symbol::parse(&r.symbol))
+                    .any(|s| {
+                        s.package == "tonic"
+                            && s.descriptors.last() == Some(&Desc::Type("Request".into()))
+                    });
+                if !tonic_request {
+                    continue;
+                }
+                let label = format!("{service}.{}", camel(method));
+                f.commands.push(Command {
+                    id: format!("gRPC {label}"),
+                    group: "gRPC".into(),
+                    verb: "gRPC".into(),
+                    label: label.clone(),
+                    root: ctx.ids[i].clone(),
+                    desc: ctx.summary(i),
+                    reg: Some(format!("{file}:{}", at.line + 1)),
+                });
+                rpcs.push((
+                    module.to_string(),
+                    service.clone(),
+                    method.clone(),
+                    label,
+                    i,
+                ));
+                f.report.rpcs += 1;
+            }
+        }
+    }
+    for (doc, from, at, module, service, method) in rpc_calls {
+        let hits: Vec<&(String, String, String, String, usize)> = rpcs
+            .iter()
+            .filter(|(m, s, n, _, _)| *m == module && *s == service && *n == method)
+            .collect();
+        // a call on another client type of that name is not ours to judge
+        let known = rpcs.iter().any(|(m, s, ..)| *m == module && *s == service);
+        if hits.is_empty() && known {
+            f.report.unmatched_requests.push(format!(
+                "gRPC {service}.{} ({}:{})",
+                camel(&method),
+                ctx.ix.documents[doc].path,
+                at.line + 1
+            ));
+        }
+        for (_, _, _, label, handler) in hits {
+            let cond = ctx.cond_at(doc, at, from);
+            f.extra.push((
+                from,
+                Site {
+                    to: *handler,
+                    kind: EdgeKind::Net,
+                    cond,
+                    via: Some(format!("gRPC {label} ⇢")),
+                    inferred: true,
+                },
+            ));
+        }
     }
 
     // clap: subcommand matches (builder) and Subcommand enum variants (derive)
@@ -600,5 +948,17 @@ mod tests {
         assert!(!route_matches("/v1/items", "/v1/items/{id}"));
         assert_eq!(join_path("/v1", "/items"), "/v1/items");
         assert_eq!(join_path("/v1", "/"), "/v1");
+    }
+
+    #[test]
+    fn proto_names() {
+        assert_eq!(camel("get_stock"), "GetStock");
+        assert_eq!(camel("reserve"), "Reserve");
+        let s = Symbol::parse(
+            "rust-analyzer cargo svc-proto 0.1.0 inventory/inventory_client/impl#[`InventoryClient<T>`]get_stock().",
+        )
+        .expect("symbol");
+        assert_eq!(tonic_module(&s, "_client"), Some("inventory"));
+        assert_eq!(tonic_module(&s, "_server"), None);
     }
 }

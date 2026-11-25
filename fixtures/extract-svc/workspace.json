@@ -1,0 +1,60 @@
+{
+  "packages": [
+    {
+      "name": "svc-core",
+      "dir": "crates/svc-core",
+      "description": "Stock counts shared by the services",
+      "targets": [
+        {
+          "name": "svc_core",
+          "kind": [
+            "lib"
+          ],
+          "src_path": "crates/svc-core/src/lib.rs"
+        }
+      ]
+    },
+    {
+      "name": "svc-grpc",
+      "dir": "crates/svc-grpc",
+      "description": "The inventory gRPC server",
+      "targets": [
+        {
+          "name": "svc-grpc",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/svc-grpc/src/main.rs"
+        }
+      ]
+    },
+    {
+      "name": "svc-proto",
+      "dir": "crates/svc-proto",
+      "description": "Messages and tonic service code for inventory.proto",
+      "targets": [
+        {
+          "name": "svc_proto",
+          "kind": [
+            "lib"
+          ],
+          "src_path": "crates/svc-proto/src/lib.rs"
+        }
+      ]
+    },
+    {
+      "name": "svc-web",
+      "dir": "crates/svc-web",
+      "description": "The shop's web front",
+      "targets": [
+        {
+          "name": "svc-web",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/svc-web/src/main.rs"
+        }
+      ]
+    }
+  ]
+}

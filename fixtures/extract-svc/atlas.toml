@@ -1,0 +1,9 @@
+# repo-atlas build가 읽는 설정 (crates/atlas-extract/src/config.rs)
+
+# tonic-build가 만든 코드와 메시지는 지도에서 뺌
+exclude = ["crates/svc-proto/"]
+
+[ui]
+samples = ["재고 예약", "관리자 경로", "재고 수"]
+start = { command = "POST /api/orders" }
+search_placeholder = "가게 서비스 코드에 대해 질문하세요"

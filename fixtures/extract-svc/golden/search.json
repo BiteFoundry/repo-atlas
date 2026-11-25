@@ -1,0 +1,94 @@
+[
+ {
+  "q": "재고 예약",
+  "tokens": [
+   "재고",
+   "예약"
+  ],
+  "results": []
+ },
+ {
+  "q": "관리자 경로",
+  "tokens": [
+   "관리자",
+   "경로"
+  ],
+  "results": []
+ },
+ {
+  "q": "재고 수",
+  "tokens": [
+   "재고"
+  ],
+  "results": []
+ },
+ {
+  "q": "reserve stock",
+  "tokens": [
+   "reserve",
+   "stock"
+  ],
+  "results": [
+   [
+    "svc_grpc::<InventoryService as Inventory>::reserve",
+    2
+   ],
+   [
+    "svc_web::create_order",
+    2
+   ],
+   [
+    "svc_core::Stock::units",
+    1
+   ],
+   [
+    "svc_core::Stock::take",
+    1
+   ],
+   [
+    "svc_grpc::<InventoryService as Inventory>::get_stock",
+    1
+   ],
+   [
+    "svc_grpc::<InventoryService as Inventory>::watch_stock",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "staff",
+  "tokens": [
+   "staff"
+  ],
+  "results": [
+   [
+    "svc_web::admin::require_staff",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "Inventory",
+  "tokens": [
+   "inventory"
+  ],
+  "results": [
+   [
+    "svc_grpc::<InventoryService as Inventory>::get_stock",
+    1
+   ],
+   [
+    "svc_grpc::<InventoryService as Inventory>::reserve",
+    1
+   ],
+   [
+    "svc_grpc::<InventoryService as Inventory>::watch_stock",
+    1
+   ],
+   [
+    "svc_web::inventory",
+    1
+   ]
+  ]
+ }
+]

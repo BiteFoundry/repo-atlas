@@ -215,7 +215,12 @@ impl Symbol {
 
     /// What the viewer shows: `Type::method` for methods, the bare name for functions.
     pub fn display(&self) -> String {
-        let m = self.method().unwrap_or_default().to_string();
+        let m = match self.descriptors.last() {
+            Some(Desc::Method(m, _)) => m.clone(),
+            // a function an attribute macro turned into a type
+            Some(Desc::Type(t)) if self.descriptors.len() == self.modules().len() + 1 => t.clone(),
+            _ => String::new(),
+        };
         if let Some((ty, _)) = self.impl_of() {
             return format!("{}::{m}", short_type(ty));
         }
@@ -285,5 +290,11 @@ mod tests {
         );
         assert_eq!(std.package, "std");
         assert!(Symbol::parse("local 12").is_none());
+        // actix-web's #[get] turns the function into a unit struct of the same name
+        let h = p("rust-analyzer cargo svc-web 0.1.0 admin/restock#");
+        assert_eq!(
+            (h.path(), h.display()),
+            ("svc_web::admin::restock".into(), "restock".into())
+        );
     }
 }

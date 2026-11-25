@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package shop.inventory;
+
+service Inventory {
+  rpc GetStock(StockRequest) returns (StockReply);
+  rpc Reserve(ReserveRequest) returns (ReserveReply);
+  rpc WatchStock(StockRequest) returns (stream StockReply);
+}
+
+message StockRequest {
+  string sku = 1;
+}
+
+message StockReply {
+  string sku = 1;
+  uint32 units = 2;
+}
+
+message ReserveRequest {
+  string sku = 1;
+  uint32 units = 2;
+}
+
+message ReserveReply {
+  uint32 left = 1;
+}

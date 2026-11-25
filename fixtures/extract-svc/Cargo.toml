@@ -1,0 +1,20 @@
+# A small workspace for the tonic and actix-web adapters (crates/atlas-extract/tests/svc.rs). Not
+# built by the repo-atlas workspace. Rebuild the index with: cargo run -p atlas-extract --example svc-index
+[workspace]
+resolver = "3"
+members = ["crates/svc-proto", "crates/svc-core", "crates/svc-grpc", "crates/svc-web"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+svc-proto = { path = "crates/svc-proto" }
+svc-core = { path = "crates/svc-core" }
+tonic = { version = "=0.14.9" }
+tonic-prost = { version = "=0.14.9" }
+prost = { version = "=0.14.5" }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros"] }
+actix-web = { version = "=4.19.0", default-features = false, features = ["macros"] }
+serde = { version = "=1.0.229", features = ["derive"] }

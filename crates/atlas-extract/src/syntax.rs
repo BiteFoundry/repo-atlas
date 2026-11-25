@@ -51,6 +51,27 @@ pub struct Variant {
     pub doc: Option<String>,
 }
 
+/// A function with a route attribute: `#[get("/items/{id}")]`, `#[route("/x", method = "PUT")]`.
+#[derive(Debug, Clone)]
+pub struct AttrRoute {
+    /// where the attribute's name is written (its last path segment)
+    pub attr_at: Pos,
+    /// where the function's name is written
+    pub at: Pos,
+    pub verbs: Vec<String>,
+    pub path: String,
+}
+
+/// An `impl Trait for Type` block.
+#[derive(Debug, Clone)]
+pub struct TraitImpl {
+    /// where the trait's name is written (its last path segment)
+    pub trait_at: Pos,
+    pub range: Range,
+    /// per method: where its name is written, the name, and its signature
+    pub methods: Vec<(Pos, String, Range)>,
+}
+
 /// A function other programs call: `#[wasm_bindgen]`, `#[no_mangle]`.
 #[derive(Debug, Clone)]
 pub struct Export {
@@ -71,6 +92,38 @@ pub struct Syntax {
     pub abouts: Vec<(String, String)>,
     /// function name position → signature text
     pub signatures: Vec<(Pos, String)>,
+    /// function name position → the whole item, attributes and doc comments included
+    pub fn_items: Vec<(Pos, Range)>,
+    pub attr_routes: Vec<AttrRoute>,
+    pub trait_impls: Vec<TraitImpl>,
+    /// every `impl` block
+    pub impl_blocks: Vec<Range>,
+}
+
+/// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
+const ROUTE_ATTRS: [&str; 9] = [
+    "get", "post", "put", "delete", "patch", "head", "options", "trace", "connect",
+];
+
+impl Syntax {
+    /// The item range of the function named at `at` when `outer`, the range the index gives, covers
+    /// the whole `impl` block around it. rust-analyzer does that for methods an attribute macro
+    /// rewrites (`#[async_trait]`, which tonic's service traits use).
+    pub fn narrow(&self, at: Pos, outer: Range) -> Option<Range> {
+        let (_, item) = self.fn_items.iter().find(|(p, _)| *p == at)?;
+        let covers_impl = self.impl_blocks.iter().any(|b| {
+            b.start <= item.start
+                && item.end <= b.end
+                && outer.start <= b.start
+                && b.end <= outer.end
+        });
+        (covers_impl && *item != outer).then_some(*item)
+    }
+
+    /// Whether a function item is named at `at` (an attribute macro may have turned it into a type).
+    pub fn is_fn_at(&self, at: Pos) -> bool {
+        self.fn_items.iter().any(|(p, _)| *p == at)
+    }
 }
 
 /// Longest condition label kept, in characters.
@@ -165,6 +218,26 @@ fn attr_value(a: &syn::Attribute, key: &str) -> Option<String> {
         }
         _ => None,
     })
+}
+
+/// Every `key = "value"` inside an attribute's arguments, in order.
+fn attr_values(a: &syn::Attribute, key: &str) -> Vec<String> {
+    let syn::Meta::List(l) = &a.meta else {
+        return Vec::new();
+    };
+    let toks: Vec<TokenTree> = l.tokens.clone().into_iter().collect();
+    toks.windows(3)
+        .filter_map(|w| match w {
+            [
+                TokenTree::Ident(k),
+                TokenTree::Punct(p),
+                TokenTree::Literal(v),
+            ] if k == key && p.as_char() == '=' => syn::parse_str::<syn::LitStr>(&v.to_string())
+                .ok()
+                .map(|s| s.value()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn has_flag(a: &syn::Attribute, flag: &str) -> bool {
@@ -274,6 +347,46 @@ impl Walker<'_> {
         self.out
             .signatures
             .push((self.pos(ident.span().start()), text));
+    }
+
+    fn fn_item(&mut self, ident: &syn::Ident, whole: Span) {
+        let r = self.range(whole);
+        self.out.fn_items.push((self.pos(ident.span().start()), r));
+    }
+
+    /// `#[get("/path")]` and `#[route("/path", method = "GET", method = "POST")]`.
+    fn attr_route(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
+        for a in attrs {
+            let Some(last) = a.path().segments.last() else {
+                continue;
+            };
+            let name = last.ident.to_string();
+            let syn::Meta::List(l) = &a.meta else {
+                continue;
+            };
+            let Some(TokenTree::Literal(lit)) = l.tokens.clone().into_iter().next() else {
+                continue;
+            };
+            let Ok(path) = syn::parse_str::<syn::LitStr>(&lit.to_string()) else {
+                continue;
+            };
+            let verbs = if name == "route" {
+                attr_values(a, "method")
+            } else if ROUTE_ATTRS.contains(&name.as_str()) {
+                vec![name.to_uppercase()]
+            } else {
+                continue;
+            };
+            if verbs.is_empty() {
+                continue;
+            }
+            self.out.attr_routes.push(AttrRoute {
+                attr_at: self.pos(last.ident.span().start()),
+                at: self.pos(ident.span().start()),
+                verbs,
+                path: path.value(),
+            });
+        }
     }
 
     /// `owner`: the type of a `#[wasm_bindgen] impl` block the function is in.
@@ -450,7 +563,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
         self.signature(&f.sig.ident, &f.sig);
+        self.fn_item(&f.sig.ident, f.span());
         self.exports(&f.attrs, &f.sig.ident, None);
+        self.attr_route(&f.attrs, &f.sig.ident);
         visit::visit_item_fn(self, f);
     }
 
@@ -467,11 +582,35 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 }
             }
         }
+        let range = self.range(i.span());
+        self.out.impl_blocks.push(range);
+        if let Some((_, path, _)) = &i.trait_
+            && let Some(last) = path.segments.last()
+        {
+            let methods = i
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    syn::ImplItem::Fn(f) => Some((
+                        self.pos(f.sig.ident.span().start()),
+                        f.sig.ident.to_string(),
+                        self.range(f.sig.span()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            self.out.trait_impls.push(TraitImpl {
+                trait_at: self.pos(last.ident.span().start()),
+                range,
+                methods,
+            });
+        }
         visit::visit_item_impl(self, i);
     }
 
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
         self.signature(&f.sig.ident, &f.sig);
+        self.fn_item(&f.sig.ident, f.span());
         visit::visit_impl_item_fn(self, f);
     }
 
@@ -536,6 +675,52 @@ mod tests {
             ]
         );
         assert_eq!(s.signatures[0].1, "fn f(x: u32)");
+    }
+
+    #[test]
+    fn route_attributes_and_trait_impls() {
+        let src = "#[get(\"/a/{id}\")]\nasync fn a() {}\n#[route(\"/b\", method = \"GET\", method = \"POST\")]\nfn b() {}\n#[tonic::async_trait]\nimpl svc::Greeter for G {\n    async fn say_hi(&self) {}\n    async fn bye(&self) {}\n}\n";
+        let s = parse(src).expect("parse");
+        let r: Vec<(&str, Vec<&str>, Pos)> = s
+            .attr_routes
+            .iter()
+            .map(|r| {
+                (
+                    r.path.as_str(),
+                    r.verbs.iter().map(String::as_str).collect(),
+                    r.at,
+                )
+            })
+            .collect();
+        assert_eq!(
+            r,
+            [
+                ("/a/{id}", vec!["GET"], Pos { line: 1, col: 9 }),
+                ("/b", vec!["GET", "POST"], Pos { line: 3, col: 3 })
+            ]
+        );
+        assert_eq!(s.attr_routes[0].attr_at, Pos { line: 0, col: 2 });
+        let t = &s.trait_impls[0];
+        assert_eq!(t.trait_at, Pos { line: 5, col: 10 });
+        let names: Vec<&str> = t.methods.iter().map(|m| m.1.as_str()).collect();
+        assert_eq!(names, ["say_hi", "bye"]);
+        // the index gives an async_trait method the impl block's range: narrowed to the method
+        let whole = Range {
+            start: Pos { line: 4, col: 0 },
+            end: Pos { line: 8, col: 1 },
+        };
+        let say_hi = Pos { line: 6, col: 13 };
+        assert_eq!(
+            s.narrow(say_hi, whole),
+            Some(Range {
+                start: Pos { line: 6, col: 4 },
+                end: Pos { line: 6, col: 29 }
+            })
+        );
+        // a function's own range stays
+        let a = s.fn_items[0];
+        assert_eq!(s.narrow(a.0, a.1), None);
+        assert!(s.is_fn_at(Pos { line: 1, col: 9 }) && !s.is_fn_at(Pos { line: 0, col: 2 }));
     }
 
     #[test]

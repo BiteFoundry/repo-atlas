@@ -1,0 +1,13 @@
+[package]
+name = "svc-web"
+description = "The shop's web front"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+svc-proto.workspace = true
+svc-core.workspace = true
+tonic.workspace = true
+actix-web.workspace = true
+serde.workspace = true
