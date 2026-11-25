@@ -2,7 +2,7 @@
 //! usage: cargo run -p atlas-engine --example golden            write
 //!        cargo run -p atlas-engine --example golden -- --check compare only (cargo test does this too)
 //! Run it only after changing engine behavior on purpose, and review the golden diff before
-//! committing. scripts/golden.mjs then checks viewer/engine.js against the new files.
+//! committing. scripts/golden.mjs then checks the viewer's engine against the new files.
 use atlas_engine::{Engine, golden};
 use atlas_model::{Atlas, validate};
 use std::path::{Path, PathBuf};

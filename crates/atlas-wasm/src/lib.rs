@@ -1,0 +1,419 @@
+//! atlas-engine for the browser. The viewer keeps the atlas data it read for display; this side
+//! answers with references into that data instead of copies:
+//!
+//! - a function record is `[src, i]`: `src` 0 is `base.functions[i]`, `src` k is commit k's
+//!   `delta.functions.added` followed by its `modified`, item i
+//! - an edge record is `[src, i]` into `base.edges` or commit k's `delta.edges.added`
+//! - a command record is `[src, i]` into `base.commands` or commit k's `delta.commands.added`
+//! - an edge of a view is `[from, n]`: the n-th edge in the view's list for function `from`
+//!
+//! A view is named by a key: `s:<i>` is snapshot i, `d:<base>:<head>` the merged snapshot of a
+//! comparison (removed functions and edges put back and marked). Every answer is a JSON string.
+#![forbid(unsafe_code)]
+
+use atlas_engine::{Engine, Merged, Reach, View};
+use atlas_model::Atlas;
+use atlas_model::schema::{Command, Edge, Function};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use wasm_bindgen::prelude::*;
+
+type Ref = (u32, u32);
+
+fn addr<T>(x: &T) -> usize {
+    std::ptr::from_ref(x) as usize
+}
+
+enum Current {
+    Plain(Box<View<'static>>),
+    Merged(Box<Merged<'static>>),
+}
+
+impl Current {
+    fn view(&self) -> &View<'static> {
+        match self {
+            Self::Plain(v) => v,
+            Self::Merged(m) => &m.view,
+        }
+    }
+}
+
+/// Views kept at once. The viewer switches between the shown comparison and a few snapshots.
+const KEEP: usize = 4;
+
+pub struct Session {
+    engine: Engine<'static>,
+    functions: HashMap<usize, Ref>,
+    edges: HashMap<usize, Ref>,
+    commands: HashMap<usize, Ref>,
+    views: Vec<(String, Current)>,
+}
+
+fn index<T>(
+    map: &mut HashMap<usize, Ref>,
+    src: u32,
+    items: impl Iterator<Item = T>,
+    f: impl Fn(&T) -> usize,
+) {
+    for (i, x) in items.enumerate() {
+        map.insert(f(&x), (src, i as u32));
+    }
+}
+
+impl Session {
+    /// Reads the atlas. The data lives as long as the page: a session is made once per load.
+    pub fn new(text: &str) -> Result<Self, String> {
+        let atlas: &'static Atlas =
+            Box::leak(Box::new(Atlas::from_json(text).map_err(|e| e.to_string())?));
+        let engine = Engine::new(atlas).map_err(|e| format!("policy.fullRunPaths: {e}"))?;
+        let (mut functions, mut edges, mut commands) =
+            (HashMap::new(), HashMap::new(), HashMap::new());
+        index(&mut functions, 0, atlas.base.functions.iter(), |f| addr(*f));
+        index(&mut edges, 0, atlas.base.edges.iter(), |e| addr(*e));
+        index(&mut commands, 0, atlas.base.commands.iter(), |c| addr(*c));
+        for (k, c) in atlas.commits().iter().enumerate() {
+            let Some(d) = &c.delta else { continue };
+            let src = k as u32 + 1;
+            if let Some(fx) = &d.functions {
+                index(
+                    &mut functions,
+                    src,
+                    fx.added
+                        .iter()
+                        .flatten()
+                        .chain(fx.modified.iter().flatten()),
+                    |f| addr(*f),
+                );
+            }
+            if let Some(ex) = &d.edges {
+                index(&mut edges, src, ex.added.iter().flatten(), |e| addr(*e));
+            }
+            if let Some(cx) = &d.commands {
+                index(&mut commands, src, cx.added.iter().flatten(), |c| addr(*c));
+            }
+        }
+        Ok(Self {
+            engine,
+            functions,
+            edges,
+            commands,
+            views: Vec::new(),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.engine.history().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    fn fref(&self, f: &Function) -> Ref {
+        self.functions[&addr(f)]
+    }
+
+    fn eref(&self, e: &Edge) -> Ref {
+        self.edges[&addr(e)]
+    }
+
+    fn cref(&self, c: &Command) -> Ref {
+        self.commands[&addr(c)]
+    }
+
+    /// The view for `key`, built on first use.
+    fn current(&mut self, key: &str) -> Result<(), String> {
+        if let Some(i) = self.views.iter().position(|(k, _)| k == key) {
+            let v = self.views.remove(i);
+            self.views.push(v);
+        } else {
+            let h = self.engine.history();
+            let bad = || format!("view key {key}");
+            let parts: Vec<&str> = key.split(':').collect();
+            let num = |s: &str| {
+                s.parse::<usize>()
+                    .ok()
+                    .filter(|&i| i < h.len())
+                    .ok_or_else(bad)
+            };
+            let view = match parts.as_slice() {
+                ["s", i] => Current::Plain(Box::new(View::new(h.snapshot(num(i)?)))),
+                ["d", b, hd] => {
+                    let (b, hd) = (num(b)?, num(hd)?);
+                    if b > hd {
+                        return Err(bad());
+                    }
+                    Current::Merged(Box::new(Merged::new(&h.snapshot(b), &h.snapshot(hd))))
+                }
+                _ => return Err(bad()),
+            };
+            if self.views.len() == KEEP {
+                self.views.remove(0);
+            }
+            self.views.push((key.to_string(), view));
+        }
+        Ok(())
+    }
+
+    /// The view `current` made ready.
+    fn cur(&self) -> &Current {
+        &self.views.last().expect("current() ran").1
+    }
+
+    /// The view's records: `{functions: [[src, i, mark]], edges: [[from, [[src, i, mark]]]],
+    /// commands: [[src, i, mark]], previous: {id: [src, i]}}`. Marks (`add`, `mod`, `del`, or ""
+    /// for a function or command the comparison did not touch; edges have a mark only when
+    /// added or removed) are null outside a comparison.
+    pub fn describe(&mut self, key: &str) -> Result<String, String> {
+        self.current(key)?;
+        let cur = self.cur();
+        let merged = match cur {
+            Current::Merged(m) => Some(m),
+            Current::Plain(_) => None,
+        };
+        let s = &cur.view().snapshot;
+        let functions: Vec<Value> = s
+            .functions
+            .iter()
+            .map(|(id, f)| {
+                let (src, i) = self.fref(f);
+                let mark = merged.map(|m| m.changes.get(id).map_or("", |c| c.as_str()));
+                json!([src, i, mark])
+            })
+            .collect();
+        let edges: Vec<Value> = s
+            .edges
+            .iter()
+            .map(|(from, list)| {
+                let items: Vec<Value> = list
+                    .iter()
+                    .map(|e| {
+                        let (src, i) = self.eref(e);
+                        json!([src, i, merged.and_then(|m| m.edge_mark(e))])
+                    })
+                    .collect();
+                json!([from, items])
+            })
+            .collect();
+        let commands: Vec<Value> = s
+            .commands
+            .iter()
+            .map(|c| {
+                let (src, i) = self.cref(c);
+                let mark = merged.map(|m| {
+                    if m.commands_added.contains(c.id.as_str()) {
+                        "add"
+                    } else {
+                        ""
+                    }
+                });
+                json!([src, i, mark])
+            })
+            .collect();
+        let previous: serde_json::Map<String, Value> = merged
+            .map(|m| {
+                m.changes
+                    .keys()
+                    .filter_map(|id| {
+                        m.previous
+                            .get(id)
+                            .map(|f| (id.to_string(), json!(self.fref(f))))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(json!({"functions": functions, "edges": edges, "commands": commands, "previous": previous}).to_string())
+    }
+
+    /// `[from, n]` for an edge of the view: its place in the view's list for `from`.
+    fn place(view: &View<'_>, from: &str, e: &Edge) -> Value {
+        let n = view
+            .snapshot
+            .edges
+            .get(from)
+            .and_then(|l| l.iter().position(|x| std::ptr::eq(*x, e)));
+        json!(n)
+    }
+
+    /// `[[id, d, ind, prev, n]]` in the order first reached; `n` places the edge in `prev`'s list.
+    fn reach_json(view: &View<'_>, r: &Reach<'_>) -> String {
+        let g = &view.graph;
+        let rows: Vec<Value> = r
+            .order()
+            .iter()
+            .map(|&n| {
+                let s = r.get(n).expect("ordered nodes are reached");
+                let prev = s.prev.map(|p| g.id(p));
+                let place = match (prev, s.edge) {
+                    (Some(p), Some(e)) => Self::place(view, p, e),
+                    _ => Value::Null,
+                };
+                json!([g.id(n), s.d, s.ind, prev, place])
+            })
+            .collect();
+        Value::Array(rows).to_string()
+    }
+
+    /// Shortest paths from a command's handler (`shortest` in engine.js).
+    pub fn shortest(&mut self, key: &str, command: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        Ok(match view.shortest(command) {
+            Some(r) => Self::reach_json(view, r),
+            None => "[]".into(),
+        })
+    }
+
+    /// Shortest paths from any function (`bfs` in engine.js).
+    pub fn bfs(&mut self, key: &str, start: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        Ok(match view.graph.node(start) {
+            Some(n) => Self::reach_json(view, &view.graph.bfs(n)),
+            None => "[]".into(),
+        })
+    }
+
+    /// `[[command position, d, ind, [via]]]`, nearest first.
+    pub fn kinship(&mut self, key: &str, id: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        let rows: Vec<Value> = view
+            .kinship(id)
+            .iter()
+            .map(|k| {
+                let at = view
+                    .snapshot
+                    .commands
+                    .iter()
+                    .position(|c| std::ptr::eq(*c, k.command));
+                json!([at, k.d, k.ind, k.via])
+            })
+            .collect();
+        Ok(Value::Array(rows).to_string())
+    }
+
+    /// `[[from, n]]` for every edge into `id`, removed ones included.
+    pub fn callers(&mut self, key: &str, id: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        let rows: Vec<Value> = view
+            .callers(id)
+            .iter()
+            .map(|(from, n, _)| json!([from, n]))
+            .collect();
+        Ok(Value::Array(rows).to_string())
+    }
+
+    pub fn reach_all(&mut self, key: &str, start: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        Ok(json!(view.reach_all(start)).to_string())
+    }
+
+    /// `[[id, score]]`, best first.
+    pub fn search(&mut self, key: &str, query: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        let rows: Vec<Value> = view
+            .search(query)
+            .iter()
+            .map(|h| json!([h.function.id, h.score]))
+            .collect();
+        Ok(Value::Array(rows).to_string())
+    }
+
+    /// The comparison in the golden format, plus what the viewer needs to rebuild engine.js's
+    /// result: test positions, the edge records along each impact path, edge counts, hub crates.
+    pub fn diff(&self, base: usize, head: usize) -> Result<String, String> {
+        if base > head || head >= self.len() {
+            return Err(format!("diff {base}..{head} of {}", self.len()));
+        }
+        let (d, b, h) = self.engine.diff_snapshots(base, head);
+        let mut v = atlas_engine::golden::diff(&d);
+        v["changes"] = json!(
+            atlas_engine::changes(&b, &h)
+                .iter()
+                .map(|(id, c)| json!([id, c.as_str()]))
+                .collect::<Vec<_>>()
+        );
+        v["impactCommands"] = json!(
+            d.impact
+                .iter()
+                .map(|x| h
+                    .commands
+                    .iter()
+                    .find(|c| c.id == x.command)
+                    .map(|c| self.cref(c)))
+                .collect::<Vec<_>>()
+        );
+        v["testIndex"] = json!(d.tests.iter().map(|t| t.index).collect::<Vec<_>>());
+        v["skippedIndex"] = json!(d.skipped.iter().map(|t| t.index).collect::<Vec<_>>());
+        v["impactEdges"] = json!(
+            d.impact
+                .iter()
+                .map(|x| x.edges.iter().map(|e| self.eref(e)).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        );
+        v["hubCrates"] = json!(d.hub_crates);
+        Ok(v.to_string())
+    }
+}
+
+/// The browser face of [`Session`]. Errors become JS exceptions with the message.
+#[wasm_bindgen(js_name = Session)]
+pub struct JsSession(Session);
+
+#[wasm_bindgen(js_class = Session)]
+impl JsSession {
+    #[wasm_bindgen(constructor)]
+    pub fn new(text: &str) -> Result<JsSession, JsError> {
+        Session::new(text)
+            .map(JsSession)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn length(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn describe(&mut self, key: &str) -> Result<String, JsError> {
+        self.0.describe(key).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn shortest(&mut self, key: &str, command: &str) -> Result<String, JsError> {
+        self.0.shortest(key, command).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn bfs(&mut self, key: &str, start: &str) -> Result<String, JsError> {
+        self.0.bfs(key, start).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn kinship(&mut self, key: &str, id: &str) -> Result<String, JsError> {
+        self.0.kinship(key, id).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn callers(&mut self, key: &str, id: &str) -> Result<String, JsError> {
+        self.0.callers(key, id).map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen(js_name = reachAll)]
+    pub fn reach_all(&mut self, key: &str, start: &str) -> Result<String, JsError> {
+        self.0.reach_all(key, start).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn search(&mut self, key: &str, query: &str) -> Result<String, JsError> {
+        self.0.search(key, query).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn diff(&self, base: usize, head: usize) -> Result<String, JsError> {
+        self.0.diff(base, head).map_err(|e| JsError::new(&e))
+    }
+}
+
+/// Search words of a query (`tokens` in engine.js), as a JSON array.
+#[wasm_bindgen]
+pub fn tokens(query: &str) -> String {
+    json!(atlas_engine::tokens(query)).to_string()
+}

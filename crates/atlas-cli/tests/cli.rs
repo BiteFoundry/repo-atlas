@@ -37,7 +37,8 @@ fn example() -> Value {
 
 /// The JSON inside the packed page's atlas-data tag.
 fn embedded_data(html: &str) -> Value {
-    let gz_open = r#"data-encoding="gzip+base64">"#;
+    let gz_open =
+        r#"<script id="atlas-data" type="application/octet-stream" data-encoding="gzip+base64">"#;
     if let Some(at) = html.find(gz_open) {
         let rest = &html[at + gz_open.len()..];
         let b64 = &rest[..rest.find("</script>").unwrap()];
@@ -53,6 +54,27 @@ fn embedded_data(html: &str) -> Value {
     let open = r#"<script id="atlas-data" type="application/json">"#;
     let rest = &html[html.find(open).unwrap() + open.len()..];
     serde_json::from_str(&rest[..rest.find("</script>").unwrap()]).unwrap()
+}
+
+fn viewer_dist(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../viewer/dist")
+        .join(name)
+}
+
+/// The WebAssembly engine inside the packed page's atlas-wasm tag.
+fn embedded_wasm(html: &str) -> Vec<u8> {
+    let open =
+        r#"<script id="atlas-wasm" type="application/octet-stream" data-encoding="gzip+base64">"#;
+    let rest = &html[html.find(open).expect("atlas-wasm tag") + open.len()..];
+    let gz = base64::engine::general_purpose::STANDARD
+        .decode(&rest[..rest.find("</script>").unwrap()])
+        .unwrap();
+    let mut wasm = Vec::new();
+    flate2::read::GzDecoder::new(&gz[..])
+        .read_to_end(&mut wasm)
+        .unwrap();
+    wasm
 }
 
 #[test]
@@ -222,6 +244,11 @@ fn pack_embeds_the_same_data_offline() {
         assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
         let html = std::fs::read_to_string(&p).unwrap();
         assert_eq!(embedded_data(&html), example(), "{name}");
+        assert_eq!(
+            embedded_wasm(&html),
+            std::fs::read(viewer_dist("atlas.wasm")).unwrap(),
+            "{name}"
+        );
         assert!(
             !html.contains("https://cdnjs") && !html.contains("fonts.googleapis"),
             "{name} still loads from the network"

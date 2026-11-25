@@ -1,6 +1,5 @@
-//! One offline HTML file: viewer template + engine + atlas data + dagre + fonts. Ported from the
-//! Node pack script (retired after the parity check); everything outside the data tag came out
-//! byte for byte the same.
+//! One offline HTML file: viewer template + engine script + WebAssembly engine + atlas data +
+//! dagre + fonts. The engine files come from viewer/dist/ (scripts/build-viewer.sh).
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -31,7 +30,8 @@ impl Encoding {
 
 mod assets {
     pub const TEMPLATE: &str = include_str!("../../../viewer/template.html");
-    pub const ENGINE: &str = include_str!("../../../viewer/engine.js");
+    pub const ENGINE: &str = include_str!("../../../viewer/dist/engine.js");
+    pub const WASM: &[u8] = include_bytes!("../../../viewer/dist/atlas.wasm");
     pub const DAGRE: &str = include_str!("../../../vendor/dagre-0.8.5.min.js");
     pub const MONO: &[u8] = include_bytes!("../../../vendor/fonts/JetBrainsMono-latin.woff2");
     pub const GROTESK: &[u8] = include_bytes!("../../../vendor/fonts/SpaceGrotesk-latin.woff2");
@@ -41,6 +41,7 @@ mod assets {
 pub struct Viewer {
     template: Cow<'static, str>,
     engine: Cow<'static, str>,
+    wasm: Cow<'static, [u8]>,
 }
 
 impl Viewer {
@@ -48,22 +49,22 @@ impl Viewer {
         Self {
             template: Cow::Borrowed(assets::TEMPLATE),
             engine: Cow::Borrowed(assets::ENGINE),
+            wasm: Cow::Borrowed(assets::WASM),
         }
     }
 
-    /// Reads a template and the engine.js next to it.
+    /// Reads a template and the dist/engine.js and dist/atlas.wasm next to it.
     pub fn from_file(template: &Path) -> anyhow::Result<Self> {
-        let engine_path = template
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("engine.js");
-        let template = std::fs::read_to_string(template)
-            .with_context(|| format!("{} 읽기 실패", template.display()))?;
-        let engine = std::fs::read_to_string(&engine_path)
-            .with_context(|| format!("{} 읽기 실패", engine_path.display()))?;
+        let dist = template.parent().unwrap_or(Path::new(".")).join("dist");
+        let read =
+            |p: &Path| std::fs::read(p).with_context(|| format!("{} 읽기 실패", p.display()));
+        let text = |p: &Path| -> anyhow::Result<String> {
+            String::from_utf8(read(p)?).with_context(|| format!("{} UTF-8 아님", p.display()))
+        };
         Ok(Self {
-            template: Cow::Owned(template),
-            engine: Cow::Owned(engine),
+            template: Cow::Owned(text(template)?),
+            engine: Cow::Owned(text(&dist.join("engine.js"))?),
+            wasm: Cow::Owned(read(&dist.join("atlas.wasm"))?),
         })
     }
 }
@@ -152,12 +153,21 @@ pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result
     )?;
     swap(
         &mut src,
-        r#"<script src="engine.js"></script>"#,
+        r#"<script src="dist/engine.js"></script>"#,
         &format!(
-            "<script>/* viewer/engine.js */\n{}\n</script>",
+            "<script>/* viewer/dist/engine.js */\n{}\n</script>",
             viewer.engine
         ),
         "engine.js",
+    )?;
+    swap(
+        &mut src,
+        r#"<script id="atlas-wasm" type="application/octet-stream"></script>"#,
+        &format!(
+            r#"<script id="atlas-wasm" type="application/octet-stream" data-encoding="gzip+base64">{}</script>"#,
+            BASE64.encode(gzip(&viewer.wasm))
+        ),
+        "atlas-wasm",
     )?;
 
     let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;

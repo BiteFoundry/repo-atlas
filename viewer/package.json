@@ -1,0 +1,10 @@
+{
+  "name": "repo-atlas-viewer",
+  "private": true,
+  "type": "module",
+  "description": "Repo Atlas viewer. Built by scripts/build-viewer.sh into viewer/dist/.",
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "7.0.2"
+  }
+}

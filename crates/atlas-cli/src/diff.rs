@@ -43,7 +43,7 @@ pub fn range(
     Ok((bi, hi))
 }
 
-pub fn json(d: &Diff) -> serde_json::Value {
+pub fn json(d: &Diff<'_>) -> serde_json::Value {
     let mut v = golden::diff(d);
     v["nextest"] = d.nextest().into();
     v
@@ -82,7 +82,7 @@ fn kind_label(k: ImpactKind) -> &'static str {
 }
 
 /// The report people read in a terminal or a PR comment.
-pub fn text(engine: &Engine<'_>, d: &Diff, base: &Snapshot, head: &Snapshot) -> String {
+pub fn text(engine: &Engine<'_>, d: &Diff<'_>, base: &Snapshot<'_>, head: &Snapshot<'_>) -> String {
     let name = |id: &str| {
         head.functions
             .get(id)
@@ -177,11 +177,11 @@ pub fn text(engine: &Engine<'_>, d: &Diff, base: &Snapshot, head: &Snapshot) -> 
     s
 }
 
-pub fn run(
-    engine: &Engine<'_>,
+pub fn run<'a>(
+    engine: &Engine<'a>,
     base: Option<&str>,
     head: Option<&str>,
-) -> anyhow::Result<(Diff, Snapshot, Snapshot)> {
+) -> anyhow::Result<(Diff<'a>, Snapshot<'a>, Snapshot<'a>)> {
     let (bi, hi) = range(engine, base, head).context("비교 범위")?;
     Ok(engine.diff_snapshots(bi, hi))
 }

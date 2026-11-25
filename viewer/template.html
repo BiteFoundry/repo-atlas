@@ -429,20 +429,33 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>
-<script src="engine.js"></script>
+<script src="dist/engine.js"></script>
+<script id="atlas-wasm" type="application/octet-stream"></script>
 <script id="atlas-data" type="application/json">__ATLAS_DATA__</script>
 <script>
-// Repo Atlas viewer. The page holds no repository data of its own: scripts/pack.mjs puts it into the
+// Repo Atlas viewer. The page holds no repository data of its own: repo-atlas pack puts it into the
 // atlas-data element above (gzip + base64 by default). Served over http with no embedded data, the page
 // reads atlas-data.json next to it instead (or ?data=<url>).
 const ATLAS_SCHEMA = 'repo-atlas/1';
+async function gunzipBase64(raw) {
+  if (typeof DecompressionStream === 'undefined') throw new Error('이 브라우저는 압축 해제(DecompressionStream)를 지원하지 않습니다. 최신 Chrome, Edge, Firefox, Safari로 여세요.');
+  const bin = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
+  return new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip')));
+}
+// The WebAssembly engine: packed into the atlas-wasm element, or read from dist/ when served over http.
+async function loadEngine() {
+  const el = document.getElementById('atlas-wasm');
+  let bytes;
+  if (el && el.dataset.encoding === 'gzip+base64') bytes = await (await gunzipBase64(el.textContent.trim())).arrayBuffer();
+  else if (/^https?:$/.test(location.protocol)) { const r = await fetch('dist/atlas.wasm'); if (!r.ok) throw new Error('dist/atlas.wasm을 읽지 못했습니다 (HTTP ' + r.status + '). scripts/build-viewer.sh로 만드세요.'); bytes = await r.arrayBuffer(); }
+  else throw new Error('이 파일에는 계산 엔진이 없습니다. viewer/template.html은 그대로 열지 말고 repo-atlas pack으로 만드세요.');
+  await AtlasEngine.init(bytes);
+}
 async function loadAtlasData() {
   const el = document.getElementById('atlas-data'), raw = el ? el.textContent.trim() : '';
   let data = null;
   if (el && el.dataset.encoding === 'gzip+base64') {
-    if (typeof DecompressionStream === 'undefined') throw new Error('이 브라우저는 압축 해제(DecompressionStream)를 지원하지 않습니다. 최신 Chrome, Edge, Firefox, Safari로 여세요.');
-    const bin = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
-    data = JSON.parse(await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip'))).text());
+    data = JSON.parse(await (await gunzipBase64(raw)).text());
   } else if (raw && raw !== '__ATLAS_DATA__') {
     data = JSON.parse(raw);
   } else if (/^https?:$/.test(location.protocol)) {
@@ -451,7 +464,7 @@ async function loadAtlasData() {
     if (!r.ok) throw new Error(url + '을 읽지 못했습니다 (HTTP ' + r.status + ').');
     data = await r.json();
   } else {
-    throw new Error('이 파일에는 지도 데이터가 없습니다. viewer/template.html은 그대로 열지 말고 scripts/pack.mjs로 데이터를 넣어 만드세요.');
+    throw new Error('이 파일에는 지도 데이터가 없습니다. viewer/template.html은 그대로 열지 말고 repo-atlas pack으로 데이터를 넣어 만드세요.');
   }
   if (!data || data.schema !== ATLAS_SCHEMA) throw new Error('데이터 형식이 맞지 않습니다. 기대한 형식은 ' + ATLAS_SCHEMA + ', 받은 형식은 ' + (data && data.schema) + '입니다.');
   return data;
@@ -462,10 +475,10 @@ function showLoadError(err) {
   m.hidden = false;
   console.error(err);
 }
-loadAtlasData().then(startApp).catch(showLoadError);
+Promise.all([loadAtlasData(), loadEngine()]).then(([data]) => startApp(data)).catch(showLoadError);
 
 function startApp(DATA) {
-// ---------- engine (viewer/engine.js) bound to the snapshot the viewer is showing ----------
+// ---------- engine (viewer/src/engine.ts over the WebAssembly engine) bound to the snapshot the viewer is showing ----------
 const ENG = AtlasEngine, ATLAS = ENG.load(DATA);
 const CR = ATLAS.crateName;
 const CRI = Object.fromEntries(DATA.crates.map((c, i) => [c.id, (i % 7) + 1]));

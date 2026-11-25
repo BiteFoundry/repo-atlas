@@ -19,6 +19,8 @@ pub struct Graph<'s> {
     to: Vec<Node>,
     indirect: Vec<bool>,
     edges: Vec<&'s Edge>,
+    /// Whether searches follow the arc. Removed edges shown in a comparison are not followed.
+    follow: Vec<bool>,
     /// Sources of the incoming arcs of node n: `rfrom[rstart[n]..rstart[n + 1]]`.
     rstart: Vec<u32>,
     rfrom: Vec<Node>,
@@ -52,6 +54,8 @@ const EMPTY: Slot<'static> = Slot {
 
 pub struct Reach<'s> {
     steps: Vec<Slot<'s>>,
+    /// Nodes in the order they were first reached (the order the viewer lists them in)
+    order: Vec<Node>,
 }
 
 impl<'s> Reach<'s> {
@@ -65,11 +69,16 @@ impl<'s> Reach<'s> {
         })
     }
 
+    /// Reached nodes, first reached first. The start comes first.
+    pub fn order(&self) -> &[Node] {
+        &self.order
+    }
+
     pub fn has(&self, n: Node) -> bool {
         self.steps.get(n as usize).is_some_and(|s| s.d > 0)
     }
 
-    /// Nodes and edges from the start to `n`, like `chainOf` in engine.js.
+    /// Nodes and edges from the start to `n`, like `chainOf` in viewer/src/engine.ts.
     pub fn chain(&self, n: Node) -> (Vec<Node>, Vec<&'s Edge>) {
         let (mut ids, mut edges) = (Vec::new(), Vec::new());
         let mut cur = n;
@@ -96,7 +105,12 @@ pub struct Nearest {
 }
 
 impl<'s> Graph<'s> {
-    pub fn new(s: &'s Snapshot) -> Self {
+    pub fn new(s: &Snapshot<'s>) -> Self {
+        Self::with_hidden(s, |_| false)
+    }
+
+    /// A graph whose searches skip the edges for which `hidden` is true. `out` still lists them.
+    pub fn with_hidden(s: &Snapshot<'s>, hidden: impl Fn(&Edge) -> bool) -> Self {
         let mut ids: Vec<&'s str> = Vec::with_capacity(s.functions.len());
         let mut index: HashMap<&'s str, Node> = HashMap::with_capacity(s.functions.len());
         let mut intern = |id: &'s str, ids: &mut Vec<&'s str>| -> Node {
@@ -105,16 +119,16 @@ impl<'s> Graph<'s> {
                 Node::try_from(ids.len() - 1).expect("fewer than 4 billion functions")
             })
         };
-        for id in s.functions.keys() {
+        for &id in s.functions.keys() {
             intern(id, &mut ids);
         }
         let functions = ids.len();
         let mut lists: Vec<(Node, Vec<(Node, &'s Edge)>)> = Vec::with_capacity(s.edges.len());
-        for (from, list) in &s.edges {
+        for (&from, list) in &s.edges {
             let f = intern(from, &mut ids);
             lists.push((
                 f,
-                list.iter().map(|e| (intern(&e.to, &mut ids), e)).collect(),
+                list.iter().map(|&e| (intern(&e.to, &mut ids), e)).collect(),
             ));
         }
         let n = ids.len();
@@ -129,12 +143,14 @@ impl<'s> Graph<'s> {
             Vec::with_capacity(m),
             Vec::with_capacity(m),
         );
+        let mut follow = Vec::with_capacity(m);
         let mut indeg = vec![0u32; n + 1];
         for l in &per {
             start.push(u32::try_from(to.len()).expect("fewer than 4 billion edges"));
             for &(t, e) in l {
                 to.push(t);
                 indirect.push(e.kind.is_indirect());
+                follow.push(!hidden(e));
                 edges.push(e);
                 indeg[t as usize + 1] += 1;
             }
@@ -166,6 +182,7 @@ impl<'s> Graph<'s> {
             to,
             indirect,
             edges,
+            follow,
             rstart,
             rfrom,
         }
@@ -212,15 +229,22 @@ impl<'s> Graph<'s> {
             prev: NONE,
             edge: None,
         };
+        let mut order = vec![start];
         let mut q = VecDeque::from([start]);
         while let Some(u) = q.pop_front() {
             let bu = steps[u as usize];
             for a in self.arcs(u) {
+                if !self.follow[a] {
+                    continue;
+                }
                 let v = self.to[a] as usize;
                 let nd = bu.d + 1;
                 let ni = bu.ind + u32::from(self.indirect[a]);
                 let bv = steps[v];
                 if bv.d == 0 || nd < bv.d || (nd == bv.d && ni < bv.ind) {
+                    if bv.d == 0 {
+                        order.push(v as Node);
+                    }
                     steps[v] = Slot {
                         d: nd,
                         ind: ni,
@@ -231,7 +255,7 @@ impl<'s> Graph<'s> {
                 }
             }
         }
-        Reach { steps }
+        Reach { steps, order }
     }
 
     /// Breadth-first against the edges from all `targets` at once. For each node: the fewest steps

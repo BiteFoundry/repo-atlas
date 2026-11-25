@@ -5,7 +5,7 @@
 //! - [`schema`]: typed records, read after validation passes
 //! - [`history`]: replays commit deltas onto the base snapshot
 //!
-//! The JS reference implementation lives in scripts/ and viewer/engine.js; fixtures/ pins both to the
+//! scripts/lib/hash.mjs is the JS body hash (for making check cases); fixtures/hash pins both to the
 //! same results.
 #![forbid(unsafe_code)]
 

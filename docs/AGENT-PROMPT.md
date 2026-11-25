@@ -8,7 +8,7 @@
 - 사용 프레임워크: {FRAMEWORKS} (예: axum, tonic, clap)
 - statechart 산출물: {STATECHART_DIR} (pstack statechart 스킬의 .tla, view.mjs, graph.dot, chart.mmd, report.md)
 - 검증 질문 세트: {QUESTIONS_FILE} (질문과 정답 함수 위치)
-- 첨부: repo-atlas.html(목업), BUILD-GUIDE.md(제작 가이드), DATA-SCHEMA.md(데이터 형식), repo-atlas 실행 파일(validate, pack), viewer/(template.html, engine.js)
+- 첨부: repo-atlas.html(목업), BUILD-GUIDE.md(제작 가이드), DATA-SCHEMA.md(데이터 형식), repo-atlas 실행 파일(validate, pack), viewer/(template.html, dist/)
 
 ## 산출물
 1. {OUT}/repo-atlas.html: 오프라인 단일 파일

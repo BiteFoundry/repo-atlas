@@ -1,6 +1,7 @@
-// Checks viewer/engine.js against the golden files, which the Rust engine writes
+// Checks the viewer's engine (viewer/dist/engine.js with the WebAssembly engine, built by
+// scripts/build-viewer.sh) against the golden files, which the Rust engine writes
 // (cargo run -p atlas-engine --example golden). Also checks scripts/lib/hash.mjs against fixtures/hash.
-// usage: node scripts/golden.mjs --check
+// usage: node scripts/golden.mjs --check [--engine <script>]
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +14,11 @@ if (!process.argv.includes('--check')) {
   process.exit(2);
 }
 const check = true;
-const ctx = {}; vm.createContext(ctx);
-vm.runInContext(readFileSync(join(root, 'viewer/engine.js'), 'utf8'), ctx);
-const ENG = ctx.AtlasEngine;
+const ei = process.argv.indexOf('--engine');
+const enginePath = ei > 0 ? process.argv[ei + 1] : join(root, 'viewer/dist/engine.js');
+vm.runInThisContext(readFileSync(enginePath, 'utf8'), { filename: enginePath });
+const ENG = globalThis.AtlasEngine;
+if (typeof ENG.init === 'function') await ENG.init(readFileSync(join(dirname(enginePath), 'atlas.wasm')));
 const json = v => JSON.stringify(v, null, 1) + '\n';
 
 const edgeKey = (from, e) => from + '>' + e.to + ':' + e.k;

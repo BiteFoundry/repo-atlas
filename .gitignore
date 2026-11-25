@@ -4,3 +4,4 @@ node_modules/
 /repo-atlas.html
 *.log
 .DS_Store
+/viewer/pkg/

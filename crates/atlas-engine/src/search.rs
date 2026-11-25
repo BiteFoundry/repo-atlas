@@ -1,5 +1,4 @@
-//! Keyword search over function names, summaries and keywords (`tokens` and `search` in
-//! engine.js). Lengths are counted in characters; the kept characters (ASCII digits and letters,
+//! Keyword search over function names, summaries and keywords. Lengths are counted in characters; the kept characters (ASCII digits and letters,
 //! `_`, Hangul syllables) are one UTF-16 unit each, so this matches JS `length`.
 
 use atlas_model::Snapshot;
@@ -61,11 +60,11 @@ pub struct SearchHit<'s> {
 
 /// +3 for each keyword the query contains, +1 for each query token found in the name, summary or
 /// keywords. Top 6 by score, ties in function order.
-pub fn search<'s>(snapshot: &'s Snapshot, query: &str) -> Vec<SearchHit<'s>> {
+pub fn search<'s>(snapshot: &Snapshot<'s>, query: &str) -> Vec<SearchHit<'s>> {
     let ql = query.to_lowercase();
     let tk = tokens(query);
     let mut hits: Vec<SearchHit<'s>> = Vec::new();
-    for f in snapshot.functions.values() {
+    for &f in snapshot.functions.values() {
         let keywords = f.keywords.as_deref().unwrap_or_default();
         let hay = format!(
             "{} {} {}",

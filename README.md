@@ -13,25 +13,39 @@ cargo build --release
 ```
 
 - Rust 1.99.1 (`rust-toolchain.toml`이 고정). 정답 파일 확인에 Node 18 이상
+- 뷰어를 고칠 때만: `rustup target add wasm32-unknown-unknown`, `cargo install wasm-bindgen-cli --version 0.2.130 --locked`
 - `validate --format json`: 검사 결과를 JSON으로 출력 (CI용). 종료 코드는 0 통과, 1 데이터 오류, 2 사용법이나 파일 문제
 - `diff --base <sha> --head <sha>`: 두 커밋 비교. sha는 앞부분만 적어도 됨. 기본은 마지막 커밋과 그 바로 앞 커밋. 출력은 판정, 걸린 규칙, 영향받는 커맨드와 경로, 다시 돌릴 테스트와 이유, `cargo nextest` 명령
 - `diff --format json`: 정답 파일(`golden/diffs.json`)의 비교 항목 형식에 `nextest` 명령 문자열을 더한 것 (CI용)
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
-- `pack --template viewer/template.html`: 실행 파일 안의 뷰어 대신 저장소의 템플릿과 `engine.js`를 씀. 템플릿을 고친 뒤 다시 빌드하지 않고 확인할 때
+- `pack --template viewer/template.html`: 실행 파일 안의 뷰어 대신 저장소의 템플릿과 `viewer/dist/`를 씀. 템플릿을 고친 뒤 다시 빌드하지 않고 확인할 때
 
-뷰어(`viewer/`), dagre, 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
+뷰어(`viewer/template.html`, `viewer/dist/`), dagre, 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
+
+## 뷰어의 계산 엔진
+
+뷰어는 `crates/atlas-engine`을 WebAssembly로 컴파일해 쓴다(`crates/atlas-wasm`). `viewer/src/engine.ts`가 그 결과를 화면이 쓰는 객체로 바꾼다. 줄 단위 코드 비교(`lineDiff`)만 TypeScript에 남아 있다.
+
+```
+./scripts/build-viewer.sh    # viewer/dist/engine.js, viewer/dist/atlas.wasm
+```
+
+- 엔진이나 `viewer/src/`를 고쳤으면 이 스크립트를 돌리고 `viewer/dist/`를 함께 커밋한다. 그래야 `cargo build`에 Node와 wasm 도구가 필요 없다
+- 같은 소스면 같은 바이트가 나온다(경로는 `--remap-path-prefix`로 지움). `check.sh`가 다시 만들어 보고 다르면 실패한다
+- `pack`은 wasm을 gzip+base64로 넣고, 뷰어는 시작할 때 풀어서 연다
 
 ## 확인 (`scripts/check.sh`)
 
 - `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`
+- `scripts/build-viewer.sh`를 다시 돌려 `viewer/dist/`가 그대로인지
 - `cargo test`가 보는 것: 해시 사례(`fixtures/hash`), 검사 코드별 사례(`fixtures/validate`), 모든 fixture의 정답 파일(스냅샷, 비교, 검색), 검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힌다는 성질, CLI 종료 코드와 출력
-- `node scripts/golden.mjs --check`: `viewer/engine.js`의 계산 결과가 정답 파일과 같은지
+- `node scripts/golden.mjs --check`: 뷰어의 엔진(`viewer/dist/`)이 낸 결과가 정답 파일과 같은지
 
 ## 정답 파일
 
-- 계산(촌수, diff, 영향 범위, 테스트 선택, 검색)의 기준 구현은 `crates/atlas-engine`. `viewer/engine.js`는 같은 결과를 내야 하는 두 번째 구현
-- `cargo run -p atlas-engine --example golden`: `fixtures/<이름>/golden/` 아래 정답 파일을 새로 씀. 엔진 동작을 일부러 바꿨을 때만 돌리고, 바뀐 정답은 diff로 확인한 뒤 `engine.js`도 맞춰 고침
+- 계산(촌수, diff, 영향 범위, 테스트 선택, 검색)의 구현은 `crates/atlas-engine` 하나. 뷰어는 같은 코드를 WebAssembly로 돌린다
+- `cargo run -p atlas-engine --example golden`: `fixtures/<이름>/golden/` 아래 정답 파일을 새로 씀. 엔진 동작을 일부러 바꿨을 때만 돌리고, 바뀐 정답은 diff로 확인한 뒤 `scripts/build-viewer.sh`로 뷰어 엔진도 다시 만듦
 - fixture는 두 개: `strata`(손으로 쓴 예시)와 `synth-small`(합성 함수 120개, 커밋 8개). `synth-small`은 strata에 없는 경우를 담음: 함수 삭제, 커맨드 추가와 삭제, 공백만 바뀐 수정, 공통 유틸, 데이터 결합으로만 닿는 커맨드
 - `node scripts/make-validate-cases.mjs`: 검사 코드별 사례를 다시 만듦. 기대 코드는 이 스크립트에 손으로 적고, `cargo test`가 검사기와 대조
 - `node scripts/rehash.mjs <파일>`: 해시 규칙을 바꾼 뒤 데이터의 해시를 다시 계산
@@ -51,13 +65,16 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `crates/atlas-model` | 데이터 형식, 본문 해시, 커밋 재생, 검사 |
 | `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색. 정답 파일을 쓰는 example |
 | `crates/atlas-cli` | `repo-atlas` 실행 파일: `validate`, `diff`, `pack` |
+| `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
 | `viewer/template.html` | 뷰어. 저장소 데이터 없음 |
-| `viewer/engine.js` | 계산 엔진. DOM 없음 |
+| `viewer/src/` | 엔진 어댑터(`engine.ts`), 데이터 타입(`schema.ts`). TypeScript strict |
+| `viewer/dist/` | 빌드 결과: `engine.js`, `atlas.wasm`. 커밋함 |
 | `fixtures/strata/` | 예시 데이터 (가상), 검색 질문, 정답 파일 |
 | `fixtures/synth-small/` | 합성 데이터와 정답 파일 (`synth` example로 만듦: `-- fixtures/synth-small/atlas-data.json 120 8`) |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |
-| `scripts/golden.mjs` | `engine.js`와 `hash.mjs`를 정답 파일과 대조 |
+| `scripts/golden.mjs` | 뷰어 엔진과 `hash.mjs`를 정답 파일과 대조 |
+| `scripts/build-viewer.sh` | `viewer/dist/` 만들기 |
 | `scripts/check.sh` | 확인 명령 묶음 |
 | `vendor/` | dagre 0.8.5 (MIT), JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1) |
 | `docs/DATA-SCHEMA.md` | 데이터 형식 |
@@ -66,6 +83,7 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `docs/skill-draft/` | 스킬 초안 |
 | `docs/PLAN-rust-1-2.md` | Rust 전환 1, 2단계 계획과 결과 |
 | `docs/RESULT-rust-3.md` | 3단계(엔진 이식) 결과 |
+| `docs/PLAN-rust-4.md`, `docs/RESULT-rust-4.md` | 4단계(WebAssembly, TypeScript) 계획과 결과 |
 | `legacy/` | 분리 전 목업 (참고용) |
 
 ## 템플릿을 고치면서 보기
@@ -77,4 +95,4 @@ python3 -m http.server 8000
 # http://localhost:8000/viewer/template.html?data=../fixtures/strata/atlas-data.json
 ```
 
-이 방식은 dagre와 글꼴을 CDN에서 받으므로 인터넷이 필요하다. 오프라인 확인은 패킹한 파일로 한다.
+이 방식은 dagre와 글꼴을 CDN에서 받으므로 인터넷이 필요하다. 엔진은 `viewer/dist/atlas.wasm`을 읽는다. 오프라인 확인은 패킹한 파일로 한다.

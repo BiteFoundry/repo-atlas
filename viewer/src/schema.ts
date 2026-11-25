@@ -1,0 +1,26 @@
+// The atlas data format (docs/DATA-SCHEMA.md, repo-atlas/1) as read by the viewer.
+export type EdgeKind = 'call' | 'mw' | 'dyn' | 'chan' | 'spawn' | 'net';
+export interface Function {
+  id: string; symbol?: string; crate: string; name: string; file: string; line: number; summary?: string; keywords?: string[];
+  code: string; hash: string; hub?: { callers: number }; note?: string;
+}
+export interface Edge { from: string; to: string; kind: EdgeKind; cond?: string; via?: string; conf?: 'inferred' }
+export interface Command { id: string; group: string; verb: string; label: string; root: string; desc?: string; reg?: string }
+export interface Delta {
+  functions?: { added?: Function[]; modified?: Function[]; removed?: string[] };
+  edges?: { added?: Edge[]; removed?: { from: string; to: string }[] };
+  commands?: { added?: Command[]; removed?: string[] };
+}
+export interface Commit { sha: string; title?: string; pr?: number; mergedAt?: string; files?: { path: string; add: number; del: number }[]; delta?: Delta }
+export interface Policy { fullRunPaths: string[]; fullRunLabel?: string }
+export interface Atlas {
+  schema: 'repo-atlas/1';
+  repo: { name: string; badge?: string; example?: boolean; version?: string };
+  crates: { id: string; name: string }[];
+  base: { commit: Commit; functions: Function[]; edges: Edge[]; commands: Command[] };
+  commits?: Commit[];
+  tests?: { name: string; crate?: string; kind?: string; entry?: string[]; since?: string }[];
+  couplings?: { id: string; label: string; functions: string[]; note?: string }[];
+  policy?: Policy;
+  ui?: { start?: { command?: string; function?: string }; samples?: string[]; searchPlaceholder?: string; catalogNote?: string };
+}

@@ -1,0 +1,185 @@
+// Repo Atlas engine for the viewer: atlas-engine compiled to WebAssembly (crates/atlas-wasm),
+// behind the same AtlasEngine API viewer/engine.js had. The viewer keeps the data it read; the
+// engine answers with references into it, and this file turns them into the objects the viewer
+// draws from. Snapshot objects are fresh on every call, as before, because the viewer marks them.
+import initWasm, { Session, tokens as wasmTokens } from '../pkg/atlas_wasm.js';
+import type * as S from './schema';
+
+export const INDIRECT = new Set(['chan', 'spawn', 'net']);
+
+export interface Fn {
+  id: string; symbol?: string; cr: string; name: string; file: string; line: number; sum: string; kw: string[];
+  code: string; hash: string; hub: string; note: string; d?: string; prevCode?: string;
+}
+export interface EdgeV { to: string; k: S.EdgeKind; cond: string; via: string; conf: string; d?: string }
+export interface Cmd { id: string; g: string; verb: string; label: string; root: string; desc: string; reg: string; d?: string }
+export interface Snap { F: Record<string, Fn>; E: Record<string, EdgeV[]>; CMDS: Cmd[]; CMD: Record<string, Cmd> }
+export interface Step { d: number; ind: number; prev: string | null; e: EdgeV | null }
+export type Reach = Map<string, Step>;
+export interface Kin { c: Cmd; d: number; ind: number; via: string[] }
+export interface Test { name: string; cr?: string; kind: string; entry: string[]; since: number }
+export interface Group { id: string; label: string; fns: string[]; note: string }
+export type Reason = { kind: 'new' } | { kind: 'call'; fn: string; d: number } | { kind: 'data'; group: string; fn: string };
+export interface Impact { c: Cmd; d: number; ind: number; via: string; kind: 'new' | 'dir' | 'ind' | 'data'; ids: string[]; edges: EdgeV[]; group?: Group }
+export interface Rule { id: 'deps' | 'coupling' | 'hub' | 'dyn'; level: 'full' | 'widen' | 'info'; hit: boolean; evidence: Record<string, unknown> }
+export interface Diff {
+  bi: number; hi: number; readonly U: Snap; st: Record<string, 'add' | 'mod' | 'del'>; n: { add: number; mod: number; del: number };
+  eAdd: number; eDel: number; cmdNew: string[]; files: { path: string; add: number; del: number; sha: string }[];
+  impact: Impact[]; tests: (Test & { reason: Reason })[]; skipped: (Test & { reason: null })[]; rules: Rule[];
+  verdict: 'select' | 'widen' | 'full'; hubCrates: string[];
+}
+export interface Commit extends S.Commit { when: string; base?: boolean }
+export interface Atlas {
+  DATA: S.Atlas; crateName: Record<string, string>; base: Snap; commits: Commit[]; tests: Test[]; couplings: Group[]; policy: S.Policy;
+  snapshot(i: number): Snap; diff(bi: number, hi: number): Diff;
+}
+
+type Ref = [number, number];
+type Marked = [number, number, string | null];
+
+const toF = (f: S.Function): Fn => ({ id: f.id, symbol: f.symbol, cr: f.crate, name: f.name, file: f.file, line: f.line, sum: f.summary || '', kw: f.keywords || [], code: f.code || '', hash: f.hash || '',
+  hub: f.hub ? '저장소 전체에서 ' + f.hub.callers + '곳이 호출' : '', note: f.note || '' });
+const toE = (e: S.Edge): EdgeV => ({ to: e.to, k: e.kind, cond: e.cond || '', via: e.via || '', conf: e.conf || '' });
+const toC = (c: S.Command): Cmd => ({ id: c.id, g: c.group, verb: c.verb, label: c.label, root: c.root, desc: c.desc || '', reg: c.reg || '' });
+const withCmdIndex = (s: Omit<Snap, 'CMD'>): Snap => Object.assign(s, { CMD: Object.fromEntries(s.CMDS.map(c => [c.id, c])) });
+
+// which engine view a snapshot (or its edge table) came from
+const VIEW = new WeakMap<object, { session: Session; key: string }>();
+const SP_CACHE = new WeakMap<Snap, Map<string, Reach>>();
+
+function viewOf(x: object): { session: Session; key: string } {
+  const v = VIEW.get(x);
+  if (!v) throw new Error('AtlasEngine: this snapshot was not made by AtlasEngine.load');
+  return v;
+}
+
+function reachFrom(snap: Snap, rows: [string, number, number, string | null, number | null][]): Reach {
+  const m: Reach = new Map();
+  for (const [id, d, ind, prev, n] of rows) m.set(id, { d, ind, prev, e: prev === null || n === null ? null : snap.E[prev][n] });
+  return m;
+}
+
+export function shortest(snap: Snap, cmdId: string): Reach {
+  let m = SP_CACHE.get(snap); if (!m) SP_CACHE.set(snap, m = new Map());
+  let r = m.get(cmdId);
+  if (!r) { const { session, key } = viewOf(snap); r = reachFrom(snap, JSON.parse(session.shortest(key, cmdId))); m.set(cmdId, r); }
+  return r;
+}
+export function bfs(E: Snap['E'], start: string): Reach {
+  const { session, key } = viewOf(E), snap = SNAP_OF.get(E)!;
+  const r = reachFrom(snap, JSON.parse(session.bfs(key, start)));
+  return r.size ? r : new Map([[start, { d: 1, ind: 0, prev: null, e: null }]]);
+}
+const SNAP_OF = new WeakMap<object, Snap>();
+export function chainOf(sp: Reach, id: string): { ids: string[]; edges: EdgeV[] } {
+  const ids: string[] = [], edges: EdgeV[] = []; let c: string | null = id;
+  while (c) { const b: Step = sp.get(c)!; ids.unshift(c); if (b.e) edges.unshift(b.e); c = b.prev; }
+  return { ids, edges };
+}
+export function reachAll(snap: Snap, start: string): Set<string> {
+  const { session, key } = viewOf(snap), r: string[] = JSON.parse(session.reachAll(key, start));
+  return new Set(r.length ? r : [start]);
+}
+export function pathTo(snap: Snap, cmdId: string, id: string): { id: string; e: EdgeV | null }[] | null {
+  const s = shortest(snap, cmdId); if (!s.has(id)) return null;
+  const out: { id: string; e: EdgeV | null }[] = []; let cur: string | null = id;
+  while (cur) { const b: Step = s.get(cur)!; out.unshift({ id: cur, e: b.e }); cur = b.prev; }
+  return out;
+}
+export function kinship(snap: Snap, id: string): Kin[] {
+  const { session, key } = viewOf(snap), rows: [number, number, number, string[]][] = JSON.parse(session.kinship(key, id));
+  return rows.map(([at, d, ind, via]) => ({ c: snap.CMDS[at], d, ind, via }));
+}
+export function callersOf(snap: Snap, id: string): { id: string; e: EdgeV }[] {
+  const { session, key } = viewOf(snap), rows: [string, number][] = JSON.parse(session.callers(key, id));
+  return rows.map(([from, n]) => ({ id: from, e: snap.E[from][n] }));
+}
+export function nearestCmd(snap: Snap, id: string): Kin | null { const k = kinship(snap, id); return k.length ? k[0] : null; }
+export function tokens(q: string): string[] { return JSON.parse(wasmTokens(q)); }
+export function search(snap: Snap, q: string): { f: Fn; s: number }[] {
+  const { session, key } = viewOf(snap), rows: [string, number][] = JSON.parse(session.search(key, q));
+  return rows.map(([id, s]) => ({ f: snap.F[id], s }));
+}
+
+// line diff of two code bodies, for display only (the engine compares hashes)
+export type Op = [' ' | '-' | '+', string, number | null, number | null];
+export function lineDiff(a: string, b: string): Op[] {
+  const A = a.split('\n'), B = b.split('\n'), n = A.length, m = B.length;
+  const L = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out: Op[] = []; let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { out.push([' ', A[i], i, j]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) { out.push(['-', A[i], i, null]); i++; }
+    else { out.push(['+', B[j], null, j]); j++; }
+  }
+  while (i < n) { out.push(['-', A[i], i, null]); i++; }
+  while (j < m) { out.push(['+', B[j], null, j]); j++; }
+  return out;
+}
+export function fnOps(f: Fn): Op[] { return f.d === 'mod' ? lineDiff(f.prevCode || '', f.code) : f.code.split('\n').map((l, i): Op => [f.d === 'add' ? '+' : '-', l, i, i]); }
+
+let ready: Promise<unknown> | null = null;
+/** Instantiates the WebAssembly engine from its bytes (or a URL to fetch them from). */
+export function init(wasm: BufferSource | URL | string): Promise<unknown> {
+  return ready || (ready = initWasm({ module_or_path: wasm }));
+}
+
+export function load(DATA: S.Atlas): Atlas {
+  const session = new Session(JSON.stringify(DATA));
+  const commitsData = DATA.commits || [];
+  const deltaOf = (k: number): S.Delta => commitsData[k - 1].delta || {};
+  const fnLists = new Map<number, S.Function[]>();
+  const fnRec = ([src, i]: Ref): S.Function => {
+    if (src === 0) return DATA.base.functions[i];
+    let l = fnLists.get(src);
+    if (!l) { const fx = deltaOf(src).functions || {}; fnLists.set(src, l = (fx.added || []).concat(fx.modified || [])); }
+    return l[i];
+  };
+  const edgeRec = ([src, i]: Ref): S.Edge => src === 0 ? DATA.base.edges[i] : (deltaOf(src).edges || {}).added![i];
+  const cmdRec = ([src, i]: Ref): S.Command => src === 0 ? DATA.base.commands[i] : (deltaOf(src).commands || {}).added![i];
+
+  function build(key: string): Snap {
+    const v: { functions: Marked[]; edges: [string, Marked[]][]; commands: Marked[]; previous: Record<string, Ref> } = JSON.parse(session.describe(key));
+    const F: Record<string, Fn> = {}, E: Record<string, EdgeV[]> = {};
+    for (const [src, i, mark] of v.functions) {
+      const f = toF(fnRec([src, i]));
+      if (mark !== null) { f.d = mark; if (mark === 'mod') f.prevCode = toF(fnRec(v.previous[f.id])).code; }
+      F[f.id] = f;
+    }
+    for (const [from, items] of v.edges) E[from] = items.map(([src, i, mark]) => { const e = toE(edgeRec([src, i])); if (mark) e.d = mark; return e; });
+    const CMDS = v.commands.map(([src, i, mark]) => { const c = toC(cmdRec([src, i])); if (mark !== null) c.d = mark; return c; });
+    const snap = withCmdIndex({ F, E, CMDS });
+    VIEW.set(snap, { session, key }); VIEW.set(E, { session, key }); SNAP_OF.set(E, snap);
+    return snap;
+  }
+
+  const crateName = Object.fromEntries(DATA.crates.map(c => [c.id, c.name]));
+  const commits: Commit[] = [Object.assign({}, DATA.base.commit, { when: DATA.base.commit.mergedAt || '', base: true }) as Commit]
+    .concat(commitsData.map((c): Commit => Object.assign({}, c, { when: c.mergedAt || '' })));
+  const shaIdx: Record<string, number> = Object.fromEntries(commits.map((c, i) => [c.sha, i]));
+  const tests: Test[] = (DATA.tests || []).map(t => ({ name: t.name, cr: t.crate, kind: t.kind || '', entry: t.entry || [], since: t.since ? shaIdx[t.since] : 0 }));
+  const couplings: Group[] = (DATA.couplings || []).map(g => ({ id: g.id, label: g.label, fns: g.functions, note: g.note || '' }));
+  const policy = DATA.policy || { fullRunPaths: [] };
+
+  function diff(bi: number, hi: number): Diff {
+    const r = JSON.parse(session.diff(bi, hi));
+    const st: Diff['st'] = {}, n = { add: 0, mod: 0, del: 0 };
+    for (const [id, c] of r.changes as [string, 'add' | 'mod' | 'del'][]) { st[id] = c; n[c]++; }
+    let U: Snap | null = null;
+    const impact: Impact[] = (r.impact as { command: string; kind: Impact['kind']; d: number; ind: number; via: string; path: string[]; group?: string }[]).map((x, j) => {
+      const best: Impact = Object.assign({ c: toC(cmdRec(r.impactCommands[j])) }, { d: x.d, ind: x.ind, via: x.via, kind: x.kind, ids: x.path, edges: (r.impactEdges[j] as Ref[]).map(e => toE(edgeRec(e))) });
+      if (x.group) best.group = couplings.find(g => g.id === x.group);
+      return best;
+    });
+    return {
+      bi, hi, get U() { return U || (U = build('d:' + bi + ':' + hi)); }, st, n,
+      eAdd: r.edges.added.length, eDel: r.edges.removed.length, cmdNew: r.commandsAdded, files: r.files, impact,
+      tests: (r.testIndex as number[]).map((t, j) => Object.assign({}, tests[t], { reason: r.tests[j].reason as Reason })),
+      skipped: (r.skippedIndex as number[]).map(t => Object.assign({}, tests[t], { reason: null })),
+      rules: r.rules, verdict: r.verdict, hubCrates: r.hubCrates,
+    };
+  }
+  const snapshot = (i: number): Snap => build('s:' + i);
+  return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff };
+}

@@ -1,9 +1,10 @@
-//! Two snapshots compared (`computeDiff` in engine.js): changed functions and edges, the commands
+//! Two snapshots compared: changed functions and edges, the commands
 //! the change reaches, the tests to run, and the PR verdict. Results are plain data; the viewer and
 //! the CLI turn them into sentences.
 
 use crate::graph::{Graph, Node, Reach};
-use atlas_model::schema::{Atlas, Coupling, EdgeKind, Test};
+use crate::view::View;
+use atlas_model::schema::{Atlas, Command, Coupling, Edge, EdgeKind, Function, Test};
 use atlas_model::{History, Snapshot};
 use indexmap::IndexMap;
 use regex::Regex;
@@ -33,7 +34,7 @@ impl ImpactKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Impact {
+pub struct Impact<'a> {
     pub command: String,
     pub kind: ImpactKind,
     pub d: u32,
@@ -41,7 +42,8 @@ pub struct Impact {
     /// The changed (or coupled) function the command reaches
     pub via: String,
     pub path: Vec<String>,
-    pub edge_kinds: Vec<EdgeKind>,
+    /// The edges along `path`, one fewer than its functions
+    pub edges: Vec<&'a Edge>,
     pub group: Option<String>,
 }
 
@@ -57,8 +59,18 @@ pub enum Reason {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectedTest {
+    /// Position in the atlas's `tests`
+    pub index: usize,
     pub name: String,
     pub reason: Reason,
+}
+
+/// A test the comparison does not select.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedTest {
+    /// Position in the atlas's `tests`
+    pub index: usize,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +140,7 @@ pub struct ChangedFile {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Diff {
+pub struct Diff<'a> {
     pub base: usize,
     pub head: usize,
     pub base_sha: String,
@@ -141,20 +153,146 @@ pub struct Diff {
     pub edges_removed: Vec<String>,
     pub commands_added: Vec<String>,
     pub files: Vec<ChangedFile>,
-    pub impact: Vec<Impact>,
+    pub impact: Vec<Impact<'a>>,
     pub tests: Vec<SelectedTest>,
-    pub skipped: Vec<String>,
+    pub skipped: Vec<SkippedTest>,
     pub rules: Vec<Rule>,
     pub verdict: Verdict,
     /// Crates of changed hub functions, for `rdeps(...)` when the verdict widens
     pub hub_crates: Vec<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Status {
-    Add,
-    Mod,
-    Del,
+/// How a function changed between two snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Added,
+    Modified,
+    Removed,
+}
+
+impl Change {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "add",
+            Self::Modified => "mod",
+            Self::Removed => "del",
+        }
+    }
+}
+
+use Change::{Added as Add, Modified as Mod, Removed as Del};
+
+/// Changed functions in comparison order: added and modified ones in head order, then removed
+/// ones in base order.
+pub fn changes<'a>(b: &Snapshot<'a>, h: &Snapshot<'a>) -> IndexMap<&'a str, Change> {
+    let mut status = IndexMap::new();
+    for (&id, f) in &h.functions {
+        match b.functions.get(id) {
+            None => {
+                status.insert(id, Add);
+            }
+            Some(old) if old.hash != f.hash => {
+                status.insert(id, Mod);
+            }
+            Some(_) => {}
+        }
+    }
+    for &id in b.functions.keys() {
+        if !h.functions.contains_key(id) {
+            status.insert(id, Del);
+        }
+    }
+    status
+}
+
+fn pairs<'a>(s: &Snapshot<'a>) -> HashSet<(&'a str, &'a str)> {
+    s.edges
+        .iter()
+        .flat_map(|(&a, es)| es.iter().map(move |e| (a, e.to.as_str())))
+        .collect()
+}
+
+fn addr(e: &Edge) -> usize {
+    std::ptr::from_ref(e) as usize
+}
+
+/// The head snapshot with what the comparison removed put back and marked, as the viewer shows a
+/// comparison (`U` in the viewer): removed functions go to the end in base order, removed edges to
+/// the end of their source's list. Shortest paths do not take removed edges.
+pub struct Merged<'a> {
+    pub view: View<'a>,
+    pub changes: IndexMap<&'a str, Change>,
+    /// The base version of each modified function
+    pub previous: HashMap<&'a str, &'a Function>,
+    edges_added: HashSet<usize>,
+    edges_removed: HashSet<usize>,
+    pub commands_added: HashSet<&'a str>,
+}
+
+impl<'a> Merged<'a> {
+    pub fn new(b: &Snapshot<'a>, h: &Snapshot<'a>) -> Self {
+        let changes = changes(b, h);
+        let mut s = h.clone();
+        let mut previous = HashMap::new();
+        for (&id, &c) in &changes {
+            match c {
+                Del => {
+                    s.functions.insert(id, b.functions[id]);
+                }
+                Mod => {
+                    previous.insert(id, b.functions[id]);
+                }
+                Add => {}
+            }
+        }
+        let (bp, hp) = (pairs(b), pairs(h));
+        let edges_added = h
+            .edges
+            .iter()
+            .flat_map(|(&a, es)| {
+                es.iter()
+                    .filter(|e| !bp.contains(&(a, e.to.as_str())))
+                    .map(|&e| addr(e))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut edges_removed = HashSet::new();
+        for (&a, es) in &b.edges {
+            for &e in es {
+                if !hp.contains(&(a, e.to.as_str())) {
+                    s.edges.entry(a).or_default().push(e);
+                    edges_removed.insert(addr(e));
+                }
+            }
+        }
+        let base_cmds: HashSet<&str> = b.commands.iter().map(|c| c.id.as_str()).collect();
+        let commands_added = h
+            .commands
+            .iter()
+            .map(|c| c.id.as_str())
+            .filter(|id| !base_cmds.contains(id))
+            .collect();
+        let view = View::with_hidden(s, |e| edges_removed.contains(&addr(e)));
+        Self {
+            view,
+            changes,
+            previous,
+            edges_added,
+            edges_removed,
+            commands_added,
+        }
+    }
+
+    /// "add" or "del" for an edge of the merged snapshot, None when both snapshots have it.
+    pub fn edge_mark(&self, e: &Edge) -> Option<&'static str> {
+        if self.edges_removed.contains(&addr(e)) {
+            Some("del")
+        } else if self.edges_added.contains(&addr(e)) {
+            Some("add")
+        } else {
+            None
+        }
+    }
 }
 
 struct TestDef<'a> {
@@ -258,7 +396,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Compares snapshot `base` with snapshot `head` (`base <= head < history().len()`).
-    pub fn diff(&self, base: usize, head: usize) -> Diff {
+    pub fn diff(&self, base: usize, head: usize) -> Diff<'a> {
         assert!(
             base <= head && head < self.history.len(),
             "diff {base}..{head} of {}",
@@ -268,7 +406,11 @@ impl<'a> Engine<'a> {
     }
 
     /// `diff` plus the two snapshots it compared, for callers that show names or labels.
-    pub fn diff_snapshots(&self, base: usize, head: usize) -> (Diff, Snapshot, Snapshot) {
+    pub fn diff_snapshots(
+        &self,
+        base: usize,
+        head: usize,
+    ) -> (Diff<'a>, Snapshot<'a>, Snapshot<'a>) {
         assert!(
             base <= head && head < self.history.len(),
             "diff {base}..{head} of {}",
@@ -283,69 +425,43 @@ impl<'a> Engine<'a> {
         (d, b, h)
     }
 
-    fn compare(&self, bi: usize, hi: usize, b: &Snapshot, h: &Snapshot) -> Diff {
+    fn compare(&self, bi: usize, hi: usize, b: &Snapshot<'a>, h: &Snapshot<'a>) -> Diff<'a> {
         let (gb, gh) = (Graph::new(b), Graph::new(h));
-        let mut status: IndexMap<&str, Status> = IndexMap::new();
-        for (id, f) in &h.functions {
-            match b.functions.get(id) {
-                None => {
-                    status.insert(id, Status::Add);
-                }
-                Some(old) if old.hash != f.hash => {
-                    status.insert(id, Status::Mod);
-                }
-                Some(_) => {}
-            }
-        }
-        for id in b.functions.keys() {
-            if !h.functions.contains_key(id) {
-                status.insert(id, Status::Del);
-            }
-        }
-        let ids_with = |s: Status| {
+        let status = changes(b, h);
+        let ids_with = |s: Change| {
             status
                 .iter()
                 .filter(|&(_, &v)| v == s)
                 .map(|(k, _)| k.to_string())
                 .collect::<Vec<_>>()
         };
-        let (added, modified, removed) = (
-            ids_with(Status::Add),
-            ids_with(Status::Mod),
-            ids_with(Status::Del),
-        );
+        let (added, modified, removed) = (ids_with(Add), ids_with(Mod), ids_with(Del));
         let changed: Vec<&str> = status
             .iter()
-            .filter(|&(_, &v)| v != Status::Del)
+            .filter(|&(_, &v)| v != Del)
             .map(|(k, _)| *k)
             .collect();
         let gone: Vec<&str> = status
             .iter()
-            .filter(|&(_, &v)| v == Status::Del)
+            .filter(|&(_, &v)| v == Del)
             .map(|(k, _)| *k)
             .collect();
 
-        let pairs = |s: &'_ Snapshot| -> HashSet<(String, String)> {
-            s.edges
-                .iter()
-                .flat_map(|(a, es)| es.iter().map(move |e| (a.clone(), e.to.clone())))
-                .collect()
-        };
         let (b_edges, h_edges) = (pairs(b), pairs(h));
         let mut edges_added = Vec::new();
-        for (a, es) in &h.edges {
+        for (&a, es) in &h.edges {
             for e in es {
-                if !b_edges.contains(&(a.clone(), e.to.clone())) {
+                if !b_edges.contains(&(a, e.to.as_str())) {
                     edges_added.push(edge_key(a, &e.to, e.kind));
                 }
             }
         }
         // removed edges are listed where the viewer appends them: under their source in head order
         let mut removed_by_source: IndexMap<&str, Vec<String>> =
-            h.edges.keys().map(|k| (k.as_str(), Vec::new())).collect();
-        for (a, es) in &b.edges {
+            h.edges.keys().map(|&k| (k, Vec::new())).collect();
+        for (&a, es) in &b.edges {
             for e in es {
-                if !h_edges.contains(&(a.clone(), e.to.clone())) {
+                if !h_edges.contains(&(a, e.to.as_str())) {
                     removed_by_source
                         .entry(a)
                         .or_default()
@@ -385,12 +501,12 @@ impl<'a> Engine<'a> {
             .collect();
 
         // impact: the nearest changed function each command reaches
-        let one = |c: &atlas_model::schema::Command| -> Option<Impact> {
+        let one = |&c: &&'a Command| -> Option<Impact<'a>> {
             let sp = gh.node(&c.root).map(|n| gh.bfs(n));
             let mut best: Option<Impact> = None;
-            let consider = |best: &mut Option<Impact>,
-                            g: &Graph<'_>,
-                            r: Option<&Reach<'_>>,
+            let consider = |best: &mut Option<Impact<'a>>,
+                            g: &Graph<'a>,
+                            r: Option<&Reach<'a>>,
                             id: &str,
                             kind: Option<ImpactKind>| {
                 let Some(r) = r else { return };
@@ -413,7 +529,7 @@ impl<'a> Engine<'a> {
                         ind,
                         via: id.to_string(),
                         path: nodes.into_iter().map(|n| g.id(n).to_string()).collect(),
-                        edge_kinds: edges.iter().map(|e| e.kind).collect(),
+                        edges,
                         group: None,
                     });
                 }
@@ -435,7 +551,7 @@ impl<'a> Engine<'a> {
                     ind: 0,
                     via: c.root.clone(),
                     path: vec![c.root.clone()],
-                    edge_kinds: Vec::new(),
+                    edges: Vec::new(),
                     group: None,
                 });
             }
@@ -456,7 +572,7 @@ impl<'a> Engine<'a> {
             }
             best
         };
-        let mut impact: Vec<Impact> = par_map(&h.commands, one);
+        let mut impact: Vec<Impact<'a>> = par_map(&h.commands, one);
         impact.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.d.cmp(&b.d)));
 
         // tests whose entry functions reach the change. One search against the edges from every
@@ -487,7 +603,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        for t in &self.tests {
+        for (index, t) in self.tests.iter().enumerate() {
             if t.since > hi {
                 continue;
             }
@@ -523,10 +639,14 @@ impl<'a> Engine<'a> {
             };
             match reason {
                 Some(reason) => tests.push(SelectedTest {
+                    index,
                     name: t.test.name.clone(),
                     reason,
                 }),
-                None => skipped.push(t.test.name.clone()),
+                None => skipped.push(SkippedTest {
+                    index,
+                    name: t.test.name.clone(),
+                }),
             }
         }
 
@@ -555,7 +675,9 @@ impl<'a> Engine<'a> {
                 hub_crates.push(name);
             }
         }
-        let dyn_path = impact.iter().any(|x| x.edge_kinds.contains(&EdgeKind::Dyn));
+        let dyn_path = impact
+            .iter()
+            .any(|x| x.edges.iter().any(|e| e.kind == EdgeKind::Dyn));
         let rules = vec![
             Rule {
                 id: RuleId::Deps,
@@ -617,7 +739,7 @@ impl<'a> Engine<'a> {
     }
 }
 
-impl Diff {
+impl Diff<'_> {
     /// The nextest command for this verdict, as the viewer shows it.
     pub fn nextest(&self) -> String {
         if self.verdict == Verdict::Full {

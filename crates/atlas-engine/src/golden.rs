@@ -1,5 +1,5 @@
 //! The golden file format (fixtures/<name>/golden/*.json). The engine is the reference: these
-//! functions write the files, and scripts/golden.mjs checks viewer/engine.js against them.
+//! functions write the files, and scripts/golden.mjs checks the viewer's engine against them.
 
 use crate::diff::{Diff, Engine, Evidence, Reason, RuleId, RuleLevel};
 use crate::view::View;
@@ -26,7 +26,7 @@ pub fn snapshots(engine: &Engine<'_>) -> Value {
         all.iter()
             .enumerate()
             .map(|(i, snap)| {
-                let view = View::new(snap);
+                let view = View::new(snap.clone());
                 let g = &view.graph;
                 let mut shortest = Map::new();
                 for (ci, c) in snap.commands.iter().enumerate() {
@@ -49,7 +49,7 @@ pub fn snapshots(engine: &Engine<'_>) -> Value {
                         .iter()
                         .map(|k| json!([k.command.id, k.d, k.ind, k.via]))
                         .collect();
-                    kinship.insert(id.clone(), Value::Array(rows));
+                    kinship.insert(id.to_string(), Value::Array(rows));
                 }
                 json!({
                     "commit": h.sha(i),
@@ -73,14 +73,14 @@ pub fn reason(r: &Reason) -> Value {
 }
 
 /// One comparison in the golden format. Also what `repo-atlas diff --format json` prints.
-pub fn diff(d: &Diff) -> Value {
+pub fn diff(d: &Diff<'_>) -> Value {
     let impact: Vec<Value> = d
         .impact
         .iter()
         .map(|x| {
             let mut v = json!({
                 "command": x.command, "kind": x.kind.as_str(), "d": x.d, "ind": x.ind, "via": x.via, "path": x.path,
-                "edgeKinds": x.edge_kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                "edgeKinds": x.edges.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
             });
             if let Some(g) = &x.group {
                 v["group"] = json!(g);
@@ -120,7 +120,7 @@ pub fn diff(d: &Diff) -> Value {
         "files": d.files.iter().map(|f| json!({"path": f.path, "add": f.add, "del": f.del, "sha": f.sha})).collect::<Vec<_>>(),
         "impact": impact,
         "tests": d.tests.iter().map(|t| json!({"name": t.name, "reason": reason(&t.reason)})).collect::<Vec<_>>(),
-        "skipped": d.skipped,
+        "skipped": d.skipped.iter().map(|t| &t.name).collect::<Vec<_>>(),
         "rules": rules,
         "verdict": d.verdict.as_str(),
     })

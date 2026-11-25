@@ -3,13 +3,15 @@ use atlas_engine::{Graph, Node};
 use atlas_model::{Atlas, History};
 use std::path::PathBuf;
 
-fn snapshot(name: &str) -> atlas_model::Snapshot {
+fn snapshot(name: &str) -> atlas_model::Snapshot<'static> {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures")
         .join(name)
         .join("atlas-data.json");
-    let atlas = Atlas::from_json(&std::fs::read_to_string(p).unwrap()).unwrap();
-    let h = History::new(&atlas);
+    let atlas: &'static Atlas = Box::leak(Box::new(
+        Atlas::from_json(&std::fs::read_to_string(p).unwrap()).unwrap(),
+    ));
+    let h = History::new(atlas);
     h.snapshot(h.len() - 1)
 }
 

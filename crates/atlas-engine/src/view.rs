@@ -1,34 +1,40 @@
 //! Questions about one snapshot: shortest paths from each command, kinship, callers, search.
 
-use crate::graph::{Graph, Node, Reach};
+use crate::graph::{Graph, Reach};
 use crate::search::{SearchHit, search};
 use atlas_model::Snapshot;
 use atlas_model::schema::{Command, Edge};
 use std::cell::OnceCell;
-use std::collections::HashSet;
 
-pub struct View<'s> {
-    pub snapshot: &'s Snapshot,
-    pub graph: Graph<'s>,
-    shortest: Vec<OnceCell<Reach<'s>>>,
+pub struct View<'a> {
+    pub snapshot: Snapshot<'a>,
+    pub graph: Graph<'a>,
+    shortest: Vec<OnceCell<Reach<'a>>>,
 }
 
 /// One command's distance to a function: steps (the handler is 1촌), indirect crossings, and the
 /// names of the indirect boundaries on the path.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Kin<'s> {
-    pub command: &'s Command,
+pub struct Kin<'a> {
+    pub command: &'a Command,
     pub d: u32,
     pub ind: u32,
     pub via: Vec<String>,
 }
 
-impl<'s> View<'s> {
-    pub fn new(snapshot: &'s Snapshot) -> Self {
+impl<'a> View<'a> {
+    pub fn new(snapshot: Snapshot<'a>) -> Self {
+        Self::with_hidden(snapshot, |_| false)
+    }
+
+    /// A view whose shortest paths skip the edges for which `hidden` is true. Callers and
+    /// `reach_all` still see them: in a comparison they are the removed edges, drawn but not taken.
+    pub fn with_hidden(snapshot: Snapshot<'a>, hidden: impl Fn(&Edge) -> bool) -> Self {
+        let graph = Graph::with_hidden(&snapshot, hidden);
         let shortest = snapshot.commands.iter().map(|_| OnceCell::new()).collect();
         Self {
             snapshot,
-            graph: Graph::new(snapshot),
+            graph,
             shortest,
         }
     }
@@ -38,18 +44,18 @@ impl<'s> View<'s> {
     }
 
     /// Shortest paths from command `i`'s handler, computed once per view.
-    pub fn shortest_at(&self, i: usize) -> Option<&Reach<'s>> {
+    pub fn shortest_at(&self, i: usize) -> Option<&Reach<'a>> {
         let c = self.snapshot.commands.get(i)?;
         let root = self.graph.node(&c.root)?;
         Some(self.shortest[i].get_or_init(|| self.graph.bfs(root)))
     }
 
-    pub fn shortest(&self, command: &str) -> Option<&Reach<'s>> {
+    pub fn shortest(&self, command: &str) -> Option<&Reach<'a>> {
         self.shortest_at(self.command_index(command)?)
     }
 
     /// Function ids and edges from the command's handler to `id`, or None when unreachable.
-    pub fn path_to(&self, command: &str, id: &str) -> Option<(Vec<&'s str>, Vec<&'s Edge>)> {
+    pub fn path_to(&self, command: &str, id: &str) -> Option<(Vec<&'a str>, Vec<&'a Edge>)> {
         let reach = self.shortest(command)?;
         let n = self.graph.node(id).filter(|&n| reach.has(n))?;
         let (nodes, edges) = reach.chain(n);
@@ -57,12 +63,12 @@ impl<'s> View<'s> {
     }
 
     /// Every command that reaches `id`, nearest first (steps, indirect crossings, command order).
-    pub fn kinship(&self, id: &str) -> Vec<Kin<'s>> {
+    pub fn kinship(&self, id: &str) -> Vec<Kin<'a>> {
         let Some(n) = self.graph.node(id) else {
             return Vec::new();
         };
-        let mut out: Vec<Kin<'s>> = Vec::new();
-        for (i, c) in self.snapshot.commands.iter().enumerate() {
+        let mut out: Vec<Kin<'a>> = Vec::new();
+        for (i, &c) in self.snapshot.commands.iter().enumerate() {
             let Some(reach) = self.shortest_at(i) else {
                 continue;
             };
@@ -86,42 +92,45 @@ impl<'s> View<'s> {
         out
     }
 
-    pub fn nearest_command(&self, id: &str) -> Option<Kin<'s>> {
+    pub fn nearest_command(&self, id: &str) -> Option<Kin<'a>> {
         self.kinship(id).into_iter().next()
     }
 
-    /// Callers of `id` with the edge, in snapshot edge order.
-    pub fn callers(&self, id: &str) -> Vec<(&'s str, &'s Edge)> {
+    /// Callers of `id` with the edge and its position in the caller's list, in snapshot edge order.
+    pub fn callers(&self, id: &str) -> Vec<(&'a str, usize, &'a Edge)> {
         self.snapshot
             .edges
             .iter()
-            .flat_map(|(from, list)| {
+            .flat_map(|(&from, list)| {
                 list.iter()
-                    .filter(|e| e.to == id)
-                    .map(move |e| (from.as_str(), e))
+                    .enumerate()
+                    .filter(|(_, e)| e.to == id)
+                    .map(move |(i, &e)| (from, i, e))
             })
             .collect()
     }
 
-    /// Every node reachable from `start`, the start included.
-    pub fn reach_all(&self, start: &str) -> HashSet<&'s str> {
-        let mut seen = HashSet::new();
+    /// Every node reachable from `start` over all listed edges, removed ones included: the start
+    /// first, then depth first (a stack, each node marked when pushed).
+    pub fn reach_all(&self, start: &str) -> Vec<&'a str> {
         let Some(s) = self.graph.node(start) else {
-            return seen;
+            return Vec::new();
         };
         let mut mark = vec![false; self.graph.len()];
-        let mut stack: Vec<Node> = vec![s];
+        mark[s as usize] = true;
+        let (mut seen, mut stack) = (vec![self.graph.id(s)], vec![s]);
         while let Some(u) = stack.pop() {
-            if std::mem::replace(&mut mark[u as usize], true) {
-                continue;
+            for (v, _) in self.graph.out(u) {
+                if !std::mem::replace(&mut mark[v as usize], true) {
+                    seen.push(self.graph.id(v));
+                    stack.push(v);
+                }
             }
-            seen.insert(self.graph.id(u));
-            stack.extend(self.graph.out(u).map(|(v, _)| v));
         }
         seen
     }
 
-    pub fn search(&self, query: &str) -> Vec<SearchHit<'s>> {
-        search(self.snapshot, query)
+    pub fn search(&self, query: &str) -> Vec<SearchHit<'a>> {
+        search(&self.snapshot, query)
     }
 }
