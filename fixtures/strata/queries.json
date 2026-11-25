@@ -1,0 +1,21 @@
+{
+ "about": "Search questions for golden/search.json: the example ui.samples are added in front of these.",
+ "queries": [
+  "삭제하면 어디서 처리돼?",
+  "WAL",
+  "wal append",
+  "Put 경로",
+  "압축",
+  "compaction은",
+  "123",
+  "   ",
+  "ΣΑΣ put",
+  "😀 put",
+  "grpc",
+  "token bucket",
+  "레이트리밋은 어디야",
+  "metrics",
+  "부터까지",
+  "x"
+ ]
+}

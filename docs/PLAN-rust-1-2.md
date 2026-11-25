@@ -54,9 +54,9 @@
 | 문자 리터럴 `'"'` | 문자열 시작으로 오인해 뒤쪽 코드 전체가 문자열이 됨 | 문자 리터럴과 수명(`'a`)을 구분 |
 | raw 문자열 `r#"// x"#` | 안쪽 `//`를 주석으로 지움 | `#` 개수를 맞춰 끝을 찾음 |
 
-- 정규화 규칙: 주석(`//`, `///`, `//!`, 중첩 `/* */`)을 지우고, 문자열과 문자 리터럴은 그대로 두고, 나머지 공백을 하나로 줄인 뒤 앞뒤를 자름. 해시는 SHA-256 앞 16자리(16진수)
-- 문서 주석도 지우므로 문서만 고친 커밋은 "수정"이 아님. DATA-SCHEMA.md 5장에 적어 둠
-- `data/strata.atlas.json`의 해시를 새 규칙으로 다시 계산. 예시 데이터에는 위 경우가 없어서 값은 바뀌지 않을 것으로 예상하지만, 다시 계산해 확인
+- 정규화 규칙: 주석(`//`, `///`, `//!`, 중첩 `/* */`)을 지우고, 문자열과 문자 리터럴은 그대로 두고, 토큰 사이 공백은 없애되 단어 문자 둘 사이에만 공백 하나를 남김. 해시는 SHA-256 앞 16자리(16진수). 자세한 규칙은 DATA-SCHEMA.md 5장
+- 문서 주석도 지우므로 문서만 고친 커밋은 "수정"이 아님
+- 결과(1-2 완료): 공백 규칙이 바뀌어 예시 데이터의 해시 69개가 모두 새 값이 됨. 어느 함수가 "수정"인지는 그대로라 화면 비교 48/48 동일
 
 ### 3.3 정답 파일
 
@@ -205,6 +205,7 @@ viewer/  vendor/  fixtures/  docs/
 - 엣지: `edge_from_unknown`, `edge_to_unknown`, `edge_kind_invalid`, `edge_conf_invalid`
 - 커맨드: `cmd_field_missing`, `cmd_root_unknown`, `cmd_duplicate`, `cmd_none`
 - 커밋: `commit_sha_invalid`, `commit_files_invalid`, `delta_fn_add_exists`, `delta_fn_mod_unknown`, `delta_fn_del_unknown`, `delta_edge_del_unknown`, `delta_cmd_add_exists`, `delta_cmd_del_unknown`, `cmd_root_vanished`
+- id: `id_numeric` (1단계에서 추가. 숫자로만 된 id는 JS 객체 순서를 바꿔 10장 순서 규칙을 깨뜨림)
 - 그 밖: `test_name_missing`, `test_since_unknown`, `test_entry_unknown`, `coupling_fn_unknown`, `policy_regex_invalid`, `ui_start_cmd_unknown`, `ui_start_fn_unknown`
 
 경고

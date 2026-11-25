@@ -1,0 +1,467 @@
+[
+ {
+  "q": "객체를 삭제하면 디스크에서 실제로 지워지는 곳이 어디야?",
+  "tokens": [
+   "객체",
+   "삭제",
+   "디스크",
+   "실제",
+   "지워지",
+   "곳이",
+   "어디"
+  ],
+  "results": [
+   [
+    "purge",
+    15
+   ],
+   [
+    "delete_object",
+    5
+   ],
+   [
+    "engine_delete",
+    5
+   ],
+   [
+    "wal_fsync",
+    4
+   ],
+   [
+    "group_commit",
+    4
+   ],
+   [
+    "put_object",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "쓰기 요청이 디스크에 확실히 남는 지점은?",
+  "tokens": [
+   "쓰기",
+   "요청",
+   "디스크",
+   "확실히",
+   "남는",
+   "지점"
+  ],
+  "results": [
+   [
+    "wal_fsync",
+    15
+   ],
+   [
+    "engine_put",
+    4
+   ],
+   [
+    "lsm_write",
+    4
+   ],
+   [
+    "purge",
+    4
+   ],
+   [
+    "group_commit",
+    4
+   ],
+   [
+    "flush_notify",
+    3
+   ]
+  ]
+ },
+ {
+  "q": "팔로워 노드로 복제는 어디서 보내?",
+  "tokens": [
+   "팔로워",
+   "노드",
+   "복제",
+   "어디서",
+   "보내"
+  ],
+  "results": [
+   [
+    "peer_append",
+    16
+   ],
+   [
+    "engine_apply",
+    8
+   ],
+   [
+    "repl_loop",
+    8
+   ],
+   [
+    "grpc_append",
+    8
+   ],
+   [
+    "repl_enqueue",
+    4
+   ],
+   [
+    "engine_put",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "토큰 인증이 실패하면 응답은 어떻게 나가?",
+  "tokens": [
+   "토큰",
+   "인증",
+   "실패",
+   "응답",
+   "어떻게",
+   "나가"
+  ],
+  "results": [
+   [
+    "require_token",
+    12
+   ],
+   [
+    "api_error",
+    8
+   ],
+   [
+    "verify_token",
+    8
+   ],
+   [
+    "token_cache",
+    4
+   ],
+   [
+    "health",
+    1
+   ],
+   [
+    "grpc_append",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "삭제하면 어디서 처리돼?",
+  "tokens": [
+   "삭제",
+   "어디서",
+   "처리돼"
+  ],
+  "results": [
+   [
+    "delete_object",
+    4
+   ],
+   [
+    "engine_delete",
+    4
+   ],
+   [
+    "purge",
+    4
+   ],
+   [
+    "repl_enqueue",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "WAL",
+  "tokens": [
+   "wal"
+  ],
+  "results": [
+   [
+    "engine_put",
+    4
+   ],
+   [
+    "wal_append",
+    4
+   ],
+   [
+    "wal_replay",
+    4
+   ],
+   [
+    "health",
+    1
+   ],
+   [
+    "engine_get",
+    1
+   ],
+   [
+    "engine_health",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "wal append",
+  "tokens": [
+   "wal",
+   "append"
+  ],
+  "results": [
+   [
+    "wal_append",
+    5
+   ],
+   [
+    "engine_put",
+    4
+   ],
+   [
+    "wal_replay",
+    4
+   ],
+   [
+    "health",
+    1
+   ],
+   [
+    "engine_get",
+    1
+   ],
+   [
+    "engine_health",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "Put 경로",
+  "tokens": [
+   "put",
+   "경로"
+  ],
+  "results": [
+   [
+    "put_object",
+    4
+   ],
+   [
+    "read_input",
+    2
+   ],
+   [
+    "require_token",
+    1
+   ],
+   [
+    "engine_put",
+    1
+   ],
+   [
+    "cli_put",
+    1
+   ],
+   [
+    "client_put",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "압축",
+  "tokens": [
+   "압축"
+  ],
+  "results": []
+ },
+ {
+  "q": "compaction은",
+  "tokens": [
+   "compaction"
+  ],
+  "results": [
+   [
+    "compactor",
+    3
+   ],
+   [
+    "compact_timer",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "123",
+  "tokens": [
+   "123"
+  ],
+  "results": []
+ },
+ {
+  "q": "   ",
+  "tokens": [],
+  "results": []
+ },
+ {
+  "q": "ΣΑΣ put",
+  "tokens": [
+   "put"
+  ],
+  "results": [
+   [
+    "put_object",
+    4
+   ],
+   [
+    "engine_put",
+    1
+   ],
+   [
+    "cli_put",
+    1
+   ],
+   [
+    "read_input",
+    1
+   ],
+   [
+    "client_put",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "😀 put",
+  "tokens": [
+   "put"
+  ],
+  "results": [
+   [
+    "put_object",
+    4
+   ],
+   [
+    "engine_put",
+    1
+   ],
+   [
+    "cli_put",
+    1
+   ],
+   [
+    "read_input",
+    1
+   ],
+   [
+    "client_put",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "grpc",
+  "tokens": [
+   "grpc"
+  ],
+  "results": [
+   [
+    "admin_client",
+    4
+   ],
+   [
+    "peer_append",
+    1
+   ],
+   [
+    "grpc_append",
+    1
+   ],
+   [
+    "grpc_compact",
+    1
+   ],
+   [
+    "cli_compact",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "token bucket",
+  "tokens": [
+   "token",
+   "bucket"
+  ],
+  "results": [
+   [
+    "create_bucket",
+    1
+   ],
+   [
+    "require_token",
+    1
+   ],
+   [
+    "verify_token",
+    1
+   ],
+   [
+    "token_cache",
+    1
+   ],
+   [
+    "bucket_lookup",
+    1
+   ],
+   [
+    "bucket_create",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "레이트리밋은 어디야",
+  "tokens": [
+   "레이트리밋",
+   "어디"
+  ],
+  "results": []
+ },
+ {
+  "q": "metrics",
+  "tokens": [
+   "metrics"
+  ],
+  "results": [
+   [
+    "metrics",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "부터까지",
+  "tokens": [
+   "부터"
+  ],
+  "results": [
+   [
+    "lsm_get",
+    1
+   ],
+   [
+    "wal_replay",
+    1
+   ]
+  ]
+ },
+ {
+  "q": "x",
+  "tokens": [],
+  "results": []
+ }
+]

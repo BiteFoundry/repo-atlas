@@ -1,6 +1,6 @@
 # atlas-data 형식 (repo-atlas/1)
 
-뷰어(`viewer/template.html`)가 읽는 데이터 파일 하나의 형식. 뷰어에는 저장소 데이터가 전혀 없고, 이 파일만 바꾸면 다른 저장소의 지도가 된다. 예시는 `data/strata.atlas.json`.
+뷰어(`viewer/template.html`)가 읽는 데이터 파일 하나의 형식. 뷰어에는 저장소 데이터가 전혀 없고, 이 파일만 바꾸면 다른 저장소의 지도가 된다. 예시는 `fixtures/strata/atlas-data.json`.
 
 ## 1. 흐름
 
@@ -64,8 +64,14 @@
 
 ## 5. 본문 해시
 
-- `scripts/lib/hash.mjs`의 `bodyHash(code)`: 주석(`//`, `/* */`)을 지우고 공백을 하나로 줄인 뒤 SHA-256 앞 16자리
-- 문자열 안의 `//`는 지우지 않음
+- `scripts/lib/hash.mjs`의 `bodyHash(code)` (해시 v1): 아래 규칙으로 정규화한 문자열의 SHA-256 앞 16자리(16진수 소문자)
+  - 주석을 지움: `//`, `///`, `//!`, `/* */`. 블록 주석은 Rust처럼 중첩을 셈
+  - 문자열, 바이트 문자열, raw 문자열(`r"…"`, `r#"…"#`, `br"…"`), 문자 리터럴은 쓰인 그대로 둠. 안의 `//`나 공백도 그대로
+  - 따옴표 뒤 한 글자 다음에 따옴표가 오지 않으면 문자 리터럴이 아니라 수명이나 레이블(`'a`, `'static`, `'outer`)
+  - 토큰 사이의 공백과 주석은 없앰. 단 단어 문자(글자, 숫자, `_`) 둘 사이에는 공백 하나를 남김. `pub fn`은 `pub fn`, `foo( a )`는 `foo(a)`
+  - 줄 끝(CRLF, LF)은 공백과 같음. 글자 단위는 유니코드 코드 포인트
+- 그래서 줄바꿈이나 들여쓰기만 바꾼 커밋, 주석이나 문서 주석만 고친 커밋은 "수정"이 아님
+- 경계 사례 43개가 `fixtures/hash/cases.json`에 있고, 다른 언어 구현도 이 사례를 모두 통과해야 함
 - 뷰어는 두 스냅샷에서 같은 `id`의 `hash`가 다르면 "수정"으로 표시. 주석만 고친 커밋은 수정으로 잡히지 않음
 - 추출 파이프라인도 같은 함수를 써야 함. `validate.mjs`가 모든 함수의 해시를 다시 계산해 대조
 
@@ -109,10 +115,41 @@
 
 ## 8. validate.mjs가 잡는 것
 
-- 오류: 형식 불일치, 중복 `id`, 없는 crate, 없는 함수를 가리키는 엣지와 커맨드, 해시 불일치, 커밋 변경분의 잘못된 참조(없는 함수 수정, 있는 함수 추가 등), 테스트와 데이터 결합의 없는 함수, 잘못된 정규식, `ui.start` 불일치
-- 경고: `symbol`이나 `summary` 없음, 등록 위치 없는 커맨드, `entry`가 빈 테스트, 어느 커맨드에서도 닿지 않는 함수
+모든 항목에 고정된 코드가 붙음. 다른 언어로 만든 검사기도 같은 입력에 같은 코드를 같은 순서로 냄. 코드마다 망가진 데이터 사례가 `fixtures/validate/cases.json`에 있음.
+
+오류 (데이터를 쓸 수 없음, pack이 거부)
+
+| 대상 | 코드 |
+|---|---|
+| 형식 | `schema_mismatch`, `repo_name_missing`, `crate_duplicate`, `crate_name_missing`, `base_commit_missing` |
+| 함수 | `fn_field_missing`, `fn_line_not_int`, `fn_crate_unknown`, `fn_code_missing`, `fn_hash_mismatch`, `fn_duplicate` |
+| id | `id_numeric`: 함수나 커맨드 id가 숫자로만 됨. JS 객체가 숫자 키를 앞으로 정렬해 순서 규칙(10장)이 깨지므로 금지 |
+| 엣지 | `edge_from_unknown`, `edge_to_unknown`, `edge_kind_invalid`, `edge_conf_invalid` |
+| 커맨드 | `cmd_field_missing`, `cmd_root_unknown`, `cmd_duplicate`, `cmd_none` |
+| 커밋 | `commit_sha_invalid`, `commit_files_invalid`, `delta_fn_add_exists`, `delta_fn_mod_unknown`, `delta_fn_del_unknown`, `delta_edge_del_unknown`, `delta_cmd_add_exists`, `delta_cmd_del_unknown`, `cmd_root_vanished` |
+| 그 밖 | `test_name_missing`, `test_since_unknown`, `test_entry_unknown`, `coupling_fn_unknown`, `policy_regex_invalid`, `ui_start_cmd_unknown`, `ui_start_fn_unknown` |
+
+경고 (pack은 진행)
+
+- `fn_symbol_missing`, `fn_summary_missing`, `cmd_reg_missing`, `commit_title_missing`, `test_entry_empty`, `fn_unreachable`
+
+`policy.fullRunPaths` 정규식은 JS와 Rust가 똑같이 해석하는 범위만 허용: 문자 클래스, 수량자, 앵커, 그룹과 `|`, 이스케이프. 전방탐색, 후방탐색, 역참조, 인라인 플래그는 `policy_regex_invalid`.
+
+`--format json`의 각 항목은 `{code, where, id, message}`. `where`는 `root`, `base`, `commit <sha>`, `tests`, `couplings`, `policy`, `ui` 중 하나이고, `message`는 사람용 문장이라 바뀔 수 있음.
 
 ## 9. 크기
 
 - 예시 데이터: 함수 58개, 커밋 5개. 원본 62KB, gzip 16KB
 - 1.2M줄 규모 추정은 BUILD-GUIDE 3장. 소스 코드가 대부분을 차지하므로, 규모가 커지면 `code`를 함수별로 따로 압축해 펼칠 때만 해제하는 형식(repo-atlas/2)으로 바꿀 계획
+
+## 10. 계산 순서 규칙
+
+뷰어의 계산은 `viewer/engine.js`가 맡고, 결과는 `fixtures/<이름>/golden/`에 고정되어 있음. 다른 언어로 엔진을 만들 때 아래 순서를 지켜야 같은 결과가 나옴.
+
+- 함수, 커맨드는 데이터에 적힌 순서를 유지. 커밋이 추가한 것은 끝에 붙고, 수정한 것은 제자리, 삭제한 것은 빠짐
+- 엣지는 출발 함수별로 묶이고, 묶음 안에서는 데이터 순서. 커밋이 추가한 엣지는 그 출발 함수 묶음의 끝에 붙음
+- 최단 경로: 핸들러에서 너비 우선으로, 엣지는 위 순서대로 탐색. (단계 수, 간접 연결 수) 쌍이 엄밀히 더 작을 때만 기존 경로를 바꾸므로 같은 경로가 여럿이면 먼저 찾은 쪽
+- 촌수 목록: 단계 수, 간접 연결 수, 커맨드 순서
+- 영향 범위: 종류(new, dir, ind, data), 단계 수, 커맨드 순서
+- 검색: 점수가 높은 순, 같으면 함수 순서. 상위 6개
+- 테스트 선택 이유와 판정 규칙은 문장 없이 값으로 나옴: 이유 `{kind: new}`, `{kind: call, fn, d}`, `{kind: data, group, fn}`, 규칙 `{id: deps | coupling | hub | dyn, level, hit, evidence}`. 문장은 뷰어가 만듦

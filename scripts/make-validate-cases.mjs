@@ -1,0 +1,87 @@
+// Writes fixtures/validate/cases.json: a small valid atlas and one broken copy per issue code,
+// each with the codes the validator must report, in order. Expectations are written here by hand;
+// node scripts/golden.mjs --check runs the validator against them.
+// usage: node scripts/make-validate-cases.mjs
+import { writeFileSync, mkdirSync } from 'node:fs';
+import { bodyHash } from './lib/hash.mjs';
+
+const fn = (id, name, crate, code) => ({ id, symbol: 'rust-analyzer cargo mini 0.1.0 ' + id + '().', name, crate, file: 'src/' + crate + '.rs', line: 1, summary: name + ' 함수', code, hash: bodyHash(code) });
+const mini = () => ({
+  schema: 'repo-atlas/1',
+  repo: { name: 'mini', version: '0.1.0' },
+  crates: [{ id: 'a', name: 'mini-a' }, { id: 'b', name: 'mini-b' }],
+  base: {
+    commit: { sha: 'aaaaaaa', title: 'base', mergedAt: '2026-01-01' },
+    functions: [fn('h', 'handle', 'a', 'fn handle() { work(); }'), fn('w', 'work', 'a', 'fn work() { util(); }'), fn('u', 'util', 'b', 'fn util() {}')],
+    edges: [{ from: 'h', to: 'w', kind: 'call' }, { from: 'w', to: 'u', kind: 'call' }],
+    commands: [{ id: 'run', group: 'cli', verb: 'run', label: 'mini run', root: 'h', reg: 'src/main.rs:1' }],
+  },
+  commits: [{ sha: 'bbbbbbb', title: 'work twice', mergedAt: '2026-01-02', files: [{ path: 'src/a.rs', add: 1, del: 1 }],
+    delta: { functions: { modified: [fn('w', 'work', 'a', 'fn work() { util(); util(); }')] } } }],
+  tests: [{ name: 'work_calls_util', crate: 'a', kind: 'unit', entry: ['w'] }],
+  couplings: [{ id: 'g', label: 'work/util', functions: ['w', 'u'] }],
+  policy: { fullRunPaths: ['(^|/)Cargo\\.toml$'] },
+  ui: { start: { command: 'run', function: 'w' } },
+});
+
+const C = [];
+const add = (name, mutate, errors = [], warnings = []) => { const data = mini(); mutate(data); C.push({ name, expect: { errors, warnings }, data }); };
+const delta = d => d.commits[0].delta;
+const F = d => d.base.functions;
+
+add('ok', () => {});
+// errors
+add('schema_mismatch', d => { d.schema = 'repo-atlas/2'; }, ['schema_mismatch']);
+add('repo_name_missing', d => { delete d.repo.name; }, ['repo_name_missing']);
+add('crate_duplicate', d => { d.crates.push({ id: 'a', name: 'mini-a2' }); }, ['crate_duplicate']);
+add('crate_name_missing', d => { d.crates[1].name = ''; }, ['crate_name_missing']);
+add('base_commit_missing', d => { delete d.base.commit.sha; }, ['base_commit_missing']);
+add('fn_field_missing', d => { delete F(d)[1].file; }, ['fn_field_missing']);
+add('id_numeric', d => { F(d).push(fn('42', 'answer', 'b', 'fn answer() {}')); d.base.edges.push({ from: 'w', to: '42', kind: 'call' }); }, ['id_numeric']);
+add('fn_line_not_int', d => { F(d)[1].line = 1.5; }, ['fn_line_not_int']);
+add('fn_crate_unknown', d => { F(d)[2].crate = 'z'; }, ['fn_crate_unknown']);
+add('fn_code_missing', d => { delete F(d)[2].code; }, ['fn_code_missing']);
+add('fn_hash_mismatch', d => { F(d)[2].hash = '0000000000000000'; }, ['fn_hash_mismatch']);
+add('fn_duplicate', d => { F(d).push(Object.assign({}, F(d)[2])); }, ['fn_duplicate']);
+add('edge_from_unknown', d => { d.base.edges.push({ from: 'x', to: 'u', kind: 'call' }); }, ['edge_from_unknown']);
+add('edge_to_unknown', d => { d.base.edges.push({ from: 'h', to: 'x', kind: 'call' }); }, ['edge_to_unknown']);
+add('edge_kind_invalid', d => { d.base.edges[1].kind = 'jump'; }, ['edge_kind_invalid']);
+add('edge_conf_invalid', d => { d.base.edges[1].conf = 'maybe'; }, ['edge_conf_invalid']);
+add('cmd_field_missing', d => { delete d.base.commands[0].verb; }, ['cmd_field_missing']);
+add('cmd_root_unknown', d => { d.base.commands.push({ id: 'stop', group: 'cli', verb: 'stop', label: 'mini stop', root: 'x', reg: 'src/main.rs:2' }); }, ['cmd_root_unknown']);
+add('cmd_duplicate', d => { d.base.commands.push(Object.assign({}, d.base.commands[0])); }, ['cmd_duplicate']);
+add('cmd_none', d => { d.base.commands = []; delete d.ui; }, ['cmd_none'], ['fn_unreachable']);
+add('commit_sha_invalid', d => { d.commits[0].sha = 'aaaaaaa'; }, ['commit_sha_invalid']);
+add('commit_files_invalid', d => { d.commits[0].files[0].add = '1'; }, ['commit_files_invalid']);
+add('delta_fn_add_exists', d => { delta(d).functions.added = [fn('h', 'handle', 'a', 'fn handle() {}')]; }, ['delta_fn_add_exists']);
+add('delta_fn_mod_unknown', d => { delta(d).functions.modified.push(fn('x', 'ghost', 'a', 'fn ghost() {}')); }, ['delta_fn_mod_unknown']);
+add('delta_fn_del_unknown', d => { delta(d).functions.removed = ['x']; }, ['delta_fn_del_unknown']);
+add('delta_edge_del_unknown', d => { delta(d).edges = { removed: [{ from: 'h', to: 'u' }] }; }, ['delta_edge_del_unknown']);
+add('delta_cmd_add_exists', d => { delta(d).commands = { added: [Object.assign({}, d.base.commands[0])] }; }, ['delta_cmd_add_exists']);
+add('delta_cmd_del_unknown', d => { delta(d).commands = { removed: ['zz'] }; }, ['delta_cmd_del_unknown']);
+add('cmd_root_vanished', d => { delta(d).functions.removed = ['h']; }, ['cmd_root_vanished']);
+add('test_name_missing', d => { d.tests[0].name = ''; }, ['test_name_missing']);
+add('test_since_unknown', d => { d.tests[0].since = 'ccccccc'; }, ['test_since_unknown']);
+add('test_entry_unknown', d => { d.tests[0].entry = ['x']; }, ['test_entry_unknown']);
+add('coupling_fn_unknown', d => { d.couplings[0].functions.push('x'); }, ['coupling_fn_unknown']);
+add('policy_regex_invalid (syntax)', d => { d.policy.fullRunPaths.push('(unclosed'); }, ['policy_regex_invalid']);
+add('policy_regex_invalid (lookbehind)', d => { d.policy.fullRunPaths.push('(?<=src/)lib\\.rs$'); }, ['policy_regex_invalid']);
+add('policy_regex_invalid (backreference)', d => { d.policy.fullRunPaths.push('(a)\\1'); }, ['policy_regex_invalid']);
+add('ui_start_cmd_unknown', d => { d.ui.start.command = 'zz'; }, ['ui_start_cmd_unknown']);
+add('ui_start_fn_unknown', d => { d.ui.start.function = 'x'; }, ['ui_start_fn_unknown']);
+// warnings
+add('fn_symbol_missing', d => { delete F(d)[2].symbol; }, [], ['fn_symbol_missing']);
+add('fn_summary_missing', d => { delete F(d)[2].summary; }, [], ['fn_summary_missing']);
+add('cmd_reg_missing', d => { delete d.base.commands[0].reg; }, [], ['cmd_reg_missing']);
+add('commit_title_missing', d => { delete d.commits[0].title; }, [], ['commit_title_missing']);
+add('test_entry_empty', d => { d.tests[0].entry = []; }, [], ['test_entry_empty']);
+add('fn_unreachable', d => { F(d).push(fn('o', 'orphan', 'b', 'fn orphan() {}')); }, [], ['fn_unreachable']);
+// several issues in one file, reported in check order
+add('several', d => { F(d)[2].crate = 'z'; d.base.edges[1].kind = 'jump'; d.tests[0].since = 'ccccccc'; delete d.commits[0].title; },
+  ['fn_crate_unknown', 'edge_kind_invalid', 'test_since_unknown'], ['commit_title_missing']);
+
+mkdirSync(new URL('../fixtures/validate/', import.meta.url), { recursive: true });
+writeFileSync(new URL('../fixtures/validate/cases.json', import.meta.url), JSON.stringify({
+  about: 'One small atlas per validator issue code. expect lists the codes in the order the validator reports them.',
+  cases: C }, null, 1) + '\n');
+console.log('cases ' + C.length);

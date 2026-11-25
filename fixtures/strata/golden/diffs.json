@@ -1,0 +1,3549 @@
+[
+ {
+  "base": "a1f3c09",
+  "head": "5d0f3e8",
+  "functions": {
+   "added": [],
+   "modified": [],
+   "removed": []
+  },
+  "edges": {
+   "added": [],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "Cargo.lock",
+    "add": 14,
+    "del": 14,
+    "sha": "5d0f3e8"
+   }
+  ],
+  "impact": [],
+  "tests": [],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "lsm::tests::compaction_purges_expired_tombstones",
+   "lsm::tests::merge_keeps_newest",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::delete_writes_tombstone",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::put_then_get",
+   "http::delete_then_get_404",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::put_get_roundtrip",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "Cargo.lock"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "a1f3c09",
+  "head": "3b9a6f1",
+  "functions": {
+   "added": [
+    "grace_load"
+   ],
+   "modified": [
+    "compactor",
+    "sst_merge",
+    "purge"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "compactor>grace_load:call",
+    "grace_load>store_get:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "Cargo.lock",
+    "add": 14,
+    "del": 14,
+    "sha": "5d0f3e8"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/tombstone.rs",
+    "add": 31,
+    "del": 4,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/sstable.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/compact.rs",
+    "add": 2,
+    "del": 1,
+    "sha": "3b9a6f1"
+   }
+  ],
+  "impact": [
+   {
+    "command": "gcmp",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "tick",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "compact_timer",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "ccmp",
+    "kind": "ind",
+    "d": 4,
+    "ind": 1,
+    "via": "compactor",
+    "path": [
+     "cli_compact",
+     "admin_client",
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call"
+    ]
+   },
+   {
+    "command": "del",
+    "kind": "data",
+    "d": 2,
+    "ind": 0,
+    "via": "engine_delete",
+    "path": [
+     "delete_object",
+     "engine_delete"
+    ],
+    "edgeKinds": [
+     "call"
+    ],
+    "group": "tomb"
+   }
+  ],
+  "tests": [
+   {
+    "name": "lsm::tests::compaction_purges_expired_tombstones",
+    "reason": {
+     "kind": "call",
+     "fn": "compactor",
+     "d": 1
+    }
+   },
+   {
+    "name": "lsm::tests::merge_keeps_newest",
+    "reason": {
+     "kind": "call",
+     "fn": "sst_merge",
+     "d": 1
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::put_then_get",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::put_get_roundtrip",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "Cargo.lock"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "groups": [
+      "tomb"
+     ]
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "a1f3c09",
+  "head": "7c21a90",
+  "functions": {
+   "added": [
+    "grace_load",
+    "list_buckets",
+    "bucket_list"
+   ],
+   "modified": [
+    "compactor",
+    "sst_merge",
+    "purge"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "compactor>grace_load:call",
+    "grace_load>store_get:call",
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "Cargo.lock",
+    "add": 14,
+    "del": 14,
+    "sha": "5d0f3e8"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/tombstone.rs",
+    "add": 31,
+    "del": 4,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/sstable.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/compact.rs",
+    "add": 2,
+    "del": 1,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "gcmp",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "tick",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "compact_timer",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "ccmp",
+    "kind": "ind",
+    "d": 4,
+    "ind": 1,
+    "via": "compactor",
+    "path": [
+     "cli_compact",
+     "admin_client",
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call"
+    ]
+   },
+   {
+    "command": "del",
+    "kind": "data",
+    "d": 2,
+    "ind": 0,
+    "via": "engine_delete",
+    "path": [
+     "delete_object",
+     "engine_delete"
+    ],
+    "edgeKinds": [
+     "call"
+    ],
+    "group": "tomb"
+   }
+  ],
+  "tests": [
+   {
+    "name": "lsm::tests::compaction_purges_expired_tombstones",
+    "reason": {
+     "kind": "call",
+     "fn": "compactor",
+     "d": 1
+    }
+   },
+   {
+    "name": "lsm::tests::merge_keeps_newest",
+    "reason": {
+     "kind": "call",
+     "fn": "sst_merge",
+     "d": 1
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   },
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::put_then_get",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::put_get_roundtrip",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "Cargo.lock"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "groups": [
+      "tomb"
+     ]
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "a1f3c09",
+  "head": "9e4b7d2",
+  "functions": {
+   "added": [
+    "grace_load",
+    "list_buckets",
+    "bucket_list"
+   ],
+   "modified": [
+    "put_object",
+    "delete_object",
+    "metrics",
+    "compactor",
+    "sst_merge",
+    "purge"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "compactor>grace_load:call",
+    "grace_load>store_get:call",
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "Cargo.lock",
+    "add": 14,
+    "del": 14,
+    "sha": "5d0f3e8"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/tombstone.rs",
+    "add": 31,
+    "del": 4,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/sstable.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/compact.rs",
+    "add": 2,
+    "del": 1,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/metrics.rs",
+    "add": 4,
+    "del": 3,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-api/src/routes/objects.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "9e4b7d2"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "put_object",
+    "path": [
+     "put_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "delete_object",
+    "path": [
+     "delete_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "gcmp",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "tick",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "compact_timer",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 3,
+    "ind": 1,
+    "via": "put_object",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object"
+    ],
+    "edgeKinds": [
+     "call",
+     "net"
+    ]
+   },
+   {
+    "command": "ccmp",
+    "kind": "ind",
+    "d": 4,
+    "ind": 1,
+    "via": "compactor",
+    "path": [
+     "cli_compact",
+     "admin_client",
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "lsm::tests::compaction_purges_expired_tombstones",
+    "reason": {
+     "kind": "call",
+     "fn": "compactor",
+     "d": 1
+    }
+   },
+   {
+    "name": "lsm::tests::merge_keeps_newest",
+    "reason": {
+     "kind": "call",
+     "fn": "sst_merge",
+     "d": 1
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   },
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "delete_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 3
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "Cargo.lock"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "groups": [
+      "tomb"
+     ]
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "fns": [
+      "metrics"
+     ],
+     "crates": [
+      "strata-core"
+     ]
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "a1f3c09",
+  "head": "f60d1e3",
+  "functions": {
+   "added": [
+    "grace_load",
+    "list_buckets",
+    "bucket_list",
+    "group_commit"
+   ],
+   "modified": [
+    "put_object",
+    "delete_object",
+    "metrics",
+    "wal_append",
+    "compactor",
+    "sst_merge",
+    "purge"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "wal_append>group_commit:call",
+    "compactor>grace_load:call",
+    "grace_load>store_get:call",
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call",
+    "group_commit>wal_fsync:call"
+   ],
+   "removed": [
+    "wal_append>wal_fsync:call"
+   ]
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "Cargo.lock",
+    "add": 14,
+    "del": 14,
+    "sha": "5d0f3e8"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/tombstone.rs",
+    "add": 31,
+    "del": 4,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/sstable.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/compact.rs",
+    "add": 2,
+    "del": 1,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/metrics.rs",
+    "add": 4,
+    "del": 3,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-api/src/routes/objects.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-storage/src/wal.rs",
+    "add": 48,
+    "del": 6,
+    "sha": "f60d1e3"
+   },
+   {
+    "path": "crates/strata-storage/src/wal/tests.rs",
+    "add": 31,
+    "del": 0,
+    "sha": "f60d1e3"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "put_object",
+    "path": [
+     "put_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "delete_object",
+    "path": [
+     "delete_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "gcmp",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "tick",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "compact_timer",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "grep",
+    "kind": "dir",
+    "d": 3,
+    "ind": 0,
+    "via": "wal_append",
+    "path": [
+     "grpc_append",
+     "engine_apply",
+     "wal_append"
+    ],
+    "edgeKinds": [
+     "call",
+     "call"
+    ]
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 3,
+    "ind": 1,
+    "via": "put_object",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object"
+    ],
+    "edgeKinds": [
+     "call",
+     "net"
+    ]
+   },
+   {
+    "command": "ccmp",
+    "kind": "ind",
+    "d": 4,
+    "ind": 1,
+    "via": "compactor",
+    "path": [
+     "cli_compact",
+     "admin_client",
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "wal::tests::append_then_replay",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::fsync_on_sync_durability",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::group_commit_batches",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "lsm::tests::compaction_purges_expired_tombstones",
+    "reason": {
+     "kind": "call",
+     "fn": "compactor",
+     "d": 1
+    }
+   },
+   {
+    "name": "lsm::tests::merge_keeps_newest",
+    "reason": {
+     "kind": "call",
+     "fn": "sst_merge",
+     "d": 1
+    }
+   },
+   {
+    "name": "engine::tests::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::apply_skips_old_seq",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "delete_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "repl::follower_catches_up",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 6
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 3
+    }
+   }
+  ],
+  "skipped": [
+   "lsm::tests::memtable_flush_roundtrip",
+   "mem::tests::tombstone_hides_value",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "Cargo.lock"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "groups": [
+      "tomb"
+     ]
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "fns": [
+      "metrics"
+     ],
+     "crates": [
+      "strata-core"
+     ]
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "5d0f3e8",
+  "head": "3b9a6f1",
+  "functions": {
+   "added": [
+    "grace_load"
+   ],
+   "modified": [
+    "compactor",
+    "sst_merge",
+    "purge"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "compactor>grace_load:call",
+    "grace_load>store_get:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "crates/strata-storage/src/lsm/tombstone.rs",
+    "add": 31,
+    "del": 4,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/sstable.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/compact.rs",
+    "add": 2,
+    "del": 1,
+    "sha": "3b9a6f1"
+   }
+  ],
+  "impact": [
+   {
+    "command": "gcmp",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "tick",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "compact_timer",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "ccmp",
+    "kind": "ind",
+    "d": 4,
+    "ind": 1,
+    "via": "compactor",
+    "path": [
+     "cli_compact",
+     "admin_client",
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call"
+    ]
+   },
+   {
+    "command": "del",
+    "kind": "data",
+    "d": 2,
+    "ind": 0,
+    "via": "engine_delete",
+    "path": [
+     "delete_object",
+     "engine_delete"
+    ],
+    "edgeKinds": [
+     "call"
+    ],
+    "group": "tomb"
+   }
+  ],
+  "tests": [
+   {
+    "name": "lsm::tests::compaction_purges_expired_tombstones",
+    "reason": {
+     "kind": "call",
+     "fn": "compactor",
+     "d": 1
+    }
+   },
+   {
+    "name": "lsm::tests::merge_keeps_newest",
+    "reason": {
+     "kind": "call",
+     "fn": "sst_merge",
+     "d": 1
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::put_then_get",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::put_get_roundtrip",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "groups": [
+      "tomb"
+     ]
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "widen"
+ },
+ {
+  "base": "5d0f3e8",
+  "head": "7c21a90",
+  "functions": {
+   "added": [
+    "grace_load",
+    "list_buckets",
+    "bucket_list"
+   ],
+   "modified": [
+    "compactor",
+    "sst_merge",
+    "purge"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "compactor>grace_load:call",
+    "grace_load>store_get:call",
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "crates/strata-storage/src/lsm/tombstone.rs",
+    "add": 31,
+    "del": 4,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/sstable.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/compact.rs",
+    "add": 2,
+    "del": 1,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "gcmp",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "tick",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "compact_timer",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "ccmp",
+    "kind": "ind",
+    "d": 4,
+    "ind": 1,
+    "via": "compactor",
+    "path": [
+     "cli_compact",
+     "admin_client",
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call"
+    ]
+   },
+   {
+    "command": "del",
+    "kind": "data",
+    "d": 2,
+    "ind": 0,
+    "via": "engine_delete",
+    "path": [
+     "delete_object",
+     "engine_delete"
+    ],
+    "edgeKinds": [
+     "call"
+    ],
+    "group": "tomb"
+   }
+  ],
+  "tests": [
+   {
+    "name": "lsm::tests::compaction_purges_expired_tombstones",
+    "reason": {
+     "kind": "call",
+     "fn": "compactor",
+     "d": 1
+    }
+   },
+   {
+    "name": "lsm::tests::merge_keeps_newest",
+    "reason": {
+     "kind": "call",
+     "fn": "sst_merge",
+     "d": 1
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   },
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::put_then_get",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::put_get_roundtrip",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "groups": [
+      "tomb"
+     ]
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "widen"
+ },
+ {
+  "base": "5d0f3e8",
+  "head": "9e4b7d2",
+  "functions": {
+   "added": [
+    "grace_load",
+    "list_buckets",
+    "bucket_list"
+   ],
+   "modified": [
+    "put_object",
+    "delete_object",
+    "metrics",
+    "compactor",
+    "sst_merge",
+    "purge"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "compactor>grace_load:call",
+    "grace_load>store_get:call",
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "crates/strata-storage/src/lsm/tombstone.rs",
+    "add": 31,
+    "del": 4,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/sstable.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/compact.rs",
+    "add": 2,
+    "del": 1,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/metrics.rs",
+    "add": 4,
+    "del": 3,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-api/src/routes/objects.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "9e4b7d2"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "put_object",
+    "path": [
+     "put_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "delete_object",
+    "path": [
+     "delete_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "gcmp",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "tick",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "compact_timer",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 3,
+    "ind": 1,
+    "via": "put_object",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object"
+    ],
+    "edgeKinds": [
+     "call",
+     "net"
+    ]
+   },
+   {
+    "command": "ccmp",
+    "kind": "ind",
+    "d": 4,
+    "ind": 1,
+    "via": "compactor",
+    "path": [
+     "cli_compact",
+     "admin_client",
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "lsm::tests::compaction_purges_expired_tombstones",
+    "reason": {
+     "kind": "call",
+     "fn": "compactor",
+     "d": 1
+    }
+   },
+   {
+    "name": "lsm::tests::merge_keeps_newest",
+    "reason": {
+     "kind": "call",
+     "fn": "sst_merge",
+     "d": 1
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "data",
+     "group": "tomb",
+     "fn": "engine_delete"
+    }
+   },
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "delete_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 3
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "groups": [
+      "tomb"
+     ]
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "fns": [
+      "metrics"
+     ],
+     "crates": [
+      "strata-core"
+     ]
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "widen"
+ },
+ {
+  "base": "5d0f3e8",
+  "head": "f60d1e3",
+  "functions": {
+   "added": [
+    "grace_load",
+    "list_buckets",
+    "bucket_list",
+    "group_commit"
+   ],
+   "modified": [
+    "put_object",
+    "delete_object",
+    "metrics",
+    "wal_append",
+    "compactor",
+    "sst_merge",
+    "purge"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "wal_append>group_commit:call",
+    "compactor>grace_load:call",
+    "grace_load>store_get:call",
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call",
+    "group_commit>wal_fsync:call"
+   ],
+   "removed": [
+    "wal_append>wal_fsync:call"
+   ]
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "crates/strata-storage/src/lsm/tombstone.rs",
+    "add": 31,
+    "del": 4,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/sstable.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-storage/src/lsm/compact.rs",
+    "add": 2,
+    "del": 1,
+    "sha": "3b9a6f1"
+   },
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/metrics.rs",
+    "add": 4,
+    "del": 3,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-api/src/routes/objects.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-storage/src/wal.rs",
+    "add": 48,
+    "del": 6,
+    "sha": "f60d1e3"
+   },
+   {
+    "path": "crates/strata-storage/src/wal/tests.rs",
+    "add": 31,
+    "del": 0,
+    "sha": "f60d1e3"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "put_object",
+    "path": [
+     "put_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "delete_object",
+    "path": [
+     "delete_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "gcmp",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "tick",
+    "kind": "dir",
+    "d": 2,
+    "ind": 0,
+    "via": "compactor",
+    "path": [
+     "compact_timer",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call"
+    ]
+   },
+   {
+    "command": "grep",
+    "kind": "dir",
+    "d": 3,
+    "ind": 0,
+    "via": "wal_append",
+    "path": [
+     "grpc_append",
+     "engine_apply",
+     "wal_append"
+    ],
+    "edgeKinds": [
+     "call",
+     "call"
+    ]
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 3,
+    "ind": 1,
+    "via": "put_object",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object"
+    ],
+    "edgeKinds": [
+     "call",
+     "net"
+    ]
+   },
+   {
+    "command": "ccmp",
+    "kind": "ind",
+    "d": 4,
+    "ind": 1,
+    "via": "compactor",
+    "path": [
+     "cli_compact",
+     "admin_client",
+     "grpc_compact",
+     "compactor"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "wal::tests::append_then_replay",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::fsync_on_sync_durability",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::group_commit_batches",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "lsm::tests::compaction_purges_expired_tombstones",
+    "reason": {
+     "kind": "call",
+     "fn": "compactor",
+     "d": 1
+    }
+   },
+   {
+    "name": "lsm::tests::merge_keeps_newest",
+    "reason": {
+     "kind": "call",
+     "fn": "sst_merge",
+     "d": 1
+    }
+   },
+   {
+    "name": "engine::tests::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::apply_skips_old_seq",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "delete_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "repl::follower_catches_up",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 6
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 3
+    }
+   }
+  ],
+  "skipped": [
+   "lsm::tests::memtable_flush_roundtrip",
+   "mem::tests::tombstone_hides_value",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "groups": [
+      "tomb"
+     ]
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "fns": [
+      "metrics"
+     ],
+     "crates": [
+      "strata-core"
+     ]
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "widen"
+ },
+ {
+  "base": "3b9a6f1",
+  "head": "7c21a90",
+  "functions": {
+   "added": [
+    "list_buckets",
+    "bucket_list"
+   ],
+   "modified": [],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   }
+  ],
+  "tests": [
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "lsm::tests::compaction_purges_expired_tombstones",
+   "lsm::tests::merge_keeps_newest",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::delete_writes_tombstone",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::put_then_get",
+   "http::delete_then_get_404",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::put_get_roundtrip",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "select"
+ },
+ {
+  "base": "3b9a6f1",
+  "head": "9e4b7d2",
+  "functions": {
+   "added": [
+    "list_buckets",
+    "bucket_list"
+   ],
+   "modified": [
+    "put_object",
+    "delete_object",
+    "metrics"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/metrics.rs",
+    "add": 4,
+    "del": 3,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-api/src/routes/objects.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "9e4b7d2"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "put_object",
+    "path": [
+     "put_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "delete_object",
+    "path": [
+     "delete_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 3,
+    "ind": 1,
+    "via": "put_object",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object"
+    ],
+    "edgeKinds": [
+     "call",
+     "net"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "delete_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 3
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "lsm::tests::compaction_purges_expired_tombstones",
+   "lsm::tests::merge_keeps_newest",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::delete_writes_tombstone",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "repl::follower_catches_up",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "fns": [
+      "metrics"
+     ],
+     "crates": [
+      "strata-core"
+     ]
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "widen"
+ },
+ {
+  "base": "3b9a6f1",
+  "head": "f60d1e3",
+  "functions": {
+   "added": [
+    "list_buckets",
+    "bucket_list",
+    "group_commit"
+   ],
+   "modified": [
+    "put_object",
+    "delete_object",
+    "metrics",
+    "wal_append"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "wal_append>group_commit:call",
+    "list_buckets>require_token:mw",
+    "list_buckets>bucket_list:call",
+    "list_buckets>api_error:call",
+    "group_commit>wal_fsync:call"
+   ],
+   "removed": [
+    "wal_append>wal_fsync:call"
+   ]
+  },
+  "commandsAdded": [
+   "lbkt"
+  ],
+  "files": [
+   {
+    "path": "crates/strata-api/src/routes/buckets.rs",
+    "add": 21,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/bucket.rs",
+    "add": 14,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/src/server.rs",
+    "add": 1,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-api/tests/http.rs",
+    "add": 18,
+    "del": 0,
+    "sha": "7c21a90"
+   },
+   {
+    "path": "crates/strata-core/src/metrics.rs",
+    "add": 4,
+    "del": 3,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-api/src/routes/objects.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-storage/src/wal.rs",
+    "add": 48,
+    "del": 6,
+    "sha": "f60d1e3"
+   },
+   {
+    "path": "crates/strata-storage/src/wal/tests.rs",
+    "add": 31,
+    "del": 0,
+    "sha": "f60d1e3"
+   }
+  ],
+  "impact": [
+   {
+    "command": "lbkt",
+    "kind": "new",
+    "d": 1,
+    "ind": 0,
+    "via": "list_buckets",
+    "path": [
+     "list_buckets"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "put_object",
+    "path": [
+     "put_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "delete_object",
+    "path": [
+     "delete_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "grep",
+    "kind": "dir",
+    "d": 3,
+    "ind": 0,
+    "via": "wal_append",
+    "path": [
+     "grpc_append",
+     "engine_apply",
+     "wal_append"
+    ],
+    "edgeKinds": [
+     "call",
+     "call"
+    ]
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 3,
+    "ind": 1,
+    "via": "put_object",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object"
+    ],
+    "edgeKinds": [
+     "call",
+     "net"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "wal::tests::append_then_replay",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::fsync_on_sync_durability",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::group_commit_batches",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "engine::tests::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::apply_skips_old_seq",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "delete_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::list_buckets",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "repl::follower_catches_up",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 6
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 3
+    }
+   }
+  ],
+  "skipped": [
+   "lsm::tests::memtable_flush_roundtrip",
+   "lsm::tests::compaction_purges_expired_tombstones",
+   "lsm::tests::merge_keeps_newest",
+   "mem::tests::tombstone_hides_value",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "fns": [
+      "metrics"
+     ],
+     "crates": [
+      "strata-core"
+     ]
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "widen"
+ },
+ {
+  "base": "7c21a90",
+  "head": "9e4b7d2",
+  "functions": {
+   "added": [],
+   "modified": [
+    "put_object",
+    "delete_object",
+    "metrics"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "crates/strata-core/src/metrics.rs",
+    "add": 4,
+    "del": 3,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-api/src/routes/objects.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "9e4b7d2"
+   }
+  ],
+  "impact": [
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "put_object",
+    "path": [
+     "put_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "delete_object",
+    "path": [
+     "delete_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 3,
+    "ind": 1,
+    "via": "put_object",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object"
+    ],
+    "edgeKinds": [
+     "call",
+     "net"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "delete_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 3
+    }
+   }
+  ],
+  "skipped": [
+   "wal::tests::append_then_replay",
+   "wal::tests::fsync_on_sync_durability",
+   "lsm::tests::memtable_flush_roundtrip",
+   "lsm::tests::compaction_purges_expired_tombstones",
+   "lsm::tests::merge_keeps_newest",
+   "mem::tests::tombstone_hides_value",
+   "engine::tests::put_get_roundtrip",
+   "engine::tests::delete_writes_tombstone",
+   "engine::tests::apply_skips_old_seq",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "http::list_buckets",
+   "repl::follower_catches_up",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "fns": [
+      "metrics"
+     ],
+     "crates": [
+      "strata-core"
+     ]
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "widen"
+ },
+ {
+  "base": "7c21a90",
+  "head": "f60d1e3",
+  "functions": {
+   "added": [
+    "group_commit"
+   ],
+   "modified": [
+    "put_object",
+    "delete_object",
+    "metrics",
+    "wal_append"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "wal_append>group_commit:call",
+    "group_commit>wal_fsync:call"
+   ],
+   "removed": [
+    "wal_append>wal_fsync:call"
+   ]
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "crates/strata-core/src/metrics.rs",
+    "add": 4,
+    "del": 3,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-api/src/routes/objects.rs",
+    "add": 2,
+    "del": 2,
+    "sha": "9e4b7d2"
+   },
+   {
+    "path": "crates/strata-storage/src/wal.rs",
+    "add": 48,
+    "del": 6,
+    "sha": "f60d1e3"
+   },
+   {
+    "path": "crates/strata-storage/src/wal/tests.rs",
+    "add": 31,
+    "del": 0,
+    "sha": "f60d1e3"
+   }
+  ],
+  "impact": [
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "put_object",
+    "path": [
+     "put_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "delete_object",
+    "path": [
+     "delete_object"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "grep",
+    "kind": "dir",
+    "d": 3,
+    "ind": 0,
+    "via": "wal_append",
+    "path": [
+     "grpc_append",
+     "engine_apply",
+     "wal_append"
+    ],
+    "edgeKinds": [
+     "call",
+     "call"
+    ]
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 3,
+    "ind": 1,
+    "via": "put_object",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object"
+    ],
+    "edgeKinds": [
+     "call",
+     "net"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "wal::tests::append_then_replay",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::fsync_on_sync_durability",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::group_commit_batches",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "engine::tests::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::apply_skips_old_seq",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "delete_object",
+     "d": 1
+    }
+   },
+   {
+    "name": "repl::follower_catches_up",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 6
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "put_object",
+     "d": 3
+    }
+   }
+  ],
+  "skipped": [
+   "lsm::tests::memtable_flush_roundtrip",
+   "lsm::tests::compaction_purges_expired_tombstones",
+   "lsm::tests::merge_keeps_newest",
+   "mem::tests::tombstone_hides_value",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "http::list_buckets",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": true,
+    "evidence": {
+     "fns": [
+      "metrics"
+     ],
+     "crates": [
+      "strata-core"
+     ]
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "widen"
+ },
+ {
+  "base": "9e4b7d2",
+  "head": "f60d1e3",
+  "functions": {
+   "added": [
+    "group_commit"
+   ],
+   "modified": [
+    "wal_append"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "wal_append>group_commit:call",
+    "group_commit>wal_fsync:call"
+   ],
+   "removed": [
+    "wal_append>wal_fsync:call"
+   ]
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "crates/strata-storage/src/wal.rs",
+    "add": 48,
+    "del": 6,
+    "sha": "f60d1e3"
+   },
+   {
+    "path": "crates/strata-storage/src/wal/tests.rs",
+    "add": 31,
+    "del": 0,
+    "sha": "f60d1e3"
+   }
+  ],
+  "impact": [
+   {
+    "command": "put",
+    "kind": "dir",
+    "d": 3,
+    "ind": 0,
+    "via": "wal_append",
+    "path": [
+     "put_object",
+     "engine_put",
+     "wal_append"
+    ],
+    "edgeKinds": [
+     "call",
+     "call"
+    ]
+   },
+   {
+    "command": "del",
+    "kind": "dir",
+    "d": 3,
+    "ind": 0,
+    "via": "wal_append",
+    "path": [
+     "delete_object",
+     "engine_delete",
+     "wal_append"
+    ],
+    "edgeKinds": [
+     "call",
+     "call"
+    ]
+   },
+   {
+    "command": "grep",
+    "kind": "dir",
+    "d": 3,
+    "ind": 0,
+    "via": "wal_append",
+    "path": [
+     "grpc_append",
+     "engine_apply",
+     "wal_append"
+    ],
+    "edgeKinds": [
+     "call",
+     "call"
+    ]
+   },
+   {
+    "command": "cput",
+    "kind": "ind",
+    "d": 5,
+    "ind": 1,
+    "via": "wal_append",
+    "path": [
+     "cli_put",
+     "client_put",
+     "put_object",
+     "engine_put",
+     "wal_append"
+    ],
+    "edgeKinds": [
+     "call",
+     "net",
+     "call",
+     "call"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "wal::tests::append_then_replay",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::fsync_on_sync_durability",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 1
+    }
+   },
+   {
+    "name": "wal::tests::group_commit_batches",
+    "reason": {
+     "kind": "new"
+    }
+   },
+   {
+    "name": "engine::tests::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::delete_writes_tombstone",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "engine::tests::apply_skips_old_seq",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 2
+    }
+   },
+   {
+    "name": "http::put_then_get",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 3
+    }
+   },
+   {
+    "name": "http::delete_then_get_404",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 3
+    }
+   },
+   {
+    "name": "repl::follower_catches_up",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 6
+    }
+   },
+   {
+    "name": "cli::put_get_roundtrip",
+    "reason": {
+     "kind": "call",
+     "fn": "wal_append",
+     "d": 5
+    }
+   }
+  ],
+  "skipped": [
+   "lsm::tests::memtable_flush_roundtrip",
+   "lsm::tests::compaction_purges_expired_tombstones",
+   "lsm::tests::merge_keeps_newest",
+   "mem::tests::tombstone_hides_value",
+   "bucket::tests::create_rejects_bad_names",
+   "auth::tests::expired_token_rejected",
+   "http::missing_token_401",
+   "http::health_ok",
+   "http::list_buckets",
+   "cli::migrate_v2_to_v3"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "select"
+ }
+]

@@ -16,8 +16,8 @@ if (!dataPath || !['gzip', 'json'].includes(encoding)) { console.error('usage: n
 
 const data = JSON.parse(readFileSync(dataPath, 'utf8'));
 const { errors, warnings } = validateAtlas(data);
-for (const w of warnings) console.log('WARN  ' + w);
-if (errors.length) { for (const e of errors) console.error('ERROR ' + e); console.error('데이터 오류 ' + errors.length + '건. node scripts/validate.mjs로 확인하세요.'); process.exit(1); }
+for (const w of warnings) console.log('WARN  ' + w.code + '  ' + w.message);
+if (errors.length) { for (const e of errors) console.error('ERROR ' + e.code + '  ' + e.message); console.error('데이터 오류 ' + errors.length + '건. node scripts/validate.mjs로 확인하세요.'); process.exit(1); }
 
 const read = p => readFileSync(join(root, p));
 const LATIN = 'U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD';
