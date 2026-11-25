@@ -143,6 +143,7 @@ cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   
 | `docs/PLAN-rust-6.md`, `docs/RESULT-rust-6.md` | 6단계(규모 대응) 계획과 결과 |
 | `docs/PLAN-rust-7.md`, `docs/RESULT-rust-7.md` | 7단계(터미널 앱, 데스크톱 앱) 계획과 결과 |
 | `docs/PLAN-rust-8.md`, `docs/RESULT-rust-8.md` | 8단계(검사 속도, CI 이어 붙이기, tonic과 actix-web 어댑터, 앱 마무리) 계획과 결과 |
+| `docs/PLAN-rust-9.md`, `docs/RESULT-rust-9.md` | 9단계(첫 화면 속도, 실제 저장소 감시, 주기 작업과 tonic 스트리밍, 앱 다듬기) 계획과 결과 |
 | `legacy/` | 분리 전 목업 (참고용) |
 
 ## 템플릿을 고치면서 보기
