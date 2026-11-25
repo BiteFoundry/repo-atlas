@@ -1,0 +1,231 @@
+{
+ "about": "Hash v1 normalization cases. normalized is written by hand; cases in one sameGroup must hash alike, cases in one differGroup must all differ.",
+ "cases": [
+  {
+   "name": "basic",
+   "code": "fn a() { b(); }",
+   "normalized": "fn a(){b();}"
+  },
+  {
+   "name": "words keep one space",
+   "code": "pub async fn x(&self) -> u8 {}",
+   "normalized": "pub async fn x(&self)->u8{}"
+  },
+  {
+   "name": "reformat a",
+   "code": "let x = foo( a, b );",
+   "normalized": "let x=foo(a,b);",
+   "sameGroup": "reformat"
+  },
+  {
+   "name": "reformat b",
+   "code": "let x=foo(a,b);",
+   "normalized": "let x=foo(a,b);",
+   "sameGroup": "reformat"
+  },
+  {
+   "name": "reformat c",
+   "code": "let x =\n    foo(\n        a,\n        b\n    )\n;",
+   "normalized": "let x=foo(a,b);",
+   "sameGroup": "reformat"
+  },
+  {
+   "name": "line comment",
+   "code": "a(); // hi\nb();",
+   "normalized": "a();b();"
+  },
+  {
+   "name": "doc comment",
+   "code": "/// doc\nfn f() {}",
+   "normalized": "fn f(){}"
+  },
+  {
+   "name": "inner doc comment",
+   "code": "//! module doc\nuse x;",
+   "normalized": "use x;"
+  },
+  {
+   "name": "block comment between words",
+   "code": "a /* c */ b",
+   "normalized": "a b"
+  },
+  {
+   "name": "block comment between punctuation",
+   "code": "a(/* c */)",
+   "normalized": "a()"
+  },
+  {
+   "name": "block comment glued to words",
+   "code": "a/* c */b",
+   "normalized": "a b"
+  },
+  {
+   "name": "nested block comment",
+   "code": "x /* a /* b */ c */ y",
+   "normalized": "x y"
+  },
+  {
+   "name": "doc block comment",
+   "code": "/** d */ fn f(){}",
+   "normalized": "fn f(){}"
+  },
+  {
+   "name": "comment edit a",
+   "code": "f(); // old note",
+   "normalized": "f();",
+   "sameGroup": "comment-edit"
+  },
+  {
+   "name": "comment edit b",
+   "code": "/* new note */ f(); // another",
+   "normalized": "f();",
+   "sameGroup": "comment-edit"
+  },
+  {
+   "name": "url in string",
+   "code": "let u = \"http://x\";",
+   "normalized": "let u=\"http://x\";"
+  },
+  {
+   "name": "comment marker in string",
+   "code": "s(\"/* no */\")",
+   "normalized": "s(\"/* no */\")"
+  },
+  {
+   "name": "string spaces a",
+   "code": "s(\"a  b\")",
+   "normalized": "s(\"a  b\")",
+   "differGroup": "string-space"
+  },
+  {
+   "name": "string spaces b",
+   "code": "s(\"a b\")",
+   "normalized": "s(\"a b\")",
+   "differGroup": "string-space"
+  },
+  {
+   "name": "escaped quote in string",
+   "code": "s(\"a\\\"b // c\")",
+   "normalized": "s(\"a\\\"b // c\")"
+  },
+  {
+   "name": "multiline string",
+   "code": "let t = \"a\n   b\";",
+   "normalized": "let t=\"a\n   b\";"
+  },
+  {
+   "name": "char double quote",
+   "code": "let q = '\"'; f(); // c",
+   "normalized": "let q='\"';f();"
+  },
+  {
+   "name": "char escaped quote",
+   "code": "let q = '\\''; g()",
+   "normalized": "let q='\\'';g()"
+  },
+  {
+   "name": "char unicode escape",
+   "code": "let c = '\\u{1F600}';",
+   "normalized": "let c='\\u{1F600}';"
+  },
+  {
+   "name": "char emoji",
+   "code": "let e = '😀';",
+   "normalized": "let e='😀';"
+  },
+  {
+   "name": "lifetimes",
+   "code": "fn f<'a>(x: &'a str) -> &'a str { x }",
+   "normalized": "fn f<'a>(x:&'a str)->&'a str{x}"
+  },
+  {
+   "name": "static lifetime",
+   "code": "fn n() -> &'static str { \"n\" }",
+   "normalized": "fn n()->&'static str{\"n\"}"
+  },
+  {
+   "name": "loop label",
+   "code": "'outer: loop { break 'outer; }",
+   "normalized": "'outer:loop{break'outer;}"
+  },
+  {
+   "name": "raw string",
+   "code": "let r = r\"C:\\path // x\";",
+   "normalized": "let r=r\"C:\\path // x\";"
+  },
+  {
+   "name": "raw string with quotes",
+   "code": "let r = r#\"say \"hi\" // ok\"#;",
+   "normalized": "let r=r#\"say \"hi\" // ok\"#;"
+  },
+  {
+   "name": "raw string two hashes",
+   "code": "let r = r##\"a \"# b\"##;",
+   "normalized": "let r=r##\"a \"# b\"##;"
+  },
+  {
+   "name": "byte string",
+   "code": "let b = b\"ab  c\";",
+   "normalized": "let b=b\"ab  c\";"
+  },
+  {
+   "name": "raw byte string",
+   "code": "let b = br#\"x  y\"#;",
+   "normalized": "let b=br#\"x  y\"#;"
+  },
+  {
+   "name": "raw identifier",
+   "code": "let r#type = 1;",
+   "normalized": "let r#type=1;"
+  },
+  {
+   "name": "crlf",
+   "code": "a();\r\nb();",
+   "normalized": "a();b();"
+  },
+  {
+   "name": "tabs and newlines between words",
+   "code": "pub\n\tfn  x()",
+   "normalized": "pub fn x()"
+  },
+  {
+   "name": "generic close a",
+   "code": "Vec<Vec<u8> >",
+   "normalized": "Vec<Vec<u8>>",
+   "sameGroup": "generic"
+  },
+  {
+   "name": "generic close b",
+   "code": "Vec<Vec<u8>>",
+   "normalized": "Vec<Vec<u8>>",
+   "sameGroup": "generic"
+  },
+  {
+   "name": "korean identifier and comment",
+   "code": "// 한글 주석\nlet 값 = 1;",
+   "normalized": "let 값=1;"
+  },
+  {
+   "name": "identifier split a",
+   "code": "let ab = 1;",
+   "normalized": "let ab=1;",
+   "differGroup": "ident-split"
+  },
+  {
+   "name": "identifier split b",
+   "code": "let a b = 1;",
+   "normalized": "let a b=1;",
+   "differGroup": "ident-split"
+  },
+  {
+   "name": "empty",
+   "code": "",
+   "normalized": ""
+  },
+  {
+   "name": "only comments",
+   "code": "// a\n/* b */",
+   "normalized": ""
+  }
+ ]
+}
