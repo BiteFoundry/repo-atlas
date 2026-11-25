@@ -1,0 +1,164 @@
+── keys: 3
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  6                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
+│▷● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ Wal::append                                       │
+│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 32개 · 거치는 crate 5개 ·           ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││ 때까지 기다린다.                                  │
+│   객체 삭제 · 함수 31개 · 최대…││                                                   ││                                                   │
+│   POST /v1/buckets             ││ ▾ 1 put_object strata-api                         ││ 커맨드와의 촌수                                   │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││▶   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││    3촌 gRPC Replication.AppendEntries  직접       │
+│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││    5촌 CLI strata put  간접 · HTTP                │
+│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││   호출 경로가 없는 커맨드 9개                     │
+│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││                                                   │
+│   gRPC Admin.Compact           ││     2 Quota::check strata-core [버킷에 쿼터가 있을││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
+│   수동 컴팩션 (운영자용) · 함… ││   ▾ 2 Engine::put strata-core                     ││ put_object → Engine::put → Wal::append            │
+│   gRPC Replication.AppendEntri…││▷    ▸ 3 Wal::append strata-storage                ││                                                   │
+│   노드 간 복제 (피어 전용) · … ││     ▸ 3 <dyn Store>::write strata-storage         ││ 호출하는 곳 3                                     │
+│ CLI  4                         ││     ▸ 3 Replicator::enqueue strata-repl           ││   Engine::put strata-core                         │
+│   CLI strata put               ││     2 metrics::record strata-core 공통 유틸       ││   Engine::delete strata-core                      │
+│   파일 업로드 · 함수 35개 · 최…││     2 ApiError::into_response strata-api [쿼터 초 ││   Engine::apply_replicated strata-core            │
+│   CLI strata get               ││                                                   ││ 호출하는 대상 1                                   │
+│   객체 내려받기 · 함수 17개 · …││                                                   ││   GroupCommit::wait strata-storage                │
+│   CLI strata compact           ││                                                   ││                                                   │
+│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 코드                                              │
+│   CLI strata migrate           ││                                                   ││ 61 impl Wal {                                     │
+│   오프라인 데이터 마이그레이션…││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
+│ 내부 트리거  1                 ││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
+│   TIMER compaction_timer (10분)││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 65         if d == Durability::Sync {             │
+│                                ││                                                   ││ 66             // fsync를 요청마다 하지 않고 그룹 │
+│                                ││                                                   ││ 67             self.group.wait(seq).await?;       │
+│                                ││                                                   ││ 68         }                                      │
+│                                ││                                                   ││ 69         Ok(seq)                                │
+│                                ││                                                   ││ 70     }                                          │
+│                                ││                                                   ││ 71 }                                              │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝
+── keys: down down down
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  6                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
+│▷● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ Wal::append                                       │
+│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 32개 · 거치는 crate 5개 ·           ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││ 때까지 기다린다.                                  │
+│   객체 삭제 · 함수 31개 · 최대…││                                                   ││                                                   │
+│   POST /v1/buckets             ││ ▾ 1 put_object strata-api                         ││ 커맨드와의 촌수                                   │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││    3촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││    3촌 gRPC Replication.AppendEntries  직접       │
+│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││▶   5촌 CLI strata put  간접 · HTTP                │
+│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││   호출 경로가 없는 커맨드 9개                     │
+│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││                                                   │
+│   gRPC Admin.Compact           ││     2 Quota::check strata-core [버킷에 쿼터가 있을││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
+│   수동 컴팩션 (운영자용) · 함… ││   ▾ 2 Engine::put strata-core                     ││ put_object → Engine::put → Wal::append            │
+│   gRPC Replication.AppendEntri…││▷    ▸ 3 Wal::append strata-storage                ││                                                   │
+│   노드 간 복제 (피어 전용) · … ││     ▸ 3 <dyn Store>::write strata-storage         ││ 호출하는 곳 3                                     │
+│ CLI  4                         ││     ▸ 3 Replicator::enqueue strata-repl           ││   Engine::put strata-core                         │
+│   CLI strata put               ││     2 metrics::record strata-core 공통 유틸       ││   Engine::delete strata-core                      │
+│   파일 업로드 · 함수 35개 · 최…││     2 ApiError::into_response strata-api [쿼터 초 ││   Engine::apply_replicated strata-core            │
+│   CLI strata get               ││                                                   ││ 호출하는 대상 1                                   │
+│   객체 내려받기 · 함수 17개 · …││                                                   ││   GroupCommit::wait strata-storage                │
+│   CLI strata compact           ││                                                   ││                                                   │
+│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 코드                                              │
+│   CLI strata migrate           ││                                                   ││ 61 impl Wal {                                     │
+│   오프라인 데이터 마이그레이션…││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
+│ 내부 트리거  1                 ││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
+│   TIMER compaction_timer (10분)││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 65         if d == Durability::Sync {             │
+│                                ││                                                   ││ 66             // fsync를 요청마다 하지 않고 그룹 │
+│                                ││                                                   ││ 67             self.group.wait(seq).await?;       │
+│                                ││                                                   ││ 68         }                                      │
+│                                ││                                                   ││ 69         Ok(seq)                                │
+│                                ││                                                   ││ 70     }                                          │
+│                                ││                                                   ││ 71 }                                              │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝
+── keys: enter
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  6                    ││ CLI strata put                                    ││ 선택한 함수                                       │
+│   PUT /v1/objects/{bucket}/{ke…││ 파일 업로드                                       ││ Wal::append                                       │
+│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-cli/src/main.rs:31 ·      ││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 cmd::put::run                              ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 35개 · 거치는 crate 6개 ·           ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 4곳                          ││ 때까지 기다린다.                                  │
+│   객체 삭제 · 함수 31개 · 최대…││                                                   ││                                                   │
+│   POST /v1/buckets             ││ ▾ 1 cmd::put::run strata-cli                      ││ 커맨드와의 촌수                                   │
+│   버킷 생성 · 함수 22개 · 최대…││     2 read_input strata-cli                       ││▶   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   GET /v1/health               ││   ▾ 2 StrataClient::put strata-cli                ││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   상태 확인 (인증 없음) · 함수…││     ▾ 3 [HTTP ⇢] put_object strata-api [서버 프로 ││    3촌 gRPC Replication.AppendEntries  직접       │
+│   GET /v1/buckets              ││       ▸ 4 [미들웨어] auth::require_token strata-ap││    5촌 CLI strata put  간접 · HTTP                │
+│   버킷 목록 · 함수 6개 · 최대 …││         4 ObjectKey::from_path strata-core        ││   호출 경로가 없는 커맨드 9개                     │
+│ gRPC  2                        ││       ▸ 4 BucketRegistry::lookup strata-core      ││                                                   │
+│   gRPC Admin.Compact           ││         4 Quota::check strata-core [버킷에 쿼터가 ││ CLI strata put 에서 오는 경로                     │
+│   수동 컴팩션 (운영자용) · 함… ││       ▾ 4 Engine::put strata-core                 ││ cmd::put::run → StrataClient::put HTTP ⇢          │
+│   gRPC Replication.AppendEntri…││▷        ▸ 5 Wal::append strata-storage            ││ put_object → Engine::put → Wal::append            │
+│   노드 간 복제 (피어 전용) · … ││         ▸ 5 <dyn Store>::write strata-storage     ││                                                   │
+│ CLI  4                         ││         ▸ 5 Replicator::enqueue strata-repl       ││ 호출하는 곳 3                                     │
+│▷● CLI strata put               ││         4 metrics::record strata-core 공통 유틸   ││   Engine::put strata-core                         │
+│   파일 업로드 · 함수 35개 · 최…││         4 ApiError::into_response strata-api [쿼터││   Engine::delete strata-core                      │
+│   CLI strata get               ││                                                   ││   Engine::apply_replicated strata-core            │
+│   객체 내려받기 · 함수 17개 · …││                                                   ││ 호출하는 대상 1                                   │
+│   CLI strata compact           ││                                                   ││   GroupCommit::wait strata-storage                │
+│   수동 컴팩션 요청 · 함수 17개…││                                                   ││                                                   │
+│   CLI strata migrate           ││                                                   ││ 코드                                              │
+│   오프라인 데이터 마이그레이션…││                                                   ││ 61 impl Wal {                                     │
+│ 내부 트리거  1                 ││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
+│   TIMER compaction_timer (10분)││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
+│                                ││                                                   ││ 65         if d == Durability::Sync {             │
+│                                ││                                                   ││ 66             // fsync를 요청마다 하지 않고 그룹 │
+│                                ││                                                   ││ 67             self.group.wait(seq).await?;       │
+│                                ││                                                   ││ 68         }                                      │
+│                                ││                                                   ││ 69         Ok(seq)                                │
+│                                ││                                                   ││ 70     }                                          │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝
+── keys: pgdn
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  6                    ││ CLI strata put                                    ││ Wal::append                                       │
+│   PUT /v1/objects/{bucket}/{ke…││ 파일 업로드                                       ││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-cli/src/main.rs:31 ·      ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 cmd::put::run                              ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 35개 · 거치는 crate 6개 ·           ││ 때까지 기다린다.                                  │
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 4곳                          ││                                                   │
+│   객체 삭제 · 함수 31개 · 최대…││                                                   ││ 커맨드와의 촌수                                   │
+│   POST /v1/buckets             ││ ▾ 1 cmd::put::run strata-cli                      ││▶   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   버킷 생성 · 함수 22개 · 최대…││     2 read_input strata-cli                       ││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   GET /v1/health               ││   ▾ 2 StrataClient::put strata-cli                ││    3촌 gRPC Replication.AppendEntries  직접       │
+│   상태 확인 (인증 없음) · 함수…││     ▾ 3 [HTTP ⇢] put_object strata-api [서버 프로 ││    5촌 CLI strata put  간접 · HTTP                │
+│   GET /v1/buckets              ││       ▸ 4 [미들웨어] auth::require_token strata-ap││   호출 경로가 없는 커맨드 9개                     │
+│   버킷 목록 · 함수 6개 · 최대 …││         4 ObjectKey::from_path strata-core        ││                                                   │
+│ gRPC  2                        ││       ▸ 4 BucketRegistry::lookup strata-core      ││ CLI strata put 에서 오는 경로                     │
+│   gRPC Admin.Compact           ││         4 Quota::check strata-core [버킷에 쿼터가 ││ cmd::put::run → StrataClient::put HTTP ⇢          │
+│   수동 컴팩션 (운영자용) · 함… ││       ▾ 4 Engine::put strata-core                 ││ put_object → Engine::put → Wal::append            │
+│   gRPC Replication.AppendEntri…││▷        ▸ 5 Wal::append strata-storage            ││                                                   │
+│   노드 간 복제 (피어 전용) · … ││         ▸ 5 <dyn Store>::write strata-storage     ││ 호출하는 곳 3                                     │
+│ CLI  4                         ││         ▸ 5 Replicator::enqueue strata-repl       ││   Engine::put strata-core                         │
+│▷● CLI strata put               ││         4 metrics::record strata-core 공통 유틸   ││   Engine::delete strata-core                      │
+│   파일 업로드 · 함수 35개 · 최…││         4 ApiError::into_response strata-api [쿼터││   Engine::apply_replicated strata-core            │
+│   CLI strata get               ││                                                   ││ 호출하는 대상 1                                   │
+│   객체 내려받기 · 함수 17개 · …││                                                   ││   GroupCommit::wait strata-storage                │
+│   CLI strata compact           ││                                                   ││                                                   │
+│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 코드                                              │
+│   CLI strata migrate           ││                                                   ││ 61 impl Wal {                                     │
+│   오프라인 데이터 마이그레이션…││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
+│ 내부 트리거  1                 ││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
+│   TIMER compaction_timer (10분)││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 65         if d == Durability::Sync {             │
+│                                ││                                                   ││ 66             // fsync를 요청마다 하지 않고 그룹 │
+│                                ││                                                   ││ 67             self.group.wait(seq).await?;       │
+│                                ││                                                   ││ 68         }                                      │
+│                                ││                                                   ││ 69         Ok(seq)                                │
+│                                ││                                                   ││ 70     }                                          │
+│                                ││                                                   ││ 71 }                                              │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝

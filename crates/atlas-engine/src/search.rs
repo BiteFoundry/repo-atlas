@@ -58,39 +58,63 @@ pub struct SearchHit<'s> {
     pub score: u32,
 }
 
-/// +3 for each keyword the query contains, +1 for each query token found in the name, summary or
-/// keywords. Top 6 by score, ties in function order.
-pub fn search<'s>(snapshot: &Snapshot<'s>, query: &str) -> Vec<SearchHit<'s>> {
-    let ql = query.to_lowercase();
-    let tk = tokens(query);
-    let mut hits: Vec<SearchHit<'s>> = Vec::new();
-    for &f in snapshot.functions.values() {
-        let keywords = f.keywords.as_deref().unwrap_or_default();
-        let hay = format!(
-            "{} {} {}",
-            f.name,
-            f.summary.as_deref().unwrap_or(""),
-            keywords.join(" ")
-        )
-        .to_lowercase();
-        let mut score = 0;
-        for k in keywords {
-            if ql.contains(&k.to_lowercase()) {
-                score += 3;
-            }
-        }
-        for t in &tk {
-            if hay.contains(t.as_str()) {
-                score += 1;
-            }
-        }
-        if score > 0 {
-            hits.push(SearchHit { function: f, score });
-        }
+/// The lowercased text [`search`] looks in, per function of one snapshot: name, summary and
+/// keywords, and the keywords alone. Built once, it serves any number of queries.
+pub struct SearchIndex<'s> {
+    entries: Vec<(&'s Function, String, Vec<String>)>,
+}
+
+impl<'s> SearchIndex<'s> {
+    pub fn new(snapshot: &Snapshot<'s>) -> Self {
+        let entries = snapshot
+            .functions
+            .values()
+            .map(|&f| {
+                let keywords = f.keywords.as_deref().unwrap_or_default();
+                let hay = format!(
+                    "{} {} {}",
+                    f.name,
+                    f.summary.as_deref().unwrap_or(""),
+                    keywords.join(" ")
+                )
+                .to_lowercase();
+                (f, hay, keywords.iter().map(|k| k.to_lowercase()).collect())
+            })
+            .collect();
+        Self { entries }
     }
-    hits.sort_by_key(|h| std::cmp::Reverse(h.score)); // stable: ties keep function order
-    hits.truncate(6);
-    hits
+
+    /// +3 for each keyword the query contains, +1 for each query token found in the name, summary
+    /// or keywords. Top 6 by score, ties in function order.
+    pub fn search(&self, query: &str) -> Vec<SearchHit<'s>> {
+        let ql = query.to_lowercase();
+        let tk = tokens(query);
+        let mut hits: Vec<SearchHit<'s>> = Vec::new();
+        for (f, hay, keywords) in &self.entries {
+            let mut score = 0;
+            for k in keywords {
+                if ql.contains(k.as_str()) {
+                    score += 3;
+                }
+            }
+            for t in &tk {
+                if hay.contains(t.as_str()) {
+                    score += 1;
+                }
+            }
+            if score > 0 {
+                hits.push(SearchHit { function: f, score });
+            }
+        }
+        hits.sort_by_key(|h| std::cmp::Reverse(h.score)); // stable: ties keep function order
+        hits.truncate(6);
+        hits
+    }
+}
+
+/// [`SearchIndex::search`] over a snapshot, for one query.
+pub fn search<'s>(snapshot: &Snapshot<'s>, query: &str) -> Vec<SearchHit<'s>> {
+    SearchIndex::new(snapshot).search(query)
 }
 
 #[cfg(test)]

@@ -1,0 +1,164 @@
+── keys: 3
+ Repo Atlas extract-mini 추출 고정 사례  │  0000000 고정 사례  │  함수 27 · 커맨드 10
+┌ 커맨드 10/10 ──────────────────┐┌ 호출 트리 11줄 ───────────────────────────────────┐┌ 함수 · add_item ──────────────────────────────────┐
+│ HTTP API  4                    ││ POST /v1/items                                    ││ 선택한 함수                                       │
+│   GET /health                  ││ Stores a new item after checking it, and records  ││ add_item                                          │
+│   Liveness check. · 함수 1개 ·…││ it in the audit log.                              ││ crates/shop-api/src/main.rs:75  shop-api          │
+│   GET /v1/items                ││ 등록 위치 crates/shop-api/src/main.rs:45 · 핸들러 ││ Stores a new item after checking it, and records  │
+│   Every item. · 함수 6개 · 최… ││ add_item                                          ││ it in the audit log.                              │
+│▷● POST /v1/items               ││ 도달하는 함수 11개 · 거치는 crate 2개 ·           ││                                                   │
+│   Stores a new item after chec…││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   GET /v1/items/{id}           ││                                                   ││▶   1촌 POST /v1/items  직접                       │
+│   One item, or 404. · 함수 7개…││▷▾ 1 add_item shop-api                             ││    2촌 CLI shop add  간접 · POST /v1/items        │
+│ CLI  3                         ││   ▾ 2 validate shop-core                          ││    3촌 BIN shop  간접 · POST /v1/items            │
+│   CLI shop list                ││       3 event shop-core [item.name.trim().is_empty││   호출 경로가 없는 커맨드 7개                     │
+│   Lists every item · 함수 8개 …││   ▾ 2 notify_big_item shop-api [item.cents > 1_000││                                                   │
+│   CLI shop add                 ││     ▸ 3 [AuditEvent 채널 ⇢] audit_loop shop-api   ││ POST /v1/items 에서 오는 경로                     │
+│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││ add_item                                          │
+│   CLI shop price               ││       3 event shop-core 공통 유틸 위에도 나옴     ││                                                   │
+│   Shows the price with tax · … ││   ▾ 2 [dyn 구현체] FileStore::put shop-core       ││ 호출하는 곳 1                                     │
+│ 실행 파일  2                   ││       3 event shop-core 공통 유틸 위에도 나옴     ││   [POST /v1/items ⇢] add shop-cli                 │
+│   BIN shop-api                 ││     ▸ 3 FileStore::read_all shop-core             ││ 호출하는 대상 5                                   │
+│   함수 6개 · 최대 4촌          ││     2 [미들웨어] require_key shop-api             ││   validate shop-core                              │
+│   BIN shop                     ││                                                   ││   notify_big_item shop-api                        │
+│   함수 23개 · 최대 6촌         ││                                                   ││   [dyn 구현체] MemStore::put shop-core            │
+│ 내부 트리거  1                 ││                                                   ││   [dyn 구현체] FileStore::put shop-core           │
+│   CHAN 감사 로그 루프          ││                                                   ││   [미들웨어] require_key shop-api                 │
+│   채널로 들어오는 감사 이벤트… ││                                                   ││                                                   │
+│                                ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 75 async fn add_item(State(app): State<App>, Json(│
+│                                ││                                                   ││ 76     shop_core::validate(&item).map_err(|e| (Sta│
+│                                ││                                                   ││ 77     if item.cents > 1_000_000 {                │
+│                                ││                                                   ││ 78         notify_big_item(&app, &item).await;    │
+│                                ││                                                   ││ 79     }                                          │
+│                                ││                                                   ││ 80     app.store.lock().expect("store").put(item);│
+│                                ││                                                   ││ 81     Ok(StatusCode::CREATED)                    │
+│                                ││                                                   ││ 82 }                                              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝
+── keys: down down down
+ Repo Atlas extract-mini 추출 고정 사례  │  0000000 고정 사례  │  함수 27 · 커맨드 10
+┌ 커맨드 10/10 ──────────────────┐┌ 호출 트리 11줄 ───────────────────────────────────┐┌ 함수 · add_item ──────────────────────────────────┐
+│ HTTP API  4                    ││ POST /v1/items                                    ││ 선택한 함수                                       │
+│   GET /health                  ││ Stores a new item after checking it, and records  ││ add_item                                          │
+│   Liveness check. · 함수 1개 ·…││ it in the audit log.                              ││ crates/shop-api/src/main.rs:75  shop-api          │
+│   GET /v1/items                ││ 등록 위치 crates/shop-api/src/main.rs:45 · 핸들러 ││ Stores a new item after checking it, and records  │
+│   Every item. · 함수 6개 · 최… ││ add_item                                          ││ it in the audit log.                              │
+│▷● POST /v1/items               ││ 도달하는 함수 11개 · 거치는 crate 2개 ·           ││                                                   │
+│   Stores a new item after chec…││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   GET /v1/items/{id}           ││                                                   ││    1촌 POST /v1/items  직접                       │
+│   One item, or 404. · 함수 7개…││▷▾ 1 add_item shop-api                             ││    2촌 CLI shop add  간접 · POST /v1/items        │
+│ CLI  3                         ││   ▾ 2 validate shop-core                          ││    3촌 BIN shop  간접 · POST /v1/items            │
+│   CLI shop list                ││       3 event shop-core [item.name.trim().is_empty││   호출 경로가 없는 커맨드 7개                     │
+│   Lists every item · 함수 8개 …││   ▾ 2 notify_big_item shop-api [item.cents > 1_000││                                                   │
+│   CLI shop add                 ││     ▸ 3 [AuditEvent 채널 ⇢] audit_loop shop-api   ││ POST /v1/items 에서 오는 경로                     │
+│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││ add_item                                          │
+│   CLI shop price               ││       3 event shop-core 공통 유틸 위에도 나옴     ││                                                   │
+│   Shows the price with tax · … ││   ▾ 2 [dyn 구현체] FileStore::put shop-core       ││ 호출하는 곳 1                                     │
+│ 실행 파일  2                   ││       3 event shop-core 공통 유틸 위에도 나옴     ││▶  [POST /v1/items ⇢] add shop-cli                 │
+│   BIN shop-api                 ││     ▸ 3 FileStore::read_all shop-core             ││ 호출하는 대상 5                                   │
+│   함수 6개 · 최대 4촌          ││     2 [미들웨어] require_key shop-api             ││   validate shop-core                              │
+│   BIN shop                     ││                                                   ││   notify_big_item shop-api                        │
+│   함수 23개 · 최대 6촌         ││                                                   ││   [dyn 구현체] MemStore::put shop-core            │
+│ 내부 트리거  1                 ││                                                   ││   [dyn 구현체] FileStore::put shop-core           │
+│   CHAN 감사 로그 루프          ││                                                   ││   [미들웨어] require_key shop-api                 │
+│   채널로 들어오는 감사 이벤트… ││                                                   ││                                                   │
+│                                ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 75 async fn add_item(State(app): State<App>, Json(│
+│                                ││                                                   ││ 76     shop_core::validate(&item).map_err(|e| (Sta│
+│                                ││                                                   ││ 77     if item.cents > 1_000_000 {                │
+│                                ││                                                   ││ 78         notify_big_item(&app, &item).await;    │
+│                                ││                                                   ││ 79     }                                          │
+│                                ││                                                   ││ 80     app.store.lock().expect("store").put(item);│
+│                                ││                                                   ││ 81     Ok(StatusCode::CREATED)                    │
+│                                ││                                                   ││ 82 }                                              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝
+── keys: enter
+ Repo Atlas extract-mini 추출 고정 사례  │  0000000 고정 사례  │  함수 27 · 커맨드 10
+┌ 커맨드 10/10 ──────────────────┐┌ 호출 트리 9줄 ────────────────────────────────────┐┌ 함수 · add ───────────────────────────────────────┐
+│ HTTP API  4                    ││ CLI shop add                                      ││ 선택한 함수                                       │
+│   GET /health                  ││ Adds an item                                      ││ add                                               │
+│   Liveness check. · 함수 1개 ·…││ 등록 위치 crates/shop-cli/src/main.rs:28 · 핸들러 ││ crates/shop-cli/src/main.rs:44  shop-cli          │
+│   GET /v1/items                ││ add                                               ││                                                   │
+│   Every item. · 함수 6개 · 최… ││ 도달하는 함수 12개 · 거치는 crate 3개 ·           ││ 커맨드와의 촌수                                   │
+│   POST /v1/items               ││ 비동기·네트워크 경계 2곳                          ││▶   1촌 CLI shop add  직접                         │
+│   Stores a new item after chec…││                                                   ││    2촌 BIN shop  직접                             │
+│   GET /v1/items/{id}           ││▷▾ 1 add shop-cli                                  ││   호출 경로가 없는 커맨드 8개                     │
+│   One item, or 404. · 함수 7개…││   ▾ 2 validate shop-core                          ││                                                   │
+│ CLI  3                         ││       3 event shop-core [item.name.trim().is_empty││ CLI shop add 에서 오는 경로                       │
+│   CLI shop list                ││   ▾ 2 [POST /v1/items ⇢] add_item shop-api        ││ add                                               │
+│   Lists every item · 함수 8개 …││     ▸ 3 validate shop-core 위에도 나옴            ││                                                   │
+│▷● CLI shop add                 ││     ▸ 3 notify_big_item shop-api [item.cents > 1_0││ 호출하는 곳 1                                     │
+│   Adds an item · 함수 12개 · … ││     ▸ 3 [dyn 구현체] MemStore::put shop-core      ││   main shop-cli                                   │
+│   CLI shop price               ││     ▸ 3 [dyn 구현체] FileStore::put shop-core     ││ 호출하는 대상 2                                   │
+│   Shows the price with tax · … ││       3 [미들웨어] require_key shop-api           ││   validate shop-core                              │
+│ 실행 파일  2                   ││                                                   ││   [POST /v1/items ⇢] add_item shop-api            │
+│   BIN shop-api                 ││                                                   ││                                                   │
+│   함수 6개 · 최대 4촌          ││                                                   ││ 코드                                              │
+│   BIN shop                     ││                                                   ││ 44 fn add(server: &str, item: Item) {             │
+│   함수 23개 · 최대 6촌         ││                                                   ││ 45     shop_core::validate(&item).expect("valid it│
+│ 내부 트리거  1                 ││                                                   ││ 46     let url = format!("{server}/v1/items");    │
+│   CHAN 감사 로그 루프          ││                                                   ││ 47     reqwest::blocking::Client::new().post(url).│
+│   채널로 들어오는 감사 이벤트… ││                                                   ││ 48 }                                              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝
+── keys: pgdn
+ Repo Atlas extract-mini 추출 고정 사례  │  0000000 고정 사례  │  함수 27 · 커맨드 10
+┌ 커맨드 10/10 ──────────────────┐┌ 호출 트리 9줄 ────────────────────────────────────┐┌ 함수 · add ───────────────────────────────────────┐
+│ HTTP API  4                    ││ CLI shop add                                      ││ 선택한 함수                                       │
+│   GET /health                  ││ Adds an item                                      ││ add                                               │
+│   Liveness check. · 함수 1개 ·…││ 등록 위치 crates/shop-cli/src/main.rs:28 · 핸들러 ││ crates/shop-cli/src/main.rs:44  shop-cli          │
+│   GET /v1/items                ││ add                                               ││                                                   │
+│   Every item. · 함수 6개 · 최… ││ 도달하는 함수 12개 · 거치는 crate 3개 ·           ││ 커맨드와의 촌수                                   │
+│   POST /v1/items               ││ 비동기·네트워크 경계 2곳                          ││▶   1촌 CLI shop add  직접                         │
+│   Stores a new item after chec…││                                                   ││    2촌 BIN shop  직접                             │
+│   GET /v1/items/{id}           ││▷▾ 1 add shop-cli                                  ││   호출 경로가 없는 커맨드 8개                     │
+│   One item, or 404. · 함수 7개…││   ▾ 2 validate shop-core                          ││                                                   │
+│ CLI  3                         ││       3 event shop-core [item.name.trim().is_empty││ CLI shop add 에서 오는 경로                       │
+│   CLI shop list                ││   ▾ 2 [POST /v1/items ⇢] add_item shop-api        ││ add                                               │
+│   Lists every item · 함수 8개 …││     ▸ 3 validate shop-core 위에도 나옴            ││                                                   │
+│▷● CLI shop add                 ││     ▸ 3 notify_big_item shop-api [item.cents > 1_0││ 호출하는 곳 1                                     │
+│   Adds an item · 함수 12개 · … ││     ▸ 3 [dyn 구현체] MemStore::put shop-core      ││   main shop-cli                                   │
+│   CLI shop price               ││     ▸ 3 [dyn 구현체] FileStore::put shop-core     ││ 호출하는 대상 2                                   │
+│   Shows the price with tax · … ││       3 [미들웨어] require_key shop-api           ││   validate shop-core                              │
+│ 실행 파일  2                   ││                                                   ││   [POST /v1/items ⇢] add_item shop-api            │
+│   BIN shop-api                 ││                                                   ││                                                   │
+│   함수 6개 · 최대 4촌          ││                                                   ││ 코드                                              │
+│   BIN shop                     ││                                                   ││ 44 fn add(server: &str, item: Item) {             │
+│   함수 23개 · 최대 6촌         ││                                                   ││ 45     shop_core::validate(&item).expect("valid it│
+│ 내부 트리거  1                 ││                                                   ││ 46     let url = format!("{server}/v1/items");    │
+│   CHAN 감사 로그 루프          ││                                                   ││ 47     reqwest::blocking::Client::new().post(url).│
+│   채널로 들어오는 감사 이벤트… ││                                                   ││ 48 }                                              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝

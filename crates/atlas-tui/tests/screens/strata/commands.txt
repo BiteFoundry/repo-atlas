@@ -1,0 +1,164 @@
+── keys: down down
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  6                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
+│ ● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ Wal::append                                       │
+│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 32개 · 거치는 crate 5개 ·           ││ 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할  │
+│▶  DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││ 때까지 기다린다.                                  │
+│   객체 삭제 · 함수 31개 · 최대…││                                                   ││                                                   │
+│   POST /v1/buckets             ││ ▾ 1 put_object strata-api                         ││ 커맨드와의 촌수                                   │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││▷   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││    3촌 gRPC Replication.AppendEntries  직접       │
+│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││    5촌 CLI strata put  간접 · HTTP                │
+│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││   호출 경로가 없는 커맨드 9개                     │
+│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││                                                   │
+│   gRPC Admin.Compact           ││     2 Quota::check strata-core [버킷에 쿼터가 있을││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
+│   수동 컴팩션 (운영자용) · 함… ││   ▾ 2 Engine::put strata-core                     ││ put_object → Engine::put → Wal::append            │
+│   gRPC Replication.AppendEntri…││▷    ▸ 3 Wal::append strata-storage                ││                                                   │
+│   노드 간 복제 (피어 전용) · … ││     ▸ 3 <dyn Store>::write strata-storage         ││ 호출하는 곳 3                                     │
+│ CLI  4                         ││     ▸ 3 Replicator::enqueue strata-repl           ││   Engine::put strata-core                         │
+│   CLI strata put               ││     2 metrics::record strata-core 공통 유틸       ││   Engine::delete strata-core                      │
+│   파일 업로드 · 함수 35개 · 최…││     2 ApiError::into_response strata-api [쿼터 초 ││   Engine::apply_replicated strata-core            │
+│   CLI strata get               ││                                                   ││ 호출하는 대상 1                                   │
+│   객체 내려받기 · 함수 17개 · …││                                                   ││   GroupCommit::wait strata-storage                │
+│   CLI strata compact           ││                                                   ││                                                   │
+│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 코드                                              │
+│   CLI strata migrate           ││                                                   ││ 61 impl Wal {                                     │
+│   오프라인 데이터 마이그레이션…││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
+│ 내부 트리거  1                 ││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
+│   TIMER compaction_timer (10분)││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 65         if d == Durability::Sync {             │
+│                                ││                                                   ││ 66             // fsync를 요청마다 하지 않고 그룹 │
+│                                ││                                                   ││ 67             self.group.wait(seq).await?;       │
+│                                ││                                                   ││ 68         }                                      │
+│                                ││                                                   ││ 69         Ok(seq)                                │
+│                                ││                                                   ││ 70     }                                          │
+│                                ││                                                   ││ 71 }                                              │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  c 코드  ? 도움말  q 끝
+── keys: enter
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 12줄 ───────────────────────────────────┐┌ 함수 · delete_object ─────────────────────────────┐
+│ HTTP API  6                    ││ DELETE /v1/objects/{bucket}/{key}                 ││ 선택한 함수                                       │
+│   PUT /v1/objects/{bucket}/{ke…││ 객체 삭제                                         ││ delete_object                                     │
+│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:59 ·    ││ crates/strata-api/src/routes/objects.rs:131  strat│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 delete_object                              ││ 객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에│
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 툼스톤 기록을 요청한다.                           │
+│▷● DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
+│   객체 삭제 · 함수 31개 · 최대…││                                                   ││ 커맨드와의 촌수                                   │
+│   POST /v1/buckets             ││▶▾ 1 delete_object strata-api                      ││▷   1촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││   호출 경로가 없는 커맨드 12개                    │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││                                                   │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││ DELETE /v1/objects/{bucket}/{key} 에서 오는 경로  │
+│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││ delete_object                                     │
+│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││                                                   │
+│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││ 호출하는 곳 0                                     │
+│   gRPC Admin.Compact           ││   ▾ 2 Engine::delete strata-core                  ││   없음. 외부 커맨드의 핸들러입니다.               │
+│   수동 컴팩션 (운영자용) · 함… ││     ▸ 3 Wal::append strata-storage                ││ 호출하는 대상 5                                   │
+│   gRPC Replication.AppendEntri…││     ▸ 3 <dyn Store>::write strata-storage [값 대신││   [미들웨어] auth::require_token strata-api       │
+│   노드 간 복제 (피어 전용) · … ││     ▸ 3 Replicator::enqueue strata-repl           ││   ObjectKey::from_path strata-core                │
+│ CLI  4                         ││     2 metrics::record strata-core 공통 유틸       ││   BucketRegistry::lookup strata-core              │
+│   CLI strata put               ││                                                   ││   Engine::delete strata-core                      │
+│   파일 업로드 · 함수 35개 · 최…││                                                   ││   metrics::record strata-core                     │
+│   CLI strata get               ││                                                   ││                                                   │
+│   객체 내려받기 · 함수 17개 · …││                                                   ││ 코드                                              │
+│   CLI strata compact           ││                                                   ││ 131 pub async fn delete_object(                   │
+│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 132     State(app): State<AppState>,              │
+│   CLI strata migrate           ││                                                   ││ 133     Path((bucket, key)): Path<(String, String)│
+│   오프라인 데이터 마이그레이션…││                                                   ││ 134 ) -> Result<StatusCode, ApiError> {           │
+│ 내부 트리거  1                 ││                                                   ││ 135     let key = ObjectKey::from_path(&bucket, &k│
+│   TIMER compaction_timer (10분)││                                                   ││ 136     let meta = app.buckets.lookup(&bucket).awa│
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 137     // 실제 바이트는 컴팩션 때 제거된다 (Tombs│
+│                                ││                                                   ││ 138     app.engine.delete(key, meta.durability).aw│
+│                                ││                                                   ││ 139     metrics::record("delete", &bucket, 0);    │
+│                                ││                                                   ││ 140     Ok(StatusCode::NO_CONTENT)                │
+│                                ││                                                   ││ 141 }                                             │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  →← 펼치기/접기  / 검색  Tab 다음 칸  c 코드  ? 도움말  q 끝
+── keys: tab down down down
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 12줄 ───────────────────────────────────┐┌ 함수 · delete_object ─────────────────────────────┐
+│ HTTP API  6                    ││ DELETE /v1/objects/{bucket}/{key}                 ││ 선택한 함수                                       │
+│   PUT /v1/objects/{bucket}/{ke…││ 객체 삭제                                         ││ delete_object                                     │
+│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:59 ·    ││ crates/strata-api/src/routes/objects.rs:131  strat│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 delete_object                              ││ 객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에│
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 툼스톤 기록을 요청한다.                           │
+│▷● DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
+│   객체 삭제 · 함수 31개 · 최대…││                                                   ││ 커맨드와의 촌수                                   │
+│   POST /v1/buckets             ││▷▾ 1 delete_object strata-api                      ││    1촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││   호출 경로가 없는 커맨드 12개                    │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││                                                   │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││ DELETE /v1/objects/{bucket}/{key} 에서 오는 경로  │
+│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││ delete_object                                     │
+│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││                                                   │
+│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││ 호출하는 곳 0                                     │
+│   gRPC Admin.Compact           ││   ▾ 2 Engine::delete strata-core                  ││   없음. 외부 커맨드의 핸들러입니다.               │
+│   수동 컴팩션 (운영자용) · 함… ││     ▸ 3 Wal::append strata-storage                ││ 호출하는 대상 5                                   │
+│   gRPC Replication.AppendEntri…││     ▸ 3 <dyn Store>::write strata-storage [값 대신││   [미들웨어] auth::require_token strata-api       │
+│   노드 간 복제 (피어 전용) · … ││     ▸ 3 Replicator::enqueue strata-repl           ││   ObjectKey::from_path strata-core                │
+│ CLI  4                         ││     2 metrics::record strata-core 공통 유틸       ││▶  BucketRegistry::lookup strata-core              │
+│   CLI strata put               ││                                                   ││   Engine::delete strata-core                      │
+│   파일 업로드 · 함수 35개 · 최…││                                                   ││   metrics::record strata-core                     │
+│   CLI strata get               ││                                                   ││                                                   │
+│   객체 내려받기 · 함수 17개 · …││                                                   ││ 코드                                              │
+│   CLI strata compact           ││                                                   ││ 131 pub async fn delete_object(                   │
+│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 132     State(app): State<AppState>,              │
+│   CLI strata migrate           ││                                                   ││ 133     Path((bucket, key)): Path<(String, String)│
+│   오프라인 데이터 마이그레이션…││                                                   ││ 134 ) -> Result<StatusCode, ApiError> {           │
+│ 내부 트리거  1                 ││                                                   ││ 135     let key = ObjectKey::from_path(&bucket, &k│
+│   TIMER compaction_timer (10분)││                                                   ││ 136     let meta = app.buckets.lookup(&bucket).awa│
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 137     // 실제 바이트는 컴팩션 때 제거된다 (Tombs│
+│                                ││                                                   ││ 138     app.engine.delete(key, meta.durability).aw│
+│                                ││                                                   ││ 139     metrics::record("delete", &bucket, 0);    │
+│                                ││                                                   ││ 140     Ok(StatusCode::NO_CONTENT)                │
+│                                ││                                                   ││ 141 }                                             │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝
+── keys: tab
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ 커맨드 13/13 ──────────────────┐┌ 호출 트리 12줄 ───────────────────────────────────┐┌ 함수 · delete_object ─────────────────────────────┐
+│ HTTP API  6                    ││ DELETE /v1/objects/{bucket}/{key}                 ││ 선택한 함수                                       │
+│   PUT /v1/objects/{bucket}/{ke…││ 객체 삭제                                         ││ delete_object                                     │
+│   객체 업로드 · 함수 32개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:59 ·    ││ crates/strata-api/src/routes/objects.rs:131  strat│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 delete_object                              ││ 객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에│
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 툼스톤 기록을 요청한다.                           │
+│▶● DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
+│   객체 삭제 · 함수 31개 · 최대…││                                                   ││ 커맨드와의 촌수                                   │
+│   POST /v1/buckets             ││▷▾ 1 delete_object strata-api                      ││    1촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││   호출 경로가 없는 커맨드 12개                    │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││                                                   │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││ DELETE /v1/objects/{bucket}/{key} 에서 오는 경로  │
+│   GET /v1/buckets              ││     2 ObjectKey::from_path strata-core            ││ delete_object                                     │
+│   버킷 목록 · 함수 6개 · 최대 …││   ▾ 2 BucketRegistry::lookup strata-core          ││                                                   │
+│ gRPC  2                        ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││ 호출하는 곳 0                                     │
+│   gRPC Admin.Compact           ││   ▾ 2 Engine::delete strata-core                  ││   없음. 외부 커맨드의 핸들러입니다.               │
+│   수동 컴팩션 (운영자용) · 함… ││     ▸ 3 Wal::append strata-storage                ││ 호출하는 대상 5                                   │
+│   gRPC Replication.AppendEntri…││     ▸ 3 <dyn Store>::write strata-storage [값 대신││   [미들웨어] auth::require_token strata-api       │
+│   노드 간 복제 (피어 전용) · … ││     ▸ 3 Replicator::enqueue strata-repl           ││   ObjectKey::from_path strata-core                │
+│ CLI  4                         ││     2 metrics::record strata-core 공통 유틸       ││▷  BucketRegistry::lookup strata-core              │
+│   CLI strata put               ││                                                   ││   Engine::delete strata-core                      │
+│   파일 업로드 · 함수 35개 · 최…││                                                   ││   metrics::record strata-core                     │
+│   CLI strata get               ││                                                   ││                                                   │
+│   객체 내려받기 · 함수 17개 · …││                                                   ││ 코드                                              │
+│   CLI strata compact           ││                                                   ││ 131 pub async fn delete_object(                   │
+│   수동 컴팩션 요청 · 함수 17개…││                                                   ││ 132     State(app): State<AppState>,              │
+│   CLI strata migrate           ││                                                   ││ 133     Path((bucket, key)): Path<(String, String)│
+│   오프라인 데이터 마이그레이션…││                                                   ││ 134 ) -> Result<StatusCode, ApiError> {           │
+│ 내부 트리거  1                 ││                                                   ││ 135     let key = ObjectKey::from_path(&bucket, &k│
+│   TIMER compaction_timer (10분)││                                                   ││ 136     let meta = app.buckets.lookup(&bucket).awa│
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 137     // 실제 바이트는 컴팩션 때 제거된다 (Tombs│
+│                                ││                                                   ││ 138     app.engine.delete(key, meta.durability).aw│
+│                                ││                                                   ││ 139     metrics::record("delete", &bucket, 0);    │
+│                                ││                                                   ││ 140     Ok(StatusCode::NO_CONTENT)                │
+│                                ││                                                   ││ 141 }                                             │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  c 코드  ? 도움말  q 끝

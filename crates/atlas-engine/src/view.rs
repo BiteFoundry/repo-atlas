@@ -1,7 +1,7 @@
 //! Questions about one snapshot: shortest paths from each command, kinship, callers, search.
 
 use crate::graph::{Graph, Ids, Reach};
-use crate::search::{SearchHit, search};
+use crate::search::{SearchHit, SearchIndex};
 use atlas_model::Snapshot;
 use atlas_model::schema::{Command, Edge};
 use std::cell::OnceCell;
@@ -10,6 +10,7 @@ pub struct View<'a> {
     pub snapshot: Snapshot<'a>,
     pub graph: Graph<'a>,
     shortest: Vec<OnceCell<Reach<'a>>>,
+    index: OnceCell<SearchIndex<'a>>,
 }
 
 /// One command's distance to a function: steps (the handler is 1촌), indirect crossings, and the
@@ -39,6 +40,7 @@ impl<'a> View<'a> {
             snapshot,
             graph,
             shortest,
+            index: OnceCell::new(),
         }
     }
 
@@ -51,6 +53,7 @@ impl<'a> View<'a> {
             snapshot,
             graph,
             shortest,
+            index: OnceCell::new(),
         }
     }
 
@@ -171,7 +174,10 @@ impl<'a> View<'a> {
         seen
     }
 
+    /// The first search of a view builds its index; later ones reuse it.
     pub fn search(&self, query: &str) -> Vec<SearchHit<'a>> {
-        search(&self.snapshot, query)
+        self.index
+            .get_or_init(|| SearchIndex::new(&self.snapshot))
+            .search(query)
     }
 }

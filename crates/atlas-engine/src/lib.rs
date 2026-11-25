@@ -23,5 +23,5 @@ pub use diff::{
 };
 pub use graph::{Graph, Ids, Nearest, Node, Reach, Step, Toward};
 pub use scene::{Item, LIMIT, Region, Scene, SceneEdge, SceneNode};
-pub use search::{SearchHit, search, tokens};
+pub use search::{SearchHit, SearchIndex, search, tokens};
 pub use view::{Kin, View};

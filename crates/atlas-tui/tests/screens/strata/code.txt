@@ -1,0 +1,82 @@
+── keys: 2 down c
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ <dyn Store>::write  crates/strata-storage/src/store.rs:18  strata-storage ───────────────────────────────────────────────────────────────┐
+│ 18 │ #[async_trait]                                                                                                                      │
+│ 19 │ pub trait Store: Send + Sync {                                                                                                      │
+│ 20 │     async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError>;                                                    │
+│ 21 │     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError>;                                                           │
+│ 22 │ }                                                                                                                                   │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ PgUp PgDn 넘기기  g G 처음/끝  Esc 닫기
+── keys: pgdn
+ Repo Atlas strata 목업 · 가상 예시 데이터 (커밋, 테스트 포함)  │  f60d1e3 WAL fsync를 그룹 커밋으로 묶기  │  함수 62 · 커맨드 13
+┌ <dyn Store>::write  crates/strata-storage/src/store.rs:18  strata-storage ───────────────────────────────────────────────────────────────┐
+│ 18 │ #[async_trait]                                                                                                                      │
+│ 19 │ pub trait Store: Send + Sync {                                                                                                      │
+│ 20 │     async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError>;                                                    │
+│ 21 │     async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError>;                                                           │
+│ 22 │ }                                                                                                                                   │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+│                                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ PgUp PgDn 넘기기  g G 처음/끝  Esc 닫기

@@ -1,6 +1,6 @@
 [package]
 name = "atlas-cli"
-description = "repo-atlas command line: validate and pack atlas data"
+description = "repo-atlas command line: build, validate, compare, view in the terminal and pack atlas data"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 atlas-model.workspace = true
 atlas-engine.workspace = true
 atlas-extract.workspace = true
+atlas-tui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true

@@ -9,6 +9,7 @@ cargo build --release
 ./target/release/repo-atlas validate fixtures/strata/atlas-data.json
 ./target/release/repo-atlas diff fixtures/strata/atlas-data.json      # 마지막 커밋의 영향 범위와 테스트
 ./target/release/repo-atlas pack fixtures/strata/atlas-data.json      # repo-atlas.html 생성
+./target/release/repo-atlas tui fixtures/strata/atlas-data.json       # 터미널에서 보기 (? 키로 도움말)
 ./scripts/check.sh                                                    # CI와 같은 확인 전부
 ```
 
@@ -28,6 +29,7 @@ cargo build --release
 - `build --last <N>`, `build --commits <A..B>`: 커밋 히스토리를 넣음. 기준 커밋과 그 뒤 first-parent 커밋마다 임시 worktree에서 다시 색인하므로 커밋 수만큼 오래 걸림. 대상 폴더는 git 저장소여야 함
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
+- `tui <파일>`: 터미널 화면. 왼쪽부터 커맨드 목록, 호출 트리, 선택한 함수(촌수, 경로, 호출하는 곳과 대상, 코드). 키보드로만 다루고, 그래프 지도는 없음. 폭이 110칸보다 좁으면 한 칸씩 보임
 - `pack --template viewer/template.html`: 실행 파일 안의 뷰어 대신 저장소의 템플릿과 `viewer/dist/`를 씀. 템플릿을 고친 뒤 다시 빌드하지 않고 확인할 때
 
 뷰어(`viewer/template.html`, `viewer/dist/`)와 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
@@ -78,7 +80,8 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색, 그래프 지도에 그릴 것(400개에서 자르기, crate로 접기). 정답 파일을 쓰는 example |
 | `crates/atlas-layout` | 그래프 지도의 계층 배치: 층, 교차 줄이기, crate 영역 열, 엣지 경로 |
 | `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, clap, wasm_bindgen)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
-| `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `pack` |
+| `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `tui`, `pack` |
+| `crates/atlas-tui` | 터미널 화면(ratatui). 키 입력별 화면 정답 파일은 `tests/screens/`, 다시 쓰기는 `UPDATE_SCREENS=1 cargo test -p atlas-tui` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
 | `viewer/template.html` | 화면의 HTML과 CSS. 저장소 데이터 없음 |
 | `viewer/src/` | 엔진 어댑터(`engine.ts`), 데이터 타입(`schema.ts`), 화면(`app/`). TypeScript strict |
@@ -100,6 +103,8 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `docs/RESULT-rust-3.md` | 3단계(엔진 이식) 결과 |
 | `docs/PLAN-rust-4.md`, `docs/RESULT-rust-4.md` | 4단계(WebAssembly, TypeScript) 계획과 결과 |
 | `docs/PLAN-rust-5.md`, `docs/RESULT-rust-5.md` | 5단계(실제 저장소에서 추출) 계획과 결과 |
+| `docs/PLAN-rust-6.md`, `docs/RESULT-rust-6.md` | 6단계(규모 대응) 계획과 결과 |
+| `docs/PLAN-rust-7.md`, `docs/RESULT-rust-7.md` | 7단계(터미널 앱, 데스크톱 앱) 계획과 결과 |
 | `legacy/` | 분리 전 목업 (참고용) |
 
 ## 템플릿을 고치면서 보기

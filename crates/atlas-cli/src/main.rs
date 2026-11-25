@@ -78,6 +78,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
+    /// 터미널에서 데이터를 본다: 커맨드 목록, 호출 트리, 촌수, 호출하는 곳과 대상, 코드
+    Tui {
+        /// atlas-data JSON 파일
+        file: PathBuf,
+    },
     /// 검사를 통과한 데이터를 뷰어, 글꼴과 함께 HTML 한 파일로 묶는다
     Pack {
         /// atlas-data JSON 파일
@@ -116,6 +121,23 @@ fn read_json(path: &Path) -> anyhow::Result<Value> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("{} JSON 형식 오류", path.display()))
+}
+
+/// The data in `path` when it passes validation; errors go to stderr.
+fn read_checked(path: &Path) -> Result<atlas_model::Atlas, Failure> {
+    let data = read_json(path)?;
+    let report = validate(&data);
+    if !report.ok() {
+        for e in &report.errors {
+            eprintln!("ERROR {}  {}", e.code, e.message);
+        }
+        eprintln!(
+            "데이터 오류 {}건. repo-atlas validate로 확인하세요.",
+            report.errors.len()
+        );
+        return Err(Failure::Data);
+    }
+    Ok(atlas_model::Atlas::from_value(data).context("데이터 읽기")?)
 }
 
 /// The text report, line for line what the Node validator printed before it was retired.
@@ -222,19 +244,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             head,
             format,
         } => {
-            let data = read_json(&file)?;
-            let report = validate(&data);
-            if !report.ok() {
-                for e in &report.errors {
-                    eprintln!("ERROR {}  {}", e.code, e.message);
-                }
-                eprintln!(
-                    "데이터 오류 {}건. repo-atlas validate로 확인하세요.",
-                    report.errors.len()
-                );
-                return Err(Failure::Data);
-            }
-            let atlas = atlas_model::Atlas::from_value(data).context("데이터 읽기")?;
+            let atlas = read_checked(&file)?;
             let engine = atlas_engine::Engine::new(&atlas).context("policy 정규식")?;
             let (d, b, h) = diff::run(&engine, base.as_deref(), head.as_deref())?;
             let text = match format {
@@ -242,6 +252,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Format::Json => json_value_pretty(&diff::json(&d)) + "\n",
             };
             stdout.write_all(text.as_bytes()).context("출력 실패")?;
+            Ok(())
+        }
+        Command::Tui { file } => {
+            let atlas = read_checked(&file)?;
+            atlas_tui::run(&atlas).context("터미널")?;
             Ok(())
         }
         Command::Pack {

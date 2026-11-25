@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/atlas-model", "crates/atlas-engine", "crates/atlas-layout", "crates/atlas-wasm", "crates/atlas-extract", "crates/atlas-cli"]
+members = ["crates/atlas-model", "crates/atlas-engine", "crates/atlas-layout", "crates/atlas-wasm", "crates/atlas-extract", "crates/atlas-cli", "crates/atlas-tui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ atlas-model = { path = "crates/atlas-model" }
 atlas-engine = { path = "crates/atlas-engine" }
 atlas-extract = { path = "crates/atlas-extract" }
 atlas-layout = { path = "crates/atlas-layout" }
+atlas-tui = { path = "crates/atlas-tui" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 indexmap = { version = "2.14", features = ["serde"] }
@@ -25,6 +26,7 @@ base64 = "0.23"
 anyhow = "1.0"
 pretty_assertions = "1.4"
 wasm-bindgen = "=0.2.130"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
