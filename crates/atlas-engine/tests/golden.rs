@@ -1,0 +1,91 @@
+//! The engine reproduces fixtures/strata/golden byte for byte.
+use atlas_engine::{Engine, golden};
+use atlas_model::Atlas;
+use std::path::PathBuf;
+
+fn fixture(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(rel)
+}
+
+fn read(rel: &str) -> String {
+    std::fs::read_to_string(fixture(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// Shows the first differing line instead of two 100 KB strings.
+fn same_text(name: &str, got: &str, want: &str) {
+    if got == want {
+        return;
+    }
+    let line = got
+        .lines()
+        .zip(want.lines())
+        .position(|(a, b)| a != b)
+        .unwrap_or(got.lines().count().min(want.lines().count()));
+    panic!(
+        "{name} differs at line {}:\n  engine: {:?}\n  golden: {:?}",
+        line + 1,
+        got.lines().nth(line).unwrap_or("<end>"),
+        want.lines().nth(line).unwrap_or("<end>")
+    );
+}
+
+fn engine_for(atlas: &Atlas) -> Engine<'_> {
+    Engine::new(atlas).expect("policy regexes compile")
+}
+
+/// Fixture directories that have golden files.
+fn fixtures() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(fixture(""))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().join("golden").is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert!(names.contains(&"strata".to_string()), "{names:?}");
+    names
+}
+
+fn check(file: &str, make: impl Fn(&Engine<'_>, &str) -> serde_json::Value) {
+    for name in fixtures() {
+        let atlas = Atlas::from_json(&read(&format!("{name}/atlas-data.json"))).unwrap();
+        let got = golden::to_text(&make(&engine_for(&atlas), &name));
+        same_text(
+            &format!("{name}/golden/{file}"),
+            &got,
+            &read(&format!("{name}/golden/{file}")),
+        );
+    }
+}
+
+#[test]
+fn snapshots() {
+    check("snapshots.json", |e, _| golden::snapshots(e));
+}
+
+#[test]
+fn diffs() {
+    check("diffs.json", |e, _| golden::diffs(e));
+}
+
+#[test]
+fn search() {
+    check("search.json", |e, name| {
+        let p = fixture(&format!("{name}/queries.json"));
+        let extra: Vec<String> = if p.exists() {
+            let q: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+            q["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        golden::search(e, &extra)
+    });
+}

@@ -1,0 +1,589 @@
+//! Two snapshots compared (`computeDiff` in engine.js): changed functions and edges, the commands
+//! the change reaches, the tests to run, and the PR verdict. Results are plain data; the viewer and
+//! the CLI turn them into sentences.
+
+use crate::graph::{Graph, Reach};
+use atlas_model::schema::{Atlas, Coupling, EdgeKind, Test};
+use atlas_model::{History, Snapshot};
+use indexmap::IndexMap;
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ImpactKind {
+    /// A command added in the compared range
+    New,
+    /// Reaches a changed function without crossing a channel, spawn or network boundary
+    Dir,
+    /// Reaches it across at least one indirect boundary
+    Ind,
+    /// Reaches only a function that shares data with a changed one (a coupling group)
+    Data,
+}
+
+impl ImpactKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Dir => "dir",
+            Self::Ind => "ind",
+            Self::Data => "data",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Impact {
+    pub command: String,
+    pub kind: ImpactKind,
+    pub d: u32,
+    pub ind: u32,
+    /// The changed (or coupled) function the command reaches
+    pub via: String,
+    pub path: Vec<String>,
+    pub edge_kinds: Vec<EdgeKind>,
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reason {
+    /// The test was added in the compared range
+    New,
+    /// An entry function reaches a changed function in `d` steps
+    Call { function: String, d: u32 },
+    /// An entry function reaches an unchanged member of a coupling group that changed
+    Data { group: String, function: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectedTest {
+    pub name: String,
+    pub reason: Reason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleId {
+    Deps,
+    Coupling,
+    Hub,
+    Dyn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleLevel {
+    Full,
+    Widen,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Evidence {
+    Deps {
+        paths: Vec<String>,
+    },
+    Coupling {
+        groups: Vec<String>,
+    },
+    Hub {
+        functions: Vec<String>,
+        crates: Vec<String>,
+    },
+    Dyn,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rule {
+    pub id: RuleId,
+    pub level: RuleLevel,
+    pub hit: bool,
+    pub evidence: Evidence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Run the selected tests
+    Select,
+    /// Run the selected tests plus what a rule adds
+    Widen,
+    /// Run everything
+    Full,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::Widen => "widen",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub add: u64,
+    pub del: u64,
+    pub sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Diff {
+    pub base: usize,
+    pub head: usize,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub removed: Vec<String>,
+    /// `from>to:kind`
+    pub edges_added: Vec<String>,
+    pub edges_removed: Vec<String>,
+    pub commands_added: Vec<String>,
+    pub files: Vec<ChangedFile>,
+    pub impact: Vec<Impact>,
+    pub tests: Vec<SelectedTest>,
+    pub skipped: Vec<String>,
+    pub rules: Vec<Rule>,
+    pub verdict: Verdict,
+    /// Crates of changed hub functions, for `rdeps(...)` when the verdict widens
+    pub hub_crates: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Add,
+    Mod,
+    Del,
+}
+
+struct TestDef<'a> {
+    test: &'a Test,
+    since: usize,
+}
+
+/// One atlas, ready to compare any two of its snapshots.
+pub struct Engine<'a> {
+    atlas: &'a Atlas,
+    history: History<'a>,
+    crate_names: HashMap<&'a str, &'a str>,
+    tests: Vec<TestDef<'a>>,
+    full_run: Vec<Regex>,
+}
+
+/// (steps, indirect crossings) at which `r` reached function `id`.
+fn reached(g: &Graph<'_>, r: &Reach<'_>, id: &str) -> Option<(u32, u32)> {
+    g.node(id).and_then(|n| r.get(n)).map(|s| (s.d, s.ind))
+}
+
+fn edge_key(from: &str, to: &str, kind: EdgeKind) -> String {
+    format!("{from}>{to}:{}", kind.as_str())
+}
+
+impl<'a> Engine<'a> {
+    /// Fails only when a `policy.fullRunPaths` pattern does not compile, which validation reports
+    /// as `policy_regex_invalid`.
+    pub fn new(atlas: &'a Atlas) -> Result<Self, regex::Error> {
+        let history = History::new(atlas);
+        let sha_idx: HashMap<&str, usize> =
+            (0..history.len()).map(|i| (history.sha(i), i)).collect();
+        let tests = atlas
+            .tests
+            .iter()
+            .flatten()
+            .map(|t| TestDef {
+                test: t,
+                since: t
+                    .since
+                    .as_deref()
+                    .and_then(|s| sha_idx.get(s).copied())
+                    .unwrap_or(0),
+            })
+            .collect();
+        let full_run = atlas
+            .policy
+            .iter()
+            .flat_map(|p| &p.full_run_paths)
+            .map(|s| Regex::new(s))
+            .collect::<Result<_, _>>()?;
+        let crate_names = atlas
+            .crates
+            .iter()
+            .map(|c| (c.id.as_str(), c.name.as_str()))
+            .collect();
+        Ok(Self {
+            atlas,
+            history,
+            crate_names,
+            tests,
+            full_run,
+        })
+    }
+
+    pub fn atlas(&self) -> &'a Atlas {
+        self.atlas
+    }
+
+    pub fn history(&self) -> &History<'a> {
+        &self.history
+    }
+
+    /// Index of a commit sha (0 is the base commit).
+    pub fn index_of(&self, sha: &str) -> Option<usize> {
+        (0..self.history.len()).find(|&i| self.history.sha(i) == sha)
+    }
+
+    fn couplings(&self) -> &'a [Coupling] {
+        self.atlas.couplings.as_deref().unwrap_or_default()
+    }
+
+    /// Compares snapshot `base` with snapshot `head` (`base <= head < history().len()`).
+    pub fn diff(&self, base: usize, head: usize) -> Diff {
+        assert!(
+            base <= head && head < self.history.len(),
+            "diff {base}..{head} of {}",
+            self.history.len()
+        );
+        let b = self.history.snapshot(base);
+        let h = self.history.snapshot(head);
+        self.compare(base, head, &b, &h)
+    }
+
+    fn compare(&self, bi: usize, hi: usize, b: &Snapshot, h: &Snapshot) -> Diff {
+        let (gb, gh) = (Graph::new(b), Graph::new(h));
+        let mut status: IndexMap<&str, Status> = IndexMap::new();
+        for (id, f) in &h.functions {
+            match b.functions.get(id) {
+                None => {
+                    status.insert(id, Status::Add);
+                }
+                Some(old) if old.hash != f.hash => {
+                    status.insert(id, Status::Mod);
+                }
+                Some(_) => {}
+            }
+        }
+        for id in b.functions.keys() {
+            if !h.functions.contains_key(id) {
+                status.insert(id, Status::Del);
+            }
+        }
+        let ids_with = |s: Status| {
+            status
+                .iter()
+                .filter(|&(_, &v)| v == s)
+                .map(|(k, _)| k.to_string())
+                .collect::<Vec<_>>()
+        };
+        let (added, modified, removed) = (
+            ids_with(Status::Add),
+            ids_with(Status::Mod),
+            ids_with(Status::Del),
+        );
+        let changed: Vec<&str> = status
+            .iter()
+            .filter(|&(_, &v)| v != Status::Del)
+            .map(|(k, _)| *k)
+            .collect();
+        let gone: Vec<&str> = status
+            .iter()
+            .filter(|&(_, &v)| v == Status::Del)
+            .map(|(k, _)| *k)
+            .collect();
+
+        let pairs = |s: &'_ Snapshot| -> HashSet<(String, String)> {
+            s.edges
+                .iter()
+                .flat_map(|(a, es)| es.iter().map(move |e| (a.clone(), e.to.clone())))
+                .collect()
+        };
+        let (b_edges, h_edges) = (pairs(b), pairs(h));
+        let mut edges_added = Vec::new();
+        for (a, es) in &h.edges {
+            for e in es {
+                if !b_edges.contains(&(a.clone(), e.to.clone())) {
+                    edges_added.push(edge_key(a, &e.to, e.kind));
+                }
+            }
+        }
+        // removed edges are listed where the viewer appends them: under their source in head order
+        let mut removed_by_source: IndexMap<&str, Vec<String>> =
+            h.edges.keys().map(|k| (k.as_str(), Vec::new())).collect();
+        for (a, es) in &b.edges {
+            for e in es {
+                if !h_edges.contains(&(a.clone(), e.to.clone())) {
+                    removed_by_source
+                        .entry(a)
+                        .or_default()
+                        .push(edge_key(a, &e.to, e.kind));
+                }
+            }
+        }
+        let edges_removed: Vec<String> = removed_by_source.into_values().flatten().collect();
+
+        let base_cmds: HashSet<&str> = b.commands.iter().map(|c| c.id.as_str()).collect();
+        let commands_added: Vec<String> = h
+            .commands
+            .iter()
+            .filter(|c| !base_cmds.contains(c.id.as_str()))
+            .map(|c| c.id.clone())
+            .collect();
+        let mut files = Vec::new();
+        for k in bi + 1..=hi {
+            let commit = &self.atlas.commits()[k - 1];
+            for f in commit.files.iter().flatten() {
+                files.push(ChangedFile {
+                    path: f.path.clone(),
+                    add: f.add,
+                    del: f.del,
+                    sha: commit.sha.clone(),
+                });
+            }
+        }
+        let groups: Vec<&Coupling> = self
+            .couplings()
+            .iter()
+            .filter(|g| {
+                g.functions
+                    .iter()
+                    .any(|id| status.contains_key(id.as_str()))
+            })
+            .collect();
+
+        // impact: the nearest changed function each command reaches
+        let mut impact: Vec<Impact> = Vec::new();
+        for c in &h.commands {
+            let sp = gh.node(&c.root).map(|n| gh.bfs(n));
+            let mut best: Option<Impact> = None;
+            let consider = |best: &mut Option<Impact>,
+                            g: &Graph<'_>,
+                            r: Option<&Reach<'_>>,
+                            id: &str,
+                            kind: Option<ImpactKind>| {
+                let Some(r) = r else { return };
+                let Some((d, ind)) = reached(g, r, id) else {
+                    return;
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|x| d < x.d || (d == x.d && ind < x.ind))
+                {
+                    let (nodes, edges) = r.chain(g.node(id).expect("reached"));
+                    *best = Some(Impact {
+                        command: c.id.clone(),
+                        kind: kind.unwrap_or(if ind > 0 {
+                            ImpactKind::Ind
+                        } else {
+                            ImpactKind::Dir
+                        }),
+                        d,
+                        ind,
+                        via: id.to_string(),
+                        path: nodes.into_iter().map(|n| g.id(n).to_string()).collect(),
+                        edge_kinds: edges.iter().map(|e| e.kind).collect(),
+                        group: None,
+                    });
+                }
+            };
+            for id in &changed {
+                consider(&mut best, &gh, sp.as_ref(), id, None);
+            }
+            if !gone.is_empty() && base_cmds.contains(c.id.as_str()) {
+                let spb = gb.node(&c.root).map(|n| gb.bfs(n));
+                for id in &gone {
+                    consider(&mut best, &gb, spb.as_ref(), id, None);
+                }
+            }
+            if commands_added.contains(&c.id) {
+                best = Some(Impact {
+                    command: c.id.clone(),
+                    kind: ImpactKind::New,
+                    d: 1,
+                    ind: 0,
+                    via: c.root.clone(),
+                    path: vec![c.root.clone()],
+                    edge_kinds: Vec::new(),
+                    group: None,
+                });
+            }
+            if best.is_none() {
+                for g in &groups {
+                    let hit = g
+                        .functions
+                        .iter()
+                        .find(|id| sp.as_ref().is_some_and(|r| reached(&gh, r, id).is_some()));
+                    if let Some(hit) = hit {
+                        consider(&mut best, &gh, sp.as_ref(), hit, Some(ImpactKind::Data));
+                        if let Some(x) = best.as_mut() {
+                            x.group = Some(g.id.clone());
+                        }
+                        break;
+                    }
+                }
+            }
+            impact.extend(best);
+        }
+        impact.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.d.cmp(&b.d)));
+
+        // tests whose entry functions reach the change
+        let (mut tests, mut skipped) = (Vec::new(), Vec::new());
+        let entries = |t: &'a Test| {
+            t.entry
+                .iter()
+                .flatten()
+                .filter(|en| h.functions.contains_key(en.as_str()))
+                .filter_map(|en| gh.node(en))
+        };
+        for t in &self.tests {
+            if t.since > hi {
+                continue;
+            }
+            let reason = if t.since > bi {
+                Some(Reason::New)
+            } else {
+                let mut best: Option<(&str, u32)> = None;
+                for en in entries(t.test) {
+                    let r = gh.bfs(en);
+                    for id in &changed {
+                        if let Some((d, _)) = reached(&gh, &r, id)
+                            && best.is_none_or(|(_, bd)| d < bd)
+                        {
+                            best = Some((id, d));
+                        }
+                    }
+                }
+                match best {
+                    Some((id, d)) => Some(Reason::Call {
+                        function: id.to_string(),
+                        d,
+                    }),
+                    None => groups.iter().find_map(|g| {
+                        entries(t.test).find_map(|en| {
+                            let r = gh.bfs(en);
+                            g.functions
+                                .iter()
+                                .find(|id| {
+                                    reached(&gh, &r, id).is_some()
+                                        && !status.contains_key(id.as_str())
+                                })
+                                .map(|hit| Reason::Data {
+                                    group: g.id.clone(),
+                                    function: hit.clone(),
+                                })
+                        })
+                    }),
+                }
+            };
+            match reason {
+                Some(reason) => tests.push(SelectedTest {
+                    name: t.test.name.clone(),
+                    reason,
+                }),
+                None => skipped.push(t.test.name.clone()),
+            }
+        }
+
+        // rules and verdict
+        let deps: Vec<String> = files
+            .iter()
+            .filter(|f| self.full_run.iter().any(|r| r.is_match(&f.path)))
+            .map(|f| f.path.clone())
+            .collect();
+        let changed_fn = |id: &str| h.functions.get(id).or_else(|| b.functions.get(id));
+        let hubs: Vec<String> = status
+            .keys()
+            .filter(|id| changed_fn(id).is_some_and(|f| f.hub.is_some()))
+            .map(|id| id.to_string())
+            .collect();
+        let mut hub_crates: Vec<String> = Vec::new();
+        for id in &hubs {
+            let krate = changed_fn(id).map(|f| f.krate.as_str()).unwrap_or_default();
+            let name = self
+                .crate_names
+                .get(krate)
+                .copied()
+                .unwrap_or(krate)
+                .to_string();
+            if !hub_crates.contains(&name) {
+                hub_crates.push(name);
+            }
+        }
+        let dyn_path = impact.iter().any(|x| x.edge_kinds.contains(&EdgeKind::Dyn));
+        let rules = vec![
+            Rule {
+                id: RuleId::Deps,
+                level: RuleLevel::Full,
+                hit: !deps.is_empty(),
+                evidence: Evidence::Deps { paths: deps },
+            },
+            Rule {
+                id: RuleId::Coupling,
+                level: RuleLevel::Widen,
+                hit: !groups.is_empty(),
+                evidence: Evidence::Coupling {
+                    groups: groups.iter().map(|g| g.id.clone()).collect(),
+                },
+            },
+            Rule {
+                id: RuleId::Hub,
+                level: RuleLevel::Widen,
+                hit: !hubs.is_empty(),
+                evidence: Evidence::Hub {
+                    functions: hubs,
+                    crates: hub_crates.clone(),
+                },
+            },
+            Rule {
+                id: RuleId::Dyn,
+                level: RuleLevel::Info,
+                hit: dyn_path,
+                evidence: Evidence::Dyn,
+            },
+        ];
+        let any = |level| rules.iter().any(|r| r.hit && r.level == level);
+        let verdict = if any(RuleLevel::Full) {
+            Verdict::Full
+        } else if any(RuleLevel::Widen) {
+            Verdict::Widen
+        } else {
+            Verdict::Select
+        };
+        Diff {
+            base: bi,
+            head: hi,
+            base_sha: self.history.sha(bi).to_string(),
+            head_sha: self.history.sha(hi).to_string(),
+            added,
+            modified,
+            removed,
+            edges_added,
+            edges_removed,
+            commands_added,
+            files,
+            impact,
+            tests,
+            skipped,
+            rules,
+            verdict,
+            hub_crates,
+        }
+    }
+}
+
+impl Diff {
+    /// The nextest command for this verdict, as the viewer shows it.
+    pub fn nextest(&self) -> String {
+        if self.verdict == Verdict::Full {
+            return "cargo nextest run --workspace".into();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if self.verdict == Verdict::Widen {
+            parts.extend(self.hub_crates.iter().map(|c| format!("rdeps({c})")));
+        }
+        parts.extend(self.tests.iter().map(|t| format!("test(={})", t.name)));
+        if parts.is_empty() {
+            return "# 선택된 테스트 없음".into();
+        }
+        format!("cargo nextest run -E '{}'", parts.join(" |\n  "))
+    }
+}

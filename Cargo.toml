@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/atlas-model", "crates/atlas-cli"]
+members = ["crates/atlas-model", "crates/atlas-engine", "crates/atlas-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 atlas-model = { path = "crates/atlas-model" }
+atlas-engine = { path = "crates/atlas-engine" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 indexmap = { version = "2.14", features = ["serde"] }

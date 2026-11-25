@@ -89,6 +89,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-engine"
+version = "0.1.0"
+dependencies = [
+ "atlas-model",
+ "indexmap",
+ "pretty_assertions",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "atlas-model"
 version = "0.1.0"
 dependencies = [

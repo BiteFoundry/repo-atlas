@@ -1,15 +1,18 @@
-// Golden files: what the reference engine (viewer/engine.js) computes for each fixture, written as plain JSON.
-// Any other implementation (the Rust engine) must reproduce these files exactly.
-// usage: node scripts/golden.mjs            write fixtures/<name>/golden/*.json
-//        node scripts/golden.mjs --check    recompute and compare; also checks fixtures/hash with the JS hash
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync } from 'node:fs';
+// Checks viewer/engine.js against the golden files, which the Rust engine writes
+// (cargo run -p atlas-engine --example golden). Also checks scripts/lib/hash.mjs against fixtures/hash.
+// usage: node scripts/golden.mjs --check
+import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { normalizeRust, bodyHash } from './lib/hash.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const check = process.argv.includes('--check');
+if (!process.argv.includes('--check')) {
+  console.error('정답 파일은 Rust 엔진이 씀: cargo run -p atlas-engine --example golden\n이 스크립트는 확인만 함: node scripts/golden.mjs --check');
+  process.exit(2);
+}
+const check = true;
 const ctx = {}; vm.createContext(ctx);
 vm.runInContext(readFileSync(join(root, 'viewer/engine.js'), 'utf8'), ctx);
 const ENG = ctx.AtlasEngine;
@@ -47,8 +50,7 @@ function diffOut(A, D) {
 const problems = [];
 const emit = (path, value) => {
   const text = json(value);
-  if (check) { if (!existsSync(path) || readFileSync(path, 'utf8') !== text) problems.push('다름: ' + path.slice(root.length + 1)); }
-  else { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, text); }
+  if (!existsSync(path) || readFileSync(path, 'utf8') !== text) problems.push('다름: ' + path.slice(root.length + 1));
 };
 
 for (const name of readdirSync(join(root, 'fixtures'))) {

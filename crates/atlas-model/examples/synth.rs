@@ -1,6 +1,9 @@
-//! Writes a synthetic atlas the size of a 1.2M-line Rust repository, for measuring validate and pack.
+//! Writes a synthetic atlas, for measuring validate and pack at scale and for exercising the
+//! engine on cases the hand-written example lacks: removed functions, added and removed commands,
+//! whitespace-only edits, hub functions, couplings and tests added mid-history.
 //! usage: cargo run --release -p atlas-model --example synth -- <out.json> [functions] [commits]
-//! Defaults: 56,000 functions, about 200,000 edges, 100 commits. Deterministic for a given size.
+//! Defaults: 56,000 functions, about 200,000 edges, 100 commits (a 1.2M-line repository).
+//! Deterministic for a given size.
 use atlas_model::hash::body_hash;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -22,7 +25,7 @@ impl Rng {
 
 const CRATES: usize = 40;
 const KINDS: [&str; 6] = ["call", "call", "call", "call", "call", "mw"];
-const INDIRECT: [&str; 4] = ["chan", "spawn", "net", "dyn"];
+const OTHER: [&str; 4] = ["chan", "spawn", "net", "dyn"];
 
 fn code(i: usize, version: usize, rng: &mut Rng) -> String {
     let lines = 12 + rng.below(18);
@@ -53,15 +56,30 @@ fn code(i: usize, version: usize, rng: &mut Rng) -> String {
     s
 }
 
-fn function(i: usize, version: usize, rng: &mut Rng) -> Value {
-    let c = code(i, version, rng);
-    let hash = body_hash(&c);
-    json!({
+fn record(i: usize, code: &str) -> Value {
+    let mut f = json!({
         "id": format!("f{i}"), "symbol": format!("rust-analyzer cargo synth-{} 0.1.0 m{}/f{i}().", i % CRATES, i % 97),
         "crate": format!("c{}", i % CRATES), "name": format!("m{}::f{i}", i % 97), "file": format!("crates/c{}/src/m{}.rs", i % CRATES, i % 97),
         "line": 1 + (i * 31) % 4000, "summary": format!("합성 함수 {i}. 입력을 읽어 다음 단계로 넘긴다"),
-        "keywords": [format!("k{}", i % 500), format!("m{}", i % 97)], "code": c, "hash": hash,
-    })
+        "keywords": [format!("k{}", i % 500), format!("m{}", i % 97)], "code": code, "hash": body_hash(code),
+    });
+    if i % 50 == 7 {
+        f["hub"] = json!({"callers": 40 + i % 200});
+    }
+    f
+}
+
+fn edge(from: usize, to: usize, rng: &mut Rng) -> Value {
+    let kind = if rng.below(20) == 0 {
+        OTHER[rng.below(4)]
+    } else {
+        KINDS[rng.below(6)]
+    };
+    let mut e = json!({"from": format!("f{from}"), "to": format!("f{to}"), "kind": kind});
+    if matches!(kind, "chan" | "spawn" | "net") {
+        e["via"] = json!(format!("{kind} {from} ⇢"));
+    }
+    e
 }
 
 fn main() {
@@ -73,95 +91,196 @@ fn main() {
         .get(2)
         .map_or(56_000, |s| s.parse().expect("functions"));
     let commits_n: usize = args.get(3).map_or(100, |s| s.parse().expect("commits"));
+    let (n_cmd, n_tests, n_groups, per_mod) = (
+        (n / 15).clamp(5, 300),
+        (n / 28).max(30),
+        (n / 40).clamp(2, 20),
+        (n / 30).clamp(3, 20),
+    );
+    // an island: one command whose handler reaches only the last three functions, the last of which
+    // shares data with f{n-50}. Editing f{n-50} then reaches that command through the coupling alone.
+    let island: Vec<usize> = vec![n - 3, n - 2, n - 1];
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let crates: Vec<Value> = (0..CRATES)
         .map(|c| json!({"id": format!("c{c}"), "name": format!("synth-{c}")}))
         .collect();
-    let functions: Vec<Value> = (0..n).map(|i| function(i, 0, &mut rng)).collect();
+    let mut codes: Vec<String> = (0..n).map(|i| code(i, 0, &mut rng)).collect();
+    let functions: Vec<Value> = (0..n).map(|i| record(i, &codes[i])).collect();
+    let mut alive = vec![true; n];
+
     // edges go from lower to higher ids, so every function past the handlers has a caller
-    let mut edges = Vec::new();
-    let mut seen = HashSet::new();
+    let mut list: Vec<(usize, usize)> = Vec::new();
+    let mut live: HashSet<(usize, usize)> = HashSet::new();
     for to in 1..n {
-        let from = rng.below(to);
-        seen.insert((from, to));
-        edges.push((from, to));
-    }
-    while edges.len() < n * 36 / 10 {
-        let from = rng.below(n - 1);
-        let to = from + 1 + rng.below((n - from - 1).min(400));
-        if seen.insert((from, to)) {
-            edges.push((from, to));
-        }
-    }
-    let edge = |from: usize, to: usize, rng: &mut Rng| -> Value {
-        let kind = if rng.below(20) == 0 {
-            INDIRECT[rng.below(4)]
+        let from = if island.contains(&to) {
+            if to == n - 3 {
+                rng.below(n - 3)
+            } else {
+                to - 1
+            }
         } else {
-            KINDS[rng.below(6)]
+            rng.below(to)
         };
-        let mut e = json!({"from": format!("f{from}"), "to": format!("f{to}"), "kind": kind});
-        if kind != "call" && kind != "mw" && kind != "dyn" {
-            e["via"] = json!(format!("{kind} {from} ⇢"));
+        live.insert((from, to));
+        list.push((from, to));
+    }
+    while list.len() < n * 36 / 10 {
+        let from = rng.below(n - 4);
+        let to = from + 1 + rng.below((n - from - 4).min(400));
+        if live.insert((from, to)) {
+            list.push((from, to));
         }
-        e
+    }
+    let base_edges: Vec<Value> = list.iter().map(|&(a, b)| edge(a, b, &mut rng)).collect();
+    let roots: Vec<usize> = (0..n_cmd).map(|c| c * 3 % n).collect();
+    let command = |id: String, c: usize, root: usize| {
+        let (group, verb) = (
+            ["HTTP API", "gRPC", "CLI"][c % 3],
+            ["GET", "gRPC", "CLI"][c % 3],
+        );
+        json!({"id": id, "group": group, "verb": verb,
+            "label": format!("/v1/synth/{c}"), "root": format!("f{root}"), "reg": format!("crates/c0/src/routes.rs:{}", c + 1)})
     };
-    let base_edges: Vec<Value> = edges.iter().map(|&(a, b)| edge(a, b, &mut rng)).collect();
-    let commands: Vec<Value> = (0..300)
-        .map(|c| (c, ["HTTP API", "gRPC", "CLI"][c % 3], ["GET", "gRPC", "CLI"][c % 3]))
-        .map(|(c, group, verb)| json!({"id": format!("cmd{c}"), "group": group, "verb": verb,
-            "label": format!("/v1/synth/{c}"), "root": format!("f{}", c * (n / 300).max(1) / 50), "reg": format!("crates/c0/src/routes.rs:{}", c + 1)}))
+    let commands: Vec<Value> = roots
+        .iter()
+        .enumerate()
+        .map(|(c, &r)| command(format!("cmd{c}"), c, r))
         .collect();
-    let mut next_id = n;
-    let mut removed: HashSet<usize> = HashSet::new();
+    let mut commands = commands;
+    commands.push(command("cmd_island".into(), n_cmd, island[0]));
+    let protected: HashSet<usize> = roots.iter().chain(&island).copied().collect();
+
     let mut commits = Vec::new();
     let mut tests = Vec::new();
+    let mut added_cmds: Vec<String> = Vec::new();
+    let pick_alive = |rng: &mut Rng, alive: &[bool], upto: usize| loop {
+        let i = rng.below(upto);
+        if alive[i] {
+            break i;
+        }
+    };
     for k in 0..commits_n {
-        let modified: Vec<Value> = (0..20)
-            .map(|_| function(rng.below(n), k + 1, &mut rng))
+        // 1. remove one function every other commit (never a handler), with the edges touching it
+        let mut removed_fns = Vec::new();
+        if k % 2 == 1 {
+            let i = loop {
+                let i = pick_alive(&mut rng, &alive, n);
+                if !protected.contains(&i) {
+                    break i;
+                }
+            };
+            alive[i] = false;
+            live.retain(|&(a, b)| a != i && b != i);
+            removed_fns.push(json!(format!("f{i}")));
+        }
+        // 2. real edits, plus one edit that only changes whitespace (same hash, not "modified")
+        let mut modified = Vec::new();
+        let mut touched = HashSet::new();
+        if k == 1 && alive[n - 50] {
+            touched.insert(n - 50);
+            codes[n - 50] = code(n - 50, k + 1, &mut rng);
+            modified.push(record(n - 50, &codes[n - 50]));
+        }
+        for _ in 0..per_mod {
+            let i = pick_alive(&mut rng, &alive, n);
+            if !protected.contains(&i) && touched.insert(i) {
+                codes[i] = code(i, k + 1, &mut rng);
+                modified.push(record(i, &codes[i]));
+            }
+        }
+        let ws = pick_alive(&mut rng, &alive, n - 3);
+        if touched.insert(ws) {
+            codes[ws] = codes[ws].replace("\n    ", "\n        ");
+            modified.push(record(ws, &codes[ws]));
+        }
+        // 3. two edges removed, chosen among the live ones before this commit adds any (removals apply first)
+        let mut gone = Vec::new();
+        for _ in 0..2 {
+            for _ in 0..20 {
+                let (a, b) = list[rng.below(list.len())];
+                if live.remove(&(a, b)) {
+                    gone.push(json!({"from": format!("f{a}"), "to": format!("f{b}")}));
+                    break;
+                }
+            }
+        }
+        // 4. new functions, called from old ones
+        let first_new = codes.len();
+        let mut added = Vec::new();
+        for _ in 0..5 {
+            let i = codes.len();
+            codes.push(code(i, 0, &mut rng));
+            alive.push(true);
+            added.push(record(i, &codes[i]));
+        }
+        let mut new_edges = Vec::new();
+        for j in first_new..codes.len() {
+            let a = pick_alive(&mut rng, &alive, n - 3);
+            live.insert((a, j));
+            list.push((a, j));
+            new_edges.push(edge(a, j, &mut rng));
+        }
+        for _ in 0..5 {
+            let a = pick_alive(&mut rng, &alive, n - 4);
+            let b = pick_alive(&mut rng, &alive, n - 3);
+            if a < b && live.insert((a, b)) {
+                list.push((a, b));
+                new_edges.push(edge(a, b, &mut rng));
+            }
+        }
+        // 5. commands come and go
+        let mut cmd_delta = json!({});
+        if k % 4 == 2 {
+            let id = format!("cmdx{k}");
+            cmd_delta["added"] = json!([command(id.clone(), k, first_new)]);
+            added_cmds.push(id);
+        }
+        if k % 6 == 5 && !added_cmds.is_empty() {
+            cmd_delta["removed"] = json!([added_cmds.remove(0)]);
+        }
+        let mut files: Vec<Value> = (0..8)
+            .map(|_| json!({"path": format!("crates/c{}/src/m{}.rs", rng.below(CRATES), rng.below(97)), "add": rng.below(40), "del": rng.below(40)}))
             .collect();
-        let added: Vec<Value> = (0..5)
-            .map(|_| {
-                next_id += 1;
-                function(next_id - 1, 0, &mut rng)
-            })
-            .collect();
-        let mut new_edges: Vec<Value> = (0..5)
-            .map(|j| edge(rng.below(n), next_id - 5 + j, &mut rng))
-            .collect();
-        new_edges.extend((0..5).map(|_| {
-            let a = rng.below(n - 1);
-            edge(a, a + 1 + rng.below(n - a - 1), &mut rng)
-        }));
-        let gone: Vec<Value> = (0..2)
-            .filter_map(|_| { let j = rng.below(edges.len()); removed.insert(j).then(|| json!({"from": format!("f{}", edges[j].0), "to": format!("f{}", edges[j].1)})) })
-            .collect();
-        let mut files: Vec<Value> = (0..8).map(|_| json!({"path": format!("crates/c{}/src/m{}.rs", rng.below(CRATES), rng.below(97)), "add": rng.below(40), "del": rng.below(40)})).collect();
         if k % 25 == 0 {
             files.push(json!({"path": "Cargo.lock", "add": 12, "del": 9}));
         }
         let sha = format!("{:07x}", 0x100_0000 + k * 7919);
-        if k % 10 == 0 {
-            tests.push(json!({"name": format!("new_test_{k}"), "crate": "c0", "kind": "unit", "entry": [format!("f{}", next_id - 1)], "since": sha}));
+        if k % 10 == 3 || k + 1 == commits_n {
+            tests.push(json!({"name": format!("new_test_{k}"), "crate": "c0", "kind": "unit", "entry": [format!("f{first_new}")], "since": sha}));
         }
-        commits.push(json!({"sha": sha, "title": format!("합성 커밋 {k}"), "mergedAt": "2026-11-01", "files": files,
-            "delta": {"functions": {"added": added, "modified": modified}, "edges": {"added": new_edges, "removed": gone}}}));
+        let mut delta = json!({"functions": {"added": added, "modified": modified}, "edges": {"added": new_edges, "removed": gone}});
+        if !removed_fns.is_empty() {
+            delta["functions"]["removed"] = json!(removed_fns);
+        }
+        if cmd_delta.as_object().is_some_and(|m| !m.is_empty()) {
+            delta["commands"] = cmd_delta;
+        }
+        commits.push(json!({"sha": sha, "title": format!("합성 커밋 {k}"), "mergedAt": "2026-11-01", "files": files, "delta": delta}));
     }
-    for t in 0..2000 {
-        tests.push(json!({"name": format!("test_{t}"), "crate": format!("c{}", t % CRATES), "kind": "unit", "entry": [format!("f{}", rng.below(n))]}));
+    for t in 0..n_tests {
+        let entry: Vec<String> = (0..1 + t % 2)
+            .map(|_| format!("f{}", rng.below(n)))
+            .collect();
+        tests.push(json!({"name": format!("test_{t}"), "crate": format!("c{}", t % CRATES), "kind": "unit", "entry": entry}));
     }
-    let couplings: Vec<Value> = (0..20).map(|g| json!({"id": format!("g{g}"), "label": format!("공유 형식 {g}"), "functions": [format!("f{}", rng.below(n)), format!("f{}", rng.below(n))]})).collect();
+    tests.push(json!({"name": "island_reads_shared_record", "crate": "c0", "kind": "integration", "entry": [format!("f{}", n - 2)]}));
+    let mut couplings: Vec<Value> = vec![
+        json!({"id": "g_island", "label": "섬 공유 형식", "functions": [format!("f{}", n - 50), format!("f{}", n - 1)], "note": "f{n-50}가 쓰고 섬이 읽음."}),
+    ];
+    couplings.extend((0..n_groups)
+        .map(|g| json!({"id": format!("g{g}"), "label": format!("공유 형식 {g}"), "functions": [format!("f{}", rng.below(n)), format!("f{}", rng.below(n))], "note": "같은 레코드 형식을 읽고 씀."})));
     let atlas = json!({
         "schema": "repo-atlas/1", "repo": {"name": "synth", "example": true, "version": "0.1.0"}, "crates": crates,
         "base": {"commit": {"sha": "0000001", "title": "base", "mergedAt": "2026-10-01"}, "functions": functions, "edges": base_edges, "commands": commands},
         "commits": commits, "tests": tests, "couplings": couplings,
         "policy": {"fullRunPaths": ["(^|/)(Cargo\\.lock|Cargo\\.toml|build\\.rs)$", "\\.proto$"]},
-        "ui": {"start": {"command": "cmd0", "function": "f0"}},
+        "ui": {"start": {"command": "cmd0", "function": "f0"}, "samples": ["합성 함수 입력을 읽어", "k7 m3", "f12 단계", "다음 단계로 넘긴다"]},
     });
-    let text = serde_json::to_string(&atlas).expect("serialize");
+    let text = serde_json::to_string_pretty(&atlas).expect("serialize");
     std::fs::write(out, &text).expect("write");
     eprintln!(
-        "{out}: functions {n}, edges {}, commits {commits_n}, {} MB",
-        edges.len(),
-        text.len() / 1_000_000
+        "{out}: functions {n}, edges {}, commits {commits_n}, {} KB",
+        list.len(),
+        text.len() / 1000
     );
 }
