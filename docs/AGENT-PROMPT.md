@@ -8,11 +8,11 @@
 - 사용 프레임워크: {FRAMEWORKS} (예: axum, tonic, clap)
 - statechart 산출물: {STATECHART_DIR} (pstack statechart 스킬의 .tla, view.mjs, graph.dot, chart.mmd, report.md)
 - 검증 질문 세트: {QUESTIONS_FILE} (질문과 정답 함수 위치)
-- 첨부: repo-atlas.html(목업), BUILD-GUIDE.md(제작 가이드), DATA-SCHEMA.md(데이터 형식), viewer/(template.html, engine.js), scripts/(pack.mjs, validate.mjs, lib/hash.mjs), vendor/
+- 첨부: repo-atlas.html(목업), BUILD-GUIDE.md(제작 가이드), DATA-SCHEMA.md(데이터 형식), repo-atlas 실행 파일(validate, pack), viewer/(template.html, engine.js)
 
 ## 산출물
 1. {OUT}/repo-atlas.html: 오프라인 단일 파일
-2. {OUT}/atlas-data.json: HTML에 넣기 전 데이터. DATA-SCHEMA.md 형식(repo-atlas/1)을 따르고 `node scripts/validate.mjs`를 오류 없이 통과해야 한다
+2. {OUT}/atlas-data.json: HTML에 넣기 전 데이터. DATA-SCHEMA.md 형식(repo-atlas/1)을 따르고 `repo-atlas validate`를 오류 없이 통과해야 한다
 3. {OUT}/build/: 데이터를 다시 만드는 스크립트와 실행 방법(README.md)
 4. {OUT}/trace.json: statechart action과 구현 함수 매핑
 5. {OUT}/REPORT.md: 검증 결과
@@ -34,8 +34,8 @@
 - statechart는 TLA+ action 이름을 조인 키로 쓴다. action마다 구현 함수를 찾아 trace.json에 남긴다. 확신이 없는 매핑은 표시하고 REPORT.md에 목록으로 남긴다.
 
 ## 화면 (목업과 같은 수준)
-- 뷰어는 새로 짜지 않는다. 첨부한 viewer/template.html에 데이터를 넣어 `node scripts/pack.mjs`로 만든다. 템플릿을 고쳐야 하면 고친 이유를 REPORT.md에 적는다
-- 함수 본문 해시는 scripts/lib/hash.mjs의 bodyHash를 그대로 쓴다
+- 뷰어는 새로 짜지 않는다. 첨부한 viewer/template.html에 데이터를 넣어 `repo-atlas pack`으로 만든다. 템플릿을 고쳐야 하면 고친 이유를 REPORT.md에 적는다
+- 함수 본문 해시는 DATA-SCHEMA.md 5장 규칙(해시 v1)을 따른다. Rust 추출기면 atlas-model의 body_hash를 그대로 쓴다
 - 왼쪽: 커맨드 목록. 그룹, 필터, 도달 함수 수, 최대 촌수
 - 가운데 탭 세 개
   - 그래프 지도: 위에서 아래로 흐르는 계층 배치, crate별 영역, 엣지 종류별 선 모양, 선택한 함수로 오는 경로와 그 함수가 부르는 쪽 강조, 커맨드 노드의 촌수 배지, 미니맵, 드래그 이동과 휠 확대, 커맨드 범위와 전체 저장소 전환

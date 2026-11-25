@@ -1,4 +1,4 @@
-//! fixtures/validate/cases.json: every issue code, in the order validate.mjs reports them.
+//! fixtures/validate/cases.json: every issue code, in the order the validator reports them.
 mod common;
 
 use atlas_model::{Atlas, validate};

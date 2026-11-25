@@ -26,7 +26,7 @@ description: "Rust 저장소를 오프라인 단일 HTML 지도로 만든다. �
 4. 의미 보강: `references/enrich-prompts.md`의 프롬프트로 요약, 조건 라벨, 예상 질문을 만든다. 진입점에서 도달하는 함수부터 처리한다.
 5. statechart 연결: `node scripts/link-statechart.mjs <work> <statechart-dir>`
    action 이름으로 후보 함수를 찾아 trace.json 초안을 만든다. 후보가 여럿이거나 없는 action은 코드를 읽고 정한 뒤, 확신 없는 매핑을 사용자에게 보여 준다.
-6. 패킹: `node scripts/validate.mjs <work>/atlas-data.json` 후 `node scripts/pack.mjs <work>/atlas-data.json --out <out>/repo-atlas.html`
+6. 패킹: `repo-atlas validate <work>/atlas-data.json` 후 `repo-atlas pack <work>/atlas-data.json --out <out>/repo-atlas.html`
    검사를 통과한 데이터만 넣는다. 데이터 압축, 라이브러리와 글꼴 인라인을 한다. 레이아웃 좌표 사전 계산은 아직 없다.
 7. 검증: `node scripts/verify.mjs <out>/repo-atlas.html --questions <file>`
    네트워크를 막은 헤드리스 브라우저로 렌더링하고, 검색 적중률과 데이터 통계를 REPORT.md로 쓴다.

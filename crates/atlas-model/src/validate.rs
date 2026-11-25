@@ -1,5 +1,6 @@
-//! Checks raw atlas JSON before it goes into the viewer. A line-by-line port of
-//! scripts/validate.mjs: the same input gives the same codes, in the same order, with the same
+//! Checks raw atlas JSON before it goes into the viewer. Ported line by line from the Node
+//! validator (scripts/validate.mjs, retired after the parity check; see git history): the same
+//! input gives the same codes, in the same order, with the same
 //! messages. It works on `serde_json::Value` rather than typed records so it can report fields that
 //! are missing or have the wrong type. fixtures/validate/cases.json holds one case per code.
 
@@ -40,13 +41,13 @@ impl Report {
 }
 
 /// Policy regexes must stay inside what JS and Rust read alike: no lookaround, backreferences or
-/// inline flags. Same pattern as REGEX_UNSUPPORTED in validate.mjs.
+/// inline flags.
 static REGEX_UNSUPPORTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(\?[=!<]|\\[1-9]|\\k<|\(\?[a-z]").expect("static pattern"));
 static NUMERIC_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(0|[1-9][0-9]*)$").expect("static pattern"));
 
-/// Every field the schema knows, per record kind. Same table as FIELDS in validate.mjs.
+/// Every field the schema knows, per record kind (docs/DATA-SCHEMA.md 2~7장).
 fn fields(kind: &str) -> &'static [&'static str] {
     match kind {
         "root" => &[

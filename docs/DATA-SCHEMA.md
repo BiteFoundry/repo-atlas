@@ -7,8 +7,8 @@
 | 단계 | 도구 | 결과 |
 |---|---|---|
 | 데이터 만들기 | 추출 파이프라인 (BUILD-GUIDE 2장) | `atlas-data.json` |
-| 검사 | `node scripts/validate.mjs <파일>` | 오류가 있으면 종료 코드 1 |
-| 패킹 | `node scripts/pack.mjs <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 gzip 후 base64로 들어감 |
+| 검사 | `repo-atlas validate <파일>` | 오류가 있으면 종료 코드 1 |
+| 패킹 | `repo-atlas pack <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 gzip 후 base64로 들어감 |
 
 - 패킹은 검사를 먼저 돌리고, 오류가 하나라도 있으면 파일을 만들지 않음
 - `--encoding json`으로 패킹하면 데이터를 압축 없이 넣음. 디버깅용
@@ -73,7 +73,7 @@
 - 그래서 줄바꿈이나 들여쓰기만 바꾼 커밋, 주석이나 문서 주석만 고친 커밋은 "수정"이 아님
 - 경계 사례 43개가 `fixtures/hash/cases.json`에 있고, 다른 언어 구현도 이 사례를 모두 통과해야 함
 - 뷰어는 두 스냅샷에서 같은 `id`의 `hash`가 다르면 "수정"으로 표시. 주석만 고친 커밋은 수정으로 잡히지 않음
-- 추출 파이프라인도 같은 함수를 써야 함. `validate.mjs`가 모든 함수의 해시를 다시 계산해 대조
+- 추출 파이프라인도 같은 규칙을 써야 함 (Rust는 `atlas_model::hash::body_hash`). `repo-atlas validate`가 모든 함수의 해시를 다시 계산해 대조
 
 ## 6. 커밋 (commit)
 
@@ -113,9 +113,9 @@
 **화면**: `{start?: {command, function}, samples?, searchPlaceholder?, catalogNote?}`
 - `start`가 없으면 첫 커맨드와 그 핸들러로 시작
 
-## 8. validate.mjs가 잡는 것
+## 8. validate가 잡는 것
 
-모든 항목에 고정된 코드가 붙음. 다른 언어로 만든 검사기도 같은 입력에 같은 코드를 같은 순서로 냄. 코드마다 망가진 데이터 사례가 `fixtures/validate/cases.json`에 있음.
+모든 항목에 고정된 코드가 붙음. 같은 입력이면 같은 코드가 같은 순서로 나옴. 코드마다 망가진 데이터 사례가 `fixtures/validate/cases.json`에 있음.
 
 오류 (데이터를 쓸 수 없음, pack이 거부)
 
@@ -123,6 +123,7 @@
 |---|---|
 | 형식 | `schema_mismatch`, `repo_name_missing`, `crate_duplicate`, `crate_name_missing`, `base_commit_missing` |
 | 함수 | `fn_field_missing`, `fn_line_not_int`, `fn_crate_unknown`, `fn_code_missing`, `fn_hash_mismatch`, `fn_duplicate` |
+| 필드 | `field_unknown`: 이 문서에 없는 필드. 오타를 잡음. `id`는 `base.functions[3].sumary` 같은 경로 |
 | id | `id_numeric`: 함수나 커맨드 id가 숫자로만 됨. JS 객체가 숫자 키를 앞으로 정렬해 순서 규칙(10장)이 깨지므로 금지 |
 | 엣지 | `edge_from_unknown`, `edge_to_unknown`, `edge_kind_invalid`, `edge_conf_invalid` |
 | 커맨드 | `cmd_field_missing`, `cmd_root_unknown`, `cmd_duplicate`, `cmd_none` |

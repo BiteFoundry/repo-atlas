@@ -72,8 +72,8 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 
 - atlas-data.json을 gzip 후 base64로 템플릿에 삽입하고 브라우저의 DecompressionStream으로 해제
 - 그래프 배치 라이브러리(dagre)와 라틴 글꼴(JetBrains Mono, Space Grotesk)은 base64로 인라인. 한글은 시스템 글꼴 스택 사용
-- `scripts/pack.mjs`가 이 과정을 맡음. `scripts/validate.mjs` 검사를 먼저 돌리고, 오류가 있거나 패킹 후 외부 리소스 태그가 남아 있으면 실패로 처리
-- 데이터 형식은 `docs/DATA-SCHEMA.md` (repo-atlas/1). 함수 본문 해시는 `scripts/lib/hash.mjs`를 추출 파이프라인과 같이 씀
+- `repo-atlas pack`이 이 과정을 맡음. 검사를 먼저 돌리고, 오류가 있거나 패킹 후 외부 리소스 태그가 남아 있으면 실패로 처리
+- 데이터 형식은 `docs/DATA-SCHEMA.md` (repo-atlas/1). 함수 본문 해시는 `atlas_model::hash::body_hash`를 추출 파이프라인과 같이 씀
 
 ## 3. 1.2M줄 규모 대응
 
@@ -117,7 +117,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 | statechart 산출물과 trace.json | 사용자 + 에이전트 | trace.json 초안은 에이전트, 확정은 사람 |
 | LLM 접근 | 사용자 | 요약, 예상 질문, 매핑 초안 |
 | 검증 질문 세트 30~50개와 정답 위치 | 사용자 | 검색 품질을 잴 유일한 기준. 가장 먼저 준비 권장 |
-| 뷰어 템플릿, vendor, pack.mjs, validate.mjs | 이 목업 | `viewer/template.html`은 데이터 없이 atlas-data만 읽음. 형식은 `docs/DATA-SCHEMA.md` |
+| 뷰어 템플릿, vendor, `repo-atlas` 실행 파일 | 이 저장소 | `viewer/template.html`은 데이터 없이 atlas-data만 읽음. 형식은 `docs/DATA-SCHEMA.md` |
 | (선택) 임베딩 모델 ONNX와 런타임 | 에이전트 | 한국어 질문이 많으면 다국어 모델 |
 | 헤드리스 브라우저 | 에이전트 | 오프라인 렌더링 검증 |
 

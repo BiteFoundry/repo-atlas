@@ -72,7 +72,7 @@ fn read_json(path: &Path) -> anyhow::Result<Value> {
     serde_json::from_str(&text).with_context(|| format!("{} JSON 형식 오류", path.display()))
 }
 
-/// The text report, line for line what validate.mjs printed.
+/// The text report, line for line what the Node validator printed before it was retired.
 fn text_report(r: &Report) -> String {
     let mut s = r
         .stats

@@ -1,6 +1,6 @@
 // Writes fixtures/validate/cases.json: a small valid atlas and one broken copy per issue code,
 // each with the codes the validator must report, in order. Expectations are written here by hand;
-// node scripts/golden.mjs --check runs the validator against them.
+// cargo test (crates/atlas-model/tests/golden_validate.rs) runs the validator against them.
 // usage: node scripts/make-validate-cases.mjs
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { bodyHash } from './lib/hash.mjs';

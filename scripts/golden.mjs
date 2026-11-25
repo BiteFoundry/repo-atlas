@@ -1,13 +1,12 @@
 // Golden files: what the reference engine (viewer/engine.js) computes for each fixture, written as plain JSON.
 // Any other implementation (the Rust engine) must reproduce these files exactly.
 // usage: node scripts/golden.mjs            write fixtures/<name>/golden/*.json
-//        node scripts/golden.mjs --check    recompute and compare; also checks fixtures/hash and fixtures/validate
+//        node scripts/golden.mjs --check    recompute and compare; also checks fixtures/hash with the JS hash
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { normalizeRust, bodyHash } from './lib/hash.mjs';
-import { validateAtlas } from './validate.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const check = process.argv.includes('--check');
@@ -56,8 +55,6 @@ for (const name of readdirSync(join(root, 'fixtures'))) {
   const dataPath = join(root, 'fixtures', name, 'atlas-data.json');
   if (!existsSync(dataPath)) continue;
   const DATA = JSON.parse(readFileSync(dataPath, 'utf8'));
-  const v = validateAtlas(DATA);
-  if (v.errors.length) { problems.push(name + ': 데이터 오류 ' + v.errors.map(e => e.code).join(', ')); continue; }
   const A = ENG.load(DATA), out = join(root, 'fixtures', name, 'golden');
   emit(join(out, 'snapshots.json'), A.commits.map((c, i) => snapshotOut(A.snapshot(i), c.sha)));
   const diffs = [];
@@ -82,12 +79,7 @@ if (check) {
     const n = new Set(hs).size;
     if (g.startsWith('same:') ? n !== 1 : n !== hs.length) problems.push('hash group ' + g);
   }
-  const vc = JSON.parse(readFileSync(join(root, 'fixtures/validate/cases.json'), 'utf8')).cases;
-  for (const c of vc) {
-    const r = validateAtlas(c.data), got = { errors: r.errors.map(e => e.code), warnings: r.warnings.map(w => w.code) };
-    if (JSON.stringify(got) !== JSON.stringify(c.expect)) problems.push('validate ' + c.name + ': ' + JSON.stringify(got));
-  }
-  console.log('hash ' + cases.length + ', validate ' + vc.length);
+  console.log('hash ' + cases.length);
 }
 for (const p of problems) console.error('FAIL ' + p);
 if (check) console.log(problems.length ? 'FAIL (' + problems.length + ')' : 'PASS');

@@ -1,5 +1,6 @@
-//! One offline HTML file: viewer template + engine + atlas data + dagre + fonts. A port of
-//! scripts/pack.mjs; everything outside the data tag comes out byte for byte the same.
+//! One offline HTML file: viewer template + engine + atlas data + dagre + fonts. Ported from the
+//! Node pack script (retired after the parity check); everything outside the data tag came out
+//! byte for byte the same.
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
