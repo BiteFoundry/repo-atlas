@@ -1,0 +1,106 @@
+// The call tree, drawn by hand: it can hold thousands of rows, opened lazily.
+import { snap, cur } from './store';
+import { codeBlockHTML, crateChipHTML, ekTagHTML, esc, dlabel } from './text';
+import type { EdgeV } from './store';
+
+interface TreeNode extends HTMLDivElement { _depth: number; _anc: string[]; _auto: boolean; _rendered?: boolean }
+
+let expandDepth = 3;
+/** the first row drawn for each function; later rows of the same function link to it */
+export let firstSeen = new Map<string, TreeNode>();
+const tree = (): HTMLElement => document.getElementById('tree') as HTMLElement;
+const isNode = (x: Element | null): x is TreeNode => !!x && x.classList.contains('node');
+
+function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[]): TreeNode {
+  const S = snap(), f = S.F[id], kids = S.E[id] || [], cyc = anc.includes(id), dup = firstSeen.has(id);
+  const node = document.createElement('div') as TreeNode;
+  node.className = 'node' + (f.hub ? ' hub' : ''); node.dataset.id = id; node._depth = depth; node._anc = anc.concat(id);
+  const canOpen = kids.length > 0 && !cyc;
+  node.innerHTML = '<div class="row' + (e && e.d === 'del' ? ' edel' : '') + '">' +
+    '<button class="caret' + (canOpen ? '' : ' none') + '" aria-expanded="false" aria-label="하위 호출 펼치기"' + (canOpen ? '' : ' tabindex="-1"') + '>▸</button>' +
+    '<span class="step" title="커맨드에서 이 갈래로 몇 번째 호출인지">' + depth + '</span>' + ekTagHTML(e) +
+    '<button class="fname">' + esc(f.name) + '</button>' + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + '</span>' : '') + crateChipHTML(f.cr) +
+    (e && e.cond ? '<span class="cond">' + esc(e.cond) + '</span>' : '') +
+    (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === 'add' ? '호출 추가' : '호출 삭제') + '</span>' : '') +
+    (f.hub ? '<span class="tag">공통 유틸 · ' + esc(f.hub) + '</span>' : '') +
+    (cyc ? '<span class="tag">순환</span>' : '') +
+    (dup && !cyc ? '<button class="jump">위에도 나옴 · 이동</button>' : '') +
+    '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">코드</button></div>' +
+    '<div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
+  if (!dup) firstSeen.set(id, node);
+  node._auto = canOpen && !dup && depth < expandDepth;
+  return node;
+}
+
+export function expand(node: TreeNode, open: boolean): void {
+  const kidsEl = node.querySelector(':scope > .kids') as HTMLElement, caret = node.querySelector(':scope > .row .caret') as HTMLElement;
+  if (caret.classList.contains('none')) return;
+  if (open && !node._rendered) {
+    node._rendered = true;
+    for (const e of snap().E[node.dataset.id as string] || []) {
+      const child = makeNode(e.to, node._depth + 1, e, node._anc);
+      kidsEl.appendChild(child);
+      if (child._auto) expand(child, true);
+    }
+  }
+  kidsEl.hidden = !open; caret.setAttribute('aria-expanded', String(open));
+}
+
+export function renderTree(): void {
+  firstSeen = new Map();
+  const t = tree(); t.innerHTML = '';
+  const root = makeNode(snap().CMD[cur()].root, 1, null, []);
+  t.appendChild(root); if (expandDepth > 1) expand(root, true);
+}
+
+export function setDepth(d: number, inspected: string | null): void {
+  expandDepth = d;
+  for (const [id, b] of [['d3', 3], ['dall', 99], ['d1', 1]] as const) (document.getElementById(id) as HTMLElement).setAttribute('aria-pressed', String(b === d));
+  renderTree();
+  const n = inspected && firstSeen.get(inspected);
+  if (n && n.offsetParent) n.classList.add('sel');
+}
+
+const clearSel = (): void => document.querySelectorAll('.node.sel').forEach(n => n.classList.remove('sel'));
+export function markSelected(id: string | null): void {
+  clearSel();
+  const n = id && firstSeen.get(id); if (n) n.classList.add('sel');
+}
+function flash(node: HTMLElement): void {
+  node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash'); node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+}
+
+/** Opens the tree along `path` (function ids from the command's handler) and selects its end. */
+export function openPath(path: string[], doFlash: boolean): void {
+  let node = tree().querySelector(':scope > .node') as TreeNode;
+  for (let i = 1; i < path.length; i++) {
+    expand(node, true);
+    const next = [...(node.querySelector(':scope > .kids') as HTMLElement).children].find(c => (c as HTMLElement).dataset.id === path[i]);
+    if (!isNode(next || null)) break; node = next as TreeNode;
+  }
+  clearSel();
+  node.classList.add('sel');
+  if (doFlash) flash(node);
+}
+
+/** Row buttons: open, select, jump to the first row of the same function, show code. */
+export function bindTree(inspect: (id: string) => void): void {
+  tree().addEventListener('click', ev => {
+    const t = (ev.target as Element).closest('button'); if (!t) return;
+    const node = t.closest('.node'); if (!isNode(node)) return;
+    const id = node.dataset.id as string;
+    if (t.classList.contains('caret')) return expand(node, t.getAttribute('aria-expanded') !== 'true');
+    if (t.classList.contains('fname')) { clearSel(); node.classList.add('sel'); return inspect(id); }
+    if (t.classList.contains('jump')) {
+      const first = firstSeen.get(id); if (!first) return;
+      let a = first.parentElement && first.parentElement.closest('.node');
+      while (isNode(a)) { expand(a, true); a = a.parentElement && a.parentElement.closest('.node'); }
+      return flash(first);
+    }
+    if (t.classList.contains('codebtn')) {
+      const w = node.querySelector(':scope > .codewrap') as HTMLElement, on = w.hidden;
+      if (on && !w.innerHTML) w.innerHTML = codeBlockHTML(snap().F[id]);
+      w.hidden = !on; t.setAttribute('aria-pressed', String(on));
+    }
+  });
+}

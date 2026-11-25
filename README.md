@@ -27,8 +27,10 @@ cargo build --release
 
 뷰어는 `crates/atlas-engine`을 WebAssembly로 컴파일해 쓴다(`crates/atlas-wasm`). `viewer/src/engine.ts`가 그 결과를 화면이 쓰는 객체로 바꾼다. 줄 단위 코드 비교(`lineDiff`)만 TypeScript에 남아 있다.
 
+화면 코드는 `viewer/src/app/`(TypeScript strict, Solid). 상태는 `store.ts`의 signal이고, 패널(커맨드 목록, 커맨드 머리글, 함수 상세, 영향 범위, 히스토리, 검색 결과)은 Solid 컴포넌트(`panels.tsx`)로 그린다. 호출 트리(`tree.ts`)와 그래프 지도(`graph.ts`)는 길거나 SVG라서 직접 그리고, `actions.ts`가 다시 그린다. 묶기는 `viewer/build.mjs`(esbuild, esbuild-plugin-solid)
+
 ```
-./scripts/build-viewer.sh    # viewer/dist/engine.js, viewer/dist/atlas.wasm
+./scripts/build-viewer.sh    # viewer/dist/engine.js, app.js, atlas.wasm
 ```
 
 - 엔진이나 `viewer/src/`를 고쳤으면 이 스크립트를 돌리고 `viewer/dist/`를 함께 커밋한다. 그래야 `cargo build`에 Node와 wasm 도구가 필요 없다
@@ -66,9 +68,9 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색. 정답 파일을 쓰는 example |
 | `crates/atlas-cli` | `repo-atlas` 실행 파일: `validate`, `diff`, `pack` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
-| `viewer/template.html` | 뷰어. 저장소 데이터 없음 |
-| `viewer/src/` | 엔진 어댑터(`engine.ts`), 데이터 타입(`schema.ts`). TypeScript strict |
-| `viewer/dist/` | 빌드 결과: `engine.js`, `atlas.wasm`. 커밋함 |
+| `viewer/template.html` | 화면의 HTML과 CSS. 저장소 데이터 없음 |
+| `viewer/src/` | 엔진 어댑터(`engine.ts`), 데이터 타입(`schema.ts`), 화면(`app/`). TypeScript strict |
+| `viewer/dist/` | 빌드 결과: `engine.js`, `app.js`, `atlas.wasm`. 커밋함 |
 | `fixtures/strata/` | 예시 데이터 (가상), 검색 질문, 정답 파일 |
 | `fixtures/synth-small/` | 합성 데이터와 정답 파일 (`synth` example로 만듦: `-- fixtures/synth-small/atlas-data.json 120 8`) |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |

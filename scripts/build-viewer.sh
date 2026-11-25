@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds viewer/dist/: the WebAssembly engine (crates/atlas-wasm) and the viewer script that wraps it.
+# Builds viewer/dist/: the WebAssembly engine (crates/atlas-wasm), the script that wraps it, and the screen.
 # The results are committed, so that `cargo build` needs neither Node nor the wasm tools.
 # needs: rustup target wasm32-unknown-unknown, wasm-bindgen-cli 0.2.130, Node 18+
 set -euo pipefail
@@ -22,7 +22,6 @@ wasm-bindgen --target web --remove-name-section --remove-producers-section --out
 
 viewer/node_modules/.bin/tsc -p viewer
 mkdir -p viewer/dist
-viewer/node_modules/.bin/esbuild viewer/src/global.ts --bundle --format=iife --target=es2022 --charset=utf8 \
-  --legal-comments=none --log-level=warning --log-override:empty-import-meta=silent --outfile=viewer/dist/engine.js
+node viewer/build.mjs
 cp viewer/pkg/atlas_wasm_bg.wasm viewer/dist/atlas.wasm
-echo "viewer/dist: engine.js $(wc -c < viewer/dist/engine.js) B, atlas.wasm $(wc -c < viewer/dist/atlas.wasm) B"
+echo "viewer/dist: engine.js $(wc -c < viewer/dist/engine.js) B, app.js $(wc -c < viewer/dist/app.js) B, atlas.wasm $(wc -c < viewer/dist/atlas.wasm) B"

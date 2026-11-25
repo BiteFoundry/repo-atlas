@@ -57,7 +57,7 @@ enum Command {
         /// 데이터를 넣는 방식
         #[arg(long, value_enum, default_value_t = pack::Encoding::Gzip)]
         encoding: pack::Encoding,
-        /// 실행 파일에 들어 있는 뷰어 대신 쓸 템플릿. 같은 폴더의 dist/engine.js와 dist/atlas.wasm을 함께 읽는다
+        /// 실행 파일에 들어 있는 뷰어 대신 쓸 템플릿. 같은 폴더의 dist/(engine.js, app.js, atlas.wasm)를 함께 읽는다
         #[arg(long)]
         template: Option<PathBuf>,
     },

@@ -3,13 +3,22 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022", "DOM", "ESNext.Disposable"],
+    "lib": [
+      "ES2022",
+      "DOM",
+      "ESNext.Disposable"
+    ],
     "strict": true,
     "noEmit": true,
     "isolatedModules": true,
     "skipLibCheck": false,
     "noUnusedLocals": true,
-    "noFallthroughCasesInSwitch": true
+    "noFallthroughCasesInSwitch": true,
+    "jsx": "preserve",
+    "jsxImportSource": "solid-js"
   },
-  "include": ["src", "pkg/*.d.ts"]
+  "include": [
+    "src",
+    "pkg/*.d.ts"
+  ]
 }

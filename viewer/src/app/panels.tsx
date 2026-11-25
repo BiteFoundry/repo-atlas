@@ -1,0 +1,188 @@
+// The panels drawn with Solid. Each panel is one reactive view: it is drawn again whenever a signal
+// it reads changes, so it always shows the state the actions left (as the hand-built HTML did).
+import { For, type JSX } from 'solid-js';
+import {
+  ENG, ctx, snap, diff, cur, inspected, filter, results, setResultsOpen, diffOn, hb, hh,
+  shortest, kinship, callersOf, pathTo, impactOf, type Cmd, type EdgeV, type Fn,
+} from './store';
+import { DLABEL, KIND_LABEL, RULE_LABEL, VERDICT, dlabel, hl, reasonText, ruleDetail } from './text';
+import { CodeBlock, CrateChip, EkTag } from './bits';
+import { selectCmd, reveal, inspectLink, revealFromSearch, chooseCommit, revealImpact, copyCommand, focusIfGraph } from './actions';
+
+function ImpactBadge(p: { c: Cmd }): JSX.Element {
+  const x = impactOf(p.c.id);
+  return x ? <span class={'ib k-' + x.kind}>{x.kind === 'new' ? '새 커맨드' : '영향 ' + x.d + '촌 · ' + KIND_LABEL[x.kind]}</span> : null;
+}
+
+export function Catalog(): JSX.Element {
+  return <>{(() => {
+    const f = filter().trim().toLowerCase(), groups = new Map<string, Cmd[]>();
+    for (const c of snap().CMDS) {
+      if (f && !(c.verb + ' ' + c.label + ' ' + c.desc).toLowerCase().includes(f)) continue;
+      let g = groups.get(c.g); if (!g) groups.set(c.g, g = []); g.push(c);
+    }
+    if (!groups.size) return <p class="empty">맞는 커맨드가 없습니다.</p>;
+    return <For each={[...groups]}>{([g, cs]) => <div class="grp"><div class="label"><span>{g}</span><span>{cs.length}</span></div>
+      <For each={cs}>{c => {
+        const s = shortest(c.id), far = Math.max(...[...s.values()].map(b => b.d));
+        return <button class="cmd" data-cmd={c.id} aria-current={c.id === cur() ? 'true' : 'false'} onClick={() => selectCmd(c.id)}><span class={'verb ' + c.verb}>{c.verb}</span><span class="p">{c.label}</span><span class="m">{c.desc} · 함수 {s.size}개 · 최대 {far}촌</span><ImpactBadge c={c} /></button>;
+      }}</For></div>}</For>;
+  })()}</>;
+}
+
+export function Head(): JSX.Element {
+  return <>{(() => {
+    const S = snap(), c = S.CMD[cur()], s = shortest(c.id), byCrate: Record<string, number> = {};
+    for (const id of s.keys()) byCrate[S.F[id].cr] = (byCrate[S.F[id].cr] || 0) + 1;
+    let bounds = 0; for (const id of s.keys()) for (const e of S.E[id] || []) if (ENG.INDIRECT.has(e.k)) bounds++;
+    const x = impactOf(c.id);
+    return <>
+      <div class="ctitle"><span class={'verb ' + c.verb}>{c.verb}</span><h1>{c.label}</h1></div>
+      <div class="cdesc">{c.desc}</div>
+      {x ? <div class="cimpact">이번 비교의 영향: <b>{x.kind === 'new' ? '새로 추가된 커맨드' : x.d + '촌 ' + KIND_LABEL[x.kind]}</b>{x.kind === 'new' ? '' : ', ' + S.F[x.via].name + ' 경유'}</div> : null}
+      <div class="cmeta"><span>등록 위치 <span class="mono">{c.reg}</span></span><span>핸들러 <span class="mono">{S.F[c.root].name}</span></span></div>
+      <div class="cmeta"><span>도달하는 함수 <b>{s.size}</b>개</span><span>거치는 crate <b>{Object.keys(byCrate).length}</b>개</span><span>비동기·네트워크 경계 <b>{bounds}</b>곳</span></div>
+      <div class="crates">{Object.entries(byCrate).sort((a, b) => b[1] - a[1]).map(([cr, n]) => <CrateChip cr={cr} n={n} />)}</div>
+    </>;
+  })()}</>;
+}
+
+/** The commits between the comparison's base and head that added or changed `id`. */
+function touchedBy(id: string) {
+  const D = diff(), out = [];
+  if (!D) return [];
+  for (let k = D.bi + 1; k <= D.hi; k++) {
+    const c = ctx().COMMITS[k], fx = (c.delta || {}).functions || {};
+    if ((fx.added || []).concat(fx.modified || []).some(f => f.id === id)) out.push(c);
+  }
+  return out;
+}
+
+function DiffSection(p: { f: Fn }): JSX.Element {
+  const D = diff(), f = p.f;
+  if (!D || !f.d) return null;
+  const S = snap(), ops = ENG.fnOps(f);
+  const lines = ops.map(([op, l, i, j]) => '<span class="ln' + (op === '+' ? ' a' : op === '-' ? ' r' : '') + '" data-n="' + (f.line + (j !== null ? j : (i as number))) + '">' + (hl(l) || ' ') + '</span>').join('');
+  const by = touchedBy(f.id).map(c => c.sha + ' ' + c.title).join(', ');
+  const tests = D.tests.filter(t => t.entry.some(en => S.F[en] && ENG.bfs(S.E, en).has(f.id)));
+  return <section><span class="label">이번 비교에서 바뀐 코드 <span class={'dchip d-' + f.d}>{dlabel(f.d)}</span></span>
+    {by ? <p class="explain">{by}</p> : null}
+    <div class="codecap"><span>{f.file}:{f.line}</span><span>{f.d === 'mod' ? '+' + ops.filter(o => o[0] === '+').length + ' −' + ops.filter(o => o[0] === '-').length : dlabel(f.d)}</span></div><pre class="code codediff" innerHTML={lines} />
+    {tests.length ? <><span class="label">이 함수에 닿는 테스트 {tests.length}</span><div class="tlist">{tests.map(t => <span>{t.name}</span>)}</div></> : null}
+  </section>;
+}
+
+export function Inspector(): JSX.Element {
+  return <>{(() => {
+    const id = inspected();
+    if (!id) return null;
+    const S = snap(), F = S.F, f = F[id], kin = kinship(id), reach = new Set(kin.map(k => k.c.id));
+    const un = S.CMDS.filter(c => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
+    const callers = callersOf(id), callees = S.E[id] || [];
+    const link = (x: string, e: EdgeV | null) => <button data-inspect={x} onClick={() => inspectLink(x)}><EkTag e={e} /><span>{F[x].name}</span></button>;
+    return <>
+      <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div><p>{f.sum}</p>{f.note ? <p class="note">{f.note}</p> : null}</section>
+      <DiffSection f={f} />
+      <section><span class="label">커맨드와의 촌수</span>
+        {kin.length ? <div class="kin">{kin.map(k => <button data-reveal={k.c.id} onClick={() => { reveal(k.c.id, id, true); focusIfGraph(); }}><span class="c"><span class={'verb ' + k.c.verb}>{k.c.verb}</span><span>{k.c.label}</span></span>
+          <span class="chon">{k.d}<small>촌</small></span>
+          {k.ind ? <span class="dir i">간접 · {k.via.join(', ')}</span> : <span class="dir d">직접</span>}</button>)}</div> : <p class="empty">어느 외부 커맨드에서도 호출 경로가 없습니다.</p>}
+        <p class="explain">촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.</p>
+        {un.length ? <details class="unreach"><summary>호출 경로가 없는 커맨드 {un.length}개</summary><p>{un.map(c => c.verb + ' ' + c.label).join(', ')}</p></details> : null}
+      </section>
+      <section><span class="label">{c0.verb + ' ' + c0.label} 에서 오는 경로</span>
+        {p ? <div class="trail">{p.map((s, i) => {
+          const ind = !!(s.e && ENG.INDIRECT.has(s.e.k));
+          return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind && s.e ? s.e.via : '→'}</span> : null}<button data-go={s.id} onClick={() => { reveal(cur(), s.id, true); focusIfGraph(); }}>{F[s.id].name}</button></>;
+        })}</div> : <p class="empty">현재 커맨드에서는 이 함수에 닿지 않습니다.</p>}
+      </section>
+      <section><span class="label">호출하는 곳 {callers.length}</span><div class="links">{callers.length ? callers.map(c => link(c.id, c.e)) : <span class="empty">없음. 외부 커맨드의 핸들러입니다.</span>}</div>
+        <span class="label">호출하는 대상 {callees.length}</span><div class="links">{callees.length ? callees.map(e => link(e.to, e)) : <span class="empty">없음</span>}</div></section>
+      <section><span class="label">코드</span><CodeBlock f={f} /></section>
+    </>;
+  })()}</>;
+}
+
+export function Results(): JSX.Element {
+  return <>{(() => {
+    const r = results();
+    if (!r) return null;
+    const top = r.rows.length ? r.rows[0].s : 1;
+    return <>
+      <header><span>"{r.q}" 결과 {r.rows.length}개</span><button id="rclose" onClick={() => setResultsOpen(false)}>닫기</button></header>
+      {r.rows.length ? r.rows.map(({ f, s, n }) => <button class="res" data-hit={f.id} onClick={() => revealFromSearch(f.id)}><span class="n">{f.name}</span><span class="bar" title="관련도"><i style={'width:' + Math.round(s / top * 100) + '%'}></i></span><span class="s">{f.sum}</span>
+        <span class="w">{n ? '가장 가까운 커맨드 ' + n.c.verb + ' ' + n.c.label + ' · ' + n.d + '촌' + (n.ind ? ' · 간접' : '') : '외부 커맨드와 연결 없음'}</span></button>)
+        : <p class="empty">맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.</p>}
+      <p class="explain" style="padding:8px 6px 2px">목업은 키워드 일치로 순위를 매깁니다. 실제 제품은 함수 요약과 예상 질문의 임베딩 검색 뒤에 리랭킹합니다.</p>
+    </>;
+  })()}</>;
+}
+
+export function Timeline(): JSX.Element {
+  return <>{(() => {
+    const { COMMITS, PER_COMMIT } = ctx(), on = diffOn(), B = hb(), Hd = hh();
+    return COMMITS.map((c, i) => {
+      const inR = on && i > B && i <= Hd, role = on ? (i === B ? '기준' : i === Hd ? '비교' : '') : (i === Hd ? '보는 중' : '');
+      const cls = 'tc' + (on && i === B ? ' base' : '') + (i === Hd ? ' head' : '') + (inR ? ' in' : '');
+      const v = PER_COMMIT[i];
+      const seg = on && i >= B && i < Hd;
+      return <li class={seg ? 'inr' : ''}><button class={cls} data-commit={i} aria-pressed={i === Hd ? 'true' : 'false'} title={c.sha + (c.pr ? ' · PR #' + c.pr : '') + ' · ' + c.when + ' · ' + c.title} onClick={() => chooseCommit(i)}><span class="dot"></span>
+        <span class="tb"><span class="l1"><span class="sha">{c.sha}</span>{c.base || !v ? <span class="vchip v-base">릴리스</span> : <span class={'vchip v-' + v}>{VERDICT[v][0]}</span>}{role ? <span class="role">{role}</span> : null}</span><span class="t">{c.title}</span></span></button></li>;
+    });
+  })()}</>;
+}
+
+function nextestCmd(): string {
+  const D = diff();
+  if (!D) return '';
+  if (D.verdict === 'full') return 'cargo nextest run --workspace';
+  const parts = D.tests.map(t => 'test(=' + t.name + ')');
+  if (D.verdict === 'widen' && D.hubCrates.length) parts.unshift(...D.hubCrates.map(c => 'rdeps(' + c + ')'));
+  if (!parts.length) return '# 선택된 테스트 없음';
+  return "cargo nextest run -E '" + parts.join(' |\n  ') + "'";
+}
+
+export function ImpactView(): JSX.Element {
+  return <>{(() => {
+    const D = diff();
+    if (!D) return <p class="iempty">비교가 꺼져 있습니다. 위쪽 히스토리에서 커밋을 누르거나 비교를 켜면 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트가 여기에 나옵니다.</p>;
+    const { COMMITS, TESTS } = ctx(), S = snap(), F = S.F;
+    const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
+    const total = TESTS.filter(t => (t.since || 0) <= D.hi).length;
+    const fnN = D.n.add + D.n.mod + D.n.del;
+    const vd = VERDICT[D.verdict], hit = D.rules.filter(r => r.hit && r.level !== 'info');
+    const ch = Object.keys(D.st) as string[];
+    return <>
+      <div class="ihead"><span class="label">{one ? '커밋 1개' : '커밋 ' + (D.hi - D.bi) + '개'}</span><h2>{one ? hc.title : bc.sha + ' 이후 ' + (D.hi - D.bi) + '개 커밋'}</h2>
+        <span class="range">{bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + ' 머지 · 파일 ' + D.files.length + '개'}</span></div>
+      <div class={'verdict v-' + D.verdict}><span class="label">PR 단계 테스트 판정</span><h3>{vd[0]}</h3><p>{vd[1] + '. ' + (hit.length ? '걸린 규칙: ' + hit.map(r => RULE_LABEL[r.id]).join(', ') + '.' : '걸린 규칙이 없습니다.')}</p>
+        <div class="vstats"><span>바뀐 함수 <b>{fnN}</b>개 (추가 {D.n.add}, 수정 {D.n.mod}, 삭제 {D.n.del})</span><span>호출 관계 <b>+{D.eAdd} −{D.eDel}</b></span><span>영향받는 커맨드 <b>{D.impact.length}</b> / {S.CMDS.length}</span><span>실행할 테스트 <b>{D.verdict === 'full' ? total : D.tests.length}</b> / {total}{D.verdict === 'widen' && D.hubCrates.length ? ' + crate 범위' : ''}</span></div></div>
+      <section class="isec"><span class="label">영향받는 외부 커맨드 {D.impact.length}</span>
+        {D.impact.length ? null : <p class="iempty">바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.{D.verdict === 'full' ? ' 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.' : ''}</p>}
+        {D.impact.map(x => {
+          const why = x.kind === 'new' ? '이 비교에서 새로 등록된 커맨드입니다. 등록 위치 ' + x.c.reg :
+            x.kind === 'data' ? F[x.via].name + '까지는 호출로 닿고, 거기서부터는 ' + (x.group ? x.group.label : '') + '으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다.' :
+            '바뀐 함수 ' + F[x.via].name + (x.kind === 'ind' ? '까지 채널이나 네트워크를 건너 닿습니다.' : '까지 호출로 바로 닿습니다.');
+          return <div class="irow"><span class="c"><span class={'verb ' + x.c.verb}>{x.c.verb}</span><span>{x.c.label}</span></span>
+            <span class="chon">{x.d}<small>촌</small></span><div class="why"><span class={'kchip k-' + x.kind}>{KIND_LABEL[x.kind]}</span>
+              <div class="ipath">{x.ids.map((id, i) => {
+                const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
+                return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind ? e.via : '→'}</span> : null}<button data-ireveal={x.c.id + '|' + id} class={i === x.ids.length - 1 ? 'hitfn' : undefined} onClick={() => revealImpact(x.c.id, id)}>{F[id].name}</button></>;
+              })}</div><span class="ifoot">{why}</span></div></div>;
+        })}
+      </section>
+      <section class="isec"><span class="label">다시 돌릴 테스트 {D.verdict === 'full' ? '(전체 실행. 아래는 그래프로 고른 결과로, 참고용)' : D.tests.length + '개'}</span>
+        {D.tests.length ? <div class="twrap"><table class="ttable"><thead><tr><th>테스트</th><th>종류</th><th>고른 이유</th></tr></thead><tbody>
+          {D.tests.map(t => <tr><td class="n">{t.name}</td><td class="k">{t.kind}</td><td class={'r' + (t.reason.kind === 'data' ? ' data' : '')}>{reasonText(t.reason)}</td></tr>)}</tbody></table></div>
+          : <p class="iempty">바뀐 함수에 닿는 테스트가 없습니다.</p>}
+        {D.verdict === 'full' ? <p class="ifoot">PR 단계에서는 테스트 {total}개를 모두 돌립니다.</p>
+          : D.skipped.length ? <details class="unreach"><summary>이번에 건너뛰는 테스트 {D.skipped.length}개</summary><p class="mono">{D.skipped.map(t => t.name).join(', ')}</p></details> : null}
+        <div class="cmdline"><pre id="ncmd">{nextestCmd()}</pre><button id="ncopy" onClick={ev => copyCommand(ev.currentTarget)}>복사</button></div>
+      </section>
+      <section class="isec"><span class="label">판정 규칙</span><ul class="rules">{D.rules.map(r => <li class={r.hit ? 'hit ' + r.level : ''}><span class="st">{r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음'}</span><b>{RULE_LABEL[r.id]}</b><span class="dt">{ruleDetail(r)}</span></li>)}</ul></section>
+      <section class="isec"><span class="label">바뀐 파일과 함수</span><div class="flist">{D.files.map(f => <span class="f"><span class="p">{f.path}</span><span class="pa">+{f.add}</span><span class="pd">−{f.del}</span>{one ? null : <span class="mono hnote">{f.sha}</span>}</span>)}</div>
+        {ch.length ? <div class="fnchips">{ch.map(id => <button data-inspect={id} onClick={() => inspectLink(id)}><span class={'dchip d-' + D.st[id]}>{DLABEL[D.st[id]]}</span>{F[id].name}</button>)}</div> : <p class="iempty">바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.</p>}</section>
+      <p class="ifoot">머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.</p>
+    </>;
+  })()}</>;
+}

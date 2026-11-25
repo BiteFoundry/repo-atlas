@@ -1,0 +1,120 @@
+// What the viewer does when something is chosen. Signals carry the state to the Solid panels; the
+// tree and the graph are redrawn here, in the order the screen has always used.
+import { batch } from 'solid-js';
+import {
+  ENG, ctx, snap, setSnap, setDiff, cur, setCur, inspected, setInspected, view, setViewSignal, gScope, setGScope,
+  diffOn, setDiffOn, hb, setHb, hh, setHh, setResults, setResultsOpen, shortest, pathTo, nearestCmd, type View,
+} from './store';
+import { renderTree, openPath, markSelected, setDepth } from './tree';
+import { renderGraph, applyHighlight, clearLayouts, focusSel } from './graph';
+
+const $ = (s: string): HTMLElement => document.querySelector(s) as HTMLElement;
+
+export function inspect(id: string): void {
+  setInspected(id);
+  applyHighlight();
+}
+
+export function selectCmd(id: string, keep = false): void {
+  setCur(id);
+  renderTree();
+  if (view() === 'graph') renderGraph(gScope() === 'all');
+  if (!keep) { const i = inspected(), target = i && shortest(id).has(i) ? i : snap().CMD[id].root; reveal(id, target, false); }
+}
+
+/** Shows `id` under command `cmdId`: the tree opened along the shortest path, the function inspected. */
+export function reveal(cmdId: string, id: string, flash: boolean): void {
+  if (cmdId !== cur()) selectCmd(cmdId, true);
+  const p = pathTo(cmdId, id); if (!p) { inspect(id); return; }
+  openPath(p.map(s => s.id), flash);
+  inspect(id);
+}
+
+export const focusIfGraph = (): void => { if (view() === 'graph') focusSel(); };
+
+/** A function link: under the current command when it reaches it, else under the nearest command. */
+export function inspectLink(id: string): void {
+  if (shortest(cur()).has(id)) reveal(cur(), id, true);
+  else { const n = nearestCmd(id); if (n) reveal(n.c.id, id, true); else inspect(id); }
+  focusIfGraph();
+}
+
+export function runSearch(q: string): void {
+  const rows = ENG.search(snap(), q).map(({ f, s }) => ({ f, s, n: nearestCmd(f.id) }));
+  ($('#q') as HTMLInputElement).value = q;
+  setResults({ q, rows });
+  setResultsOpen(true);
+}
+export function revealFromSearch(id: string): void {
+  const n = nearestCmd(id); setResultsOpen(false);
+  if (n) reveal(n.c.id, id, true); else inspect(id);
+  focusIfGraph();
+}
+
+export function setView(v: View, scope?: 'cmd' | 'all'): void {
+  setViewSignal(v); if (scope) setGScope(scope);
+  const s = gScope();
+  $('#vt-tree').setAttribute('aria-selected', String(v === 'tree')); $('#vt-graph').setAttribute('aria-selected', String(v === 'graph')); $('#vt-impact').setAttribute('aria-selected', String(v === 'impact'));
+  $('#treeview').hidden = v !== 'tree'; $('#graphview').hidden = v !== 'graph'; $('#impactview').hidden = v !== 'impact'; $('#chead').hidden = v === 'impact'; $('#chead').classList.toggle('compact', v === 'graph');
+  $('#gs-cmd').setAttribute('aria-pressed', String(s === 'cmd')); $('#gs-all').setAttribute('aria-pressed', String(s === 'all'));
+  try { history.replaceState(null, '', '#' + (v === 'tree' ? 'tree' : v === 'impact' ? 'impact' : s === 'all' ? 'graph-all' : 'graph')); } catch { /* file: pages in some browsers */ }
+  if (v === 'graph') requestAnimationFrame(() => renderGraph(false)); else if (v === 'tree') markSelected(inspected());
+}
+
+export const chooseDepth = (d: number): void => setDepth(d, inspected());
+
+export function graphPick(id: string): void {
+  if (id.indexOf('cmd:') === 0) return selectCmd(id.slice(4));
+  if (shortest(cur()).has(id)) reveal(cur(), id, false); else inspect(id);
+}
+
+/** The snapshot for the current history choice: the merged comparison, or one commit. */
+function loadSnapshot() {
+  const { atlas } = ctx();
+  const d = diffOn() ? atlas.diff(hb(), hh()) : null;
+  return { d, s: d ? d.U : atlas.snapshot(hh()) };
+}
+
+/** Everything after the history choice changed. With `focusChange`, jumps to the first change. */
+export function refreshAll(focusChange: boolean): void {
+  const { d, s } = loadSnapshot();
+  clearLayouts(); // the drawn layout belongs to the previous snapshot and may name commands that no longer exist
+  let c = s.CMD[cur()] ? cur() : s.CMDS[0].id;
+  const i = inspected();
+  let target = i && s.F[i] ? i : null;
+  if (focusChange && d) { const first = d.impact.find(x => x.kind !== 'new') || d.impact[0];
+    if (first) { c = first.c.id; target = first.via; } }
+  if (!target || !s.F[target]) target = s.CMD[c].root;
+  batch(() => { setSnap(s); setDiff(d); setCur(c); setInspected(target); });
+  renderTree();
+  if (shortest(c).has(target)) reveal(c, target, false); else inspect(target);
+  if (view() === 'graph') renderGraph(false);
+}
+
+/** First load: the snapshot the history choice names, before any panel is drawn. */
+export function loadFirst(): void {
+  const { d, s } = loadSnapshot();
+  batch(() => { setSnap(s); setDiff(d); setCur(s.CMD[cur()] ? cur() : s.CMDS[0].id); });
+}
+
+export function chooseCommit(i: number): void {
+  batch(() => { if (i === 0) { setDiffOn(false); setHh(0); } else { setDiffOn(true); setHb(i - 1); setHh(i); } });
+  refreshAll(true);
+}
+export function toggleDiff(): void {
+  batch(() => {
+    setDiffOn(!diffOn());
+    if (diffOn() && hh() === 0) setHh(1);
+    if (diffOn() && hb() >= hh()) setHb(hh() - 1);
+  });
+  refreshAll(diffOn());
+}
+export function chooseBase(v: number): void { batch(() => { setHb(v); if (hb() >= hh()) setHh(hb() + 1); }); refreshAll(true); }
+export function chooseHead(v: number): void { batch(() => { setHh(v); if (hb() >= hh()) setHb(hh() - 1); }); refreshAll(true); }
+
+export function revealImpact(cmdId: string, id: string): void { reveal(cmdId, id, false); setView('graph', 'cmd'); }
+
+export function copyCommand(btn: HTMLElement): void {
+  const pre = $('#ncmd'), txt = pre.textContent || '', sel = () => { getSelection()?.selectAllChildren(pre); };
+  try { navigator.clipboard.writeText(txt).then(() => { btn.textContent = '복사됨'; setTimeout(() => { btn.textContent = '복사'; }, 1400); }, sel); } catch { sel(); }
+}

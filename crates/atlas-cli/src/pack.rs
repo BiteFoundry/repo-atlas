@@ -1,5 +1,5 @@
-//! One offline HTML file: viewer template + engine script + WebAssembly engine + atlas data +
-//! dagre + fonts. The engine files come from viewer/dist/ (scripts/build-viewer.sh).
+//! One offline HTML file: viewer template + engine script + WebAssembly engine + screen script +
+//! atlas data + dagre + fonts. The engine files come from viewer/dist/ (scripts/build-viewer.sh).
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
@@ -31,6 +31,7 @@ impl Encoding {
 mod assets {
     pub const TEMPLATE: &str = include_str!("../../../viewer/template.html");
     pub const ENGINE: &str = include_str!("../../../viewer/dist/engine.js");
+    pub const APP: &str = include_str!("../../../viewer/dist/app.js");
     pub const WASM: &[u8] = include_bytes!("../../../viewer/dist/atlas.wasm");
     pub const DAGRE: &str = include_str!("../../../vendor/dagre-0.8.5.min.js");
     pub const MONO: &[u8] = include_bytes!("../../../vendor/fonts/JetBrainsMono-latin.woff2");
@@ -41,6 +42,7 @@ mod assets {
 pub struct Viewer {
     template: Cow<'static, str>,
     engine: Cow<'static, str>,
+    app: Cow<'static, str>,
     wasm: Cow<'static, [u8]>,
 }
 
@@ -49,11 +51,12 @@ impl Viewer {
         Self {
             template: Cow::Borrowed(assets::TEMPLATE),
             engine: Cow::Borrowed(assets::ENGINE),
+            app: Cow::Borrowed(assets::APP),
             wasm: Cow::Borrowed(assets::WASM),
         }
     }
 
-    /// Reads a template and the dist/engine.js and dist/atlas.wasm next to it.
+    /// Reads a template and the dist/ next to it (engine.js, app.js, atlas.wasm).
     pub fn from_file(template: &Path) -> anyhow::Result<Self> {
         let dist = template.parent().unwrap_or(Path::new(".")).join("dist");
         let read =
@@ -64,6 +67,7 @@ impl Viewer {
         Ok(Self {
             template: Cow::Owned(text(template)?),
             engine: Cow::Owned(text(&dist.join("engine.js"))?),
+            app: Cow::Owned(text(&dist.join("app.js"))?),
             wasm: Cow::Owned(read(&dist.join("atlas.wasm"))?),
         })
     }
@@ -159,6 +163,15 @@ pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result
             viewer.engine
         ),
         "engine.js",
+    )?;
+    swap(
+        &mut src,
+        r#"<script src="dist/app.js"></script>"#,
+        &format!(
+            "<script>/* viewer/dist/app.js */\n{}\n</script>",
+            viewer.app
+        ),
+        "app.js",
     )?;
     swap(
         &mut src,

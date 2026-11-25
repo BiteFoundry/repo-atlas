@@ -6,7 +6,7 @@
       __defProp(target, name, { get: all[name], enumerable: true });
   };
 
-  // viewer/src/engine.ts
+  // src/engine.ts
   var engine_exports = {};
   __export(engine_exports, {
     INDIRECT: () => INDIRECT,
@@ -26,7 +26,7 @@
     tokens: () => tokens2
   });
 
-  // viewer/pkg/atlas_wasm.js
+  // pkg/atlas_wasm.js
   var import_meta = {};
   var Session = class {
     __destroy_into_raw() {
@@ -535,7 +535,7 @@
     return __wbg_finalize_init(instance, module);
   }
 
-  // viewer/src/engine.ts
+  // src/engine.ts
   var INDIRECT = /* @__PURE__ */ new Set(["chan", "spawn", "net"]);
   var toF = (f) => ({
     id: f.id,
@@ -751,6 +751,6 @@
     return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff };
   }
 
-  // viewer/src/global.ts
+  // src/global.ts
   globalThis.AtlasEngine = engine_exports;
 })();
