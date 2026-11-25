@@ -15,7 +15,11 @@ fi
 [ -d viewer/node_modules ] || (cd viewer && npm ci --no-audit --no-fund)
 
 # paths are taken out of the wasm so the same sources give the same bytes on any machine
-export RUSTFLAGS="--remap-path-prefix=$root=/atlas --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$(rustc --print sysroot)=/rust"
+# with the rust-src component installed rustc points std's paths at the local copy; the last rule
+# maps them back to the /rustc/<commit> paths std was built with, so the bytes do not depend on it
+sysroot=$(rustc --print sysroot)
+commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
+export RUSTFLAGS="--remap-path-prefix=$root=/atlas --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$sysroot=/rust --remap-path-prefix=$sysroot/lib/rustlib/src/rust=/rustc/$commit"
 cargo build --quiet --locked --profile wasm --target wasm32-unknown-unknown -p atlas-wasm
 rm -rf viewer/pkg
 wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir viewer/pkg --out-name atlas_wasm target/wasm32-unknown-unknown/wasm/atlas_wasm.wasm
