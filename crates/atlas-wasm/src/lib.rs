@@ -11,8 +11,9 @@
 //! comparison (removed functions and edges put back and marked). Every answer is a JSON string.
 #![forbid(unsafe_code)]
 
-use atlas_engine::{Engine, Merged, Reach, View};
+use atlas_engine::{Engine, Merged, View};
 use atlas_model::Atlas;
+use atlas_model::fx::FxIndexMap;
 use atlas_model::schema::{Command, Edge, Function};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -137,13 +138,13 @@ impl Session {
                     .ok_or_else(bad)
             };
             let view = match parts.as_slice() {
-                ["s", i] => Current::Plain(Box::new(View::new(h.snapshot(num(i)?)))),
+                ["s", i] => Current::Plain(Box::new(self.engine.view(num(i)?))),
                 ["d", b, hd] => {
                     let (b, hd) = (num(b)?, num(hd)?);
                     if b > hd {
                         return Err(bad());
                     }
-                    Current::Merged(Box::new(Merged::new(&h.snapshot(b), &h.snapshot(hd))))
+                    Current::Merged(Box::new(self.engine.merged(b, hd)))
                 }
                 _ => return Err(bad()),
             };
@@ -235,43 +236,95 @@ impl Session {
         json!(n)
     }
 
-    /// `[[id, d, ind, prev, n]]` in the order first reached; `n` places the edge in `prev`'s list.
-    fn reach_json(view: &View<'_>, r: &Reach<'_>) -> String {
+    /// For each command of the view: how many functions it reaches and the most steps,
+    /// `[[count, steps]]` (`[0, 0]` when its handler is missing).
+    pub fn stats(&mut self, key: &str) -> Result<String, String> {
+        self.current(key)?;
+        Ok(json!(self.cur().view().reach_counts()).to_string())
+    }
+
+    /// How a command reaches `id`: `[d, ind, prev, n]` (`n` places the edge in `prev`'s list),
+    /// or null when it does not.
+    pub fn step(&mut self, key: &str, command: &str, id: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
         let g = &view.graph;
-        let rows: Vec<Value> = r
-            .order()
+        let row = view.shortest(command).and_then(|r| {
+            let s = r.get(g.node(id)?)?;
+            let prev = s.prev.map(|p| g.id(p));
+            let place = match (prev, s.edge) {
+                (Some(p), Some(e)) => Self::place(view, p, e),
+                _ => Value::Null,
+            };
+            Some(json!([s.d, s.ind, prev, place]))
+        });
+        Ok(row.unwrap_or(Value::Null).to_string())
+    }
+
+    /// The shortest path from a command's handler to `id`: `[[id, n]]` from the handler, `n`
+    /// placing the edge taken into the function in the previous one's list (null for the handler).
+    /// Null when the command does not reach `id`.
+    pub fn path(&mut self, key: &str, command: &str, id: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        let row = view.path_to(command, id).map(|(nodes, edges)| {
+            let mut rows = vec![json!([nodes[0], Value::Null])];
+            for (i, e) in edges.iter().enumerate() {
+                rows.push(json!([nodes[i + 1], Self::place(view, nodes[i], e)]));
+            }
+            Value::Array(rows)
+        });
+        Ok(row.unwrap_or(Value::Null).to_string())
+    }
+
+    /// What the command header shows: functions reached per crate (in the order first reached)
+    /// and the indirect edges leaving them, `{crates: [[crate, n]], bounds}`.
+    pub fn summary(&mut self, key: &str, command: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        let g = &view.graph;
+        let mut crates: FxIndexMap<&str, u32> = FxIndexMap::default();
+        let mut bounds = 0;
+        if let Some(r) = view.shortest(command) {
+            for &n in r.order() {
+                if let Some(f) = view.snapshot.functions.get(g.id(n)) {
+                    *crates.entry(f.krate.as_str()).or_default() += 1;
+                }
+                bounds += g.out(n).filter(|(_, e)| e.kind.is_indirect()).count();
+            }
+        }
+        Ok(json!({"crates": crates.into_iter().collect::<Vec<_>>(), "bounds": bounds}).to_string())
+    }
+
+    /// For each of `entries` (a JSON array of function ids): whether it reaches `id` over the
+    /// edges searches follow.
+    pub fn reaching(&mut self, key: &str, id: &str, entries: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        let g = &view.graph;
+        let entries: Vec<String> = serde_json::from_str(entries).map_err(|e| e.to_string())?;
+        let seen = g.node(id).map(|n| g.reaches(n));
+        let out: Vec<bool> = entries
             .iter()
-            .map(|&n| {
-                let s = r.get(n).expect("ordered nodes are reached");
-                let prev = s.prev.map(|p| g.id(p));
-                let place = match (prev, s.edge) {
-                    (Some(p), Some(e)) => Self::place(view, p, e),
-                    _ => Value::Null,
-                };
-                json!([g.id(n), s.d, s.ind, prev, place])
+            .map(|en| {
+                seen.as_ref()
+                    .zip(g.node(en))
+                    .is_some_and(|(s, n)| s[n as usize])
             })
             .collect();
-        Value::Array(rows).to_string()
+        Ok(json!(out).to_string())
     }
 
-    /// Shortest paths from a command's handler (`shortest` in engine.js).
-    pub fn shortest(&mut self, key: &str, command: &str) -> Result<String, String> {
-        self.current(key)?;
-        let view = self.cur().view();
-        Ok(match view.shortest(command) {
-            Some(r) => Self::reach_json(view, r),
-            None => "[]".into(),
-        })
-    }
-
-    /// Shortest paths from any function (`bfs` in engine.js).
-    pub fn bfs(&mut self, key: &str, start: &str) -> Result<String, String> {
-        self.current(key)?;
-        let view = self.cur().view();
-        Ok(match view.graph.node(start) {
-            Some(n) => Self::reach_json(view, &view.graph.bfs(n)),
-            None => "[]".into(),
-        })
+    /// Each commit's verdict against the one before it (null for the base).
+    pub fn verdicts(&self) -> String {
+        json!(
+            self.engine
+                .verdicts()
+                .iter()
+                .map(|v| v.map(|v| v.as_str()))
+                .collect::<Vec<_>>()
+        )
+        .to_string()
     }
 
     /// `[[command position, d, ind, [via]]]`, nearest first.
@@ -382,12 +435,30 @@ impl JsSession {
         self.0.describe(key).map_err(|e| JsError::new(&e))
     }
 
-    pub fn shortest(&mut self, key: &str, command: &str) -> Result<String, JsError> {
-        self.0.shortest(key, command).map_err(|e| JsError::new(&e))
+    pub fn stats(&mut self, key: &str) -> Result<String, JsError> {
+        self.0.stats(key).map_err(|e| JsError::new(&e))
     }
 
-    pub fn bfs(&mut self, key: &str, start: &str) -> Result<String, JsError> {
-        self.0.bfs(key, start).map_err(|e| JsError::new(&e))
+    pub fn step(&mut self, key: &str, command: &str, id: &str) -> Result<String, JsError> {
+        self.0.step(key, command, id).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn path(&mut self, key: &str, command: &str, id: &str) -> Result<String, JsError> {
+        self.0.path(key, command, id).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn summary(&mut self, key: &str, command: &str) -> Result<String, JsError> {
+        self.0.summary(key, command).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn reaching(&mut self, key: &str, id: &str, entries: &str) -> Result<String, JsError> {
+        self.0
+            .reaching(key, id, entries)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    pub fn verdicts(&self) -> String {
+        self.0.verdicts()
     }
 
     pub fn kinship(&mut self, key: &str, id: &str) -> Result<String, JsError> {

@@ -4,11 +4,13 @@
 //! - [`validate`]: checks raw JSON and reports issues with stable codes
 //! - [`schema`]: typed records, read after validation passes
 //! - [`history`]: replays commit deltas onto the base snapshot
+//! - [`fx`]: the fast hash the id maps use
 //!
 //! scripts/lib/hash.mjs is the JS body hash (for making check cases); fixtures/hash pins both to the
 //! same results.
 #![forbid(unsafe_code)]
 
+pub mod fx;
 pub mod hash;
 pub mod history;
 mod js;

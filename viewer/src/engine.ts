@@ -15,7 +15,10 @@ export interface EdgeV { to: string; k: S.EdgeKind; cond: string; via: string; c
 export interface Cmd { id: string; g: string; verb: string; label: string; root: string; desc: string; reg: string; d?: string }
 export interface Snap { F: Record<string, Fn>; E: Record<string, EdgeV[]>; CMDS: Cmd[]; CMD: Record<string, Cmd> }
 export interface Step { d: number; ind: number; prev: string | null; e: EdgeV | null }
-export type Reach = Map<string, Step>;
+/** Shortest paths from one command, asked of the engine one function at a time. */
+export interface Reach { has(id: string): boolean; get(id: string): Step | undefined }
+export interface CmdStats { n: number; far: number }
+export interface Summary { crates: [string, number][]; bounds: number }
 export interface Kin { c: Cmd; d: number; ind: number; via: string[] }
 export interface Test { name: string; cr?: string; kind: string; entry: string[]; since: number }
 export interface Group { id: string; label: string; fns: string[]; note: string }
@@ -32,6 +35,8 @@ export interface Commit extends S.Commit { when: string; base?: boolean }
 export interface Atlas {
   DATA: S.Atlas; crateName: Record<string, string>; base: Snap; commits: Commit[]; tests: Test[]; couplings: Group[]; policy: S.Policy;
   snapshot(i: number): Snap; diff(bi: number, hi: number): Diff;
+  /** each commit's verdict against the commit before it; null for the base */
+  verdicts(): (Diff['verdict'] | null)[];
 }
 
 type Ref = [number, number];
@@ -46,6 +51,7 @@ const withCmdIndex = (s: Omit<Snap, 'CMD'>): Snap => Object.assign(s, { CMD: Obj
 // which engine view a snapshot (or its edge table) came from
 const VIEW = new WeakMap<object, { session: Session; key: string }>();
 const SP_CACHE = new WeakMap<Snap, Map<string, Reach>>();
+const STATS = new WeakMap<Snap, Map<string, CmdStats>>();
 
 function viewOf(x: object): { session: Session; key: string } {
   const v = VIEW.get(x);
@@ -53,38 +59,52 @@ function viewOf(x: object): { session: Session; key: string } {
   return v;
 }
 
-function reachFrom(snap: Snap, rows: [string, number, number, string | null, number | null][]): Reach {
-  const m: Reach = new Map();
-  for (const [id, d, ind, prev, n] of rows) m.set(id, { d, ind, prev, e: prev === null || n === null ? null : snap.E[prev][n] });
-  return m;
+function lazyReach(snap: Snap, cmdId: string): Reach {
+  const { session, key } = viewOf(snap), seen = new Map<string, Step | null>();
+  const get = (id: string): Step | undefined => {
+    let s = seen.get(id);
+    if (s === undefined) {
+      const r: [number, number, string | null, number | null] | null = JSON.parse(session.step(key, cmdId, id));
+      s = r && { d: r[0], ind: r[1], prev: r[2], e: r[2] === null || r[3] === null ? null : snap.E[r[2]][r[3]] };
+      seen.set(id, s);
+    }
+    return s || undefined;
+  };
+  return { has: id => !!get(id), get };
 }
 
 export function shortest(snap: Snap, cmdId: string): Reach {
   let m = SP_CACHE.get(snap); if (!m) SP_CACHE.set(snap, m = new Map());
   let r = m.get(cmdId);
-  if (!r) { const { session, key } = viewOf(snap); r = reachFrom(snap, JSON.parse(session.shortest(key, cmdId))); m.set(cmdId, r); }
+  if (!r) { r = lazyReach(snap, cmdId); m.set(cmdId, r); }
   return r;
 }
-export function bfs(E: Snap['E'], start: string): Reach {
-  const { session, key } = viewOf(E), snap = SNAP_OF.get(E)!;
-  const r = reachFrom(snap, JSON.parse(session.bfs(key, start)));
-  return r.size ? r : new Map([[start, { d: 1, ind: 0, prev: null, e: null }]]);
+/** Functions each command reaches and its farthest step, for the command list. */
+export function stats(snap: Snap): Map<string, CmdStats> {
+  let m = STATS.get(snap);
+  if (!m) {
+    const { session, key } = viewOf(snap), rows: [number, number][] = JSON.parse(session.stats(key));
+    m = new Map(snap.CMDS.map((c, i) => [c.id, { n: rows[i][0], far: rows[i][0] ? rows[i][1] : -Infinity }]));
+    STATS.set(snap, m);
+  }
+  return m;
 }
-const SNAP_OF = new WeakMap<object, Snap>();
-export function chainOf(sp: Reach, id: string): { ids: string[]; edges: EdgeV[] } {
-  const ids: string[] = [], edges: EdgeV[] = []; let c: string | null = id;
-  while (c) { const b: Step = sp.get(c)!; ids.unshift(c); if (b.e) edges.unshift(b.e); c = b.prev; }
-  return { ids, edges };
+export function summary(snap: Snap, cmdId: string): Summary {
+  const { session, key } = viewOf(snap);
+  return JSON.parse(session.summary(key, cmdId));
+}
+/** For each entry function, whether it reaches `id`. */
+export function reaching(snap: Snap, id: string, entries: string[]): boolean[] {
+  const { session, key } = viewOf(snap);
+  return JSON.parse(session.reaching(key, id, JSON.stringify(entries)));
 }
 export function reachAll(snap: Snap, start: string): Set<string> {
   const { session, key } = viewOf(snap), r: string[] = JSON.parse(session.reachAll(key, start));
   return new Set(r.length ? r : [start]);
 }
 export function pathTo(snap: Snap, cmdId: string, id: string): { id: string; e: EdgeV | null }[] | null {
-  const s = shortest(snap, cmdId); if (!s.has(id)) return null;
-  const out: { id: string; e: EdgeV | null }[] = []; let cur: string | null = id;
-  while (cur) { const b: Step = s.get(cur)!; out.unshift({ id: cur, e: b.e }); cur = b.prev; }
-  return out;
+  const { session, key } = viewOf(snap), rows: [string, number | null][] | null = JSON.parse(session.path(key, cmdId, id));
+  return rows && rows.map(([fid, n], i) => ({ id: fid, e: i && n !== null ? snap.E[rows[i - 1][0]][n] : null }));
 }
 export function kinship(snap: Snap, id: string): Kin[] {
   const { session, key } = viewOf(snap), rows: [number, number, number, string[]][] = JSON.parse(session.kinship(key, id));
@@ -150,7 +170,7 @@ export function load(DATA: S.Atlas): Atlas {
     for (const [from, items] of v.edges) E[from] = items.map(([src, i, mark]) => { const e = toE(edgeRec([src, i])); if (mark) e.d = mark; return e; });
     const CMDS = v.commands.map(([src, i, mark]) => { const c = toC(cmdRec([src, i])); if (mark !== null) c.d = mark; return c; });
     const snap = withCmdIndex({ F, E, CMDS });
-    VIEW.set(snap, { session, key }); VIEW.set(E, { session, key }); SNAP_OF.set(E, snap);
+    VIEW.set(snap, { session, key });
     return snap;
   }
 
@@ -181,5 +201,6 @@ export function load(DATA: S.Atlas): Atlas {
     };
   }
   const snapshot = (i: number): Snap => build('s:' + i);
-  return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff };
+  const verdicts = (): (Diff['verdict'] | null)[] => JSON.parse(session.verdicts());
+  return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff, verdicts };
 }

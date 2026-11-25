@@ -2,13 +2,14 @@
 //! the change reaches, the tests to run, and the PR verdict. Results are plain data; the viewer and
 //! the CLI turn them into sentences.
 
-use crate::graph::{Graph, Node, Reach};
+use crate::graph::{Graph, Ids, Node, Toward};
 use crate::view::View;
-use atlas_model::schema::{Atlas, Command, Coupling, Edge, EdgeKind, Function, Test};
+use atlas_model::fx::FxIndexMap;
+use atlas_model::schema::{Atlas, Coupling, Edge, EdgeKind, Function, Test};
 use atlas_model::{History, Snapshot};
-use indexmap::IndexMap;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ImpactKind {
@@ -184,8 +185,8 @@ use Change::{Added as Add, Modified as Mod, Removed as Del};
 
 /// Changed functions in comparison order: added and modified ones in head order, then removed
 /// ones in base order.
-pub fn changes<'a>(b: &Snapshot<'a>, h: &Snapshot<'a>) -> IndexMap<&'a str, Change> {
-    let mut status = IndexMap::new();
+pub fn changes<'a>(b: &Snapshot<'a>, h: &Snapshot<'a>) -> FxIndexMap<&'a str, Change> {
+    let mut status = FxIndexMap::default();
     for (&id, f) in &h.functions {
         match b.functions.get(id) {
             None => {
@@ -205,11 +206,19 @@ pub fn changes<'a>(b: &Snapshot<'a>, h: &Snapshot<'a>) -> IndexMap<&'a str, Chan
     status
 }
 
-fn pairs<'a>(s: &Snapshot<'a>) -> HashSet<(&'a str, &'a str)> {
-    s.edges
-        .iter()
-        .flat_map(|(&a, es)| es.iter().map(move |e| (a, e.to.as_str())))
-        .collect()
+/// Edges of `s` whose (from, to) pair `other` does not have, grouped by source in `s` order.
+/// Lists are short, so each is compared with the other snapshot's list for the same source.
+fn edges_missing_from<'a>(s: &Snapshot<'a>, other: &Snapshot<'a>) -> Vec<(&'a str, &'a Edge)> {
+    let mut out = Vec::new();
+    for (&a, es) in &s.edges {
+        let theirs = other.edges.get(a);
+        for &e in es {
+            if theirs.is_none_or(|l| !l.iter().any(|x| x.to == e.to)) {
+                out.push((a, e));
+            }
+        }
+    }
+    out
 }
 
 fn addr(e: &Edge) -> usize {
@@ -221,7 +230,7 @@ fn addr(e: &Edge) -> usize {
 /// the end of their source's list. Shortest paths do not take removed edges.
 pub struct Merged<'a> {
     pub view: View<'a>,
-    pub changes: IndexMap<&'a str, Change>,
+    pub changes: FxIndexMap<&'a str, Change>,
     /// The base version of each modified function
     pub previous: HashMap<&'a str, &'a Function>,
     edges_added: HashSet<usize>,
@@ -231,6 +240,15 @@ pub struct Merged<'a> {
 
 impl<'a> Merged<'a> {
     pub fn new(b: &Snapshot<'a>, h: &Snapshot<'a>) -> Self {
+        Self::build(b, h, None)
+    }
+
+    /// `new` with a graph that finds nodes through the atlas's numbers.
+    pub fn with_ids(b: &Snapshot<'a>, h: &Snapshot<'a>, ids: &Arc<Ids<'a>>) -> Self {
+        Self::build(b, h, Some(ids))
+    }
+
+    fn build(b: &Snapshot<'a>, h: &Snapshot<'a>, ids: Option<&Arc<Ids<'a>>>) -> Self {
         let changes = changes(b, h);
         let mut s = h.clone();
         let mut previous = HashMap::new();
@@ -245,25 +263,14 @@ impl<'a> Merged<'a> {
                 Add => {}
             }
         }
-        let (bp, hp) = (pairs(b), pairs(h));
-        let edges_added = h
-            .edges
-            .iter()
-            .flat_map(|(&a, es)| {
-                es.iter()
-                    .filter(|e| !bp.contains(&(a, e.to.as_str())))
-                    .map(|&e| addr(e))
-                    .collect::<Vec<_>>()
-            })
+        let edges_added = edges_missing_from(h, b)
+            .into_iter()
+            .map(|(_, e)| addr(e))
             .collect();
         let mut edges_removed = HashSet::new();
-        for (&a, es) in &b.edges {
-            for &e in es {
-                if !hp.contains(&(a, e.to.as_str())) {
-                    s.edges.entry(a).or_default().push(e);
-                    edges_removed.insert(addr(e));
-                }
-            }
+        for (a, e) in edges_missing_from(b, h) {
+            s.edges.entry(a).or_default().push(e);
+            edges_removed.insert(addr(e));
         }
         let base_cmds: HashSet<&str> = b.commands.iter().map(|c| c.id.as_str()).collect();
         let commands_added = h
@@ -272,7 +279,11 @@ impl<'a> Merged<'a> {
             .map(|c| c.id.as_str())
             .filter(|id| !base_cmds.contains(id))
             .collect();
-        let view = View::with_hidden(s, |e| edges_removed.contains(&addr(e)));
+        let hidden = |e: &Edge| edges_removed.contains(&addr(e));
+        let view = match ids {
+            Some(ids) => View::with_ids(s, ids, hidden),
+            None => View::with_hidden(s, hidden),
+        };
         Self {
             view,
             changes,
@@ -303,35 +314,11 @@ struct TestDef<'a> {
 /// One atlas, ready to compare any two of its snapshots.
 pub struct Engine<'a> {
     atlas: &'a Atlas,
+    ids: Arc<Ids<'a>>,
     history: History<'a>,
     crate_names: HashMap<&'a str, &'a str>,
     tests: Vec<TestDef<'a>>,
     full_run: Vec<Regex>,
-}
-
-/// (steps, indirect crossings) at which `r` reached function `id`.
-fn reached(g: &Graph<'_>, r: &Reach<'_>, id: &str) -> Option<(u32, u32)> {
-    g.node(id).and_then(|n| r.get(n)).map(|s| (s.d, s.ind))
-}
-
-/// `items.iter().filter_map(f)` in order, split over the machine's cores. Each command's impact
-/// needs one or two full searches, so a 300-command workspace is worth spreading out.
-fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if threads < 2 || items.len() < 16 {
-        return items.iter().filter_map(&f).collect();
-    }
-    let chunk = items.len().div_ceil(threads);
-    std::thread::scope(|s| {
-        let parts: Vec<_> = items
-            .chunks(chunk)
-            .map(|part| s.spawn(|| part.iter().filter_map(&f).collect::<Vec<R>>()))
-            .collect();
-        parts
-            .into_iter()
-            .flat_map(|p| p.join().expect("impact worker"))
-            .collect()
-    })
 }
 
 fn edge_key(from: &str, to: &str, kind: EdgeKind) -> String {
@@ -371,6 +358,7 @@ impl<'a> Engine<'a> {
             .collect();
         Ok(Self {
             atlas,
+            ids: Arc::new(Ids::new(atlas)),
             history,
             crate_names,
             tests,
@@ -386,6 +374,25 @@ impl<'a> Engine<'a> {
         &self.history
     }
 
+    /// Numbers for the atlas's ids, shared by the graphs this engine's views build.
+    pub fn ids(&self) -> &Arc<Ids<'a>> {
+        &self.ids
+    }
+
+    /// Snapshot `i` as a view.
+    pub fn view(&self, i: usize) -> View<'a> {
+        View::with_ids(self.history.snapshot(i), &self.ids, |_| false)
+    }
+
+    /// The merged snapshot of comparing `base` with `head`.
+    pub fn merged(&self, base: usize, head: usize) -> Merged<'a> {
+        Merged::with_ids(
+            &self.history.snapshot(base),
+            &self.history.snapshot(head),
+            &self.ids,
+        )
+    }
+
     /// Index of a commit sha (0 is the base commit).
     pub fn index_of(&self, sha: &str) -> Option<usize> {
         (0..self.history.len()).find(|&i| self.history.sha(i) == sha)
@@ -393,6 +400,58 @@ impl<'a> Engine<'a> {
 
     fn couplings(&self) -> &'a [Coupling] {
         self.atlas.couplings.as_deref().unwrap_or_default()
+    }
+
+    /// Each commit's verdict against the commit before it (index 0, the base, has none). The
+    /// verdict needs only the changed functions, the changed files, the coupling groups and the
+    /// hub marks, so this keeps the functions of one snapshot and skips impact and tests.
+    pub fn verdicts(&self) -> Vec<Option<Verdict>> {
+        let mut fns: HashMap<&'a str, &'a Function> = self
+            .atlas
+            .base
+            .functions
+            .iter()
+            .map(|f| (f.id.as_str(), f))
+            .collect();
+        let mut out = vec![None];
+        for c in self.atlas.commits() {
+            let fx = c.delta.as_ref().and_then(|d| d.functions.as_ref());
+            // changed ids, with the record that tells whether each is a hub (head, else base)
+            let mut changed: Vec<(&'a str, &'a Function)> = Vec::new();
+            for f in fx
+                .into_iter()
+                .flat_map(|x| x.added.iter().flatten().chain(x.modified.iter().flatten()))
+            {
+                if fns.get(f.id.as_str()).is_none_or(|old| old.hash != f.hash) {
+                    changed.push((f.id.as_str(), f));
+                }
+                fns.insert(f.id.as_str(), f);
+            }
+            for id in fx.into_iter().flat_map(|x| x.removed.iter().flatten()) {
+                if let Some(old) = fns.remove(id.as_str()) {
+                    changed.push((id.as_str(), old));
+                }
+            }
+            let deps = c
+                .files
+                .iter()
+                .flatten()
+                .any(|f| self.full_run.iter().any(|r| r.is_match(&f.path)));
+            let coupled = self.couplings().iter().any(|g| {
+                g.functions
+                    .iter()
+                    .any(|id| changed.iter().any(|(x, _)| x == id))
+            });
+            let hub = changed.iter().any(|(_, f)| f.hub.is_some());
+            out.push(Some(if deps {
+                Verdict::Full
+            } else if coupled || hub {
+                Verdict::Widen
+            } else {
+                Verdict::Select
+            }));
+        }
+        out
     }
 
     /// Compares snapshot `base` with snapshot `head` (`base <= head < history().len()`).
@@ -418,15 +477,13 @@ impl<'a> Engine<'a> {
         );
         let b = self.history.snapshot(base);
         let mut h = b.clone();
-        for c in &self.atlas.commits()[base..head] {
-            h.apply(c);
-        }
+        h.apply_all(&self.atlas.commits()[base..head]);
         let d = self.compare(base, head, &b, &h);
         (d, b, h)
     }
 
     fn compare(&self, bi: usize, hi: usize, b: &Snapshot<'a>, h: &Snapshot<'a>) -> Diff<'a> {
-        let (gb, gh) = (Graph::new(b), Graph::new(h));
+        let gh = Graph::with_ids(h, &self.ids, |_| false);
         let status = changes(b, h);
         let ids_with = |s: Change| {
             status
@@ -447,27 +504,18 @@ impl<'a> Engine<'a> {
             .map(|(k, _)| *k)
             .collect();
 
-        let (b_edges, h_edges) = (pairs(b), pairs(h));
-        let mut edges_added = Vec::new();
-        for (&a, es) in &h.edges {
-            for e in es {
-                if !b_edges.contains(&(a, e.to.as_str())) {
-                    edges_added.push(edge_key(a, &e.to, e.kind));
-                }
-            }
-        }
+        let edges_added: Vec<String> = edges_missing_from(h, b)
+            .into_iter()
+            .map(|(a, e)| edge_key(a, &e.to, e.kind))
+            .collect();
         // removed edges are listed where the viewer appends them: under their source in head order
-        let mut removed_by_source: IndexMap<&str, Vec<String>> =
+        let mut removed_by_source: FxIndexMap<&str, Vec<String>> =
             h.edges.keys().map(|&k| (k, Vec::new())).collect();
-        for (&a, es) in &b.edges {
-            for e in es {
-                if !h_edges.contains(&(a, e.to.as_str())) {
-                    removed_by_source
-                        .entry(a)
-                        .or_default()
-                        .push(edge_key(a, &e.to, e.kind));
-                }
-            }
+        for (a, e) in edges_missing_from(b, h) {
+            removed_by_source
+                .entry(a)
+                .or_default()
+                .push(edge_key(a, &e.to, e.kind));
         }
         let edges_removed: Vec<String> = removed_by_source.into_values().flatten().collect();
 
@@ -500,51 +548,61 @@ impl<'a> Engine<'a> {
             })
             .collect();
 
-        // impact: the nearest changed function each command reaches
-        let one = |&c: &&'a Command| -> Option<Impact<'a>> {
-            let sp = gh.node(&c.root).map(|n| gh.bfs(n));
-            let mut best: Option<Impact> = None;
-            let consider = |best: &mut Option<Impact<'a>>,
-                            g: &Graph<'a>,
-                            r: Option<&Reach<'a>>,
-                            id: &str,
-                            kind: Option<ImpactKind>| {
-                let Some(r) = r else { return };
-                let Some((d, ind)) = reached(g, r, id) else {
-                    return;
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|x| d < x.d || (d == x.d && ind < x.ind))
-                {
-                    let (nodes, edges) = r.chain(g.node(id).expect("reached"));
-                    *best = Some(Impact {
-                        command: c.id.clone(),
-                        kind: kind.unwrap_or(if ind > 0 {
-                            ImpactKind::Ind
-                        } else {
-                            ImpactKind::Dir
-                        }),
-                        d,
-                        ind,
-                        via: id.to_string(),
-                        path: nodes.into_iter().map(|n| g.id(n).to_string()).collect(),
-                        edges,
-                        group: None,
-                    });
-                }
+        // impact: the nearest changed function each command reaches. One search backwards from the
+        // changed functions (earlier in change order wins at equal distance), one from the removed
+        // ones in the base snapshot; each command's path is then walked forward from its handler.
+        let towards = |g: &Graph<'a>, ids: &[&str]| -> (Vec<&'a str>, Option<Toward>) {
+            let found: Vec<(Node, &'a str)> = ids
+                .iter()
+                .filter_map(|id| g.node(id).map(|n| (n, g.id(n))))
+                .collect();
+            if found.is_empty() {
+                return (Vec::new(), None);
+            }
+            let t = g.toward(&found.iter().map(|&(n, _)| n).collect::<Vec<_>>());
+            (found.into_iter().map(|(_, id)| id).collect(), Some(t))
+        };
+        let (h_targets, h_toward) = towards(&gh, &changed);
+        // the base graph matters only for removed functions
+        let gb = (!gone.is_empty()).then(|| Graph::with_ids(b, &self.ids, |_| false));
+        let (b_targets, b_toward) = match &gb {
+            Some(g) => towards(g, &gone),
+            None => (Vec::new(), None),
+        };
+        // a coupled function's own search, made when a command first needs it
+        let mut coupled: HashMap<&str, Option<Toward>> = HashMap::new();
+        let mut impact: Vec<Impact<'a>> = Vec::new();
+        for &c in &h.commands {
+            let found = |g: &Graph<'a>, t: &Toward, targets: &[&'a str]| {
+                let root = g.node(&c.root)?;
+                let (nodes, edges) = g.walk(root, t)?;
+                let r = root as usize;
+                Some((
+                    t.hops[r] + 1,
+                    t.ind[r],
+                    targets[t.first[r] as usize],
+                    nodes,
+                    edges,
+                ))
             };
-            for id in &changed {
-                consider(&mut best, &gh, sp.as_ref(), id, None);
+            let mut best = h_toward
+                .as_ref()
+                .and_then(|t| found(&gh, t, &h_targets))
+                .map(|x| (x, &gh));
+            if base_cmds.contains(c.id.as_str())
+                && let Some(gb) = &gb
+                && let Some(t) = &b_toward
+                && let Some(x) = found(gb, t, &b_targets)
+                && best
+                    .as_ref()
+                    .is_none_or(|(y, _)| x.0 < y.0 || (x.0 == y.0 && x.1 < y.1))
+            {
+                best = Some((x, gb));
             }
-            if !gone.is_empty() && base_cmds.contains(c.id.as_str()) {
-                let spb = gb.node(&c.root).map(|n| gb.bfs(n));
-                for id in &gone {
-                    consider(&mut best, &gb, spb.as_ref(), id, None);
-                }
-            }
+            let mut kind = None;
+            let mut group = None;
             if commands_added.contains(&c.id) {
-                best = Some(Impact {
+                impact.push(Impact {
                     command: c.id.clone(),
                     kind: ImpactKind::New,
                     d: 1,
@@ -554,25 +612,45 @@ impl<'a> Engine<'a> {
                     edges: Vec::new(),
                     group: None,
                 });
+                continue;
             }
-            if best.is_none() {
-                for g in &groups {
-                    let hit = g
-                        .functions
-                        .iter()
-                        .find(|id| sp.as_ref().is_some_and(|r| reached(&gh, r, id).is_some()));
-                    if let Some(hit) = hit {
-                        consider(&mut best, &gh, sp.as_ref(), hit, Some(ImpactKind::Data));
-                        if let Some(x) = best.as_mut() {
-                            x.group = Some(g.id.clone());
+            if best.is_none()
+                && let Some(root) = gh.node(&c.root)
+            {
+                'groups: for g in &groups {
+                    for id in &g.functions {
+                        let Some(n) = gh.node(id) else { continue };
+                        let t = coupled
+                            .entry(gh.id(n))
+                            .or_insert_with(|| Some(gh.toward(&[n])));
+                        if let Some(t) = t.as_ref()
+                            && t.hops[root as usize] != u32::MAX
+                        {
+                            best = found(&gh, t, &[gh.id(n)]).map(|x| (x, &gh));
+                            kind = Some(ImpactKind::Data);
+                            group = Some(g.id.clone());
+                            break 'groups;
                         }
-                        break;
                     }
                 }
             }
-            best
-        };
-        let mut impact: Vec<Impact<'a>> = par_map(&h.commands, one);
+            if let Some(((d, ind, via, nodes, edges), g)) = best {
+                impact.push(Impact {
+                    command: c.id.clone(),
+                    kind: kind.unwrap_or(if ind > 0 {
+                        ImpactKind::Ind
+                    } else {
+                        ImpactKind::Dir
+                    }),
+                    d,
+                    ind,
+                    via: via.to_string(),
+                    path: nodes.into_iter().map(|n| g.id(n).to_string()).collect(),
+                    edges,
+                    group,
+                });
+            }
+        }
         impact.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.d.cmp(&b.d)));
 
         // tests whose entry functions reach the change. One search against the edges from every

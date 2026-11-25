@@ -63,7 +63,7 @@ function startApp(DATA: Data): void {
   setCtx({
     DATA, atlas, CR: atlas.crateName, CRI: Object.fromEntries(DATA.crates.map((c, i) => [c.id, (i % 7) + 1])),
     COMMITS, TESTS: atlas.tests, COUPLINGS: atlas.couplings, POLICY: atlas.policy,
-    PER_COMMIT: COMMITS.map((_, i) => i ? atlas.diff(i - 1, i).verdict : null),
+    PER_COMMIT: atlas.verdicts(),
     SAMPLES: (DATA.ui && DATA.ui.samples) || [],
   });
   // latest commit compared with its parent

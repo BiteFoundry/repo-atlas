@@ -89,3 +89,18 @@ fn search() {
         golden::search(e, &extra)
     });
 }
+
+/// `Engine::verdicts` gives each commit the verdict of comparing it with the commit before it.
+#[test]
+fn verdicts_match_diffs() {
+    for name in fixtures() {
+        let atlas = Atlas::from_json(&read(&format!("{name}/atlas-data.json"))).expect("atlas");
+        let e = engine_for(&atlas);
+        let v = e.verdicts();
+        assert_eq!(v.len(), e.history().len());
+        assert_eq!(v[0], None);
+        for (k, got) in v.iter().enumerate().skip(1) {
+            assert_eq!(*got, Some(e.diff(k - 1, k).verdict), "{name}: commit {k}");
+        }
+    }
+}

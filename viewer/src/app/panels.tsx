@@ -3,7 +3,7 @@
 import { For, type JSX } from 'solid-js';
 import {
   ENG, ctx, snap, diff, cur, inspected, filter, results, setResultsOpen, diffOn, hb, hh,
-  shortest, kinship, callersOf, pathTo, impactOf, type Cmd, type EdgeV, type Fn,
+  kinship, callersOf, pathTo, impactOf, type Cmd, type EdgeV, type Fn,
 } from './store';
 import { DLABEL, KIND_LABEL, RULE_LABEL, VERDICT, dlabel, hl, reasonText, ruleDetail } from './text';
 import { CodeBlock, CrateChip, EkTag } from './bits';
@@ -24,24 +24,23 @@ export function Catalog(): JSX.Element {
     if (!groups.size) return <p class="empty">맞는 커맨드가 없습니다.</p>;
     return <For each={[...groups]}>{([g, cs]) => <div class="grp"><div class="label"><span>{g}</span><span>{cs.length}</span></div>
       <For each={cs}>{c => {
-        const s = shortest(c.id), far = Math.max(...[...s.values()].map(b => b.d));
-        return <button class="cmd" data-cmd={c.id} aria-current={c.id === cur() ? 'true' : 'false'} onClick={() => selectCmd(c.id)}><span class={'verb ' + c.verb}>{c.verb}</span><span class="p">{c.label}</span><span class="m">{c.desc} · 함수 {s.size}개 · 최대 {far}촌</span><ImpactBadge c={c} /></button>;
+        const s = ENG.stats(snap()).get(c.id) as { n: number; far: number };
+        return <button class="cmd" data-cmd={c.id} aria-current={c.id === cur() ? 'true' : 'false'} onClick={() => selectCmd(c.id)}><span class={'verb ' + c.verb}>{c.verb}</span><span class="p">{c.label}</span><span class="m">{c.desc} · 함수 {s.n}개 · 최대 {s.far}촌</span><ImpactBadge c={c} /></button>;
       }}</For></div>}</For>;
   })()}</>;
 }
 
 export function Head(): JSX.Element {
   return <>{(() => {
-    const S = snap(), c = S.CMD[cur()], s = shortest(c.id), byCrate: Record<string, number> = {};
-    for (const id of s.keys()) byCrate[S.F[id].cr] = (byCrate[S.F[id].cr] || 0) + 1;
-    let bounds = 0; for (const id of s.keys()) for (const e of S.E[id] || []) if (ENG.INDIRECT.has(e.k)) bounds++;
+    const S = snap(), c = S.CMD[cur()], sm = ENG.summary(S, c.id), byCrate: Record<string, number> = Object.fromEntries(sm.crates), bounds = sm.bounds;
+    const reached = ENG.stats(S).get(c.id) as { n: number };
     const x = impactOf(c.id);
     return <>
       <div class="ctitle"><span class={'verb ' + c.verb}>{c.verb}</span><h1>{c.label}</h1></div>
       <div class="cdesc">{c.desc}</div>
       {x ? <div class="cimpact">이번 비교의 영향: <b>{x.kind === 'new' ? '새로 추가된 커맨드' : x.d + '촌 ' + KIND_LABEL[x.kind]}</b>{x.kind === 'new' ? '' : ', ' + S.F[x.via].name + ' 경유'}</div> : null}
       <div class="cmeta"><span>등록 위치 <span class="mono">{c.reg}</span></span><span>핸들러 <span class="mono">{S.F[c.root].name}</span></span></div>
-      <div class="cmeta"><span>도달하는 함수 <b>{s.size}</b>개</span><span>거치는 crate <b>{Object.keys(byCrate).length}</b>개</span><span>비동기·네트워크 경계 <b>{bounds}</b>곳</span></div>
+      <div class="cmeta"><span>도달하는 함수 <b>{reached.n}</b>개</span><span>거치는 crate <b>{Object.keys(byCrate).length}</b>개</span><span>비동기·네트워크 경계 <b>{bounds}</b>곳</span></div>
       <div class="crates">{Object.entries(byCrate).sort((a, b) => b[1] - a[1]).map(([cr, n]) => <CrateChip cr={cr} n={n} />)}</div>
     </>;
   })()}</>;
@@ -64,7 +63,9 @@ function DiffSection(p: { f: Fn }): JSX.Element {
   const S = snap(), ops = ENG.fnOps(f);
   const lines = ops.map(([op, l, i, j]) => '<span class="ln' + (op === '+' ? ' a' : op === '-' ? ' r' : '') + '" data-n="' + (f.line + (j !== null ? j : (i as number))) + '">' + (hl(l) || ' ') + '</span>').join('');
   const by = touchedBy(f.id).map(c => c.sha + ' ' + c.title).join(', ');
-  const tests = D.tests.filter(t => t.entry.some(en => S.F[en] && ENG.bfs(S.E, en).has(f.id)));
+  const entries = [...new Set(D.tests.flatMap(t => t.entry.filter(en => S.F[en])))];
+  const hit = ENG.reaching(S, f.id, entries), reaches = new Map(entries.map((en, i) => [en, hit[i]]));
+  const tests = D.tests.filter(t => t.entry.some(en => reaches.get(en)));
   return <section><span class="label">이번 비교에서 바뀐 코드 <span class={'dchip d-' + f.d}>{dlabel(f.d)}</span></span>
     {by ? <p class="explain">{by}</p> : null}
     <div class="codecap"><span>{f.file}:{f.line}</span><span>{f.d === 'mod' ? '+' + ops.filter(o => o[0] === '+').length + ' −' + ops.filter(o => o[0] === '-').length : dlabel(f.d)}</span></div><pre class="code codediff" innerHTML={lines} />

@@ -1,6 +1,6 @@
 // The graph map: dagre lays out the call graph with crates as regions, and the SVG is written by
 // hand. Pan, zoom and the minimap work on the drawn SVG; selection only changes classes.
-import { ctx, snap, cur, diff, inspected, view, gScope, gEmph, shortest, reachAll, type Cmd } from './store';
+import { ctx, snap, cur, diff, inspected, view, gScope, gEmph, shortest, reachAll, kinship, type Cmd } from './store';
 import { dlabel, esc } from './text';
 
 interface DagreGraph {
@@ -115,12 +115,14 @@ export function applyHighlight(): void {
   for (const e of GL.edges) { (fwd[e.v] = fwd[e.v] || []).push(e.w); (rev[e.w] = rev[e.w] || []).push(e.v); }
   const walk = (st: string, adj: Record<string, string[]>) => { const seen = new Set<string>(), q = [st]; while (q.length) { const u = q.pop() as string; for (const v of adj[u] || []) if (!seen.has(v)) { seen.add(v); q.push(v); } } seen.delete(st); return seen; };
   const up = has && S ? walk(S, rev) : new Set<string>(), down = has && S ? walk(S, fwd) : new Set<string>();
+  // each command's distance to the selected function, from one backward search
+  const kin = new Map(has && S ? kinship(S).map(k => [k.c.id, k]) : []);
   svg.querySelectorAll<SVGGElement>('.gn').forEach(g => {
     const id = g.dataset.id as string, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
     g.classList.toggle('sel', id === S); g.classList.toggle('up', isUp); g.classList.toggle('down', isDown);
     g.classList.toggle('dim', on && id !== S && !isUp && !isDown); g.classList.toggle('cur', id === 'cmd:' + cur());
     const b = g.querySelector<SVGGElement>('.badge'); if (!b) return;
-    const k = has && S ? shortest(id.slice(4)).get(S) : null;
+    const k = kin.get(id.slice(4));
     if (!k) { b.style.display = 'none'; return; }
     const label = k.d + '촌' + (k.ind ? ' · 간접' : ''), w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
     const bx = +((g.querySelector('.box') as SVGElement).getAttribute('width') as string) - w + 8, r = b.querySelector('rect') as SVGRectElement, t = b.querySelector('text') as SVGTextElement;

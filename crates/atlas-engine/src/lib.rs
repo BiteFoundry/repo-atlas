@@ -19,6 +19,6 @@ pub use diff::{
     Change, Diff, Engine, Impact, ImpactKind, Merged, Reason, Rule, RuleId, RuleLevel,
     SelectedTest, SkippedTest, Verdict, changes,
 };
-pub use graph::{Graph, Nearest, Node, Reach, Step};
+pub use graph::{Graph, Ids, Nearest, Node, Reach, Step, Toward};
 pub use search::{SearchHit, search, tokens};
 pub use view::{Kin, View};

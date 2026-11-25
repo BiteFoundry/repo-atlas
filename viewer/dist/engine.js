@@ -10,9 +10,7 @@
   var engine_exports = {};
   __export(engine_exports, {
     INDIRECT: () => INDIRECT,
-    bfs: () => bfs,
     callersOf: () => callersOf,
-    chainOf: () => chainOf,
     fnOps: () => fnOps,
     init: () => init,
     kinship: () => kinship,
@@ -21,8 +19,11 @@
     nearestCmd: () => nearestCmd,
     pathTo: () => pathTo,
     reachAll: () => reachAll,
+    reaching: () => reaching,
     search: () => search,
     shortest: () => shortest,
+    stats: () => stats,
+    summary: () => summary,
     tokens: () => tokens2
   });
 
@@ -38,45 +39,6 @@
     free() {
       const ptr = this.__destroy_into_raw();
       wasm.__wbg_session_free(ptr, 0);
-    }
-    /**
-     * @param {string} key
-     * @param {string} start
-     * @returns {string}
-     */
-    bfs(key, start) {
-      let deferred4_0;
-      let deferred4_1;
-      try {
-        let ptr0, len0, ptr1, len1;
-        try {
-          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          len0 = WASM_VECTOR_LEN;
-          ptr1 = passStringToWasm0(start, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          len1 = WASM_VECTOR_LEN;
-        } catch (e) {
-          if (ptr1) {
-            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
-          }
-          if (ptr0) {
-            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
-          }
-          throw e;
-        }
-        const ret = wasm.session_bfs(this.__wbg_ptr, ptr0, len0, ptr1, len1);
-        var ptr3 = ret[0];
-        var len3 = ret[1];
-        if (ret[3]) {
-          ptr3 = 0;
-          len3 = 0;
-          throw takeFromExternrefTable0(ret[2]);
-        }
-        deferred4_0 = ptr3;
-        deferred4_1 = len3;
-        return getStringFromWasm0(ptr3, len3);
-      } finally {
-        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
-      }
     }
     /**
      * @param {string} key
@@ -228,6 +190,51 @@
     }
     /**
      * @param {string} key
+     * @param {string} command
+     * @param {string} id
+     * @returns {string}
+     */
+    path(key, command, id) {
+      let deferred5_0;
+      let deferred5_1;
+      try {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(command, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_path(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+          ptr4 = 0;
+          len4 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+      } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
      * @param {string} start
      * @returns {string}
      */
@@ -263,6 +270,51 @@
         return getStringFromWasm0(ptr3, len3);
       } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @param {string} id
+     * @param {string} entries
+     * @returns {string}
+     */
+    reaching(key, id, entries) {
+      let deferred5_0;
+      let deferred5_1;
+      try {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = passStringToWasm0(entries, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_reaching(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+          ptr4 = 0;
+          len4 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+      } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
       }
     }
     /**
@@ -306,10 +358,80 @@
     }
     /**
      * @param {string} key
+     * @returns {string}
+     */
+    stats(key) {
+      let deferred3_0;
+      let deferred3_1;
+      try {
+        const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_stats(this.__wbg_ptr, ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+          ptr2 = 0;
+          len2 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+      } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @param {string} command
+     * @param {string} id
+     * @returns {string}
+     */
+    step(key, command, id) {
+      let deferred5_0;
+      let deferred5_1;
+      try {
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(command, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_step(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+          ptr4 = 0;
+          len4 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+      } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
      * @param {string} command
      * @returns {string}
      */
-    shortest(key, command) {
+    summary(key, command) {
       let deferred4_0;
       let deferred4_1;
       try {
@@ -328,7 +450,7 @@
           }
           throw e;
         }
-        const ret = wasm.session_shortest(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        const ret = wasm.session_summary(this.__wbg_ptr, ptr0, len0, ptr1, len1);
         var ptr3 = ret[0];
         var len3 = ret[1];
         if (ret[3]) {
@@ -341,6 +463,21 @@
         return getStringFromWasm0(ptr3, len3);
       } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+      }
+    }
+    /**
+     * @returns {string}
+     */
+    verdicts() {
+      let deferred1_0;
+      let deferred1_1;
+      try {
+        const ret = wasm.session_verdicts(this.__wbg_ptr);
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+      } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
       }
     }
   };
@@ -556,59 +693,59 @@
   var withCmdIndex = (s) => Object.assign(s, { CMD: Object.fromEntries(s.CMDS.map((c) => [c.id, c])) });
   var VIEW = /* @__PURE__ */ new WeakMap();
   var SP_CACHE = /* @__PURE__ */ new WeakMap();
+  var STATS = /* @__PURE__ */ new WeakMap();
   function viewOf(x) {
     const v = VIEW.get(x);
     if (!v) throw new Error("AtlasEngine: this snapshot was not made by AtlasEngine.load");
     return v;
   }
-  function reachFrom(snap, rows) {
-    const m = /* @__PURE__ */ new Map();
-    for (const [id, d, ind, prev, n] of rows) m.set(id, { d, ind, prev, e: prev === null || n === null ? null : snap.E[prev][n] });
-    return m;
+  function lazyReach(snap, cmdId) {
+    const { session, key } = viewOf(snap), seen = /* @__PURE__ */ new Map();
+    const get = (id) => {
+      let s = seen.get(id);
+      if (s === void 0) {
+        const r = JSON.parse(session.step(key, cmdId, id));
+        s = r && { d: r[0], ind: r[1], prev: r[2], e: r[2] === null || r[3] === null ? null : snap.E[r[2]][r[3]] };
+        seen.set(id, s);
+      }
+      return s || void 0;
+    };
+    return { has: (id) => !!get(id), get };
   }
   function shortest(snap, cmdId) {
     let m = SP_CACHE.get(snap);
     if (!m) SP_CACHE.set(snap, m = /* @__PURE__ */ new Map());
     let r = m.get(cmdId);
     if (!r) {
-      const { session, key } = viewOf(snap);
-      r = reachFrom(snap, JSON.parse(session.shortest(key, cmdId)));
+      r = lazyReach(snap, cmdId);
       m.set(cmdId, r);
     }
     return r;
   }
-  function bfs(E, start) {
-    const { session, key } = viewOf(E), snap = SNAP_OF.get(E);
-    const r = reachFrom(snap, JSON.parse(session.bfs(key, start)));
-    return r.size ? r : /* @__PURE__ */ new Map([[start, { d: 1, ind: 0, prev: null, e: null }]]);
-  }
-  var SNAP_OF = /* @__PURE__ */ new WeakMap();
-  function chainOf(sp, id) {
-    const ids = [], edges = [];
-    let c = id;
-    while (c) {
-      const b = sp.get(c);
-      ids.unshift(c);
-      if (b.e) edges.unshift(b.e);
-      c = b.prev;
+  function stats(snap) {
+    let m = STATS.get(snap);
+    if (!m) {
+      const { session, key } = viewOf(snap), rows = JSON.parse(session.stats(key));
+      m = new Map(snap.CMDS.map((c, i) => [c.id, { n: rows[i][0], far: rows[i][0] ? rows[i][1] : -Infinity }]));
+      STATS.set(snap, m);
     }
-    return { ids, edges };
+    return m;
+  }
+  function summary(snap, cmdId) {
+    const { session, key } = viewOf(snap);
+    return JSON.parse(session.summary(key, cmdId));
+  }
+  function reaching(snap, id, entries) {
+    const { session, key } = viewOf(snap);
+    return JSON.parse(session.reaching(key, id, JSON.stringify(entries)));
   }
   function reachAll(snap, start) {
     const { session, key } = viewOf(snap), r = JSON.parse(session.reachAll(key, start));
     return new Set(r.length ? r : [start]);
   }
   function pathTo(snap, cmdId, id) {
-    const s = shortest(snap, cmdId);
-    if (!s.has(id)) return null;
-    const out = [];
-    let cur = id;
-    while (cur) {
-      const b = s.get(cur);
-      out.unshift({ id: cur, e: b.e });
-      cur = b.prev;
-    }
-    return out;
+    const { session, key } = viewOf(snap), rows = JSON.parse(session.path(key, cmdId, id));
+    return rows && rows.map(([fid, n], i) => ({ id: fid, e: i && n !== null ? snap.E[rows[i - 1][0]][n] : null }));
   }
   function kinship(snap, id) {
     const { session, key } = viewOf(snap), rows = JSON.parse(session.kinship(key, id));
@@ -704,8 +841,6 @@
       });
       const snap = withCmdIndex({ F, E, CMDS });
       VIEW.set(snap, { session, key });
-      VIEW.set(E, { session, key });
-      SNAP_OF.set(E, snap);
       return snap;
     }
     const crateName = Object.fromEntries(DATA.crates.map((c) => [c.id, c.name]));
@@ -748,7 +883,8 @@
       };
     }
     const snapshot = (i) => build("s:" + i);
-    return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff };
+    const verdicts = () => JSON.parse(session.verdicts());
+    return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff, verdicts };
   }
 
   // src/global.ts

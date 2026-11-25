@@ -1,6 +1,6 @@
 //! Questions about one snapshot: shortest paths from each command, kinship, callers, search.
 
-use crate::graph::{Graph, Reach};
+use crate::graph::{Graph, Ids, Reach};
 use crate::search::{SearchHit, search};
 use atlas_model::Snapshot;
 use atlas_model::schema::{Command, Edge};
@@ -25,6 +25,21 @@ pub struct Kin<'a> {
 impl<'a> View<'a> {
     pub fn new(snapshot: Snapshot<'a>) -> Self {
         Self::with_hidden(snapshot, |_| false)
+    }
+
+    /// A view whose graph finds nodes through the atlas's numbers (see [`Ids`]).
+    pub fn with_ids(
+        snapshot: Snapshot<'a>,
+        ids: &std::sync::Arc<Ids<'a>>,
+        hidden: impl Fn(&Edge) -> bool,
+    ) -> Self {
+        let graph = Graph::with_ids(&snapshot, ids, hidden);
+        let shortest = snapshot.commands.iter().map(|_| OnceCell::new()).collect();
+        Self {
+            snapshot,
+            graph,
+            shortest,
+        }
     }
 
     /// A view whose shortest paths skip the edges for which `hidden` is true. Callers and
@@ -63,17 +78,30 @@ impl<'a> View<'a> {
     }
 
     /// Every command that reaches `id`, nearest first (steps, indirect crossings, command order).
+    /// One search backwards from `id`; the path, needed only for the names of indirect boundaries,
+    /// is walked forward from each handler and equals the one `shortest` gives.
     pub fn kinship(&self, id: &str) -> Vec<Kin<'a>> {
         let Some(n) = self.graph.node(id) else {
             return Vec::new();
         };
+        let t = self.graph.toward(&[n]);
         let mut out: Vec<Kin<'a>> = Vec::new();
-        for (i, &c) in self.snapshot.commands.iter().enumerate() {
-            let Some(reach) = self.shortest_at(i) else {
+        for &c in &self.snapshot.commands {
+            let Some(root) = self.graph.node(&c.root) else {
                 continue;
             };
-            let Some(step) = reach.get(n) else { continue };
-            let (_, edges) = reach.chain(n);
+            if t.hops[root as usize] == u32::MAX {
+                continue;
+            }
+            let (d, ind) = (t.hops[root as usize] + 1, t.ind[root as usize]);
+            let edges = if ind > 0 {
+                self.graph
+                    .walk(root, &t)
+                    .map(|(_, e)| e)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let mut via: Vec<String> = Vec::new();
             for e in edges.iter().filter(|e| e.kind.is_indirect()) {
                 let name = e.via.as_deref().unwrap_or("").replacen(" ⇢", "", 1);
@@ -83,13 +111,25 @@ impl<'a> View<'a> {
             }
             out.push(Kin {
                 command: c,
-                d: step.d,
-                ind: step.ind,
+                d,
+                ind,
                 via,
             });
         }
         out.sort_by(|a, b| a.d.cmp(&b.d).then(a.ind.cmp(&b.ind)));
         out
+    }
+
+    /// For each command in order: how many functions its shortest paths reach (the handler included)
+    /// and the most steps among them. (0, 0) when the handler is not a function.
+    pub fn reach_counts(&self) -> Vec<(u32, u32)> {
+        let starts: Vec<_> = self
+            .snapshot
+            .commands
+            .iter()
+            .map(|c| self.graph.node(&c.root))
+            .collect();
+        self.graph.reach_counts(&starts)
     }
 
     pub fn nearest_command(&self, id: &str) -> Option<Kin<'a>> {

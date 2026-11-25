@@ -1438,6 +1438,7 @@
       return seen;
     };
     const up = has && S ? walk(S, rev) : /* @__PURE__ */ new Set(), down = has && S ? walk(S, fwd) : /* @__PURE__ */ new Set();
+    const kin = new Map(has && S ? kinship(S).map((k) => [k.c.id, k]) : []);
     svg.querySelectorAll(".gn").forEach((g) => {
       const id = g.dataset.id, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
       g.classList.toggle("sel", id === S);
@@ -1447,7 +1448,7 @@
       g.classList.toggle("cur", id === "cmd:" + cur());
       const b = g.querySelector(".badge");
       if (!b) return;
-      const k = has && S ? shortest(id.slice(4)).get(S) : null;
+      const k = kin.get(id.slice(4));
       if (!k) {
         b.style.display = "none";
         return;
@@ -1904,15 +1905,15 @@
           insert(_el$3, createComponent(For, {
             each: cs,
             children: (c) => {
-              const s = shortest(c.id), far = Math.max(...[...s.values()].map((b) => b.d));
+              const s = ENG.stats(snap()).get(c.id);
               return (() => {
                 var _el$7 = _tmpl$42(), _el$8 = _el$7.firstChild, _el$9 = _el$8.nextSibling, _el$0 = _el$9.nextSibling, _el$1 = _el$0.firstChild, _el$12 = _el$1.nextSibling, _el$10 = _el$12.nextSibling, _el$13 = _el$10.nextSibling, _el$11 = _el$13.nextSibling;
                 _el$7.$$click = () => selectCmd(c.id);
                 insert(_el$8, () => c.verb);
                 insert(_el$9, () => c.label);
                 insert(_el$0, () => c.desc, _el$1);
-                insert(_el$0, () => s.size, _el$12);
-                insert(_el$0, far, _el$13);
+                insert(_el$0, () => s.n, _el$12);
+                insert(_el$0, () => s.far, _el$13);
                 insert(_el$7, createComponent(ImpactBadge, {
                   c
                 }), null);
@@ -1938,10 +1939,8 @@
   }
   function Head() {
     return memo(() => {
-      const S = snap(), c = S.CMD[cur()], s = shortest(c.id), byCrate = {};
-      for (const id of s.keys()) byCrate[S.F[id].cr] = (byCrate[S.F[id].cr] || 0) + 1;
-      let bounds = 0;
-      for (const id of s.keys()) for (const e of S.E[id] || []) if (ENG.INDIRECT.has(e.k)) bounds++;
+      const S = snap(), c = S.CMD[cur()], sm = ENG.summary(S, c.id), byCrate = Object.fromEntries(sm.crates), bounds = sm.bounds;
+      const reached = ENG.stats(S).get(c.id);
       const x = impactOf(c.id);
       return [(() => {
         var _el$14 = _tmpl$52(), _el$15 = _el$14.firstChild, _el$16 = _el$15.nextSibling;
@@ -1971,7 +1970,7 @@
         return _el$18;
       })(), (() => {
         var _el$25 = _tmpl$8(), _el$26 = _el$25.firstChild, _el$27 = _el$26.firstChild, _el$28 = _el$27.nextSibling, _el$29 = _el$26.nextSibling, _el$30 = _el$29.firstChild, _el$31 = _el$30.nextSibling, _el$32 = _el$29.nextSibling, _el$33 = _el$32.firstChild, _el$34 = _el$33.nextSibling;
-        insert(_el$28, () => s.size);
+        insert(_el$28, () => reached.n);
         insert(_el$31, () => Object.keys(byCrate).length);
         insert(_el$34, bounds);
         return _el$25;
@@ -2000,7 +1999,9 @@
     const S = snap(), ops = ENG.fnOps(f);
     const lines = ops.map(([op, l, i, j]) => '<span class="ln' + (op === "+" ? " a" : op === "-" ? " r" : "") + '" data-n="' + (f.line + (j !== null ? j : i)) + '">' + (hl(l) || " ") + "</span>").join("");
     const by = touchedBy(f.id).map((c) => c.sha + " " + c.title).join(", ");
-    const tests = D.tests.filter((t) => t.entry.some((en) => S.F[en] && ENG.bfs(S.E, en).has(f.id)));
+    const entries = [...new Set(D.tests.flatMap((t) => t.entry.filter((en) => S.F[en])))];
+    const hit = ENG.reaching(S, f.id, entries), reaches = new Map(entries.map((en, i) => [en, hit[i]]));
+    const tests = D.tests.filter((t) => t.entry.some((en) => reaches.get(en)));
     return (() => {
       var _el$39 = _tmpl$1(), _el$40 = _el$39.firstChild, _el$41 = _el$40.firstChild, _el$42 = _el$41.nextSibling, _el$43 = _el$40.nextSibling, _el$44 = _el$43.firstChild, _el$45 = _el$44.firstChild, _el$46 = _el$44.nextSibling, _el$47 = _el$43.nextSibling;
       insert(_el$42, () => dlabel(f.d));
@@ -2493,7 +2494,7 @@
       TESTS: atlas.tests,
       COUPLINGS: atlas.couplings,
       POLICY: atlas.policy,
-      PER_COMMIT: COMMITS.map((_, i) => i ? atlas.diff(i - 1, i).verdict : null),
+      PER_COMMIT: atlas.verdicts(),
       SAMPLES: DATA.ui && DATA.ui.samples || []
     });
     setHh(COMMITS.length - 1);

@@ -1,16 +1,16 @@
 //! Replays commit deltas onto the base snapshot (docs/DATA-SCHEMA.md 6장 and 10장). Order is part of the result: functions keep data order,
 //! edges are grouped by source function in order of first appearance.
 
+use crate::fx::{FxHashSet, FxIndexMap};
 use crate::schema::{Atlas, Command, Commit, Edge, Function};
-use indexmap::IndexMap;
 
 /// The repository at one commit. Records are borrowed from the atlas, so a snapshot is cheap to
 /// build and a record's address tells which entry of the data it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot<'a> {
-    pub functions: IndexMap<&'a str, &'a Function>,
+    pub functions: FxIndexMap<&'a str, &'a Function>,
     /// Outgoing edges by source function id.
-    pub edges: IndexMap<&'a str, Vec<&'a Edge>>,
+    pub edges: FxIndexMap<&'a str, Vec<&'a Edge>>,
     pub commands: Vec<&'a Command>,
 }
 
@@ -27,8 +27,50 @@ impl<'a> Snapshot<'a> {
     /// Applies one commit's delta: functions added and modified, functions removed, edges removed,
     /// edges added, commands removed, commands added.
     pub fn apply(&mut self, commit: &'a Commit) {
+        let mut gone = FxHashSet::default();
+        self.apply_deferred(commit, &mut gone);
+        self.drop_edges_into(&gone);
+    }
+
+    /// Applies commits in order. Edges into removed functions are dropped once at the end, which
+    /// gives the same snapshot as applying them one by one.
+    pub fn apply_all(&mut self, commits: &'a [Commit]) {
+        let mut gone = FxHashSet::default();
+        for c in commits {
+            self.apply_deferred(c, &mut gone);
+        }
+        self.drop_edges_into(&gone);
+    }
+
+    /// Drops the edges whose target is in `gone`. Each pass touches every edge, so removals wait in
+    /// `gone` and are dropped together.
+    fn drop_edges_into(&mut self, gone: &FxHashSet<&str>) {
+        if gone.is_empty() {
+            return;
+        }
+        for list in self.edges.values_mut() {
+            list.retain(|e| !gone.contains(e.to.as_str()));
+        }
+    }
+
+    /// `apply` without dropping the edges into removed functions; their ids are added to `gone`.
+    /// A function in `gone` that comes back has its old incoming edges dropped first, since edges
+    /// added later may point at it again.
+    fn apply_deferred(&mut self, commit: &'a Commit, gone: &mut FxHashSet<&'a str>) {
         let Some(delta) = &commit.delta else { return };
         if let Some(fx) = &delta.functions {
+            let back: FxHashSet<&str> = fx
+                .added
+                .iter()
+                .flatten()
+                .chain(fx.modified.iter().flatten())
+                .map(|f| f.id.as_str())
+                .filter(|id| gone.contains(id))
+                .collect();
+            if !back.is_empty() {
+                self.drop_edges_into(&back);
+                gone.retain(|id| !back.contains(id));
+            }
             for f in fx
                 .added
                 .iter()
@@ -40,9 +82,7 @@ impl<'a> Snapshot<'a> {
             for id in fx.removed.iter().flatten() {
                 self.functions.shift_remove(id.as_str());
                 self.edges.shift_remove(id.as_str());
-                for list in self.edges.values_mut() {
-                    list.retain(|e| e.to != *id);
-                }
+                gone.insert(id.as_str());
             }
         }
         if let Some(ex) = &delta.edges {
@@ -73,11 +113,12 @@ pub struct History<'a> {
 
 impl<'a> History<'a> {
     pub fn new(atlas: &'a Atlas) -> Self {
-        let mut functions = IndexMap::with_capacity(atlas.base.functions.len());
+        let mut functions =
+            FxIndexMap::with_capacity_and_hasher(atlas.base.functions.len(), Default::default());
         for f in &atlas.base.functions {
             functions.insert(f.id.as_str(), f);
         }
-        let mut edges: IndexMap<&'a str, Vec<&'a Edge>> = IndexMap::new();
+        let mut edges: FxIndexMap<&'a str, Vec<&'a Edge>> = FxIndexMap::default();
         for e in &atlas.base.edges {
             edges.entry(&e.from).or_default().push(e);
         }
@@ -111,9 +152,7 @@ impl<'a> History<'a> {
     pub fn snapshot(&self, i: usize) -> Snapshot<'a> {
         assert!(i < self.len(), "snapshot {i} of {}", self.len());
         let mut s = self.base.clone();
-        for c in &self.atlas.commits()[..i] {
-            s.apply(c);
-        }
+        s.apply_all(&self.atlas.commits()[..i]);
         s
     }
 
