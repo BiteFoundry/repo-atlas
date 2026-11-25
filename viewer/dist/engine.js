@@ -10,14 +10,20 @@
   var engine_exports = {};
   __export(engine_exports, {
     INDIRECT: () => INDIRECT,
+    base64Bytes: () => base64Bytes,
     callersOf: () => callersOf,
+    cmdStats: () => cmdStats,
     fnOps: () => fnOps,
+    gunzip: () => gunzip,
+    helper: () => helper,
     init: () => init,
     kinship: () => kinship,
     layout: () => layout,
     lineDiff: () => lineDiff,
     load: () => load,
     nearestCmd: () => nearestCmd,
+    packedEngine: () => packedEngine,
+    pageHelper: () => pageHelper,
     pathTo: () => pathTo,
     reachAll: () => reachAll,
     reaching: () => reaching,
@@ -188,6 +194,19 @@
       } finally {
         wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
       }
+    }
+    /**
+     * @param {Uint8Array | number[]} gz
+     * @returns {Session}
+     */
+    static fromPackedGz(gz) {
+      const ptr0 = passArray8ToWasm0(gz, wasm.__wbindgen_malloc);
+      const len0 = WASM_VECTOR_LEN;
+      const ret = wasm.session_fromPackedGz(ptr0, len0);
+      if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+      }
+      return _Session.__wrap(ret[0]);
     }
     /**
      * @param {Uint8Array | number[]} bytes
@@ -668,6 +687,45 @@
     }
     /**
      * @param {string} key
+     * @param {string} positions
+     * @returns {string}
+     */
+    statsOf(key, positions) {
+      let deferred4_0;
+      let deferred4_1;
+      try {
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(positions, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_statsOf(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+          ptr3 = 0;
+          len3 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+      } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
      * @returns {string}
      */
     stats(key) {
@@ -1096,17 +1154,30 @@
     return r;
   }
   function stats(snap) {
-    let m = STATS.get(snap);
-    if (!m) {
-      const { session, key } = viewOf(snap), rows = JSON.parse(session.stats(key));
-      m = new Map(snap.CMDS.map((c, i) => [c.id, { n: rows[i][0], far: rows[i][0] ? rows[i][1] : -Infinity }]));
-      STATS.set(snap, m);
-    }
-    return m;
+    return cmdStats(snap, snap.CMDS.map((c) => c.id));
   }
+  function cmdStats(snap, ids) {
+    let m = STATS.get(snap);
+    if (!m) STATS.set(snap, m = /* @__PURE__ */ new Map());
+    const have = m, want = [...new Set(ids)].filter((id) => !have.has(id) && snap.CMD[id]);
+    if (want.length) {
+      const { session, key } = viewOf(snap), at = new Map(snap.CMDS.map((c, i) => [c.id, i]));
+      const rows = JSON.parse(session.statsOf(key, JSON.stringify(want.map((id) => at.get(id)))));
+      want.forEach((id, j) => have.set(id, { n: rows[j][0], far: rows[j][0] ? rows[j][1] : -Infinity }));
+    }
+    return have;
+  }
+  var SUMMARY = /* @__PURE__ */ new WeakMap();
   function summary(snap, cmdId) {
-    const { session, key } = viewOf(snap);
-    return JSON.parse(session.summary(key, cmdId));
+    let m = SUMMARY.get(snap);
+    if (!m) SUMMARY.set(snap, m = /* @__PURE__ */ new Map());
+    let s = m.get(cmdId);
+    if (!s) {
+      const { session, key } = viewOf(snap);
+      s = JSON.parse(session.summary(key, cmdId));
+      m.set(cmdId, s);
+    }
+    return s;
   }
   function reaching(snap, id, entries) {
     const { session, key } = viewOf(snap);
@@ -1193,11 +1264,148 @@
     return f.d === "mod" ? lineDiff(f.prevCode || "", f.code) : f.code.split("\n").map((l, i) => [f.d === "add" ? "+" : "-", l, i, i]);
   }
   var ready = null;
+  var MODULE = null;
+  var BYTES = null;
   function init(wasm2) {
-    return ready || (ready = __wbg_init({ module_or_path: wasm2 }));
+    if (ready) return ready;
+    if (wasm2 instanceof WebAssembly.Module) MODULE = wasm2;
+    else if (typeof wasm2 !== "string" && !(wasm2 instanceof URL)) {
+      BYTES = wasm2;
+      return ready = WebAssembly.compile(wasm2).then((m) => __wbg_init({ module_or_path: MODULE = m }));
+    }
+    return ready = __wbg_init({ module_or_path: wasm2 });
   }
+  function base64Bytes(raw) {
+    const from = Uint8Array.fromBase64;
+    if (from) return from(raw);
+    const s = atob(raw), b = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+    return b;
+  }
+  function gunzip(gz) {
+    if (typeof DecompressionStream === "undefined") return Promise.reject(new Error("이 브라우저는 압축 해제(DecompressionStream)를 지원하지 않습니다. 최신 Chrome, Edge, Firefox, Safari로 여세요."));
+    const ds = new DecompressionStream("gzip"), wr = ds.writable.getWriter();
+    wr.write(gz).catch(() => {
+    });
+    wr.close().catch(() => {
+    });
+    return new Response(ds.readable).arrayBuffer();
+  }
+  var packedEngine = (() => {
+    const el = typeof document === "undefined" ? null : document.getElementById("atlas-wasm");
+    if (!el || el.dataset.encoding !== "gzip+base64") return null;
+    const p = gunzip(base64Bytes((el.textContent || "").trim())).then(init).then(() => void 0);
+    p.catch(() => {
+    });
+    return p;
+  })();
+  var SCRIPT = (() => {
+    const s = typeof document === "undefined" ? null : document.currentScript;
+    return !s ? null : s.src ? { url: s.src } : { text: s.textContent || "" };
+  })();
+  if (typeof importScripts === "function" && typeof document === "undefined") {
+    const scope = globalThis;
+    let session = null, queue = Promise.resolve();
+    scope.postMessage({ id: -1 });
+    scope.onmessage = (ev) => {
+      const m = ev.data;
+      queue = queue.then(async () => {
+        if ("wasm" in m) {
+          await init(m.wasm);
+          session = fromPacked(m);
+          return;
+        }
+        try {
+          if (!session) throw new Error("helper: no engine");
+          scope.postMessage({ id: m.id, json: session.diff(m.diff[0], m.diff[1]) });
+        } catch (err) {
+          scope.postMessage({ id: m.id, error: String(err) });
+        }
+      }, () => {
+        if ("id" in m) scope.postMessage({ id: m.id, error: "helper: no engine" });
+      });
+    };
+  }
+  function helper() {
+    if (!SCRIPT || typeof Worker === "undefined") return null;
+    let w, url = null;
+    try {
+      if ("url" in SCRIPT) w = new Worker(SCRIPT.url);
+      else w = new Worker(url = URL.createObjectURL(new Blob([SCRIPT.text], { type: "text/javascript" })));
+    } catch {
+      return null;
+    }
+    const asked = /* @__PURE__ */ new Map();
+    let next = 0, closed = false, up = false;
+    const waiting = [];
+    const fail = (why) => {
+      for (const [, [, no]] of asked) no(new Error(why));
+      asked.clear();
+    };
+    w.onmessage = (ev) => {
+      const a = ev.data;
+      if (a.id === -1) {
+        up = true;
+        waiting.splice(0).forEach((f) => f());
+        return;
+      }
+      const p = asked.get(a.id);
+      if (!p) return;
+      asked.delete(a.id);
+      if (a.json !== void 0) p[0](a.json);
+      else p[1](new Error(a.error || "helper"));
+    };
+    w.onerror = (ev) => {
+      ev.preventDefault();
+      fail("helper: " + (ev.message || "error"));
+    };
+    w.onmessageerror = () => fail("helper: message");
+    const h = {
+      started: (ms) => up || closed ? Promise.resolve() : new Promise((ok) => {
+        waiting.push(ok);
+        setTimeout(ok, ms);
+      }),
+      read(src) {
+        if (closed || !("packed" in src) || !(MODULE || BYTES)) {
+          h.close();
+          return false;
+        }
+        const data = { packed: src.packed, gzip: src.gzip };
+        try {
+          w.postMessage({ wasm: MODULE, ...data });
+          return true;
+        } catch {
+        }
+        try {
+          w.postMessage({ wasm: BYTES, ...data });
+          return true;
+        } catch {
+          h.close();
+          return false;
+        }
+      },
+      diff(bi, hi) {
+        if (closed) return Promise.reject(new Error("helper closed"));
+        const id = next++;
+        return new Promise((ok, no) => {
+          asked.set(id, [ok, no]);
+          w.postMessage({ id, diff: [bi, hi] });
+        });
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        w.terminate();
+        if (url) URL.revokeObjectURL(url);
+        fail("helper closed");
+      }
+    };
+    return h;
+  }
+  var pageHelper = packedEngine ? helper() : null;
+  var fromPacked = (src) => src.gzip ? Session.fromPackedGz(src.packed) : Session.fromPacked(src.packed);
   function load(src) {
-    const session = "packed" in src ? Session.fromPacked(src.packed) : new Session("json" in src ? src.json : JSON.stringify(src));
+    const session = "packed" in src ? fromPacked(src) : new Session("json" in src ? src.json : JSON.stringify(src));
     const codePart = "packed" in src ? src.code : null;
     const DATA = JSON.parse(session.meta());
     const commitsData = DATA.commits || [];
@@ -1226,14 +1434,14 @@
     const tests = (DATA.tests || []).map((t) => ({ name: t.name, cr: t.crate, kind: t.kind || "", entry: t.entry || [], since: t.since ? shaIdx[t.since] : 0 }));
     const couplings = (DATA.couplings || []).map((g) => ({ id: g.id, label: g.label, fns: g.functions, note: g.note || "" }));
     const policy = DATA.policy || { fullRunPaths: [] };
-    function diff(bi, hi) {
-      const r = JSON.parse(session.diff(bi, hi));
+    function diff(bi, hi, made = {}) {
+      const r = JSON.parse(made.json ?? session.diff(bi, hi));
       const st = {}, n = { add: 0, mod: 0, del: 0 };
       for (const [id, c] of r.changes) {
         st[id] = c;
         n[c]++;
       }
-      let U = null;
+      let U = made.U || null;
       const impact = r.impact.map((x, j) => {
         const best = Object.assign({ c: toC(r.impactCommands[j]) }, { d: x.d, ind: x.ind, via: x.via, kind: x.kind, ids: x.path, edges: r.impactEdges[j].map(toE) });
         if (x.group) best.group = couplings.find((g) => g.id === x.group);
@@ -1243,7 +1451,7 @@
         bi,
         hi,
         get U() {
-          return U || (U = build("d:" + bi + ":" + hi));
+          return U || (U = merged(bi, hi));
         },
         st,
         n,
@@ -1260,9 +1468,13 @@
       };
     }
     const snapshot = (i) => build("s:" + i);
+    const merged = (bi, hi) => build("d:" + bi + ":" + hi);
     const verdicts = () => JSON.parse(session.verdicts());
     const touched = (bi, hi, id) => JSON.parse(session.touched(bi, hi, id));
-    return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff, verdicts, touched };
+    let base = null;
+    return { DATA, crateName, get base() {
+      return base || (base = snapshot(0));
+    }, commits, tests, couplings, policy, snapshot, diff, merged, verdicts, touched };
   }
 
   // src/global.ts

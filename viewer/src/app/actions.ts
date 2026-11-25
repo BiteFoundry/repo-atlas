@@ -4,6 +4,7 @@ import { batch } from 'solid-js';
 import {
   ENG, ctx, snap, setSnap, setDiff, cur, setCur, inspected, setInspected, view, setViewSignal, gScope, setGScope,
   diffOn, setDiffOn, hb, setHb, hh, setHh, setResults, setResultsOpen, shortest, pathTo, nearestCmd, type View,
+  type Diff, type Helper, type Snap,
 } from './store';
 import { renderTree, openPath, markSelected, setDepth } from './tree';
 import { renderGraph, applyHighlight, clearLayouts, expandMap, focusSel } from './graph';
@@ -93,9 +94,22 @@ export function refreshAll(focusChange: boolean): void {
   if (view() === 'graph') renderGraph(false);
 }
 
-/** First load: the snapshot the history choice names, before any panel is drawn. */
-export function loadFirst(): void {
-  const { d, s } = loadSnapshot();
+/** First load: the snapshot the history choice names, before any panel is drawn. A comparison is
+ * made by the helper when there is one (the same answer the page's engine gives), while the page
+ * makes the merged snapshot and `warm` asks what the first screen will show of it. */
+export async function loadFirst(help: Helper | null, warm: (s: Snap) => void): Promise<void> {
+  const { atlas } = ctx();
+  let d: Diff | null = null, s: Snap;
+  if (diffOn()) {
+    const made = help ? help.diff(hb(), hh()).catch(() => undefined) : undefined;
+    s = atlas.merged(hb(), hh());
+    warm(s);
+    d = atlas.diff(hb(), hh(), { json: await made, U: s });
+  } else {
+    s = atlas.snapshot(hh());
+    warm(s);
+  }
+  if (help) help.close();
   batch(() => { setSnap(s); setDiff(d); setCur(s.CMD[cur()] ? cur() : s.CMDS[0].id); });
 }
 

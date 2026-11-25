@@ -34,8 +34,13 @@ export interface Diff {
 }
 export interface Commit extends S.Commit { when: string; base?: boolean }
 export interface Atlas {
-  DATA: S.Atlas; crateName: Record<string, string>; base: Snap; commits: Commit[]; tests: Test[]; couplings: Group[]; policy: S.Policy;
-  snapshot(i: number): Snap; diff(bi: number, hi: number): Diff;
+  DATA: S.Atlas; crateName: Record<string, string>; readonly base: Snap; commits: Commit[]; tests: Test[]; couplings: Group[]; policy: S.Policy;
+  snapshot(i: number): Snap;
+  /** Comparing snapshot bi with hi. `json` is the engine's answer when already made (by a
+   * helper), `U` the merged snapshot when already made (`merged`). */
+  diff(bi: number, hi: number, made?: { json?: string; U?: Snap }): Diff;
+  /** The merged snapshot of comparing bi with hi, as a diff's `U` */
+  merged(bi: number, hi: number): Snap;
   /** each commit's verdict against the commit before it; null for the base */
   verdicts(): (Diff['verdict'] | null)[];
   /** the commits after bi up to hi that added or changed function id */
@@ -129,17 +134,27 @@ export function shortest(snap: Snap, cmdId: string): Reach {
 }
 /** Functions each command reaches and its farthest step, for the command list. */
 export function stats(snap: Snap): Map<string, CmdStats> {
-  let m = STATS.get(snap);
-  if (!m) {
-    const { session, key } = viewOf(snap), rows: [number, number][] = JSON.parse(session.stats(key));
-    m = new Map(snap.CMDS.map((c, i) => [c.id, { n: rows[i][0], far: rows[i][0] ? rows[i][1] : -Infinity }]));
-    STATS.set(snap, m);
-  }
-  return m;
+  return cmdStats(snap, snap.CMDS.map(c => c.id));
 }
+/** The same for the commands `ids` only, asked of the engine for those not asked before: a long
+ * command list draws its top first. The map holds every command asked so far. */
+export function cmdStats(snap: Snap, ids: string[]): Map<string, CmdStats> {
+  let m = STATS.get(snap);
+  if (!m) STATS.set(snap, m = new Map());
+  const have = m, want = [...new Set(ids)].filter(id => !have.has(id) && snap.CMD[id]);
+  if (want.length) {
+    const { session, key } = viewOf(snap), at = new Map(snap.CMDS.map((c, i) => [c.id, i]));
+    const rows: [number, number][] = JSON.parse(session.statsOf(key, JSON.stringify(want.map(id => at.get(id)))));
+    want.forEach((id, j) => have.set(id, { n: rows[j][0], far: rows[j][0] ? rows[j][1] : -Infinity }));
+  }
+  return have;
+}
+const SUMMARY = new WeakMap<Snap, Map<string, Summary>>();
 export function summary(snap: Snap, cmdId: string): Summary {
-  const { session, key } = viewOf(snap);
-  return JSON.parse(session.summary(key, cmdId));
+  let m = SUMMARY.get(snap); if (!m) SUMMARY.set(snap, m = new Map());
+  let s = m.get(cmdId);
+  if (!s) { const { session, key } = viewOf(snap); s = JSON.parse(session.summary(key, cmdId)) as Summary; m.set(cmdId, s); }
+  return s;
 }
 /** For each entry function, whether it reaches `id`. */
 export function reaching(snap: Snap, id: string, entries: string[]): boolean[] {
@@ -219,17 +234,133 @@ export function lineDiff(a: string, b: string): Op[] {
 export function fnOps(f: Fn): Op[] { return f.d === 'mod' ? lineDiff(f.prevCode || '', f.code) : f.code.split('\n').map((l, i): Op => [f.d === 'add' ? '+' : '-', l, i, i]); }
 
 let ready: Promise<unknown> | null = null;
-/** Instantiates the WebAssembly engine from its bytes (or a URL to fetch them from). */
-export function init(wasm: BufferSource | URL | string): Promise<unknown> {
-  return ready || (ready = initWasm({ module_or_path: wasm }));
+/** The compiled engine and its bytes, for a helper (see `helper`). */
+let MODULE: WebAssembly.Module | null = null, BYTES: BufferSource | null = null;
+/** Instantiates the WebAssembly engine from its bytes (or a URL to fetch them from, or a module). */
+export function init(wasm: BufferSource | URL | string | WebAssembly.Module): Promise<unknown> {
+  if (ready) return ready;
+  if (wasm instanceof WebAssembly.Module) MODULE = wasm;
+  else if (typeof wasm !== 'string' && !(wasm instanceof URL)) {
+    BYTES = wasm;
+    return ready = WebAssembly.compile(wasm).then(m => initWasm({ module_or_path: MODULE = m }));
+  }
+  return ready = initWasm({ module_or_path: wasm });
 }
+
+/** Bytes of base64 text. */
+export function base64Bytes(raw: string): Uint8Array {
+  const from = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;
+  if (from) return from(raw);
+  const s = atob(raw), b = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+  return b;
+}
+/** gzip'd bytes unpacked. */
+export function gunzip(gz: Uint8Array): Promise<ArrayBuffer> {
+  if (typeof DecompressionStream === 'undefined') return Promise.reject(new Error('이 브라우저는 압축 해제(DecompressionStream)를 지원하지 않습니다. 최신 Chrome, Edge, Firefox, Safari로 여세요.'));
+  // written in one piece: a Blob's stream feeds it in small chunks
+  const ds = new DecompressionStream('gzip'), wr = ds.writable.getWriter();
+  wr.write(gz as BufferSource).catch(() => { /* the read below fails too */ });
+  wr.close().catch(() => { /* the same */ });
+  return new Response(ds.readable).arrayBuffer();
+}
+/** The engine `repo-atlas pack` put in the page (atlas-wasm, gzip+base64), unpacked and compiled
+ * from the moment this script runs: it comes before the data in the page, which the browser goes
+ * on reading meanwhile. Null on other pages. */
+export const packedEngine: Promise<void> | null = (() => {
+  const el = typeof document === 'undefined' ? null : document.getElementById('atlas-wasm');
+  if (!el || el.dataset.encoding !== 'gzip+base64') return null;
+  const p = gunzip(base64Bytes((el.textContent || '').trim())).then(init).then(() => undefined);
+  p.catch(() => { /* the page reports it where it waits for the engine */ });
+  return p;
+})();
+
+// A helper: this script again in a worker, with its own engine over the same packed data, so a
+// comparison the first screen needs is made beside the page's own work. The page keeps all its
+// answers: the helper only hands over the comparison's JSON, which is the same string the page's
+// engine would give.
+const SCRIPT: { url: string } | { text: string } | null = (() => {
+  const s = typeof document === 'undefined' ? null : document.currentScript as HTMLScriptElement | null;
+  return !s ? null : s.src ? { url: s.src } : { text: s.textContent || '' };
+})();
+interface HelperAsk { id: number; diff: [number, number] }
+interface HelperAnswer { id: number; json?: string; error?: string }
+declare const importScripts: unknown;
+if (typeof importScripts === 'function' && typeof document === 'undefined') {
+  const scope = globalThis as unknown as { onmessage: (e: MessageEvent) => void; postMessage(m: HelperAnswer): void };
+  let session: Session | null = null, queue: Promise<void> = Promise.resolve();
+  scope.postMessage({ id: -1 });
+  scope.onmessage = ev => {
+    const m = ev.data as { wasm: WebAssembly.Module | BufferSource; packed: Uint8Array; gzip?: boolean } | HelperAsk;
+    queue = queue.then(async () => {
+      if ('wasm' in m) { await init(m.wasm); session = fromPacked(m); return; }
+      try {
+        if (!session) throw new Error('helper: no engine');
+        scope.postMessage({ id: m.id, json: session.diff(m.diff[0], m.diff[1]) });
+      } catch (err) { scope.postMessage({ id: m.id, error: String(err) }); }
+    }, () => { if ('id' in m) scope.postMessage({ id: m.id, error: 'helper: no engine' }); });
+  };
+}
+export interface Helper {
+  /** Settles when the worker runs (it needs the page's thread to start), or after `ms`. */
+  started(ms: number): Promise<void>;
+  /** Hands over the engine (`init` done) and the packed data: the helper starts reading them.
+   * False when it cannot (then it is closed). */
+  read(src: Source): boolean;
+  /** `session.diff(bi, hi)` made by the helper */
+  diff(bi: number, hi: number): Promise<string>;
+  close(): void;
+}
+/** Starts a helper, or null where no worker can be made (then the page makes everything itself,
+ * as before). Made early, so the worker is up when the data is read. */
+export function helper(): Helper | null {
+  if (!SCRIPT || typeof Worker === 'undefined') return null;
+  let w: Worker, url: string | null = null;
+  try {
+    if ('url' in SCRIPT) w = new Worker(SCRIPT.url);
+    else w = new Worker(url = URL.createObjectURL(new Blob([SCRIPT.text], { type: 'text/javascript' })));
+  } catch { return null; }
+  const asked = new Map<number, [(json: string) => void, (err: Error) => void]>();
+  let next = 0, closed = false, up = false;
+  const waiting: (() => void)[] = [];
+  const fail = (why: string) => { for (const [, [, no]] of asked) no(new Error(why)); asked.clear(); };
+  w.onmessage = ev => {
+    const a = ev.data as HelperAnswer;
+    if (a.id === -1) { up = true; waiting.splice(0).forEach(f => f()); return; }
+    const p = asked.get(a.id); if (!p) return;
+    asked.delete(a.id);
+    if (a.json !== undefined) p[0](a.json); else p[1](new Error(a.error || 'helper'));
+  };
+  w.onerror = ev => { ev.preventDefault(); fail('helper: ' + (ev.message || 'error')); };
+  w.onmessageerror = () => fail('helper: message');
+  const h: Helper = {
+    started: ms => up || closed ? Promise.resolve() : new Promise(ok => { waiting.push(ok); setTimeout(ok, ms); }),
+    read(src) {
+      if (closed || !('packed' in src) || !(MODULE || BYTES)) { h.close(); return false; }
+      const data = { packed: src.packed, gzip: src.gzip };
+      try { w.postMessage({ wasm: MODULE, ...data }); return true; } catch { /* a module that cannot be posted */ }
+      try { w.postMessage({ wasm: BYTES, ...data }); return true; } catch { h.close(); return false; }
+    },
+    diff(bi, hi) {
+      if (closed) return Promise.reject(new Error('helper closed'));
+      const id = next++;
+      return new Promise((ok, no) => { asked.set(id, [ok, no]); w.postMessage({ id, diff: [bi, hi] } as HelperAsk); });
+    },
+    close() { if (closed) return; closed = true; w.terminate(); if (url) URL.revokeObjectURL(url); fail('helper closed'); },
+  };
+  return h;
+}
+/** The helper of a page `repo-atlas pack` made, started with this script so that the worker is up
+ * by the time the data is read (closed again when the data is not packed or no comparison is shown). */
+export const pageHelper: Helper | null = packedEngine ? helper() : null;
 
 /** What the page read: the atlas JSON (text or parsed), or packed data from repo-atlas pack with
  * its code chunks (gzip'd) given one at a time. */
-export type Source = S.Atlas | { json: string } | { packed: Uint8Array; code: (k: number) => Uint8Array };
+export type Source = S.Atlas | { json: string } | { packed: Uint8Array; gzip?: boolean; code: (k: number) => Uint8Array };
+const fromPacked = (src: { packed: Uint8Array; gzip?: boolean }): Session => src.gzip ? Session.fromPackedGz(src.packed) : Session.fromPacked(src.packed);
 
 export function load(src: Source): Atlas {
-  const session = 'packed' in src ? Session.fromPacked(src.packed)
+  const session = 'packed' in src ? fromPacked(src)
     : new Session('json' in src ? src.json : JSON.stringify(src));
   const codePart = 'packed' in src ? src.code : null;
   const DATA: S.Atlas = JSON.parse(session.meta());
@@ -263,18 +394,18 @@ export function load(src: Source): Atlas {
   const couplings: Group[] = (DATA.couplings || []).map(g => ({ id: g.id, label: g.label, fns: g.functions, note: g.note || '' }));
   const policy = DATA.policy || { fullRunPaths: [] };
 
-  function diff(bi: number, hi: number): Diff {
-    const r = JSON.parse(session.diff(bi, hi));
+  function diff(bi: number, hi: number, made: { json?: string; U?: Snap } = {}): Diff {
+    const r = JSON.parse(made.json ?? session.diff(bi, hi));
     const st: Diff['st'] = {}, n = { add: 0, mod: 0, del: 0 };
     for (const [id, c] of r.changes as [string, 'add' | 'mod' | 'del'][]) { st[id] = c; n[c]++; }
-    let U: Snap | null = null;
+    let U: Snap | null = made.U || null;
     const impact: Impact[] = (r.impact as { command: string; kind: Impact['kind']; d: number; ind: number; via: string; path: string[]; group?: string }[]).map((x, j) => {
       const best: Impact = Object.assign({ c: toC(r.impactCommands[j]) }, { d: x.d, ind: x.ind, via: x.via, kind: x.kind, ids: x.path, edges: (r.impactEdges[j] as ERow[]).map(toE) });
       if (x.group) best.group = couplings.find(g => g.id === x.group);
       return best;
     });
     return {
-      bi, hi, get U() { return U || (U = build('d:' + bi + ':' + hi)); }, st, n,
+      bi, hi, get U() { return U || (U = merged(bi, hi)); }, st, n,
       eAdd: r.edges.added.length, eDel: r.edges.removed.length, cmdNew: r.commandsAdded, files: r.files, impact,
       tests: (r.testIndex as number[]).map((t, j) => Object.assign({}, tests[t], { reason: r.tests[j].reason as Reason })),
       skipped: (r.skippedIndex as number[]).map(t => Object.assign({}, tests[t], { reason: null })),
@@ -282,7 +413,10 @@ export function load(src: Source): Atlas {
     };
   }
   const snapshot = (i: number): Snap => build('s:' + i);
+  const merged = (bi: number, hi: number): Snap => build('d:' + bi + ':' + hi);
   const verdicts = (): (Diff['verdict'] | null)[] => JSON.parse(session.verdicts());
   const touched = (bi: number, hi: number, id: string): number[] => JSON.parse(session.touched(bi, hi, id));
-  return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff, verdicts, touched };
+  // the base snapshot is made when first read: the first screen shows a comparison
+  let base: Snap | null = null;
+  return { DATA, crateName, get base() { return base || (base = snapshot(0)); }, commits, tests, couplings, policy, snapshot, diff, merged, verdicts, touched };
 }

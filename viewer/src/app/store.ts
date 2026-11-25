@@ -8,7 +8,7 @@ declare global {
   const AtlasEngine: typeof Engine;
 }
 
-export type { Snap, Diff, Fn, EdgeV, Cmd, Kin, Reach, Impact, Rule, Reason, Test, Group, Commit } from '../engine';
+export type { Snap, Diff, Fn, EdgeV, Cmd, Kin, Reach, Impact, Rule, Reason, Test, Group, Commit, Helper } from '../engine';
 export const ENG = AtlasEngine;
 
 export interface Ctx {

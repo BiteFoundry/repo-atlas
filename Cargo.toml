@@ -42,10 +42,21 @@ codegen-units = 1
 lto = "thin"
 strip = true
 
-# The viewer's WebAssembly engine (scripts/build-viewer.sh): small rather than fast.
+# The viewer's WebAssembly engine (scripts/build-viewer.sh): small rather than fast, except the
+# crates that reading the data and the first comparison spend their time in.
 [profile.wasm]
 inherits = "release"
 opt-level = "s"
 lto = true
 # wasm-bindgen reads the target_features section, which a full strip removes
 strip = "debuginfo"
+[profile.wasm.package.miniz_oxide]
+opt-level = 3
+[profile.wasm.package.atlas-model]
+opt-level = 3
+[profile.wasm.package.atlas-engine]
+opt-level = 3
+[profile.wasm.package.hashbrown]
+opt-level = 3
+[profile.wasm.package.indexmap]
+opt-level = 3

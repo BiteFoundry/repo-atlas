@@ -3,6 +3,7 @@
 //! `repo-atlas pack` and the desktop app (desktop/) both make their pages here.
 
 use anyhow::{Context, bail};
+use atlas_model::packed::CODE_CHUNK;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::{Compression, GzBuilder};
@@ -12,6 +13,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
@@ -145,16 +147,61 @@ fn swap(src: &mut String, from: &str, to: &str, what: &str) -> anyhow::Result<()
     Ok(())
 }
 
-/// The data in the packed form: the two script elements and how many bytes went into them.
+/// Each code chunk (atlas_model::packed::code_chunks: [`CODE_CHUNK`] functions in record order)
+/// gzip'd and in base64, on the machine's threads: each chunk is packed by itself, so the result
+/// is the same as packing them one after another.
+fn code_chunks_gz(atlas: &atlas_model::Atlas, level: Level) -> Vec<(usize, String)> {
+    let functions: Vec<&atlas_model::schema::Function> =
+        atlas_model::packed::functions_in_order(atlas).collect();
+    let chunks: Vec<&[&atlas_model::schema::Function]> = functions.chunks(CODE_CHUNK).collect();
+    let one = |c: &[&atlas_model::schema::Function]| {
+        let mut code = Vec::with_capacity(c.iter().map(|f| f.code.len()).sum());
+        for f in c {
+            code.extend_from_slice(f.code.as_bytes());
+        }
+        let gz = gzip(&code, level);
+        (gz.len(), BASE64.encode(&gz))
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, chunks.len().max(1));
+    if threads == 1 {
+        return chunks.into_iter().map(one).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<(usize, (usize, String))> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(c) = chunks.get(k) else { break mine };
+                        mine.push((k, one(c)));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("a gzip thread"))
+            .collect()
+    });
+    done.sort_unstable_by_key(|(k, _)| *k);
+    done.into_iter().map(|(_, c)| c).collect()
+}
+
+/// The data in the packed form: the two script elements and how many bytes went into them. The
+/// code chunks and the JSON part of the structure are made on other threads beside the columns.
 fn packed_tag(atlas: &atlas_model::Atlas, level: Level) -> anyhow::Result<(String, usize)> {
-    let (structure, code) = atlas_model::packed::encode(atlas);
-    let (_, lens) = atlas_model::packed::decode(&structure).context("묶은 데이터 확인 실패")?;
-    let chunks: Vec<Vec<u8>> = atlas_model::packed::code_chunks(&lens, &code)
-        .context("묶은 데이터 확인 실패")?
-        .into_iter()
-        .map(|c| gzip(c, level))
-        .collect();
-    let s = gzip(&structure, level);
+    let (s, chunks) = std::thread::scope(|sc| {
+        let chunks = sc.spawn(|| code_chunks_gz(atlas, level));
+        let rest = sc.spawn(|| atlas_model::packed::rest(atlas));
+        let structure =
+            atlas_model::packed::structure_with(atlas, || rest.join().expect("the JSON part"));
+        let s = gzip(&structure, level);
+        (s, chunks.join().expect("the code chunks"))
+    });
     let tag = format!(
         "{}\n{}",
         format_args!(
@@ -165,17 +212,37 @@ fn packed_tag(atlas: &atlas_model::Atlas, level: Level) -> anyhow::Result<(Strin
             r#"<script id="atlas-code" type="application/octet-stream" data-encoding="chunks+gzip+base64">{}</script>"#,
             chunks
                 .iter()
-                .map(|c| BASE64.encode(c))
+                .map(|(_, b)| b.as_str())
                 .collect::<Vec<_>>()
                 .join(".")
         ),
     );
-    let c: usize = chunks.iter().map(Vec::len).sum();
+    let c: usize = chunks.iter().map(|(n, _)| n).sum();
     Ok((tag, s.len() + c))
 }
 
 /// The page `repo-atlas pack` writes.
 pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result<Packed> {
+    let (wasm, made) = beside(viewer, Level::Smallest, || pack_data(data, encoding));
+    let (minified, tag, embedded) = made?;
+    Ok(Packed {
+        html: page(viewer, &tag, &wasm)?,
+        raw_len: minified,
+        gzip_len: embedded,
+    })
+}
+
+/// `f` with the engine gzip'd on another thread meanwhile.
+fn beside<T: Send>(viewer: &Viewer, level: Level, f: impl FnOnce() -> T) -> (Vec<u8>, T) {
+    std::thread::scope(|s| {
+        let wasm = s.spawn(|| gzip(&viewer.wasm, level));
+        let t = f();
+        (wasm.join().expect("the engine gzip"), t)
+    })
+}
+
+/// The data's script elements, the data's minified JSON length and how many bytes went in.
+fn pack_data(data: &Value, encoding: Encoding) -> anyhow::Result<(usize, String, usize)> {
     let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;
     let (tag, embedded) = match encoding {
         Encoding::Packed => {
@@ -190,11 +257,7 @@ pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result
             minified.len(),
         ),
     };
-    Ok(Packed {
-        html: page(viewer, &tag, Level::Smallest)?,
-        raw_len: minified.len(),
-        gzip_len: embedded,
-    })
+    Ok((minified.len(), tag, embedded))
 }
 
 /// A page for data already read, in the packed form.
@@ -203,12 +266,14 @@ pub fn pack_atlas(
     atlas: &atlas_model::Atlas,
     level: Level,
 ) -> anyhow::Result<String> {
-    let (tag, _) = packed_tag(atlas, level)?;
-    page(viewer, &tag, level)
+    let (wasm, made) = beside(viewer, level, || packed_tag(atlas, level));
+    let (tag, _) = made?;
+    page(viewer, &tag, &wasm)
 }
 
-/// The page with `tag` (the data script elements) in the data's place.
-fn page(viewer: &Viewer, tag: &str, level: Level) -> anyhow::Result<String> {
+/// The page with `tag` (the data script elements) in the data's place and `wasm` (the engine,
+/// gzip'd) in the engine's.
+fn page(viewer: &Viewer, tag: &str, wasm: &[u8]) -> anyhow::Result<String> {
     let mut src = viewer
         .template
         .strip_prefix("<meta charset=\"utf-8\">\n")
@@ -249,7 +314,7 @@ fn page(viewer: &Viewer, tag: &str, level: Level) -> anyhow::Result<String> {
         r#"<script id="atlas-wasm" type="application/octet-stream"></script>"#,
         &format!(
             r#"<script id="atlas-wasm" type="application/octet-stream" data-encoding="gzip+base64">{}</script>"#,
-            BASE64.encode(gzip(&viewer.wasm, level))
+            BASE64.encode(wasm)
         ),
         "atlas-wasm",
     )?;

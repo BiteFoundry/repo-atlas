@@ -251,3 +251,77 @@ fn steps_and_paths_follow_the_shortest_paths() {
         }
     }
 }
+
+/// `statsOf` gives each command the numbers `stats` gives it, whatever else is asked with it:
+/// one command, a reversed list, and a list longer than one 64-command batch with repeats.
+#[test]
+fn stats_of_any_commands_match_stats() {
+    for text in [STRATA, SYNTH] {
+        let mut s = Session::new(text).unwrap();
+        let last = s.len() - 1;
+        for key in [
+            "s:0".to_string(),
+            format!("s:{last}"),
+            format!("d:0:{last}"),
+        ] {
+            let all = parse(&s.stats(&key).unwrap());
+            let n = all.as_array().unwrap().len();
+            let mut lists: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+            lists.push((0..n).rev().collect());
+            lists.push((0..65 + 3 * n).map(|k| (k * 5 + 3) % n).collect());
+            assert!(
+                lists.last().unwrap().len() > 64,
+                "{key}: fewer than 65 places"
+            );
+            for at in lists {
+                let got = parse(
+                    &s.stats_of(&key, &serde_json::json!(at).to_string())
+                        .unwrap(),
+                );
+                let want: Vec<Value> = at.iter().map(|&i| all[i].clone()).collect();
+                assert_eq!(got, Value::Array(want), "{key} {at:?}");
+            }
+            assert!(s.stats_of(&key, &format!("[{n}]")).is_err());
+            assert!(s.stats_of(&key, "not json").is_err());
+        }
+    }
+}
+
+/// `summary`: functions reached per crate in the order first reached, and the indirect edges
+/// leaving them, as the engine's shortest paths give them (functions found by id).
+#[test]
+fn summary_counts_the_reached_functions_by_crate() {
+    for text in [STRATA, SYNTH] {
+        let atlas = Atlas::from_json(text).unwrap();
+        let engine = atlas_engine::Engine::new(&atlas).unwrap();
+        let n = engine.history().len();
+        let mut s = Session::new(text).unwrap();
+        for (key, view) in [
+            ("s:0".to_string(), engine.view(0)),
+            (format!("s:{}", n - 1), engine.view(n - 1)),
+            (format!("d:0:{}", n - 1), engine.merged(0, n - 1).view),
+        ] {
+            let g = &view.graph;
+            for c in &view.snapshot.commands {
+                let mut crates: Vec<(String, u32)> = Vec::new();
+                let mut bounds = 0;
+                for &m in view.shortest(&c.id).unwrap().order() {
+                    if let Some(f) = view.snapshot.functions.get(g.id(m)) {
+                        match crates.iter_mut().find(|(k, _)| *k == f.krate) {
+                            Some((_, k)) => *k += 1,
+                            None => crates.push((f.krate.clone(), 1)),
+                        }
+                    }
+                    bounds += g.out(m).filter(|(_, e)| e.kind.is_indirect()).count();
+                }
+                let got = parse(&s.summary(&key, &c.id).unwrap());
+                assert_eq!(
+                    got,
+                    serde_json::json!({"crates": crates, "bounds": bounds}),
+                    "{key} {}",
+                    c.id
+                );
+            }
+        }
+    }
+}

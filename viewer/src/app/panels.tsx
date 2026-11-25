@@ -1,12 +1,13 @@
 // The panels drawn with Solid. Each panel is one reactive view: it is drawn again whenever a signal
 // it reads changes, so it always shows the state the actions left (as the hand-built HTML did).
-import { For, type JSX } from 'solid-js';
+import { For, createMemo, type JSX } from 'solid-js';
 import {
   ENG, ctx, snap, diff, cur, inspected, filter, results, setResultsOpen, diffOn, hb, hh,
-  kinship, callersOf, pathTo, impactOf, type Cmd, type EdgeV, type Fn,
+  kinship, callersOf, pathTo, impactOf, type Cmd, type EdgeV, type Fn, type Snap,
 } from './store';
 import { DLABEL, KIND_LABEL, RULE_LABEL, VERDICT, dlabel, hl, reasonText, ruleDetail } from './text';
 import { CodeBlock, CrateChip, EkTag } from './bits';
+import { progressive } from './later';
 import { selectCmd, reveal, inspectLink, revealFromSearch, chooseCommit, revealImpact, copyCommand, focusIfGraph } from './actions';
 
 function ImpactBadge(p: { c: Cmd }): JSX.Element {
@@ -14,17 +15,33 @@ function ImpactBadge(p: { c: Cmd }): JSX.Element {
   return x ? <span class={'ib k-' + x.kind}>{x.kind === 'new' ? '새 커맨드' : '영향 ' + x.d + '촌 · ' + KIND_LABEL[x.kind]}</span> : null;
 }
 
+/** Commands the list draws at once (more than a tall window shows), and then after each frame
+ * (the engine counts them 64 at a time). */
+const CATALOG_FIRST = 32, CATALOG_STEP = 64;
+
+/** The command list's groups, in order, with the commands `filter` keeps. */
+function catalogGroups(S: Snap, filter: string): [string, Cmd[]][] {
+  const f = filter.trim().toLowerCase(), groups = new Map<string, Cmd[]>();
+  for (const c of S.CMDS) {
+    if (f && !(c.verb + ' ' + c.label + ' ' + c.desc).toLowerCase().includes(f)) continue;
+    let g = groups.get(c.g); if (!g) groups.set(c.g, g = []); g.push(c);
+  }
+  return [...groups];
+}
+/** The commands the unfiltered list draws at once. */
+export const catalogTop = (S: Snap): string[] => catalogGroups(S, '').flatMap(([, cs]) => cs).slice(0, CATALOG_FIRST).map(c => c.id);
+
 export function Catalog(): JSX.Element {
   return <>{(() => {
-    const f = filter().trim().toLowerCase(), groups = new Map<string, Cmd[]>();
-    for (const c of snap().CMDS) {
-      if (f && !(c.verb + ' ' + c.label + ' ' + c.desc).toLowerCase().includes(f)) continue;
-      let g = groups.get(c.g); if (!g) groups.set(c.g, g = []); g.push(c);
-    }
-    if (!groups.size) return <p class="empty">맞는 커맨드가 없습니다.</p>;
-    return <For each={[...groups]}>{([g, cs]) => <div class="grp"><div class="label"><span>{g}</span><span>{cs.length}</span></div>
-      <For each={cs}>{c => {
-        const s = ENG.stats(snap()).get(c.id) as { n: number; far: number };
+    const S = snap(), list = catalogGroups(S, filter());
+    if (!list.length) return <p class="empty">맞는 커맨드가 없습니다.</p>;
+    // in the order drawn; a long list draws its top first
+    const order = list.flatMap(([, cs]) => cs), place = new Map(order.map((c, i) => [c, i]));
+    const shown = progressive(order.length, CATALOG_FIRST, CATALOG_STEP), drawn = (c: Cmd) => (place.get(c) as number) < shown();
+    const stats = createMemo(() => ENG.cmdStats(S, order.slice(0, shown()).map(c => c.id)));
+    return <For each={list.filter(([, cs]) => drawn(cs[0]))}>{([g, cs]) => <div class="grp"><div class="label"><span>{g}</span><span>{cs.length}</span></div>
+      <For each={cs.filter(drawn)}>{c => {
+        const s = stats().get(c.id) as { n: number; far: number };
         return <button class="cmd" data-cmd={c.id} aria-current={c.id === cur() ? 'true' : 'false'} onClick={() => selectCmd(c.id)}><span class={'verb ' + c.verb}>{c.verb}</span><span class="p">{c.label}</span><span class="m">{c.desc} · 함수 {s.n}개 · 최대 {s.far}촌</span><ImpactBadge c={c} /></button>;
       }}</For></div>}</For>;
   })()}</>;
@@ -33,7 +50,7 @@ export function Catalog(): JSX.Element {
 export function Head(): JSX.Element {
   return <>{(() => {
     const S = snap(), c = S.CMD[cur()], sm = ENG.summary(S, c.id), byCrate: Record<string, number> = Object.fromEntries(sm.crates), bounds = sm.bounds;
-    const reached = ENG.stats(S).get(c.id) as { n: number };
+    const reached = ENG.cmdStats(S, [c.id]).get(c.id) as { n: number };
     const x = impactOf(c.id);
     return <>
       <div class="ctitle"><span class={'verb ' + c.verb}>{c.verb}</span><h1>{c.label}</h1></div>
@@ -139,6 +156,9 @@ function nextestCmd(): string {
   return "cargo nextest run -E '" + parts.join(' |\n  ') + "'";
 }
 
+/** Impact rows and test rows the comparison view draws at once, and then after each frame. */
+const IMPACT_STEP = { rows: [12, 100], tests: [100, 400] };
+
 export function ImpactView(): JSX.Element {
   return <>{(() => {
     const D = diff();
@@ -149,6 +169,7 @@ export function ImpactView(): JSX.Element {
     const fnN = D.n.add + D.n.mod + D.n.del;
     const vd = VERDICT[D.verdict], hit = D.rules.filter(r => r.hit && r.level !== 'info');
     const ch = Object.keys(D.st) as string[];
+    const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1]);
     return <>
       <div class="ihead"><span class="label">{one ? '커밋 1개' : '커밋 ' + (D.hi - D.bi) + '개'}</span><h2>{one ? hc.title : bc.sha + ' 이후 ' + (D.hi - D.bi) + '개 커밋'}</h2>
         <span class="range">{bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + ' 머지 · 파일 ' + D.files.length + '개'}</span></div>
@@ -156,7 +177,7 @@ export function ImpactView(): JSX.Element {
         <div class="vstats"><span>바뀐 함수 <b>{fnN}</b>개 (추가 {D.n.add}, 수정 {D.n.mod}, 삭제 {D.n.del})</span><span>호출 관계 <b>+{D.eAdd} −{D.eDel}</b></span><span>영향받는 커맨드 <b>{D.impact.length}</b> / {S.CMDS.length}</span><span>실행할 테스트 <b>{D.verdict === 'full' ? total : D.tests.length}</b> / {total}{D.verdict === 'widen' && D.hubCrates.length ? ' + crate 범위' : ''}</span></div></div>
       <section class="isec"><span class="label">영향받는 외부 커맨드 {D.impact.length}</span>
         {D.impact.length ? null : <p class="iempty">바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.{D.verdict === 'full' ? ' 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.' : ''}</p>}
-        {D.impact.map(x => {
+        <For each={D.impact.slice(0, shownI())}>{x => {
           const why = x.kind === 'new' ? '이 비교에서 새로 등록된 커맨드입니다. 등록 위치 ' + x.c.reg :
             x.kind === 'data' ? F[x.via].name + '까지는 호출로 닿고, 거기서부터는 ' + (x.group ? x.group.label : '') + '으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다.' :
             '바뀐 함수 ' + F[x.via].name + (x.kind === 'ind' ? '까지 채널이나 네트워크를 건너 닿습니다.' : '까지 호출로 바로 닿습니다.');
@@ -166,20 +187,26 @@ export function ImpactView(): JSX.Element {
                 const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
                 return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind ? e.via : '→'}</span> : null}<button data-ireveal={x.c.id + '|' + id} class={i === x.ids.length - 1 ? 'hitfn' : undefined} onClick={() => revealImpact(x.c.id, id)}>{F[id].name}</button></>;
               })}</div><span class="ifoot">{why}</span></div></div>;
-        })}
+        }}</For>
       </section>
-      <section class="isec"><span class="label">다시 돌릴 테스트 {D.verdict === 'full' ? '(전체 실행. 아래는 그래프로 고른 결과로, 참고용)' : D.tests.length + '개'}</span>
-        {D.tests.length ? <div class="twrap"><table class="ttable"><thead><tr><th>테스트</th><th>종류</th><th>고른 이유</th></tr></thead><tbody>
-          {D.tests.map(t => <tr><td class="n">{t.name}</td><td class="k">{t.kind}</td><td class={'r' + (t.reason.kind === 'data' ? ' data' : '')}>{reasonText(t.reason)}</td></tr>)}</tbody></table></div>
-          : <p class="iempty">바뀐 함수에 닿는 테스트가 없습니다.</p>}
-        {D.verdict === 'full' ? <p class="ifoot">PR 단계에서는 테스트 {total}개를 모두 돌립니다.</p>
-          : D.skipped.length ? <details class="unreach"><summary>이번에 건너뛰는 테스트 {D.skipped.length}개</summary><p class="mono">{D.skipped.map(t => t.name).join(', ')}</p></details> : null}
-        <div class="cmdline"><pre id="ncmd">{nextestCmd()}</pre><button id="ncopy" onClick={ev => copyCommand(ev.currentTarget)}>복사</button></div>
-      </section>
-      <section class="isec"><span class="label">판정 규칙</span><ul class="rules">{D.rules.map(r => <li class={r.hit ? 'hit ' + r.level : ''}><span class="st">{r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음'}</span><b>{RULE_LABEL[r.id]}</b><span class="dt">{ruleDetail(r)}</span></li>)}</ul></section>
-      <section class="isec"><span class="label">바뀐 파일과 함수</span><div class="flist">{D.files.map(f => <span class="f"><span class="p">{f.path}</span><span class="pa">+{f.add}</span><span class="pd">−{f.del}</span>{one ? null : <span class="mono hnote">{f.sha}</span>}</span>)}</div>
-        {ch.length ? <div class="fnchips">{ch.map(id => <button data-inspect={id} onClick={() => inspectLink(id)}><span class={'dchip d-' + D.st[id]}>{DLABEL[D.st[id]]}</span>{F[id].name}</button>)}</div> : <p class="iempty">바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.</p>}</section>
-      <p class="ifoot">머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.</p>
+      {shownI() < D.impact.length ? null : (() => {
+        // below the impact list: drawn when the list is whole
+        const shownT = progressive(D.tests.length, IMPACT_STEP.tests[0], IMPACT_STEP.tests[1]);
+        return <>
+        <section class="isec"><span class="label">다시 돌릴 테스트 {D.verdict === 'full' ? '(전체 실행. 아래는 그래프로 고른 결과로, 참고용)' : D.tests.length + '개'}</span>
+          {D.tests.length ? <div class="twrap"><table class="ttable"><thead><tr><th>테스트</th><th>종류</th><th>고른 이유</th></tr></thead><tbody>
+            <For each={D.tests.slice(0, shownT())}>{t => <tr><td class="n">{t.name}</td><td class="k">{t.kind}</td><td class={'r' + (t.reason.kind === 'data' ? ' data' : '')}>{reasonText(t.reason)}</td></tr>}</For></tbody></table></div>
+            : <p class="iempty">바뀐 함수에 닿는 테스트가 없습니다.</p>}
+          {D.verdict === 'full' ? <p class="ifoot">PR 단계에서는 테스트 {total}개를 모두 돌립니다.</p>
+            : D.skipped.length ? <details class="unreach"><summary>이번에 건너뛰는 테스트 {D.skipped.length}개</summary><p class="mono">{D.skipped.map(t => t.name).join(', ')}</p></details> : null}
+          <div class="cmdline"><pre id="ncmd">{nextestCmd()}</pre><button id="ncopy" onClick={ev => copyCommand(ev.currentTarget)}>복사</button></div>
+        </section>
+        <section class="isec"><span class="label">판정 규칙</span><ul class="rules">{D.rules.map(r => <li class={r.hit ? 'hit ' + r.level : ''}><span class="st">{r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음'}</span><b>{RULE_LABEL[r.id]}</b><span class="dt">{ruleDetail(r)}</span></li>)}</ul></section>
+        <section class="isec"><span class="label">바뀐 파일과 함수</span><div class="flist">{D.files.map(f => <span class="f"><span class="p">{f.path}</span><span class="pa">+{f.add}</span><span class="pd">−{f.del}</span>{one ? null : <span class="mono hnote">{f.sha}</span>}</span>)}</div>
+          {ch.length ? <div class="fnchips">{ch.map(id => <button data-inspect={id} onClick={() => inspectLink(id)}><span class={'dchip d-' + D.st[id]}>{DLABEL[D.st[id]]}</span>{F[id].name}</button>)}</div> : <p class="iempty">바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.</p>}</section>
+        <p class="ifoot">머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.</p>
+        </>;
+      })()}
     </>;
   })()}</>;
 }

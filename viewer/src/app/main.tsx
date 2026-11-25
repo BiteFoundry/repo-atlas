@@ -5,11 +5,11 @@
 // engine from dist/.
 import { createEffect, createRoot, For } from 'solid-js';
 import { render } from 'solid-js/web';
-import type { Source } from '../engine';
+import type { Helper, Snap, Source } from '../engine';
 import {
   ENG, ctx, setCtx, diff, diffOn, setDiffOn, hb, setHb, hh, setHh, setFilter, resultsOpen, setResultsOpen, setGEmph, view, snap,
 } from './store';
-import { Catalog, Head, ImpactView, Inspector, Results, Timeline } from './panels';
+import { Catalog, Head, ImpactView, Inspector, Results, Timeline, catalogTop } from './panels';
 import { esc } from './text';
 import { bindTree } from './tree';
 import { bindGraph, applyHighlight, clearCachedLayouts, fit, focusSel, renderGraph, zoomCenter } from './graph';
@@ -19,21 +19,12 @@ import {
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string): T => document.querySelector(s) as T;
 
-function base64Bytes(raw: string): Uint8Array {
-  const s = atob(raw), b = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
-  return b;
-}
-async function gunzipBase64(raw: string): Promise<Response> {
-  if (typeof DecompressionStream === 'undefined') throw new Error('이 브라우저는 압축 해제(DecompressionStream)를 지원하지 않습니다. 최신 Chrome, Edge, Firefox, Safari로 여세요.');
-  return new Response(new Blob([base64Bytes(raw) as BlobPart]).stream().pipeThrough(new DecompressionStream('gzip')));
-}
-// The WebAssembly engine: packed into the atlas-wasm element, or read from dist/ when served over http.
+// The WebAssembly engine: packed into the atlas-wasm element (engine.ts starts reading it before
+// the data is read), or read from dist/ when served over http.
 async function loadEngine(): Promise<void> {
-  const el = document.getElementById('atlas-wasm');
+  if (ENG.packedEngine) return ENG.packedEngine;
   let bytes: ArrayBuffer;
-  if (el && el.dataset.encoding === 'gzip+base64') bytes = await (await gunzipBase64((el.textContent || '').trim())).arrayBuffer();
-  else if (/^https?:$/.test(location.protocol)) { const r = await fetch('dist/atlas.wasm'); if (!r.ok) throw new Error('dist/atlas.wasm을 읽지 못했습니다 (HTTP ' + r.status + '). scripts/build-viewer.sh로 만드세요.'); bytes = await r.arrayBuffer(); }
+  if (/^https?:$/.test(location.protocol)) { const r = await fetch('dist/atlas.wasm'); if (!r.ok) throw new Error('dist/atlas.wasm을 읽지 못했습니다 (HTTP ' + r.status + '). scripts/build-viewer.sh로 만드세요.'); bytes = await r.arrayBuffer(); }
   else throw new Error('이 파일에는 계산 엔진이 없습니다. viewer/template.html은 그대로 열지 말고 repo-atlas pack으로 만드세요.');
   await ENG.init(bytes);
 }
@@ -42,9 +33,10 @@ async function loadAtlasData(): Promise<Source> {
   if (el && el.dataset.encoding === 'packed+gzip+base64') {
     const code = document.getElementById('atlas-code');
     if (!code) throw new Error('이 파일에는 코드 본문(atlas-code)이 없습니다. repo-atlas pack으로 다시 만드세요.');
-    const packed = new Uint8Array(await (await gunzipBase64(raw)).arrayBuffer());
+    // the engine unpacks the structure itself (DecompressionStream is slow in WebKit)
+    const packed = ENG.base64Bytes(raw);
     let parts: string[] | null = null;
-    return { packed, code: k => base64Bytes((parts || (parts = (code.textContent || '').trim().split('.')))[k]) };
+    return { packed, gzip: true, code: k => ENG.base64Bytes((parts || (parts = (code.textContent || '').trim().split('.')))[k]) };
   }
   if (raw && raw !== '__ATLAS_DATA__') return { json: raw };
   if (/^https?:$/.test(location.protocol)) {
@@ -62,7 +54,10 @@ function showLoadError(err: unknown): void {
   console.error(err);
 }
 
-function startApp(src: Source): void {
+async function startApp(src: Source, help: Helper | null): Promise<void> {
+  // the helper reads the data beside this page's engine, in case the first screen is a comparison
+  if (help) await help.started(100);
+  if (help && !help.read(src)) help = null;
   const atlas = ENG.load(src), DATA = atlas.DATA, COMMITS = atlas.commits;
   setCtx({
     DATA, atlas, CR: atlas.crateName, CRI: Object.fromEntries(DATA.crates.map((c, i) => [c.id, (i % 7) + 1])),
@@ -80,7 +75,16 @@ function startApp(src: Source): void {
     if (h >= 0 && b >= 0 && b < h) { setHb(b); setHh(h); setDiffOn(true); }
     else if (h >= 0 && P.get('b') === null) { setHh(h); setDiffOn(false); }
   }
-  loadFirst();
+  // the command and function shown first
+  const UI0 = DATA.ui || {}, START = UI0.start || {}, pc = P && P.get('c'), pf = P && P.get('f');
+  const firstPick = (S: Snap): [string, string] => {
+    const C0 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
+    const F0 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : S.CMD[C0].root;
+    return [C0, F0];
+  };
+  // what the first screen asks of the engine, asked while the helper makes the comparison
+  const warm = (S: Snap) => { const [C0, F0] = firstPick(S); ENG.cmdStats(S, catalogTop(S)); ENG.summary(S, C0); ENG.shortest(S, C0).has(F0); };
+  await loadFirst(help, warm);
 
   createRoot(() => {
     render(Catalog, $('#catalog')); render(Head, $('#chead')); render(Inspector, $('#insp'));
@@ -94,8 +98,12 @@ function startApp(src: Source): void {
       head.innerHTML = C.map((_, i) => i ? opt(i, i === Hd) : '').join('');
       base.disabled = head.disabled = !on;
       btn.setAttribute('aria-pressed', String(on)); btn.textContent = on ? '비교 켜짐' : '비교 꺼짐';
-      const tl = $('#timeline'), pressed = tl.querySelector<HTMLElement>('[aria-pressed="true"]');
-      if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
+      // the commit shown to the middle of the history, before the frame is drawn (reading the sizes
+      // here would lay out the page in the middle of the first drawing)
+      requestAnimationFrame(() => {
+        const tl = $('#timeline'), pressed = tl.querySelector<HTMLElement>('[aria-pressed="true"]');
+        if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
+      });
     });
     createEffect(() => { $('#dlegend').hidden = !diff(); });
     createEffect(() => { $('#results').hidden = !resultsOpen(); });
@@ -123,7 +131,7 @@ function startApp(src: Source): void {
   window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(() => { if (view() === 'graph') fit(); }, 150); });
 
   // header from data
-  const V0 = P ? P.get('v') || '' : H0, UI0 = DATA.ui || {}, HAS_HIST = COMMITS.length > 1;
+  const V0 = P ? P.get('v') || '' : H0, HAS_HIST = COMMITS.length > 1;
   document.title = 'Repo Atlas · ' + DATA.repo.name;
   $('#reponame').textContent = DATA.repo.name;
   if (DATA.repo.badge) { $('#badge').textContent = DATA.repo.badge; $('#badge').hidden = false; }
@@ -131,14 +139,15 @@ function startApp(src: Source): void {
   if (UI0.catalogNote) { $('#catnote').textContent = UI0.catalogNote; $('#catnote').hidden = false; }
   $('#hist').hidden = !HAS_HIST; $('#vt-impact').hidden = !HAS_HIST;
 
-  const S = snap(), START = UI0.start || {}, pc = P && P.get('c'), pf = P && P.get('f');
-  const C0 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
-  const F0 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : S.CMD[C0].root;
+  const [C0, F0] = firstPick(snap());
   selectCmd(C0, true);
   reveal(C0, F0, false);
   setView(V0 === 'tree' ? 'tree' : V0 === 'graph' || V0 === 'graph-all' || !HAS_HIST ? 'graph' : 'impact', V0 === 'graph-all' ? 'all' : 'cmd');
   (window as unknown as { atlas: object }).atlas = { DATA, computeDiff: (bi: number, hi: number) => atlas.diff(bi, hi), get D() { return diff(); } };
-  (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(() => { clearCachedLayouts(); if (view() === 'graph') renderGraph(false); });
+  // asked in the first frame: reading document.fonts.ready lays out the page
+  requestAnimationFrame(() => (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(() => { clearCachedLayouts(); if (view() === 'graph') renderGraph(false); }));
 }
 
-Promise.all([loadAtlasData(), loadEngine()]).then(([data]) => startApp(data)).catch(showLoadError);
+// a second engine in a worker (engine.ts, pageHelper), started before the data is read
+const HELP = ENG.pageHelper;
+Promise.all([loadAtlasData(), loadEngine()]).then(([data]) => startApp(data, HELP)).catch(err => { if (HELP) HELP.close(); showLoadError(err); });

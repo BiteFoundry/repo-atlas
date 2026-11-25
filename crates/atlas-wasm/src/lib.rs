@@ -19,11 +19,11 @@
 
 use atlas_engine::{Engine, Merged, View};
 use atlas_model::Atlas;
-use atlas_model::fx::FxIndexMap;
+use atlas_model::fx::{FxHashMap, FxIndexMap};
 use atlas_model::packed::{self, Code};
 use atlas_model::schema::{Command, Edge, Function};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::cell::OnceCell;
 use std::io::Read;
 use wasm_bindgen::prelude::*;
 
@@ -52,9 +52,10 @@ const KEEP: usize = 4;
 enum Bodies {
     /// in the records (read from JSON)
     Inline,
-    /// packed: each function's number in record order, and the code chunks handed over so far
+    /// packed: each function's number in record order (made when a body is first asked for),
+    /// and the code chunks handed over so far
     Packed {
-        order: HashMap<usize, u32>,
+        order: OnceCell<FxHashMap<usize, u32>>,
         code: Code,
     },
 }
@@ -79,26 +80,42 @@ impl Session {
         Self::with(
             atlas,
             Bodies::Packed {
-                order: HashMap::new(),
+                order: OnceCell::new(),
                 code: Code::new(&lens),
             },
         )
     }
 
-    fn with(atlas: Atlas, mut bodies: Bodies) -> Result<Self, String> {
+    /// `from_packed` for the structure gzip'd, as `repo-atlas pack` puts it in the page.
+    pub fn from_packed_gz(gz: &[u8]) -> Result<Self, String> {
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(gz)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("packed data: {e}"))?;
+        Self::from_packed(&bytes)
+    }
+
+    fn with(atlas: Atlas, bodies: Bodies) -> Result<Self, String> {
         let atlas: &'static Atlas = Box::leak(Box::new(atlas));
         let engine = Engine::new(atlas).map_err(|e| format!("policy.fullRunPaths: {e}"))?;
-        if let Bodies::Packed { order, .. } = &mut bodies {
-            *order = packed::functions_in_order(atlas)
-                .enumerate()
-                .map(|(i, f)| (addr(f), i as u32))
-                .collect();
-        }
         Ok(Self {
             engine,
             atlas,
             bodies,
             views: Vec::new(),
+        })
+    }
+
+    /// Each function record's number in record order (packed::functions_in_order).
+    fn order<'a>(
+        atlas: &Atlas,
+        order: &'a OnceCell<FxHashMap<usize, u32>>,
+    ) -> &'a FxHashMap<usize, u32> {
+        order.get_or_init(|| {
+            packed::functions_in_order(atlas)
+                .enumerate()
+                .map(|(i, f)| (addr(f), i as u32))
+                .collect()
         })
     }
 
@@ -109,6 +126,7 @@ impl Session {
         let Bodies::Packed { order, code } = &self.bodies else {
             return Ok("[]".into());
         };
+        let order = Self::order(self.atlas, order);
         let merged = self.merged();
         let view = self.cur().view();
         let mut need: Vec<usize> = view
@@ -165,7 +183,9 @@ impl Session {
     fn code<'a>(&'a self, f: &'a Function) -> Option<&'a str> {
         match &self.bodies {
             Bodies::Inline => Some(&f.code),
-            Bodies::Packed { order, code } => code.get(*order.get(&addr(f))? as usize),
+            Bodies::Packed { order, code } => {
+                code.get(*Self::order(self.atlas, order).get(&addr(f))? as usize)
+            }
         }
     }
 
@@ -379,6 +399,25 @@ impl Session {
         Ok(json!(self.cur().view().reach_counts()).to_string())
     }
 
+    /// `stats` for the commands at `positions` (a JSON array of places in the view's command list),
+    /// in that order. Each command's numbers are the same whichever others are asked with it.
+    pub fn stats_of(&mut self, key: &str, positions: &str) -> Result<String, String> {
+        self.current(key)?;
+        let at: Vec<usize> = serde_json::from_str(positions).map_err(|e| e.to_string())?;
+        let view = self.cur().view();
+        let commands = &view.snapshot.commands;
+        let starts = at
+            .iter()
+            .map(|&i| {
+                commands
+                    .get(i)
+                    .map(|c| view.graph.node(&c.root))
+                    .ok_or_else(|| format!("command {i} of {}", commands.len()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!(view.graph.reach_counts(&starts)).to_string())
+    }
+
     /// How a command reaches `id`: `[d, ind, prev, n]` (`n` places the edge in `prev`'s list),
     /// or null when it does not.
     pub fn step(&mut self, key: &str, command: &str, id: &str) -> Result<String, String> {
@@ -423,7 +462,8 @@ impl Session {
         let mut bounds = 0;
         if let Some(r) = view.shortest(command) {
             for &n in r.order() {
-                if let Some(f) = view.snapshot.functions.get(g.id(n)) {
+                // a function's node number is its place in the snapshot (see Graph)
+                if let Some((_, f)) = view.snapshot.functions.get_index(n as usize) {
                     *crates.entry(f.krate.as_str()).or_default() += 1;
                 }
                 bounds += g.out(n).filter(|(_, e)| e.kind.is_indirect()).count();
@@ -671,6 +711,13 @@ impl JsSession {
             .map_err(|e| JsError::new(&e))
     }
 
+    #[wasm_bindgen(js_name = fromPackedGz)]
+    pub fn from_packed_gz(gz: &[u8]) -> Result<JsSession, JsError> {
+        Session::from_packed_gz(gz)
+            .map(JsSession)
+            .map_err(|e| JsError::new(&e))
+    }
+
     #[wasm_bindgen(js_name = missingCode)]
     pub fn missing_code(&mut self, key: &str, id: &str) -> Result<String, JsError> {
         self.0.missing_code(key, id).map_err(|e| JsError::new(&e))
@@ -716,6 +763,13 @@ impl JsSession {
 
     pub fn stats(&mut self, key: &str) -> Result<String, JsError> {
         self.0.stats(key).map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen(js_name = statsOf)]
+    pub fn stats_of(&mut self, key: &str, positions: &str) -> Result<String, JsError> {
+        self.0
+            .stats_of(key, positions)
+            .map_err(|e| JsError::new(&e))
     }
 
     pub fn step(&mut self, key: &str, command: &str, id: &str) -> Result<String, JsError> {

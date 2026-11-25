@@ -190,6 +190,51 @@ impl<'a> Writer<'a> {
 
 /// The structure and the code bodies.
 pub fn encode(atlas: &Atlas) -> (Vec<u8>, Vec<u8>) {
+    (structure(atlas), code(atlas))
+}
+
+/// The structure: the first part of [`encode`].
+pub fn structure(atlas: &Atlas) -> Vec<u8> {
+    structure_with(atlas, || rest(atlas))
+}
+
+/// The code bodies one after another in record order: the second part of [`encode`].
+pub fn code(atlas: &Atlas) -> Vec<u8> {
+    let mut code = Vec::new();
+    for f in functions_in_order(atlas) {
+        code.extend_from_slice(f.code.as_bytes());
+    }
+    code
+}
+
+/// The JSON part of the structure: the atlas without the lists the columns hold. Made apart so
+/// that a caller can make it beside the columns ([`structure_with`]).
+pub fn rest(atlas: &Atlas) -> Vec<u8> {
+    // the atlas with those lists emptied (their presence is in the columns)
+    let mut rest = atlas.clone();
+    rest.base.functions.clear();
+    rest.base.edges.clear();
+    rest.base.commands.clear();
+    for c in rest.commits.iter_mut().flatten() {
+        if let Some(d) = &mut c.delta {
+            if let Some(fx) = &mut d.functions {
+                fx.added = None;
+                fx.modified = None;
+            }
+            if let Some(ex) = &mut d.edges {
+                ex.added = None;
+            }
+            if let Some(cx) = &mut d.commands {
+                cx.added = None;
+            }
+        }
+    }
+    serde_json::to_vec(&rest).expect("an atlas serializes")
+}
+
+/// The structure, with its JSON part ([`rest`] of the same atlas) given by `json`, which is
+/// called once the columns are made: a caller can make that part on another thread meanwhile.
+pub fn structure_with(atlas: &Atlas, json: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
     let mut w = Writer {
         out: Vec::new(),
         strings: FxIndexMap::default(),
@@ -214,27 +259,7 @@ pub fn encode(atlas: &Atlas) -> (Vec<u8>, Vec<u8>) {
         );
     }
     let columns = std::mem::take(&mut w.out);
-
-    // the rest as JSON: the atlas with those lists emptied (their presence is in the columns)
-    let mut rest = atlas.clone();
-    rest.base.functions.clear();
-    rest.base.edges.clear();
-    rest.base.commands.clear();
-    for c in rest.commits.iter_mut().flatten() {
-        if let Some(d) = &mut c.delta {
-            if let Some(fx) = &mut d.functions {
-                fx.added = None;
-                fx.modified = None;
-            }
-            if let Some(ex) = &mut d.edges {
-                ex.added = None;
-            }
-            if let Some(cx) = &mut d.commands {
-                cx.added = None;
-            }
-        }
-    }
-    let json = serde_json::to_vec(&rest).expect("an atlas serializes");
+    let json = json();
 
     let mut out = MAGIC.to_vec();
     let strings: Vec<&str> = w.strings.keys().copied().collect();
@@ -248,12 +273,7 @@ pub fn encode(atlas: &Atlas) -> (Vec<u8>, Vec<u8>) {
     w.out.extend_from_slice(&json);
     out.extend_from_slice(&w.out);
     out.extend_from_slice(&columns);
-
-    let mut code = Vec::new();
-    for f in functions_in_order(atlas) {
-        code.extend_from_slice(f.code.as_bytes());
-    }
-    (out, code)
+    out
 }
 
 struct Reader<'b> {

@@ -1196,6 +1196,38 @@
     })()];
   }
 
+  // src/app/later.ts
+  function afterPaint(f) {
+    let done = false, t = 0;
+    const run = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      clearTimeout(fallback);
+      f();
+    };
+    const fallback = setTimeout(run, 1e3);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      t = setTimeout(run, 0);
+    }));
+    return () => {
+      done = true;
+      clearTimeout(t);
+      clearTimeout(fallback);
+    };
+  }
+  function progressive(total, first, step) {
+    if (total <= first) return () => total;
+    const [n, setN] = createSignal(first);
+    let stop = afterPaint(function more() {
+      const next = Math.min(total, n() + step);
+      setN(next);
+      if (next < total) stop = afterPaint(more);
+    });
+    onCleanup(() => stop());
+    return n;
+  }
+
   // src/app/tree.ts
   var expandDepth = 3;
   var firstSeen = /* @__PURE__ */ new Map();
@@ -1772,8 +1804,19 @@
     else inspect(target);
     if (view() === "graph") renderGraph(false);
   }
-  function loadFirst() {
-    const { d, s } = loadSnapshot();
+  async function loadFirst(help, warm) {
+    const { atlas } = ctx();
+    let d = null, s;
+    if (diffOn()) {
+      const made = help ? help.diff(hb(), hh()).catch(() => void 0) : void 0;
+      s = atlas.merged(hb(), hh());
+      warm(s);
+      d = atlas.diff(hb(), hh(), { json: await made, U: s });
+    } else {
+      s = atlas.snapshot(hh());
+      warm(s);
+    }
+    if (help) help.close();
     batch(() => {
       setSnap(s);
       setDiff(d);
@@ -1879,12 +1922,12 @@
   var _tmpl$39 = /* @__PURE__ */ template(`<div class=ihead><span class=label></span><h2></h2><span class=range>`);
   var _tmpl$40 = /* @__PURE__ */ template(`<div><span class=label>PR 단계 테스트 판정</span><h3></h3><p></p><div class=vstats><span>바뀐 함수 <b></b>개 (추가 <!>, 수정 <!>, 삭제 <!>)</span><span>호출 관계 <b>+<!> −</b></span><span>영향받는 커맨드 <b></b> / </span><span>실행할 테스트 <b></b> / `);
   var _tmpl$41 = /* @__PURE__ */ template(`<section class=isec><span class=label>영향받는 외부 커맨드 `);
-  var _tmpl$422 = /* @__PURE__ */ template(`<section class=isec><span class=label>다시 돌릴 테스트 </span><div class=cmdline><pre id=ncmd></pre><button id=ncopy>복사`);
-  var _tmpl$43 = /* @__PURE__ */ template(`<section class=isec><span class=label>판정 규칙</span><ul class=rules>`);
-  var _tmpl$44 = /* @__PURE__ */ template(`<section class=isec><span class=label>바뀐 파일과 함수</span><div class=flist>`);
-  var _tmpl$45 = /* @__PURE__ */ template(`<p class=ifoot>머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.`);
-  var _tmpl$46 = /* @__PURE__ */ template(`<p class=iempty>바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.`);
-  var _tmpl$47 = /* @__PURE__ */ template(`<div class=irow><span class=c><span></span><span></span></span><span class=chon><small>촌</small></span><div class=why><span></span><div class=ipath></div><span class=ifoot>`);
+  var _tmpl$422 = /* @__PURE__ */ template(`<p class=iempty>바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.`);
+  var _tmpl$43 = /* @__PURE__ */ template(`<div class=irow><span class=c><span></span><span></span></span><span class=chon><small>촌</small></span><div class=why><span></span><div class=ipath></div><span class=ifoot>`);
+  var _tmpl$44 = /* @__PURE__ */ template(`<section class=isec><span class=label>다시 돌릴 테스트 </span><div class=cmdline><pre id=ncmd></pre><button id=ncopy>복사`);
+  var _tmpl$45 = /* @__PURE__ */ template(`<section class=isec><span class=label>판정 규칙</span><ul class=rules>`);
+  var _tmpl$46 = /* @__PURE__ */ template(`<section class=isec><span class=label>바뀐 파일과 함수</span><div class=flist>`);
+  var _tmpl$47 = /* @__PURE__ */ template(`<p class=ifoot>머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.`);
   var _tmpl$48 = /* @__PURE__ */ template(`<div class=twrap><table class=ttable><thead><tr><th>테스트</th><th>종류</th><th>고른 이유</th></tr></thead><tbody>`);
   var _tmpl$49 = /* @__PURE__ */ template(`<tr><td class=n></td><td class=k></td><td>`);
   var _tmpl$50 = /* @__PURE__ */ template(`<p class=iempty>바뀐 함수에 닿는 테스트가 없습니다.`);
@@ -1907,28 +1950,40 @@
       return _el$;
     })() : null;
   }
+  var CATALOG_FIRST = 32;
+  var CATALOG_STEP = 64;
+  function catalogGroups(S, filter2) {
+    const f = filter2.trim().toLowerCase(), groups = /* @__PURE__ */ new Map();
+    for (const c of S.CMDS) {
+      if (f && !(c.verb + " " + c.label + " " + c.desc).toLowerCase().includes(f)) continue;
+      let g = groups.get(c.g);
+      if (!g) groups.set(c.g, g = []);
+      g.push(c);
+    }
+    return [...groups];
+  }
+  var catalogTop = (S) => catalogGroups(S, "").flatMap(([, cs]) => cs).slice(0, CATALOG_FIRST).map((c) => c.id);
   function Catalog() {
     return memo(() => {
-      const f = filter().trim().toLowerCase(), groups = /* @__PURE__ */ new Map();
-      for (const c of snap().CMDS) {
-        if (f && !(c.verb + " " + c.label + " " + c.desc).toLowerCase().includes(f)) continue;
-        let g = groups.get(c.g);
-        if (!g) groups.set(c.g, g = []);
-        g.push(c);
-      }
-      if (!groups.size) return _tmpl$22();
+      const S = snap(), list = catalogGroups(S, filter());
+      if (!list.length) return _tmpl$22();
+      const order = list.flatMap(([, cs]) => cs), place = new Map(order.map((c, i) => [c, i]));
+      const shown = progressive(order.length, CATALOG_FIRST, CATALOG_STEP), drawn = (c) => place.get(c) < shown();
+      const stats = createMemo(() => ENG.cmdStats(S, order.slice(0, shown()).map((c) => c.id)));
       return createComponent(For, {
         get each() {
-          return [...groups];
+          return list.filter(([, cs]) => drawn(cs[0]));
         },
         children: ([g, cs]) => (() => {
           var _el$3 = _tmpl$32(), _el$4 = _el$3.firstChild, _el$5 = _el$4.firstChild, _el$6 = _el$5.nextSibling;
           insert(_el$5, g);
           insert(_el$6, () => cs.length);
           insert(_el$3, createComponent(For, {
-            each: cs,
+            get each() {
+              return cs.filter(drawn);
+            },
             children: (c) => {
-              const s = ENG.stats(snap()).get(c.id);
+              const s = stats().get(c.id);
               return (() => {
                 var _el$7 = _tmpl$42(), _el$8 = _el$7.firstChild, _el$9 = _el$8.nextSibling, _el$0 = _el$9.nextSibling, _el$1 = _el$0.firstChild, _el$12 = _el$1.nextSibling, _el$10 = _el$12.nextSibling, _el$13 = _el$10.nextSibling, _el$11 = _el$13.nextSibling;
                 _el$7.$$click = () => selectCmd(c.id);
@@ -1963,7 +2018,7 @@
   function Head() {
     return memo(() => {
       const S = snap(), c = S.CMD[cur()], sm = ENG.summary(S, c.id), byCrate = Object.fromEntries(sm.crates), bounds = sm.bounds;
-      const reached = ENG.stats(S).get(c.id);
+      const reached = ENG.cmdStats(S, [c.id]).get(c.id);
       const x = impactOf(c.id);
       return [(() => {
         var _el$14 = _tmpl$52(), _el$15 = _el$14.firstChild, _el$16 = _el$15.nextSibling;
@@ -2276,6 +2331,10 @@
     if (!parts.length) return "# 선택된 테스트 없음";
     return "cargo nextest run -E '" + parts.join(" |\n  ") + "'";
   }
+  var IMPACT_STEP = {
+    rows: [12, 100],
+    tests: [100, 400]
+  };
   function ImpactView() {
     return memo(() => {
       const D = diff();
@@ -2289,6 +2348,7 @@
       const fnN = D.n.add + D.n.mod + D.n.del;
       const vd = VERDICT[D.verdict], hit = D.rules.filter((r) => r.hit && r.level !== "info");
       const ch = Object.keys(D.st);
+      const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1]);
       return [(() => {
         var _el$128 = _tmpl$39(), _el$129 = _el$128.firstChild, _el$130 = _el$129.nextSibling, _el$131 = _el$130.nextSibling;
         insert(_el$129, () => one ? "커밋 1개" : "커밋 " + (D.hi - D.bi) + "개");
@@ -2321,139 +2381,152 @@
         insert(_el$161, (() => {
           var _c$13 = memo(() => !!D.impact.length);
           return () => _c$13() ? null : (() => {
-            var _el$177 = _tmpl$46(), _el$178 = _el$177.firstChild;
-            insert(_el$177, () => D.verdict === "full" ? " 그래서 아래 규칙에 따라 전체 테스트를 돌립니다." : "", null);
-            return _el$177;
+            var _el$164 = _tmpl$422(), _el$165 = _el$164.firstChild;
+            insert(_el$164, () => D.verdict === "full" ? " 그래서 아래 규칙에 따라 전체 테스트를 돌립니다." : "", null);
+            return _el$164;
           })();
         })(), null);
-        insert(_el$161, () => D.impact.map((x) => {
-          const why = x.kind === "new" ? "이 비교에서 새로 등록된 커맨드입니다. 등록 위치 " + x.c.reg : x.kind === "data" ? F[x.via].name + "까지는 호출로 닿고, 거기서부터는 " + (x.group ? x.group.label : "") + "으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다." : "바뀐 함수 " + F[x.via].name + (x.kind === "ind" ? "까지 채널이나 네트워크를 건너 닿습니다." : "까지 호출로 바로 닿습니다.");
-          return (() => {
-            var _el$179 = _tmpl$47(), _el$180 = _el$179.firstChild, _el$181 = _el$180.firstChild, _el$182 = _el$181.nextSibling, _el$183 = _el$180.nextSibling, _el$184 = _el$183.firstChild, _el$185 = _el$183.nextSibling, _el$186 = _el$185.firstChild, _el$187 = _el$186.nextSibling, _el$188 = _el$187.nextSibling;
-            insert(_el$181, () => x.c.verb);
-            insert(_el$182, () => x.c.label);
-            insert(_el$183, () => x.d, _el$184);
-            insert(_el$186, () => KIND_LABEL[x.kind]);
-            insert(_el$187, () => x.ids.map((id, i) => {
-              const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
-              return [i ? (() => {
-                var _el$190 = _tmpl$5();
-                className(_el$190, "arr" + (ind ? " ind" : ""));
-                insert(_el$190, () => ind ? e.via : "→");
-                return _el$190;
-              })() : null, (() => {
-                var _el$189 = _tmpl$27();
-                _el$189.$$click = () => revealImpact(x.c.id, id);
-                insert(_el$189, () => F[id].name);
-                createRenderEffect((_p$) => {
-                  var _v$0 = x.c.id + "|" + id, _v$1 = i === x.ids.length - 1 ? "hitfn" : void 0;
-                  _v$0 !== _p$.e && setAttribute(_el$189, "data-ireveal", _p$.e = _v$0);
-                  _v$1 !== _p$.t && className(_el$189, _p$.t = _v$1);
-                  return _p$;
-                }, {
-                  e: void 0,
-                  t: void 0
-                });
-                return _el$189;
-              })()];
-            }));
-            insert(_el$188, why);
-            createRenderEffect((_p$) => {
-              var _v$8 = "verb " + x.c.verb, _v$9 = "kchip k-" + x.kind;
-              _v$8 !== _p$.e && className(_el$181, _p$.e = _v$8);
-              _v$9 !== _p$.t && className(_el$186, _p$.t = _v$9);
-              return _p$;
-            }, {
-              e: void 0,
-              t: void 0
-            });
-            return _el$179;
-          })();
+        insert(_el$161, createComponent(For, {
+          get each() {
+            return D.impact.slice(0, shownI());
+          },
+          children: (x) => {
+            const why = x.kind === "new" ? "이 비교에서 새로 등록된 커맨드입니다. 등록 위치 " + x.c.reg : x.kind === "data" ? F[x.via].name + "까지는 호출로 닿고, 거기서부터는 " + (x.group ? x.group.label : "") + "으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다." : "바뀐 함수 " + F[x.via].name + (x.kind === "ind" ? "까지 채널이나 네트워크를 건너 닿습니다." : "까지 호출로 바로 닿습니다.");
+            return (() => {
+              var _el$166 = _tmpl$43(), _el$167 = _el$166.firstChild, _el$168 = _el$167.firstChild, _el$169 = _el$168.nextSibling, _el$170 = _el$167.nextSibling, _el$171 = _el$170.firstChild, _el$172 = _el$170.nextSibling, _el$173 = _el$172.firstChild, _el$174 = _el$173.nextSibling, _el$175 = _el$174.nextSibling;
+              insert(_el$168, () => x.c.verb);
+              insert(_el$169, () => x.c.label);
+              insert(_el$170, () => x.d, _el$171);
+              insert(_el$173, () => KIND_LABEL[x.kind]);
+              insert(_el$174, () => x.ids.map((id, i) => {
+                const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
+                return [i ? (() => {
+                  var _el$177 = _tmpl$5();
+                  className(_el$177, "arr" + (ind ? " ind" : ""));
+                  insert(_el$177, () => ind ? e.via : "→");
+                  return _el$177;
+                })() : null, (() => {
+                  var _el$176 = _tmpl$27();
+                  _el$176.$$click = () => revealImpact(x.c.id, id);
+                  insert(_el$176, () => F[id].name);
+                  createRenderEffect((_p$) => {
+                    var _v$0 = x.c.id + "|" + id, _v$1 = i === x.ids.length - 1 ? "hitfn" : void 0;
+                    _v$0 !== _p$.e && setAttribute(_el$176, "data-ireveal", _p$.e = _v$0);
+                    _v$1 !== _p$.t && className(_el$176, _p$.t = _v$1);
+                    return _p$;
+                  }, {
+                    e: void 0,
+                    t: void 0
+                  });
+                  return _el$176;
+                })()];
+              }));
+              insert(_el$175, why);
+              createRenderEffect((_p$) => {
+                var _v$8 = "verb " + x.c.verb, _v$9 = "kchip k-" + x.kind;
+                _v$8 !== _p$.e && className(_el$168, _p$.e = _v$8);
+                _v$9 !== _p$.t && className(_el$173, _p$.t = _v$9);
+                return _p$;
+              }, {
+                e: void 0,
+                t: void 0
+              });
+              return _el$166;
+            })();
+          }
         }), null);
         return _el$161;
-      })(), (() => {
-        var _el$164 = _tmpl$422(), _el$165 = _el$164.firstChild, _el$166 = _el$165.firstChild, _el$167 = _el$165.nextSibling, _el$168 = _el$167.firstChild, _el$169 = _el$168.nextSibling;
-        insert(_el$165, (() => {
-          var _c$14 = memo(() => D.verdict === "full");
-          return () => _c$14() ? "(전체 실행. 아래는 그래프로 고른 결과로, 참고용)" : D.tests.length + "개";
-        })(), null);
-        insert(_el$164, (() => {
-          var _c$15 = memo(() => !!D.tests.length);
-          return () => _c$15() ? (() => {
-            var _el$191 = _tmpl$48(), _el$192 = _el$191.firstChild, _el$193 = _el$192.firstChild, _el$194 = _el$193.nextSibling;
-            insert(_el$194, () => D.tests.map((t) => (() => {
-              var _el$195 = _tmpl$49(), _el$196 = _el$195.firstChild, _el$197 = _el$196.nextSibling, _el$198 = _el$197.nextSibling;
-              insert(_el$196, () => t.name);
-              insert(_el$197, () => t.kind);
-              insert(_el$198, () => reasonText(t.reason));
-              createRenderEffect(() => className(_el$198, "r" + (t.reason.kind === "data" ? " data" : "")));
-              return _el$195;
-            })()));
-            return _el$191;
-          })() : _tmpl$50();
-        })(), _el$167);
-        insert(_el$164, (() => {
-          var _c$16 = memo(() => D.verdict === "full");
-          return () => _c$16() ? (() => {
-            var _el$200 = _tmpl$51(), _el$201 = _el$200.firstChild, _el$203 = _el$201.nextSibling, _el$202 = _el$203.nextSibling;
-            insert(_el$200, total, _el$203);
-            return _el$200;
-          })() : memo(() => !!D.skipped.length)() ? (() => {
-            var _el$204 = _tmpl$522(), _el$205 = _el$204.firstChild, _el$206 = _el$205.firstChild, _el$208 = _el$206.nextSibling, _el$207 = _el$208.nextSibling, _el$209 = _el$205.nextSibling;
-            insert(_el$205, () => D.skipped.length, _el$208);
-            insert(_el$209, () => D.skipped.map((t) => t.name).join(", "));
-            return _el$204;
-          })() : null;
-        })(), _el$167);
-        insert(_el$168, nextestCmd);
-        _el$169.$$click = (ev) => copyCommand(ev.currentTarget);
-        return _el$164;
-      })(), (() => {
-        var _el$170 = _tmpl$43(), _el$171 = _el$170.firstChild, _el$172 = _el$171.nextSibling;
-        insert(_el$172, () => D.rules.map((r) => (() => {
-          var _el$210 = _tmpl$53(), _el$211 = _el$210.firstChild, _el$212 = _el$211.nextSibling, _el$213 = _el$212.nextSibling;
-          insert(_el$211, (() => {
-            var _c$18 = memo(() => !!r.hit);
-            return () => _c$18() ? memo(() => r.level === "full")() ? "전체 실행" : r.level === "widen" ? "범위 넓힘" : "참고" : "해당 없음";
-          })());
-          insert(_el$212, () => RULE_LABEL[r.id]);
-          insert(_el$213, () => ruleDetail(r));
-          createRenderEffect(() => className(_el$210, r.hit ? "hit " + r.level : ""));
-          return _el$210;
-        })()));
-        return _el$170;
-      })(), (() => {
-        var _el$173 = _tmpl$44(), _el$174 = _el$173.firstChild, _el$175 = _el$174.nextSibling;
-        insert(_el$175, () => D.files.map((f) => (() => {
-          var _el$214 = _tmpl$54(), _el$215 = _el$214.firstChild, _el$216 = _el$215.nextSibling, _el$217 = _el$216.firstChild, _el$218 = _el$216.nextSibling, _el$219 = _el$218.firstChild;
-          insert(_el$215, () => f.path);
-          insert(_el$216, () => f.add, null);
-          insert(_el$218, () => f.del, null);
-          insert(_el$214, one ? null : (() => {
-            var _el$220 = _tmpl$55();
-            insert(_el$220, () => f.sha);
-            return _el$220;
+      })(), memo(() => memo(() => shownI() < D.impact.length)() ? null : (() => {
+        const shownT = progressive(D.tests.length, IMPACT_STEP.tests[0], IMPACT_STEP.tests[1]);
+        return [(() => {
+          var _el$178 = _tmpl$44(), _el$179 = _el$178.firstChild, _el$180 = _el$179.firstChild, _el$181 = _el$179.nextSibling, _el$182 = _el$181.firstChild, _el$183 = _el$182.nextSibling;
+          insert(_el$179, (() => {
+            var _c$14 = memo(() => D.verdict === "full");
+            return () => _c$14() ? "(전체 실행. 아래는 그래프로 고른 결과로, 참고용)" : D.tests.length + "개";
           })(), null);
-          return _el$214;
-        })()));
-        insert(_el$173, (() => {
-          var _c$17 = memo(() => !!ch.length);
-          return () => _c$17() ? (() => {
-            var _el$221 = _tmpl$56();
-            insert(_el$221, () => ch.map((id) => (() => {
-              var _el$222 = _tmpl$13(), _el$223 = _el$222.firstChild;
-              _el$222.$$click = () => inspectLink(id);
-              setAttribute(_el$222, "data-inspect", id);
-              insert(_el$223, () => DLABEL[D.st[id]]);
-              insert(_el$222, () => F[id].name, null);
-              createRenderEffect(() => className(_el$223, "dchip d-" + D.st[id]));
-              return _el$222;
-            })()));
-            return _el$221;
-          })() : _tmpl$57();
-        })(), null);
-        return _el$173;
-      })(), _tmpl$45()];
+          insert(_el$178, (() => {
+            var _c$15 = memo(() => !!D.tests.length);
+            return () => _c$15() ? (() => {
+              var _el$191 = _tmpl$48(), _el$192 = _el$191.firstChild, _el$193 = _el$192.firstChild, _el$194 = _el$193.nextSibling;
+              insert(_el$194, createComponent(For, {
+                get each() {
+                  return D.tests.slice(0, shownT());
+                },
+                children: (t) => (() => {
+                  var _el$195 = _tmpl$49(), _el$196 = _el$195.firstChild, _el$197 = _el$196.nextSibling, _el$198 = _el$197.nextSibling;
+                  insert(_el$196, () => t.name);
+                  insert(_el$197, () => t.kind);
+                  insert(_el$198, () => reasonText(t.reason));
+                  createRenderEffect(() => className(_el$198, "r" + (t.reason.kind === "data" ? " data" : "")));
+                  return _el$195;
+                })()
+              }));
+              return _el$191;
+            })() : _tmpl$50();
+          })(), _el$181);
+          insert(_el$178, (() => {
+            var _c$16 = memo(() => D.verdict === "full");
+            return () => _c$16() ? (() => {
+              var _el$200 = _tmpl$51(), _el$201 = _el$200.firstChild, _el$203 = _el$201.nextSibling, _el$202 = _el$203.nextSibling;
+              insert(_el$200, total, _el$203);
+              return _el$200;
+            })() : memo(() => !!D.skipped.length)() ? (() => {
+              var _el$204 = _tmpl$522(), _el$205 = _el$204.firstChild, _el$206 = _el$205.firstChild, _el$208 = _el$206.nextSibling, _el$207 = _el$208.nextSibling, _el$209 = _el$205.nextSibling;
+              insert(_el$205, () => D.skipped.length, _el$208);
+              insert(_el$209, () => D.skipped.map((t) => t.name).join(", "));
+              return _el$204;
+            })() : null;
+          })(), _el$181);
+          insert(_el$182, nextestCmd);
+          _el$183.$$click = (ev) => copyCommand(ev.currentTarget);
+          return _el$178;
+        })(), (() => {
+          var _el$184 = _tmpl$45(), _el$185 = _el$184.firstChild, _el$186 = _el$185.nextSibling;
+          insert(_el$186, () => D.rules.map((r) => (() => {
+            var _el$210 = _tmpl$53(), _el$211 = _el$210.firstChild, _el$212 = _el$211.nextSibling, _el$213 = _el$212.nextSibling;
+            insert(_el$211, (() => {
+              var _c$18 = memo(() => !!r.hit);
+              return () => _c$18() ? memo(() => r.level === "full")() ? "전체 실행" : r.level === "widen" ? "범위 넓힘" : "참고" : "해당 없음";
+            })());
+            insert(_el$212, () => RULE_LABEL[r.id]);
+            insert(_el$213, () => ruleDetail(r));
+            createRenderEffect(() => className(_el$210, r.hit ? "hit " + r.level : ""));
+            return _el$210;
+          })()));
+          return _el$184;
+        })(), (() => {
+          var _el$187 = _tmpl$46(), _el$188 = _el$187.firstChild, _el$189 = _el$188.nextSibling;
+          insert(_el$189, () => D.files.map((f) => (() => {
+            var _el$214 = _tmpl$54(), _el$215 = _el$214.firstChild, _el$216 = _el$215.nextSibling, _el$217 = _el$216.firstChild, _el$218 = _el$216.nextSibling, _el$219 = _el$218.firstChild;
+            insert(_el$215, () => f.path);
+            insert(_el$216, () => f.add, null);
+            insert(_el$218, () => f.del, null);
+            insert(_el$214, one ? null : (() => {
+              var _el$220 = _tmpl$55();
+              insert(_el$220, () => f.sha);
+              return _el$220;
+            })(), null);
+            return _el$214;
+          })()));
+          insert(_el$187, (() => {
+            var _c$17 = memo(() => !!ch.length);
+            return () => _c$17() ? (() => {
+              var _el$221 = _tmpl$56();
+              insert(_el$221, () => ch.map((id) => (() => {
+                var _el$222 = _tmpl$13(), _el$223 = _el$222.firstChild;
+                _el$222.$$click = () => inspectLink(id);
+                setAttribute(_el$222, "data-inspect", id);
+                insert(_el$223, () => DLABEL[D.st[id]]);
+                insert(_el$222, () => F[id].name, null);
+                createRenderEffect(() => className(_el$223, "dchip d-" + D.st[id]));
+                return _el$222;
+              })()));
+              return _el$221;
+            })() : _tmpl$57();
+          })(), null);
+          return _el$187;
+        })(), _tmpl$47()];
+      })())];
     });
   }
   delegateEvents(["click"]);
@@ -2461,20 +2534,10 @@
   // src/app/main.tsx
   var _tmpl$58 = /* @__PURE__ */ template(`<button>`);
   var $3 = (s) => document.querySelector(s);
-  function base64Bytes(raw) {
-    const s = atob(raw), b = new Uint8Array(s.length);
-    for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
-    return b;
-  }
-  async function gunzipBase64(raw) {
-    if (typeof DecompressionStream === "undefined") throw new Error("이 브라우저는 압축 해제(DecompressionStream)를 지원하지 않습니다. 최신 Chrome, Edge, Firefox, Safari로 여세요.");
-    return new Response(new Blob([base64Bytes(raw)]).stream().pipeThrough(new DecompressionStream("gzip")));
-  }
   async function loadEngine() {
-    const el = document.getElementById("atlas-wasm");
+    if (ENG.packedEngine) return ENG.packedEngine;
     let bytes;
-    if (el && el.dataset.encoding === "gzip+base64") bytes = await (await gunzipBase64((el.textContent || "").trim())).arrayBuffer();
-    else if (/^https?:$/.test(location.protocol)) {
+    if (/^https?:$/.test(location.protocol)) {
       const r = await fetch("dist/atlas.wasm");
       if (!r.ok) throw new Error("dist/atlas.wasm을 읽지 못했습니다 (HTTP " + r.status + "). scripts/build-viewer.sh로 만드세요.");
       bytes = await r.arrayBuffer();
@@ -2486,11 +2549,12 @@
     if (el && el.dataset.encoding === "packed+gzip+base64") {
       const code = document.getElementById("atlas-code");
       if (!code) throw new Error("이 파일에는 코드 본문(atlas-code)이 없습니다. repo-atlas pack으로 다시 만드세요.");
-      const packed = new Uint8Array(await (await gunzipBase64(raw)).arrayBuffer());
+      const packed = ENG.base64Bytes(raw);
       let parts = null;
       return {
         packed,
-        code: (k) => base64Bytes((parts || (parts = (code.textContent || "").trim().split(".")))[k])
+        gzip: true,
+        code: (k) => ENG.base64Bytes((parts || (parts = (code.textContent || "").trim().split(".")))[k])
       };
     }
     if (raw && raw !== "__ATLAS_DATA__") return {
@@ -2512,7 +2576,9 @@
     m.hidden = false;
     console.error(err);
   }
-  function startApp(src) {
+  async function startApp(src, help) {
+    if (help) await help.started(100);
+    if (help && !help.read(src)) help = null;
     const atlas = ENG.load(src), DATA = atlas.DATA, COMMITS = atlas.commits;
     setCtx({
       DATA,
@@ -2542,7 +2608,19 @@
         setDiffOn(false);
       }
     }
-    loadFirst();
+    const UI0 = DATA.ui || {}, START = UI0.start || {}, pc = P && P.get("c"), pf = P && P.get("f");
+    const firstPick = (S) => {
+      const C02 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
+      const F02 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : S.CMD[C02].root;
+      return [C02, F02];
+    };
+    const warm = (S) => {
+      const [C02, F02] = firstPick(S);
+      ENG.cmdStats(S, catalogTop(S));
+      ENG.summary(S, C02);
+      ENG.shortest(S, C02).has(F02);
+    };
+    await loadFirst(help, warm);
     createRoot(() => {
       render(Catalog, $3("#catalog"));
       render(Head, $3("#chead"));
@@ -2571,8 +2649,10 @@
         base.disabled = head.disabled = !on2;
         btn.setAttribute("aria-pressed", String(on2));
         btn.textContent = on2 ? "비교 켜짐" : "비교 꺼짐";
-        const tl = $3("#timeline"), pressed = tl.querySelector('[aria-pressed="true"]');
-        if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
+        requestAnimationFrame(() => {
+          const tl = $3("#timeline"), pressed = tl.querySelector('[aria-pressed="true"]');
+          if (pressed && pressed.parentElement && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = pressed.parentElement.offsetLeft - tl.clientWidth / 2 + pressed.offsetWidth / 2;
+        });
       });
       createEffect(() => {
         $3("#dlegend").hidden = !diff();
@@ -2625,7 +2705,7 @@
         if (view() === "graph") fit();
       }, 150);
     });
-    const V0 = P ? P.get("v") || "" : H0, UI0 = DATA.ui || {}, HAS_HIST = COMMITS.length > 1;
+    const V0 = P ? P.get("v") || "" : H0, HAS_HIST = COMMITS.length > 1;
     document.title = "Repo Atlas · " + DATA.repo.name;
     $3("#reponame").textContent = DATA.repo.name;
     if (DATA.repo.badge) {
@@ -2639,9 +2719,7 @@
     }
     $3("#hist").hidden = !HAS_HIST;
     $3("#vt-impact").hidden = !HAS_HIST;
-    const S = snap(), START = UI0.start || {}, pc = P && P.get("c"), pf = P && P.get("f");
-    const C0 = pc && S.CMD[pc] ? pc : START.command && S.CMD[START.command] ? START.command : S.CMDS[0].id;
-    const F0 = pf && S.F[pf] ? pf : !pc && START.function && S.F[START.function] ? START.function : S.CMD[C0].root;
+    const [C0, F0] = firstPick(snap());
     selectCmd(C0, true);
     reveal(C0, F0, false);
     setView(V0 === "tree" ? "tree" : V0 === "graph" || V0 === "graph-all" || !HAS_HIST ? "graph" : "impact", V0 === "graph-all" ? "all" : "cmd");
@@ -2652,11 +2730,15 @@
         return diff();
       }
     };
-    (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(() => {
+    requestAnimationFrame(() => (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(() => {
       clearCachedLayouts();
       if (view() === "graph") renderGraph(false);
-    });
+    }));
   }
-  Promise.all([loadAtlasData(), loadEngine()]).then(([data]) => startApp(data)).catch(showLoadError);
+  var HELP = ENG.pageHelper;
+  Promise.all([loadAtlasData(), loadEngine()]).then(([data]) => startApp(data, HELP)).catch((err) => {
+    if (HELP) HELP.close();
+    showLoadError(err);
+  });
   delegateEvents(["click"]);
 })();
