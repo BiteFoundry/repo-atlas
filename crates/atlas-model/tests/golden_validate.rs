@@ -56,6 +56,40 @@ fn every_code_has_a_case() {
     assert!(missing.is_empty(), "codes without a case: {missing:?}");
 }
 
+/// Number ids: `===` holds between `0` and `-0.0` and between integers past 2^53 that are one
+/// double, but the reachability check goes by `String(id)`, and there they stay apart. The
+/// message is what the validator printed before 8단계 sped it up.
+#[test]
+fn number_ids_reach_by_text() {
+    let f = |id: &str, name: &str| {
+        format!(
+            r#"{{"id":{id},"crate":"c","name":"{name}","file":"f.rs","line":1,"code":"","hash":"x"}}"#
+        )
+    };
+    let text = format!(
+        r#"{{"schema":"repo-atlas/1","repo":{{"name":"n"}},"crates":[{{"id":"c","name":"c"}}],
+        "base":{{"commit":{{"sha":"s0"}},"functions":[{},{},{},{}],
+        "edges":[{{"from":-0.0,"to":"a","kind":"call"}},{{"from":9007199254740992,"to":"b","kind":"call"}}],
+        "commands":[{{"id":"k","group":"g","verb":"v","label":"l","root":-0.0}}]}}}}"#,
+        f("0", "z"),
+        f(r#""a""#, "a"),
+        f(r#""b""#, "b"),
+        f("9007199254740993", "m"),
+    );
+    let d: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let r = validate(&d);
+    let unreachable: Vec<&str> = r
+        .warnings
+        .iter()
+        .filter(|w| w.code == "fn_unreachable")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(
+        unreachable,
+        ["어느 커맨드에서도 닿지 않는 함수 3개 (0, b, 9007199254740993)"]
+    );
+}
+
 #[test]
 fn example_data_passes() {
     let d = common::read_json("strata/atlas-data.json");

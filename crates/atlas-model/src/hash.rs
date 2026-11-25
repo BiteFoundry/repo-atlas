@@ -45,22 +45,56 @@ struct Out {
 }
 
 impl Out {
-    fn emit(&mut self, chars: &[char]) {
-        if self.gap && is_word(self.last) && is_word(chars.first().copied()) {
+    fn emit(&mut self, piece: &str) {
+        if self.gap && is_word(self.last) && is_word(piece.chars().next()) {
             self.text.push(' ');
         }
         self.gap = false;
-        self.text.extend(chars);
-        if let Some(&c) = chars.last() {
+        self.text.push_str(piece);
+        if let Some(c) = piece.chars().next_back() {
             self.last = Some(c);
         }
     }
 }
 
+/// The ASCII bytes that are emitted as they are wherever they stand: not whitespace, and not the
+/// start of a comment, a literal or a raw string prefix.
+static PLAIN: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0;
+    while b < 128 {
+        t[b] = !matches!(
+            b as u8,
+            b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ' | b'/' | b'"' | b'\'' | b'r' | b'b' | b'c'
+        );
+        b += 1;
+    }
+    t
+};
+
+/// Whether the ASCII byte at `i` (after at least one byte) takes the last branch of
+/// [`normalize`], so it can join the piece before it: `/` that starts no comment, and `r`, `b` or
+/// `c` that cannot start a raw string (after a word character, or not followed by one).
+fn plain_after(s: &[u8], i: usize) -> bool {
+    let next = s.get(i + 1).copied();
+    match s[i] {
+        b'/' => !matches!(next, Some(b'/' | b'*')),
+        b'r' | b'b' | b'c' if s[i - 1].is_ascii_alphanumeric() || s[i - 1] == b'_' => true,
+        b'r' => !matches!(next, Some(b'#' | b'"')),
+        b'b' | b'c' => next != Some(b'r'),
+        b => PLAIN[usize::from(b)],
+    }
+}
+
 /// Drops comments and the whitespace between tokens, keeping one space between two word characters
 /// and every literal exactly as written.
+///
+/// Works on UTF-8 bytes. Everything it looks for (quotes, slashes, `#`, a backslash, a newline) is
+/// ASCII, and no byte of a multi-byte character is ASCII, so stepping over bytes finds the same
+/// places as stepping over characters would. Characters are read whole only where the rules care
+/// about one: whitespace, the character before a raw string, and the one inside `'x'`.
 pub fn normalize(code: &str) -> String {
-    let s: Vec<char> = code.chars().collect();
+    let s = code.as_bytes();
     let n = s.len();
     let at = |i: usize| s.get(i).copied();
     let mut out = Out {
@@ -68,30 +102,39 @@ pub fn normalize(code: &str) -> String {
         last: None,
         gap: false,
     };
+    // `i` is always at a character boundary
     let mut i = 0;
     while i < n {
-        let c = s[i];
-        let d = at(i + 1);
+        let c = if s[i].is_ascii() {
+            char::from(s[i])
+        } else {
+            code[i..].chars().next().expect("i < n")
+        };
+        let len = c.len_utf8();
+        let d = at(i + len);
         if is_js_space(c) {
             out.gap = true;
-            i += 1;
+            i += len;
+            while i < n && matches!(s[i], b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ') {
+                i += 1;
+            }
             continue;
         }
-        if c == '/' && d == Some('/') {
-            while i < n && s[i] != '\n' {
+        if c == '/' && d == Some(b'/') {
+            while i < n && s[i] != b'\n' {
                 i += 1;
             }
             out.gap = true;
             continue;
         }
-        if c == '/' && d == Some('*') {
+        if c == '/' && d == Some(b'*') {
             let mut depth = 1;
             i += 2;
             while i < n && depth > 0 {
-                if s[i] == '/' && at(i + 1) == Some('*') {
+                if s[i] == b'/' && at(i + 1) == Some(b'*') {
                     depth += 1;
                     i += 2;
-                } else if s[i] == '*' && at(i + 1) == Some('/') {
+                } else if s[i] == b'*' && at(i + 1) == Some(b'/') {
                     depth -= 1;
                     i += 2;
                 } else {
@@ -101,23 +144,24 @@ pub fn normalize(code: &str) -> String {
             out.gap = true;
             continue;
         }
-        let prev = if i > 0 { Some(s[i - 1]) } else { None };
-        if (c == 'r' || ((c == 'b' || c == 'c') && d == Some('r'))) && !is_word(prev) {
+        if (c == 'r' || ((c == 'b' || c == 'c') && d == Some(b'r')))
+            && !is_word(code[..i].chars().next_back())
+        {
             let mut j = i + if c == 'r' { 1 } else { 2 };
             let mut hashes = 0;
-            while at(j) == Some('#') {
+            while at(j) == Some(b'#') {
                 hashes += 1;
                 j += 1;
             }
-            if at(j) == Some('"') {
+            if at(j) == Some(b'"') {
                 let mut k = j + 1;
                 while k < n {
-                    if s[k] != '"' {
+                    if s[k] != b'"' {
                         k += 1;
                         continue;
                     }
                     let mut h = 0;
-                    while h < hashes && at(k + 1 + h) == Some('#') {
+                    while h < hashes && at(k + 1 + h) == Some(b'#') {
                         h += 1;
                     }
                     if h == hashes {
@@ -127,43 +171,51 @@ pub fn normalize(code: &str) -> String {
                     k += 1;
                 }
                 let end = k.min(n);
-                out.emit(&s[i..end]);
+                out.emit(&code[i..end]);
                 i = end;
                 continue;
             }
         }
         if c == '"' {
             let mut k = i + 1;
-            while k < n && s[k] != '"' {
-                if s[k] == '\\' {
+            while k < n && s[k] != b'"' {
+                if s[k] == b'\\' {
                     k += 1;
                 }
                 k += 1;
             }
             let end = (k + 1).min(n);
-            out.emit(&s[i..end]);
+            out.emit(&code[i..end]);
             i = end;
             continue;
         }
         if c == '\'' {
-            if d == Some('\\') {
+            if d == Some(b'\\') {
                 let mut k = i + 3;
-                while k < n && s[k] != '\'' {
+                while k < n && s[k] != b'\'' {
                     k += 1;
                 }
                 let end = (k + 1).min(n);
-                out.emit(&s[i..end]);
+                out.emit(&code[i..end]);
                 i = end;
                 continue;
             }
-            if d.is_some() && at(i + 2) == Some('\'') {
-                out.emit(&s[i..i + 3]);
-                i += 3;
-                continue;
+            if let Some(x) = code[i + 1..].chars().next() {
+                let close = i + 1 + x.len_utf8();
+                if at(close) == Some(b'\'') {
+                    out.emit(&code[i..close + 1]);
+                    i = close + 1;
+                    continue;
+                }
             }
         }
-        out.emit(&s[i..i + 1]);
-        i += 1;
+        // this character and the plain ones after it, in one piece
+        let mut end = i + len;
+        while end < n && (PLAIN[usize::from(s[end])] || plain_after(s, end)) {
+            end += 1;
+        }
+        out.emit(&code[i..end]);
+        i = end;
     }
     out.text
 }

@@ -85,6 +85,7 @@ cargo build --release --manifest-path desktop/Cargo.toml
 ```
 cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수 5.6만, 엣지 20만, 커밋 100 (109MB)
 /usr/bin/time -v ./target/release/repo-atlas validate /tmp/synth.json
+cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   # 검사만(파싱 뺀 것)의 시간
 /usr/bin/time -v ./target/release/repo-atlas diff /tmp/synth.json --format json > /dev/null
 ```
 

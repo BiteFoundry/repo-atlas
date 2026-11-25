@@ -4,17 +4,19 @@
 //! messages. It works on `serde_json::Value` rather than typed records so it can report fields that
 //! are missing or have the wrong type. fixtures/validate/cases.json holds one case per code.
 
+use crate::fx::FxHashMap;
 use crate::hash::body_hash;
 use crate::js::{
-    JsSet, array, id_of, join_item, map_key, non_empty_str, object_keys, or_question, strict_eq,
-    string, truthy,
+    JsSet, StrictKeys, array, id_of, join_item, map_key, non_empty_str, object_entries,
+    or_question, strict_eq, string, truthy,
 };
 use crate::{EDGE_KINDS, SCHEMA};
-use indexmap::{IndexMap, IndexSet};
+use indexmap::IndexMap;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -348,22 +350,35 @@ impl Checker {
         }
     }
 
-    fn check_edge(&mut self, e: &Value, fns: &JsSet, w: &str) {
-        let (from, to) = (string(get(e, "from")), string(get(e, "to")));
-        let id = Value::String(format!("{from}>{to}"));
-        if !fns.has(get(e, "from")) {
+    /// `from` and `to`: the edge's ends, each with whether it is a function now.
+    fn check_edge(
+        &mut self,
+        e: &Value,
+        (from, from_ok): (Option<&Value>, bool),
+        (to, to_ok): (Option<&Value>, bool),
+        w: &str,
+    ) {
+        // the texts below are made only for an issue: base.edges has 200k edges on large data
+        let ends = || (string(from), string(to));
+        let id = || {
+            let (from, to) = ends();
+            Value::String(format!("{from}>{to}"))
+        };
+        if !from_ok {
+            let (from, to) = ends();
             self.err(
                 "edge_from_unknown",
                 w,
-                id.clone(),
+                id(),
                 format!("엣지 출발 함수 없음 {from} → {to}"),
             );
         }
-        if !fns.has(get(e, "to")) {
+        if !to_ok {
+            let (from, to) = ends();
             self.err(
                 "edge_to_unknown",
                 w,
-                id.clone(),
+                id(),
                 format!("엣지 도착 함수 없음 {from} → {to}"),
             );
         }
@@ -375,7 +390,7 @@ impl Checker {
             self.err(
                 "edge_kind_invalid",
                 w,
-                id.clone(),
+                id(),
                 format!(
                     "엣지 종류 {} (허용: {})",
                     string(kind),
@@ -386,16 +401,17 @@ impl Checker {
         if let Some(conf) = get(e, "conf")
             && conf.as_str() != Some("inferred")
         {
+            let (from, to) = ends();
             self.err(
                 "edge_conf_invalid",
                 w,
-                id,
+                id(),
                 format!("conf는 inferred만 허용 ({from} → {to})"),
             );
         }
     }
 
-    fn check_cmd(&mut self, c: &Value, fns: &JsSet, w: &str) {
+    fn check_cmd(&mut self, c: &Value, fns: &Ids, w: &str) {
         let cid = get(c, "id");
         for k in ["id", "group", "verb", "label", "root"] {
             if non_empty_str(get(c, k)).is_none() {
@@ -437,19 +453,12 @@ impl Checker {
 
     /// One record: unknown fields, then wrong types, then missing required fields, then the
     /// children in table order.
-    fn walk(&mut self, v: &Value, kind: &'static str, path: &str, w: &str) {
+    fn walk(&mut self, v: &Value, kind: &'static str, path: &Path<'_>, w: &str) {
         let Value::Object(m) = v else { return };
         let table = fields(kind);
-        let at = |k: &str| {
-            if path.is_empty() {
-                k.to_string()
-            } else {
-                format!("{path}.{k}")
-            }
-        };
-        for k in object_keys(m) {
+        for (k, value) in object_entries(m) {
             let Some(&(_, ty, need)) = table.iter().find(|(name, _, _)| *name == k) else {
-                let p = at(k);
+                let p = path.field(k);
                 self.err(
                     "field_unknown",
                     w,
@@ -458,12 +467,11 @@ impl Checker {
                 );
                 continue;
             };
-            let value = &m[k];
             if need == Need::Checked || value.is_null() {
                 continue;
             }
-            let p = at(k);
             if !shape_ok(value, ty) {
+                let p = path.field(k);
                 self.err(
                     "field_type_invalid",
                     w,
@@ -473,7 +481,7 @@ impl Checker {
             } else if let Ty::Arr(item) = ty {
                 for (i, x) in value.as_array().into_iter().flatten().enumerate() {
                     if !shape_ok(x, *item) {
-                        let pi = format!("{p}[{i}]");
+                        let pi = Path::Item(path, k, i).text();
                         self.err(
                             "field_type_invalid",
                             w,
@@ -486,7 +494,7 @@ impl Checker {
         }
         for &(name, _, need) in table {
             if need == Need::Required && m.get(name).is_none_or(Value::is_null) {
-                let p = at(name);
+                let p = path.field(name);
                 self.err(
                     "field_missing",
                     w,
@@ -496,34 +504,35 @@ impl Checker {
             }
         }
         for &(name, ty, _) in table {
+            if !matches!(ty, Ty::Obj(_) | Ty::Arr(Ty::Obj(_))) {
+                continue;
+            }
             let Some(child) = m.get(name) else { continue };
             match ty {
                 Ty::Obj(sub) => {
-                    let cw = if kind == "root" {
-                        child_where(name)
-                    } else {
-                        w.to_string()
-                    };
-                    self.walk(child, sub, &at(name), &cw);
+                    let cw = if kind == "root" { child_where(name) } else { w };
+                    self.walk(child, sub, &Path::Field(path, name), cw);
                 }
                 Ty::Arr(Ty::Obj(sub)) => {
                     for (i, x) in child.as_array().into_iter().flatten().enumerate() {
+                        let commit_where;
                         let cw = if kind == "root" && name == "commits" {
                             let sha = get(x, "sha");
-                            format!(
+                            commit_where = format!(
                                 "commit {}",
                                 if x.is_object() && truthy(sha) {
                                     string(sha)
                                 } else {
                                     "?".into()
                                 }
-                            )
+                            );
+                            &commit_where
                         } else if kind == "root" {
                             child_where(name)
                         } else {
-                            w.to_string()
+                            w
                         };
-                        self.walk(x, sub, &format!("{}[{i}]", at(name)), &cw);
+                        self.walk(x, sub, &Path::Item(path, name, i), cw);
                     }
                 }
                 _ => {}
@@ -532,12 +541,110 @@ impl Checker {
     }
 }
 
-/// The `where` of issues under a root field.
-fn child_where(field: &str) -> String {
-    match field {
-        "repo" | "crates" => "root".into(),
-        other => other.into(),
+/// Function ids by their `===` key: which are in the snapshot now (`fns`) and which were in any
+/// snapshot so far (`ever`). For JSON values a JS `Set` (SameValueZero) and `===` agree, since
+/// there is no NaN; an object or array id gets a key nothing else finds, as a `Set` never finds a
+/// fresh object.
+#[derive(Default)]
+struct Ids<'a> {
+    keys: StrictKeys<'a>,
+    fns: Vec<bool>,
+    ever: Vec<bool>,
+}
+
+impl<'a> Ids<'a> {
+    fn key(&mut self, v: Option<&'a Value>) -> u32 {
+        let k = self.keys.key(v);
+        let n = self.keys.values().len();
+        self.fns.resize(n, false);
+        self.ever.resize(n, false);
+        k
     }
+    /// Whether the function with key `k` is in the snapshot now
+    fn live(&self, k: u32) -> bool {
+        self.fns[k as usize]
+    }
+    fn add(&mut self, k: u32) {
+        self.fns[k as usize] = true;
+        self.ever[k as usize] = true;
+    }
+    /// `fns.has(v)`
+    fn has(&self, v: Option<&Value>) -> bool {
+        self.keys.find(v).is_some_and(|k| self.live(k))
+    }
+    /// `ever.has(v)`
+    fn ever(&self, v: Option<&Value>) -> bool {
+        self.keys.find(v).is_some_and(|k| self.ever[k as usize])
+    }
+    /// `fns.delete(v)`
+    fn delete(&mut self, v: Option<&Value>) {
+        if let Some(k) = self.keys.find(v) {
+            self.fns[k as usize] = false;
+        }
+    }
+}
+
+/// Where a record sits, as the dotted path field issues report (`base.functions[3].hub`). The
+/// walk visits every record, so the text is made only when an issue needs it.
+#[derive(Clone, Copy)]
+enum Path<'p> {
+    Root,
+    /// `parent.field`
+    Field(&'p Path<'p>, &'p str),
+    /// `parent.field[i]`
+    Item(&'p Path<'p>, &'p str, usize),
+}
+
+impl Path<'_> {
+    fn push_to(&self, out: &mut String) {
+        match *self {
+            Path::Root => {}
+            Path::Field(parent, k) => {
+                parent.push_to(out);
+                if !matches!(parent, Path::Root) {
+                    out.push('.');
+                }
+                out.push_str(k);
+            }
+            Path::Item(parent, k, i) => {
+                Path::Field(parent, k).push_to(out);
+                write!(out, "[{i}]").expect("writing to a String");
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut out = String::new();
+        self.push_to(&mut out);
+        out
+    }
+
+    /// The path of field `k` of this record.
+    fn field(&self, k: &str) -> String {
+        Path::Field(self, k).text()
+    }
+}
+
+/// The `where` of issues under a root field.
+fn child_where(field: &'static str) -> &'static str {
+    match field {
+        "repo" | "crates" => "root",
+        other => other,
+    }
+}
+
+/// A value used as a JS object key: `String(v)`, borrowed when it already is a string.
+fn prop(v: Option<&Value>) -> Cow<'_, str> {
+    match v {
+        Some(Value::String(s)) => Cow::Borrowed(s),
+        _ => Cow::Owned(string(v)),
+    }
+}
+
+/// The number of a node text, numbering new texts in order.
+fn node<'v>(nodes: &mut FxHashMap<Cow<'v, str>, u32>, text: Cow<'v, str>) -> u32 {
+    let n = u32::try_from(nodes.len()).expect("fewer than 2^32 nodes");
+    *nodes.entry(text).or_insert(n)
 }
 
 fn numeric_id(v: Option<&Value>) -> bool {
@@ -617,11 +724,13 @@ pub fn validate(d: &Value) -> Report {
         };
     };
 
-    let mut fns = JsSet::default();
-    let mut ever = JsSet::default();
+    let mut ids = Ids::default();
+    // the key of each base function, for the reachability check at the end
+    let mut base_fns: Vec<u32> = Vec::new();
     for f in items(base, "functions") {
         let fid = get(f, "id");
-        if fns.has(fid) {
+        let k = ids.key(fid);
+        if ids.live(k) {
             ck.err(
                 "fn_duplicate",
                 "base",
@@ -629,20 +738,25 @@ pub fn validate(d: &Value) -> Report {
                 format!("함수 id 중복 {}", string(fid)),
             );
         }
-        fns.add(fid);
-        ever.add(fid);
+        ids.add(k);
+        base_fns.push(k);
         ck.check_fn(f, "base", &crates);
     }
-    // the live edge list as (from, to). `stale` means some edge may name a function that is not in
-    // `fns`; only then does the per-commit filter below have anything to remove.
-    let mut edges: Vec<(Option<&Value>, Option<&Value>)> = Vec::new();
+    // the live edge list as (from, to), each end as its `===` key so that the filters below
+    // compare integers instead of reading 200k scattered values. `stale` means some edge may name
+    // a function that is not in `fns`; only then does the per-commit filter below have anything to
+    // remove.
+    let mut edges: Vec<(u32, u32)> = Vec::new();
     let mut stale = false;
     for e in items(base, "edges") {
-        ck.check_edge(e, &fns, "base");
-        let pair = (get(e, "from"), get(e, "to"));
-        stale |= !(fns.has(pair.0) && fns.has(pair.1));
-        edges.push(pair);
+        let (from, to) = (get(e, "from"), get(e, "to"));
+        let (kf, kt) = (ids.key(from), ids.key(to));
+        let (from_ok, to_ok) = (ids.live(kf), ids.live(kt));
+        ck.check_edge(e, (from, from_ok), (to, to_ok), "base");
+        stale |= !(from_ok && to_ok);
+        edges.push((kf, kt));
     }
+    let base_edges = edges.clone();
     // JS Map: re-setting a key keeps its place, deleting and setting again moves it to the end
     let mut cmds: IndexMap<String, &Value> = IndexMap::new();
     let mut cmd_key_seq = 0usize;
@@ -664,7 +778,7 @@ pub fn validate(d: &Value) -> Report {
             );
         }
         cmds.insert(k, c);
-        ck.check_cmd(c, &fns, "base");
+        ck.check_cmd(c, &ids, "base");
     }
     if cmds.is_empty() {
         ck.err(
@@ -716,7 +830,8 @@ pub fn validate(d: &Value) -> Report {
         };
         for f in delta("functions", "added") {
             let fid = get(f, "id");
-            if fns.has(fid) {
+            let k = ids.key(fid);
+            if ids.live(k) {
                 ck.err(
                     "delta_fn_add_exists",
                     &w,
@@ -724,13 +839,12 @@ pub fn validate(d: &Value) -> Report {
                     format!("이미 있는 함수를 added로 넣음 {}", string(fid)),
                 );
             }
-            fns.add(fid);
-            ever.add(fid);
+            ids.add(k);
             ck.check_fn(f, &w, &crates);
         }
         for f in delta("functions", "modified") {
             let fid = get(f, "id");
-            if !fns.has(fid) {
+            if !ids.has(fid) {
                 ck.err(
                     "delta_fn_mod_unknown",
                     &w,
@@ -741,7 +855,7 @@ pub fn validate(d: &Value) -> Report {
             ck.check_fn(f, &w, &crates);
         }
         for id in delta("functions", "removed") {
-            if !fns.has(Some(id)) {
+            if !ids.has(Some(id)) {
                 ck.err(
                     "delta_fn_del_unknown",
                     &w,
@@ -749,23 +863,21 @@ pub fn validate(d: &Value) -> Report {
                     format!("없는 함수를 removed로 넣음 {}", string(Some(id))),
                 );
             }
-            fns.delete(Some(id));
+            ids.delete(Some(id));
         }
         // Edges whose ends are no longer functions drop out. When every listed edge had both ends
-        // before this commit (`stale` is false), only edges touching a removed id can go, and a
-        // few direct comparisons are much cheaper than looking up both ends of every edge.
-        let gone = delta("functions", "removed");
-        if stale || gone.len() > 16 {
-            edges.retain(|&(from, to)| fns.has(from) && fns.has(to));
+        // before this commit (`stale` is false) and no function went, none can.
+        if stale || !delta("functions", "removed").is_empty() {
+            edges.retain(|&(from, to)| ids.live(from) && ids.live(to));
             stale = false;
-        } else if !gone.is_empty() {
-            let hit = |v: Option<&Value>| gone.iter().any(|g| strict_eq(v, Some(g)));
-            edges.retain(|&(from, to)| !hit(from) && !hit(to));
         }
         for e in delta("edges", "removed") {
             let n = edges.len();
-            let (from, to) = (get(e, "from"), get(e, "to"));
-            edges.retain(|&(f, t)| !(strict_eq(f, from) && strict_eq(t, to)));
+            if let (Some(from), Some(to)) =
+                (ids.keys.find(get(e, "from")), ids.keys.find(get(e, "to")))
+            {
+                edges.retain(|&pair| pair != (from, to));
+            }
             if edges.len() == n {
                 let (from, to) = (string(get(e, "from")), string(get(e, "to")));
                 ck.err(
@@ -777,10 +889,12 @@ pub fn validate(d: &Value) -> Report {
             }
         }
         for e in delta("edges", "added") {
-            ck.check_edge(e, &fns, &w);
-            let pair = (get(e, "from"), get(e, "to"));
-            stale |= !(fns.has(pair.0) && fns.has(pair.1));
-            edges.push(pair);
+            let (from, to) = (get(e, "from"), get(e, "to"));
+            let (kf, kt) = (ids.key(from), ids.key(to));
+            let (from_ok, to_ok) = (ids.live(kf), ids.live(kt));
+            ck.check_edge(e, (from, from_ok), (to, to_ok), &w);
+            stale |= !(from_ok && to_ok);
+            edges.push((kf, kt));
         }
         for id in delta("commands", "removed") {
             if cmds.shift_remove(&cmd_key(Some(id))).is_none() {
@@ -804,11 +918,11 @@ pub fn validate(d: &Value) -> Report {
                 );
             }
             cmds.insert(k, cm);
-            ck.check_cmd(cm, &fns, &w);
+            ck.check_cmd(cm, &ids, &w);
         }
         for cm in cmds.values() {
             let root = get(cm, "root");
-            if non_empty_str(root).is_some() && ever.has(root) && !fns.has(root) {
+            if non_empty_str(root).is_some() && ids.ever(root) && !ids.has(root) {
                 let cid = get(cm, "id");
                 ck.err(
                     "cmd_root_vanished",
@@ -841,7 +955,7 @@ pub fn validate(d: &Value) -> Report {
         }
         let entry = items(t, "entry");
         for id in entry {
-            if !ever.has(Some(id)) {
+            if !ids.ever(Some(id)) {
                 ck.err(
                     "test_entry_unknown",
                     "tests",
@@ -861,7 +975,7 @@ pub fn validate(d: &Value) -> Report {
     }
     for g in items(d, "couplings") {
         for id in items(g, "functions") {
-            if !ever.has(Some(id)) {
+            if !ids.ever(Some(id)) {
                 let gid = get(g, "id");
                 ck.err(
                     "coupling_fn_unknown",
@@ -923,33 +1037,89 @@ pub fn validate(d: &Value) -> Report {
         }
     }
 
-    ck.walk(d, "root", "", "root");
+    ck.walk(d, "root", &Path::Root, "root");
 
-    // functions that no command reaches in the base snapshot (JS object keys: ids as text)
-    let mut adj: HashMap<String, Vec<&Value>> = HashMap::new();
-    for e in items(base, "edges") {
-        adj.entry(string(get(e, "from")))
-            .or_default()
-            .push(get(e, "to").unwrap_or(&Value::Null));
-    }
-    let mut seen: IndexSet<String> = IndexSet::new();
-    let mut q: Vec<Option<&Value>> = items(base, "commands")
+    // functions that no command reaches in the base snapshot. The reference walks a JS object of
+    // adjacency lists, so a node is an id as text (`String(id)`: 1 and "1" are one node), and an
+    // edge without `to` points at "null". Every edge end and base function id already has a `===`
+    // key, and a key almost always has one text, so the walk numbers the texts of the keys once
+    // and then uses integers. Otherwise (numbers such as `0` and `-0.0`) it reads each text.
+    let mut nodes: FxHashMap<Cow<str>, u32> = FxHashMap::default();
+    let node_of: Vec<u32> = ids
+        .keys
+        .values()
         .iter()
-        .map(|c| get(c, "root"))
+        .map(|v| node(&mut nodes, prop(*v)))
+        .collect();
+    let by_key = ids.keys.one_text_per_key();
+    // (from, to) of each base edge as nodes, and the node of each base function id
+    let (arcs, fn_nodes): (Vec<(u32, u32)>, Vec<u32>) = if by_key {
+        let to_node = |k: u32| {
+            if k == StrictKeys::UNDEFINED {
+                node_of[StrictKeys::NULL as usize]
+            } else {
+                node_of[k as usize]
+            }
+        };
+        (
+            base_edges
+                .iter()
+                .map(|&(from, to)| (node_of[from as usize], to_node(to)))
+                .collect(),
+            base_fns.iter().map(|&k| node_of[k as usize]).collect(),
+        )
+    } else {
+        (
+            items(base, "edges")
+                .iter()
+                .map(|e| {
+                    let to = get(e, "to").unwrap_or(&Value::Null);
+                    (
+                        node(&mut nodes, prop(get(e, "from"))),
+                        node(&mut nodes, prop(Some(to))),
+                    )
+                })
+                .collect(),
+            items(base, "functions")
+                .iter()
+                .map(|f| node(&mut nodes, prop(get(f, "id"))))
+                .collect(),
+        )
+    };
+    // adjacency lists in one array: the targets of node u are next[start[u]..start[u + 1]]
+    let mut start = vec![0u32; nodes.len() + 1];
+    for &(from, _) in &arcs {
+        start[from as usize + 1] += 1;
+    }
+    for u in 0..nodes.len() {
+        start[u + 1] += start[u];
+    }
+    let mut fill = start.clone();
+    let mut next = vec![0u32; arcs.len()];
+    for &(from, to) in &arcs {
+        let slot = &mut fill[from as usize];
+        next[*slot as usize] = to;
+        *slot += 1;
+    }
+    let mut seen = vec![false; nodes.len()];
+    // a root whose text is no node reaches nothing and is no function id
+    let mut q: Vec<u32> = items(base, "commands")
+        .iter()
+        .filter_map(|c| nodes.get(prop(get(c, "root")).as_ref()).copied())
         .collect();
     while let Some(u) = q.pop() {
-        let key = string(u);
-        if !seen.insert(key.clone()) {
+        let u = u as usize;
+        if seen[u] {
             continue;
         }
-        if let Some(next) = adj.get(&key) {
-            q.extend(next.iter().map(|v| Some(*v)));
-        }
+        seen[u] = true;
+        q.extend_from_slice(&next[start[u] as usize..start[u + 1] as usize]);
     }
     let orphan: Vec<Option<&Value>> = items(base, "functions")
         .iter()
-        .map(|f| get(f, "id"))
-        .filter(|id| !seen.contains(&string(*id)))
+        .zip(&fn_nodes)
+        .filter(|&(_, &u)| !seen[u as usize])
+        .map(|(f, _)| get(f, "id"))
         .collect();
     if !orphan.is_empty() {
         let shown: Vec<String> = orphan.iter().take(8).map(|v| join_item(*v)).collect();
