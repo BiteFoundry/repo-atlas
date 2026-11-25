@@ -31,9 +31,9 @@ enum Command {
     Build {
         /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)
         dir: PathBuf,
-        /// 출력 파일
-        #[arg(long, default_value = "atlas-data.json")]
-        out: PathBuf,
+        /// 출력 파일. 기본은 atlas-data.json, --append일 때는 그 파일
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// 이미 만든 SCIP 색인. 없으면 rust-analyzer scip을 돌린다
         #[arg(long)]
         scip: Option<PathBuf>,
@@ -55,6 +55,12 @@ enum Command {
         /// 마지막 N개 커밋 (HEAD~N..HEAD)
         #[arg(long)]
         last: Option<usize>,
+        /// 히스토리가 있는 기존 데이터. 마지막 커밋 뒤 first-parent 커밋만 색인해 이어 붙인다 (CI용)
+        #[arg(long, conflicts_with_all = ["commits", "last", "scip"])]
+        append: Option<PathBuf>,
+        /// --append로 붙일 마지막 커밋. 기본은 HEAD
+        #[arg(long, requires = "append")]
+        to: Option<String>,
     },
     /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
     Validate {
@@ -248,8 +254,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
             config,
             commits,
             last,
+            append,
+            to,
         } => {
-            let built = build::run(&build::Options {
+            let out = out
+                .or_else(|| append.clone())
+                .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
+            let outcome = build::run(&build::Options {
                 dir,
                 scip,
                 name,
@@ -257,7 +268,29 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 config,
                 commits,
                 last,
+                append: append.clone(),
+                to: to.clone(),
             })?;
+            let built = match outcome {
+                build::Outcome::Built(b) => b,
+                build::Outcome::UpToDate { last } => {
+                    let from = append.context("--append")?;
+                    let mut s = format!(
+                        "{}: 새 커밋 없음. 마지막 커밋 {last}이 {}와 같아 데이터를 그대로 둠\n",
+                        from.display(),
+                        to.as_deref().unwrap_or("HEAD")
+                    );
+                    if std::path::absolute(&out).context("출력 경로")?
+                        != std::path::absolute(&from).context("기존 데이터 경로")?
+                    {
+                        std::fs::copy(&from, &out)
+                            .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+                        s.push_str(&format!("{}에 그대로 복사함\n", out.display()));
+                    }
+                    stdout.write_all(s.as_bytes()).context("출력 실패")?;
+                    return Ok(());
+                }
+            };
             let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
             let checked = validate(&data);
             let text = json_value_pretty(&data) + "\n";

@@ -1,9 +1,14 @@
 //! Commit history: snapshots extracted one per commit, turned into the deltas of
 //! docs/DATA-SCHEMA.md 6장. Records are compared whole, so a moved function (same body, new line)
 //! is "modified" too; the viewer marks a change only when the hash differs.
+//!
+//! Removed ids are sorted, so a delta depends on what the old snapshot holds and not on its order:
+//! a snapshot replayed from the data (`last_snapshot`, for `build --append`) keeps records in
+//! another order than the extracted one, and both give the same delta.
+use atlas_model::History;
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, Command, CommandDelta, Commit, Delta, Edge, EdgeDelta, EdgeRef,
-    FileChange, Function, FunctionDelta, Test,
+    FileChange, Function, FunctionDelta,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -25,12 +30,13 @@ pub fn delta(old: &Base, new: &Base) -> Delta {
             Some(_) => {}
         }
     }
-    let removed: Vec<String> = old
+    let mut removed: Vec<String> = old
         .functions
         .iter()
         .filter(|f| !new_ids.contains(f.id.as_str()))
         .map(|f| f.id.clone())
         .collect();
+    removed.sort_unstable();
     let gone: HashSet<&str> = removed.iter().map(String::as_str).collect();
 
     let key = |e: &Edge| (e.from.clone(), e.to.clone());
@@ -39,7 +45,7 @@ pub fn delta(old: &Base, new: &Base) -> Delta {
     let new_edges: HashMap<(String, String), &Edge> =
         new.edges.iter().map(|e| (key(e), e)).collect();
     // removing a function already drops its edges
-    let edges_removed: Vec<EdgeRef> = old
+    let mut edges_removed: Vec<EdgeRef> = old
         .edges
         .iter()
         .filter(|e| !gone.contains(e.from.as_str()) && !gone.contains(e.to.as_str()))
@@ -49,6 +55,7 @@ pub fn delta(old: &Base, new: &Base) -> Delta {
             to: e.to.clone(),
         })
         .collect();
+    edges_removed.sort_unstable_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
     let edges_added: Vec<Edge> = new
         .edges
         .iter()
@@ -60,12 +67,13 @@ pub fn delta(old: &Base, new: &Base) -> Delta {
         old.commands.iter().map(|c| (c.id.as_str(), c)).collect();
     let new_cmds: HashMap<&str, &Command> =
         new.commands.iter().map(|c| (c.id.as_str(), c)).collect();
-    let cmds_removed: Vec<String> = old
+    let mut cmds_removed: Vec<String> = old
         .commands
         .iter()
         .filter(|c| new_cmds.get(c.id.as_str()).is_none_or(|n| *n != *c))
         .map(|c| c.id.clone())
         .collect();
+    cmds_removed.sort_unstable();
     let cmds_added: Vec<Command> = new
         .commands
         .iter()
@@ -105,28 +113,42 @@ pub struct Step {
 /// in order of first use; tests are the last snapshot's, with `since` set to the commit that
 /// added the test.
 pub fn assemble(base: Atlas, steps: Vec<Step>) -> Atlas {
-    let mut out = base.clone();
-    let mut prev = base.base.clone();
-    let mut crates = base.crates.clone();
-    let mut test_since: HashMap<String, Option<String>> = base
+    let prev = base.base.clone();
+    extend(base, prev, steps)
+}
+
+/// `data` with `steps` added after its last commit, whose snapshot is `prev` (see
+/// `last_snapshot`). Gives what `assemble` gives for all the steps at once: a test's `since` is
+/// the commit from which it is in every snapshot up to the last (`None` when that is the base), so
+/// it follows from the last snapshot's tests alone.
+pub fn extend(mut data: Atlas, mut prev: Base, steps: Vec<Step>) -> Atlas {
+    let mut test_since: HashMap<String, Option<String>> = data
         .tests
         .iter()
         .flatten()
-        .map(|t| (t.name.clone(), None))
+        .map(|t| (t.name.clone(), t.since.clone()))
         .collect();
-    let mut last_tests: Option<Vec<Test>> = base.tests.clone();
-    let mut commits = Vec::with_capacity(steps.len());
+    let mut last_tests = data.tests.take();
+    let mut commits = data.commits.take().unwrap_or_default();
+    commits.reserve(steps.len());
     for s in steps {
         for c in &s.atlas.crates {
-            if !crates.iter().any(|k| k.id == c.id) {
-                crates.push(c.clone());
+            if !data.crates.iter().any(|k| k.id == c.id) {
+                data.crates.push(c.clone());
             }
         }
+        // a test missing from a snapshot is added again by the commit that brings it back
+        let mut next: HashMap<String, Option<String>> = HashMap::new();
         for t in s.atlas.tests.iter().flatten() {
-            test_since
-                .entry(t.name.clone())
-                .or_insert_with(|| Some(s.commit.sha.clone()));
+            if !next.contains_key(&t.name) {
+                let since = match test_since.get(&t.name) {
+                    Some(v) => v.clone(),
+                    None => Some(s.commit.sha.clone()),
+                };
+                next.insert(t.name.clone(), since);
+            }
         }
+        test_since = next;
         commits.push(Commit {
             sha: s.commit.sha.clone(),
             title: s.commit.title.clone(),
@@ -138,8 +160,7 @@ pub fn assemble(base: Atlas, steps: Vec<Step>) -> Atlas {
         prev = s.atlas.base;
         last_tests = s.atlas.tests;
     }
-    out.crates = crates;
-    out.tests = last_tests.map(|ts| {
+    data.tests = last_tests.map(|ts| {
         ts.into_iter()
             .map(|mut t| {
                 t.since = test_since.get(&t.name).cloned().flatten();
@@ -147,8 +168,29 @@ pub fn assemble(base: Atlas, steps: Vec<Step>) -> Atlas {
             })
             .collect()
     });
-    out.commits = none_if_empty(commits);
-    out
+    data.commits = none_if_empty(commits);
+    data
+}
+
+/// The snapshot at the data's last commit, replayed from its deltas.
+pub fn last_snapshot(data: &Atlas) -> Base {
+    let h = History::new(data);
+    let s = h.snapshot(h.len() - 1);
+    let commit = match data.commits().last() {
+        Some(c) => BaseCommit {
+            sha: c.sha.clone(),
+            title: c.title.clone(),
+            pr: c.pr,
+            merged_at: c.merged_at.clone(),
+        },
+        None => data.base.commit.clone(),
+    };
+    Base {
+        commit,
+        functions: s.functions.values().map(|f| (*f).clone()).collect(),
+        edges: s.edges.values().flatten().map(|e| (*e).clone()).collect(),
+        commands: s.commands.iter().map(|c| (*c).clone()).collect(),
+    }
 }
 
 /// `git diff --numstat` output → file changes (binary files count as 0 lines).

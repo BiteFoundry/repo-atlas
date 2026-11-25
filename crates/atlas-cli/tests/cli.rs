@@ -352,3 +352,394 @@ fn build_writes_the_fixed_case() {
     got["base"]["commit"] = want["base"]["commit"].clone();
     assert_eq!(got, want);
 }
+
+/// git with a fixed author and date and no user configuration.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "atlas test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "atlas test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", text(&o.stderr));
+    text(&o.stdout).trim().to_string()
+}
+
+/// Writes `files` (path, content; empty content removes the file), refreshes Cargo.lock and
+/// commits. Returns the full sha.
+fn commit_files(dir: &Path, title: &str, files: &[(&str, &str)]) -> String {
+    for (path, content) in files {
+        let p = dir.join(path);
+        if content.is_empty() {
+            std::fs::remove_file(&p).unwrap();
+        } else {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, content).unwrap();
+        }
+    }
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let o = Command::new(cargo)
+        .args(["generate-lockfile", "--offline", "--quiet"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    git_in(dir, &["add", "-A"]);
+    git_in(dir, &["commit", "--quiet", "-m", title]);
+    git_in(dir, &["rev-parse", "HEAD"])
+}
+
+const CALC_A: &str = r#"//! Numbers.
+
+/// Parses a number.
+pub fn parse(s: &str) -> u64 {
+    s.trim().parse().unwrap_or(0)
+}
+
+/// Adds parsed numbers.
+pub fn total(items: &[&str]) -> u64 {
+    items.iter().map(|s| parse(s)).sum()
+}
+
+/// One.
+pub fn helper() -> u64 {
+    1
+}
+
+/// Doubles.
+pub fn double(n: u64) -> u64 {
+    n * 2 + helper() - 1
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses() {
+        assert_eq!(super::parse(" 3"), 3);
+    }
+}
+"#;
+
+const CALC_B: &str = r#"//! Numbers.
+
+/// Squares.
+pub fn square(n: u64) -> u64 {
+    n * n
+}
+
+/// Half of a parsed number.
+pub fn discount(s: &str) -> u64 {
+    parse(s) / 2
+}
+
+/// Parses a number.
+pub fn parse(s: &str) -> u64 {
+    s.trim().parse().unwrap_or(0)
+}
+
+/// Adds parsed numbers, half off.
+pub fn total(items: &[&str]) -> u64 {
+    items.iter().map(|s| parse(s) - discount(s)).sum()
+}
+
+/// Doubles.
+pub fn double(n: u64) -> u64 {
+    n * 2
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn totals() {
+        assert_eq!(super::total(&["2", "4"]), 3);
+    }
+}
+"#;
+
+const CALC_C: &str = r#"//! Numbers.
+mod tax;
+pub use tax::tax;
+
+/// Half off.
+pub fn discount(n: u64) -> u64 {
+    n / 2
+}
+
+/// Parses a number.
+pub fn parse(s: &str) -> u64 {
+    s.trim().parse().unwrap_or(0)
+}
+
+/// Adds lengths, half off, with tax.
+pub fn total(items: &[&str]) -> u64 {
+    tax(discount(items.iter().map(|s| s.len() as u64).sum()))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn totals() {
+        assert_eq!(super::total(&["55", "55"]), 2);
+    }
+
+    #[test]
+    fn parses() {
+        assert_eq!(super::parse(" 3"), 3);
+    }
+}
+"#;
+
+const TAX_C: &str = "/// Adds a tenth.\npub fn tax(n: u64) -> u64 {\n    n + n / 10\n}\n";
+const TAX_S: &str =
+    "/// Adds a tenth, at least one.\npub fn tax(n: u64) -> u64 {\n    n + (n / 10).max(1)\n}\n";
+
+const MAIN_A: &str = "fn main() {\n    let n = calc::total(&[\"1\", \"2\"]);\n    println!(\"{}\", calc::double(n));\n}\n";
+const MAIN_C: &str =
+    "fn main() {\n    println!(\"{}\", calc::total(&[\"1\", \"2\"]) + calc::parse(\"3\"));\n}\n";
+const MAIN_D: &str = "fn main() {\n    println!(\"{} {}\", extra::hello(), calc::total(&[\"1\", \"2\"]) + calc::parse(\"3\"));\n}\n";
+/// Commands rooted at functions that come and go; the first one's root is added in B.
+const ATLAS_TOML: &str = r#"[[commands]]
+id = "square"
+group = "CLI"
+verb = "CLI"
+label = "calc square"
+root = "calc::square"
+
+[[commands]]
+id = "double"
+group = "CLI"
+verb = "CLI"
+label = "calc double"
+root = "calc::double"
+
+[[commands]]
+id = "total"
+group = "CLI"
+verb = "CLI"
+label = "calc total"
+root = "calc::total"
+"#;
+
+const WS_A: &str = "[workspace]\nresolver = \"3\"\nmembers = [\"crates/calc\", \"crates/app\"]\n";
+const WS_D: &str = "[workspace]\nresolver = \"3\"\nmembers = [\"crates/calc\", \"crates/app\", \"crates/extra\"]\n";
+const CALC_TOML: &str = "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+const APP_TOML_A: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncalc = { path = \"../calc\" }\n";
+const APP_TOML_D: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ncalc = { path = \"../calc\" }\nextra = { path = \"../extra\" }\n";
+const EXTRA_TOML: &str = "[package]\nname = \"extra\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+const EXTRA_LIB: &str = "/// Greets.\npub fn hello() -> &'static str {\n    \"hello\"\n}\n";
+
+/// Commits for the append test, on main: A, B (functions, edges and a command added, functions
+/// changed and removed, a test replaced), C (two functions, two edges and two commands removed, a
+/// new file, the old test back), D (only line numbers move in calc, a new crate), E (merges a
+/// branch S made from C). The removals in C list records added in B before older ones in the
+/// extracted order, and after them in the order replayed from the data. Returns (dir, [A, B, C, D, S, E]).
+fn history_repo() -> (PathBuf, Vec<String>) {
+    let dir = tmp("append-repo");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git_in(&dir, &["init", "--quiet"]);
+    let a = commit_files(
+        &dir,
+        "A first",
+        &[
+            ("Cargo.toml", WS_A),
+            (".gitignore", "/target\n"),
+            ("atlas.toml", ATLAS_TOML),
+            ("crates/calc/Cargo.toml", CALC_TOML),
+            ("crates/calc/src/lib.rs", CALC_A),
+            ("crates/app/Cargo.toml", APP_TOML_A),
+            ("crates/app/src/main.rs", MAIN_A),
+        ],
+    );
+    let b = commit_files(
+        &dir,
+        "B discount (#2)",
+        &[("crates/calc/src/lib.rs", CALC_B)],
+    );
+    let c = commit_files(
+        &dir,
+        "C tax",
+        &[
+            ("crates/calc/src/lib.rs", CALC_C),
+            ("crates/calc/src/tax.rs", TAX_C),
+            ("crates/app/src/main.rs", MAIN_C),
+        ],
+    );
+    let moved = format!("// moved\n// down\n// three lines\n{CALC_C}");
+    let d = commit_files(
+        &dir,
+        "D extra crate",
+        &[
+            ("Cargo.toml", WS_D),
+            ("crates/calc/src/lib.rs", &moved),
+            ("crates/app/Cargo.toml", APP_TOML_D),
+            ("crates/app/src/main.rs", MAIN_D),
+            ("crates/extra/Cargo.toml", EXTRA_TOML),
+            ("crates/extra/src/lib.rs", EXTRA_LIB),
+        ],
+    );
+    git_in(&dir, &["checkout", "--quiet", "-b", "side", &c]);
+    let s = commit_files(
+        &dir,
+        "S tax at least one",
+        &[("crates/calc/src/tax.rs", TAX_S)],
+    );
+    git_in(&dir, &["checkout", "--quiet", "main"]);
+    git_in(
+        &dir,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "Merge pull request #5 from side",
+            "side",
+        ],
+    );
+    let e = git_in(&dir, &["rev-parse", "HEAD"]);
+    (dir, vec![a, b, c, d, s, e])
+}
+
+fn build_in(dir: &Path, extra: &[&str]) -> Output {
+    let mut args: Vec<OsString> = vec!["build".into(), dir.into()];
+    args.extend(extra.iter().map(OsString::from));
+    run(&args)
+}
+
+fn ok(o: &Output) -> String {
+    assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
+    text(&o.stdout)
+}
+
+/// `data` with its last commit renamed to `sha` (short), tests that cite it too.
+fn with_last_commit(data: &Value, sha: &str) -> Value {
+    let mut d = data.clone();
+    let commits = d["commits"].as_array_mut().unwrap();
+    let old = commits.last().unwrap()["sha"].clone();
+    commits.last_mut().unwrap()["sha"] = Value::from(sha);
+    for t in d["tests"].as_array_mut().unwrap() {
+        if t["since"] == old {
+            t["since"] = Value::from(sha);
+        }
+    }
+    d
+}
+
+#[test]
+fn append_gives_the_same_bytes_as_one_full_build() {
+    let ra = Command::new("rust-analyzer").arg("--version").output();
+    if !ra.is_ok_and(|o| o.status.success()) {
+        eprintln!("rust-analyzer가 없어 건너뜀");
+        return;
+    }
+    let (dir, shas) = history_repo();
+    let [a, b, c, _d, s, _e] = &shas[..] else {
+        panic!()
+    };
+    let path = |n: &str| tmp(&format!("append-{n}.json"));
+    let s_ = |p: &PathBuf| p.to_string_lossy().into_owned();
+    let full = path("full");
+    ok(&build_in(
+        &dir,
+        &["--commits", &format!("{a}..HEAD"), "--out", &s_(&full)],
+    ));
+    let grown = path("grown");
+    ok(&build_in(
+        &dir,
+        &["--commits", &format!("{a}..{b}"), "--out", &s_(&grown)],
+    ));
+    let part = std::fs::read(&grown).unwrap();
+    // to C, then in place up to HEAD
+    let out = ok(&build_in(&dir, &["--append", &s_(&grown), "--to", c]));
+    assert!(out.contains("이어 붙인 커밋 1 (데이터의 커밋 2)"), "{out}");
+    let out = ok(&build_in(&dir, &["--append", &s_(&grown)]));
+    assert!(out.contains("이어 붙인 커밋 2 (데이터의 커밋 4)"), "{out}");
+    assert!(out.contains("PASS"), "{out}");
+    let want = std::fs::read(&full).unwrap();
+    assert!(
+        std::fs::read(&grown).unwrap() == want,
+        "append와 한 번에 만든 데이터가 다름: {} {}",
+        grown.display(),
+        full.display()
+    );
+    let data: Value = serde_json::from_slice(&want).unwrap();
+    // the merged branch's own commit is not a step of its own
+    let titles: Vec<&str> = data["commits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "B discount (#2)",
+            "C tax",
+            "D extra crate",
+            "Merge pull request #5 from side"
+        ]
+    );
+
+    // nothing new: the data stays, and a different --out gets a copy
+    let copy = path("copy");
+    let _ = std::fs::remove_file(&copy);
+    let out = ok(&build_in(
+        &dir,
+        &["--append", &s_(&grown), "--out", &s_(&copy)],
+    ));
+    assert!(out.contains("새 커밋 없음"), "{out}");
+    assert!(std::fs::read(&copy).unwrap() == want);
+
+    // refusals, before any indexing
+    let part_v: Value = serde_json::from_slice(&part).unwrap();
+    let refuse = |data: &Value, extra: &[&str], want: &str| {
+        let p = path("refused");
+        std::fs::write(&p, serde_json::to_string(data).unwrap()).unwrap();
+        let mut args = vec!["--append".to_string(), s_(&p)];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = build_in(&dir, &args);
+        assert_eq!(o.status.code(), Some(2), "{}", text(&o.stdout));
+        assert!(text(&o.stderr).contains(want), "{}", text(&o.stderr));
+        assert!(std::fs::read(&p).unwrap() == serde_json::to_vec(data).unwrap());
+    };
+    refuse(&part_v, &["--to", a], "의 조상이 아님");
+    let orphan = git_in(
+        &dir,
+        &["commit-tree", "-m", "orphan", &format!("{a}^{{tree}}")],
+    );
+    refuse(
+        &with_last_commit(&part_v, &orphan[..7]),
+        &[],
+        "의 조상이 아님",
+    );
+    refuse(
+        &with_last_commit(&part_v, &s[..7]),
+        &[],
+        "first-parent 줄기에 없음",
+    );
+    let mut flat = part_v.clone();
+    flat.as_object_mut().unwrap().remove("commits");
+    for t in flat["tests"].as_array_mut().unwrap() {
+        t.as_object_mut().unwrap().remove("since");
+    }
+    refuse(&flat, &[], "커밋 히스토리가 없어");
+    let o = build_in(
+        &dir,
+        &["--append", &s_(&grown), "--commits", "HEAD~1..HEAD"],
+    );
+    assert_eq!(o.status.code(), Some(2));
+}

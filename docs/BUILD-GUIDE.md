@@ -81,9 +81,16 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 
 ### 2.7 히스토리와 설정
 
-- `repo-atlas build <폴더> --last 10`(또는 `--commits A..B`): A를 기준 스냅샷으로 두고, B까지 first-parent 커밋마다 임시 git worktree에서 다시 색인하고 추출함. 앞 스냅샷과 비교해 변경분(DATA-SCHEMA 6장의 `delta`), `git diff --numstat`의 바뀐 파일, 테스트가 처음 나온 커밋(`since`)을 씀
+- `repo-atlas build <폴더> --last 10`(또는 `--commits A..B`): A를 기준 스냅샷으로 두고, B까지 first-parent 커밋마다 임시 git worktree에서 다시 색인하고 추출함. 앞 스냅샷과 비교해 변경분(DATA-SCHEMA 6장의 `delta`), `git diff --numstat`의 바뀐 파일, 테스트가 추가된 커밋(`since`)을 씀. 중간에 빠졌다가 다시 들어온 테스트는 다시 들어온 커밋이 `since`
+- 변경분의 `removed`(함수 id, 엣지 from과 to, 커맨드 id)는 정렬해서 씀. 그래서 변경분은 앞 스냅샷에 무엇이 있는지로만 정해지고 레코드 순서와는 상관없음
 - 함수 레코드는 통째로 비교함. 본문은 그대로이고 줄 번호만 바뀐 함수도 `modified`에 들어가고, 화면과 `diff`는 해시가 바뀐 것만 변경으로 셈
-- 커밋마다 색인하므로 시간은 커밋 수에 비례함. CI에서는 머지마다 그 커밋 하나만 색인해 앞 데이터에 붙이는 방식이 맞음(아직 없음)
+- 커밋마다 색인하므로 시간은 커밋 수에 비례함. CI에서는 처음 한 번 `--commits`나 `--last`로 만들고, 그 뒤로는 `--append`로 새 커밋만 붙임
+- `repo-atlas build <폴더> --append atlas-data.json [--to <커밋>] [--out <파일>]`: 데이터의 마지막 커밋 뒤부터 `--to`(기본 HEAD)까지 first-parent 커밋만 색인해 커밋으로 더함. 앞 스냅샷은 데이터의 변경분을 다시 적용해 얻으므로 마지막 커밋을 다시 색인하지 않음. `--out`이 없으면 그 파일을 고쳐 씀(다 만든 뒤 한 번에 씀)
+  - 결과는 같은 범위를 `--commits`로 한 번에 만든 것과 바이트 단위로 같음(`crates/atlas-cli/tests/cli.rs`의 `append_gives_the_same_bytes_as_one_full_build`)
+  - 거부(종료 코드 2, 파일은 그대로): 데이터에 커밋 히스토리가 없음, 데이터 검사 오류, 마지막 커밋을 저장소에서 못 찾음, 마지막 커밋이 끝 커밋의 조상이 아님(rebase, force push, 다른 브랜치), 조상이지만 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). 검사 오류가 아니면 처음부터 `--commits`로 다시 만들면 됨
+  - 새 커밋이 없으면(마지막 커밋이 끝 커밋과 같음) 오류가 아님. "새 커밋 없음"을 보이고 종료 코드 0. 데이터는 그대로 두고, `--out`이 다른 파일이면 그대로 복사함
+  - `--commits`, `--last`, `--scip`과 함께 쓸 수 없음. 저장소 이름, `policy`, `couplings`, `ui`, 기준 스냅샷은 기존 데이터의 것을 그대로 둠. `atlas.toml`을 바꿨으면 `--commits`로 다시 만듦
+  - 짧은 sha의 길이는 git이 저장소 크기에 맞춰 정함. 저장소가 커져 길이가 바뀌면 붙인 커밋만 긴 sha가 됨(검사와 `diff`에는 문제없음)
 - `atlas.toml`(선택): 추출이 스스로 알 수 없는 것을 적음. `[repo]` 이름과 배지, `exclude` 경로 접두어, `[policy]` 전체 실행 규칙, `[[couplings]]` 호출 그래프에 안 보이는 데이터 결합, `[[commands]]` 어댑터가 못 찾는 진입점(주기 작업 등), `[ui]` 시작 커맨드와 예시 질문. 모르는 키는 오류. 형식은 `crates/atlas-extract/src/config.rs` 맨 위 주석
 - 히스토리를 만들 때 `atlas.toml`은 커밋마다 읽지 않고 지금 폴더의 것 하나를 모든 스냅샷에 씀
 

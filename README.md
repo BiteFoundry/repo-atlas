@@ -27,6 +27,7 @@ cargo build --release
 - `diff --format json`: 정답 파일(`golden/diffs.json`)의 비교 항목 형식에 `nextest` 명령 문자열을 더한 것 (CI용)
 - `build <폴더>`: cargo workspace에서 데이터를 만든다. 대상은 `cargo check --all-targets`가 통과하는 상태여야 하고, `rust-analyzer`가 PATH에 있어야 함(이 저장소의 툴체인에는 컴포넌트로 들어 있음). `--scip <파일>`은 이미 만든 색인을 씀, `--report <파일>`은 수치 보고서를 JSON으로 씀, `--name`은 화면에 보일 이름. 폴더에 `atlas.toml`이 있으면 읽음(`--config`로 다른 파일)
 - `build --last <N>`, `build --commits <A..B>`: 커밋 히스토리를 넣음. 기준 커밋과 그 뒤 first-parent 커밋마다 임시 worktree에서 다시 색인하므로 커밋 수만큼 오래 걸림. 대상 폴더는 git 저장소여야 함
+- `build --append <파일> [--to <커밋>]`: 히스토리가 있는 데이터에 마지막 커밋 뒤 first-parent 커밋만 색인해 붙임(CI용). 결과는 `--commits`로 한 번에 만든 것과 같음. `--out`이 없으면 그 파일을 고쳐 씀. 거부하는 경우와 새 커밋이 없을 때는 `docs/BUILD-GUIDE.md` 2.7
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
 - `tui <파일>`: 터미널 화면. 왼쪽부터 커맨드 목록, 가운데 칸(호출 트리 또는 영향 범위), 선택한 함수(촌수, 경로, 호출하는 곳과 대상, 바뀐 코드, 코드). 웹 화면처럼 마지막 커밋을 바로 앞 커밋과 비교한 상태로 열림. `r`로 비교할 커밋을 고르고, `o`로 같은 커맨드, 함수, 비교 구간의 웹 화면(그래프 지도)을 브라우저로 엶(처음 한 번 임시 폴더에 패킹함, `BROWSER`로 브라우저 지정). 키보드로만 다루고, 폭이 110칸보다 좁으면 한 칸씩 보임. `?`로 키 목록

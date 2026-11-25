@@ -1,5 +1,5 @@
 //! Deltas between extracted snapshots replay to the same snapshots.
-use atlas_extract::history::{Step, assemble, delta, numstat};
+use atlas_extract::history::{Step, assemble, delta, extend, last_snapshot, numstat};
 use atlas_model::schema::{Atlas, BaseCommit, Command, Edge, EdgeKind, FileChange, Function, Test};
 use atlas_model::{History, validate};
 use pretty_assertions::assert_eq;
@@ -200,6 +200,107 @@ fn replaying_the_deltas_gives_each_snapshot_back() {
         ))
     );
     assert!(since[..since.len() - 1].iter().all(|(_, s)| s.is_none()));
+}
+
+/// `c` without the test `b` added.
+fn test_dropped(c: &Atlas) -> Atlas {
+    let mut d = c.clone();
+    d.tests
+        .get_or_insert_default()
+        .retain(|t| t.name != "tests::discount_halves");
+    d
+}
+
+fn steps(list: &[(&str, &Atlas)]) -> Vec<Step> {
+    list.iter()
+        .map(|(sha, a)| Step {
+            commit: commit(sha),
+            files: vec![],
+            atlas: (*a).clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn extending_written_data_gives_what_one_assemble_gives() {
+    let a = base();
+    let mut b = changed(&a);
+    let k = b.base.functions.len() - 1;
+    b.base.functions[..=k].rotate_right(1);
+    assert_eq!(b.base.functions[0].id, "shop_core::discount");
+    let c = moved(&b);
+    let d = test_dropped(&c);
+    // E: discount (first in B's order, last when replayed) and validate go, parse_line and the
+    // test come back
+    let gone = ["shop_core::discount", "shop_core::validate"];
+    let mut e = d.clone();
+    e.base.functions.retain(|f| !gone.contains(&f.id.as_str()));
+    e.base
+        .edges
+        .retain(|x| !gone.contains(&x.from.as_str()) && !gone.contains(&x.to.as_str()));
+    e.base.commands.retain(|x| !gone.contains(&x.root.as_str()));
+    e.base.functions.extend(
+        a.base
+            .functions
+            .iter()
+            .filter(|f| f.id == "shop_core::parse_line")
+            .cloned(),
+    );
+    let mut back = c.tests.clone().unwrap_or_default();
+    for t in &mut back {
+        if let Some(entry) = &mut t.entry {
+            entry.retain(|x| !gone.contains(&x.as_str()));
+        }
+    }
+    e.tests = Some(back);
+    let list = [
+        ("b000001", &b),
+        ("c000002", &c),
+        ("d000003", &d),
+        ("e000004", &e),
+    ];
+    let full = assemble(a.clone(), steps(&list));
+    let part = assemble(a.clone(), steps(&list[..3]));
+    // through the file, as build --append reads it
+    let part: Atlas = serde_json::from_str(&serde_json::to_string(&part).unwrap()).unwrap();
+    let prev = last_snapshot(&part);
+    assert_eq!(prev.commit.sha, "d000003");
+    let grown = extend(part, prev, steps(&list[3..]));
+    assert_eq!(
+        serde_json::to_string_pretty(&grown).unwrap(),
+        serde_json::to_string_pretty(&full).unwrap()
+    );
+    // the test left at D and came back at E: added again by E
+    let since: Vec<(String, Option<String>)> = full
+        .tests
+        .iter()
+        .flatten()
+        .filter(|t| t.name == "tests::discount_halves")
+        .map(|t| (t.name.clone(), t.since.clone()))
+        .collect();
+    assert_eq!(
+        since,
+        [(
+            "tests::discount_halves".to_string(),
+            Some("e000004".to_string())
+        )]
+    );
+    // records come back in another order when replayed; the removed ids are sorted either way
+    let fx = full.commits.as_ref().unwrap()[3]
+        .delta
+        .as_ref()
+        .and_then(|x| x.functions.as_ref())
+        .expect("functions");
+    assert_eq!(
+        fx.removed.as_deref(),
+        Some(
+            &[
+                "shop_core::discount".to_string(),
+                "shop_core::validate".to_string()
+            ][..]
+        )
+    );
+    assert!(validate(&serde_json::to_value(&full).unwrap()).ok());
 }
 
 #[test]
