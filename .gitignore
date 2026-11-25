@@ -9,3 +9,5 @@ node_modules/
 .DS_Store
 /viewer/pkg/
 /fixtures/extract-mini/target/
+# git worktrees of Claude Code sub-agents
+/.claude/worktrees/

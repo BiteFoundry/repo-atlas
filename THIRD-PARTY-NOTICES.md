@@ -21,7 +21,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 
 | 패키지 | 판 | 라이선스 |
 |---|---|---|
-| csstype | 3.2.4 | MIT |
+| csstype | 3.2.3 | MIT |
 | seroval | 1.6.12 | MIT |
 | seroval-plugins | 1.6.12 | MIT |
 | solid-js | 1.9.19 | MIT |
