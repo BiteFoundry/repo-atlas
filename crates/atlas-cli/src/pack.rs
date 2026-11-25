@@ -1,0 +1,206 @@
+//! One offline HTML file: viewer template + engine + atlas data + dagre + fonts. A port of
+//! scripts/pack.mjs; everything outside the data tag comes out byte for byte the same.
+
+use anyhow::{Context, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use flate2::{Compression, GzBuilder};
+use regex::Regex;
+use serde_json::Value;
+use std::borrow::Cow;
+use std::io::Write;
+use std::path::Path;
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Encoding {
+    /// gzip + base64, decoded in the browser
+    Gzip,
+    /// plain JSON, for debugging
+    Json,
+}
+
+impl Encoding {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Json => "json",
+        }
+    }
+}
+
+mod assets {
+    pub const TEMPLATE: &str = include_str!("../../../viewer/template.html");
+    pub const ENGINE: &str = include_str!("../../../viewer/engine.js");
+    pub const DAGRE: &str = include_str!("../../../vendor/dagre-0.8.5.min.js");
+    pub const MONO: &[u8] = include_bytes!("../../../vendor/fonts/JetBrainsMono-latin.woff2");
+    pub const GROTESK: &[u8] = include_bytes!("../../../vendor/fonts/SpaceGrotesk-latin.woff2");
+}
+
+/// The viewer sources: the copy built into the binary, or a template under development.
+pub struct Viewer {
+    template: Cow<'static, str>,
+    engine: Cow<'static, str>,
+}
+
+impl Viewer {
+    pub fn embedded() -> Self {
+        Self {
+            template: Cow::Borrowed(assets::TEMPLATE),
+            engine: Cow::Borrowed(assets::ENGINE),
+        }
+    }
+
+    /// Reads a template and the engine.js next to it.
+    pub fn from_file(template: &Path) -> anyhow::Result<Self> {
+        let engine_path = template
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("engine.js");
+        let template = std::fs::read_to_string(template)
+            .with_context(|| format!("{} 읽기 실패", template.display()))?;
+        let engine = std::fs::read_to_string(&engine_path)
+            .with_context(|| format!("{} 읽기 실패", engine_path.display()))?;
+        Ok(Self {
+            template: Cow::Owned(template),
+            engine: Cow::Owned(engine),
+        })
+    }
+}
+
+pub struct Packed {
+    pub html: String,
+    pub raw_len: usize,
+    pub gzip_len: usize,
+}
+
+impl Packed {
+    /// `464 KB  (데이터 원본 62 KB, gzip 16 KB, 넣은 방식 gzip)`
+    pub fn summary(&self, encoding: Encoding) -> String {
+        let kb = |n: usize| format!("{} KB", (n as f64 / 1024.0).round());
+        format!(
+            "{}  (데이터 원본 {}, gzip {}, 넣은 방식 {})",
+            kb(self.html.len()),
+            kb(self.raw_len),
+            kb(self.gzip_len),
+            encoding.as_str()
+        )
+    }
+}
+
+const LATIN: &str = "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD";
+/// What `<` becomes inside the plain JSON data tag, so the data cannot close the script element.
+const LT_ESCAPE: &str = concat!("\\", "u003c");
+
+fn font_faces() -> String {
+    [("JetBrains Mono", "400 500", assets::MONO), ("Space Grotesk", "500 600", assets::GROTESK)]
+        .iter()
+        .map(|(family, weight, bytes)| {
+            format!(
+                "@font-face{{font-family:'{family}';font-style:normal;font-weight:{weight};font-display:swap;src:url(data:font/woff2;base64,{}) format('woff2');unicode-range:{LATIN}}}",
+                BASE64.encode(bytes)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// gzip with a fixed header (no file name, mtime 0) so the same data always packs to the same bytes.
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = GzBuilder::new()
+        .mtime(0)
+        .operating_system(3)
+        .write(Vec::new(), Compression::best());
+    enc.write_all(bytes).expect("writing to memory");
+    enc.finish().expect("writing to memory")
+}
+
+fn swap(src: &mut String, from: &str, to: &str, what: &str) -> anyhow::Result<()> {
+    if !src.contains(from) {
+        bail!("template: {what} 자리를 찾지 못함");
+    }
+    *src = src.replacen(from, to, 1);
+    Ok(())
+}
+
+pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result<Packed> {
+    let mut src = viewer
+        .template
+        .strip_prefix("<meta charset=\"utf-8\">\n")
+        .unwrap_or(&viewer.template)
+        .to_string();
+    let preconnect = Regex::new(r#"<link rel="preconnect"[^>]*>\n"#).expect("static pattern");
+    src = preconnect.replace_all(&src, "").into_owned();
+    let fonts_css =
+        Regex::new(r#"<link rel="stylesheet" href="https://fonts\.googleapis\.com[^>]*>\n"#)
+            .expect("static pattern");
+    src = fonts_css.replace(&src, "").into_owned();
+    swap(
+        &mut src,
+        "<style>\n",
+        &format!("<style>\n{}\n", font_faces()),
+        "style",
+    )?;
+    swap(
+        &mut src,
+        r#"<script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>"#,
+        &format!(
+            "<script>/* dagre 0.8.5 · MIT License · github.com/dagrejs/dagre */\n{}\n</script>",
+            assets::DAGRE
+        ),
+        "dagre",
+    )?;
+    swap(
+        &mut src,
+        r#"<script src="engine.js"></script>"#,
+        &format!(
+            "<script>/* viewer/engine.js */\n{}\n</script>",
+            viewer.engine
+        ),
+        "engine.js",
+    )?;
+
+    let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;
+    let gz = gzip(minified.as_bytes());
+    let tag = match encoding {
+        Encoding::Gzip => format!(
+            r#"<script id="atlas-data" type="application/octet-stream" data-encoding="gzip+base64">{}</script>"#,
+            BASE64.encode(&gz)
+        ),
+        Encoding::Json => format!(
+            r#"<script id="atlas-data" type="application/json">{}</script>"#,
+            minified.replace('<', LT_ESCAPE)
+        ),
+    };
+    swap(
+        &mut src,
+        r#"<script id="atlas-data" type="application/json">__ATLAS_DATA__</script>"#,
+        &tag,
+        "atlas-data",
+    )?;
+
+    let external = Regex::new(r#"<(?:script|link|img)[^>]+(?:src|href)="https?:[^"]+""#)
+        .expect("static pattern");
+    let found: Vec<&str> = external.find_iter(&src).map(|m| m.as_str()).collect();
+    if !found.is_empty() {
+        bail!("external resource left in the page: {}", found.join(", "));
+    }
+    let leftover = Regex::new(r#"<script[^>]+src="[^"]+""#).expect("static pattern");
+    let found: Vec<&str> = leftover.find_iter(&src).map(|m| m.as_str()).collect();
+    if !found.is_empty() {
+        bail!("script file not inlined: {}", found.join(", "));
+    }
+
+    let body = src.replacen(
+        r#"<header class="top">"#,
+        "</head>\n<body>\n<header class=\"top\">",
+        1,
+    );
+    let html = format!(
+        "<!doctype html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<style>body{{margin:0}}[hidden]{{display:none!important}}</style>\n{body}\n</body>\n</html>\n"
+    );
+    Ok(Packed {
+        html,
+        raw_len: minified.len(),
+        gzip_len: gz.len(),
+    })
+}

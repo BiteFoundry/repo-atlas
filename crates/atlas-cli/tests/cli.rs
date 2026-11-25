@@ -1,0 +1,195 @@
+//! Runs the repo-atlas binary the way CI would.
+use base64::Engine as _;
+use pretty_assertions::assert_eq;
+use serde_json::Value;
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn fixture(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(rel)
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(name)
+}
+
+fn run<S: AsRef<OsStr>>(args: &[S]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn example() -> Value {
+    serde_json::from_str(&std::fs::read_to_string(fixture("strata/atlas-data.json")).unwrap())
+        .unwrap()
+}
+
+/// The JSON inside the packed page's atlas-data tag.
+fn embedded_data(html: &str) -> Value {
+    let gz_open = r#"data-encoding="gzip+base64">"#;
+    if let Some(at) = html.find(gz_open) {
+        let rest = &html[at + gz_open.len()..];
+        let b64 = &rest[..rest.find("</script>").unwrap()];
+        let gz = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let mut json = String::new();
+        flate2::read::GzDecoder::new(&gz[..])
+            .read_to_string(&mut json)
+            .unwrap();
+        return serde_json::from_str(&json).unwrap();
+    }
+    let open = r#"<script id="atlas-data" type="application/json">"#;
+    let rest = &html[html.find(open).unwrap() + open.len()..];
+    serde_json::from_str(&rest[..rest.find("</script>").unwrap()]).unwrap()
+}
+
+#[test]
+fn validate_example_passes() {
+    let out = run(&[
+        OsString::from("validate"),
+        fixture("strata/atlas-data.json").into(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "functions 58, edges 71, commands 12, commits 5, tests 20, couplings 1\nPASS (경고 0)\n"
+    );
+}
+
+#[test]
+fn validate_broken_data_exits_1_with_codes() {
+    let mut d = example();
+    d["base"]["edges"][0]["kind"] = "jump".into();
+    let p = tmp("broken.json");
+    std::fs::write(&p, serde_json::to_string(&d).unwrap()).unwrap();
+    let out = run(&[
+        OsString::from("validate"),
+        p.into(),
+        "--format".into(),
+        "json".into(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(r["errors"][0]["code"], "edge_kind_invalid");
+    assert_eq!(r["errors"][0]["where"], "base");
+}
+
+#[test]
+fn usage_and_io_problems_exit_2() {
+    assert_eq!(run::<&str>(&[]).status.code(), Some(2));
+    assert_eq!(run(&["validate"]).status.code(), Some(2));
+    assert_eq!(
+        run(&["validate", "x.json", "--format", "yaml"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&[
+            OsString::from("validate"),
+            tmp("does-not-exist.json").into()
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+    let bad = tmp("not-json.json");
+    std::fs::write(&bad, "{ nope").unwrap();
+    let out = run(&[OsString::from("validate"), bad.into()]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out.stderr).contains("JSON 형식 오류"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+fn pack(out: &Path, extra: &[&str]) -> Output {
+    let mut args: Vec<OsString> = vec![
+        "pack".into(),
+        fixture("strata/atlas-data.json").into(),
+        "--out".into(),
+        out.into(),
+    ];
+    args.extend(extra.iter().map(OsString::from));
+    run(&args)
+}
+
+#[test]
+fn pack_embeds_the_same_data_offline() {
+    for (name, extra) in [
+        ("gzip.html", &[][..]),
+        ("json.html", &["--encoding", "json"][..]),
+    ] {
+        let p = tmp(name);
+        let out = pack(&p, extra);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let html = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(embedded_data(&html), example(), "{name}");
+        assert!(
+            !html.contains("https://cdnjs") && !html.contains("fonts.googleapis"),
+            "{name} still loads from the network"
+        );
+        assert!(
+            !html.contains(">__ATLAS_DATA__</script>") && !html.contains(r#"<script src="#),
+            "{name}"
+        );
+        assert!(html.starts_with("<!doctype html>\n") && html.ends_with("</html>\n"));
+    }
+}
+
+#[test]
+fn pack_is_deterministic() {
+    let (a, b) = (tmp("det-a.html"), tmp("det-b.html"));
+    assert!(pack(&a, &[]).status.success());
+    assert!(pack(&b, &[]).status.success());
+    assert!(
+        std::fs::read(&a).unwrap() == std::fs::read(&b).unwrap(),
+        "two packs of the same data differ"
+    );
+}
+
+#[test]
+fn pack_refuses_invalid_data() {
+    let mut d = example();
+    d["base"]["functions"][0]["hash"] = "0000000000000000".into();
+    let p = tmp("bad-hash.json");
+    std::fs::write(&p, serde_json::to_string(&d).unwrap()).unwrap();
+    let out_html = tmp("never.html");
+    let _ = std::fs::remove_file(&out_html);
+    let out = run(&[
+        OsString::from("pack"),
+        p.into(),
+        "--out".into(),
+        out_html.clone().into(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stderr).contains("fn_hash_mismatch"));
+    assert!(!out_html.exists());
+}
+
+#[test]
+fn built_in_viewer_matches_the_repo_copy() {
+    let viewer = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../viewer/template.html");
+    let p = tmp("template.html");
+    let out = pack(&p, &["--template", viewer.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let embedded = tmp("embedded.html");
+    assert!(pack(&embedded, &[]).status.success());
+    assert!(
+        std::fs::read(&p).unwrap() == std::fs::read(&embedded).unwrap(),
+        "repo template and built-in copy differ"
+    );
+}

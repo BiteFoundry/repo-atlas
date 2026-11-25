@@ -11,6 +11,18 @@ export const SCHEMA = 'repo-atlas/1';
 export const EDGE_KINDS = ['call', 'mw', 'dyn', 'chan', 'spawn', 'net'];
 // JS and Rust regex engines agree on this subset only: no lookaround, backreferences or inline flags
 const REGEX_UNSUPPORTED = /\(\?[=!<]|\\[1-9]|\\k<|\(\?[a-z]/;
+// every field the schema knows, per record kind (docs/DATA-SCHEMA.md 2~7장). Anything else is field_unknown.
+export const FIELDS = {
+  root: ['schema', 'repo', 'crates', 'base', 'commits', 'tests', 'couplings', 'policy', 'ui'],
+  repo: ['name', 'badge', 'example', 'version'], crate: ['id', 'name'], base: ['commit', 'functions', 'edges', 'commands'],
+  baseCommit: ['sha', 'title', 'pr', 'mergedAt'],
+  function: ['id', 'symbol', 'crate', 'name', 'file', 'line', 'summary', 'keywords', 'code', 'hash', 'hub', 'note'], hub: ['callers'],
+  edge: ['from', 'to', 'kind', 'cond', 'via', 'conf'], command: ['id', 'group', 'verb', 'label', 'root', 'desc', 'reg'],
+  commit: ['sha', 'title', 'pr', 'mergedAt', 'files', 'delta'], file: ['path', 'add', 'del'], delta: ['functions', 'edges', 'commands'],
+  deltaFunctions: ['added', 'modified', 'removed'], deltaEdges: ['added', 'removed'], edgeRef: ['from', 'to'], deltaCommands: ['added', 'removed'],
+  test: ['name', 'crate', 'kind', 'entry', 'since'], coupling: ['id', 'label', 'functions', 'note'], policy: ['fullRunPaths', 'fullRunLabel'],
+  ui: ['start', 'samples', 'searchPlaceholder', 'catalogNote'], uiStart: ['command', 'function'],
+};
 
 export function validateAtlas(d) {
   const errors = [], warnings = [];
@@ -109,6 +121,46 @@ export function validateAtlas(d) {
   if (st.command && !(d.base.commands || []).some(c => c.id === st.command)) err('ui_start_cmd_unknown', 'ui', st.command, 'ui.start.command가 base에 없음: ' + st.command);
   if (st.function && !(d.base.functions || []).some(f => f.id === st.function)) err('ui_start_fn_unknown', 'ui', st.function, 'ui.start.function이 base에 없음: ' + st.function);
 
+  // unknown fields, walked in a fixed order: root, repo, crates, base, commits, tests, couplings, policy, ui
+  const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+  const list = v => Array.isArray(v) ? v : [];
+  const known = (o, kind, path, where) => {
+    if (!isObj(o)) return;
+    for (const k of Object.keys(o)) if (!FIELDS[kind].includes(k)) { const p = path ? path + '.' + k : k; err('field_unknown', where, p, '모르는 필드 ' + p); }
+  };
+  const knownFn = (f, path, where) => { known(f, 'function', path, where); if (isObj(f)) known(f.hub, 'hub', path + '.hub', where); };
+  known(d, 'root', '', 'root');
+  known(d.repo, 'repo', 'repo', 'root');
+  list(d.crates).forEach((c, i) => known(c, 'crate', 'crates[' + i + ']', 'root'));
+  known(d.base, 'base', 'base', 'base');
+  known(d.base.commit, 'baseCommit', 'base.commit', 'base');
+  list(d.base.functions).forEach((f, i) => knownFn(f, 'base.functions[' + i + ']', 'base'));
+  list(d.base.edges).forEach((e, i) => known(e, 'edge', 'base.edges[' + i + ']', 'base'));
+  list(d.base.commands).forEach((c, i) => known(c, 'command', 'base.commands[' + i + ']', 'base'));
+  list(d.commits).forEach((c, i) => {
+    const p = 'commits[' + i + ']', w = 'commit ' + ((isObj(c) && c.sha) || '?');
+    known(c, 'commit', p, w);
+    if (!isObj(c)) return;
+    list(c.files).forEach((f, j) => known(f, 'file', p + '.files[' + j + ']', w));
+    const dl = c.delta;
+    known(dl, 'delta', p + '.delta', w);
+    if (!isObj(dl)) return;
+    known(dl.functions, 'deltaFunctions', p + '.delta.functions', w);
+    if (isObj(dl.functions)) for (const k of ['added', 'modified']) list(dl.functions[k]).forEach((f, j) => knownFn(f, p + '.delta.functions.' + k + '[' + j + ']', w));
+    known(dl.edges, 'deltaEdges', p + '.delta.edges', w);
+    if (isObj(dl.edges)) {
+      list(dl.edges.added).forEach((e, j) => known(e, 'edge', p + '.delta.edges.added[' + j + ']', w));
+      list(dl.edges.removed).forEach((e, j) => known(e, 'edgeRef', p + '.delta.edges.removed[' + j + ']', w));
+    }
+    known(dl.commands, 'deltaCommands', p + '.delta.commands', w);
+    if (isObj(dl.commands)) list(dl.commands.added).forEach((cm, j) => known(cm, 'command', p + '.delta.commands.added[' + j + ']', w));
+  });
+  list(d.tests).forEach((t, i) => known(t, 'test', 'tests[' + i + ']', 'tests'));
+  list(d.couplings).forEach((g, i) => known(g, 'coupling', 'couplings[' + i + ']', 'couplings'));
+  known(d.policy, 'policy', 'policy', 'policy');
+  known(d.ui, 'ui', 'ui', 'ui');
+  if (isObj(d.ui)) known(d.ui.start, 'uiStart', 'ui.start', 'ui');
+
   // functions that no command reaches in the base snapshot
   const adj = {}; for (const e of d.base.edges || []) (adj[e.from] = adj[e.from] || []).push(e.to);
   const seen = new Set(), q = (d.base.commands || []).map(c => c.root);
@@ -121,7 +173,7 @@ export function validateAtlas(d) {
   return { errors, warnings, stats };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const args = process.argv.slice(2), fi = args.indexOf('--format'), format = fi >= 0 ? args.splice(fi, 2)[1] : 'text';
   const p = args[0];
   if (!p || !['text', 'json'].includes(format)) { console.error('usage: node scripts/validate.mjs <atlas-data.json> [--format text|json]'); process.exit(2); }

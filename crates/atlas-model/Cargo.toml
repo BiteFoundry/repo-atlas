@@ -1,0 +1,22 @@
+[package]
+name = "atlas-model"
+description = "Repo Atlas data model: schema types, body hash, history replay, validation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+sha2.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+regex.workspace = true
+
+[lints]
+workspace = true

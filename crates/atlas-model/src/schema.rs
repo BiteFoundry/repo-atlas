@@ -1,0 +1,276 @@
+//! Typed records of schema `repo-atlas/1` (docs/DATA-SCHEMA.md 2~7장).
+//!
+//! Read these only after [`crate::validate`] passed: the validator explains what is wrong, while
+//! deserialization only says where it stopped. Unknown fields are rejected here too, with the same
+//! field table as the validator's `field_unknown`. Optional fields stay `Option` so that reading
+//! and writing a file gives back the same JSON.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error("JSON 읽기 실패: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("schema가 {expected}가 아님: {found}")]
+    Schema {
+        expected: &'static str,
+        found: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Atlas {
+    pub schema: String,
+    pub repo: Repo,
+    pub crates: Vec<Crate>,
+    pub base: Base,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits: Option<Vec<Commit>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<Test>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub couplings: Option<Vec<Coupling>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<Ui>,
+}
+
+impl Atlas {
+    pub fn from_json(text: &str) -> Result<Self, LoadError> {
+        Self::check(serde_json::from_str(text)?)
+    }
+
+    pub fn from_value(value: serde_json::Value) -> Result<Self, LoadError> {
+        Self::check(serde_json::from_value(value)?)
+    }
+
+    fn check(atlas: Atlas) -> Result<Self, LoadError> {
+        if atlas.schema != crate::SCHEMA {
+            return Err(LoadError::Schema {
+                expected: crate::SCHEMA,
+                found: atlas.schema,
+            });
+        }
+        Ok(atlas)
+    }
+
+    pub fn commits(&self) -> &[Commit] {
+        self.commits.as_deref().unwrap_or_default()
+    }
+}
+
+macro_rules! record {
+    ($(#[$m:meta])* $name:ident { $($body:tt)* }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        pub struct $name { $($body)* }
+    };
+}
+
+record!(Repo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+});
+
+record!(Crate { pub id: String, pub name: String });
+
+record!(Base {
+    pub commit: BaseCommit,
+    pub functions: Vec<Function>,
+    pub edges: Vec<Edge>,
+    pub commands: Vec<Command>,
+});
+
+record!(BaseCommit {
+    pub sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<String>,
+});
+
+record!(Function {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(rename = "crate")]
+    pub krate: String,
+    pub name: String,
+    pub file: String,
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keywords: Option<Vec<String>>,
+    pub code: String,
+    pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub: Option<Hub>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+});
+
+record!(Hub { pub callers: u64 });
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EdgeKind {
+    Call,
+    Mw,
+    Dyn,
+    Chan,
+    Spawn,
+    Net,
+}
+
+impl EdgeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Call => "call",
+            Self::Mw => "mw",
+            Self::Dyn => "dyn",
+            Self::Chan => "chan",
+            Self::Spawn => "spawn",
+            Self::Net => "net",
+        }
+    }
+
+    /// Crossing one of these counts as an indirect step in kinship.
+    pub fn is_indirect(self) -> bool {
+        matches!(self, Self::Chan | Self::Spawn | Self::Net)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    Inferred,
+}
+
+record!(Edge {
+    pub from: String,
+    pub to: String,
+    pub kind: EdgeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cond: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conf: Option<Confidence>,
+});
+
+record!(Command {
+    pub id: String,
+    pub group: String,
+    pub verb: String,
+    pub label: String,
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reg: Option<String>,
+});
+
+record!(Commit {
+    pub sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<FileChange>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<Delta>,
+});
+
+record!(FileChange { pub path: String, pub add: u64, pub del: u64 });
+
+record!(Delta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functions: Option<FunctionDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edges: Option<EdgeDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<CommandDelta>,
+});
+
+record!(FunctionDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<Vec<Function>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<Vec<Function>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Vec<String>>,
+});
+
+record!(EdgeDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<Vec<Edge>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Vec<EdgeRef>>,
+});
+
+record!(EdgeRef { pub from: String, pub to: String });
+
+record!(CommandDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<Vec<Command>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Vec<String>>,
+});
+
+record!(Test {
+    pub name: String,
+    #[serde(rename = "crate", default, skip_serializing_if = "Option::is_none")]
+    pub krate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+});
+
+record!(Coupling {
+    pub id: String,
+    pub label: String,
+    pub functions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+});
+
+record!(Policy {
+    pub full_run_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_run_label: Option<String>,
+});
+
+record!(Ui {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<UiStart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_placeholder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_note: Option<String>,
+});
+
+record!(UiStart {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+});

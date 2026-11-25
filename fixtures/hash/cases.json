@@ -226,6 +226,36 @@
    "name": "only comments",
    "code": "// a\n/* b */",
    "normalized": ""
+  },
+  {
+   "name": "no-break space is whitespace",
+   "code": "a b",
+   "normalized": "a b"
+  },
+  {
+   "name": "byte order mark is whitespace",
+   "code": "﻿a  b",
+   "normalized": "a b"
+  },
+  {
+   "name": "next line (U+0085) is not whitespace",
+   "code": "ab",
+   "normalized": "ab"
+  },
+  {
+   "name": "combining mark is not a word character",
+   "code": "é x",
+   "normalized": "éx"
+  },
+  {
+   "name": "letter number is a word character",
+   "code": "Ⅻ x",
+   "normalized": "Ⅻ x"
+  },
+  {
+   "name": "other number is a word character",
+   "code": "½ x",
+   "normalized": "½ x"
   }
  ]
 }

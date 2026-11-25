@@ -1,0 +1,30 @@
+[package]
+name = "atlas-cli"
+description = "repo-atlas command line: validate and pack atlas data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "repo-atlas"
+path = "src/main.rs"
+
+[dependencies]
+atlas-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+clap.workspace = true
+flate2.workspace = true
+base64.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+base64.workspace = true
+
+[lints]
+workspace = true

@@ -69,6 +69,9 @@ add('policy_regex_invalid (lookbehind)', d => { d.policy.fullRunPaths.push('(?<=
 add('policy_regex_invalid (backreference)', d => { d.policy.fullRunPaths.push('(a)\\1'); }, ['policy_regex_invalid']);
 add('ui_start_cmd_unknown', d => { d.ui.start.command = 'zz'; }, ['ui_start_cmd_unknown']);
 add('ui_start_fn_unknown', d => { d.ui.start.function = 'x'; }, ['ui_start_fn_unknown']);
+add('field_unknown (function)', d => { F(d)[1].owner = 'team-a'; }, ['field_unknown']);
+add('field_unknown (root and commit)', d => { d.extra = 1; d.commits[0].delta.functions.modified[0].hub = { callers: 3, sites: [] }; }, ['field_unknown', 'field_unknown']);
+add('field_unknown (numeric key first)', d => { d.ui.zz = 1; d.ui['7'] = 1; }, ['field_unknown', 'field_unknown']);
 // warnings
 add('fn_symbol_missing', d => { delete F(d)[2].symbol; }, [], ['fn_symbol_missing']);
 add('fn_summary_missing', d => { delete F(d)[2].summary; }, [], ['fn_summary_missing']);
