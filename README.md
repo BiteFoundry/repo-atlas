@@ -30,7 +30,7 @@ cargo build --release
 - `build --append <파일> [--to <커밋>]`: 히스토리가 있는 데이터에 마지막 커밋 뒤 first-parent 커밋만 색인해 붙임(CI용). 결과는 `--commits`로 한 번에 만든 것과 같음. `--out`이 없으면 그 파일을 고쳐 씀. 거부하는 경우와 새 커밋이 없을 때는 `docs/BUILD-GUIDE.md` 2.7
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
-- `tui <파일>`: 터미널 화면. 왼쪽부터 커맨드 목록, 가운데 칸(호출 트리 또는 영향 범위), 선택한 함수(촌수, 경로, 호출하는 곳과 대상, 바뀐 코드, 코드). 웹 화면처럼 마지막 커밋을 바로 앞 커밋과 비교한 상태로 열림. `r`로 비교할 커밋을 고르고, `o`로 같은 커맨드, 함수, 비교 구간의 웹 화면(그래프 지도)을 브라우저로 엶(처음 한 번 임시 폴더에 패킹함, `BROWSER`로 브라우저 지정). 키보드로만 다루고, 폭이 110칸보다 좁으면 한 칸씩 보임. `?`로 키 목록
+- `tui <파일>`: 터미널 화면. 왼쪽부터 커맨드 목록, 가운데 칸(호출 트리 또는 영향 범위), 선택한 함수(촌수, 경로, 호출하는 곳과 대상, 바뀐 코드, 코드). 웹 화면처럼 마지막 커밋을 바로 앞 커밋과 비교한 상태로 열림. `r`로 비교할 커밋을 고르고, `o`로 같은 커맨드, 함수, 비교 구간의 웹 화면(그래프 지도)을 브라우저로 엶(처음 한 번 임시 폴더에 패킹함, `BROWSER`로 브라우저 지정). 키보드로만 다루고, 폭이 110칸보다 좁으면 한 칸씩 보임. `?`로 키 목록. 비교 구간을 바꾸면(히스토리에서 고르기, `[` `]`, `d`) 계산은 다른 스레드에서 하고, 그동안 머리줄에 "계산 중"이 보이며 다른 키도 받음
 - `pack --template viewer/template.html`: 실행 파일 안의 뷰어 대신 저장소의 템플릿과 `viewer/dist/`를 씀. 템플릿을 고친 뒤 다시 빌드하지 않고 확인할 때
 
 뷰어(`viewer/template.html`, `viewer/dist/`)와 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
@@ -47,7 +47,8 @@ cargo build --release --manifest-path desktop/Cargo.toml
 ```
 
 - 여는 파일: atlas JSON(검사한 뒤 메모리에서 패킹) 또는 `repo-atlas pack`이 만든 HTML. 인자가 없으면 창에서 고르고, 창에 끌어다 놓아도 열림. 열지 못하면 이유를 창에 보임
-- 페이지는 앱 주소(`atlas://localhost/`, Windows는 `http://atlas.localhost/`)로 메모리에서 내보냄. 디스크에 쓰는 파일 없음
+- 페이지는 앱 주소(`atlas://localhost/`, Windows는 `http://atlas.localhost/`)로 메모리에서 내보냄
+- JSON 파일에서 만든 페이지는 OS 캐시 폴더(Tauri의 `app_cache_dir`, Linux는 `~/.cache/dev.repo-atlas.desktop/pages/`)에 파일 경로마다 하나씩 둠. 같은 파일(경로, 크기, 수정 시각)을 같은 빌드의 앱으로 다시 열면 읽기, 검사, 패킹을 건너뜀. 폴더를 지워도 됨
 - 설치 파일(`.deb`, `.dmg`, `.msi`)은 만들지 않음. Linux에서만 빌드하고 확인함
 - `REPO_ATLAS_PROBE`, `REPO_ATLAS_PROBE_OUT`: 시험용. 페이지마다 스크립트를 돌리고, 값이 나오면 그 값과 시각을 파일에 쓰고 끝냄
 
@@ -72,6 +73,13 @@ cargo build --release --manifest-path desktop/Cargo.toml
 - `scripts/build-viewer.sh`를 다시 돌려 `viewer/dist/`가 그대로인지
 - `cargo test`가 보는 것: 해시 사례(`fixtures/hash`), 검사 코드별 사례(`fixtures/validate`), 모든 fixture의 정답 파일(스냅샷, 비교, 검색), 검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힌다는 성질, CLI 종료 코드와 출력
 - `node scripts/golden.mjs --check`: 뷰어의 엔진(`viewer/dist/`)이 낸 결과가 정답 파일과 같은지
+
+## 라이선스 고지
+
+실행 파일(`repo-atlas`, `repo-atlas-desktop`)과 pack HTML에 들어가는 남의 것과 그 라이선스는 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)에 있다. 글꼴(JetBrains Mono, Space Grotesk, OFL-1.1, 본문은 `vendor/fonts/OFL.txt`), 화면 스크립트에 묶인 npm 패키지(solid-js 등), crate 목록.
+
+- `node scripts/third-party-notices.mjs`: `cargo metadata`(두 workspace와 wasm 대상), `viewer/package-lock.json`, 글꼴 파일의 name 표에서 다시 만듦. 의존성을 바꾸면 돌림
+- `node scripts/third-party-notices.mjs --check`: 파일이 지금 의존성과 다르면 실패
 
 ## 정답 파일
 
@@ -116,7 +124,9 @@ cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   
 | `scripts/build-viewer.sh` | `viewer/dist/` 만들기 |
 | `scripts/check.sh` | 확인 명령 묶음 |
 | `scripts/check-desktop.sh` | 데스크톱 앱의 형식, clippy, 빌드 |
-| `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1) |
+| `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1, 본문은 `vendor/fonts/OFL.txt`) |
+| `THIRD-PARTY-NOTICES.md` | 라이선스 고지 (아래 "라이선스 고지") |
+| `scripts/third-party-notices.mjs` | `THIRD-PARTY-NOTICES.md` 만들기 |
 | `docs/DATA-SCHEMA.md` | 데이터 형식 |
 | `docs/BUILD-GUIDE.md` | 실제 저장소로 만드는 방법 |
 | `docs/AGENT-PROMPT.md` | 다른 에이전트에게 줄 프롬프트 |
