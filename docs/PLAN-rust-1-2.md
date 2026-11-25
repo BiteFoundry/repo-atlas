@@ -148,7 +148,7 @@ viewer/  vendor/  fixtures/  docs/
 - 종료 코드: 0 성공, 1 데이터 오류, 2 사용법 오류나 파일 읽기 실패
 - `--format json`: CI가 읽을 수 있게 `{stats, errors, warnings}` 출력
 - pack 결과는 실행할 때마다 바이트 단위로 같아야 함 (gzip 헤더 시각 0, 압축 수준 고정)
-- 실행 파일 이름은 부록 C의 결정 사항
+- 실행 파일 이름은 `repo-atlas` (2026-11-25 결정)
 
 ### 4.5 Node 구현과 같은지 확인
 
@@ -217,6 +217,6 @@ viewer/  vendor/  fixtures/  docs/
 
 ## 부록 C. 시작 전에 정할 것
 
-- **실행 파일 이름**: `atlas`는 MongoDB Atlas CLI와 이름이 겹침. 후보: `repo-atlas`, `ratlas`
-- **저장소 위치**: 지금 폴더(`repo-atlas-mockup`)를 그대로 제품 저장소로 쓸지, 새 폴더로 옮기고 목업은 `legacy/`로 남길지
+- **실행 파일 이름**: `repo-atlas`로 결정 (`atlas`는 MongoDB Atlas CLI와 겹침)
+- **저장소 위치**: 지금 폴더(`repo-atlas-mockup`)를 그대로 쓰기로 결정
 - **라이선스**: vendor의 dagre(MIT)와 글꼴(OFL-1.1) 고지를 어디에 둘지
