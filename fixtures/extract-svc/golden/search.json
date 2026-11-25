@@ -46,11 +46,11 @@
     1
    ],
    [
-    "svc_grpc::<InventoryService as Inventory>::get_stock",
+    "svc_core::Stock::add",
     1
    ],
    [
-    "svc_grpc::<InventoryService as Inventory>::watch_stock",
+    "svc_core::Stock::total",
     1
    ]
   ]
@@ -83,6 +83,14 @@
    ],
    [
     "svc_grpc::<InventoryService as Inventory>::watch_stock",
+    1
+   ],
+   [
+    "svc_grpc::<InventoryService as Inventory>::restock",
+    1
+   ],
+   [
+    "svc_grpc::<InventoryService as Inventory>::track",
     1
    ],
    [

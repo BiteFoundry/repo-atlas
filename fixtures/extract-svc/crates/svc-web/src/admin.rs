@@ -27,9 +27,12 @@ async fn require_staff(
 /// Asks for more units of a SKU.
 #[post("/stock")]
 async fn restock(sku: String) -> HttpResponse {
-    match svc_core::check_sku(&sku) {
-        Ok(()) => HttpResponse::Accepted().finish(),
-        Err(e) => HttpResponse::BadRequest().body(e),
+    if let Err(e) = svc_core::check_sku(&sku) {
+        return HttpResponse::BadRequest().body(e);
+    }
+    match crate::send_restock(&sku, 1).await {
+        Ok(n) => HttpResponse::Accepted().body(format!("{sku}: {n}")),
+        Err(e) => HttpResponse::BadGateway().body(e),
     }
 }
 

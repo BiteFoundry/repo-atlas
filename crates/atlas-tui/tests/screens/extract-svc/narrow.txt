@@ -1,0 +1,93 @@
+── keys: 
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 000
+┌ 커맨드 19/19 ──────────────────────────────────────────────────────────────────────────┐
+│ HTTP API  8                                                                            │
+│   POST /api/admin/stock                                                                │
+│   Asks for more units of a SKU. · 함수 7개 · 최대 4촌                                  │
+│   DELETE /api/admin/stock/{sku}                                                        │
+│   Forgets a SKU's count. · 함수 2개 · 최대 2촌                                         │
+│   GET /health                                                                          │
+│   Liveness check. · 함수 1개 · 최대 1촌                                                │
+│   GET /version                                                                         │
+│   The build's version. · 함수 1개 · 최대 1촌                                           │
+│   GET /api/orders/{sku}                                                                │
+│   Units on hand for one SKU. · 함수 6개 · 최대 5촌                                     │
+│   GET /api/orders                                                                      │
+│   Every order (none are kept yet). · 함수 1개 · 최대 1촌                               │
+│▶● POST /api/orders                                                                     │
+│   Reserves stock for a new order. · 함수 6개 · 최대 4촌                                │
+│   ANY /ping                                                                            │
+│   함수 1개 · 최대 1촌                                                                  │
+│ gRPC  5                                                                                │
+│   gRPC Inventory.GetStock                                                              │
+│   Units on hand for one SKU. · 함수 3개 · 최대 3촌                                     │
+│   gRPC Inventory.Reserve                                                               │
+│   Takes units out of stock for an order. · 함수 3개 · 최대 3촌                         │
+│   gRPC Inventory.WatchStock                                                            │
+│   The count now, as a stream of one reply. · 함수 3개 · 최대 3촌                       │
+│   gRPC Inventory.Restock                                                               │
+│   Puts back the units of a stream of deliveries. · 함수 2개 · 최대 2촌                 │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ? 도움말  q
+── keys: tab
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 000
+┌ 호출 트리 5줄 ─────────────────────────────────────────────────────────────────────────┐
+│ POST /api/orders                                                                       │
+│ Reserves stock for a new order.                                                        │
+│ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러 create_order                          │
+│ 도달하는 함수 6개 · 거치는 crate 3개 · 비동기·네트워크 경계 1곳                        │
+│                                                                                        │
+│▶▾ 1 create_order svc-web                                                               │
+│     2 check_sku svc-core                                                               │
+│   ▾ 2 reserve svc-web                                                                  │
+│       3 inventory svc-web 공통 유틸                                                    │
+│     ▸ 3 [gRPC Inventory.Reserve ⇢] InventoryService::reserve svc-grpc                  │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+│                                                                                        │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  →← 펼치기/접기  / 검색  i 영향 범위  r 히스토리  o 브라우저  ? 도움말  q 끝
+── keys: tab
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 000
+┌ 함수 · create_order ───────────────────────────────────────────────────────────────────┐
+│ 선택한 함수                                                                            │
+│ create_order                                                                           │
+│ crates/svc-web/src/main.rs:80  svc-web                                                 │
+│ Reserves stock for a new order.                                                        │
+│                                                                                        │
+│ 커맨드와의 촌수                                                                        │
+│▶   1촌 POST /api/orders  직접                                                          │
+│   호출 경로가 없는 커맨드 18개                                                         │
+│                                                                                        │
+│ POST /api/orders 에서 오는 경로                                                        │
+│ create_order                                                                           │
+│                                                                                        │
+│ 호출하는 곳 0                                                                          │
+│   없음. 외부 커맨드의 핸들러입니다.                                                    │
+│ 호출하는 대상 2                                                                        │
+│   check_sku svc-core                                                                   │
+│   reserve svc-web                                                                      │
+│                                                                                        │
+│ 코드                                                                                   │
+│ 80 async fn create_order(order: web::Json<NewOrder>) -> HttpResponse {                 │
+│ 81     if let Err(e) = check_sku(&order.sku) {                                         │
+│ 82         return HttpResponse::BadRequest().body(e);                                  │
+│ 83     }                                                                               │
+│ 84     match reserve(&order.sku, order.units).await {                                  │
+│ 85         Ok(left) => HttpResponse::Created().body(format!("{left} left")),           │
+│ 86         Err(e) => HttpResponse::Conflict().body(e),                                 │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝

@@ -17,7 +17,7 @@ fn snapshot(name: &str) -> atlas_model::Snapshot<'static> {
 
 #[test]
 fn nearest_and_reaches_match_forward_search() {
-    for name in ["strata", "synth-small"] {
+    for name in ["strata", "synth-small", "extract-svc"] {
         let s = snapshot(name);
         let g = Graph::new(&s);
         let all: Vec<Node> = g.functions().collect();
@@ -57,7 +57,7 @@ fn nearest_and_reaches_match_forward_search() {
 /// the same (steps, indirect crossings, target) and the same path.
 #[test]
 fn toward_and_walk_match_forward_search() {
-    for name in ["strata", "synth-small"] {
+    for name in ["strata", "synth-small", "extract-svc"] {
         let s = snapshot(name);
         // hiding dyn edges checks that both directions skip the same edges
         for g in [
@@ -100,7 +100,7 @@ fn toward_and_walk_match_forward_search() {
 
 #[test]
 fn reach_counts_match_forward_search() {
-    for name in ["strata", "synth-small"] {
+    for name in ["strata", "synth-small", "extract-svc"] {
         let s = snapshot(name);
         let g = Graph::with_hidden(&s, |e| e.kind == atlas_model::schema::EdgeKind::Dyn);
         // more than 64 starts, so a second batch runs, and one unknown start
@@ -128,7 +128,7 @@ fn reach_counts_match_forward_search() {
 /// A graph built through the atlas's numbers is the same graph as one with its own id map.
 #[test]
 fn shared_ids_give_the_same_graph() {
-    for name in ["strata", "synth-small", "extract-mini"] {
+    for name in ["strata", "synth-small", "extract-mini", "extract-svc"] {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join(name)

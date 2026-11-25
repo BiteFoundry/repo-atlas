@@ -1,0 +1,123 @@
+── keys: f 'zz
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 0/19 ───────────────────┐┌ 호출 트리 5줄 ────────────────────────────────────┐┌ 함수 · create_order ──────────────────────────────┐
+│ 거르기 zz                      ││ POST /api/orders                                  ││ 선택한 함수                                       │
+│ 맞는 커맨드가 없습니다.        ││ Reserves stock for a new order.                   ││ create_order                                      │
+│                                ││ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러  ││ crates/svc-web/src/main.rs:80  svc-web            │
+│                                ││ create_order                                      ││ Reserves stock for a new order.                   │
+│                                ││ 도달하는 함수 6개 · 거치는 crate 3개 ·            ││                                                   │
+│                                ││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│                                ││                                                   ││▷   1촌 POST /api/orders  직접                     │
+│                                ││▷▾ 1 create_order svc-web                          ││   호출 경로가 없는 커맨드 18개                    │
+│                                ││     2 check_sku svc-core                          ││                                                   │
+│                                ││   ▾ 2 reserve svc-web                             ││ POST /api/orders 에서 오는 경로                   │
+│                                ││       3 inventory svc-web 공통 유틸               ││ create_order                                      │
+│                                ││     ▸ 3 [gRPC Inventory.Reserve ⇢] InventoryServic││                                                   │
+│                                ││                                                   ││ 호출하는 곳 0                                     │
+│                                ││                                                   ││   없음. 외부 커맨드의 핸들러입니다.               │
+│                                ││                                                   ││ 호출하는 대상 2                                   │
+│                                ││                                                   ││   check_sku svc-core                              │
+│                                ││                                                   ││   reserve svc-web                                 │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 80 async fn create_order(order: web::Json<NewOrder│
+│                                ││                                                   ││ 81     if let Err(e) = check_sku(&order.sku) {    │
+│                                ││                                                   ││ 82         return HttpResponse::BadRequest().body(│
+│                                ││                                                   ││ 83     }                                          │
+│                                ││                                                   ││ 84     match reserve(&order.sku, order.units).awai│
+│                                ││                                                   ││ 85         Ok(left) => HttpResponse::Created().bod│
+│                                ││                                                   ││ 86         Err(e) => HttpResponse::Conflict().body│
+│                                ││                                                   ││ 87     }                                          │
+│                                ││                                                   ││ 88 }                                              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ 거르기: zz▏  Enter 끝  Esc 지우기
+── keys: bs bs
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 5줄 ────────────────────────────────────┐┌ 함수 · create_order ──────────────────────────────┐
+│ 거르기                         ││ POST /api/orders                                  ││ 선택한 함수                                       │
+│ HTTP API  8                    ││ Reserves stock for a new order.                   ││ create_order                                      │
+│   POST /api/admin/stock        ││ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러  ││ crates/svc-web/src/main.rs:80  svc-web            │
+│   Asks for more units of a SKU…││ create_order                                      ││ Reserves stock for a new order.                   │
+│   DELETE /api/admin/stock/{sku}││ 도달하는 함수 6개 · 거치는 crate 3개 ·            ││                                                   │
+│   Forgets a SKU's count. · 함… ││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   GET /health                  ││                                                   ││▷   1촌 POST /api/orders  직접                     │
+│   Liveness check. · 함수 1개 ·…││▷▾ 1 create_order svc-web                          ││   호출 경로가 없는 커맨드 18개                    │
+│   GET /version                 ││     2 check_sku svc-core                          ││                                                   │
+│   The build's version. · 함수 …││   ▾ 2 reserve svc-web                             ││ POST /api/orders 에서 오는 경로                   │
+│   GET /api/orders/{sku}        ││       3 inventory svc-web 공통 유틸               ││ create_order                                      │
+│   Units on hand for one SKU. ·…││     ▸ 3 [gRPC Inventory.Reserve ⇢] InventoryServic││                                                   │
+│   GET /api/orders              ││                                                   ││ 호출하는 곳 0                                     │
+│   Every order (none are kept y…││                                                   ││   없음. 외부 커맨드의 핸들러입니다.               │
+│▶● POST /api/orders             ││                                                   ││ 호출하는 대상 2                                   │
+│   Reserves stock for a new ord…││                                                   ││   check_sku svc-core                              │
+│   ANY /ping                    ││                                                   ││   reserve svc-web                                 │
+│   함수 1개 · 최대 1촌          ││                                                   ││                                                   │
+│ gRPC  5                        ││                                                   ││ 코드                                              │
+│   gRPC Inventory.GetStock      ││                                                   ││ 80 async fn create_order(order: web::Json<NewOrder│
+│   Units on hand for one SKU. ·…││                                                   ││ 81     if let Err(e) = check_sku(&order.sku) {    │
+│   gRPC Inventory.Reserve       ││                                                   ││ 82         return HttpResponse::BadRequest().body(│
+│   Takes units out of stock for…││                                                   ││ 83     }                                          │
+│   gRPC Inventory.WatchStock    ││                                                   ││ 84     match reserve(&order.sku, order.units).awai│
+│   The count now, as a stream o…││                                                   ││ 85         Ok(left) => HttpResponse::Created().bod│
+│   gRPC Inventory.Restock       ││                                                   ││ 86         Err(e) => HttpResponse::Conflict().body│
+│   Puts back the units of a str…││                                                   ││ 87     }                                          │
+│   gRPC Inventory.Track         ││                                                   ││ 88 }                                              │
+│   One count for each SKU asked…││                                                   ││                                                   │
+│ 내부 트리거  4                 ││                                                   ││                                                   │
+│   TIMER report_stock (10분)    ││                                                   ││                                                   │
+│   Prints the units on hand eve…││                                                   ││                                                   │
+│   TIMER warn_low_stock         ││                                                   ││                                                   │
+│   Warns when the best seller r…││                                                   ││                                                   │
+│   TIMER log_uptime (30초)      ││                                                   ││                                                   │
+│   Prints how long the front ha…││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ 거르기: ▏  Enter 끝  Esc 지우기
+── keys: esc
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 5줄 ────────────────────────────────────┐┌ 함수 · create_order ──────────────────────────────┐
+│ HTTP API  8                    ││ POST /api/orders                                  ││ 선택한 함수                                       │
+│   POST /api/admin/stock        ││ Reserves stock for a new order.                   ││ create_order                                      │
+│   Asks for more units of a SKU…││ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러  ││ crates/svc-web/src/main.rs:80  svc-web            │
+│   DELETE /api/admin/stock/{sku}││ create_order                                      ││ Reserves stock for a new order.                   │
+│   Forgets a SKU's count. · 함… ││ 도달하는 함수 6개 · 거치는 crate 3개 ·            ││                                                   │
+│   GET /health                  ││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   Liveness check. · 함수 1개 ·…││                                                   ││▷   1촌 POST /api/orders  직접                     │
+│   GET /version                 ││▷▾ 1 create_order svc-web                          ││   호출 경로가 없는 커맨드 18개                    │
+│   The build's version. · 함수 …││     2 check_sku svc-core                          ││                                                   │
+│   GET /api/orders/{sku}        ││   ▾ 2 reserve svc-web                             ││ POST /api/orders 에서 오는 경로                   │
+│   Units on hand for one SKU. ·…││       3 inventory svc-web 공통 유틸               ││ create_order                                      │
+│   GET /api/orders              ││     ▸ 3 [gRPC Inventory.Reserve ⇢] InventoryServic││                                                   │
+│   Every order (none are kept y…││                                                   ││ 호출하는 곳 0                                     │
+│▶● POST /api/orders             ││                                                   ││   없음. 외부 커맨드의 핸들러입니다.               │
+│   Reserves stock for a new ord…││                                                   ││ 호출하는 대상 2                                   │
+│   ANY /ping                    ││                                                   ││   check_sku svc-core                              │
+│   함수 1개 · 최대 1촌          ││                                                   ││   reserve svc-web                                 │
+│ gRPC  5                        ││                                                   ││                                                   │
+│   gRPC Inventory.GetStock      ││                                                   ││ 코드                                              │
+│   Units on hand for one SKU. ·…││                                                   ││ 80 async fn create_order(order: web::Json<NewOrder│
+│   gRPC Inventory.Reserve       ││                                                   ││ 81     if let Err(e) = check_sku(&order.sku) {    │
+│   Takes units out of stock for…││                                                   ││ 82         return HttpResponse::BadRequest().body(│
+│   gRPC Inventory.WatchStock    ││                                                   ││ 83     }                                          │
+│   The count now, as a stream o…││                                                   ││ 84     match reserve(&order.sku, order.units).awai│
+│   gRPC Inventory.Restock       ││                                                   ││ 85         Ok(left) => HttpResponse::Created().bod│
+│   Puts back the units of a str…││                                                   ││ 86         Err(e) => HttpResponse::Conflict().body│
+│   gRPC Inventory.Track         ││                                                   ││ 87     }                                          │
+│   One count for each SKU asked…││                                                   ││ 88 }                                              │
+│ 내부 트리거  4                 ││                                                   ││                                                   │
+│   TIMER report_stock (10분)    ││                                                   ││                                                   │
+│   Prints the units on hand eve…││                                                   ││                                                   │
+│   TIMER warn_low_stock         ││                                                   ││                                                   │
+│   Warns when the best seller r…││                                                   ││                                                   │
+│   TIMER log_uptime (30초)      ││                                                   ││                                                   │
+│   Prints how long the front ha…││                                                   ││                                                   │
+│   TIMER follow_window (5분)    ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ? 도움말  q 끝

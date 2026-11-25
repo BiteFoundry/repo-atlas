@@ -160,6 +160,11 @@ fn extract_mini() {
     record("extract-mini", CASES);
 }
 
+#[test]
+fn extract_svc() {
+    record("extract-svc", CASES);
+}
+
 /// While a comparison is being made the old screen stays with a mark in the header; a result for
 /// a range asked for before the last one is not shown.
 #[test]

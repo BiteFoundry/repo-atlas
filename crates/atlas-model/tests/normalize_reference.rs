@@ -187,7 +187,7 @@ fn hash_cases_and_fixture_bodies() {
     {
         codes.push(c["code"].as_str().unwrap().into());
     }
-    for name in ["strata", "synth-small", "extract-mini"] {
+    for name in ["strata", "synth-small", "extract-mini", "extract-svc"] {
         let d = common::read_json(&format!("{name}/atlas-data.json"));
         let mut lists = vec![&d["base"]["functions"]];
         for c in d["commits"].as_array().into_iter().flatten() {

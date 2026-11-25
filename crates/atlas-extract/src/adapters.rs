@@ -11,6 +11,7 @@
 //! | clap 빌더 | `match m.subcommand() { Some(("build", m)) => … }` | CLI 커맨드 |
 //! | clap derive | `#[derive(Subcommand)]` enum과 그 variant로 나뉘는 `match` | CLI 커맨드 |
 //! | FFI | `#[wasm_bindgen]`, `#[no_mangle]` | FFI 커맨드 |
+//! | 주기 작업 | spawn한 함수의 `loop`나 `while`이 `Interval::tick`이나 `sleep`을 기다림 | 내부 트리거 커맨드(`TIMER`), 주기가 리터럴이면 라벨에 |
 //! | spawn | `tokio::spawn`, `std::thread::spawn` 등의 인자 안 호출 | `spawn` 엣지 |
 //! | 채널 | `Sender::send(T…)`와 `Receiver<T>`를 `recv`하는 함수 | `chan` 엣지 (inferred) |
 //! | HTTP 클라이언트 | reqwest 요청과 같은 함수 안의 URL 문자열 | 라우트 핸들러로 `net` 엣지 (inferred) |
@@ -29,6 +30,8 @@ pub struct AdapterReport {
     pub rpcs: usize,
     pub subcommands: usize,
     pub exports: usize,
+    /// periodic jobs: spawned functions that loop on a timer
+    pub timers: usize,
     /// channel sends whose message type could not be read from the argument
     pub unknown_messages: usize,
     /// HTTP requests whose URL matched no route, gRPC calls that matched no service method
@@ -98,6 +101,100 @@ const TONIC_CLIENT_SETUP: [&str; 8] = [
     "max_decoding_message_size",
     "max_encoding_message_size",
 ];
+
+/// Crates whose `sleep` a periodic job waits on (`tokio::time`, `std::thread`, `async_std::task`).
+const SLEEP_CRATES: [&str; 3] = ["tokio", "std", "async-std"];
+
+/// What a loop waits on.
+enum Wait {
+    /// `Interval::tick`: the period is the `interval(…)` the function makes
+    Tick,
+    /// `sleep(…)` called at this position
+    Sleep(Pos),
+}
+
+/// The timer a loop waits on. A loop that also receives from a channel is driven by its messages
+/// (a debounce), not by the clock.
+fn loop_wait(ctx: &Ctx, doc: usize, range: Range) -> Option<Wait> {
+    let refs = &ctx.ix.documents[doc].refs;
+    let from = refs.partition_point(|r| r.at < range.start);
+    let mut wait = None;
+    for r in refs[from..].iter().take_while(|r| range.contains(r.at)) {
+        let Some(sym) = Symbol::parse(&r.symbol) else {
+            continue;
+        };
+        let name = sym.method().unwrap_or_default();
+        if is_channel(&r.symbol, &sym) && RECV_NAMES.contains(&name) {
+            return None;
+        }
+        if wait.is_some() {
+            continue;
+        }
+        if sym.package == "tokio" && name == "tick" && r.symbol.contains("Interval") {
+            wait = Some(Wait::Tick);
+        } else if SLEEP_CRATES.contains(&sym.package.as_str())
+            && name == "sleep"
+            && ["time/", "thread/", "task/"]
+                .iter()
+                .any(|p| r.symbol.contains(p))
+        {
+            wait = Some(Wait::Sleep(r.at));
+        }
+    }
+    wait
+}
+
+/// For a function whose own body has a loop that waits on a timer: the period in milliseconds
+/// when it is written with literals.
+fn timer_period(ctx: &Ctx, root: usize) -> Option<Option<u64>> {
+    let doc = ctx.doc_of(root);
+    let syn = ctx.syntax[doc].as_ref()?;
+    let body = ctx.range(root);
+    let wait = syn
+        .loops
+        .iter()
+        .filter(|l| body.contains(l.start) && ctx.enclosing(doc, l.start) == Some(root))
+        .find_map(|l| loop_wait(ctx, doc, *l))?;
+    let literal = |arg: Option<&Range>| {
+        let arg = arg?;
+        syn.durations
+            .iter()
+            .find(|(r, _)| r == arg)
+            .map(|(_, ms)| *ms)
+    };
+    Some(match wait {
+        Wait::Sleep(at) => literal(
+            syn.calls
+                .iter()
+                .find(|c| c.at == at)
+                .and_then(|c| c.args.first()),
+        ),
+        // `interval(period)`, `interval_at(start, period)`
+        Wait::Tick => syn
+            .calls
+            .iter()
+            .filter(|c| body.contains(c.at) && (c.name == "interval" || c.name == "interval_at"))
+            .find(|c| {
+                ctx.symbol_at(doc, c.at)
+                    .is_some_and(|raw| raw.contains(" tokio ") && raw.contains("time/"))
+            })
+            .and_then(|c| literal(c.args.last())),
+    })
+}
+
+/// `600_000` → `10분`: the largest unit that divides the period.
+fn period_label(ms: u64) -> String {
+    if !ms.is_multiple_of(1_000) {
+        return format!("{ms}ms");
+    }
+    let s = ms / 1_000;
+    for (unit, name) in [(86_400, "일"), (3_600, "시간"), (60, "분")] {
+        if s >= unit && s.is_multiple_of(unit) {
+            return format!("{}{name}", s / unit);
+        }
+    }
+    format!("{s}초")
+}
 
 struct Route {
     doc: usize,
@@ -250,6 +347,8 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     let mut actix: Vec<ActixReg> = Vec::new();
     // gRPC client calls: (doc, from, at, module, service, method)
     let mut rpc_calls: Vec<(usize, usize, Pos, String, String, String)> = Vec::new();
+    // spawn calls: (doc, where the name is written, arguments)
+    let mut spawns: Vec<(usize, Pos, Vec<Range>)> = Vec::new();
 
     // actix-web route attributes: handler → (verb, path, attribute position)
     let mut attr_routes: HashMap<usize, AttrRoutes> = HashMap::new();
@@ -465,6 +564,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 && !raw.contains("process/")
             {
                 f.spawn[doc].extend(c.args.iter().copied());
+                spawns.push((doc, c.at, c.args.clone()));
                 continue;
             }
             if is_channel(raw, &sym) && SEND_NAMES.contains(&name) {
@@ -854,6 +954,50 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         }
     }
 
+    // periodic jobs: a spawned function whose own loop waits on an interval's tick or a sleep
+    let mut timers: HashSet<usize> = HashSet::new();
+    for (doc, at, args) in &spawns {
+        if !ctx.enclosing(*doc, *at).is_some_and(|i| ctx.is_graph(i)) {
+            continue;
+        }
+        let file = &ctx.ix.documents[*doc].path;
+        for arg in args {
+            for (_, root) in ctx.functions_in(*doc, *arg) {
+                let Some(period) = timer_period(ctx, root) else {
+                    continue;
+                };
+                if !timers.insert(root) {
+                    continue;
+                }
+                let name = ctx.display(root);
+                f.commands.push(Command {
+                    id: format!("TIMER {}", ctx.ids[root]),
+                    group: "내부 트리거".into(),
+                    verb: "TIMER".into(),
+                    label: match period {
+                        Some(ms) => format!("{name} ({})", period_label(ms)),
+                        None => name,
+                    },
+                    root: ctx.ids[root].clone(),
+                    desc: ctx.summary(root),
+                    reg: Some(format!("{file}:{}", at.line + 1)),
+                });
+                f.report.timers += 1;
+            }
+            // a loop written in the spawned closure itself has no function to start from
+            let inline = ctx.syntax[*doc].as_ref().is_some_and(|s| {
+                s.loops
+                    .iter()
+                    .any(|l| arg.contains(l.start) && loop_wait(ctx, *doc, *l).is_some())
+            });
+            if inline {
+                f.report
+                    .inline_handlers
+                    .push(format!("TIMER {file}:{}", at.line + 1));
+            }
+        }
+    }
+
     // channels: a send of T reaches the functions that receive a channel of T
     let re = regex::Regex::new(r"(?:Receiver|Sender|channel)\s*(?:::)?<\s*(?:[\w]+::)*(\w+)")
         .expect("pattern");
@@ -948,6 +1092,16 @@ mod tests {
         assert!(!route_matches("/v1/items", "/v1/items/{id}"));
         assert_eq!(join_path("/v1", "/items"), "/v1/items");
         assert_eq!(join_path("/v1", "/"), "/v1");
+    }
+
+    #[test]
+    fn periods() {
+        assert_eq!(period_label(600_000), "10분");
+        assert_eq!(period_label(30_000), "30초");
+        assert_eq!(period_label(90_000), "90초");
+        assert_eq!(period_label(7_200_000), "2시간");
+        assert_eq!(period_label(86_400_000), "1일");
+        assert_eq!(period_label(500), "500ms");
     }
 
     #[test]

@@ -98,6 +98,11 @@ pub struct Syntax {
     pub trait_impls: Vec<TraitImpl>,
     /// every `impl` block
     pub impl_blocks: Vec<Range>,
+    /// every `loop` and `while` expression (a `while` with its condition)
+    pub loops: Vec<Range>,
+    /// `Duration::from_secs(600)` and the like with a literal amount: the expression and its
+    /// length in milliseconds
+    pub durations: Vec<(Range, u64)>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -123,6 +128,53 @@ impl Syntax {
     /// Whether a function item is named at `at` (an attribute macro may have turned it into a type).
     pub fn is_fn_at(&self, at: Pos) -> bool {
         self.fn_items.iter().any(|(p, _)| *p == at)
+    }
+}
+
+/// A whole number written with literals only: `600`, `10 * 60`.
+fn literal_number(e: &syn::Expr) -> Option<u64> {
+    match e {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(i),
+            ..
+        }) => i.base10_parse().ok(),
+        syn::Expr::Paren(p) => literal_number(&p.expr),
+        syn::Expr::Group(g) => literal_number(&g.expr),
+        syn::Expr::Binary(b) => {
+            let (l, r) = (literal_number(&b.left)?, literal_number(&b.right)?);
+            match b.op {
+                syn::BinOp::Mul(_) => l.checked_mul(r),
+                syn::BinOp::Add(_) => l.checked_add(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The length of `Duration::from_secs(n)` (also `from_millis`, `from_mins`, `from_hours` and
+/// `Duration::new(s, ns)`) in milliseconds, when it is written with literals.
+fn literal_duration(c: &syn::ExprCall) -> Option<u64> {
+    let syn::Expr::Path(p) = &*c.func else {
+        return None;
+    };
+    let segs = path_segments(&p.path);
+    let [.., ty, f] = segs.as_slice() else {
+        return None;
+    };
+    if ty != "Duration" {
+        return None;
+    }
+    let args: Vec<u64> = c.args.iter().map(literal_number).collect::<Option<_>>()?;
+    match (f.as_str(), args.as_slice()) {
+        ("from_millis", [n]) => Some(*n),
+        ("from_secs", [n]) => n.checked_mul(1_000),
+        ("from_mins", [n]) => n.checked_mul(60_000),
+        ("from_hours", [n]) => n.checked_mul(3_600_000),
+        ("new", [s, ns]) if ns.is_multiple_of(1_000_000) => {
+            s.checked_mul(1_000)?.checked_add(ns / 1_000_000)
+        }
+        _ => None,
     }
 }
 
@@ -450,6 +502,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_expr_call(&mut self, e: &'ast syn::ExprCall) {
+        if let Some(ms) = literal_duration(e) {
+            let r = self.range(e.span());
+            self.out.durations.push((r, ms));
+        }
         if let syn::Expr::Path(p) = &*e.func
             && let Some(last) = p.path.segments.last()
         {
@@ -457,6 +513,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.call(&ident, e.span(), e.args.iter().collect());
         }
         visit::visit_expr_call(self, e);
+    }
+
+    fn visit_expr_loop(&mut self, e: &'ast syn::ExprLoop) {
+        let r = self.range(e.span());
+        self.out.loops.push(r);
+        visit::visit_expr_loop(self, e);
+    }
+
+    fn visit_expr_while(&mut self, e: &'ast syn::ExprWhile) {
+        let r = self.range(e.span());
+        self.out.loops.push(r);
+        visit::visit_expr_while(self, e);
     }
 
     fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
@@ -721,6 +789,37 @@ mod tests {
         let a = s.fn_items[0];
         assert_eq!(s.narrow(a.0, a.1), None);
         assert!(s.is_fn_at(Pos { line: 1, col: 9 }) && !s.is_fn_at(Pos { line: 0, col: 2 }));
+    }
+
+    #[test]
+    fn loops_and_literal_durations() {
+        let src = "fn f() {\n    let t = interval(Duration::from_secs(10 * 60));\n    loop {\n        sleep(std::time::Duration::from_millis(500));\n    }\n    while go() { sleep(Duration::new(2, 0)); }\n    sleep(Duration::from_secs(N));\n    sleep(Duration::from_secs_f64(0.5));\n    sleep(Duration::from_mins(1) * 2);\n}\n";
+        let s = parse(src).expect("parse");
+        let at = |line, col| Pos { line, col };
+        assert_eq!(
+            s.loops,
+            [
+                Range {
+                    start: at(2, 4),
+                    end: at(4, 5)
+                },
+                Range {
+                    start: at(5, 4),
+                    end: at(5, 46)
+                }
+            ]
+        );
+        let d: Vec<(Pos, u64)> = s.durations.iter().map(|(r, ms)| (r.start, *ms)).collect();
+        // from_mins(1) on its own still has a length; `* 2` is what the caller passes
+        assert_eq!(
+            d,
+            [
+                (at(1, 21), 600_000),
+                (at(3, 14), 500),
+                (at(5, 23), 2_000),
+                (at(8, 10), 60_000)
+            ]
+        );
     }
 
     #[test]

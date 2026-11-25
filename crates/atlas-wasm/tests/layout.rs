@@ -5,7 +5,7 @@ use atlas_engine::{Engine, LIMIT, Scene, View};
 use atlas_layout::{Layout, Node, Options, layout};
 use atlas_model::Atlas;
 
-const FIXTURES: [(&str, &str); 3] = [
+const FIXTURES: [(&str, &str); 4] = [
     (
         "strata",
         include_str!("../../../fixtures/strata/atlas-data.json"),
@@ -17,6 +17,10 @@ const FIXTURES: [(&str, &str); 3] = [
     (
         "extract-mini",
         include_str!("../../../fixtures/extract-mini/atlas-data.json"),
+    ),
+    (
+        "extract-svc",
+        include_str!("../../../fixtures/extract-svc/atlas-data.json"),
     ),
 ];
 

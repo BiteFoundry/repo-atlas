@@ -25,6 +25,19 @@ impl Stock {
         *have -= n;
         Ok(*have)
     }
+
+    /// Puts units back on the shelf and returns how many there are now.
+    pub fn add(&self, sku: &str, n: u32) -> u32 {
+        let mut units = self.units.lock().expect("stock");
+        let have = units.entry(sku.to_string()).or_default();
+        *have += n;
+        *have
+    }
+
+    /// Units on hand over all SKUs.
+    pub fn total(&self) -> u32 {
+        self.units.lock().expect("stock").values().sum()
+    }
 }
 
 /// Checks a SKU: letters, digits and dashes.

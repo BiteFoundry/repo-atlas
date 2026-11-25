@@ -15,6 +15,6 @@ svc-core = { path = "crates/svc-core" }
 tonic = { version = "=0.14.9" }
 tonic-prost = { version = "=0.14.9" }
 prost = { version = "=0.14.5" }
-tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "time"] }
 actix-web = { version = "=4.19.0", default-features = false, features = ["macros"] }
 serde = { version = "=1.0.229", features = ["derive"] }

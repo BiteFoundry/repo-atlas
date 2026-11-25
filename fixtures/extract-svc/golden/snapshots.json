@@ -4,12 +4,18 @@
   "functions": [
    "svc_core::Stock::units",
    "svc_core::Stock::take",
+   "svc_core::Stock::add",
+   "svc_core::Stock::total",
    "svc_core::check_sku",
    "svc_grpc::<InventoryService as Inventory>::get_stock",
    "svc_grpc::<InventoryService as Inventory>::reserve",
    "svc_grpc::<InventoryService as Inventory>::watch_stock",
+   "svc_grpc::<InventoryService as Inventory>::restock",
+   "svc_grpc::<InventoryService as Inventory>::track",
    "svc_grpc::reply",
    "svc_grpc::main",
+   "svc_grpc::report_stock",
+   "svc_grpc::warn_low_stock",
    "svc_web::admin::routes",
    "svc_web::admin::require_staff",
    "svc_web::admin::restock",
@@ -24,17 +30,31 @@
    "svc_web::create_order",
    "svc_web::inventory",
    "svc_web::stock_of",
-   "svc_web::reserve"
+   "svc_web::reserve",
+   "svc_web::send_restock",
+   "svc_web::track",
+   "svc_web::first_count",
+   "svc_web::follow_window",
+   "svc_web::log_uptime"
   ],
   "edges": [
    "svc_core::Stock::take>svc_core::check_sku:call",
    "svc_grpc::<InventoryService as Inventory>::get_stock>svc_grpc::reply:call",
    "svc_grpc::<InventoryService as Inventory>::reserve>svc_core::Stock::take:call",
    "svc_grpc::<InventoryService as Inventory>::watch_stock>svc_grpc::reply:call",
+   "svc_grpc::<InventoryService as Inventory>::restock>svc_core::Stock::add:call",
+   "svc_grpc::<InventoryService as Inventory>::track>svc_grpc::reply:call",
    "svc_grpc::reply>svc_core::Stock::units:call",
+   "svc_grpc::main>svc_grpc::report_stock:spawn",
+   "svc_grpc::main>svc_grpc::warn_low_stock:spawn",
+   "svc_grpc::report_stock>svc_core::Stock::total:call",
+   "svc_grpc::warn_low_stock>svc_core::Stock::units:call",
    "svc_web::admin::restock>svc_core::check_sku:call",
+   "svc_web::admin::restock>svc_web::send_restock:call",
    "svc_web::admin::restock>svc_web::admin::require_staff:mw",
    "svc_web::admin::clear_stock>svc_web::admin::require_staff:mw",
+   "svc_web::main>svc_web::log_uptime:spawn",
+   "svc_web::main>svc_web::follow_window:spawn",
    "svc_web::main>svc_web::routes:call",
    "svc_web::routes>svc_web::admin::routes:call",
    "svc_web::get_order>svc_web::stock_of:call",
@@ -43,7 +63,15 @@
    "svc_web::stock_of>svc_web::inventory:call",
    "svc_web::stock_of>svc_grpc::<InventoryService as Inventory>::get_stock:net",
    "svc_web::reserve>svc_web::inventory:call",
-   "svc_web::reserve>svc_grpc::<InventoryService as Inventory>::reserve:net"
+   "svc_web::reserve>svc_grpc::<InventoryService as Inventory>::reserve:net",
+   "svc_web::send_restock>svc_web::inventory:call",
+   "svc_web::send_restock>svc_grpc::<InventoryService as Inventory>::restock:net",
+   "svc_web::track>svc_web::inventory:call",
+   "svc_web::track>svc_grpc::<InventoryService as Inventory>::track:net",
+   "svc_web::first_count>svc_web::inventory:call",
+   "svc_web::first_count>svc_grpc::<InventoryService as Inventory>::watch_stock:net",
+   "svc_web::follow_window>svc_web::track:call",
+   "svc_web::follow_window>svc_web::first_count:call"
   ],
   "commands": [
    "POST /api/admin/stock",
@@ -57,16 +85,34 @@
    "gRPC Inventory.GetStock",
    "gRPC Inventory.Reserve",
    "gRPC Inventory.WatchStock",
+   "gRPC Inventory.Restock",
+   "gRPC Inventory.Track",
+   "TIMER svc_grpc::report_stock",
+   "TIMER svc_grpc::warn_low_stock",
+   "TIMER svc_web::log_uptime",
+   "TIMER svc_web::follow_window",
    "bin:svc-grpc",
    "bin:svc-web"
   ],
   "shortest": {
    "POST /api/admin/stock": [
     [
+     "svc_core::Stock::add",
+     4,
+     1,
+     "svc_grpc::<InventoryService as Inventory>::restock"
+    ],
+    [
      "svc_core::check_sku",
      2,
      0,
      "svc_web::admin::restock"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::restock",
+     3,
+     1,
+     "svc_web::send_restock"
     ],
     [
      "svc_web::admin::require_staff",
@@ -79,6 +125,18 @@
      1,
      0,
      null
+    ],
+    [
+     "svc_web::inventory",
+     3,
+     0,
+     "svc_web::send_restock"
+    ],
+    [
+     "svc_web::send_restock",
+     2,
+     0,
+     "svc_web::admin::restock"
     ]
    ],
    "DELETE /api/admin/stock/{sku}": [
@@ -263,15 +321,183 @@
      "svc_grpc::<InventoryService as Inventory>::watch_stock"
     ]
    ],
-   "bin:svc-grpc": [
+   "gRPC Inventory.Restock": [
     [
-     "svc_grpc::main",
+     "svc_core::Stock::add",
+     2,
+     0,
+     "svc_grpc::<InventoryService as Inventory>::restock"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::restock",
      1,
      0,
      null
     ]
    ],
+   "gRPC Inventory.Track": [
+    [
+     "svc_core::Stock::units",
+     3,
+     0,
+     "svc_grpc::reply"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::track",
+     1,
+     0,
+     null
+    ],
+    [
+     "svc_grpc::reply",
+     2,
+     0,
+     "svc_grpc::<InventoryService as Inventory>::track"
+    ]
+   ],
+   "TIMER svc_grpc::report_stock": [
+    [
+     "svc_core::Stock::total",
+     2,
+     0,
+     "svc_grpc::report_stock"
+    ],
+    [
+     "svc_grpc::report_stock",
+     1,
+     0,
+     null
+    ]
+   ],
+   "TIMER svc_grpc::warn_low_stock": [
+    [
+     "svc_core::Stock::units",
+     2,
+     0,
+     "svc_grpc::warn_low_stock"
+    ],
+    [
+     "svc_grpc::warn_low_stock",
+     1,
+     0,
+     null
+    ]
+   ],
+   "TIMER svc_web::log_uptime": [
+    [
+     "svc_web::log_uptime",
+     1,
+     0,
+     null
+    ]
+   ],
+   "TIMER svc_web::follow_window": [
+    [
+     "svc_core::Stock::units",
+     5,
+     1,
+     "svc_grpc::reply"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::watch_stock",
+     3,
+     1,
+     "svc_web::first_count"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::track",
+     3,
+     1,
+     "svc_web::track"
+    ],
+    [
+     "svc_grpc::reply",
+     4,
+     1,
+     "svc_grpc::<InventoryService as Inventory>::track"
+    ],
+    [
+     "svc_web::inventory",
+     3,
+     0,
+     "svc_web::track"
+    ],
+    [
+     "svc_web::track",
+     2,
+     0,
+     "svc_web::follow_window"
+    ],
+    [
+     "svc_web::first_count",
+     2,
+     0,
+     "svc_web::follow_window"
+    ],
+    [
+     "svc_web::follow_window",
+     1,
+     0,
+     null
+    ]
+   ],
+   "bin:svc-grpc": [
+    [
+     "svc_core::Stock::units",
+     3,
+     1,
+     "svc_grpc::warn_low_stock"
+    ],
+    [
+     "svc_core::Stock::total",
+     3,
+     1,
+     "svc_grpc::report_stock"
+    ],
+    [
+     "svc_grpc::main",
+     1,
+     0,
+     null
+    ],
+    [
+     "svc_grpc::report_stock",
+     2,
+     1,
+     "svc_grpc::main"
+    ],
+    [
+     "svc_grpc::warn_low_stock",
+     2,
+     1,
+     "svc_grpc::main"
+    ]
+   ],
    "bin:svc-web": [
+    [
+     "svc_core::Stock::units",
+     6,
+     2,
+     "svc_grpc::reply"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::watch_stock",
+     4,
+     2,
+     "svc_web::first_count"
+    ],
+    [
+     "svc_grpc::<InventoryService as Inventory>::track",
+     4,
+     2,
+     "svc_web::track"
+    ],
+    [
+     "svc_grpc::reply",
+     5,
+     2,
+     "svc_grpc::<InventoryService as Inventory>::track"
+    ],
     [
      "svc_web::admin::routes",
      3,
@@ -289,11 +515,47 @@
      2,
      0,
      "svc_web::main"
+    ],
+    [
+     "svc_web::inventory",
+     4,
+     1,
+     "svc_web::track"
+    ],
+    [
+     "svc_web::track",
+     3,
+     1,
+     "svc_web::follow_window"
+    ],
+    [
+     "svc_web::first_count",
+     3,
+     1,
+     "svc_web::follow_window"
+    ],
+    [
+     "svc_web::follow_window",
+     2,
+     1,
+     "svc_web::main"
+    ],
+    [
+     "svc_web::log_uptime",
+     2,
+     1,
+     "svc_web::main"
     ]
    ]
   },
   "kinship": {
    "svc_core::Stock::units": [
+    [
+     "TIMER svc_grpc::warn_low_stock",
+     2,
+     0,
+     []
+    ],
     [
      "gRPC Inventory.GetStock",
      3,
@@ -307,11 +569,42 @@
      []
     ],
     [
+     "gRPC Inventory.Track",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:svc-grpc",
+     3,
+     1,
+     [
+      ""
+     ]
+    ],
+    [
      "GET /api/orders/{sku}",
      5,
      1,
      [
       "gRPC Inventory.GetStock"
+     ]
+    ],
+    [
+     "TIMER svc_web::follow_window",
+     5,
+     1,
+     [
+      "gRPC Inventory.Track"
+     ]
+    ],
+    [
+     "bin:svc-web",
+     6,
+     2,
+     [
+      "",
+      "gRPC Inventory.Track"
      ]
     ]
    ],
@@ -328,6 +621,38 @@
      1,
      [
       "gRPC Inventory.Reserve"
+     ]
+    ]
+   ],
+   "svc_core::Stock::add": [
+    [
+     "gRPC Inventory.Restock",
+     2,
+     0,
+     []
+    ],
+    [
+     "POST /api/admin/stock",
+     4,
+     1,
+     [
+      "gRPC Inventory.Restock"
+     ]
+    ]
+   ],
+   "svc_core::Stock::total": [
+    [
+     "TIMER svc_grpc::report_stock",
+     2,
+     0,
+     []
+    ],
+    [
+     "bin:svc-grpc",
+     3,
+     1,
+     [
+      ""
      ]
     ]
    ],
@@ -389,6 +714,64 @@
      1,
      0,
      []
+    ],
+    [
+     "TIMER svc_web::follow_window",
+     3,
+     1,
+     [
+      "gRPC Inventory.WatchStock"
+     ]
+    ],
+    [
+     "bin:svc-web",
+     4,
+     2,
+     [
+      "",
+      "gRPC Inventory.WatchStock"
+     ]
+    ]
+   ],
+   "svc_grpc::<InventoryService as Inventory>::restock": [
+    [
+     "gRPC Inventory.Restock",
+     1,
+     0,
+     []
+    ],
+    [
+     "POST /api/admin/stock",
+     3,
+     1,
+     [
+      "gRPC Inventory.Restock"
+     ]
+    ]
+   ],
+   "svc_grpc::<InventoryService as Inventory>::track": [
+    [
+     "gRPC Inventory.Track",
+     1,
+     0,
+     []
+    ],
+    [
+     "TIMER svc_web::follow_window",
+     3,
+     1,
+     [
+      "gRPC Inventory.Track"
+     ]
+    ],
+    [
+     "bin:svc-web",
+     4,
+     2,
+     [
+      "",
+      "gRPC Inventory.Track"
+     ]
     ]
    ],
    "svc_grpc::reply": [
@@ -405,11 +788,34 @@
      []
     ],
     [
+     "gRPC Inventory.Track",
+     2,
+     0,
+     []
+    ],
+    [
      "GET /api/orders/{sku}",
      4,
      1,
      [
       "gRPC Inventory.GetStock"
+     ]
+    ],
+    [
+     "TIMER svc_web::follow_window",
+     4,
+     1,
+     [
+      "gRPC Inventory.Track"
+     ]
+    ],
+    [
+     "bin:svc-web",
+     5,
+     2,
+     [
+      "",
+      "gRPC Inventory.Track"
      ]
     ]
    ],
@@ -419,6 +825,38 @@
      1,
      0,
      []
+    ]
+   ],
+   "svc_grpc::report_stock": [
+    [
+     "TIMER svc_grpc::report_stock",
+     1,
+     0,
+     []
+    ],
+    [
+     "bin:svc-grpc",
+     2,
+     1,
+     [
+      ""
+     ]
+    ]
+   ],
+   "svc_grpc::warn_low_stock": [
+    [
+     "TIMER svc_grpc::warn_low_stock",
+     1,
+     0,
+     []
+    ],
+    [
+     "bin:svc-grpc",
+     2,
+     1,
+     [
+      ""
+     ]
     ]
    ],
    "svc_web::admin::routes": [
@@ -525,6 +963,12 @@
    ],
    "svc_web::inventory": [
     [
+     "POST /api/admin/stock",
+     3,
+     0,
+     []
+    ],
+    [
      "GET /api/orders/{sku}",
      3,
      0,
@@ -535,6 +979,20 @@
      3,
      0,
      []
+    ],
+    [
+     "TIMER svc_web::follow_window",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:svc-web",
+     4,
+     1,
+     [
+      ""
+     ]
     ]
    ],
    "svc_web::stock_of": [
@@ -551,6 +1009,78 @@
      2,
      0,
      []
+    ]
+   ],
+   "svc_web::send_restock": [
+    [
+     "POST /api/admin/stock",
+     2,
+     0,
+     []
+    ]
+   ],
+   "svc_web::track": [
+    [
+     "TIMER svc_web::follow_window",
+     2,
+     0,
+     []
+    ],
+    [
+     "bin:svc-web",
+     3,
+     1,
+     [
+      ""
+     ]
+    ]
+   ],
+   "svc_web::first_count": [
+    [
+     "TIMER svc_web::follow_window",
+     2,
+     0,
+     []
+    ],
+    [
+     "bin:svc-web",
+     3,
+     1,
+     [
+      ""
+     ]
+    ]
+   ],
+   "svc_web::follow_window": [
+    [
+     "TIMER svc_web::follow_window",
+     1,
+     0,
+     []
+    ],
+    [
+     "bin:svc-web",
+     2,
+     1,
+     [
+      ""
+     ]
+    ]
+   ],
+   "svc_web::log_uptime": [
+    [
+     "TIMER svc_web::log_uptime",
+     1,
+     0,
+     []
+    ],
+    [
+     "bin:svc-web",
+     2,
+     1,
+     [
+      ""
+     ]
     ]
    ]
   }

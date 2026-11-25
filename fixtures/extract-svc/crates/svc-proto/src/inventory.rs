@@ -145,6 +145,51 @@ pub mod inventory_client {
                 .insert(GrpcMethod::new("shop.inventory.Inventory", "WatchStock"));
             self.inner.server_streaming(req, path, codec).await
         }
+        pub async fn restock(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<Message = crate::ReserveRequest>,
+        ) -> std::result::Result<tonic::Response<crate::ReserveReply>, tonic::Status> {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/shop.inventory.Inventory/Restock",
+            );
+            let mut req = request.into_streaming_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("shop.inventory.Inventory", "Restock"));
+            self.inner.client_streaming(req, path, codec).await
+        }
+        pub async fn track(
+            &mut self,
+            request: impl tonic::IntoStreamingRequest<Message = crate::StockRequest>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<crate::StockReply>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/shop.inventory.Inventory/Track",
+            );
+            let mut req = request.into_streaming_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("shop.inventory.Inventory", "Track"));
+            self.inner.streaming(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -178,6 +223,20 @@ pub mod inventory_server {
             &self,
             request: tonic::Request<crate::StockRequest>,
         ) -> std::result::Result<tonic::Response<Self::WatchStockStream>, tonic::Status>;
+        async fn restock(
+            &self,
+            request: tonic::Request<tonic::Streaming<crate::ReserveRequest>>,
+        ) -> std::result::Result<tonic::Response<crate::ReserveReply>, tonic::Status>;
+        /// Server streaming response type for the Track method.
+        type TrackStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<crate::StockReply, tonic::Status>,
+            >
+            + std::marker::Send
+            + 'static;
+        async fn track(
+            &self,
+            request: tonic::Request<tonic::Streaming<crate::StockRequest>>,
+        ) -> std::result::Result<tonic::Response<Self::TrackStream>, tonic::Status>;
     }
     #[derive(Debug)]
     pub struct InventoryServer<T> {
@@ -383,6 +442,101 @@ pub mod inventory_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.server_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/shop.inventory.Inventory/Restock" => {
+                    #[allow(non_camel_case_types)]
+                    struct RestockSvc<T: Inventory>(pub Arc<T>);
+                    impl<
+                        T: Inventory,
+                    > tonic::server::ClientStreamingService<crate::ReserveRequest>
+                    for RestockSvc<T> {
+                        type Response = crate::ReserveReply;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                tonic::Streaming<crate::ReserveRequest>,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Inventory>::restock(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = RestockSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.client_streaming(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/shop.inventory.Inventory/Track" => {
+                    #[allow(non_camel_case_types)]
+                    struct TrackSvc<T: Inventory>(pub Arc<T>);
+                    impl<
+                        T: Inventory,
+                    > tonic::server::StreamingService<crate::StockRequest>
+                    for TrackSvc<T> {
+                        type Response = crate::StockReply;
+                        type ResponseStream = T::TrackStream;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<
+                                tonic::Streaming<crate::StockRequest>,
+                            >,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Inventory>::track(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = TrackSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

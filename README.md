@@ -105,7 +105,7 @@ cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   
 | `crates/atlas-model` | 데이터 형식, 본문 해시, 커밋 재생, 검사 |
 | `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색, 그래프 지도에 그릴 것(400개에서 자르기, crate로 접기). 정답 파일을 쓰는 example |
 | `crates/atlas-layout` | 그래프 지도의 계층 배치: 층, 교차 줄이기, crate 영역 열, 엣지 경로 |
-| `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, actix-web, tonic, clap, wasm_bindgen)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
+| `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, actix-web, tonic 단항과 스트리밍, clap, wasm_bindgen, 주기 작업 TIMER)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
 | `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `tui`, `pack` |
 | `crates/atlas-pack` | 오프라인 HTML 한 장 만들기(뷰어, 엔진, 데이터, 글꼴). `pack`과 데스크톱 앱이 같이 씀 |
 | `crates/atlas-tui` | 터미널 화면(ratatui). 키 입력별 화면 정답 파일은 `tests/screens/`, 다시 쓰기는 `UPDATE_SCREENS=1 cargo test -p atlas-tui` |
@@ -117,7 +117,7 @@ cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   
 | `fixtures/strata/` | 예시 데이터 (가상), 검색 질문, 정답 파일 |
 | `fixtures/synth-small/` | 합성 데이터와 정답 파일 (`synth` example로 만듦: `-- fixtures/synth-small/atlas-data.json 120 8`) |
 | `fixtures/extract-mini/` | 추출 고정 사례: 작은 workspace(axum, clap, tokio), `atlas.toml` 예시, 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example mini-index`로 다시 만듦 |
-| `fixtures/extract-svc/` | 어댑터 고정 사례: tonic gRPC 서버와 actix-web 앞단(생성 코드를 커밋해 protoc 없이 빌드), 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example svc-index`로 다시 만듦 |
+| `fixtures/extract-svc/` | 어댑터 고정 사례: tonic gRPC 서버(단항과 스트리밍 메서드, 주기 작업)와 actix-web 앞단(생성 코드를 커밋해 protoc 없이 빌드), 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example svc-index`로 다시 만듦 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |
 | `scripts/golden.mjs` | 뷰어 엔진과 `hash.mjs`를 정답 파일과 대조 |

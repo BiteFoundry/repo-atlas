@@ -6,6 +6,9 @@ service Inventory {
   rpc GetStock(StockRequest) returns (StockReply);
   rpc Reserve(ReserveRequest) returns (ReserveReply);
   rpc WatchStock(StockRequest) returns (stream StockReply);
+  // units to add per SKU; the reply holds the units on hand of the last one
+  rpc Restock(stream ReserveRequest) returns (ReserveReply);
+  rpc Track(stream StockRequest) returns (stream StockReply);
 }
 
 message StockRequest {

@@ -1,0 +1,82 @@
+── keys: 2 G enter
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 6줄 ────────────────────────────────────┐┌ 함수 · InventoryService::reserve ─────────────────┐
+│ HTTP API  8                    ││ POST /api/orders                                  ││ 선택한 함수                                       │
+│   POST /api/admin/stock        ││ Reserves stock for a new order.                   ││ InventoryService::reserve                         │
+│   Asks for more units of a SKU…││ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러  ││ crates/svc-grpc/src/main.rs:27  svc-grpc          │
+│   DELETE /api/admin/stock/{sku}││ create_order                                      ││ Takes units out of stock for an order.            │
+│   Forgets a SKU's count. · 함… ││ 도달하는 함수 6개 · 거치는 crate 3개 ·            ││                                                   │
+│   GET /health                  ││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   Liveness check. · 함수 1개 ·…││                                                   ││▷   1촌 gRPC Inventory.Reserve  직접               │
+│   GET /version                 ││ ▾ 1 create_order svc-web                          ││    3촌 POST /api/orders  간접 · gRPC Inventory.Res│
+│   The build's version. · 함수 …││     2 check_sku svc-core                          ││   호출 경로가 없는 커맨드 17개                    │
+│   GET /api/orders/{sku}        ││   ▾ 2 reserve svc-web                             ││                                                   │
+│   Units on hand for one SKU. ·…││       3 inventory svc-web 공통 유틸               ││ POST /api/orders 에서 오는 경로                   │
+│   GET /api/orders              ││▶    ▾ 3 [gRPC Inventory.Reserve ⇢] InventoryServic││ create_order → reserve gRPC Inventory.Reserve ⇢   │
+│   Every order (none are kept y…││       ▸ 4 Stock::take svc-core                    ││ InventoryService::reserve                         │
+│▷● POST /api/orders             ││                                                   ││                                                   │
+│   Reserves stock for a new ord…││                                                   ││ 호출하는 곳 1                                     │
+│   ANY /ping                    ││                                                   ││   [gRPC Inventory.Reserve ⇢] reserve svc-web      │
+│   함수 1개 · 최대 1촌          ││                                                   ││ 호출하는 대상 1                                   │
+│ gRPC  5                        ││                                                   ││   Stock::take svc-core                            │
+│   gRPC Inventory.GetStock      ││                                                   ││                                                   │
+│   Units on hand for one SKU. ·…││                                                   ││ 코드                                              │
+│   gRPC Inventory.Reserve       ││                                                   ││ 27 async fn reserve(&self, request: Request<Reserv│
+│   Takes units out of stock for…││                                                   ││ 28     let r = request.into_inner();              │
+│   gRPC Inventory.WatchStock    ││                                                   ││ 29     match self.stock.take(&r.sku, r.units) {   │
+│   The count now, as a stream o…││                                                   ││ 30         Ok(left) => Ok(Response::new(ReserveRep│
+│   gRPC Inventory.Restock       ││                                                   ││ 31         Err(e) => Err(Status::failed_preconditi│
+│   Puts back the units of a str…││                                                   ││ 32     }                                          │
+│   gRPC Inventory.Track         ││                                                   ││ 33 }                                              │
+│   One count for each SKU asked…││                                                   ││                                                   │
+│ 내부 트리거  4                 ││                                                   ││                                                   │
+│   TIMER report_stock (10분)    ││                                                   ││                                                   │
+│   Prints the units on hand eve…││                                                   ││                                                   │
+│   TIMER warn_low_stock         ││                                                   ││                                                   │
+│   Warns when the best seller r…││                                                   ││                                                   │
+│   TIMER log_uptime (30초)      ││                                                   ││                                                   │
+│   Prints how long the front ha…││                                                   ││                                                   │
+│   TIMER follow_window (5분)    ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  →← 펼치기/접기  / 검색  i 영향 범위  r 히스토리  o 브라우저  ? 도움말  q 끝
+── keys: 3 pgdn
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 6줄 ────────────────────────────────────┐┌ 함수 · InventoryService::reserve ─────────────────┐
+│ HTTP API  8                    ││ POST /api/orders                                  ││ 선택한 함수                                       │
+│   POST /api/admin/stock        ││ Reserves stock for a new order.                   ││ InventoryService::reserve                         │
+│   Asks for more units of a SKU…││ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러  ││ crates/svc-grpc/src/main.rs:27  svc-grpc          │
+│   DELETE /api/admin/stock/{sku}││ create_order                                      ││ Takes units out of stock for an order.            │
+│   Forgets a SKU's count. · 함… ││ 도달하는 함수 6개 · 거치는 crate 3개 ·            ││                                                   │
+│   GET /health                  ││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   Liveness check. · 함수 1개 ·…││                                                   ││▶   1촌 gRPC Inventory.Reserve  직접               │
+│   GET /version                 ││ ▾ 1 create_order svc-web                          ││    3촌 POST /api/orders  간접 · gRPC Inventory.Res│
+│   The build's version. · 함수 …││     2 check_sku svc-core                          ││   호출 경로가 없는 커맨드 17개                    │
+│   GET /api/orders/{sku}        ││   ▾ 2 reserve svc-web                             ││                                                   │
+│   Units on hand for one SKU. ·…││       3 inventory svc-web 공통 유틸               ││ POST /api/orders 에서 오는 경로                   │
+│   GET /api/orders              ││▷    ▾ 3 [gRPC Inventory.Reserve ⇢] InventoryServic││ create_order → reserve gRPC Inventory.Reserve ⇢   │
+│   Every order (none are kept y…││       ▸ 4 Stock::take svc-core                    ││ InventoryService::reserve                         │
+│▷● POST /api/orders             ││                                                   ││                                                   │
+│   Reserves stock for a new ord…││                                                   ││ 호출하는 곳 1                                     │
+│   ANY /ping                    ││                                                   ││   [gRPC Inventory.Reserve ⇢] reserve svc-web      │
+│   함수 1개 · 최대 1촌          ││                                                   ││ 호출하는 대상 1                                   │
+│ gRPC  5                        ││                                                   ││   Stock::take svc-core                            │
+│   gRPC Inventory.GetStock      ││                                                   ││                                                   │
+│   Units on hand for one SKU. ·…││                                                   ││ 코드                                              │
+│   gRPC Inventory.Reserve       ││                                                   ││ 27 async fn reserve(&self, request: Request<Reserv│
+│   Takes units out of stock for…││                                                   ││ 28     let r = request.into_inner();              │
+│   gRPC Inventory.WatchStock    ││                                                   ││ 29     match self.stock.take(&r.sku, r.units) {   │
+│   The count now, as a stream o…││                                                   ││ 30         Ok(left) => Ok(Response::new(ReserveRep│
+│   gRPC Inventory.Restock       ││                                                   ││ 31         Err(e) => Err(Status::failed_preconditi│
+│   Puts back the units of a str…││                                                   ││ 32     }                                          │
+│   gRPC Inventory.Track         ││                                                   ││ 33 }                                              │
+│   One count for each SKU asked…││                                                   ││                                                   │
+│ 내부 트리거  4                 ││                                                   ││                                                   │
+│   TIMER report_stock (10분)    ││                                                   ││                                                   │
+│   Prints the units on hand eve…││                                                   ││                                                   │
+│   TIMER warn_low_stock         ││                                                   ││                                                   │
+│   Warns when the best seller r…││                                                   ││                                                   │
+│   TIMER log_uptime (30초)      ││                                                   ││                                                   │
+│   Prints how long the front ha…││                                                   ││                                                   │
+│   TIMER follow_window (5분)    ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝

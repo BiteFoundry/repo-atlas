@@ -1,0 +1,41 @@
+── keys: ?
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 5줄 ────────────────────────────────────┐┌ 함수 · create_order ──────────────────────────────┐
+│ HTTP API  8                    ││ POST /api/orders                                  ││ 선택한 함수                                       │
+│   POST /api/admin/stock        ││ Reserves stock for a new order.                   ││ create_order                                      │
+│   Asks for more units of a SKU…││ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러  ││ crates/svc-web/src/main.rs:80  svc-web            │
+│   DELETE /api/admin/stock/{sku}││ create_order                                      ││ Reserves stock for a new order.                   │
+│   Forgets a SKU's count. · 함… ││ 도달하는 함수 6개 · 거치는 crate 3개 ·            ││                                                   │
+│   GET /health                  ││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   Liveness check. · 함수 1개 ·…││                                                   ││▷   1촌 POST /api/orders  직접                     │
+│   GET /version                 ││▷▾ 1 create_order svc-web                          ││   호출 경로가 없는 커맨드 18개                    │
+│   The build's version. ┌ 도움말 ────────────────────────────────────────────────────────────────────────────────┐                        │
+│   GET /api/orders/{sku}│ Tab / Shift-Tab, 1 2 3      칸 옮기기: 커맨드, 가운데(트리나 영향 범위), 함수          │ 경로                   │
+│   Units on hand for one│ t / i                       가운데 칸: 호출 트리 / 영향 범위                           │                        │
+│   GET /api/orders      │ r                           히스토리: Enter 커밋 하나, b 기준, h 비교 끝               │                        │
+│   Every order (none are│ [ ]                         앞 커밋, 뒤 커밋 하나 비교                                 │                        │
+│▶● POST /api/orders     │ d                           비교 켜기와 끄기                                           │러입니다.               │
+│   Reserves stock for a │ y                           다시 돌릴 테스트의 nextest 명령 복사 (OSC 52)              │                        │
+│   ANY /ping            │ o                           브라우저로 열기: 같은 커맨드, 함수, 비교의 그래프 지도     │                        │
+│   함수 1개 · 최대 1촌  │ ↑ ↓ / j k, PgUp PgDn, g G   이동                                                       │                        │
+│ gRPC  5                │ Enter                       커맨드 고르기, 트리 펼치기/접기, 링크 따라가기             │                        │
+│   gRPC Inventory.GetSto│ → ←  / l h                  트리 펼치기와 접기, 위 단계로                              │                        │
+│   Units on hand for one│ f                           커맨드 거르기                                              │rder: web::Json<NewOrder│
+│   gRPC Inventory.Reserv│ /                           코드 검색: 함수 이름, 요약, 키워드                         │ck_sku(&order.sku) {    │
+│   Takes units out of st│ c                           선택한 함수의 코드 전체                                    │onse::BadRequest().body(│
+│   gRPC Inventory.WatchS│ q, Ctrl-C                   끝내기                                                     │                        │
+│   The count now, as a s│                                                                                        │r.sku, order.units).awai│
+│   gRPC Inventory.Restoc│ 촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계                         │pResponse::Created().bod│
+│   Puts back the units o│ 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는                     │esponse::Conflict().body│
+│   gRPC Inventory.Track │ 뜻입니다. 그래프 지도는 o 키로 연 웹 화면에서 봅니다.                                  │                        │
+│   One count for each SK└────────────────────────────────────────────────────────────────────────────────────────┘                        │
+│ 내부 트리거  4                 ││                                                   ││                                                   │
+│   TIMER report_stock (10분)    ││                                                   ││                                                   │
+│   Prints the units on hand eve…││                                                   ││                                                   │
+│   TIMER warn_low_stock         ││                                                   ││                                                   │
+│   Warns when the best seller r…││                                                   ││                                                   │
+│   TIMER log_uptime (30초)      ││                                                   ││                                                   │
+│   Prints how long the front ha…││                                                   ││                                                   │
+│   TIMER follow_window (5분)    ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ 아무 키 닫기

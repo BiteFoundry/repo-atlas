@@ -1,0 +1,164 @@
+── keys: / $sample
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 5줄 ────────────────────────────────────┐┌ 함수 · create_order ──────────────────────────────┐
+│ HTTP API  8                    ││ POST /api/orders                                  ││ 선택한 함수                                       │
+│   POST /api/admin/stock        ││ Reserves stock for a new order.                   ││ create_order                                      │
+│   Asks for more units of a SKU…││ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러  ││ crates/svc-web/src/main.rs:80  svc-web            │
+│   DELETE /api/admin/stock/{sku}││ create_order                                      ││ Reserves stock for a new order.                   │
+│   Forgets a SKU's count. · 함… ││ 도달하는 함수 6개 · 거치는 crate 3개 ·            ││                                                   │
+│   GET /health                  ││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   Liveness check. · 함수 1개 ·…││                                                   ││▷   1촌 POST /api/orders  직접                     │
+│   GET /version                 ││▷▾ 1 create_order svc-web                          ││   호출 경로가 없는 커맨드 18개                    │
+│   The build's version. · 함수 …││     2 check_sku svc-core                          ││                                                   │
+│   GET /api/orders/{sku}        ││   ▾ 2 reserve svc-web                             ││ POST /api/orders 에서 오는 경로                   │
+│   Units on hand for one SKU. ·…││       3 inventory svc-web 공통 유틸               ││ create_order                                      │
+│   GET /api/orders              ││     ▸ 3 [gRPC Inventory.Reserve ⇢] InventoryServic││                                                   │
+│   Every order (none are kept y…││                                                   ││ 호출하는 곳 0                                     │
+│▶● POST /api/orders             ││                                                   ││   없음. 외부 커맨드의 핸들러입니다.               │
+│   Reserves stock for a new ord…││                                                   ││ 호출하는 대상 2                                   │
+│   ANY /ping                    ││                                                   ││   check_sku svc-core                              │
+│   함수 1개 · 최대 1촌          ││                                                   ││   reserve svc-web                                 │
+│ gRPC  5                        ││                                                   ││                                                   │
+│   gRPC Inventory.GetStock      ││                                                   ││ 코드                                              │
+│   Units on hand for one SKU. ·…││                                                   ││ 80 async fn create_order(order: web::Json<NewOrder│
+│   gRPC Inventory.Reserve       ││                                                   ││ 81     if let Err(e) = check_sku(&order.sku) {    │
+│   Takes units out of stock for…││                                                   ││ 82         return HttpResponse::BadRequest().body(│
+│   gRPC Inventory.WatchStock    ││                                                   ││ 83     }                                          │
+│   The count now, as a stream o…││                                                   ││ 84     match reserve(&order.sku, order.units).awai│
+│   gRPC Inventory.Restock       ││                                                   ││ 85         Ok(left) => HttpResponse::Created().bod│
+│   Puts back the units of a str…││                                                   ││ 86         Err(e) => HttpResponse::Conflict().body│
+│   gRPC Inventory.Track         ││                                                   ││ 87     }                                          │
+│   One count for each SKU asked…││                                                   ││ 88 }                                              │
+│ 내부 트리거  4                 ││                                                   ││                                                   │
+│   TIMER report_stock (10분)    ││                                                   ││                                                   │
+│   Prints the units on hand eve…││                                                   ││                                                   │
+│   TIMER warn_low_stock         ││                                                   ││                                                   │
+│   Warns when the best seller r…││                                                   ││                                                   │
+│   TIMER log_uptime (30초)      ││                                                   ││                                                   │
+│   Prints how long the front ha…││                                                   ││                                                   │
+│   TIMER follow_window (5분)    ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ 코드 검색: 재고 예약▏  Enter 찾기  Esc 닫기
+── keys: enter
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 5줄 ────────────────────────────────────┐┌ 함수 · create_order ──────────────────────────────┐
+│ HTTP API  8 ┌ "재고 예약" 결과 0개 ────────────────────────────────────────────────────────────────────────────────────────┐             │
+│   POST /api/│ 맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.                                                           │             │
+│   Asks for m│                                                                                                              │b            │
+│   DELETE /ap│ 키워드 일치로 순위를 매깁니다(웹 화면의 검색과 같은 규칙).                                                   │             │
+│   Forgets a │                                                                                                              │             │
+│   GET /healt│                                                                                                              │             │
+│   Liveness c│                                                                                                              │             │
+│   GET /versi│                                                                                                              │             │
+│   The build'│                                                                                                              │             │
+│   GET /api/o│                                                                                                              │             │
+│   Units on h│                                                                                                              │             │
+│   GET /api/o│                                                                                                              │             │
+│   Every orde│                                                                                                              │             │
+│▶● POST /api/│                                                                                                              │             │
+│   Reserves s│                                                                                                              │             │
+│   ANY /ping │                                                                                                              │             │
+│   함수 1개 ·│                                                                                                              │             │
+│ gRPC  5     │                                                                                                              │             │
+│   gRPC Inven│                                                                                                              │             │
+│   Units on h│                                                                                                              │Json<NewOrder│
+│   gRPC Inven│                                                                                                              │er.sku) {    │
+│   Takes unit│                                                                                                              │quest().body(│
+│   gRPC Inven│                                                                                                              │             │
+│   The count │                                                                                                              │r.units).awai│
+│   gRPC Inven│                                                                                                              │Created().bod│
+│   Puts back │                                                                                                              │nflict().body│
+│   gRPC Inven│                                                                                                              │             │
+│   One count │                                                                                                              │             │
+│ 내부 트리거 │                                                                                                              │             │
+│   TIMER repo│                                                                                                              │             │
+│   Prints the│                                                                                                              │             │
+│   TIMER warn│                                                                                                              │             │
+│   Warns when│                                                                                                              │             │
+│   TIMER log_│                                                                                                              │             │
+│   Prints how│                                                                                                              │             │
+│   TIMER foll└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘             │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 트리에서 보기  / 다시 검색  Esc 닫기
+── keys: down
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 5줄 ────────────────────────────────────┐┌ 함수 · create_order ──────────────────────────────┐
+│ HTTP API  8 ┌ "재고 예약" 결과 0개 ────────────────────────────────────────────────────────────────────────────────────────┐             │
+│   POST /api/│ 맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.                                                           │             │
+│   Asks for m│                                                                                                              │b            │
+│   DELETE /ap│ 키워드 일치로 순위를 매깁니다(웹 화면의 검색과 같은 규칙).                                                   │             │
+│   Forgets a │                                                                                                              │             │
+│   GET /healt│                                                                                                              │             │
+│   Liveness c│                                                                                                              │             │
+│   GET /versi│                                                                                                              │             │
+│   The build'│                                                                                                              │             │
+│   GET /api/o│                                                                                                              │             │
+│   Units on h│                                                                                                              │             │
+│   GET /api/o│                                                                                                              │             │
+│   Every orde│                                                                                                              │             │
+│▶● POST /api/│                                                                                                              │             │
+│   Reserves s│                                                                                                              │             │
+│   ANY /ping │                                                                                                              │             │
+│   함수 1개 ·│                                                                                                              │             │
+│ gRPC  5     │                                                                                                              │             │
+│   gRPC Inven│                                                                                                              │             │
+│   Units on h│                                                                                                              │Json<NewOrder│
+│   gRPC Inven│                                                                                                              │er.sku) {    │
+│   Takes unit│                                                                                                              │quest().body(│
+│   gRPC Inven│                                                                                                              │             │
+│   The count │                                                                                                              │r.units).awai│
+│   gRPC Inven│                                                                                                              │Created().bod│
+│   Puts back │                                                                                                              │nflict().body│
+│   gRPC Inven│                                                                                                              │             │
+│   One count │                                                                                                              │             │
+│ 내부 트리거 │                                                                                                              │             │
+│   TIMER repo│                                                                                                              │             │
+│   Prints the│                                                                                                              │             │
+│   TIMER warn│                                                                                                              │             │
+│   Warns when│                                                                                                              │             │
+│   TIMER log_│                                                                                                              │             │
+│   Prints how│                                                                                                              │             │
+│   TIMER foll└──────────────────────────────────────────────────────────────────────────────────────────────────────────────┘             │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 트리에서 보기  / 다시 검색  Esc 닫기
+── keys: enter
+ Repo Atlas extract-svc 어댑터 고정 사례  │  보는 중 0000000 고정 사례  │  함수 34 · 커맨드 19
+┌ 커맨드 19/19 ──────────────────┐┌ 호출 트리 5줄 ────────────────────────────────────┐┌ 함수 · create_order ──────────────────────────────┐
+│ HTTP API  8                    ││ POST /api/orders                                  ││ 선택한 함수                                       │
+│   POST /api/admin/stock        ││ Reserves stock for a new order.                   ││ create_order                                      │
+│   Asks for more units of a SKU…││ 등록 위치 crates/svc-web/src/main.rs:37 · 핸들러  ││ crates/svc-web/src/main.rs:80  svc-web            │
+│   DELETE /api/admin/stock/{sku}││ create_order                                      ││ Reserves stock for a new order.                   │
+│   Forgets a SKU's count. · 함… ││ 도달하는 함수 6개 · 거치는 crate 3개 ·            ││                                                   │
+│   GET /health                  ││ 비동기·네트워크 경계 1곳                          ││ 커맨드와의 촌수                                   │
+│   Liveness check. · 함수 1개 ·…││                                                   ││▷   1촌 POST /api/orders  직접                     │
+│   GET /version                 ││▷▾ 1 create_order svc-web                          ││   호출 경로가 없는 커맨드 18개                    │
+│   The build's version. · 함수 …││     2 check_sku svc-core                          ││                                                   │
+│   GET /api/orders/{sku}        ││   ▾ 2 reserve svc-web                             ││ POST /api/orders 에서 오는 경로                   │
+│   Units on hand for one SKU. ·…││       3 inventory svc-web 공통 유틸               ││ create_order                                      │
+│   GET /api/orders              ││     ▸ 3 [gRPC Inventory.Reserve ⇢] InventoryServic││                                                   │
+│   Every order (none are kept y…││                                                   ││ 호출하는 곳 0                                     │
+│▶● POST /api/orders             ││                                                   ││   없음. 외부 커맨드의 핸들러입니다.               │
+│   Reserves stock for a new ord…││                                                   ││ 호출하는 대상 2                                   │
+│   ANY /ping                    ││                                                   ││   check_sku svc-core                              │
+│   함수 1개 · 최대 1촌          ││                                                   ││   reserve svc-web                                 │
+│ gRPC  5                        ││                                                   ││                                                   │
+│   gRPC Inventory.GetStock      ││                                                   ││ 코드                                              │
+│   Units on hand for one SKU. ·…││                                                   ││ 80 async fn create_order(order: web::Json<NewOrder│
+│   gRPC Inventory.Reserve       ││                                                   ││ 81     if let Err(e) = check_sku(&order.sku) {    │
+│   Takes units out of stock for…││                                                   ││ 82         return HttpResponse::BadRequest().body(│
+│   gRPC Inventory.WatchStock    ││                                                   ││ 83     }                                          │
+│   The count now, as a stream o…││                                                   ││ 84     match reserve(&order.sku, order.units).awai│
+│   gRPC Inventory.Restock       ││                                                   ││ 85         Ok(left) => HttpResponse::Created().bod│
+│   Puts back the units of a str…││                                                   ││ 86         Err(e) => HttpResponse::Conflict().body│
+│   gRPC Inventory.Track         ││                                                   ││ 87     }                                          │
+│   One count for each SKU asked…││                                                   ││ 88 }                                              │
+│ 내부 트리거  4                 ││                                                   ││                                                   │
+│   TIMER report_stock (10분)    ││                                                   ││                                                   │
+│   Prints the units on hand eve…││                                                   ││                                                   │
+│   TIMER warn_low_stock         ││                                                   ││                                                   │
+│   Warns when the best seller r…││                                                   ││                                                   │
+│   TIMER log_uptime (30초)      ││                                                   ││                                                   │
+│   Prints how long the front ha…││                                                   ││                                                   │
+│   TIMER follow_window (5분)    ││                                                   ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ? 도움말  q 끝

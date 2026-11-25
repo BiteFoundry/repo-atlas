@@ -8,7 +8,7 @@
 //! - hub: functions called from many places
 //! - commands and boundary edges: axum and actix-web routes (and their middleware), tonic service
 //!   methods, clap subcommands (builder and derive), `#[wasm_bindgen]` and `#[no_mangle]` exports,
-//!   `spawn`, channels, HTTP and gRPC clients matched to routes and service methods (see
+//!   periodic jobs (a spawned function looping on a timer), `spawn`, channels, HTTP and gRPC clients matched to routes and service methods (see
 //!   [`adapters`]); each binary's `main` when nothing else covers it
 //! - cond: the `if` condition or `match` arm a call sits in, as written
 //!
@@ -657,6 +657,16 @@ impl<'a> Ctx<'a> {
                     .map(|i| (r.at, i))
             })
             .collect()
+    }
+
+    /// The document a function is defined in.
+    pub fn doc_of(&self, i: usize) -> usize {
+        self.defs[i].doc
+    }
+
+    /// `Type::method` or the function's name.
+    pub fn display(&self, i: usize) -> String {
+        self.defs[i].sym.display()
     }
 
     pub fn code(&self, i: usize) -> &str {
