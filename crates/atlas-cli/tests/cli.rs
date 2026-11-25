@@ -304,3 +304,32 @@ fn built_in_viewer_matches_the_repo_copy() {
         "repo template and built-in copy differ"
     );
 }
+
+#[test]
+fn build_writes_the_fixed_case() {
+    let out = tmp("extract-mini.json");
+    let dir = fixture("extract-mini");
+    let args: Vec<OsString> = vec![
+        "build".into(),
+        dir.clone().into(),
+        "--scip".into(),
+        dir.join("index.scip").into(),
+        "--out".into(),
+        out.clone().into(),
+    ];
+    let o = run(&args);
+    assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(
+        text(&o.stdout).contains("함수 27, 엣지 call 27, dyn 6"),
+        "{}",
+        text(&o.stdout)
+    );
+    let mut got: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let want: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("atlas-data.json")).unwrap())
+            .unwrap();
+    // the repository name and the commit come from the folder and git, not from the index
+    got["repo"] = want["repo"].clone();
+    got["base"]["commit"] = want["base"]["commit"].clone();
+    assert_eq!(got, want);
+}

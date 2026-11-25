@@ -1,0 +1,483 @@
+[
+ {
+  "commit": "0000000",
+  "functions": [
+   "shop_api::main",
+   "shop_api::router",
+   "shop_api::items_router",
+   "shop_api::require_key",
+   "shop_api::health",
+   "shop_api::list_items",
+   "shop_api::get_item",
+   "shop_api::add_item",
+   "shop_api::notify_big_item",
+   "shop_api::audit_loop",
+   "shop_api::write_audit",
+   "shop_cli::main",
+   "shop_cli::list",
+   "shop_cli::fetch_items",
+   "shop_cli::add",
+   "shop_cli::price",
+   "shop_core::<MemStore as Store>::get",
+   "shop_core::<MemStore as Store>::put",
+   "shop_core::<MemStore as Store>::list",
+   "shop_core::FileStore::read_all",
+   "shop_core::<FileStore as Store>::get",
+   "shop_core::<FileStore as Store>::put",
+   "shop_core::<FileStore as Store>::list",
+   "shop_core::parse_line",
+   "shop_core::validate",
+   "shop_core::price_with_tax",
+   "shop_core::log::event"
+  ],
+  "edges": [
+   "shop_api::main>shop_api::audit_loop:call",
+   "shop_api::main>shop_api::router:call",
+   "shop_api::router>shop_api::health:call",
+   "shop_api::router>shop_api::items_router:call",
+   "shop_api::items_router>shop_api::list_items:call",
+   "shop_api::items_router>shop_api::add_item:call",
+   "shop_api::items_router>shop_api::get_item:call",
+   "shop_api::items_router>shop_api::require_key:call",
+   "shop_api::list_items>shop_core::<MemStore as Store>::list:dyn",
+   "shop_api::list_items>shop_core::<FileStore as Store>::list:dyn",
+   "shop_api::get_item>shop_core::<MemStore as Store>::get:dyn",
+   "shop_api::get_item>shop_core::<FileStore as Store>::get:dyn",
+   "shop_api::add_item>shop_core::validate:call",
+   "shop_api::add_item>shop_api::notify_big_item:call",
+   "shop_api::add_item>shop_core::<MemStore as Store>::put:dyn",
+   "shop_api::add_item>shop_core::<FileStore as Store>::put:dyn",
+   "shop_api::audit_loop>shop_api::write_audit:call",
+   "shop_api::write_audit>shop_core::log::event:call",
+   "shop_cli::main>shop_cli::list:call",
+   "shop_cli::main>shop_cli::add:call",
+   "shop_cli::main>shop_cli::price:call",
+   "shop_cli::list>shop_cli::fetch_items:call",
+   "shop_cli::add>shop_core::validate:call",
+   "shop_cli::price>shop_core::price_with_tax:call",
+   "shop_core::<MemStore as Store>::get>shop_core::log::event:call",
+   "shop_core::<MemStore as Store>::put>shop_core::log::event:call",
+   "shop_core::FileStore::read_all>shop_core::parse_line:call",
+   "shop_core::<FileStore as Store>::get>shop_core::log::event:call",
+   "shop_core::<FileStore as Store>::get>shop_core::FileStore::read_all:call",
+   "shop_core::<FileStore as Store>::put>shop_core::log::event:call",
+   "shop_core::<FileStore as Store>::put>shop_core::FileStore::read_all:call",
+   "shop_core::<FileStore as Store>::list>shop_core::FileStore::read_all:call",
+   "shop_core::validate>shop_core::log::event:call"
+  ],
+  "commands": [
+   "bin:shop-api",
+   "bin:shop"
+  ],
+  "shortest": {
+   "bin:shop-api": [
+    [
+     "shop_api::main",
+     1,
+     0,
+     null
+    ],
+    [
+     "shop_api::router",
+     2,
+     0,
+     "shop_api::main"
+    ],
+    [
+     "shop_api::items_router",
+     3,
+     0,
+     "shop_api::router"
+    ],
+    [
+     "shop_api::require_key",
+     4,
+     0,
+     "shop_api::items_router"
+    ],
+    [
+     "shop_api::health",
+     3,
+     0,
+     "shop_api::router"
+    ],
+    [
+     "shop_api::list_items",
+     4,
+     0,
+     "shop_api::items_router"
+    ],
+    [
+     "shop_api::get_item",
+     4,
+     0,
+     "shop_api::items_router"
+    ],
+    [
+     "shop_api::add_item",
+     4,
+     0,
+     "shop_api::items_router"
+    ],
+    [
+     "shop_api::notify_big_item",
+     5,
+     0,
+     "shop_api::add_item"
+    ],
+    [
+     "shop_api::audit_loop",
+     2,
+     0,
+     "shop_api::main"
+    ],
+    [
+     "shop_api::write_audit",
+     3,
+     0,
+     "shop_api::audit_loop"
+    ],
+    [
+     "shop_core::<MemStore as Store>::get",
+     5,
+     0,
+     "shop_api::get_item"
+    ],
+    [
+     "shop_core::<MemStore as Store>::put",
+     5,
+     0,
+     "shop_api::add_item"
+    ],
+    [
+     "shop_core::<MemStore as Store>::list",
+     5,
+     0,
+     "shop_api::list_items"
+    ],
+    [
+     "shop_core::FileStore::read_all",
+     6,
+     0,
+     "shop_core::<FileStore as Store>::list"
+    ],
+    [
+     "shop_core::<FileStore as Store>::get",
+     5,
+     0,
+     "shop_api::get_item"
+    ],
+    [
+     "shop_core::<FileStore as Store>::put",
+     5,
+     0,
+     "shop_api::add_item"
+    ],
+    [
+     "shop_core::<FileStore as Store>::list",
+     5,
+     0,
+     "shop_api::list_items"
+    ],
+    [
+     "shop_core::parse_line",
+     7,
+     0,
+     "shop_core::FileStore::read_all"
+    ],
+    [
+     "shop_core::validate",
+     5,
+     0,
+     "shop_api::add_item"
+    ],
+    [
+     "shop_core::log::event",
+     4,
+     0,
+     "shop_api::write_audit"
+    ]
+   ],
+   "bin:shop": [
+    [
+     "shop_cli::main",
+     1,
+     0,
+     null
+    ],
+    [
+     "shop_cli::list",
+     2,
+     0,
+     "shop_cli::main"
+    ],
+    [
+     "shop_cli::fetch_items",
+     3,
+     0,
+     "shop_cli::list"
+    ],
+    [
+     "shop_cli::add",
+     2,
+     0,
+     "shop_cli::main"
+    ],
+    [
+     "shop_cli::price",
+     2,
+     0,
+     "shop_cli::main"
+    ],
+    [
+     "shop_core::validate",
+     3,
+     0,
+     "shop_cli::add"
+    ],
+    [
+     "shop_core::price_with_tax",
+     3,
+     0,
+     "shop_cli::price"
+    ],
+    [
+     "shop_core::log::event",
+     4,
+     0,
+     "shop_core::validate"
+    ]
+   ]
+  },
+  "kinship": {
+   "shop_api::main": [
+    [
+     "bin:shop-api",
+     1,
+     0,
+     []
+    ]
+   ],
+   "shop_api::router": [
+    [
+     "bin:shop-api",
+     2,
+     0,
+     []
+    ]
+   ],
+   "shop_api::items_router": [
+    [
+     "bin:shop-api",
+     3,
+     0,
+     []
+    ]
+   ],
+   "shop_api::require_key": [
+    [
+     "bin:shop-api",
+     4,
+     0,
+     []
+    ]
+   ],
+   "shop_api::health": [
+    [
+     "bin:shop-api",
+     3,
+     0,
+     []
+    ]
+   ],
+   "shop_api::list_items": [
+    [
+     "bin:shop-api",
+     4,
+     0,
+     []
+    ]
+   ],
+   "shop_api::get_item": [
+    [
+     "bin:shop-api",
+     4,
+     0,
+     []
+    ]
+   ],
+   "shop_api::add_item": [
+    [
+     "bin:shop-api",
+     4,
+     0,
+     []
+    ]
+   ],
+   "shop_api::notify_big_item": [
+    [
+     "bin:shop-api",
+     5,
+     0,
+     []
+    ]
+   ],
+   "shop_api::audit_loop": [
+    [
+     "bin:shop-api",
+     2,
+     0,
+     []
+    ]
+   ],
+   "shop_api::write_audit": [
+    [
+     "bin:shop-api",
+     3,
+     0,
+     []
+    ]
+   ],
+   "shop_cli::main": [
+    [
+     "bin:shop",
+     1,
+     0,
+     []
+    ]
+   ],
+   "shop_cli::list": [
+    [
+     "bin:shop",
+     2,
+     0,
+     []
+    ]
+   ],
+   "shop_cli::fetch_items": [
+    [
+     "bin:shop",
+     3,
+     0,
+     []
+    ]
+   ],
+   "shop_cli::add": [
+    [
+     "bin:shop",
+     2,
+     0,
+     []
+    ]
+   ],
+   "shop_cli::price": [
+    [
+     "bin:shop",
+     2,
+     0,
+     []
+    ]
+   ],
+   "shop_core::<MemStore as Store>::get": [
+    [
+     "bin:shop-api",
+     5,
+     0,
+     []
+    ]
+   ],
+   "shop_core::<MemStore as Store>::put": [
+    [
+     "bin:shop-api",
+     5,
+     0,
+     []
+    ]
+   ],
+   "shop_core::<MemStore as Store>::list": [
+    [
+     "bin:shop-api",
+     5,
+     0,
+     []
+    ]
+   ],
+   "shop_core::FileStore::read_all": [
+    [
+     "bin:shop-api",
+     6,
+     0,
+     []
+    ]
+   ],
+   "shop_core::<FileStore as Store>::get": [
+    [
+     "bin:shop-api",
+     5,
+     0,
+     []
+    ]
+   ],
+   "shop_core::<FileStore as Store>::put": [
+    [
+     "bin:shop-api",
+     5,
+     0,
+     []
+    ]
+   ],
+   "shop_core::<FileStore as Store>::list": [
+    [
+     "bin:shop-api",
+     5,
+     0,
+     []
+    ]
+   ],
+   "shop_core::parse_line": [
+    [
+     "bin:shop-api",
+     7,
+     0,
+     []
+    ]
+   ],
+   "shop_core::validate": [
+    [
+     "bin:shop",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:shop-api",
+     5,
+     0,
+     []
+    ]
+   ],
+   "shop_core::price_with_tax": [
+    [
+     "bin:shop",
+     3,
+     0,
+     []
+    ]
+   ],
+   "shop_core::log::event": [
+    [
+     "bin:shop-api",
+     4,
+     0,
+     []
+    ],
+    [
+     "bin:shop",
+     4,
+     0,
+     []
+    ]
+   ]
+  }
+ }
+]

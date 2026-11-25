@@ -1,6 +1,8 @@
-//! repo-atlas: checks atlas data and packs it with the viewer into one offline HTML file.
+//! repo-atlas: builds atlas data from a Rust workspace, checks it, and packs it with the viewer into
+//! one offline HTML file.
 #![forbid(unsafe_code)]
 
+mod build;
 mod diff;
 mod pack;
 
@@ -16,7 +18,7 @@ use std::process::ExitCode;
 #[command(
     name = "repo-atlas",
     version,
-    about = "Repo Atlas 데이터 검사와 오프라인 HTML 패킹"
+    about = "Repo Atlas 데이터 만들기, 검사, 오프라인 HTML 패킹"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -25,6 +27,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Rust workspace에서 atlas-data를 만든다. rust-analyzer scip으로 색인하고 결과를 검사한다
+    Build {
+        /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)
+        dir: PathBuf,
+        /// 출력 파일
+        #[arg(long, default_value = "atlas-data.json")]
+        out: PathBuf,
+        /// 이미 만든 SCIP 색인. 없으면 rust-analyzer scip을 돌린다
+        #[arg(long)]
+        scip: Option<PathBuf>,
+        /// 화면에 보일 저장소 이름. 기본은 폴더 이름
+        #[arg(long)]
+        name: Option<String>,
+        /// 수치 보고서를 JSON으로 함께 쓸 파일
+        #[arg(long)]
+        report: Option<PathBuf>,
+        /// rust-analyzer 명령. 인자를 붙여도 됨: "rustup run 1.99.1 rust-analyzer"
+        #[arg(long, default_value = "rust-analyzer")]
+        rust_analyzer: String,
+    },
     /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
     Validate {
         /// atlas-data JSON 파일
@@ -132,6 +154,39 @@ fn json_value_pretty(v: &Value) -> String {
 fn run(cli: Cli) -> Result<(), Failure> {
     let mut stdout = std::io::stdout().lock();
     match cli.command {
+        Command::Build {
+            dir,
+            out,
+            scip,
+            name,
+            report,
+            rust_analyzer,
+        } => {
+            let built = build::run(&build::Options {
+                dir,
+                scip,
+                name,
+                rust_analyzer,
+            })?;
+            let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
+            let checked = validate(&data);
+            let text = json_value_pretty(&data) + "\n";
+            std::fs::write(&out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+            if let Some(path) = report {
+                let r = serde_json::to_string_pretty(&built.report).context("보고서 직렬화")?;
+                std::fs::write(&path, r + "\n")
+                    .with_context(|| format!("{} 쓰기 실패", path.display()))?;
+            }
+            let shown = std::path::absolute(&out).unwrap_or(out);
+            let mut s = format!("{}\n{}", shown.display(), build::text(&built));
+            s.push_str(&text_report(&checked));
+            stdout.write_all(s.as_bytes()).context("출력 실패")?;
+            if checked.ok() {
+                Ok(())
+            } else {
+                Err(Failure::Data)
+            }
+        }
         Command::Validate { file, format } => {
             let data = read_json(&file)?;
             let report = validate(&data);

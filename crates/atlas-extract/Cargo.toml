@@ -1,0 +1,23 @@
+[package]
+name = "atlas-extract"
+description = "Builds repo-atlas data from a Rust workspace: a SCIP index, cargo metadata and the sources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+atlas-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+regex.workspace = true
+thiserror.workspace = true
+scip = "=0.10.0"
+protobuf = "=3.7.2"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

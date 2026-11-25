@@ -1,6 +1,6 @@
 # Repo Atlas
 
-Rust 저장소의 외부 커맨드별 E2E 경로, 촌수, 커밋별 diff와 영향 범위를 오프라인 HTML 하나로 보여 주는 지도. 지금 데이터는 가상의 저장소 strata.
+Rust 저장소의 외부 커맨드별 E2E 경로, 촌수, 커밋별 diff와 영향 범위를 오프라인 HTML 하나로 보여 주는 지도. 예시 데이터는 가상의 저장소 strata이고, `repo-atlas build`로 실제 저장소의 데이터를 만든다.
 
 ## 만들기
 
@@ -12,11 +12,19 @@ cargo build --release
 ./scripts/check.sh                                                    # CI와 같은 확인 전부
 ```
 
+실제 저장소에서 만들기:
+
+```
+./target/release/repo-atlas build ~/src/mdbook --out mdbook.json      # rust-analyzer scip으로 색인한 뒤 추출하고 검사
+./target/release/repo-atlas pack mdbook.json --out mdbook.html
+```
+
 - Rust 1.99.1 (`rust-toolchain.toml`이 고정). 정답 파일 확인에 Node 18 이상
 - 뷰어를 고칠 때만: `rustup target add wasm32-unknown-unknown`, `cargo install wasm-bindgen-cli --version 0.2.130 --locked`
 - `validate --format json`: 검사 결과를 JSON으로 출력 (CI용). 종료 코드는 0 통과, 1 데이터 오류, 2 사용법이나 파일 문제
 - `diff --base <sha> --head <sha>`: 두 커밋 비교. sha는 앞부분만 적어도 됨. 기본은 마지막 커밋과 그 바로 앞 커밋. 출력은 판정, 걸린 규칙, 영향받는 커맨드와 경로, 다시 돌릴 테스트와 이유, `cargo nextest` 명령
 - `diff --format json`: 정답 파일(`golden/diffs.json`)의 비교 항목 형식에 `nextest` 명령 문자열을 더한 것 (CI용)
+- `build <폴더>`: cargo workspace에서 데이터를 만든다. 대상은 `cargo check --all-targets`가 통과하는 상태여야 하고, `rust-analyzer`가 PATH에 있어야 함(이 저장소의 툴체인에는 컴포넌트로 들어 있음). `--scip <파일>`은 이미 만든 색인을 씀, `--report <파일>`은 수치 보고서를 JSON으로 씀, `--name`은 화면에 보일 이름
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
 - `pack --template viewer/template.html`: 실행 파일 안의 뷰어 대신 저장소의 템플릿과 `viewer/dist/`를 씀. 템플릿을 고친 뒤 다시 빌드하지 않고 확인할 때
@@ -48,7 +56,7 @@ cargo build --release
 
 - 계산(촌수, diff, 영향 범위, 테스트 선택, 검색)의 구현은 `crates/atlas-engine` 하나. 뷰어는 같은 코드를 WebAssembly로 돌린다
 - `cargo run -p atlas-engine --example golden`: `fixtures/<이름>/golden/` 아래 정답 파일을 새로 씀. 엔진 동작을 일부러 바꿨을 때만 돌리고, 바뀐 정답은 diff로 확인한 뒤 `scripts/build-viewer.sh`로 뷰어 엔진도 다시 만듦
-- fixture는 두 개: `strata`(손으로 쓴 예시)와 `synth-small`(합성 함수 120개, 커밋 8개). `synth-small`은 strata에 없는 경우를 담음: 함수 삭제, 커맨드 추가와 삭제, 공백만 바뀐 수정, 공통 유틸, 데이터 결합으로만 닿는 커맨드
+- fixture는 세 개: `strata`(손으로 쓴 예시), `synth-small`(합성 함수 120개, 커밋 8개), `extract-mini`(추출기가 만든 데이터). `synth-small`은 strata에 없는 경우를 담음: 함수 삭제, 커맨드 추가와 삭제, 공백만 바뀐 수정, 공통 유틸, 데이터 결합으로만 닿는 커맨드
 - `node scripts/make-validate-cases.mjs`: 검사 코드별 사례를 다시 만듦. 기대 코드는 이 스크립트에 손으로 적고, `cargo test`가 검사기와 대조
 - `node scripts/rehash.mjs <파일>`: 해시 규칙을 바꾼 뒤 데이터의 해시를 다시 계산
 
@@ -66,13 +74,15 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 |---|---|
 | `crates/atlas-model` | 데이터 형식, 본문 해시, 커밋 재생, 검사 |
 | `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색. 정답 파일을 쓰는 example |
-| `crates/atlas-cli` | `repo-atlas` 실행 파일: `validate`, `diff`, `pack` |
+| `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸, 커맨드를 만듦 |
+| `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `pack` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
 | `viewer/template.html` | 화면의 HTML과 CSS. 저장소 데이터 없음 |
 | `viewer/src/` | 엔진 어댑터(`engine.ts`), 데이터 타입(`schema.ts`), 화면(`app/`). TypeScript strict |
 | `viewer/dist/` | 빌드 결과: `engine.js`, `app.js`, `atlas.wasm`. 커밋함 |
 | `fixtures/strata/` | 예시 데이터 (가상), 검색 질문, 정답 파일 |
 | `fixtures/synth-small/` | 합성 데이터와 정답 파일 (`synth` example로 만듦: `-- fixtures/synth-small/atlas-data.json 120 8`) |
+| `fixtures/extract-mini/` | 추출 고정 사례: 작은 workspace(axum, clap, tokio), 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example mini-index`로 다시 만듦 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |
 | `scripts/golden.mjs` | 뷰어 엔진과 `hash.mjs`를 정답 파일과 대조 |
@@ -86,6 +96,7 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 | `docs/PLAN-rust-1-2.md` | Rust 전환 1, 2단계 계획과 결과 |
 | `docs/RESULT-rust-3.md` | 3단계(엔진 이식) 결과 |
 | `docs/PLAN-rust-4.md`, `docs/RESULT-rust-4.md` | 4단계(WebAssembly, TypeScript) 계획과 결과 |
+| `docs/PLAN-rust-5.md`, `docs/RESULT-rust-5.md` | 5단계(실제 저장소에서 추출) 계획과 결과 |
 | `legacy/` | 분리 전 목업 (참고용) |
 
 ## 템플릿을 고치면서 보기

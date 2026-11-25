@@ -1,0 +1,18 @@
+# A small workspace for atlas-extract's fixed case (crates/atlas-extract/tests). Not built by the
+# repo-atlas workspace. Rebuild the index with: cargo run -p atlas-extract --example mini-index
+[workspace]
+resolver = "3"
+members = ["crates/shop-core", "crates/shop-api", "crates/shop-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+shop-core = { path = "crates/shop-core" }
+axum = { version = "=0.8.9", default-features = false, features = ["tokio", "http1", "json"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "sync", "net", "time"] }
+clap = { version = "=4.6.5", features = ["derive"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+reqwest = { version = "=0.13.2", default-features = false, features = ["blocking", "json"] }

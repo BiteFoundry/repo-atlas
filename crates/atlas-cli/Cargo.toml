@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 atlas-model.workspace = true
 atlas-engine.workspace = true
+atlas-extract.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true

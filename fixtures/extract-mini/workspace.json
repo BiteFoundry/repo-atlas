@@ -1,0 +1,50 @@
+{
+  "packages": [
+    {
+      "name": "shop-api",
+      "dir": "crates/shop-api",
+      "targets": [
+        {
+          "name": "shop-api",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/shop-api/src/main.rs"
+        }
+      ]
+    },
+    {
+      "name": "shop-cli",
+      "dir": "crates/shop-cli",
+      "targets": [
+        {
+          "name": "shop",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/shop-cli/src/main.rs"
+        }
+      ]
+    },
+    {
+      "name": "shop-core",
+      "dir": "crates/shop-core",
+      "targets": [
+        {
+          "name": "shop_core",
+          "kind": [
+            "lib"
+          ],
+          "src_path": "crates/shop-core/src/lib.rs"
+        },
+        {
+          "name": "store",
+          "kind": [
+            "test"
+          ],
+          "src_path": "crates/shop-core/tests/store.rs"
+        }
+      ]
+    }
+  ]
+}

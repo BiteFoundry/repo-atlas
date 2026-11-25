@@ -1,0 +1,8 @@
+{
+ "queries": [
+  "store an item",
+  "audit log",
+  "price with tax",
+  "MemStore"
+ ]
+}
