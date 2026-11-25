@@ -79,6 +79,16 @@ add('cmd_reg_missing', d => { delete d.base.commands[0].reg; }, [], ['cmd_reg_mi
 add('commit_title_missing', d => { delete d.commits[0].title; }, [], ['commit_title_missing']);
 add('test_entry_empty', d => { d.tests[0].entry = []; }, [], ['test_entry_empty']);
 add('fn_unreachable', d => { F(d).push(fn('o', 'orphan', 'b', 'fn orphan() {}')); }, [], ['fn_unreachable']);
+// an edge added before its target exists stays in the list and is not reported as removable twice
+add('edge_to_unknown, then added', d => {
+  delta(d).edges = { added: [{ from: 'w', to: 'late', kind: 'call' }] };
+  d.commits.push({ sha: 'ccccccc', title: 'add late', files: [], delta: { functions: { added: [fn('late', 'late', 'b', 'fn late() {}')] }, edges: { removed: [{ from: 'w', to: 'late' }] } } });
+}, ['edge_to_unknown']);
+add('edge removed after its target was removed', d => {
+  delta(d).functions.removed = ['u'];
+  d.commits.push({ sha: 'ccccccc', title: 'drop edge', files: [], delta: { edges: { removed: [{ from: 'w', to: 'u' }] } } });
+  d.couplings = [];
+}, ['delta_edge_del_unknown']);
 // several issues in one file, reported in check order
 add('several', d => { F(d)[2].crate = 'z'; d.base.edges[1].kind = 'jump'; d.tests[0].since = 'ccccccc'; delete d.commits[0].title; },
   ['fn_crate_unknown', 'edge_kind_invalid', 'test_since_unknown'], ['commit_title_missing']);

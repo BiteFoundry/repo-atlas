@@ -84,14 +84,88 @@ pub(crate) fn id_of(v: Option<&Value>) -> Value {
     v.cloned().unwrap_or(Value::Null)
 }
 
-/// A key for JS `Set`/`Map` membership (SameValueZero). Objects and arrays never equal
-/// anything, because the data never shares one object between two places.
-pub(crate) fn set_key(v: Option<&Value>) -> Option<String> {
+/// `a === b` for two JSON values. Objects and arrays are never equal: the data never shares one
+/// object between two places.
+pub(crate) fn strict_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (None, None) | (Some(Value::Null), Some(Value::Null)) => true,
+        (Some(Value::Bool(x)), Some(Value::Bool(y))) => x == y,
+        (Some(Value::Number(x)), Some(Value::Number(y))) => x.as_f64() == y.as_f64(),
+        (Some(Value::String(x)), Some(Value::String(y))) => x == y,
+        _ => false,
+    }
+}
+
+/// A JS `Set` of JSON values (SameValueZero). Strings, the common case, are looked up without
+/// allocating.
+#[derive(Default)]
+pub(crate) struct JsSet {
+    strings: std::collections::HashSet<String>,
+    numbers: std::collections::HashSet<u64>,
+    bools: [bool; 2],
+    null: bool,
+    undefined: bool,
+}
+
+impl JsSet {
+    fn number_key(n: &serde_json::Number) -> u64 {
+        let x = n.as_f64().unwrap_or(f64::NAN);
+        if x == 0.0 { 0 } else { x.to_bits() }
+    }
+
+    pub(crate) fn has(&self, v: Option<&Value>) -> bool {
+        match v {
+            None => self.undefined,
+            Some(Value::Null) => self.null,
+            Some(Value::Bool(b)) => self.bools[usize::from(*b)],
+            Some(Value::Number(n)) => self.numbers.contains(&Self::number_key(n)),
+            Some(Value::String(s)) => self.strings.contains(s.as_str()),
+            Some(_) => false,
+        }
+    }
+
+    pub(crate) fn add(&mut self, v: Option<&Value>) {
+        match v {
+            None => self.undefined = true,
+            Some(Value::Null) => self.null = true,
+            Some(Value::Bool(b)) => self.bools[usize::from(*b)] = true,
+            Some(Value::Number(n)) => {
+                self.numbers.insert(Self::number_key(n));
+            }
+            Some(Value::String(s)) => {
+                if !self.strings.contains(s.as_str()) {
+                    self.strings.insert(s.clone());
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub(crate) fn delete(&mut self, v: Option<&Value>) -> bool {
+        let had = self.has(v);
+        match v {
+            None => self.undefined = false,
+            Some(Value::Null) => self.null = false,
+            Some(Value::Bool(b)) => self.bools[usize::from(*b)] = false,
+            Some(Value::Number(n)) => {
+                self.numbers.remove(&Self::number_key(n));
+            }
+            Some(Value::String(s)) => {
+                self.strings.remove(s.as_str());
+            }
+            Some(_) => {}
+        }
+        had
+    }
+}
+
+/// A key for a JS `Map` of commands. Objects and arrays get no key: each one is a new entry.
+pub(crate) fn map_key(v: Option<&Value>) -> Option<String> {
     match v {
         None => Some("u".into()),
         Some(Value::Null) => Some("n".into()),
         Some(Value::Bool(b)) => Some(format!("b{b}")),
-        Some(Value::Number(n)) => Some(format!("#{}", number(n))),
+        Some(Value::Number(n)) => Some(format!("#{}", JsSet::number_key(n))),
         Some(Value::String(s)) => Some(format!("s{s}")),
         Some(_) => None,
     }

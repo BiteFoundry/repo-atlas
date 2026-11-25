@@ -5,15 +5,15 @@
 
 use crate::hash::body_hash;
 use crate::js::{
-    array, id_of, is_integer, join_item, non_empty_str, object_keys, or_question, set_key, string,
-    truthy,
+    JsSet, array, id_of, is_integer, join_item, map_key, non_empty_str, object_keys, or_question,
+    strict_eq, string, truthy,
 };
 use crate::{EDGE_KINDS, SCHEMA};
 use indexmap::{IndexMap, IndexSet};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -84,23 +84,6 @@ fn fields(kind: &str) -> &'static [&'static str] {
         "ui" => &["start", "samples", "searchPlaceholder", "catalogNote"],
         "uiStart" => &["command", "function"],
         _ => unreachable!("unknown record kind {kind}"),
-    }
-}
-
-/// A JS `Set` of values.
-#[derive(Default)]
-struct JsSet(HashSet<String>);
-impl JsSet {
-    fn has(&self, v: Option<&Value>) -> bool {
-        set_key(v).is_some_and(|k| self.0.contains(&k))
-    }
-    fn add(&mut self, v: Option<&Value>) {
-        if let Some(k) = set_key(v) {
-            self.0.insert(k);
-        }
-    }
-    fn delete(&mut self, v: Option<&Value>) -> bool {
-        set_key(v).is_some_and(|k| self.0.remove(&k))
     }
 }
 
@@ -523,16 +506,21 @@ pub fn validate(d: &Value) -> Report {
         ever.add(fid);
         ck.check_fn(f, "base", &crates);
     }
-    let mut edges: Vec<&Value> = Vec::new();
+    // the live edge list as (from, to). `stale` means some edge may name a function that is not in
+    // `fns`; only then does the per-commit filter below have anything to remove.
+    let mut edges: Vec<(Option<&Value>, Option<&Value>)> = Vec::new();
+    let mut stale = false;
     for e in items(base, "edges") {
         ck.check_edge(e, &fns, "base");
-        edges.push(e);
+        let pair = (get(e, "from"), get(e, "to"));
+        stale |= !(fns.has(pair.0) && fns.has(pair.1));
+        edges.push(pair);
     }
     // JS Map: re-setting a key keeps its place, deleting and setting again moves it to the end
     let mut cmds: IndexMap<String, &Value> = IndexMap::new();
     let mut cmd_key_seq = 0usize;
     let mut cmd_key = |v: Option<&Value>| {
-        set_key(v).unwrap_or_else(|| {
+        map_key(v).unwrap_or_else(|| {
             cmd_key_seq += 1;
             format!("\u{0}obj{cmd_key_seq}")
         })
@@ -636,15 +624,15 @@ pub fn validate(d: &Value) -> Report {
             }
             fns.delete(Some(id));
         }
-        edges.retain(|e| fns.has(get(e, "from")) && fns.has(get(e, "to")));
+        stale |= !delta("functions", "removed").is_empty();
+        if stale {
+            edges.retain(|&(from, to)| fns.has(from) && fns.has(to));
+            stale = false;
+        }
         for e in delta("edges", "removed") {
             let n = edges.len();
-            let same = |a: Option<&Value>, b: Option<&Value>| {
-                set_key(a).is_some() && set_key(a) == set_key(b)
-            };
-            edges.retain(|x| {
-                !(same(get(x, "from"), get(e, "from")) && same(get(x, "to"), get(e, "to")))
-            });
+            let (from, to) = (get(e, "from"), get(e, "to"));
+            edges.retain(|&(f, t)| !(strict_eq(f, from) && strict_eq(t, to)));
             if edges.len() == n {
                 let (from, to) = (string(get(e, "from")), string(get(e, "to")));
                 ck.err(
@@ -657,7 +645,9 @@ pub fn validate(d: &Value) -> Report {
         }
         for e in delta("edges", "added") {
             ck.check_edge(e, &fns, &w);
-            edges.push(e);
+            let pair = (get(e, "from"), get(e, "to"));
+            stale |= !(fns.has(pair.0) && fns.has(pair.1));
+            edges.push(pair);
         }
         for id in delta("commands", "removed") {
             if cmds.shift_remove(&cmd_key(Some(id))).is_none() {
@@ -772,13 +762,11 @@ pub fn validate(d: &Value) -> Report {
         .and_then(|u| get(u, "start"))
         .filter(|s| truthy(Some(s)));
     if let Some(st) = start {
-        let same =
-            |a: Option<&Value>, b: Option<&Value>| set_key(a).is_some() && set_key(a) == set_key(b);
         let cmd = get(st, "command");
         if truthy(cmd)
             && !items(base, "commands")
                 .iter()
-                .any(|c| same(get(c, "id"), cmd))
+                .any(|c| strict_eq(get(c, "id"), cmd))
         {
             ck.err(
                 "ui_start_cmd_unknown",
@@ -791,7 +779,7 @@ pub fn validate(d: &Value) -> Report {
         if truthy(func)
             && !items(base, "functions")
                 .iter()
-                .any(|f| same(get(f, "id"), func))
+                .any(|f| strict_eq(get(f, "id"), func))
         {
             ck.err(
                 "ui_start_fn_unknown",
