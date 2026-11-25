@@ -138,16 +138,17 @@ impl<'a> View<'a> {
 
     /// Callers of `id` with the edge and its position in the caller's list, in snapshot edge order.
     pub fn callers(&self, id: &str) -> Vec<(&'a str, usize, &'a Edge)> {
-        self.snapshot
-            .edges
-            .iter()
-            .flat_map(|(&from, list)| {
-                list.iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.to == id)
-                    .map(move |(i, &e)| (from, i, e))
-            })
-            .collect()
+        let Some(t) = self.graph.node(id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(&'a str, usize, &'a Edge)> = self
+            .graph
+            .arcs_into(t)
+            .map(|(u, i, e)| (self.graph.id(u), i, e))
+            .collect();
+        // in the order of the snapshot's edge lists
+        out.sort_by_key(|&(from, i, _)| (self.snapshot.edges.get_index_of(from), i));
+        out
     }
 
     /// Every node reachable from `start` over all listed edges, removed ones included: the start

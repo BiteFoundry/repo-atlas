@@ -85,6 +85,9 @@ function dmark(d: string | undefined, w: number): string {
   return '<g class="dm d-' + d + '" transform="translate(' + fx(w - pw + 8) + ',-8)"><rect width="' + pw + '" height="15" rx="4"/><text x="' + (pw / 2) + '" y="11" text-anchor="middle">' + dlabel(d) + '</text></g>';
 }
 
+/** Maps with more nodes than this change highlight without the fade. */
+const FADE_LIMIT = 150;
+
 export function renderGraph(keepVP: boolean): void {
   const svg = $('#gsvg');
   const S = snap(), F = S.F, CRI = ctx().CRI;
@@ -115,6 +118,8 @@ export function renderGraph(keepVP: boolean): void {
     }
   }
   svg.innerHTML = s + '</g>';
+  // fading hundreds of nodes at once keeps the browser redrawing the map for the whole fade
+  svg.classList.toggle('many', Object.keys(L.pos).length > FADE_LIMIT);
   renderMini();
   if (keepVP) setVP(); else initialView();
   applyHighlight();
@@ -129,25 +134,30 @@ export function applyHighlight(): void {
   const up = has && S ? walk(S, rev) : new Set<string>(), down = has && S ? walk(S, fwd) : new Set<string>();
   // each command's distance to the selected function, from one backward search
   const kin = new Map(has && S ? kinship(S).map(k => [k.c.id, k]) : []);
+  // only what changed is written: a rewritten attribute makes the browser redo the whole map
+  const set = (el: Element, k: string, v: string) => { if (el.getAttribute(k) !== v) el.setAttribute(k, v); };
   svg.querySelectorAll<SVGGElement>('.gn').forEach(g => {
     const id = g.dataset.id as string, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
     g.classList.toggle('sel', id === S); g.classList.toggle('up', isUp); g.classList.toggle('down', isDown);
     g.classList.toggle('dim', on && id !== S && !isUp && !isDown); g.classList.toggle('cur', id === 'cmd:' + cur());
     const b = g.querySelector<SVGGElement>('.badge'); if (!b) return;
     const k = kin.get(id.slice(4));
-    if (!k) { b.style.display = 'none'; return; }
-    const label = k.d + '촌' + (k.ind ? ' · 간접' : ''), w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
-    const bx = +((g.querySelector('.box') as SVGElement).getAttribute('width') as string) - w + 8, r = b.querySelector('rect') as SVGRectElement, t = b.querySelector('text') as SVGTextElement;
-    r.setAttribute('x', fx(bx)); r.setAttribute('y', '-12'); r.setAttribute('width', fx(w)); r.setAttribute('height', '20'); r.setAttribute('rx', '10');
-    t.setAttribute('x', fx(bx + w / 2)); t.setAttribute('y', '2'); t.textContent = label;
-    b.classList.toggle('ind', !!k.ind); b.style.display = '';
+    if (!k) { if (b.style.display !== 'none') b.style.display = 'none'; return; }
+    const label = k.d + '촌' + (k.ind ? ' · 간접' : '');
+    b.classList.toggle('ind', !!k.ind); if (b.style.display) b.style.display = '';
+    const t = b.querySelector('text') as SVGTextElement;
+    if (t.textContent === label) return;
+    const w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
+    const bx = +((g.querySelector('.box') as SVGElement).getAttribute('width') as string) - w + 8, r = b.querySelector('rect') as SVGRectElement;
+    set(r, 'x', fx(bx)); set(r, 'y', '-12'); set(r, 'width', fx(w)); set(r, 'height', '20'); set(r, 'rx', '10');
+    set(t, 'x', fx(bx + w / 2)); set(t, 'y', '2'); t.textContent = label;
   });
   svg.querySelectorAll<SVGPathElement>('.ge').forEach(p => {
     const v = p.dataset.v as string, w = p.dataset.w as string, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
     p.classList.toggle('up', isUp); p.classList.toggle('down', isDown); p.classList.toggle('dim', on && !isUp && !isDown);
-    p.setAttribute('marker-end', 'url(#ar-' + (isUp ? 'up' : isDown ? 'down' : p.dataset.dd ? 'd' + p.dataset.dd : p.dataset.k) + ')');
+    set(p, 'marker-end', 'url(#ar-' + (isUp ? 'up' : isDown ? 'down' : p.dataset.dd ? 'd' + p.dataset.dd : p.dataset.k) + ')');
   });
-  $('#gmini').querySelectorAll('.mini-n').forEach(n => { const id = (n as SVGElement).dataset.id as string; n.setAttribute('class', 'mini-n' + (id === S ? ' sel' : on && up.has(id) ? ' up' : on && down.has(id) ? ' down' : '')); });
+  $('#gmini').querySelectorAll('.mini-n').forEach(n => { const id = (n as SVGElement).dataset.id as string; set(n, 'class', 'mini-n' + (id === S ? ' sel' : on && up.has(id) ? ' up' : on && down.has(id) ? ' down' : '')); });
 }
 function renderMini(): void {
   const m = $('#gmini'); if (!GL) { m.innerHTML = ''; return; }

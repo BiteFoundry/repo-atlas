@@ -1,10 +1,11 @@
 // Repo Atlas viewer. The page holds no repository data of its own: repo-atlas pack puts it into the
-// atlas-data element (gzip + base64 by default) and the engine into atlas-wasm. Served over http with
+// atlas-data element (packed, see atlas_model::packed; the code bodies apart in atlas-code, in
+// chunks unpacked when a body in them is shown) and the engine into atlas-wasm. Served over http with
 // no embedded data, the page reads atlas-data.json next to it instead (or ?data=<url>), and the
 // engine from dist/.
 import { createEffect, createRoot, For } from 'solid-js';
 import { render } from 'solid-js/web';
-import type { Atlas as Data } from '../schema';
+import type { Source } from '../engine';
 import {
   ENG, ctx, setCtx, diff, diffOn, setDiffOn, hb, setHb, hh, setHh, setFilter, resultsOpen, setResultsOpen, setGEmph, view, snap,
 } from './store';
@@ -16,13 +17,16 @@ import {
   chooseBase, chooseDepth, chooseHead, graphPick, inspect, loadFirst, reveal, runSearch, selectCmd, setView, toggleDiff,
 } from './actions';
 
-const ATLAS_SCHEMA = 'repo-atlas/1';
 const $ = <T extends HTMLElement = HTMLElement>(s: string): T => document.querySelector(s) as T;
 
+function base64Bytes(raw: string): Uint8Array {
+  const s = atob(raw), b = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+  return b;
+}
 async function gunzipBase64(raw: string): Promise<Response> {
   if (typeof DecompressionStream === 'undefined') throw new Error('이 브라우저는 압축 해제(DecompressionStream)를 지원하지 않습니다. 최신 Chrome, Edge, Firefox, Safari로 여세요.');
-  const bin = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
-  return new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('gzip')));
+  return new Response(new Blob([base64Bytes(raw) as BlobPart]).stream().pipeThrough(new DecompressionStream('gzip')));
 }
 // The WebAssembly engine: packed into the atlas-wasm element, or read from dist/ when served over http.
 async function loadEngine(): Promise<void> {
@@ -33,23 +37,23 @@ async function loadEngine(): Promise<void> {
   else throw new Error('이 파일에는 계산 엔진이 없습니다. viewer/template.html은 그대로 열지 말고 repo-atlas pack으로 만드세요.');
   await ENG.init(bytes);
 }
-async function loadAtlasData(): Promise<Data> {
+async function loadAtlasData(): Promise<Source> {
   const el = document.getElementById('atlas-data'), raw = el ? (el.textContent || '').trim() : '';
-  let data: Data | null = null;
-  if (el && el.dataset.encoding === 'gzip+base64') {
-    data = JSON.parse(await (await gunzipBase64(raw)).text());
-  } else if (raw && raw !== '__ATLAS_DATA__') {
-    data = JSON.parse(raw);
-  } else if (/^https?:$/.test(location.protocol)) {
+  if (el && el.dataset.encoding === 'packed+gzip+base64') {
+    const code = document.getElementById('atlas-code');
+    if (!code) throw new Error('이 파일에는 코드 본문(atlas-code)이 없습니다. repo-atlas pack으로 다시 만드세요.');
+    const packed = new Uint8Array(await (await gunzipBase64(raw)).arrayBuffer());
+    let parts: string[] | null = null;
+    return { packed, code: k => base64Bytes((parts || (parts = (code.textContent || '').trim().split('.')))[k]) };
+  }
+  if (raw && raw !== '__ATLAS_DATA__') return { json: raw };
+  if (/^https?:$/.test(location.protocol)) {
     const url = new URLSearchParams(location.search).get('data') || 'atlas-data.json';
     const r = await fetch(url);
     if (!r.ok) throw new Error(url + '을 읽지 못했습니다 (HTTP ' + r.status + ').');
-    data = await r.json();
-  } else {
-    throw new Error('이 파일에는 지도 데이터가 없습니다. viewer/template.html은 그대로 열지 말고 repo-atlas pack으로 데이터를 넣어 만드세요.');
+    return { json: await r.text() };
   }
-  if (!data || data.schema !== ATLAS_SCHEMA) throw new Error('데이터 형식이 맞지 않습니다. 기대한 형식은 ' + ATLAS_SCHEMA + ', 받은 형식은 ' + (data && data.schema) + '입니다.');
-  return data;
+  throw new Error('이 파일에는 지도 데이터가 없습니다. viewer/template.html은 그대로 열지 말고 repo-atlas pack으로 데이터를 넣어 만드세요.');
 }
 function showLoadError(err: unknown): void {
   const m = $('#loadmsg');
@@ -58,8 +62,8 @@ function showLoadError(err: unknown): void {
   console.error(err);
 }
 
-function startApp(DATA: Data): void {
-  const atlas = ENG.load(DATA), COMMITS = atlas.commits;
+function startApp(src: Source): void {
+  const atlas = ENG.load(src), DATA = atlas.DATA, COMMITS = atlas.commits;
   setCtx({
     DATA, atlas, CR: atlas.crateName, CRI: Object.fromEntries(DATA.crates.map((c, i) => [c.id, (i % 7) + 1])),
     COMMITS, TESTS: atlas.tests, COUPLINGS: atlas.couplings, POLICY: atlas.policy,

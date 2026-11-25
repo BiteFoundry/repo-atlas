@@ -1,7 +1,8 @@
 // Repo Atlas engine for the viewer: atlas-engine compiled to WebAssembly (crates/atlas-wasm),
-// behind the same AtlasEngine API viewer/engine.js had. The viewer keeps the data it read; the
-// engine answers with references into it, and this file turns them into the objects the viewer
-// draws from. Snapshot objects are fresh on every call, as before, because the viewer marks them.
+// behind the same AtlasEngine API viewer/engine.js had. The engine holds the atlas; a snapshot's
+// F and E are lazy maps that ask it for one record at a time and keep what they got, so a page
+// with 56k functions makes objects only for what it shows. Every snapshot() call gives a fresh
+// snapshot, as before. Code bodies of packed data are unpacked the first time one is read.
 import initWasm, { Session, tokens as wasmTokens } from '../pkg/atlas_wasm.js';
 import type * as S from './schema';
 
@@ -37,15 +38,62 @@ export interface Atlas {
   snapshot(i: number): Snap; diff(bi: number, hi: number): Diff;
   /** each commit's verdict against the commit before it; null for the base */
   verdicts(): (Diff['verdict'] | null)[];
+  /** the commits after bi up to hi that added or changed function id */
+  touched(bi: number, hi: number, id: string): number[];
 }
 
-type Ref = [number, number];
-type Marked = [number, number, string | null];
+// rows as crates/atlas-wasm gives them
+type FRow = [string, string | null, string, string, string, number, string | null, string[] | null, string | null, string, number | null, string | null, Mark, string | null];
+type ERow = [string, S.EdgeKind, string | null, string | null, string | null, Mark];
+type CRow = [string, string, string, string, string, string | null, string | null, Mark];
+type Mark = 'add' | 'mod' | 'del' | '' | null;
 
-const toF = (f: S.Function): Fn => ({ id: f.id, symbol: f.symbol, cr: f.crate, name: f.name, file: f.file, line: f.line, sum: f.summary || '', kw: f.keywords || [], code: f.code || '', hash: f.hash || '',
-  hub: f.hub ? '저장소 전체에서 ' + f.hub.callers + '곳이 호출' : '', note: f.note || '' });
-const toE = (e: S.Edge): EdgeV => ({ to: e.to, k: e.kind, cond: e.cond || '', via: e.via || '', conf: e.conf || '' });
-const toC = (c: S.Command): Cmd => ({ id: c.id, g: c.group, verb: c.verb, label: c.label, root: c.root, desc: c.desc || '', reg: c.reg || '' });
+const toE = (r: ERow): EdgeV => {
+  const e: EdgeV = { to: r[0], k: r[1], cond: r[2] || '', via: r[3] || '', conf: r[4] || '' };
+  if (r[5]) e.d = r[5];
+  return e;
+};
+const toC = (r: CRow): Cmd => {
+  const c: Cmd = { id: r[0], g: r[1], verb: r[2], label: r[3], root: r[4], desc: r[5] || '', reg: r[6] || '' };
+  if (r[7] !== null) c.d = r[7];
+  return c;
+};
+/** A function record. Without its code in the row, `code` (and `prevCode`) are read on first use. */
+function toF(r: FRow, bodies: () => [string, string | null]): Fn {
+  const f = { id: r[0], symbol: r[1] ?? undefined, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || '', kw: r[7] || [] } as Fn;
+  const mod = r[12] === 'mod';
+  if (r[8] !== null) {
+    f.code = r[8];
+    if (mod) f.prevCode = r[13] || '';
+  } else {
+    let got: [string, string | null] | null = null;
+    const read = () => got || (got = bodies());
+    Object.defineProperty(f, 'code', { get: () => read()[0], enumerable: true, configurable: true });
+    if (mod) Object.defineProperty(f, 'prevCode', { get: () => read()[1] || '', enumerable: true, configurable: true });
+  }
+  Object.assign(f, { hash: r[9] || '', hub: r[10] === null ? '' : '저장소 전체에서 ' + r[10] + '곳이 호출', note: r[11] || '' });
+  if (r[12] !== null) f.d = r[12];
+  return f;
+}
+/** A read-only map whose values are asked for on first use and kept. */
+function lazyMap<T>(fetch: (k: string) => T | undefined, keys: () => string[]): Record<string, T> {
+  const seen = new Map<string, T | undefined>();
+  const get = (k: string): T | undefined => {
+    if (!seen.has(k)) seen.set(k, fetch(k));
+    return seen.get(k);
+  };
+  return new Proxy({} as Record<string, T>, {
+    get: (_, k) => (typeof k === 'string' ? get(k) : undefined),
+    has: (_, k) => typeof k === 'string' && get(k) !== undefined,
+    ownKeys: () => keys(),
+    getOwnPropertyDescriptor: (_, k) => {
+      const v = typeof k === 'string' ? get(k) : undefined;
+      return v === undefined ? undefined : { value: v, enumerable: true, configurable: true, writable: false };
+    },
+    set: () => false,
+    deleteProperty: () => false,
+  });
+}
 const withCmdIndex = (s: Omit<Snap, 'CMD'>): Snap => Object.assign(s, { CMD: Object.fromEntries(s.CMDS.map(c => [c.id, c])) });
 
 // which engine view a snapshot (or its edge table) came from
@@ -176,30 +224,32 @@ export function init(wasm: BufferSource | URL | string): Promise<unknown> {
   return ready || (ready = initWasm({ module_or_path: wasm }));
 }
 
-export function load(DATA: S.Atlas): Atlas {
-  const session = new Session(JSON.stringify(DATA));
+/** What the page read: the atlas JSON (text or parsed), or packed data from repo-atlas pack with
+ * its code chunks (gzip'd) given one at a time. */
+export type Source = S.Atlas | { json: string } | { packed: Uint8Array; code: (k: number) => Uint8Array };
+
+export function load(src: Source): Atlas {
+  const session = 'packed' in src ? Session.fromPacked(src.packed)
+    : new Session('json' in src ? src.json : JSON.stringify(src));
+  const codePart = 'packed' in src ? src.code : null;
+  const DATA: S.Atlas = JSON.parse(session.meta());
   const commitsData = DATA.commits || [];
-  const deltaOf = (k: number): S.Delta => commitsData[k - 1].delta || {};
-  const fnLists = new Map<number, S.Function[]>();
-  const fnRec = ([src, i]: Ref): S.Function => {
-    if (src === 0) return DATA.base.functions[i];
-    let l = fnLists.get(src);
-    if (!l) { const fx = deltaOf(src).functions || {}; fnLists.set(src, l = (fx.added || []).concat(fx.modified || [])); }
-    return l[i];
-  };
-  const edgeRec = ([src, i]: Ref): S.Edge => src === 0 ? DATA.base.edges[i] : (deltaOf(src).edges || {}).added![i];
-  const cmdRec = ([src, i]: Ref): S.Command => src === 0 ? DATA.base.commands[i] : (deltaOf(src).commands || {}).added![i];
 
   function build(key: string): Snap {
-    const v: { functions: Marked[]; edges: [string, Marked[]][]; commands: Marked[]; previous: Record<string, Ref> } = JSON.parse(session.describe(key));
-    const F: Record<string, Fn> = {}, E: Record<string, EdgeV[]> = {};
-    for (const [src, i, mark] of v.functions) {
-      const f = toF(fnRec([src, i]));
-      if (mark !== null) { f.d = mark; if (mark === 'mod') f.prevCode = toF(fnRec(v.previous[f.id])).code; }
-      F[f.id] = f;
-    }
-    for (const [from, items] of v.edges) E[from] = items.map(([src, i, mark]) => { const e = toE(edgeRec([src, i])); if (mark) e.d = mark; return e; });
-    const CMDS = v.commands.map(([src, i, mark]) => { const c = toC(cmdRec([src, i])); if (mark !== null) c.d = mark; return c; });
+    const bodies = (id: string) => (): [string, string | null] => {
+      if (codePart) for (const k of JSON.parse(session.missingCode(key, id)) as number[]) session.addCode(k, codePart(k));
+      const r: FRow = JSON.parse(session.function(key, id));
+      return [r[8] || '', r[13]];
+    };
+    const F = lazyMap<Fn>(id => {
+      const r: FRow | null = JSON.parse(session.function(key, id));
+      return r ? toF(r, bodies(id)) : undefined;
+    }, () => JSON.parse(session.ids(key)));
+    const E = lazyMap<EdgeV[]>(from => {
+      const rows: ERow[] = JSON.parse(session.edges(key, from));
+      return rows.length ? rows.map(toE) : undefined;
+    }, () => JSON.parse(session.sources(key)));
+    const CMDS = (JSON.parse(session.commands(key)) as CRow[]).map(toC);
     const snap = withCmdIndex({ F, E, CMDS });
     VIEW.set(snap, { session, key });
     return snap;
@@ -219,7 +269,7 @@ export function load(DATA: S.Atlas): Atlas {
     for (const [id, c] of r.changes as [string, 'add' | 'mod' | 'del'][]) { st[id] = c; n[c]++; }
     let U: Snap | null = null;
     const impact: Impact[] = (r.impact as { command: string; kind: Impact['kind']; d: number; ind: number; via: string; path: string[]; group?: string }[]).map((x, j) => {
-      const best: Impact = Object.assign({ c: toC(cmdRec(r.impactCommands[j])) }, { d: x.d, ind: x.ind, via: x.via, kind: x.kind, ids: x.path, edges: (r.impactEdges[j] as Ref[]).map(e => toE(edgeRec(e))) });
+      const best: Impact = Object.assign({ c: toC(r.impactCommands[j]) }, { d: x.d, ind: x.ind, via: x.via, kind: x.kind, ids: x.path, edges: (r.impactEdges[j] as ERow[]).map(toE) });
       if (x.group) best.group = couplings.find(g => g.id === x.group);
       return best;
     });
@@ -233,5 +283,6 @@ export function load(DATA: S.Atlas): Atlas {
   }
   const snapshot = (i: number): Snap => build('s:' + i);
   const verdicts = (): (Diff['verdict'] | null)[] => JSON.parse(session.verdicts());
-  return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff, verdicts };
+  const touched = (bi: number, hi: number, id: string): number[] => JSON.parse(session.touched(bi, hi, id));
+  return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff, verdicts, touched };
 }

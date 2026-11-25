@@ -1403,6 +1403,7 @@
     const pw = 30;
     return '<g class="dm d-' + d + '" transform="translate(' + fx(w - pw + 8) + ',-8)"><rect width="' + pw + '" height="15" rx="4"/><text x="' + pw / 2 + '" y="11" text-anchor="middle">' + dlabel(d) + "</text></g>";
   }
+  var FADE_LIMIT = 150;
   function renderGraph(keepVP) {
     const svg = $("#gsvg");
     const S = snap(), F = S.F, CRI = ctx().CRI;
@@ -1426,6 +1427,7 @@
       }
     }
     svg.innerHTML = s + "</g>";
+    svg.classList.toggle("many", Object.keys(L.pos).length > FADE_LIMIT);
     renderMini();
     if (keepVP) setVP();
     else initialView();
@@ -1452,6 +1454,9 @@
     };
     const up = has && S ? walk(S, rev) : /* @__PURE__ */ new Set(), down = has && S ? walk(S, fwd) : /* @__PURE__ */ new Set();
     const kin = new Map(has && S ? kinship(S).map((k) => [k.c.id, k]) : []);
+    const set = (el, k, v) => {
+      if (el.getAttribute(k) !== v) el.setAttribute(k, v);
+    };
     svg.querySelectorAll(".gn").forEach((g) => {
       const id = g.dataset.id, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
       g.classList.toggle("sel", id === S);
@@ -1463,32 +1468,35 @@
       if (!b) return;
       const k = kin.get(id.slice(4));
       if (!k) {
-        b.style.display = "none";
+        if (b.style.display !== "none") b.style.display = "none";
         return;
       }
-      const label = k.d + "촌" + (k.ind ? " · 간접" : ""), w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
-      const bx = +g.querySelector(".box").getAttribute("width") - w + 8, r = b.querySelector("rect"), t = b.querySelector("text");
-      r.setAttribute("x", fx(bx));
-      r.setAttribute("y", "-12");
-      r.setAttribute("width", fx(w));
-      r.setAttribute("height", "20");
-      r.setAttribute("rx", "10");
-      t.setAttribute("x", fx(bx + w / 2));
-      t.setAttribute("y", "2");
-      t.textContent = label;
+      const label = k.d + "촌" + (k.ind ? " · 간접" : "");
       b.classList.toggle("ind", !!k.ind);
-      b.style.display = "";
+      if (b.style.display) b.style.display = "";
+      const t = b.querySelector("text");
+      if (t.textContent === label) return;
+      const w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
+      const bx = +g.querySelector(".box").getAttribute("width") - w + 8, r = b.querySelector("rect");
+      set(r, "x", fx(bx));
+      set(r, "y", "-12");
+      set(r, "width", fx(w));
+      set(r, "height", "20");
+      set(r, "rx", "10");
+      set(t, "x", fx(bx + w / 2));
+      set(t, "y", "2");
+      t.textContent = label;
     });
     svg.querySelectorAll(".ge").forEach((p) => {
       const v = p.dataset.v, w = p.dataset.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
       p.classList.toggle("up", isUp);
       p.classList.toggle("down", isDown);
       p.classList.toggle("dim", on && !isUp && !isDown);
-      p.setAttribute("marker-end", "url(#ar-" + (isUp ? "up" : isDown ? "down" : p.dataset.dd ? "d" + p.dataset.dd : p.dataset.k) + ")");
+      set(p, "marker-end", "url(#ar-" + (isUp ? "up" : isDown ? "down" : p.dataset.dd ? "d" + p.dataset.dd : p.dataset.k) + ")");
     });
     $("#gmini").querySelectorAll(".mini-n").forEach((n) => {
       const id = n.dataset.id;
-      n.setAttribute("class", "mini-n" + (id === S ? " sel" : on && up.has(id) ? " up" : on && down.has(id) ? " down" : ""));
+      set(n, "class", "mini-n" + (id === S ? " sel" : on && up.has(id) ? " up" : on && down.has(id) ? " down" : ""));
     });
   }
   function renderMini() {
@@ -2000,13 +2008,9 @@
     });
   }
   function touchedBy(id) {
-    const D = diff(), out = [];
+    const D = diff();
     if (!D) return [];
-    for (let k = D.bi + 1; k <= D.hi; k++) {
-      const c = ctx().COMMITS[k], fx2 = (c.delta || {}).functions || {};
-      if ((fx2.added || []).concat(fx2.modified || []).some((f) => f.id === id)) out.push(c);
-    }
-    return out;
+    return ctx().atlas.touched(D.bi, D.hi, id).map((k) => ctx().COMMITS[k]);
   }
   function DiffSection(p) {
     const D = diff(), f = p.f;
@@ -2456,12 +2460,15 @@
 
   // src/app/main.tsx
   var _tmpl$58 = /* @__PURE__ */ template(`<button>`);
-  var ATLAS_SCHEMA = "repo-atlas/1";
   var $3 = (s) => document.querySelector(s);
+  function base64Bytes(raw) {
+    const s = atob(raw), b = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+    return b;
+  }
   async function gunzipBase64(raw) {
     if (typeof DecompressionStream === "undefined") throw new Error("이 브라우저는 압축 해제(DecompressionStream)를 지원하지 않습니다. 최신 Chrome, Edge, Firefox, Safari로 여세요.");
-    const bin = Uint8Array.from(atob(raw), (c) => c.charCodeAt(0));
-    return new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream("gzip")));
+    return new Response(new Blob([base64Bytes(raw)]).stream().pipeThrough(new DecompressionStream("gzip")));
   }
   async function loadEngine() {
     const el = document.getElementById("atlas-wasm");
@@ -2476,21 +2483,28 @@
   }
   async function loadAtlasData() {
     const el = document.getElementById("atlas-data"), raw = el ? (el.textContent || "").trim() : "";
-    let data = null;
-    if (el && el.dataset.encoding === "gzip+base64") {
-      data = JSON.parse(await (await gunzipBase64(raw)).text());
-    } else if (raw && raw !== "__ATLAS_DATA__") {
-      data = JSON.parse(raw);
-    } else if (/^https?:$/.test(location.protocol)) {
+    if (el && el.dataset.encoding === "packed+gzip+base64") {
+      const code = document.getElementById("atlas-code");
+      if (!code) throw new Error("이 파일에는 코드 본문(atlas-code)이 없습니다. repo-atlas pack으로 다시 만드세요.");
+      const packed = new Uint8Array(await (await gunzipBase64(raw)).arrayBuffer());
+      let parts = null;
+      return {
+        packed,
+        code: (k) => base64Bytes((parts || (parts = (code.textContent || "").trim().split(".")))[k])
+      };
+    }
+    if (raw && raw !== "__ATLAS_DATA__") return {
+      json: raw
+    };
+    if (/^https?:$/.test(location.protocol)) {
       const url = new URLSearchParams(location.search).get("data") || "atlas-data.json";
       const r = await fetch(url);
       if (!r.ok) throw new Error(url + "을 읽지 못했습니다 (HTTP " + r.status + ").");
-      data = await r.json();
-    } else {
-      throw new Error("이 파일에는 지도 데이터가 없습니다. viewer/template.html은 그대로 열지 말고 repo-atlas pack으로 데이터를 넣어 만드세요.");
+      return {
+        json: await r.text()
+      };
     }
-    if (!data || data.schema !== ATLAS_SCHEMA) throw new Error("데이터 형식이 맞지 않습니다. 기대한 형식은 " + ATLAS_SCHEMA + ", 받은 형식은 " + (data && data.schema) + "입니다.");
-    return data;
+    throw new Error("이 파일에는 지도 데이터가 없습니다. viewer/template.html은 그대로 열지 말고 repo-atlas pack으로 데이터를 넣어 만드세요.");
   }
   function showLoadError(err) {
     const m = $3("#loadmsg");
@@ -2498,8 +2512,8 @@
     m.hidden = false;
     console.error(err);
   }
-  function startApp(DATA) {
-    const atlas = ENG.load(DATA), COMMITS = atlas.commits;
+  function startApp(src) {
+    const atlas = ENG.load(src), DATA = atlas.DATA, COMMITS = atlas.commits;
     setCtx({
       DATA,
       atlas,

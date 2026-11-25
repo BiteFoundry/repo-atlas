@@ -86,7 +86,7 @@ enum Command {
         #[arg(long, default_value = "repo-atlas.html")]
         out: PathBuf,
         /// 데이터를 넣는 방식
-        #[arg(long, value_enum, default_value_t = pack::Encoding::Gzip)]
+        #[arg(long, value_enum, default_value_t = pack::Encoding::Packed)]
         encoding: pack::Encoding,
         /// 실행 파일에 들어 있는 뷰어 대신 쓸 템플릿. 같은 폴더의 dist/(engine.js, app.js, atlas.wasm)를 함께 읽는다
         #[arg(long)]

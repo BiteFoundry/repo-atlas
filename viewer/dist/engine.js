@@ -32,7 +32,13 @@
 
   // pkg/atlas_wasm.js
   var import_meta = {};
-  var Session = class {
+  var Session = class _Session {
+    static __wrap(ptr) {
+      const obj = Object.create(_Session.prototype);
+      obj.__wbg_ptr = ptr;
+      SessionFinalization.register(obj, obj.__wbg_ptr, obj);
+      return obj;
+    }
     __destroy_into_raw() {
       const ptr = this.__wbg_ptr;
       this.__wbg_ptr = 0;
@@ -42,6 +48,19 @@
     free() {
       const ptr = this.__destroy_into_raw();
       wasm.__wbg_session_free(ptr, 0);
+    }
+    /**
+     * @param {number} k
+     * @param {Uint8Array | number[]} gz
+     */
+    addCode(k, gz) {
+      const val2 = +k;
+      const ptr0 = passArray8ToWasm0(gz, wasm.__wbindgen_malloc);
+      const len0 = WASM_VECTOR_LEN;
+      const ret = wasm.session_addCode(this.__wbg_ptr, val2, ptr0, len0);
+      if (ret[1]) {
+        throw takeFromExternrefTable0(ret[0]);
+      }
     }
     /**
      * @param {string} key
@@ -86,13 +105,13 @@
      * @param {string} key
      * @returns {string}
      */
-    describe(key) {
+    commands(key) {
       let deferred3_0;
       let deferred3_1;
       try {
         const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.session_describe(this.__wbg_ptr, ptr0, len0);
+        const ret = wasm.session_commands(this.__wbg_ptr, ptr0, len0);
         var ptr2 = ret[0];
         var len2 = ret[1];
         if (ret[3]) {
@@ -129,6 +148,122 @@
         return getStringFromWasm0(ptr1, len1);
       } finally {
         wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @param {string} from
+     * @returns {string}
+     */
+    edges(key, from) {
+      let deferred4_0;
+      let deferred4_1;
+      try {
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(from, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_edges(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+          ptr3 = 0;
+          len3 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+      } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+      }
+    }
+    /**
+     * @param {Uint8Array | number[]} bytes
+     * @returns {Session}
+     */
+    static fromPacked(bytes) {
+      const ptr0 = passArray8ToWasm0(bytes, wasm.__wbindgen_malloc);
+      const len0 = WASM_VECTOR_LEN;
+      const ret = wasm.session_fromPacked(ptr0, len0);
+      if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+      }
+      return _Session.__wrap(ret[0]);
+    }
+    /**
+     * @param {string} key
+     * @param {string} id
+     * @returns {string}
+     */
+    function(key, id) {
+      let deferred4_0;
+      let deferred4_1;
+      try {
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_function(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+          ptr3 = 0;
+          len3 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+      } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @returns {string}
+     */
+    ids(key) {
+      let deferred3_0;
+      let deferred3_1;
+      try {
+        const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_ids(this.__wbg_ptr, ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+          ptr2 = 0;
+          len2 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+      } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
       }
     }
     /**
@@ -201,6 +336,60 @@
     get length() {
       const ret = wasm.session_length(this.__wbg_ptr);
       return ret >>> 0;
+    }
+    /**
+     * @returns {string}
+     */
+    meta() {
+      let deferred1_0;
+      let deferred1_1;
+      try {
+        const ret = wasm.session_meta(this.__wbg_ptr);
+        deferred1_0 = ret[0];
+        deferred1_1 = ret[1];
+        return getStringFromWasm0(ret[0], ret[1]);
+      } finally {
+        wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @param {string} id
+     * @returns {string}
+     */
+    missingCode(key, id) {
+      let deferred4_0;
+      let deferred4_1;
+      try {
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_missingCode(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+          ptr3 = 0;
+          len3 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+      } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+      }
     }
     /**
      * @param {string} text
@@ -456,6 +645,31 @@
      * @param {string} key
      * @returns {string}
      */
+    sources(key) {
+      let deferred3_0;
+      let deferred3_1;
+      try {
+        const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_sources(this.__wbg_ptr, ptr0, len0);
+        var ptr2 = ret[0];
+        var len2 = ret[1];
+        if (ret[3]) {
+          ptr2 = 0;
+          len2 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred3_0 = ptr2;
+        deferred3_1 = len2;
+        return getStringFromWasm0(ptr2, len2);
+      } finally {
+        wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @returns {string}
+     */
     stats(key) {
       let deferred3_0;
       let deferred3_1;
@@ -562,6 +776,35 @@
       }
     }
     /**
+     * @param {number} base
+     * @param {number} head
+     * @param {string} id
+     * @returns {string}
+     */
+    touched(base, head, id) {
+      let deferred5_0;
+      let deferred5_1;
+      try {
+        const val2 = +base;
+        const val3 = +head;
+        const ptr0 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.session_touched(this.__wbg_ptr, val2, val3, ptr0, len0);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+          ptr4 = 0;
+          len4 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+      } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+      }
+    }
+    /**
      * @returns {string}
      */
     verdicts() {
@@ -629,6 +872,12 @@
       cachedUint8ArrayMemory0 = new Uint8Array(wasm.memory.buffer);
     }
     return cachedUint8ArrayMemory0;
+  }
+  function passArray8ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 1, 1) >>> 0;
+    getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
   }
   function passStringToWasm0(arg, malloc, realloc) {
     if (realloc === void 0) {
@@ -770,22 +1019,50 @@
 
   // src/engine.ts
   var INDIRECT = /* @__PURE__ */ new Set(["chan", "spawn", "net"]);
-  var toF = (f) => ({
-    id: f.id,
-    symbol: f.symbol,
-    cr: f.crate,
-    name: f.name,
-    file: f.file,
-    line: f.line,
-    sum: f.summary || "",
-    kw: f.keywords || [],
-    code: f.code || "",
-    hash: f.hash || "",
-    hub: f.hub ? "저장소 전체에서 " + f.hub.callers + "곳이 호출" : "",
-    note: f.note || ""
-  });
-  var toE = (e) => ({ to: e.to, k: e.kind, cond: e.cond || "", via: e.via || "", conf: e.conf || "" });
-  var toC = (c) => ({ id: c.id, g: c.group, verb: c.verb, label: c.label, root: c.root, desc: c.desc || "", reg: c.reg || "" });
+  var toE = (r) => {
+    const e = { to: r[0], k: r[1], cond: r[2] || "", via: r[3] || "", conf: r[4] || "" };
+    if (r[5]) e.d = r[5];
+    return e;
+  };
+  var toC = (r) => {
+    const c = { id: r[0], g: r[1], verb: r[2], label: r[3], root: r[4], desc: r[5] || "", reg: r[6] || "" };
+    if (r[7] !== null) c.d = r[7];
+    return c;
+  };
+  function toF(r, bodies) {
+    const f = { id: r[0], symbol: r[1] ?? void 0, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || "", kw: r[7] || [] };
+    const mod = r[12] === "mod";
+    if (r[8] !== null) {
+      f.code = r[8];
+      if (mod) f.prevCode = r[13] || "";
+    } else {
+      let got = null;
+      const read = () => got || (got = bodies());
+      Object.defineProperty(f, "code", { get: () => read()[0], enumerable: true, configurable: true });
+      if (mod) Object.defineProperty(f, "prevCode", { get: () => read()[1] || "", enumerable: true, configurable: true });
+    }
+    Object.assign(f, { hash: r[9] || "", hub: r[10] === null ? "" : "저장소 전체에서 " + r[10] + "곳이 호출", note: r[11] || "" });
+    if (r[12] !== null) f.d = r[12];
+    return f;
+  }
+  function lazyMap(fetch2, keys) {
+    const seen = /* @__PURE__ */ new Map();
+    const get = (k) => {
+      if (!seen.has(k)) seen.set(k, fetch2(k));
+      return seen.get(k);
+    };
+    return new Proxy({}, {
+      get: (_, k) => typeof k === "string" ? get(k) : void 0,
+      has: (_, k) => typeof k === "string" && get(k) !== void 0,
+      ownKeys: () => keys(),
+      getOwnPropertyDescriptor: (_, k) => {
+        const v = typeof k === "string" ? get(k) : void 0;
+        return v === void 0 ? void 0 : { value: v, enumerable: true, configurable: true, writable: false };
+      },
+      set: () => false,
+      deleteProperty: () => false
+    });
+  }
   var withCmdIndex = (s) => Object.assign(s, { CMD: Object.fromEntries(s.CMDS.map((c) => [c.id, c])) });
   var VIEW = /* @__PURE__ */ new WeakMap();
   var SP_CACHE = /* @__PURE__ */ new WeakMap();
@@ -919,43 +1196,26 @@
   function init(wasm2) {
     return ready || (ready = __wbg_init({ module_or_path: wasm2 }));
   }
-  function load(DATA) {
-    const session = new Session(JSON.stringify(DATA));
+  function load(src) {
+    const session = "packed" in src ? Session.fromPacked(src.packed) : new Session("json" in src ? src.json : JSON.stringify(src));
+    const codePart = "packed" in src ? src.code : null;
+    const DATA = JSON.parse(session.meta());
     const commitsData = DATA.commits || [];
-    const deltaOf = (k) => commitsData[k - 1].delta || {};
-    const fnLists = /* @__PURE__ */ new Map();
-    const fnRec = ([src, i]) => {
-      if (src === 0) return DATA.base.functions[i];
-      let l = fnLists.get(src);
-      if (!l) {
-        const fx = deltaOf(src).functions || {};
-        fnLists.set(src, l = (fx.added || []).concat(fx.modified || []));
-      }
-      return l[i];
-    };
-    const edgeRec = ([src, i]) => src === 0 ? DATA.base.edges[i] : (deltaOf(src).edges || {}).added[i];
-    const cmdRec = ([src, i]) => src === 0 ? DATA.base.commands[i] : (deltaOf(src).commands || {}).added[i];
     function build(key) {
-      const v = JSON.parse(session.describe(key));
-      const F = {}, E = {};
-      for (const [src, i, mark] of v.functions) {
-        const f = toF(fnRec([src, i]));
-        if (mark !== null) {
-          f.d = mark;
-          if (mark === "mod") f.prevCode = toF(fnRec(v.previous[f.id])).code;
-        }
-        F[f.id] = f;
-      }
-      for (const [from, items] of v.edges) E[from] = items.map(([src, i, mark]) => {
-        const e = toE(edgeRec([src, i]));
-        if (mark) e.d = mark;
-        return e;
-      });
-      const CMDS = v.commands.map(([src, i, mark]) => {
-        const c = toC(cmdRec([src, i]));
-        if (mark !== null) c.d = mark;
-        return c;
-      });
+      const bodies = (id) => () => {
+        if (codePart) for (const k of JSON.parse(session.missingCode(key, id))) session.addCode(k, codePart(k));
+        const r = JSON.parse(session.function(key, id));
+        return [r[8] || "", r[13]];
+      };
+      const F = lazyMap((id) => {
+        const r = JSON.parse(session.function(key, id));
+        return r ? toF(r, bodies(id)) : void 0;
+      }, () => JSON.parse(session.ids(key)));
+      const E = lazyMap((from) => {
+        const rows = JSON.parse(session.edges(key, from));
+        return rows.length ? rows.map(toE) : void 0;
+      }, () => JSON.parse(session.sources(key)));
+      const CMDS = JSON.parse(session.commands(key)).map(toC);
       const snap = withCmdIndex({ F, E, CMDS });
       VIEW.set(snap, { session, key });
       return snap;
@@ -975,7 +1235,7 @@
       }
       let U = null;
       const impact = r.impact.map((x, j) => {
-        const best = Object.assign({ c: toC(cmdRec(r.impactCommands[j])) }, { d: x.d, ind: x.ind, via: x.via, kind: x.kind, ids: x.path, edges: r.impactEdges[j].map((e) => toE(edgeRec(e))) });
+        const best = Object.assign({ c: toC(r.impactCommands[j]) }, { d: x.d, ind: x.ind, via: x.via, kind: x.kind, ids: x.path, edges: r.impactEdges[j].map(toE) });
         if (x.group) best.group = couplings.find((g) => g.id === x.group);
         return best;
       });
@@ -1001,7 +1261,8 @@
     }
     const snapshot = (i) => build("s:" + i);
     const verdicts = () => JSON.parse(session.verdicts());
-    return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff, verdicts };
+    const touched = (bi, hi, id) => JSON.parse(session.touched(bi, hi, id));
+    return { DATA, crateName, base: snapshot(0), commits, tests, couplings, policy, snapshot, diff, verdicts, touched };
   }
 
   // src/global.ts

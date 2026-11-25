@@ -621,6 +621,19 @@ impl<'s> Graph<'s> {
         &self.rarc[self.rstart[n as usize] as usize..self.rstart[n as usize + 1] as usize]
     }
 
+    /// Every arc into `n`, followed or not: its source, its place in the source's edge list, the
+    /// edge. In arc order.
+    pub fn arcs_into(&self, n: Node) -> impl Iterator<Item = (Node, usize, &'s Edge)> + '_ {
+        self.incoming(n).iter().map(|&a| {
+            let u = self.from[a as usize];
+            (
+                u,
+                (a - self.start[u as usize]) as usize,
+                self.edges[a as usize],
+            )
+        })
+    }
+
     fn callers_of(&self, n: Node) -> impl Iterator<Item = Node> + '_ {
         self.incoming(n).iter().map(|&a| self.from[a as usize])
     }

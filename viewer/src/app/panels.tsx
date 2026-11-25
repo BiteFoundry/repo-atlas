@@ -48,13 +48,9 @@ export function Head(): JSX.Element {
 
 /** The commits between the comparison's base and head that added or changed `id`. */
 function touchedBy(id: string) {
-  const D = diff(), out = [];
+  const D = diff();
   if (!D) return [];
-  for (let k = D.bi + 1; k <= D.hi; k++) {
-    const c = ctx().COMMITS[k], fx = (c.delta || {}).functions || {};
-    if ((fx.added || []).concat(fx.modified || []).some(f => f.id === id)) out.push(c);
-  }
-  return out;
+  return ctx().atlas.touched(D.bi, D.hi, id).map(k => ctx().COMMITS[k]);
 }
 
 function DiffSection(p: { f: Fn }): JSX.Element {

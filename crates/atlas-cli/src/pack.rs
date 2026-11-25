@@ -6,6 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use flate2::{Compression, GzBuilder};
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::io::Write;
@@ -13,8 +14,9 @@ use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Encoding {
-    /// gzip + base64, decoded in the browser
-    Gzip,
+    /// the packed form (atlas_model::packed): the structure gzip + base64, the code bodies in
+    /// chunks, each gzip + base64 and unpacked only when a body in it is shown
+    Packed,
     /// plain JSON, for debugging
     Json,
 }
@@ -22,7 +24,7 @@ pub enum Encoding {
 impl Encoding {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Gzip => "gzip",
+            Self::Packed => "packed",
             Self::Json => "json",
         }
     }
@@ -74,16 +76,18 @@ impl Viewer {
 
 pub struct Packed {
     pub html: String,
+    /// the data as minified JSON
     pub raw_len: usize,
+    /// what went into the page before base64 (all of it for json)
     pub gzip_len: usize,
 }
 
 impl Packed {
-    /// `464 KB  (데이터 원본 62 KB, gzip 16 KB, 넣은 방식 gzip)`
+    /// `464 KB  (데이터 원본 62 KB, 넣은 크기 16 KB, 넣은 방식 packed)`
     pub fn summary(&self, encoding: Encoding) -> String {
         let kb = |n: usize| format!("{} KB", (n as f64 / 1024.0).round());
         format!(
-            "{}  (데이터 원본 {}, gzip {}, 넣은 방식 {})",
+            "{}  (데이터 원본 {}, 넣은 크기 {}, 넣은 방식 {})",
             kb(self.html.len()),
             kb(self.raw_len),
             kb(self.gzip_len),
@@ -174,15 +178,42 @@ pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result
     )?;
 
     let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;
-    let gz = gzip(minified.as_bytes());
-    let tag = match encoding {
-        Encoding::Gzip => format!(
-            r#"<script id="atlas-data" type="application/octet-stream" data-encoding="gzip+base64">{}</script>"#,
-            BASE64.encode(&gz)
-        ),
-        Encoding::Json => format!(
-            r#"<script id="atlas-data" type="application/json">{}</script>"#,
-            minified.replace('<', LT_ESCAPE)
+    let (tag, embedded) = match encoding {
+        Encoding::Packed => {
+            let atlas = atlas_model::Atlas::deserialize(data).context("데이터 읽기 실패")?;
+            let (structure, code) = atlas_model::packed::encode(&atlas);
+            let (_, lens) =
+                atlas_model::packed::decode(&structure).context("묶은 데이터 확인 실패")?;
+            let chunks: Vec<Vec<u8>> = atlas_model::packed::code_chunks(&lens, &code)
+                .context("묶은 데이터 확인 실패")?
+                .into_iter()
+                .map(gzip)
+                .collect();
+            let s = gzip(&structure);
+            let tag = format!(
+                "{}\n{}",
+                format_args!(
+                    r#"<script id="atlas-data" type="application/octet-stream" data-encoding="packed+gzip+base64">{}</script>"#,
+                    BASE64.encode(&s)
+                ),
+                format_args!(
+                    r#"<script id="atlas-code" type="application/octet-stream" data-encoding="chunks+gzip+base64">{}</script>"#,
+                    chunks
+                        .iter()
+                        .map(|c| BASE64.encode(c))
+                        .collect::<Vec<_>>()
+                        .join(".")
+                ),
+            );
+            let c: usize = chunks.iter().map(Vec::len).sum();
+            (tag, s.len() + c)
+        }
+        Encoding::Json => (
+            format!(
+                r#"<script id="atlas-data" type="application/json">{}</script>"#,
+                minified.replace('<', LT_ESCAPE)
+            ),
+            minified.len(),
         ),
     };
     swap(
@@ -215,6 +246,6 @@ pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result
     Ok(Packed {
         html,
         raw_len: minified.len(),
-        gzip_len: gz.len(),
+        gzip_len: embedded,
     })
 }

@@ -9,7 +9,7 @@
 | 데이터 만들기 | `repo-atlas build <cargo workspace 폴더>` (BUILD-GUIDE 2장) | `atlas-data.json` |
 | 검사 | `repo-atlas validate <파일>` | 오류가 있으면 종료 코드 1 |
 | 비교 | `repo-atlas diff <파일> [--base <sha>] [--head <sha>]` | 판정, 영향받는 커맨드, 다시 돌릴 테스트. `--format json`은 10장 형식 |
-| 패킹 | `repo-atlas pack <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 gzip 후 base64로 들어감 |
+| 패킹 | `repo-atlas pack <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 묶은 형식(9장)으로 들어감 |
 
 - 패킹은 검사를 먼저 돌리고, 오류가 하나라도 있으면 파일을 만들지 않음
 - `--encoding json`으로 패킹하면 데이터를 압축 없이 넣음. 디버깅용
@@ -149,8 +149,12 @@
 
 ## 9. 크기
 
-- 예시 데이터: 함수 58개, 커밋 5개. 원본 62KB, gzip 16KB
-- 1.2M줄 규모 추정은 BUILD-GUIDE 3장. 소스 코드가 대부분을 차지하므로, 규모가 커지면 `code`를 함수별로 따로 압축해 펼칠 때만 해제하는 형식(repo-atlas/2)으로 바꿀 계획
+- 예시 데이터: 함수 58개, 커밋 5개. 원본 62KB, 패킹해 넣은 크기 16KB
+- 1.2M줄 규모 추정은 BUILD-GUIDE 3장. 소스 코드가 대부분을 차지함
+- `pack`은 이 JSON을 그대로 넣지 않고 묶은 형식(`atlas_model::packed`)으로 넣음. 이 문서의 JSON 형식(repo-atlas/1)과 `validate`, `diff`는 그대로
+  - 구조: 문자열 표 하나와, base와 커밋마다의 함수, 엣지, 커맨드 목록을 문자열 번호의 열 배열로. 나머지(저장소, crate, 커밋 머리, 테스트, 결합, 정책, ui)는 JSON. gzip 후 base64
+  - 코드 본문: 함수 256개씩 묶어 묶음마다 gzip 후 base64. 화면은 그 묶음의 함수를 처음 보여 줄 때 풂
+  - 합성 데이터 함수 5.6만 개: 원본 88,870KB, 넣은 크기 7,596KB
 
 ## 10. 계산 순서 규칙
 

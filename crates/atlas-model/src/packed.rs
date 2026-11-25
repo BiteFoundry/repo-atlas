@@ -1,0 +1,641 @@
+//! The packed form of an atlas, what \`repo-atlas pack\` puts into the HTML instead of the JSON.
+//!
+//! Two parts:
+//!
+//! - the structure: a string table, the big record lists (functions, edges and commands of the
+//!   base and of every commit) as columns of string numbers, and everything else as JSON
+//! - the code bodies of those functions, one after another in record order, so that the page can
+//!   show the map before it unpacks them. The page cuts them into chunks of [`CODE_CHUNK`]
+//!   functions ([`code_chunks`]) and unpacks a chunk when a body in it is shown
+//!
+//! Record order: \`base.functions\`, then for each commit its \`delta.functions.added\` followed by
+//! its \`modified\`. [\`decode\`] gives the atlas with empty code bodies and each function's code
+//! length in that order; [\`decode_with_code\`] puts the bodies back.
+//!
+//! Numbers are unsigned LEB128. An optional string is 0 for none or its number + 1.
+
+use crate::fx::FxIndexMap;
+use crate::schema::{Atlas, Command, Confidence, Edge, EdgeKind, Function, Hub};
+
+const MAGIC: &[u8; 8] = b"RATLAS\x01\x00";
+const KINDS: [EdgeKind; 6] = [
+    EdgeKind::Call,
+    EdgeKind::Mw,
+    EdgeKind::Dyn,
+    EdgeKind::Chan,
+    EdgeKind::Spawn,
+    EdgeKind::Net,
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum PackError {
+    #[error("묶은 데이터가 아님 (머리글이 다름)")]
+    Magic,
+    #[error("묶은 데이터가 중간에 끊김")]
+    Truncated,
+    #[error("묶은 데이터가 잘못됨: {0}")]
+    Bad(&'static str),
+    #[error("묶은 데이터의 JSON 부분: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Load(#[from] crate::schema::LoadError),
+}
+
+/// Every function in record order.
+pub fn functions_in_order(atlas: &Atlas) -> impl Iterator<Item = &Function> {
+    atlas
+        .base
+        .functions
+        .iter()
+        .chain(atlas.commits().iter().flat_map(|c| {
+            let fx = c.delta.as_ref().and_then(|d| d.functions.as_ref());
+            fx.into_iter().flat_map(|fx| {
+                fx.added
+                    .iter()
+                    .flatten()
+                    .chain(fx.modified.iter().flatten())
+            })
+        }))
+}
+
+struct Writer<'a> {
+    out: Vec<u8>,
+    strings: FxIndexMap<&'a str, u32>,
+}
+
+impl<'a> Writer<'a> {
+    fn num(&mut self, mut v: u64) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                self.out.push(b);
+                return;
+            }
+            self.out.push(b | 0x80);
+        }
+    }
+    fn string(&mut self, s: &'a str) -> u64 {
+        let n = self.strings.len() as u32;
+        u64::from(*self.strings.entry(s).or_insert(n))
+    }
+    fn s(&mut self, s: &'a str) {
+        let i = self.string(s);
+        self.num(i);
+    }
+    fn opt(&mut self, s: Option<&'a str>) {
+        match s {
+            None => self.num(0),
+            Some(s) => {
+                let i = self.string(s);
+                self.num(i + 1);
+            }
+        }
+    }
+    fn functions(&mut self, list: &'a [Function]) {
+        self.num(list.len() as u64);
+        for f in list {
+            self.s(&f.id);
+        }
+        for f in list {
+            self.opt(f.symbol.as_deref());
+        }
+        for f in list {
+            self.s(&f.krate);
+        }
+        for f in list {
+            self.s(&f.name);
+        }
+        for f in list {
+            self.s(&f.file);
+        }
+        for f in list {
+            self.num(u64::from(f.line));
+        }
+        for f in list {
+            self.opt(f.summary.as_deref());
+        }
+        for f in list {
+            match &f.keywords {
+                None => self.num(0),
+                Some(k) => {
+                    self.num(k.len() as u64 + 1);
+                    for w in k {
+                        self.s(w);
+                    }
+                }
+            }
+        }
+        for f in list {
+            self.num(f.code.len() as u64);
+        }
+        for f in list {
+            self.s(&f.hash);
+        }
+        for f in list {
+            self.num(f.hub.as_ref().map_or(0, |h| h.callers + 1));
+        }
+        for f in list {
+            self.opt(f.note.as_deref());
+        }
+    }
+    fn edges(&mut self, list: &'a [Edge]) {
+        self.num(list.len() as u64);
+        for e in list {
+            self.s(&e.from);
+        }
+        for e in list {
+            self.s(&e.to);
+        }
+        for e in list {
+            let k = KINDS
+                .iter()
+                .position(|k| *k == e.kind)
+                .expect("every kind listed");
+            self.out.push(k as u8);
+        }
+        for e in list {
+            self.opt(e.cond.as_deref());
+        }
+        for e in list {
+            self.opt(e.via.as_deref());
+        }
+        for e in list {
+            self.out.push(u8::from(e.conf.is_some()));
+        }
+    }
+    fn commands(&mut self, list: &'a [Command]) {
+        self.num(list.len() as u64);
+        for c in list {
+            self.s(&c.id);
+            self.s(&c.group);
+            self.s(&c.verb);
+            self.s(&c.label);
+            self.s(&c.root);
+            self.opt(c.desc.as_deref());
+            self.opt(c.reg.as_deref());
+        }
+    }
+    /// An optional list: 0 for none, else 1 and the list.
+    fn maybe<T: 'a>(&mut self, list: Option<&'a Vec<T>>, each: fn(&mut Self, &'a [T])) {
+        match list {
+            None => self.out.push(0),
+            Some(l) => {
+                self.out.push(1);
+                each(self, l);
+            }
+        }
+    }
+}
+
+/// The structure and the code bodies.
+pub fn encode(atlas: &Atlas) -> (Vec<u8>, Vec<u8>) {
+    let mut w = Writer {
+        out: Vec::new(),
+        strings: FxIndexMap::default(),
+    };
+    w.functions(&atlas.base.functions);
+    w.edges(&atlas.base.edges);
+    w.commands(&atlas.base.commands);
+    for c in atlas.commits() {
+        let d = c.delta.as_ref();
+        let fx = d.and_then(|d| d.functions.as_ref());
+        w.maybe(fx.and_then(|f| f.added.as_ref()), Writer::functions);
+        w.maybe(fx.and_then(|f| f.modified.as_ref()), Writer::functions);
+        w.maybe(
+            d.and_then(|d| d.edges.as_ref())
+                .and_then(|e| e.added.as_ref()),
+            Writer::edges,
+        );
+        w.maybe(
+            d.and_then(|d| d.commands.as_ref())
+                .and_then(|c| c.added.as_ref()),
+            Writer::commands,
+        );
+    }
+    let columns = std::mem::take(&mut w.out);
+
+    // the rest as JSON: the atlas with those lists emptied (their presence is in the columns)
+    let mut rest = atlas.clone();
+    rest.base.functions.clear();
+    rest.base.edges.clear();
+    rest.base.commands.clear();
+    for c in rest.commits.iter_mut().flatten() {
+        if let Some(d) = &mut c.delta {
+            if let Some(fx) = &mut d.functions {
+                fx.added = None;
+                fx.modified = None;
+            }
+            if let Some(ex) = &mut d.edges {
+                ex.added = None;
+            }
+            if let Some(cx) = &mut d.commands {
+                cx.added = None;
+            }
+        }
+    }
+    let json = serde_json::to_vec(&rest).expect("an atlas serializes");
+
+    let mut out = MAGIC.to_vec();
+    let strings: Vec<&str> = w.strings.keys().copied().collect();
+    w.out = Vec::new();
+    w.num(strings.len() as u64);
+    for s in &strings {
+        w.num(s.len() as u64);
+        w.out.extend_from_slice(s.as_bytes());
+    }
+    w.num(json.len() as u64);
+    w.out.extend_from_slice(&json);
+    out.extend_from_slice(&w.out);
+    out.extend_from_slice(&columns);
+
+    let mut code = Vec::new();
+    for f in functions_in_order(atlas) {
+        code.extend_from_slice(f.code.as_bytes());
+    }
+    (out, code)
+}
+
+struct Reader<'b> {
+    bytes: &'b [u8],
+    at: usize,
+    strings: Vec<&'b str>,
+    code_lens: Vec<u32>,
+}
+
+impl<'b> Reader<'b> {
+    fn byte(&mut self) -> Result<u8, PackError> {
+        let b = *self.bytes.get(self.at).ok_or(PackError::Truncated)?;
+        self.at += 1;
+        Ok(b)
+    }
+    fn num(&mut self) -> Result<u64, PackError> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.byte()?;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err(PackError::Bad("number too long"))
+    }
+    fn len(&mut self) -> Result<usize, PackError> {
+        let n = usize::try_from(self.num()?).map_err(|_| PackError::Bad("length"))?;
+        // every item takes a byte at least
+        if n > self.bytes.len() - self.at.min(self.bytes.len()) + 1 {
+            return Err(PackError::Truncated);
+        }
+        Ok(n)
+    }
+    fn take(&mut self, n: usize) -> Result<&'b [u8], PackError> {
+        let end = self
+            .at
+            .checked_add(n)
+            .filter(|&e| e <= self.bytes.len())
+            .ok_or(PackError::Truncated)?;
+        let s = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(s)
+    }
+    fn s(&mut self) -> Result<String, PackError> {
+        let i = self.num()?;
+        self.strings
+            .get(usize::try_from(i).map_err(|_| PackError::Bad("string number"))?)
+            .map(|s| (*s).to_string())
+            .ok_or(PackError::Bad("string number"))
+    }
+    fn opt(&mut self) -> Result<Option<String>, PackError> {
+        match self.num()? {
+            0 => Ok(None),
+            i => self
+                .strings
+                .get(usize::try_from(i - 1).map_err(|_| PackError::Bad("string number"))?)
+                .map(|s| Some((*s).to_string()))
+                .ok_or(PackError::Bad("string number")),
+        }
+    }
+    fn column<T>(
+        &mut self,
+        n: usize,
+        mut f: impl FnMut(&mut Self) -> Result<T, PackError>,
+    ) -> Result<Vec<T>, PackError> {
+        (0..n).map(|_| f(self)).collect()
+    }
+    fn functions(&mut self) -> Result<Vec<Function>, PackError> {
+        let n = self.len()?;
+        let ids = self.column(n, Self::s)?;
+        let symbols = self.column(n, Self::opt)?;
+        let crates = self.column(n, Self::s)?;
+        let names = self.column(n, Self::s)?;
+        let files = self.column(n, Self::s)?;
+        let lines = self.column(n, |r| {
+            u32::try_from(r.num()?).map_err(|_| PackError::Bad("line"))
+        })?;
+        let summaries = self.column(n, Self::opt)?;
+        let keywords = self.column(n, |r| match r.num()? {
+            0 => Ok(None),
+            k => r
+                .column(
+                    usize::try_from(k - 1).map_err(|_| PackError::Bad("keywords"))?,
+                    Self::s,
+                )
+                .map(Some),
+        })?;
+        let lens = self.column(n, |r| {
+            u32::try_from(r.num()?).map_err(|_| PackError::Bad("code length"))
+        })?;
+        self.code_lens.extend(&lens);
+        let hashes = self.column(n, Self::s)?;
+        let hubs = self.column(n, |r| {
+            Ok(r.num()?.checked_sub(1).map(|callers| Hub { callers }))
+        })?;
+        let notes = self.column(n, Self::opt)?;
+        let mut out = Vec::with_capacity(n);
+        let mut cols = (
+            ids.into_iter(),
+            symbols.into_iter(),
+            crates.into_iter(),
+            names.into_iter(),
+            files.into_iter(),
+            lines.into_iter(),
+            summaries.into_iter(),
+            keywords.into_iter(),
+            hashes.into_iter(),
+            hubs.into_iter(),
+            notes.into_iter(),
+        );
+        for _ in 0..n {
+            let next = || PackError::Bad("column");
+            out.push(Function {
+                id: cols.0.next().ok_or_else(next)?,
+                symbol: cols.1.next().ok_or_else(next)?,
+                krate: cols.2.next().ok_or_else(next)?,
+                name: cols.3.next().ok_or_else(next)?,
+                file: cols.4.next().ok_or_else(next)?,
+                line: cols.5.next().ok_or_else(next)?,
+                summary: cols.6.next().ok_or_else(next)?,
+                keywords: cols.7.next().ok_or_else(next)?,
+                code: String::new(),
+                hash: cols.8.next().ok_or_else(next)?,
+                hub: cols.9.next().ok_or_else(next)?,
+                note: cols.10.next().ok_or_else(next)?,
+            });
+        }
+        Ok(out)
+    }
+    fn edges(&mut self) -> Result<Vec<Edge>, PackError> {
+        let n = self.len()?;
+        let from = self.column(n, Self::s)?;
+        let to = self.column(n, Self::s)?;
+        let kinds = self.column(n, |r| {
+            KINDS
+                .get(usize::from(r.byte()?))
+                .copied()
+                .ok_or(PackError::Bad("edge kind"))
+        })?;
+        let conds = self.column(n, Self::opt)?;
+        let vias = self.column(n, Self::opt)?;
+        let confs = self.column(n, |r| match r.byte()? {
+            0 => Ok(None),
+            1 => Ok(Some(Confidence::Inferred)),
+            _ => Err(PackError::Bad("confidence")),
+        })?;
+        Ok(from
+            .into_iter()
+            .zip(to)
+            .zip(kinds)
+            .zip(conds)
+            .zip(vias)
+            .zip(confs)
+            .map(|(((((from, to), kind), cond), via), conf)| Edge {
+                from,
+                to,
+                kind,
+                cond,
+                via,
+                conf,
+            })
+            .collect())
+    }
+    fn commands(&mut self) -> Result<Vec<Command>, PackError> {
+        let n = self.len()?;
+        self.column(n, |r| {
+            Ok(Command {
+                id: r.s()?,
+                group: r.s()?,
+                verb: r.s()?,
+                label: r.s()?,
+                root: r.s()?,
+                desc: r.opt()?,
+                reg: r.opt()?,
+            })
+        })
+    }
+    fn maybe<T>(
+        &mut self,
+        each: fn(&mut Self) -> Result<Vec<T>, PackError>,
+    ) -> Result<Option<Vec<T>>, PackError> {
+        match self.byte()? {
+            0 => Ok(None),
+            1 => each(self).map(Some),
+            _ => Err(PackError::Bad("list flag")),
+        }
+    }
+}
+
+/// The atlas from its structure part, with empty code bodies, and each function's code length in
+/// record order.
+pub fn decode(bytes: &[u8]) -> Result<(Atlas, Vec<u32>), PackError> {
+    if bytes.get(..MAGIC.len()) != Some(&MAGIC[..]) {
+        return Err(PackError::Magic);
+    }
+    let mut r = Reader {
+        bytes,
+        at: MAGIC.len(),
+        strings: Vec::new(),
+        code_lens: Vec::new(),
+    };
+    let n = r.len()?;
+    let mut strings = Vec::with_capacity(n);
+    for _ in 0..n {
+        let len = r.len()?;
+        let s =
+            std::str::from_utf8(r.take(len)?).map_err(|_| PackError::Bad("string not UTF-8"))?;
+        strings.push(s);
+    }
+    r.strings = strings;
+    let len = r.len()?;
+    let json = r.take(len)?;
+    let mut atlas =
+        Atlas::from_json(std::str::from_utf8(json).map_err(|_| PackError::Bad("JSON not UTF-8"))?)?;
+    atlas.base.functions = r.functions()?;
+    atlas.base.edges = r.edges()?;
+    atlas.base.commands = r.commands()?;
+    for c in atlas.commits.iter_mut().flatten() {
+        let added = r.maybe(Reader::functions)?;
+        let modified = r.maybe(Reader::functions)?;
+        let edges = r.maybe(Reader::edges)?;
+        let commands = r.maybe(Reader::commands)?;
+        if added.is_none() && modified.is_none() && edges.is_none() && commands.is_none() {
+            continue;
+        }
+        // the JSON part kept each list's parent wherever a list was there
+        let d = c
+            .delta
+            .as_mut()
+            .ok_or(PackError::Bad("list without a delta"))?;
+        if added.is_some() || modified.is_some() {
+            let fx = d
+                .functions
+                .as_mut()
+                .ok_or(PackError::Bad("functions without a delta"))?;
+            fx.added = added;
+            fx.modified = modified;
+        }
+        if edges.is_some() {
+            d.edges
+                .as_mut()
+                .ok_or(PackError::Bad("edges without a delta"))?
+                .added = edges;
+        }
+        if commands.is_some() {
+            d.commands
+                .as_mut()
+                .ok_or(PackError::Bad("commands without a delta"))?
+                .added = commands;
+        }
+    }
+    if r.at != bytes.len() {
+        return Err(PackError::Bad("bytes left over"));
+    }
+    Ok((atlas, r.code_lens))
+}
+
+/// The atlas from both parts.
+pub fn decode_with_code(bytes: &[u8], code: &[u8]) -> Result<Atlas, PackError> {
+    let (mut atlas, lens) = decode(bytes)?;
+    let spans = Code::spans(&lens, code.len())?;
+    let text = std::str::from_utf8(code).map_err(|_| PackError::Bad("code not UTF-8"))?;
+    let mut i = 0;
+    let mut fill = |list: &mut Vec<Function>| -> Result<(), PackError> {
+        for f in list {
+            let (a, b) = spans[i];
+            f.code = text
+                .get(a..b)
+                .ok_or(PackError::Bad("code span"))?
+                .to_string();
+            i += 1;
+        }
+        Ok(())
+    };
+    fill(&mut atlas.base.functions)?;
+    for c in atlas.commits.iter_mut().flatten() {
+        if let Some(fx) = c.delta.as_mut().and_then(|d| d.functions.as_mut()) {
+            if let Some(l) = &mut fx.added {
+                fill(l)?;
+            }
+            if let Some(l) = &mut fx.modified {
+                fill(l)?;
+            }
+        }
+    }
+    Ok(atlas)
+}
+
+/// Functions per code chunk: the page keeps each chunk compressed apart and unpacks one when a
+/// body in it is shown.
+pub const CODE_CHUNK: usize = 256;
+
+/// The code part cut into chunks of [`CODE_CHUNK`] functions in record order.
+pub fn code_chunks<'c>(lens: &[u32], code: &'c [u8]) -> Result<Vec<&'c [u8]>, PackError> {
+    let spans = Code::spans(lens, code.len())?;
+    Ok(spans
+        .chunks(CODE_CHUNK)
+        .map(|c| &code[c[0].0..c[c.len() - 1].1])
+        .collect())
+}
+
+/// The code bodies, read apart from the structure, one chunk at a time.
+pub struct Code {
+    /// each function's chunk and its span inside the chunk
+    spans: Vec<(usize, usize)>,
+    chunks: Vec<Option<String>>,
+}
+
+impl Code {
+    fn spans(lens: &[u32], total: usize) -> Result<Vec<(usize, usize)>, PackError> {
+        let mut at = 0usize;
+        let spans: Vec<(usize, usize)> = lens
+            .iter()
+            .map(|&l| {
+                let s = (at, at + l as usize);
+                at += l as usize;
+                s
+            })
+            .collect();
+        if at != total {
+            return Err(PackError::Bad("code length"));
+        }
+        Ok(spans)
+    }
+
+    /// No chunk in yet; `lens` are the code lengths [`decode`] gave.
+    pub fn new(lens: &[u32]) -> Self {
+        let mut spans = Vec::with_capacity(lens.len());
+        for chunk in lens.chunks(CODE_CHUNK) {
+            let mut at = 0usize;
+            for &l in chunk {
+                spans.push((at, at + l as usize));
+                at += l as usize;
+            }
+        }
+        Self {
+            spans,
+            chunks: vec![None; lens.len().div_ceil(CODE_CHUNK)],
+        }
+    }
+
+    /// The whole code part at once.
+    pub fn whole(lens: &[u32], code: &[u8]) -> Result<Self, PackError> {
+        let mut c = Self::new(lens);
+        for (k, chunk) in code_chunks(lens, code)?.into_iter().enumerate() {
+            c.add(k, chunk.to_vec())?;
+        }
+        Ok(c)
+    }
+
+    /// The chunk the function at `i` (record order) is in.
+    pub fn chunk_of(i: usize) -> usize {
+        i / CODE_CHUNK
+    }
+
+    pub fn has(&self, k: usize) -> bool {
+        self.chunks.get(k).is_some_and(Option::is_some)
+    }
+
+    /// Puts chunk `k` in, checked against the lengths.
+    pub fn add(&mut self, k: usize, bytes: Vec<u8>) -> Result<(), PackError> {
+        let first = k * CODE_CHUNK;
+        let spans = self
+            .spans
+            .get(first..(first + CODE_CHUNK).min(self.spans.len()))
+            .filter(|s| !s.is_empty())
+            .ok_or(PackError::Bad("code chunk number"))?;
+        if spans[spans.len() - 1].1 != bytes.len() {
+            return Err(PackError::Bad("code chunk length"));
+        }
+        let text = String::from_utf8(bytes).map_err(|_| PackError::Bad("code not UTF-8"))?;
+        if spans.iter().any(|&(a, b)| text.get(a..b).is_none()) {
+            return Err(PackError::Bad("code span"));
+        }
+        self.chunks[k] = Some(text);
+        Ok(())
+    }
+
+    /// The code of the function at `i` in record order, once its chunk is in.
+    pub fn get(&self, i: usize) -> Option<&str> {
+        let (a, b) = *self.spans.get(i)?;
+        self.chunks.get(Self::chunk_of(i))?.as_deref()?.get(a..b)
+    }
+}

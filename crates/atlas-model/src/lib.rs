@@ -5,6 +5,7 @@
 //! - [`schema`]: typed records, read after validation passes
 //! - [`history`]: replays commit deltas onto the base snapshot
 //! - [`fx`]: the fast hash the id maps use
+//! - [`packed`]: the binary form `repo-atlas pack` puts into the page
 //!
 //! scripts/lib/hash.mjs is the JS body hash (for making check cases); fixtures/hash pins both to the
 //! same results.
@@ -14,6 +15,7 @@ pub mod fx;
 pub mod hash;
 pub mod history;
 mod js;
+pub mod packed;
 pub mod schema;
 pub mod validate;
 

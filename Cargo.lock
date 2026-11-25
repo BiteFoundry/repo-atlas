@@ -145,6 +145,7 @@ dependencies = [
  "atlas-engine",
  "atlas-layout",
  "atlas-model",
+ "flate2",
  "serde",
  "serde_json",
  "wasm-bindgen",

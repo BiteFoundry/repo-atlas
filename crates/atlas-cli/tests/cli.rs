@@ -35,21 +35,40 @@ fn example() -> Value {
         .unwrap()
 }
 
-/// The JSON inside the packed page's atlas-data tag.
+/// The bytes inside a gzip + base64 tag of the page.
+fn gunzip_tag(html: &str, open: &str) -> Option<Vec<u8>> {
+    let rest = &html[html.find(open)? + open.len()..];
+    let gz = base64::engine::general_purpose::STANDARD
+        .decode(&rest[..rest.find("</script>").unwrap()])
+        .unwrap();
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(&gz[..])
+        .read_to_end(&mut out)
+        .unwrap();
+    Some(out)
+}
+
+/// The data inside the packed page: the packed atlas-data and atlas-code tags, or the JSON tag.
 fn embedded_data(html: &str) -> Value {
-    let gz_open =
-        r#"<script id="atlas-data" type="application/octet-stream" data-encoding="gzip+base64">"#;
-    if let Some(at) = html.find(gz_open) {
-        let rest = &html[at + gz_open.len()..];
-        let b64 = &rest[..rest.find("</script>").unwrap()];
-        let gz = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .unwrap();
-        let mut json = String::new();
-        flate2::read::GzDecoder::new(&gz[..])
-            .read_to_string(&mut json)
-            .unwrap();
-        return serde_json::from_str(&json).unwrap();
+    let packed = r#"<script id="atlas-data" type="application/octet-stream" data-encoding="packed+gzip+base64">"#;
+    if let Some(structure) = gunzip_tag(html, packed) {
+        let open = r#"<script id="atlas-code" type="application/octet-stream" data-encoding="chunks+gzip+base64">"#;
+        let rest = &html[html.find(open).expect("atlas-code tag") + open.len()..];
+        let code: Vec<u8> = rest[..rest.find("</script>").unwrap()]
+            .split('.')
+            .flat_map(|b64| {
+                let gz = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .unwrap();
+                let mut out = Vec::new();
+                flate2::read::GzDecoder::new(&gz[..])
+                    .read_to_end(&mut out)
+                    .unwrap();
+                out
+            })
+            .collect();
+        let atlas = atlas_model::packed::decode_with_code(&structure, &code).unwrap();
+        return serde_json::to_value(atlas).unwrap();
     }
     let open = r#"<script id="atlas-data" type="application/json">"#;
     let rest = &html[html.find(open).unwrap() + open.len()..];
@@ -236,7 +255,7 @@ fn pack(out: &Path, extra: &[&str]) -> Output {
 #[test]
 fn pack_embeds_the_same_data_offline() {
     for (name, extra) in [
-        ("gzip.html", &[][..]),
+        ("packed.html", &[][..]),
         ("json.html", &["--encoding", "json"][..]),
     ] {
         let p = tmp(name);

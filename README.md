@@ -34,7 +34,7 @@ cargo build --release
 
 ## 뷰어의 계산 엔진
 
-뷰어는 `crates/atlas-engine`을 WebAssembly로 컴파일해 쓴다(`crates/atlas-wasm`). `viewer/src/engine.ts`가 그 결과를 화면이 쓰는 객체로 바꾼다. 줄 단위 코드 비교(`lineDiff`)만 TypeScript에 남아 있다.
+뷰어는 `crates/atlas-engine`을 WebAssembly로 컴파일해 쓴다(`crates/atlas-wasm`). 데이터는 엔진이 들고, `viewer/src/engine.ts`는 화면이 묻는 함수, 엣지, 커맨드를 하나씩 받아 화면이 쓰는 객체로 바꾼다. 줄 단위 코드 비교(`lineDiff`)만 TypeScript에 남아 있다.
 
 화면 코드는 `viewer/src/app/`(TypeScript strict, Solid). 상태는 `store.ts`의 signal이고, 패널(커맨드 목록, 커맨드 머리글, 함수 상세, 영향 범위, 히스토리, 검색 결과)은 Solid 컴포넌트(`panels.tsx`)로 그린다. 호출 트리(`tree.ts`)와 그래프 지도(`graph.ts`)는 길거나 SVG라서 직접 그리고, `actions.ts`가 다시 그린다. 묶기는 `viewer/build.mjs`(esbuild, esbuild-plugin-solid)
 
@@ -45,6 +45,7 @@ cargo build --release
 - 엔진이나 `viewer/src/`를 고쳤으면 이 스크립트를 돌리고 `viewer/dist/`를 함께 커밋한다. 그래야 `cargo build`에 Node와 wasm 도구가 필요 없다
 - 같은 소스면 같은 바이트가 나온다(경로는 `--remap-path-prefix`로 지움). `check.sh`가 다시 만들어 보고 다르면 실패한다
 - `pack`은 wasm을 gzip+base64로 넣고, 뷰어는 시작할 때 풀어서 연다
+- 데이터는 묶은 형식(`atlas_model::packed`)으로 넣는다. 구조(문자열 표, 열 배열, 나머지는 JSON)가 gzip+base64 하나, 코드 본문은 함수 256개씩 따로 압축한 묶음들. 엔진이 구조를 바로 읽고, 본문 묶음은 그 안의 함수를 처음 보여 줄 때 푼다
 
 ## 확인 (`scripts/check.sh`)
 
