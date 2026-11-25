@@ -429,6 +429,7 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>
+<script src="engine.js"></script>
 <script id="atlas-data" type="application/json">__ATLAS_DATA__</script>
 <script>
 // Repo Atlas viewer. The page holds no repository data of its own: scripts/pack.mjs puts it into the
@@ -464,177 +465,37 @@ function showLoadError(err) {
 loadAtlasData().then(startApp).catch(showLoadError);
 
 function startApp(DATA) {
-// ---------- data: read from atlas-data (schema repo-atlas/1) and mapped to the viewer's short field names ----------
-const CR = Object.fromEntries(DATA.crates.map(c => [c.id, c.name]));
+// ---------- engine (viewer/engine.js) bound to the snapshot the viewer is showing ----------
+const ENG = AtlasEngine, ATLAS = ENG.load(DATA);
+const CR = ATLAS.crateName;
 const CRI = Object.fromEntries(DATA.crates.map((c, i) => [c.id, (i % 7) + 1]));
-const toF = f => ({ id: f.id, symbol: f.symbol, cr: f.crate, name: f.name, file: f.file, line: f.line, sum: f.summary || '', kw: f.keywords || [], code: f.code || '', hash: f.hash || '',
-  hub: f.hub ? '저장소 전체에서 ' + f.hub.callers + '곳이 호출' : '', note: f.note || '' });
-const toE = e => ({ to: e.to, k: e.kind, cond: e.cond || '', via: e.via || '', conf: e.conf || '' });
-const toC = c => ({ id: c.id, g: c.group, verb: c.verb, label: c.label, root: c.root, desc: c.desc || '', reg: c.reg || '' });
-let F = {}, E = {};
-for (const f of DATA.base.functions) F[f.id] = toF(f);
-for (const e of DATA.base.edges) (E[e.from] = E[e.from] || []).push(toE(e));
-let CMDS = DATA.base.commands.map(toC);
-let CMD = Object.fromEntries(CMDS.map(c => [c.id, c]));
-
-// ---------- history on main: base snapshot + merged commits (example data) ----------
 const DLABEL = { add: '추가', mod: '수정', del: '삭제' };
-const cloneSnap = s => ({
-  F: Object.fromEntries(Object.entries(s.F).map(([k, v]) => [k, Object.assign({}, v)])),
-  E: Object.fromEntries(Object.entries(s.E).map(([k, es]) => [k, es.map(e => Object.assign({}, e))])),
-  CMDS: s.CMDS.map(c => Object.assign({}, c)),
-});
-const BASE = cloneSnap({ F, E, CMDS });
-const COUPLINGS = (DATA.couplings || []).map(g => ({ id: g.id, label: g.label, fns: g.functions, note: g.note || '' }));
-const COMMITS = [Object.assign({}, DATA.base.commit, { when: DATA.base.commit.mergedAt || '', base: true })]
-  .concat((DATA.commits || []).map(c => Object.assign({}, c, { when: c.mergedAt || '' })));
-const SHA_IDX = Object.fromEntries(COMMITS.map((c, i) => [c.sha, i]));
-const TESTS = (DATA.tests || []).map(t => ({ name: t.name, cr: t.crate, kind: t.kind || '', entry: t.entry || [], since: t.since ? SHA_IDX[t.since] : 0 }));
-const POLICY = DATA.policy || {};
-const FULL_RUN = (POLICY.fullRunPaths || []).map(s => new RegExp(s));
-function applyChange(s, c) {
-  const d = c.delta || {}, fx = d.functions || {}, ex = d.edges || {}, cx = d.commands || {};
-  for (const f of (fx.added || []).concat(fx.modified || [])) s.F[f.id] = toF(f);
-  for (const id of fx.removed || []) { delete s.F[id]; delete s.E[id]; for (const k of Object.keys(s.E)) s.E[k] = s.E[k].filter(e => e.to !== id); }
-  for (const e of ex.removed || []) s.E[e.from] = (s.E[e.from] || []).filter(x => x.to !== e.to);
-  for (const e of ex.added || []) (s.E[e.from] = s.E[e.from] || []).push(toE(e));
-  for (const id of cx.removed || []) s.CMDS = s.CMDS.filter(x => x.id !== id);
-  for (const cm of cx.added || []) s.CMDS.push(toC(cm));
+const COMMITS = ATLAS.commits, TESTS = ATLAS.tests, COUPLINGS = ATLAS.couplings, POLICY = ATLAS.policy, INDIRECT = ENG.INDIRECT;
+let SNAP = ATLAS.base, F = SNAP.F, E = SNAP.E, CMDS = SNAP.CMDS, CMD = SNAP.CMD;
+const computeDiff = (bi, hi) => ATLAS.diff(bi, hi), snapAt = i => ATLAS.snapshot(i);
+const bfs = ENG.bfs, lineDiff = ENG.lineDiff, fnOps = ENG.fnOps;
+function shortest(cmdId) { return ENG.shortest(SNAP, cmdId); }
+function reachAll(root) { return ENG.reachAll(SNAP, root); }
+function pathTo(cmdId, id) { return ENG.pathTo(SNAP, cmdId, id); }
+function kinship(id) { return ENG.kinship(SNAP, id); }
+function callersOf(id) { return ENG.callersOf(SNAP, id); }
+function nearestCmd(id) { return ENG.nearestCmd(SNAP, id); }
+function search(q) { return ENG.search(SNAP, q); }
+// sentences for the structured results the engine returns
+const RULE_LABEL = { deps: '의존성 또는 빌드 파일 변경', coupling: '데이터로 결합된 코드 변경', hub: '공통 유틸 변경', dyn: 'dyn 구현체를 거치는 경로' };
+const groupOf = id => COUPLINGS.find(g => g.id === id);
+function ruleDetail(r) {
+  const ev = r.evidence;
+  if (r.id === 'deps') return r.hit ? ev.paths.join(', ') + ' 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.' : (POLICY.fullRunLabel || '전체 실행 대상 파일') + ' 변경 없음';
+  if (r.id === 'coupling') return r.hit ? ev.groups.map(id => groupOf(id).label + ': ' + groupOf(id).note).join(' ') + ' 결합된 쪽에 닿는 테스트를 함께 고른다.'
+    : (COUPLINGS.length ? '등록된 데이터 결합(' + COUPLINGS.map(g => g.label).join(', ') + ')에 닿는 변경 없음' : '등록된 데이터 결합 없음');
+  if (r.id === 'hub') return r.hit ? ev.fns.map(id => F[id].name).join(', ') + ' 변경. 호출 지점이 많아 ' + ev.crates.join(', ') + '에 의존하는 crate 전체 테스트로 넓힌다.' : '공통 유틸로 표시된 함수 변경 없음';
+  return r.hit ? '구현체 전부를 영향 범위에 넣었다.' : '영향 경로에 dyn 호출 없음';
 }
-function snapAt(i) { const s = cloneSnap(BASE); for (let k = 1; k <= i; k++) applyChange(s, COMMITS[k]); return s; }
-function bfs(Em, root) {
-  const best = new Map([[root, { d:1, ind:0, prev:null, e:null }]]), q = [root];
-  while (q.length) {
-    const u = q.shift(), bu = best.get(u);
-    for (const e of Em[u] || []) {
-      if (e.d === 'del') continue;
-      const nd = bu.d + 1, ni = bu.ind + (INDIRECT.has(e.k) ? 1 : 0), bv = best.get(e.to);
-      if (!bv || nd < bv.d || (nd === bv.d && ni < bv.ind)) { best.set(e.to, { d:nd, ind:ni, prev:u, e }); q.push(e.to); }
-    }
-  }
-  return best;
-}
-function chainOf(sp, id) { const ids = [], edges = []; let c = id; while (c) { const b = sp.get(c); ids.unshift(c); if (b.e) edges.unshift(b.e); c = b.prev; } return { ids, edges }; }
-function lineDiff(a, b) {
-  const A = a.split('\n'), B = b.split('\n'), n = A.length, m = B.length;
-  const L = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
-  const out = []; let i = 0, j = 0;
-  while (i < n && j < m) {
-    if (A[i] === B[j]) { out.push([' ', A[i], i, j]); i++; j++; }
-    else if (L[i + 1][j] >= L[i][j + 1]) { out.push(['-', A[i], i, null]); i++; }
-    else { out.push(['+', B[j], null, j]); j++; }
-  }
-  while (i < n) { out.push(['-', A[i], i, null]); i++; }
-  while (j < m) { out.push(['+', B[j], null, j]); j++; }
-  return out;
-}
-function fnOps(f) { return f.d === 'mod' ? lineDiff(f.prevCode, f.code) : f.code.split('\n').map((l, i) => [f.d === 'add' ? '+' : '-', l, i, i]); }
-function computeDiff(bi, hi) {
-  const B = snapAt(bi), H = snapAt(hi), st = {};
-  for (const id of Object.keys(H.F)) { if (!B.F[id]) st[id] = 'add'; else if ((B.F[id].hash || B.F[id].code) !== (H.F[id].hash || H.F[id].code)) st[id] = 'mod'; }
-  for (const id of Object.keys(B.F)) if (!H.F[id]) st[id] = 'del';
-  const U = cloneSnap(H);
-  for (const id of Object.keys(st)) if (st[id] === 'del') U.F[id] = Object.assign({}, B.F[id]);
-  for (const id of Object.keys(U.F)) { U.F[id].d = st[id] || ''; if (st[id] === 'mod') U.F[id].prevCode = B.F[id].code; }
-  const key = (a, e) => a + '>' + e.to, bE = new Set(), hE = new Set();
-  for (const [a, es] of Object.entries(B.E)) for (const e of es) bE.add(key(a, e));
-  for (const [a, es] of Object.entries(H.E)) for (const e of es) hE.add(key(a, e));
-  let eAdd = 0, eDel = 0;
-  for (const [a, es] of Object.entries(U.E)) for (const e of es) if (!bE.has(key(a, e))) { e.d = 'add'; eAdd++; }
-  for (const [a, es] of Object.entries(B.E)) for (const e of es) if (!hE.has(key(a, e))) { (U.E[a] = U.E[a] || []).push(Object.assign({}, e, { d: 'del' })); eDel++; }
-  const bc = new Set(B.CMDS.map(c => c.id)), cmdNew = H.CMDS.filter(c => !bc.has(c.id)).map(c => c.id);
-  for (const c of U.CMDS) c.d = cmdNew.includes(c.id) ? 'add' : '';
-  const files = [];
-  for (let k = bi + 1; k <= hi; k++) for (const f of COMMITS[k].files || []) files.push({ path: f.path, add: f.add, del: f.del, sha: COMMITS[k].sha });
-  const changed = Object.keys(st).filter(id => st[id] !== 'del'), removed = Object.keys(st).filter(id => st[id] === 'del');
-  const groups = COUPLINGS.filter(g => g.fns.some(id => st[id]));
-  const impact = [];
-  for (const c of H.CMDS) {
-    const sp = bfs(H.E, c.root); let best = null;
-    const consider = (spx, id, kind) => { const b = spx.get(id); if (b && (!best || b.d < best.d || (b.d === best.d && b.ind < best.ind))) best = Object.assign({ d: b.d, ind: b.ind, via: id, kind: kind || (b.ind ? 'ind' : 'dir') }, chainOf(spx, id)); };
-    for (const id of changed) consider(sp, id);
-    if (removed.length && bc.has(c.id)) { const spb = bfs(B.E, c.root); for (const id of removed) consider(spb, id); }
-    if (cmdNew.includes(c.id)) best = { d: 1, ind: 0, via: c.root, kind: 'new', ids: [c.root], edges: [] };
-    if (!best) for (const g of groups) { const hit = g.fns.find(id => sp.has(id)); if (hit) { consider(sp, hit, 'data'); best.group = g; break; } }
-    if (best) impact.push(Object.assign({ c }, best));
-  }
-  const ORDER = { new: 0, dir: 1, ind: 2, data: 3 };
-  impact.sort((a, b) => ORDER[a.kind] - ORDER[b.kind] || a.d - b.d);
-  const tests = [], skipped = [];
-  for (const t of TESTS) {
-    if ((t.since || 0) > hi) continue;
-    let reason = null;
-    if ((t.since || 0) > bi) reason = { kind: 'new', text: '이 비교에서 추가된 테스트' };
-    else {
-      let best = null;
-      for (const en of t.entry) { if (!H.F[en]) continue; const sp = bfs(H.E, en);
-        for (const id of changed) { const b = sp.get(id); if (b && (!best || b.d < best.d)) best = { id, d: b.d }; } }
-      if (best) reason = { kind: 'call', text: '→ ' + U.F[best.id].name + (best.d === 1 ? ' (직접 호출)' : ' (' + best.d + '단계)') };
-      else for (const g of groups) {
-        for (const en of t.entry) { if (!H.F[en]) continue; const sp = bfs(H.E, en); const hit = g.fns.find(id => sp.has(id) && !st[id]);
-          if (hit) { reason = { kind: 'data', text: '데이터 결합: ' + g.label + ' (' + U.F[hit].name + ')' }; break; } }
-        if (reason) break;
-      }
-    }
-    (reason ? tests : skipped).push(Object.assign({}, t, { reason }));
-  }
-  const rules = [];
-  const deps = files.filter(f => FULL_RUN.some(r => r.test(f.path)));
-  rules.push({ label: '의존성 또는 빌드 파일 변경', hit: deps.length > 0, level: 'full',
-    detail: deps.length ? deps.map(f => f.path).join(', ') + ' 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.' : (POLICY.fullRunLabel || '전체 실행 대상 파일') + ' 변경 없음' });
-  rules.push({ label: '데이터로 결합된 코드 변경', hit: groups.length > 0, level: 'widen',
-    detail: groups.length ? groups.map(g => g.label + ': ' + g.note).join(' ') + ' 결합된 쪽에 닿는 테스트를 함께 고른다.' : (COUPLINGS.length ? '등록된 데이터 결합(' + COUPLINGS.map(g => g.label).join(', ') + ')에 닿는 변경 없음' : '등록된 데이터 결합 없음') });
-  const hubs = Object.keys(st).filter(id => U.F[id].hub), hubCrates = [...new Set(hubs.map(id => CR[U.F[id].cr]))];
-  rules.push({ label: '공통 유틸 변경', hit: hubs.length > 0, level: 'widen',
-    detail: hubs.length ? hubs.map(id => U.F[id].name).join(', ') + ' 변경. 호출 지점이 많아 ' + hubCrates.join(', ') + '에 의존하는 crate 전체 테스트로 넓힌다.' : '공통 유틸로 표시된 함수 변경 없음' });
-  const dyn = impact.some(x => x.edges.some(e => e.k === 'dyn'));
-  rules.push({ label: 'dyn 구현체를 거치는 경로', hit: dyn, level: 'info',
-    detail: dyn ? '구현체 전부를 영향 범위에 넣었다.' : '영향 경로에 dyn 호출 없음' });
-  const verdict = rules.some(r => r.hit && r.level === 'full') ? 'full' : rules.some(r => r.hit && r.level === 'widen') ? 'widen' : 'select';
-  const n = { add: 0, mod: 0, del: 0 }; for (const v of Object.values(st)) n[v]++;
-  return { bi, hi, U, st, n, eAdd, eDel, cmdNew, files, impact, tests, skipped, rules, verdict, hubCrates };
-}
-
-
-const INDIRECT = new Set(['chan', 'spawn', 'net']);
-const SP = {};
-function shortest(cmdId) {
-  if (SP[cmdId]) return SP[cmdId];
-  return (SP[cmdId] = bfs(E, CMD[cmdId].root));
-}
-function reachAll(root) { const seen = new Set([root]), q = [root]; while (q.length) { const u = q.pop(); for (const e of E[u] || []) if (!seen.has(e.to)) { seen.add(e.to); q.push(e.to); } } return seen; }
-function pathTo(cmdId, id) {
-  const s = shortest(cmdId); if (!s.has(id)) return null;
-  const out = []; let cur = id;
-  while (cur) { const b = s.get(cur); out.unshift({ id: cur, e: b.e }); cur = b.prev; }
-  return out;
-}
-function kinship(id) {
-  return CMDS.map(c => { const b = shortest(c.id).get(id); if (!b) return null;
-    const via = [...new Set(pathTo(c.id, id).filter(p => p.e && INDIRECT.has(p.e.k)).map(p => p.e.via.replace(' ⇢', '')))];
-    return { c, d: b.d, ind: b.ind, via };
-  }).filter(Boolean).sort((a, b) => a.d - b.d || a.ind - b.ind);
-}
-function callersOf(id) { const r = []; for (const [f, es] of Object.entries(E)) for (const e of es) if (e.to === id) r.push({ id: f, e }); return r; }
-function nearestCmd(id) { const k = kinship(id); return k.length ? k[0] : null; }
-
-const SUFFIX = ['에서는','에서','으로','하면','되는','하는','어디야','어디서','까지','부터','은','는','이','가','을','를','에','의','도','로','야'];
-function tokens(q) {
-  return q.toLowerCase().split(/[^0-9a-z가-힣_]+/).filter(Boolean)
-    .map(t => { for (const s of SUFFIX) if (t.length > s.length + 1 && t.endsWith(s)) return t.slice(0, -s.length); return t; })
-    .filter(t => t.length >= 2);
-}
-function search(q) {
-  const ql = q.toLowerCase(), tk = tokens(q), res = [];
-  for (const f of Object.values(F)) {
-    const hay = (f.name + ' ' + f.sum + ' ' + f.kw.join(' ')).toLowerCase();
-    let s = 0;
-    for (const k of f.kw) if (ql.includes(k.toLowerCase())) s += 3;
-    for (const t of tk) if (hay.includes(t)) s += 1;
-    if (s > 0) res.push({ f, s });
-  }
-  return res.sort((a, b) => b.s - a.s).slice(0, 6);
+function reasonText(r) {
+  if (r.kind === 'new') return '이 비교에서 추가된 테스트';
+  if (r.kind === 'call') return '→ ' + F[r.fn].name + (r.d === 1 ? ' (직접 호출)' : ' (' + r.d + '단계)');
+  return '데이터 결합: ' + groupOf(r.group).label + ' (' + F[r.fn].name + ')';
 }
 
 // ---------- rendering helpers
@@ -1037,8 +898,7 @@ function diffSection(f) {
 }
 function loadSnapshot() {
   const snap = DIFF_ON ? (D = computeDiff(HB, HH)).U : (D = null, snapAt(HH));
-  F = snap.F; E = snap.E; CMDS = snap.CMDS; CMD = Object.fromEntries(CMDS.map(c => [c.id, c]));
-  for (const k of Object.keys(SP)) delete SP[k];
+  SNAP = snap; F = snap.F; E = snap.E; CMDS = snap.CMDS; CMD = snap.CMD;
   for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k];
   GL = null; // the drawn layout belongs to the previous snapshot and may name commands that no longer exist
   if (!CMD[cur]) cur = CMDS[0].id;
@@ -1083,7 +943,7 @@ function renderImpact() {
   const vd = VERDICT[D.verdict], hit = D.rules.filter(r => r.hit && r.level !== 'info');
   let h = '<div class="ihead"><span class="label">' + (one ? '커밋 1개' : '커밋 ' + (D.hi - D.bi) + '개') + '</span><h2>' + esc(one ? hc.title : bc.sha + ' 이후 ' + (D.hi - D.bi) + '개 커밋') + '</h2>' +
     '<span class="range">' + bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + ' 머지 · 파일 ' + D.files.length + '개</span></div>';
-  h += '<div class="verdict v-' + D.verdict + '"><span class="label">PR 단계 테스트 판정</span><h3>' + vd[0] + '</h3><p>' + esc(vd[1] + '. ' + (hit.length ? '걸린 규칙: ' + hit.map(r => r.label).join(', ') + '.' : '걸린 규칙이 없습니다.')) + '</p>' +
+  h += '<div class="verdict v-' + D.verdict + '"><span class="label">PR 단계 테스트 판정</span><h3>' + vd[0] + '</h3><p>' + esc(vd[1] + '. ' + (hit.length ? '걸린 규칙: ' + hit.map(r => RULE_LABEL[r.id]).join(', ') + '.' : '걸린 규칙이 없습니다.')) + '</p>' +
     '<div class="vstats"><span>바뀐 함수 <b>' + fnN + '</b>개 (추가 ' + D.n.add + ', 수정 ' + D.n.mod + ', 삭제 ' + D.n.del + ')</span><span>호출 관계 <b>+' + D.eAdd + ' −' + D.eDel + '</b></span><span>영향받는 커맨드 <b>' + D.impact.length + '</b> / ' + CMDS.length + '</span><span>실행할 테스트 <b>' + (D.verdict === 'full' ? total : D.tests.length) + '</b> / ' + total + (D.verdict === 'widen' && D.hubCrates.length ? ' + crate 범위' : '') + '</span></div></div>';
   h += '<section class="isec"><span class="label">영향받는 외부 커맨드 ' + D.impact.length + '</span>';
   if (!D.impact.length) h += '<p class="iempty">바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.' + (D.verdict === 'full' ? ' 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.' : '') + '</p>';
@@ -1097,12 +957,12 @@ function renderImpact() {
   h += '</section>';
   h += '<section class="isec"><span class="label">다시 돌릴 테스트 ' + (D.verdict === 'full' ? '(전체 실행. 아래는 그래프로 고른 결과로, 참고용)' : D.tests.length + '개') + '</span>';
   h += D.tests.length ? '<div class="twrap"><table class="ttable"><thead><tr><th>테스트</th><th>종류</th><th>고른 이유</th></tr></thead><tbody>' +
-    D.tests.map(t => '<tr><td class="n">' + esc(t.name) + '</td><td class="k">' + esc(t.kind) + '</td><td class="r' + (t.reason.kind === 'data' ? ' data' : '') + '">' + esc(t.reason.text) + '</td></tr>').join('') + '</tbody></table></div>'
+    D.tests.map(t => '<tr><td class="n">' + esc(t.name) + '</td><td class="k">' + esc(t.kind) + '</td><td class="r' + (t.reason.kind === 'data' ? ' data' : '') + '">' + esc(reasonText(t.reason)) + '</td></tr>').join('') + '</tbody></table></div>'
     : '<p class="iempty">바뀐 함수에 닿는 테스트가 없습니다.</p>';
   if (D.verdict === 'full') h += '<p class="ifoot">PR 단계에서는 테스트 ' + total + '개를 모두 돌립니다.</p>';
   else if (D.skipped.length) h += '<details class="unreach"><summary>이번에 건너뛰는 테스트 ' + D.skipped.length + '개</summary><p class="mono">' + D.skipped.map(t => esc(t.name)).join(', ') + '</p></details>';
   h += '<div class="cmdline"><pre id="ncmd">' + esc(nextestCmd()) + '</pre><button id="ncopy">복사</button></div></section>';
-  h += '<section class="isec"><span class="label">판정 규칙</span><ul class="rules">' + D.rules.map(r => '<li class="' + (r.hit ? 'hit ' + r.level : '') + '"><span class="st">' + (r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음') + '</span><b>' + esc(r.label) + '</b><span class="dt">' + esc(r.detail) + '</span></li>').join('') + '</ul></section>';
+  h += '<section class="isec"><span class="label">판정 규칙</span><ul class="rules">' + D.rules.map(r => '<li class="' + (r.hit ? 'hit ' + r.level : '') + '"><span class="st">' + (r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음') + '</span><b>' + esc(RULE_LABEL[r.id]) + '</b><span class="dt">' + esc(ruleDetail(r)) + '</span></li>').join('') + '</ul></section>';
   const ch = Object.keys(D.st);
   h += '<section class="isec"><span class="label">바뀐 파일과 함수</span><div class="flist">' + D.files.map(f => '<span class="f"><span class="p">' + esc(f.path) + '</span><span class="pa">+' + f.add + '</span><span class="pd">−' + f.del + '</span>' + (one ? '' : '<span class="mono hnote">' + f.sha + '</span>') + '</span>').join('') + '</div>' +
     (ch.length ? '<div class="fnchips">' + ch.map(id => '<button data-inspect="' + id + '"><span class="dchip d-' + D.st[id] + '">' + DLABEL[D.st[id]] + '</span>' + esc(F[id].name) + '</button>').join('') + '</div>' : '<p class="iempty">바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.</p>') + '</section>';

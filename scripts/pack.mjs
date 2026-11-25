@@ -35,6 +35,8 @@ swap('<style>\n', '<style>\n' + fonts + '\n', 'style');
 swap('<script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>',
   '<script>/* dagre 0.8.5 · MIT License · github.com/dagrejs/dagre */\n' + read('vendor/dagre-0.8.5.min.js').toString('utf8') + '\n</script>', 'dagre');
 
+swap('<script src="engine.js"></script>', '<script>/* viewer/engine.js */\n' + readFileSync(join(dirname(templatePath), 'engine.js'), 'utf8') + '\n</script>', 'engine.js');
+
 const minified = JSON.stringify(data);
 const gz = gzipSync(Buffer.from(minified), { level: 9 });
 const dataTag = encoding === 'gzip'
@@ -44,6 +46,8 @@ swap('<script id="atlas-data" type="application/json">__ATLAS_DATA__</script>', 
 
 const external = src.match(/<(?:script|link|img)[^>]+(?:src|href)="https?:[^"]+"/g);
 if (external) throw new Error('external resource left in the page: ' + external.join(', '));
+const leftover = src.match(/<script[^>]+src="[^"]+"/g);
+if (leftover) throw new Error('script file not inlined: ' + leftover.join(', '));
 
 const html = '<!doctype html>\n<html lang="ko">\n<head>\n<meta charset="utf-8">\n' +
   '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n' +
