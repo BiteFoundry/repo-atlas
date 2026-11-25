@@ -78,6 +78,7 @@ name = "atlas-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "atlas-engine",
  "atlas-model",
  "base64",
  "clap",

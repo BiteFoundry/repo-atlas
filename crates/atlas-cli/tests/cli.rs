@@ -87,6 +87,90 @@ fn validate_broken_data_exits_1_with_codes() {
 }
 
 #[test]
+fn diff_json_is_the_golden_format_plus_nextest() {
+    let golden: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("strata/golden/diffs.json")).unwrap(),
+    )
+    .unwrap();
+    for want in golden.as_array().unwrap() {
+        let (base, head) = (
+            want["base"].as_str().unwrap(),
+            want["head"].as_str().unwrap(),
+        );
+        let out = run(&[
+            OsString::from("diff"),
+            fixture("strata/atlas-data.json").into(),
+            "--base".into(),
+            base.into(),
+            "--head".into(),
+            head.into(),
+            "--format".into(),
+            "json".into(),
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        let mut got: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let nextest = got.as_object_mut().unwrap().remove("nextest").unwrap();
+        assert_eq!(&got, want, "{base}..{head}");
+        assert!(
+            nextest
+                .as_str()
+                .unwrap()
+                .starts_with(if want["verdict"] == "full" {
+                    "cargo nextest run --workspace"
+                } else {
+                    "cargo nextest run -E '"
+                })
+        );
+    }
+}
+
+#[test]
+fn diff_text_defaults_to_the_last_commit() {
+    let out = run(&[
+        OsString::from("diff"),
+        fixture("strata/atlas-data.json").into(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let s = text(&out.stdout);
+    assert!(
+        s.starts_with("비교 9e4b7d2..f60d1e3 (커밋 1개)\n판정: 선택 실행."),
+        "{s}"
+    );
+    assert!(s.contains("다시 돌릴 테스트 10 / 20"), "{s}");
+    assert!(s.contains("cargo nextest run -E 'test(="), "{s}");
+}
+
+#[test]
+fn diff_rejects_unknown_or_reversed_commits() {
+    let data = fixture("strata/atlas-data.json");
+    assert_eq!(
+        run(&[
+            OsString::from("diff"),
+            data.clone().into(),
+            "--head".into(),
+            "zzzz".into()
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+    let out = run(&[
+        OsString::from("diff"),
+        data.into(),
+        "--base".into(),
+        "f60d1e3".into(),
+        "--head".into(),
+        "3b9a6f1".into(),
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        text(&out.stderr).contains("--base"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[test]
 fn usage_and_io_problems_exit_2() {
     assert_eq!(run::<&str>(&[]).status.code(), Some(2));
     assert_eq!(run(&["validate"]).status.code(), Some(2));

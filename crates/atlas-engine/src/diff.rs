@@ -2,7 +2,7 @@
 //! the change reaches, the tests to run, and the PR verdict. Results are plain data; the viewer and
 //! the CLI turn them into sentences.
 
-use crate::graph::{Graph, Reach};
+use crate::graph::{Graph, Node, Reach};
 use atlas_model::schema::{Atlas, Coupling, EdgeKind, Test};
 use atlas_model::{History, Snapshot};
 use indexmap::IndexMap;
@@ -176,6 +176,26 @@ fn reached(g: &Graph<'_>, r: &Reach<'_>, id: &str) -> Option<(u32, u32)> {
     g.node(id).and_then(|n| r.get(n)).map(|s| (s.d, s.ind))
 }
 
+/// `items.iter().filter_map(f)` in order, split over the machine's cores. Each command's impact
+/// needs one or two full searches, so a 300-command workspace is worth spreading out.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Option<R> + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if threads < 2 || items.len() < 16 {
+        return items.iter().filter_map(&f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        let parts: Vec<_> = items
+            .chunks(chunk)
+            .map(|part| s.spawn(|| part.iter().filter_map(&f).collect::<Vec<R>>()))
+            .collect();
+        parts
+            .into_iter()
+            .flat_map(|p| p.join().expect("impact worker"))
+            .collect()
+    })
+}
+
 fn edge_key(from: &str, to: &str, kind: EdgeKind) -> String {
     format!("{from}>{to}:{}", kind.as_str())
 }
@@ -244,9 +264,23 @@ impl<'a> Engine<'a> {
             "diff {base}..{head} of {}",
             self.history.len()
         );
+        self.diff_snapshots(base, head).0
+    }
+
+    /// `diff` plus the two snapshots it compared, for callers that show names or labels.
+    pub fn diff_snapshots(&self, base: usize, head: usize) -> (Diff, Snapshot, Snapshot) {
+        assert!(
+            base <= head && head < self.history.len(),
+            "diff {base}..{head} of {}",
+            self.history.len()
+        );
         let b = self.history.snapshot(base);
-        let h = self.history.snapshot(head);
-        self.compare(base, head, &b, &h)
+        let mut h = b.clone();
+        for c in &self.atlas.commits()[base..head] {
+            h.apply(c);
+        }
+        let d = self.compare(base, head, &b, &h);
+        (d, b, h)
     }
 
     fn compare(&self, bi: usize, hi: usize, b: &Snapshot, h: &Snapshot) -> Diff {
@@ -351,8 +385,7 @@ impl<'a> Engine<'a> {
             .collect();
 
         // impact: the nearest changed function each command reaches
-        let mut impact: Vec<Impact> = Vec::new();
-        for c in &h.commands {
+        let one = |c: &atlas_model::schema::Command| -> Option<Impact> {
             let sp = gh.node(&c.root).map(|n| gh.bfs(n));
             let mut best: Option<Impact> = None;
             let consider = |best: &mut Option<Impact>,
@@ -421,11 +454,14 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            impact.extend(best);
-        }
+            best
+        };
+        let mut impact: Vec<Impact> = par_map(&h.commands, one);
         impact.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.d.cmp(&b.d)));
 
-        // tests whose entry functions reach the change
+        // tests whose entry functions reach the change. One search against the edges from every
+        // changed function gives each entry its nearest change (first in change order on ties),
+        // the same answer as a search from each entry.
         let (mut tests, mut skipped) = (Vec::new(), Vec::new());
         let entries = |t: &'a Test| {
             t.entry
@@ -434,6 +470,23 @@ impl<'a> Engine<'a> {
                 .filter(|en| h.functions.contains_key(en.as_str()))
                 .filter_map(|en| gh.node(en))
         };
+        let changed_nodes: Vec<(Node, &str)> = changed
+            .iter()
+            .filter_map(|id| gh.node(id).map(|n| (n, *id)))
+            .collect();
+        let near = gh.nearest(&changed_nodes.iter().map(|&(n, _)| n).collect::<Vec<_>>());
+        // unchanged coupled functions, with every node that reaches each
+        let mut reaching: HashMap<&str, Vec<bool>> = HashMap::new();
+        for g in &groups {
+            for id in &g.functions {
+                if !status.contains_key(id.as_str())
+                    && !reaching.contains_key(id.as_str())
+                    && let Some(n) = gh.node(id)
+                {
+                    reaching.insert(id.as_str(), gh.reaches(n));
+                }
+            }
+        }
         for t in &self.tests {
             if t.since > hi {
                 continue;
@@ -443,13 +496,9 @@ impl<'a> Engine<'a> {
             } else {
                 let mut best: Option<(&str, u32)> = None;
                 for en in entries(t.test) {
-                    let r = gh.bfs(en);
-                    for id in &changed {
-                        if let Some((d, _)) = reached(&gh, &r, id)
-                            && best.is_none_or(|(_, bd)| d < bd)
-                        {
-                            best = Some((id, d));
-                        }
+                    let hops = near.hops[en as usize];
+                    if hops != u32::MAX && best.is_none_or(|(_, bd)| hops + 1 < bd) {
+                        best = Some((changed_nodes[near.first[en as usize] as usize].1, hops + 1));
                     }
                 }
                 match best {
@@ -459,12 +508,10 @@ impl<'a> Engine<'a> {
                     }),
                     None => groups.iter().find_map(|g| {
                         entries(t.test).find_map(|en| {
-                            let r = gh.bfs(en);
                             g.functions
                                 .iter()
                                 .find(|id| {
-                                    reached(&gh, &r, id).is_some()
-                                        && !status.contains_key(id.as_str())
+                                    reaching.get(id.as_str()).is_some_and(|r| r[en as usize])
                                 })
                                 .map(|hit| Reason::Data {
                                     group: g.id.clone(),

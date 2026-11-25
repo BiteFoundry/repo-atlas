@@ -8,6 +8,7 @@
 |---|---|---|
 | 데이터 만들기 | 추출 파이프라인 (BUILD-GUIDE 2장) | `atlas-data.json` |
 | 검사 | `repo-atlas validate <파일>` | 오류가 있으면 종료 코드 1 |
+| 비교 | `repo-atlas diff <파일> [--base <sha>] [--head <sha>]` | 판정, 영향받는 커맨드, 다시 돌릴 테스트. `--format json`은 10장 형식 |
 | 패킹 | `repo-atlas pack <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 gzip 후 base64로 들어감 |
 
 - 패킹은 검사를 먼저 돌리고, 오류가 하나라도 있으면 파일을 만들지 않음
@@ -124,6 +125,8 @@
 | 형식 | `schema_mismatch`, `repo_name_missing`, `crate_duplicate`, `crate_name_missing`, `base_commit_missing` |
 | 함수 | `fn_field_missing`, `fn_line_not_int`, `fn_crate_unknown`, `fn_code_missing`, `fn_hash_mismatch`, `fn_duplicate` |
 | 필드 | `field_unknown`: 이 문서에 없는 필드. 오타를 잡음. `id`는 `base.functions[3].sumary` 같은 경로 |
+| 필드 | `field_type_invalid`: 필드 값의 형식이 틀림 (`keywords`가 문자열, `pr`이 음수, 배열 항목이 숫자 등). `id`는 `ui.samples[1]` 같은 경로. `null`은 필드가 없는 것으로 봄 |
+| 필드 | `field_missing`: 위 코드들이 따로 다루지 않는 필수 필드가 없음 (`crates[].id`, `couplings[].label`, `hub.callers` 등) |
 | id | `id_numeric`: 함수나 커맨드 id가 숫자로만 됨. JS 객체가 숫자 키를 앞으로 정렬해 순서 규칙(10장)이 깨지므로 금지 |
 | 엣지 | `edge_from_unknown`, `edge_to_unknown`, `edge_kind_invalid`, `edge_conf_invalid` |
 | 커맨드 | `cmd_field_missing`, `cmd_root_unknown`, `cmd_duplicate`, `cmd_none` |
@@ -136,6 +139,10 @@
 
 `policy.fullRunPaths` 정규식은 JS와 Rust가 똑같이 해석하는 범위만 허용: 문자 클래스, 수량자, 앵커, 그룹과 `|`, 이스케이프. 전방탐색, 후방탐색, 역참조, 인라인 플래그는 `policy_regex_invalid`.
 
+`line`은 0 이상 4294967295 이하 정수, `files`의 `add`와 `del`은 0 이상 정수. 벗어나면 `fn_line_not_int`, `commit_files_invalid`.
+
+검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힘. `cargo test`가 사례 데이터의 필드를 하나씩 다른 형식의 값으로 바꾸거나 지운 1,089가지 경우로 이 성질을 확인함.
+
 `--format json`의 각 항목은 `{code, where, id, message}`. `where`는 `root`, `base`, `commit <sha>`, `tests`, `couplings`, `policy`, `ui` 중 하나이고, `message`는 사람용 문장이라 바뀔 수 있음.
 
 ## 9. 크기
@@ -145,7 +152,7 @@
 
 ## 10. 계산 순서 규칙
 
-뷰어의 계산은 `viewer/engine.js`가 맡고, 결과는 `fixtures/<이름>/golden/`에 고정되어 있음. 다른 언어로 엔진을 만들 때 아래 순서를 지켜야 같은 결과가 나옴.
+계산의 기준 구현은 `crates/atlas-engine`이고, 결과는 `fixtures/<이름>/golden/`에 고정되어 있음. 뷰어의 `viewer/engine.js`도 같은 결과를 냄. 다른 언어로 엔진을 만들 때 아래 순서를 지켜야 같은 결과가 나옴.
 
 - 함수, 커맨드는 데이터에 적힌 순서를 유지. 커밋이 추가한 것은 끝에 붙고, 수정한 것은 제자리, 삭제한 것은 빠짐
 - 엣지는 출발 함수별로 묶이고, 묶음 안에서는 데이터 순서. 커밋이 추가한 엣지는 그 출발 함수 묶음의 끝에 붙음
@@ -153,4 +160,5 @@
 - 촌수 목록: 단계 수, 간접 연결 수, 커맨드 순서
 - 영향 범위: 종류(new, dir, ind, data), 단계 수, 커맨드 순서
 - 검색: 점수가 높은 순, 같으면 함수 순서. 상위 6개
+- 테스트 선택: 진입 함수에서 가장 가까운 바뀐 함수(단계 수 기준). 같으면 진입 함수 순서, 그다음 바뀐 함수 순서(추가되거나 수정된 함수를 함수 순서대로. 삭제된 함수는 테스트 선택에 쓰지 않음). 바뀐 함수에 닿지 않으면 결합 묶음 순서대로, 진입 함수가 닿는 바뀌지 않은 결합 함수
 - 테스트 선택 이유와 판정 규칙은 문장 없이 값으로 나옴: 이유 `{kind: new}`, `{kind: call, fn, d}`, `{kind: data, group, fn}`, 규칙 `{id: deps | coupling | hub | dyn, level, hit, evidence}`. 문장은 뷰어가 만듦

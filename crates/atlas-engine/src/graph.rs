@@ -1,5 +1,6 @@
 //! A snapshot as an indexed graph. Node numbers follow snapshot function order; edge targets that
-//! are not functions (never the case in valid data) get numbers after them.
+//! are not functions (never the case in valid data) get numbers after them. Edges are stored in
+//! flat arrays (compressed sparse rows) so a traversal touches contiguous memory.
 
 use atlas_model::Snapshot;
 use atlas_model::schema::Edge;
@@ -7,11 +8,20 @@ use std::collections::{HashMap, VecDeque};
 
 pub type Node = u32;
 
+const NONE: u32 = u32::MAX;
+
 pub struct Graph<'s> {
     ids: Vec<&'s str>,
     index: HashMap<&'s str, Node>,
-    out: Vec<Vec<(Node, &'s Edge)>>,
     functions: usize,
+    /// Outgoing arcs of node n are `start[n]..start[n + 1]`, in data order.
+    start: Vec<u32>,
+    to: Vec<Node>,
+    indirect: Vec<bool>,
+    edges: Vec<&'s Edge>,
+    /// Sources of the incoming arcs of node n: `rfrom[rstart[n]..rstart[n + 1]]`.
+    rstart: Vec<u32>,
+    rfrom: Vec<Node>,
 }
 
 /// How a node was reached: steps counted from the start (the start itself is 1), indirect
@@ -24,30 +34,52 @@ pub struct Step<'s> {
     pub edge: Option<&'s Edge>,
 }
 
+/// A step in compact form: `d == 0` means not reached, `prev == NONE` marks the start.
+#[derive(Clone, Copy)]
+struct Slot<'s> {
+    d: u32,
+    ind: u32,
+    prev: u32,
+    edge: Option<&'s Edge>,
+}
+
+const EMPTY: Slot<'static> = Slot {
+    d: 0,
+    ind: 0,
+    prev: NONE,
+    edge: None,
+};
+
 pub struct Reach<'s> {
-    steps: Vec<Option<Step<'s>>>,
+    steps: Vec<Slot<'s>>,
 }
 
 impl<'s> Reach<'s> {
-    pub fn get(&self, n: Node) -> Option<&Step<'s>> {
-        self.steps.get(n as usize).and_then(Option::as_ref)
+    pub fn get(&self, n: Node) -> Option<Step<'s>> {
+        let s = self.steps.get(n as usize).filter(|s| s.d > 0)?;
+        Some(Step {
+            d: s.d,
+            ind: s.ind,
+            prev: (s.prev != NONE).then_some(s.prev),
+            edge: s.edge,
+        })
     }
 
     pub fn has(&self, n: Node) -> bool {
-        self.get(n).is_some()
+        self.steps.get(n as usize).is_some_and(|s| s.d > 0)
     }
 
     /// Nodes and edges from the start to `n`, like `chainOf` in engine.js.
     pub fn chain(&self, n: Node) -> (Vec<Node>, Vec<&'s Edge>) {
         let (mut ids, mut edges) = (Vec::new(), Vec::new());
-        let mut cur = Some(n);
-        while let Some(c) = cur {
-            let Some(step) = self.get(c) else { break };
-            ids.push(c);
-            if let Some(e) = step.edge {
-                edges.push(e);
+        let mut cur = n;
+        while let Some(s) = self.steps.get(cur as usize).filter(|s| s.d > 0) {
+            ids.push(cur);
+            edges.extend(s.edge);
+            if s.prev == NONE {
+                break;
             }
-            cur = step.prev;
+            cur = s.prev;
         }
         ids.reverse();
         edges.reverse();
@@ -55,37 +87,88 @@ impl<'s> Reach<'s> {
     }
 }
 
+/// For every node, the fewest steps to the nearest of a set of targets and which target that is.
+pub struct Nearest {
+    /// Steps to the nearest target (0 for a target), `u32::MAX` when none is reachable.
+    pub hops: Vec<u32>,
+    /// Position in the target list of the first target at that distance.
+    pub first: Vec<u32>,
+}
+
 impl<'s> Graph<'s> {
     pub fn new(s: &'s Snapshot) -> Self {
-        let mut g = Graph {
-            ids: Vec::new(),
-            index: HashMap::new(),
-            out: Vec::new(),
-            functions: 0,
+        let mut ids: Vec<&'s str> = Vec::with_capacity(s.functions.len());
+        let mut index: HashMap<&'s str, Node> = HashMap::with_capacity(s.functions.len());
+        let mut intern = |id: &'s str, ids: &mut Vec<&'s str>| -> Node {
+            *index.entry(id).or_insert_with(|| {
+                ids.push(id);
+                Node::try_from(ids.len() - 1).expect("fewer than 4 billion functions")
+            })
         };
         for id in s.functions.keys() {
-            g.intern(id);
+            intern(id, &mut ids);
         }
-        g.functions = g.ids.len();
+        let functions = ids.len();
+        let mut lists: Vec<(Node, Vec<(Node, &'s Edge)>)> = Vec::with_capacity(s.edges.len());
         for (from, list) in &s.edges {
-            let f = g.intern(from);
-            for e in list {
-                let t = g.intern(&e.to);
-                g.out[f as usize].push((t, e));
+            let f = intern(from, &mut ids);
+            lists.push((
+                f,
+                list.iter().map(|e| (intern(&e.to, &mut ids), e)).collect(),
+            ));
+        }
+        let n = ids.len();
+        let mut per: Vec<Vec<(Node, &'s Edge)>> = vec![Vec::new(); n];
+        for (f, l) in lists {
+            per[f as usize].extend(l);
+        }
+        let m: usize = per.iter().map(Vec::len).sum();
+        let (mut start, mut to, mut indirect, mut edges) = (
+            Vec::with_capacity(n + 1),
+            Vec::with_capacity(m),
+            Vec::with_capacity(m),
+            Vec::with_capacity(m),
+        );
+        let mut indeg = vec![0u32; n + 1];
+        for l in &per {
+            start.push(u32::try_from(to.len()).expect("fewer than 4 billion edges"));
+            for &(t, e) in l {
+                to.push(t);
+                indirect.push(e.kind.is_indirect());
+                edges.push(e);
+                indeg[t as usize + 1] += 1;
             }
         }
-        g
-    }
-
-    fn intern(&mut self, id: &'s str) -> Node {
-        if let Some(&n) = self.index.get(id) {
-            return n;
+        start.push(to.len() as u32);
+        for i in 0..n {
+            indeg[i + 1] += indeg[i];
         }
-        let n = Node::try_from(self.ids.len()).expect("fewer than 4 billion functions");
-        self.ids.push(id);
-        self.index.insert(id, n);
-        self.out.push(Vec::new());
-        n
+        let rstart = indeg.clone();
+        let mut fill = indeg;
+        let mut rfrom = vec![0; m];
+        for u in 0..n {
+            for a in start[u]..start[u + 1] {
+                let t = to[a as usize] as usize;
+                rfrom[fill[t] as usize] = u as Node;
+                fill[t] += 1;
+            }
+        }
+        let index = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, i as Node))
+            .collect();
+        Graph {
+            ids,
+            index,
+            functions,
+            start,
+            to,
+            indirect,
+            edges,
+            rstart,
+            rfrom,
+        }
     }
 
     pub fn node(&self, id: &str) -> Option<Node> {
@@ -110,43 +193,94 @@ impl<'s> Graph<'s> {
         (0..self.functions).map(|n| n as Node)
     }
 
-    pub fn out(&self, n: Node) -> &[(Node, &'s Edge)] {
-        &self.out[n as usize]
+    fn arcs(&self, n: Node) -> std::ops::Range<usize> {
+        self.start[n as usize] as usize..self.start[n as usize + 1] as usize
+    }
+
+    /// Outgoing edges of `n` with their targets, in data order.
+    pub fn out(&self, n: Node) -> impl Iterator<Item = (Node, &'s Edge)> + '_ {
+        self.arcs(n).map(|a| (self.to[a], self.edges[a]))
     }
 
     /// Breadth-first from `start`, edges in data order. A node's entry is replaced only by a strictly
     /// better (steps, indirect crossings) pair, so among equal paths the first one found wins.
     pub fn bfs(&self, start: Node) -> Reach<'s> {
-        let mut steps: Vec<Option<Step<'s>>> = vec![None; self.ids.len()];
-        steps[start as usize] = Some(Step {
+        let mut steps = vec![EMPTY; self.ids.len()];
+        steps[start as usize] = Slot {
             d: 1,
             ind: 0,
-            prev: None,
+            prev: NONE,
             edge: None,
-        });
+        };
         let mut q = VecDeque::from([start]);
         while let Some(u) = q.pop_front() {
-            let Some(bu) = steps[u as usize] else {
-                continue;
-            };
-            for &(v, e) in &self.out[u as usize] {
+            let bu = steps[u as usize];
+            for a in self.arcs(u) {
+                let v = self.to[a] as usize;
                 let nd = bu.d + 1;
-                let ni = bu.ind + u32::from(e.kind.is_indirect());
-                let better = match steps[v as usize] {
-                    None => true,
-                    Some(bv) => nd < bv.d || (nd == bv.d && ni < bv.ind),
-                };
-                if better {
-                    steps[v as usize] = Some(Step {
+                let ni = bu.ind + u32::from(self.indirect[a]);
+                let bv = steps[v];
+                if bv.d == 0 || nd < bv.d || (nd == bv.d && ni < bv.ind) {
+                    steps[v] = Slot {
                         d: nd,
                         ind: ni,
-                        prev: Some(u),
-                        edge: Some(e),
-                    });
-                    q.push_back(v);
+                        prev: u,
+                        edge: Some(self.edges[a]),
+                    };
+                    q.push_back(v as Node);
                 }
             }
         }
         Reach { steps }
+    }
+
+    /// Breadth-first against the edges from all `targets` at once. For each node: the fewest steps
+    /// to any target, and the earliest target in list order among those that close. This equals
+    /// running `bfs` from the node and taking the first target with the fewest steps.
+    pub fn nearest(&self, targets: &[Node]) -> Nearest {
+        let n = self.ids.len();
+        let (mut hops, mut first) = (vec![u32::MAX; n], vec![u32::MAX; n]);
+        let mut q = VecDeque::new();
+        for (i, &t) in targets.iter().enumerate() {
+            if hops[t as usize] == u32::MAX {
+                hops[t as usize] = 0;
+                first[t as usize] = i as u32;
+                q.push_back(t);
+            }
+        }
+        while let Some(u) = q.pop_front() {
+            let (hu, fu) = (hops[u as usize], first[u as usize]);
+            for &p in self.callers_of(u) {
+                let p = p as usize;
+                if hops[p] == u32::MAX {
+                    hops[p] = hu + 1;
+                    first[p] = fu;
+                    q.push_back(p as Node);
+                } else if hops[p] == hu + 1 && fu < first[p] {
+                    first[p] = fu;
+                }
+            }
+        }
+        Nearest { hops, first }
+    }
+
+    /// Every node that reaches `target` (the target included).
+    pub fn reaches(&self, target: Node) -> Vec<bool> {
+        let mut seen = vec![false; self.ids.len()];
+        seen[target as usize] = true;
+        let mut stack = vec![target];
+        while let Some(u) = stack.pop() {
+            for &p in self.callers_of(u) {
+                let p = p as usize;
+                if !std::mem::replace(&mut seen[p], true) {
+                    stack.push(p as Node);
+                }
+            }
+        }
+        seen
+    }
+
+    fn callers_of(&self, n: Node) -> &[Node] {
+        &self.rfrom[self.rstart[n as usize] as usize..self.rstart[n as usize + 1] as usize]
     }
 }

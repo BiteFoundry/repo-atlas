@@ -116,7 +116,7 @@ impl<'s> View<'s> {
                 continue;
             }
             seen.insert(self.graph.id(u));
-            stack.extend(self.graph.out(u).iter().map(|&(v, _)| v));
+            stack.extend(self.graph.out(u).map(|(v, _)| v));
         }
         seen
     }

@@ -6,8 +6,8 @@
 
 use crate::hash::body_hash;
 use crate::js::{
-    JsSet, array, id_of, is_integer, join_item, map_key, non_empty_str, object_keys, or_question,
-    strict_eq, string, truthy,
+    JsSet, array, id_of, join_item, map_key, non_empty_str, object_keys, or_question, strict_eq,
+    string, truthy,
 };
 use crate::{EDGE_KINDS, SCHEMA};
 use indexmap::{IndexMap, IndexSet};
@@ -47,44 +47,192 @@ static REGEX_UNSUPPORTED: LazyLock<Regex> =
 static NUMERIC_ID: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(0|[1-9][0-9]*)$").expect("static pattern"));
 
-/// Every field the schema knows, per record kind (docs/DATA-SCHEMA.md 2~7장).
-fn fields(kind: &str) -> &'static [&'static str] {
+/// What a known field must hold.
+#[derive(Clone, Copy)]
+enum Ty {
+    Str,
+    Bool,
+    /// Non-negative integer up to the given maximum
+    UInt(u64),
+    /// Anything; another rule checks it
+    Any,
+    Obj(&'static str),
+    Arr(&'static Ty),
+}
+
+/// Who reports a field's absence or wrong type.
+#[derive(Clone, Copy, PartialEq)]
+enum Need {
+    /// A specific rule (fn_field_missing, edge_kind_invalid, ...) already covers it
+    Checked,
+    /// May be absent or null; wrong type is field_type_invalid
+    Optional,
+    /// Absent or null is field_missing; wrong type is field_type_invalid
+    Required,
+}
+
+use Need::{Checked, Optional, Required};
+
+const STR: Ty = Ty::Str;
+const U32: Ty = Ty::UInt(u32::MAX as u64);
+const U64: Ty = Ty::UInt(u64::MAX);
+const FUNCTION: Ty = Ty::Obj("function");
+const EDGE: Ty = Ty::Obj("edge");
+const COMMAND: Ty = Ty::Obj("command");
+const CRATE: Ty = Ty::Obj("crate");
+const COMMIT: Ty = Ty::Obj("commit");
+const FILE: Ty = Ty::Obj("file");
+const EDGE_REF: Ty = Ty::Obj("edgeRef");
+const TEST: Ty = Ty::Obj("test");
+const COUPLING: Ty = Ty::Obj("coupling");
+
+/// Every field the schema knows, per record kind (docs/DATA-SCHEMA.md 2~7장), in the order the
+/// walk visits children. The typed records in schema.rs read exactly what passes this table.
+fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
     match kind {
         "root" => &[
-            "schema",
-            "repo",
-            "crates",
-            "base",
-            "commits",
-            "tests",
-            "couplings",
-            "policy",
-            "ui",
+            ("schema", Ty::Any, Checked),
+            ("repo", Ty::Obj("repo"), Checked),
+            ("crates", Ty::Arr(&CRATE), Required),
+            ("base", Ty::Obj("base"), Checked),
+            ("commits", Ty::Arr(&COMMIT), Optional),
+            ("tests", Ty::Arr(&TEST), Optional),
+            ("couplings", Ty::Arr(&COUPLING), Optional),
+            ("policy", Ty::Obj("policy"), Optional),
+            ("ui", Ty::Obj("ui"), Optional),
         ],
-        "repo" => &["name", "badge", "example", "version"],
-        "crate" => &["id", "name"],
-        "base" => &["commit", "functions", "edges", "commands"],
-        "baseCommit" => &["sha", "title", "pr", "mergedAt"],
+        "repo" => &[
+            ("name", STR, Checked),
+            ("badge", STR, Optional),
+            ("example", Ty::Bool, Optional),
+            ("version", STR, Optional),
+        ],
+        "crate" => &[("id", STR, Required), ("name", STR, Checked)],
+        "base" => &[
+            ("commit", Ty::Obj("baseCommit"), Checked),
+            ("functions", Ty::Arr(&FUNCTION), Required),
+            ("edges", Ty::Arr(&EDGE), Required),
+            ("commands", Ty::Arr(&COMMAND), Required),
+        ],
+        "baseCommit" => &[
+            ("sha", STR, Checked),
+            ("title", STR, Optional),
+            ("pr", U64, Optional),
+            ("mergedAt", STR, Optional),
+        ],
         "function" => &[
-            "id", "symbol", "crate", "name", "file", "line", "summary", "keywords", "code", "hash",
-            "hub", "note",
+            ("id", STR, Checked),
+            ("symbol", STR, Optional),
+            ("crate", STR, Checked),
+            ("name", STR, Checked),
+            ("file", STR, Checked),
+            ("line", U32, Checked),
+            ("summary", STR, Optional),
+            ("keywords", Ty::Arr(&STR), Optional),
+            ("code", STR, Checked),
+            ("hash", STR, Checked),
+            ("hub", Ty::Obj("hub"), Optional),
+            ("note", STR, Optional),
         ],
-        "hub" => &["callers"],
-        "edge" => &["from", "to", "kind", "cond", "via", "conf"],
-        "command" => &["id", "group", "verb", "label", "root", "desc", "reg"],
-        "commit" => &["sha", "title", "pr", "mergedAt", "files", "delta"],
-        "file" => &["path", "add", "del"],
-        "delta" => &["functions", "edges", "commands"],
-        "deltaFunctions" => &["added", "modified", "removed"],
-        "deltaEdges" => &["added", "removed"],
-        "edgeRef" => &["from", "to"],
-        "deltaCommands" => &["added", "removed"],
-        "test" => &["name", "crate", "kind", "entry", "since"],
-        "coupling" => &["id", "label", "functions", "note"],
-        "policy" => &["fullRunPaths", "fullRunLabel"],
-        "ui" => &["start", "samples", "searchPlaceholder", "catalogNote"],
-        "uiStart" => &["command", "function"],
+        "hub" => &[("callers", U64, Required)],
+        "edge" => &[
+            ("from", STR, Checked),
+            ("to", STR, Checked),
+            ("kind", STR, Checked),
+            ("cond", STR, Optional),
+            ("via", STR, Optional),
+            ("conf", STR, Checked),
+        ],
+        "command" => &[
+            ("id", STR, Checked),
+            ("group", STR, Checked),
+            ("verb", STR, Checked),
+            ("label", STR, Checked),
+            ("root", STR, Checked),
+            ("desc", STR, Optional),
+            ("reg", STR, Optional),
+        ],
+        "commit" => &[
+            ("sha", STR, Checked),
+            ("title", STR, Optional),
+            ("pr", U64, Optional),
+            ("mergedAt", STR, Optional),
+            ("files", Ty::Arr(&FILE), Optional),
+            ("delta", Ty::Obj("delta"), Optional),
+        ],
+        "file" => &[
+            ("path", STR, Checked),
+            ("add", U64, Checked),
+            ("del", U64, Checked),
+        ],
+        "delta" => &[
+            ("functions", Ty::Obj("deltaFunctions"), Optional),
+            ("edges", Ty::Obj("deltaEdges"), Optional),
+            ("commands", Ty::Obj("deltaCommands"), Optional),
+        ],
+        "deltaFunctions" => &[
+            ("added", Ty::Arr(&FUNCTION), Optional),
+            ("modified", Ty::Arr(&FUNCTION), Optional),
+            ("removed", Ty::Arr(&STR), Optional),
+        ],
+        "deltaEdges" => &[
+            ("added", Ty::Arr(&EDGE), Optional),
+            ("removed", Ty::Arr(&EDGE_REF), Optional),
+        ],
+        "edgeRef" => &[("from", STR, Required), ("to", STR, Required)],
+        "deltaCommands" => &[
+            ("added", Ty::Arr(&COMMAND), Optional),
+            ("removed", Ty::Arr(&STR), Optional),
+        ],
+        "test" => &[
+            ("name", STR, Checked),
+            ("crate", STR, Optional),
+            ("kind", STR, Optional),
+            ("entry", Ty::Arr(&STR), Optional),
+            ("since", STR, Optional),
+        ],
+        "coupling" => &[
+            ("id", STR, Required),
+            ("label", STR, Required),
+            ("functions", Ty::Arr(&STR), Required),
+            ("note", STR, Optional),
+        ],
+        "policy" => &[
+            ("fullRunPaths", Ty::Arr(&Ty::Any), Required),
+            ("fullRunLabel", STR, Optional),
+        ],
+        "ui" => &[
+            ("start", Ty::Obj("uiStart"), Optional),
+            ("samples", Ty::Arr(&STR), Optional),
+            ("searchPlaceholder", STR, Optional),
+            ("catalogNote", STR, Optional),
+        ],
+        "uiStart" => &[("command", STR, Optional), ("function", STR, Optional)],
         _ => unreachable!("unknown record kind {kind}"),
+    }
+}
+
+/// Whether `v` has type `ty` at the top level (array items are checked one by one).
+fn shape_ok(v: &Value, ty: Ty) -> bool {
+    match ty {
+        Ty::Str => v.is_string(),
+        Ty::Bool => v.is_boolean(),
+        Ty::UInt(max) => v.as_u64().is_some_and(|n| n <= max),
+        Ty::Any => true,
+        Ty::Obj(_) => v.is_object(),
+        Ty::Arr(_) => v.is_array(),
+    }
+}
+
+fn expected(ty: Ty) -> &'static str {
+    match ty {
+        Ty::Str => "문자열",
+        Ty::Bool => "true 또는 false",
+        Ty::UInt(max) if max == u32::MAX as u64 => "0 이상 4294967295 이하 정수",
+        Ty::UInt(_) => "0 이상 정수",
+        Ty::Any => "값",
+        Ty::Obj(_) => "객체",
+        Ty::Arr(_) => "배열",
     }
 }
 
@@ -140,12 +288,15 @@ impl Checker {
                 format!("숫자로만 된 id는 쓸 수 없음 ({})", string(fid)),
             );
         }
-        if !is_integer(get(f, "line")) {
+        if !get(f, "line")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n <= u64::from(u32::MAX))
+        {
             self.err(
                 "fn_line_not_int",
                 w,
                 id_of(fid),
-                format!("line이 정수가 아님 ({})", string(fid)),
+                format!("line이 0 이상 정수가 아님 ({})", string(fid)),
             );
         }
         if let Some(c) = non_empty_str(get(f, "crate"))
@@ -284,133 +435,108 @@ impl Checker {
         }
     }
 
-    fn known(&mut self, o: Option<&Value>, kind: &str, path: &str, w: &str) {
-        let Some(Value::Object(m)) = o else { return };
-        let allowed = fields(kind);
+    /// One record: unknown fields, then wrong types, then missing required fields, then the
+    /// children in table order.
+    fn walk(&mut self, v: &Value, kind: &'static str, path: &str, w: &str) {
+        let Value::Object(m) = v else { return };
+        let table = fields(kind);
+        let at = |k: &str| {
+            if path.is_empty() {
+                k.to_string()
+            } else {
+                format!("{path}.{k}")
+            }
+        };
         for k in object_keys(m) {
-            if !allowed.contains(&k) {
-                let p = if path.is_empty() {
-                    k.to_string()
-                } else {
-                    format!("{path}.{k}")
-                };
+            let Some(&(_, ty, need)) = table.iter().find(|(name, _, _)| *name == k) else {
+                let p = at(k);
                 self.err(
                     "field_unknown",
                     w,
                     Value::String(p.clone()),
                     format!("모르는 필드 {p}"),
                 );
-            }
-        }
-    }
-
-    fn known_fn(&mut self, f: &Value, path: &str, w: &str) {
-        self.known(Some(f), "function", path, w);
-        if f.is_object() {
-            self.known(get(f, "hub"), "hub", &format!("{path}.hub"), w);
-        }
-    }
-
-    fn unknown_fields(&mut self, d: &Value, base: &Value) {
-        self.known(Some(d), "root", "", "root");
-        self.known(get(d, "repo"), "repo", "repo", "root");
-        for (i, c) in items(d, "crates").iter().enumerate() {
-            self.known(Some(c), "crate", &format!("crates[{i}]"), "root");
-        }
-        self.known(Some(base), "base", "base", "base");
-        self.known(get(base, "commit"), "baseCommit", "base.commit", "base");
-        for (i, f) in items(base, "functions").iter().enumerate() {
-            self.known_fn(f, &format!("base.functions[{i}]"), "base");
-        }
-        for (i, e) in items(base, "edges").iter().enumerate() {
-            self.known(Some(e), "edge", &format!("base.edges[{i}]"), "base");
-        }
-        for (i, c) in items(base, "commands").iter().enumerate() {
-            self.known(Some(c), "command", &format!("base.commands[{i}]"), "base");
-        }
-        for (i, c) in items(d, "commits").iter().enumerate() {
-            let p = format!("commits[{i}]");
-            let sha = if c.is_object() && truthy(get(c, "sha")) {
-                string(get(c, "sha"))
-            } else {
-                "?".into()
+                continue;
             };
-            let w = format!("commit {sha}");
-            self.known(Some(c), "commit", &p, &w);
-            if !c.is_object() {
+            let value = &m[k];
+            if need == Need::Checked || value.is_null() {
                 continue;
             }
-            for (j, f) in items(c, "files").iter().enumerate() {
-                self.known(Some(f), "file", &format!("{p}.files[{j}]"), &w);
-            }
-            let Some(dl) = get(c, "delta") else { continue };
-            self.known(Some(dl), "delta", &format!("{p}.delta"), &w);
-            if !dl.is_object() {
-                continue;
-            }
-            if let Some(fx) = get(dl, "functions") {
-                self.known(
-                    Some(fx),
-                    "deltaFunctions",
-                    &format!("{p}.delta.functions"),
-                    &w,
+            let p = at(k);
+            if !shape_ok(value, ty) {
+                self.err(
+                    "field_type_invalid",
+                    w,
+                    Value::String(p.clone()),
+                    format!("필드 형식 오류 {p}: {}이어야 함", expected(ty)),
                 );
-                if fx.is_object() {
-                    for k in ["added", "modified"] {
-                        for (j, f) in items(fx, k).iter().enumerate() {
-                            self.known_fn(f, &format!("{p}.delta.functions.{k}[{j}]"), &w);
-                        }
-                    }
-                }
-            }
-            if let Some(ex) = get(dl, "edges") {
-                self.known(Some(ex), "deltaEdges", &format!("{p}.delta.edges"), &w);
-                if ex.is_object() {
-                    for (j, e) in items(ex, "added").iter().enumerate() {
-                        self.known(Some(e), "edge", &format!("{p}.delta.edges.added[{j}]"), &w);
-                    }
-                    for (j, e) in items(ex, "removed").iter().enumerate() {
-                        self.known(
-                            Some(e),
-                            "edgeRef",
-                            &format!("{p}.delta.edges.removed[{j}]"),
-                            &w,
-                        );
-                    }
-                }
-            }
-            if let Some(cx) = get(dl, "commands") {
-                self.known(
-                    Some(cx),
-                    "deltaCommands",
-                    &format!("{p}.delta.commands"),
-                    &w,
-                );
-                if cx.is_object() {
-                    for (j, cm) in items(cx, "added").iter().enumerate() {
-                        self.known(
-                            Some(cm),
-                            "command",
-                            &format!("{p}.delta.commands.added[{j}]"),
-                            &w,
+            } else if let Ty::Arr(item) = ty {
+                for (i, x) in value.as_array().into_iter().flatten().enumerate() {
+                    if !shape_ok(x, *item) {
+                        let pi = format!("{p}[{i}]");
+                        self.err(
+                            "field_type_invalid",
+                            w,
+                            Value::String(pi.clone()),
+                            format!("필드 형식 오류 {pi}: {}이어야 함", expected(*item)),
                         );
                     }
                 }
             }
         }
-        for (i, t) in items(d, "tests").iter().enumerate() {
-            self.known(Some(t), "test", &format!("tests[{i}]"), "tests");
+        for &(name, _, need) in table {
+            if need == Need::Required && m.get(name).is_none_or(Value::is_null) {
+                let p = at(name);
+                self.err(
+                    "field_missing",
+                    w,
+                    Value::String(p.clone()),
+                    format!("필수 필드 없음 {p}"),
+                );
+            }
         }
-        for (i, g) in items(d, "couplings").iter().enumerate() {
-            self.known(Some(g), "coupling", &format!("couplings[{i}]"), "couplings");
+        for &(name, ty, _) in table {
+            let Some(child) = m.get(name) else { continue };
+            match ty {
+                Ty::Obj(sub) => {
+                    let cw = if kind == "root" {
+                        child_where(name)
+                    } else {
+                        w.to_string()
+                    };
+                    self.walk(child, sub, &at(name), &cw);
+                }
+                Ty::Arr(Ty::Obj(sub)) => {
+                    for (i, x) in child.as_array().into_iter().flatten().enumerate() {
+                        let cw = if kind == "root" && name == "commits" {
+                            let sha = get(x, "sha");
+                            format!(
+                                "commit {}",
+                                if x.is_object() && truthy(sha) {
+                                    string(sha)
+                                } else {
+                                    "?".into()
+                                }
+                            )
+                        } else if kind == "root" {
+                            child_where(name)
+                        } else {
+                            w.to_string()
+                        };
+                        self.walk(x, sub, &format!("{}[{i}]", at(name)), &cw);
+                    }
+                }
+                _ => {}
+            }
         }
-        self.known(get(d, "policy"), "policy", "policy", "policy");
-        self.known(get(d, "ui"), "ui", "ui", "ui");
-        if let Some(ui) = get(d, "ui")
-            && ui.is_object()
-        {
-            self.known(get(ui, "start"), "uiStart", "ui.start", "ui");
-        }
+    }
+}
+
+/// The `where` of issues under a root field.
+fn child_where(field: &str) -> String {
+    match field {
+        "repo" | "crates" => "root".into(),
+        other => other.into(),
     }
 }
 
@@ -569,8 +695,8 @@ pub fn validate(d: &Value) -> Report {
         }
         for f in items(c, "files") {
             if non_empty_str(get(f, "path")).is_none()
-                || !is_integer(get(f, "add"))
-                || !is_integer(get(f, "del"))
+                || get(f, "add").and_then(Value::as_u64).is_none()
+                || get(f, "del").and_then(Value::as_u64).is_none()
             {
                 ck.err(
                     "commit_files_invalid",
@@ -625,10 +751,16 @@ pub fn validate(d: &Value) -> Report {
             }
             fns.delete(Some(id));
         }
-        stale |= !delta("functions", "removed").is_empty();
-        if stale {
+        // Edges whose ends are no longer functions drop out. When every listed edge had both ends
+        // before this commit (`stale` is false), only edges touching a removed id can go, and a
+        // few direct comparisons are much cheaper than looking up both ends of every edge.
+        let gone = delta("functions", "removed");
+        if stale || gone.len() > 16 {
             edges.retain(|&(from, to)| fns.has(from) && fns.has(to));
             stale = false;
+        } else if !gone.is_empty() {
+            let hit = |v: Option<&Value>| gone.iter().any(|g| strict_eq(v, Some(g)));
+            edges.retain(|&(from, to)| !hit(from) && !hit(to));
         }
         for e in delta("edges", "removed") {
             let n = edges.len();
@@ -791,7 +923,7 @@ pub fn validate(d: &Value) -> Report {
         }
     }
 
-    ck.unknown_fields(d, base);
+    ck.walk(d, "root", "", "root");
 
     // functions that no command reaches in the base snapshot (JS object keys: ids as text)
     let mut adj: HashMap<String, Vec<&Value>> = HashMap::new();

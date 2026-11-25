@@ -21,19 +21,6 @@ pub(crate) fn non_empty_str(v: Option<&Value>) -> Option<&str> {
     }
 }
 
-/// `Number.isInteger(v)`
-pub(crate) fn is_integer(v: Option<&Value>) -> bool {
-    match v {
-        Some(Value::Number(n)) => {
-            n.is_i64()
-                || n.is_u64()
-                || n.as_f64()
-                    .is_some_and(|x| x.is_finite() && x.fract() == 0.0)
-        }
-        _ => false,
-    }
-}
-
 fn number(n: &serde_json::Number) -> String {
     if let Some(i) = n.as_i64() {
         return i.to_string();

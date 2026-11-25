@@ -72,6 +72,14 @@ add('ui_start_fn_unknown', d => { d.ui.start.function = 'x'; }, ['ui_start_fn_un
 add('field_unknown (function)', d => { F(d)[1].owner = 'team-a'; }, ['field_unknown']);
 add('field_unknown (root and commit)', d => { d.extra = 1; d.commits[0].delta.functions.modified[0].hub = { callers: 3, sites: [] }; }, ['field_unknown', 'field_unknown']);
 add('field_unknown (numeric key first)', d => { d.ui.zz = 1; d.ui['7'] = 1; }, ['field_unknown', 'field_unknown']);
+add('field_type_invalid (optional field)', d => { F(d)[1].keywords = 'k'; }, ['field_type_invalid']);
+add('field_type_invalid (array item)', d => { d.ui.samples = ['a', 3]; }, ['field_type_invalid']);
+add('field_type_invalid (negative number)', d => { d.commits[0].pr = -1; }, ['field_type_invalid']);
+add('field_type_invalid (null is absent)', d => { F(d)[1].note = null; d.commits[0].pr = null; }, []);
+add('field_missing (coupling label)', d => { delete d.couplings[0].label; }, ['field_missing']);
+add('field_missing (crate id)', d => { delete d.crates[1].id; }, ['fn_crate_unknown', 'field_missing']);
+add('fn_line_not_int (negative)', d => { F(d)[1].line = -1; }, ['fn_line_not_int']);
+add('commit_files_invalid (negative)', d => { d.commits[0].files[0].del = -2; }, ['commit_files_invalid']);
 // warnings
 add('fn_symbol_missing', d => { delete F(d)[2].symbol; }, [], ['fn_symbol_missing']);
 add('fn_summary_missing', d => { delete F(d)[2].summary; }, [], ['fn_summary_missing']);

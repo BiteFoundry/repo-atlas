@@ -90,6 +90,93 @@ fn typed_schema_matches_field_table() {
     }
 }
 
+/// Validation passing means the typed read succeeds. Every field of the first two records of each
+/// list is replaced by values of other types, or removed; whenever the result still validates,
+/// `Atlas::from_value` must accept it.
+#[test]
+fn validated_data_always_reads() {
+    fn paths(v: &Value, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    at.push(k.clone());
+                    out.push(at.clone());
+                    paths(x, at, out);
+                    at.pop();
+                }
+            }
+            Value::Array(a) => {
+                for (i, x) in a.iter().enumerate().take(2) {
+                    at.push(i.to_string());
+                    out.push(at.clone());
+                    paths(x, at, out);
+                    at.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn target<'a>(v: &'a mut Value, path: &[String]) -> &'a mut Value {
+        path.iter().fold(v, |v, k| match v {
+            Value::Array(a) => &mut a[k.parse::<usize>().unwrap()],
+            other => &mut other[k.as_str()],
+        })
+    }
+    let mut base = common::read_json("validate/cases.json")["cases"][0]["data"].clone();
+    base["commits"][0]["pr"] = 7.into();
+    let mut all = Vec::new();
+    paths(&base, &mut Vec::new(), &mut all);
+    let replacements = [
+        Value::from("x"),
+        Value::from(""),
+        Value::from(7),
+        Value::from(-1),
+        Value::from(1.5),
+        Value::from(true),
+        Value::Null,
+        serde_json::json!([]),
+        serde_json::json!({}),
+        serde_json::json!(["x"]),
+    ];
+    let (mut tried, mut passed) = (0, 0);
+    for path in &all {
+        let (parent, last) = path.split_at(path.len() - 1);
+        let mut variants: Vec<Value> = Vec::new();
+        for r in &replacements {
+            let mut v = base.clone();
+            *target(&mut v, path) = r.clone();
+            variants.push(v);
+        }
+        let mut v = base.clone();
+        match target(&mut v, parent) {
+            Value::Object(m) => {
+                m.shift_remove(&last[0]);
+            }
+            Value::Array(a) => {
+                a.remove(last[0].parse::<usize>().unwrap());
+            }
+            _ => {}
+        }
+        variants.push(v);
+        for v in variants {
+            tried += 1;
+            if validate(&v).ok() {
+                passed += 1;
+                assert!(
+                    Atlas::from_value(v.clone()).is_ok(),
+                    "validates but does not read after changing {path:?}: {:?}",
+                    Atlas::from_value(v).err()
+                );
+            }
+        }
+    }
+    assert!(
+        tried > 500 && passed > 100,
+        "tried {tried}, validated {passed}"
+    );
+    eprintln!("tried {tried}, validated {passed}");
+}
+
 #[test]
 fn malformed_input_does_not_panic() {
     for text in [

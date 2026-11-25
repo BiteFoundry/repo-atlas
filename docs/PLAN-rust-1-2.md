@@ -229,7 +229,7 @@ viewer/  vendor/  fixtures/  docs/
 
 - 검사 코드 2개 추가: `id_numeric`(1단계), `field_unknown`(2단계). `field_unknown`은 Rust의 모르는 필드 거부와 같은 필드 표를 씀
 - 해시 사례 6개 추가: JS와 Rust가 공백과 단어 문자를 다르게 정의하는 문자(U+00A0, U+FEFF, U+0085, 결합 문자, 숫자 문자). Rust 구현은 JS 정의를 따름
-- `validate`는 형식 오류를 설명할 수 있도록 JSON 값 위에서 검사하고, 검사를 통과한 뒤에 타입 있는 레코드로 읽음. 검사기가 보지 않는 필드의 타입 오류(예: `keywords`가 문자열)는 타입 있는 읽기에서야 걸림. 3단계에서 검사 코드로 올릴지 정함
+- `validate`는 형식 오류를 설명할 수 있도록 JSON 값 위에서 검사하고, 검사를 통과한 뒤에 타입 있는 레코드로 읽음. 검사기가 보지 않는 필드의 타입 오류(예: `keywords`가 문자열)는 타입 있는 읽기에서야 걸림. 3단계에서 `field_type_invalid`, `field_missing`으로 올림
 - `cargo xtask` 대신 셸 스크립트(`scripts/check.sh`)
 - 합성 데이터 생성기는 개발용 바이너리 대신 `atlas-model`의 example
 
@@ -258,4 +258,4 @@ viewer/  vendor/  fixtures/  docs/
 ### 남은 것
 
 - 라이선스 고지 위치 (dagre MIT, 글꼴 OFL-1.1). 실행 파일에 두 자산이 들어가므로 배포 전에 정해야 함
-- 3단계: `atlas-engine`(촌수, diff, 영향 범위, 검색)을 Rust로 옮기고 `fixtures/strata/golden` 전체와 맞춤
+- 3단계: 마침. 결과는 `docs/RESULT-rust-3.md`

@@ -1,6 +1,7 @@
 //! repo-atlas: checks atlas data and packs it with the viewer into one offline HTML file.
 #![forbid(unsafe_code)]
 
+mod diff;
 mod pack;
 
 use anyhow::Context;
@@ -29,6 +30,20 @@ enum Command {
         /// atlas-data JSON 파일
         file: PathBuf,
         /// 출력 형식
+        #[arg(long, value_enum, default_value_t = Format::Text)]
+        format: Format,
+    },
+    /// 두 커밋을 비교해 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트, PR 판정을 보인다
+    Diff {
+        /// atlas-data JSON 파일
+        file: PathBuf,
+        /// 기준 커밋 sha (앞부분만 적어도 됨). 기본은 --head 바로 앞 커밋
+        #[arg(long)]
+        base: Option<String>,
+        /// 비교할 커밋 sha. 기본은 마지막 커밋
+        #[arg(long)]
+        head: Option<String>,
+        /// 출력 형식. json은 정답 파일의 비교 형식에 nextest 명령을 더한 것
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
@@ -110,6 +125,10 @@ fn json_pretty(r: &Report) -> String {
     String::from_utf8(buf).expect("serde_json writes UTF-8")
 }
 
+fn json_value_pretty(v: &Value) -> String {
+    atlas_engine::golden::to_text(v).trim_end().to_string()
+}
+
 fn run(cli: Cli) -> Result<(), Failure> {
     let mut stdout = std::io::stdout().lock();
     match cli.command {
@@ -126,6 +145,34 @@ fn run(cli: Cli) -> Result<(), Failure> {
             } else {
                 Err(Failure::Data)
             }
+        }
+        Command::Diff {
+            file,
+            base,
+            head,
+            format,
+        } => {
+            let data = read_json(&file)?;
+            let report = validate(&data);
+            if !report.ok() {
+                for e in &report.errors {
+                    eprintln!("ERROR {}  {}", e.code, e.message);
+                }
+                eprintln!(
+                    "데이터 오류 {}건. repo-atlas validate로 확인하세요.",
+                    report.errors.len()
+                );
+                return Err(Failure::Data);
+            }
+            let atlas = atlas_model::Atlas::from_value(data).context("데이터 읽기")?;
+            let engine = atlas_engine::Engine::new(&atlas).context("policy 정규식")?;
+            let (d, b, h) = diff::run(&engine, base.as_deref(), head.as_deref())?;
+            let text = match format {
+                Format::Text => diff::text(&engine, &d, &b, &h),
+                Format::Json => json_value_pretty(&diff::json(&d)) + "\n",
+            };
+            stdout.write_all(text.as_bytes()).context("출력 실패")?;
+            Ok(())
         }
         Command::Pack {
             file,
