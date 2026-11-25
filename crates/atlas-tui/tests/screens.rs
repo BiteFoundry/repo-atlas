@@ -2,7 +2,7 @@
 //! `UPDATE_SCREENS=1 cargo test -p atlas-tui` writes the files again; review them with git diff.
 
 use atlas_model::Atlas;
-use atlas_tui::{App, Job, compute, screen, worker};
+use atlas_tui::{App, Job, Request, compute, compute_until, screen, worker};
 use pretty_assertions::assert_eq;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
@@ -203,4 +203,153 @@ fn pending_comparison() {
     assert!(app.apply(compute(&app.engine, reqs[1])));
     assert_eq!(app.pending, None);
     assert_eq!(screen(&mut app, 140, 40), want);
+}
+
+/// A link of the function panel or the impact pane by what it leads to.
+fn link_text(app: &App<'_>, l: Option<atlas_tui::Link<'_>>) -> String {
+    let commands = &app.view().snapshot.commands;
+    match l {
+        Some(atlas_tui::Link::Command(c)) => format!("command {}", commands[c].id),
+        Some(atlas_tui::Link::Impact(c, via)) => format!("impact {} {via}", commands[c].id),
+        l => format!("{l:?}"),
+    }
+}
+
+/// The impact pane's link at `i`.
+fn cursors_at(app: &App<'_>, i: usize) -> String {
+    link_text(app, app.impact_links().get(i).copied())
+}
+
+/// The command under the command list's cursor, the tree row's function, the inspected function,
+/// the function panel's link and the impact pane's link.
+fn cursors(app: &App<'_>) -> [String; 5] {
+    let list = app.visible_commands()[app.cmds.cursor];
+    [
+        app.view().snapshot.commands[list].id.clone(),
+        app.rows[app.tree.cursor].id.to_string(),
+        app.inspected.to_string(),
+        link_text(app, app.links().get(app.detail.cursor).copied()),
+        cursors_at(app, app.impact.cursor),
+    ]
+}
+
+/// Cursors moved while a comparison is being made stay where the user put them when it is shown:
+/// the command list, the tree with a row opened by hand, the function panel, the impact pane.
+/// Without moves they go where the comparison made at once puts them.
+#[test]
+fn moves_while_computing() {
+    // the impact pane starts at its top for a new comparison unless its cursor was moved
+    let cases = [
+        (
+            "synth-small",
+            "[",
+            "down down t down down right down tab down",
+            4,
+        ),
+        ("strata", "[", "down t down down tab down down", 4),
+    ];
+    let mut cases: Vec<(&str, &str, String, usize)> = (cases.iter())
+        .map(|&(f, k, m, n)| (f, k, m.to_string(), n))
+        .collect();
+    // in the impact pane: a link below the top that both comparisons have (the new one starts two
+    // commits earlier)
+    let mut found = 0;
+    let wider = "r up up b";
+    // (extract-mini has one commit)
+    for fixture in ["synth-small", "strata"] {
+        let atlas = load(fixture);
+        let app = App::new(&atlas).expect("app");
+        let mut sync = App::new(&atlas).expect("app");
+        press(&mut sync, wider, "");
+        let id = |a: &App<'_>, i: usize| cursors_at(a, i);
+        let new: Vec<String> = (0..sync.impact_links().len())
+            .map(|i| id(&sync, i))
+            .collect();
+        let at = (1..app.impact_links().len()).find(|&i| new.contains(&id(&app, i)));
+        if let Some(i) = at {
+            found += 1;
+            cases.push((fixture, wider, format!("2{}", " down".repeat(i)), 5));
+        }
+    }
+    assert!(found > 0, "no impact link to keep");
+    for (fixture, keys, moves, n) in cases {
+        let moves = moves.as_str();
+        let atlas = load(fixture);
+        let mut sync = App::new(&atlas).expect("app");
+        press(&mut sync, keys, "");
+
+        let mut app = App::new(&atlas).expect("app");
+        let (tx, jobs) = std::sync::mpsc::channel();
+        app.worker = Some(tx);
+        press(&mut app, keys, "");
+        let still = cursors(&app);
+        press(&mut app, moves, "");
+        let before = cursors(&app);
+        let Some(Job::Compute(req)) = jobs.try_iter().next() else {
+            panic!("{fixture}: no request");
+        };
+        assert!(app.apply(compute(&app.engine, req)));
+        assert_eq!(cursors(&app)[..n], before[..n], "{fixture}: {moves}");
+        assert_ne!(before, still, "{fixture}: {moves} moved nothing");
+
+        // the same without moves
+        let mut app = App::new(&atlas).expect("app");
+        let (tx, jobs) = std::sync::mpsc::channel();
+        app.worker = Some(tx);
+        press(&mut app, keys, "");
+        assert_eq!(cursors(&app), still);
+        let Some(Job::Compute(req)) = jobs.try_iter().next() else {
+            panic!("{fixture}: no request");
+        };
+        assert!(app.apply(compute(&app.engine, req)));
+        assert_eq!(cursors(&app), cursors(&sync), "{fixture}");
+        assert_eq!(screen(&mut app, 140, 40), screen(&mut sync, 140, 40));
+    }
+}
+
+/// A comparison asked for after another one stops that one between its steps.
+#[test]
+fn newer_request_stops_older() {
+    let atlas = load("synth-small");
+    let app = App::new(&atlas).expect("app");
+    let head = app.engine.history().len() - 1;
+    let req = Request {
+        seq: 1,
+        on: true,
+        base: 0,
+        head,
+        command: Some(app.command().id.as_str()),
+    };
+    let asked = std::cell::Cell::new(0);
+    let stop_at = |n: usize| {
+        asked.set(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > n
+        };
+        compute_until(&app.engine, req, &stop).is_some()
+    };
+    assert!(stop_at(usize::MAX));
+    let steps = asked.get();
+    assert_eq!(steps, 5);
+    for n in 0..steps {
+        assert!(!stop_at(n), "stopped after step {n}");
+        assert_eq!(asked.get(), n + 1);
+    }
+
+    // with the worker: three requests at once, one result, for the last
+    let mut app = App::new(&atlas).expect("app");
+    let mut sync = App::new(&atlas).expect("app");
+    press(&mut sync, "[ [ [", "");
+    std::thread::scope(|s| {
+        let (tx, done) = worker(s, app.engine.clone());
+        app.worker = Some(tx);
+        press(&mut app, "[ [ [", "");
+        let r = done.recv().expect("result");
+        assert_eq!(r.req.seq, 3);
+        assert!(app.apply(r));
+        app.worker = None;
+        assert!(done.recv().is_err(), "a result for an older request");
+    });
+    assert_eq!(screen(&mut app, 140, 40), screen(&mut sync, 140, 40));
 }

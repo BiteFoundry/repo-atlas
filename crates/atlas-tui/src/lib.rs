@@ -11,7 +11,9 @@ mod draw;
 mod impact;
 mod text;
 
-pub use app::{Action, App, Cur, Focus, Job, Middle, Ready, Request, compute, line_diff};
+pub use app::{
+    Action, App, Cur, Focus, Job, Link, Middle, Ready, Request, compute, compute_until, line_diff,
+};
 
 use atlas_engine::Engine;
 use atlas_model::Atlas;
@@ -20,14 +22,18 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use std::io::{self, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::Scope;
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
-/// A thread in `scope` that makes the comparisons the app asks for (see [`App::worker`]). When
-/// requests pile up while it works, it makes only the newest and drops results already outdated,
-/// so the app's thread never pays for freeing them. It ends when the request sender is dropped.
+/// A thread in `scope` that takes the app's jobs (see [`App::worker`]). Each comparison asked for
+/// is made at once on a thread of its own; one asked for before it stops at its next step (see
+/// [`compute_until`]) and frees what it made there, so a result is only sent for the newest request
+/// and the app's thread never pays for freeing outdated ones. Old comparisons are freed on threads
+/// of their own too. It ends when the request sender is dropped, and what is still being made then
+/// stops at its next step.
 pub fn worker<'scope, 'a: 'scope>(
     scope: &'scope Scope<'scope, '_>,
     engine: Arc<Engine<'a>>,
@@ -35,35 +41,33 @@ pub fn worker<'scope, 'a: 'scope>(
     let (job_tx, jobs) = mpsc::channel::<Job<'a>>();
     let (done_tx, done_rx) = mpsc::channel();
     scope.spawn(move || {
-        // the newest request among the jobs waiting, freeing what comes with them
-        let newest = |mut want: Option<Request<'a>>| {
-            while let Ok(j) = jobs.try_recv() {
+        // the request whose comparison is wanted; the ones being made for others stop
+        let newest = Arc::new(AtomicU64::new(0));
+        while let Ok(job) = jobs.recv() {
+            let (mut want, mut free) = (None, Vec::new());
+            for j in std::iter::once(job).chain(jobs.try_iter()) {
                 match j {
                     Job::Compute(r) => want = Some(r),
-                    Job::Free(old) => drop(old),
+                    Job::Free(old) => free.push(old),
                 }
             }
-            want
-        };
-        let mut want = None;
-        loop {
-            want = newest(want);
-            let Some(req) = want.take() else {
-                // nothing to do: wait for the next job
-                match jobs.recv() {
-                    Ok(Job::Compute(r)) => want = Some(r),
-                    Ok(Job::Free(old)) => drop(old),
-                    Err(_) => return,
-                }
-                continue;
-            };
-            let ready = compute(&engine, req);
-            want = newest(None);
-            // asked for another one meanwhile: this one is not needed
-            if want.is_none() && done_tx.send(ready).is_err() {
-                return;
+            if let Some(req) = want {
+                newest.store(req.seq, Ordering::SeqCst);
+                let (engine, newest, done) = (engine.clone(), newest.clone(), done_tx.clone());
+                scope.spawn(move || {
+                    let stop = || newest.load(Ordering::SeqCst) != req.seq;
+                    if let Some(ready) = compute_until(&engine, req, &stop)
+                        && !stop()
+                    {
+                        let _ = done.send(ready);
+                    }
+                });
+            }
+            if !free.is_empty() {
+                scope.spawn(move || drop(free));
             }
         }
+        newest.store(u64::MAX, Ordering::SeqCst);
     });
     (job_tx, done_rx)
 }

@@ -99,24 +99,80 @@ pub enum Job<'a> {
 
 /// The slow part of changing the comparison.
 pub fn compute<'a>(engine: &Engine<'a>, req: Request<'a>) -> Ready<'a> {
-    let cur = Cur::new(engine, req.on, req.base, req.head);
+    compute_until(engine, req, &|| false).expect("not stopped")
+}
+
+/// [`compute`] in steps (the merged snapshot, the diff, the command list's numbers, the search
+/// index, the crate numbers, the shortest paths), asking `stop` between them: when it says so, what
+/// is made so far is dropped and nothing comes back. A step itself is not cut short.
+pub fn compute_until<'a>(
+    engine: &Engine<'a>,
+    req: Request<'a>,
+    stop: &dyn Fn() -> bool,
+) -> Option<Ready<'a>> {
+    let cur = if req.on {
+        let merged = Box::new(engine.merged(req.base, req.head));
+        if stop() {
+            return None;
+        }
+        let diff = Box::new(engine.diff(req.base, req.head));
+        Cur::Compare { merged, diff }
+    } else {
+        Cur::Plain(Box::new(engine.view(req.head)))
+    };
+    if stop() {
+        return None;
+    }
     let view = match &cur {
         Cur::Plain(v) => v,
         Cur::Compare { merged, .. } => &merged.view,
     };
     let stats = view.reach_counts();
+    if stop() {
+        return None;
+    }
     view.search(""); // builds the search index here rather than on the first query
+    if stop() {
+        return None;
+    }
     let (node_crate, crate_count) = node_crates(view);
     if let Some(c) = req.command {
+        if stop() {
+            return None;
+        }
         view.shortest(c);
     }
-    Ready {
+    Some(Ready {
         req,
         cur,
         stats,
         node_crate,
         crate_count,
-    }
+    })
+}
+
+/// Where the cursors were when a comparison was asked for, to tell at [`App::apply`] which ones
+/// the user moved while it was being made.
+#[derive(Clone)]
+struct Marks<'a> {
+    /// The command under the command list's cursor
+    list: Option<&'a str>,
+    cmd: &'a str,
+    /// The tree row under the cursor, and the rows opened or closed by hand
+    tree: Option<Vec<u32>>,
+    open: HashMap<Vec<u32>, bool>,
+    inspected: &'a str,
+    detail: usize,
+    impact: usize,
+}
+
+/// A link by what it leads to rather than by index, so it can be found in another snapshot; the
+/// number counts the same link earlier in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkId<'a> {
+    Command(&'a str),
+    Function(&'a str),
+    Impact(&'a str, &'a str),
 }
 
 /// A cursor over a pane's selectable rows and the first line shown.
@@ -185,6 +241,8 @@ pub struct App<'a> {
     /// The comparison asked for and not shown yet
     pub pending: Option<Request<'a>>,
     requests: u64,
+    /// The cursors when the pending comparison was asked for
+    marks: Option<Marks<'a>>,
     pub crate_names: HashMap<&'a str, &'a str>,
     /// The comparison: on or off, and its base and head snapshots (head alone when off)
     pub diff_on: bool,
@@ -332,6 +390,7 @@ impl<'a> App<'a> {
             worker: None,
             pending: None,
             requests: 0,
+            marks: None,
             crate_names,
             diff_on,
             base,
@@ -457,6 +516,9 @@ impl<'a> App<'a> {
             base.min(head)
         };
         self.requests += 1;
+        if self.pending.is_none() {
+            self.marks = Some(self.marks());
+        }
         let req = Request {
             seq: self.requests,
             on,
@@ -477,11 +539,46 @@ impl<'a> App<'a> {
 
     /// Puts a computed comparison on screen, unless a newer one was asked for since. Returns
     /// whether it did.
+    ///
+    /// The command and the function stay as before. A cursor the user moved while the comparison
+    /// was being made (in the command list, the tree, the function panel or the impact pane) stays
+    /// on the same command, tree path or link when the new snapshot has it.
     pub fn apply(&mut self, ready: Ready<'a>) -> bool {
         if self.pending != Some(ready.req) {
+            if let Some(w) = &self.worker {
+                let _ = w.send(Job::Free(ready.cur));
+            }
             return false;
         }
         self.pending = None;
+        let now = self.marks();
+        let was = self.marks.take().unwrap_or_else(|| now.clone());
+        let keep_list = now.list.filter(|_| was.list != now.list);
+        let keep_tree = (was.cmd != now.cmd
+            || was.tree != now.tree
+            || was.open != now.open
+            || was.inspected != now.inspected)
+            .then(|| {
+                let path = self.ids_along(now.tree.as_deref()?)?;
+                let open: Vec<_> = (self.open.iter())
+                    .filter_map(|(k, &v)| Some((self.ids_along(k)?, v)))
+                    .collect();
+                Some((path, open))
+            })
+            .flatten();
+        let links = |a: &Self, at: usize, impact: bool| {
+            let all = if impact { a.impact_links() } else { a.links() };
+            let l = a.link_id(*all.get(at)?);
+            let nth = all[..at].iter().filter(|&&x| a.link_id(x) == l).count();
+            Some((l, nth))
+        };
+        let keep_detail = ((was.inspected, was.detail) != (now.inspected, now.detail))
+            .then(|| links(self, self.detail.cursor, false))
+            .flatten()
+            .map(|l| (l, self.detail.offset));
+        let keep_impact = (was.impact != now.impact)
+            .then(|| links(self, self.impact.cursor, true))
+            .flatten();
         let Request { on, base, head, .. } = ready.req;
         let cmd_id = self.command().id.as_str();
         let insp = self.inspected;
@@ -501,13 +598,123 @@ impl<'a> App<'a> {
         if let Some((&id, _)) = self.view().snapshot.functions.get_key_value(insp) {
             self.reveal(ci, id);
         }
-        self.cmds.cursor = self
-            .visible_commands()
-            .iter()
-            .position(|&i| i == ci)
+        let visible = self.visible_commands();
+        let commands = &self.view().snapshot.commands;
+        let list = keep_list.and_then(|id| visible.iter().position(|&i| commands[i].id == id));
+        self.cmds.cursor = list
+            .or_else(|| visible.iter().position(|&i| i == ci))
             .unwrap_or(0);
         self.cmds.follow = true;
+        if self.command().id != cmd_id {
+            return true;
+        }
+        if let Some((path, open)) = keep_tree {
+            self.keep_tree(&path, &open);
+        }
+        let find = |a: &Self, (l, nth): (LinkId<'a>, usize), all: Vec<Link<'a>>| {
+            (all.iter().enumerate())
+                .filter(|&(_, &x)| a.link_id(x) == l)
+                .nth(nth)
+                .map(|(i, _)| i)
+        };
+        if let Some((l, offset)) = keep_detail
+            && let Some(i) = find(self, l, self.links())
+        {
+            self.detail = Scroll {
+                cursor: i,
+                offset,
+                follow: true,
+            };
+        }
+        if let Some(l) = keep_impact
+            && let Some(i) = find(self, l, self.impact_links())
+        {
+            self.impact.cursor = i;
+            self.impact.follow = true;
+        }
         true
+    }
+
+    fn marks(&self) -> Marks<'a> {
+        let commands = &self.view().snapshot.commands;
+        Marks {
+            list: (self.visible_commands().get(self.cmds.cursor)).map(|&i| commands[i].id.as_str()),
+            cmd: self.command().id.as_str(),
+            tree: self.rows.get(self.tree.cursor).map(|r| r.key.clone()),
+            open: self.open.clone(),
+            inspected: self.inspected,
+            detail: self.detail.cursor,
+            impact: self.impact.cursor,
+        }
+    }
+
+    fn link_id(&self, l: Link<'a>) -> LinkId<'a> {
+        let commands = &self.view().snapshot.commands;
+        match l {
+            Link::Command(ci) => LinkId::Command(commands[ci].id.as_str()),
+            Link::Function(id) => LinkId::Function(id),
+            Link::Impact(ci, via) => LinkId::Impact(commands[ci].id.as_str(), via),
+        }
+    }
+
+    /// The functions a tree key goes through from the current command's handler, each with the
+    /// count of the same callee earlier among its caller's edges.
+    fn ids_along(&self, key: &[u32]) -> Option<Vec<(&'a str, usize)>> {
+        let s = &self.view().snapshot;
+        let (mut id, _) = s.functions.get_key_value(self.command().root.as_str())?;
+        let mut out = Vec::new();
+        for &i in key {
+            let kids = s.edges.get(*id)?;
+            let to = kids.get(i as usize)?.to.as_str();
+            let nth = kids[..i as usize].iter().filter(|e| e.to == to).count();
+            (id, _) = s.functions.get_key_value(to)?;
+            out.push((*id, nth));
+        }
+        Some(out)
+    }
+
+    /// The tree key of such a path in the snapshot on screen.
+    fn key_along(&self, path: &[(&str, usize)]) -> Option<Vec<u32>> {
+        let s = &self.view().snapshot;
+        let mut id = self.command().root.as_str();
+        let mut key = Vec::new();
+        for &(to, nth) in path {
+            let kids = s.edges.get(id)?;
+            let (at, _) = (kids.iter().enumerate())
+                .filter(|(_, e)| e.to == to)
+                .nth(nth)?;
+            key.push(at as u32);
+            id = to;
+        }
+        Some(key)
+    }
+
+    /// Puts the tree's cursor back on the row the user chose, with the rows they opened or closed,
+    /// when the snapshot on screen has that path.
+    fn keep_tree(&mut self, path: &[(&'a str, usize)], open: &[(Vec<(&'a str, usize)>, bool)]) {
+        let Some(key) = self.key_along(path) else {
+            return;
+        };
+        let mut map: HashMap<Vec<u32>, bool> = (open.iter())
+            .filter_map(|(p, v)| Some((self.key_along(p)?, *v)))
+            .collect();
+        for n in 0..key.len() {
+            map.insert(key[..n].to_vec(), true);
+        }
+        let (old_open, old_tree) = (std::mem::replace(&mut self.open, map), self.tree);
+        self.rebuild();
+        match self.rows.iter().position(|r| r.key == key) {
+            Some(p) => {
+                self.tree.cursor = p;
+                self.tree.follow = true;
+            }
+            None => {
+                // cut off at MAX_ROWS: the tree as the comparison showed it
+                self.open = old_open;
+                self.rebuild();
+                self.tree = old_tree;
+            }
+        }
     }
 
     /// The web viewer's commit click: the commit against the one before it (the base alone).

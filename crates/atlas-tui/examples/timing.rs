@@ -5,11 +5,17 @@
 //! "key" is the key and the redraw that shows "계산 중", "shown" the time from the key until the
 //! result is on screen, and "apply" the app thread's part of that (taking the result and the
 //! redraw), which is when the screen does not answer keys.
+//!
+//! Then, from one comparison, rounds of: one `[`, one change straight to where three `[` end
+//! (history Enter), three `[` at once, three `[` 150 ms apart; the steps of one comparison
+//! ([`compute_until`]); and cursors moved while a comparison is being made.
 //! usage: cargo run --release -p atlas-tui --example timing -- <atlas-data.json> [width height]
 use atlas_model::Atlas;
-use atlas_tui::{App, screen, worker};
+use atlas_tui::{App, Focus, Ready, Request, compute_until, screen, worker};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::time::Instant;
+use std::cell::RefCell;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
@@ -17,6 +23,71 @@ fn ms(t: Instant) -> f64 {
 
 fn max(v: &[f64]) -> f64 {
     v.iter().cloned().fold(0.0, f64::max)
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut v = v.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// Waits for the comparison asked for and draws it: ms of the app thread's part.
+fn wait<'a>(app: &mut App<'a>, done: &Receiver<Ready<'a>>, w: u16, h: u16) -> f64 {
+    while app.pending.is_some() {
+        let r = done.recv().expect("worker");
+        let t = Instant::now();
+        if app.apply(r) {
+            screen(app, w, h);
+            return ms(t);
+        }
+    }
+    0.0
+}
+
+/// Back to the comparison of commit `h0` with the one before it.
+fn reset<'a>(app: &mut App<'a>, done: &Receiver<Ready<'a>>, h0: usize, (w, h): (u16, u16)) {
+    app.choose_commit(h0);
+    wait(app, done, w, h);
+}
+
+/// Sends keys `gap` apart, each drawn, and waits for the result: ms from the first and from the
+/// last key until it is on screen.
+fn change<'a>(
+    app: &mut App<'a>,
+    done: &Receiver<Ready<'a>>,
+    keys: &[KeyCode],
+    gap: Duration,
+    (w, h): (u16, u16),
+) -> (f64, f64, f64) {
+    let (mut first, mut last) = (None, Instant::now());
+    for (i, &c) in keys.iter().enumerate() {
+        if i > 0 {
+            std::thread::sleep(gap);
+        }
+        let t = Instant::now();
+        app.key(KeyEvent::new(c, KeyModifiers::NONE));
+        screen(app, w, h);
+        if app.pending.is_some() {
+            first.get_or_insert(t);
+            last = t;
+        }
+    }
+    let a = wait(app, done, w, h);
+    (first.map_or(0.0, ms), ms(last), a)
+}
+
+/// The command under the command list's cursor, the tree row's function, the function panel's
+/// link.
+fn cursors(app: &App<'_>) -> (String, String, String) {
+    let list = app.visible_commands()[app.cmds.cursor];
+    (
+        app.view().snapshot.commands[list].id.clone(),
+        app.rows
+            .get(app.tree.cursor)
+            .map_or("", |r| r.id)
+            .to_string(),
+        format!("{:?}", app.links().get(app.detail.cursor)),
+    )
 }
 
 fn main() {
@@ -172,6 +243,104 @@ fn main() {
             max(&shown),
             max(&apply)
         );
+
+        // rounds from the same comparison
+        let h0 = app.target().2.max(4);
+        let size = (w, h);
+        let none = Duration::ZERO;
+        let (mut one, mut jump, mut three, mut spaced, mut spaced_last, mut ap) =
+            (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let rounds: usize = std::env::var("ROUNDS").map_or(5, |s| s.parse().expect("ROUNDS"));
+        for round in 1..=rounds {
+            reset(&mut app, &done, h0, size);
+            let (a, _, x) = change(&mut app, &done, &[KeyCode::Char('[')], none, size);
+            reset(&mut app, &done, h0, size);
+            let hist = [KeyCode::Char('r'), KeyCode::Up, KeyCode::Up, KeyCode::Up];
+            for c in hist {
+                app.key(k(c));
+            }
+            let (b, _, y) = change(&mut app, &done, &[KeyCode::Enter], none, size);
+            reset(&mut app, &done, h0, size);
+            let (c, _, z) = change(&mut app, &done, &[KeyCode::Char('['); 3], none, size);
+            reset(&mut app, &done, h0, size);
+            let gap = Duration::from_millis(150);
+            let (d, e, u) = change(&mut app, &done, &[KeyCode::Char('['); 3], gap, size);
+            println!(
+                "round {round}: [ {a:.0} ms, jump to [[[ {b:.0} ms, [ [ [ {c:.0} ms, \
+                 [ [ [ 150 ms apart {d:.0} ms ({e:.0} ms after the last)"
+            );
+            one.push(a);
+            jump.push(b);
+            three.push(c);
+            spaced.push(d);
+            spaced_last.push(e);
+            ap.extend([x, y, z, u]);
+        }
+        println!(
+            "median: [ {:.0} ms, jump {:.0} ms, [ [ [ {:.0} ms ({:.2}x of [, {:.2}x of jump), \
+             spaced {:.0} ms ({:.0} ms after the last), apply+draw max {:.1} ms",
+            median(&one),
+            median(&jump),
+            median(&three),
+            median(&three) / median(&one),
+            median(&three) / median(&jump),
+            median(&spaced),
+            median(&spaced_last),
+            max(&ap)
+        );
+
+        // the steps of one comparison: `stop` is asked between them
+        let names = ["merged", "diff", "stats", "search index", "crates"];
+        for _ in 0..3 {
+            let req = Request {
+                seq: 0,
+                on: true,
+                base: h0 - 2,
+                head: h0 - 1,
+                command: Some(app.command().id.as_str()),
+            };
+            let marks = RefCell::new(vec![Instant::now()]);
+            let stop = || {
+                marks.borrow_mut().push(Instant::now());
+                false
+            };
+            let ready = compute_until(&app.engine, req, &stop);
+            let t = marks.into_inner();
+            let mut line = String::from("steps:");
+            for (i, n) in names.iter().enumerate() {
+                let d = t[i + 1].duration_since(t[i]).as_secs_f64() * 1000.0;
+                line.push_str(&format!(" {n} {d:.0} ms,"));
+            }
+            let end = ms(t[names.len()]);
+            println!("{line} shortest {end:.0} ms, total {:.0} ms", ms(t[0]));
+            drop(ready);
+        }
+
+        // cursors moved while a comparison is being made stay where they were put
+        app.choose_commit(h0);
+        wait(&mut app, &done, w, h);
+        app.focus = Focus::Commands;
+        app.key(k(KeyCode::Char('[')));
+        for c in [KeyCode::Down, KeyCode::Down, KeyCode::Down] {
+            app.key(k(c));
+        }
+        let want = cursors(&app);
+        wait(&mut app, &done, w, h);
+        println!("moved command list: kept {}", cursors(&app).0 == want.0);
+        app.focus = Focus::Tree;
+        app.key(k(KeyCode::Char('[')));
+        for c in [KeyCode::Down, KeyCode::Down, KeyCode::Right, KeyCode::Down] {
+            app.key(k(c));
+        }
+        let want = cursors(&app);
+        wait(&mut app, &done, w, h);
+        println!("moved tree: kept {}", cursors(&app).1 == want.1);
+        app.focus = Focus::Detail;
+        app.key(k(KeyCode::Char('[')));
+        app.key(k(KeyCode::Down));
+        let want = cursors(&app);
+        wait(&mut app, &done, w, h);
+        println!("moved function panel: kept {}", cursors(&app).2 == want.2);
         app.worker = None;
     });
     println!("tree rows {}", app.rows.len());
