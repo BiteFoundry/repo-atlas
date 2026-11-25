@@ -1,0 +1,1906 @@
+<title>Repo Atlas</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap">
+<style>
+/* Layout: 3-pane code atlas — command catalog | E2E call tree | function inspector. Collapses to one column on phones. */
+:root {
+  --bg:#f3f5f8; --panel:#ffffff; --sunk:#eef1f5; --line:#dce2ea; --fg:#18202b; --muted:#5a6575; --faint:#8a95a5;
+  --accent:#2a50c8; --accent-soft:#e7ecfb; --hl:#fff1bf;
+  --k-net:#0a7a6f; --k-chan:#a3610a; --k-dyn:#7142c4; --k-mw:#566170;
+  --k-net-soft:#e0f2ef; --k-chan-soft:#f8eddb; --k-dyn-soft:#efe8fa; --k-mw-soft:#eceff3;
+  --cr1:#2a50c8; --cr2:#0a7a6f; --cr3:#a3610a; --cr4:#b0386d; --cr5:#7142c4; --cr6:#3b7a1d; --cr7:#566170;
+  --code-bg:#f7f8fb; --t-kw:#7142c4; --t-str:#0a7a6f; --t-com:#8a95a5; --t-type:#2a50c8; --t-mac:#b0386d; --t-num:#a3610a; --t-attr:#566170;
+  --ok:#2f7a3a; --ok-soft:#e3f1e5; --edge:#9aa6b6; --line-strong:#c3ccd8;
+  --d-add:#2f7a3a; --d-add-soft:#e3f1e5; --d-mod:#b25a00; --d-mod-soft:#fcefdc; --d-del:#c23a2e; --d-del-soft:#fbe6e3; --on-d:#ffffff;
+  --f-ui:"IBM Plex Sans KR", "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", system-ui, sans-serif;
+  --f-mono:"JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --f-display:"Space Grotesk", "IBM Plex Sans KR", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg:#0d1218; --panel:#131921; --sunk:#10151c; --line:#253040; --fg:#e1e6ed; --muted:#9aa5b4; --faint:#6b7686;
+  --accent:#86a2ff; --accent-soft:#1b2747; --hl:#3a3315;
+  --k-net:#4fc6b7; --k-chan:#e2a44a; --k-dyn:#b18ef2; --k-mw:#9aa5b4;
+  --k-net-soft:#0f2f2b; --k-chan-soft:#33260f; --k-dyn-soft:#2a2140; --k-mw-soft:#1d2430;
+  --cr1:#86a2ff; --cr2:#4fc6b7; --cr3:#e2a44a; --cr4:#ec80b1; --cr5:#b18ef2; --cr6:#8fcf6b; --cr7:#9aa5b4;
+  --code-bg:#0f141b; --t-kw:#b18ef2; --t-str:#4fc6b7; --t-com:#6b7686; --t-type:#86a2ff; --t-mac:#ec80b1; --t-num:#e2a44a; --t-attr:#9aa5b4;
+  --ok:#7fcf8a; --ok-soft:#16301b; --edge:#56637a; --line-strong:#3a4759;
+  --d-add:#7fcf8a; --d-add-soft:#16301b; --d-mod:#f0a54a; --d-mod-soft:#33240f; --d-del:#f2857b; --d-del-soft:#3a1a18; --on-d:#10151c; color-scheme: dark; } }
+:root[data-theme="dark"] {
+  --bg:#0d1218; --panel:#131921; --sunk:#10151c; --line:#253040; --fg:#e1e6ed; --muted:#9aa5b4; --faint:#6b7686;
+  --accent:#86a2ff; --accent-soft:#1b2747; --hl:#3a3315;
+  --k-net:#4fc6b7; --k-chan:#e2a44a; --k-dyn:#b18ef2; --k-mw:#9aa5b4;
+  --k-net-soft:#0f2f2b; --k-chan-soft:#33260f; --k-dyn-soft:#2a2140; --k-mw-soft:#1d2430;
+  --cr1:#86a2ff; --cr2:#4fc6b7; --cr3:#e2a44a; --cr4:#ec80b1; --cr5:#b18ef2; --cr6:#8fcf6b; --cr7:#9aa5b4;
+  --code-bg:#0f141b; --t-kw:#b18ef2; --t-str:#4fc6b7; --t-com:#6b7686; --t-type:#86a2ff; --t-mac:#ec80b1; --t-num:#e2a44a; --t-attr:#9aa5b4;
+  --ok:#7fcf8a; --ok-soft:#16301b; --edge:#56637a; --line-strong:#3a4759;
+  --d-add:#7fcf8a; --d-add-soft:#16301b; --d-mod:#f0a54a; --d-mod-soft:#33240f; --d-del:#f2857b; --d-del-soft:#3a1a18; --on-d:#10151c; color-scheme: dark; }
+
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--fg); font-family: var(--f-ui); font-size: 14px; line-height: 1.5;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 0; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.mono { font-family: var(--f-mono); }
+
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; padding-block: 12px; border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.brand b { font-family: var(--f-display); font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+.brand .repo { color: var(--muted); font-size: 13px; }
+.mockpill { font-size: 11px; letter-spacing: .04em; color: var(--k-chan); background: var(--k-chan-soft); padding: 2px 8px; border-radius: 99px; white-space: nowrap; }
+.searchbox { position: relative; flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.searchrow { display: flex; gap: 8px; }
+.searchrow input { flex: 1; min-width: 0; font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+.searchrow button { background: var(--accent); color: var(--panel); border-radius: 8px; padding: 0 16px; font-weight: 500; white-space: nowrap; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips button { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 2px 10px; background: var(--panel); text-align: left; }
+.chips button:hover { color: var(--accent); border-color: var(--accent); }
+.results { position: absolute; z-index: 20; top: 44px; left: 0; right: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(10,20,40,.18); padding: 10px; max-height: 70vh; overflow: auto; }
+.results header { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; padding: 2px 6px 8px; color: var(--muted); font-size: 12px; }
+.res { display: grid; grid-template-columns: minmax(0,1fr) 90px; gap: 4px 14px; width: 100%; text-align: left; padding: 8px; border-radius: 8px; }
+.res:hover { background: var(--sunk); }
+.res .n { font-family: var(--f-mono); font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.res .s { grid-column: 1 / -1; color: var(--muted); font-size: 12.5px; }
+.res .w { grid-column: 1 / -1; font-size: 12px; color: var(--accent); }
+.bar { align-self: center; height: 6px; background: var(--sunk); border-radius: 3px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); }
+
+.main { display: grid; grid-template-columns: 290px minmax(0,1fr) 380px; }
+.col { min-width: 0; min-height: 0; }
+.cat { border-right: 1px solid var(--line); padding: 14px 14px 24px 0; }
+.center { padding: 14px 18px 32px; }
+.insp { border-left: 1px solid var(--line); padding: 14px 0 32px 18px; }
+@media (min-width: 1101px) {
+  html, body { height: 100%; }
+  body { display: grid; grid-template-rows: auto auto minmax(0,1fr); grid-template-columns: minmax(0,1fr); }
+  .main { min-height: 0; }
+  .col { overflow: auto; }
+}
+@media (max-width: 1100px) {
+  .main { grid-template-columns: 250px minmax(0,1fr); }
+  .insp { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); padding: 16px 0 40px; }
+}
+@media (max-width: 760px) {
+  .main { grid-template-columns: minmax(0,1fr); }
+  .cat { border-right: 0; border-bottom: 1px solid var(--line); padding-right: 0; }
+  .center { padding: 14px 0 28px; }
+}
+
+.label { font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--faint); }
+.cat input { width: 100%; font: inherit; font-size: 13px; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin-bottom: 12px; }
+.grp { display: flex; flex-direction: column; gap: 2px; margin-bottom: 14px; }
+.grp .label { display: flex; justify-content: space-between; padding: 0 8px 4px; }
+.cmd { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 0 8px; align-items: baseline; text-align: left; padding: 7px 8px; border-radius: 8px; }
+.cmd:hover { background: var(--sunk); }
+.cmd[aria-current="true"] { background: var(--accent-soft); }
+.cmd .p { font-family: var(--f-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.cmd .m { grid-column: 2; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.verb { font-family: var(--f-mono); font-size: 10.5px; font-weight: 500; padding: 1px 6px; border-radius: 4px; background: var(--sunk); color: var(--muted); min-width: 48px; text-align: center; display: inline-block; }
+.verb.PUT, .verb.POST { color: var(--k-chan); background: var(--k-chan-soft); }
+.verb.GET { color: var(--k-net); background: var(--k-net-soft); }
+.verb.DELETE { color: var(--cr4); background: var(--sunk); }
+.verb.gRPC { color: var(--k-dyn); background: var(--k-dyn-soft); }
+.verb.CLI { color: var(--cr6); background: var(--ok-soft); }
+.scale { margin-top: 8px; padding: 10px; border: 1px dashed var(--line); border-radius: 8px; color: var(--muted); font-size: 12px; }
+
+.chead { display: flex; flex-direction: column; gap: 8px; }
+.ctitle { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ctitle h1 { margin: 0; font-family: var(--f-mono); font-size: 19px; font-weight: 500; overflow-wrap: anywhere; }
+.cdesc { color: var(--muted); }
+.cmeta { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.cmeta b { color: var(--fg); font-weight: 600; }
+.cmeta .mono { overflow-wrap: anywhere; }
+.crates { display: flex; flex-wrap: wrap; gap: 6px; }
+.crate { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.crate i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+.crates .crate { border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; background: var(--panel); }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-block: 10px; font-size: 12.5px; color: var(--muted); }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { padding: 4px 10px; font-size: 12.5px; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+.toolbar label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
+
+.tree { overflow-x: auto; padding-bottom: 8px; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 6px; border-radius: 6px; }
+.row:hover { background: var(--sunk); }
+.node.sel > .row { background: var(--accent-soft); }
+.node.flash > .row { animation: flash 1.6s ease-out; }
+@keyframes flash { 0%, 40% { background: var(--hl); } 100% { background: var(--accent-soft); } }
+@media (prefers-reduced-motion: reduce) { .node.flash > .row { animation: none; } }
+.caret { width: 18px; height: 18px; display: inline-grid; place-items: center; color: var(--faint); border-radius: 4px; transition: transform .15s; }
+.caret[aria-expanded="true"] { transform: rotate(90deg); }
+.caret.none { visibility: hidden; }
+.step { font-family: var(--f-mono); font-size: 10.5px; color: var(--faint); min-width: 16px; text-align: right; font-variant-numeric: tabular-nums; }
+.fname { font-family: var(--f-mono); font-size: 13px; font-weight: 500; text-align: left; overflow-wrap: anywhere; }
+.fname:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.cond { font-size: 12px; color: var(--muted); }
+.ek { font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 99px; white-space: nowrap; }
+.ek-net { color: var(--k-net); background: var(--k-net-soft); }
+.ek-chan { color: var(--k-chan); background: var(--k-chan-soft); }
+.ek-dyn { color: var(--k-dyn); background: var(--k-dyn-soft); }
+.ek-mw { color: var(--k-mw); background: var(--k-mw-soft); }
+.tag { font-size: 11px; color: var(--faint); border: 1px solid var(--line); padding: 0 6px; border-radius: 99px; white-space: nowrap; }
+.jump { font-size: 11.5px; color: var(--accent); }
+.rowsp { flex: 1 1 auto; }
+.codebtn { font-size: 11.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 1px 8px; background: var(--panel); }
+.codebtn[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.sum { color: var(--muted); font-size: 12.5px; padding: 0 6px 4px 56px; max-width: 78ch; }
+.tree.nosum .sum { display: none; }
+.tree.nohub .node.hub { display: none; }
+.kids { margin-left: 15px; padding-left: 8px; border-left: 1px solid var(--line); }
+.codewrap { margin: 2px 6px 8px 56px; }
+@media (max-width: 760px) { .sum, .codewrap { padding-left: 0; margin-left: 30px; } .kids { margin-left: 8px; padding-left: 6px; } }
+
+pre.code { margin: 0; font-family: var(--f-mono); font-size: 12px; line-height: 1.6; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 0; overflow-x: auto; }
+pre.code .ln { display: block; padding: 0 14px 0 0; white-space: pre; }
+pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px; padding-right: 12px; text-align: right; color: var(--faint); user-select: none; }
+.codecap { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--muted); padding: 0 2px 4px; font-family: var(--f-mono); overflow-wrap: anywhere; }
+.t-kw { color: var(--t-kw); } .t-str { color: var(--t-str); } .t-com { color: var(--t-com); font-style: italic; }
+.t-type { color: var(--t-type); } .t-mac { color: var(--t-mac); } .t-num { color: var(--t-num); } .t-attr { color: var(--t-attr); } .t-lt { color: var(--t-mac); }
+
+.insp section { display: flex; flex-direction: column; gap: 8px; padding-block: 14px; border-bottom: 1px solid var(--line); }
+.insp section:first-child { padding-top: 0; }
+.insp section:last-child { border-bottom: 0; }
+.insp h2 { margin: 0; font-family: var(--f-mono); font-size: 16px; font-weight: 500; overflow-wrap: anywhere; }
+.loc { font-family: var(--f-mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.insp p { margin: 0; }
+.note { font-size: 13px; background: var(--k-chan-soft); color: var(--fg); padding: 10px 12px; border-radius: 8px; }
+.kin { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 2px 10px; align-items: center; }
+.kin button { display: contents; text-align: left; }
+.kin .c { display: flex; gap: 8px; align-items: baseline; min-width: 0; padding: 5px 0; }
+.kin .c span:last-child { font-family: var(--f-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.kin button:hover .c span:last-child { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
+.chon { font-family: var(--f-display); font-weight: 600; font-size: 15px; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.chon small { font-family: var(--f-ui); font-weight: 400; font-size: 11px; color: var(--muted); }
+.dir { font-size: 11px; padding: 1px 7px; border-radius: 99px; white-space: nowrap; justify-self: start; }
+.dir.d { color: var(--ok); background: var(--ok-soft); }
+.dir.i { color: var(--k-chan); background: var(--k-chan-soft); }
+.explain { font-size: 12px; color: var(--muted); }
+.unreach { font-size: 12px; color: var(--muted); }
+.unreach summary { cursor: pointer; }
+.trail { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-family: var(--f-mono); font-size: 12px; }
+.trail button { padding: 1px 6px; border-radius: 4px; background: var(--sunk); overflow-wrap: anywhere; text-align: left; }
+.trail button:hover { color: var(--accent); }
+.trail .arr { color: var(--faint); font-family: var(--f-ui); font-size: 11px; }
+.trail .arr.ind { color: var(--k-chan); font-weight: 500; }
+.links { display: grid; gap: 2px; }
+.links button { display: flex; gap: 8px; align-items: baseline; text-align: left; padding: 3px 4px; border-radius: 4px; font-family: var(--f-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.links button:hover { background: var(--sunk); color: var(--accent); }
+.links .ek { font-family: var(--f-ui); }
+.empty { color: var(--faint); font-size: 12.5px; }
+
+.viewtabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-top: 12px; }
+.viewtabs button { padding: 8px 14px; font-weight: 500; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.viewtabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); }
+.gwrap { position: relative; height: clamp(420px, calc(100vh - 300px), 1000px); border: 1px solid var(--line); border-radius: 10px; background: var(--panel); overflow: hidden; }
+@media (max-width: 1100px) { .gwrap { height: 70vh; min-height: 380px; } }
+@media (min-width: 1101px) {
+  .center { display: flex; flex-direction: column; }
+  #graphview { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+  .gwrap { flex: 1 1 auto; height: auto; min-height: 440px; }
+}
+#gsvg { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; user-select: none; }
+#gsvg.dragging { cursor: grabbing; }
+.gmsg { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; padding: 24px; text-align: center; color: var(--muted); background: var(--panel); }
+.ghint { position: absolute; left: 10px; bottom: 8px; font-size: 11.5px; color: var(--faint); background: var(--panel); padding: 2px 8px; border-radius: 6px; pointer-events: none; }
+.gcl .area { fill: var(--sunk); stroke: var(--line); }
+.gcl-cmd .area { fill: var(--accent-soft); stroke: var(--accent); stroke-opacity: .35; }
+.gcl text { fill: var(--muted); font: 600 11px var(--f-ui); letter-spacing: .06em; }
+.gn { cursor: pointer; transition: opacity .2s; }
+.gn .box { fill: var(--panel); stroke: var(--line-strong); stroke-width: 1; }
+.gn text { fill: var(--fg); font: 500 12px var(--f-mono); }
+.gn .dn { fill: var(--faint); font-size: 10.5px; }
+.gn .vb { fill: var(--accent); font-size: 10.5px; }
+.gn.cmdn .box { stroke: var(--accent); }
+.gn:hover .box { stroke: var(--accent); }
+.gn:focus { outline: none; }
+.gn:focus-visible .box { stroke: var(--accent); stroke-width: 3; }
+.gn.cur .box { stroke-width: 2.5; }
+.gn.up .box { stroke: var(--accent); stroke-width: 1.8; }
+.gn.down .box { stroke: var(--cr4); stroke-width: 1.8; }
+.gn.sel .box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2.5; }
+.badge rect { fill: var(--accent); }
+.badge text { fill: var(--panel); font: 600 11px var(--f-ui); text-anchor: middle; }
+.badge.ind rect { fill: var(--k-chan); }
+.ge { fill: none; stroke: var(--edge); stroke-width: 1.3; transition: opacity .2s; }
+.ge.k-entry { stroke: var(--accent); }
+.ge.k-mw { stroke: var(--k-mw); stroke-dasharray: 2 3; }
+.ge.k-dyn { stroke: var(--k-dyn); stroke-dasharray: 5 3; }
+.ge.k-chan { stroke: var(--k-chan); stroke-dasharray: 6 3; stroke-width: 1.6; }
+.ge.k-net { stroke: var(--k-net); stroke-dasharray: 9 4; stroke-width: 1.6; }
+.ge.up { stroke: var(--accent); stroke-width: 2.4; }
+.ge.down { stroke: var(--cr4); stroke-width: 1.8; }
+.dim { opacity: .18; }
+.mk-call { fill: var(--edge); } .mk-entry, .mk-up { fill: var(--accent); } .mk-down { fill: var(--cr4); }
+.mk-mw { fill: var(--k-mw); } .mk-dyn { fill: var(--k-dyn); } .mk-chan { fill: var(--k-chan); } .mk-net { fill: var(--k-net); }
+.lg { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; white-space: nowrap; }
+.lg i { width: 18px; height: 3px; border-radius: 2px; display: inline-block; }
+@media (prefers-reduced-motion: reduce) { .gn, .ge { transition: none; } }
+#gmini { position: absolute; right: 10px; bottom: 10px; width: 220px; height: 150px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px rgba(10,20,40,.14); cursor: crosshair; touch-action: none; }
+@media (max-width: 760px) { #gmini { width: 130px; height: 96px; } .ghint { display: none; } }
+.mini-cl { fill: var(--sunk); stroke: var(--line); }
+.mini-n { fill: var(--line-strong); }
+.mini-n.up, .mini-n.sel { fill: var(--accent); }
+.mini-n.down { fill: var(--cr4); }
+
+/* history bar, diff colors, impact view */
+.hist { min-width: 0; border-bottom: 1px solid var(--line); padding-block: 8px; display: flex; flex-direction: column; gap: 6px; }
+.hhead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.hhead .label { margin: 0; }
+.hnote { font-size: 12px; color: var(--muted); }
+.hctl { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12.5px; color: var(--muted); }
+.hctl select { font: 500 12px var(--f-mono); color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; max-width: 46vw; }
+.hctl button { font-size: 12.5px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.hctl button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.tl { list-style: none; margin: 0; padding: 0; display: flex; overflow-x: auto; position: relative; }
+.tl li { flex: 1 1 0; min-width: 176px; position: relative; display: flex; align-items: flex-start; }
+.tl li::before { content: ""; position: absolute; left: 0; right: 0; top: 14px; height: 2px; background: var(--line-strong); }
+.tl li:last-child::before { right: auto; width: 0; }
+.tl li.inr::before { background: var(--accent); }
+.tc { position: relative; z-index: 1; display: flex; align-items: flex-start; gap: 7px; max-width: calc(100% - 12px); padding: 4px 9px 5px 6px; border-radius: 8px; background: var(--bg); border: 1px solid transparent; text-align: left; }
+.tc:hover { border-color: var(--line-strong); }
+.tc[aria-pressed="true"] { border-color: var(--accent); background: var(--panel); }
+.tc .dot { flex: none; width: 12px; height: 12px; margin-top: 3px; border-radius: 50%; background: var(--panel); border: 2px solid var(--line-strong); }
+.tc.in .dot { border-color: var(--accent); }
+.tc.head .dot { background: var(--accent); border-color: var(--accent); }
+.tc.base .dot { border-color: var(--accent); background: var(--accent-soft); }
+.tc .tb { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.tc .l1 { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.tc .sha { font: 500 12px var(--f-mono); }
+.tc .t { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tc[aria-pressed="true"] .t { color: var(--fg); }
+.tc .role { font-size: 10.5px; font-weight: 600; color: var(--accent); }
+.vchip { flex: none; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
+.vchip.v-select { color: var(--d-add); background: var(--d-add-soft); }
+.vchip.v-widen { color: var(--d-mod); background: var(--d-mod-soft); }
+.vchip.v-full { color: var(--d-del); background: var(--d-del-soft); }
+.vchip.v-base { color: var(--muted); background: var(--sunk); }
+.gn.d-add .box { stroke: var(--d-add); stroke-width: 2; fill: var(--d-add-soft); }
+.gn.d-mod .box { stroke: var(--d-mod); stroke-width: 2; fill: var(--d-mod-soft); }
+.gn.d-del { opacity: .65; } .gn.d-del .box { stroke: var(--d-del); stroke-dasharray: 4 3; fill: var(--d-del-soft); }
+.gn.d-del text { text-decoration: line-through; }
+.dm rect { stroke: none; } .gn .dm text { fill: var(--on-d); font: 600 10px var(--f-ui); }
+.dm.d-add rect { fill: var(--d-add); } .dm.d-mod rect { fill: var(--d-mod); } .dm.d-del rect { fill: var(--d-del); }
+.ge.d-add { stroke: var(--d-add); stroke-width: 2.2; }
+.ge.d-del { stroke: var(--d-del); stroke-width: 1.6; stroke-dasharray: 5 4; }
+.mk-dadd { fill: var(--d-add); } .mk-ddel { fill: var(--d-del); }
+.dchip { font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 4px; white-space: nowrap; }
+.dchip.d-add { color: var(--d-add); background: var(--d-add-soft); } .dchip.d-mod { color: var(--d-mod); background: var(--d-mod-soft); } .dchip.d-del { color: var(--d-del); background: var(--d-del-soft); }
+.row.edel > .fname { text-decoration: line-through; opacity: .6; }
+.ib { grid-column: 2; justify-self: start; margin-top: 3px; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; }
+.ib.k-dir, .ib.k-new { color: var(--d-mod); background: var(--d-mod-soft); }
+.ib.k-ind { color: var(--k-chan); background: var(--k-chan-soft); }
+.ib.k-data { color: var(--d-del); background: var(--d-del-soft); }
+.chead.compact .cmeta, .chead.compact .crates, .chead.compact .cdesc { display: none; }
+.cimpact { font-size: 12.5px; padding: 6px 10px; border-radius: 6px; background: var(--d-mod-soft); color: var(--fg); align-self: flex-start; }
+.cimpact b { color: var(--d-mod); }
+.codediff .ln { position: relative; }
+.codediff .ln.a { background: var(--d-add-soft); } .codediff .ln.r { background: var(--d-del-soft); }
+.codediff .ln.a::after, .codediff .ln.r::after { position: absolute; left: 2px; top: 0; font-weight: 600; }
+.codediff .ln.a::after { content: "+"; color: var(--d-add); } .codediff .ln.r::after { content: "−"; color: var(--d-del); }
+.dlegend .lg i { height: 10px; width: 14px; border-radius: 3px; }
+#impactview:not([hidden]) { padding-top: 14px; display: flex; flex-direction: column; gap: 18px; }
+.ihead h2 { margin: 2px 0 4px; font-size: 19px; font-weight: 600; text-wrap: balance; }
+.ihead .range { font-family: var(--f-mono); font-size: 12px; color: var(--muted); }
+.verdict { border: 1px solid var(--line); border-left-width: 4px; border-radius: 10px; padding: 12px 16px; display: flex; flex-direction: column; gap: 6px; background: var(--panel); }
+.verdict.v-select { border-left-color: var(--d-add); } .verdict.v-widen { border-left-color: var(--d-mod); } .verdict.v-full { border-left-color: var(--d-del); }
+.verdict h3 { margin: 0; font-size: 17px; }
+.verdict.v-select h3 { color: var(--d-add); } .verdict.v-widen h3 { color: var(--d-mod); } .verdict.v-full h3 { color: var(--d-del); }
+.verdict p { margin: 0; max-width: 72ch; }
+.vstats { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 12.5px; color: var(--muted); }
+.vstats b { color: var(--fg); font-variant-numeric: tabular-nums; }
+.isec { display: flex; flex-direction: column; gap: 8px; }
+.isec > .label { margin: 0; }
+.irow { display: grid; grid-template-columns: minmax(0, 220px) 56px minmax(0,1fr); gap: 4px 12px; align-items: start; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.irow .c { display: flex; gap: 6px; align-items: baseline; font-family: var(--f-mono); font-size: 12.5px; min-width: 0; overflow-wrap: anywhere; }
+.irow .chon { font: 600 18px var(--f-mono); font-variant-numeric: tabular-nums; line-height: 1.2; }
+.irow .chon small { font: 500 11px var(--f-ui); color: var(--muted); margin-left: 1px; }
+.irow .why { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.ipath { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; font-family: var(--f-mono); font-size: 11.5px; }
+.ipath button { padding: 1px 5px; border-radius: 4px; background: var(--sunk); }
+.ipath button:hover { background: var(--accent-soft); color: var(--accent); }
+.ipath button.hitfn { background: var(--d-mod-soft); color: var(--d-mod); font-weight: 600; }
+.ipath .arr { color: var(--faint); } .ipath .arr.ind { color: var(--k-chan); font-family: var(--f-ui); }
+.kchip { align-self: flex-start; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; }
+.kchip.k-dir { color: var(--accent); background: var(--accent-soft); } .kchip.k-ind { color: var(--k-chan); background: var(--k-chan-soft); }
+.kchip.k-data { color: var(--d-del); background: var(--d-del-soft); } .kchip.k-new { color: var(--d-add); background: var(--d-add-soft); }
+.twrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.ttable { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.ttable th { text-align: left; font-weight: 500; color: var(--muted); font-size: 11.5px; padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.ttable td { padding: 6px 10px; border-top: 1px solid var(--line); vertical-align: top; }
+.ttable tr:first-child td { border-top: 0; }
+.ttable td.n { font-family: var(--f-mono); font-size: 12px; overflow-wrap: anywhere; }
+.ttable td.k { white-space: nowrap; color: var(--muted); }
+.ttable td.r { color: var(--muted); }
+.ttable td.r.data { color: var(--d-del); }
+.cmdline { position: relative; }
+.cmdline pre { margin: 0; padding: 10px 64px 10px 12px; background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px; font: 12px/1.6 var(--f-mono); overflow-x: auto; white-space: pre; }
+.cmdline button { position: absolute; top: 6px; right: 6px; font-size: 11.5px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); }
+.rules { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.rules li { display: grid; grid-template-columns: 74px minmax(0,1fr); gap: 2px 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 12.5px; }
+.rules li .st { font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; justify-self: start; align-self: start; color: var(--muted); background: var(--sunk); white-space: nowrap; }
+.rules li.hit .st { color: var(--on-d); background: var(--d-mod); }
+.rules li.hit.full .st { background: var(--d-del); }
+.rules li.hit.info .st { background: var(--muted); }
+.rules li b { font-weight: 600; }
+.rules li .dt { grid-column: 2; color: var(--muted); }
+.rules li:not(.hit) b { color: var(--muted); font-weight: 500; }
+.flist { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+.flist .f { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+.flist .p { font-family: var(--f-mono); overflow-wrap: anywhere; min-width: 0; }
+.flist .pa { color: var(--d-add); font-family: var(--f-mono); } .flist .pd { color: var(--d-del); font-family: var(--f-mono); }
+.fnchips { display: flex; flex-wrap: wrap; gap: 6px; }
+.fnchips button { display: inline-flex; gap: 6px; align-items: center; padding: 3px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); font: 500 12px var(--f-mono); }
+.tlist { display: flex; flex-direction: column; gap: 2px; font: 12px/1.5 var(--f-mono); color: var(--muted); overflow-wrap: anywhere; }
+.ifoot { font-size: 12px; color: var(--muted); max-width: 76ch; margin: 0; }
+.iempty { padding: 12px; border: 1px dashed var(--line-strong); border-radius: 8px; color: var(--muted); font-size: 12.5px; margin: 0; }
+@media (max-width: 760px) { .irow { grid-template-columns: minmax(0,1fr) 48px; } .irow .why { grid-column: 1 / -1; } .hctl { margin-left: 0; } .tl li { flex-basis: 170px; } }
+.mini-vp { fill: var(--accent); fill-opacity: .08; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+</style>
+
+<header class="top">
+  <div class="brand"><b>Repo Atlas</b><span class="repo mono">strata</span><span class="mockpill">목업 · 가상 예시 데이터 (커밋, 테스트 포함)</span></div>
+  <div class="searchbox">
+    <form class="searchrow" id="sform" role="search">
+      <input id="q" type="search" autocomplete="off" placeholder="코드에 대해 질문하세요. 예: 삭제한 데이터는 언제 디스크에서 사라져?" aria-label="코드 질문">
+      <button type="submit">찾기</button>
+    </form>
+    <div class="chips" id="samples"></div>
+    <div class="results" id="results" hidden></div>
+  </div>
+</header>
+
+<section class="hist" aria-label="main 브랜치 히스토리">
+  <div class="hhead"><span class="label">main 브랜치 히스토리</span><span class="hnote">머지마다 CI가 스냅샷을 쌓습니다. 커밋을 누르면 바로 앞 커밋과 비교합니다.</span>
+    <span class="hctl"><label>기준 <select id="hbase" aria-label="기준 커밋"></select></label><label>비교 <select id="hhead" aria-label="비교 커밋"></select></label><button id="hdiff" aria-pressed="true">비교 켜짐</button></span></div>
+  <ol class="tl" id="timeline"></ol>
+</section>
+
+<div class="main">
+  <nav class="col cat" aria-label="외부 커맨드">
+    <input id="cfilter" type="search" placeholder="커맨드 거르기" aria-label="커맨드 거르기">
+    <div id="catalog"></div>
+    <div class="scale">실제 1.2M줄 저장소라면 이 목록에 HTTP 라우트, gRPC 메서드, CLI 서브커맨드가 수백 개 올라옵니다. 목업에는 12개만 넣었습니다.</div>
+  </nav>
+  <main class="col center">
+    <div class="chead" id="chead"></div>
+    <div class="viewtabs" role="tablist" aria-label="보기"><button role="tab" id="vt-impact" aria-selected="false">영향 범위</button><button role="tab" id="vt-graph" aria-selected="true">그래프 지도</button><button role="tab" id="vt-tree" aria-selected="false">호출 트리</button></div>
+    <div id="impactview" hidden></div>
+    <div id="treeview" hidden>
+    <div class="toolbar">
+      <span class="seg" role="group" aria-label="펼침 깊이">
+        <button id="d3" aria-pressed="true">3단계까지</button><button id="dall" aria-pressed="false">모두 펼치기</button><button id="d1" aria-pressed="false">접기</button>
+      </span>
+      <label><input type="checkbox" id="optsum" checked> 요약 보기</label>
+      <label><input type="checkbox" id="opthub"> 공통 유틸 숨기기</label>
+      <span class="legend">
+        <span class="ek ek-mw">미들웨어</span><span class="ek ek-dyn">dyn 구현체</span><span class="ek ek-chan">채널 · 비동기</span><span class="ek ek-net">네트워크 호출</span>
+      </span>
+    </div>
+    <div class="tree" id="tree"></div>
+    </div>
+    <div id="graphview" hidden>
+      <div class="toolbar">
+        <span class="seg" role="group" aria-label="그래프 범위"><button id="gs-cmd" aria-pressed="true">이 커맨드</button><button id="gs-all" aria-pressed="false">전체 저장소</button></span>
+        <label><input type="checkbox" id="gemph" checked> 선택한 함수의 경로 강조</label>
+        <span class="seg" role="group" aria-label="확대와 이동"><button id="gz-out" aria-label="축소">−</button><button id="gz-in" aria-label="확대">＋</button><button id="gz-fit">전체 보기</button><button id="gz-sel">선택으로 이동</button></span>
+        <span class="legend">
+          <span class="lg"><i style="background:var(--accent)"></i>선택 함수까지 오는 경로</span><span class="lg"><i style="background:var(--cr4)"></i>선택 함수가 이어서 부르는 쪽</span>
+          <span class="ek ek-mw">미들웨어</span><span class="ek ek-dyn">dyn 구현체</span><span class="ek ek-chan">채널 · 비동기</span><span class="ek ek-net">네트워크 호출</span>
+        </span>
+        <span class="legend dlegend" id="dlegend" hidden><span class="lg"><i style="background:var(--d-add)"></i>추가</span><span class="lg"><i style="background:var(--d-mod)"></i>수정</span><span class="lg"><i style="background:var(--d-del)"></i>삭제</span></span>
+      </div>
+      <div class="gwrap">
+        <svg id="gsvg" role="img" aria-label="호출 그래프 지도"></svg>
+        <svg id="gmini" aria-label="미니맵: 눌러서 그 위치로 이동"></svg>
+        <p class="gmsg" id="gmsg" hidden>그래프 배치 라이브러리(dagre)를 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 새로고침하세요.</p>
+        <div class="ghint">드래그로 이동, 휠로 확대. 노드를 누르면 오른쪽에 상세가 열립니다</div>
+      </div>
+    </div>
+  </main>
+  <aside class="col insp" id="insp" aria-label="선택한 함수"></aside>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dagre/0.8.5/dagre.min.js"></script>
+<script>
+// ---------- example data: an imaginary Rust KV/object store "strata" ----------
+const CR = { api:'strata-api', core:'strata-core', storage:'strata-storage', repl:'strata-repl', grpc:'strata-grpc', cli:'strata-cli', server:'strata-server' };
+const CRI = { api:1, core:2, storage:3, repl:4, grpc:5, cli:6, server:7 };
+let F = {}; let E = {};
+function def(id, cr, name, file, line, sum, kw, code, extra) {
+  F[id] = Object.assign({ id, cr, name, file, line, sum, kw, code: code.replace(/^\n/, '').replace(/\s+$/, '') }, extra || {});
+}
+function edge(from, to, k, cond, via) { (E[from] = E[from] || []).push({ to, k: k || 'call', cond: cond || '', via: via || '' }); }
+
+def('put_object','api','put_object','crates/strata-api/src/routes/objects.rs',42,'객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.',['업로드','올리','put'],`
+pub async fn put_object(
+    State(app): State<AppState>,
+    Path((bucket, key)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let key = ObjectKey::from_path(&bucket, &key)?;
+    let meta = app.buckets.lookup(&bucket).await?;
+    if let Some(q) = meta.quota {
+        q.check(body.len())?;
+    }
+    app.engine.put(key, body, meta.durability).await?;
+    metrics::record("put", body.len());
+    Ok(StatusCode::CREATED)
+}`);
+def('get_object','api','get_object','crates/strata-api/src/routes/objects.rs',88,'객체 조회 핸들러. 버킷이 있는지 확인한 뒤 엔진에서 값을 읽어 그대로 돌려준다.',['조회','읽기','다운로드'],`
+pub async fn get_object(
+    State(app): State<AppState>,
+    Path((bucket, key)): Path<(String, String)>,
+) -> Result<Bytes, ApiError> {
+    let key = ObjectKey::from_path(&bucket, &key)?;
+    app.buckets.lookup(&bucket).await?;
+    match app.engine.get(&key).await? {
+        Some(value) => Ok(value),
+        None => Err(ApiError::NotFound(key.to_string())),
+    }
+}`);
+def('delete_object','api','delete_object','crates/strata-api/src/routes/objects.rs',131,'객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에 툼스톤 기록을 요청한다.',['삭제','delete'],`
+pub async fn delete_object(
+    State(app): State<AppState>,
+    Path((bucket, key)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let key = ObjectKey::from_path(&bucket, &key)?;
+    let meta = app.buckets.lookup(&bucket).await?;
+    // 실제 바이트는 컴팩션 때 제거된다 (Tombstone::purge)
+    app.engine.delete(key, meta.durability).await?;
+    metrics::record("delete", 0);
+    Ok(StatusCode::NO_CONTENT)
+}`);
+def('create_bucket','api','create_bucket','crates/strata-api/src/routes/buckets.rs',19,'버킷 생성 핸들러. 이름 규칙을 검사하고 버킷 메타데이터를 저장소에 기록한다.',['버킷','생성'],`
+pub async fn create_bucket(
+    State(app): State<AppState>,
+    Json(req): Json<CreateBucket>,
+) -> Result<(StatusCode, Json<BucketMeta>), ApiError> {
+    let meta = app.buckets.create(req.name, req.quota, req.durability).await?;
+    Ok((StatusCode::CREATED, Json(meta)))
+}`);
+def('health','api','health','crates/strata-api/src/routes/health.rs',8,'로드밸런서가 부르는 상태 확인. 인증 없이 WAL에 쓸 수 있는지만 본다.',['상태','헬스','health'],`
+pub async fn health(State(app): State<AppState>) -> StatusCode {
+    if app.engine.health().await {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+}`);
+def('require_token','api','auth::require_token','crates/strata-api/src/middleware/auth.rs',15,'Authorization 헤더의 토큰을 검사하는 axum 미들웨어. /v1/health를 뺀 모든 HTTP 경로에 걸린다.',['토큰','인증','실패','401','헤더'],`
+pub async fn require_token(
+    State(app): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let token = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(ApiError::Unauthorized)?;
+    app.auth.verify_token(token).await?;
+    Ok(next.run(req).await)
+}`);
+def('api_error','api','ApiError::into_response','crates/strata-api/src/error.rs',30,'도메인 에러를 HTTP 상태 코드와 JSON 본문으로 바꾼다. 핸들러에서 ? 로 올라온 에러가 모두 여기로 모인다.',['응답','에러','실패','상태 코드','401','404','413'],`
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::QuotaExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            ApiError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, Json(ErrorBody::from(&self))).into_response()
+    }
+}`);
+def('from_path','core','ObjectKey::from_path','crates/strata-core/src/key.rs',21,'버킷과 키 문자열을 검증해 ObjectKey를 만든다. 1024바이트 길이 제한과 금지 문자를 여기서 본다.',['키','검증','길이'],`
+impl ObjectKey {
+    pub fn from_path(bucket: &str, key: &str) -> Result<Self, KeyError> {
+        if key.is_empty() || key.len() > MAX_KEY_LEN {
+            return Err(KeyError::Length(key.len()));
+        }
+        if key.contains('\0') {
+            return Err(KeyError::Forbidden('\0'));
+        }
+        Ok(Self { bucket: bucket.into(), key: key.into() })
+    }
+}`);
+def('verify_token','core','Authenticator::verify_token','crates/strata-core/src/auth.rs',40,'토큰 서명과 만료를 확인한다. 검증 결과는 TokenCache에 60초 동안 둔다.',['토큰','인증','만료','서명'],`
+impl Authenticator {
+    pub async fn verify_token(&self, token: &str) -> Result<Principal, AuthError> {
+        if let Some(p) = self.cache.get(token) {
+            return Ok(p);
+        }
+        let claims = self.keys.decode(token)?;
+        if claims.exp < now_unix() {
+            return Err(AuthError::Expired);
+        }
+        let principal = Principal::from(claims);
+        self.cache.put(token, principal.clone(), Duration::from_secs(60));
+        Ok(principal)
+    }
+}`);
+def('token_cache','core','TokenCache::get','crates/strata-core/src/auth.rs',88,'검증이 끝난 토큰을 잠깐 기억해 두는 LRU 캐시를 조회한다.',['캐시','토큰'],`
+impl TokenCache {
+    pub fn get(&self, token: &str) -> Option<Principal> {
+        let mut lru = self.inner.lock();
+        lru.get(token)
+            .filter(|e| e.expires_at > Instant::now())
+            .map(|e| e.principal.clone())
+    }
+}`);
+def('bucket_lookup','core','BucketRegistry::lookup','crates/strata-core/src/bucket.rs',64,'버킷 메타데이터(쿼터, 내구성)를 찾는다. 메모리 캐시에 없으면 저장소의 메타 영역을 읽는다.',['버킷','메타데이터','설정'],`
+impl BucketRegistry {
+    pub async fn lookup(&self, name: &str) -> Result<BucketMeta, BucketError> {
+        if let Some(meta) = self.cache.read().get(name) {
+            return Ok(meta.clone());
+        }
+        let raw = self.store.get(&meta_key(name)).await?
+            .ok_or_else(|| BucketError::NotFound(name.into()))?;
+        let meta: BucketMeta = bincode::deserialize(&raw)?;
+        self.cache.write().insert(name.into(), meta.clone());
+        Ok(meta)
+    }
+}`);
+def('bucket_create','core','BucketRegistry::create','crates/strata-core/src/bucket.rs',102,'새 버킷을 만든다. 이름을 검사하고 중복을 확인한 뒤 메타데이터를 저장소에 쓴다.',['버킷','생성'],`
+impl BucketRegistry {
+    pub async fn create(&self, name: String, quota: Option<Quota>, durability: Durability)
+        -> Result<BucketMeta, BucketError>
+    {
+        validate_bucket_name(&name)?;
+        if self.lookup(&name).await.is_ok() {
+            return Err(BucketError::Exists(name));
+        }
+        let meta = BucketMeta { name: name.clone(), quota, durability };
+        self.store.write(meta_key(&name), bincode::serialize(&meta)?.into()).await?;
+        Ok(meta)
+    }
+}`);
+def('validate_name','core','validate_bucket_name','crates/strata-core/src/bucket.rs',140,'버킷 이름 규칙을 검사한다. 소문자, 숫자, 하이픈만 쓰고 3자에서 63자 사이여야 한다.',['버킷','이름','규칙'],`
+fn validate_bucket_name(name: &str) -> Result<(), BucketError> {
+    let ok_len = (3..=63).contains(&name.len());
+    let ok_chars = name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok_len && ok_chars { Ok(()) } else { Err(BucketError::InvalidName(name.into())) }
+}`);
+def('quota_check','core','Quota::check','crates/strata-core/src/quota.rs',12,'업로드 크기가 버킷 쿼터를 넘는지 본다. 넘으면 요청은 413으로 끝난다.',['쿼터','용량','413','크기'],`
+impl Quota {
+    pub fn check(&self, incoming: usize) -> Result<(), QuotaError> {
+        let used = self.used_bytes.load(Ordering::Relaxed);
+        if used + incoming as u64 > self.limit_bytes {
+            return Err(QuotaError::Exceeded { used, limit: self.limit_bytes });
+        }
+        Ok(())
+    }
+}`);
+def('engine_put','core','Engine::put','crates/strata-core/src/engine.rs',77,'쓰기의 중심. WAL에 먼저 기록하고, 저장소에 반영한 뒤, 복제 큐에 넣는다.',['쓰기','저장','wal'],`
+impl Engine {
+    pub async fn put(&self, key: ObjectKey, value: Bytes, d: Durability) -> Result<(), EngineError> {
+        let seq = self.wal.append(Record::Put(&key, &value), d).await?;
+        self.store.write(key.encode(), value.clone()).await?;
+        self.replicator.enqueue(seq, Record::put(key, value));
+        Ok(())
+    }
+}`);
+def('engine_get','core','Engine::get','crates/strata-core/src/engine.rs',118,'읽기는 WAL을 거치지 않고 저장소에서 바로 읽는다.',['읽기','조회'],`
+impl Engine {
+    pub async fn get(&self, key: &ObjectKey) -> Result<Option<Bytes>, EngineError> {
+        Ok(self.store.get(&key.encode()).await?)
+    }
+}`);
+def('engine_delete','core','Engine::delete','crates/strata-core/src/engine.rs',141,'삭제를 툼스톤 레코드로 기록한다. 이 시점에는 디스크의 데이터가 그대로 남는다.',['삭제','툼스톤','delete'],`
+impl Engine {
+    pub async fn delete(&self, key: ObjectKey, d: Durability) -> Result<(), EngineError> {
+        let seq = self.wal.append(Record::Delete(&key), d).await?;
+        // 값 대신 툼스톤을 쓴다. 실제 제거는 컴팩션이 한다.
+        self.store.write(key.encode(), Tombstone::marker()).await?;
+        self.replicator.enqueue(seq, Record::delete(key));
+        Ok(())
+    }
+}`);
+def('engine_apply','core','Engine::apply_replicated','crates/strata-core/src/engine.rs',190,'리더에게 받은 레코드를 팔로워에서 순서대로 적용한다. 이미 적용한 시퀀스는 건너뛴다.',['복제','팔로워','적용'],`
+impl Engine {
+    pub async fn apply_replicated(&self, entries: Vec<Entry>) -> Result<u64, EngineError> {
+        let mut last = self.wal.last_seq();
+        for e in entries.into_iter().filter(|e| e.seq > last) {
+            self.wal.append(e.record.as_ref(), Durability::Sync).await?;
+            self.store.write(e.record.key(), e.record.value_or_tombstone()).await?;
+            last = e.seq;
+        }
+        Ok(last)
+    }
+}`);
+def('engine_health','core','Engine::health','crates/strata-core/src/engine.rs',220,'WAL에 쓸 수 있고 종료 중이 아니면 정상으로 본다.',['상태','헬스'],`
+impl Engine {
+    pub async fn health(&self) -> bool {
+        self.wal.is_writable() && !self.shutting_down.load(Ordering::Acquire)
+    }
+}`);
+def('metrics','core','metrics::record','crates/strata-core/src/metrics.rs',9,'요청 수와 바이트 수를 Prometheus 카운터에 더한다. 거의 모든 핸들러가 부르는 공통 유틸.',['메트릭','prometheus'],`
+pub fn record(op: &'static str, bytes: usize) {
+    REQUESTS.with_label_values(&[op]).inc();
+    BYTES.with_label_values(&[op]).inc_by(bytes as u64);
+}`, { hub: '저장소 전체에서 214곳이 호출' });
+const STORE_TRAIT = `
+#[async_trait]
+pub trait Store: Send + Sync {
+    async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError>;
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError>;
+}`;
+def('store_write','storage','<dyn Store>::write','crates/strata-storage/src/store.rs',18,'저장소 trait의 쓰기 메서드. 실행 모드에 따라 LsmStore나 MemStore 구현이 불린다.',['저장소','trait'],STORE_TRAIT);
+def('store_get','storage','<dyn Store>::get','crates/strata-storage/src/store.rs',18,'저장소 trait의 읽기 메서드. 실행 모드에 따라 LsmStore나 MemStore 구현이 불린다.',['저장소','trait'],STORE_TRAIT);
+def('lsm_write','storage','LsmStore::write','crates/strata-storage/src/lsm/mod.rs',96,'memtable에 넣고, 크기가 64MB를 넘으면 flush를 예약한다.',['memtable','flush','쓰기'],`
+#[async_trait]
+impl Store for LsmStore {
+    async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError> {
+        let size = self.memtable.insert(key, value);
+        if size > self.opts.memtable_limit {
+            self.flush.notify(self.memtable.freeze());
+        }
+        Ok(())
+    }
+}`);
+def('lsm_get','storage','LsmStore::get','crates/strata-storage/src/lsm/mod.rs',131,'memtable을 먼저 보고, 없으면 최신 SSTable부터 차례로 찾는다.',['읽기','sstable'],`
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError> {
+        if let Some(v) = self.memtable.get(key) {
+            return Ok(v.into_value());
+        }
+        for table in self.levels.read().newest_first() {
+            if let Some(v) = table.get(key).await? {
+                return Ok(v.into_value());
+            }
+        }
+        Ok(None)
+    }`);
+def('mem_write','storage','MemStore::write','crates/strata-storage/src/mem.rs',30,'테스트와 --in-memory 모드용 구현. HashMap에만 쓴다.',['테스트','메모리'],`
+#[async_trait]
+impl Store for MemStore {
+    async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError> {
+        self.map.write().insert(key, value);
+        Ok(())
+    }
+}`);
+def('mem_get','storage','MemStore::get','crates/strata-storage/src/mem.rs',44,'테스트와 --in-memory 모드용 읽기. 툼스톤이면 없는 값으로 본다.',['테스트','메모리'],`
+    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError> {
+        Ok(self.map.read().get(key).cloned().filter(|v| !Tombstone::is(v)))
+    }`);
+def('mt_insert','storage','MemTable::insert','crates/strata-storage/src/lsm/memtable.rs',52,'정렬된 skiplist에 키를 넣고 현재 크기를 돌려준다.',['memtable','skiplist'],`
+impl MemTable {
+    pub fn insert(&self, key: Vec<u8>, value: Bytes) -> usize {
+        let added = key.len() + value.len();
+        self.map.insert(key, value);
+        self.size.fetch_add(added, Ordering::AcqRel) + added
+    }
+}`);
+def('mt_get','storage','MemTable::get','crates/strata-storage/src/lsm/memtable.rs',71,'memtable에서 키를 찾는다.',['memtable'],`
+    pub fn get(&self, key: &[u8]) -> Option<Entry> {
+        self.map.get(key).map(|e| Entry::from(e.value().clone()))
+    }`);
+def('sst_get','storage','SsTable::get','crates/strata-storage/src/lsm/sstable.rs',210,'블룸 필터로 먼저 거른 뒤, 인덱스로 블록을 찾아 블록 캐시에서 읽는다.',['sstable','읽기','블룸'],`
+impl SsTable {
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Entry>, StoreError> {
+        if !self.bloom.may_contain(key) {
+            return Ok(None);
+        }
+        let Some(block_id) = self.index.find(key) else { return Ok(None) };
+        let block = self.cache.get_or_load(self.id, block_id, &self.file).await?;
+        Ok(block.search(key))
+    }
+}`);
+def('bloom','storage','BloomFilter::may_contain','crates/strata-storage/src/lsm/bloom.rs',33,'키가 이 SSTable에 있을 수 있는지 빠르게 판정한다. false면 확실히 없다.',['블룸','bloom'],`
+impl BloomFilter {
+    pub fn may_contain(&self, key: &[u8]) -> bool {
+        let h = xxh3_64(key);
+        (0..self.k).all(|i| self.bit(h.rotate_left(i * 17) % self.bits))
+    }
+}`);
+def('cache_load','storage','BlockCache::get_or_load','crates/strata-storage/src/cache.rs',58,'디스크 블록을 읽어 LRU 캐시에 둔다. 캐시에 있으면 디스크를 건드리지 않는다.',['캐시','블록'],`
+impl BlockCache {
+    pub async fn get_or_load(&self, table: TableId, block: BlockId, file: &File)
+        -> Result<Arc<Block>, StoreError>
+    {
+        if let Some(b) = self.lru.lock().get(&(table, block)) {
+            return Ok(b.clone());
+        }
+        let bytes = file.read_block(block).await?;
+        let b = Arc::new(Block::decode(bytes)?);
+        self.lru.lock().put((table, block), b.clone());
+        Ok(b)
+    }
+}`);
+def('cache_inval','storage','BlockCache::invalidate','crates/strata-storage/src/cache.rs',91,'컴팩션으로 사라진 SSTable의 블록을 캐시에서 뺀다.',['캐시','컴팩션'],`
+    pub fn invalidate(&self, tables: &[TableId]) {
+        let mut lru = self.lru.lock();
+        lru.retain(|(t, _), _| !tables.contains(t));
+    }`);
+def('flush_notify','storage','FlushScheduler::notify','crates/strata-storage/src/lsm/flush.rs',24,'얼린 memtable을 flush 채널로 보낸다. 요청 처리는 여기서 끝나고, 디스크 쓰기는 백그라운드 태스크가 한다.',['flush','채널'],`
+impl FlushScheduler {
+    pub fn notify(&self, frozen: FrozenMemTable) {
+        // bounded(4): 가득 차면 쓰기 요청이 여기서 기다린다
+        let _ = self.tx.blocking_send(frozen);
+    }
+}`);
+def('flush_worker','storage','flush_worker','crates/strata-storage/src/lsm/flush.rs',47,'서버 시작 때 tokio::spawn으로 뜨는 태스크. 채널에서 memtable을 받아 SSTable 파일로 쓴다.',['flush','백그라운드'],`
+pub async fn flush_worker(mut rx: Receiver<FrozenMemTable>, levels: Arc<Levels>) {
+    while let Some(frozen) = rx.recv().await {
+        match SsTable::write_from_memtable(&frozen, &levels.next_path()).await {
+            Ok(table) => levels.write().push_l0(table),
+            Err(e) => tracing::error!(?e, "flush failed, will retry"),
+        }
+    }
+}`);
+def('sst_write','storage','SsTable::write_from_memtable','crates/strata-storage/src/lsm/sstable.rs',88,'정렬된 memtable을 블록 단위로 써서 새 SSTable 파일을 만든다.',['sstable','파일','flush'],`
+    pub async fn write_from_memtable(m: &FrozenMemTable, path: &Path) -> Result<SsTable, StoreError> {
+        let mut w = TableWriter::create(path).await?;
+        for (k, v) in m.iter() {
+            w.add(k, v).await?;
+        }
+        w.finish().await
+    }`);
+def('wal_append','storage','Wal::append','crates/strata-storage/src/wal.rs',61,'레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를 돌려준다. 버킷 설정이 sync면 fsync까지 기다린다.',['wal','기록'],`
+impl Wal {
+    pub async fn append(&self, rec: Record<'_>, d: Durability) -> Result<u64, WalError> {
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+        self.writer.lock().await.write_all(&rec.encode(seq)).await?;
+        if d == Durability::Sync {
+            self.fsync().await?;
+        }
+        Ok(seq)
+    }
+}`);
+def('wal_fsync','storage','Wal::fsync','crates/strata-storage/src/wal.rs',103,'WAL 파일을 fsync한다. 쓰기 요청이 디스크에 확실히 남는 지점.',['fsync','디스크','확실히','내구성','남는'],`
+    pub async fn fsync(&self) -> Result<(), WalError> {
+        let file = self.writer.lock().await;
+        file.sync_data().await?;
+        self.synced_seq.store(self.next_seq.load(Ordering::Acquire), Ordering::Release);
+        Ok(())
+    }`);
+def('wal_writable','storage','Wal::is_writable','crates/strata-storage/src/wal.rs',130,'WAL이 손상되지 않았고 디스크 여유 공간이 기준 이상인지 본다.',['상태','여유 공간'],`
+    pub fn is_writable(&self) -> bool {
+        !self.poisoned.load(Ordering::Acquire) && self.dir_free_bytes() > MIN_FREE
+    }`);
+def('wal_replay','storage','Wal::replay','crates/strata-storage/src/wal.rs',150,'WAL을 처음부터 읽어 레코드를 다시 적용한다. 마이그레이션과 서버 시작 때 쓴다.',['wal','재생','복구'],`
+    pub async fn replay<F: FnMut(u64, Record)>(&self, mut f: F) -> Result<u64, WalError> {
+        let mut reader = WalReader::open(&self.dir).await?;
+        let mut last = 0;
+        while let Some((seq, rec)) = reader.next().await? {
+            f(seq, rec);
+            last = seq;
+        }
+        Ok(last)
+    }`);
+def('compactor','storage','Compactor::run','crates/strata-storage/src/lsm/compact.rs',40,'겹치는 SSTable들을 골라 하나로 합친다. 합친 뒤 옛 파일과 캐시 블록을 정리한다.',['컴팩션','compact'],`
+impl Compactor {
+    pub async fn run(&self, opts: CompactOpts) -> Result<CompactReport, StoreError> {
+        let picked = self.levels.read().pick_overlapping(opts.level);
+        let merged = SsTable::merge(&picked, self.levels.next_path(), opts.gc_grace).await?;
+        self.levels.write().replace(&picked, merged);
+        self.cache.invalidate(&picked.ids());
+        Ok(CompactReport::new(&picked))
+    }
+}`);
+def('sst_merge','storage','SsTable::merge','crates/strata-storage/src/lsm/sstable.rs',301,'여러 SSTable을 키 순서로 합친다. 같은 키는 최신 값만 남기고, 만료된 툼스톤은 버린다.',['컴팩션','병합','merge'],`
+    pub async fn merge(inputs: &[SsTable], out: PathBuf, gc_grace: Duration) -> Result<SsTable, StoreError> {
+        let mut w = TableWriter::create(&out).await?;
+        let mut it = MergeIter::newest_wins(inputs);
+        while let Some((k, v)) = it.next().await? {
+            if Tombstone::is(&v) && Tombstone::purge(&k, &v, gc_grace) {
+                continue; // 디스크에서 사라지는 지점
+            }
+            w.add(&k, &v).await?;
+        }
+        w.finish().await
+    }`);
+def('purge','storage','Tombstone::purge','crates/strata-storage/src/lsm/tombstone.rs',27,'유예 기간(gc_grace)이 지난 툼스톤이면 true를 돌려준다. 그러면 merge가 그 키를 새 파일에 쓰지 않아서, 삭제된 데이터가 디스크에서 실제로 사라진다.',['삭제','지워','디스크','실제로','사라','제거','툼스톤'],`
+impl Tombstone {
+    /// gc_grace가 지난 툼스톤이면 새 SSTable에서 뺀다.
+    pub fn purge(key: &[u8], v: &Bytes, gc_grace: Duration) -> bool {
+        let written_at = Tombstone::timestamp(v);
+        let expired = written_at + gc_grace < SystemTime::now();
+        if expired {
+            PURGED_KEYS.inc();
+            tracing::debug!(key = ?key, "tombstone purged");
+        }
+        expired
+    }
+}`, { note: 'DELETE 요청은 이 함수까지 오지 않습니다. DELETE는 툼스톤만 남기고, 실제 제거는 Admin.Compact나 10분 주기 컴팩션이 이 함수를 지날 때 일어납니다. 두 흐름은 호출이 아니라 툼스톤 데이터로 이어집니다.' });
+def('migrate','storage','migrate::run_migrations','crates/strata-storage/src/migrate.rs',12,'오프라인 마이그레이션. WAL을 재생해 상태를 맞춘 뒤 옛 포맷 SSTable을 새 포맷으로 다시 쓴다.',['마이그레이션','포맷'],`
+pub async fn run_migrations(dir: &Path, dry_run: bool) -> Result<MigrationReport, MigrateError> {
+    let wal = Wal::open(dir.join("wal")).await?;
+    let applied = wal.replay(|_, _| {}).await?;
+    let mut report = MigrationReport::new(applied);
+    for table in Levels::scan(dir).await?.filter(|t| t.format < FORMAT_V3) {
+        if !dry_run { table.rewrite_format(FORMAT_V3).await?; }
+        report.rewritten.push(table.id);
+    }
+    Ok(report)
+}`);
+def('sst_rewrite','storage','SsTable::rewrite_format','crates/strata-storage/src/lsm/sstable.rs',402,'SSTable을 임시 파일에 새 포맷으로 쓴 뒤 원래 이름으로 바꿔 끼운다.',['포맷','마이그레이션','파일'],`
+    pub async fn rewrite_format(&self, to: Format) -> Result<(), StoreError> {
+        let tmp = self.path.with_extension("tmp");
+        TableWriter::create_with(&tmp, to).await?.copy_from(self).await?;
+        tokio::fs::rename(&tmp, &self.path).await?;
+        Ok(())
+    }`);
+def('repl_enqueue','repl','Replicator::enqueue','crates/strata-repl/src/replicator.rs',35,'쓰기와 삭제 레코드를 복제 채널에 넣는다. 요청은 복제가 끝나기를 기다리지 않는다.',['복제','큐','채널'],`
+impl Replicator {
+    pub fn enqueue(&self, seq: u64, rec: OwnedRecord) {
+        if self.peers.is_empty() {
+            return;
+        }
+        if self.tx.try_send(Entry { seq, record: rec }).is_err() {
+            self.lagging.store(true, Ordering::Release);
+        }
+    }
+}`);
+def('repl_loop','repl','replication_loop','crates/strata-repl/src/replicator.rs',70,'백그라운드 태스크. 채널에서 레코드를 64개씩 모아 팔로워마다 보낸다.',['복제','팔로워','배치','백그라운드'],`
+pub async fn replication_loop(mut rx: Receiver<Entry>, peers: Vec<PeerClient>) {
+    let mut batch = Vec::with_capacity(64);
+    while rx.recv_many(&mut batch, 64).await > 0 {
+        for peer in &peers {
+            if let Err(e) = peer.append_entries(&batch).await {
+                tracing::warn!(peer = %peer.addr, ?e, "replication failed");
+            }
+        }
+        batch.clear();
+    }
+}`);
+def('peer_append','repl','PeerClient::append_entries','crates/strata-repl/src/peer.rs',22,'팔로워 노드의 Replication.AppendEntries gRPC를 불러 레코드를 보낸다.',['팔로워','복제','보내','노드'],`
+impl PeerClient {
+    pub async fn append_entries(&self, batch: &[Entry]) -> Result<u64, tonic::Status> {
+        let req = AppendRequest {
+            term: self.term(),
+            entries: batch.iter().map(Into::into).collect(),
+        };
+        let resp = self.inner.clone().append_entries(req).await?;
+        Ok(resp.into_inner().last_seq)
+    }
+}`);
+def('grpc_append','grpc','ReplicationService::append_entries','crates/strata-grpc/src/replication.rs',31,'팔로워 쪽 gRPC 핸들러. 리더가 보낸 레코드를 엔진에 적용한다. 피어 인증은 mTLS로 한다.',['복제','팔로워','받'],`
+#[tonic::async_trait]
+impl Replication for ReplicationService {
+    async fn append_entries(&self, req: Request<AppendRequest>) -> Result<Response<AppendReply>, Status> {
+        let entries = req.into_inner().entries
+            .into_iter().map(Entry::try_from).collect::<Result<_, _>>()?;
+        let last_seq = self.engine.apply_replicated(entries).await.map_err(to_status)?;
+        Ok(Response::new(AppendReply { last_seq }))
+    }
+}`);
+def('grpc_compact','grpc','AdminService::compact','crates/strata-grpc/src/admin.rs',18,'운영자용 수동 컴팩션 gRPC. 토큰을 확인하고 지정한 레벨을 컴팩션한다.',['컴팩션','운영','관리'],`
+#[tonic::async_trait]
+impl Admin for AdminService {
+    async fn compact(&self, req: Request<CompactRequest>) -> Result<Response<CompactReply>, Status> {
+        self.auth.verify_token(bearer(&req)?).await.map_err(to_status)?;
+        let r = req.into_inner();
+        let report = self.compactor.run(CompactOpts::from(r)).await.map_err(to_status)?;
+        Ok(Response::new(report.into()))
+    }
+}`);
+def('cli_put','cli','cmd::put::run','crates/strata-cli/src/cmd/put.rs',14,'파일이나 표준 입력을 읽어 서버에 업로드한다.',['업로드','cli'],`
+pub async fn run(args: PutArgs, cfg: &Config) -> anyhow::Result<()> {
+    let body = read_input(args.file.as_deref()).await?;
+    let client = StrataClient::new(&cfg.endpoint, &cfg.token);
+    client.put(&args.bucket, &args.key, body).await?;
+    println!("uploaded {}/{}", args.bucket, args.key);
+    Ok(())
+}`);
+def('cli_get','cli','cmd::get::run','crates/strata-cli/src/cmd/get.rs',11,'서버에서 객체를 받아 표준 출력으로 쓴다.',['다운로드','cli'],`
+pub async fn run(args: GetArgs, cfg: &Config) -> anyhow::Result<()> {
+    let client = StrataClient::new(&cfg.endpoint, &cfg.token);
+    let bytes = client.get(&args.bucket, &args.key).await?;
+    tokio::io::stdout().write_all(&bytes).await?;
+    Ok(())
+}`);
+def('cli_compact','cli','cmd::compact::run','crates/strata-cli/src/cmd/compact.rs',9,'관리 gRPC로 수동 컴팩션을 요청하고 결과를 출력한다.',['컴팩션','cli'],`
+pub async fn run(args: CompactArgs, cfg: &Config) -> anyhow::Result<()> {
+    let mut admin = AdminClient::connect(&cfg.admin_endpoint, &cfg.token).await?;
+    let report = admin.compact(args.level, args.gc_grace).await?;
+    println!("compacted {} tables, purged {} keys", report.tables, report.purged);
+    Ok(())
+}`);
+def('cli_migrate','cli','cmd::migrate::run','crates/strata-cli/src/cmd/migrate.rs',10,'서버를 멈춘 상태에서 데이터 디렉터리를 직접 마이그레이션한다. 네트워크를 쓰지 않는다.',['마이그레이션','cli'],`
+pub async fn run(args: MigrateArgs) -> anyhow::Result<()> {
+    let report = strata_storage::migrate::run_migrations(&args.data_dir, args.dry_run).await?;
+    println!("{report}");
+    Ok(())
+}`);
+def('read_input','cli','read_input','crates/strata-cli/src/cmd/input.rs',5,'경로가 있으면 파일을, 없으면 표준 입력을 끝까지 읽는다.',['입력','파일'],`
+pub async fn read_input(path: Option<&Path>) -> anyhow::Result<Bytes> {
+    let mut buf = Vec::new();
+    match path {
+        Some(p) => tokio::fs::File::open(p).await?.read_to_end(&mut buf).await?,
+        None => tokio::io::stdin().read_to_end(&mut buf).await?,
+    };
+    Ok(buf.into())
+}`);
+def('client_put','cli','StrataClient::put','crates/strata-cli/src/client.rs',40,'서버의 PUT /v1/objects 엔드포인트를 부르는 HTTP 클라이언트.',['http','클라이언트'],`
+impl StrataClient {
+    pub async fn put(&self, bucket: &str, key: &str, body: Bytes) -> Result<(), ClientError> {
+        let url = format!("{}/v1/objects/{bucket}/{key}", self.base);
+        let resp = self.http.put(url).bearer_auth(&self.token).body(body).send().await?;
+        ensure_success(resp).await
+    }
+}`);
+def('client_get','cli','StrataClient::get','crates/strata-cli/src/client.rs',66,'서버의 GET /v1/objects 엔드포인트를 부르는 HTTP 클라이언트.',['http','클라이언트'],`
+    pub async fn get(&self, bucket: &str, key: &str) -> Result<Bytes, ClientError> {
+        let url = format!("{}/v1/objects/{bucket}/{key}", self.base);
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        Ok(ensure_success(resp).await?.bytes().await?)
+    }`);
+def('admin_client','cli','AdminClient::compact','crates/strata-cli/src/admin_client.rs',20,'관리 gRPC Admin.Compact를 부르는 클라이언트. 토큰을 메타데이터에 싣는다.',['grpc','클라이언트','컴팩션'],`
+impl AdminClient {
+    pub async fn compact(&mut self, level: u8, gc_grace: Duration) -> Result<CompactReply, ClientError> {
+        let mut req = Request::new(CompactRequest { level: level.into(), gc_grace_secs: gc_grace.as_secs() });
+        req.metadata_mut().insert("authorization", self.bearer.clone());
+        Ok(self.inner.compact(req).await?.into_inner())
+    }
+}`);
+def('compact_timer','server','compaction_timer','crates/strata-server/src/tasks.rs',18,'서버 시작 때 spawn되는 주기 작업. 10분마다 L0 컴팩션을 돌린다.',['컴팩션','주기','백그라운드','타이머'],`
+pub async fn compaction_timer(compactor: Arc<Compactor>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(600));
+    loop {
+        tick.tick().await;
+        if let Err(e) = compactor.run(CompactOpts::level0()).await {
+            tracing::warn!(?e, "scheduled compaction failed");
+        }
+    }
+}`);
+
+edge('put_object','require_token','mw');
+edge('put_object','from_path');
+edge('put_object','bucket_lookup');
+edge('put_object','quota_check','call','[버킷에 쿼터가 있을 때]');
+edge('put_object','engine_put');
+edge('put_object','metrics');
+edge('put_object','api_error','call','[쿼터 초과 413, 키 오류 400]');
+edge('get_object','require_token','mw');
+edge('get_object','from_path');
+edge('get_object','bucket_lookup');
+edge('get_object','engine_get');
+edge('get_object','api_error','call','[키가 없으면 404]');
+edge('delete_object','require_token','mw');
+edge('delete_object','from_path');
+edge('delete_object','bucket_lookup');
+edge('delete_object','engine_delete');
+edge('delete_object','metrics');
+edge('create_bucket','require_token','mw');
+edge('create_bucket','bucket_create');
+edge('create_bucket','api_error','call','[이름이 이미 있으면 409]');
+edge('health','engine_health');
+edge('require_token','verify_token');
+edge('require_token','api_error','call','[토큰이 없거나 틀리면 401]');
+edge('verify_token','token_cache');
+edge('bucket_lookup','store_get','call','[메모리 캐시에 없을 때]');
+edge('bucket_create','validate_name');
+edge('bucket_create','bucket_lookup','call','[중복 확인]');
+edge('bucket_create','store_write');
+edge('engine_put','wal_append');
+edge('engine_put','store_write');
+edge('engine_put','repl_enqueue');
+edge('engine_get','store_get');
+edge('engine_delete','wal_append');
+edge('engine_delete','store_write','call','[값 대신 툼스톤]');
+edge('engine_delete','repl_enqueue');
+edge('engine_apply','wal_append');
+edge('engine_apply','store_write');
+edge('engine_health','wal_writable');
+edge('store_write','lsm_write','dyn','[기본 모드]');
+edge('store_write','mem_write','dyn','[--in-memory 모드]');
+edge('store_get','lsm_get','dyn','[기본 모드]');
+edge('store_get','mem_get','dyn','[--in-memory 모드]');
+edge('lsm_write','mt_insert');
+edge('lsm_write','flush_notify','call','[memtable이 64MB를 넘을 때]');
+edge('lsm_get','mt_get');
+edge('lsm_get','sst_get','call','[memtable에 없을 때]');
+edge('sst_get','bloom');
+edge('sst_get','cache_load','call','[블룸 필터를 통과하면]');
+edge('flush_notify','flush_worker','chan','','flush 채널 ⇢');
+edge('flush_worker','sst_write');
+edge('wal_append','wal_fsync','call','[버킷 durability = sync]');
+edge('compactor','sst_merge');
+edge('compactor','cache_inval');
+edge('sst_merge','purge','call','[툼스톤을 만날 때]');
+edge('migrate','wal_replay');
+edge('migrate','sst_rewrite','call','[포맷 v2 이하 파일]');
+edge('repl_enqueue','repl_loop','chan','[팔로워가 있을 때]','복제 채널 ⇢');
+edge('repl_loop','peer_append');
+edge('peer_append','grpc_append','net','[팔로워 노드에서 실행]','gRPC ⇢');
+edge('grpc_append','engine_apply');
+edge('grpc_compact','verify_token');
+edge('grpc_compact','compactor');
+edge('cli_put','read_input');
+edge('cli_put','client_put');
+edge('cli_get','client_get');
+edge('cli_compact','admin_client');
+edge('cli_migrate','migrate');
+edge('client_put','put_object','net','[서버 프로세스]','HTTP ⇢');
+edge('client_get','get_object','net','[서버 프로세스]','HTTP ⇢');
+edge('admin_client','grpc_compact','net','[서버 프로세스]','gRPC ⇢');
+edge('compact_timer','compactor');
+
+let CMDS = [
+  { id:'put',  g:'HTTP API', verb:'PUT', label:'/v1/objects/{bucket}/{key}', root:'put_object', desc:'객체 업로드', reg:'crates/strata-api/src/server.rs:57' },
+  { id:'get',  g:'HTTP API', verb:'GET', label:'/v1/objects/{bucket}/{key}', root:'get_object', desc:'객체 조회', reg:'crates/strata-api/src/server.rs:58' },
+  { id:'del',  g:'HTTP API', verb:'DELETE', label:'/v1/objects/{bucket}/{key}', root:'delete_object', desc:'객체 삭제', reg:'crates/strata-api/src/server.rs:59' },
+  { id:'bkt',  g:'HTTP API', verb:'POST', label:'/v1/buckets', root:'create_bucket', desc:'버킷 생성', reg:'crates/strata-api/src/server.rs:61' },
+  { id:'hlth', g:'HTTP API', verb:'GET', label:'/v1/health', root:'health', desc:'상태 확인 (인증 없음)', reg:'crates/strata-api/src/server.rs:64' },
+  { id:'gcmp', g:'gRPC', verb:'gRPC', label:'Admin.Compact', root:'grpc_compact', desc:'수동 컴팩션 (운영자용)', reg:'proto/admin.proto:12' },
+  { id:'grep', g:'gRPC', verb:'gRPC', label:'Replication.AppendEntries', root:'grpc_append', desc:'노드 간 복제 (피어 전용)', reg:'proto/replication.proto:9' },
+  { id:'cput', g:'CLI', verb:'CLI', label:'strata put', root:'cli_put', desc:'파일 업로드', reg:'crates/strata-cli/src/main.rs:31' },
+  { id:'cget', g:'CLI', verb:'CLI', label:'strata get', root:'cli_get', desc:'객체 내려받기', reg:'crates/strata-cli/src/main.rs:34' },
+  { id:'ccmp', g:'CLI', verb:'CLI', label:'strata compact', root:'cli_compact', desc:'수동 컴팩션 요청', reg:'crates/strata-cli/src/main.rs:37' },
+  { id:'cmig', g:'CLI', verb:'CLI', label:'strata migrate', root:'cli_migrate', desc:'오프라인 데이터 마이그레이션', reg:'crates/strata-cli/src/main.rs:40' },
+  { id:'tick', g:'내부 트리거', verb:'TIMER', label:'compaction_timer (10분)', root:'compact_timer', desc:'백그라운드 주기 컴팩션', reg:'crates/strata-server/src/main.rs:88' },
+];
+let CMD = Object.fromEntries(CMDS.map(c => [c.id, c]));
+
+// ---------- history on main: base snapshot + merged commits (example data) ----------
+const DLABEL = { add: '추가', mod: '수정', del: '삭제' };
+const cloneSnap = s => ({
+  F: Object.fromEntries(Object.entries(s.F).map(([k, v]) => [k, Object.assign({}, v)])),
+  E: Object.fromEntries(Object.entries(s.E).map(([k, es]) => [k, es.map(e => Object.assign({}, e))])),
+  CMDS: s.CMDS.map(c => Object.assign({}, c)),
+});
+const BASE = cloneSnap({ F, E, CMDS });
+const trimCode = c => c.replace(/^\n/, '').replace(/\s+$/, '');
+const COUPLINGS = [
+  { id: 'tomb', label: '툼스톤 형식', fns: ['engine_delete', 'purge', 'sst_merge'],
+    note: 'DELETE가 쓰는 툼스톤을 컴팩션이 읽고 지운다. 두 흐름은 호출로 이어지지 않는다.' },
+];
+const TESTS = [
+  { name: 'wal::tests::append_then_replay', cr: 'storage', kind: '단위', entry: ['wal_append', 'wal_replay'] },
+  { name: 'wal::tests::fsync_on_sync_durability', cr: 'storage', kind: '단위', entry: ['wal_append'] },
+  { name: 'wal::tests::group_commit_batches', cr: 'storage', kind: '단위', entry: ['wal_append'], since: 5 },
+  { name: 'lsm::tests::memtable_flush_roundtrip', cr: 'storage', kind: '단위', entry: ['lsm_write', 'lsm_get'] },
+  { name: 'lsm::tests::compaction_purges_expired_tombstones', cr: 'storage', kind: '단위', entry: ['compactor'] },
+  { name: 'lsm::tests::merge_keeps_newest', cr: 'storage', kind: '단위', entry: ['sst_merge'] },
+  { name: 'mem::tests::tombstone_hides_value', cr: 'storage', kind: '단위', entry: ['mem_write', 'mem_get'] },
+  { name: 'engine::tests::put_get_roundtrip', cr: 'core', kind: '단위', entry: ['engine_put', 'engine_get'] },
+  { name: 'engine::tests::delete_writes_tombstone', cr: 'core', kind: '단위', entry: ['engine_delete', 'engine_get'] },
+  { name: 'engine::tests::apply_skips_old_seq', cr: 'core', kind: '단위', entry: ['engine_apply'] },
+  { name: 'bucket::tests::create_rejects_bad_names', cr: 'core', kind: '단위', entry: ['bucket_create'] },
+  { name: 'auth::tests::expired_token_rejected', cr: 'core', kind: '단위', entry: ['verify_token'] },
+  { name: 'http::put_then_get', cr: 'api', kind: '통합 HTTP', entry: ['put_object', 'get_object'] },
+  { name: 'http::delete_then_get_404', cr: 'api', kind: '통합 HTTP', entry: ['delete_object', 'get_object'] },
+  { name: 'http::missing_token_401', cr: 'api', kind: '통합 HTTP', entry: ['require_token'] },
+  { name: 'http::health_ok', cr: 'api', kind: '통합 HTTP', entry: ['health'] },
+  { name: 'http::list_buckets', cr: 'api', kind: '통합 HTTP', entry: ['list_buckets'], since: 3 },
+  { name: 'repl::follower_catches_up', cr: 'repl', kind: '통합 2노드', entry: ['repl_enqueue'] },
+  { name: 'cli::put_get_roundtrip', cr: 'cli', kind: 'E2E CLI', entry: ['cli_put', 'cli_get'] },
+  { name: 'cli::migrate_v2_to_v3', cr: 'cli', kind: 'E2E CLI', entry: ['cli_migrate'] },
+];
+const COMMITS = [
+  { sha: 'a1f3c09', title: '릴리스 0.9.0', when: '11월 18일', base: true },
+  { sha: '5d0f3e8', title: 'tokio 1.41.1 → 1.42.0 업데이트', pr: 418, when: '11월 19일',
+    files: [['Cargo.lock', 14, 14]], ch: {} },
+  { sha: '3b9a6f1', title: '툼스톤 유예 기간을 버킷 설정에서 읽기', pr: 421, when: '11월 20일',
+    files: [['crates/strata-storage/src/lsm/tombstone.rs', 31, 4], ['crates/strata-storage/src/lsm/sstable.rs', 2, 2], ['crates/strata-storage/src/lsm/compact.rs', 2, 1]],
+    ch: {
+      fnAdd: [{ id: 'grace_load', cr: 'storage', name: 'GraceTable::load', file: 'crates/strata-storage/src/lsm/tombstone.rs', line: 52,
+        sum: '버킷마다 다른 툼스톤 유예 기간(gc_grace)을 읽어 표로 만든다. 설정이 없으면 24시간.', kw: ['툼스톤', '유예', '버킷'], code: `
+impl GraceTable {
+    /// 버킷마다 다른 gc_grace를 읽어 둔다. 설정이 없으면 기본 24시간.
+    pub async fn load(store: &dyn Store) -> Result<Self, StoreError> {
+        let mut t = GraceTable::default_hours(24);
+        for (bucket, raw) in store.scan_prefix(META_PREFIX).await? {
+            if let Some(g) = BucketMeta::grace_from(&raw) { t.set(bucket, g); }
+        }
+        Ok(t)
+    }
+}` }],
+      fnMod: {
+        purge: { sum: '버킷별 유예 기간이 지난 툼스톤이면 true를 돌려준다. 그러면 merge가 그 키를 새 파일에 쓰지 않아서, 삭제된 데이터가 디스크에서 실제로 사라진다.', code: `
+impl Tombstone {
+    /// 버킷별 gc_grace가 지난 툼스톤이면 새 SSTable에서 뺀다.
+    pub fn purge(key: &[u8], v: &Bytes, grace: &GraceTable) -> bool {
+        let written_at = Tombstone::timestamp(v);
+        let expired = written_at + grace.for_key(key) < SystemTime::now();
+        if expired {
+            PURGED_KEYS.inc();
+            tracing::debug!(key = ?key, "tombstone purged");
+        }
+        expired
+    }
+}` },
+        sst_merge: { code: `
+    pub async fn merge(inputs: &[SsTable], out: PathBuf, grace: &GraceTable) -> Result<SsTable, StoreError> {
+        let mut w = TableWriter::create(&out).await?;
+        let mut it = MergeIter::newest_wins(inputs);
+        while let Some((k, v)) = it.next().await? {
+            if Tombstone::is(&v) && Tombstone::purge(&k, &v, grace) {
+                continue; // 디스크에서 사라지는 지점
+            }
+            w.add(&k, &v).await?;
+        }
+        w.finish().await
+    }` },
+        compactor: { code: `
+impl Compactor {
+    pub async fn run(&self, opts: CompactOpts) -> Result<CompactReport, StoreError> {
+        let picked = self.levels.read().pick_overlapping(opts.level);
+        let grace = GraceTable::load(&*self.store).await?;
+        let merged = SsTable::merge(&picked, self.levels.next_path(), &grace).await?;
+        self.levels.write().replace(&picked, merged);
+        self.cache.invalidate(&picked.ids());
+        Ok(CompactReport::new(&picked))
+    }
+}` },
+      },
+      edgeAdd: [['compactor', 'grace_load'], ['grace_load', 'store_get', 'call', '[버킷 메타 영역 읽기]']],
+    } },
+  { sha: '7c21a90', title: '버킷 목록 API 추가 (GET /v1/buckets)', pr: 425, when: '11월 21일',
+    files: [['crates/strata-api/src/routes/buckets.rs', 21, 0], ['crates/strata-core/src/bucket.rs', 14, 0], ['crates/strata-api/src/server.rs', 1, 0], ['crates/strata-api/tests/http.rs', 18, 0]],
+    ch: {
+      fnAdd: [
+        { id: 'list_buckets', cr: 'api', name: 'list_buckets', file: 'crates/strata-api/src/routes/buckets.rs', line: 34,
+          sum: '버킷 목록 핸들러. 등록된 버킷 메타데이터를 모두 돌려준다.', kw: ['버킷', '목록'], code: `
+pub async fn list_buckets(
+    State(app): State<AppState>,
+) -> Result<Json<Vec<BucketMeta>>, ApiError> {
+    let buckets = app.buckets.list().await?;
+    Ok(Json(buckets))
+}` },
+        { id: 'bucket_list', cr: 'core', name: 'BucketRegistry::list', file: 'crates/strata-core/src/bucket.rs', line: 160,
+          sum: '저장소의 메타 영역을 훑어 버킷 메타데이터 목록을 만든다.', kw: ['버킷', '목록'], code: `
+impl BucketRegistry {
+    pub async fn list(&self) -> Result<Vec<BucketMeta>, BucketError> {
+        let raw = self.store.scan_prefix(META_PREFIX).await?;
+        raw.into_iter().map(|(_, v)| Ok(bincode::deserialize(&v)?)).collect()
+    }
+}` },
+      ],
+      edgeAdd: [['list_buckets', 'require_token', 'mw'], ['list_buckets', 'bucket_list'], ['list_buckets', 'api_error', 'call', '[저장소 오류면 500]']],
+      cmdAdd: [{ id: 'lbkt', g: 'HTTP API', verb: 'GET', label: '/v1/buckets', root: 'list_buckets', desc: '버킷 목록', reg: 'crates/strata-api/src/server.rs:62' }],
+    } },
+  { sha: '9e4b7d2', title: 'metrics 레이블에 버킷 추가', pr: 430, when: '11월 23일',
+    files: [['crates/strata-core/src/metrics.rs', 4, 3], ['crates/strata-api/src/routes/objects.rs', 2, 2]],
+    ch: { fnMod: {
+      metrics: { code: `
+pub fn record(op: &'static str, bucket: &str, bytes: usize) {
+    REQUESTS.with_label_values(&[op, bucket]).inc();
+    BYTES.with_label_values(&[op, bucket]).inc_by(bytes as u64);
+}` },
+      put_object: { code: `
+pub async fn put_object(
+    State(app): State<AppState>,
+    Path((bucket, key)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let key = ObjectKey::from_path(&bucket, &key)?;
+    let meta = app.buckets.lookup(&bucket).await?;
+    if let Some(q) = meta.quota {
+        q.check(body.len())?;
+    }
+    app.engine.put(key, body, meta.durability).await?;
+    metrics::record("put", &bucket, body.len());
+    Ok(StatusCode::CREATED)
+}` },
+      delete_object: { code: `
+pub async fn delete_object(
+    State(app): State<AppState>,
+    Path((bucket, key)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let key = ObjectKey::from_path(&bucket, &key)?;
+    let meta = app.buckets.lookup(&bucket).await?;
+    // 실제 바이트는 컴팩션 때 제거된다 (Tombstone::purge)
+    app.engine.delete(key, meta.durability).await?;
+    metrics::record("delete", &bucket, 0);
+    Ok(StatusCode::NO_CONTENT)
+}` },
+    } } },
+  { sha: 'f60d1e3', title: 'WAL fsync를 그룹 커밋으로 묶기', pr: 434, when: '11월 25일',
+    files: [['crates/strata-storage/src/wal.rs', 48, 6], ['crates/strata-storage/src/wal/tests.rs', 31, 0]],
+    ch: {
+      fnAdd: [{ id: 'group_commit', cr: 'storage', name: 'GroupCommit::wait', file: 'crates/strata-storage/src/wal.rs', line: 118,
+        sum: 'seq까지 디스크에 남을 때까지 기다린다. 2ms가 지나거나 32건이 모이면 한 번에 fsync한다.', kw: ['fsync', '그룹 커밋', '디스크'], code: `
+impl GroupCommit {
+    /// seq까지 디스크에 남을 때까지 기다린다. 2ms마다 또는 32건이 모이면 한 번에 fsync한다.
+    pub async fn wait(&self, seq: u64) -> Result<(), WalError> {
+        let mut rx = self.synced.subscribe();
+        if self.pending.fetch_add(1, Ordering::AcqRel) + 1 >= MAX_BATCH {
+            self.wal.fsync().await?;
+        }
+        while *rx.borrow() < seq {
+            tokio::select! {
+                _ = rx.changed() => {}
+                _ = tokio::time::sleep(BATCH_WINDOW) => { self.wal.fsync().await?; }
+            }
+        }
+        Ok(())
+    }
+}` }],
+      fnMod: { wal_append: { sum: '레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를 돌려준다. 버킷 설정이 sync면 그룹 커밋이 fsync할 때까지 기다린다.', code: `
+impl Wal {
+    pub async fn append(&self, rec: Record<'_>, d: Durability) -> Result<u64, WalError> {
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+        self.writer.lock().await.write_all(&rec.encode(seq)).await?;
+        if d == Durability::Sync {
+            // fsync를 요청마다 하지 않고 그룹 커밋에 맡긴다
+            self.group.wait(seq).await?;
+        }
+        Ok(seq)
+    }
+}` } },
+      edgeDel: [['wal_append', 'wal_fsync']],
+      edgeAdd: [['wal_append', 'group_commit', 'call', '[버킷 durability = sync]'], ['group_commit', 'wal_fsync', 'call', '[2ms가 지나거나 32건이 모이면]']],
+    } },
+];
+function applyChange(s, c) {
+  const ch = c.ch || {};
+  for (const f of ch.fnAdd || []) s.F[f.id] = Object.assign({}, f, { code: trimCode(f.code) });
+  for (const [id, m] of Object.entries(ch.fnMod || {})) s.F[id] = Object.assign({}, s.F[id], m, m.code ? { code: trimCode(m.code) } : {});
+  for (const [a, b] of ch.edgeDel || []) s.E[a] = (s.E[a] || []).filter(e => e.to !== b);
+  for (const [a, b, k, cond, via] of ch.edgeAdd || []) (s.E[a] = s.E[a] || []).push({ to: b, k: k || 'call', cond: cond || '', via: via || '' });
+  for (const id of ch.fnDel || []) { delete s.F[id]; delete s.E[id]; for (const k of Object.keys(s.E)) s.E[k] = s.E[k].filter(e => e.to !== id); }
+  for (const cmd of ch.cmdAdd || []) s.CMDS.push(Object.assign({}, cmd));
+}
+function snapAt(i) { const s = cloneSnap(BASE); for (let k = 1; k <= i; k++) applyChange(s, COMMITS[k]); return s; }
+function bfs(Em, root) {
+  const best = new Map([[root, { d:1, ind:0, prev:null, e:null }]]), q = [root];
+  while (q.length) {
+    const u = q.shift(), bu = best.get(u);
+    for (const e of Em[u] || []) {
+      if (e.d === 'del') continue;
+      const nd = bu.d + 1, ni = bu.ind + (INDIRECT.has(e.k) ? 1 : 0), bv = best.get(e.to);
+      if (!bv || nd < bv.d || (nd === bv.d && ni < bv.ind)) { best.set(e.to, { d:nd, ind:ni, prev:u, e }); q.push(e.to); }
+    }
+  }
+  return best;
+}
+function chainOf(sp, id) { const ids = [], edges = []; let c = id; while (c) { const b = sp.get(c); ids.unshift(c); if (b.e) edges.unshift(b.e); c = b.prev; } return { ids, edges }; }
+function lineDiff(a, b) {
+  const A = a.split('\n'), B = b.split('\n'), n = A.length, m = B.length;
+  const L = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = []; let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { out.push([' ', A[i], i, j]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) { out.push(['-', A[i], i, null]); i++; }
+    else { out.push(['+', B[j], null, j]); j++; }
+  }
+  while (i < n) { out.push(['-', A[i], i, null]); i++; }
+  while (j < m) { out.push(['+', B[j], null, j]); j++; }
+  return out;
+}
+function fnOps(f) { return f.d === 'mod' ? lineDiff(f.prevCode, f.code) : f.code.split('\n').map((l, i) => [f.d === 'add' ? '+' : '-', l, i, i]); }
+function computeDiff(bi, hi) {
+  const B = snapAt(bi), H = snapAt(hi), st = {};
+  for (const id of Object.keys(H.F)) { if (!B.F[id]) st[id] = 'add'; else if (B.F[id].code !== H.F[id].code) st[id] = 'mod'; }
+  for (const id of Object.keys(B.F)) if (!H.F[id]) st[id] = 'del';
+  const U = cloneSnap(H);
+  for (const id of Object.keys(st)) if (st[id] === 'del') U.F[id] = Object.assign({}, B.F[id]);
+  for (const id of Object.keys(U.F)) { U.F[id].d = st[id] || ''; if (st[id] === 'mod') U.F[id].prevCode = B.F[id].code; }
+  const key = (a, e) => a + '>' + e.to, bE = new Set(), hE = new Set();
+  for (const [a, es] of Object.entries(B.E)) for (const e of es) bE.add(key(a, e));
+  for (const [a, es] of Object.entries(H.E)) for (const e of es) hE.add(key(a, e));
+  let eAdd = 0, eDel = 0;
+  for (const [a, es] of Object.entries(U.E)) for (const e of es) if (!bE.has(key(a, e))) { e.d = 'add'; eAdd++; }
+  for (const [a, es] of Object.entries(B.E)) for (const e of es) if (!hE.has(key(a, e))) { (U.E[a] = U.E[a] || []).push(Object.assign({}, e, { d: 'del' })); eDel++; }
+  const bc = new Set(B.CMDS.map(c => c.id)), cmdNew = H.CMDS.filter(c => !bc.has(c.id)).map(c => c.id);
+  for (const c of U.CMDS) c.d = cmdNew.includes(c.id) ? 'add' : '';
+  const files = [];
+  for (let k = bi + 1; k <= hi; k++) for (const f of COMMITS[k].files || []) files.push({ path: f[0], add: f[1], del: f[2], sha: COMMITS[k].sha });
+  const changed = Object.keys(st).filter(id => st[id] !== 'del'), removed = Object.keys(st).filter(id => st[id] === 'del');
+  const groups = COUPLINGS.filter(g => g.fns.some(id => st[id]));
+  const impact = [];
+  for (const c of H.CMDS) {
+    const sp = bfs(H.E, c.root); let best = null;
+    const consider = (spx, id, kind) => { const b = spx.get(id); if (b && (!best || b.d < best.d || (b.d === best.d && b.ind < best.ind))) best = Object.assign({ d: b.d, ind: b.ind, via: id, kind: kind || (b.ind ? 'ind' : 'dir') }, chainOf(spx, id)); };
+    for (const id of changed) consider(sp, id);
+    if (removed.length && bc.has(c.id)) { const spb = bfs(B.E, c.root); for (const id of removed) consider(spb, id); }
+    if (cmdNew.includes(c.id)) best = { d: 1, ind: 0, via: c.root, kind: 'new', ids: [c.root], edges: [] };
+    if (!best) for (const g of groups) { const hit = g.fns.find(id => sp.has(id)); if (hit) { consider(sp, hit, 'data'); best.group = g; break; } }
+    if (best) impact.push(Object.assign({ c }, best));
+  }
+  const ORDER = { new: 0, dir: 1, ind: 2, data: 3 };
+  impact.sort((a, b) => ORDER[a.kind] - ORDER[b.kind] || a.d - b.d);
+  const tests = [], skipped = [];
+  for (const t of TESTS) {
+    if ((t.since || 0) > hi) continue;
+    let reason = null;
+    if ((t.since || 0) > bi) reason = { kind: 'new', text: '이 비교에서 추가된 테스트' };
+    else {
+      let best = null;
+      for (const en of t.entry) { if (!H.F[en]) continue; const sp = bfs(H.E, en);
+        for (const id of changed) { const b = sp.get(id); if (b && (!best || b.d < best.d)) best = { id, d: b.d }; } }
+      if (best) reason = { kind: 'call', text: '→ ' + U.F[best.id].name + (best.d === 1 ? ' (직접 호출)' : ' (' + best.d + '단계)') };
+      else for (const g of groups) {
+        for (const en of t.entry) { if (!H.F[en]) continue; const sp = bfs(H.E, en); const hit = g.fns.find(id => sp.has(id) && !st[id]);
+          if (hit) { reason = { kind: 'data', text: '데이터 결합: ' + g.label + ' (' + U.F[hit].name + ')' }; break; } }
+        if (reason) break;
+      }
+    }
+    (reason ? tests : skipped).push(Object.assign({}, t, { reason }));
+  }
+  const rules = [];
+  const deps = files.filter(f => /(^|\/)(Cargo\.lock|Cargo\.toml|build\.rs)$|\.proto$|(^|\/)migrations\//.test(f.path));
+  rules.push({ label: '의존성 또는 빌드 파일 변경', hit: deps.length > 0, level: 'full',
+    detail: deps.length ? deps.map(f => f.path).join(', ') + ' 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.' : 'Cargo.lock, Cargo.toml, build.rs, .proto, migrations 변경 없음' });
+  rules.push({ label: '데이터로 결합된 코드 변경', hit: groups.length > 0, level: 'widen',
+    detail: groups.length ? groups.map(g => g.label + ': ' + g.note).join(' ') + ' 결합된 쪽에 닿는 테스트를 함께 고른다.' : '등록된 데이터 결합(툼스톤 형식)에 닿는 변경 없음' });
+  const hubs = Object.keys(st).filter(id => U.F[id].hub), hubCrates = [...new Set(hubs.map(id => CR[U.F[id].cr]))];
+  rules.push({ label: '공통 유틸 변경', hit: hubs.length > 0, level: 'widen',
+    detail: hubs.length ? hubs.map(id => U.F[id].name).join(', ') + ' 변경. 호출 지점이 많아 ' + hubCrates.join(', ') + '에 의존하는 crate 전체 테스트로 넓힌다.' : '공통 유틸로 표시된 함수 변경 없음' });
+  const dyn = impact.some(x => x.edges.some(e => e.k === 'dyn'));
+  rules.push({ label: 'dyn 구현체를 거치는 경로', hit: dyn, level: 'info',
+    detail: dyn ? '구현체 전부를 영향 범위에 넣었다.' : '영향 경로에 dyn 호출 없음' });
+  const verdict = rules.some(r => r.hit && r.level === 'full') ? 'full' : rules.some(r => r.hit && r.level === 'widen') ? 'widen' : 'select';
+  const n = { add: 0, mod: 0, del: 0 }; for (const v of Object.values(st)) n[v]++;
+  return { bi, hi, U, st, n, eAdd, eDel, cmdNew, files, impact, tests, skipped, rules, verdict, hubCrates };
+}
+
+
+const INDIRECT = new Set(['chan', 'net']);
+const SP = {};
+function shortest(cmdId) {
+  if (SP[cmdId]) return SP[cmdId];
+  return (SP[cmdId] = bfs(E, CMD[cmdId].root));
+}
+function reachAll(root) { const seen = new Set([root]), q = [root]; while (q.length) { const u = q.pop(); for (const e of E[u] || []) if (!seen.has(e.to)) { seen.add(e.to); q.push(e.to); } } return seen; }
+function pathTo(cmdId, id) {
+  const s = shortest(cmdId); if (!s.has(id)) return null;
+  const out = []; let cur = id;
+  while (cur) { const b = s.get(cur); out.unshift({ id: cur, e: b.e }); cur = b.prev; }
+  return out;
+}
+function kinship(id) {
+  return CMDS.map(c => { const b = shortest(c.id).get(id); if (!b) return null;
+    const via = [...new Set(pathTo(c.id, id).filter(p => p.e && INDIRECT.has(p.e.k)).map(p => p.e.via.replace(' ⇢', '')))];
+    return { c, d: b.d, ind: b.ind, via };
+  }).filter(Boolean).sort((a, b) => a.d - b.d || a.ind - b.ind);
+}
+function callersOf(id) { const r = []; for (const [f, es] of Object.entries(E)) for (const e of es) if (e.to === id) r.push({ id: f, e }); return r; }
+function nearestCmd(id) { const k = kinship(id); return k.length ? k[0] : null; }
+
+const SUFFIX = ['에서는','에서','으로','하면','되는','하는','어디야','어디서','까지','부터','은','는','이','가','을','를','에','의','도','로','야'];
+function tokens(q) {
+  return q.toLowerCase().split(/[^0-9a-z가-힣_]+/).filter(Boolean)
+    .map(t => { for (const s of SUFFIX) if (t.length > s.length + 1 && t.endsWith(s)) return t.slice(0, -s.length); return t; })
+    .filter(t => t.length >= 2);
+}
+function search(q) {
+  const ql = q.toLowerCase(), tk = tokens(q), res = [];
+  for (const f of Object.values(F)) {
+    const hay = (f.name + ' ' + f.sum + ' ' + f.kw.join(' ')).toLowerCase();
+    let s = 0;
+    for (const k of f.kw) if (ql.includes(k.toLowerCase())) s += 3;
+    for (const t of tk) if (hay.includes(t)) s += 1;
+    if (s > 0) res.push({ f, s });
+  }
+  return res.sort((a, b) => b.s - a.s).slice(0, 6);
+}
+
+// ---------- rendering helpers
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+const RX = /(\/\/[^\n]*)|("(?:\\.|[^"\\])*")|(b?'(?:\\.|[^'\\])')|(#\[[^\]]*\])|\b(fn|pub|async|await|let|mut|if|else|match|for|while|loop|in|return|impl|trait|struct|enum|use|mod|self|Self|Some|None|Ok|Err|move|ref|where|as|const|static|crate|super|continue|break|dyn|true|false)\b|\b([A-Z][A-Za-z0-9_]*)\b|\b([a-z_][a-z0-9_]*)!|\b(\d[\d_]*)\b|('[a-z_]+)/g;
+const CLS = [null, 't-com', 't-str', 't-str', 't-attr', 't-kw', 't-type', 't-mac', 't-num', 't-lt'];
+function hl(line) {
+  let out = '', last = 0, m; RX.lastIndex = 0;
+  while ((m = RX.exec(line))) {
+    out += esc(line.slice(last, m.index));
+    const gi = m.findIndex((g, i) => i > 0 && g !== undefined);
+    out += '<span class="' + CLS[gi] + '">' + esc(m[0]) + '</span>';
+    last = m.index + m[0].length;
+  }
+  return out + esc(line.slice(last));
+}
+function codeBlock(f) {
+  const lines = f.code.split('\n').map((l, i) => '<span class="ln" data-n="' + (f.line + i) + '">' + (hl(l) || ' ') + '</span>').join('');
+  return '<div class="codecap"><span>' + esc(f.file) + ':' + f.line + '</span><span>' + esc(CR[f.cr]) + '</span></div><pre class="code">' + lines + '</pre>';
+}
+const crateChip = (cr, n) => '<span class="crate"><i style="background:var(--cr' + CRI[cr] + ')"></i>' + esc(CR[cr]) + (n ? ' · ' + n : '') + '</span>';
+const EK = { mw:['ek-mw','미들웨어'], dyn:['ek-dyn','dyn 구현체'], chan:['ek-chan','채널 ⇢'], net:['ek-net','네트워크 ⇢'] };
+const ekTag = e => (e && EK[e.k]) ? '<span class="ek ' + EK[e.k][0] + '">' + esc(e.via || EK[e.k][1]) + '</span>' : '';
+
+let cur = 'put', inspected = null, expandDepth = 3, firstSeen = new Map();
+
+function renderCatalog() {
+  const f = $('#cfilter').value.trim().toLowerCase();
+  const groups = {};
+  for (const c of CMDS) {
+    if (f && !(c.verb + ' ' + c.label + ' ' + c.desc).toLowerCase().includes(f)) continue;
+    (groups[c.g] = groups[c.g] || []).push(c);
+  }
+  $('#catalog').innerHTML = Object.entries(groups).map(([g, cs]) => '<div class="grp"><div class="label"><span>' + esc(g) + '</span><span>' + cs.length + '</span></div>' +
+    cs.map(c => { const s = shortest(c.id), far = Math.max(...[...s.values()].map(b => b.d));
+      return '<button class="cmd" data-cmd="' + c.id + '" aria-current="' + (c.id === cur) + '"><span class="verb ' + c.verb + '">' + c.verb + '</span><span class="p">' + esc(c.label) + '</span><span class="m">' + esc(c.desc) + ' · 함수 ' + s.size + '개 · 최대 ' + far + '촌</span>' + impactBadge(c) + '</button>'; }).join('') + '</div>').join('')
+    || '<p class="empty">맞는 커맨드가 없습니다.</p>';
+}
+
+function renderHead() {
+  const c = CMD[cur], s = shortest(cur), byCrate = {};
+  for (const id of s.keys()) byCrate[F[id].cr] = (byCrate[F[id].cr] || 0) + 1;
+  let bounds = 0; for (const id of s.keys()) for (const e of E[id] || []) if (INDIRECT.has(e.k)) bounds++;
+  $('#chead').innerHTML = '<div class="ctitle"><span class="verb ' + c.verb + '">' + c.verb + '</span><h1>' + esc(c.label) + '</h1></div>' +
+    '<div class="cdesc">' + esc(c.desc) + '</div>' + (impactOf(c.id) ? (x => '<div class="cimpact">이번 비교의 영향: <b>' + (x.kind === 'new' ? '새로 추가된 커맨드' : x.d + '촌 ' + KIND_LABEL[x.kind]) + '</b>' + (x.kind === 'new' ? '' : ', ' + esc(F[x.via].name) + ' 경유') + '</div>')(impactOf(c.id)) : '') +
+    '<div class="cmeta"><span>등록 위치 <span class="mono">' + esc(c.reg) + '</span></span><span>핸들러 <span class="mono">' + esc(F[c.root].name) + '</span></span></div>' +
+    '<div class="cmeta"><span>도달하는 함수 <b>' + s.size + '</b>개</span><span>거치는 crate <b>' + Object.keys(byCrate).length + '</b>개</span><span>비동기·네트워크 경계 <b>' + bounds + '</b>곳</span></div>' +
+    '<div class="crates">' + Object.entries(byCrate).sort((a, b) => b[1] - a[1]).map(([cr, n]) => crateChip(cr, n)).join('') + '</div>';
+}
+function makeNode(id, depth, e, anc) {
+  const f = F[id], kids = E[id] || [], cyc = anc.includes(id), dup = firstSeen.has(id);
+  const node = document.createElement('div');
+  node.className = 'node' + (f.hub ? ' hub' : ''); node.dataset.id = id; node._depth = depth; node._anc = anc.concat(id);
+  const canOpen = kids.length && !cyc;
+  node.innerHTML = '<div class="row' + (e && e.d === 'del' ? ' edel' : '') + '">' +
+    '<button class="caret' + (canOpen ? '' : ' none') + '" aria-expanded="false" aria-label="하위 호출 펼치기"' + (canOpen ? '' : ' tabindex="-1"') + '>▸</button>' +
+    '<span class="step" title="커맨드에서 이 갈래로 몇 번째 호출인지">' + depth + '</span>' + ekTag(e) +
+    '<button class="fname">' + esc(f.name) + '</button>' + (f.d ? '<span class="dchip d-' + f.d + '">' + DLABEL[f.d] + '</span>' : '') + crateChip(f.cr) +
+    (e && e.cond ? '<span class="cond">' + esc(e.cond) + '</span>' : '') +
+    (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === 'add' ? '호출 추가' : '호출 삭제') + '</span>' : '') +
+    (f.hub ? '<span class="tag">공통 유틸 · ' + esc(f.hub) + '</span>' : '') +
+    (cyc ? '<span class="tag">순환</span>' : '') +
+    (dup && !cyc ? '<button class="jump">위에도 나옴 · 이동</button>' : '') +
+    '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">코드</button></div>' +
+    '<div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
+  if (!dup) firstSeen.set(id, node);
+  node._auto = canOpen && !dup && depth < expandDepth;
+  return node;
+}
+function expand(node, open) {
+  const kidsEl = node.querySelector(':scope > .kids'), caret = node.querySelector(':scope > .row .caret');
+  if (caret.classList.contains('none')) return;
+  if (open && !node._rendered) {
+    node._rendered = true;
+    for (const e of E[node.dataset.id] || []) {
+      const child = makeNode(e.to, node._depth + 1, e, node._anc);
+      kidsEl.appendChild(child);
+      if (child._auto) expand(child, true);
+    }
+  }
+  kidsEl.hidden = !open; caret.setAttribute('aria-expanded', String(open));
+}
+function renderTree() {
+  firstSeen = new Map();
+  const t = $('#tree'); t.innerHTML = '';
+  const root = makeNode(CMD[cur].root, 1, null, []);
+  t.appendChild(root); if (expandDepth > 1) expand(root, true);
+}
+function setDepth(d) {
+  expandDepth = d;
+  for (const [id, b] of [['d3', 3], ['dall', 99], ['d1', 1]]) $('#' + id).setAttribute('aria-pressed', String(b === d));
+  renderTree();
+  const n = inspected && firstSeen.get(inspected);
+  if (n && n.offsetParent) n.classList.add('sel');
+}
+function reveal(cmdId, id, flash) {
+  if (cmdId !== cur) selectCmd(cmdId, true);
+  const p = pathTo(cmdId, id); if (!p) { inspect(id); return; }
+  let node = $('#tree > .node');
+  for (let i = 1; i < p.length; i++) {
+    expand(node, true);
+    const next = [...node.querySelector(':scope > .kids').children].find(c => c.dataset.id === p[i].id);
+    if (!next) break; node = next;
+  }
+  inspect(id);
+  document.querySelectorAll('.node.sel').forEach(n => n.classList.remove('sel'));
+  node.classList.add('sel');
+  if (flash) { node.classList.remove('flash'); void node.offsetWidth; node.classList.add('flash'); node.scrollIntoView({ block:'center', behavior:'smooth' }); }
+}
+
+function inspect(id) {
+  inspected = id;
+  applyHighlight();
+  const f = F[id], kin = kinship(id), reach = new Set(kin.map(k => k.c.id));
+  const un = CMDS.filter(c => !reach.has(c.id));
+  const p = pathTo(cur, id);
+  const trail = p ? p.map((s, i) => (i ? '<span class="arr' + (s.e && INDIRECT.has(s.e.k) ? ' ind' : '') + '">' + (s.e && INDIRECT.has(s.e.k) ? esc(s.e.via) : '→') + '</span>' : '') +
+      '<button data-go="' + s.id + '">' + esc(F[s.id].name) + '</button>').join('') : '';
+  const callers = callersOf(id), callees = E[id] || [];
+  const link = (x, e) => '<button data-inspect="' + x + '">' + ekTag(e) + '<span>' + esc(F[x].name) + '</span></button>';
+  $('#insp').innerHTML =
+    '<section><span class="label">선택한 함수</span><h2>' + esc(f.name) + '</h2><span class="loc">' + esc(f.file) + ':' + f.line + '</span><div>' + crateChip(f.cr) + '</div><p>' + esc(f.sum) + '</p>' +
+      (f.note ? '<p class="note">' + esc(f.note) + '</p>' : '') + '</section>' + diffSection(f) +
+    '<section><span class="label">커맨드와의 촌수</span>' +
+      (kin.length ? '<div class="kin">' + kin.map(k => '<button data-reveal="' + k.c.id + '"><span class="c"><span class="verb ' + k.c.verb + '">' + k.c.verb + '</span><span>' + esc(k.c.label) + '</span></span>' +
+        '<span class="chon">' + k.d + '<small>촌</small></span>' +
+        (k.ind ? '<span class="dir i">간접 · ' + esc(k.via.join(', ')) + '</span>' : '<span class="dir d">직접</span>') + '</button>').join('') + '</div>' : '<p class="empty">어느 외부 커맨드에서도 호출 경로가 없습니다.</p>') +
+      '<p class="explain">촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.</p>' +
+      (un.length ? '<details class="unreach"><summary>호출 경로가 없는 커맨드 ' + un.length + '개</summary><p>' + un.map(c => esc(c.verb + ' ' + c.label)).join(', ') + '</p></details>' : '') + '</section>' +
+    '<section><span class="label">' + esc(CMD[cur].verb + ' ' + CMD[cur].label) + ' 에서 오는 경로</span>' +
+      (p ? '<div class="trail">' + trail + '</div>' : '<p class="empty">현재 커맨드에서는 이 함수에 닿지 않습니다.</p>') + '</section>' +
+    '<section><span class="label">호출하는 곳 ' + callers.length + '</span><div class="links">' + (callers.map(c => link(c.id, c.e)).join('') || '<span class="empty">없음. 외부 커맨드의 핸들러입니다.</span>') + '</div>' +
+      '<span class="label">호출하는 대상 ' + callees.length + '</span><div class="links">' + (callees.map(e => link(e.to, e)).join('') || '<span class="empty">없음</span>') + '</div></section>' +
+    '<section><span class="label">코드</span>' + codeBlock(f) + '</section>';
+}
+
+function selectCmd(id, keep) {
+  cur = id; renderCatalog(); renderHead(); renderTree();
+  if (view === 'graph') renderGraph(gScope === 'all');
+  if (!keep) { const target = inspected && shortest(id).has(inspected) ? inspected : CMD[id].root; reveal(id, target, false); }
+}
+
+const SAMPLES = ['객체를 삭제하면 디스크에서 실제로 지워지는 곳이 어디야?', '쓰기 요청이 디스크에 확실히 남는 지점은?', '팔로워 노드로 복제는 어디서 보내?', '토큰 인증이 실패하면 응답은 어떻게 나가?'];
+function runSearch(q) {
+  const r = search(q), box = $('#results'); $('#q').value = q;
+  const top = r.length ? r[0].s : 1;
+  box.innerHTML = '<header><span>"' + esc(q) + '" 결과 ' + r.length + '개</span><button id="rclose">닫기</button></header>' +
+    (r.length ? r.map(({ f, s }) => { const n = nearestCmd(f.id);
+      return '<button class="res" data-hit="' + f.id + '"><span class="n">' + esc(f.name) + '</span><span class="bar" title="관련도"><i style="width:' + Math.round(s / top * 100) + '%"></i></span><span class="s">' + esc(f.sum) + '</span>' +
+        '<span class="w">' + (n ? '가장 가까운 커맨드 ' + esc(n.c.verb + ' ' + n.c.label) + ' · ' + n.d + '촌' + (n.ind ? ' · 간접' : '') : '외부 커맨드와 연결 없음') + '</span></button>'; }).join('')
+      : '<p class="empty">맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.</p>') +
+    '<p class="explain" style="padding:8px 6px 2px">목업은 키워드 일치로 순위를 매깁니다. 실제 제품은 함수 요약과 예상 질문의 임베딩 검색 뒤에 리랭킹합니다.</p>';
+  box.hidden = false;
+}
+$('#samples').innerHTML = SAMPLES.map((s, i) => '<button data-sample="' + i + '">' + esc(s) + '</button>').join('');
+
+document.addEventListener('click', ev => {
+  const t = ev.target.closest('button');
+  if (!t) { if (!ev.target.closest('.searchbox')) $('#results').hidden = true; return; }
+  if (t.dataset.cmd) return selectCmd(t.dataset.cmd);
+  if (t.dataset.sample) return runSearch(SAMPLES[+t.dataset.sample]);
+  if (t.id === 'rclose') { $('#results').hidden = true; return; }
+  if (t.dataset.hit) { const n = nearestCmd(t.dataset.hit); $('#results').hidden = true;
+    if (n) reveal(n.c.id, t.dataset.hit, true); else inspect(t.dataset.hit); if (view === 'graph') focusSel(); return; }
+  if (t.dataset.reveal) { reveal(t.dataset.reveal, inspected, true); if (view === 'graph') focusSel(); return; }
+  if (t.dataset.go) { reveal(cur, t.dataset.go, true); if (view === 'graph') focusSel(); return; }
+  if (t.dataset.inspect) { const id = t.dataset.inspect;
+    if (shortest(cur).has(id)) reveal(cur, id, true); else { const n = nearestCmd(id); if (n) reveal(n.c.id, id, true); else inspect(id); } if (view === 'graph') focusSel(); return; }
+  if (t.id === 'd3') return setDepth(3);
+  if (t.id === 'dall') return setDepth(99);
+  if (t.id === 'd1') return setDepth(1);
+  if (t.id === 'vt-tree') return setView('tree');
+  if (t.id === 'vt-graph') return setView('graph');
+  if (t.id === 'gs-cmd') return setView('graph', 'cmd');
+  if (t.id === 'gs-all') return setView('graph', 'all');
+  if (t.id === 'gz-in' || t.id === 'gz-out') { const r = $('#gsvg').getBoundingClientRect(); return zoomAt(t.id === 'gz-in' ? 1.25 : 0.8, r.width / 2, r.height / 2); }
+  if (t.id === 'gz-fit') return fit();
+  if (t.id === 'gz-sel') return focusSel();
+  const node = t.closest('.node'); if (!node) return;
+  if (t.classList.contains('caret')) return expand(node, t.getAttribute('aria-expanded') !== 'true');
+  if (t.classList.contains('fname')) { document.querySelectorAll('.node.sel').forEach(n => n.classList.remove('sel')); node.classList.add('sel'); return inspect(node.dataset.id); }
+  if (t.classList.contains('jump')) { const first = firstSeen.get(node.dataset.id); let a = first.parentElement.closest('.node'); while (a) { expand(a, true); a = a.parentElement.closest('.node'); }
+    first.classList.remove('flash'); void first.offsetWidth; first.classList.add('flash'); first.scrollIntoView({ block:'center', behavior:'smooth' }); return; }
+  if (t.classList.contains('codebtn')) { const w = node.querySelector(':scope > .codewrap'), on = w.hidden;
+    if (on && !w.innerHTML) w.innerHTML = codeBlock(F[node.dataset.id]);
+    w.hidden = !on; t.setAttribute('aria-pressed', String(on)); }
+});
+$('#sform').addEventListener('submit', ev => { ev.preventDefault(); const q = $('#q').value.trim(); if (q) runSearch(q); });
+$('#cfilter').addEventListener('input', renderCatalog);
+$('#optsum').addEventListener('change', ev => $('#tree').classList.toggle('nosum', !ev.target.checked));
+$('#opthub').addEventListener('change', ev => $('#tree').classList.toggle('nohub', ev.target.checked));
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape') $('#results').hidden = true; });
+
+// ---------- graph map (dagre layered layout, crates as regions) ----------
+let view = 'tree', gScope = 'cmd', gEmph = true, vp = { x:0, y:0, k:1 }, GL = null;
+const LAYOUTS = {};
+const KINDS = ['call', 'entry', 'mw', 'dyn', 'chan', 'net', 'up', 'down', 'dadd', 'ddel'];
+const MONO = '500 12px "JetBrains Mono", ui-monospace, monospace', MONO_S = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
+const mctx = document.createElement('canvas').getContext('2d');
+function tw(s, font) { mctx.font = font || MONO; return mctx.measureText(s).width || s.length * 7.3; }
+function buildLayout(key) {
+  if (LAYOUTS[key]) return LAYOUTS[key];
+  const g = new dagre.graphlib.Graph({ compound: true, multigraph: true });
+  g.setGraph({ rankdir: 'TB', nodesep: 18, ranksep: 44, edgesep: 12, marginx: 40, marginy: 54 });
+  g.setDefaultEdgeLabel(function () { return {}; });
+  const cmds = key === 'all' ? CMDS : [CMD[key]];
+  const fset = key === 'all' ? Object.keys(F) : [...reachAll(CMD[key].root)];
+  const inSet = new Set(fset), crates = [...new Set(fset.map(id => F[id].cr))], showD = key !== 'all';
+  g.setNode('cl:cmd', { title: '외부 커맨드' });
+  for (const cr of crates) g.setNode('cl:' + cr, { title: CR[cr], cr });
+  for (const c of cmds) { const id = 'cmd:' + c.id;
+    g.setNode(id, { kind: 'cmd', c, width: tw(c.verb, MONO_S) + tw(c.label) + 44, height: 34 }); g.setParent(id, 'cl:cmd'); }
+  for (const id of fset) { g.setNode(id, { kind: 'fn', width: tw(F[id].name) + (showD ? 50 : 30), height: 30 }); g.setParent(id, 'cl:' + F[id].cr); }
+  let n = 0;
+  for (const c of cmds) g.setEdge('cmd:' + c.id, c.root, { k: 'entry' }, 'e' + (n++));
+  for (const id of fset) for (const e of E[id] || []) if (inSet.has(e.to)) g.setEdge(id, e.to, { k: e.k, cond: e.cond, dd: e.d || '' }, 'e' + (n++));
+  dagre.layout(g);
+  const L = { nodes: [], clusters: [], edges: [], w: g.graph().width, h: g.graph().height, pos: {} };
+  for (const v of g.nodes()) { const d = g.node(v);
+    if (v.indexOf('cl:') === 0) L.clusters.push({ id: v, title: d.title, cr: d.cr, x: d.x, y: d.y, w: d.width, h: d.height });
+    else { const o = { id: v, kind: d.kind, c: d.c, x: d.x, y: d.y, w: d.width, h: d.height }; L.nodes.push(o); L.pos[v] = o; } }
+  for (const e of g.edges()) { const d = g.edge(e); L.edges.push({ v: e.v, w: e.w, k: d.k, cond: d.cond, dd: d.dd || '', pts: d.points }); }
+  return (LAYOUTS[key] = L);
+}
+const fx = v => v.toFixed(1);
+function pathD(p) {
+  let d = 'M' + fx(p[0].x) + ',' + fx(p[0].y);
+  if (p.length === 2) return d + 'L' + fx(p[1].x) + ',' + fx(p[1].y);
+  for (let i = 1; i < p.length - 1; i++) {
+    const last = i === p.length - 2, ex = last ? p[i + 1].x : (p[i].x + p[i + 1].x) / 2, ey = last ? p[i + 1].y : (p[i].y + p[i + 1].y) / 2;
+    d += 'Q' + fx(p[i].x) + ',' + fx(p[i].y) + ' ' + fx(ex) + ',' + fx(ey);
+  }
+  return d;
+}
+const nodeName = id => id.indexOf('cmd:') === 0 ? CMD[id.slice(4)].verb + ' ' + CMD[id.slice(4)].label : F[id].name;
+function renderGraph(keepVP) {
+  const svg = $('#gsvg');
+  if (typeof dagre === 'undefined') { $('#gmsg').hidden = false; svg.innerHTML = ''; return; }
+  const L = GL = buildLayout(gScope === 'all' ? 'all' : cur), sp = gScope === 'cmd' ? shortest(cur) : null;
+  let s = '<defs>' + KINDS.map(k => '<marker id="ar-' + k + '" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" class="mk-' + k + '"/></marker>').join('') + '</defs><g id="vp">';
+  for (const c of L.clusters) {
+    const x = c.x - c.w / 2 - 14, y = c.y - c.h / 2 - 32, w = c.w + 28, h = c.h + 46;
+    s += '<g class="gcl' + (c.id === 'cl:cmd' ? ' gcl-cmd' : '') + '"><rect class="area" x="' + fx(x) + '" y="' + fx(y) + '" width="' + fx(w) + '" height="' + fx(h) + '" rx="12"/>' +
+      (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 12) + '" width="8" height="8" rx="2" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : '') +
+      '<text x="' + fx(x + (c.cr ? 26 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + '</text></g>';
+  }
+  for (const e of L.edges) s += '<path class="ge k-' + e.k + (e.dd ? ' d-' + e.dd : '') + '" data-k="' + e.k + '" data-dd="' + e.dd + '" data-v="' + e.v + '" data-w="' + e.w + '" d="' + pathD(e.pts) + '" marker-end="url(#ar-' + (e.dd ? 'd' + e.dd : e.k) + ')"><title>' + esc(nodeName(e.v) + ' → ' + nodeName(e.w) + (e.cond ? ' ' + e.cond : '')) + '</title></path>';
+  for (const n of L.nodes) {
+    const x = n.x - n.w / 2, y = n.y - n.h / 2, ty = n.h / 2 + 4;
+    if (n.kind === 'cmd') { const c = n.c;
+      s += '<g class="gn cmdn' + (c.d ? ' d-' + c.d : '') + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(c.verb + ' ' + c.label + ' · ' + c.desc) + '</title>' +
+        '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="17"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text>' +
+        '<g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + '</g>';
+    } else { const f = F[n.id];
+      s += '<g class="gn' + (f.d ? ' d-' + f.d : '') + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(f.name + ' · ' + f.sum) + '</title>' +
+        '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/><rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[f.cr] + ')"/>' +
+        (sp ? '<text class="dn" x="16" y="' + ty + '">' + (sp.get(n.id) ? sp.get(n.id).d : '–') + '</text>' : '') + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(f.name) + '</text>' + dmark(f.d, n.w) + '</g>';
+    }
+  }
+  svg.innerHTML = s + '</g>';
+  renderMini();
+  if (keepVP) setVP(); else initialView();
+  applyHighlight();
+}
+function applyHighlight() {
+  if (!GL || view !== 'graph') return;
+  const svg = $('#gsvg'), S = inspected, has = !!(S && GL.pos[S]), on = gEmph && has, fwd = {}, rev = {};
+  for (const e of GL.edges) { (fwd[e.v] = fwd[e.v] || []).push(e.w); (rev[e.w] = rev[e.w] || []).push(e.v); }
+  const walk = (st, adj) => { const seen = new Set(), q = [st]; while (q.length) { const u = q.pop(); for (const v of adj[u] || []) if (!seen.has(v)) { seen.add(v); q.push(v); } } seen.delete(st); return seen; };
+  const up = has ? walk(S, rev) : new Set(), down = has ? walk(S, fwd) : new Set();
+  svg.querySelectorAll('.gn').forEach(g => {
+    const id = g.dataset.id, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
+    g.classList.toggle('sel', id === S); g.classList.toggle('up', isUp); g.classList.toggle('down', isDown);
+    g.classList.toggle('dim', on && id !== S && !isUp && !isDown); g.classList.toggle('cur', id === 'cmd:' + cur);
+    const b = g.querySelector('.badge'); if (!b) return;
+    const k = has ? shortest(id.slice(4)).get(S) : null;
+    if (!k) { b.style.display = 'none'; return; }
+    const label = k.d + '촌' + (k.ind ? ' · 간접' : ''), w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
+    const bx = +g.querySelector('.box').getAttribute('width') - w + 8, r = b.querySelector('rect'), t = b.querySelector('text');
+    r.setAttribute('x', fx(bx)); r.setAttribute('y', '-12'); r.setAttribute('width', fx(w)); r.setAttribute('height', '20'); r.setAttribute('rx', '10');
+    t.setAttribute('x', fx(bx + w / 2)); t.setAttribute('y', '2'); t.textContent = label;
+    b.classList.toggle('ind', !!k.ind); b.style.display = '';
+  });
+  svg.querySelectorAll('.ge').forEach(p => {
+    const v = p.dataset.v, w = p.dataset.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
+    p.classList.toggle('up', isUp); p.classList.toggle('down', isDown); p.classList.toggle('dim', on && !isUp && !isDown);
+    p.setAttribute('marker-end', 'url(#ar-' + (isUp ? 'up' : isDown ? 'down' : p.dataset.dd ? 'd' + p.dataset.dd : p.dataset.k) + ')');
+  });
+  $('#gmini').querySelectorAll('.mini-n').forEach(n => { const id = n.dataset.id; n.setAttribute('class', 'mini-n' + (id === S ? ' sel' : on && up.has(id) ? ' up' : on && down.has(id) ? ' down' : '')); });
+}
+function renderMini() {
+  const m = $('#gmini'); if (!GL) { m.innerHTML = ''; return; }
+  m.setAttribute('viewBox', '0 0 ' + fx(GL.w) + ' ' + fx(GL.h)); m.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+  let s = '';
+  for (const c of GL.clusters) s += '<rect class="mini-cl" x="' + fx(c.x - c.w / 2 - 14) + '" y="' + fx(c.y - c.h / 2 - 32) + '" width="' + fx(c.w + 28) + '" height="' + fx(c.h + 46) + '" rx="12"/>';
+  for (const n of GL.nodes) s += '<rect class="mini-n" data-id="' + n.id + '" x="' + fx(n.x - n.w / 2) + '" y="' + fx(n.y - n.h / 2) + '" width="' + fx(n.w) + '" height="' + n.h + '" rx="6"/>';
+  m.innerHTML = s + '<rect class="mini-vp" id="minivp"/>';
+}
+function updateMiniVP() {
+  const r = $('#gsvg').getBoundingClientRect(), v = $('#minivp'); if (!v || !r.width) return;
+  v.setAttribute('x', fx(-vp.x / vp.k)); v.setAttribute('y', fx(-vp.y / vp.k)); v.setAttribute('width', fx(r.width / vp.k)); v.setAttribute('height', fx(r.height / vp.k));
+}
+function centerOn(gx, gy, k) { const r = $('#gsvg').getBoundingClientRect(); vp = { k, x: r.width / 2 - gx * k, y: r.height / 2 - gy * k }; setVP(); }
+function initialView() {
+  fit(); if (vp.k >= 0.75) return;
+  const S = inspected && GL.pos[inspected];
+  if (!S) { const c = GL.nodes.find(x => x.kind === 'cmd'); return centerOn(c.x, c.y, 0.85); }
+  // frame the selected function together with every caller chain back to the command
+  const rev = {}; for (const e of GL.edges) (rev[e.w] = rev[e.w] || []).push(e.v);
+  const seen = new Set([inspected]), q = [inspected];
+  while (q.length) { const u = q.pop(); for (const v of rev[u] || []) if (!seen.has(v)) { seen.add(v); q.push(v); } }
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const id of seen) { const n = GL.pos[id]; x0 = Math.min(x0, n.x - n.w / 2); x1 = Math.max(x1, n.x + n.w / 2); y0 = Math.min(y0, n.y - n.h / 2); y1 = Math.max(y1, n.y + n.h / 2); }
+  const r = $('#gsvg').getBoundingClientRect();
+  const kf = 0.9 * Math.min(r.width / (x1 - x0 + 40), r.height / (y1 - y0 + 40));
+  if (kf >= 0.7) return centerOn((x0 + x1) / 2, (y0 + y1) / 2, Math.min(1, kf));
+  // the chain does not fit: keep the selected function in view, low enough to show its nearest callers
+  const sn = GL.pos[inspected]; centerOn(sn.x, sn.y - r.height * 0.12 / 0.85, 0.85);
+}
+(function () {
+  const m = $('#gmini'); let drag = false;
+  const go = e => { const pt = m.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY; const ctm = m.getScreenCTM(); if (!ctm) return; const p = pt.matrixTransform(ctm.inverse()); centerOn(p.x, p.y, vp.k); };
+  m.addEventListener('pointerdown', e => { drag = true; try { m.setPointerCapture(e.pointerId); } catch (err) {} go(e); });
+  m.addEventListener('pointermove', e => { if (drag) go(e); });
+  m.addEventListener('pointerup', () => { drag = false; });
+  m.addEventListener('pointercancel', () => { drag = false; });
+})();
+function setVP() { const g = $('#vp'); if (g) g.setAttribute('transform', 'translate(' + fx(vp.x) + ',' + fx(vp.y) + ') scale(' + vp.k.toFixed(4) + ')'); updateMiniVP(); }
+function fit() {
+  if (!GL) return; const r = $('#gsvg').getBoundingClientRect(); if (!r.width) return;
+  const k = Math.min(r.width / GL.w, r.height / GL.h, 1.15);
+  vp = { k, x: (r.width - GL.w * k) / 2, y: (r.height - GL.h * k) / 2 }; setVP();
+}
+function zoomAt(f, px, py) { const k = Math.min(3, Math.max(0.12, vp.k * f)); vp.x = px - (px - vp.x) * (k / vp.k); vp.y = py - (py - vp.y) * (k / vp.k); vp.k = k; setVP(); }
+function focusSel() { const n = GL && GL.pos[inspected]; if (n) centerOn(n.x, n.y, Math.max(vp.k, 0.85)); }
+function graphPick(id) {
+  if (id.indexOf('cmd:') === 0) return selectCmd(id.slice(4));
+  if (shortest(cur).has(id)) reveal(cur, id, false); else inspect(id);
+}
+(function () {
+  const svg = $('#gsvg'); let dn = null;
+  svg.addEventListener('pointerdown', e => { if (e.button !== 0) return; dn = { x: e.clientX, y: e.clientY, vx: vp.x, vy: vp.y, node: e.target.closest('.gn'), moved: false, pid: e.pointerId }; });
+  svg.addEventListener('pointermove', e => {
+    if (!dn) return; const dx = e.clientX - dn.x, dy = e.clientY - dn.y;
+    if (!dn.moved && Math.hypot(dx, dy) > 4) { dn.moved = true; try { svg.setPointerCapture(dn.pid); } catch (err) {} svg.classList.add('dragging'); }
+    if (dn.moved) { vp.x = dn.vx + dx; vp.y = dn.vy + dy; setVP(); }
+  });
+  svg.addEventListener('pointerup', () => { if (dn && !dn.moved && dn.node) graphPick(dn.node.dataset.id); svg.classList.remove('dragging'); dn = null; });
+  svg.addEventListener('pointercancel', () => { svg.classList.remove('dragging'); dn = null; });
+  svg.addEventListener('wheel', e => { e.preventDefault(); const r = svg.getBoundingClientRect(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+  svg.addEventListener('keydown', e => { const n = e.target.closest && e.target.closest('.gn'); if (n && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); graphPick(n.dataset.id); } });
+})();
+function markSelected(id) {
+  document.querySelectorAll('.node.sel').forEach(n => n.classList.remove('sel'));
+  const n = id && firstSeen.get(id); if (n) n.classList.add('sel');
+}
+function setView(v, scope) {
+  view = v; if (scope) gScope = scope;
+  $('#vt-tree').setAttribute('aria-selected', String(v === 'tree')); $('#vt-graph').setAttribute('aria-selected', String(v === 'graph')); $('#vt-impact').setAttribute('aria-selected', String(v === 'impact'));
+  $('#treeview').hidden = v !== 'tree'; $('#graphview').hidden = v !== 'graph'; $('#impactview').hidden = v !== 'impact'; $('#chead').hidden = v === 'impact'; $('#chead').classList.toggle('compact', v === 'graph');
+  $('#gs-cmd').setAttribute('aria-pressed', String(gScope === 'cmd')); $('#gs-all').setAttribute('aria-pressed', String(gScope === 'all'));
+  try { history.replaceState(null, '', '#' + (v === 'tree' ? 'tree' : v === 'impact' ? 'impact' : gScope === 'all' ? 'graph-all' : 'graph')); } catch (err) {}
+  if (v === 'graph') requestAnimationFrame(() => renderGraph(false)); else if (v === 'tree') markSelected(inspected, false);
+}
+$('#gemph').addEventListener('change', e => { gEmph = e.target.checked; applyHighlight(); });
+let rzT; window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(() => { if (view === 'graph') fit(); }, 150); });
+
+// ---------- start: PUT selected, Wal::append inspected, graph map open ----------
+
+// ---------- diff state and impact view ----------
+let D = null, HB = COMMITS.length - 2, HH = COMMITS.length - 1, DIFF_ON = true;
+const VERDICT = {
+  select: ['선택 실행', '영향받는 테스트만 돌려도 됩니다'],
+  widen: ['선택 범위 넓힘', '선택한 테스트에 규칙이 요구하는 범위를 더해 돌립니다'],
+  full: ['전체 실행 필요', '그래프로 영향 범위를 확정할 수 없어서 PR 단계에서 전체 테스트를 돌립니다'],
+};
+const KIND_LABEL = { dir: '직접', ind: '간접', data: '데이터 결합', new: '새 커맨드' };
+const PER_COMMIT = COMMITS.map((c, i) => i ? computeDiff(i - 1, i).verdict : null);
+function dmark(d, w) {
+  if (!D || !d) return '';
+  const pw = 30;
+  return '<g class="dm d-' + d + '" transform="translate(' + fx(w - pw + 8) + ',-8)"><rect width="' + pw + '" height="15" rx="4"/><text x="' + (pw / 2) + '" y="11" text-anchor="middle">' + DLABEL[d] + '</text></g>';
+}
+function impactOf(cid) { return D ? D.impact.find(x => x.c.id === cid) : null; }
+function impactBadge(c) {
+  const x = impactOf(c.id); if (!x) return '';
+  return '<span class="ib k-' + x.kind + '">' + (x.kind === 'new' ? '새 커맨드' : '영향 ' + x.d + '촌 · ' + KIND_LABEL[x.kind]) + '</span>';
+}
+function touchedBy(id) { const r = []; for (let k = D.bi + 1; k <= D.hi; k++) { const ch = COMMITS[k].ch || {}; if ((ch.fnAdd || []).some(f => f.id === id) || (ch.fnMod || {})[id]) r.push(COMMITS[k]); } return r; }
+function diffSection(f) {
+  if (!D || !f.d) return '';
+  const id = Object.keys(F).find(k => F[k] === f), ops = fnOps(f);
+  const lines = ops.map(([op, l, i, j]) => '<span class="ln' + (op === '+' ? ' a' : op === '-' ? ' r' : '') + '" data-n="' + (f.line + (j !== null ? j : i)) + '">' + (hl(l) || ' ') + '</span>').join('');
+  const by = touchedBy(id).map(c => c.sha + ' ' + c.title).join(', ');
+  const tests = D.tests.filter(t => t.entry.some(en => F[en] && bfs(E, en).has(id)));
+  return '<section><span class="label">이번 비교에서 바뀐 코드 <span class="dchip d-' + f.d + '">' + DLABEL[f.d] + '</span></span>' +
+    (by ? '<p class="explain">' + esc(by) + '</p>' : '') +
+    '<div class="codecap"><span>' + esc(f.file) + ':' + f.line + '</span><span>' + (f.d === 'mod' ? '+' + ops.filter(o => o[0] === '+').length + ' −' + ops.filter(o => o[0] === '-').length : DLABEL[f.d]) + '</span></div><pre class="code codediff">' + lines + '</pre>' +
+    (tests.length ? '<span class="label">이 함수에 닿는 테스트 ' + tests.length + '</span><div class="tlist">' + tests.map(t => '<span>' + esc(t.name) + '</span>').join('') + '</div>' : '') + '</section>';
+}
+function loadSnapshot() {
+  const snap = DIFF_ON ? (D = computeDiff(HB, HH)).U : (D = null, snapAt(HH));
+  F = snap.F; E = snap.E; CMDS = snap.CMDS; CMD = Object.fromEntries(CMDS.map(c => [c.id, c]));
+  for (const k of Object.keys(SP)) delete SP[k];
+  for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k];
+  if (!CMD[cur]) cur = 'put';
+}
+function renderTimeline() {
+  const opt = (i, sel) => '<option value="' + i + '"' + (sel ? ' selected' : '') + '>' + COMMITS[i].sha + ' ' + esc(COMMITS[i].title) + '</option>';
+  $('#hbase').innerHTML = COMMITS.map((c, i) => i < COMMITS.length - 1 ? opt(i, i === HB) : '').join('');
+  $('#hhead').innerHTML = COMMITS.map((c, i) => i ? opt(i, i === HH) : '').join('');
+  $('#hbase').disabled = $('#hhead').disabled = !DIFF_ON;
+  $('#hdiff').setAttribute('aria-pressed', String(DIFF_ON)); $('#hdiff').textContent = DIFF_ON ? '비교 켜짐' : '비교 꺼짐';
+  $('#timeline').innerHTML = COMMITS.map((c, i) => {
+    const inR = DIFF_ON && i > HB && i <= HH, role = DIFF_ON ? (i === HB ? '기준' : i === HH ? '비교' : '') : (i === HH ? '보는 중' : '');
+    const cls = 'tc' + (DIFF_ON && i === HB ? ' base' : '') + (i === HH ? ' head' : '') + (inR ? ' in' : '');
+    const v = c.base ? '<span class="vchip v-base">릴리스</span>' : '<span class="vchip v-' + PER_COMMIT[i] + '">' + VERDICT[PER_COMMIT[i]][0] + '</span>';
+    const seg = DIFF_ON && i >= HB && i < HH;
+    return '<li class="' + (seg ? 'inr' : '') + '"><button class="' + cls + '" data-commit="' + i + '" aria-pressed="' + (i === HH) + '" title="' + esc(c.sha + (c.pr ? ' · PR #' + c.pr : '') + ' · ' + c.when + ' · ' + c.title) + '"><span class="dot"></span>' +
+      '<span class="tb"><span class="l1"><span class="sha">' + c.sha + '</span>' + v + (role ? '<span class="role">' + role + '</span>' : '') + '</span><span class="t">' + esc(c.title) + '</span></span></button></li>';
+  }).join('');
+  const tl = $('#timeline'), on = tl.querySelector('[aria-pressed="true"]');
+  if (on && tl.scrollWidth > tl.clientWidth) tl.scrollLeft = on.parentElement.offsetLeft - tl.clientWidth / 2 + on.offsetWidth / 2;
+}
+function pathChips(x) {
+  return '<div class="ipath">' + x.ids.map((id, i) => {
+    const e = x.edges[i - 1], ind = e && INDIRECT.has(e.k);
+    return (i ? '<span class="arr' + (ind ? ' ind' : '') + '">' + (ind ? esc(e.via) : '→') + '</span>' : '') +
+      '<button data-ireveal="' + x.c.id + '|' + id + '"' + (i === x.ids.length - 1 ? ' class="hitfn"' : '') + '>' + esc(F[id].name) + '</button>';
+  }).join('') + '</div>';
+}
+function nextestCmd() {
+  if (D.verdict === 'full') return 'cargo nextest run --workspace';
+  const parts = D.tests.map(t => 'test(=' + t.name + ')');
+  if (D.verdict === 'widen' && D.hubCrates.length) parts.unshift(...D.hubCrates.map(c => 'rdeps(' + c + ')'));
+  if (!parts.length) return '# 선택된 테스트 없음';
+  return "cargo nextest run -E '" + parts.join(' |\n  ') + "'";
+}
+function renderImpact() {
+  const v = $('#impactview');
+  if (!D) { v.innerHTML = '<p class="iempty">비교가 꺼져 있습니다. 위쪽 히스토리에서 커밋을 누르거나 비교를 켜면 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트가 여기에 나옵니다.</p>'; return; }
+  const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
+  const total = TESTS.filter(t => (t.since || 0) <= D.hi).length;
+  const fnN = D.n.add + D.n.mod + D.n.del;
+  const vd = VERDICT[D.verdict], hit = D.rules.filter(r => r.hit && r.level !== 'info');
+  let h = '<div class="ihead"><span class="label">' + (one ? '커밋 1개' : '커밋 ' + (D.hi - D.bi) + '개') + '</span><h2>' + esc(one ? hc.title : bc.sha + ' 이후 ' + (D.hi - D.bi) + '개 커밋') + '</h2>' +
+    '<span class="range">' + bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + ' 머지 · 파일 ' + D.files.length + '개</span></div>';
+  h += '<div class="verdict v-' + D.verdict + '"><span class="label">PR 단계 테스트 판정</span><h3>' + vd[0] + '</h3><p>' + esc(vd[1] + '. ' + (hit.length ? '걸린 규칙: ' + hit.map(r => r.label).join(', ') + '.' : '걸린 규칙이 없습니다.')) + '</p>' +
+    '<div class="vstats"><span>바뀐 함수 <b>' + fnN + '</b>개 (추가 ' + D.n.add + ', 수정 ' + D.n.mod + ', 삭제 ' + D.n.del + ')</span><span>호출 관계 <b>+' + D.eAdd + ' −' + D.eDel + '</b></span><span>영향받는 커맨드 <b>' + D.impact.length + '</b> / ' + CMDS.length + '</span><span>실행할 테스트 <b>' + (D.verdict === 'full' ? total : D.tests.length) + '</b> / ' + total + (D.verdict === 'widen' && D.hubCrates.length ? ' + crate 범위' : '') + '</span></div></div>';
+  h += '<section class="isec"><span class="label">영향받는 외부 커맨드 ' + D.impact.length + '</span>';
+  if (!D.impact.length) h += '<p class="iempty">바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.' + (D.verdict === 'full' ? ' 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.' : '') + '</p>';
+  for (const x of D.impact) {
+    const why = x.kind === 'new' ? '이 비교에서 새로 등록된 커맨드입니다. 등록 위치 ' + esc(x.c.reg) :
+      x.kind === 'data' ? esc(F[x.via].name) + '까지는 호출로 닿고, 거기서부터는 ' + esc(x.group.label) + '으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다.' :
+      '바뀐 함수 ' + esc(F[x.via].name) + (x.kind === 'ind' ? '까지 채널이나 네트워크를 건너 닿습니다.' : '까지 호출로 바로 닿습니다.');
+    h += '<div class="irow"><span class="c"><span class="verb ' + x.c.verb + '">' + x.c.verb + '</span><span>' + esc(x.c.label) + '</span></span>' +
+      '<span class="chon">' + x.d + '<small>촌</small></span><div class="why"><span class="kchip k-' + x.kind + '">' + KIND_LABEL[x.kind] + '</span>' + pathChips(x) + '<span class="ifoot">' + why + '</span></div></div>';
+  }
+  h += '</section>';
+  h += '<section class="isec"><span class="label">다시 돌릴 테스트 ' + (D.verdict === 'full' ? '(전체 실행. 아래는 그래프로 고른 결과로, 참고용)' : D.tests.length + '개') + '</span>';
+  h += D.tests.length ? '<div class="twrap"><table class="ttable"><thead><tr><th>테스트</th><th>종류</th><th>고른 이유</th></tr></thead><tbody>' +
+    D.tests.map(t => '<tr><td class="n">' + esc(t.name) + '</td><td class="k">' + esc(t.kind) + '</td><td class="r' + (t.reason.kind === 'data' ? ' data' : '') + '">' + esc(t.reason.text) + '</td></tr>').join('') + '</tbody></table></div>'
+    : '<p class="iempty">바뀐 함수에 닿는 테스트가 없습니다.</p>';
+  if (D.verdict === 'full') h += '<p class="ifoot">PR 단계에서는 테스트 ' + total + '개를 모두 돌립니다.</p>';
+  else if (D.skipped.length) h += '<details class="unreach"><summary>이번에 건너뛰는 테스트 ' + D.skipped.length + '개</summary><p class="mono">' + D.skipped.map(t => esc(t.name)).join(', ') + '</p></details>';
+  h += '<div class="cmdline"><pre id="ncmd">' + esc(nextestCmd()) + '</pre><button id="ncopy">복사</button></div></section>';
+  h += '<section class="isec"><span class="label">판정 규칙</span><ul class="rules">' + D.rules.map(r => '<li class="' + (r.hit ? 'hit ' + r.level : '') + '"><span class="st">' + (r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음') + '</span><b>' + esc(r.label) + '</b><span class="dt">' + esc(r.detail) + '</span></li>').join('') + '</ul></section>';
+  const ch = Object.keys(D.st);
+  h += '<section class="isec"><span class="label">바뀐 파일과 함수</span><div class="flist">' + D.files.map(f => '<span class="f"><span class="p">' + esc(f.path) + '</span><span class="pa">+' + f.add + '</span><span class="pd">−' + f.del + '</span>' + (one ? '' : '<span class="mono hnote">' + f.sha + '</span>') + '</span>').join('') + '</div>' +
+    (ch.length ? '<div class="fnchips">' + ch.map(id => '<button data-inspect="' + id + '"><span class="dchip d-' + D.st[id] + '">' + DLABEL[D.st[id]] + '</span>' + esc(F[id].name) + '</button>').join('') + '</div>' : '<p class="iempty">바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.</p>') + '</section>';
+  h += '<p class="ifoot">머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.</p>';
+  v.innerHTML = h;
+}
+function refreshAll(opts) {
+  loadSnapshot();
+  renderTimeline(); renderImpact();
+  $('#dlegend').hidden = !D;
+  let target = inspected && F[inspected] ? inspected : null;
+  if (opts && opts.focusChange && D) { const first = D.impact.find(x => x.kind !== 'new') || D.impact[0];
+    if (first) { cur = first.c.id; target = first.via; } }
+  renderCatalog(); renderHead(); renderTree();
+  if (!target || !F[target]) target = CMD[cur].root;
+  if (shortest(cur).has(target)) reveal(cur, target, false); else inspect(target);
+  if (view === 'graph') renderGraph(false);
+}
+document.addEventListener('click', ev => {
+  const t = ev.target.closest('button'); if (!t) return;
+  if (t.dataset.commit) { const i = +t.dataset.commit;
+    if (i === 0) { DIFF_ON = false; HH = 0; } else { DIFF_ON = true; HB = i - 1; HH = i; }
+    return refreshAll({ focusChange: true }); }
+  if (t.id === 'hdiff') { DIFF_ON = !DIFF_ON; if (DIFF_ON && HH === 0) HH = 1; if (DIFF_ON && HB >= HH) HB = HH - 1; return refreshAll({ focusChange: DIFF_ON }); }
+  if (t.dataset.ireveal) { const [c, id] = t.dataset.ireveal.split('|'); reveal(c, id, false); return setView('graph', 'cmd'); }
+  if (t.id === 'ncopy') { const txt = $('#ncmd').textContent, sel = () => getSelection().selectAllChildren($('#ncmd'));
+    try { navigator.clipboard.writeText(txt).then(() => { t.textContent = '복사됨'; setTimeout(() => { t.textContent = '복사'; }, 1400); }, sel); } catch (err) { sel(); }
+    return; }
+  if (t.id === 'vt-impact') return setView('impact');
+});
+$('#hbase').addEventListener('change', e => { HB = +e.target.value; if (HB >= HH) HH = HB + 1; refreshAll({ focusChange: true }); });
+$('#hhead').addEventListener('change', e => { HH = +e.target.value; if (HB >= HH) HB = HH - 1; refreshAll({ focusChange: true }); });
+
+// ---------- start: latest commit compared with its parent, impact view open ----------
+const H0 = (location.hash || '').slice(1);
+loadSnapshot();
+renderTimeline(); renderImpact(); $('#dlegend').hidden = !D;
+selectCmd('put', true);
+reveal('put', 'wal_append', false);
+setView(H0 === 'tree' ? 'tree' : H0 === 'graph' || H0 === 'graph-all' ? 'graph' : 'impact', H0 === 'graph-all' ? 'all' : 'cmd');
+(document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(() => { for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k]; if (view === 'graph') renderGraph(false); });
+</script>

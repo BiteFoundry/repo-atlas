@@ -1,0 +1,6 @@
+# build output
+/target/
+node_modules/
+/repo-atlas.html
+*.log
+.DS_Store

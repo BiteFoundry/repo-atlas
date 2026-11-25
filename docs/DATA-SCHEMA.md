@@ -1,0 +1,118 @@
+# atlas-data 형식 (repo-atlas/1)
+
+뷰어(`viewer/template.html`)가 읽는 데이터 파일 하나의 형식. 뷰어에는 저장소 데이터가 전혀 없고, 이 파일만 바꾸면 다른 저장소의 지도가 된다. 예시는 `data/strata.atlas.json`.
+
+## 1. 흐름
+
+| 단계 | 도구 | 결과 |
+|---|---|---|
+| 데이터 만들기 | 추출 파이프라인 (BUILD-GUIDE 2장) | `atlas-data.json` |
+| 검사 | `node scripts/validate.mjs <파일>` | 오류가 있으면 종료 코드 1 |
+| 패킹 | `node scripts/pack.mjs <파일> --out repo-atlas.html` | 오프라인 단일 HTML. 데이터는 gzip 후 base64로 들어감 |
+
+- 패킹은 검사를 먼저 돌리고, 오류가 하나라도 있으면 파일을 만들지 않음
+- `--encoding json`으로 패킹하면 데이터를 압축 없이 넣음. 디버깅용
+- 템플릿을 http로 띄우면 같은 폴더의 `atlas-data.json`이나 `?data=<경로>`를 읽음. 나중에 라이브 모드가 이 경로를 씀
+
+## 2. 최상위
+
+| 필드 | 필수 | 내용 |
+|---|---|---|
+| `schema` | 필수 | `"repo-atlas/1"`. 다르면 뷰어가 열지 않음 |
+| `repo` | 필수 | `name`, 선택: `badge`(헤더에 붙는 표시), `example`, `version` |
+| `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
+| `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands` |
+| `commits` | 선택 | 기준 이후 머지된 커밋. 오래된 것부터. 없으면 히스토리 띠와 영향 범위 탭이 숨음 |
+| `tests` | 선택 | 테스트 선택에 쓰는 테스트 목록 |
+| `couplings` | 선택 | 호출 그래프에 안 나타나는 데이터 결합 |
+| `policy` | 선택 | 전체 실행 규칙 |
+| `ui` | 선택 | 첫 화면, 검색 예시 질문, 안내 문구 |
+
+## 3. 함수 (function)
+
+| 필드 | 필수 | 내용 |
+|---|---|---|
+| `id` | 필수 | 데이터 안에서 쓰는 짧은 키. 커밋 사이에서 바뀌면 안 됨 |
+| `symbol` | 권장 | SCIP 심볼. 커밋 사이 diff의 근거 |
+| `crate` | 필수 | `crates[].id` 중 하나 |
+| `name` | 필수 | 화면에 보일 이름. 예: `Wal::append` |
+| `file`, `line` | 필수 | 정의 위치. `line`은 정수 |
+| `summary` | 권장 | 한국어 요약 한두 문장 |
+| `keywords` | 선택 | 검색어 목록 |
+| `code` | 필수 | 함수 본문 원문 |
+| `hash` | 필수 | `code`의 본문 해시 (5장) |
+| `hub` | 선택 | 공통 유틸이면 `{callers: 호출 지점 수}` |
+| `note` | 선택 | 함수 상세에 보일 메모 |
+
+- 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
+- 예시 데이터의 `symbol`은 SCIP 형식을 흉내 낸 값이다. 실제 rust-analyzer 출력과 다를 수 있음
+
+## 4. 엣지, 커맨드
+
+**엣지 (edge)**: `{from, to, kind, cond?, via?, conf?}`
+- `kind`: `call`, `mw`, `dyn`, `chan`, `spawn`, `net`
+- `cond`: 호출 조건을 사람 말로 바꾼 라벨. 예: `[버킷 durability = sync]`
+- `via`: 간접 엣지에 보일 이름. 예: `flush 채널 ⇢`
+- `conf`: 타입으로 확정하지 못한 엣지면 `"inferred"`
+- 촌수의 간접 판정은 `chan`, `spawn`, `net`을 건널 때
+
+**커맨드 (command)**: `{id, group, verb, label, root, desc?, reg?}`
+- `group`: 왼쪽 목록의 묶음. 예: `HTTP API`, `gRPC`, `CLI`, `내부 트리거`
+- `verb`: `GET`, `PUT`, `POST`, `DELETE`, `gRPC`, `CLI`, `TIMER` 등
+- `root`: 핸들러 함수의 `id`
+- `reg`: 등록 위치 `파일:줄`
+
+## 5. 본문 해시
+
+- `scripts/lib/hash.mjs`의 `bodyHash(code)`: 주석(`//`, `/* */`)을 지우고 공백을 하나로 줄인 뒤 SHA-256 앞 16자리
+- 문자열 안의 `//`는 지우지 않음
+- 뷰어는 두 스냅샷에서 같은 `id`의 `hash`가 다르면 "수정"으로 표시. 주석만 고친 커밋은 수정으로 잡히지 않음
+- 추출 파이프라인도 같은 함수를 써야 함. `validate.mjs`가 모든 함수의 해시를 다시 계산해 대조
+
+## 6. 커밋 (commit)
+
+`{sha, title, pr?, mergedAt?, files, delta}`
+
+- `files`: `[{path, add, del}]`. 함수 diff에 드러나지 않는 변경(Cargo.lock 등)을 판정하는 데 씀
+- `delta`: 직전 스냅샷에서 이 커밋 스냅샷으로 가는 변경분
+
+| delta 필드 | 내용 |
+|---|---|
+| `functions.added` | 새 함수. 전체 레코드 |
+| `functions.modified` | 바뀐 함수. 바뀐 필드만이 아니라 **전체 레코드** |
+| `functions.removed` | 지운 함수의 `id` 목록. 그 함수에 닿는 엣지도 함께 지워짐 |
+| `edges.added` | 새 엣지 |
+| `edges.removed` | `[{from, to}]` |
+| `commands.added`, `commands.removed` | 커맨드 추가(전체 레코드), 삭제(`id`) |
+
+- 적용 순서: 함수 추가와 수정, 함수 삭제, 엣지 삭제, 엣지 추가, 커맨드 삭제, 커맨드 추가
+- 뷰어는 기준 스냅샷에 커밋 변경분을 차례로 적용해 원하는 커밋의 스냅샷을 만듦. 두 스냅샷의 그래프끼리 비교하므로 소스 텍스트 diff는 쓰지 않음
+- 커밋을 많이 담으면 기준 스냅샷을 앞으로 옮겨 적용할 변경분 수를 줄임
+
+## 7. 테스트, 데이터 결합, 정책, 화면
+
+**테스트**: `{name, crate, kind?, entry, since?}`
+- `entry`: 테스트가 직접 부르는 함수 `id` 목록. 여기서 바뀐 함수에 닿으면 선택됨
+- `since`: 이 테스트가 추가된 커밋의 `sha`. 그 커밋을 포함하는 비교에서는 "추가된 테스트"로 선택
+- 실제 제품에서는 커버리지로 `entry`가 놓치는 런타임 호출을 보정
+
+**데이터 결합**: `{id, label, functions, note}`
+- 같은 데이터 형식을 공유하는 함수 묶음. 하나라도 바뀌면 나머지에 닿는 커맨드와 테스트를 영향 범위에 넣음
+- 사람이 등록하거나 statechart의 상태 변수 매핑(trace.json)에서 가져옴
+
+**정책**: `{fullRunPaths, fullRunLabel?}`
+- `fullRunPaths`: 정규식 문자열 목록. 바뀐 파일 경로가 하나라도 맞으면 PR 단계에서 전체 실행
+- `fullRunLabel`: 판정 규칙 화면에 보일 설명
+
+**화면**: `{start?: {command, function}, samples?, searchPlaceholder?, catalogNote?}`
+- `start`가 없으면 첫 커맨드와 그 핸들러로 시작
+
+## 8. validate.mjs가 잡는 것
+
+- 오류: 형식 불일치, 중복 `id`, 없는 crate, 없는 함수를 가리키는 엣지와 커맨드, 해시 불일치, 커밋 변경분의 잘못된 참조(없는 함수 수정, 있는 함수 추가 등), 테스트와 데이터 결합의 없는 함수, 잘못된 정규식, `ui.start` 불일치
+- 경고: `symbol`이나 `summary` 없음, 등록 위치 없는 커맨드, `entry`가 빈 테스트, 어느 커맨드에서도 닿지 않는 함수
+
+## 9. 크기
+
+- 예시 데이터: 함수 58개, 커밋 5개. 원본 62KB, gzip 16KB
+- 1.2M줄 규모 추정은 BUILD-GUIDE 3장. 소스 코드가 대부분을 차지하므로, 규모가 커지면 `code`를 함수별로 따로 압축해 펼칠 때만 해제하는 형식(repo-atlas/2)으로 바꿀 계획
