@@ -130,6 +130,7 @@ node scripts/scale-real.mjs --work ~/scale   # 큰 실제 저장소(uv, Rust 59�
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |
 | `scripts/golden.mjs` | 뷰어 엔진과 `hash.mjs`를 정답 파일과 대조 |
+| `watch/questions/` | 검색 질문 세트(질문마다 정답 함수)와 적중률 스크립트 `eval.mjs`. 지금 것은 에이전트가 쓴 임시 세트 |
 | `scripts/build-viewer.sh` | `viewer/dist/` 만들기 |
 | `scripts/check.sh` | 확인 명령 묶음 |
 | `scripts/check-desktop.sh` | 데스크톱 앱의 형식, clippy, 빌드 |
