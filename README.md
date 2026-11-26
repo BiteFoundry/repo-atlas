@@ -2,7 +2,107 @@
 
 Rust 저장소의 외부 커맨드별 E2E 경로, 촌수, 커밋별 diff와 영향 범위를 오프라인 HTML 하나로 보여 주는 지도. 예시 데이터는 가상의 저장소 strata이고, `repo-atlas build`로 실제 저장소의 데이터를 만든다.
 
-## 만들기
+## 사용법
+
+### 1. 준비
+
+```
+git clone https://github.com/Shinick-Han/repo-atlas.git && cd repo-atlas
+cargo build --release                 # target/release/repo-atlas (뷰어와 글꼴이 실행 파일 안에 들어감)
+```
+
+- Rust는 `rust-toolchain.toml`이 1.99.1로 고정하고, `rust-analyzer`와 `rust-src` 컴포넌트를 함께 받는다. 다른 폴더에서 쓰려면 `rustup component add rust-analyzer`로 PATH에 `rust-analyzer`가 있게 한다
+- 지도로 만들 저장소는 `cargo check --all-targets`가 통과해야 한다. build.rs가 코드를 만드는 저장소(prost, tonic)는 그 도구(`protoc` 등)도 있어야 한다
+- 메모리와 시간: rust-analyzer 색인이 거의 전부다. Rust 59만 줄(uv, qdrant)에서 커밋 하나에 6~10분, 메모리 7~9GB. 감시 대상 같은 작은 저장소(mdBook, tokio-console 등)는 20~40초
+
+### 2. 내 저장소의 지도 만들기
+
+```
+./target/release/repo-atlas build ~/src/myrepo --out myrepo.json --report myrepo.report.json
+./target/release/repo-atlas pack myrepo.json --out myrepo.html
+```
+
+- `build`는 색인, 추출, 검사를 한 번에 한다. 끝에 함수, 엣지, 커맨드 수와 경고(닿지 않는 함수, 핸들러를 못 찾은 진입점 등)를 보인다. `--report`는 같은 수치를 JSON으로 씀
+- `pack`이 만든 HTML 하나를 브라우저로 연다. 네트워크 없이 열리고 외부 요청을 하지 않는다. 파일만 건네면 다른 사람도 볼 수 있음
+- 같은 저장소를 다시 만들 때 색인을 다시 하지 않으려면, 한 번 만든 SCIP 파일을 `--scip <파일>`로 준다(`rust-analyzer scip <폴더> --output <파일>`로 만듦)
+- 기본이 아닌 cargo feature 아래 코드도 보려면 `--features a,b`, `--all-features`, `--no-default-features`. 어떤 feature로 색인했는지 데이터에 남음
+- 진입점을 자동으로 찾는 프레임워크: axum, actix-web, tonic(단항과 스트리밍 RPC), clap(빌더와 derive), wasm_bindgen, 주기 작업(타이머 루프), 실행 파일의 `main`. 다른 프레임워크(warp, rocket, poem 등)를 쓰면 커맨드가 비어 보이므로 아래 `atlas.toml`의 `[[commands]]`로 진입점을 직접 적는다
+
+### 3. `atlas.toml` (선택)
+
+저장소 폴더에 두면 `build`가 읽는다(`--config`로 다른 파일). 모두 선택이고 모르는 키는 오류.
+
+```toml
+exclude = ["crates/xtask/"]           # 지도에서 뺄 경로 접두어 (표 머리글보다 앞에 둠)
+
+[repo]
+name = "myrepo"                       # 화면에 보일 이름
+
+[[commands]]                          # 어댑터가 못 찾는 진입점
+id = "reload"
+group = "내부 트리거"
+verb = "TIMER"
+label = "설정 다시 읽기"
+root = "myrepo::config::reload_loop"  # 핸들러 함수 경로
+
+[ui]
+start = { command = "GET /health" }   # 처음 열 때 고를 커맨드
+samples = ["설정은 어디서 읽나?"]      # 검색 예시
+
+[index]
+features = ["self-update"]            # 명령줄의 --features 등이 있으면 그것이 앞섬
+```
+
+- 그 밖에 `[policy]`(바뀌면 테스트 전체를 돌릴 경로), `[[couplings]]`(호출 그래프에 보이지 않는 데이터 결합)가 있다. 형식은 `crates/atlas-extract/src/config.rs` 맨 위 주석
+
+### 4. 화면 보기
+
+웹 화면(pack HTML):
+
+- 왼쪽 커맨드 목록: HTTP 라우트, gRPC 메서드, CLI 서브커맨드, 내부 트리거. 커맨드마다 닿는 함수 수와 최대 촌수
+- 가운데 탭: 그래프 지도(커맨드 범위와 전체 저장소, crate별 영역, 끌어서 이동, 휠로 확대, 미니맵), 호출 트리(조건 라벨, 함수마다 코드 펼치기), 영향 범위(커밋 비교), 상태 차트(데이터에 있을 때)
+- 노드를 누르면 그 함수로 오는 경로와 부르는 쪽이 강조되고, 오른쪽에 함수 상세(커맨드별 촌수, 직접과 간접, 호출 관계, 코드)
+- 위쪽 검색: 함수 이름, 경로, 문서 주석(`///`), 요약으로 찾음(BM25). 결과마다 가장 가까운 커맨드와 촌수
+- 촌수: 커맨드 핸들러가 1촌이고 가장 짧은 호출 경로의 단계 수. 채널, 별도 태스크(spawn), 네트워크를 건너면 "간접"
+- 점선 엣지는 타입으로 확정하지 못한 연결(trait 호출 등). 점선 테두리 노드는 라이브러리가 부르는 trait 구현(`Display::fmt` 등)이라 어느 커맨드에서도 닿지 않아도 버려진 코드가 아님
+
+데스크톱 앱과 터미널:
+
+```
+./desktop/target/release/repo-atlas-desktop myrepo.json   # JSON이나 pack HTML을 엶 (빌드는 아래 "데스크톱 앱")
+./target/release/repo-atlas tui myrepo.json               # 터미널. ? 키로 키 목록, o 키로 같은 화면을 브라우저로
+```
+
+- 터미널 주요 키: Tab으로 칸 옮기기, `t` 호출 트리, `i` 영향 범위, `/` 검색, `c` 코드 전체, `r` 비교할 커밋 고르기, `[` `]` 앞뒤 커밋, `d` 비교 켜고 끄기, `y` 다시 돌릴 테스트의 nextest 명령 복사, `s` 상태 차트, `q` 끝내기
+
+### 5. 커밋 사이의 변화 보기
+
+```
+./target/release/repo-atlas build ~/src/myrepo --last 10 --out myrepo.json     # 최근 커밋 10개를 히스토리로
+./target/release/repo-atlas build ~/src/myrepo --append myrepo.json            # 그 뒤 새 커밋만 붙임 (CI용)
+./target/release/repo-atlas diff myrepo.json                                   # 마지막 커밋의 영향 범위와 다시 돌릴 테스트
+./target/release/repo-atlas diff myrepo.json --base <sha> --head <sha> --format json
+```
+
+- 히스토리는 커밋마다 임시 worktree에서 다시 색인하므로 커밋 수만큼 오래 걸린다. `--jobs N`은 N개를 동시에 색인(메모리도 N배)
+- 화면은 마지막 커밋을 바로 앞 커밋과 비교한 상태로 열린다. 바뀐 함수, 영향받는 커맨드와 경로, 다시 돌릴 테스트가 보임
+
+### 6. 상태 차트 (선택)
+
+TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 action에서 구현 함수로 가는 `trace.json`이 있으면 `build ... --statechart <폴더>`로 넣는다. 이미 만든 데이터에는 `build --data myrepo.json --statechart <폴더>`. 형식은 `docs/BUILD-GUIDE.md` 4장, 예시는 `fixtures/statechart-strata/`.
+
+### 7. 막힐 때
+
+| 증상 | 확인할 것 |
+|---|---|
+| `rust-analyzer`를 찾지 못함 | `rustup component add rust-analyzer`, PATH |
+| 색인이 실패하거나 함수가 거의 없음 | 대상 폴더에서 `cargo check --all-targets`가 통과하는지, build.rs에 필요한 도구(`protoc` 등) |
+| 커맨드가 없거나 적음 | 위 "자동으로 찾는 프레임워크"에 없는 것이면 `atlas.toml`의 `[[commands]]`. 핸들러를 못 찾은 진입점은 `--report`의 `adapters.inlineHandlers`에 줄로 나옴 |
+| feature를 켜야 보이는 코드가 없음 | `--features`나 `[index]` |
+| 닿지 않는 함수가 많다는 경고 | 라이브러리가 부르는 trait 구현은 따로 셈(`validate`의 `fn_library_called`). 나머지는 실제로 쓰지 않는 코드이거나 매크로, `cfg` 아래 코드 |
+| 메모리가 모자람 | rust-analyzer가 큰 저장소에서 7~9GB를 씀. `--jobs`는 1로 |
+
+## 명령과 옵션
 
 ```
 cargo build --release
