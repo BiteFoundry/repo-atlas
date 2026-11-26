@@ -173,6 +173,7 @@ fn input() -> (Index, Workspace) {
                     Kind::Function
                 },
                 doc: None,
+                sig: None,
             },
         );
     }
@@ -182,12 +183,16 @@ fn input() -> (Index, Workspace) {
             defs: Vec::new(),
             refs: Vec::new(),
             locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
         },
         Document {
             path: "svc/src/lib.rs".into(),
             defs,
             refs,
             locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
         },
     ];
     let package = |name: &str| Package {
