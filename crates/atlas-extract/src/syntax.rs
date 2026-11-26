@@ -32,13 +32,27 @@ pub struct Arm {
     pub scrutinee: String,
     /// the first string literal in the pattern: `Some(("build", m))` → `build`
     pub pat_str: Option<String>,
-    /// path segments of the pattern: `Command::Add { .. }` → `["Command", "Add"]`
-    pub pat_path: Vec<String>,
+    /// the paths the pattern names, outermost first, one list per alternative of an or-pattern:
+    /// `Cmd::Pip(Ns { command: PipCmd::Install(a) }) | Cmd::Install(a)` →
+    /// `[[Cmd::Pip, Ns, PipCmd::Install], [Cmd::Install]]`
+    pub alts: Vec<Vec<PatPath>>,
     pub body: Range,
     pub range: Range,
     /// the arm's code is written in place (a block of several statements, or a closure run on the
     /// spot) rather than handed to one function
     pub inline: bool,
+    /// where the `match` expression the arm belongs to starts
+    pub match_at: Pos,
+    /// in a block of several statements: the statements that are a call (`f(x)?;`,
+    /// `Box::pin(g(y)).await`, the block's last expression), in order
+    pub call_stmts: Vec<Range>,
+}
+
+/// A path in a pattern: `config::Cmd::Gen` and where its last segment is written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatPath {
+    pub segs: Vec<String>,
+    pub at: Pos,
 }
 
 /// A variant of a `#[derive(Subcommand)]` enum.
@@ -49,6 +63,8 @@ pub struct Variant {
     /// the name on the command line
     pub name: String,
     pub doc: Option<String>,
+    /// `#[command(flatten)]`: the variants of the enum it holds are subcommands at this level
+    pub flatten: bool,
 }
 
 /// A function with a route attribute: `#[get("/items/{id}")]`, `#[route("/x", method = "PUT")]`.
@@ -106,6 +122,9 @@ pub struct Syntax {
     /// modules declared `#[cfg(test)] mod name;` at the top of the file, whose code is in another
     /// file: the name and the `#[path]` it gives
     pub test_mods: Vec<(String, Option<String>)>,
+    /// names a `use` brings in, with the path they stand for: `use uv::main as uv_main;` →
+    /// `("uv_main", ["uv", "main"])`
+    pub uses: Vec<(String, Vec<String>)>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -206,11 +225,21 @@ fn clip(s: String) -> String {
     t
 }
 
+/// The name clap gives a variant: `GenProto` → `gen-proto`, `GenerateJSONSchema` →
+/// `generate-json-schema` (a run of capitals is one word).
 fn kebab(ident: &str) -> String {
+    let chars: Vec<char> = ident.chars().collect();
     let mut out = String::new();
-    for (i, c) in ident.chars().enumerate() {
+    for (i, &c) in chars.iter().enumerate() {
         if c.is_uppercase() {
-            if i > 0 {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let next = chars.get(i + 1);
+            let starts_word = prev.is_some_and(|p| {
+                p.is_lowercase()
+                    || p.is_ascii_digit()
+                    || (p.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
+            });
+            if starts_word && !out.ends_with('-') {
                 out.push('-');
             }
             out.extend(c.to_lowercase());
@@ -220,33 +249,73 @@ fn kebab(ident: &str) -> String {
             out.push(c);
         }
     }
-    out
+    out.trim_matches('-').to_string()
 }
 
 fn path_segments(p: &syn::Path) -> Vec<String> {
     p.segments.iter().map(|s| s.ident.to_string()).collect()
 }
 
-/// Path segments of a match arm's pattern: `Command::Add { .. }` → `["Command", "Add"]`. A
-/// pattern wrapped in `Some(…)` or `Ok(…)` gives the path inside (`Some(Cmd::Gen)`, where the
-/// subcommand is optional).
-fn pat_path(p: &syn::Pat) -> Vec<String> {
-    match p {
-        syn::Pat::Path(p) => path_segments(&p.path),
-        syn::Pat::TupleStruct(t) => {
-            let segs = path_segments(&t.path);
-            match (segs.as_slice(), t.elems.first()) {
-                ([w], Some(inner)) if t.elems.len() == 1 && (w == "Some" || w == "Ok") => {
-                    pat_path(inner)
-                }
-                _ => segs,
+/// Every `use` name with the path it stands for; a glob (`use a::*`) brings no name.
+fn use_names(t: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<(String, Vec<String>)>) {
+    match t {
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            use_names(&p.tree, prefix, out);
+            prefix.pop();
+        }
+        syn::UseTree::Name(n) => {
+            let mut full = prefix.clone();
+            full.push(n.ident.to_string());
+            out.push((n.ident.to_string(), full));
+        }
+        syn::UseTree::Rename(r) => {
+            let mut full = prefix.clone();
+            full.push(r.ident.to_string());
+            out.push((r.rename.to_string(), full));
+        }
+        syn::UseTree::Group(g) => {
+            for t in &g.items {
+                use_names(t, prefix, out);
             }
         }
-        syn::Pat::Struct(p) => path_segments(&p.path),
-        syn::Pat::Reference(r) => pat_path(&r.pat),
-        syn::Pat::Paren(p) => pat_path(&p.pat),
-        _ => Vec::new(),
+        syn::UseTree::Glob(_) => {}
     }
+}
+
+/// A statement or arm body that is a call, under `?`, `.await`, `return` and parentheses.
+fn is_call(e: &syn::Expr) -> bool {
+    match e {
+        syn::Expr::Call(_) | syn::Expr::MethodCall(_) => true,
+        syn::Expr::Try(t) => is_call(&t.expr),
+        syn::Expr::Await(a) => is_call(&a.base),
+        syn::Expr::Paren(p) => is_call(&p.expr),
+        syn::Expr::Return(r) => r.expr.as_deref().is_some_and(is_call),
+        _ => false,
+    }
+}
+
+/// Most alternatives kept for one pattern.
+const ALTS_MAX: usize = 16;
+
+/// Every pairing of one alternative from each part, the parts' paths joined in order.
+fn product(parts: Vec<Vec<Vec<PatPath>>>) -> Vec<Vec<PatPath>> {
+    let mut out: Vec<Vec<PatPath>> = vec![Vec::new()];
+    for alts in parts {
+        if alts.iter().all(Vec::is_empty) {
+            continue;
+        }
+        let mut next = Vec::new();
+        for a in &out {
+            for b in &alts {
+                if next.len() < ALTS_MAX {
+                    next.push(a.iter().chain(b).cloned().collect());
+                }
+            }
+        }
+        out = next;
+    }
+    out
 }
 
 /// The type an expression names, for guessing what goes into a channel.
@@ -350,6 +419,67 @@ fn doc_of(attrs: &[syn::Attribute]) -> Option<String> {
 }
 
 impl Walker<'_> {
+    fn pat_path(&self, p: &syn::Path) -> PatPath {
+        let mut segs = path_segments(p);
+        // `Self::GenProto` inside `impl Command` names `Command::GenProto`
+        if segs.len() > 1
+            && segs[0] == "Self"
+            && let Some(t) = self.self_types.last()
+        {
+            segs[0] = t.clone();
+        }
+        let at = p.segments.last().map_or(Pos { line: 0, col: 0 }, |s| {
+            self.pos(s.ident.span().start())
+        });
+        PatPath { segs, at }
+    }
+
+    /// The paths a pattern names, one list per alternative (see [`Arm::alts`]). A pattern wrapped
+    /// in `Some(…)` or `Ok(…)` gives the paths inside (`Some(Cmd::Gen)`, where the subcommand is
+    /// optional).
+    fn pat_alts(&self, p: &syn::Pat) -> Vec<Vec<PatPath>> {
+        let parts = |head: Option<PatPath>, inner: Vec<&syn::Pat>| {
+            let mut parts = vec![vec![head.into_iter().collect()]];
+            parts.extend(inner.into_iter().map(|p| self.pat_alts(p)));
+            product(parts)
+        };
+        match p {
+            syn::Pat::Path(p) => vec![vec![self.pat_path(&p.path)]],
+            syn::Pat::TupleStruct(t) => {
+                let head = self.pat_path(&t.path);
+                if let ([w], 1) = (head.segs.as_slice(), t.elems.len())
+                    && (w == "Some" || w == "Ok")
+                {
+                    return self.pat_alts(&t.elems[0]);
+                }
+                parts(Some(head), t.elems.iter().collect())
+            }
+            syn::Pat::Struct(s) => parts(
+                Some(self.pat_path(&s.path)),
+                s.fields.iter().map(|f| &*f.pat).collect(),
+            ),
+            syn::Pat::Tuple(t) => parts(None, t.elems.iter().collect()),
+            syn::Pat::Reference(r) => self.pat_alts(&r.pat),
+            syn::Pat::Paren(p) => self.pat_alts(&p.pat),
+            syn::Pat::Ident(i) => match &i.subpat {
+                Some((_, sub)) => self.pat_alts(sub),
+                None => vec![Vec::new()],
+            },
+            syn::Pat::Or(o) => {
+                let mut out: Vec<Vec<PatPath>> = Vec::new();
+                for c in &o.cases {
+                    for a in self.pat_alts(c) {
+                        if out.len() < ALTS_MAX {
+                            out.push(a);
+                        }
+                    }
+                }
+                out
+            }
+            _ => vec![Vec::new()],
+        }
+    }
+
     fn pos(&self, lc: LineColumn) -> Pos {
         let line = lc.line.saturating_sub(1);
         let text = self.lines.get(line).copied().unwrap_or("");
@@ -577,6 +707,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_expr_match(&mut self, e: &'ast syn::ExprMatch) {
         let scrutinee = one_line(&self.text(e.expr.span()));
+        let match_at = self.pos(e.span().start());
         for arm in &e.arms {
             let mut pat = one_line(&self.text(arm.pat.span()));
             if let Some((_, g)) = &arm.guard {
@@ -597,15 +728,20 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 .to_token_stream()
                 .into_iter()
                 .find_map(|t| first_str(&t));
-            let mut pat_path = pat_path(&arm.pat);
-            // `Self::GenProto` inside `impl Command` names `Command::GenProto`
-            if pat_path.len() > 1
-                && pat_path[0] == "Self"
-                && let Some(t) = self.self_types.last()
-            {
-                pat_path[0] = t.clone();
-            }
+            let alts = self.pat_alts(&arm.pat);
             let range = self.range(arm.span());
+            let call_stmts = match &*arm.body {
+                syn::Expr::Block(b) if b.block.stmts.len() > 1 => b
+                    .block
+                    .stmts
+                    .iter()
+                    .filter_map(|s| match s {
+                        syn::Stmt::Expr(e, _) if is_call(e) => Some(self.range(e.span())),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
             let inline = match &*arm.body {
                 syn::Expr::Closure(_) => true,
                 syn::Expr::Block(b) => b.block.stmts.len() > 1,
@@ -618,10 +754,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.arms.push(Arm {
                 scrutinee: scrutinee.clone(),
                 pat_str,
-                pat_path,
+                alts,
                 body,
                 range,
                 inline,
+                match_at,
+                call_stmts,
             });
         }
         visit::visit_expr_match(self, e);
@@ -674,23 +812,40 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let sub = e
             .attrs
             .iter()
-            .any(|a| attr_is(a, "derive") && has_flag(a, "Subcommand"));
+            .any(|a| attr_is(a, "derive") && (has_flag(a, "Subcommand") || has_flag(a, "Parser")));
         if sub {
             for v in &e.variants {
+                // `#[command(external_subcommand)]` takes any name the others do not
+                let external = v.attrs.iter().any(|a| {
+                    (attr_is(a, "command") || attr_is(a, "clap"))
+                        && has_flag(a, "external_subcommand")
+                });
+                if external {
+                    continue;
+                }
                 let rename = v
                     .attrs
                     .iter()
                     .filter(|a| attr_is(a, "command") || attr_is(a, "clap"))
                     .find_map(|a| attr_value(a, "name"));
+                let flatten = v.attrs.iter().any(|a| {
+                    (attr_is(a, "command") || attr_is(a, "clap")) && has_flag(a, "flatten")
+                });
                 self.out.variants.push(Variant {
                     enum_name: e.ident.to_string(),
                     ident: v.ident.to_string(),
                     name: rename.unwrap_or_else(|| kebab(&v.ident.to_string())),
                     doc: doc_of(&v.attrs),
+                    flatten,
                 });
             }
         }
         visit::visit_item_enum(self, e);
+    }
+
+    fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+        use_names(&u.tree, &mut Vec::new(), &mut self.out.uses);
+        visit::visit_item_use(self, u);
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
@@ -900,6 +1055,49 @@ mod tests {
     }
 
     #[test]
+    fn nested_patterns_calls_and_uses() {
+        let src = "use a::{b::c as d, e};
+fn f() {
+    match x {
+        A::B(N { c: v @ (C::D(_) | C::E { .. }), .. }) => {
+            let y = g();
+            h(y)?;
+            Box::pin(k(y)).await
+        }
+        A::F(z) if z => {}
+    }
+}
+";
+        let s = parse(src).expect("parse");
+        let segs = |a: &Arm| -> Vec<Vec<String>> {
+            a.alts
+                .iter()
+                .map(|alt| alt.iter().map(|p| p.segs.join("::")).collect())
+                .collect()
+        };
+        assert_eq!(
+            segs(&s.arms[0]),
+            [vec!["A::B", "N", "C::D"], vec!["A::B", "N", "C::E"]]
+        );
+        assert_eq!(segs(&s.arms[1]), [vec!["A::F"]]);
+        assert_eq!(s.arms[0].alts[0][2].at, Pos { line: 3, col: 28 });
+        assert_eq!(s.arms[0].match_at, s.arms[1].match_at);
+        let starts: Vec<u32> = s.arms[0].call_stmts.iter().map(|r| r.start.line).collect();
+        assert_eq!(starts, [5, 6]);
+        assert!(s.arms[1].call_stmts.is_empty());
+        assert_eq!(
+            s.uses,
+            [
+                (
+                    "d".to_string(),
+                    vec!["a".to_string(), "b".into(), "c".into()]
+                ),
+                ("e".to_string(), vec!["a".to_string(), "e".into()])
+            ]
+        );
+    }
+
+    #[test]
     fn subcommands_and_exports() {
         let src = "#[derive(Subcommand)]\nenum Cmd {\n    /// Lists items. More.\n    ListAll,\n    #[command(name = \"rm\")]\n    Remove,\n}\n#[wasm_bindgen]\nimpl S {\n    #[wasm_bindgen(constructor)]\n    pub fn new() -> S { S }\n    #[wasm_bindgen(js_name = reachAll)]\n    pub fn reach_all(&self) {}\n    fn private(&self) {}\n}\n#[unsafe(no_mangle)]\npub extern \"C\" fn ffi() {}\n";
         let s = parse(src).expect("parse");
@@ -909,6 +1107,10 @@ mod tests {
             .map(|v| (v.name.as_str(), v.doc.as_deref()))
             .collect();
         assert_eq!(v, [("list-all", Some("Lists items.")), ("rm", None)]);
+        assert_eq!(kebab("GenerateJSONSchema"), "generate-json-schema");
+        assert_eq!(kebab("Self_"), "self");
+        assert_eq!(kebab("GenProto"), "gen-proto");
+        assert_eq!(kebab("UpdateShell"), "update-shell");
         let arms = "impl Cmd {\n    fn run(&self) {\n        match self {\n            Self::ListAll => a(),\n            _ => {}\n        }\n        match o {\n            Some(cli::Cmd::Remove { x }) => b(x),\n            Ok(&Cmd::ListAll) => {}\n            Some(x) => c(x),\n        }\n    }\n}\n";
         let mods = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = \"t/x.rs\"]\nmod x;\n#[cfg(not(test))]\nmod y;\nmod z { #[cfg(test)] mod w; }\n#[cfg(test)]\nmod inline {}\n";
         let m = parse(mods).expect("parse");
@@ -923,7 +1125,13 @@ mod tests {
         let paths: Vec<Vec<&str>> = p
             .arms
             .iter()
-            .map(|a| a.pat_path.iter().map(String::as_str).collect())
+            .map(|a| {
+                a.alts[0]
+                    .iter()
+                    .flat_map(|p| &p.segs)
+                    .map(String::as_str)
+                    .collect()
+            })
             .collect();
         assert_eq!(
             paths,
@@ -935,6 +1143,7 @@ mod tests {
                 vec![]
             ]
         );
+        assert_eq!(p.arms[2].alts[0][0].at, Pos { line: 7, col: 27 });
         let e: Vec<(&str, &str)> = s
             .exports
             .iter()

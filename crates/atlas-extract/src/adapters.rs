@@ -10,7 +10,7 @@
 //! | tonic | 생성된 `*_server` trait을 구현한 impl의 메서드 | gRPC 커맨드(`Inventory.GetStock`) |
 //! | gRPC 클라이언트 | 생성된 `*_client`의 `XClient` 메서드 호출 | 서비스 메서드로 `net` 엣지 (inferred) |
 //! | clap 빌더 | `match m.subcommand() { Some(("build", m)) => … }` | CLI 커맨드 |
-//! | clap derive | `#[derive(Subcommand)]` enum과 그 variant로 나뉘는 `match` | CLI 커맨드 |
+//! | clap derive | `#[derive(Subcommand)]`, `#[derive(Parser)]` enum과 그 variant로 나뉘는 `match`(다른 패키지의 enum, 중첩 패턴, `flatten`) | CLI 커맨드 |
 //! | FFI | `#[wasm_bindgen]`, `#[no_mangle]` | FFI 커맨드 |
 //! | 주기 작업 | spawn한 함수의 `loop`나 `while`이 `Interval::tick`이나 `sleep`을 기다림 | 내부 트리거 커맨드(`TIMER`), 주기가 리터럴이면 라벨에 |
 //! | spawn | `tokio::spawn`, `std::thread::spawn` 등의 인자 안 호출 | `spawn` 엣지 |
@@ -480,7 +480,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                         for m in syn.calls.iter().filter(|m| router.contains(m.at)) {
                             let Some(helper) = ctx
                                 .symbol_at(doc, m.at)
-                                .and_then(|raw| ctx.resolve(raw, doc))
+                                .and_then(|raw| ctx.resolve(raw, doc, m.at))
                                 .filter(|&h| ctx.is_graph(h))
                             else {
                                 continue;
@@ -975,6 +975,30 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 .or_insert_with(|| a.clone());
         }
     }
+    // (doc, arm, words after the binary, description) for each alternative of an arm that picks a
+    // subcommand
+    struct Pick<'s> {
+        doc: usize,
+        arm: &'s crate::syntax::Arm,
+        words: Vec<String>,
+        desc: Option<String>,
+    }
+    let lookup = |doc: usize, pkg: &str, p: &crate::syntax::PatPath| {
+        let [.., e, v] = p.segs.as_slice() else {
+            return None;
+        };
+        // the enum may be in another package (`uv-cli` for `uv`): the index says which
+        let owner = ctx
+            .symbol_at(doc, p.at)
+            .and_then(Symbol::parse)
+            .map(|s| s.package);
+        let list = owner
+            .as_deref()
+            .and_then(|o| variants.get(&(o.to_string(), e.clone())))
+            .or_else(|| variants.get(&(pkg.to_string(), e.clone())))?;
+        list.iter().find(|x| &x.ident == v).copied()
+    };
+    let mut picks: Vec<Pick> = Vec::new();
     for doc in 0..docs {
         let Some(syn) = &ctx.syntax[doc] else {
             continue;
@@ -985,68 +1009,169 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             .package_of(file)
             .map(|p| p.name.clone())
             .unwrap_or_default();
-        // (arm, name, desc) for arms that pick a subcommand
-        let named: Vec<(&crate::syntax::Arm, String, Option<String>)> = syn
-            .arms
-            .iter()
-            .filter_map(|a| {
-                if a.scrutinee.ends_with(".subcommand()")
-                    || a.scrutinee.ends_with(".subcommand_name()")
-                {
-                    let n = a.pat_str.clone()?;
+        // per arm that picks a subcommand: its alternatives; a flattened variant
+        // (`#[command(flatten)]`) adds no name
+        struct Alt<'v> {
+            names: Vec<String>,
+            desc: Option<String>,
+            picked: Vec<&'v crate::syntax::Variant>,
+        }
+        let mut named: Vec<(&crate::syntax::Arm, Vec<Alt>)> = Vec::new();
+        for a in &syn.arms {
+            if a.scrutinee.ends_with(".subcommand()") || a.scrutinee.ends_with(".subcommand_name()")
+            {
+                if let Some(n) = a.pat_str.clone() {
                     let desc = abouts.get(&(pkg.clone(), n.clone())).cloned();
-                    return Some((a, n, desc));
+                    named.push((
+                        a,
+                        vec![Alt {
+                            names: vec![n],
+                            desc,
+                            picked: Vec::new(),
+                        }],
+                    ));
                 }
-                let [.., e, v] = a.pat_path.as_slice() else {
-                    return None;
+                continue;
+            }
+            let alts: Vec<Alt> = a
+                .alts
+                .iter()
+                .filter_map(|alt| {
+                    let picked: Vec<&crate::syntax::Variant> =
+                        alt.iter().filter_map(|p| lookup(doc, &pkg, p)).collect();
+                    let desc = picked.last()?.doc.clone();
+                    let names = picked
+                        .iter()
+                        .filter(|v| !v.flatten)
+                        .map(|v| v.name.clone())
+                        .collect();
+                    Some(Alt {
+                        names,
+                        desc,
+                        picked,
+                    })
+                })
+                .collect();
+            if !alts.is_empty() {
+                named.push((a, alts));
+            }
+        }
+        // an arm inside another that matches again on what the outer one picked
+        // (`v @ (Cmd::A(_) | Cmd::B(_)) => match v { Cmd::A(x) => … }`) picks nothing new
+        let again: Vec<bool> = named
+            .iter()
+            .map(|(a, alts)| {
+                let Some(first) = alts.iter().find_map(|x| x.picked.first()) else {
+                    return false;
                 };
-                let list = variants.get(&(pkg.clone(), e.clone()))?;
-                let var = list.iter().find(|x| &x.ident == v)?;
-                Some((a, var.name.clone(), var.doc.clone()))
+                named.iter().any(|(o, oalts)| {
+                    o.body.contains(a.range.start)
+                        && o.range.start != a.range.start
+                        && oalts
+                            .iter()
+                            .flat_map(|x| &x.picked)
+                            .any(|v| std::ptr::eq(*v, *first))
+                })
             })
             .collect();
-        for (a, name, desc) in &named {
-            let parents: Vec<&str> = named
-                .iter()
-                .filter(|(o, _, _)| {
-                    o.body.contains(a.range.start) && o.range.start != a.range.start
-                })
-                .map(|(_, n, _)| n.as_str())
-                .collect();
-            let bin = bin_of(ctx, file);
-            let mut words = vec![bin.clone()];
-            words.extend(parents.iter().map(|s| s.to_string()));
-            words.push(name.clone());
-            let label = words.join(" ");
+        let mut again = again.into_iter();
+        named.retain(|_| !again.next().unwrap_or(false));
+        let bin = bin_of(ctx, file);
+        for (a, alts) in &named {
             // the arm that holds further subcommands is not a command of its own
             if named
                 .iter()
-                .any(|(o, _, _)| a.body.contains(o.range.start) && o.range.start != a.range.start)
+                .any(|(o, _)| a.body.contains(o.range.start) && o.range.start != a.range.start)
             {
                 continue;
             }
-            let first = if a.inline {
-                None
-            } else {
-                ctx.functions_in(doc, a.body).first().copied()
-            };
-            let Some((_, root)) = first else {
-                f.report
-                    .inline_handlers
-                    .push(format!("{label} {file}:{}", a.range.start.line + 1));
-                continue;
-            };
-            f.commands.push(Command {
-                id: label.clone(),
-                group: "CLI".into(),
-                verb: "CLI".into(),
-                label,
-                root: ctx.ids[root].clone(),
-                desc: desc.clone().or_else(|| ctx.summary(root)),
-                reg: Some(format!("{file}:{}", a.range.start.line + 1)),
-            });
-            f.report.subcommands += 1;
+            let mut parents: Vec<&(&crate::syntax::Arm, _)> = named
+                .iter()
+                .filter(|(o, _)| o.body.contains(a.range.start) && o.range.start != a.range.start)
+                .collect();
+            parents.sort_by_key(|(o, _)| o.range.start);
+            let mut prefix = vec![bin.clone()];
+            for (_, oalts) in parents {
+                prefix.extend(oalts[0].names.iter().cloned());
+            }
+            for Alt { names, desc, .. } in alts {
+                if names.is_empty() {
+                    // only a flattened variant: its subcommands are matched elsewhere
+                    continue;
+                }
+                let mut words = prefix.clone();
+                words.extend(names.iter().cloned());
+                picks.push(Pick {
+                    doc,
+                    arm: a,
+                    words,
+                    desc: desc.clone(),
+                });
+            }
         }
+    }
+    // a subcommand that has subcommands of its own (`uv pip` for `uv pip install`) is not a
+    // command: an arm that picks only it reads its arguments
+    let groups: HashSet<&[String]> = picks
+        .iter()
+        .flat_map(|p| (1..p.words.len()).map(|n| &p.words[..n]))
+        .collect();
+    // the same subcommand picked in several matches (one that reads an option, one that runs it):
+    // the match that picks the most subcommands is the one that runs them
+    let mut per_match: HashMap<(usize, Pos), usize> = HashMap::new();
+    for p in &picks {
+        *per_match.entry((p.doc, p.arm.match_at)).or_default() += 1;
+    }
+    let mut best: HashMap<&[String], usize> = HashMap::new();
+    for (k, p) in picks.iter().enumerate() {
+        if groups.contains(p.words.as_slice()) {
+            continue;
+        }
+        let size = per_match[&(p.doc, p.arm.match_at)];
+        best.entry(p.words.as_slice())
+            .and_modify(|b| {
+                let q = &picks[*b];
+                if size > per_match[&(q.doc, q.arm.match_at)] {
+                    *b = k;
+                }
+            })
+            .or_insert(k);
+    }
+    for (k, p) in picks.iter().enumerate() {
+        if best.get(p.words.as_slice()) != Some(&k) {
+            continue;
+        }
+        let (a, doc) = (p.arm, p.doc);
+        let file = &ctx.ix.documents[doc].path;
+        let label = p.words.join(" ");
+        // the function the arm hands the work to: in a block of several statements, the last
+        // statement that calls one (`let` lines prepare its arguments)
+        let first = if !a.call_stmts.is_empty() {
+            a.call_stmts
+                .iter()
+                .rev()
+                .find_map(|r| ctx.functions_in(doc, *r).first().copied())
+        } else if a.inline {
+            None
+        } else {
+            ctx.functions_in(doc, a.body).first().copied()
+        };
+        let Some((_, root)) = first else {
+            f.report
+                .inline_handlers
+                .push(format!("{label} {file}:{}", a.range.start.line + 1));
+            continue;
+        };
+        f.commands.push(Command {
+            id: label.clone(),
+            group: "CLI".into(),
+            verb: "CLI".into(),
+            label,
+            root: ctx.ids[root].clone(),
+            desc: p.desc.clone().or_else(|| ctx.summary(root)),
+            reg: Some(format!("{file}:{}", a.range.start.line + 1)),
+        });
+        f.report.subcommands += 1;
     }
 
     // exports

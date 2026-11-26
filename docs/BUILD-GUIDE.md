@@ -30,6 +30,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 함수 범위는 SCIP 정의의 `enclosing_range`. 참조 위치가 어느 함수 범위 안에 있는지로 호출자(caller)를 정함(가장 안쪽 함수)
 - trait 메서드 호출은 trait 선언으로 풀림. rust-analyzer SCIP에는 구현 관계가 없어서, 구현 메서드 심볼(`impl#[타입][Trait]메서드().`)을 trait 이름과 메서드 이름으로 맞춰 구현체마다 dyn 엣지를 추가하고 `conf: "inferred"` 표시
 - build.rs가 만든 코드(prost, tonic 생성 코드)는 `cargo check`로 OUT_DIR을 먼저 채워야 인덱스에 들어감
+- 한 패키지의 target(라이브러리, 실행 파일)끼리는 rust-analyzer가 같은 경로의 항목에 같은 심볼을 씀(uv의 `crates/uv/src/lib.rs`의 `main`과 `src/bin/uv.rs`의 `main`). 심볼 하나에 정의가 여러 target에 있으면 참조가 있는 파일의 target(그 target의 루트 파일이거나 루트 파일의 모듈 폴더 안: `src/lib.rs`는 `src/`, `src/bin/uv.rs`는 `src/bin/uv/`)으로 고름. 라이브러리 코드는 라이브러리의 정의만, 실행 파일 코드는 자기 정의와 라이브러리의 정의만 닿음. 둘 다 있으면 경로가 라이브러리 이름으로 시작할 때(`uv::main(…)`, `use uv::main as uv_main;` 뒤의 `uv_main(…)`)와 자기 정의가 부르는 함수 자신일 때 라이브러리 쪽. 그 밖에는 전처럼 같은 파일, 같은 폴더에 가까운 정의
 - 조건 라벨: 호출이 if, match arm, `if let` 안에 있으면 syn으로 조건식 원문을 잘라 `cond`에 넣음(`[item.cents > 1_000_000]`). 4단계에서 사람 말로 바꿈
 - `repo-atlas build`가 1~3단계를 맡음(`crates/atlas-extract`). 구문 분석은 tree-sitter 대신 syn을 씀: 대상 저장소가 빌드되는 상태가 전제라 오류 허용 파서가 필요 없고, C 빌드가 없음
 
@@ -50,9 +51,14 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - `repo-atlas build`가 지금 하는 것: axum(`route`, `nest`, `merge`, `layer`, `route_layer`), actix-web(`#[get]` 등의 속성, `route`, `resource`, `scope`, `configure`, `service`, `wrap`), tonic(생성된 `*_server` trait을 구현한 메서드, 생성된 클라이언트 호출의 net 엣지), clap 빌더(`match m.subcommand() { Some(("build", m)) => … }`)와 derive, `#[wasm_bindgen]`, `#[no_mangle]`, 실행 파일 `main`, 주기 작업(spawn한 함수 안의 `interval.tick()`이나 `sleep` 루프를 `TIMER` 커맨드로, 주기가 `Duration` 글자 그대로면 이름 뒤에 붙임)
   - axum `route`의 둘째 인자가 저장소 함수로 메서드 라우터를 만들면(`get_or_post(meta_crates)`, 그 함수 본문이 `get(h).post(h)`) 그 함수 본문의 메서드가 동사, `route`에 적은 함수가 핸들러
   - clap derive의 분기는 `Some(Cmd::Gen)`, `Ok(…)`처럼 감싼 패턴과 `impl Cmd` 안의 `Self::Gen`도 봄
+  - clap derive의 enum은 `#[derive(Subcommand)]`와 `#[derive(Parser)]`. `#[command(external_subcommand)]` variant는 이름이 정해지지 않아 뺌. variant 이름은 clap처럼 kebab-case로 바꾸고 대문자가 이어지면 한 낱말로 봄(`GenerateJSONSchema`는 `generate-json-schema`)
+  - 패턴 안의 경로를 바깥부터 모두 봄. `Commands::Pip(PipNamespace { command: PipCommand::Install(args) })`는 `uv pip install`. or 패턴(`A(x) | B(x)`)과 `v @ (…)`는 갈래마다 커맨드 하나. enum이 다른 패키지에 있으면(uv의 `uv-cli`) 패턴의 variant 자리 SCIP 심볼로 그 패키지의 enum을 찾음. `#[command(flatten)]` variant는 이름을 더하지 않음(그 enum의 variant는 위 단계의 서브커맨드)
+  - 다른 서브커맨드의 앞부분인 서브커맨드(`uv pip`)는 커맨드가 아님. 그것만 고르는 분기(`Commands::Pip(PipNamespace { cert, .. }) => …`)는 옵션을 읽는 코드로 봄. 분기 안에서 바깥 분기가 고른 variant를 다시 나누는 `match`도 새 서브커맨드가 아님
+  - 같은 서브커맨드를 고르는 분기가 여러 `match`에 있으면(옵션을 미리 읽는 `match`와 실행하는 `match`) 서브커맨드를 가장 많이 고르는 `match`의 분기를 씀
+  - 핸들러는 분기가 일을 맡기는 함수. 본문이 식 하나이거나 문장 하나인 블록이면 본문에서 처음 나오는 저장소 함수. 문장 여러 개인 블록이면 호출인 문장(`f(x)?;`, `Box::pin(g(y)).await`, 마지막 식) 중 저장소 함수를 부르는 마지막 문장의 첫 함수. `let` 문장은 인자를 준비하는 것이라 보지 않음
   - 시험 코드(`#[test]`, `#[cfg(test)]` 모듈, `tests/`)가 만든 라우터와 앱은 진입점으로 세지 않음. 거기서 부르는 핸들러는 그 시험의 진입 함수가 됨
   - 미들웨어는 `layer`, `wrap` 인자 안에 값으로 넘긴 함수(`from_fn(require_key)`, `with_extractor(extract_tokens)`)만. 인자 안에서 부르는 함수(`Extension(config.github_token())`, `Limiter::new(n)`)는 라우터를 만들 때 한 번 부르는 것이라 그 함수의 call 엣지로 둠
-- 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(문장 여러 개인 블록, 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 `동사 경로 파일:줄`이나 `커맨드 파일:줄`로 남김. 함수로 빼면 잡힘
+- 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(저장소 함수를 부르는 호출 문장이 없는 블록. `if`의 갈래 안에서만 부르는 블록도 여기에 듦. 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 `동사 경로 파일:줄`이나 `커맨드 파일:줄`로 남김. 함수로 빼면 잡힘
 - 저장소 함수 없이 등록한 axum `fallback`, `fallback_service`, `nest_service`, `route_service`(tower-http `ServeDir` 같은 서비스)도 핸들러 함수가 없는 진입점이라 `inlineHandlers`에 `FALLBACK 파일:줄`, `SERVICE 경로 파일:줄`로 남김. `fallback(handler)`처럼 저장소 함수를 넘기면 아직 커맨드로 만들지 않고 call 엣지로 둠
 - 실제 저장소 넷의 진입점 정답 목록을 `watch/expected/`에 손으로 써 두고 감시에서 맞춤(7.5)
 

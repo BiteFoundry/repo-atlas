@@ -364,7 +364,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     }
 
     // 3. adapters, then references → calls by the innermost function around them
-    let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax);
+    let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
     let found = adapters::find(&ctx);
     count_calls(&ctx, &skip_doc, &members, &mut report);
 
@@ -383,7 +383,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 continue;
             }
             let cond = ctx.cond_at(di, r.at, from);
-            if let Some(to) = ctx.resolve(&r.symbol, di) {
+            if let Some(to) = ctx.resolve(&r.symbol, di, r.at) {
                 if to != from && defs[to].role != Role::Test {
                     let spawned = found.spawn[di].iter().any(|s| s.contains(r.at));
                     let kind = if spawned {
@@ -728,6 +728,68 @@ pub(crate) struct Ctx<'a> {
     refs_at: Vec<HashMap<Pos, &'a str>>,
     /// (document, name position) → function
     def_at: HashMap<(usize, Pos), usize>,
+    texts: &'a [Option<String>],
+    /// per document: the cargo target its code is compiled in, as (package, target) indexes
+    targets: Vec<Option<(usize, usize)>>,
+}
+
+/// Where the modules of a target's root file live: `src/lib.rs` → `src/`, `src/bin/uv.rs` →
+/// `src/bin/uv/`.
+fn module_dir(src_path: &str) -> String {
+    let (dir, base) = src_path.rsplit_once('/').unwrap_or(("", src_path));
+    let stem = base.strip_suffix(".rs").unwrap_or(base);
+    let dir = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    if ["main", "lib", "mod"].contains(&stem) {
+        dir
+    } else {
+        format!("{dir}{stem}/")
+    }
+}
+
+const LIB_KINDS: [&str; 6] = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
+
+/// The target of a package whose code `file` is: the one it is the root file of, else the one whose
+/// module folder holds it most closely. `None` when two targets share that folder (`src/main.rs`
+/// next to `src/lib.rs`).
+fn target_of(p: &workspace::Package, file: &str) -> Option<usize> {
+    if let Some(t) = p.targets.iter().position(|t| t.src_path == file) {
+        return Some(t);
+    }
+    let dirs: Vec<(usize, String)> = p
+        .targets
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i, module_dir(&t.src_path)))
+        .filter(|(_, d)| file.starts_with(d.as_str()))
+        .collect();
+    let longest = dirs.iter().map(|(_, d)| d.len()).max()?;
+    let mut best = dirs.iter().filter(|(_, d)| d.len() == longest);
+    let (t, _) = best.next()?;
+    best.next().is_none().then_some(*t)
+}
+
+/// The first segment of the path the name at `col` ends (`uv` for `uv::cli::main`), and the
+/// name itself.
+fn path_at(line: &str, col: usize) -> Option<(&str, &str)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let rest = line.get(col..)?;
+    let name = &rest[..rest.find(|c: char| !word(c)).unwrap_or(rest.len())];
+    let mut head = name;
+    let mut before = line.get(..col)?;
+    while let Some(b) = before.trim_end().strip_suffix("::") {
+        let b = b.trim_end();
+        let start = b.rfind(|c: char| !word(c)).map_or(0, |i| i + 1);
+        if start == b.len() {
+            break;
+        }
+        head = &b[start..];
+        before = &b[..start];
+    }
+    Some((head, name))
 }
 
 impl<'a> Ctx<'a> {
@@ -738,7 +800,19 @@ impl<'a> Ctx<'a> {
         ids: &'a [String],
         by_symbol: &'a HashMap<&'a str, Vec<usize>>,
         syntax: Vec<Option<syntax::Syntax>>,
+        texts: &'a [Option<String>],
     ) -> Self {
+        let targets = ix
+            .documents
+            .iter()
+            .map(|d| {
+                let p = ws
+                    .packages
+                    .iter()
+                    .position(|p| ws.package_of(&d.path).is_some_and(|q| std::ptr::eq(p, q)))?;
+                Some((p, target_of(&ws.packages[p], &d.path)?))
+            })
+            .collect();
         let mut per_doc: Vec<Vec<usize>> = vec![Vec::new(); ix.documents.len()];
         let mut def_at = HashMap::new();
         for (i, d) in defs.iter().enumerate() {
@@ -763,6 +837,8 @@ impl<'a> Ctx<'a> {
             per_doc,
             refs_at,
             def_at,
+            texts,
+            targets,
         }
     }
 
@@ -777,9 +853,19 @@ impl<'a> Ctx<'a> {
             .find(|&i| self.defs[i].range.contains(at))
     }
 
-    /// The function a symbol names; with several (one per binary), the one nearest `doc`.
-    pub fn resolve(&self, symbol: &str, doc: usize) -> Option<usize> {
-        let c = self.by_symbol.get(symbol)?;
+    /// The function a symbol named at `at` in `doc` is; with several (one per binary), the one
+    /// nearest `doc`. rust-analyzer gives the items of a package's targets the same symbol, so
+    /// `uv::main` called from `src/bin/uv.rs` has the library's `main` and the binary's own: the
+    /// code of a target reaches its own items and the library's, and a path through the library's
+    /// name (`uv::main`, or a name a `use uv::…` brings in) or one that would name the calling
+    /// function itself goes to the library.
+    pub fn resolve(&self, symbol: &str, doc: usize, at: Pos) -> Option<usize> {
+        let all = self.by_symbol.get(symbol)?;
+        if all.len() == 1 {
+            return Some(all[0]);
+        }
+        let narrowed = self.by_target(all, doc, at);
+        let c = narrowed.as_deref().unwrap_or(all);
         if c.len() == 1 {
             return Some(c[0]);
         }
@@ -791,6 +877,56 @@ impl<'a> Ctx<'a> {
                 std::cmp::Reverse(i),
             )
         })
+    }
+
+    /// The candidates the code at `at` can reach when they are in different targets of one
+    /// package (see [`Ctx::resolve`]); `None` to leave them as they are.
+    fn by_target(&self, c: &[usize], doc: usize, at: Pos) -> Option<Vec<usize>> {
+        let (pkg, here) = self.targets[doc]?;
+        let of = |i: usize| self.targets[self.defs[i].doc].filter(|(p, _)| *p == pkg);
+        let first = of(c[0])?;
+        if c.iter().all(|&i| of(i) == Some(first)) {
+            return None;
+        }
+        let p = &self.ws.packages[pkg];
+        let lib = p
+            .targets
+            .iter()
+            .position(|t| t.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str())));
+        let own: Vec<usize> = c
+            .iter()
+            .copied()
+            .filter(|&i| of(i).map(|(_, t)| t) == Some(here))
+            .collect();
+        let Some(lib) = lib.filter(|&l| l != here) else {
+            return (!own.is_empty()).then_some(own);
+        };
+        let in_lib: Vec<usize> = c
+            .iter()
+            .copied()
+            .filter(|&i| of(i).map(|(_, t)| t) == Some(lib))
+            .collect();
+        if own.is_empty() || in_lib.is_empty() {
+            let reach: Vec<usize> = own.into_iter().chain(in_lib).collect();
+            return (!reach.is_empty()).then_some(reach);
+        }
+        let lib_name = p.targets[lib].name.replace('-', "_");
+        let line = self.texts[doc]
+            .as_deref()
+            .and_then(|t| t.lines().nth(at.line as usize))
+            .unwrap_or("");
+        let through_lib = path_at(line, at.col as usize).is_some_and(|(head, _)| {
+            // `use uv::main as uv_main;` … `uv_main(…)`
+            let head = self.syntax[doc]
+                .as_ref()
+                .and_then(|s| s.uses.iter().find(|(n, _)| n == head))
+                .and_then(|(_, path)| path.first())
+                .map_or(head, String::as_str);
+            head == lib_name
+        });
+        let caller = self.enclosing(doc, at);
+        let itself = own.iter().any(|&i| Some(i) == caller);
+        Some(if through_lib || itself { in_lib } else { own })
     }
 
     pub fn is_graph(&self, i: usize) -> bool {
@@ -816,7 +952,7 @@ impl<'a> Ctx<'a> {
             .iter()
             .take_while(|r| range.contains(r.at))
             .filter_map(|r| {
-                self.resolve(&r.symbol, doc)
+                self.resolve(&r.symbol, doc, r.at)
                     .filter(|&i| self.is_graph(i))
                     .map(|i| (r.at, i))
             })
@@ -921,6 +1057,51 @@ mod tests {
         assert_eq!(test_module_dir("src/lib.rs", "t", None), "src/t");
         assert_eq!(test_module_dir("lib.rs", "t", None), "t");
         assert_eq!(test_module_dir("src/a.rs", "x", Some("t/x.rs")), "src/t/x");
+    }
+
+    #[test]
+    fn targets_and_paths() {
+        assert_eq!(module_dir("crates/uv/src/lib.rs"), "crates/uv/src/");
+        assert_eq!(
+            module_dir("crates/uv/src/bin/uv.rs"),
+            "crates/uv/src/bin/uv/"
+        );
+        assert_eq!(module_dir("main.rs"), "");
+        let t = |name: &str, kind: &str, src: &str| workspace::Target {
+            name: name.into(),
+            kind: vec![kind.into()],
+            src_path: src.into(),
+        };
+        let p = workspace::Package {
+            name: "uv".into(),
+            dir: "crates/uv".into(),
+            description: None,
+            targets: vec![
+                t("uv", "lib", "crates/uv/src/lib.rs"),
+                t("uv", "bin", "crates/uv/src/bin/uv.rs"),
+                t("uvx", "bin", "crates/uv/src/bin/uvx.rs"),
+            ],
+            deps: None,
+        };
+        assert_eq!(target_of(&p, "crates/uv/src/bin/uv.rs"), Some(1));
+        assert_eq!(target_of(&p, "crates/uv/src/bin/uvx/util.rs"), Some(2));
+        assert_eq!(target_of(&p, "crates/uv/src/commands/mod.rs"), Some(0));
+        // src/main.rs next to src/lib.rs: the modules under src/ could be either's
+        let both = workspace::Package {
+            targets: vec![t("a", "lib", "src/lib.rs"), t("a", "bin", "src/main.rs")],
+            ..p
+        };
+        assert_eq!(target_of(&both, "src/main.rs"), Some(1));
+        assert_eq!(target_of(&both, "src/cli.rs"), None);
+        assert_eq!(
+            path_at("    uv_main(args)", 4),
+            Some(("uv_main", "uv_main"))
+        );
+        assert_eq!(
+            path_at("    ::uv::cli :: main(args)", 17),
+            Some(("uv", "main"))
+        );
+        assert_eq!(path_at("x = Box::pin(f())", 13), Some(("f", "f")));
     }
 
     #[test]
