@@ -177,6 +177,28 @@ pub struct Variant {
     pub doc: Option<String>,
     /// `#[command(flatten)]`: the variants of the enum it holds are subcommands at this level
     pub flatten: bool,
+    /// the types it holds that may bring subcommands of its own: a tuple variant's field type
+    /// (`Pip(PipNamespace)`, `#[command(subcommand)] Tool(ToolCmd)`), a field marked
+    /// `#[command(subcommand)]` or `#[command(flatten)]` (`Sites { #[command(subcommand)] action:
+    /// Box<SitesCmd> }`). The last path segment, with `Box`, `Option`, `Arc` and `Rc` taken off
+    pub holds: Vec<String>,
+}
+
+/// A `#[derive(Parser)]` or `#[derive(Args)]` struct, or a `#[derive(Parser)]` enum: where
+/// subcommands hang from.
+#[derive(Debug, Clone)]
+pub struct ClapType {
+    pub name: String,
+    /// `#[derive(Parser)]`: a whole command line, the top of a subcommand tree
+    pub parser: bool,
+    /// an enum (its own variants are the subcommands)
+    pub is_enum: bool,
+    /// `#[command(name = "…")]`
+    pub cmd_name: Option<String>,
+    /// the types of its `#[command(subcommand)]` fields
+    pub subs: Vec<String>,
+    /// the types of its `#[command(flatten)]` fields
+    pub flats: Vec<String>,
 }
 
 /// A function with a route attribute: `#[get("/items/{id}")]`, `#[route("/x", method = "PUT")]`.
@@ -214,6 +236,8 @@ pub struct Syntax {
     pub conds: Vec<Cond>,
     pub arms: Vec<Arm>,
     pub variants: Vec<Variant>,
+    /// clap `Parser` and `Args` types
+    pub clap_types: Vec<ClapType>,
     pub exports: Vec<Export>,
     pub strings: Vec<(Pos, String)>,
     /// `Command::new("name").about("text")`
@@ -374,6 +398,60 @@ fn kebab(ident: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+/// A variant's name under `#[command(rename_all = "…")]` (clap's casing names, written any way:
+/// `snake_case`, `SCREAMING_SNAKE_CASE`, `lower`, `verbatim`, …). Unknown styles give kebab-case,
+/// clap's default.
+fn renamed(ident: &str, style: Option<&str>) -> String {
+    let norm: String = style
+        .unwrap_or("kebab")
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .flat_map(char::to_lowercase)
+        .collect();
+    let words: Vec<String> = kebab(ident).split('-').map(str::to_string).collect();
+    let cap = |w: &String| {
+        let mut c = w.chars();
+        c.next()
+            .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+    };
+    match norm.trim_end_matches("case") {
+        "snake" => words.join("_"),
+        "screamingsnake" => words.join("_").to_uppercase(),
+        "camel" => words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| if i == 0 { w.clone() } else { cap(w) })
+            .collect(),
+        "pascal" => words.iter().map(cap).collect(),
+        "lower" => ident.to_lowercase(),
+        "upper" => ident.to_uppercase(),
+        "verbatim" => ident.to_string(),
+        _ => words.join("-"),
+    }
+}
+
+/// The type a clap field holds: the last path segment, with `Box`, `Option`, `Arc` and `Rc`
+/// taken off (`Option<Box<cli::SitesCmd>>` → `SitesCmd`).
+fn held_type(t: &syn::Type) -> Option<String> {
+    let syn::Type::Path(p) = t else {
+        return None;
+    };
+    let last = p.path.segments.last()?;
+    let name = last.ident.to_string();
+    if matches!(name.as_str(), "Box" | "Option" | "Arc" | "Rc")
+        && let syn::PathArguments::AngleBracketed(a) = &last.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = a.args.first()
+    {
+        return held_type(inner);
+    }
+    Some(name)
+}
+
+/// `#[command(…)]` or `#[clap(…)]`
+fn clap_attr(a: &syn::Attribute) -> bool {
+    attr_is(a, "command") || attr_is(a, "clap")
 }
 
 fn path_segments(p: &syn::Path) -> Vec<String> {
@@ -1169,6 +1247,28 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             .iter()
             .any(|a| attr_is(a, "derive") && (has_flag(a, "Subcommand") || has_flag(a, "Parser")));
         if sub {
+            let rename_all = e
+                .attrs
+                .iter()
+                .filter(|a| clap_attr(a))
+                .find_map(|a| attr_value(a, "rename_all"));
+            if e.attrs
+                .iter()
+                .any(|a| attr_is(a, "derive") && has_flag(a, "Parser"))
+            {
+                self.out.clap_types.push(ClapType {
+                    name: e.ident.to_string(),
+                    parser: true,
+                    is_enum: true,
+                    cmd_name: e
+                        .attrs
+                        .iter()
+                        .filter(|a| clap_attr(a))
+                        .find_map(|a| attr_value(a, "name")),
+                    subs: Vec::new(),
+                    flats: Vec::new(),
+                });
+            }
             for v in &e.variants {
                 // `#[command(external_subcommand)]` takes any name the others do not
                 let external = v.attrs.iter().any(|a| {
@@ -1186,12 +1286,31 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 let flatten = v.attrs.iter().any(|a| {
                     (attr_is(a, "command") || attr_is(a, "clap")) && has_flag(a, "flatten")
                 });
+                let holds = match &v.fields {
+                    syn::Fields::Unnamed(f) if f.unnamed.len() == 1 => {
+                        held_type(&f.unnamed[0].ty).into_iter().collect()
+                    }
+                    syn::Fields::Named(f) => f
+                        .named
+                        .iter()
+                        .filter(|f| {
+                            f.attrs.iter().any(|a| {
+                                clap_attr(a)
+                                    && (has_flag(a, "subcommand") || has_flag(a, "flatten"))
+                            })
+                        })
+                        .filter_map(|f| held_type(&f.ty))
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 self.out.variants.push(Variant {
                     enum_name: e.ident.to_string(),
                     ident: v.ident.to_string(),
-                    name: rename.unwrap_or_else(|| kebab(&v.ident.to_string())),
+                    name: rename
+                        .unwrap_or_else(|| renamed(&v.ident.to_string(), rename_all.as_deref())),
                     doc: doc_of(&v.attrs),
                     flatten,
+                    holds,
                 });
             }
         }
@@ -1307,6 +1426,33 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
         self.generic_owner(s.span(), &s.generics);
+        let derives = |flag: &str| {
+            s.attrs
+                .iter()
+                .any(|a| attr_is(a, "derive") && has_flag(a, flag))
+        };
+        let (parser, args) = (derives("Parser"), derives("Args"));
+        if parser || args {
+            let marked = |flag: &str| -> Vec<String> {
+                s.fields
+                    .iter()
+                    .filter(|f| f.attrs.iter().any(|a| clap_attr(a) && has_flag(a, flag)))
+                    .filter_map(|f| held_type(&f.ty))
+                    .collect()
+            };
+            self.out.clap_types.push(ClapType {
+                name: s.ident.to_string(),
+                parser,
+                is_enum: false,
+                cmd_name: s
+                    .attrs
+                    .iter()
+                    .filter(|a| clap_attr(a))
+                    .find_map(|a| attr_value(a, "name")),
+                subs: marked("subcommand"),
+                flats: marked("flatten"),
+            });
+        }
         visit::visit_item_struct(self, s);
     }
 
@@ -1520,6 +1666,48 @@ fn f() {
     }
 
     #[test]
+    fn clap_holders() {
+        let src = "#[derive(Parser)]\n#[command(name = \"app\", version)]\nstruct Cli {\n    #[command(subcommand)]\n    command: Option<Box<Cmd>>,\n    #[command(flatten)]\n    global: Globals,\n}\n#[derive(clap::Subcommand)]\n#[command(rename_all = \"snake_case\")]\nenum Cmd {\n    #[command(visible_alias = \"s\")]\n    SetUp { #[command(subcommand)] action: Box<SetCmd>, x: u8 },\n    Pip(PipNs),\n    #[command(flatten)]\n    More(MoreCmd),\n}\n#[derive(Args)]\nstruct PipNs {\n    #[command(subcommand)]\n    command: PipCmd,\n}\n";
+        let s = parse(src).expect("parse");
+        let v: Vec<(&str, bool, Vec<&str>)> = s
+            .variants
+            .iter()
+            .map(|v| {
+                (
+                    v.name.as_str(),
+                    v.flatten,
+                    v.holds.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            v,
+            [
+                ("set_up", false, vec!["SetCmd"]),
+                ("pip", false, vec!["PipNs"]),
+                ("more", true, vec!["MoreCmd"]),
+            ]
+        );
+        let t: Vec<String> = s
+            .clap_types
+            .iter()
+            .map(|t| {
+                format!(
+                    "{} {} {:?} {:?} {:?}",
+                    t.name, t.parser, t.cmd_name, t.subs, t.flats
+                )
+            })
+            .collect();
+        assert_eq!(
+            t,
+            [
+                r#"Cli true Some("app") ["Cmd"] ["Globals"]"#,
+                r#"PipNs false None ["PipCmd"] []"#,
+            ]
+        );
+    }
+
+    #[test]
     fn subcommands_and_exports() {
         let src = "#[derive(Subcommand)]\nenum Cmd {\n    /// Lists items. More.\n    ListAll,\n    #[command(name = \"rm\")]\n    Remove,\n}\n#[wasm_bindgen]\nimpl S {\n    #[wasm_bindgen(constructor)]\n    pub fn new() -> S { S }\n    #[wasm_bindgen(js_name = reachAll)]\n    pub fn reach_all(&self) {}\n    fn private(&self) {}\n}\n#[unsafe(no_mangle)]\npub extern \"C\" fn ffi() {}\n";
         let s = parse(src).expect("parse");
@@ -1533,6 +1721,13 @@ fn f() {
         assert_eq!(kebab("Self_"), "self");
         assert_eq!(kebab("GenProto"), "gen-proto");
         assert_eq!(kebab("UpdateShell"), "update-shell");
+        assert_eq!(renamed("PutItem", Some("snake_case")), "put_item");
+        assert_eq!(renamed("PutItem", Some("SCREAMING_SNAKE_CASE")), "PUT_ITEM");
+        assert_eq!(renamed("PutItem", Some("camelCase")), "putItem");
+        assert_eq!(renamed("put_item", Some("PascalCase")), "PutItem");
+        assert_eq!(renamed("PutItem", Some("lower")), "putitem");
+        assert_eq!(renamed("PutItem", Some("verbatim")), "PutItem");
+        assert_eq!(renamed("PutItem", None), "put-item");
         let arms = "impl Cmd {\n    fn run(&self) {\n        match self {\n            Self::ListAll => a(),\n            _ => {}\n        }\n        match o {\n            Some(cli::Cmd::Remove { x }) => b(x),\n            Ok(&Cmd::ListAll) => {}\n            Some(x) => c(x),\n        }\n    }\n}\n";
         let mods = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = \"t/x.rs\"]\nmod x;\n#[cfg(not(test))]\nmod y;\nmod z { #[cfg(test)] mod w; }\n#[cfg(test)]\nmod inline {}\n";
         let m = parse(mods).expect("parse");

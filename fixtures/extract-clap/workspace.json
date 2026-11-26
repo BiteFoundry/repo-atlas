@@ -1,0 +1,41 @@
+{
+  "packages": [
+    {
+      "name": "clap-shim",
+      "dir": "crates/clap-shim",
+      "targets": [
+        {
+          "name": "clap_shim",
+          "kind": [
+            "proc-macro"
+          ],
+          "src_path": "crates/clap-shim/src/lib.rs"
+        }
+      ],
+      "deps": []
+    },
+    {
+      "name": "tool",
+      "dir": "crates/tool",
+      "targets": [
+        {
+          "name": "tool",
+          "kind": [
+            "lib"
+          ],
+          "src_path": "crates/tool/src/lib.rs"
+        },
+        {
+          "name": "tool",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/tool/src/main.rs"
+        }
+      ],
+      "deps": [
+        "clap-shim"
+      ]
+    }
+  ]
+}

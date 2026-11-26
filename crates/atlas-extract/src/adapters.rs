@@ -10,7 +10,7 @@
 //! | tonic | 생성된 `*_server` trait을 구현한 impl의 메서드 | gRPC 커맨드(`Inventory.GetStock`) |
 //! | gRPC 클라이언트 | 생성된 `*_client`의 `XClient` 메서드 호출 | 서비스 메서드로 `net` 엣지 (inferred) |
 //! | clap 빌더 | `match m.subcommand() { Some(("build", m)) => … }` | CLI 커맨드 |
-//! | clap derive | `#[derive(Subcommand)]`, `#[derive(Parser)]` enum과 그 variant로 나뉘는 `match`(다른 패키지의 enum, 중첩 패턴, `flatten`) | CLI 커맨드 |
+//! | clap derive | `#[derive(Subcommand)]`, `#[derive(Parser)]` enum과 그 variant로 나뉘는 `match`(다른 패키지의 enum, 중첩 패턴, `flatten`). 이름은 Parser부터의 전체 경로 | CLI 커맨드, 이름이 겹치면 보고서 `commandCollisions` |
 //! | FFI | `#[wasm_bindgen]`, `#[no_mangle]` | FFI 커맨드 |
 //! | 주기 작업 | spawn한 함수의 `loop`나 `while`이 `Interval::tick`이나 `sleep`을 기다림 | 내부 트리거 커맨드(`TIMER`), 주기가 리터럴이면 라벨에 |
 //! | spawn | `tokio::spawn`, `std::thread::spawn` 등의 인자 안 호출 | `spawn` 엣지 |
@@ -42,6 +42,10 @@ pub struct AdapterReport {
     pub unmatched_requests: Vec<String>,
     /// routes and subcommands handled by inline code (a closure) rather than a function
     pub inline_handlers: Vec<String>,
+    /// clap subcommands of different variants that get the same name: the name and where each
+    /// arm is. All are kept (`name #2`, …)
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_collisions: Vec<String>,
 }
 
 pub(crate) struct Found {
@@ -413,6 +417,162 @@ fn bin_of(ctx: &Ctx, file: &str) -> String {
         .find(|t| t.src_path == file)
         .or(bins.first().filter(|_| bins.len() == 1))
         .map_or_else(|| p.name.clone(), |t| t.name.clone())
+}
+
+/// The ways down to one clap enum: (the top's name when one binary holds several command lines, the
+/// subcommand names on the way)
+type ClapPaths = Vec<(Option<String>, Vec<String>)>;
+
+/// The clap derive subcommand tree: which enums hang under which variant, and every path from the
+/// top of a command line (a `#[derive(Parser)]` type) down to each enum.
+struct ClapTree {
+    enum_of: HashMap<*const crate::syntax::Variant, (String, String)>,
+    /// enum → every path down to it. A flattened variant adds no name
+    paths: HashMap<(String, String), ClapPaths>,
+    /// variants that hold subcommands of their own
+    groups: HashSet<*const crate::syntax::Variant>,
+}
+
+impl ClapTree {
+    fn tops(&self, v: &crate::syntax::Variant) -> Option<&ClapPaths> {
+        self.paths.get(self.enum_of.get(&std::ptr::from_ref(v))?)
+    }
+}
+
+/// Paths from a top down to an enum are capped per enum (an enum reused under many parents).
+const CLAP_PATHS_MAX: usize = 64;
+
+fn clap_tree(
+    variants: &HashMap<(String, String), Vec<&crate::syntax::Variant>>,
+    types: &HashMap<(String, String), &crate::syntax::ClapType>,
+) -> ClapTree {
+    type Key = (String, String);
+    // a type name written in `pkg`: that package's, or the only one of that name elsewhere
+    fn resolve<V>(map: &HashMap<Key, V>, pkg: &str, name: &str) -> Option<Key> {
+        let own = (pkg.to_string(), name.to_string());
+        if map.contains_key(&own) {
+            return Some(own);
+        }
+        let mut other = map.keys().filter(|(_, n)| n == name);
+        match (other.next(), other.next()) {
+            (Some(k), None) => Some(k.clone()),
+            _ => None,
+        }
+    }
+    // the subcommand enums a type brings: itself, or what an `Args` struct holds
+    fn enums(
+        variants: &HashMap<Key, Vec<&crate::syntax::Variant>>,
+        types: &HashMap<Key, &crate::syntax::ClapType>,
+        pkg: &str,
+        name: &str,
+        depth: usize,
+    ) -> Vec<Key> {
+        if let Some(k) = resolve(variants, pkg, name) {
+            return vec![k];
+        }
+        let Some(k) = resolve(types, pkg, name).filter(|_| depth < 4) else {
+            return Vec::new();
+        };
+        let t = types[&k];
+        t.subs
+            .iter()
+            .chain(&t.flats)
+            .flat_map(|s| enums(variants, types, &k.0, s, depth + 1))
+            .collect()
+    }
+    let mut enum_of = HashMap::new();
+    let mut groups = HashSet::new();
+    let mut children: HashMap<Key, Vec<(Option<String>, Key)>> = HashMap::new();
+    for (key, list) in variants {
+        for v in list {
+            enum_of.insert(std::ptr::from_ref(*v), key.clone());
+            for t in &v.holds {
+                for e in enums(variants, types, &key.0, t, 0) {
+                    if !v.flatten {
+                        groups.insert(std::ptr::from_ref(*v));
+                    }
+                    children
+                        .entry(key.clone())
+                        .or_default()
+                        .push(((!v.flatten).then(|| v.name.clone()), e));
+                }
+            }
+        }
+    }
+    // the tops: `Parser` enums and what `Parser` structs hold. When one package has several
+    // with their own names (`atlassian` and `confluence`, picked by argv[0]), each path starts with
+    // that name; otherwise with the binary the matching code is in
+    let mut tops: Vec<(&Key, &crate::syntax::ClapType)> = types
+        .iter()
+        .filter(|(_, t)| t.parser)
+        .map(|(k, t)| (k, *t))
+        .collect();
+    tops.sort_by(|a, b| a.0.cmp(b.0));
+    let mut names: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (k, t) in &tops {
+        if let Some(n) = &t.cmd_name {
+            names.entry(k.0.as_str()).or_default().insert(n.as_str());
+        }
+    }
+    let mut paths: HashMap<Key, ClapPaths> = HashMap::new();
+    fn walk(
+        children: &HashMap<Key, Vec<(Option<String>, Key)>>,
+        paths: &mut HashMap<Key, ClapPaths>,
+        key: &Key,
+        top: &Option<String>,
+        words: &mut Vec<String>,
+        stack: &mut Vec<Key>,
+    ) {
+        let here = paths.entry(key.clone()).or_default();
+        if here.len() >= CLAP_PATHS_MAX {
+            return;
+        }
+        here.push((top.clone(), words.clone()));
+        stack.push(key.clone());
+        for (name, child) in children.get(key).into_iter().flatten() {
+            if stack.contains(child) {
+                continue;
+            }
+            words.extend(name.iter().cloned());
+            walk(children, paths, child, top, words, stack);
+            words.truncate(words.len() - usize::from(name.is_some()));
+        }
+        stack.pop();
+    }
+    for (k, t) in tops {
+        let top = t
+            .cmd_name
+            .clone()
+            .filter(|_| names.get(k.0.as_str()).is_some_and(|n| n.len() > 1));
+        let starts = if t.is_enum {
+            variants
+                .contains_key(k)
+                .then(|| k.clone())
+                .into_iter()
+                .collect()
+        } else {
+            t.subs
+                .iter()
+                .chain(&t.flats)
+                .flat_map(|s| enums(variants, types, &k.0, s, 0))
+                .collect::<Vec<_>>()
+        };
+        for s in starts {
+            walk(
+                &children,
+                &mut paths,
+                &s,
+                &top,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            );
+        }
+    }
+    ClapTree {
+        enum_of,
+        paths,
+        groups,
+    }
 }
 
 pub(crate) fn find(ctx: &Ctx) -> Found {
@@ -1048,6 +1208,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
 
     // clap: subcommand matches (builder) and Subcommand enum variants (derive)
     let mut variants: HashMap<(String, String), Vec<&crate::syntax::Variant>> = HashMap::new();
+    let mut clap_types: HashMap<(String, String), &crate::syntax::ClapType> = HashMap::new();
     let mut abouts: HashMap<(String, String), String> = HashMap::new();
     for doc in 0..docs {
         let Some(syn) = &ctx.syntax[doc] else {
@@ -1064,19 +1225,24 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 .or_default()
                 .push(v);
         }
+        for t in &syn.clap_types {
+            clap_types.entry((pkg.clone(), t.name.clone())).or_insert(t);
+        }
         for (n, a) in &syn.abouts {
             abouts
                 .entry((pkg.clone(), n.clone()))
                 .or_insert_with(|| a.clone());
         }
     }
-    // (doc, arm, words after the binary, description) for each alternative of an arm that picks a
-    // subcommand
+    let tree = clap_tree(&variants, &clap_types);
+    // (doc, arm, words after the binary, description, the variant it picks) for each alternative of
+    // an arm that picks a subcommand
     struct Pick<'s> {
         doc: usize,
         arm: &'s crate::syntax::Arm,
         words: Vec<String>,
         desc: Option<String>,
+        last: Option<*const crate::syntax::Variant>,
     }
     let lookup = |doc: usize, pkg: &str, p: &crate::syntax::PatPath| {
         let [.., e, v] = p.segs.as_slice() else {
@@ -1113,6 +1279,13 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         }
         let mut named: Vec<(&crate::syntax::Arm, Vec<Alt>)> = Vec::new();
         for a in &syn.arms {
+            // matches in test code check what the parser gives; they run nothing
+            if ctx
+                .enclosing(doc, a.range.start)
+                .is_some_and(|i| !ctx.is_graph(i))
+            {
+                continue;
+            }
             if a.scrutinee.ends_with(".subcommand()") || a.scrutinee.ends_with(".subcommand_name()")
             {
                 if let Some(n) = a.pat_str.clone() {
@@ -1185,23 +1358,68 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 .filter(|(o, _)| o.body.contains(a.range.start) && o.range.start != a.range.start)
                 .collect();
             parents.sort_by_key(|(o, _)| o.range.start);
-            let mut prefix = vec![bin.clone()];
+            // the names the enclosing arms pick, and the first variant they pick: where the path
+            // from the top of the command line starts (none when an enclosing arm is a builder's)
+            let mut outer: Vec<String> = Vec::new();
+            let mut head: Option<Option<&crate::syntax::Variant>> = None;
             for (_, oalts) in parents {
-                prefix.extend(oalts[0].names.iter().cloned());
+                outer.extend(oalts[0].names.iter().cloned());
+                head.get_or_insert(oalts[0].picked.first().copied());
             }
-            for Alt { names, desc, .. } in alts {
+            for Alt {
+                names,
+                desc,
+                picked,
+            } in alts
+            {
                 if names.is_empty() {
                     // only a flattened variant: its subcommands are matched elsewhere
                     continue;
                 }
-                let mut words = prefix.clone();
-                words.extend(names.iter().cloned());
-                picks.push(Pick {
-                    doc,
-                    arm: a,
-                    words,
-                    desc: desc.clone(),
-                });
+                // a subcommand that holds subcommands of its own (`daemon` in `daemon run`) is a
+                // group: the arm hands its subcommand on
+                if picked
+                    .last()
+                    .is_some_and(|v| tree.groups.contains(&std::ptr::from_ref(*v)))
+                {
+                    continue;
+                }
+                let mut tail = outer.clone();
+                tail.extend(names.iter().cloned());
+                // every path from a `Parser` down to the enum (one per parent when an enum is
+                // used under several); without one, the binary and the names the arms give
+                let tops = head
+                    .unwrap_or_else(|| picked.first().copied())
+                    .and_then(|v| tree.tops(v))
+                    .filter(|p| !p.is_empty());
+                let lists: Vec<Vec<String>> = match tops {
+                    Some(tops) => {
+                        let mut lists: Vec<Vec<String>> = Vec::new();
+                        for (top, path) in tops {
+                            let mut words = vec![top.clone().unwrap_or_else(|| bin.clone())];
+                            words.extend(path.iter().cloned());
+                            words.extend(tail.iter().cloned());
+                            if !lists.contains(&words) {
+                                lists.push(words);
+                            }
+                        }
+                        lists
+                    }
+                    None => {
+                        let mut words = vec![bin.clone()];
+                        words.extend(tail);
+                        vec![words]
+                    }
+                };
+                for words in lists {
+                    picks.push(Pick {
+                        doc,
+                        arm: a,
+                        words,
+                        desc: desc.clone(),
+                        last: picked.last().map(|v| std::ptr::from_ref(*v)),
+                    });
+                }
             }
         }
     }
@@ -1217,13 +1435,14 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     for p in &picks {
         *per_match.entry((p.doc, p.arm.match_at)).or_default() += 1;
     }
-    let mut best: HashMap<&[String], usize> = HashMap::new();
+    let mut best: HashMap<(&[String], Option<*const crate::syntax::Variant>), usize> =
+        HashMap::new();
     for (k, p) in picks.iter().enumerate() {
         if groups.contains(p.words.as_slice()) {
             continue;
         }
         let size = per_match[&(p.doc, p.arm.match_at)];
-        best.entry(p.words.as_slice())
+        best.entry((p.words.as_slice(), p.last))
             .and_modify(|b| {
                 let q = &picks[*b];
                 if size > per_match[&(q.doc, q.arm.match_at)] {
@@ -1232,10 +1451,56 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             })
             .or_insert(k);
     }
-    for (k, p) in picks.iter().enumerate() {
-        if best.get(p.words.as_slice()) != Some(&k) {
-            continue;
+    // two subcommands that get the same name are both kept: the later ones get ` #2`, ` #3` and
+    // the report lists them
+    let mut kept: Vec<usize> = best.into_values().collect();
+    kept.sort_unstable();
+    let mut ids: HashMap<usize, String> = HashMap::new();
+    let mut same: Vec<(&[String], Vec<usize>)> = Vec::new();
+    for &k in &kept {
+        let words = picks[k].words.as_slice();
+        let n = match same.iter_mut().find(|(w, _)| *w == words) {
+            Some((_, ks)) => {
+                ks.push(k);
+                ks.len()
+            }
+            None => {
+                same.push((words, vec![k]));
+                1
+            }
+        };
+        let label = words.join(" ");
+        ids.insert(
+            k,
+            if n == 1 {
+                label
+            } else {
+                format!("{label} #{n}")
+            },
+        );
+    }
+    for (words, ks) in &same {
+        if ks.len() > 1 {
+            let at: Vec<String> = ks
+                .iter()
+                .map(|&k| {
+                    let p = &picks[k];
+                    format!(
+                        "{}:{}",
+                        ctx.ix.documents[p.doc].path,
+                        p.arm.range.start.line + 1
+                    )
+                })
+                .collect();
+            f.report
+                .command_collisions
+                .push(format!("{} {}", words.join(" "), at.join(" ")));
         }
+    }
+    for (k, p) in picks.iter().enumerate() {
+        let Some(id) = ids.get(&k) else {
+            continue;
+        };
         let (a, doc) = (p.arm, p.doc);
         let file = &ctx.ix.documents[doc].path;
         let label = p.words.join(" ");
@@ -1254,11 +1519,11 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         let Some((_, root)) = first else {
             f.report
                 .inline_handlers
-                .push(format!("{label} {file}:{}", a.range.start.line + 1));
+                .push(format!("{id} {file}:{}", a.range.start.line + 1));
             continue;
         };
         f.commands.push(Command {
-            id: label.clone(),
+            id: id.clone(),
             group: "CLI".into(),
             verb: "CLI".into(),
             label,

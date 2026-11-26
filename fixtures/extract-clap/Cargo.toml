@@ -1,0 +1,12 @@
+# A std-only workspace for clap derive naming (BUILD-GUIDE 2.2, crates/atlas-extract/tests/clap.rs):
+# nested subcommands, flatten, an enum under several parents, two command lines picked by argv[0].
+# clap-shim stands in for clap: its derives add nothing, so the program parses by hand. Not built by
+# the repo-atlas workspace. Rebuild the index with: cargo run -p atlas-extract --example clap-index
+[workspace]
+resolver = "3"
+members = ["crates/clap-shim", "crates/tool"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
