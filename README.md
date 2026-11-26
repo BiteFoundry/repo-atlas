@@ -104,7 +104,7 @@ cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   
 node scripts/scale-real.mjs --work ~/scale   # 큰 실제 저장소(uv, Rust 59만 줄)를 받아 단계마다 시간과 최대 메모리를 잼
 ```
 
-`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. 결과와 측정값은 `docs/result-10/10-3.md`
+`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3
 
 ## 폴더
 
