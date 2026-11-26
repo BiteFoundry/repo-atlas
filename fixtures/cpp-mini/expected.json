@@ -997,7 +997,8 @@
         "src/commands.cpp:47"
       ],
       "stage": "C2",
-      "via": "kCommands",
+      "via": "kCommands 표",
+      "conf": "inferred",
       "note": "{\"이름\", 함수} 표를 도는 함수 포인터 호출. 종류는 C2-1이 정함"
     },
     {
@@ -1008,19 +1009,9 @@
         "src/commands.cpp:47"
       ],
       "stage": "C2",
-      "via": "kCommands",
+      "via": "kCommands 표",
+      "conf": "inferred",
       "note": "함수 포인터 표"
-    },
-    {
-      "from": "mini::cmd::dispatch(const char *, int, char **)",
-      "to": "mini::cmd::cmd_help(int, char **)",
-      "kind": "dyn",
-      "at": [
-        "src/commands.cpp:47"
-      ],
-      "stage": "C2",
-      "via": "kCommands",
-      "note": "함수 포인터 표. 같은 쌍의 직접 호출(call)도 따로 있음"
     },
     {
       "from": "mini_test::run_all()",
@@ -1030,8 +1021,9 @@
         "tests/test_main.cpp:39"
       ],
       "stage": "C2",
-      "via": "registry",
-      "note": "시험 등록표의 함수 포인터 호출"
+      "via": "registry 콜백",
+      "conf": "inferred",
+      "note": "시험 등록표의 함수 포인터 호출. 범위 for가 registry()가 돌려준 컨테이너를 돎"
     },
     {
       "from": "mini_test::run_all()",
@@ -1041,7 +1033,8 @@
         "tests/test_main.cpp:39"
       ],
       "stage": "C2",
-      "via": "registry"
+      "via": "registry 콜백",
+      "conf": "inferred"
     },
     {
       "from": "mini_test::run_all()",
@@ -1051,7 +1044,8 @@
         "tests/test_main.cpp:39"
       ],
       "stage": "C2",
-      "via": "registry"
+      "via": "registry 콜백",
+      "conf": "inferred"
     }
   ],
   "commands": [

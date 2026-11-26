@@ -6,6 +6,7 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 |---|---|
 | `fixtures/cpp-mini/` | 합성 C++/C CMake 사례(표준 라이브러리만)와 손으로 쓴 정답 `expected.json` |
 | `fixtures/cpp-cli/` | C2-3 CLI 고정 사례(getopt, argv 비교 사슬, 이름 표, CLI11과 cxxopts 흉내)와 정답(7장) |
+| `fixtures/cpp-indirect/` | C2-1 간접 엣지의 합성 사례와 정답(6장) |
 | `watch/cpp/lz4.json`, `leveldb.json`, `ninja.json` | 공개 저장소의 고정 커밋, 빌드와 컴파일 명령 만드는 법, 진입점 정답, 호출 표본 30곳 |
 | `fixtures/cpp-http/`, `watch/cpp/file-server.json` | C2-4 HTTP와 gRPC: 합성 사례(shim으로 흉내 낸 cpp-httplib, Crow, Drogon, Boost.Beast, gRPC)와 공개 저장소 file-server의 라우트 정답. 규칙은 `docs/result-cpp2/C2-4-design.md` |
 | `watch/cpp/tools/cxxscan/` | 표본을 뽑을 때 쓴 libclang 스캐너(Rust, 이 저장소 workspace에 들지 않음). 추출기가 아님 |
@@ -25,7 +26,7 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 | `build` | 받기, configure, 빌드 명령, 컴파일 명령 파일의 위치, 항목 수, 파일 수, 나온 파일, 걸린 초 |
 | `complete` | `true`면 함수와 엣지가 전부라서 정답에 없는 것을 "더 찾음"으로 셈(고정 사례). `false`면 표본(공개 저장소) |
 | `functions` | `{key, file, line, start?, target?, header?, lang?, internal?, macro?, stage?, note?}` |
-| `edges` | `{from, to, kind, at, stage, site?, macro?, via?, note?}`. `from`, `to`는 key |
+| `edges` | `{from, to, kind, at, stage, site?, isite?, macro?, via?, conf?, note?}`. `from`, `to`는 key |
 | `commands` | C1은 `{path, root, target, stage}`(main마다 하나), C2는 `{group, verb, path, root, reg, desc?, stage, note}`. 핸들러 함수가 없으면 `root` 대신 `inline`(보고서 `inlineHandlers`의 줄) |
 | `tests`, `testCode` | 시험(`{name, target, framework, entry?, at, stage, note?}`, `entry`는 key 목록)과 시험 전용 코드(`{key, file, line, role, target, stage, note}`). 시험 본문과 시험만 닿는 코드는 Rust의 `Role::Test`, `Role::TestOnly`처럼 어느 단계에서도 그래프에 넣지 않음. 대조는 `testCode`의 key를 `functions`, `edges`, `commands`에서 기대하지 않고, 데이터에 있으면 "있으면 안 됨"으로 셈 |
 | `api`, `apiFound`, `notApi` | 공개 API(`{key, verb, label, reg, stage, header?, decl?, macro?, rule?}`, `verb`는 `C`나 `C++`), 찾은 방법, API가 아닌 것과 이유. 모두 C2 |
@@ -34,14 +35,17 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 | `notCommands` | 커맨드가 되면 안 되는 것(`{path?, root?, at, why, stage}`). 루트 key나 경로가 같은 데이터 커맨드가 있으면 안 됨(C2-3, C2-4가 같이 씀) |
 | `routesComplete` | C2-4: `true`면 HTTP와 gRPC 라우트가 전부라서 정답에 없는 라우트를 실패로 셈. 라우트 커맨드는 `{group: "HTTP API" 또는 "gRPC", verb, path, root, reg}`이고 `scripts/cpp-compare.mjs`의 `compareRoutes`가 동사, 경로, 루트, 등록 줄을 봄. net 엣지는 `via`와 `conf: "inferred"`를 Rust 데이터와 같이 적음 |
 | `outOfScope` | 진입점이지만 이 목록에서 세지 않는 것과 이유 |
+| `indirect` | C2-1의 간접 호출 곳 목록(6장) |
 | `sample` | 표본의 씨앗, 모집단, 뽑는 법, 읽은 방법 |
 
 - `key`: 한정 이름과 매개변수 타입. `mini::geo::scale(double, double)`, 상수 메서드는 뒤에 ` const`, 템플릿은 `mini::Stack<T>::push(const T &)`. 내부 연결(`static`, 이름 없는 namespace) 함수는 뒤에 ` @파일`. key는 사람이 읽는 이름이고 데이터의 id와 같을 필요가 없음
 - `line`: 정의의 이름이 있는 줄(libclang 커서 위치의 줄). `start`가 있으면 선언이 그 줄에서 시작함(`template <typename T>` 다음 줄에 이름이 있는 함수 등). 대조는 `start`부터 `line`까지의 줄을 모두 받음. 클래스 안에 선언하고 밖에 정의한 메서드는 밖의 정의 줄
 - `target`: CMake 타깃 이름(데이터의 crate 이름과 견줌). `header: true`인 헤더 정의 함수(inline, 템플릿)는 여러 타깃에서 보이므로 견주지 않음
-- `kind`: `call`(직접 호출), `dyn`(가상 함수 호출, 저장소 안의 정의마다 하나), `spawn`(C2), 함수 포인터 표는 C2에서 정할 종류를 `dyn`으로 적어 둠
+- `kind`: `call`(직접 호출, C2에서는 저장소 밖 함수에 넘긴 함수도), `dyn`(가상 함수 호출은 저장소 안의 정의마다 하나, C2에서는 함수 포인터와 표와 콜백 호출), `spawn`(스레드 시작), `chan`(큐와 조건 변수)
 - `stage`: `C1`은 C1 추출기가 맞출 것(함수, 직접 호출, 가상 호출, main). `C2`는 간접 엣지, 시험, CLI, `extern "C"` API. `C3`은 매크로 본문 안의 호출(PLAN-cpp C3의 "매크로로 부르는 호출"). 매크로 인자로 쓴 호출은 소스에 쓰인 호출이라 C1
 - `site`: 공개 저장소의 호출 표본 번호. 가상 함수 호출 한 곳은 대상마다 엣지 하나라서 같은 번호의 엣지가 여럿
+- `isite`: C2-1 간접 호출 곳의 번호(`indirect.sites`의 `id`). 한 곳의 대상마다 엣지 하나
+- `via`, `conf`: 데이터 엣지에 있어야 할 값. `via`는 `dyn`이면 `kOps 표`, `EventBus::listeners_ 콜백`, `g_logger 함수 포인터`처럼, `chan`이면 `Job 채널 ⇢`. `conf`는 `"inferred"`만 씀(없으면 확실한 엣지). 규칙은 `docs/result-cpp2/C2-1-design.md` 3.7
 
 ## 2. 대조
 
@@ -86,7 +90,7 @@ gcc 13과 clang 18에서 `-Wall -Wextra` 경고 0으로 빌드됨(`CMakeLists.tx
 | 두 번역 단위에서 쓰는 헤더 inline 함수 | `mini::util::clamp_add` | C1(함수 하나) |
 | 함수를 부르는 매크로 | `MINI_LOG` | C3 |
 
-정답 수: 함수 48, 엣지 63(C1 call 45, C1 dyn 6, C2 spawn 2, C2 dyn 6, C3 call 4), 커맨드 7(C1 main 2, C2 CLI 5), 있으면 안 되는 커맨드 1(`mini table`. 아래에 이름 표가 있는 묶음이라 C2-3에서 뺌), 시험 3, `extern "C"` API 5, 있으면 안 되는 함수 5, 있으면 안 되는 엣지 3.
+정답 수: 함수 48, 엣지 62(C1 call 45, C1 dyn 6, C2 spawn 2, C2 dyn 5, C3 call 4), 커맨드 7(C1 main 2, C2 CLI 5), 있으면 안 되는 커맨드 1(`mini table`. 아래에 이름 표가 있는 묶음이라 C2-3에서 뺌), 시험 3, `extern "C"` API 5, 있으면 안 되는 함수 5, 있으면 안 되는 엣지 3.
 
 정답은 손으로 썼고, `cxxscan` 출력과 함수 48개, 엣지 쌍이 모두 같은지 봤다. 다른 곳은 둘이고 정답 쪽을 맞다고 봤다.
 
@@ -147,6 +151,21 @@ node watch/cpp/tools/sample.mjs <work>/ninja-scan.json --exclude src/third_party
 
 커밋을 바꾸면 빌드, 스캔, 표본을 다시 하고 30곳을 다시 읽은 뒤 정답 파일을 새로 씀. 같은 씨앗이라도 함수 목록이 바뀌면 다른 곳이 뽑힘.
 
+## 6. 간접 호출 곳 (`indirect`, C2-1)
+
+C2-1이 고정 사례 `fixtures/cpp-indirect`와 공개 저장소 셋에 더했다. 공개 저장소도 빌드한 번역 단위의 간접 호출 곳을 모두 적었다(30곳 이하라 뽑지 않음). 그래서 이 묶음의 엣지는 표본이 아니라 전부다.
+
+| 필드 | 내용 |
+|---|---|
+| `by`, `about` | 적은 묶음(`C2-1`)과 설명 |
+| `frame`, `found`, `excluded` | 공개 저장소만. 본 번역 단위, 찾은 방법, 간접 호출로 보이지만 뺀 것과 이유 |
+| `sites` | `{id, at, from, how, kind?, targets, via?, conf?, note?, why?}`. `targets`는 key 목록이고 비어 있으면 엣지가 없어야 하는 곳(대상이 저장소 밖이거나 값이 없음). 보고서의 대상 없는 간접 호출로 셈 |
+| `counts` | 곳 수, 엣지가 있는 곳 수, 엣지 수와 종류별 수, 이 묶음이 정답에 더한 함수 수 |
+
+- 함수와 엣지의 `stage`는 `C2`, 이 묶음이 더한 함수는 `by: "C2-1"`
+- 대조 스크립트는 `--stage`에 C2가 들면 `isite`, `via`, `conf`가 있는 엣지의 `via`와 `conf`를 보고 "간접 엣지 (C2-1)" 표를 덧붙임. 곳마다 대상을 다 찾음, 일부만, 없음으로 셈. `via`나 `conf`가 다르면 종료 코드 1
+- 지역 클래스의 메서드(leveldb의 `State::Match`, `Wrapper::DoNothing`)는 C1에서 함수가 아니므로(람다처럼 본문의 호출이 감싼 함수의 것) 그것을 넘긴 곳은 `targets`가 빔
+
 ## 7. 고정 사례 `fixtures/cpp-cli` (C2-3)
 
 CLI 진입점을 찾는지 보는 합성 사례. C 정적 라이브러리 `cli_util`, 실행 파일 `optc`(C), `mbox`(C), `cpptool`, `c11tool`, `cxtool`. CLI11과 cxxopts는 이름과 모양만 흉내 낸 `shim/`이고, 따로 CMake 프로젝트로 빌드해(ExternalProject) `compile_commands.json`에 들지 않음. shim 헤더에는 선언만 있음. 설계와 규칙은 `docs/result-cpp2/C2-3-design.md`.
@@ -167,7 +186,7 @@ ln -s mbox <build>/mhello; <build>/mhello
 | CLI11 `add_subcommand`, `callback`(람다, 함수), `if (*sub)`, `parsed()`, `got_subcommand`, 중첩 | `src/c11tool/` | `c11tool add`, `list`, `remote add`, `remote rm`, `gc`, 인라인 `c11tool version` |
 | cxxopts `add_options()`, `parse_positional`, 위치 인자 값의 비교 | `src/cxtool/` | `cxtool build`, `cxtool clean` |
 
-정답 수: 함수 49(모두 C1), 엣지 74(C1 call 65, C2 dyn 8, C2 call 1), 커맨드 33(C1 main 5, C2 CLI 26, C2 인라인 2), 있으면 안 되는 커맨드 20, 있으면 안 되는 함수 3, 있으면 안 되는 엣지 3. 항목마다 같은 꼴의 음성 사례가 있음(`notCommands`).
+정답 수: 함수 49(모두 C1), 엣지 73(C1 call 65, C2 dyn 8), 커맨드 33(C1 main 5, C2 CLI 26, C2 인라인 2), 있으면 안 되는 커맨드 20, 있으면 안 되는 함수 3, 있으면 안 되는 엣지 4. 항목마다 같은 꼴의 음성 사례가 있음(`notCommands`).
 
 C1 함수와 직접 호출은 손으로 쓴 뒤 `cxxscan`(번역 단위마다 따로 돌려 합침) 출력과 견줘 함수 49개와 부르는 곳 78개(쌍 65)가 모두 같음을 봄. 한꺼번에 돌리면 `cxxscan`이 USR로 합쳐 함수가 45개가 됨. C 실행 파일 둘의 `main`은 USR `c:@F@main`, C++ 실행 파일 셋의 `main`은 `c:@F@main#I#**C#`로 같고, `src/optc/main.c`와 `src/mbox/main.c`의 static `usage`는 파일 이름이 같아 USR `c:main.c@F@usage`가 같기 때문. 추출기는 이것들을 하나로 합치면 안 됨.
 

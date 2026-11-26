@@ -1,6 +1,6 @@
 # C/C++ C2단계 C2-1 설계: 간접 엣지
 
-계획: `docs/PLAN-cpp.md`의 C2-1(함수 포인터 대입과 표, 콜백 등록, `std::function`, `std::thread`/`std::async`/`pthread_create`, 큐와 조건 변수). 이 문서는 A 단계(고정 사례, 손으로 쓴 정답, 설계)의 결과다. 추출기 코드는 C1-1의 `crates/atlas-cpp`가 main에 합쳐진 뒤 B 단계에서 쓴다. 작업 폴더는 worktree `c2-1`(브랜치 `sC2-1`, 시작 커밋 `d694123`)이고 `<scratch>`는 이 세션의 scratchpad 폴더다.
+계획: `docs/PLAN-cpp.md`의 C2-1(함수 포인터 대입과 표, 콜백 등록, `std::function`, `std::thread`/`std::async`/`pthread_create`, 큐와 조건 변수). 이 문서는 A 단계(고정 사례, 손으로 쓴 정답, 설계)의 결과다. B 단계에서 리드의 답으로 바뀐 것(한 쌍에 종류가 여럿이면 처음 것, 주기 루프의 TIMER 커맨드, 고정 사례와 정답의 수)은 `C2-1.md`에 있다. 추출기 코드는 C1-1의 `crates/atlas-cpp`가 main에 합쳐진 뒤 B 단계에서 쓴다. 작업 폴더는 worktree `c2-1`(브랜치 `sC2-1`, 시작 커밋 `d694123`)이고 `<scratch>`는 이 세션의 scratchpad 폴더다.
 
 ## 1. 요약
 

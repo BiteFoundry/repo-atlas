@@ -5,7 +5,7 @@
   "complete": true,
   "stages": {
     "C1": "함수, 직접 호출(call), main마다 실행 파일 커맨드",
-    "C2": "CLI 커맨드(group CLI, verb CLI, path, root, reg, desc), inline 항목, notCommands. 표를 도는 함수 포인터 호출과 함수 값 넘김의 엣지(종류는 C2-1이 정함)"
+    "C2": "CLI 커맨드(group CLI, verb CLI, path, root, reg, desc), inline 항목, notCommands. 표를 도는 함수 포인터 호출의 엣지(종류, via, conf는 C2-1이 정함. 저장소 밖 객체에 넘긴 콜백은 엣지 없음)"
   },
   "build": {
     "configure": "cmake -S fixtures/cpp-cli -B <build> -G Ninja",
@@ -642,8 +642,9 @@
         "src/optc/main.c:126"
       ],
       "stage": "C2",
-      "via": "kTools",
-      "note": "tool->run(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+      "via": "kTools 표",
+      "note": "tool->run(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류, via, conf는 C2-1의 규칙(표에서 꺼낸 값을 부르면 dyn, via는 \"표 이름 표\")",
+      "conf": "inferred"
     },
     {
       "from": "main(int, char **) @src/optc/main.c",
@@ -653,8 +654,9 @@
         "src/optc/main.c:126"
       ],
       "stage": "C2",
-      "via": "kTools",
-      "note": "tool->run(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+      "via": "kTools 표",
+      "note": "tool->run(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류, via, conf는 C2-1의 규칙(표에서 꺼낸 값을 부르면 dyn, via는 \"표 이름 표\")",
+      "conf": "inferred"
     },
     {
       "from": "hello_main(int, char **) @src/mbox/main.c",
@@ -737,8 +739,9 @@
         "src/mbox/main.c:62"
       ],
       "stage": "C2",
-      "via": "kHooks",
-      "note": "kHooks[i].init(). 시작 때 차례로 모두 부르는 표. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+      "via": "kHooks 표",
+      "note": "kHooks[i].init(). 시작 때 차례로 모두 부르는 표. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류, via, conf는 C2-1의 규칙(표에서 꺼낸 값을 부르면 dyn, via는 \"표 이름 표\")",
+      "conf": "inferred"
     },
     {
       "from": "main(int, char **) @src/mbox/main.c",
@@ -748,8 +751,9 @@
         "src/mbox/main.c:62"
       ],
       "stage": "C2",
-      "via": "kHooks",
-      "note": "kHooks[i].init(). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+      "via": "kHooks 표",
+      "note": "kHooks[i].init(). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류, via, conf는 C2-1의 규칙(표에서 꺼낸 값을 부르면 dyn, via는 \"표 이름 표\")",
+      "conf": "inferred"
     },
     {
       "from": "main(int, char **) @src/mbox/main.c",
@@ -760,8 +764,9 @@
         "src/mbox/main.c:76"
       ],
       "stage": "C2",
-      "via": "kApplets",
-      "note": "a->main(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+      "via": "kApplets 표",
+      "note": "a->main(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류, via, conf는 C2-1의 규칙(표에서 꺼낸 값을 부르면 dyn, via는 \"표 이름 표\")",
+      "conf": "inferred"
     },
     {
       "from": "main(int, char **) @src/mbox/main.c",
@@ -772,8 +777,9 @@
         "src/mbox/main.c:76"
       ],
       "stage": "C2",
-      "via": "kApplets",
-      "note": "a->main(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+      "via": "kApplets 표",
+      "note": "a->main(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류, via, conf는 C2-1의 규칙(표에서 꺼낸 값을 부르면 dyn, via는 \"표 이름 표\")",
+      "conf": "inferred"
     },
     {
       "from": "main(int, char **) @src/cpptool/main.cpp",
@@ -976,8 +982,9 @@
         "src/cpptool/remote.cpp:18"
       ],
       "stage": "C2",
-      "via": "kEntries",
-      "note": "(this->*e.run)(args). 멤버 함수 포인터 표. libclang에서 CallExpr의 대상 참조가 없음. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+      "via": "kEntries 표",
+      "note": "(this->*e.run)(args). 멤버 함수 포인터 표. libclang에서 CallExpr의 대상 참조가 없음. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류, via, conf는 C2-1의 규칙(표에서 꺼낸 값을 부르면 dyn, via는 \"표 이름 표\")",
+      "conf": "inferred"
     },
     {
       "from": "cpptool::Remote::dispatch(const Args &)",
@@ -987,8 +994,9 @@
         "src/cpptool/remote.cpp:18"
       ],
       "stage": "C2",
-      "via": "kEntries",
-      "note": "(this->*e.run)(args). 멤버 함수 포인터 표. libclang에서 CallExpr의 대상 참조가 없음. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+      "via": "kEntries 표",
+      "note": "(this->*e.run)(args). 멤버 함수 포인터 표. libclang에서 CallExpr의 대상 참조가 없음. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류, via, conf는 C2-1의 규칙(표에서 꺼낸 값을 부르면 dyn, via는 \"표 이름 표\")",
+      "conf": "inferred"
     },
     {
       "from": "main(int, char **) @src/c11tool/main.cpp",
@@ -1026,16 +1034,6 @@
         "src/c11tool/main.cpp:46"
       ],
       "stage": "C1"
-    },
-    {
-      "from": "main(int, char **) @src/c11tool/main.cpp",
-      "to": "c11::remote_add()",
-      "kind": "call",
-      "at": [
-        "src/c11tool/main.cpp:28"
-      ],
-      "stage": "C2",
-      "note": "callback(c11::remote_add): 함수를 값으로 넘김(호출식이 아님). CLI11이 parse 안에서 부름. Rust에서 함수 값 참조가 call 엣지인 것과 같이 call로 적어 둠. 종류는 C2-1(콜백 등록)이 정함"
     },
     {
       "from": "c11::add_item(const std::string &, int)",
@@ -1612,6 +1610,12 @@
       "to": "hello_main(int, char **) @src/mbox/main.c",
       "kind": "call",
       "why": "a->main(…)은 함수 포인터 호출"
+    },
+    {
+      "from": "main(int, char **) @src/c11tool/main.cpp",
+      "to": "c11::remote_add()",
+      "kind": "call",
+      "why": "callback(c11::remote_add): 저장소 밖 CLI11 객체가 담아 두었다가 parse 안에서 부름. 저장소 밖 객체에 넘긴 함수는 엣지가 없음(C2-1). 이 함수는 CLI 커맨드 c11tool remote add의 루트라 닿음"
     }
   ],
   "outOfScope": [

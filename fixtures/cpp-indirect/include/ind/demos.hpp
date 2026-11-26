@@ -17,5 +17,8 @@ int run_spawn();
 namespace ch {
 int run_chan();
 }
+namespace timer {
+int run_timers();
+}
 
 }  // namespace ind

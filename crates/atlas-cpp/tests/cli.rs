@@ -121,7 +121,7 @@ fn cli_commands_match_the_answer() {
     assert_eq!(got, want);
     assert_eq!(b.atlas.base.functions.len(), want.len());
 
-    // edges: the C1 ones; nothing outside the answer (the C2 table and callback edges are C2-1's)
+    // edges: the C1 ones and the C2 table edges (C2-1), nothing outside the answer
     let edges: BTreeSet<(String, String, String)> = b
         .atlas
         .base
@@ -142,8 +142,8 @@ fn cli_commands_match_the_answer() {
         }
         all.insert(t);
     }
-    assert_eq!(edges, c1);
-    assert!(edges.is_subset(&all));
+    assert!(c1.is_subset(&edges));
+    assert_eq!(edges, all);
 
     // commands
     let cmds = &b.atlas.base.commands;

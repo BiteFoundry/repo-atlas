@@ -20,6 +20,7 @@
 pub mod cli;
 pub mod compdb;
 pub mod http;
+pub mod indirect;
 pub mod parse;
 pub mod tables;
 pub mod tests_api;
@@ -105,6 +106,8 @@ pub struct BuildReport {
     pub adapters: Adapters,
     /// tests, FFI API and signal handlers (C2-2)
     pub tests_api: tests_api::Report,
+    /// indirect edges (C2-1)
+    pub indirect: indirect::Report,
 }
 
 /// The report's adapter part, with the field names of the Rust report's `adapters`.
@@ -863,6 +866,7 @@ fn assemble(
         to: usize,
         kind: EdgeKind,
         inferred: bool,
+        via: Option<String>,
     }
     let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
     let mut call_sites = vec![0u64; merged.len()];
@@ -875,6 +879,7 @@ fn assemble(
                     to,
                     kind: EdgeKind::Call,
                     inferred: c.inferred,
+                    via: None,
                 });
                 call_sites[to] += usize::from(c2.graph(from)) as u64;
             }
@@ -887,11 +892,33 @@ fn assemble(
                             to,
                             kind: EdgeKind::Dyn,
                             inferred: true,
+                            via: None,
                         });
                     }
                 }
             }
         }
+    }
+    // indirect edges after the direct ones: a pair keeps its first kind
+    let ind = indirect::resolve(
+        tus,
+        &indirect::Graph {
+            defs: merged
+                .iter()
+                .zip(&target_of)
+                .map(|(m, &t)| (m.def.usr.as_str(), m.def.file.as_str(), m.def.start.line, t))
+                .collect(),
+            unit_targets: &unit_targets,
+            bases: &bases,
+        },
+    );
+    for e in &ind.edges {
+        out[e.from].push(Site {
+            to: e.to,
+            kind: e.kind,
+            inferred: e.inferred,
+            via: e.via.clone(),
+        });
     }
     let mut edges = Vec::new();
     for (from, list) in out.iter().enumerate() {
@@ -910,7 +937,7 @@ fn assemble(
                 to: ids[s.to].clone(),
                 kind: s.kind,
                 cond: None,
-                via: None,
+                via: s.via.clone(),
                 conf: s.inferred.then_some(Confidence::Inferred),
             });
         }
@@ -1133,6 +1160,14 @@ fn assemble(
     );
     commands.extend(cli.commands);
     report.adapters.add_cli(cli.report);
+    commands.extend(indirect::commands(
+        &ind.timers,
+        &ids,
+        &names,
+        &summary_of,
+        &|k| c2.graph(k),
+    ));
+    report.indirect = ind.report;
     let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
     for c in o.config.commands() {
         if fn_ids.contains(c.root.as_str()) {

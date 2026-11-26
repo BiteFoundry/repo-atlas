@@ -5,7 +5,7 @@
   "complete": true,
   "stages": {
     "C1": "함수, 직접 호출(call, 람다 본문 포함), main의 실행 파일 커맨드",
-    "C2": "함수 포인터와 표와 콜백 호출(dyn, inferred), 스레드 시작(spawn), 큐와 조건 변수(chan, inferred), 저장소 밖 함수에 넘긴 함수(call). extern \"C\" API는 C2-2"
+    "C2": "함수 포인터와 표와 콜백 호출(dyn, inferred), 스레드 시작(spawn), 큐와 조건 변수(chan, inferred), 저장소 밖 함수에 넘긴 함수(call), 스레드로 시작한 함수의 반복이 sleep을 기다리면 내부 트리거 커맨드(TIMER). extern \"C\" API는 C2-2"
   },
   "build": {
     "configure": "cmake -S fixtures/cpp-indirect -B <build> -G Ninja",
@@ -31,7 +31,8 @@
         "src/tables.cpp",
         "src/callbacks.cpp",
         "src/spawn.cpp",
-        "src/chan.cpp"
+        "src/chan.cpp",
+        "src/timer.cpp"
       ]
     },
     {
@@ -695,6 +696,34 @@
       "line": 6,
       "target": "indirect",
       "stage": "C1"
+    },
+    {
+      "key": "ind::timer::heartbeat() @src/timer.cpp",
+      "file": "src/timer.cpp",
+      "line": 20,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::timer::retry() @src/timer.cpp",
+      "file": "src/timer.cpp",
+      "line": 28,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::timer::waiter() @src/timer.cpp",
+      "file": "src/timer.cpp",
+      "line": 37,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::timer::run_timers()",
+      "file": "src/timer.cpp",
+      "line": 46,
+      "target": "ind_core",
+      "stage": "C1"
     }
   ],
   "edges": [
@@ -1086,6 +1115,15 @@
       ],
       "stage": "C1",
       "note": "C++에서 extern \"C\" 함수를 부름"
+    },
+    {
+      "from": "main()",
+      "to": "ind::timer::run_timers()",
+      "kind": "call",
+      "at": [
+        "src/main.cpp:8"
+      ],
+      "stage": "C1"
     },
     {
       "from": "ind::sp::run_spawn()",
@@ -1582,6 +1620,39 @@
       "note": "pthread_create의 셋째 인자"
     },
     {
+      "from": "ind::timer::run_timers()",
+      "to": "ind::timer::heartbeat() @src/timer.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/timer.cpp:47"
+      ],
+      "stage": "C2",
+      "isite": "s12",
+      "note": "반복이 sleep_for(5ms)을 기다림. 내부 트리거 커맨드 TIMER도 있음"
+    },
+    {
+      "from": "ind::timer::run_timers()",
+      "to": "ind::timer::retry() @src/timer.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/timer.cpp:48"
+      ],
+      "stage": "C2",
+      "isite": "s13",
+      "note": "sleep의 길이를 반복 안에서 다시 정하는 backoff. 커맨드 없음"
+    },
+    {
+      "from": "ind::timer::run_timers()",
+      "to": "ind::timer::waiter() @src/timer.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/timer.cpp:49"
+      ],
+      "stage": "C2",
+      "isite": "s14",
+      "note": "반복이 조건 변수를 기다림(wait_for). 커맨드 없음"
+    },
+    {
       "from": "ind::ch::producer(BlockingQueue<Job> &, int) @src/chan.cpp",
       "to": "ind::ch::consumer(BlockingQueue<Job> &) @src/chan.cpp",
       "kind": "chan",
@@ -1694,6 +1765,15 @@
       "target": "indirect",
       "stage": "C1",
       "note": "실행 파일 indirect의 main"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "TIMER",
+      "path": "heartbeat (5ms)",
+      "root": "ind::timer::heartbeat() @src/timer.cpp",
+      "reg": "src/timer.cpp:47",
+      "stage": "C2",
+      "note": "Rust 추출기의 주기 작업과 같음: 스레드로 시작한 함수의 반복이 sleep을 기다림. path는 데이터의 라벨(함수 이름과 주기), id는 \"TIMER {함수 id}\""
     }
   ],
   "api": [
@@ -1730,6 +1810,11 @@
       "what": "BlockingQueue::pop, Logger::run, Gate::wait의 wait 조건 람다",
       "at": "include/ind/queue.hpp:24, src/chan.cpp:88, src/chan.cpp:145",
       "why": "람다"
+    },
+    {
+      "what": "run_timers의 람다 [] { for (...) sleep_for(1ms); }",
+      "at": "src/timer.cpp:50",
+      "why": "람다. 반복이 sleep을 기다리지만 시작할 함수가 없어 커맨드도 없음(보고서 indirect.inlineTimers에 \"TIMER src/timer.cpp:50\")"
     }
   ],
   "notEdges": [
@@ -1951,6 +2036,14 @@
         "how": "apply_fn에 람다를 넘김",
         "targets": [],
         "why": "람다 본문에 저장소 함수 호출이 없음. apply_fn -> 람다는 엣지가 아님"
+      },
+      {
+        "id": "s15",
+        "at": "src/timer.cpp:50",
+        "from": "ind::timer::run_timers()",
+        "how": "std::thread에 람다를 넘김",
+        "targets": [],
+        "why": "람다 본문에 저장소 함수 호출이 없음. 람다 안의 반복이 sleep을 기다리므로 Rust처럼 보고서에만 적음"
       }
     ]
   }

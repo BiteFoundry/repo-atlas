@@ -2033,15 +2033,6 @@
       "note": "C2-1 간접 엣지 정답에 쓰는 함수"
     },
     {
-      "key": "leveldb_filterpolicy_create_bloom(int)::Wrapper::DoNothing(void *) @db/c.cc",
-      "file": "db/c.cc",
-      "line": 474,
-      "internal": true,
-      "stage": "C2",
-      "by": "C2-1",
-      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
-    },
-    {
       "key": "leveldb::WriteBatchPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc",
       "file": "db/dumpfile.cc",
       "line": 97,
@@ -2063,24 +2054,6 @@
       "key": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
       "file": "db/version_set.cc",
       "line": 281,
-      "stage": "C2",
-      "by": "C2-1",
-      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
-    },
-    {
-      "key": "leveldb::Version::Get(const ReadOptions &, const LookupKey &, std::string *, GetStats *)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
-      "file": "db/version_set.cc",
-      "line": 341,
-      "internal": true,
-      "stage": "C2",
-      "by": "C2-1",
-      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
-    },
-    {
-      "key": "leveldb::Version::RecordReadSample(Slice)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
-      "file": "db/version_set.cc",
-      "line": 425,
-      "internal": true,
       "stage": "C2",
       "by": "C2-1",
       "note": "C2-1 간접 엣지 정답에 쓰는 함수"
@@ -2687,16 +2660,6 @@
       "conf": "inferred"
     },
     {
-      "isite": "i5",
-      "from": "leveldb_filterpolicy_t::~leveldb_filterpolicy_t()",
-      "to": "leveldb_filterpolicy_create_bloom(int)::Wrapper::DoNothing(void *) @db/c.cc",
-      "kind": "dyn",
-      "at": "db/c.cc:110",
-      "stage": "C2",
-      "via": "leveldb_filterpolicy_t::destructor_ 함수 포인터",
-      "conf": "inferred"
-    },
-    {
       "isite": "i11",
       "from": "leveldb::PrintLogContents(Env *, const std::string &, void (*)(uint64_t, Slice, WritableFile *), WritableFile *) @db/dumpfile.cc",
       "to": "leveldb::WriteBatchPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc",
@@ -2712,32 +2675,6 @@
       "to": "leveldb::VersionEditPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc",
       "kind": "dyn",
       "at": "db/dumpfile.cc:68",
-      "stage": "C2",
-      "via": "func 함수 포인터",
-      "conf": "inferred"
-    },
-    {
-      "isite": "i12",
-      "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
-      "to": "leveldb::Version::Get(const ReadOptions &, const LookupKey &, std::string *, GetStats *)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
-      "kind": "dyn",
-      "at": [
-        "db/version_set.cc:298",
-        "db/version_set.cc:316"
-      ],
-      "stage": "C2",
-      "via": "func 함수 포인터",
-      "conf": "inferred"
-    },
-    {
-      "isite": "i12",
-      "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
-      "to": "leveldb::Version::RecordReadSample(Slice)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
-      "kind": "dyn",
-      "at": [
-        "db/version_set.cc:298",
-        "db/version_set.cc:316"
-      ],
       "stage": "C2",
       "via": "func 함수 포인터",
       "conf": "inferred"
@@ -2889,12 +2826,8 @@
         "from": "leveldb_filterpolicy_t::~leveldb_filterpolicy_t()",
         "how": "(*destructor_)(state_)",
         "kind": "dyn",
-        "targets": [
-          "leveldb_filterpolicy_create_bloom(int)::Wrapper::DoNothing(void *) @db/c.cc"
-        ],
-        "via": "leveldb_filterpolicy_t::destructor_ 함수 포인터",
-        "conf": "inferred",
-        "note": "leveldb_filterpolicy_create_bloom이 &Wrapper::DoNothing을 넣음(c.cc:490). leveldb_filterpolicy_create의 매개변수(C API)도 넣지만 저장소 안 함수가 아님"
+        "targets": [],
+        "note": "지역 클래스의 메서드(leveldb_filterpolicy_create_bloom 안 Wrapper::DoNothing, c.cc:490)를 넘김. C1에서 지역 클래스의 메서드는 람다처럼 함수가 아니고 본문의 호출은 감싼 함수의 것이므로 엣지 없음. 보고서의 대상 없는 간접 호출로 셈. leveldb_filterpolicy_create의 매개변수(C API)도 넣지만 저장소 안 함수가 아님"
       },
       {
         "id": "i6",
@@ -2961,13 +2894,8 @@
         "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
         "how": "(*func)(arg, 0, tmp[i])",
         "kind": "dyn",
-        "targets": [
-          "leveldb::Version::Get(const ReadOptions &, const LookupKey &, std::string *, GetStats *)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
-          "leveldb::Version::RecordReadSample(Slice)::State::Match(void *, int, FileMetaData *) @db/version_set.cc"
-        ],
-        "via": "func 함수 포인터",
-        "conf": "inferred",
-        "note": "두 함수 안의 지역 구조체 State의 정적 메서드 Match를 넘김(version_set.cc:397, 440). 두 곳(298, 316)이 같은 쌍"
+        "targets": [],
+        "note": "지역 클래스의 메서드(Version::Get과 RecordReadSample 안 State::Match, version_set.cc:397, 440)를 넘김. C1에서 지역 클래스의 메서드는 람다처럼 함수가 아니고 본문의 호출은 감싼 함수의 것이므로 엣지 없음. 보고서의 대상 없는 간접 호출로 셈"
       },
       {
         "id": "i13",
@@ -2975,13 +2903,8 @@
         "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
         "how": "(*func)(arg, level, f)",
         "kind": "dyn",
-        "targets": [
-          "leveldb::Version::Get(const ReadOptions &, const LookupKey &, std::string *, GetStats *)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
-          "leveldb::Version::RecordReadSample(Slice)::State::Match(void *, int, FileMetaData *) @db/version_set.cc"
-        ],
-        "via": "func 함수 포인터",
-        "conf": "inferred",
-        "note": "i12와 같은 엣지"
+        "targets": [],
+        "note": "지역 클래스의 메서드(Version::Get과 RecordReadSample 안 State::Match, version_set.cc:397, 440)를 넘김. C1에서 지역 클래스의 메서드는 람다처럼 함수가 아니고 본문의 호출은 감싼 함수의 것이므로 엣지 없음. 보고서의 대상 없는 간접 호출로 셈"
       },
       {
         "id": "i14",
@@ -3103,15 +3026,15 @@
     ],
     "counts": {
       "sites": 23,
-      "sitesWithEdges": 11,
-      "edges": 18,
+      "sitesWithEdges": 9,
+      "edges": 15,
       "byKind": {
-        "dyn": 15,
+        "dyn": 12,
         "spawn": 1,
-        "chan": 1,
-        "call": 1
+        "call": 1,
+        "chan": 1
       },
-      "addedFunctions": 26
+      "addedFunctions": 23
     }
   },
   "buildTests": {

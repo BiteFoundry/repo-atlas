@@ -406,7 +406,9 @@ if (!opt.quiet) {
 // C2-1 indirect edges: `via` and `conf` of the expected edges that have them, and indirect call sites
 // (`isite`) found whole, in part or not at all. A different via or conf fails the run.
 function compareIndirect(exp, data, idToKey, inStage, res, out, opt) {
-  const want = (exp.edges || []).filter((e) => inStage(e) && (e.isite !== undefined || e.via !== undefined || e.conf !== undefined));
+  // edges to or from test code (`testCode`) are not in the graph, as in the edges block
+  const testCode = new Set((exp.testCode || []).map((t) => t.key));
+  const want = (exp.edges || []).filter((e) => inStage(e) && !testCode.has(e.from) && !testCode.has(e.to) && (e.isite !== undefined || e.via !== undefined || e.conf !== undefined));
   if (!want.length) return;
   const got = new Map(); // "from\tto\tkind" -> data edge
   for (const d of data.base.edges) {

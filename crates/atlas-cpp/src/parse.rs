@@ -157,6 +157,9 @@ pub struct Tu {
     /// tests, API and signal handlers (C2-2)
     #[serde(default)]
     pub tests_api: crate::tests_api::Facts,
+    /// what C2-1 reads for indirect edges
+    #[serde(default)]
+    pub indirect: crate::indirect::Facts,
 }
 
 const ERRORS_KEPT: usize = 5;
@@ -252,6 +255,7 @@ impl Parser {
             http: Default::default(),
             cli: crate::cli::Facts::default(),
             tests_api: Default::default(),
+            indirect: Default::default(),
         };
         let args = clang_args(unit);
         // relative paths in the arguments and #include are relative to the command's folder;
@@ -296,6 +300,7 @@ impl Parser {
         };
         w.walk_decls(root);
         tu.http = crate::http::collect(root, scope);
+        tu.indirect = crate::indirect::collect(root, scope, &mut tu.defs);
         tu.c = root
             .get_children()
             .iter()
