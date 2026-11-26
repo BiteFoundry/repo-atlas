@@ -3,7 +3,7 @@
 use crate::graph::{Graph, Ids, Node, Reach};
 use crate::search::{SearchHit, SearchIndex};
 use atlas_model::Snapshot;
-use atlas_model::schema::{Command, Edge};
+use atlas_model::schema::{Command, Edge, EdgeKind};
 use std::cell::{OnceCell, RefCell};
 
 pub struct View<'a> {
@@ -147,7 +147,14 @@ impl<'a> View<'a> {
             };
             let mut via: Vec<String> = Vec::new();
             for e in edges.iter().filter(|e| e.kind.is_indirect()) {
-                let name = e.via.as_deref().unwrap_or("").replacen(" ⇢", "", 1);
+                // an edge without its own name (a `tokio::spawn` has none) takes its kind's, as the
+                // help text names them
+                let name = match (e.via.as_deref(), e.kind) {
+                    (Some(v), _) => v.replacen(" ⇢", "", 1),
+                    (None, EdgeKind::Chan) => "채널".into(),
+                    (None, EdgeKind::Spawn) => "별도 태스크".into(),
+                    (None, _) => "네트워크".into(),
+                };
                 if !via.contains(&name) {
                     via.push(name);
                 }

@@ -55,7 +55,7 @@
 │   CLI shop list                ││▶      3 event shop-core [item.name.trim().is_empty││    3촌 CHAN 감사 로그 루프  직접                  │
 │   Lists every item · 함수 8개 …││   ▾ 2 notify_big_item shop-api [item.cents > 1_000││    4촌 BIN shop  직접                             │
 │   CLI shop add                 ││     ▸ 3 [AuditEvent 채널 ⇢] audit_loop shop-api   ││    4촌 CLI shop price  간접 · GET /v1/items/{id}  │
-│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││    4촌 BIN shop-api  간접 ·                       │
+│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││    4촌 BIN shop-api  간접 · 별도 태스크           │
 │   CLI shop price               ││       3 event shop-core 공통 유틸 위에도 나옴     ││   호출 경로가 없는 커맨드 3개                     │
 │   Shows the price with tax · … ││   ▾ 2 [dyn 구현체] FileStore::put shop-core       ││                                                   │
 │ 실행 파일  2                   ││       3 event shop-core 공통 유틸 위에도 나옴     ││ POST /v1/items 에서 오는 경로                     │
@@ -137,7 +137,7 @@
 │   CLI shop list                ││▶      3 event shop-core [item.name.trim().is_empty││    3촌 CHAN 감사 로그 루프  직접                  │
 │   Lists every item · 함수 8개 …││   ▾ 2 notify_big_item shop-api [item.cents > 1_000││    4촌 BIN shop  직접                             │
 │   CLI shop add                 ││     ▸ 3 [AuditEvent 채널 ⇢] audit_loop shop-api   ││    4촌 CLI shop price  간접 · GET /v1/items/{id}  │
-│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││    4촌 BIN shop-api  간접 ·                       │
+│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││    4촌 BIN shop-api  간접 · 별도 태스크           │
 │   CLI shop price               ││       3 event shop-core 공통 유틸 위에도 나옴     ││   호출 경로가 없는 커맨드 3개                     │
 │   Shows the price with tax · … ││   ▾ 2 [dyn 구현체] FileStore::put shop-core       ││                                                   │
 │ 실행 파일  2                   ││       3 event shop-core 공통 유틸 위에도 나옴     ││ POST /v1/items 에서 오는 경로                     │
@@ -178,7 +178,7 @@
 │   CLI shop list                ││▶      3 event shop-core [item.name.trim().is_empty││    3촌 CHAN 감사 로그 루프  직접                  │
 │   Lists every item · 함수 8개 …││   ▾ 2 notify_big_item shop-api [item.cents > 1_000││    4촌 BIN shop  직접                             │
 │   CLI shop add                 ││     ▸ 3 [AuditEvent 채널 ⇢] audit_loop shop-api   ││    4촌 CLI shop price  간접 · GET /v1/items/{id}  │
-│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││    4촌 BIN shop-api  간접 ·                       │
+│   Adds an item · 함수 12개 · … ││   ▾ 2 [dyn 구현체] MemStore::put shop-core        ││    4촌 BIN shop-api  간접 · 별도 태스크           │
 │   CLI shop price               ││       3 event shop-core 공통 유틸 위에도 나옴     ││   호출 경로가 없는 커맨드 3개                     │
 │   Shows the price with tax · … ││   ▾ 2 [dyn 구현체] FileStore::put shop-core       ││                                                   │
 │ 실행 파일  2                   ││       3 event shop-core 공통 유틸 위에도 나옴     ││ POST /v1/items 에서 오는 경로                     │

@@ -3780,7 +3780,7 @@
               className(_el$100, "arr" + (ind ? " ind" : ""));
               insert(_el$100, (() => {
                 var _c$12 = memo(() => !!(ind && s.e));
-                return () => _c$12() ? s.e.via : "→";
+                return () => _c$12() ? s.e.via || "⇢" : "→";
               })());
               return _el$100;
             })() : null, (() => {
@@ -4009,7 +4009,7 @@
                 return [i ? (() => {
                   var _el$186 = _tmpl$33();
                   className(_el$186, "arr" + (ind ? " ind" : ""));
-                  insert(_el$186, () => ind ? e.via : "→");
+                  insert(_el$186, () => ind ? e.via || "⇢" : "→");
                   return _el$186;
                 })() : null, (() => {
                   var _el$185 = _tmpl$272();

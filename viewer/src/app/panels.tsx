@@ -115,7 +115,7 @@ export function Inspector(): JSX.Element {
       <section><span class="label">{c0.verb + ' ' + c0.label} 에서 오는 경로</span>
         {p ? <div class="trail">{p.map((s, i) => {
           const ind = !!(s.e && ENG.INDIRECT.has(s.e.k));
-          return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind && s.e ? s.e.via : '→'}</span> : null}<button data-go={s.id} onClick={() => { reveal(cur(), s.id, true); focusIfGraph(); }}>{F[s.id].name}</button></>;
+          return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind && s.e ? s.e.via || '⇢' : '→'}</span> : null}<button data-go={s.id} onClick={() => { reveal(cur(), s.id, true); focusIfGraph(); }}>{F[s.id].name}</button></>;
         })}</div> : <p class="empty">현재 커맨드에서는 이 함수에 닿지 않습니다.</p>}
       </section>
       <section><span class="label">호출하는 곳 {callers.length}</span><div class="links">{callers.length ? callers.map(c => link(c.id, c.e)) : <span class="empty">{f.lt ? '없음. 라이브러리 코드가 부릅니다.' : '없음. 외부 커맨드의 핸들러입니다.'}</span>}</div>
@@ -215,7 +215,7 @@ export function ImpactView(): JSX.Element {
             <span class="chon">{x.d}<small>촌</small></span><div class="why"><span class={'kchip k-' + x.kind}>{KIND_LABEL[x.kind]}</span>
               <div class="ipath">{x.ids.map((id, i) => {
                 const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
-                return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind ? e.via : '→'}</span> : null}<button data-ireveal={x.c.id + '|' + id} class={i === x.ids.length - 1 ? 'hitfn' : undefined} onClick={() => revealImpact(x.c.id, id)}>{F[id].name}</button></>;
+                return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind ? e.via || '⇢' : '→'}</span> : null}<button data-ireveal={x.c.id + '|' + id} class={i === x.ids.length - 1 ? 'hitfn' : undefined} onClick={() => revealImpact(x.c.id, id)}>{F[id].name}</button></>;
               })}</div><span class="ifoot">{why}</span></div></div>;
         }}</For>
       </section>
