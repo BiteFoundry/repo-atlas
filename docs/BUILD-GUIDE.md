@@ -38,6 +38,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - `f(x)?`는 `From::from`으로 오류를 바꾸지만 SCIP에는 그 호출의 참조가 없음(`crates/atlas-extract/src/convert.rs`). 다음이 모두 맞으면 `?`가 있는 함수에서 workspace의 `impl From<E0> for E`가 정의한 `from`으로 call 엣지를 잇고 `conf: "inferred"` 표시: `?` 바로 앞이 함수나 메서드 호출(`.await` 포함)이고 그 함수가 workspace 함수이며 `-> Result<_, E0>`(표준 `Result`)로 선언됨, `?`가 든 함수가 `-> Result<_, E>`로 선언됨, `?`가 클로저나 `async` 블록 안이 아님, E0과 E와 구현의 두 타입이 이름이 아니라 인덱스의 같은 심볼(`use … as ResolveError` 별칭도 같은 심볼). 타입 인자가 있는 오류 타입, `Result` 별칭(`anyhow::Result<T>`), `Box<E>`, `.into()`는 세지 않음. `.into()`는 저장소 밖의 포괄 구현(`anyhow::Error`)이 많아 타입만으로 정하기 어려움
 - build.rs가 만든 코드(prost, tonic 생성 코드)는 `cargo check`로 OUT_DIR을 먼저 채워야 인덱스에 들어감
 - 한 패키지의 target(라이브러리, 실행 파일)끼리는 rust-analyzer가 같은 경로의 항목에 같은 심볼을 씀(uv의 `crates/uv/src/lib.rs`의 `main`과 `src/bin/uv.rs`의 `main`). 심볼 하나에 정의가 여러 target에 있으면 참조가 있는 파일의 target(그 target의 루트 파일이거나 루트 파일의 모듈 폴더 안: `src/lib.rs`는 `src/`, `src/bin/uv.rs`는 `src/bin/uv/`)으로 고름. 라이브러리 코드는 라이브러리의 정의만, 실행 파일 코드는 자기 정의와 라이브러리의 정의만 닿음. 둘 다 있으면 경로가 라이브러리 이름으로 시작할 때(`uv::main(…)`, `use uv::main as uv_main;` 뒤의 `uv_main(…)`)와 자기 정의가 부르는 함수 자신일 때 라이브러리 쪽. 그 밖에는 전처럼 같은 파일, 같은 폴더에 가까운 정의
+- 라이브러리가 부르는 구현: 저장소 밖 trait의 구현 메서드(`impl Display for Key`의 `fmt`, `impl From<E> for Error`의 `from`)에 `libTrait`으로 trait 경로를 적음(DATA-SCHEMA 3장). 엣지는 더하지 않음. 그런 함수는 표준 라이브러리나 serde 같은 바깥 코드가 부르므로, 어느 커맨드에서도 닿지 않아도 쓰이지 않는 함수가 아님. validate, 화면, 터미널 앱은 닿지 않는 함수를 이것과 나머지로 나눠 보임
 - 조건 라벨: 호출이 if, match arm, `if let` 안에 있으면 syn으로 조건식 원문을 잘라 `cond`에 넣음(`[item.cents > 1_000_000]`). 4단계에서 사람 말로 바꿈
 - `repo-atlas build`가 1~3단계를 맡음(`crates/atlas-extract`). 구문 분석은 tree-sitter 대신 syn을 씀: 대상 저장소가 빌드되는 상태가 전제라 오류 허용 파서가 필요 없고, C 빌드가 없음
 
@@ -250,6 +251,7 @@ JSON 객체 하나. 최상위 키는 `actions`, `variables`, `invariants`만 쓰
 - 미해결 호출 비율과 inferred 엣지 비율을 보고서에 명시
   - 호출식: syn이 찾은 함수 호출과 메서드 호출(`f(…)`, `x.m(…)`) 중 그래프 함수 안에 있는 것. 매크로 인자 안은 syn이 풀지 않아 세지 않음. SCIP가 함수가 아닌 것으로 푸는 것(`Some(x)`, 튜플 구조체 만들기)은 호출이 아니라 뺌. 보고서 `callSites`에 나눠 셈: `workspace`(색인에 정의가 있는 workspace 함수), `external`(다른 crate와 std), `local`(변수나 인자에 담은 클로저와 함수 값), `noSymbol`, `noDefinition`
   - 미해결 호출(`unresolvedCalls`) = `noSymbol` + `noDefinition`. `noSymbol`은 이름 자리에 SCIP 심볼도 지역 변수도 없는 호출로, 거의 이번 빌드에서 꺼진 `cfg` 아래 코드(rust-analyzer가 분석하지 않음). `noDefinition`은 workspace 패키지의 심볼인데 색인 어디에도 정의가 없는 것으로, derive나 다른 매크로가 쓴 impl(`#[derive(Clone)]`의 `clone`), `include!`로 넣은 생성 코드
+  - 라이브러리가 부르는 구현: 보고서 `libTraitFunctions`는 `libTrait`이 붙은 함수 수. `unreached`는 base 스냅샷에서 어느 커맨드에서도 닿지 않는 함수를 나눈 것으로 `{total, library, underLibrary, nowhere, libraryTraits}`. `library`는 라이브러리가 부르는 구현, `underLibrary`는 그 구현에서만 닿는 함수, `nowhere`는 나머지(validate `fn_unreachable`이 세는 것), `libraryTraits`는 `library`를 trait 경로마다 센 것(많은 순)
   - `unresolvedCallRatio` = `unresolvedCalls` / `callSites.total`, `inferredEdgeRatio` = inferred 엣지 / 전체 엣지. 둘 다 소수 넷째 자리. 자리마다 `파일:줄 이름 (no symbol|no definition)`은 `unresolvedCallSites`
 - 질문 세트 top-5 적중률 80% 이상
 - 네트워크 차단 상태에서 콘솔 에러 0, 외부 요청 0

@@ -32,6 +32,10 @@ pub struct Issue {
 pub struct Report {
     pub errors: Vec<Issue>,
     pub warnings: Vec<Issue>,
+    /// Facts worth a line that need no fixing (`fn_library_called`). Left out of the JSON when
+    /// empty, so data without them reports as before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub infos: Vec<Issue>,
     /// Record counts in the base snapshot; empty when the base commit is missing.
     pub stats: Map<String, Value>,
 }
@@ -142,6 +146,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("hash", STR, Checked),
             ("hub", Ty::Obj("hub"), Optional),
             ("note", STR, Optional),
+            ("libTrait", STR, Optional),
         ],
         "hub" => &[("callers", U64, Required)],
         "edge" => &[
@@ -292,6 +297,7 @@ fn items<'a>(v: &'a Value, k: &str) -> &'a [Value] {
 struct Checker {
     errors: Vec<Issue>,
     warnings: Vec<Issue>,
+    infos: Vec<Issue>,
 }
 
 impl Checker {
@@ -305,6 +311,14 @@ impl Checker {
     }
     fn warn(&mut self, code: &'static str, location: &str, id: Value, message: String) {
         self.warnings.push(Issue {
+            code,
+            location: location.into(),
+            id,
+            message,
+        });
+    }
+    fn info(&mut self, code: &'static str, location: &str, id: Value, message: String) {
+        self.infos.push(Issue {
             code,
             location: location.into(),
             id,
@@ -878,6 +892,7 @@ pub fn validate(d: &Value) -> Report {
     let mut ck = Checker {
         errors: Vec::new(),
         warnings: Vec::new(),
+        infos: Vec::new(),
     };
 
     let schema = get(d, "schema");
@@ -934,6 +949,7 @@ pub fn validate(d: &Value) -> Report {
         return Report {
             errors: ck.errors,
             warnings: ck.warnings,
+            infos: ck.infos,
             stats: Map::new(),
         };
     };
@@ -1333,12 +1349,45 @@ pub fn validate(d: &Value) -> Report {
         seen[u] = true;
         q.extend_from_slice(&next[start[u] as usize..start[u + 1] as usize]);
     }
-    let orphan: Vec<Option<&Value>> = items(base, "functions")
+    // a method of a trait from outside the workspace (`libTrait`) is called by library code: no
+    // command needs to reach it, nor what it alone reaches (DATA-SCHEMA 3장)
+    fn lib_trait(f: &Value) -> Option<&str> {
+        get(f, "libTrait")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    }
+    let lib_roots: Vec<u32> = items(base, "functions")
         .iter()
         .zip(&fn_nodes)
-        .filter(|&(_, &u)| !seen[u as usize])
-        .map(|(f, _)| get(f, "id"))
+        .filter(|&(f, &u)| !seen[u as usize] && lib_trait(f).is_some())
+        .map(|(_, &u)| u)
         .collect();
+    let mut by_lib = vec![false; nodes.len()];
+    let mut q = lib_roots;
+    while let Some(u) = q.pop() {
+        let u = u as usize;
+        if seen[u] || by_lib[u] {
+            continue;
+        }
+        by_lib[u] = true;
+        q.extend_from_slice(&next[start[u] as usize..start[u + 1] as usize]);
+    }
+    let mut orphan: Vec<Option<&Value>> = Vec::new();
+    let (mut library, mut under) = (0usize, 0usize);
+    let mut traits: IndexMap<&str, usize> = IndexMap::new();
+    for (f, &u) in items(base, "functions").iter().zip(&fn_nodes) {
+        if seen[u as usize] {
+            continue;
+        }
+        match (lib_trait(f), by_lib[u as usize]) {
+            (Some(t), _) => {
+                library += 1;
+                *traits.entry(t).or_default() += 1;
+            }
+            (None, true) => under += 1,
+            (None, false) => orphan.push(get(f, "id")),
+        }
+    }
     if !orphan.is_empty() {
         let shown: Vec<String> = orphan.iter().take(8).map(|v| join_item(*v)).collect();
         ck.warn(
@@ -1346,10 +1395,35 @@ pub fn validate(d: &Value) -> Report {
             "base",
             Value::Null,
             format!(
-                "어느 커맨드에서도 닿지 않는 함수 {}개 ({}{})",
+                "어느 커맨드에서도 닿지 않는 함수 {}개 ({}{}){}",
                 orphan.len(),
                 shown.join(", "),
-                if orphan.len() > 8 { ", …" } else { "" }
+                if orphan.len() > 8 { ", …" } else { "" },
+                if library > 0 {
+                    ". 라이브러리가 부르는 구현과 그 아래 함수는 따로 셈 (fn_library_called)"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
+    if library > 0 {
+        // most implementations first; a tie keeps the order the traits first appear in
+        let mut top: Vec<(&str, usize)> = traits.into_iter().collect();
+        top.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let shown: Vec<String> = top
+            .iter()
+            .take(5)
+            .map(|(t, n)| format!("{} {n}", t.rsplit("::").next().unwrap_or(t)))
+            .collect();
+        ck.info(
+            "fn_library_called",
+            "base",
+            Value::Null,
+            format!(
+                "어느 커맨드에서도 닿지 않는 라이브러리가 부르는 구현 {library}개, 그 구현에서만 닿는 함수 {under}개 ({}{})",
+                shown.join(", "),
+                if top.len() > 5 { ", …" } else { "" }
             ),
         );
     }
@@ -1365,6 +1439,7 @@ pub fn validate(d: &Value) -> Report {
     Report {
         errors: ck.errors,
         warnings: ck.warnings,
+        infos: ck.infos,
         stats,
     }
 }

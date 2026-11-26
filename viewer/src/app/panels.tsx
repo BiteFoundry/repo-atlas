@@ -102,13 +102,13 @@ export function Inspector(): JSX.Element {
     const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP, true);
     const link = (x: string, e: EdgeV | null) => <button data-inspect={x} onClick={() => inspectLink(x)}><EkTag e={e} /><span>{F[x].name}</span></button>;
     return <>
-      <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div><p>{f.sum}</p>{docRest(f) ? <p class="explain">{docRest(f)}</p> : null}{f.note ? <p class="note">{f.note}</p> : null}</section>
+      <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div>{f.lt ? <p class="libt">라이브러리가 부르는 구현: <span class="mono">{f.lt}</span></p> : null}<p>{f.sum}</p>{docRest(f) ? <p class="explain">{docRest(f)}</p> : null}{f.note ? <p class="note">{f.note}</p> : null}</section>
       <DiffSection f={f} />
       <ChartSection id={id} />
       <section><span class="label">커맨드와의 촌수</span>
         {kin.length ? <div class="kin"><For each={kin.slice(0, kinShown())}>{k => <button data-reveal={k.c.id} onClick={() => { reveal(k.c.id, id, true); focusIfGraph(); }}><span class="c"><span class={'verb ' + k.c.verb}>{k.c.verb}</span><span>{k.c.label}</span></span>
           <span class="chon">{k.d}<small>촌</small></span>
-          {k.ind ? <span class="dir i">간접 · {k.via.join(', ')}</span> : <span class="dir d">직접</span>}</button>}</For></div> : <p class="empty">어느 외부 커맨드에서도 호출 경로가 없습니다.</p>}
+          {k.ind ? <span class="dir i">간접 · {k.via.join(', ')}</span> : <span class="dir d">직접</span>}</button>}</For></div> : <NoKin id={id} />}
         <p class="explain">촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.</p>
         {un.length ? <details class="unreach"><summary>호출 경로가 없는 커맨드 {un.length}개</summary><p>{un.map(c => c.verb + ' ' + c.label).join(', ')}</p></details> : null}
       </section>
@@ -118,11 +118,30 @@ export function Inspector(): JSX.Element {
           return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind && s.e ? s.e.via : '→'}</span> : null}<button data-go={s.id} onClick={() => { reveal(cur(), s.id, true); focusIfGraph(); }}>{F[s.id].name}</button></>;
         })}</div> : <p class="empty">현재 커맨드에서는 이 함수에 닿지 않습니다.</p>}
       </section>
-      <section><span class="label">호출하는 곳 {callers.length}</span><div class="links">{callers.length ? callers.map(c => link(c.id, c.e)) : <span class="empty">없음. 외부 커맨드의 핸들러입니다.</span>}</div>
+      <section><span class="label">호출하는 곳 {callers.length}</span><div class="links">{callers.length ? callers.map(c => link(c.id, c.e)) : <span class="empty">{f.lt ? '없음. 라이브러리 코드가 부릅니다.' : '없음. 외부 커맨드의 핸들러입니다.'}</span>}</div>
         <span class="label">호출하는 대상 {callees.length}</span><div class="links">{callees.length ? callees.map(e => link(e.to, e)) : <span class="empty">없음</span>}</div></section>
       <section><span class="label">코드</span><CodeBlock f={f} /></section>
     </>;
   })()}</>;
+}
+
+/** Library implementations the detail panel names for a function under them. */
+const LIB_SHOWN = 3;
+/** What the detail panel says when no command reaches the function: whether library code calls
+ * it (a method of a trait from outside the workspace, libTrait) or reaches it through one. */
+function NoKin(p: { id: string }): JSX.Element {
+  const S = snap(), r = ENG.reached(S, p.id), none = '어느 외부 커맨드에서도 호출 경로가 없습니다.';
+  if (r === 'library') return <p class="empty libn">{none} 저장소 밖 trait의 구현이라 라이브러리 코드가 부릅니다.</p>;
+  if (r !== 'underLibrary') return <p class="empty">{none}</p>;
+  const lc = ENG.libraryCallers(S, p.id, LIB_SHOWN);
+  return <p class="empty libn">{none} 라이브러리가 부르는 구현에서 닿습니다: {lc.ids.map((x, i) => <>{i ? ', ' : ''}<button class="linkish" data-inspect={x} onClick={() => inspectLink(x)}>{S.F[x].name}</button></>)}{lc.total > lc.ids.length ? ' 외 ' + (lc.total - lc.ids.length) + '개' : ''}</p>;
+}
+
+/** Where a search hit stands when no command reaches it. */
+function unreachedNote(id: string): string {
+  const S = snap(), r = ENG.reached(S, id);
+  if (r === 'library') { const t = S.F[id].lt; return '라이브러리가 부르는 구현 · ' + t.slice(t.lastIndexOf('::') + 2); }
+  return r === 'underLibrary' ? '라이브러리가 부르는 구현에서 닿음' : '외부 커맨드와 연결 없음';
 }
 
 /** The doc comment's first paragraph after the sentence the summary already shows. */
@@ -136,7 +155,7 @@ export function Results(): JSX.Element {
     return <>
       <header><span>"{r.q}" 결과 {r.rows.length}개</span><button id="rclose" onClick={() => setResultsOpen(false)}>닫기</button></header>
       {r.rows.length ? r.rows.map(({ f, s, n }) => <button class="res" data-hit={f.id} onClick={() => revealFromSearch(f.id)}><span class="n">{f.name}</span><span class="bar" title="관련도"><i style={'width:' + Math.round(s / top * 100) + '%'}></i></span><span class="s">{f.sum || f.doc}</span>
-        <span class="w">{n ? '가장 가까운 커맨드 ' + n.c.verb + ' ' + n.c.label + ' · ' + n.d + '촌' + (n.ind ? ' · 간접' : '') : '외부 커맨드와 연결 없음'}</span></button>)
+        <span class="w">{n ? '가장 가까운 커맨드 ' + n.c.verb + ' ' + n.c.label + ' · ' + n.d + '촌' + (n.ind ? ' · 간접' : '') : unreachedNote(f.id)}</span></button>)
         : <p class="empty">맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.</p>}
       <p class="explain" style="padding:8px 6px 2px">함수 이름, 모듈과 파일 경로(snake_case와 CamelCase 경계로 나눔), 요약, 문서 주석, 키워드를 BM25로 점수 매깁니다. 한국어는 조사를 하나 떼고 두 글자씩 끊어 맞춥니다. 어느 커맨드에서도 닿지 않는 함수는 낮추고, 상위 후보끼리 호출로 가까우면 올립니다.</p>
     </>;

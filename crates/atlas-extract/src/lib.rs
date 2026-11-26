@@ -86,6 +86,24 @@ pub struct BuildReport {
     pub adapters: adapters::AdapterReport,
     /// commands in atlas.toml whose root function does not exist
     pub config_missing_roots: Vec<String>,
+    /// functions marked `libTrait`: methods of a trait from outside the workspace
+    pub lib_trait_functions: usize,
+    /// functions no command reaches, split by whether library code calls them (BUILD-GUIDE 6장)
+    pub unreached: Unreached,
+}
+
+/// Functions no command reaches (`atlas_engine::Unreached`): `library` implement a trait from
+/// outside the workspace (`libTrait`), `underLibrary` only such functions reach, `nowhere` the
+/// rest, which `repo-atlas validate` reports as `fn_unreachable`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unreached {
+    pub total: usize,
+    pub library: usize,
+    pub under_library: usize,
+    pub nowhere: usize,
+    /// the `library` functions by trait, most first
+    pub library_traits: IndexMap<String, usize>,
 }
 
 /// Call expressions (`f(…)`, `x.m(…)`, outside macro arguments) in the graph's functions. A
@@ -558,6 +576,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             code: d.item.code.clone(),
             hub,
             note: None,
+            lib_trait: ctx.lib_trait(i, &members),
         });
     }
 
@@ -694,6 +713,25 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         policy: Some(cfg.policy().unwrap_or_else(default_policy)),
         ui: cfg.ui(),
         statechart: None,
+    };
+    report.lib_trait_functions = atlas
+        .base
+        .functions
+        .iter()
+        .filter(|f| f.lib_trait.is_some())
+        .count();
+    let history = atlas_model::History::new(&atlas);
+    let u = atlas_engine::View::new(history.snapshot(0)).unreached();
+    report.unreached = Unreached {
+        total: u.library.len() + u.under_library.len() + u.nowhere.len(),
+        library: u.library.len(),
+        under_library: u.under_library.len(),
+        nowhere: u.nowhere.len(),
+        library_traits: u
+            .traits
+            .iter()
+            .map(|(t, n)| ((*t).to_string(), *n))
+            .collect(),
     };
     (atlas, report)
 }
@@ -988,6 +1026,31 @@ impl<'a> Ctx<'a> {
 
     pub fn symbol_at(&self, doc: usize, at: Pos) -> Option<&'a str> {
         self.refs_at[doc].get(&at).copied()
+    }
+
+    /// For a method in `impl Trait for Type` whose trait is defined outside the workspace: the
+    /// trait's path from its SCIP symbol (`core::fmt::Display`, `serde_core::de::Visitor`). The
+    /// impl block is the innermost one syn finds around the method's name, and the trait is the
+    /// symbol where its name is written there. None for a method of a workspace trait, an inherent
+    /// method, and an impl syn does not see (one a `macro_rules!` or a derive writes).
+    pub fn lib_trait(&self, i: usize, members: &HashSet<&str>) -> Option<String> {
+        let d = &self.defs[i];
+        let (_, Some(written)) = d.sym.impl_of()? else {
+            return None;
+        };
+        let im = self.syntax[d.doc]
+            .as_ref()?
+            .impls
+            .iter()
+            .filter(|im| im.range.contains(d.at))
+            .max_by_key(|im| im.range.start)?;
+        let (name, at) = im.trait_.as_ref()?;
+        let tr = Symbol::parse(self.symbol_at(d.doc, *at)?)?;
+        // the impl the index names the method under, not one around it
+        if members.contains(tr.package.as_str()) || trait_name(written) != name {
+            return None;
+        }
+        Some(tr.path())
     }
 
     pub fn def_at(&self, doc: usize, at: Pos) -> Option<usize> {

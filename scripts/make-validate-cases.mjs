@@ -25,7 +25,7 @@ const mini = () => ({
 });
 
 const C = [];
-const add = (name, mutate, errors = [], warnings = []) => { const data = mini(); mutate(data); C.push({ name, expect: { errors, warnings }, data }); };
+const add = (name, mutate, errors = [], warnings = [], infos = []) => { const data = mini(); mutate(data); C.push({ name, expect: infos.length ? { errors, warnings, infos } : { errors, warnings }, data }); };
 const delta = d => d.commits[0].delta;
 const F = d => d.base.functions;
 
@@ -87,6 +87,15 @@ add('cmd_reg_missing', d => { delete d.base.commands[0].reg; }, [], ['cmd_reg_mi
 add('commit_title_missing', d => { delete d.commits[0].title; }, [], ['commit_title_missing']);
 add('test_entry_empty', d => { d.tests[0].entry = []; }, [], ['test_entry_empty']);
 add('fn_unreachable', d => { F(d).push(fn('o', 'orphan', 'b', 'fn orphan() {}')); }, [], ['fn_unreachable']);
+// a method of a trait from outside the workspace (libTrait) and what only it reaches: library code calls them
+add('fn_library_called', d => {
+  F(d).push(Object.assign(fn('d', 'Item::fmt', 'b', 'fn fmt(&self) { show(); }'), { libTrait: 'core::fmt::Display' }), fn('s', 'show', 'b', 'fn show() {}'));
+  d.base.edges.push({ from: 'd', to: 's', kind: 'call' });
+}, [], [], ['fn_library_called']);
+add('fn_unreachable beside fn_library_called', d => {
+  F(d).push(Object.assign(fn('d', 'Item::fmt', 'b', 'fn fmt(&self) {}'), { libTrait: 'core::fmt::Display' }), fn('o', 'orphan', 'b', 'fn orphan() {}'));
+}, [], ['fn_unreachable'], ['fn_library_called']);
+add('field_type_invalid (libTrait)', d => { F(d).push(Object.assign(fn('d', 'Item::fmt', 'b', 'fn fmt(&self) {}'), { libTrait: 7 })); }, ['field_type_invalid'], ['fn_unreachable']);
 // an edge added before its target exists stays in the list and is not reported as removable twice
 add('edge_to_unknown, then added', d => {
   delta(d).edges = { added: [{ from: 'w', to: 'late', kind: 'call' }] };

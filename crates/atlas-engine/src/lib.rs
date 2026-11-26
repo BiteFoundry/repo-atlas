@@ -27,4 +27,4 @@ pub use graph::{Graph, Ids, Nearest, Node, Reach, Step, Toward};
 pub use scene::{Item, LIMIT, Region, Scene, SceneEdge, SceneNode};
 pub use search::{SearchHit, SearchIndex, search, tokens};
 pub use statechart::{ChartReport, OffPath, chart_report};
-pub use view::{Kin, View};
+pub use view::{Kin, Reached, Unreached, View};

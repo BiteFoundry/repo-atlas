@@ -46,6 +46,7 @@
 | `hash` | 필수 | `code`의 본문 해시 (5장) |
 | `hub` | 선택 | 공통 유틸이면 `{callers: 호출 지점 수}` |
 | `note` | 선택 | 함수 상세에 보일 메모 |
+| `libTrait` | 선택 | 저장소 밖에 정의된 trait의 구현 메서드이면 그 trait의 경로(`core::fmt::Display`). 라이브러리 코드가 부르는 함수라 그래프 엣지가 닿지 않아도 됨 |
 
 - 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
 - `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임. 그래도 한 파일 안에서 겹치면(두 함수 안에 따로 둔 `struct Visitor`의 같은 trait 구현 등) 둘째부터 적힌 차례대로 `#2`, `#3`을 붙임
@@ -53,6 +54,9 @@
 - 예시 데이터의 `symbol`은 SCIP 형식을 흉내 낸 값이다. 실제 rust-analyzer 출력과 다를 수 있음
 - `repo-atlas build`의 `summary`와 `doc`은 함수의 문서 주석에서 만든다. rust-analyzer가 주는 것(`///`, `/** */`, `#[doc = …]`)을 쓰고, 그것이 없으면 함수 본문 첫머리의 `//!`를 읽음(rust-analyzer의 SCIP에는 빠져 있음). `summary`는 첫 문장, `doc`은 첫 문단. 파일 맨 위의 `//!`(모듈 문서)는 넣지 않음. 그 파일의 모든 함수에 같은 글이 반복되기 때문
 - `doc`이 없는 데이터는 전과 똑같이 읽히고 검사됨
+- `repo-atlas build`의 `libTrait`: 함수 심볼이 `impl#[타입][Trait]메서드().` 꼴이고, syn이 본 그 함수의 `impl Trait for 타입` 블록에서 trait 이름 자리의 SCIP 심볼이 workspace 밖 패키지의 것일 때 넣음. 값은 그 심볼의 정의 경로라서 쓴 이름이 아니라 정의된 곳을 가리킴(`fmt::Display`, `std::fmt::Display`는 모두 `core::fmt::Display`, `serde::Serialize`는 `serde_core::ser::Serialize`, `FromStr`은 `core::str::traits::FromStr`). 커맨드에서 닿는 함수에도 넣음
+- `libTrait`이 닿지 않는 것: derive가 만든 구현(`#[derive(Debug)]`의 `fmt`)은 SCIP에 정의가 없어 그래프 함수가 아님. `macro_rules!`로 만든 구현은 syn이 impl 블록을 보지 못해 표시하지 않음(uv와 qdrant에서 0건). 저장소 안 trait의 구현은 그래프의 dyn 엣지로 닿으므로 표시하지 않음
+- `libTrait`이 없는 데이터는 전과 똑같이 읽히고 검사되며 화면도 같음
 
 ## 4. 엣지, 커맨드
 
@@ -145,20 +149,26 @@
 - `fn_symbol_missing`, `fn_summary_missing`, `cmd_reg_missing`, `commit_title_missing`, `test_entry_empty`, `fn_unreachable`
 - `sc_init_missing`, `sc_action_unmapped` (11장)
 
+알림 (경고로 세지 않음)
+
+- `fn_library_called`: 어느 커맨드에서도 닿지 않는 함수 중 라이브러리가 부르는 구현(`libTrait`이 있는 함수)의 수, 그 구현에서만 닿는 함수의 수, 많은 trait 다섯. 그런 함수가 없으면 나오지 않음
+
+어느 커맨드에서도 닿지 않는 함수는 셋으로 나눔. 라이브러리가 부르는 구현, 그 구현에서 엣지를 따라 닿는 함수(라이브러리가 부르는 구현에서 닿음), 나머지. `fn_unreachable`은 나머지만 세고, 앞의 둘은 `fn_library_called`가 셈. 앞의 둘이 하나도 없으면 `fn_unreachable`의 문장은 전과 같음. 촌수, 검색 순위, 영향 범위 같은 계산은 이 나눔을 쓰지 않음
+
 `policy.fullRunPaths` 정규식은 JS와 Rust가 똑같이 해석하는 범위만 허용: 문자 클래스, 수량자, 앵커, 그룹과 `|`, 이스케이프. 전방탐색, 후방탐색, 역참조, 인라인 플래그는 `policy_regex_invalid`.
 
 `line`은 0 이상 4294967295 이하 정수, `files`의 `add`와 `del`은 0 이상 정수. 벗어나면 `fn_line_not_int`, `commit_files_invalid`.
 
 검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힘. `cargo test`가 사례 데이터의 필드를 하나씩 다른 형식의 값으로 바꾸거나 지운 1,089가지 경우로 이 성질을 확인함. `statechart`가 있는 사례 데이터로도 같은 방법의 1,639가지 경우를 확인함.
 
-`--format json`의 각 항목은 `{code, where, id, message}`. `where`는 `root`, `base`, `commit <sha>`, `tests`, `couplings`, `policy`, `ui`, `statechart` 중 하나이고, `message`는 사람용 문장이라 바뀔 수 있음.
+`--format json`은 `{ok, errors, warnings, infos}`이고 `infos`는 알림이 있을 때만 있음. 각 항목은 `{code, where, id, message}`. `where`는 `root`, `base`, `commit <sha>`, `tests`, `couplings`, `policy`, `ui`, `statechart` 중 하나이고, `message`는 사람용 문장이라 바뀔 수 있음.
 
 ## 9. 크기
 
 - 예시 데이터: 함수 58개, 커밋 5개. 원본 62KB, 패킹해 넣은 크기 16KB
 - 1.2M줄 규모 추정은 BUILD-GUIDE 3장. 소스 코드가 대부분을 차지함
 - `pack`은 이 JSON을 그대로 넣지 않고 묶은 형식(`atlas_model::packed`)으로 넣음. 이 문서의 JSON 형식(repo-atlas/1)과 `validate`, `diff`는 그대로
-  - 머리글의 판 번호: 2(함수 열에 `doc`을 더함). 페이지는 자기 엔진을 함께 담으므로 다른 판을 읽을 일이 없음
+  - 머리글의 판 번호: 3(2에서 함수 열에 `doc`을, 3에서 `libTrait`을 더함). 페이지는 자기 엔진을 함께 담으므로 다른 판을 읽을 일이 없음
   - 구조: 문자열 표 하나와, base와 커밋마다의 함수, 엣지, 커맨드 목록을 문자열 번호의 열 배열로. 나머지(저장소, crate, 커밋 머리, 테스트, 결합, 정책, ui)는 JSON. gzip 후 base64
   - 코드 본문: 함수 256개씩 묶어 묶음마다 gzip 후 base64. 화면은 그 묶음의 함수를 처음 보여 줄 때 풂
   - 합성 데이터 함수 5.6만 개: 원본 88,870KB, 넣은 크기 7,596KB

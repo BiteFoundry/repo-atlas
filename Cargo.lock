@@ -123,6 +123,7 @@ dependencies = [
 name = "atlas-extract"
 version = "0.1.0"
 dependencies = [
+ "atlas-engine",
  "atlas-model",
  "indexmap",
  "pretty_assertions",

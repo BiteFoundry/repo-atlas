@@ -11,6 +11,8 @@ export const INDIRECT = new Set(['chan', 'spawn', 'net']);
 export interface Fn {
   id: string; symbol?: string; cr: string; name: string; file: string; line: number; sum: string; kw: string[];
   code: string; hash: string; hub: string; note: string; d?: string; prevCode?: string; doc: string;
+  /** the trait from outside the workspace this method implements (libTrait), or '' */
+  lt: string;
 }
 export interface EdgeV { to: string; k: S.EdgeKind; cond: string; via: string; conf: string; d?: string }
 export interface Cmd { id: string; g: string; verb: string; label: string; root: string; desc: string; reg: string; d?: string }
@@ -48,7 +50,7 @@ export interface Atlas {
 }
 
 // rows as crates/atlas-wasm gives them
-type FRow = [string, string | null, string, string, string, number, string | null, string[] | null, string | null, string, number | null, string | null, Mark, string | null, string | null];
+type FRow = [string, string | null, string, string, string, number, string | null, string[] | null, string | null, string, number | null, string | null, Mark, string | null, string | null, string | null];
 type ERow = [string, S.EdgeKind, string | null, string | null, string | null, Mark];
 type CRow = [string, string, string, string, string, string | null, string | null, Mark];
 type Mark = 'add' | 'mod' | 'del' | '' | null;
@@ -65,7 +67,7 @@ const toC = (r: CRow): Cmd => {
 };
 /** A function record. Without its code in the row, `code` (and `prevCode`) are read on first use. */
 function toF(r: FRow, bodies: () => [string, string | null]): Fn {
-  const f = { id: r[0], symbol: r[1] ?? undefined, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || '', kw: r[7] || [], doc: r[14] || '' } as Fn;
+  const f = { id: r[0], symbol: r[1] ?? undefined, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || '', kw: r[7] || [], doc: r[14] || '', lt: r[15] || '' } as Fn;
   const mod = r[12] === 'mod';
   if (r[8] !== null) {
     f.code = r[8];
@@ -203,6 +205,28 @@ export function pathTo(snap: Snap, cmdId: string, id: string): { id: string; e: 
 export function kinship(snap: Snap, id: string): Kin[] {
   const { session, key } = viewOf(snap), rows: [number, number, number, string[]][] = JSON.parse(session.kinship(key, id));
   return rows.map(([at, d, ind, via]) => ({ c: snap.CMDS[at], d, ind, via }));
+}
+/** Whether a command reaches a function, and if not, whether library code calls it (libTrait):
+ * see atlas_engine::Reached. */
+export type Reached = 'command' | 'library' | 'underLibrary' | 'nowhere';
+const REACHED = new WeakMap<Snap, Map<string, Reached | null>>();
+/** For each of `ids`: its Reached (null for no function of the snapshot), asked of the engine for
+ * those not asked before. */
+export function reachedOf(snap: Snap, ids: string[]): (Reached | null)[] {
+  let m = REACHED.get(snap); if (!m) REACHED.set(snap, m = new Map());
+  const have = m, want = [...new Set(ids)].filter(id => !have.has(id));
+  if (want.length) {
+    const { session, key } = viewOf(snap), r: (Reached | null)[] = JSON.parse(session.reachedOf(key, JSON.stringify(want)));
+    want.forEach((id, i) => have.set(id, r[i]));
+  }
+  return ids.map(id => have.get(id) as Reached | null);
+}
+export const reached = (snap: Snap, id: string): Reached | null => reachedOf(snap, [id])[0];
+/** The functions library code calls (libTrait, no command reaching them) that reach `id`, nearest
+ * first, at most `limit`, and how many there are. */
+export function libraryCallers(snap: Snap, id: string, limit: number): { ids: string[]; total: number } {
+  const { session, key } = viewOf(snap);
+  return JSON.parse(session.libraryCallers(key, id, limit));
 }
 export function callersOf(snap: Snap, id: string): { id: string; e: EdgeV }[] {
   const { session, key } = viewOf(snap), rows: [string, number][] = JSON.parse(session.callers(key, id));

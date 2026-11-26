@@ -7,7 +7,7 @@
 use crate::app::{App, Focus, Middle, Mode, Scroll};
 use crate::draw::{Row, blank, clear, dim, label, overlay, pane, wrapped};
 use crate::text::width;
-use atlas_engine::chart_report;
+use atlas_engine::{Reached, chart_report};
 use atlas_model::schema::Statechart;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -179,12 +179,20 @@ impl<'a> App<'a> {
                 self.focus = Focus::Tree;
             }
             None => {
+                let by_library = have.iter().all(|f| {
+                    matches!(v.reached(f), Some(Reached::Library | Reached::UnderLibrary))
+                });
                 self.status = Some(format!(
-                    "{}어느 커맨드에서도 닿지 않는 함수입니다",
+                    "{}어느 커맨드에서도 닿지 않는 함수입니다{}",
                     if what.is_empty() {
                         String::new()
                     } else {
                         format!("{what}: ")
+                    },
+                    if by_library {
+                        ". 라이브러리 코드가 부름"
+                    } else {
+                        ""
                     }
                 ));
                 self.inspect(have[0]);
@@ -220,9 +228,16 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
         .as_ref()
         .and_then(|b| b.states.last())
         .map(String::as_str);
-    let off: Vec<&str> = (report.off_path.iter())
+    // the functions no command reaches: library code calls some (libTrait, or under one of them)
+    let by_library = |id: &str| {
+        matches!(
+            v.reached(id),
+            Some(Reached::Library | Reached::UnderLibrary)
+        )
+    };
+    let (lib, off): (Vec<&str>, Vec<&str>) = (report.off_path.iter())
         .flat_map(|o| o.functions.iter().map(String::as_str))
-        .collect();
+        .partition(|id| by_library(id));
     rows.push(wrapped(
         "Enter: 전이나 함수를 호출 트리에서 봅니다(구현 함수를 가장 많이 품은 커맨드). 전이를 고르면 트리에서 그 구현 함수에 [action] 표시가 붙습니다.",
         w,
@@ -298,6 +313,8 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
                     ];
                     if off.contains(&id) {
                         spans.push(Span::styled(" 경로 밖", warn_style()));
+                    } else if lib.contains(&id) {
+                        spans.push(Span::styled(" 라이브러리가 부름", dim()));
                     }
                     rows.push(Row::pick(vec![Line::from(spans)]));
                     picks.push(ChartPick::Function(id));
@@ -318,20 +335,32 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
             report.unmapped.join(", ")
         ));
     }
-    let reach: Vec<String> = (report.off_path.iter())
-        .filter(|o| !o.functions.is_empty())
-        .map(|o| {
-            let names: Vec<&str> = (o.functions.iter())
-                .map(|id| app.function(id).map_or(id.as_str(), |f| f.name.as_str()))
-                .collect();
-            format!("{} ({})", o.action, names.join(", "))
-        })
-        .collect();
+    let listed = |library: bool| -> Vec<String> {
+        (report.off_path.iter())
+            .filter_map(|o| {
+                let names: Vec<&str> = (o.functions.iter())
+                    .filter(|id| by_library(id) == library)
+                    .map(|id| app.function(id).map_or(id.as_str(), |f| f.name.as_str()))
+                    .collect();
+                (!names.is_empty()).then(|| format!("{} ({})", o.action, names.join(", ")))
+            })
+            .collect()
+    };
+    let reach = listed(false);
+    let by_lib = listed(true);
     if !reach.is_empty() {
         warns.push(format!(
             "어느 커맨드에서도 닿지 않는 함수가 있는 action {}: {}",
             reach.len(),
             reach.join(", ")
+        ));
+    }
+    let mut lib_lines = Vec::new();
+    if !by_lib.is_empty() {
+        lib_lines.push(format!(
+            "어느 커맨드에서도 닿지 않고 라이브러리 코드가 부르는 함수가 있는 action {}: {}",
+            by_lib.len(),
+            by_lib.join(", ")
         ));
     }
     let missing: Vec<&str> = (report.off_path.iter())
@@ -353,7 +382,7 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
         ));
     }
     let notes: Vec<_> = sc.actions.iter().filter(|a| a.note.is_some()).collect();
-    if !warns.is_empty() || !notes.is_empty() {
+    if !warns.is_empty() || !lib_lines.is_empty() || !notes.is_empty() {
         rows.push(blank());
         rows.push(Row::text(vec![label(format!(
             "action {}",
@@ -361,6 +390,9 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
         ))]));
         for s in warns {
             rows.push(wrapped(&s, w, warn_style()));
+        }
+        for s in lib_lines {
+            rows.push(wrapped(&s, w, dim()));
         }
         for a in notes {
             rows.push(wrapped(

@@ -19,6 +19,7 @@
     init: () => init,
     kinship: () => kinship,
     layout: () => layout,
+    libraryCallers: () => libraryCallers,
     lineDiff: () => lineDiff,
     load: () => load,
     nearestCmd: () => nearestCmd,
@@ -27,6 +28,8 @@
     pathTo: () => pathTo,
     prepareSearch: () => prepareSearch,
     reachAll: () => reachAll,
+    reached: () => reached,
+    reachedOf: () => reachedOf,
     reaching: () => reaching,
     repoScene: () => repoScene,
     scene: () => scene,
@@ -358,6 +361,47 @@
       return ret >>> 0;
     }
     /**
+     * @param {string} key
+     * @param {string} id
+     * @param {number} limit
+     * @returns {string}
+     */
+    libraryCallers(key, id, limit) {
+      let deferred5_0;
+      let deferred5_1;
+      try {
+        const val3 = +limit;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_libraryCallers(this.__wbg_ptr, ptr0, len0, ptr1, len1, val3);
+        var ptr4 = ret[0];
+        var len4 = ret[1];
+        if (ret[3]) {
+          ptr4 = 0;
+          len4 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred5_0 = ptr4;
+        deferred5_1 = len4;
+        return getStringFromWasm0(ptr4, len4);
+      } finally {
+        wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+      }
+    }
+    /**
      * @returns {string}
      */
     meta() {
@@ -510,6 +554,45 @@
           throw e;
         }
         const ret = wasm.session_reachAll(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        var ptr3 = ret[0];
+        var len3 = ret[1];
+        if (ret[3]) {
+          ptr3 = 0;
+          len3 = 0;
+          throw takeFromExternrefTable0(ret[2]);
+        }
+        deferred4_0 = ptr3;
+        deferred4_1 = len3;
+        return getStringFromWasm0(ptr3, len3);
+      } finally {
+        wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+      }
+    }
+    /**
+     * @param {string} key
+     * @param {string} ids
+     * @returns {string}
+     */
+    reachedOf(key, ids) {
+      let deferred4_0;
+      let deferred4_1;
+      try {
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(ids, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.session_reachedOf(this.__wbg_ptr, ptr0, len0, ptr1, len1);
         var ptr3 = ret[0];
         var len3 = ret[1];
         if (ret[3]) {
@@ -1104,7 +1187,7 @@
     return c;
   };
   function toF(r, bodies) {
-    const f = { id: r[0], symbol: r[1] ?? void 0, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || "", kw: r[7] || [], doc: r[14] || "" };
+    const f = { id: r[0], symbol: r[1] ?? void 0, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || "", kw: r[7] || [], doc: r[14] || "", lt: r[15] || "" };
     const mod = r[12] === "mod";
     if (r[8] !== null) {
       f.code = r[8];
@@ -1231,6 +1314,22 @@
   function kinship(snap, id) {
     const { session, key } = viewOf(snap), rows = JSON.parse(session.kinship(key, id));
     return rows.map(([at, d, ind, via]) => ({ c: snap.CMDS[at], d, ind, via }));
+  }
+  var REACHED = /* @__PURE__ */ new WeakMap();
+  function reachedOf(snap, ids) {
+    let m = REACHED.get(snap);
+    if (!m) REACHED.set(snap, m = /* @__PURE__ */ new Map());
+    const have = m, want = [...new Set(ids)].filter((id) => !have.has(id));
+    if (want.length) {
+      const { session, key } = viewOf(snap), r = JSON.parse(session.reachedOf(key, JSON.stringify(want)));
+      want.forEach((id, i) => have.set(id, r[i]));
+    }
+    return ids.map((id) => have.get(id));
+  }
+  var reached = (snap, id) => reachedOf(snap, [id])[0];
+  function libraryCallers(snap, id, limit) {
+    const { session, key } = viewOf(snap);
+    return JSON.parse(session.libraryCallers(key, id, limit));
   }
   function callersOf(snap, id) {
     const { session, key } = viewOf(snap), rows = JSON.parse(session.callers(key, id));

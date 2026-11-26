@@ -1,6 +1,6 @@
 //! Questions about one snapshot: shortest paths from each command, kinship, callers, search.
 
-use crate::graph::{Graph, Ids, Reach};
+use crate::graph::{Graph, Ids, Node, Reach};
 use crate::search::{SearchHit, SearchIndex};
 use atlas_model::Snapshot;
 use atlas_model::schema::{Command, Edge};
@@ -11,6 +11,44 @@ pub struct View<'a> {
     pub graph: Graph<'a>,
     shortest: Vec<OnceCell<Reach<'a>>>,
     index: RefCell<Option<SearchIndex<'a>>>,
+    reached: OnceCell<Vec<Reached>>,
+}
+
+/// Whether some command reaches a function, and if not, whether library code calls it
+/// (DATA-SCHEMA 3장 `libTrait`). Edges are not added for library calls: this only sorts the
+/// functions no command reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reached {
+    /// a command's handler reaches it (its kinship list is not empty)
+    Command,
+    /// no command reaches it, and it implements a trait from outside the workspace
+    Library,
+    /// no command reaches it, but a [`Reached::Library`] function does
+    UnderLibrary,
+    /// nothing above
+    Nowhere,
+}
+
+impl Reached {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::Library => "library",
+            Self::UnderLibrary => "underLibrary",
+            Self::Nowhere => "nowhere",
+        }
+    }
+}
+
+/// The functions no command reaches, in snapshot order, split by [`Reached`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Unreached<'a> {
+    pub library: Vec<&'a str>,
+    pub under_library: Vec<&'a str>,
+    pub nowhere: Vec<&'a str>,
+    /// `libTrait` of the `library` functions with how many implement it: most first, a tie in
+    /// the order the traits first come
+    pub traits: Vec<(&'a str, usize)>,
 }
 
 /// One command's distance to a function: steps (the handler is 1촌), indirect crossings, and the
@@ -41,6 +79,7 @@ impl<'a> View<'a> {
             graph,
             shortest,
             index: RefCell::new(None),
+            reached: OnceCell::new(),
         }
     }
 
@@ -54,6 +93,7 @@ impl<'a> View<'a> {
             graph,
             shortest,
             index: RefCell::new(None),
+            reached: OnceCell::new(),
         }
     }
 
@@ -172,6 +212,94 @@ impl<'a> View<'a> {
             }
         }
         seen
+    }
+
+    /// Each function node's [`Reached`], in snapshot order (computed once per view).
+    fn reached_all(&self) -> &[Reached] {
+        self.reached.get_or_init(|| {
+            let g = &self.graph;
+            let roots: Vec<Node> = self
+                .snapshot
+                .commands
+                .iter()
+                .filter_map(|c| g.node(&c.root))
+                .collect();
+            let by_command = g.reached_from(&roots);
+            let marked = |n: Node| {
+                self.snapshot
+                    .functions
+                    .get_index(n as usize)
+                    .is_some_and(|(_, f)| f.lib_trait.is_some())
+            };
+            let library: Vec<Node> = g
+                .functions()
+                .filter(|&n| !by_command[n as usize] && marked(n))
+                .collect();
+            let by_library = g.reached_from(&library);
+            g.functions()
+                .map(|n| {
+                    if by_command[n as usize] {
+                        Reached::Command
+                    } else if marked(n) {
+                        Reached::Library
+                    } else if by_library[n as usize] {
+                        Reached::UnderLibrary
+                    } else {
+                        Reached::Nowhere
+                    }
+                })
+                .collect()
+        })
+    }
+
+    /// Whether a command reaches function `id`, and if not, whether library code calls it. None
+    /// for an id that is no function of the snapshot.
+    pub fn reached(&self, id: &str) -> Option<Reached> {
+        let n = self.graph.node(id).filter(|&n| self.graph.is_function(n))?;
+        self.reached_all().get(n as usize).copied()
+    }
+
+    /// The functions no command reaches, split by [`Reached`].
+    pub fn unreached(&self) -> Unreached<'a> {
+        let mut u = Unreached::default();
+        let mut traits: atlas_model::fx::FxIndexMap<&'a str, usize> = Default::default();
+        for ((&id, f), r) in self.snapshot.functions.iter().zip(self.reached_all()) {
+            match r {
+                Reached::Command => {}
+                Reached::Library => {
+                    u.library.push(id);
+                    if let Some(t) = f.lib_trait.as_deref() {
+                        *traits.entry(t).or_default() += 1;
+                    }
+                }
+                Reached::UnderLibrary => u.under_library.push(id),
+                Reached::Nowhere => u.nowhere.push(id),
+            }
+        }
+        u.traits = traits.into_iter().collect();
+        u.traits.sort_by_key(|a| std::cmp::Reverse(a.1));
+        u
+    }
+
+    /// For a function no command reaches: the [`Reached::Library`] functions that reach it (itself
+    /// included when it is one), fewest steps first, then in snapshot order.
+    pub fn library_callers(&self, id: &str) -> Vec<&'a str> {
+        let Some(n) = self.graph.node(id) else {
+            return Vec::new();
+        };
+        if self.reached(id) == Some(Reached::Command) {
+            return Vec::new();
+        }
+        let t = self.graph.toward(&[n]);
+        let classes = self.reached_all();
+        let mut hits: Vec<(u32, Node)> = self
+            .graph
+            .functions()
+            .filter(|&m| classes[m as usize] == Reached::Library && t.hops[m as usize] != u32::MAX)
+            .map(|m| (t.hops[m as usize], m))
+            .collect();
+        hits.sort_unstable();
+        hits.into_iter().map(|(_, m)| self.graph.id(m)).collect()
     }
 
     /// The first search of a view finishes its index; later ones reuse it.

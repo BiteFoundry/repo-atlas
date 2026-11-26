@@ -16,16 +16,16 @@ fn validate_cases() {
     for c in cases {
         let name = c["name"].as_str().unwrap();
         let r = validate(&c["data"]);
+        // `infos` is written only where there are some
         let want = |k: &str| -> Vec<&str> {
             c["expect"][k]
                 .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap())
-                .collect()
+                .map(|a| a.iter().map(|v| v.as_str().unwrap()).collect())
+                .unwrap_or_default()
         };
         assert_eq!(codes(&r.errors), want("errors"), "errors of {name}");
         assert_eq!(codes(&r.warnings), want("warnings"), "warnings of {name}");
+        assert_eq!(codes(&r.infos), want("infos"), "infos of {name}");
     }
 }
 
@@ -34,18 +34,18 @@ fn every_code_has_a_case() {
     let file = common::read_json("validate/cases.json");
     let mut seen: Vec<String> = Vec::new();
     for c in file["cases"].as_array().unwrap() {
-        for k in ["errors", "warnings"] {
+        for k in ["errors", "warnings", "infos"] {
             seen.extend(
                 c["expect"][k]
                     .as_array()
-                    .unwrap()
-                    .iter()
+                    .into_iter()
+                    .flatten()
                     .map(|v| v.as_str().unwrap().to_string()),
             );
         }
     }
     let src = include_str!("../src/validate.rs");
-    let re = regex::Regex::new(r#"\.(?:err|warn)\(\s*"([a-z_]+)""#).unwrap();
+    let re = regex::Regex::new(r#"\.(?:err|warn|info)\(\s*"([a-z_]+)""#).unwrap();
     let mut missing: Vec<&str> = re
         .captures_iter(src)
         .map(|m| m.get(1).unwrap().as_str())

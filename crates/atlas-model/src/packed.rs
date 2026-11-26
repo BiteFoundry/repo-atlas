@@ -17,9 +17,9 @@
 use crate::fx::FxIndexMap;
 use crate::schema::{Atlas, Command, Confidence, Edge, EdgeKind, Function, Hub};
 
-/// The second byte after the name counts format changes (2: functions got `doc`). A page holds
-/// its own engine, so it never reads another version.
-const MAGIC: &[u8; 8] = b"RATLAS\x02\x00";
+/// The second byte after the name counts format changes (2: functions got `doc`, 3: `libTrait`).
+/// A page holds its own engine, so it never reads another version.
+const MAGIC: &[u8; 8] = b"RATLAS\x03\x00";
 const KINDS: [EdgeKind; 6] = [
     EdgeKind::Call,
     EdgeKind::Mw,
@@ -142,6 +142,9 @@ impl<'a> Writer<'a> {
         }
         for f in list {
             self.opt(f.doc.as_deref());
+        }
+        for f in list {
+            self.opt(f.lib_trait.as_deref());
         }
     }
     fn edges(&mut self, list: &'a [Edge]) {
@@ -377,6 +380,7 @@ impl<'b> Reader<'b> {
         })?;
         let notes = self.column(n, Self::opt)?;
         let docs = self.column(n, Self::opt)?;
+        let lib_traits = self.column(n, Self::opt)?;
         let mut out = Vec::with_capacity(n);
         let mut cols = (
             ids.into_iter(),
@@ -391,6 +395,7 @@ impl<'b> Reader<'b> {
             hubs.into_iter(),
             notes.into_iter(),
             docs.into_iter(),
+            lib_traits.into_iter(),
         );
         for _ in 0..n {
             let next = || PackError::Bad("column");
@@ -408,6 +413,7 @@ impl<'b> Reader<'b> {
                 hash: cols.8.next().ok_or_else(next)?,
                 hub: cols.9.next().ok_or_else(next)?,
                 note: cols.10.next().ok_or_else(next)?,
+                lib_trait: cols.12.next().ok_or_else(next)?,
             });
         }
         Ok(out)

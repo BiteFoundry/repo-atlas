@@ -224,6 +224,9 @@ fn text_report(r: &Report) -> String {
     for w in &r.warnings {
         s.push_str(&format!("WARN  {}  {}\n", w.code, w.message));
     }
+    for i in &r.infos {
+        s.push_str(&format!("INFO  {}  {}\n", i.code, i.message));
+    }
     for e in &r.errors {
         s.push_str(&format!("ERROR {}  {}\n", e.code, e.message));
     }

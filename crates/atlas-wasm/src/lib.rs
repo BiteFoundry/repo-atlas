@@ -3,7 +3,7 @@
 //! one at a time:
 //!
 //! - a function is `[id, symbol, crate, name, file, line, summary, keywords, code, hash, hub,
-//!   note, mark, prevCode, doc]`
+//!   note, mark, prevCode, doc, libTrait]`
 //! - an edge is `[to, kind, cond, via, conf, mark]`
 //! - a command is `[id, group, verb, label, root, desc, reg, mark]`
 //! - an edge of a view is `[from, n]`: the n-th edge in the view's list for function `from`
@@ -251,6 +251,7 @@ impl Session {
             mark,
             previous.and_then(|p| self.code(p)),
             f.doc,
+            f.lib_trait,
         ])
     }
 
@@ -622,6 +623,28 @@ impl Session {
         Ok(Value::Array(rows).to_string())
     }
 
+    /// For each of `ids` (a JSON array of function ids): whether a command reaches it, and if
+    /// not, whether library code calls it (atlas_engine::Reached): `command`, `library`,
+    /// `underLibrary`, `nowhere`, or null for an id that is no function of the view.
+    pub fn reached_of(&mut self, key: &str, ids: &str) -> Result<String, String> {
+        self.current(key)?;
+        let view = self.cur().view();
+        let ids: Vec<String> = serde_json::from_str(ids).map_err(|e| e.to_string())?;
+        let out: Vec<Option<&str>> = ids
+            .iter()
+            .map(|id| view.reached(id).map(|r| r.as_str()))
+            .collect();
+        Ok(json!(out).to_string())
+    }
+
+    /// The functions no command reaches but library code calls (`libTrait`) that reach `id`,
+    /// nearest first, at most `limit`, and how many there are: `{ids, total}`.
+    pub fn library_callers(&mut self, key: &str, id: &str, limit: usize) -> Result<String, String> {
+        self.current(key)?;
+        let all = self.cur().view().library_callers(id);
+        Ok(json!({"ids": &all[..all.len().min(limit)], "total": all.len()}).to_string())
+    }
+
     /// `[[from, n]]` for every edge into `id`, removed ones included.
     pub fn callers(&mut self, key: &str, id: &str) -> Result<String, String> {
         self.current(key)?;
@@ -806,6 +829,23 @@ impl JsSession {
     pub fn scene(&mut self, key: &str, command: &str, limit: usize) -> Result<String, JsError> {
         self.0
             .scene(key, command, limit)
+            .map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen(js_name = reachedOf)]
+    pub fn reached_of(&mut self, key: &str, ids: &str) -> Result<String, JsError> {
+        self.0.reached_of(key, ids).map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen(js_name = libraryCallers)]
+    pub fn library_callers(
+        &mut self,
+        key: &str,
+        id: &str,
+        limit: usize,
+    ) -> Result<String, JsError> {
+        self.0
+            .library_callers(key, id, limit)
             .map_err(|e| JsError::new(&e))
     }
 

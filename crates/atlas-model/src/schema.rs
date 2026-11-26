@@ -123,6 +123,10 @@ record!(Function {
     pub hub: Option<Hub>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// the trait from outside the workspace this method implements (`core::fmt::Display`): library
+    /// code calls it, so no edge of the graph has to reach it (DATA-SCHEMA 3장)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lib_trait: Option<String>,
 });
 
 record!(Hub { pub callers: u64 });

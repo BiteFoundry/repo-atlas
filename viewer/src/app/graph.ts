@@ -8,7 +8,7 @@ import { dlabel, esc } from './text';
 import { MapCanvas, TEXT, VERB, DIST, type CvBadge, type CvLooks, type CvMap, type CvNode } from './mapcanvas';
 
 type Kind = 'cmd' | 'fn' | 'more' | 'crate' | 'group';
-interface GNode { id: string; kind: Kind; c?: Cmd; ref: string; label: string; count: number; x: number; y: number; w: number; h: number }
+interface GNode { id: string; kind: Kind; c?: Cmd; ref: string; label: string; count: number; x: number; y: number; w: number; h: number; lib?: boolean }
 interface Layout {
   nodes: GNode[]; clusters: { id: string; title: string; cr?: string; rects: [number, number, number, number][]; titles: [number, number][] }[];
   edges: { v: string; w: string; k: string; cond?: string; dd: string; n: number; pts: { x: number; y: number }[] }[];
@@ -56,6 +56,9 @@ function buildLayout(key: string): Layout {
       default: { const label = n.ref + ' · 커맨드 ' + n.count.toLocaleString() + '개'; return { ...base, id: 'grp:' + n.ref, label, w: tw(label) + 30, h: 34 }; }
     }
   });
+  // functions library code calls (libTrait) that no command reaches look apart (only the whole map draws them)
+  const marked = nodes.filter(n => n.kind === 'fn' && F[n.ref].lt);
+  if (marked.length) ENG.reachedOf(S, marked.map(n => n.ref)).forEach((r, i) => { if (r === 'library') marked[i].lib = true; });
   const placed = ENG.layout(nodes.map((n, i) => [n.w, n.h, sc.nodes[i].rank, sc.nodes[i].region]), sc.edges.map(e => [e.from, e.to]), sc.regions.length);
   nodes.forEach((n, i) => { [n.x, n.y] = placed.nodes[i]; L.nodes.push(n); L.pos[n.id] = n; });
   sc.regions.forEach((r, i) => {
@@ -252,7 +255,7 @@ export function renderGraph(keepVP: boolean): void {
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/>' + (n.kind === 'crate' ? '<rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : '') +
         '<text x="16" y="' + ty + '">' + esc(n.label) + '</text></g>';
     } else { const f = F[n.id], st = sp && sp.get(n.id);
-      s += '<g class="gn' + (f.d ? ' d-' + f.d : '') + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(f.name + ' · ' + f.sum) + '</title>' +
+      s += '<g class="gn' + (n.lib ? ' lib' : '') + (f.d ? ' d-' + f.d : '') + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(f.name + ' · ' + (f.lt ? '라이브러리가 부르는 구현: ' + f.lt + ' · ' : '') + f.sum) + '</title>' +
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/><rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[f.cr] + ')"/>' +
         (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : '–') + '</text>' : '') + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(f.name) + '</text>' + dmark(f.d, n.w) + '</g>';
     }

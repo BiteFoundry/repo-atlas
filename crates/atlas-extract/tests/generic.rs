@@ -81,3 +81,26 @@ fn question_mark_reaches_the_from_impl_of_the_two_error_types() {
     // the `?` is in a closure that returns Result<_, ParseError>: no conversion
     assert_eq!(from(&e, "load_later"), ["load_later -> parse call"]);
 }
+
+#[test]
+fn a_method_of_a_trait_from_outside_the_workspace_names_the_trait() {
+    let (index, ws) = generic_input::load();
+    let (atlas, report) = generic_input::build(&index, &ws);
+    let marked: Vec<(String, &str)> = atlas
+        .base
+        .functions
+        .iter()
+        .filter_map(|f| Some((f.id.replace("gen_demo::", ""), f.lib_trait.as_deref()?)))
+        .collect();
+    // `impl From<ParseError> for AppError` is std's trait; the `Shape` impls are the workspace's
+    assert_eq!(
+        marked,
+        [(
+            "<AppError as From<ParseError>>::from".to_string(),
+            "core::convert::From"
+        )]
+    );
+    assert_eq!(report.lib_trait_functions, 1);
+    // `load` reaches it through `?`, so it is not among the unreached
+    assert_eq!(report.unreached.library, 0);
+}

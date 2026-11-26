@@ -170,6 +170,10 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
 .loc { font-family: var(--f-mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .insp p { margin: 0; }
 .note { font-size: 13px; background: var(--k-chan-soft); color: var(--fg); padding: 10px 12px; border-radius: 8px; }
+.libt { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.libt .mono { color: var(--fg); }
+.libn .linkish { font-family: var(--f-mono); font-size: 12px; color: var(--muted); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
+.libn .linkish:hover { color: var(--accent); }
 .kin { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 2px 10px; align-items: center; }
 .kin button { display: contents; text-align: left; }
 .kin .c { display: flex; gap: 8px; align-items: baseline; min-width: 0; padding: 5px 0; }
@@ -301,6 +305,8 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
 .gn.d-mod .box { stroke: var(--d-mod); stroke-width: 2; fill: var(--d-mod-soft); }
 .gn.d-del { opacity: .65; } .gn.d-del .box { stroke: var(--d-del); stroke-dasharray: 4 3; fill: var(--d-del-soft); }
 .gn.d-del text { text-decoration: line-through; }
+/* a function library code calls (libTrait) that no command reaches */
+.gn.lib .box { stroke: var(--muted); stroke-dasharray: 1.5 2.5; stroke-width: 1.4; }
 .dm rect { stroke: none; } .gn .dm text { fill: var(--on-d); font: 600 10px var(--f-ui); }
 .dm.d-add rect { fill: var(--d-add); } .dm.d-mod rect { fill: var(--d-mod); } .dm.d-del rect { fill: var(--d-del); }
 .ge.d-add { stroke: var(--d-add); stroke-width: 2.2; }

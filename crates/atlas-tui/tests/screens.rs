@@ -404,3 +404,45 @@ fn newer_request_stops_older() {
     });
     assert_eq!(screen(&mut app, 140, 40), screen(&mut sync, 140, 40));
 }
+
+/// 12-1: a method of a trait from outside the workspace (`libTrait`) and what only it reaches:
+/// the function panel says library code calls them instead of only that no command reaches them.
+#[test]
+fn library_called_functions() {
+    let mut d: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("fixtures/strata/atlas-data.json")).expect("fixture"),
+    )
+    .expect("json");
+    let base = &mut d["base"];
+    let f = |id: &str, name: &str| {
+        serde_json::json!({"id": id, "crate": "strata-api", "name": name, "file": "crates/x/src/fmt.rs",
+            "line": 1, "code": "fn x() {}", "hash": "0"})
+    };
+    let mut fmt = f("obj_fmt", "ObjectKey::fmt");
+    fmt["libTrait"] = serde_json::json!("core::fmt::Display");
+    let fs = base["functions"].as_array_mut().expect("functions");
+    fs.extend([fmt, f("show", "show"), f("orphan", "orphan")]);
+    let es = base["edges"].as_array_mut().expect("edges");
+    es.push(serde_json::json!({"from": "obj_fmt", "to": "show", "kind": "call"}));
+    let atlas = Atlas::from_value(d).expect("atlas");
+    let mut app = App::new(&atlas).expect("app");
+    let mut shown = |id: &'static str| {
+        app.inspect_link(id);
+        screen(&mut app, 200, 60)
+    };
+    let s = shown("obj_fmt");
+    assert!(
+        s.contains("라이브러리가 부르는 구현: core::fmt::Display"),
+        "{s}"
+    );
+    assert!(s.contains("저장소 밖 trait의 구현이라"), "{s}");
+    assert!(s.contains("없음. 라이브러리 코드가 부릅니다."), "{s}");
+    let s = shown("show");
+    assert!(s.contains("라이브러리가 부르는 구현에서"), "{s}");
+    let s = shown("orphan");
+    assert!(
+        s.contains("어느 외부 커맨드에서도 호출 경로가 없습니다."),
+        "{s}"
+    );
+    assert!(!s.contains("라이브러리"), "{s}");
+}

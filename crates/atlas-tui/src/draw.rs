@@ -5,7 +5,7 @@ use crate::app::{App, Focus, MAX_ROWS, Middle, Mode, Scroll, TreeRow, line_diff}
 use crate::code;
 use crate::impact::{change_chip, commit_title, history, impact};
 use crate::text::{fit, width, wrap};
-use atlas_engine::{Change, ImpactKind};
+use atlas_engine::{Change, ImpactKind, Reached};
 use atlas_model::schema::{Command, Edge, EdgeKind, Function};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -745,6 +745,53 @@ fn fn_row(app: &App, e: Option<&Edge>, id: &str) -> Row {
     Row::pick(vec![Line::from(spans)])
 }
 
+/// Library implementations the detail names for a function under them.
+const LIB_SHOWN: usize = 3;
+
+/// What the detail says when no command reaches the function: whether library code calls it (a
+/// method of a trait from outside the workspace, `libTrait`) or reaches it through one.
+fn no_kin(app: &App, id: &str) -> String {
+    let v = app.view();
+    let none = "  어느 외부 커맨드에서도 호출 경로가 없습니다.";
+    match v.reached(id) {
+        Some(Reached::Library) => {
+            format!("{none} 저장소 밖 trait의 구현이라 라이브러리 코드가 부릅니다.")
+        }
+        Some(Reached::UnderLibrary) => {
+            let all = v.library_callers(id);
+            let names: Vec<&str> = (all.iter().take(LIB_SHOWN))
+                .map(|x| app.function(x).map_or(*x, |f| f.name.as_str()))
+                .collect();
+            let more = all.len().saturating_sub(LIB_SHOWN);
+            format!(
+                "{none} 라이브러리가 부르는 구현에서 닿습니다: {}{}",
+                names.join(", "),
+                if more > 0 {
+                    format!(" 외 {more}개")
+                } else {
+                    String::new()
+                }
+            )
+        }
+        _ => none.to_string(),
+    }
+}
+
+/// Where a search hit stands when no command reaches it.
+fn unreached_note(app: &App, f: &Function) -> String {
+    match app.view().reached(&f.id) {
+        Some(Reached::Library) => {
+            let t = f.lib_trait.as_deref().unwrap_or("");
+            format!(
+                "라이브러리가 부르는 구현 · {}",
+                t.rsplit("::").next().unwrap_or(t)
+            )
+        }
+        Some(Reached::UnderLibrary) => "라이브러리가 부르는 구현에서 닿음".to_string(),
+        _ => "외부 커맨드와 연결 없음".to_string(),
+    }
+}
+
 fn detail(f: &mut Frame, area: Rect, app: &mut App) {
     let w = usize::from(area.width.saturating_sub(3));
     let id = app.inspected;
@@ -781,6 +828,13 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
             Span::styled(format!("  {}", app.crate_name(&func.krate)), dim()),
         ])]),
     ];
+    if let Some(t) = &func.lib_trait {
+        rows.push(wrapped(
+            &format!("라이브러리가 부르는 구현: {t}"),
+            w,
+            Style::new().fg(Color::Magenta),
+        ));
+    }
     if let Some(s) = &func.summary {
         rows.push(wrapped(s, w, Style::new()));
     }
@@ -816,11 +870,7 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
         ])]));
     }
     if kin.is_empty() {
-        rows.push(wrapped(
-            "  어느 외부 커맨드에서도 호출 경로가 없습니다.",
-            w,
-            dim(),
-        ));
+        rows.push(wrapped(&no_kin(app, id), w, dim()));
     }
     let un = v.snapshot.commands.len() - kin.len();
     if un > 0 {
@@ -868,7 +918,11 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
     }
     if callers.is_empty() {
         rows.push(Row::text(vec![Line::styled(
-            "  없음. 외부 커맨드의 핸들러입니다.",
+            if func.lib_trait.is_some() {
+                "  없음. 라이브러리 코드가 부릅니다."
+            } else {
+                "  없음. 외부 커맨드의 핸들러입니다."
+            },
             dim(),
         )]));
     }
@@ -939,12 +993,25 @@ fn results(f: &mut Frame, area: Rect, app: &mut App) {
         area.height.saturating_sub(2),
     );
     let w = usize::from(box_.width.saturating_sub(3));
+    // what the hits no command reaches say, read before the mode is borrowed to scroll
+    let unreached: Vec<String> = match &app.mode {
+        Mode::Results { hits, .. } => (hits.iter())
+            .map(|h| {
+                if h.near.is_some() {
+                    String::new()
+                } else {
+                    unreached_note(app, h.f)
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let Mode::Results { q, hits, sc } = &mut app.mode else {
         return;
     };
     let top = hits.first().map_or(1, |h| h.score.max(1));
     let mut rows = Vec::new();
-    for h in hits.iter() {
+    for (h, note) in hits.iter().zip(unreached) {
         let bar = (h.score * 8).div_ceil(top) as usize;
         let near = match &h.near {
             Some(n) => format!(
@@ -954,7 +1021,7 @@ fn results(f: &mut Frame, area: Rect, app: &mut App) {
                 n.d,
                 if n.ind > 0 { " · 간접" } else { "" }
             ),
-            None => "외부 커맨드와 연결 없음".to_string(),
+            None => note,
         };
         rows.push(Row::pick(vec![
             Line::from(vec![

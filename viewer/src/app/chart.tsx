@@ -222,22 +222,24 @@ function drawMarks(): void {
 }
 
 // ---- the panel under the chart
-function FnButton(p: { id: string; off?: boolean }): JSX.Element {
+function FnButton(p: { id: string; off?: boolean; lib?: boolean }): JSX.Element {
   const f = snap().F[p.id];
   if (!f) return <span class="sc-fn missing" title="이 스냅샷에 없는 함수">{p.id}</span>;
-  return <button class={'sc-fn' + (p.off ? ' off' : '')} data-scfn={p.id} title={f.sum} onClick={() => showOnMap([p.id])}>{f.name}{p.off ? <small>경로 밖</small> : null}</button>;
+  return <button class={'sc-fn' + (p.off ? ' off' : p.lib ? ' lib' : '')} data-scfn={p.id} title={f.sum} onClick={() => showOnMap([p.id])}>{f.name}{p.off ? <small>경로 밖</small> : p.lib ? <small>라이브러리가 부름</small> : null}</button>;
 }
 function ChartPanel(): JSX.Element {
   return <>{(() => {
     const sc = chart(); if (!sc) return null;
     const S = snap(), i = sel(), st = selState(), t = i === null ? null : sc.transitions[i];
-    const off = (id: string) => !!S.F[id] && ENG.kinship(S, id).length === 0;
+    // no command reaches it: library code calls it (libTrait, or under such a function), or nothing does
+    const how = (id: string) => (S.F[id] ? ENG.reached(S, id) : null);
+    const off = (id: string) => how(id) === 'nowhere', lib = (id: string) => { const r = how(id); return r === 'library' || r === 'underLibrary'; };
     const unmapped = sc.actions.filter(a => !a.functions.length), unused = sc.actions.filter(a => !sc.transitions.some(x => x.action === a.name));
-    const offPath = sc.actions.filter(a => a.functions.some(off));
+    const offPath = sc.actions.filter(a => a.functions.some(off)), libPath = sc.actions.filter(a => a.functions.some(lib));
     const steps = bugSteps(sc);
     return <>
       {t ? <section class="sc-sel"><span class="label">선택한 전이</span><h3><span class="sc-act">{t.action}</span> {short(sc, t.from)} → {short(sc, t.to)}</h3>
-        {(() => { const a = actionOf(sc, t.action); return a && a.functions.length ? <>{a.note ? <p class="explain">{a.note}</p> : null}<div class="sc-fns">{a.functions.map(id => <FnButton id={id} off={off(id)} />)}</div>
+        {(() => { const a = actionOf(sc, t.action); return a && a.functions.length ? <>{a.note ? <p class="explain">{a.note}</p> : null}<div class="sc-fns">{a.functions.map(id => <FnButton id={id} off={off(id)} lib={lib(id)} />)}</div>
           <p class="explain">함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.</p></>
           : <p class="empty">trace.json에 이 action을 구현하는 함수가 없습니다.</p>; })()}</section>
         : st ? <section class="sc-sel"><span class="label">선택한 상태</span><h3>{short(sc, st)}</h3>
@@ -245,9 +247,10 @@ function ChartPanel(): JSX.Element {
         : <p class="explain sc-hint">전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.</p>}
       <section><span class="label">action과 구현 함수 {sc.actions.length}</span>
         <div class="sc-table"><For each={sc.actions}>{a => <div class="sc-row"><span class="sc-act">{a.name}</span><span class="sc-n">전이 {sc.transitions.filter(x => x.action === a.name).length}</span>
-          <div class="sc-fns">{a.functions.length ? a.functions.map(id => <FnButton id={id} off={off(id)} />) : <span class="empty">구현 함수 없음</span>}</div></div>}</For></div>
+          <div class="sc-fns">{a.functions.length ? a.functions.map(id => <FnButton id={id} off={off(id)} lib={lib(id)} />) : <span class="empty">구현 함수 없음</span>}</div></div>}</For></div>
         {unmapped.length ? <p class="sc-warn">구현 함수가 없는 action {unmapped.length}: {unmapped.map(a => a.name).join(', ')}</p> : null}
         {offPath.length ? <p class="sc-warn">어느 커맨드에서도 닿지 않는 함수가 있는 action {offPath.length}: {offPath.map(a => a.name + ' (' + a.functions.filter(off).map(id => S.F[id].name).join(', ') + ')').join(', ')}</p> : null}
+        {libPath.length ? <p class="sc-lib">어느 커맨드에서도 닿지 않고 라이브러리 코드가 부르는 함수가 있는 action {libPath.length}: {libPath.map(a => a.name + ' (' + a.functions.filter(lib).map(id => S.F[id].name).join(', ') + ')').join(', ')}</p> : null}
         {unused.length ? <p class="sc-warn">전이가 없는 action {unused.length}: {unused.map(a => a.name).join(', ')}</p> : null}
       </section>
       {sc.bug ? <section><span class="label">버그 경로</span>{sc.bug.invariant ? <p class="sc-warn">report.md: <b class="mono">{sc.bug.invariant}</b> 위반까지 {sc.bug.actions.length}단계</p> : null}
@@ -314,6 +317,9 @@ const CSS = String.raw`
 .sc-fn { font: 500 12px var(--f-mono); padding: 1px 7px; border-radius: 4px; background: var(--sunk); overflow-wrap: anywhere; text-align: left; }
 .sc-fn:hover { color: var(--accent); }
 .sc-fn.off { background: var(--d-mod-soft); }
+.sc-fn.lib { outline: 1px dotted var(--muted); outline-offset: -1px; }
+.sc-fn.lib small { color: var(--muted); }
+.sc-lib { margin: 0; font-size: 12.5px; color: var(--muted); }
 .sc-fn small, .sc-bugtag { flex: none; margin-left: 6px; font: 600 10.5px var(--f-ui); color: var(--d-mod); }
 .sc-bugtag { color: var(--d-del); }
 .sc-fn.missing { color: var(--faint); text-decoration: line-through; }

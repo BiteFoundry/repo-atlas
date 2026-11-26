@@ -26,6 +26,7 @@ cargo build --release
 - `diff --base <sha> --head <sha>`: 두 커밋 비교. sha는 앞부분만 적어도 됨. 기본은 마지막 커밋과 그 바로 앞 커밋. 출력은 판정, 걸린 규칙, 영향받는 커맨드와 경로, 다시 돌릴 테스트와 이유, `cargo nextest` 명령
 - `diff --format json`: 정답 파일(`golden/diffs.json`)의 비교 항목 형식에 `nextest` 명령 문자열을 더한 것 (CI용)
 - `build <폴더>`: cargo workspace에서 데이터를 만든다. 대상은 `cargo check --all-targets`가 통과하는 상태여야 하고, `rust-analyzer`가 PATH에 있어야 함(이 저장소의 툴체인에는 컴포넌트로 들어 있음). `--scip <파일>`은 이미 만든 색인을 씀, `--report <파일>`은 수치 보고서를 JSON으로 씀, `--name`은 화면에 보일 이름. 폴더에 `atlas.toml`이 있으면 읽음(`--config`로 다른 파일)
+- `build`는 저장소 밖 trait의 구현 메서드(`impl Display`의 `fmt` 등)에 trait 경로(`libTrait`)를 적음. 라이브러리 코드가 부르는 함수라서 validate, 웹 화면, `tui`는 어느 커맨드에서도 닿지 않는 함수를 "라이브러리가 부르는 구현"과 나머지로 나눠 보이고, `fn_unreachable` 경고는 나머지만 셈. 자세한 것은 `docs/DATA-SCHEMA.md` 3장과 8장
 - `build --last <N>`, `build --commits <A..B>`: 커밋 히스토리를 넣음. 기준 커밋과 그 뒤 first-parent 커밋마다 임시 worktree에서 다시 색인하므로 커밋 수만큼 오래 걸림. 대상 폴더는 git 저장소여야 함
 - `build --append <파일> [--to <커밋>]`: 히스토리가 있는 데이터에 마지막 커밋 뒤 first-parent 커밋만 색인해 붙임(CI용). 결과는 `--commits`로 한 번에 만든 것과 같음. `--out`이 없으면 그 파일을 고쳐 씀. 거부하는 경우와 새 커밋이 없을 때는 `docs/BUILD-GUIDE.md` 2.7
 - `build --statechart <폴더>`: TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 `trace.json`으로 상태 차트를 넣고, 구현 함수가 없거나 어느 커맨드에서도 닿지 않는 action을 보고함. 데이터만 있으면 `build --data <파일> --statechart <폴더>`. 화면에 `상태 차트` 탭이 생김(같은 두 상태 사이 전이는 서로 다른 쪽으로 휘어 그림). 형식은 `docs/BUILD-GUIDE.md` 4장
