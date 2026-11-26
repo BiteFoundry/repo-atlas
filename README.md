@@ -158,6 +158,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `docs/PLAN-rust-9.md`, `docs/RESULT-rust-9.md` | 9단계(첫 화면 속도, 실제 저장소 감시, 주기 작업과 tonic 스트리밍, 앱 다듬기) 계획과 결과 |
 | `docs/PLAN-rust-10.md`, `docs/RESULT-rust-10.md`, `docs/RESULT-rust-10-edges.md` | 10단계(클릭 반응, 진입점과 엣지 정확도, 큰 실제 저장소 uv, 상태 차트) 계획과 결과, 엣지 판정표 |
 | `docs/PLAN-rust-11.md`, `docs/RESULT-rust-11.md` | 11단계(데스크톱 클릭과 canvas 지도, 제네릭 dyn 엣지 좁히기, 두 번째 큰 저장소 qdrant, BM25 검색, 터미널 상태 차트) 계획과 결과 |
+| `docs/PLAN-rust-12.md`, `docs/RESULT-rust-12.md` | 12단계(라이브러리가 부르는 구현 분류, feature를 켠 색인) 계획과 결과 |
 | `legacy/` | 분리 전 목업 (참고용) |
 
 ## 템플릿을 고치면서 보기
