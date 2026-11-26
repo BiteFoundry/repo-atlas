@@ -23,7 +23,11 @@ Rust 추출기(`atlas-extract`)와 같은 데이터(`repo-atlas/1`)를 C와 C++ 
 | | C2-2 시험과 공개 API | gtest, Catch2, doctest 시험. `extern "C"`와 공개 헤더의 API(FFI 그룹), 신호 처리기 |
 | | C2-3 CLI | `getopt`/`getopt_long`, argv 문자열 비교 사슬, `{"이름", 함수}` 커맨드 표, CLI11, cxxopts |
 | | C2-4 HTTP와 gRPC | cpp-httplib, Crow, Drogon, Boost.Beast 라우트. gRPC C++ 생성 서비스의 override |
-| C3 마무리 | | 커밋 히스토리와 `diff`(커밋마다 configure와 색인, 캐시), 큰 저장소 속도와 메모리, 매크로로 부르는 호출, README와 BUILD-GUIDE, 감시 대상에 C/C++ 저장소 |
+| C3 마무리 | C3-1 히스토리와 diff | 커밋마다 configure와 색인(캐시), C/C++ 데이터의 히스토리 스냅샷과 `diff`. `diff`와 화면의 시험 명령을 C/C++에서는 ctest로 |
+| | C3-2 정확도 | C1에서 넘어온 것(leveldb 가상 호출 6곳, 자유 `operator==`), 템플릿 안의 의존 호출, 매크로 본문 안의 호출, 소멸자 엣지, 이미 있는 `compile_commands.json`을 쓸 때의 CMake 타깃 이름 |
+| | C3-3 큰 저장소와 감시 | 큰 공개 저장소 둘의 속도와 메모리를 재고 줄임. 감시(`scripts/watch.mjs`)에 C/C++ 대상 |
+| | C3-4 다른 OS와 문서 | Windows와 macOS: libclang 찾기, MSVC(`cl`, `clang-cl`) 컴파일 명령, 경로 표기. Windows 실행 파일. README와 BUILD-GUIDE의 C/C++ 사용법 |
+| | C3-5 진입점 남은 모양 | C2에서 넘어온 CLI(`std::map` 표, 매크로 표, 흩어진 CLI11, `argv[2]` 뒤), HTTP(Beast의 `||`와 표, gRPC 비동기 서버), 실제 Catch2, doctest, Crow, gRPC 공개 저장소 정답 |
 
 ## 3. C1 끝난 기준
 
@@ -36,3 +40,12 @@ Rust 추출기(`atlas-extract`)와 같은 데이터(`repo-atlas/1`)를 C와 C++ 
 
 - 14단계와 같음: 2026-11-11 이전 판만(crate, npm, 받는 저장소), 일반 User-Agent, 남의 저장소 코드는 커밋하지 않음, 잰 것만 씀, stop-slop-ko 검사 WARN 0, `scripts/check.sh` PASS, 커널 설정은 바꾸지 않음
 - 바깥 바이너리를 받아 실행하지 않음. 도구는 배포판 패키지(clang 18, cmake, ninja, bear는 설치함)와 crate만. 예외는 사용자가 승인한 scip-clang 0.4.1 하나
+
+## 5. C3 끝난 기준
+
+- C3-1: C/C++ 저장소를 커밋 여럿으로 만들고 `diff`가 영향 범위와 ctest 명령을 보임. 커밋마다 다시 색인하지 않도록 캐시가 듦
+- C3-2: leveldb, ninja의 C1 정답이 모두 맞음. lz4, ninja의 C3 매크로 항목이 맞음. 이미 있는 `compile_commands.json`으로도 CMake 타깃 이름이 나옴
+- C3-3: 큰 공개 저장소 둘을 잰 수치(시간, 메모리, 부하)와 줄인 것. 감시가 C/C++ 대상을 돌림
+- C3-4: Windows와 macOS에서 쓰는 법과 이 VM에서 확인한 것, 확인하지 못한 것. Windows 실행 파일. 문서
+- C3-5: 넘어온 모양마다 고정 사례와 정답, 공개 저장소 정답
+- 모두: Rust 데이터는 바이트 단위로 그대로, `scripts/check.sh` PASS
