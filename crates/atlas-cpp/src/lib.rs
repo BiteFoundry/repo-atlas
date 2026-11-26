@@ -126,8 +126,9 @@ fn ratio(part: usize, whole: usize) -> f64 {
 
 /// The repository record. The one place a `Repo` is made, so the language field of the data
 /// (`repo.lang`, C1-3) is one line here once atlas-model has it.
-fn repo_record(base: &Repo, config: &Config, _lang: &str) -> Repo {
+fn repo_record(base: &Repo, config: &Config, lang: &str) -> Repo {
     let mut repo = base.clone();
+    repo.lang = Some(lang.into());
     if let Some(n) = &config.repo.name {
         repo.name = n.clone();
     }

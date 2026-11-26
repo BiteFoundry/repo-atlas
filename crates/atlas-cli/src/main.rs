@@ -396,6 +396,7 @@ fn build_cpp(
             badge: None,
             example: None,
             version: None,
+            lang: None,
         },
         commit,
         config: &config,

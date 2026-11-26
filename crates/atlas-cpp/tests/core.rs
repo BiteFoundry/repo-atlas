@@ -40,6 +40,7 @@ fn build(config: &Config, compile_commands: Option<PathBuf>) -> atlas_cpp::Built
             badge: None,
             example: None,
             version: None,
+            lang: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),
