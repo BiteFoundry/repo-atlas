@@ -111,18 +111,87 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 
 ## 4. statechart 연결
 
-- 입력: pstack statechart 스킬 산출물 (`SPEC.tla`, `view.mjs`, `graph.dot`, `chart.mmd`, `report.md`)
-- 조인 키는 TLA+ action 이름. graph.dot의 엣지 라벨과 .tla 정의에 그대로 남아 있음. chart.mmd의 라벨은 독자 언어라서 view.mjs의 step()으로 action을 되찾음
-- trace.json 형식
-  - action → 구현 함수 심볼 목록
-  - 상태 변수 → 그 상태를 담는 필드나 enum
-  - INVARIANT → 그 규칙을 지키는 검사 함수나 테스트
-- 화면
-  - 상태 차트 탭: 상태와 전이를 dagre로 그림. Mermaid 라이브러리(수 MB)가 필요 없어 오프라인 용량을 아낌
-  - 전이를 누르면 구현 함수가 그래프 지도에서 강조됨
-  - 함수 상세에 "이 함수가 구현하는 전이" 표시
-  - report.md의 버그 경로를 차트와 그래프 지도에 함께 강조
-- 검증: action마다 구현 함수가 실제로 커맨드 경로 안에 있는지 촌수 계산으로 확인. 매핑 안 된 action, 경로 밖 action을 목록으로 보고
+`repo-atlas build --statechart <폴더>`가 pstack statechart 스킬 산출물과 사람이 쓴 trace.json을 읽어 데이터의 선택 항목 `statechart`(DATA-SCHEMA 11장)를 만듦. 조인 키는 TLA+ action 이름. graph.dot의 엣지 라벨과 SPEC.tla의 정의에 그대로 남아 있음. 읽는 코드는 `crates/atlas-extract/src/statechart.rs`.
+
+### 4.1 폴더
+
+| 파일 | 필수 | 읽는 것 |
+|---|---|---|
+| `SPEC.tla` | 필수 | `---- MODULE 이름 ----`, `VARIABLE`/`VARIABLES`, action, 규칙 |
+| `graph.dot` | 필수 | 상태와 전이. TLC `-dump dot,actionlabels` 형식 |
+| `trace.json` | 필수 | action, 상태 변수, 규칙을 코드에 잇는 표 (4.2) |
+| `SPEC.cfg` | 선택 | `INVARIANT` 줄 |
+| `report.md` | 선택 | 버그 경로 |
+| `chart.mmd`, `view.mjs` | 읽지 않음 | 사람이 읽는 라벨이라 action 이름을 되찾을 필요가 없음. graph.dot에 이미 있음 |
+
+- action: 줄 맨 앞에서 시작하는 정의(`Name ==`, `Name(a, b) ==`, `LOCAL Name ==`) 가운데 본문(들여 쓴 다음 줄 포함, 문자열과 주석 제외)에 `'`나 `UNCHANGED`가 있는 것. 명세에 적힌 순서. `Next`처럼 action을 `\/`로 묶기만 하는 정의는 빠짐
+- 규칙: `INVARIANT`/`INVARIANTS` 뒤의 이름. SPEC.tla의 `\* INVARIANT TypeOK` 같은 주석 줄과 SPEC.cfg에서 읽고, 명세에 정의가 없으면 `tla_invariant_unknown`
+- 상태: graph.dot의 노드. `id`는 노드 이름, `label`은 노드 라벨에서 `/\`를 떼어 변수 하나에 한 줄. `style`에 `filled`가 있으면 시작 상태. `cluster_legend`로 시작하는 subgraph(TLC 범례)는 건너뜀
+- 전이: graph.dot의 엣지. action은 엣지 `label`에서 `(` 앞까지. 같은 전이가 여러 번 나오면 하나로 셈
+- 버그 경로: report.md에 TLC 오류 경로(`State 1: <Initial predicate>`, `State 2: <Put line 24 ...>`, 그 아래 `/\ 변수 = 값`)가 있으면 상태마다 graph.dot에서 변수 값이 같은 노드를 찾음. 없으면 `버그 경로: Put -> Replicate -> Delete` 같은 줄(`Bug path:`, `→`, `,`도 됨)을 시작 상태에서 따라감. 위반한 규칙은 `Invariant 이름 is violated` 문장에서 읽음
+
+### 4.2 trace.json
+
+JSON 객체 하나. 최상위 키는 `actions`, `variables`, `invariants`만 쓰고 셋 다 선택.
+
+```json
+{
+  "actions": {
+    "Put": ["put_object", "engine_put", "wal_append"],
+    "Replicate": {
+      "functions": ["repl_enqueue", "rust-analyzer cargo strata-core 0.9.0 engine/Engine#apply_replicated()."],
+      "note": "리더의 복제 큐에서 팔로워의 gRPC 핸들러까지"
+    }
+  },
+  "variables": { "leader": ["strata_core::Engine (리더의 WAL과 LSM)"] },
+  "invariants": { "NoResurrection": ["purge", "lsm::tests::compaction_purges_expired_tombstones"] }
+}
+```
+
+- `actions`: action 이름 → 구현 함수 목록, 또는 `{functions, note?}`. 함수는 데이터의 함수 `id`나 SCIP 심볼(`symbol`)로 씀. 데이터의 마지막 스냅샷에서 `id`를 먼저 찾고, 없으면 심볼을 찾음. 같은 함수가 두 번 나오면 한 번만 넣음. trace.json에 없는 action은 구현 함수가 없는 것으로 들어가 경고(`sc_action_unmapped`)가 됨
+- `variables`: 상태 변수 이름 → 그 상태를 담는 코드를 사람이 읽는 문장으로. 함수와 맞춰 보지 않음
+- `invariants`: 규칙 이름 → 검사 함수(`id`나 심볼) 또는 테스트 이름(`tests[].name`). 함수로 먼저 찾고, 없으면 테스트로 찾음
+- 이름(action, 변수, 규칙)은 SPEC.tla에 있어야 함
+
+### 4.3 오류
+
+아래 오류가 하나라도 있으면 데이터를 쓰지 않고 `ERROR 코드 문장`을 줄마다 보인 뒤 종료 코드 2로 끝남.
+
+| 코드 | 뜻 |
+|---|---|
+| `sc_file_missing` | SPEC.tla, graph.dot, trace.json 가운데 없는 파일 |
+| `tla_module_missing` | `MODULE` 줄이 없음 |
+| `tla_invariant_unknown` | `INVARIANT`의 이름이 명세에 정의되어 있지 않음 |
+| `dot_syntax` | graph.dot을 읽을 수 없음 (괄호, 따옴표, 문장 형식) |
+| `dot_label_missing` | 엣지에 action 이름이 없음 |
+| `dot_action_unknown` | 엣지의 action이 명세의 action이 아님 |
+| `trace_json` | trace.json의 JSON 형식, 모르는 키, 값의 형식이 틀림 |
+| `trace_action_unknown`, `trace_variable_unknown`, `trace_invariant_unknown` | trace.json의 이름이 명세에 없음 |
+| `trace_fn_unknown` | 데이터에 없는 함수(또는 테스트) |
+| `bug_state_unknown` | 버그 경로의 상태와 변수 값이 같은 노드가 graph.dot에 없음 |
+| `bug_step_unknown` | 버그 경로의 단계가 graph.dot의 전이가 아니거나 정할 수 없음 |
+| `bug_invariant_unknown` | 위반한 규칙이 명세의 규칙이 아님 |
+
+만든 데이터는 그다음 `validate`(DATA-SCHEMA 8장, 11장)를 거침.
+
+### 4.4 명령
+
+- `repo-atlas build <작업 폴더> --statechart <폴더> ...`: 추출과 함께 상태 차트를 넣음
+- `repo-atlas build --data <atlas-data.json> --statechart <폴더> [--out <파일>] [--report <파일>]`: 이미 있는 데이터에 상태 차트만 넣거나 바꿈. `--out`이 없으면 같은 파일에 씀. 목업처럼 작업 폴더 없이 만든 데이터에 씀
+- `--append`: 새 커밋을 붙여도 데이터에 있던 `statechart`는 그대로 남음. `--statechart`를 함께 주면 새로 만든 차트로 바꿈(새 커밋이 없을 때도)
+- 보고: 화면 출력 끝에 `상태 차트 이름: 상태 n, 전이 n, action n, 규칙 n, 버그 경로 k단계`, 구현 함수가 없는 action, 어느 커맨드에서도 닿지 않는 함수가 있는 action, 전이가 없는 action, 검사 함수나 테스트가 없는 규칙. `--report`의 JSON에는 `statechart` 키로 같은 내용(DATA-SCHEMA 11장)이 들어가고, 상태 차트가 없으면 이 키가 없음
+- 경로 밖 판정: 마지막 스냅샷에서 구현 함수의 촌수 목록이 비었으면(어느 커맨드의 핸들러에서도 호출 엣지로 닿지 않음) 그 action을 경로 밖으로 봄. 엔진의 촌수 계산을 그대로 씀
+
+### 4.5 화면
+
+- 데이터에 `statechart`가 있을 때만 `상태 차트` 탭이 생김(주소 `#chart`). 없으면 화면은 이 기능이 생기기 전과 같음
+- 상태와 전이는 그래프 지도와 같은 레이아웃 엔진(`crates/atlas-layout`)으로 그림. 층은 시작 상태에서 몇 걸음인지. Mermaid나 dagre가 필요 없음
+- 전이(action 이름)를 누르면 구현 함수를 가장 많이 품은 커맨드의 그래프 지도로 가서 그 함수들에 보라색 테를 두름. 어느 커맨드에서도 닿지 않으면 전체 저장소 지도로 감. 구현 함수가 없는 전이는 차트에 남아 그 사실을 보임
+- 함수 상세에 "이 함수가 구현하는 전이"와 그 함수가 지키는 규칙. 전이를 누르면 차트로 돌아가 그 전이를 고름
+- "버그 경로 강조"를 켜면 report.md의 상태와 전이가 차트에서 빨갛게 보이고, "버그 경로의 함수를 그래프 지도에서 보기"는 그 단계들의 구현 함수를 지도에 칠함
+- 차트 아래에 action별 구현 함수, 구현 함수가 없는 action, 경로 밖 함수가 있는 action, 버그 경로 단계, 규칙, 상태 변수
+
+고정 사례는 `fixtures/statechart-strata/`(strata 목업의 기준 스냅샷 사본에 함수 하나를 더하고 상태 차트를 넣음). 손으로 쓴 정답은 같은 폴더의 `expected.json`.
 
 ## 5. 재료 체크리스트
 

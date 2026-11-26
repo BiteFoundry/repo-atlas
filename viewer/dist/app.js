@@ -1465,6 +1465,7 @@
     else initialView();
     applyHighlight();
   }
+  var mapHooks = [];
   function applyHighlight() {
     if (!GL || view() !== "graph") return;
     const svg = $("#gsvg"), S = inspected(), has = !!(S && GL.pos[S]), on = gEmph() && has, fwd = {}, rev = {};
@@ -1530,6 +1531,7 @@
       const id = n.dataset.id;
       set(n, "class", "mini-n" + (id === S ? " sel" : on && up.has(id) ? " up" : on && down.has(id) ? " down" : ""));
     });
+    for (const h of mapHooks) h();
   }
   function renderMini() {
     const m = $("#gmini");
@@ -1745,6 +1747,7 @@
     else inspect(id);
     focusIfGraph();
   }
+  var viewHooks = [];
   function setView(v, scope) {
     setViewSignal(v);
     if (scope) setGScope(scope);
@@ -1765,6 +1768,7 @@
     }
     if (v === "graph") requestAnimationFrame(() => renderGraph(false));
     else if (v === "tree") markSelected(inspected());
+    for (const h of viewHooks) h(v);
   }
   var chooseDepth = (d) => setDepth(d, inspected());
   function graphPick(id) {
@@ -1863,7 +1867,7 @@
     setView("graph", "cmd");
   }
   function copyCommand(btn) {
-    const pre = $2("#ncmd"), txt = pre.textContent || "", sel = () => {
+    const pre = $2("#ncmd"), txt = pre.textContent || "", sel2 = () => {
       getSelection()?.selectAllChildren(pre);
     };
     try {
@@ -1872,48 +1876,699 @@
         setTimeout(() => {
           btn.textContent = "복사";
         }, 1400);
-      }, sel);
+      }, sel2);
     } catch {
-      sel();
+      sel2();
     }
   }
 
+  // src/app/chart.tsx
+  var _tmpl$5 = /* @__PURE__ */ template(`<span class="sc-fn missing"title="이 스냅샷에 없는 함수">`);
+  var _tmpl$22 = /* @__PURE__ */ template(`<button>`);
+  var _tmpl$32 = /* @__PURE__ */ template(`<small>경로 밖`);
+  var _tmpl$42 = /* @__PURE__ */ template(`<section><span class=label>action과 구현 함수 </span><div class=sc-table>`);
+  var _tmpl$52 = /* @__PURE__ */ template(`<section class=sc-sel><span class=label>선택한 전이</span><h3><span class=sc-act></span> <!> → `);
+  var _tmpl$6 = /* @__PURE__ */ template(`<div class=sc-fns>`);
+  var _tmpl$7 = /* @__PURE__ */ template(`<p class=explain>함수를 누르면 그 함수가 있는 그래프 지도로 갑니다. 전이를 누르면 구현 함수 전부가 지도에 표시됩니다.`);
+  var _tmpl$8 = /* @__PURE__ */ template(`<p class=explain>`);
+  var _tmpl$9 = /* @__PURE__ */ template(`<p class=empty>trace.json에 이 action을 구현하는 함수가 없습니다.`);
+  var _tmpl$0 = /* @__PURE__ */ template(`<section class=sc-sel><span class=label>선택한 상태</span><h3></h3><div class=sc-list>`);
+  var _tmpl$1 = /* @__PURE__ */ template(`<button><span class=sc-act>`);
+  var _tmpl$10 = /* @__PURE__ */ template(`<p class="explain sc-hint">전이(화살표의 action 이름)를 누르면 구현 함수가 그래프 지도에 표시됩니다. 상태를 누르면 드나드는 전이가 보입니다.`);
+  var _tmpl$11 = /* @__PURE__ */ template(`<div class=sc-row><span class=sc-act></span><span class=sc-n>전이 </span><div class=sc-fns>`);
+  var _tmpl$12 = /* @__PURE__ */ template(`<span class=empty>구현 함수 없음`);
+  var _tmpl$13 = /* @__PURE__ */ template(`<p class=sc-warn>구현 함수가 없는 action <!>: `);
+  var _tmpl$14 = /* @__PURE__ */ template(`<p class=sc-warn>어느 커맨드에서도 닿지 않는 함수가 있는 action <!>: `);
+  var _tmpl$15 = /* @__PURE__ */ template(`<p class=sc-warn>전이가 없는 action <!>: `);
+  var _tmpl$16 = /* @__PURE__ */ template(`<section><span class=label>버그 경로</span><ol class=sc-bugs></ol><button class=sc-go id=sc-bugmap>버그 경로의 함수를 그래프 지도에서 보기`);
+  var _tmpl$17 = /* @__PURE__ */ template(`<p class=sc-warn>report.md: <b class=mono></b> 위반까지 <!>단계`);
+  var _tmpl$18 = /* @__PURE__ */ template(`<li><button><span class=sc-act></span> → `);
+  var _tmpl$19 = /* @__PURE__ */ template(`<section><span class=label>규칙(INVARIANT) </span><div class=sc-table>`);
+  var _tmpl$20 = /* @__PURE__ */ template(`<div class=sc-row><span class=sc-act></span><span class=sc-n></span><div class=sc-fns>`);
+  var _tmpl$21 = /* @__PURE__ */ template(`<span class=sc-test>`);
+  var _tmpl$222 = /* @__PURE__ */ template(`<span class=empty>검사 함수나 테스트 없음`);
+  var _tmpl$23 = /* @__PURE__ */ template(`<section><span class=label>상태 변수</span><div class=sc-table>`);
+  var _tmpl$24 = /* @__PURE__ */ template(`<span class=empty>trace.json에 없음`);
+  var _tmpl$25 = /* @__PURE__ */ template(`<section class=sc-insp><span class=label>이 함수가 구현하는 전이</span><p class=explain>상태 차트 <!>의 trace.json 매핑입니다.`);
+  var _tmpl$26 = /* @__PURE__ */ template(`<div class=sc-list>`);
+  var _tmpl$27 = /* @__PURE__ */ template(`<button><span class=sc-act></span> → `);
+  var _tmpl$28 = /* @__PURE__ */ template(`<small class=sc-bugtag>버그 경로`);
+  var _tmpl$29 = /* @__PURE__ */ template(`<p class=empty>없음`);
+  var _tmpl$30 = /* @__PURE__ */ template(`<p class=explain>이 함수가 지키는 규칙: `);
+  var chart = () => ctx().DATA.statechart;
+  var [sel, setSel] = createSignal(null);
+  var [selState, setSelState] = createSignal(null);
+  var [bugOn, setBugOn] = createSignal(false);
+  var actionOf = (sc, name) => sc.actions.find((a) => a.name === name);
+  var stateOf = (sc, id) => sc.states.find((s) => s.id === id);
+  var short = (sc, id) => {
+    const s = stateOf(sc, id);
+    return s ? s.label.split("\n").join(", ") : id;
+  };
+  function bugSteps(sc) {
+    const b = sc.bug;
+    if (!b) return [];
+    return b.actions.map((a, i) => sc.transitions.findIndex((t) => t.from === b.states[i] && t.to === b.states[i + 1] && t.action === a));
+  }
+  var fnsOfActions = (sc, names) => [...new Set(names.flatMap((n) => (actionOf(sc, n) || {
+    functions: []
+  }).functions))];
+  function marked() {
+    const sc = chart(), i = sel();
+    if (!sc) return {
+      impl: /* @__PURE__ */ new Set(),
+      bug: /* @__PURE__ */ new Set()
+    };
+    return {
+      impl: new Set(i === null ? [] : fnsOfActions(sc, [sc.transitions[i].action])),
+      bug: new Set(bugOn() && sc.bug ? fnsOfActions(sc, sc.bug.actions) : [])
+    };
+  }
+  function showOnMap(fns) {
+    const S = snap(), have = fns.filter((f) => S.F[f]);
+    if (!have.length) return false;
+    const score = /* @__PURE__ */ new Map();
+    for (const f of have) for (const k of ENG.kinship(S, f)) score.set(k.c.id, (score.get(k.c.id) || 0) + 1);
+    let best = null, n = 0;
+    for (const c of S.CMDS) {
+      const s = score.get(c.id) || 0;
+      if (s > n) {
+        n = s;
+        best = c.id;
+      }
+    }
+    if (best) {
+      const sp = ENG.shortest(S, best), target = have.find((f) => sp.has(f));
+      reveal(best, target, false);
+      setView("graph", "cmd");
+    } else {
+      inspect(have[0]);
+      setView("graph", "all");
+    }
+    return true;
+  }
+  function pickTransition(i, toMap = true) {
+    const sc = chart();
+    if (!sc) return;
+    setSel(i);
+    setSelState(null);
+    drawMarks();
+    if (toMap) showOnMap(fnsOfActions(sc, [sc.transitions[i].action]));
+  }
+  function openTransition(i) {
+    setSel(i);
+    setSelState(null);
+    setView("chart");
+  }
+  function markMap() {
+    const svg = document.getElementById("gsvg");
+    if (!svg) return;
+    const {
+      impl,
+      bug
+    } = marked();
+    svg.querySelectorAll(".gn").forEach((g) => {
+      const id = g.dataset.id || "";
+      g.classList.toggle("sc-impl", impl.has(id));
+      g.classList.toggle("sc-bug", bug.has(id));
+    });
+    const lg = document.getElementById("sc-lg");
+    if (lg) lg.hidden = !impl.size && !bug.size;
+  }
+  var LAID = null;
+  var MONO2 = '500 12px "JetBrains Mono", ui-monospace, monospace';
+  var mctx2 = document.createElement("canvas").getContext("2d");
+  var tw2 = (s) => {
+    if (!mctx2) return s.length * 7.3;
+    mctx2.font = MONO2;
+    return mctx2.measureText(s).width || s.length * 7.3;
+  };
+  var fx2 = (v) => v.toFixed(1);
+  function lay(sc) {
+    if (LAID) return LAID;
+    const idx = new Map(sc.states.map((s, i) => [s.id, i]));
+    const rank = sc.states.map(() => -1);
+    let q = sc.states.map((s, i) => s.init ? i : -1).filter((i) => i >= 0);
+    if (!q.length && sc.states.length) q = [0];
+    for (const i of q) rank[i] = 0;
+    while (q.length) {
+      const next = [];
+      for (const i of q) for (const t of sc.transitions) if (t.from === sc.states[i].id) {
+        const j = idx.get(t.to);
+        if (j !== void 0 && rank[j] < 0) {
+          rank[j] = rank[i] + 1;
+          next.push(j);
+        }
+      }
+      q = next;
+    }
+    const deepest = Math.max(0, ...rank);
+    const nodes = sc.states.map((s, i) => {
+      const lines = s.label.split("\n");
+      return [Math.max(...lines.map((l) => tw2(l))) + 28, lines.length * 17 + 16, rank[i] < 0 ? deepest + 1 : rank[i], 0];
+    });
+    const edges = sc.transitions.map((t) => [idx.get(t.from) ?? 0, idx.get(t.to) ?? 0]);
+    const p = ENG.layout(nodes, edges, 1);
+    const out = {
+      nodes: /* @__PURE__ */ new Map(),
+      edges: [],
+      w: p.w,
+      h: p.h
+    };
+    sc.states.forEach((s, i) => out.nodes.set(s.id, {
+      x: p.nodes[i][0],
+      y: p.nodes[i][1],
+      w: nodes[i][0],
+      h: nodes[i][1]
+    }));
+    for (const e of p.edges) {
+      const pts = [];
+      for (let j = 0; j < e.length; j += 2) pts.push({
+        x: e[j],
+        y: e[j + 1]
+      });
+      out.edges.push(pts);
+    }
+    return LAID = out;
+  }
+  function pathD2(p) {
+    let d = "M" + fx2(p[0].x) + "," + fx2(p[0].y);
+    if (p.length === 2) return d + "L" + fx2(p[1].x) + "," + fx2(p[1].y);
+    for (let i = 1; i < p.length - 1; i++) {
+      const last = i === p.length - 2, ex = last ? p[i + 1].x : (p[i].x + p[i + 1].x) / 2, ey = last ? p[i + 1].y : (p[i].y + p[i + 1].y) / 2;
+      d += "Q" + fx2(p[i].x) + "," + fx2(p[i].y) + " " + fx2(ex) + "," + fx2(ey);
+    }
+    return d;
+  }
+  function mid(p) {
+    const k = p.length;
+    return k % 2 ? p[(k - 1) / 2] : {
+      x: (p[k / 2 - 1].x + p[k / 2].x) / 2,
+      y: (p[k / 2 - 1].y + p[k / 2].y) / 2
+    };
+  }
+  function drawChart() {
+    const sc = chart(), svg = document.getElementById("scsvg");
+    if (!sc || !svg) return;
+    const L = lay(sc);
+    let s = '<defs><marker id="sc-ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" class="sc-mk"/></marker><marker id="sc-ar-on" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" class="sc-mk-on"/></marker></defs>';
+    let labels = "";
+    sc.transitions.forEach((t, i) => {
+      const p = L.edges[i];
+      if (!p || p.length < 2) return;
+      const m = mid(p), w = tw2(t.action) + 16, title = "<title>" + esc(t.action + ": " + short(sc, t.from) + " → " + short(sc, t.to)) + "</title>";
+      s += '<g class="st" data-t="' + i + '">' + title + '<path class="st-hit" d="' + pathD2(p) + '"/><path class="st-line" d="' + pathD2(p) + '" marker-end="url(#sc-ar)"/></g>';
+      labels += '<g class="st stl" data-t="' + i + '" data-w="' + fx2(w) + '" tabindex="0" role="button" transform="translate(' + fx2(m.x) + "," + fx2(m.y) + ')">' + title + '<rect class="st-lb" x="' + fx2(-w / 2) + '" y="-10" width="' + fx2(w) + '" height="20" rx="10"/><text y="4" text-anchor="middle">' + esc(t.action) + "</text></g>";
+    });
+    for (const st of sc.states) {
+      const n = L.nodes.get(st.id);
+      if (!n) continue;
+      const x = n.x - n.w / 2, y = n.y - n.h / 2;
+      s += '<g class="ss' + (st.init ? " init" : "") + '" data-s="' + esc(st.id) + '" tabindex="0" role="button" transform="translate(' + fx2(x) + "," + fx2(y) + ')"><title>' + esc((st.init ? "시작 상태 · " : "") + short(sc, st.id)) + "</title>" + (st.init ? '<circle class="ss-start" cx="' + fx2(n.w / 2) + '" cy="-24" r="6"/><path class="ss-startline" d="M' + fx2(n.w / 2) + ",-18 L" + fx2(n.w / 2) + ',-3" marker-end="url(#sc-ar)"/>' : "") + '<rect class="box" width="' + fx2(n.w) + '" height="' + fx2(n.h) + '" rx="10"/>' + st.label.split("\n").map((l, j) => '<text x="14" y="' + (22 + j * 17) + '">' + esc(l) + "</text>").join("") + "</g>";
+    }
+    svg.setAttribute("viewBox", "0 0 " + fx2(L.w) + " " + fx2(L.h));
+    svg.setAttribute("width", fx2(L.w));
+    svg.setAttribute("height", fx2(L.h));
+    svg.innerHTML = s + labels;
+    placeLabels(svg, L);
+    drawMarks();
+  }
+  function placeLabels(svg, L) {
+    const boxes = [...L.nodes.values()].map((n) => ({
+      x: n.x - n.w / 2 - 2,
+      y: n.y - n.h / 2 - 2,
+      w: n.w + 4,
+      h: n.h + 4
+    }));
+    const hits = (b) => boxes.some((o) => b.x < o.x + o.w && o.x < b.x + b.w && b.y < o.y + o.h && o.y < b.y + b.h);
+    svg.querySelectorAll(".stl").forEach((g) => {
+      const line = svg.querySelector('.st:not(.stl)[data-t="' + g.dataset.t + '"] .st-line'), w = Number(g.dataset.w);
+      if (!line || typeof line.getTotalLength !== "function") return;
+      const len = line.getTotalLength();
+      let spot = null, first = null;
+      for (const dx of [0, -(w / 2 + 6), w / 2 + 6]) {
+        for (const f of [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82]) {
+          const q = line.getPointAtLength(len * f), p = {
+            x: q.x + dx,
+            y: q.y
+          }, b = {
+            x: p.x - w / 2,
+            y: p.y - 10,
+            w,
+            h: 20
+          };
+          if (!first) first = p;
+          if (!hits(b)) {
+            spot = p;
+            break;
+          }
+        }
+        if (spot) break;
+      }
+      const at = spot || first;
+      if (!at) return;
+      g.setAttribute("transform", "translate(" + fx2(at.x) + "," + fx2(at.y) + ")");
+      boxes.push({
+        x: at.x - w / 2 - 2,
+        y: at.y - 12,
+        w: w + 4,
+        h: 24
+      });
+    });
+  }
+  function drawMarks() {
+    const sc = chart(), svg = document.getElementById("scsvg");
+    if (!sc || !svg) return;
+    const i = sel(), steps = new Set(bugOn() ? bugSteps(sc) : []), bugStates = new Set(bugOn() && sc.bug ? sc.bug.states : []);
+    const last = bugOn() && sc.bug ? sc.bug.states[sc.bug.states.length - 1] : null;
+    svg.querySelectorAll(".st").forEach((g) => {
+      const k = Number(g.dataset.t), on = k === i;
+      g.classList.toggle("on", on);
+      g.classList.toggle("bug", steps.has(k));
+      const line = g.querySelector(".st-line");
+      if (line) line.setAttribute("marker-end", "url(#sc-ar" + (on || steps.has(k) ? "-on" : "") + ")");
+    });
+    svg.querySelectorAll(".ss").forEach((g) => {
+      const id = g.dataset.s || "";
+      g.classList.toggle("on", id === selState());
+      g.classList.toggle("bug", bugStates.has(id));
+      g.classList.toggle("bad", id === last);
+    });
+  }
+  function FnButton(p) {
+    const f = snap().F[p.id];
+    if (!f) return (() => {
+      var _el$ = _tmpl$5();
+      insert(_el$, () => p.id);
+      return _el$;
+    })();
+    return (() => {
+      var _el$2 = _tmpl$22();
+      _el$2.$$click = () => showOnMap([p.id]);
+      insert(_el$2, () => f.name, null);
+      insert(_el$2, (() => {
+        var _c$ = memo(() => !!p.off);
+        return () => _c$() ? _tmpl$32() : null;
+      })(), null);
+      createRenderEffect((_p$) => {
+        var _v$ = "sc-fn" + (p.off ? " off" : ""), _v$2 = p.id, _v$3 = f.sum;
+        _v$ !== _p$.e && className(_el$2, _p$.e = _v$);
+        _v$2 !== _p$.t && setAttribute(_el$2, "data-scfn", _p$.t = _v$2);
+        _v$3 !== _p$.a && setAttribute(_el$2, "title", _p$.a = _v$3);
+        return _p$;
+      }, {
+        e: void 0,
+        t: void 0,
+        a: void 0
+      });
+      return _el$2;
+    })();
+  }
+  function ChartPanel() {
+    return memo(() => {
+      const sc = chart();
+      if (!sc) return null;
+      const S = snap(), i = sel(), st = selState(), t = i === null ? null : sc.transitions[i];
+      const off = (id) => !!S.F[id] && ENG.kinship(S, id).length === 0;
+      const unmapped = sc.actions.filter((a) => !a.functions.length), unused = sc.actions.filter((a) => !sc.transitions.some((x) => x.action === a.name));
+      const offPath = sc.actions.filter((a) => a.functions.some(off));
+      const steps = bugSteps(sc);
+      return [t ? (() => {
+        var _el$8 = _tmpl$52(), _el$9 = _el$8.firstChild, _el$0 = _el$9.nextSibling, _el$1 = _el$0.firstChild, _el$10 = _el$1.nextSibling, _el$12 = _el$10.nextSibling, _el$11 = _el$12.nextSibling;
+        insert(_el$1, () => t.action);
+        insert(_el$0, () => short(sc, t.from), _el$12);
+        insert(_el$0, () => short(sc, t.to), null);
+        insert(_el$8, () => {
+          const a = actionOf(sc, t.action);
+          return a && a.functions.length ? [memo(() => memo(() => !!a.note)() ? (() => {
+            var _el$15 = _tmpl$8();
+            insert(_el$15, () => a.note);
+            return _el$15;
+          })() : null), (() => {
+            var _el$13 = _tmpl$6();
+            insert(_el$13, () => a.functions.map((id) => createComponent(FnButton, {
+              id,
+              get off() {
+                return off(id);
+              }
+            })));
+            return _el$13;
+          })(), _tmpl$7()] : _tmpl$9();
+        }, null);
+        return _el$8;
+      })() : st ? (() => {
+        var _el$17 = _tmpl$0(), _el$18 = _el$17.firstChild, _el$19 = _el$18.nextSibling, _el$20 = _el$19.nextSibling;
+        insert(_el$19, () => short(sc, st));
+        insert(_el$20, () => sc.transitions.map((x, k) => x.from === st || x.to === st ? (() => {
+          var _el$21 = _tmpl$1(), _el$22 = _el$21.firstChild;
+          _el$21.$$click = () => pickTransition(k, false);
+          setAttribute(_el$21, "data-sct", k);
+          insert(_el$22, () => x.action);
+          insert(_el$21, (() => {
+            var _c$5 = memo(() => x.from === st);
+            return () => _c$5() ? "→ " + short(sc, x.to) : "← " + short(sc, x.from);
+          })(), null);
+          return _el$21;
+        })() : null));
+        return _el$17;
+      })() : _tmpl$10(), (() => {
+        var _el$4 = _tmpl$42(), _el$5 = _el$4.firstChild, _el$6 = _el$5.firstChild, _el$7 = _el$5.nextSibling;
+        insert(_el$5, () => sc.actions.length, null);
+        insert(_el$7, createComponent(For, {
+          get each() {
+            return sc.actions;
+          },
+          children: (a) => (() => {
+            var _el$24 = _tmpl$11(), _el$25 = _el$24.firstChild, _el$26 = _el$25.nextSibling, _el$27 = _el$26.firstChild, _el$28 = _el$26.nextSibling;
+            insert(_el$25, () => a.name);
+            insert(_el$26, () => sc.transitions.filter((x) => x.action === a.name).length, null);
+            insert(_el$28, (() => {
+              var _c$6 = memo(() => !!a.functions.length);
+              return () => _c$6() ? a.functions.map((id) => createComponent(FnButton, {
+                id,
+                get off() {
+                  return off(id);
+                }
+              })) : _tmpl$12();
+            })());
+            return _el$24;
+          })()
+        }));
+        insert(_el$4, (() => {
+          var _c$2 = memo(() => !!unmapped.length);
+          return () => _c$2() ? (() => {
+            var _el$30 = _tmpl$13(), _el$31 = _el$30.firstChild, _el$33 = _el$31.nextSibling, _el$32 = _el$33.nextSibling;
+            insert(_el$30, () => unmapped.length, _el$33);
+            insert(_el$30, () => unmapped.map((a) => a.name).join(", "), null);
+            return _el$30;
+          })() : null;
+        })(), null);
+        insert(_el$4, (() => {
+          var _c$3 = memo(() => !!offPath.length);
+          return () => _c$3() ? (() => {
+            var _el$34 = _tmpl$14(), _el$35 = _el$34.firstChild, _el$37 = _el$35.nextSibling, _el$36 = _el$37.nextSibling;
+            insert(_el$34, () => offPath.length, _el$37);
+            insert(_el$34, () => offPath.map((a) => a.name + " (" + a.functions.filter(off).map((id) => S.F[id].name).join(", ") + ")").join(", "), null);
+            return _el$34;
+          })() : null;
+        })(), null);
+        insert(_el$4, (() => {
+          var _c$4 = memo(() => !!unused.length);
+          return () => _c$4() ? (() => {
+            var _el$38 = _tmpl$15(), _el$39 = _el$38.firstChild, _el$41 = _el$39.nextSibling, _el$40 = _el$41.nextSibling;
+            insert(_el$38, () => unused.length, _el$41);
+            insert(_el$38, () => unused.map((a) => a.name).join(", "), null);
+            return _el$38;
+          })() : null;
+        })(), null);
+        return _el$4;
+      })(), memo(() => memo(() => !!sc.bug)() ? (() => {
+        var _el$42 = _tmpl$16(), _el$43 = _el$42.firstChild, _el$44 = _el$43.nextSibling, _el$45 = _el$44.nextSibling;
+        insert(_el$42, (() => {
+          var _c$7 = memo(() => !!sc.bug.invariant);
+          return () => _c$7() ? (() => {
+            var _el$46 = _tmpl$17(), _el$47 = _el$46.firstChild, _el$48 = _el$47.nextSibling, _el$49 = _el$48.nextSibling, _el$51 = _el$49.nextSibling, _el$50 = _el$51.nextSibling;
+            insert(_el$48, () => sc.bug.invariant);
+            insert(_el$46, () => sc.bug.actions.length, _el$51);
+            return _el$46;
+          })() : null;
+        })(), _el$44);
+        insert(_el$44, () => sc.bug.actions.map((a, k) => (() => {
+          var _el$52 = _tmpl$18(), _el$53 = _el$52.firstChild, _el$54 = _el$53.firstChild, _el$55 = _el$54.nextSibling;
+          _el$53.$$click = () => {
+            setBugOn(true);
+            if (steps[k] >= 0) pickTransition(steps[k], false);
+            else drawMarks();
+          };
+          setAttribute(_el$53, "data-scbug", k);
+          insert(_el$54, a);
+          insert(_el$53, () => short(sc, sc.bug.states[k]), _el$55);
+          insert(_el$53, () => short(sc, sc.bug.states[k + 1]), null);
+          return _el$52;
+        })()));
+        _el$45.$$click = () => {
+          setBugOn(true);
+          drawMarks();
+          showOnMap(fnsOfActions(sc, sc.bug.actions));
+        };
+        return _el$42;
+      })() : null), memo(() => memo(() => !!(sc.invariants && sc.invariants.length))() ? (() => {
+        var _el$56 = _tmpl$19(), _el$57 = _el$56.firstChild, _el$58 = _el$57.firstChild, _el$59 = _el$57.nextSibling;
+        insert(_el$57, () => sc.invariants.length, null);
+        insert(_el$59, () => sc.invariants.map((v) => (() => {
+          var _el$60 = _tmpl$20(), _el$61 = _el$60.firstChild, _el$62 = _el$61.nextSibling, _el$63 = _el$62.nextSibling;
+          insert(_el$61, () => v.name);
+          insert(_el$63, () => (v.functions || []).map((id) => createComponent(FnButton, {
+            id
+          })), null);
+          insert(_el$63, () => (v.tests || []).map((n) => (() => {
+            var _el$64 = _tmpl$21();
+            insert(_el$64, n);
+            return _el$64;
+          })()), null);
+          insert(_el$63, (() => {
+            var _c$8 = memo(() => !!(!(v.functions || []).length && !(v.tests || []).length));
+            return () => _c$8() ? _tmpl$222() : null;
+          })(), null);
+          return _el$60;
+        })()));
+        return _el$56;
+      })() : null), memo(() => memo(() => !!(sc.variables && sc.variables.length))() ? (() => {
+        var _el$66 = _tmpl$23(), _el$67 = _el$66.firstChild, _el$68 = _el$67.nextSibling;
+        insert(_el$68, () => sc.variables.map((v) => (() => {
+          var _el$69 = _tmpl$20(), _el$70 = _el$69.firstChild, _el$71 = _el$70.nextSibling, _el$72 = _el$71.nextSibling;
+          insert(_el$70, () => v.name);
+          insert(_el$72, (() => {
+            var _c$9 = memo(() => !!(v.maps || []).length);
+            return () => _c$9() ? (v.maps || []).map((m) => (() => {
+              var _el$73 = _tmpl$21();
+              insert(_el$73, m);
+              return _el$73;
+            })()) : _tmpl$24();
+          })());
+          return _el$69;
+        })()));
+        return _el$66;
+      })() : null)];
+    });
+  }
+  function ChartSection(p) {
+    const sc = chart();
+    if (!sc) return null;
+    const acts = new Set(sc.actions.filter((a) => a.functions.includes(p.id)).map((a) => a.name));
+    const rules = (sc.invariants || []).filter((v) => (v.functions || []).includes(p.id));
+    if (!acts.size && !rules.length) return null;
+    const steps = new Set(bugSteps(sc));
+    return (() => {
+      var _el$75 = _tmpl$25(), _el$76 = _el$75.firstChild, _el$77 = _el$76.firstChild, _el$78 = _el$76.nextSibling, _el$79 = _el$78.firstChild, _el$81 = _el$79.nextSibling, _el$80 = _el$81.nextSibling;
+      insert(_el$76, (() => {
+        var _c$0 = memo(() => !!acts.size);
+        return () => _c$0() ? " " + sc.transitions.filter((t) => acts.has(t.action)).length : "";
+      })(), null);
+      insert(_el$75, (() => {
+        var _c$1 = memo(() => !!acts.size);
+        return () => _c$1() ? (() => {
+          var _el$82 = _tmpl$26();
+          insert(_el$82, () => sc.transitions.map((t, k) => acts.has(t.action) ? (() => {
+            var _el$83 = _tmpl$27(), _el$84 = _el$83.firstChild, _el$85 = _el$84.nextSibling;
+            _el$83.$$click = () => openTransition(k);
+            setAttribute(_el$83, "data-sctrans", k);
+            insert(_el$84, () => t.action);
+            insert(_el$83, () => short(sc, t.from), _el$85);
+            insert(_el$83, () => short(sc, t.to), null);
+            insert(_el$83, (() => {
+              var _c$11 = memo(() => !!steps.has(k));
+              return () => _c$11() ? _tmpl$28() : null;
+            })(), null);
+            return _el$83;
+          })() : null));
+          return _el$82;
+        })() : _tmpl$29();
+      })(), _el$78);
+      insert(_el$75, (() => {
+        var _c$10 = memo(() => !!rules.length);
+        return () => _c$10() ? (() => {
+          var _el$88 = _tmpl$30(), _el$89 = _el$88.firstChild;
+          insert(_el$88, () => rules.map((v) => v.name).join(", "), null);
+          return _el$88;
+        })() : null;
+      })(), _el$78);
+      insert(_el$78, () => sc.name, _el$81);
+      return _el$75;
+    })();
+  }
+  var CSS = String.raw`
+#chartview { display: flex; flex-direction: column; flex: none; }
+.scwrap { flex: none; position: relative; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); max-height: clamp(360px, calc(100vh - 380px), 900px); }
+#scsvg { display: block; margin: 0 auto; }
+.ss { cursor: pointer; }
+.ss .box { fill: var(--panel); stroke: var(--line-strong); stroke-width: 1.2; }
+.ss.init .box { stroke: var(--fg); stroke-width: 2; }
+.ss text { fill: var(--fg); font: 500 12px var(--f-mono); }
+.ss:hover .box, .ss:focus-visible .box { stroke: var(--accent); }
+.ss:focus { outline: none; }
+.ss.on .box { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 2.2; }
+.ss.bug .box { stroke: var(--d-del); stroke-width: 2.2; }
+.ss.bad .box { fill: var(--d-del-soft); }
+.ss-start { fill: var(--fg); }
+.ss-startline { stroke: var(--fg); stroke-width: 1.3; fill: none; }
+.st { cursor: pointer; }
+.st:focus { outline: none; }
+.st-hit { fill: none; stroke: transparent; stroke-width: 12; }
+.st-line { fill: none; stroke: var(--edge); stroke-width: 1.5; }
+.st-lb { fill: var(--panel); stroke: var(--line-strong); }
+.st text { fill: var(--fg); font: 500 11.5px var(--f-mono); }
+.st:hover .st-line, .st:focus-visible .st-line { stroke: var(--accent); }
+.st:hover .st-lb, .st:focus-visible .st-lb { stroke: var(--accent); }
+.st.bug .st-line { stroke: var(--d-del); stroke-width: 2.4; }
+.st.bug .st-lb { stroke: var(--d-del); fill: var(--d-del-soft); }
+.st.on .st-line { stroke: var(--k-dyn); stroke-width: 2.6; }
+.st.on .st-lb { stroke: var(--k-dyn); fill: var(--k-dyn-soft); }
+.sc-mk { fill: var(--edge); } .sc-mk-on { fill: var(--fg); }
+#scinfo section { display: flex; flex-direction: column; gap: 8px; padding-block: 12px; border-bottom: 1px solid var(--line); }
+#scinfo section:last-child { border-bottom: 0; }
+#scinfo h3 { margin: 0; font-size: 14px; font-weight: 500; font-family: var(--f-mono); overflow-wrap: anywhere; }
+.sc-hint { padding-top: 10px; }
+.sc-act { font: 600 12px var(--f-mono); color: var(--k-dyn); margin-right: 8px; }
+.sc-table { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); gap: 6px 12px; align-items: baseline; }
+.sc-row { display: contents; }
+.sc-n { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.sc-fns { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+.sc-fn { font: 500 12px var(--f-mono); padding: 1px 7px; border-radius: 4px; background: var(--sunk); overflow-wrap: anywhere; text-align: left; }
+.sc-fn:hover { color: var(--accent); }
+.sc-fn.off { background: var(--d-mod-soft); }
+.sc-fn small, .sc-bugtag { flex: none; margin-left: 6px; font: 600 10.5px var(--f-ui); color: var(--d-mod); }
+.sc-bugtag { color: var(--d-del); }
+.sc-fn.missing { color: var(--faint); text-decoration: line-through; }
+.sc-test { font: 500 12px var(--f-mono); padding: 1px 7px; border-radius: 4px; border: 1px solid var(--line); overflow-wrap: anywhere; }
+.sc-warn { margin: 0; font-size: 12.5px; color: var(--d-mod); }
+.sc-list { display: grid; gap: 2px; }
+.sc-list button .sc-act, .sc-bugs button .sc-act { flex: none; }
+.sc-list button, .sc-bugs button { display: flex; align-items: baseline; gap: 2px; text-align: left; padding: 3px 4px; border-radius: 4px; font: 500 12px var(--f-mono); overflow-wrap: anywhere; }
+.sc-list button:hover, .sc-bugs button:hover { background: var(--sunk); }
+.sc-bugs { margin: 0; padding-left: 22px; display: grid; gap: 2px; font-size: 12px; color: var(--muted); }
+.sc-go { align-self: flex-start; font-size: 12.5px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+.sc-go:hover { border-color: var(--accent); color: var(--accent); }
+.gn.sc-impl .box { stroke: var(--k-dyn); stroke-width: 3; }
+.gn.sc-bug .box { fill: var(--d-del-soft); }
+.gn.sc-bug:not(.sc-impl) .box { stroke: var(--d-del); stroke-width: 2.4; }
+.gn.sc-impl.dim, .gn.sc-bug.dim { opacity: .85; }
+#sc-lg button { font-size: 11.5px; color: var(--muted); text-decoration: underline; text-underline-offset: 2px; margin-left: 4px; }
+`;
+  function startChart(v0) {
+    const sc = chart();
+    if (!sc) return;
+    const style2 = document.createElement("style");
+    style2.id = "chart-css";
+    style2.textContent = CSS;
+    document.head.appendChild(style2);
+    const tab = document.createElement("button");
+    tab.setAttribute("role", "tab");
+    tab.id = "vt-chart";
+    tab.setAttribute("aria-selected", "false");
+    tab.textContent = "상태 차트";
+    document.querySelector(".viewtabs").appendChild(tab);
+    tab.addEventListener("click", () => setView("chart"));
+    const panel = document.createElement("div");
+    panel.id = "chartview";
+    panel.hidden = true;
+    panel.innerHTML = '<div class="toolbar"><label><input type="checkbox" id="sc-bug"' + (sc.bug ? "" : " disabled") + '> 버그 경로 강조</label><span class="legend"><span class="lg"><i style="background:var(--k-dyn)"></i>선택한 전이</span>' + (sc.bug ? '<span class="lg"><i style="background:var(--d-del)"></i>버그 경로' + (sc.bug.invariant ? " (" + esc(sc.bug.invariant) + " 위반)" : "") + "</span>" : "") + '</span><span class="hnote">' + esc(sc.name) + " · 상태 " + sc.states.length + " · 전이 " + sc.transitions.length + '</span></div><div class="scwrap"><svg id="scsvg" role="img" aria-label="상태 차트"></svg></div><div id="scinfo"></div>';
+    document.getElementById("graphview").after(panel);
+    const lg = document.querySelector("#graphview .toolbar .legend");
+    if (lg) {
+      const item = document.createElement("span");
+      item.className = "lg";
+      item.id = "sc-lg";
+      item.hidden = true;
+      item.innerHTML = '<i style="background:var(--k-dyn)"></i>상태 차트 전이의 구현 함수<button type="button">지우기</button>';
+      item.querySelector("button").addEventListener("click", () => {
+        setSel(null);
+        setBugOn(false);
+        markMap();
+        drawMarks();
+      });
+      lg.appendChild(item);
+    }
+    render(ChartPanel, document.getElementById("scinfo"));
+    const box = document.getElementById("sc-bug");
+    box.addEventListener("change", () => {
+      setBugOn(box.checked);
+      drawMarks();
+    });
+    const svg = document.getElementById("scsvg");
+    const pick = (el) => {
+      const t = el && el.closest(".st"), s = el && el.closest(".ss");
+      if (t) pickTransition(Number(t.dataset.t));
+      else if (s) {
+        setSelState(s.dataset.s || null);
+        setSel(null);
+        drawMarks();
+      }
+    };
+    svg.addEventListener("click", (e) => pick(e.target));
+    svg.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        pick(e.target);
+      }
+    });
+    mapHooks.push(markMap);
+    viewHooks.push((v) => {
+      tab.setAttribute("aria-selected", String(v === "chart"));
+      panel.hidden = v !== "chart";
+      box.checked = bugOn();
+      if (v !== "chart") return;
+      document.getElementById("chead").hidden = true;
+      try {
+        history.replaceState(null, "", "#chart");
+      } catch {
+      }
+      requestAnimationFrame(drawChart);
+    });
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => {
+      LAID = null;
+      if (!panel.hidden) drawChart();
+    });
+    if (v0 === "chart") setView("chart");
+  }
+  delegateEvents(["click"]);
+
   // src/app/panels.tsx
-  var _tmpl$5 = /* @__PURE__ */ template(`<span>`);
-  var _tmpl$22 = /* @__PURE__ */ template(`<p class=empty>맞는 커맨드가 없습니다.`);
-  var _tmpl$32 = /* @__PURE__ */ template(`<div class=grp><div class=label><span></span><span>`);
-  var _tmpl$42 = /* @__PURE__ */ template(`<button class=cmd><span></span><span class=p></span><span class=m> · 함수 <!>개 · 최대 <!>촌`);
-  var _tmpl$52 = /* @__PURE__ */ template(`<div class=ctitle><span></span><h1>`);
-  var _tmpl$6 = /* @__PURE__ */ template(`<div class=cdesc>`);
-  var _tmpl$7 = /* @__PURE__ */ template(`<div class=cmeta><span>등록 위치 <span class=mono></span></span><span>핸들러 <span class=mono>`);
-  var _tmpl$8 = /* @__PURE__ */ template(`<div class=cmeta><span>도달하는 함수 <b></b>개</span><span>거치는 crate <b></b>개</span><span>비동기·네트워크 경계 <b></b>곳`);
-  var _tmpl$9 = /* @__PURE__ */ template(`<div class=crates>`);
-  var _tmpl$0 = /* @__PURE__ */ template(`<div class=cimpact>이번 비교의 영향: <b>`);
-  var _tmpl$1 = /* @__PURE__ */ template(`<section><span class=label>이번 비교에서 바뀐 코드 <span></span></span><div class=codecap><span>:</span><span></span></div><pre class="code codediff">`);
-  var _tmpl$10 = /* @__PURE__ */ template(`<p class=explain>`);
-  var _tmpl$11 = /* @__PURE__ */ template(`<span class=label>이 함수에 닿는 테스트 `);
-  var _tmpl$12 = /* @__PURE__ */ template(`<div class=tlist>`);
-  var _tmpl$13 = /* @__PURE__ */ template(`<button><span>`);
-  var _tmpl$14 = /* @__PURE__ */ template(`<section><span class=label>선택한 함수</span><h2></h2><span class=loc>:</span><div></div><p>`);
-  var _tmpl$15 = /* @__PURE__ */ template(`<section><span class=label>커맨드와의 촌수</span><p class=explain>촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.`);
-  var _tmpl$16 = /* @__PURE__ */ template(`<section><span class=label> 에서 오는 경로`);
-  var _tmpl$17 = /* @__PURE__ */ template(`<section><span class=label>호출하는 곳 </span><div class=links></div><span class=label>호출하는 대상 </span><div class=links>`);
-  var _tmpl$18 = /* @__PURE__ */ template(`<section><span class=label>코드`);
-  var _tmpl$19 = /* @__PURE__ */ template(`<p class=note>`);
-  var _tmpl$20 = /* @__PURE__ */ template(`<div class=kin>`);
-  var _tmpl$21 = /* @__PURE__ */ template(`<button><span class=c><span></span><span></span></span><span class=chon><small>촌`);
-  var _tmpl$222 = /* @__PURE__ */ template(`<span class="dir i">간접 · `);
-  var _tmpl$23 = /* @__PURE__ */ template(`<span class="dir d">직접`);
-  var _tmpl$24 = /* @__PURE__ */ template(`<p class=empty>어느 외부 커맨드에서도 호출 경로가 없습니다.`);
-  var _tmpl$25 = /* @__PURE__ */ template(`<details class=unreach><summary>호출 경로가 없는 커맨드 <!>개</summary><p>`);
-  var _tmpl$26 = /* @__PURE__ */ template(`<div class=trail>`);
-  var _tmpl$27 = /* @__PURE__ */ template(`<button>`);
-  var _tmpl$28 = /* @__PURE__ */ template(`<p class=empty>현재 커맨드에서는 이 함수에 닿지 않습니다.`);
-  var _tmpl$29 = /* @__PURE__ */ template(`<span class=empty>없음. 외부 커맨드의 핸들러입니다.`);
-  var _tmpl$30 = /* @__PURE__ */ template(`<span class=empty>없음`);
-  var _tmpl$31 = /* @__PURE__ */ template(`<header><span>"<!>" 결과 <!>개</span><button id=rclose>닫기`);
+  var _tmpl$31 = /* @__PURE__ */ template(`<span>`);
+  var _tmpl$210 = /* @__PURE__ */ template(`<p class=empty>맞는 커맨드가 없습니다.`);
+  var _tmpl$33 = /* @__PURE__ */ template(`<div class=grp><div class=label><span></span><span>`);
+  var _tmpl$43 = /* @__PURE__ */ template(`<button class=cmd><span></span><span class=p></span><span class=m> · 함수 <!>개 · 최대 <!>촌`);
+  var _tmpl$53 = /* @__PURE__ */ template(`<div class=ctitle><span></span><h1>`);
+  var _tmpl$62 = /* @__PURE__ */ template(`<div class=cdesc>`);
+  var _tmpl$72 = /* @__PURE__ */ template(`<div class=cmeta><span>등록 위치 <span class=mono></span></span><span>핸들러 <span class=mono>`);
+  var _tmpl$82 = /* @__PURE__ */ template(`<div class=cmeta><span>도달하는 함수 <b></b>개</span><span>거치는 crate <b></b>개</span><span>비동기·네트워크 경계 <b></b>곳`);
+  var _tmpl$92 = /* @__PURE__ */ template(`<div class=crates>`);
+  var _tmpl$02 = /* @__PURE__ */ template(`<div class=cimpact>이번 비교의 영향: <b>`);
+  var _tmpl$110 = /* @__PURE__ */ template(`<section><span class=label>이번 비교에서 바뀐 코드 <span></span></span><div class=codecap><span>:</span><span></span></div><pre class="code codediff">`);
+  var _tmpl$102 = /* @__PURE__ */ template(`<p class=explain>`);
+  var _tmpl$112 = /* @__PURE__ */ template(`<span class=label>이 함수에 닿는 테스트 `);
+  var _tmpl$122 = /* @__PURE__ */ template(`<div class=tlist>`);
+  var _tmpl$132 = /* @__PURE__ */ template(`<button><span>`);
+  var _tmpl$142 = /* @__PURE__ */ template(`<section><span class=label>선택한 함수</span><h2></h2><span class=loc>:</span><div></div><p>`);
+  var _tmpl$152 = /* @__PURE__ */ template(`<section><span class=label>커맨드와의 촌수</span><p class=explain>촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.`);
+  var _tmpl$162 = /* @__PURE__ */ template(`<section><span class=label> 에서 오는 경로`);
+  var _tmpl$172 = /* @__PURE__ */ template(`<section><span class=label>호출하는 곳 </span><div class=links></div><span class=label>호출하는 대상 </span><div class=links>`);
+  var _tmpl$182 = /* @__PURE__ */ template(`<section><span class=label>코드`);
+  var _tmpl$192 = /* @__PURE__ */ template(`<p class=note>`);
+  var _tmpl$202 = /* @__PURE__ */ template(`<div class=kin>`);
+  var _tmpl$212 = /* @__PURE__ */ template(`<button><span class=c><span></span><span></span></span><span class=chon><small>촌`);
+  var _tmpl$223 = /* @__PURE__ */ template(`<span class="dir i">간접 · `);
+  var _tmpl$232 = /* @__PURE__ */ template(`<span class="dir d">직접`);
+  var _tmpl$242 = /* @__PURE__ */ template(`<p class=empty>어느 외부 커맨드에서도 호출 경로가 없습니다.`);
+  var _tmpl$252 = /* @__PURE__ */ template(`<details class=unreach><summary>호출 경로가 없는 커맨드 <!>개</summary><p>`);
+  var _tmpl$262 = /* @__PURE__ */ template(`<div class=trail>`);
+  var _tmpl$272 = /* @__PURE__ */ template(`<button>`);
+  var _tmpl$282 = /* @__PURE__ */ template(`<p class=empty>현재 커맨드에서는 이 함수에 닿지 않습니다.`);
+  var _tmpl$292 = /* @__PURE__ */ template(`<span class=empty>없음. 외부 커맨드의 핸들러입니다.`);
+  var _tmpl$302 = /* @__PURE__ */ template(`<span class=empty>없음`);
+  var _tmpl$312 = /* @__PURE__ */ template(`<header><span>"<!>" 결과 <!>개</span><button id=rclose>닫기`);
   var _tmpl$322 = /* @__PURE__ */ template(`<p class=explain style="padding:8px 6px 2px">목업은 키워드 일치로 순위를 매깁니다. 실제 제품은 함수 요약과 예상 질문의 임베딩 검색 뒤에 리랭킹합니다.`);
-  var _tmpl$33 = /* @__PURE__ */ template(`<button class=res><span class=n></span><span class=bar title=관련도><i></i></span><span class=s></span><span class=w>`);
+  var _tmpl$332 = /* @__PURE__ */ template(`<button class=res><span class=n></span><span class=bar title=관련도><i></i></span><span class=s></span><span class=w>`);
   var _tmpl$34 = /* @__PURE__ */ template(`<p class=empty>맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.`);
   var _tmpl$35 = /* @__PURE__ */ template(`<li><button><span class=dot></span><span class=tb><span class=l1><span class=sha></span></span><span class=t>`);
   var _tmpl$36 = /* @__PURE__ */ template(`<span class="vchip v-base">릴리스`);
@@ -1923,7 +2578,7 @@
   var _tmpl$40 = /* @__PURE__ */ template(`<div><span class=label>PR 단계 테스트 판정</span><h3></h3><p></p><div class=vstats><span>바뀐 함수 <b></b>개 (추가 <!>, 수정 <!>, 삭제 <!>)</span><span>호출 관계 <b>+<!> −</b></span><span>영향받는 커맨드 <b></b> / </span><span>실행할 테스트 <b></b> / `);
   var _tmpl$41 = /* @__PURE__ */ template(`<section class=isec><span class=label>영향받는 외부 커맨드 `);
   var _tmpl$422 = /* @__PURE__ */ template(`<p class=iempty>바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.`);
-  var _tmpl$43 = /* @__PURE__ */ template(`<div class=irow><span class=c><span></span><span></span></span><span class=chon><small>촌</small></span><div class=why><span></span><div class=ipath></div><span class=ifoot>`);
+  var _tmpl$432 = /* @__PURE__ */ template(`<div class=irow><span class=c><span></span><span></span></span><span class=chon><small>촌</small></span><div class=why><span></span><div class=ipath></div><span class=ifoot>`);
   var _tmpl$44 = /* @__PURE__ */ template(`<section class=isec><span class=label>다시 돌릴 테스트 </span><div class=cmdline><pre id=ncmd></pre><button id=ncopy>복사`);
   var _tmpl$45 = /* @__PURE__ */ template(`<section class=isec><span class=label>판정 규칙</span><ul class=rules>`);
   var _tmpl$46 = /* @__PURE__ */ template(`<section class=isec><span class=label>바뀐 파일과 함수</span><div class=flist>`);
@@ -1933,7 +2588,7 @@
   var _tmpl$50 = /* @__PURE__ */ template(`<p class=iempty>바뀐 함수에 닿는 테스트가 없습니다.`);
   var _tmpl$51 = /* @__PURE__ */ template(`<p class=ifoot>PR 단계에서는 테스트 <!>개를 모두 돌립니다.`);
   var _tmpl$522 = /* @__PURE__ */ template(`<details class=unreach><summary>이번에 건너뛰는 테스트 <!>개</summary><p class=mono>`);
-  var _tmpl$53 = /* @__PURE__ */ template(`<li><span class=st></span><b></b><span class=dt>`);
+  var _tmpl$532 = /* @__PURE__ */ template(`<li><span class=st></span><b></b><span class=dt>`);
   var _tmpl$54 = /* @__PURE__ */ template(`<span class=f><span class=p></span><span class=pa>+</span><span class=pd>−`);
   var _tmpl$55 = /* @__PURE__ */ template(`<span class="mono hnote">`);
   var _tmpl$56 = /* @__PURE__ */ template(`<div class=fnchips>`);
@@ -1941,7 +2596,7 @@
   function ImpactBadge(p) {
     const x = impactOf(p.c.id);
     return x ? (() => {
-      var _el$ = _tmpl$5();
+      var _el$ = _tmpl$31();
       insert(_el$, (() => {
         var _c$ = memo(() => x.kind === "new");
         return () => _c$() ? "새 커맨드" : "영향 " + x.d + "촌 · " + KIND_LABEL[x.kind];
@@ -1966,7 +2621,7 @@
   function Catalog() {
     return memo(() => {
       const S = snap(), list = catalogGroups(S, filter());
-      if (!list.length) return _tmpl$22();
+      if (!list.length) return _tmpl$210();
       const order = list.flatMap(([, cs]) => cs), place = new Map(order.map((c, i) => [c, i]));
       const shown = progressive(order.length, CATALOG_FIRST, CATALOG_STEP), drawn = (c) => place.get(c) < shown();
       const stats = createMemo(() => ENG.cmdStats(S, order.slice(0, shown()).map((c) => c.id)));
@@ -1975,7 +2630,7 @@
           return list.filter(([, cs]) => drawn(cs[0]));
         },
         children: ([g, cs]) => (() => {
-          var _el$3 = _tmpl$32(), _el$4 = _el$3.firstChild, _el$5 = _el$4.firstChild, _el$6 = _el$5.nextSibling;
+          var _el$3 = _tmpl$33(), _el$4 = _el$3.firstChild, _el$5 = _el$4.firstChild, _el$6 = _el$5.nextSibling;
           insert(_el$5, g);
           insert(_el$6, () => cs.length);
           insert(_el$3, createComponent(For, {
@@ -1985,7 +2640,7 @@
             children: (c) => {
               const s = stats().get(c.id);
               return (() => {
-                var _el$7 = _tmpl$42(), _el$8 = _el$7.firstChild, _el$9 = _el$8.nextSibling, _el$0 = _el$9.nextSibling, _el$1 = _el$0.firstChild, _el$12 = _el$1.nextSibling, _el$10 = _el$12.nextSibling, _el$13 = _el$10.nextSibling, _el$11 = _el$13.nextSibling;
+                var _el$7 = _tmpl$43(), _el$8 = _el$7.firstChild, _el$9 = _el$8.nextSibling, _el$0 = _el$9.nextSibling, _el$1 = _el$0.firstChild, _el$12 = _el$1.nextSibling, _el$10 = _el$12.nextSibling, _el$13 = _el$10.nextSibling, _el$11 = _el$13.nextSibling;
                 _el$7.$$click = () => selectCmd(c.id);
                 insert(_el$8, () => c.verb);
                 insert(_el$9, () => c.label);
@@ -2021,17 +2676,17 @@
       const reached = ENG.cmdStats(S, [c.id]).get(c.id);
       const x = impactOf(c.id);
       return [(() => {
-        var _el$14 = _tmpl$52(), _el$15 = _el$14.firstChild, _el$16 = _el$15.nextSibling;
+        var _el$14 = _tmpl$53(), _el$15 = _el$14.firstChild, _el$16 = _el$15.nextSibling;
         insert(_el$15, () => c.verb);
         insert(_el$16, () => c.label);
         createRenderEffect(() => className(_el$15, "verb " + c.verb));
         return _el$14;
       })(), (() => {
-        var _el$17 = _tmpl$6();
+        var _el$17 = _tmpl$62();
         insert(_el$17, () => c.desc);
         return _el$17;
       })(), x ? (() => {
-        var _el$36 = _tmpl$0(), _el$37 = _el$36.firstChild, _el$38 = _el$37.nextSibling;
+        var _el$36 = _tmpl$02(), _el$37 = _el$36.firstChild, _el$38 = _el$37.nextSibling;
         insert(_el$38, (() => {
           var _c$2 = memo(() => x.kind === "new");
           return () => _c$2() ? "새로 추가된 커맨드" : x.d + "촌 " + KIND_LABEL[x.kind];
@@ -2042,18 +2697,18 @@
         })(), null);
         return _el$36;
       })() : null, (() => {
-        var _el$18 = _tmpl$7(), _el$19 = _el$18.firstChild, _el$20 = _el$19.firstChild, _el$21 = _el$20.nextSibling, _el$22 = _el$19.nextSibling, _el$23 = _el$22.firstChild, _el$24 = _el$23.nextSibling;
+        var _el$18 = _tmpl$72(), _el$19 = _el$18.firstChild, _el$20 = _el$19.firstChild, _el$21 = _el$20.nextSibling, _el$22 = _el$19.nextSibling, _el$23 = _el$22.firstChild, _el$24 = _el$23.nextSibling;
         insert(_el$21, () => c.reg);
         insert(_el$24, () => S.F[c.root].name);
         return _el$18;
       })(), (() => {
-        var _el$25 = _tmpl$8(), _el$26 = _el$25.firstChild, _el$27 = _el$26.firstChild, _el$28 = _el$27.nextSibling, _el$29 = _el$26.nextSibling, _el$30 = _el$29.firstChild, _el$31 = _el$30.nextSibling, _el$32 = _el$29.nextSibling, _el$33 = _el$32.firstChild, _el$34 = _el$33.nextSibling;
+        var _el$25 = _tmpl$82(), _el$26 = _el$25.firstChild, _el$27 = _el$26.firstChild, _el$28 = _el$27.nextSibling, _el$29 = _el$26.nextSibling, _el$30 = _el$29.firstChild, _el$31 = _el$30.nextSibling, _el$32 = _el$29.nextSibling, _el$33 = _el$32.firstChild, _el$34 = _el$33.nextSibling;
         insert(_el$28, () => reached.n);
         insert(_el$31, () => Object.keys(byCrate).length);
         insert(_el$34, bounds);
         return _el$25;
       })(), (() => {
-        var _el$35 = _tmpl$9();
+        var _el$35 = _tmpl$92();
         insert(_el$35, () => Object.entries(byCrate).sort((a, b) => b[1] - a[1]).map(([cr, n]) => createComponent(CrateChip, {
           cr,
           n
@@ -2077,10 +2732,10 @@
     const hit = ENG.reaching(S, f.id, entries), reaches = new Map(entries.map((en, i) => [en, hit[i]]));
     const tests = D.tests.filter((t) => t.entry.some((en) => reaches.get(en)));
     return (() => {
-      var _el$39 = _tmpl$1(), _el$40 = _el$39.firstChild, _el$41 = _el$40.firstChild, _el$42 = _el$41.nextSibling, _el$43 = _el$40.nextSibling, _el$44 = _el$43.firstChild, _el$45 = _el$44.firstChild, _el$46 = _el$44.nextSibling, _el$47 = _el$43.nextSibling;
+      var _el$39 = _tmpl$110(), _el$40 = _el$39.firstChild, _el$41 = _el$40.firstChild, _el$42 = _el$41.nextSibling, _el$43 = _el$40.nextSibling, _el$44 = _el$43.firstChild, _el$45 = _el$44.firstChild, _el$46 = _el$44.nextSibling, _el$47 = _el$43.nextSibling;
       insert(_el$42, () => dlabel(f.d));
       insert(_el$39, by ? (() => {
-        var _el$48 = _tmpl$10();
+        var _el$48 = _tmpl$102();
         insert(_el$48, by);
         return _el$48;
       })() : null, _el$43);
@@ -2094,13 +2749,13 @@
       insert(_el$39, (() => {
         var _c$5 = memo(() => !!tests.length);
         return () => _c$5() ? [(() => {
-          var _el$49 = _tmpl$11(), _el$50 = _el$49.firstChild;
+          var _el$49 = _tmpl$112(), _el$50 = _el$49.firstChild;
           insert(_el$49, () => tests.length, null);
           return _el$49;
         })(), (() => {
-          var _el$51 = _tmpl$12();
+          var _el$51 = _tmpl$122();
           insert(_el$51, () => tests.map((t) => (() => {
-            var _el$52 = _tmpl$5();
+            var _el$52 = _tmpl$31();
             insert(_el$52, () => t.name);
             return _el$52;
           })()));
@@ -2119,7 +2774,7 @@
       const un = S.CMDS.filter((c) => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
       const callers = callersOf(id), callees = S.E[id] || [];
       const link = (x, e) => (() => {
-        var _el$53 = _tmpl$13(), _el$54 = _el$53.firstChild;
+        var _el$53 = _tmpl$132(), _el$54 = _el$53.firstChild;
         _el$53.$$click = () => inspectLink(x);
         setAttribute(_el$53, "data-inspect", x);
         insert(_el$53, createComponent(EkTag, {
@@ -2129,7 +2784,7 @@
         return _el$53;
       })();
       return [(() => {
-        var _el$55 = _tmpl$14(), _el$56 = _el$55.firstChild, _el$57 = _el$56.nextSibling, _el$58 = _el$57.nextSibling, _el$59 = _el$58.firstChild, _el$60 = _el$58.nextSibling, _el$61 = _el$60.nextSibling;
+        var _el$55 = _tmpl$142(), _el$56 = _el$55.firstChild, _el$57 = _el$56.nextSibling, _el$58 = _el$57.nextSibling, _el$59 = _el$58.firstChild, _el$60 = _el$58.nextSibling, _el$61 = _el$60.nextSibling;
         insert(_el$57, () => f.name);
         insert(_el$58, () => f.file, _el$59);
         insert(_el$58, () => f.line, null);
@@ -2142,7 +2797,7 @@
         insert(_el$55, (() => {
           var _c$6 = memo(() => !!f.note);
           return () => _c$6() ? (() => {
-            var _el$77 = _tmpl$19();
+            var _el$77 = _tmpl$192();
             insert(_el$77, () => f.note);
             return _el$77;
           })() : null;
@@ -2150,14 +2805,16 @@
         return _el$55;
       })(), createComponent(DiffSection, {
         f
+      }), createComponent(ChartSection, {
+        id
       }), (() => {
-        var _el$62 = _tmpl$15(), _el$63 = _el$62.firstChild, _el$64 = _el$63.nextSibling;
+        var _el$62 = _tmpl$152(), _el$63 = _el$62.firstChild, _el$64 = _el$63.nextSibling;
         insert(_el$62, (() => {
           var _c$7 = memo(() => !!kin.length);
           return () => _c$7() ? (() => {
-            var _el$78 = _tmpl$20();
+            var _el$78 = _tmpl$202();
             insert(_el$78, () => kin.map((k) => (() => {
-              var _el$79 = _tmpl$21(), _el$80 = _el$79.firstChild, _el$81 = _el$80.firstChild, _el$82 = _el$81.nextSibling, _el$83 = _el$80.nextSibling, _el$84 = _el$83.firstChild;
+              var _el$79 = _tmpl$212(), _el$80 = _el$79.firstChild, _el$81 = _el$80.firstChild, _el$82 = _el$81.nextSibling, _el$83 = _el$80.nextSibling, _el$84 = _el$83.firstChild;
               _el$79.$$click = () => {
                 reveal(k.c.id, id, true);
                 focusIfGraph();
@@ -2168,10 +2825,10 @@
               insert(_el$79, (() => {
                 var _c$1 = memo(() => !!k.ind);
                 return () => _c$1() ? (() => {
-                  var _el$85 = _tmpl$222(), _el$86 = _el$85.firstChild;
+                  var _el$85 = _tmpl$223(), _el$86 = _el$85.firstChild;
                   insert(_el$85, () => k.via.join(", "), null);
                   return _el$85;
-                })() : _tmpl$23();
+                })() : _tmpl$232();
               })(), null);
               createRenderEffect((_p$) => {
                 var _v$4 = k.c.id, _v$5 = "verb " + k.c.verb;
@@ -2185,12 +2842,12 @@
               return _el$79;
             })()));
             return _el$78;
-          })() : _tmpl$24();
+          })() : _tmpl$242();
         })(), _el$64);
         insert(_el$62, (() => {
           var _c$8 = memo(() => !!un.length);
           return () => _c$8() ? (() => {
-            var _el$89 = _tmpl$25(), _el$90 = _el$89.firstChild, _el$91 = _el$90.firstChild, _el$93 = _el$91.nextSibling, _el$92 = _el$93.nextSibling, _el$94 = _el$90.nextSibling;
+            var _el$89 = _tmpl$252(), _el$90 = _el$89.firstChild, _el$91 = _el$90.firstChild, _el$93 = _el$91.nextSibling, _el$92 = _el$93.nextSibling, _el$94 = _el$90.nextSibling;
             insert(_el$90, () => un.length, _el$93);
             insert(_el$94, () => un.map((c) => c.verb + " " + c.label).join(", "));
             return _el$89;
@@ -2198,14 +2855,14 @@
         })(), null);
         return _el$62;
       })(), (() => {
-        var _el$65 = _tmpl$16(), _el$66 = _el$65.firstChild, _el$67 = _el$66.firstChild;
+        var _el$65 = _tmpl$162(), _el$66 = _el$65.firstChild, _el$67 = _el$66.firstChild;
         insert(_el$66, () => c0.verb + " " + c0.label, _el$67);
         insert(_el$65, p ? (() => {
-          var _el$95 = _tmpl$26();
+          var _el$95 = _tmpl$262();
           insert(_el$95, () => p.map((s, i) => {
             const ind = !!(s.e && ENG.INDIRECT.has(s.e.k));
             return [i ? (() => {
-              var _el$97 = _tmpl$5();
+              var _el$97 = _tmpl$31();
               className(_el$97, "arr" + (ind ? " ind" : ""));
               insert(_el$97, (() => {
                 var _c$10 = memo(() => !!(ind && s.e));
@@ -2213,7 +2870,7 @@
               })());
               return _el$97;
             })() : null, (() => {
-              var _el$96 = _tmpl$27();
+              var _el$96 = _tmpl$272();
               _el$96.$$click = () => {
                 reveal(cur(), s.id, true);
                 focusIfGraph();
@@ -2224,23 +2881,23 @@
             })()];
           }));
           return _el$95;
-        })() : _tmpl$28(), null);
+        })() : _tmpl$282(), null);
         return _el$65;
       })(), (() => {
-        var _el$68 = _tmpl$17(), _el$69 = _el$68.firstChild, _el$70 = _el$69.firstChild, _el$71 = _el$69.nextSibling, _el$72 = _el$71.nextSibling, _el$73 = _el$72.firstChild, _el$74 = _el$72.nextSibling;
+        var _el$68 = _tmpl$172(), _el$69 = _el$68.firstChild, _el$70 = _el$69.firstChild, _el$71 = _el$69.nextSibling, _el$72 = _el$71.nextSibling, _el$73 = _el$72.firstChild, _el$74 = _el$72.nextSibling;
         insert(_el$69, () => callers.length, null);
         insert(_el$71, (() => {
           var _c$9 = memo(() => !!callers.length);
-          return () => _c$9() ? callers.map((c) => link(c.id, c.e)) : _tmpl$29();
+          return () => _c$9() ? callers.map((c) => link(c.id, c.e)) : _tmpl$292();
         })());
         insert(_el$72, () => callees.length, null);
         insert(_el$74, (() => {
           var _c$0 = memo(() => !!callees.length);
-          return () => _c$0() ? callees.map((e) => link(e.to, e)) : _tmpl$30();
+          return () => _c$0() ? callees.map((e) => link(e.to, e)) : _tmpl$302();
         })());
         return _el$68;
       })(), (() => {
-        var _el$75 = _tmpl$18(), _el$76 = _el$75.firstChild;
+        var _el$75 = _tmpl$182(), _el$76 = _el$75.firstChild;
         insert(_el$75, createComponent(CodeBlock, {
           f
         }), null);
@@ -2254,7 +2911,7 @@
       if (!r) return null;
       const top = r.rows.length ? r.rows[0].s : 1;
       return [(() => {
-        var _el$101 = _tmpl$31(), _el$102 = _el$101.firstChild, _el$103 = _el$102.firstChild, _el$106 = _el$103.nextSibling, _el$104 = _el$106.nextSibling, _el$107 = _el$104.nextSibling, _el$105 = _el$107.nextSibling, _el$108 = _el$102.nextSibling;
+        var _el$101 = _tmpl$312(), _el$102 = _el$101.firstChild, _el$103 = _el$102.firstChild, _el$106 = _el$103.nextSibling, _el$104 = _el$106.nextSibling, _el$107 = _el$104.nextSibling, _el$105 = _el$107.nextSibling, _el$108 = _el$102.nextSibling;
         insert(_el$102, () => r.q, _el$106);
         insert(_el$102, () => r.rows.length, _el$107);
         _el$108.$$click = () => setResultsOpen(false);
@@ -2264,7 +2921,7 @@
         s,
         n
       }) => (() => {
-        var _el$110 = _tmpl$33(), _el$111 = _el$110.firstChild, _el$112 = _el$111.nextSibling, _el$113 = _el$112.firstChild, _el$114 = _el$112.nextSibling, _el$115 = _el$114.nextSibling;
+        var _el$110 = _tmpl$332(), _el$111 = _el$110.firstChild, _el$112 = _el$111.nextSibling, _el$113 = _el$112.firstChild, _el$114 = _el$112.nextSibling, _el$115 = _el$114.nextSibling;
         _el$110.$$click = () => revealFromSearch(f.id);
         insert(_el$111, () => f.name);
         insert(_el$114, () => f.sum);
@@ -2304,7 +2961,7 @@
           insert(_el$121, (() => {
             var _c$11 = memo(() => !!(c.base || !v));
             return () => _c$11() ? _tmpl$36() : (() => {
-              var _el$125 = _tmpl$5();
+              var _el$125 = _tmpl$31();
               className(_el$125, "vchip v-" + v);
               insert(_el$125, () => VERDICT[v][0]);
               return _el$125;
@@ -2393,7 +3050,7 @@
           children: (x) => {
             const why = x.kind === "new" ? "이 비교에서 새로 등록된 커맨드입니다. 등록 위치 " + x.c.reg : x.kind === "data" ? F[x.via].name + "까지는 호출로 닿고, 거기서부터는 " + (x.group ? x.group.label : "") + "으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다." : "바뀐 함수 " + F[x.via].name + (x.kind === "ind" ? "까지 채널이나 네트워크를 건너 닿습니다." : "까지 호출로 바로 닿습니다.");
             return (() => {
-              var _el$166 = _tmpl$43(), _el$167 = _el$166.firstChild, _el$168 = _el$167.firstChild, _el$169 = _el$168.nextSibling, _el$170 = _el$167.nextSibling, _el$171 = _el$170.firstChild, _el$172 = _el$170.nextSibling, _el$173 = _el$172.firstChild, _el$174 = _el$173.nextSibling, _el$175 = _el$174.nextSibling;
+              var _el$166 = _tmpl$432(), _el$167 = _el$166.firstChild, _el$168 = _el$167.firstChild, _el$169 = _el$168.nextSibling, _el$170 = _el$167.nextSibling, _el$171 = _el$170.firstChild, _el$172 = _el$170.nextSibling, _el$173 = _el$172.firstChild, _el$174 = _el$173.nextSibling, _el$175 = _el$174.nextSibling;
               insert(_el$168, () => x.c.verb);
               insert(_el$169, () => x.c.label);
               insert(_el$170, () => x.d, _el$171);
@@ -2401,12 +3058,12 @@
               insert(_el$174, () => x.ids.map((id, i) => {
                 const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
                 return [i ? (() => {
-                  var _el$177 = _tmpl$5();
+                  var _el$177 = _tmpl$31();
                   className(_el$177, "arr" + (ind ? " ind" : ""));
                   insert(_el$177, () => ind ? e.via : "→");
                   return _el$177;
                 })() : null, (() => {
-                  var _el$176 = _tmpl$27();
+                  var _el$176 = _tmpl$272();
                   _el$176.$$click = () => revealImpact(x.c.id, id);
                   insert(_el$176, () => F[id].name);
                   createRenderEffect((_p$) => {
@@ -2483,7 +3140,7 @@
         })(), (() => {
           var _el$184 = _tmpl$45(), _el$185 = _el$184.firstChild, _el$186 = _el$185.nextSibling;
           insert(_el$186, () => D.rules.map((r) => (() => {
-            var _el$210 = _tmpl$53(), _el$211 = _el$210.firstChild, _el$212 = _el$211.nextSibling, _el$213 = _el$212.nextSibling;
+            var _el$210 = _tmpl$532(), _el$211 = _el$210.firstChild, _el$212 = _el$211.nextSibling, _el$213 = _el$212.nextSibling;
             insert(_el$211, (() => {
               var _c$18 = memo(() => !!r.hit);
               return () => _c$18() ? memo(() => r.level === "full")() ? "전체 실행" : r.level === "widen" ? "범위 넓힘" : "참고" : "해당 없음";
@@ -2513,7 +3170,7 @@
             return () => _c$17() ? (() => {
               var _el$221 = _tmpl$56();
               insert(_el$221, () => ch.map((id) => (() => {
-                var _el$222 = _tmpl$13(), _el$223 = _el$222.firstChild;
+                var _el$222 = _tmpl$132(), _el$223 = _el$222.firstChild;
                 _el$222.$$click = () => inspectLink(id);
                 setAttribute(_el$222, "data-inspect", id);
                 insert(_el$223, () => DLABEL[D.st[id]]);
@@ -2642,7 +3299,7 @@
       }), $3("#samples"));
       createEffect(() => {
         const C2 = ctx().COMMITS, on2 = diffOn(), B = hb(), Hd = hh();
-        const opt = (i, sel) => '<option value="' + i + '"' + (sel ? " selected" : "") + ">" + C2[i].sha + " " + esc(C2[i].title) + "</option>";
+        const opt = (i, sel2) => '<option value="' + i + '"' + (sel2 ? " selected" : "") + ">" + C2[i].sha + " " + esc(C2[i].title) + "</option>";
         const base = $3("#hbase"), head = $3("#hhead"), btn = $3("#hdiff");
         base.innerHTML = C2.map((_, i) => i < C2.length - 1 ? opt(i, i === B) : "").join("");
         head.innerHTML = C2.map((_, i) => i ? opt(i, i === Hd) : "").join("");
@@ -2723,6 +3380,7 @@
     selectCmd(C0, true);
     reveal(C0, F0, false);
     setView(V0 === "tree" ? "tree" : V0 === "graph" || V0 === "graph-all" || !HAS_HIST ? "graph" : "impact", V0 === "graph-all" ? "all" : "cmd");
+    startChart(V0);
     window.atlas = {
       DATA,
       computeDiff: (bi, hi) => atlas.diff(bi, hi),

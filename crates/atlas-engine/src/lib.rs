@@ -8,6 +8,7 @@
 //! - [`View`]: kinship, paths, callers and search over one snapshot
 //! - [`Engine::diff`]: two snapshots compared: changed functions, impact, test selection, verdict
 //! - [`Scene`]: what the graph map draws for a command or the whole repository
+//! - [`chart_report`]: a state chart's actions against the call graph
 #![forbid(unsafe_code)]
 
 mod diff;
@@ -15,6 +16,7 @@ pub mod golden;
 mod graph;
 mod scene;
 mod search;
+mod statechart;
 mod view;
 
 pub use diff::{
@@ -24,4 +26,5 @@ pub use diff::{
 pub use graph::{Graph, Ids, Nearest, Node, Reach, Step, Toward};
 pub use scene::{Item, LIMIT, Region, Scene, SceneEdge, SceneNode};
 pub use search::{SearchHit, SearchIndex, search, tokens};
+pub use statechart::{ChartReport, OffPath, chart_report};
 pub use view::{Kin, View};

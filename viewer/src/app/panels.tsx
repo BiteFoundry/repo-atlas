@@ -9,6 +9,7 @@ import { DLABEL, KIND_LABEL, RULE_LABEL, VERDICT, dlabel, hl, reasonText, ruleDe
 import { CodeBlock, CrateChip, EkTag } from './bits';
 import { progressive } from './later';
 import { selectCmd, reveal, inspectLink, revealFromSearch, chooseCommit, revealImpact, copyCommand, focusIfGraph } from './actions';
+import { ChartSection } from './chart';
 
 function ImpactBadge(p: { c: Cmd }): JSX.Element {
   const x = impactOf(p.c.id);
@@ -97,6 +98,7 @@ export function Inspector(): JSX.Element {
     return <>
       <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div><p>{f.sum}</p>{f.note ? <p class="note">{f.note}</p> : null}</section>
       <DiffSection f={f} />
+      <ChartSection id={id} />
       <section><span class="label">커맨드와의 촌수</span>
         {kin.length ? <div class="kin">{kin.map(k => <button data-reveal={k.c.id} onClick={() => { reveal(k.c.id, id, true); focusIfGraph(); }}><span class="c"><span class={'verb ' + k.c.verb}>{k.c.verb}</span><span>{k.c.label}</span></span>
           <span class="chon">{k.d}<small>촌</small></span>

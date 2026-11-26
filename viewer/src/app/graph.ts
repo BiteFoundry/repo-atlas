@@ -125,6 +125,9 @@ export function renderGraph(keepVP: boolean): void {
   applyHighlight();
 }
 
+/** Called after every highlight pass over the drawn map (the state chart marks its functions). */
+export const mapHooks: (() => void)[] = [];
+
 /** Marks the selected function, what leads to it (up) and what it calls on (down). */
 export function applyHighlight(): void {
   if (!GL || view() !== 'graph') return;
@@ -158,6 +161,7 @@ export function applyHighlight(): void {
     set(p, 'marker-end', 'url(#ar-' + (isUp ? 'up' : isDown ? 'down' : p.dataset.dd ? 'd' + p.dataset.dd : p.dataset.k) + ')');
   });
   $('#gmini').querySelectorAll('.mini-n').forEach(n => { const id = (n as SVGElement).dataset.id as string; set(n, 'class', 'mini-n' + (id === S ? ' sel' : on && up.has(id) ? ' up' : on && down.has(id) ? ' down' : '')); });
+  for (const h of mapHooks) h();
 }
 function renderMini(): void {
   const m = $('#gmini'); if (!GL) { m.innerHTML = ''; return; }

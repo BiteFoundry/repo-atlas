@@ -198,7 +198,7 @@ impl Session {
     }
 
     /// The atlas without its record lists: repo, crates, commits (without deltas), tests,
-    /// couplings, policy, ui.
+    /// couplings, policy, ui, statechart.
     pub fn meta(&self) -> String {
         let a = self.atlas;
         let commits: Vec<Value> = a
@@ -224,6 +224,7 @@ impl Session {
             ("couplings", serde_json::to_value(&a.couplings)),
             ("policy", serde_json::to_value(&a.policy)),
             ("ui", serde_json::to_value(&a.ui)),
+            ("statechart", serde_json::to_value(&a.statechart)),
         ] {
             let x = x.expect("records serialize");
             if !x.is_null() {

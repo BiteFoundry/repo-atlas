@@ -8984,6 +8984,3363 @@
    }
   },
   {
+   "name": "statechart ok",
+   "expect": {
+    "errors": [],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_state_duplicate",
+   "expect": {
+    "errors": [
+     "sc_state_duplicate"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      },
+      {
+       "id": "2",
+       "label": "again"
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_state_unknown",
+   "expect": {
+    "errors": [
+     "sc_state_unknown"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "9",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "sc_action_duplicate",
+   "expect": {
+    "errors": [
+     "sc_action_duplicate"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "w"
+       ]
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_action_unknown",
+   "expect": {
+    "errors": [
+     "sc_action_unknown"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      },
+      {
+       "from": "1",
+       "to": "1",
+       "action": "Jump"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_fn_unknown",
+   "expect": {
+    "errors": [
+     "sc_fn_unknown",
+     "sc_fn_unknown"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w",
+        "x"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u",
+        "y"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_fn_unknown (removed function still known)",
+   "expect": {
+    "errors": [],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ],
+        "removed": [
+         "u"
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_test_unknown",
+   "expect": {
+    "errors": [
+     "sc_test_unknown"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "no_such_test"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_bug_invalid (step)",
+   "expect": {
+    "errors": [
+     "sc_bug_invalid"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Stop",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_bug_invalid (lengths and invariant)",
+   "expect": {
+    "errors": [
+     "sc_bug_invalid",
+     "sc_bug_invalid"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "Other",
+      "states": [
+       "1",
+       "2"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_init_missing",
+   "expect": {
+    "errors": [],
+    "warnings": [
+     "sc_init_missing"
+    ]
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\""
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "sc_action_unmapped",
+   "expect": {
+    "errors": [],
+    "warnings": [
+     "sc_action_unmapped"
+    ]
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [],
+       "note": "TLA+ 쪽 환경 동작"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "field_missing (statechart)",
+   "expect": {
+    "errors": [
+     "field_missing"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "field_unknown (statechart)",
+   "expect": {
+    "errors": [
+     "field_unknown"
+    ],
+    "warnings": []
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": true,
+       "color": "red"
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        "w"
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "field_type_invalid (statechart)",
+   "expect": {
+    "errors": [
+     "field_type_invalid",
+     "field_type_invalid"
+    ],
+    "warnings": [
+     "sc_init_missing"
+    ]
+   },
+   "data": {
+    "schema": "repo-atlas/1",
+    "repo": {
+     "name": "mini",
+     "version": "0.1.0"
+    },
+    "crates": [
+     {
+      "id": "a",
+      "name": "mini-a"
+     },
+     {
+      "id": "b",
+      "name": "mini-b"
+     }
+    ],
+    "base": {
+     "commit": {
+      "sha": "aaaaaaa",
+      "title": "base",
+      "mergedAt": "2026-01-01"
+     },
+     "functions": [
+      {
+       "id": "h",
+       "symbol": "rust-analyzer cargo mini 0.1.0 h().",
+       "name": "handle",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "handle 함수",
+       "code": "fn handle() { work(); }",
+       "hash": "3d1b6f4680925c47"
+      },
+      {
+       "id": "w",
+       "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+       "name": "work",
+       "crate": "a",
+       "file": "src/a.rs",
+       "line": 1,
+       "summary": "work 함수",
+       "code": "fn work() { util(); }",
+       "hash": "92934a6aa3d7cf5e"
+      },
+      {
+       "id": "u",
+       "symbol": "rust-analyzer cargo mini 0.1.0 u().",
+       "name": "util",
+       "crate": "b",
+       "file": "src/b.rs",
+       "line": 1,
+       "summary": "util 함수",
+       "code": "fn util() {}",
+       "hash": "f9db6e6bb7d55b9a"
+      }
+     ],
+     "edges": [
+      {
+       "from": "h",
+       "to": "w",
+       "kind": "call"
+      },
+      {
+       "from": "w",
+       "to": "u",
+       "kind": "call"
+      }
+     ],
+     "commands": [
+      {
+       "id": "run",
+       "group": "cli",
+       "verb": "run",
+       "label": "mini run",
+       "root": "h",
+       "reg": "src/main.rs:1"
+      }
+     ]
+    },
+    "commits": [
+     {
+      "sha": "bbbbbbb",
+      "title": "work twice",
+      "mergedAt": "2026-01-02",
+      "files": [
+       {
+        "path": "src/a.rs",
+        "add": 1,
+        "del": 1
+       }
+      ],
+      "delta": {
+       "functions": {
+        "modified": [
+         {
+          "id": "w",
+          "symbol": "rust-analyzer cargo mini 0.1.0 w().",
+          "name": "work",
+          "crate": "a",
+          "file": "src/a.rs",
+          "line": 1,
+          "summary": "work 함수",
+          "code": "fn work() { util(); util(); }",
+          "hash": "a440e96688d2951c"
+         }
+        ]
+       }
+      }
+     }
+    ],
+    "tests": [
+     {
+      "name": "work_calls_util",
+      "crate": "a",
+      "kind": "unit",
+      "entry": [
+       "w"
+      ]
+     }
+    ],
+    "couplings": [
+     {
+      "id": "g",
+      "label": "work/util",
+      "functions": [
+       "w",
+       "u"
+      ]
+     }
+    ],
+    "policy": {
+     "fullRunPaths": [
+      "(^|/)Cargo\\.toml$"
+     ]
+    },
+    "ui": {
+     "start": {
+      "command": "run",
+      "function": "w"
+     }
+    },
+    "statechart": {
+     "name": "Mini",
+     "variables": [
+      {
+       "name": "phase",
+       "maps": [
+        "mini::Phase"
+       ]
+      }
+     ],
+     "states": [
+      {
+       "id": "1",
+       "label": "phase = \"idle\"",
+       "init": "yes"
+      },
+      {
+       "id": "2",
+       "label": "phase = \"busy\""
+      }
+     ],
+     "transitions": [
+      {
+       "from": "1",
+       "to": "2",
+       "action": "Start"
+      },
+      {
+       "from": "2",
+       "to": "1",
+       "action": "Stop"
+      }
+     ],
+     "actions": [
+      {
+       "name": "Start",
+       "functions": [
+        "h",
+        3
+       ]
+      },
+      {
+       "name": "Stop",
+       "functions": [
+        "u"
+       ],
+       "note": "util이 상태를 되돌림"
+      }
+     ],
+     "invariants": [
+      {
+       "name": "TypeOK",
+       "functions": [
+        "u"
+       ],
+       "tests": [
+        "work_calls_util"
+       ]
+      }
+     ],
+     "bug": {
+      "invariant": "TypeOK",
+      "states": [
+       "1",
+       "2",
+       "1"
+      ],
+      "actions": [
+       "Start",
+       "Stop"
+      ]
+     }
+    }
+   }
+  },
+  {
    "name": "several",
    "expect": {
     "errors": [

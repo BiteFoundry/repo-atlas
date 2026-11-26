@@ -21,6 +21,7 @@ pub mod git;
 pub mod history;
 pub mod index;
 pub mod source;
+pub mod statechart;
 pub mod symbol;
 pub mod syntax;
 pub mod workspace;
@@ -536,6 +537,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         couplings: cfg.couplings(),
         policy: Some(cfg.policy().unwrap_or_else(default_policy)),
         ui: cfg.ui(),
+        statechart: None,
     };
     (atlas, report)
 }

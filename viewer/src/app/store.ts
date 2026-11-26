@@ -32,7 +32,7 @@ export const ctx = (): Ctx => {
 };
 export const setCtx = (c: Ctx): void => { C = c; };
 
-export type View = 'tree' | 'graph' | 'impact';
+export type View = 'tree' | 'graph' | 'impact' | 'chart';
 export interface SearchRow { f: Engine.Fn; s: number; n: Engine.Kin | null }
 
 export const [snap, setSnap] = createSignal<Engine.Snap>(null as never);

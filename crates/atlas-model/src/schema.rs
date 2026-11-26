@@ -35,6 +35,8 @@ pub struct Atlas {
     pub policy: Option<Policy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<Ui>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statechart: Option<Statechart>,
 }
 
 impl Atlas {
@@ -273,4 +275,56 @@ record!(UiStart {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function: Option<String>,
+});
+
+// The state chart (docs/DATA-SCHEMA.md 11장): states and transitions of a TLA+ spec's state
+// graph, the functions implementing each action, and what checks each invariant.
+record!(Statechart {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variables: Option<Vec<ScVariable>>,
+    pub states: Vec<ScState>,
+    pub transitions: Vec<ScTransition>,
+    pub actions: Vec<ScAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariants: Option<Vec<ScInvariant>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bug: Option<ScBug>,
+});
+
+record!(ScVariable {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maps: Option<Vec<String>>,
+});
+
+record!(ScState {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<bool>,
+});
+
+record!(ScTransition { pub from: String, pub to: String, pub action: String });
+
+record!(ScAction {
+    pub name: String,
+    pub functions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+});
+
+record!(ScInvariant {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub functions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<String>>,
+});
+
+record!(ScBug {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariant: Option<String>,
+    pub states: Vec<String>,
+    pub actions: Vec<String>,
 });

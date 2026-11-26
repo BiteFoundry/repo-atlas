@@ -16,6 +16,7 @@ import { bindGraph, applyHighlight, clearCachedLayouts, fit, focusSel, renderGra
 import {
   chooseBase, chooseDepth, chooseHead, graphPick, inspect, loadFirst, reveal, runSearch, selectCmd, setView, toggleDiff,
 } from './actions';
+import { startChart } from './chart';
 
 const $ = <T extends HTMLElement = HTMLElement>(s: string): T => document.querySelector(s) as T;
 
@@ -143,6 +144,7 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
   selectCmd(C0, true);
   reveal(C0, F0, false);
   setView(V0 === 'tree' ? 'tree' : V0 === 'graph' || V0 === 'graph-all' || !HAS_HIST ? 'graph' : 'impact', V0 === 'graph-all' ? 'all' : 'cmd');
+  startChart(V0);
   (window as unknown as { atlas: object }).atlas = { DATA, computeDiff: (bi: number, hi: number) => atlas.diff(bi, hi), get D() { return diff(); } };
   // asked in the first frame: reading document.fonts.ready lays out the page
   requestAnimationFrame(() => (document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve()).then(() => { clearCachedLayouts(); if (view() === 'graph') renderGraph(false); }));

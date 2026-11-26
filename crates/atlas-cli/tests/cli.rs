@@ -96,6 +96,106 @@ fn embedded_wasm(html: &str) -> Vec<u8> {
     wasm
 }
 
+/// `build --data --statechart`: the chart put into data made before gives the fixture byte for
+/// byte, and the report is the hand-written one.
+#[test]
+fn statechart_onto_data_gives_the_fixture() {
+    let want = std::fs::read_to_string(fixture("statechart-strata/atlas-data.json")).unwrap();
+    let mut bare: Value = serde_json::from_str(&want).unwrap();
+    bare.as_object_mut().unwrap().remove("statechart");
+    let data = tmp("sc-data.json");
+    std::fs::write(&data, serde_json::to_string(&bare).unwrap()).unwrap();
+    let report = tmp("sc-report.json");
+    let out = run(&[
+        OsString::from("build"),
+        "--data".into(),
+        data.clone().into(),
+        "--statechart".into(),
+        fixture("statechart-strata/statechart").into(),
+        "--report".into(),
+        report.clone().into(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), want);
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    let expected: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("statechart-strata/expected.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r["statechart"], expected["report"]);
+    let stdout = text(&out.stdout);
+    for line in [
+        "상태 차트 ObjectLifecycle: 상태 6, 전이 8, action 6, 규칙 2, 버그 경로 4단계\n",
+        "구현 함수가 없는 action 1: Crash\n",
+        "어느 커맨드에서도 닿지 않는 함수가 있는 action 1: Repair (repair_range)\n",
+        "WARN  sc_action_unmapped",
+        "PASS (경고 2)\n",
+    ] {
+        assert!(stdout.contains(line), "{line} 없음:\n{stdout}");
+    }
+    // a second run over the data with its chart gives the same bytes
+    let again = run(&[
+        OsString::from("build"),
+        "--data".into(),
+        data.clone().into(),
+        "--statechart".into(),
+        fixture("statechart-strata/statechart").into(),
+    ]);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again.stderr));
+    assert_eq!(std::fs::read_to_string(&data).unwrap(), want);
+}
+
+/// A trace.json naming a function the data does not have stops the build: exit 2, nothing written.
+#[test]
+fn statechart_problems_stop_the_build() {
+    let dir = tmp("sc-broken");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["SPEC.tla", "graph.dot", "report.md", "trace.json"] {
+        std::fs::copy(
+            fixture(&format!("statechart-strata/statechart/{f}")),
+            dir.join(f),
+        )
+        .unwrap();
+    }
+    let trace = std::fs::read_to_string(dir.join("trace.json")).unwrap();
+    std::fs::write(
+        dir.join("trace.json"),
+        trace.replace("\"engine_put\"", "\"engine_put_v2\""),
+    )
+    .unwrap();
+    let data = tmp("sc-broken.json");
+    let before = std::fs::read(fixture("strata/atlas-data.json")).unwrap();
+    std::fs::write(&data, &before).unwrap();
+    let out = run(&[
+        OsString::from("build"),
+        "--data".into(),
+        data.clone().into(),
+        "--statechart".into(),
+        dir.clone().into(),
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(err.contains("ERROR trace_fn_unknown"), "{err}");
+    assert!(std::fs::read(&data).unwrap() == before);
+    // --data needs --statechart, and takes no workspace folder
+    let o = run(&[
+        OsString::from("build"),
+        "--data".into(),
+        data.clone().into(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    let o = run(&[
+        OsString::from("build"),
+        "x".into(),
+        "--data".into(),
+        data.into(),
+        "--statechart".into(),
+        dir.into(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+}
+
 #[test]
 fn validate_example_passes() {
     let out = run(&[
@@ -638,6 +738,26 @@ fn with_last_commit(data: &Value, sha: &str) -> Value {
     d
 }
 
+/// A two-state chart whose action Go is implemented by `function` and whose Stop has no function.
+fn write_tiny_chart(dir: &Path, function: &str) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let files = [
+        (
+            "SPEC.tla",
+            "---- MODULE Tiny ----\nVARIABLE on\nInit == on = FALSE\nGo == on' = TRUE\nStop == on' = FALSE\nNext == Go \\/ Stop\n====\n".to_string(),
+        ),
+        (
+            "graph.dot",
+            "digraph { 1 [label=\"on = FALSE\", style=filled]; 2 [label=\"on = TRUE\"]; 1 -> 2 [label=Go]; 2 -> 1 [label=Stop] }\n".to_string(),
+        ),
+        ("trace.json", format!("{{\"actions\": {{\"Go\": [\"{function}\"]}}}}\n")),
+    ];
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+}
+
 #[test]
 fn append_gives_the_same_bytes_as_one_full_build() {
     let ra = Command::new("rust-analyzer").arg("--version").output();
@@ -702,6 +822,46 @@ fn append_gives_the_same_bytes_as_one_full_build() {
     ));
     assert!(out.contains("새 커밋 없음"), "{out}");
     assert!(std::fs::read(&copy).unwrap() == want);
+
+    // a chart put in with --data stays through --append, its report shown again
+    let charted = path("charted");
+    std::fs::write(&charted, &part).unwrap();
+    let sc_dir = tmp("append-chart");
+    let first_fn = serde_json::from_slice::<Value>(&part).unwrap()["base"]["functions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    write_tiny_chart(&sc_dir, &first_fn);
+    ok(&run(&[
+        OsString::from("build"),
+        "--data".into(),
+        charted.clone().into(),
+        "--statechart".into(),
+        sc_dir.clone().into(),
+    ]));
+    let chart =
+        serde_json::from_slice::<Value>(&std::fs::read(&charted).unwrap()).unwrap()["statechart"]
+            .clone();
+    assert_eq!(chart["actions"][0]["functions"][0], first_fn.as_str());
+    let out = ok(&build_in(&dir, &["--append", &s_(&charted)]));
+    assert!(
+        out.contains("상태 차트 Tiny: 상태 2, 전이 2, action 2, 규칙 0\n"),
+        "{out}"
+    );
+    let grown_chart: Value = serde_json::from_slice(&std::fs::read(&charted).unwrap()).unwrap();
+    assert_eq!(grown_chart["statechart"], chart);
+    let mut without = grown_chart.clone();
+    without.as_object_mut().unwrap().remove("statechart");
+    assert!(
+        serde_json::to_vec(&without).unwrap()
+            == serde_json::to_vec(&serde_json::from_slice::<Value>(&want).unwrap()).unwrap()
+    );
+    // nothing new, but --statechart given: the chart is put in anyway
+    let out = ok(&build_in(
+        &dir,
+        &["--append", &s_(&charted), "--statechart", &s_(&sc_dir)],
+    ));
+    assert!(out.contains("상태 차트 Tiny"), "{out}");
 
     // refusals, before any indexing
     let part_v: Value = serde_json::from_slice(&part).unwrap();

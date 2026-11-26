@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod chart;
 mod diff;
 
 use anyhow::Context;
@@ -25,12 +26,15 @@ struct Cli {
     command: Command,
 }
 
+// Made once from the command line, so the size of Build (its many path options) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
     /// Rust workspace에서 atlas-data를 만든다. rust-analyzer scip으로 색인하고 결과를 검사한다
     Build {
-        /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)
-        dir: PathBuf,
+        /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태). --data를 쓰면 없음
+        #[arg(required_unless_present = "data")]
+        dir: Option<PathBuf>,
         /// 출력 파일. 기본은 atlas-data.json, --append일 때는 그 파일
         #[arg(long)]
         out: Option<PathBuf>,
@@ -61,6 +65,12 @@ enum Command {
         /// --append로 붙일 마지막 커밋. 기본은 HEAD
         #[arg(long, requires = "append")]
         to: Option<String>,
+        /// statechart 산출물 폴더 (SPEC.tla, graph.dot, trace.json, report.md). 데이터의 statechart를 이것으로 바꾼다
+        #[arg(long)]
+        statechart: Option<PathBuf>,
+        /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
+        #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name"])]
+        data: Option<PathBuf>,
     },
     /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
     Validate {
@@ -241,6 +251,40 @@ fn json_value_pretty(v: &Value) -> String {
     atlas_engine::golden::to_text(v).trim_end().to_string()
 }
 
+/// `build --data <파일> --statechart <폴더>`: the chart put into data made before, without indexing.
+/// The data must pass validation first; the result is checked again and written to `out` (the
+/// same file by default).
+fn chart_onto(
+    data: &Path,
+    dir: &Path,
+    out: Option<&Path>,
+    report: Option<&Path>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let mut atlas = read_checked(data)?;
+    chart::attach(&mut atlas, dir)?;
+    let chart_report = chart::report(&atlas)?.context("상태 차트")?;
+    let value = serde_json::to_value(&atlas).context("데이터 직렬화")?;
+    let checked = validate(&value);
+    let out = out.unwrap_or(data);
+    std::fs::write(out, json_value_pretty(&value) + "\n")
+        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    if let Some(path) = report {
+        let r = serde_json::to_string_pretty(&serde_json::json!({ "statechart": chart_report }))
+            .context("보고서 직렬화")?;
+        std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))?;
+    }
+    let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    let mut s = format!("{}\n{}", shown.display(), chart::text(&chart_report));
+    s.push_str(&text_report(&checked));
+    stdout.write_all(s.as_bytes()).context("출력 실패")?;
+    if checked.ok() {
+        Ok(())
+    } else {
+        Err(Failure::Data)
+    }
+}
+
 fn run(cli: Cli) -> Result<(), Failure> {
     let mut stdout = std::io::stdout().lock();
     match cli.command {
@@ -256,7 +300,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
             last,
             append,
             to,
+            statechart,
+            data,
         } => {
+            if let Some(data) = data {
+                let sc = statechart.context("--statechart")?;
+                return chart_onto(&data, &sc, out.as_deref(), report.as_deref(), &mut stdout);
+            }
+            let dir = dir.context("cargo workspace 폴더")?;
             let out = out
                 .or_else(|| append.clone())
                 .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
@@ -271,9 +322,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 append: append.clone(),
                 to: to.clone(),
             })?;
-            let built = match outcome {
+            let mut built = match outcome {
                 build::Outcome::Built(b) => b,
-                build::Outcome::UpToDate { last } => {
+                build::Outcome::UpToDate { last } if statechart.is_none() => {
                     let from = append.context("--append")?;
                     let mut s = format!(
                         "{}: 새 커밋 없음. 마지막 커밋 {last}이 {}와 같아 데이터를 그대로 둠\n",
@@ -290,18 +341,39 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     stdout.write_all(s.as_bytes()).context("출력 실패")?;
                     return Ok(());
                 }
+                build::Outcome::UpToDate { .. } => {
+                    // nothing new to add, but a new chart for the data as it is
+                    let from = append.context("--append")?;
+                    let sc = statechart.as_deref().context("--statechart")?;
+                    return chart_onto(&from, sc, Some(&out), report.as_deref(), &mut stdout);
+                }
             };
+            if let Some(dir) = &statechart {
+                chart::attach(&mut built.atlas, dir)?;
+            }
+            let chart_report = chart::report(&built.atlas)?;
             let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
             let checked = validate(&data);
             let text = json_value_pretty(&data) + "\n";
             std::fs::write(&out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
             if let Some(path) = report {
-                let r = serde_json::to_string_pretty(&built.report).context("보고서 직렬화")?;
+                let r = match &chart_report {
+                    None => serde_json::to_string_pretty(&built.report),
+                    Some(c) => {
+                        let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
+                        v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
+                        serde_json::to_string_pretty(&v)
+                    }
+                }
+                .context("보고서 직렬화")?;
                 std::fs::write(&path, r + "\n")
                     .with_context(|| format!("{} 쓰기 실패", path.display()))?;
             }
             let shown = std::path::absolute(&out).unwrap_or(out);
             let mut s = format!("{}\n{}", shown.display(), build::text(&built));
+            if let Some(c) = &chart_report {
+                s.push_str(&chart::text(c));
+            }
             s.push_str(&text_report(&checked));
             stdout.write_all(s.as_bytes()).context("출력 실패")?;
             if checked.ok() {

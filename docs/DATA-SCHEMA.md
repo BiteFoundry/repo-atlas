@@ -28,6 +28,7 @@
 | `couplings` | 선택 | 호출 그래프에 안 나타나는 데이터 결합 |
 | `policy` | 선택 | 전체 실행 규칙 |
 | `ui` | 선택 | 첫 화면, 검색 예시 질문, 안내 문구 |
+| `statechart` | 선택 | TLA+ 상태 차트와 action을 구현하는 함수 (11장). 있으면 뷰어에 상태 차트 탭이 생김 |
 
 ## 3. 함수 (function)
 
@@ -134,18 +135,20 @@
 | 커맨드 | `cmd_field_missing`, `cmd_root_unknown`, `cmd_duplicate`, `cmd_none` |
 | 커밋 | `commit_sha_invalid`, `commit_files_invalid`, `delta_fn_add_exists`, `delta_fn_mod_unknown`, `delta_fn_del_unknown`, `delta_edge_del_unknown`, `delta_cmd_add_exists`, `delta_cmd_del_unknown`, `cmd_root_vanished` |
 | 그 밖 | `test_name_missing`, `test_since_unknown`, `test_entry_unknown`, `coupling_fn_unknown`, `policy_regex_invalid`, `ui_start_cmd_unknown`, `ui_start_fn_unknown` |
+| 상태 차트 | `sc_state_duplicate`, `sc_state_unknown`, `sc_action_duplicate`, `sc_action_unknown`, `sc_fn_unknown`, `sc_test_unknown`, `sc_bug_invalid` (11장) |
 
 경고 (pack은 진행)
 
 - `fn_symbol_missing`, `fn_summary_missing`, `cmd_reg_missing`, `commit_title_missing`, `test_entry_empty`, `fn_unreachable`
+- `sc_init_missing`, `sc_action_unmapped` (11장)
 
 `policy.fullRunPaths` 정규식은 JS와 Rust가 똑같이 해석하는 범위만 허용: 문자 클래스, 수량자, 앵커, 그룹과 `|`, 이스케이프. 전방탐색, 후방탐색, 역참조, 인라인 플래그는 `policy_regex_invalid`.
 
 `line`은 0 이상 4294967295 이하 정수, `files`의 `add`와 `del`은 0 이상 정수. 벗어나면 `fn_line_not_int`, `commit_files_invalid`.
 
-검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힘. `cargo test`가 사례 데이터의 필드를 하나씩 다른 형식의 값으로 바꾸거나 지운 1,089가지 경우로 이 성질을 확인함.
+검사를 통과한 데이터는 항상 타입 있는 레코드로 읽힘. `cargo test`가 사례 데이터의 필드를 하나씩 다른 형식의 값으로 바꾸거나 지운 1,089가지 경우로 이 성질을 확인함. `statechart`가 있는 사례 데이터로도 같은 방법의 1,639가지 경우를 확인함.
 
-`--format json`의 각 항목은 `{code, where, id, message}`. `where`는 `root`, `base`, `commit <sha>`, `tests`, `couplings`, `policy`, `ui` 중 하나이고, `message`는 사람용 문장이라 바뀔 수 있음.
+`--format json`의 각 항목은 `{code, where, id, message}`. `where`는 `root`, `base`, `commit <sha>`, `tests`, `couplings`, `policy`, `ui`, `statechart` 중 하나이고, `message`는 사람용 문장이라 바뀔 수 있음.
 
 ## 9. 크기
 
@@ -168,3 +171,38 @@
 - 검색: 점수가 높은 순, 같으면 함수 순서. 상위 6개
 - 테스트 선택: 진입 함수에서 가장 가까운 바뀐 함수(단계 수 기준). 같으면 진입 함수 순서, 그다음 바뀐 함수 순서(추가되거나 수정된 함수를 함수 순서대로. 삭제된 함수는 테스트 선택에 쓰지 않음). 바뀐 함수에 닿지 않으면 결합 묶음 순서대로, 진입 함수가 닿는 바뀌지 않은 결합 함수
 - 테스트 선택 이유와 판정 규칙은 문장 없이 값으로 나옴: 이유 `{kind: new}`, `{kind: call, fn, d}`, `{kind: data, group, fn}`, 규칙 `{id: deps | coupling | hub | dyn, level, hit, evidence}`. 문장은 뷰어가 만듦
+
+## 11. 상태 차트 (statechart)
+
+TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atlas build --statechart <폴더>`가 statechart 산출물과 trace.json에서 만듦(BUILD-GUIDE 4장). 이 필드가 없는 데이터는 읽기, 검사, 패킹, 엔진 결과가 이 필드가 생기기 전과 같음.
+
+`{name, variables?, states, transitions, actions, invariants?, bug?}`
+
+| 필드 | 필수 | 내용 |
+|---|---|---|
+| `name` | 필수 | 명세 이름. SPEC.tla의 `MODULE` 이름 |
+| `variables` | 선택 | `[{name, maps?}]`. 상태 변수와 그 상태를 담는 코드(필드, enum 등 사람이 읽는 문장) |
+| `states` | 필수 | `[{id, label, init?}]`. `id`는 graph.dot의 노드 이름(TLC 지문). 숫자로만 된 id도 허용. `label`은 변수 값을 한 줄에 하나씩. `init: true`는 시작 상태 |
+| `transitions` | 필수 | `[{from, to, action}]`. 상태 id 둘과 action 이름 |
+| `actions` | 필수 | `[{name, functions, note?}]`. 명세의 action 전부를 명세 순서로. `functions`는 구현 함수 `id` 목록이고 비어 있을 수 있음 |
+| `invariants` | 선택 | `[{name, functions?, tests?}]`. 규칙(INVARIANT)과 그 규칙을 지키는 검사 함수 `id`, 테스트 이름(`tests[].name`) |
+| `bug` | 선택 | `{invariant?, states, actions}`. report.md의 버그 경로. `states`가 `actions`보다 하나 많고, `i`번째 단계는 `states[i]`에서 `actions[i]`로 `states[i+1]`에 가는 전이 |
+
+- 함수 `id`는 어느 스냅샷에든 있었던 함수면 됨. 마지막 스냅샷에서 삭제된 함수는 화면에서 줄을 그어 보이고, 보고에서 `missing`으로 나옴
+- 상태 id는 `id_numeric` 검사 대상이 아님. 뷰어는 상태를 배열 순서로만 다룸
+
+검사 (8장 표의 상태 차트 행)
+
+| 코드 | 뜻 |
+|---|---|
+| `sc_state_duplicate` | 같은 상태 id가 둘 |
+| `sc_state_unknown` | 전이가 `states`에 없는 상태를 가리킴 |
+| `sc_action_duplicate` | 같은 action 이름이 둘 |
+| `sc_action_unknown` | 전이의 action이 `actions`에 없음 |
+| `sc_fn_unknown` | action이나 규칙의 함수 id가 어느 스냅샷에도 없음 |
+| `sc_test_unknown` | 규칙의 테스트 이름이 `tests`에 없음 |
+| `sc_bug_invalid` | 버그 경로의 규칙이 `invariants`에 없음, 상태 수가 action 수보다 하나 많지 않음, 없는 상태, 전이에 없는 단계 |
+| `sc_init_missing` (경고) | 시작 상태가 없음. 화면은 첫 상태를 시작으로 봄 |
+| `sc_action_unmapped` (경고) | 구현 함수가 없는 action |
+
+엔진의 보고(`atlas_engine::chart_report`, `build --report`의 `statechart`)는 마지막 스냅샷 기준으로 `{name, states, transitions, actions, invariants, bugSteps?, unmapped, unused, unchecked, offPath}`. `unmapped`는 구현 함수가 없는 action, `unused`는 전이가 없는 action, `unchecked`는 검사 함수도 테스트도 없는 규칙, `offPath`는 구현 함수 중 어느 커맨드에서도 닿지 않는 것(촌수 목록이 빈 함수, `functions`)이나 마지막 스냅샷에 없는 것(`missing`)이 있는 action. 목록은 모두 데이터 순서.

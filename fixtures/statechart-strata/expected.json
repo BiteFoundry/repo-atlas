@@ -1,0 +1,197 @@
+{
+ "about": "손으로 쓴 정답. statechart/ 의 파일과 trace.json으로 만든 상태 차트, 그 보고서, 검사 경고. crates/atlas-extract/tests/statechart.rs, crates/atlas-engine/tests/statechart.rs, crates/atlas-model/tests/statechart.rs, crates/atlas-cli/tests/cli.rs가 이것과 비교함",
+ "statechart": {
+  "name": "ObjectLifecycle",
+  "variables": [
+   {
+    "name": "leader",
+    "maps": [
+     "strata_core::Engine (리더의 WAL과 LSM)",
+     "strata_storage::Tombstone"
+    ]
+   },
+   {
+    "name": "follower",
+    "maps": [
+     "strata_repl::PeerClient가 보내는 팔로워 노드의 같은 키"
+    ]
+   }
+  ],
+  "states": [
+   {
+    "id": "-1736281729302650734",
+    "label": "leader = \"none\"\nfollower = \"none\"",
+    "init": true
+   },
+   {
+    "id": "4209617219330146818",
+    "label": "leader = \"value\"\nfollower = \"none\""
+   },
+   {
+    "id": "-8417046130744227193",
+    "label": "leader = \"value\"\nfollower = \"value\""
+   },
+   {
+    "id": "2788210549683904625",
+    "label": "leader = \"tomb\"\nfollower = \"value\""
+   },
+   {
+    "id": "7365940263106712044",
+    "label": "leader = \"tomb\"\nfollower = \"tomb\""
+   },
+   {
+    "id": "-5094517820641195372",
+    "label": "leader = \"none\"\nfollower = \"value\""
+   }
+  ],
+  "transitions": [
+   {
+    "from": "-1736281729302650734",
+    "to": "4209617219330146818",
+    "action": "Put"
+   },
+   {
+    "from": "4209617219330146818",
+    "to": "-8417046130744227193",
+    "action": "Replicate"
+   },
+   {
+    "from": "4209617219330146818",
+    "to": "-1736281729302650734",
+    "action": "Crash"
+   },
+   {
+    "from": "-8417046130744227193",
+    "to": "2788210549683904625",
+    "action": "Delete"
+   },
+   {
+    "from": "2788210549683904625",
+    "to": "7365940263106712044",
+    "action": "Replicate"
+   },
+   {
+    "from": "2788210549683904625",
+    "to": "-5094517820641195372",
+    "action": "Purge"
+   },
+   {
+    "from": "7365940263106712044",
+    "to": "-1736281729302650734",
+    "action": "Purge"
+   },
+   {
+    "from": "-5094517820641195372",
+    "to": "-8417046130744227193",
+    "action": "Repair"
+   }
+  ],
+  "actions": [
+   {
+    "name": "Put",
+    "functions": [
+     "put_object",
+     "engine_put",
+     "wal_append"
+    ]
+   },
+   {
+    "name": "Replicate",
+    "functions": [
+     "repl_enqueue",
+     "repl_loop",
+     "peer_append",
+     "grpc_append",
+     "engine_apply"
+    ],
+    "note": "리더의 복제 큐에서 팔로워의 gRPC 핸들러까지. 팔로워 쪽 적용은 Engine::apply_replicated"
+   },
+   {
+    "name": "Delete",
+    "functions": [
+     "delete_object",
+     "engine_delete"
+    ]
+   },
+   {
+    "name": "Purge",
+    "functions": [
+     "compactor",
+     "sst_merge",
+     "purge"
+    ]
+   },
+   {
+    "name": "Repair",
+    "functions": [
+     "repair_range"
+    ]
+   },
+   {
+    "name": "Crash",
+    "functions": []
+   }
+  ],
+  "invariants": [
+   {
+    "name": "TypeOK",
+    "tests": [
+     "mem::tests::tombstone_hides_value"
+    ]
+   },
+   {
+    "name": "NoResurrection",
+    "functions": [
+     "purge"
+    ],
+    "tests": [
+     "lsm::tests::compaction_purges_expired_tombstones"
+    ]
+   }
+  ],
+  "bug": {
+   "invariant": "NoResurrection",
+   "states": [
+    "-1736281729302650734",
+    "4209617219330146818",
+    "-8417046130744227193",
+    "2788210549683904625",
+    "-5094517820641195372"
+   ],
+   "actions": [
+    "Put",
+    "Replicate",
+    "Delete",
+    "Purge"
+   ]
+  }
+ },
+ "report": {
+  "name": "ObjectLifecycle",
+  "states": 6,
+  "transitions": 8,
+  "actions": 6,
+  "invariants": 2,
+  "bugSteps": 4,
+  "unmapped": [
+   "Crash"
+  ],
+  "unused": [],
+  "unchecked": [],
+  "offPath": [
+   {
+    "action": "Repair",
+    "functions": [
+     "repair_range"
+    ]
+   }
+  ]
+ },
+ "validate": {
+  "errors": [],
+  "warnings": [
+   "sc_action_unmapped",
+   "fn_unreachable"
+  ]
+ }
+}

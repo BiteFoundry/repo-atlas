@@ -87,6 +87,11 @@ const FILE: Ty = Ty::Obj("file");
 const EDGE_REF: Ty = Ty::Obj("edgeRef");
 const TEST: Ty = Ty::Obj("test");
 const COUPLING: Ty = Ty::Obj("coupling");
+const SC_VARIABLE: Ty = Ty::Obj("scVariable");
+const SC_STATE: Ty = Ty::Obj("scState");
+const SC_TRANSITION: Ty = Ty::Obj("scTransition");
+const SC_ACTION: Ty = Ty::Obj("scAction");
+const SC_INVARIANT: Ty = Ty::Obj("scInvariant");
 
 /// Every field the schema knows, per record kind (docs/DATA-SCHEMA.md 2~7장), in the order the
 /// walk visits children. The typed records in schema.rs read exactly what passes this table.
@@ -102,6 +107,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("couplings", Ty::Arr(&COUPLING), Optional),
             ("policy", Ty::Obj("policy"), Optional),
             ("ui", Ty::Obj("ui"), Optional),
+            ("statechart", Ty::Obj("statechart"), Optional),
         ],
         "repo" => &[
             ("name", STR, Checked),
@@ -210,6 +216,41 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("catalogNote", STR, Optional),
         ],
         "uiStart" => &[("command", STR, Optional), ("function", STR, Optional)],
+        "statechart" => &[
+            ("name", STR, Required),
+            ("variables", Ty::Arr(&SC_VARIABLE), Optional),
+            ("states", Ty::Arr(&SC_STATE), Required),
+            ("transitions", Ty::Arr(&SC_TRANSITION), Required),
+            ("actions", Ty::Arr(&SC_ACTION), Required),
+            ("invariants", Ty::Arr(&SC_INVARIANT), Optional),
+            ("bug", Ty::Obj("scBug"), Optional),
+        ],
+        "scVariable" => &[("name", STR, Required), ("maps", Ty::Arr(&STR), Optional)],
+        "scState" => &[
+            ("id", STR, Required),
+            ("label", STR, Required),
+            ("init", Ty::Bool, Optional),
+        ],
+        "scTransition" => &[
+            ("from", STR, Required),
+            ("to", STR, Required),
+            ("action", STR, Required),
+        ],
+        "scAction" => &[
+            ("name", STR, Required),
+            ("functions", Ty::Arr(&STR), Required),
+            ("note", STR, Optional),
+        ],
+        "scInvariant" => &[
+            ("name", STR, Required),
+            ("functions", Ty::Arr(&STR), Optional),
+            ("tests", Ty::Arr(&STR), Optional),
+        ],
+        "scBug" => &[
+            ("invariant", STR, Optional),
+            ("states", Ty::Arr(&STR), Required),
+            ("actions", Ty::Arr(&STR), Required),
+        ],
         _ => unreachable!("unknown record kind {kind}"),
     }
 }
@@ -659,6 +700,178 @@ fn policy_regex_ok(s: &Value) -> bool {
     }
 }
 
+/// The string values of array field `k` (other items are the field walk's to report).
+fn strs<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a str> {
+    items(v, k).iter().filter_map(Value::as_str)
+}
+
+/// The state chart (docs/DATA-SCHEMA.md 11장): states, actions and the function, test and state
+/// names they point at. Fields of the wrong type are left to the field walk.
+fn check_statechart(ck: &mut Checker, sc: &Value, ids: &Ids<'_>, tests: &[Value]) {
+    let w = "statechart";
+    let id = |s: &str| Value::String(s.into());
+    let mut states: Vec<&str> = Vec::new();
+    let mut init = false;
+    for s in items(sc, "states") {
+        init |= get(s, "init") == Some(&Value::Bool(true));
+        let Some(sid) = get(s, "id").and_then(Value::as_str) else {
+            continue;
+        };
+        if states.contains(&sid) {
+            ck.err(
+                "sc_state_duplicate",
+                w,
+                id(sid),
+                format!("상태 차트: 상태 id 중복 {sid}"),
+            );
+        }
+        states.push(sid);
+    }
+    if !init {
+        ck.warn(
+            "sc_init_missing",
+            w,
+            Value::Null,
+            "상태 차트: 시작 상태(init)가 없음. 화면은 첫 상태에서 시작함".into(),
+        );
+    }
+    let mut actions: Vec<&str> = Vec::new();
+    for a in items(sc, "actions") {
+        let name = get(a, "name").and_then(Value::as_str);
+        if let Some(n) = name {
+            if actions.contains(&n) {
+                ck.err(
+                    "sc_action_duplicate",
+                    w,
+                    id(n),
+                    format!("상태 차트: action 이름 중복 {n}"),
+                );
+            }
+            actions.push(n);
+        }
+        let shown = name.unwrap_or("?");
+        for f in strs(a, "functions") {
+            if !ids.ever(Some(&Value::String(f.into()))) {
+                ck.err(
+                    "sc_fn_unknown",
+                    w,
+                    id(f),
+                    format!("상태 차트 action {shown}: 없는 함수 {f}"),
+                );
+            }
+        }
+        if get(a, "functions").is_some_and(|f| f.as_array().is_some_and(Vec::is_empty)) {
+            ck.warn(
+                "sc_action_unmapped",
+                w,
+                id(shown),
+                format!("상태 차트 action {shown}: 구현 함수가 없음"),
+            );
+        }
+    }
+    let mut edges: Vec<(&str, &str, &str)> = Vec::new();
+    for t in items(sc, "transitions") {
+        let (from, to, action) = (
+            get(t, "from").and_then(Value::as_str),
+            get(t, "to").and_then(Value::as_str),
+            get(t, "action").and_then(Value::as_str),
+        );
+        for s in [from, to].into_iter().flatten() {
+            if !states.contains(&s) {
+                ck.err(
+                    "sc_state_unknown",
+                    w,
+                    id(s),
+                    format!("상태 차트 전이: 없는 상태 {s}"),
+                );
+            }
+        }
+        if let Some(a) = action
+            && !actions.contains(&a)
+        {
+            ck.err(
+                "sc_action_unknown",
+                w,
+                id(a),
+                format!("상태 차트 전이: actions에 없는 action {a}"),
+            );
+        }
+        if let (Some(f), Some(t), Some(a)) = (from, to, action) {
+            edges.push((f, t, a));
+        }
+    }
+    let test_names: Vec<&str> = tests
+        .iter()
+        .filter_map(|t| get(t, "name").and_then(Value::as_str))
+        .collect();
+    let mut invariants: Vec<&str> = Vec::new();
+    for inv in items(sc, "invariants") {
+        let name = get(inv, "name").and_then(Value::as_str);
+        invariants.extend(name);
+        let shown = name.unwrap_or("?");
+        for f in strs(inv, "functions") {
+            if !ids.ever(Some(&Value::String(f.into()))) {
+                ck.err(
+                    "sc_fn_unknown",
+                    w,
+                    id(f),
+                    format!("상태 차트 규칙 {shown}: 없는 함수 {f}"),
+                );
+            }
+        }
+        for t in strs(inv, "tests") {
+            if !test_names.contains(&t) {
+                ck.err(
+                    "sc_test_unknown",
+                    w,
+                    id(t),
+                    format!("상태 차트 규칙 {shown}: tests에 없는 테스트 {t}"),
+                );
+            }
+        }
+    }
+    if let Some(bug) = get(sc, "bug").filter(|b| b.is_object()) {
+        let mut bad = |why: String| {
+            ck.err(
+                "sc_bug_invalid",
+                w,
+                Value::Null,
+                format!("상태 차트 버그 경로: {why}"),
+            );
+        };
+        if let Some(inv) = get(bug, "invariant").and_then(Value::as_str)
+            && !invariants.contains(&inv)
+        {
+            bad(format!("invariants에 없는 규칙 {inv}"));
+        }
+        let (bs, ba) = (items(bug, "states"), items(bug, "actions"));
+        if bs.len() != ba.len() + 1 {
+            bad(format!(
+                "상태 {}개와 action {}개. 상태가 action보다 하나 많아야 함",
+                bs.len(),
+                ba.len()
+            ));
+        }
+        for s in strs(bug, "states") {
+            if !states.contains(&s) {
+                bad(format!("없는 상태 {s}"));
+            }
+        }
+        for (i, a) in ba.iter().enumerate() {
+            let step = (
+                bs.get(i).and_then(Value::as_str),
+                bs.get(i + 1).and_then(Value::as_str),
+                a.as_str(),
+            );
+            if let (Some(f), Some(t), Some(a)) = step
+                && !edges.contains(&(f, t, a))
+            {
+                bad(format!("{}번째 단계 {f} → {t} ({a})가 전이에 없음", i + 1));
+            }
+        }
+    }
+}
+
 /// Checks one atlas document. Never panics on malformed input.
 pub fn validate(d: &Value) -> Report {
     let mut ck = Checker {
@@ -1035,6 +1248,10 @@ pub fn validate(d: &Value) -> Report {
                 format!("ui.start.function이 base에 없음: {}", string(func)),
             );
         }
+    }
+
+    if let Some(sc) = get(d, "statechart").filter(|s| s.is_object()) {
+        check_statechart(&mut ck, sc, &ids, items(d, "tests"));
     }
 
     ck.walk(d, "root", &Path::Root, "root");

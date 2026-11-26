@@ -1,0 +1,49 @@
+{
+ "actions": {
+  "Put": [
+   "put_object",
+   "engine_put",
+   "wal_append"
+  ],
+  "Replicate": {
+   "functions": [
+    "repl_enqueue",
+    "repl_loop",
+    "peer_append",
+    "grpc_append",
+    "rust-analyzer cargo strata-core 0.9.0 engine/Engine#apply_replicated()."
+   ],
+   "note": "리더의 복제 큐에서 팔로워의 gRPC 핸들러까지. 팔로워 쪽 적용은 Engine::apply_replicated"
+  },
+  "Delete": [
+   "delete_object",
+   "engine_delete"
+  ],
+  "Purge": [
+   "compactor",
+   "sst_merge",
+   "purge"
+  ],
+  "Repair": [
+   "repair_range"
+  ]
+ },
+ "variables": {
+  "leader": [
+   "strata_core::Engine (리더의 WAL과 LSM)",
+   "strata_storage::Tombstone"
+  ],
+  "follower": [
+   "strata_repl::PeerClient가 보내는 팔로워 노드의 같은 키"
+  ]
+ },
+ "invariants": {
+  "TypeOK": [
+   "mem::tests::tombstone_hides_value"
+  ],
+  "NoResurrection": [
+   "purge",
+   "lsm::tests::compaction_purges_expired_tombstones"
+  ]
+ }
+}

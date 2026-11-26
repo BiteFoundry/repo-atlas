@@ -1,0 +1,28 @@
+strict digraph DiskGraph {
+nodesep=0.35
+subgraph cluster_graph {
+color="white"
+-1736281729302650734 [label="/\\ leader = \"none\"\n/\\ follower = \"none\"",style = filled]
+-1736281729302650734 -> 4209617219330146818 [label="Put",color="2",fontcolor="2"];
+4209617219330146818 [label="/\\ leader = \"value\"\n/\\ follower = \"none\""];
+4209617219330146818 -> -8417046130744227193 [label="Replicate",color="3",fontcolor="3"];
+4209617219330146818 -> -1736281729302650734 [label="Crash",color="7",fontcolor="7"];
+-8417046130744227193 [label="/\\ leader = \"value\"\n/\\ follower = \"value\""];
+-8417046130744227193 -> 2788210549683904625 [label="Delete",color="4",fontcolor="4"];
+2788210549683904625 [label="/\\ leader = \"tomb\"\n/\\ follower = \"value\""];
+2788210549683904625 -> 7365940263106712044 [label="Replicate",color="3",fontcolor="3"];
+2788210549683904625 -> -5094517820641195372 [label="Purge",color="5",fontcolor="5"];
+7365940263106712044 [label="/\\ leader = \"tomb\"\n/\\ follower = \"tomb\""];
+7365940263106712044 -> -1736281729302650734 [label="Purge",color="5",fontcolor="5"];
+-5094517820641195372 [label="/\\ leader = \"none\"\n/\\ follower = \"value\""];
+-5094517820641195372 -> -8417046130744227193 [label="Repair",color="6",fontcolor="6"];
+}
+subgraph cluster_legend {graph[style=bold];label = "Next State Actions" style="solid"
+node [ labeljust="l",colorscheme="paired12",style=filled,shape=record ]
+Crash [label="Crash",fillcolor=7]
+Repair [label="Repair",fillcolor=6]
+Purge [label="Purge",fillcolor=5]
+Delete [label="Delete",fillcolor=4]
+Replicate [label="Replicate",fillcolor=3]
+Put [label="Put",fillcolor=2]
+}}

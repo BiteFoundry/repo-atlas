@@ -23,4 +23,15 @@ export interface Atlas {
   couplings?: { id: string; label: string; functions: string[]; note?: string }[];
   policy?: Policy;
   ui?: { start?: { command?: string; function?: string }; samples?: string[]; searchPlaceholder?: string; catalogNote?: string };
+  statechart?: Statechart;
+}
+/** The state chart (DATA-SCHEMA 11장). */
+export interface Statechart {
+  name: string;
+  variables?: { name: string; maps?: string[] }[];
+  states: { id: string; label: string; init?: boolean }[];
+  transitions: { from: string; to: string; action: string }[];
+  actions: { name: string; functions: string[]; note?: string }[];
+  invariants?: { name: string; functions?: string[]; tests?: string[] }[];
+  bug?: { invariant?: string; states: string[]; actions: string[] };
 }

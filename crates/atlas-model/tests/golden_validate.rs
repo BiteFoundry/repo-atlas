@@ -127,8 +127,9 @@ fn typed_schema_matches_field_table() {
 /// Validation passing means the typed read succeeds. Every field of the first two records of each
 /// list is replaced by values of other types, or removed; whenever the result still validates,
 /// `Atlas::from_value` must accept it.
-#[test]
-fn validated_data_always_reads() {
+/// Changes every field of `base` as above and checks each variant that validates; gives (tried,
+/// validated).
+fn always_reads(base: &Value) -> (usize, usize) {
     fn paths(v: &Value, at: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
         match v {
             Value::Object(m) => {
@@ -156,10 +157,8 @@ fn validated_data_always_reads() {
             other => &mut other[k.as_str()],
         })
     }
-    let mut base = common::read_json("validate/cases.json")["cases"][0]["data"].clone();
-    base["commits"][0]["pr"] = 7.into();
     let mut all = Vec::new();
-    paths(&base, &mut Vec::new(), &mut all);
+    paths(base, &mut Vec::new(), &mut all);
     let replacements = [
         Value::from("x"),
         Value::from(""),
@@ -204,11 +203,39 @@ fn validated_data_always_reads() {
             }
         }
     }
+    (tried, passed)
+}
+
+#[test]
+fn validated_data_always_reads() {
+    let mut base = common::read_json("validate/cases.json")["cases"][0]["data"].clone();
+    base["commits"][0]["pr"] = 7.into();
+    let (tried, passed) = always_reads(&base);
     assert!(
         tried > 500 && passed > 100,
         "tried {tried}, validated {passed}"
     );
     eprintln!("tried {tried}, validated {passed}");
+}
+
+/// The same for data with a state chart (the case "statechart ok").
+#[test]
+fn validated_statechart_always_reads() {
+    let file = common::read_json("validate/cases.json");
+    let case = file["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "statechart ok")
+        .expect("statechart ok case");
+    let mut base = case["data"].clone();
+    base["commits"][0]["pr"] = 7.into();
+    let (tried, passed) = always_reads(&base);
+    assert!(
+        tried > 1000 && passed > 150,
+        "tried {tried}, validated {passed}"
+    );
+    eprintln!("statechart: tried {tried}, validated {passed}");
 }
 
 #[test]

@@ -1,0 +1,1837 @@
+{
+ "schema": "repo-atlas/1",
+ "repo": {
+  "name": "strata",
+  "badge": "목업 · 가상 예시 데이터 (상태 차트 포함)",
+  "example": true,
+  "version": "0.9.0"
+ },
+ "crates": [
+  {
+   "id": "api",
+   "name": "strata-api"
+  },
+  {
+   "id": "core",
+   "name": "strata-core"
+  },
+  {
+   "id": "storage",
+   "name": "strata-storage"
+  },
+  {
+   "id": "repl",
+   "name": "strata-repl"
+  },
+  {
+   "id": "grpc",
+   "name": "strata-grpc"
+  },
+  {
+   "id": "cli",
+   "name": "strata-cli"
+  },
+  {
+   "id": "server",
+   "name": "strata-server"
+  }
+ ],
+ "base": {
+  "commit": {
+   "sha": "a1f3c09",
+   "title": "릴리스 0.9.0",
+   "mergedAt": "11월 18일"
+  },
+  "functions": [
+   {
+    "id": "put_object",
+    "symbol": "rust-analyzer cargo strata-api 0.9.0 routes/objects/put_object().",
+    "crate": "api",
+    "name": "put_object",
+    "file": "crates/strata-api/src/routes/objects.rs",
+    "line": 42,
+    "summary": "객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.",
+    "keywords": [
+     "업로드",
+     "올리",
+     "put"
+    ],
+    "code": "pub async fn put_object(\n    State(app): State<AppState>,\n    Path((bucket, key)): Path<(String, String)>,\n    body: Bytes,\n) -> Result<StatusCode, ApiError> {\n    let key = ObjectKey::from_path(&bucket, &key)?;\n    let meta = app.buckets.lookup(&bucket).await?;\n    if let Some(q) = meta.quota {\n        q.check(body.len())?;\n    }\n    app.engine.put(key, body, meta.durability).await?;\n    metrics::record(\"put\", body.len());\n    Ok(StatusCode::CREATED)\n}",
+    "hash": "c2f35c6929f4b3e7"
+   },
+   {
+    "id": "get_object",
+    "symbol": "rust-analyzer cargo strata-api 0.9.0 routes/objects/get_object().",
+    "crate": "api",
+    "name": "get_object",
+    "file": "crates/strata-api/src/routes/objects.rs",
+    "line": 88,
+    "summary": "객체 조회 핸들러. 버킷이 있는지 확인한 뒤 엔진에서 값을 읽어 그대로 돌려준다.",
+    "keywords": [
+     "조회",
+     "읽기",
+     "다운로드"
+    ],
+    "code": "pub async fn get_object(\n    State(app): State<AppState>,\n    Path((bucket, key)): Path<(String, String)>,\n) -> Result<Bytes, ApiError> {\n    let key = ObjectKey::from_path(&bucket, &key)?;\n    app.buckets.lookup(&bucket).await?;\n    match app.engine.get(&key).await? {\n        Some(value) => Ok(value),\n        None => Err(ApiError::NotFound(key.to_string())),\n    }\n}",
+    "hash": "ca08de575e47bf9a"
+   },
+   {
+    "id": "delete_object",
+    "symbol": "rust-analyzer cargo strata-api 0.9.0 routes/objects/delete_object().",
+    "crate": "api",
+    "name": "delete_object",
+    "file": "crates/strata-api/src/routes/objects.rs",
+    "line": 131,
+    "summary": "객체 삭제 핸들러. 데이터를 바로 지우지 않고 엔진에 툼스톤 기록을 요청한다.",
+    "keywords": [
+     "삭제",
+     "delete"
+    ],
+    "code": "pub async fn delete_object(\n    State(app): State<AppState>,\n    Path((bucket, key)): Path<(String, String)>,\n) -> Result<StatusCode, ApiError> {\n    let key = ObjectKey::from_path(&bucket, &key)?;\n    let meta = app.buckets.lookup(&bucket).await?;\n    // 실제 바이트는 컴팩션 때 제거된다 (Tombstone::purge)\n    app.engine.delete(key, meta.durability).await?;\n    metrics::record(\"delete\", 0);\n    Ok(StatusCode::NO_CONTENT)\n}",
+    "hash": "8a6a40ea6c77a3ae"
+   },
+   {
+    "id": "create_bucket",
+    "symbol": "rust-analyzer cargo strata-api 0.9.0 routes/buckets/create_bucket().",
+    "crate": "api",
+    "name": "create_bucket",
+    "file": "crates/strata-api/src/routes/buckets.rs",
+    "line": 19,
+    "summary": "버킷 생성 핸들러. 이름 규칙을 검사하고 버킷 메타데이터를 저장소에 기록한다.",
+    "keywords": [
+     "버킷",
+     "생성"
+    ],
+    "code": "pub async fn create_bucket(\n    State(app): State<AppState>,\n    Json(req): Json<CreateBucket>,\n) -> Result<(StatusCode, Json<BucketMeta>), ApiError> {\n    let meta = app.buckets.create(req.name, req.quota, req.durability).await?;\n    Ok((StatusCode::CREATED, Json(meta)))\n}",
+    "hash": "00f79e048a63319b"
+   },
+   {
+    "id": "health",
+    "symbol": "rust-analyzer cargo strata-api 0.9.0 routes/health/health().",
+    "crate": "api",
+    "name": "health",
+    "file": "crates/strata-api/src/routes/health.rs",
+    "line": 8,
+    "summary": "로드밸런서가 부르는 상태 확인. 인증 없이 WAL에 쓸 수 있는지만 본다.",
+    "keywords": [
+     "상태",
+     "헬스",
+     "health"
+    ],
+    "code": "pub async fn health(State(app): State<AppState>) -> StatusCode {\n    if app.engine.health().await {\n        StatusCode::OK\n    } else {\n        StatusCode::SERVICE_UNAVAILABLE\n    }\n}",
+    "hash": "617c2a86e97af369"
+   },
+   {
+    "id": "require_token",
+    "symbol": "rust-analyzer cargo strata-api 0.9.0 middleware/auth/require_token().",
+    "crate": "api",
+    "name": "auth::require_token",
+    "file": "crates/strata-api/src/middleware/auth.rs",
+    "line": 15,
+    "summary": "Authorization 헤더의 토큰을 검사하는 axum 미들웨어. /v1/health를 뺀 모든 HTTP 경로에 걸린다.",
+    "keywords": [
+     "토큰",
+     "인증",
+     "실패",
+     "401",
+     "헤더"
+    ],
+    "code": "pub async fn require_token(\n    State(app): State<AppState>,\n    req: Request,\n    next: Next,\n) -> Result<Response, ApiError> {\n    let token = req\n        .headers()\n        .get(AUTHORIZATION)\n        .and_then(|v| v.to_str().ok())\n        .ok_or(ApiError::Unauthorized)?;\n    app.auth.verify_token(token).await?;\n    Ok(next.run(req).await)\n}",
+    "hash": "6d446d4a25e993c3"
+   },
+   {
+    "id": "api_error",
+    "symbol": "rust-analyzer cargo strata-api 0.9.0 error/ApiError#into_response().",
+    "crate": "api",
+    "name": "ApiError::into_response",
+    "file": "crates/strata-api/src/error.rs",
+    "line": 30,
+    "summary": "도메인 에러를 HTTP 상태 코드와 JSON 본문으로 바꾼다. 핸들러에서 ? 로 올라온 에러가 모두 여기로 모인다.",
+    "keywords": [
+     "응답",
+     "에러",
+     "실패",
+     "상태 코드",
+     "401",
+     "404",
+     "413"
+    ],
+    "code": "impl IntoResponse for ApiError {\n    fn into_response(self) -> Response {\n        let status = match &self {\n            ApiError::Unauthorized => StatusCode::UNAUTHORIZED,\n            ApiError::NotFound(_) => StatusCode::NOT_FOUND,\n            ApiError::Conflict(_) => StatusCode::CONFLICT,\n            ApiError::QuotaExceeded { .. } => StatusCode::PAYLOAD_TOO_LARGE,\n            ApiError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,\n        };\n        (status, Json(ErrorBody::from(&self))).into_response()\n    }\n}",
+    "hash": "1ec737a6e6ad57e2"
+   },
+   {
+    "id": "from_path",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 key/ObjectKey#from_path().",
+    "crate": "core",
+    "name": "ObjectKey::from_path",
+    "file": "crates/strata-core/src/key.rs",
+    "line": 21,
+    "summary": "버킷과 키 문자열을 검증해 ObjectKey를 만든다. 1024바이트 길이 제한과 금지 문자를 여기서 본다.",
+    "keywords": [
+     "키",
+     "검증",
+     "길이"
+    ],
+    "code": "impl ObjectKey {\n    pub fn from_path(bucket: &str, key: &str) -> Result<Self, KeyError> {\n        if key.is_empty() || key.len() > MAX_KEY_LEN {\n            return Err(KeyError::Length(key.len()));\n        }\n        if key.contains('\u0000') {\n            return Err(KeyError::Forbidden('\u0000'));\n        }\n        Ok(Self { bucket: bucket.into(), key: key.into() })\n    }\n}",
+    "hash": "22eed3935a9fb27a"
+   },
+   {
+    "id": "verify_token",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 auth/Authenticator#verify_token().",
+    "crate": "core",
+    "name": "Authenticator::verify_token",
+    "file": "crates/strata-core/src/auth.rs",
+    "line": 40,
+    "summary": "토큰 서명과 만료를 확인한다. 검증 결과는 TokenCache에 60초 동안 둔다.",
+    "keywords": [
+     "토큰",
+     "인증",
+     "만료",
+     "서명"
+    ],
+    "code": "impl Authenticator {\n    pub async fn verify_token(&self, token: &str) -> Result<Principal, AuthError> {\n        if let Some(p) = self.cache.get(token) {\n            return Ok(p);\n        }\n        let claims = self.keys.decode(token)?;\n        if claims.exp < now_unix() {\n            return Err(AuthError::Expired);\n        }\n        let principal = Principal::from(claims);\n        self.cache.put(token, principal.clone(), Duration::from_secs(60));\n        Ok(principal)\n    }\n}",
+    "hash": "fe1a7de7dd8d1340"
+   },
+   {
+    "id": "token_cache",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 auth/TokenCache#get().",
+    "crate": "core",
+    "name": "TokenCache::get",
+    "file": "crates/strata-core/src/auth.rs",
+    "line": 88,
+    "summary": "검증이 끝난 토큰을 잠깐 기억해 두는 LRU 캐시를 조회한다.",
+    "keywords": [
+     "캐시",
+     "토큰"
+    ],
+    "code": "impl TokenCache {\n    pub fn get(&self, token: &str) -> Option<Principal> {\n        let mut lru = self.inner.lock();\n        lru.get(token)\n            .filter(|e| e.expires_at > Instant::now())\n            .map(|e| e.principal.clone())\n    }\n}",
+    "hash": "f1f2da4a5aeb94a8"
+   },
+   {
+    "id": "bucket_lookup",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 bucket/BucketRegistry#lookup().",
+    "crate": "core",
+    "name": "BucketRegistry::lookup",
+    "file": "crates/strata-core/src/bucket.rs",
+    "line": 64,
+    "summary": "버킷 메타데이터(쿼터, 내구성)를 찾는다. 메모리 캐시에 없으면 저장소의 메타 영역을 읽는다.",
+    "keywords": [
+     "버킷",
+     "메타데이터",
+     "설정"
+    ],
+    "code": "impl BucketRegistry {\n    pub async fn lookup(&self, name: &str) -> Result<BucketMeta, BucketError> {\n        if let Some(meta) = self.cache.read().get(name) {\n            return Ok(meta.clone());\n        }\n        let raw = self.store.get(&meta_key(name)).await?\n            .ok_or_else(|| BucketError::NotFound(name.into()))?;\n        let meta: BucketMeta = bincode::deserialize(&raw)?;\n        self.cache.write().insert(name.into(), meta.clone());\n        Ok(meta)\n    }\n}",
+    "hash": "c7c707db688da58e"
+   },
+   {
+    "id": "bucket_create",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 bucket/BucketRegistry#create().",
+    "crate": "core",
+    "name": "BucketRegistry::create",
+    "file": "crates/strata-core/src/bucket.rs",
+    "line": 102,
+    "summary": "새 버킷을 만든다. 이름을 검사하고 중복을 확인한 뒤 메타데이터를 저장소에 쓴다.",
+    "keywords": [
+     "버킷",
+     "생성"
+    ],
+    "code": "impl BucketRegistry {\n    pub async fn create(&self, name: String, quota: Option<Quota>, durability: Durability)\n        -> Result<BucketMeta, BucketError>\n    {\n        validate_bucket_name(&name)?;\n        if self.lookup(&name).await.is_ok() {\n            return Err(BucketError::Exists(name));\n        }\n        let meta = BucketMeta { name: name.clone(), quota, durability };\n        self.store.write(meta_key(&name), bincode::serialize(&meta)?.into()).await?;\n        Ok(meta)\n    }\n}",
+    "hash": "cbb51384ed6f4d5e"
+   },
+   {
+    "id": "validate_name",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 bucket/validate_bucket_name().",
+    "crate": "core",
+    "name": "validate_bucket_name",
+    "file": "crates/strata-core/src/bucket.rs",
+    "line": 140,
+    "summary": "버킷 이름 규칙을 검사한다. 소문자, 숫자, 하이픈만 쓰고 3자에서 63자 사이여야 한다.",
+    "keywords": [
+     "버킷",
+     "이름",
+     "규칙"
+    ],
+    "code": "fn validate_bucket_name(name: &str) -> Result<(), BucketError> {\n    let ok_len = (3..=63).contains(&name.len());\n    let ok_chars = name\n        .bytes()\n        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');\n    if ok_len && ok_chars { Ok(()) } else { Err(BucketError::InvalidName(name.into())) }\n}",
+    "hash": "fc1f86baa071c2ed"
+   },
+   {
+    "id": "quota_check",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 quota/Quota#check().",
+    "crate": "core",
+    "name": "Quota::check",
+    "file": "crates/strata-core/src/quota.rs",
+    "line": 12,
+    "summary": "업로드 크기가 버킷 쿼터를 넘는지 본다. 넘으면 요청은 413으로 끝난다.",
+    "keywords": [
+     "쿼터",
+     "용량",
+     "413",
+     "크기"
+    ],
+    "code": "impl Quota {\n    pub fn check(&self, incoming: usize) -> Result<(), QuotaError> {\n        let used = self.used_bytes.load(Ordering::Relaxed);\n        if used + incoming as u64 > self.limit_bytes {\n            return Err(QuotaError::Exceeded { used, limit: self.limit_bytes });\n        }\n        Ok(())\n    }\n}",
+    "hash": "50eaed527cc0fc11"
+   },
+   {
+    "id": "engine_put",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 engine/Engine#put().",
+    "crate": "core",
+    "name": "Engine::put",
+    "file": "crates/strata-core/src/engine.rs",
+    "line": 77,
+    "summary": "쓰기의 중심. WAL에 먼저 기록하고, 저장소에 반영한 뒤, 복제 큐에 넣는다.",
+    "keywords": [
+     "쓰기",
+     "저장",
+     "wal"
+    ],
+    "code": "impl Engine {\n    pub async fn put(&self, key: ObjectKey, value: Bytes, d: Durability) -> Result<(), EngineError> {\n        let seq = self.wal.append(Record::Put(&key, &value), d).await?;\n        self.store.write(key.encode(), value.clone()).await?;\n        self.replicator.enqueue(seq, Record::put(key, value));\n        Ok(())\n    }\n}",
+    "hash": "cb7f4ad6670d186b"
+   },
+   {
+    "id": "engine_get",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 engine/Engine#get().",
+    "crate": "core",
+    "name": "Engine::get",
+    "file": "crates/strata-core/src/engine.rs",
+    "line": 118,
+    "summary": "읽기는 WAL을 거치지 않고 저장소에서 바로 읽는다.",
+    "keywords": [
+     "읽기",
+     "조회"
+    ],
+    "code": "impl Engine {\n    pub async fn get(&self, key: &ObjectKey) -> Result<Option<Bytes>, EngineError> {\n        Ok(self.store.get(&key.encode()).await?)\n    }\n}",
+    "hash": "34b240b032b71ffd"
+   },
+   {
+    "id": "engine_delete",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 engine/Engine#delete().",
+    "crate": "core",
+    "name": "Engine::delete",
+    "file": "crates/strata-core/src/engine.rs",
+    "line": 141,
+    "summary": "삭제를 툼스톤 레코드로 기록한다. 이 시점에는 디스크의 데이터가 그대로 남는다.",
+    "keywords": [
+     "삭제",
+     "툼스톤",
+     "delete"
+    ],
+    "code": "impl Engine {\n    pub async fn delete(&self, key: ObjectKey, d: Durability) -> Result<(), EngineError> {\n        let seq = self.wal.append(Record::Delete(&key), d).await?;\n        // 값 대신 툼스톤을 쓴다. 실제 제거는 컴팩션이 한다.\n        self.store.write(key.encode(), Tombstone::marker()).await?;\n        self.replicator.enqueue(seq, Record::delete(key));\n        Ok(())\n    }\n}",
+    "hash": "113c986c33fd9624"
+   },
+   {
+    "id": "engine_apply",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 engine/Engine#apply_replicated().",
+    "crate": "core",
+    "name": "Engine::apply_replicated",
+    "file": "crates/strata-core/src/engine.rs",
+    "line": 190,
+    "summary": "리더에게 받은 레코드를 팔로워에서 순서대로 적용한다. 이미 적용한 시퀀스는 건너뛴다.",
+    "keywords": [
+     "복제",
+     "팔로워",
+     "적용"
+    ],
+    "code": "impl Engine {\n    pub async fn apply_replicated(&self, entries: Vec<Entry>) -> Result<u64, EngineError> {\n        let mut last = self.wal.last_seq();\n        for e in entries.into_iter().filter(|e| e.seq > last) {\n            self.wal.append(e.record.as_ref(), Durability::Sync).await?;\n            self.store.write(e.record.key(), e.record.value_or_tombstone()).await?;\n            last = e.seq;\n        }\n        Ok(last)\n    }\n}",
+    "hash": "46f75719482382f4"
+   },
+   {
+    "id": "engine_health",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 engine/Engine#health().",
+    "crate": "core",
+    "name": "Engine::health",
+    "file": "crates/strata-core/src/engine.rs",
+    "line": 220,
+    "summary": "WAL에 쓸 수 있고 종료 중이 아니면 정상으로 본다.",
+    "keywords": [
+     "상태",
+     "헬스"
+    ],
+    "code": "impl Engine {\n    pub async fn health(&self) -> bool {\n        self.wal.is_writable() && !self.shutting_down.load(Ordering::Acquire)\n    }\n}",
+    "hash": "d9d8cae7acd8dcd2"
+   },
+   {
+    "id": "metrics",
+    "symbol": "rust-analyzer cargo strata-core 0.9.0 metrics/record().",
+    "crate": "core",
+    "name": "metrics::record",
+    "file": "crates/strata-core/src/metrics.rs",
+    "line": 9,
+    "summary": "요청 수와 바이트 수를 Prometheus 카운터에 더한다. 거의 모든 핸들러가 부르는 공통 유틸.",
+    "keywords": [
+     "메트릭",
+     "prometheus"
+    ],
+    "code": "pub fn record(op: &'static str, bytes: usize) {\n    REQUESTS.with_label_values(&[op]).inc();\n    BYTES.with_label_values(&[op]).inc_by(bytes as u64);\n}",
+    "hash": "b9f836f8725dc599",
+    "hub": {
+     "callers": 214
+    }
+   },
+   {
+    "id": "store_write",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 store/Store#write().",
+    "crate": "storage",
+    "name": "<dyn Store>::write",
+    "file": "crates/strata-storage/src/store.rs",
+    "line": 18,
+    "summary": "저장소 trait의 쓰기 메서드. 실행 모드에 따라 LsmStore나 MemStore 구현이 불린다.",
+    "keywords": [
+     "저장소",
+     "trait"
+    ],
+    "code": "#[async_trait]\npub trait Store: Send + Sync {\n    async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError>;\n    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError>;\n}",
+    "hash": "ff1272a6ff65c127"
+   },
+   {
+    "id": "store_get",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 store/Store#get().",
+    "crate": "storage",
+    "name": "<dyn Store>::get",
+    "file": "crates/strata-storage/src/store.rs",
+    "line": 18,
+    "summary": "저장소 trait의 읽기 메서드. 실행 모드에 따라 LsmStore나 MemStore 구현이 불린다.",
+    "keywords": [
+     "저장소",
+     "trait"
+    ],
+    "code": "#[async_trait]\npub trait Store: Send + Sync {\n    async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError>;\n    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError>;\n}",
+    "hash": "ff1272a6ff65c127"
+   },
+   {
+    "id": "lsm_write",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/LsmStore#write().",
+    "crate": "storage",
+    "name": "LsmStore::write",
+    "file": "crates/strata-storage/src/lsm/mod.rs",
+    "line": 96,
+    "summary": "memtable에 넣고, 크기가 64MB를 넘으면 flush를 예약한다.",
+    "keywords": [
+     "memtable",
+     "flush",
+     "쓰기"
+    ],
+    "code": "#[async_trait]\nimpl Store for LsmStore {\n    async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError> {\n        let size = self.memtable.insert(key, value);\n        if size > self.opts.memtable_limit {\n            self.flush.notify(self.memtable.freeze());\n        }\n        Ok(())\n    }\n}",
+    "hash": "02c12eed982af6ff"
+   },
+   {
+    "id": "lsm_get",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/LsmStore#get().",
+    "crate": "storage",
+    "name": "LsmStore::get",
+    "file": "crates/strata-storage/src/lsm/mod.rs",
+    "line": 131,
+    "summary": "memtable을 먼저 보고, 없으면 최신 SSTable부터 차례로 찾는다.",
+    "keywords": [
+     "읽기",
+     "sstable"
+    ],
+    "code": "    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError> {\n        if let Some(v) = self.memtable.get(key) {\n            return Ok(v.into_value());\n        }\n        for table in self.levels.read().newest_first() {\n            if let Some(v) = table.get(key).await? {\n                return Ok(v.into_value());\n            }\n        }\n        Ok(None)\n    }",
+    "hash": "fa6254eefa076758"
+   },
+   {
+    "id": "mem_write",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 mem/MemStore#write().",
+    "crate": "storage",
+    "name": "MemStore::write",
+    "file": "crates/strata-storage/src/mem.rs",
+    "line": 30,
+    "summary": "테스트와 --in-memory 모드용 구현. HashMap에만 쓴다.",
+    "keywords": [
+     "테스트",
+     "메모리"
+    ],
+    "code": "#[async_trait]\nimpl Store for MemStore {\n    async fn write(&self, key: Vec<u8>, value: Bytes) -> Result<(), StoreError> {\n        self.map.write().insert(key, value);\n        Ok(())\n    }\n}",
+    "hash": "63c2c0c869c05e29"
+   },
+   {
+    "id": "mem_get",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 mem/MemStore#get().",
+    "crate": "storage",
+    "name": "MemStore::get",
+    "file": "crates/strata-storage/src/mem.rs",
+    "line": 44,
+    "summary": "테스트와 --in-memory 모드용 읽기. 툼스톤이면 없는 값으로 본다.",
+    "keywords": [
+     "테스트",
+     "메모리"
+    ],
+    "code": "    async fn get(&self, key: &[u8]) -> Result<Option<Bytes>, StoreError> {\n        Ok(self.map.read().get(key).cloned().filter(|v| !Tombstone::is(v)))\n    }",
+    "hash": "d5949ecd6c86c33c"
+   },
+   {
+    "id": "mt_insert",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/memtable/MemTable#insert().",
+    "crate": "storage",
+    "name": "MemTable::insert",
+    "file": "crates/strata-storage/src/lsm/memtable.rs",
+    "line": 52,
+    "summary": "정렬된 skiplist에 키를 넣고 현재 크기를 돌려준다.",
+    "keywords": [
+     "memtable",
+     "skiplist"
+    ],
+    "code": "impl MemTable {\n    pub fn insert(&self, key: Vec<u8>, value: Bytes) -> usize {\n        let added = key.len() + value.len();\n        self.map.insert(key, value);\n        self.size.fetch_add(added, Ordering::AcqRel) + added\n    }\n}",
+    "hash": "32d4fae394bfd4be"
+   },
+   {
+    "id": "mt_get",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/memtable/MemTable#get().",
+    "crate": "storage",
+    "name": "MemTable::get",
+    "file": "crates/strata-storage/src/lsm/memtable.rs",
+    "line": 71,
+    "summary": "memtable에서 키를 찾는다.",
+    "keywords": [
+     "memtable"
+    ],
+    "code": "    pub fn get(&self, key: &[u8]) -> Option<Entry> {\n        self.map.get(key).map(|e| Entry::from(e.value().clone()))\n    }",
+    "hash": "6964e979b78dce24"
+   },
+   {
+    "id": "sst_get",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/sstable/SsTable#get().",
+    "crate": "storage",
+    "name": "SsTable::get",
+    "file": "crates/strata-storage/src/lsm/sstable.rs",
+    "line": 210,
+    "summary": "블룸 필터로 먼저 거른 뒤, 인덱스로 블록을 찾아 블록 캐시에서 읽는다.",
+    "keywords": [
+     "sstable",
+     "읽기",
+     "블룸"
+    ],
+    "code": "impl SsTable {\n    pub async fn get(&self, key: &[u8]) -> Result<Option<Entry>, StoreError> {\n        if !self.bloom.may_contain(key) {\n            return Ok(None);\n        }\n        let Some(block_id) = self.index.find(key) else { return Ok(None) };\n        let block = self.cache.get_or_load(self.id, block_id, &self.file).await?;\n        Ok(block.search(key))\n    }\n}",
+    "hash": "e9a2bbe8b75777b6"
+   },
+   {
+    "id": "bloom",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/bloom/BloomFilter#may_contain().",
+    "crate": "storage",
+    "name": "BloomFilter::may_contain",
+    "file": "crates/strata-storage/src/lsm/bloom.rs",
+    "line": 33,
+    "summary": "키가 이 SSTable에 있을 수 있는지 빠르게 판정한다. false면 확실히 없다.",
+    "keywords": [
+     "블룸",
+     "bloom"
+    ],
+    "code": "impl BloomFilter {\n    pub fn may_contain(&self, key: &[u8]) -> bool {\n        let h = xxh3_64(key);\n        (0..self.k).all(|i| self.bit(h.rotate_left(i * 17) % self.bits))\n    }\n}",
+    "hash": "24dad5d9d02b3f80"
+   },
+   {
+    "id": "cache_load",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 cache/BlockCache#get_or_load().",
+    "crate": "storage",
+    "name": "BlockCache::get_or_load",
+    "file": "crates/strata-storage/src/cache.rs",
+    "line": 58,
+    "summary": "디스크 블록을 읽어 LRU 캐시에 둔다. 캐시에 있으면 디스크를 건드리지 않는다.",
+    "keywords": [
+     "캐시",
+     "블록"
+    ],
+    "code": "impl BlockCache {\n    pub async fn get_or_load(&self, table: TableId, block: BlockId, file: &File)\n        -> Result<Arc<Block>, StoreError>\n    {\n        if let Some(b) = self.lru.lock().get(&(table, block)) {\n            return Ok(b.clone());\n        }\n        let bytes = file.read_block(block).await?;\n        let b = Arc::new(Block::decode(bytes)?);\n        self.lru.lock().put((table, block), b.clone());\n        Ok(b)\n    }\n}",
+    "hash": "8d9fffc9405b7732"
+   },
+   {
+    "id": "cache_inval",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 cache/BlockCache#invalidate().",
+    "crate": "storage",
+    "name": "BlockCache::invalidate",
+    "file": "crates/strata-storage/src/cache.rs",
+    "line": 91,
+    "summary": "컴팩션으로 사라진 SSTable의 블록을 캐시에서 뺀다.",
+    "keywords": [
+     "캐시",
+     "컴팩션"
+    ],
+    "code": "    pub fn invalidate(&self, tables: &[TableId]) {\n        let mut lru = self.lru.lock();\n        lru.retain(|(t, _), _| !tables.contains(t));\n    }",
+    "hash": "b2cf3f61612f04c2"
+   },
+   {
+    "id": "flush_notify",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/flush/FlushScheduler#notify().",
+    "crate": "storage",
+    "name": "FlushScheduler::notify",
+    "file": "crates/strata-storage/src/lsm/flush.rs",
+    "line": 24,
+    "summary": "얼린 memtable을 flush 채널로 보낸다. 요청 처리는 여기서 끝나고, 디스크 쓰기는 백그라운드 태스크가 한다.",
+    "keywords": [
+     "flush",
+     "채널"
+    ],
+    "code": "impl FlushScheduler {\n    pub fn notify(&self, frozen: FrozenMemTable) {\n        // bounded(4): 가득 차면 쓰기 요청이 여기서 기다린다\n        let _ = self.tx.blocking_send(frozen);\n    }\n}",
+    "hash": "983ce38e9ca76c08"
+   },
+   {
+    "id": "flush_worker",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/flush/flush_worker().",
+    "crate": "storage",
+    "name": "flush_worker",
+    "file": "crates/strata-storage/src/lsm/flush.rs",
+    "line": 47,
+    "summary": "서버 시작 때 tokio::spawn으로 뜨는 태스크. 채널에서 memtable을 받아 SSTable 파일로 쓴다.",
+    "keywords": [
+     "flush",
+     "백그라운드"
+    ],
+    "code": "pub async fn flush_worker(mut rx: Receiver<FrozenMemTable>, levels: Arc<Levels>) {\n    while let Some(frozen) = rx.recv().await {\n        match SsTable::write_from_memtable(&frozen, &levels.next_path()).await {\n            Ok(table) => levels.write().push_l0(table),\n            Err(e) => tracing::error!(?e, \"flush failed, will retry\"),\n        }\n    }\n}",
+    "hash": "4e47cc16d3416f13"
+   },
+   {
+    "id": "sst_write",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/sstable/SsTable#write_from_memtable().",
+    "crate": "storage",
+    "name": "SsTable::write_from_memtable",
+    "file": "crates/strata-storage/src/lsm/sstable.rs",
+    "line": 88,
+    "summary": "정렬된 memtable을 블록 단위로 써서 새 SSTable 파일을 만든다.",
+    "keywords": [
+     "sstable",
+     "파일",
+     "flush"
+    ],
+    "code": "    pub async fn write_from_memtable(m: &FrozenMemTable, path: &Path) -> Result<SsTable, StoreError> {\n        let mut w = TableWriter::create(path).await?;\n        for (k, v) in m.iter() {\n            w.add(k, v).await?;\n        }\n        w.finish().await\n    }",
+    "hash": "a71298031ee98361"
+   },
+   {
+    "id": "wal_append",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 wal/Wal#append().",
+    "crate": "storage",
+    "name": "Wal::append",
+    "file": "crates/strata-storage/src/wal.rs",
+    "line": 61,
+    "summary": "레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를 돌려준다. 버킷 설정이 sync면 fsync까지 기다린다.",
+    "keywords": [
+     "wal",
+     "기록"
+    ],
+    "code": "impl Wal {\n    pub async fn append(&self, rec: Record<'_>, d: Durability) -> Result<u64, WalError> {\n        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);\n        self.writer.lock().await.write_all(&rec.encode(seq)).await?;\n        if d == Durability::Sync {\n            self.fsync().await?;\n        }\n        Ok(seq)\n    }\n}",
+    "hash": "63a2e8eb5545a3cd"
+   },
+   {
+    "id": "wal_fsync",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 wal/Wal#fsync().",
+    "crate": "storage",
+    "name": "Wal::fsync",
+    "file": "crates/strata-storage/src/wal.rs",
+    "line": 103,
+    "summary": "WAL 파일을 fsync한다. 쓰기 요청이 디스크에 확실히 남는 지점.",
+    "keywords": [
+     "fsync",
+     "디스크",
+     "확실히",
+     "내구성",
+     "남는"
+    ],
+    "code": "    pub async fn fsync(&self) -> Result<(), WalError> {\n        let file = self.writer.lock().await;\n        file.sync_data().await?;\n        self.synced_seq.store(self.next_seq.load(Ordering::Acquire), Ordering::Release);\n        Ok(())\n    }",
+    "hash": "6f32a09d53f4862d"
+   },
+   {
+    "id": "wal_writable",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 wal/Wal#is_writable().",
+    "crate": "storage",
+    "name": "Wal::is_writable",
+    "file": "crates/strata-storage/src/wal.rs",
+    "line": 130,
+    "summary": "WAL이 손상되지 않았고 디스크 여유 공간이 기준 이상인지 본다.",
+    "keywords": [
+     "상태",
+     "여유 공간"
+    ],
+    "code": "    pub fn is_writable(&self) -> bool {\n        !self.poisoned.load(Ordering::Acquire) && self.dir_free_bytes() > MIN_FREE\n    }",
+    "hash": "4aa57acf3340ad58"
+   },
+   {
+    "id": "wal_replay",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 wal/Wal#replay().",
+    "crate": "storage",
+    "name": "Wal::replay",
+    "file": "crates/strata-storage/src/wal.rs",
+    "line": 150,
+    "summary": "WAL을 처음부터 읽어 레코드를 다시 적용한다. 마이그레이션과 서버 시작 때 쓴다.",
+    "keywords": [
+     "wal",
+     "재생",
+     "복구"
+    ],
+    "code": "    pub async fn replay<F: FnMut(u64, Record)>(&self, mut f: F) -> Result<u64, WalError> {\n        let mut reader = WalReader::open(&self.dir).await?;\n        let mut last = 0;\n        while let Some((seq, rec)) = reader.next().await? {\n            f(seq, rec);\n            last = seq;\n        }\n        Ok(last)\n    }",
+    "hash": "a582bc2adf98ea31"
+   },
+   {
+    "id": "compactor",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/compact/Compactor#run().",
+    "crate": "storage",
+    "name": "Compactor::run",
+    "file": "crates/strata-storage/src/lsm/compact.rs",
+    "line": 40,
+    "summary": "겹치는 SSTable들을 골라 하나로 합친다. 합친 뒤 옛 파일과 캐시 블록을 정리한다.",
+    "keywords": [
+     "컴팩션",
+     "compact"
+    ],
+    "code": "impl Compactor {\n    pub async fn run(&self, opts: CompactOpts) -> Result<CompactReport, StoreError> {\n        let picked = self.levels.read().pick_overlapping(opts.level);\n        let merged = SsTable::merge(&picked, self.levels.next_path(), opts.gc_grace).await?;\n        self.levels.write().replace(&picked, merged);\n        self.cache.invalidate(&picked.ids());\n        Ok(CompactReport::new(&picked))\n    }\n}",
+    "hash": "5614a356f01cd53b"
+   },
+   {
+    "id": "sst_merge",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/sstable/SsTable#merge().",
+    "crate": "storage",
+    "name": "SsTable::merge",
+    "file": "crates/strata-storage/src/lsm/sstable.rs",
+    "line": 301,
+    "summary": "여러 SSTable을 키 순서로 합친다. 같은 키는 최신 값만 남기고, 만료된 툼스톤은 버린다.",
+    "keywords": [
+     "컴팩션",
+     "병합",
+     "merge"
+    ],
+    "code": "    pub async fn merge(inputs: &[SsTable], out: PathBuf, gc_grace: Duration) -> Result<SsTable, StoreError> {\n        let mut w = TableWriter::create(&out).await?;\n        let mut it = MergeIter::newest_wins(inputs);\n        while let Some((k, v)) = it.next().await? {\n            if Tombstone::is(&v) && Tombstone::purge(&k, &v, gc_grace) {\n                continue; // 디스크에서 사라지는 지점\n            }\n            w.add(&k, &v).await?;\n        }\n        w.finish().await\n    }",
+    "hash": "9ebdd80abd097888"
+   },
+   {
+    "id": "purge",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/tombstone/Tombstone#purge().",
+    "crate": "storage",
+    "name": "Tombstone::purge",
+    "file": "crates/strata-storage/src/lsm/tombstone.rs",
+    "line": 27,
+    "summary": "유예 기간(gc_grace)이 지난 툼스톤이면 true를 돌려준다. 그러면 merge가 그 키를 새 파일에 쓰지 않아서, 삭제된 데이터가 디스크에서 실제로 사라진다.",
+    "keywords": [
+     "삭제",
+     "지워",
+     "디스크",
+     "실제로",
+     "사라",
+     "제거",
+     "툼스톤"
+    ],
+    "code": "impl Tombstone {\n    /// gc_grace가 지난 툼스톤이면 새 SSTable에서 뺀다.\n    pub fn purge(key: &[u8], v: &Bytes, gc_grace: Duration) -> bool {\n        let written_at = Tombstone::timestamp(v);\n        let expired = written_at + gc_grace < SystemTime::now();\n        if expired {\n            PURGED_KEYS.inc();\n            tracing::debug!(key = ?key, \"tombstone purged\");\n        }\n        expired\n    }\n}",
+    "hash": "d5cd89b672f2f6f4",
+    "note": "DELETE 요청은 이 함수까지 오지 않습니다. DELETE는 툼스톤만 남기고, 실제 제거는 Admin.Compact나 10분 주기 컴팩션이 이 함수를 지날 때 일어납니다. 두 흐름은 호출이 아니라 툼스톤 데이터로 이어집니다."
+   },
+   {
+    "id": "migrate",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 migrate/run_migrations().",
+    "crate": "storage",
+    "name": "migrate::run_migrations",
+    "file": "crates/strata-storage/src/migrate.rs",
+    "line": 12,
+    "summary": "오프라인 마이그레이션. WAL을 재생해 상태를 맞춘 뒤 옛 포맷 SSTable을 새 포맷으로 다시 쓴다.",
+    "keywords": [
+     "마이그레이션",
+     "포맷"
+    ],
+    "code": "pub async fn run_migrations(dir: &Path, dry_run: bool) -> Result<MigrationReport, MigrateError> {\n    let wal = Wal::open(dir.join(\"wal\")).await?;\n    let applied = wal.replay(|_, _| {}).await?;\n    let mut report = MigrationReport::new(applied);\n    for table in Levels::scan(dir).await?.filter(|t| t.format < FORMAT_V3) {\n        if !dry_run { table.rewrite_format(FORMAT_V3).await?; }\n        report.rewritten.push(table.id);\n    }\n    Ok(report)\n}",
+    "hash": "2eb2d03d3ff61d48"
+   },
+   {
+    "id": "sst_rewrite",
+    "symbol": "rust-analyzer cargo strata-storage 0.9.0 lsm/sstable/SsTable#rewrite_format().",
+    "crate": "storage",
+    "name": "SsTable::rewrite_format",
+    "file": "crates/strata-storage/src/lsm/sstable.rs",
+    "line": 402,
+    "summary": "SSTable을 임시 파일에 새 포맷으로 쓴 뒤 원래 이름으로 바꿔 끼운다.",
+    "keywords": [
+     "포맷",
+     "마이그레이션",
+     "파일"
+    ],
+    "code": "    pub async fn rewrite_format(&self, to: Format) -> Result<(), StoreError> {\n        let tmp = self.path.with_extension(\"tmp\");\n        TableWriter::create_with(&tmp, to).await?.copy_from(self).await?;\n        tokio::fs::rename(&tmp, &self.path).await?;\n        Ok(())\n    }",
+    "hash": "749679aaa0a52ed6"
+   },
+   {
+    "id": "repl_enqueue",
+    "symbol": "rust-analyzer cargo strata-repl 0.9.0 replicator/Replicator#enqueue().",
+    "crate": "repl",
+    "name": "Replicator::enqueue",
+    "file": "crates/strata-repl/src/replicator.rs",
+    "line": 35,
+    "summary": "쓰기와 삭제 레코드를 복제 채널에 넣는다. 요청은 복제가 끝나기를 기다리지 않는다.",
+    "keywords": [
+     "복제",
+     "큐",
+     "채널"
+    ],
+    "code": "impl Replicator {\n    pub fn enqueue(&self, seq: u64, rec: OwnedRecord) {\n        if self.peers.is_empty() {\n            return;\n        }\n        if self.tx.try_send(Entry { seq, record: rec }).is_err() {\n            self.lagging.store(true, Ordering::Release);\n        }\n    }\n}",
+    "hash": "17d7ebd7a1dd2da2"
+   },
+   {
+    "id": "repl_loop",
+    "symbol": "rust-analyzer cargo strata-repl 0.9.0 replicator/replication_loop().",
+    "crate": "repl",
+    "name": "replication_loop",
+    "file": "crates/strata-repl/src/replicator.rs",
+    "line": 70,
+    "summary": "백그라운드 태스크. 채널에서 레코드를 64개씩 모아 팔로워마다 보낸다.",
+    "keywords": [
+     "복제",
+     "팔로워",
+     "배치",
+     "백그라운드"
+    ],
+    "code": "pub async fn replication_loop(mut rx: Receiver<Entry>, peers: Vec<PeerClient>) {\n    let mut batch = Vec::with_capacity(64);\n    while rx.recv_many(&mut batch, 64).await > 0 {\n        for peer in &peers {\n            if let Err(e) = peer.append_entries(&batch).await {\n                tracing::warn!(peer = %peer.addr, ?e, \"replication failed\");\n            }\n        }\n        batch.clear();\n    }\n}",
+    "hash": "c6d5e471b69160bc"
+   },
+   {
+    "id": "peer_append",
+    "symbol": "rust-analyzer cargo strata-repl 0.9.0 peer/PeerClient#append_entries().",
+    "crate": "repl",
+    "name": "PeerClient::append_entries",
+    "file": "crates/strata-repl/src/peer.rs",
+    "line": 22,
+    "summary": "팔로워 노드의 Replication.AppendEntries gRPC를 불러 레코드를 보낸다.",
+    "keywords": [
+     "팔로워",
+     "복제",
+     "보내",
+     "노드"
+    ],
+    "code": "impl PeerClient {\n    pub async fn append_entries(&self, batch: &[Entry]) -> Result<u64, tonic::Status> {\n        let req = AppendRequest {\n            term: self.term(),\n            entries: batch.iter().map(Into::into).collect(),\n        };\n        let resp = self.inner.clone().append_entries(req).await?;\n        Ok(resp.into_inner().last_seq)\n    }\n}",
+    "hash": "1b9dbb2725b278ba"
+   },
+   {
+    "id": "repair_range",
+    "symbol": "rust-analyzer cargo strata-repl 0.9.0 repair/Replicator#repair_range().",
+    "crate": "repl",
+    "name": "Replicator::repair_range",
+    "file": "crates/strata-repl/src/repair.rs",
+    "line": 18,
+    "summary": "안티엔트로피 복구. 팔로워가 가진 키 범위의 레코드 중 리더에 없는 것을 리더에 다시 적용한다. 이 함수를 부르는 커맨드나 주기 작업은 아직 없다.",
+    "keywords": [
+     "복구",
+     "안티엔트로피",
+     "팔로워"
+    ],
+    "code": "impl Replicator {\n    pub async fn repair_range(&self, engine: &Engine, range: KeyRange) -> Result<usize, ReplError> {\n        let theirs = self.peers[0].digest(range).await?;\n        let mut fixed = 0;\n        for rec in theirs.missing_on(engine) {\n            engine.apply_replicated(rec.seq, rec)?;\n            fixed += 1;\n        }\n        Ok(fixed)\n    }\n}",
+    "hash": "07f5a0110d1f8bc9"
+   },
+   {
+    "id": "grpc_append",
+    "symbol": "rust-analyzer cargo strata-grpc 0.9.0 replication/ReplicationService#append_entries().",
+    "crate": "grpc",
+    "name": "ReplicationService::append_entries",
+    "file": "crates/strata-grpc/src/replication.rs",
+    "line": 31,
+    "summary": "팔로워 쪽 gRPC 핸들러. 리더가 보낸 레코드를 엔진에 적용한다. 피어 인증은 mTLS로 한다.",
+    "keywords": [
+     "복제",
+     "팔로워",
+     "받"
+    ],
+    "code": "#[tonic::async_trait]\nimpl Replication for ReplicationService {\n    async fn append_entries(&self, req: Request<AppendRequest>) -> Result<Response<AppendReply>, Status> {\n        let entries = req.into_inner().entries\n            .into_iter().map(Entry::try_from).collect::<Result<_, _>>()?;\n        let last_seq = self.engine.apply_replicated(entries).await.map_err(to_status)?;\n        Ok(Response::new(AppendReply { last_seq }))\n    }\n}",
+    "hash": "90ec770cb79cfec1"
+   },
+   {
+    "id": "grpc_compact",
+    "symbol": "rust-analyzer cargo strata-grpc 0.9.0 admin/AdminService#compact().",
+    "crate": "grpc",
+    "name": "AdminService::compact",
+    "file": "crates/strata-grpc/src/admin.rs",
+    "line": 18,
+    "summary": "운영자용 수동 컴팩션 gRPC. 토큰을 확인하고 지정한 레벨을 컴팩션한다.",
+    "keywords": [
+     "컴팩션",
+     "운영",
+     "관리"
+    ],
+    "code": "#[tonic::async_trait]\nimpl Admin for AdminService {\n    async fn compact(&self, req: Request<CompactRequest>) -> Result<Response<CompactReply>, Status> {\n        self.auth.verify_token(bearer(&req)?).await.map_err(to_status)?;\n        let r = req.into_inner();\n        let report = self.compactor.run(CompactOpts::from(r)).await.map_err(to_status)?;\n        Ok(Response::new(report.into()))\n    }\n}",
+    "hash": "245d55b25f39240f"
+   },
+   {
+    "id": "cli_put",
+    "symbol": "rust-analyzer cargo strata-cli 0.9.0 cmd/put/run().",
+    "crate": "cli",
+    "name": "cmd::put::run",
+    "file": "crates/strata-cli/src/cmd/put.rs",
+    "line": 14,
+    "summary": "파일이나 표준 입력을 읽어 서버에 업로드한다.",
+    "keywords": [
+     "업로드",
+     "cli"
+    ],
+    "code": "pub async fn run(args: PutArgs, cfg: &Config) -> anyhow::Result<()> {\n    let body = read_input(args.file.as_deref()).await?;\n    let client = StrataClient::new(&cfg.endpoint, &cfg.token);\n    client.put(&args.bucket, &args.key, body).await?;\n    println!(\"uploaded {}/{}\", args.bucket, args.key);\n    Ok(())\n}",
+    "hash": "4e2e9f7051f8238a"
+   },
+   {
+    "id": "cli_get",
+    "symbol": "rust-analyzer cargo strata-cli 0.9.0 cmd/get/run().",
+    "crate": "cli",
+    "name": "cmd::get::run",
+    "file": "crates/strata-cli/src/cmd/get.rs",
+    "line": 11,
+    "summary": "서버에서 객체를 받아 표준 출력으로 쓴다.",
+    "keywords": [
+     "다운로드",
+     "cli"
+    ],
+    "code": "pub async fn run(args: GetArgs, cfg: &Config) -> anyhow::Result<()> {\n    let client = StrataClient::new(&cfg.endpoint, &cfg.token);\n    let bytes = client.get(&args.bucket, &args.key).await?;\n    tokio::io::stdout().write_all(&bytes).await?;\n    Ok(())\n}",
+    "hash": "a0c1133e9cd4f391"
+   },
+   {
+    "id": "cli_compact",
+    "symbol": "rust-analyzer cargo strata-cli 0.9.0 cmd/compact/run().",
+    "crate": "cli",
+    "name": "cmd::compact::run",
+    "file": "crates/strata-cli/src/cmd/compact.rs",
+    "line": 9,
+    "summary": "관리 gRPC로 수동 컴팩션을 요청하고 결과를 출력한다.",
+    "keywords": [
+     "컴팩션",
+     "cli"
+    ],
+    "code": "pub async fn run(args: CompactArgs, cfg: &Config) -> anyhow::Result<()> {\n    let mut admin = AdminClient::connect(&cfg.admin_endpoint, &cfg.token).await?;\n    let report = admin.compact(args.level, args.gc_grace).await?;\n    println!(\"compacted {} tables, purged {} keys\", report.tables, report.purged);\n    Ok(())\n}",
+    "hash": "3b570a668553de82"
+   },
+   {
+    "id": "cli_migrate",
+    "symbol": "rust-analyzer cargo strata-cli 0.9.0 cmd/migrate/run().",
+    "crate": "cli",
+    "name": "cmd::migrate::run",
+    "file": "crates/strata-cli/src/cmd/migrate.rs",
+    "line": 10,
+    "summary": "서버를 멈춘 상태에서 데이터 디렉터리를 직접 마이그레이션한다. 네트워크를 쓰지 않는다.",
+    "keywords": [
+     "마이그레이션",
+     "cli"
+    ],
+    "code": "pub async fn run(args: MigrateArgs) -> anyhow::Result<()> {\n    let report = strata_storage::migrate::run_migrations(&args.data_dir, args.dry_run).await?;\n    println!(\"{report}\");\n    Ok(())\n}",
+    "hash": "ee335690d5e7bc98"
+   },
+   {
+    "id": "read_input",
+    "symbol": "rust-analyzer cargo strata-cli 0.9.0 cmd/input/read_input().",
+    "crate": "cli",
+    "name": "read_input",
+    "file": "crates/strata-cli/src/cmd/input.rs",
+    "line": 5,
+    "summary": "경로가 있으면 파일을, 없으면 표준 입력을 끝까지 읽는다.",
+    "keywords": [
+     "입력",
+     "파일"
+    ],
+    "code": "pub async fn read_input(path: Option<&Path>) -> anyhow::Result<Bytes> {\n    let mut buf = Vec::new();\n    match path {\n        Some(p) => tokio::fs::File::open(p).await?.read_to_end(&mut buf).await?,\n        None => tokio::io::stdin().read_to_end(&mut buf).await?,\n    };\n    Ok(buf.into())\n}",
+    "hash": "a21e4976742cf55b"
+   },
+   {
+    "id": "client_put",
+    "symbol": "rust-analyzer cargo strata-cli 0.9.0 client/StrataClient#put().",
+    "crate": "cli",
+    "name": "StrataClient::put",
+    "file": "crates/strata-cli/src/client.rs",
+    "line": 40,
+    "summary": "서버의 PUT /v1/objects 엔드포인트를 부르는 HTTP 클라이언트.",
+    "keywords": [
+     "http",
+     "클라이언트"
+    ],
+    "code": "impl StrataClient {\n    pub async fn put(&self, bucket: &str, key: &str, body: Bytes) -> Result<(), ClientError> {\n        let url = format!(\"{}/v1/objects/{bucket}/{key}\", self.base);\n        let resp = self.http.put(url).bearer_auth(&self.token).body(body).send().await?;\n        ensure_success(resp).await\n    }\n}",
+    "hash": "97e963dde208ff26"
+   },
+   {
+    "id": "client_get",
+    "symbol": "rust-analyzer cargo strata-cli 0.9.0 client/StrataClient#get().",
+    "crate": "cli",
+    "name": "StrataClient::get",
+    "file": "crates/strata-cli/src/client.rs",
+    "line": 66,
+    "summary": "서버의 GET /v1/objects 엔드포인트를 부르는 HTTP 클라이언트.",
+    "keywords": [
+     "http",
+     "클라이언트"
+    ],
+    "code": "    pub async fn get(&self, bucket: &str, key: &str) -> Result<Bytes, ClientError> {\n        let url = format!(\"{}/v1/objects/{bucket}/{key}\", self.base);\n        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;\n        Ok(ensure_success(resp).await?.bytes().await?)\n    }",
+    "hash": "912c712a8c6b0ef8"
+   },
+   {
+    "id": "admin_client",
+    "symbol": "rust-analyzer cargo strata-cli 0.9.0 admin_client/AdminClient#compact().",
+    "crate": "cli",
+    "name": "AdminClient::compact",
+    "file": "crates/strata-cli/src/admin_client.rs",
+    "line": 20,
+    "summary": "관리 gRPC Admin.Compact를 부르는 클라이언트. 토큰을 메타데이터에 싣는다.",
+    "keywords": [
+     "grpc",
+     "클라이언트",
+     "컴팩션"
+    ],
+    "code": "impl AdminClient {\n    pub async fn compact(&mut self, level: u8, gc_grace: Duration) -> Result<CompactReply, ClientError> {\n        let mut req = Request::new(CompactRequest { level: level.into(), gc_grace_secs: gc_grace.as_secs() });\n        req.metadata_mut().insert(\"authorization\", self.bearer.clone());\n        Ok(self.inner.compact(req).await?.into_inner())\n    }\n}",
+    "hash": "2f7c204f038b76dc"
+   },
+   {
+    "id": "compact_timer",
+    "symbol": "rust-analyzer cargo strata-server 0.9.0 tasks/compaction_timer().",
+    "crate": "server",
+    "name": "compaction_timer",
+    "file": "crates/strata-server/src/tasks.rs",
+    "line": 18,
+    "summary": "서버 시작 때 spawn되는 주기 작업. 10분마다 L0 컴팩션을 돌린다.",
+    "keywords": [
+     "컴팩션",
+     "주기",
+     "백그라운드",
+     "타이머"
+    ],
+    "code": "pub async fn compaction_timer(compactor: Arc<Compactor>) {\n    let mut tick = tokio::time::interval(Duration::from_secs(600));\n    loop {\n        tick.tick().await;\n        if let Err(e) = compactor.run(CompactOpts::level0()).await {\n            tracing::warn!(?e, \"scheduled compaction failed\");\n        }\n    }\n}",
+    "hash": "6e533797304d269e"
+   }
+  ],
+  "edges": [
+   {
+    "from": "put_object",
+    "to": "require_token",
+    "kind": "mw"
+   },
+   {
+    "from": "put_object",
+    "to": "from_path",
+    "kind": "call"
+   },
+   {
+    "from": "put_object",
+    "to": "bucket_lookup",
+    "kind": "call"
+   },
+   {
+    "from": "put_object",
+    "to": "quota_check",
+    "kind": "call",
+    "cond": "[버킷에 쿼터가 있을 때]"
+   },
+   {
+    "from": "put_object",
+    "to": "engine_put",
+    "kind": "call"
+   },
+   {
+    "from": "put_object",
+    "to": "metrics",
+    "kind": "call"
+   },
+   {
+    "from": "put_object",
+    "to": "api_error",
+    "kind": "call",
+    "cond": "[쿼터 초과 413, 키 오류 400]"
+   },
+   {
+    "from": "get_object",
+    "to": "require_token",
+    "kind": "mw"
+   },
+   {
+    "from": "get_object",
+    "to": "from_path",
+    "kind": "call"
+   },
+   {
+    "from": "get_object",
+    "to": "bucket_lookup",
+    "kind": "call"
+   },
+   {
+    "from": "get_object",
+    "to": "engine_get",
+    "kind": "call"
+   },
+   {
+    "from": "get_object",
+    "to": "api_error",
+    "kind": "call",
+    "cond": "[키가 없으면 404]"
+   },
+   {
+    "from": "delete_object",
+    "to": "require_token",
+    "kind": "mw"
+   },
+   {
+    "from": "delete_object",
+    "to": "from_path",
+    "kind": "call"
+   },
+   {
+    "from": "delete_object",
+    "to": "bucket_lookup",
+    "kind": "call"
+   },
+   {
+    "from": "delete_object",
+    "to": "engine_delete",
+    "kind": "call"
+   },
+   {
+    "from": "delete_object",
+    "to": "metrics",
+    "kind": "call"
+   },
+   {
+    "from": "create_bucket",
+    "to": "require_token",
+    "kind": "mw"
+   },
+   {
+    "from": "create_bucket",
+    "to": "bucket_create",
+    "kind": "call"
+   },
+   {
+    "from": "create_bucket",
+    "to": "api_error",
+    "kind": "call",
+    "cond": "[이름이 이미 있으면 409]"
+   },
+   {
+    "from": "health",
+    "to": "engine_health",
+    "kind": "call"
+   },
+   {
+    "from": "require_token",
+    "to": "verify_token",
+    "kind": "call"
+   },
+   {
+    "from": "require_token",
+    "to": "api_error",
+    "kind": "call",
+    "cond": "[토큰이 없거나 틀리면 401]"
+   },
+   {
+    "from": "verify_token",
+    "to": "token_cache",
+    "kind": "call"
+   },
+   {
+    "from": "bucket_lookup",
+    "to": "store_get",
+    "kind": "call",
+    "cond": "[메모리 캐시에 없을 때]"
+   },
+   {
+    "from": "bucket_create",
+    "to": "validate_name",
+    "kind": "call"
+   },
+   {
+    "from": "bucket_create",
+    "to": "bucket_lookup",
+    "kind": "call",
+    "cond": "[중복 확인]"
+   },
+   {
+    "from": "bucket_create",
+    "to": "store_write",
+    "kind": "call"
+   },
+   {
+    "from": "engine_put",
+    "to": "wal_append",
+    "kind": "call"
+   },
+   {
+    "from": "engine_put",
+    "to": "store_write",
+    "kind": "call"
+   },
+   {
+    "from": "engine_put",
+    "to": "repl_enqueue",
+    "kind": "call"
+   },
+   {
+    "from": "engine_get",
+    "to": "store_get",
+    "kind": "call"
+   },
+   {
+    "from": "engine_delete",
+    "to": "wal_append",
+    "kind": "call"
+   },
+   {
+    "from": "engine_delete",
+    "to": "store_write",
+    "kind": "call",
+    "cond": "[값 대신 툼스톤]"
+   },
+   {
+    "from": "engine_delete",
+    "to": "repl_enqueue",
+    "kind": "call"
+   },
+   {
+    "from": "engine_apply",
+    "to": "wal_append",
+    "kind": "call"
+   },
+   {
+    "from": "engine_apply",
+    "to": "store_write",
+    "kind": "call"
+   },
+   {
+    "from": "engine_health",
+    "to": "wal_writable",
+    "kind": "call"
+   },
+   {
+    "from": "store_write",
+    "to": "lsm_write",
+    "kind": "dyn",
+    "cond": "[기본 모드]"
+   },
+   {
+    "from": "store_write",
+    "to": "mem_write",
+    "kind": "dyn",
+    "cond": "[--in-memory 모드]"
+   },
+   {
+    "from": "store_get",
+    "to": "lsm_get",
+    "kind": "dyn",
+    "cond": "[기본 모드]"
+   },
+   {
+    "from": "store_get",
+    "to": "mem_get",
+    "kind": "dyn",
+    "cond": "[--in-memory 모드]"
+   },
+   {
+    "from": "lsm_write",
+    "to": "mt_insert",
+    "kind": "call"
+   },
+   {
+    "from": "lsm_write",
+    "to": "flush_notify",
+    "kind": "call",
+    "cond": "[memtable이 64MB를 넘을 때]"
+   },
+   {
+    "from": "lsm_get",
+    "to": "mt_get",
+    "kind": "call"
+   },
+   {
+    "from": "lsm_get",
+    "to": "sst_get",
+    "kind": "call",
+    "cond": "[memtable에 없을 때]"
+   },
+   {
+    "from": "sst_get",
+    "to": "bloom",
+    "kind": "call"
+   },
+   {
+    "from": "sst_get",
+    "to": "cache_load",
+    "kind": "call",
+    "cond": "[블룸 필터를 통과하면]"
+   },
+   {
+    "from": "flush_notify",
+    "to": "flush_worker",
+    "kind": "chan",
+    "via": "flush 채널 ⇢"
+   },
+   {
+    "from": "flush_worker",
+    "to": "sst_write",
+    "kind": "call"
+   },
+   {
+    "from": "wal_append",
+    "to": "wal_fsync",
+    "kind": "call",
+    "cond": "[버킷 durability = sync]"
+   },
+   {
+    "from": "compactor",
+    "to": "sst_merge",
+    "kind": "call"
+   },
+   {
+    "from": "compactor",
+    "to": "cache_inval",
+    "kind": "call"
+   },
+   {
+    "from": "sst_merge",
+    "to": "purge",
+    "kind": "call",
+    "cond": "[툼스톤을 만날 때]"
+   },
+   {
+    "from": "migrate",
+    "to": "wal_replay",
+    "kind": "call"
+   },
+   {
+    "from": "migrate",
+    "to": "sst_rewrite",
+    "kind": "call",
+    "cond": "[포맷 v2 이하 파일]"
+   },
+   {
+    "from": "repl_enqueue",
+    "to": "repl_loop",
+    "kind": "chan",
+    "cond": "[팔로워가 있을 때]",
+    "via": "복제 채널 ⇢"
+   },
+   {
+    "from": "repl_loop",
+    "to": "peer_append",
+    "kind": "call"
+   },
+   {
+    "from": "peer_append",
+    "to": "grpc_append",
+    "kind": "net",
+    "cond": "[팔로워 노드에서 실행]",
+    "via": "gRPC ⇢"
+   },
+   {
+    "from": "grpc_append",
+    "to": "engine_apply",
+    "kind": "call"
+   },
+   {
+    "from": "grpc_compact",
+    "to": "verify_token",
+    "kind": "call"
+   },
+   {
+    "from": "grpc_compact",
+    "to": "compactor",
+    "kind": "call"
+   },
+   {
+    "from": "cli_put",
+    "to": "read_input",
+    "kind": "call"
+   },
+   {
+    "from": "cli_put",
+    "to": "client_put",
+    "kind": "call"
+   },
+   {
+    "from": "cli_get",
+    "to": "client_get",
+    "kind": "call"
+   },
+   {
+    "from": "cli_compact",
+    "to": "admin_client",
+    "kind": "call"
+   },
+   {
+    "from": "cli_migrate",
+    "to": "migrate",
+    "kind": "call"
+   },
+   {
+    "from": "client_put",
+    "to": "put_object",
+    "kind": "net",
+    "cond": "[서버 프로세스]",
+    "via": "HTTP ⇢"
+   },
+   {
+    "from": "client_get",
+    "to": "get_object",
+    "kind": "net",
+    "cond": "[서버 프로세스]",
+    "via": "HTTP ⇢"
+   },
+   {
+    "from": "admin_client",
+    "to": "grpc_compact",
+    "kind": "net",
+    "cond": "[서버 프로세스]",
+    "via": "gRPC ⇢"
+   },
+   {
+    "from": "compact_timer",
+    "to": "compactor",
+    "kind": "call"
+   },
+   {
+    "from": "repair_range",
+    "to": "engine_apply",
+    "kind": "call"
+   }
+  ],
+  "commands": [
+   {
+    "id": "put",
+    "group": "HTTP API",
+    "verb": "PUT",
+    "label": "/v1/objects/{bucket}/{key}",
+    "root": "put_object",
+    "desc": "객체 업로드",
+    "reg": "crates/strata-api/src/server.rs:57"
+   },
+   {
+    "id": "get",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/v1/objects/{bucket}/{key}",
+    "root": "get_object",
+    "desc": "객체 조회",
+    "reg": "crates/strata-api/src/server.rs:58"
+   },
+   {
+    "id": "del",
+    "group": "HTTP API",
+    "verb": "DELETE",
+    "label": "/v1/objects/{bucket}/{key}",
+    "root": "delete_object",
+    "desc": "객체 삭제",
+    "reg": "crates/strata-api/src/server.rs:59"
+   },
+   {
+    "id": "bkt",
+    "group": "HTTP API",
+    "verb": "POST",
+    "label": "/v1/buckets",
+    "root": "create_bucket",
+    "desc": "버킷 생성",
+    "reg": "crates/strata-api/src/server.rs:61"
+   },
+   {
+    "id": "hlth",
+    "group": "HTTP API",
+    "verb": "GET",
+    "label": "/v1/health",
+    "root": "health",
+    "desc": "상태 확인 (인증 없음)",
+    "reg": "crates/strata-api/src/server.rs:64"
+   },
+   {
+    "id": "gcmp",
+    "group": "gRPC",
+    "verb": "gRPC",
+    "label": "Admin.Compact",
+    "root": "grpc_compact",
+    "desc": "수동 컴팩션 (운영자용)",
+    "reg": "proto/admin.proto:12"
+   },
+   {
+    "id": "grep",
+    "group": "gRPC",
+    "verb": "gRPC",
+    "label": "Replication.AppendEntries",
+    "root": "grpc_append",
+    "desc": "노드 간 복제 (피어 전용)",
+    "reg": "proto/replication.proto:9"
+   },
+   {
+    "id": "cput",
+    "group": "CLI",
+    "verb": "CLI",
+    "label": "strata put",
+    "root": "cli_put",
+    "desc": "파일 업로드",
+    "reg": "crates/strata-cli/src/main.rs:31"
+   },
+   {
+    "id": "cget",
+    "group": "CLI",
+    "verb": "CLI",
+    "label": "strata get",
+    "root": "cli_get",
+    "desc": "객체 내려받기",
+    "reg": "crates/strata-cli/src/main.rs:34"
+   },
+   {
+    "id": "ccmp",
+    "group": "CLI",
+    "verb": "CLI",
+    "label": "strata compact",
+    "root": "cli_compact",
+    "desc": "수동 컴팩션 요청",
+    "reg": "crates/strata-cli/src/main.rs:37"
+   },
+   {
+    "id": "cmig",
+    "group": "CLI",
+    "verb": "CLI",
+    "label": "strata migrate",
+    "root": "cli_migrate",
+    "desc": "오프라인 데이터 마이그레이션",
+    "reg": "crates/strata-cli/src/main.rs:40"
+   },
+   {
+    "id": "tick",
+    "group": "내부 트리거",
+    "verb": "TIMER",
+    "label": "compaction_timer (10분)",
+    "root": "compact_timer",
+    "desc": "백그라운드 주기 컴팩션",
+    "reg": "crates/strata-server/src/main.rs:88"
+   }
+  ]
+ },
+ "tests": [
+  {
+   "name": "wal::tests::append_then_replay",
+   "crate": "storage",
+   "kind": "단위",
+   "entry": [
+    "wal_append",
+    "wal_replay"
+   ]
+  },
+  {
+   "name": "wal::tests::fsync_on_sync_durability",
+   "crate": "storage",
+   "kind": "단위",
+   "entry": [
+    "wal_append"
+   ]
+  },
+  {
+   "name": "lsm::tests::memtable_flush_roundtrip",
+   "crate": "storage",
+   "kind": "단위",
+   "entry": [
+    "lsm_write",
+    "lsm_get"
+   ]
+  },
+  {
+   "name": "lsm::tests::compaction_purges_expired_tombstones",
+   "crate": "storage",
+   "kind": "단위",
+   "entry": [
+    "compactor"
+   ]
+  },
+  {
+   "name": "lsm::tests::merge_keeps_newest",
+   "crate": "storage",
+   "kind": "단위",
+   "entry": [
+    "sst_merge"
+   ]
+  },
+  {
+   "name": "mem::tests::tombstone_hides_value",
+   "crate": "storage",
+   "kind": "단위",
+   "entry": [
+    "mem_write",
+    "mem_get"
+   ]
+  },
+  {
+   "name": "engine::tests::put_get_roundtrip",
+   "crate": "core",
+   "kind": "단위",
+   "entry": [
+    "engine_put",
+    "engine_get"
+   ]
+  },
+  {
+   "name": "engine::tests::delete_writes_tombstone",
+   "crate": "core",
+   "kind": "단위",
+   "entry": [
+    "engine_delete",
+    "engine_get"
+   ]
+  },
+  {
+   "name": "engine::tests::apply_skips_old_seq",
+   "crate": "core",
+   "kind": "단위",
+   "entry": [
+    "engine_apply"
+   ]
+  },
+  {
+   "name": "bucket::tests::create_rejects_bad_names",
+   "crate": "core",
+   "kind": "단위",
+   "entry": [
+    "bucket_create"
+   ]
+  },
+  {
+   "name": "auth::tests::expired_token_rejected",
+   "crate": "core",
+   "kind": "단위",
+   "entry": [
+    "verify_token"
+   ]
+  },
+  {
+   "name": "http::put_then_get",
+   "crate": "api",
+   "kind": "통합 HTTP",
+   "entry": [
+    "put_object",
+    "get_object"
+   ]
+  },
+  {
+   "name": "http::delete_then_get_404",
+   "crate": "api",
+   "kind": "통합 HTTP",
+   "entry": [
+    "delete_object",
+    "get_object"
+   ]
+  },
+  {
+   "name": "http::missing_token_401",
+   "crate": "api",
+   "kind": "통합 HTTP",
+   "entry": [
+    "require_token"
+   ]
+  },
+  {
+   "name": "http::health_ok",
+   "crate": "api",
+   "kind": "통합 HTTP",
+   "entry": [
+    "health"
+   ]
+  },
+  {
+   "name": "repl::follower_catches_up",
+   "crate": "repl",
+   "kind": "통합 2노드",
+   "entry": [
+    "repl_enqueue"
+   ]
+  },
+  {
+   "name": "cli::put_get_roundtrip",
+   "crate": "cli",
+   "kind": "E2E CLI",
+   "entry": [
+    "cli_put",
+    "cli_get"
+   ]
+  },
+  {
+   "name": "cli::migrate_v2_to_v3",
+   "crate": "cli",
+   "kind": "E2E CLI",
+   "entry": [
+    "cli_migrate"
+   ]
+  }
+ ],
+ "couplings": [
+  {
+   "id": "tomb",
+   "label": "툼스톤 형식",
+   "functions": [
+    "engine_delete",
+    "purge",
+    "sst_merge"
+   ],
+   "note": "DELETE가 쓰는 툼스톤을 컴팩션이 읽고 지운다. 두 흐름은 호출로 이어지지 않는다."
+  }
+ ],
+ "policy": {
+  "fullRunPaths": [
+   "(^|/)(Cargo\\.lock|Cargo\\.toml|build\\.rs)$",
+   "\\.proto$",
+   "(^|/)migrations/"
+  ],
+  "fullRunLabel": "Cargo.lock, Cargo.toml, build.rs, .proto, migrations"
+ },
+ "ui": {
+  "start": {
+   "command": "put",
+   "function": "wal_append"
+  },
+  "samples": [
+   "객체를 삭제하면 디스크에서 실제로 지워지는 곳이 어디야?",
+   "쓰기 요청이 디스크에 확실히 남는 지점은?",
+   "팔로워 노드로 복제는 어디서 보내?",
+   "토큰 인증이 실패하면 응답은 어떻게 나가?"
+  ],
+  "searchPlaceholder": "코드에 대해 질문하세요. 예: 삭제한 데이터는 언제 디스크에서 사라져?",
+  "catalogNote": "실제 1.2M줄 저장소라면 이 목록에 HTTP 라우트, gRPC 메서드, CLI 서브커맨드가 수백 개 올라옵니다. 목업에는 12개만 넣었습니다."
+ },
+ "statechart": {
+  "name": "ObjectLifecycle",
+  "variables": [
+   {
+    "name": "leader",
+    "maps": [
+     "strata_core::Engine (리더의 WAL과 LSM)",
+     "strata_storage::Tombstone"
+    ]
+   },
+   {
+    "name": "follower",
+    "maps": [
+     "strata_repl::PeerClient가 보내는 팔로워 노드의 같은 키"
+    ]
+   }
+  ],
+  "states": [
+   {
+    "id": "-1736281729302650734",
+    "label": "leader = \"none\"\nfollower = \"none\"",
+    "init": true
+   },
+   {
+    "id": "4209617219330146818",
+    "label": "leader = \"value\"\nfollower = \"none\""
+   },
+   {
+    "id": "-8417046130744227193",
+    "label": "leader = \"value\"\nfollower = \"value\""
+   },
+   {
+    "id": "2788210549683904625",
+    "label": "leader = \"tomb\"\nfollower = \"value\""
+   },
+   {
+    "id": "7365940263106712044",
+    "label": "leader = \"tomb\"\nfollower = \"tomb\""
+   },
+   {
+    "id": "-5094517820641195372",
+    "label": "leader = \"none\"\nfollower = \"value\""
+   }
+  ],
+  "transitions": [
+   {
+    "from": "-1736281729302650734",
+    "to": "4209617219330146818",
+    "action": "Put"
+   },
+   {
+    "from": "4209617219330146818",
+    "to": "-8417046130744227193",
+    "action": "Replicate"
+   },
+   {
+    "from": "4209617219330146818",
+    "to": "-1736281729302650734",
+    "action": "Crash"
+   },
+   {
+    "from": "-8417046130744227193",
+    "to": "2788210549683904625",
+    "action": "Delete"
+   },
+   {
+    "from": "2788210549683904625",
+    "to": "7365940263106712044",
+    "action": "Replicate"
+   },
+   {
+    "from": "2788210549683904625",
+    "to": "-5094517820641195372",
+    "action": "Purge"
+   },
+   {
+    "from": "7365940263106712044",
+    "to": "-1736281729302650734",
+    "action": "Purge"
+   },
+   {
+    "from": "-5094517820641195372",
+    "to": "-8417046130744227193",
+    "action": "Repair"
+   }
+  ],
+  "actions": [
+   {
+    "name": "Put",
+    "functions": [
+     "put_object",
+     "engine_put",
+     "wal_append"
+    ]
+   },
+   {
+    "name": "Replicate",
+    "functions": [
+     "repl_enqueue",
+     "repl_loop",
+     "peer_append",
+     "grpc_append",
+     "engine_apply"
+    ],
+    "note": "리더의 복제 큐에서 팔로워의 gRPC 핸들러까지. 팔로워 쪽 적용은 Engine::apply_replicated"
+   },
+   {
+    "name": "Delete",
+    "functions": [
+     "delete_object",
+     "engine_delete"
+    ]
+   },
+   {
+    "name": "Purge",
+    "functions": [
+     "compactor",
+     "sst_merge",
+     "purge"
+    ]
+   },
+   {
+    "name": "Repair",
+    "functions": [
+     "repair_range"
+    ]
+   },
+   {
+    "name": "Crash",
+    "functions": []
+   }
+  ],
+  "invariants": [
+   {
+    "name": "TypeOK",
+    "tests": [
+     "mem::tests::tombstone_hides_value"
+    ]
+   },
+   {
+    "name": "NoResurrection",
+    "functions": [
+     "purge"
+    ],
+    "tests": [
+     "lsm::tests::compaction_purges_expired_tombstones"
+    ]
+   }
+  ],
+  "bug": {
+   "invariant": "NoResurrection",
+   "states": [
+    "-1736281729302650734",
+    "4209617219330146818",
+    "-8417046130744227193",
+    "2788210549683904625",
+    "-5094517820641195372"
+   ],
+   "actions": [
+    "Put",
+    "Replicate",
+    "Delete",
+    "Purge"
+   ]
+  }
+ }
+}

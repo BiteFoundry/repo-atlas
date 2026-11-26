@@ -97,6 +97,32 @@ add('edge removed after its target was removed', d => {
   d.commits.push({ sha: 'ccccccc', title: 'drop edge', files: [], delta: { edges: { removed: [{ from: 'w', to: 'u' }] } } });
   d.couplings = [];
 }, ['delta_edge_del_unknown']);
+// the state chart (DATA-SCHEMA 11장): mini with a two-state chart
+const sc = () => ({
+  name: 'Mini',
+  variables: [{ name: 'phase', maps: ['mini::Phase'] }],
+  states: [{ id: '1', label: 'phase = "idle"', init: true }, { id: '2', label: 'phase = "busy"' }],
+  transitions: [{ from: '1', to: '2', action: 'Start' }, { from: '2', to: '1', action: 'Stop' }],
+  actions: [{ name: 'Start', functions: ['h', 'w'] }, { name: 'Stop', functions: ['u'], note: 'util이 상태를 되돌림' }],
+  invariants: [{ name: 'TypeOK', functions: ['u'], tests: ['work_calls_util'] }],
+  bug: { invariant: 'TypeOK', states: ['1', '2', '1'], actions: ['Start', 'Stop'] },
+});
+const addSc = (name, mutate, errors = [], warnings = []) => add(name, d => { d.statechart = sc(); mutate(d.statechart, d); }, errors, warnings);
+addSc('statechart ok', () => {});
+addSc('sc_state_duplicate', s => { s.states.push({ id: '2', label: 'again' }); }, ['sc_state_duplicate']);
+addSc('sc_state_unknown', s => { s.transitions[1].to = '9'; s.bug = undefined; }, ['sc_state_unknown']);
+addSc('sc_action_duplicate', s => { s.actions.push({ name: 'Stop', functions: ['w'] }); }, ['sc_action_duplicate']);
+addSc('sc_action_unknown', s => { s.transitions.push({ from: '1', to: '1', action: 'Jump' }); }, ['sc_action_unknown']);
+addSc('sc_fn_unknown', s => { s.actions[0].functions.push('x'); s.invariants[0].functions.push('y'); }, ['sc_fn_unknown', 'sc_fn_unknown']);
+addSc('sc_fn_unknown (removed function still known)', (s, d) => { delta(d).functions.removed = ['u']; }, []);
+addSc('sc_test_unknown', s => { s.invariants[0].tests = ['no_such_test']; }, ['sc_test_unknown']);
+addSc('sc_bug_invalid (step)', s => { s.bug.actions = ['Stop', 'Stop']; }, ['sc_bug_invalid']);
+addSc('sc_bug_invalid (lengths and invariant)', s => { s.bug.states.pop(); s.bug.invariant = 'Other'; }, ['sc_bug_invalid', 'sc_bug_invalid']);
+addSc('sc_init_missing', s => { delete s.states[0].init; }, [], ['sc_init_missing']);
+addSc('sc_action_unmapped', s => { s.actions[1].functions = []; s.actions[1].note = 'TLA+ 쪽 환경 동작'; }, [], ['sc_action_unmapped']);
+addSc('field_missing (statechart)', s => { delete s.transitions; s.bug = undefined; }, ['field_missing']);
+addSc('field_unknown (statechart)', s => { s.states[0].color = 'red'; }, ['field_unknown']);
+addSc('field_type_invalid (statechart)', s => { s.states[0].init = 'yes'; s.actions[0].functions = ['h', 3]; }, ['field_type_invalid', 'field_type_invalid'], ['sc_init_missing']);
 // several issues in one file, reported in check order
 add('several', d => { F(d)[2].crate = 'z'; d.base.edges[1].kind = 'jump'; d.tests[0].since = 'ccccccc'; delete d.commits[0].title; },
   ['fn_crate_unknown', 'edge_kind_invalid', 'test_since_unknown'], ['commit_title_missing']);

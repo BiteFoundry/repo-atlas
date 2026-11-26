@@ -52,6 +52,9 @@ export function revealFromSearch(id: string): void {
   focusIfGraph();
 }
 
+/** Called at the end of every setView (the state chart tab keeps its own tab and panel). */
+export const viewHooks: ((v: View) => void)[] = [];
+
 export function setView(v: View, scope?: 'cmd' | 'all'): void {
   setViewSignal(v); if (scope) setGScope(scope);
   const s = gScope();
@@ -60,6 +63,7 @@ export function setView(v: View, scope?: 'cmd' | 'all'): void {
   $('#gs-cmd').setAttribute('aria-pressed', String(s === 'cmd')); $('#gs-all').setAttribute('aria-pressed', String(s === 'all'));
   try { history.replaceState(null, '', '#' + (v === 'tree' ? 'tree' : v === 'impact' ? 'impact' : s === 'all' ? 'graph-all' : 'graph')); } catch { /* file: pages in some browsers */ }
   if (v === 'graph') requestAnimationFrame(() => renderGraph(false)); else if (v === 'tree') markSelected(inspected());
+  for (const h of viewHooks) h(v);
 }
 
 export const chooseDepth = (d: number): void => setDepth(d, inspected());

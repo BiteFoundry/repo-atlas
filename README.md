@@ -28,6 +28,7 @@ cargo build --release
 - `build <폴더>`: cargo workspace에서 데이터를 만든다. 대상은 `cargo check --all-targets`가 통과하는 상태여야 하고, `rust-analyzer`가 PATH에 있어야 함(이 저장소의 툴체인에는 컴포넌트로 들어 있음). `--scip <파일>`은 이미 만든 색인을 씀, `--report <파일>`은 수치 보고서를 JSON으로 씀, `--name`은 화면에 보일 이름. 폴더에 `atlas.toml`이 있으면 읽음(`--config`로 다른 파일)
 - `build --last <N>`, `build --commits <A..B>`: 커밋 히스토리를 넣음. 기준 커밋과 그 뒤 first-parent 커밋마다 임시 worktree에서 다시 색인하므로 커밋 수만큼 오래 걸림. 대상 폴더는 git 저장소여야 함
 - `build --append <파일> [--to <커밋>]`: 히스토리가 있는 데이터에 마지막 커밋 뒤 first-parent 커밋만 색인해 붙임(CI용). 결과는 `--commits`로 한 번에 만든 것과 같음. `--out`이 없으면 그 파일을 고쳐 씀. 거부하는 경우와 새 커밋이 없을 때는 `docs/BUILD-GUIDE.md` 2.7
+- `build --statechart <폴더>`: TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 `trace.json`으로 상태 차트를 넣고, 구현 함수가 없거나 어느 커맨드에서도 닿지 않는 action을 보고함. 데이터만 있으면 `build --data <파일> --statechart <폴더>`. 화면에 `상태 차트` 탭이 생김. 형식은 `docs/BUILD-GUIDE.md` 4장
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
 - `tui <파일>`: 터미널 화면. 왼쪽부터 커맨드 목록, 가운데 칸(호출 트리 또는 영향 범위), 선택한 함수(촌수, 경로, 호출하는 곳과 대상, 바뀐 코드, 코드). 웹 화면처럼 마지막 커밋을 바로 앞 커밋과 비교한 상태로 열림. `r`로 비교할 커밋을 고르고, `o`로 같은 커맨드, 함수, 비교 구간의 웹 화면(그래프 지도)을 브라우저로 엶(처음 한 번 임시 폴더에 패킹함, `BROWSER`로 브라우저 지정). 키보드로만 다루고, 폭이 110칸보다 좁으면 한 칸씩 보임. `?`로 키 목록. 비교 구간을 바꾸면(히스토리에서 고르기, `[` `]`, `d`) 계산은 다른 스레드에서 하고, 그동안 머리줄에 "계산 중"이 보이며 다른 키도 받음. 계산 중에 구간을 또 바꾸면 새 계산을 바로 시작하고 앞 계산은 다음 단계에서 멈춤. 계산 중에 옮긴 커서(커맨드 목록, 트리, 함수 칸, 영향 범위)는 결과가 와도 같은 커맨드, 경로, 링크에 남음
@@ -121,6 +122,7 @@ cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   
 | `fixtures/synth-small/` | 합성 데이터와 정답 파일 (`synth` example로 만듦: `-- fixtures/synth-small/atlas-data.json 120 8`) |
 | `fixtures/extract-mini/` | 추출 고정 사례: 작은 workspace(axum, clap, tokio), `atlas.toml` 예시, 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example mini-index`로 다시 만듦 |
 | `fixtures/extract-svc/` | 어댑터 고정 사례: tonic gRPC 서버(단항과 스트리밍 메서드, 주기 작업)와 actix-web 앞단(생성 코드를 커밋해 protoc 없이 빌드), 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example svc-index`로 다시 만듦 |
+| `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |
 | `scripts/golden.mjs` | 뷰어 엔진과 `hash.mjs`를 정답 파일과 대조 |
