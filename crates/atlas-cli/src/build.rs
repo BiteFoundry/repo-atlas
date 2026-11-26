@@ -1,9 +1,9 @@
 //! `repo-atlas build`: a Rust workspace → atlas data, through `rust-analyzer scip`.
 use anyhow::{Context, bail};
-use atlas_extract::config::Config;
+use atlas_extract::config::{Config, IndexConfig};
 use atlas_extract::history::{self, Step};
 use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
-use atlas_model::schema::{Atlas, BaseCommit, FileChange, Repo};
+use atlas_model::schema::{Atlas, BaseCommit, FileChange, IndexSettings, Repo};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -25,6 +25,204 @@ pub struct Options {
     pub to: Option<String>,
     /// history: how many commits are indexed at the same time, each in its own worktree
     pub jobs: usize,
+    /// the cargo feature options given on the command line; they replace atlas.toml's `[index]`
+    pub features: Option<Features>,
+}
+
+/// The cargo feature options the workspace is indexed with (`--features`, `--all-features`,
+/// `--no-default-features`, or atlas.toml's `[index]`). The default is what cargo builds
+/// without options.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Features {
+    /// sorted, each once
+    pub list: Vec<String>,
+    pub all: bool,
+    pub no_default: bool,
+}
+
+impl Features {
+    /// `list` as cargo takes it: names separated by commas or spaces, in one value or several.
+    pub fn new(list: &[String], all: bool, no_default: bool) -> Self {
+        let mut list: Vec<String> = list
+            .iter()
+            .flat_map(|s| s.split(|c: char| c == ',' || c.is_whitespace()))
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        list.sort();
+        list.dedup();
+        Self {
+            list,
+            all,
+            no_default,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.list.is_empty() && !self.all && !self.no_default
+    }
+
+    /// The setting of `config` (atlas.toml's `[index]`, or the command line's put there).
+    fn of(config: &Config) -> Self {
+        config.index.as_ref().map_or_else(Self::default, |c| {
+            Self::new(&c.features, c.all_features, c.no_default_features)
+        })
+    }
+
+    fn to_config(&self) -> IndexConfig {
+        IndexConfig {
+            features: self.list.clone(),
+            all_features: self.all,
+            no_default_features: self.no_default,
+        }
+    }
+
+    /// What the data records (`index`); none for the default.
+    pub fn settings(&self) -> Option<IndexSettings> {
+        (!self.is_default()).then(|| IndexSettings {
+            features: (!self.list.is_empty()).then(|| self.list.clone()),
+            all_features: self.all.then_some(true),
+            no_default_features: self.no_default.then_some(true),
+        })
+    }
+
+    pub fn from_settings(s: Option<&IndexSettings>) -> Self {
+        s.map_or_else(Self::default, |s| {
+            Self::new(
+                s.features.as_deref().unwrap_or_default(),
+                s.all_features == Some(true),
+                s.no_default_features == Some(true),
+            )
+        })
+    }
+
+    /// As options of `repo-atlas build` and cargo: `--no-default-features --features a,b`.
+    pub fn args(&self) -> String {
+        let mut parts = Vec::new();
+        if self.all {
+            parts.push("--all-features".to_string());
+        }
+        if self.no_default {
+            parts.push("--no-default-features".to_string());
+        }
+        if !self.list.is_empty() {
+            parts.push(format!("--features {}", self.list.join(",")));
+        }
+        if parts.is_empty() {
+            "기본 feature(옵션 없음)".into()
+        } else {
+            parts.join(" ")
+        }
+    }
+
+    /// rust-analyzer's settings for `scip --config-path`. `cargo.features` and
+    /// `cargo.noDefaultFeatures` go to its `cargo metadata` and to the `cargo check` it runs for
+    /// the build scripts (OUT_DIR) and proc macros.
+    fn ra_config(&self) -> serde_json::Value {
+        let features = if self.all {
+            serde_json::json!("all")
+        } else {
+            serde_json::json!(self.list)
+        };
+        serde_json::json!({ "cargo": { "features": features, "noDefaultFeatures": self.no_default } })
+    }
+}
+
+/// The names of `list` cargo refuses for the workspace of `metadata` (`cargo metadata --no-deps`,
+/// so its packages are the members), with why. Like cargo on the workspace: a plain name is
+/// turned on in every member that has it and must be in one; `pkg/name` with a member `pkg` must
+/// be one of its features; `dep/name` otherwise needs a member depending on `dep` (the
+/// dependency's own features are not in this output).
+fn unknown_features(metadata: &serde_json::Value, list: &[String]) -> Vec<String> {
+    let packages = metadata["packages"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let has = |p: &serde_json::Value, f: &str| p["features"].get(f).is_some();
+    let mut out = Vec::new();
+    for name in list {
+        match name.split_once('/') {
+            None => {
+                if !packages.iter().any(|p| has(p, name)) {
+                    out.push(format!("{name}: 이 feature가 있는 workspace 패키지가 없음"));
+                }
+            }
+            Some((pkg, f)) => match packages.iter().find(|p| p["name"] == pkg) {
+                Some(p) if !has(p, f) => {
+                    let mut known: Vec<&str> = p["features"]
+                        .as_object()
+                        .map(|m| m.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    known.retain(|k| *k != "default");
+                    out.push(format!(
+                        "{name}: 패키지 {pkg}에 feature {f}가 없음 (있는 것: {})",
+                        if known.is_empty() {
+                            "없음".to_string()
+                        } else {
+                            known.join(", ")
+                        }
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    let depends = packages.iter().any(|p| {
+                        p["dependencies"].as_array().into_iter().flatten().any(|d| {
+                            d["rename"]
+                                .as_str()
+                                .unwrap_or(d["name"].as_str().unwrap_or(""))
+                                == pkg
+                        })
+                    });
+                    if !depends {
+                        out.push(format!(
+                            "{name}: {pkg}는 workspace 패키지도 그 의존성도 아님"
+                        ));
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Checks the feature names before indexing. rust-analyzer does not stop on a name cargo refuses:
+/// it indexes the workspace without its dependencies (`cargo metadata --no-deps`) and exits 0.
+fn check_features(dir: &Path, f: &Features) -> anyhow::Result<()> {
+    if f.list.is_empty() {
+        return Ok(());
+    }
+    let out = std::process::Command::new("cargo")
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .current_dir(dir)
+        .output()
+        .context("cargo metadata 실행 실패")?;
+    if !out.status.success() {
+        bail!(
+            "cargo metadata 실패: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("cargo metadata 출력 형식")?;
+    let bad = unknown_features(&metadata, &f.list);
+    if !bad.is_empty() {
+        bail!("cargo가 받지 않는 feature: {}", bad.join("; "));
+    }
+    Ok(())
+}
+
+/// rust-analyzer's warning that `cargo metadata` failed (a feature cargo refuses, a dependency it
+/// cannot get) and it went on with `--no-deps`: the index then has no dependencies.
+fn metadata_fallback(log: &str) -> Option<String> {
+    let at = log.find("returning succeeded result with `--no-deps`")?;
+    let start = log[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = log[at..].find("\n\n").map_or(log.len(), |i| at + i);
+    Some(log[start..end].trim().to_string())
 }
 
 pub enum Outcome {
@@ -50,17 +248,18 @@ pub struct Built {
 /// `ra` is a program and its leading arguments, split on spaces (`rustup run 1.99.1 rust-analyzer`).
 /// `target_dir`: where cargo builds the build scripts and proc macros rust-analyzer needs (the
 /// checkout's own `target/` when `None`).
+/// `features` other than the default go to rust-analyzer as settings (`--config-path`).
 fn index_with_rust_analyzer(
     dir: &Path,
     ra: &str,
     target_dir: Option<&Path>,
+    features: &Features,
 ) -> anyhow::Result<Vec<u8>> {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
-    let out_file = std::env::temp_dir().join(format!(
-        "repo-atlas-{}-{}.scip",
-        std::process::id(),
-        RUNS.fetch_add(1, Ordering::Relaxed)
-    ));
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir();
+    let out_file = tmp.join(format!("repo-atlas-{}-{run}.scip", std::process::id()));
+    let config_file = tmp.join(format!("repo-atlas-{}-{run}.json", std::process::id()));
     let mut words = ra.split_whitespace();
     let program = words.next().context("--rust-analyzer가 비어 있음")?;
     let hint = "대상 저장소의 툴체인에 rust-analyzer가 없으면 rustup component add rust-analyzer, 또는 --rust-analyzer \"rustup run <툴체인> rust-analyzer\"";
@@ -68,15 +267,24 @@ fn index_with_rust_analyzer(
     if let Some(t) = target_dir {
         command.env("CARGO_TARGET_DIR", t);
     }
-    let status = command
+    command
         .args(words)
         .args(["scip", "."])
         .arg("--output")
-        .arg(&out_file)
+        .arg(&out_file);
+    if !features.is_default() {
+        std::fs::write(&config_file, features.ra_config().to_string())
+            .with_context(|| format!("{} 쓰기 실패", config_file.display()))?;
+        command.arg("--config-path").arg(&config_file);
+    }
+    let status = command
         .current_dir(dir)
         .stdout(std::process::Stdio::null())
-        .output()
-        .with_context(|| format!("{ra} 실행 실패. {hint}"))?;
+        .output();
+    if !features.is_default() {
+        let _ = std::fs::remove_file(&config_file);
+    }
+    let status = status.with_context(|| format!("{ra} 실행 실패. {hint}"))?;
     if !status.status.success() {
         // rust-analyzer logs a lot; the end says what went wrong
         let log = String::from_utf8_lossy(&status.stderr);
@@ -91,6 +299,14 @@ fn index_with_rust_analyzer(
     let bytes =
         std::fs::read(&out_file).with_context(|| format!("{} 읽기 실패", out_file.display()))?;
     let _ = std::fs::remove_file(&out_file);
+    if !features.is_default()
+        && let Some(warning) = metadata_fallback(&String::from_utf8_lossy(&status.stderr))
+    {
+        bail!(
+            "{ra} scip이 {}로 cargo metadata를 읽지 못하고 의존성 없이 색인함. feature 이름과 의존성을 확인할 것\n{warning}",
+            features.args()
+        );
+    }
     Ok(bytes)
 }
 
@@ -154,10 +370,12 @@ fn snapshot(
     let t = Instant::now();
     let workspace =
         Workspace::load(dir).with_context(|| format!("{} 의 cargo workspace", dir.display()))?;
+    let features = Features::of(config);
+    check_features(dir, &features)?;
     let bytes = match scip {
         Some(b) => b,
         None => {
-            let b = index_with_rust_analyzer(dir, &o.rust_analyzer, target_dir)?;
+            let b = index_with_rust_analyzer(dir, &o.rust_analyzer, target_dir, &features)?;
             times.push(("색인", t.elapsed().as_secs_f64()));
             b
         }
@@ -424,7 +642,17 @@ fn summed(times: Vec<(&'static str, f64)>) -> Vec<(&'static str, f64)> {
 }
 
 pub fn run(o: &Options) -> anyhow::Result<Outcome> {
-    let config = load_config(o)?;
+    let mut config = load_config(o)?;
+    // the command line's feature options replace atlas.toml's as a whole
+    if let Some(f) = &o.features {
+        config.index = Some(f.to_config());
+    }
+    let features = Features::of(&config);
+    if features.all && (features.no_default || !features.list.is_empty()) {
+        bail!(
+            "--all-features는 --features, --no-default-features와 함께 쓸 수 없음 (atlas.toml의 [index]도 같음)"
+        );
+    }
     if let Some(path) = &o.append {
         if o.commits.is_some() || o.last.is_some() || o.scip.is_some() {
             bail!("--append는 --commits, --last, --scip과 함께 쓸 수 없음");
@@ -454,7 +682,8 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
             pr: None,
             merged_at: None,
         });
-        let (atlas, report) = snapshot(&o.dir, scip, o, &config, commit, &mut times, None)?;
+        let (mut atlas, report) = snapshot(&o.dir, scip, o, &config, commit, &mut times, None)?;
+        atlas.index = features.settings();
         return Ok(Outcome::Built(Box::new(Built {
             atlas,
             report,
@@ -487,7 +716,8 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
     let (mut list, report) = walk(o, &config, None, &shas, &mut times)?;
     let rest = list.split_off(1);
     let first = list.pop().expect("base snapshot");
-    let atlas = history::assemble(first.atlas, steps(rest));
+    let mut atlas = history::assemble(first.atlas, steps(rest));
+    atlas.index = features.settings();
     Ok(Outcome::Built(Box::new(Built {
         atlas,
         report,
@@ -514,6 +744,17 @@ fn append(o: &Options, config: &Config, path: &Path) -> anyhow::Result<Outcome> 
             path.display()
         )
     })?;
+    // every snapshot of one data is indexed the same way
+    let stored = Features::from_settings(data.index.as_ref());
+    let now = Features::of(config);
+    if stored != now {
+        bail!(
+            "{}: 기존 데이터는 {}로 색인했고 이번 설정은 {}. 같은 feature 옵션(또는 atlas.toml의 [index])으로 이어 붙이거나 --commits로 처음부터 다시 만들 것",
+            path.display(),
+            stored.args(),
+            now.args()
+        );
+    }
     let Some(last) = data.commits().last().map(|c| c.sha.clone()) else {
         bail!(
             "{}에 커밋 히스토리가 없어 이어 붙일 곳을 모름. 처음 한 번은 --commits A..B 또는 --last N으로 만들 것",
@@ -611,6 +852,12 @@ pub fn text(b: &Built) -> String {
         r.trait_declarations,
         r.unreadable.len()
     ));
+    if b.atlas.index.is_some() {
+        s.push_str(&format!(
+            "색인한 cargo feature: {}\n",
+            Features::from_settings(b.atlas.index.as_ref()).args()
+        ));
+    }
     if !r.config_missing_roots.is_empty() {
         s.push_str(&format!(
             "atlas.toml 커맨드 중 시작 함수가 없어 뺀 것: {}\n",
@@ -637,4 +884,77 @@ pub fn text(b: &Built) -> String {
     s.push_str(&times.join(", "));
     s.push('\n');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(list: &[&str], all: bool, no_default: bool) -> Features {
+        let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        Features::new(&list, all, no_default)
+    }
+
+    #[test]
+    fn features_are_kept_in_one_order() {
+        let a = f(&["b,a", "c a", " "], false, false);
+        assert_eq!(a.list, ["a", "b", "c"]);
+        assert_eq!(a.args(), "--features a,b,c");
+        assert!(f(&[""], false, false).is_default());
+        assert_eq!(f(&[], false, false).settings(), None);
+        let s = f(&["x"], false, true).settings().expect("settings");
+        assert_eq!(s.features.as_deref(), Some(&["x".to_string()][..]));
+        assert_eq!((s.all_features, s.no_default_features), (None, Some(true)));
+        assert_eq!(Features::from_settings(Some(&s)), f(&["x"], false, true));
+        assert_eq!(Features::from_settings(None), Features::default());
+        assert_eq!(
+            f(&["x"], false, true).args(),
+            "--no-default-features --features x"
+        );
+        assert_eq!(
+            f(&["a", "p/b"], false, false).ra_config(),
+            serde_json::json!({"cargo": {"features": ["a", "p/b"], "noDefaultFeatures": false}})
+        );
+        assert_eq!(
+            f(&[], true, false).ra_config(),
+            serde_json::json!({"cargo": {"features": "all", "noDefaultFeatures": false}})
+        );
+    }
+
+    #[test]
+    fn feature_names_are_checked_like_cargo() {
+        let m = serde_json::json!({"packages": [
+            {"name": "app", "features": {"default": ["fast"], "fast": [], "self-update": []},
+             "dependencies": [{"name": "tokio", "rename": null}, {"name": "serde_json", "rename": "json"}]},
+            {"name": "dev", "features": {"render": []}, "dependencies": []},
+            {"name": "bare", "features": {}, "dependencies": []},
+        ]});
+        let names =
+            |l: &[&str]| unknown_features(&m, &l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(
+            names(&[
+                "self-update",
+                "render",
+                "dev/render",
+                "tokio/tracing",
+                "json/raw"
+            ])
+            .is_empty()
+        );
+        let bad = names(&["nope", "dev/fast", "bare/x", "serde_json/raw", "other/x"]);
+        assert_eq!(bad.len(), 5, "{bad:?}");
+        assert!(bad[0].starts_with("nope: "));
+        assert!(bad[1].contains("(있는 것: render)"), "{}", bad[1]);
+        assert!(bad[2].contains("(있는 것: 없음)"), "{}", bad[2]);
+        assert!(bad[3].contains("의존성도 아님"), "{}", bad[3]);
+    }
+
+    #[test]
+    fn the_no_deps_fallback_is_found_in_the_log() {
+        let log = "rust-analyzer: Loading cargo metadata: started\n2026-11-26T08:19:12Z  WARN `cargo metadata` failed and returning succeeded result with `--no-deps` error=`cargo metadata` exited with an error: error: none of the selected packages contains this feature: nope\nselected packages: a, b\n\n\nStack backtrace:\n   0: x\n";
+        let w = metadata_fallback(log).expect("warning");
+        assert!(w.starts_with("2026-11-26T08:19:12Z  WARN"), "{w}");
+        assert!(w.ends_with("selected packages: a, b"), "{w}");
+        assert_eq!(metadata_fallback("Generating SCIP finished\n"), None);
+    }
 }

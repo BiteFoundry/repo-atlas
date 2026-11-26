@@ -21,6 +21,7 @@
 |---|---|---|
 | `schema` | 필수 | `"repo-atlas/1"`. 다르면 뷰어가 열지 않음 |
 | `repo` | 필수 | `name`, 선택: `badge`(헤더에 붙는 표시), `example`, `version` |
+| `index` | 선택 | `repo-atlas build`가 기본이 아닌 cargo feature로 색인했을 때 그 설정: `{features?: [이름], allFeatures?: true, noDefaultFeatures?: true}`. `features`는 `--features`(또는 `atlas.toml`의 `[index]`)에 준 이름을 정렬하고 겹친 것을 뺀 것(`["render", "self-update"]`, `uv-dev/render` 같은 이름도 그대로). 없으면 기본 feature로 색인한 데이터. 히스토리의 모든 스냅샷이 같은 설정. 화면과 엔진은 읽지 않고, `build --append`가 설정이 같은지 볼 때 씀(BUILD-GUIDE 2.7) |
 | `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
 | `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands` |
 | `commits` | 선택 | 기준 이후 머지된 커밋. 오래된 것부터. 없으면 히스토리 띠와 영향 범위 탭이 숨음 |

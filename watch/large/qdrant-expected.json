@@ -1,5 +1,5 @@
 {
-  "about": "손으로 확인한 qdrant 진입점 정답 목록(11-3). 저장소 코드의 등록(actix-web 라우트 속성과 .service, tonic의 add_service와 proto의 rpc, clap Subcommand enum과 그것을 나누는 match, cargo metadata의 실행 파일, spawn한 주기 루프)을 읽는 작은 스크립트로 초안을 만들고, 래퍼, cfg, 인라인 분기, 주기 작업은 하나씩 소스를 열어 정했다. 형식은 watch/expected와 같음(docs/BUILD-GUIDE.md 7.5). 주간 감시에는 넣지 않음",
+  "about": "손으로 확인한 qdrant 진입점 정답 목록(11-3). 저장소 코드의 등록(actix-web 라우트 속성과 .service, tonic의 add_service와 proto의 rpc, clap Subcommand enum과 그것을 나누는 match, cargo metadata의 실행 파일, spawn한 주기 루프)을 읽는 작은 스크립트로 초안을 만들고, 래퍼, cfg, 인라인 분기, 주기 작업은 하나씩 소스를 열어 정했다. 형식은 watch/expected와 같음(docs/BUILD-GUIDE.md 7.5). 주간 감시에는 넣지 않음. featureCases는 기본이 아닌 feature로 색인한 데이터의 정답(12-2, docs/BUILD-GUIDE.md 7.5). 기본 feature의 정답은 entries 그대로",
   "target": "qdrant",
   "commit": "09bb4ca503634d37cd41551eca2e5b5cb44939f7",
   "read": [
@@ -2271,6 +2271,63 @@
     {
       "what": "reqwest 요청 5곳(lib/common/dataset/src/lib.rs:76, lib/storage/src/content_manager/snapshots/download_tar.rs:180, src/common/error_reporting.rs:42, src/common/inference/service.rs:223, src/common/telemetry_reporting.rs:60)",
       "why": "바깥 서비스(데이터셋, 스냅샷 URL, 오류 보고, 추론, 텔레메트리)로 보내는 요청. 진입점이 아니고, 보고서 unmatchedRequests에 남음"
+    }
+  ],
+  "featureCases": [
+    {
+      "features": [
+        "staging"
+      ],
+      "why": "staging을 켜면 #[cfg(feature = \"staging\")] 라우트 셋이 컴파일되고 configure 함수가 등록함. outOfScope의 staging 항목이 이것",
+      "read": "src/actix/api/debug_api.rs:33 #[cfg(feature = \"staging\")] mod staging, 44 #[get(\".../wal\")], 98 #[get(\".../recovery_point\")], 134~136 config_debugger_api의 #[cfg(feature = \"staging\")] cfg.service(staging::get_shard_wal).service(staging::get_shard_recovery_point). src/actix/api/update_api.rs:434 #[cfg(feature = \"staging\")] #[post(\"/collections/{collection_name}/debug\")] async fn staging_operation, 485~486 #[cfg(feature = \"staging\")] cfg.service(staging_operation)",
+      "replaces": [],
+      "entries": [
+        {
+          "group": "HTTP API",
+          "verb": "GET",
+          "path": "/collections/{collection_name}/shards/{shard}/wal",
+          "id": "GET /collections/{collection_name}/shards/{shard}/wal",
+          "handler": "qdrant::actix::api::debug_api::staging::get_shard_wal",
+          "at": "src/actix/api/debug_api.rs:45",
+          "reg": "src/actix/api/debug_api.rs:135"
+        },
+        {
+          "group": "HTTP API",
+          "verb": "GET",
+          "path": "/collections/{collection_name}/shards/{shard}/recovery_point",
+          "id": "GET /collections/{collection_name}/shards/{shard}/recovery_point",
+          "handler": "qdrant::actix::api::debug_api::staging::get_shard_recovery_point",
+          "at": "src/actix/api/debug_api.rs:99",
+          "reg": "src/actix/api/debug_api.rs:136"
+        },
+        {
+          "group": "HTTP API",
+          "verb": "POST",
+          "path": "/collections/{collection_name}/debug",
+          "id": "POST /collections/{collection_name}/debug",
+          "handler": "qdrant::actix::api::update_api::staging_operation",
+          "at": "src/actix/api/update_api.rs:436",
+          "reg": "src/actix/api/update_api.rs:486"
+        }
+      ]
+    },
+    {
+      "features": [
+        "service_debug"
+      ],
+      "why": "service_debug를 켜면 main이 spawn_deadlock_checker(src/main.rs:334)를 부르고(812), 그 함수가 thread::Builder::spawn에 넘긴 클로저가 loop 안에서 10초(DEADLOCK_CHECK_PERIOD)마다 sleep하고 교착을 검사함. 클로저라 맡기는 저장소 함수가 없어 인라인. outOfScope의 service_debug 항목이 이것",
+      "read": "src/main.rs:333 #[cfg(feature = \"service_debug\")] fn spawn_deadlock_checker, 342 .spawn(move || {, 343 loop { thread::sleep(DEADLOCK_CHECK_PERIOD); …, 811~812 #[cfg(feature = \"service_debug\")] spawn_deadlock_checker();",
+      "replaces": [],
+      "entries": [
+        {
+          "group": "내부 트리거",
+          "verb": "TIMER",
+          "path": "deadlock_checker 스레드",
+          "inline": "TIMER src/main.rs:343",
+          "reg": "src/main.rs:343",
+          "why": "스레드에 넘긴 클로저의 고정 주기 loop. 맡기는 함수가 없음"
+        }
+      ]
     }
   ]
 }

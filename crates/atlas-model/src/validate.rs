@@ -104,6 +104,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
         "root" => &[
             ("schema", Ty::Any, Checked),
             ("repo", Ty::Obj("repo"), Checked),
+            ("index", Ty::Obj("index"), Optional),
             ("crates", Ty::Arr(&CRATE), Required),
             ("base", Ty::Obj("base"), Checked),
             ("commits", Ty::Arr(&COMMIT), Optional),
@@ -118,6 +119,11 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("badge", STR, Optional),
             ("example", Ty::Bool, Optional),
             ("version", STR, Optional),
+        ],
+        "index" => &[
+            ("features", Ty::Arr(&STR), Optional),
+            ("allFeatures", Ty::Bool, Optional),
+            ("noDefaultFeatures", Ty::Bool, Optional),
         ],
         "crate" => &[("id", STR, Required), ("name", STR, Checked)],
         "base" => &[
@@ -684,7 +690,7 @@ impl Path<'_> {
 /// The `where` of issues under a root field.
 fn child_where(field: &'static str) -> &'static str {
     match field {
-        "repo" | "crates" => "root",
+        "repo" | "index" | "crates" => "root",
         other => other,
     }
 }

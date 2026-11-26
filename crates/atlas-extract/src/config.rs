@@ -26,6 +26,11 @@
 //! [ui]
 //! samples = ["책을 빌드하면 무엇이 실행되나?"]
 //! start = { command = "mdbook build" }
+//!
+//! [index]                              # cargo features rust-analyzer indexes with; build's
+//! features = ["self-update"]           # --features, --all-features, --no-default-features win
+//! all_features = false
+//! no_default_features = false
 //! ```
 use atlas_model::schema::{Command, Coupling, Policy, Ui, UiStart};
 use serde::Deserialize;
@@ -43,6 +48,19 @@ pub struct Config {
     #[serde(default)]
     pub commands: Vec<CommandConfig>,
     pub ui: Option<UiConfig>,
+    pub index: Option<IndexConfig>,
+}
+
+/// `[index]`: the cargo feature options for indexing, as on cargo's command line.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexConfig {
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub all_features: bool,
+    #[serde(default)]
+    pub no_default_features: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -177,5 +195,13 @@ mod tests {
         assert_eq!(c.commands()[0].reg.as_deref(), Some("atlas.toml"));
         assert!(Config::from_toml("[repo]\nnmae = \"x\"\n").is_err());
         assert_eq!(Config::from_toml("").expect("empty"), Config::default());
+        let i =
+            Config::from_toml("[index]\nfeatures = [\"a\", \"p/b\"]\nno_default_features = true\n")
+                .expect("index")
+                .index
+                .expect("[index]");
+        assert_eq!(i.features, ["a", "p/b"]);
+        assert!(i.no_default_features && !i.all_features);
+        assert!(Config::from_toml("[index]\nfeature = [\"a\"]\n").is_err());
     }
 }

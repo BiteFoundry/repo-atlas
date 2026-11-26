@@ -23,6 +23,9 @@ pub enum LoadError {
 pub struct Atlas {
     pub schema: String,
     pub repo: Repo,
+    /// the cargo features the index was made with, when not the default ones
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<IndexSettings>,
     pub crates: Vec<Crate>,
     pub base: Base,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +84,22 @@ record!(Repo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
 });
+
+record!(
+    /// How `repo-atlas build` indexed the workspace (docs/DATA-SCHEMA.md 2장): the cargo feature
+    /// options given to rust-analyzer. Absent for the default features.
+    IndexSettings {
+        /// `--features`, sorted, each once (`self-update`, `uv-dev/render`)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub features: Option<Vec<String>>,
+        /// `--all-features`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub all_features: Option<bool>,
+        /// `--no-default-features`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub no_default_features: Option<bool>,
+    }
+);
 
 record!(Crate { pub id: String, pub name: String });
 

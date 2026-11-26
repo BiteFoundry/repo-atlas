@@ -1,5 +1,5 @@
 {
-  "about": "손으로 뽑은 uv 진입점 정답 목록(10-5). uv --help와 서브커맨드마다 --help(이 VM에서 디버그 빌드), crates/uv-cli/src/lib.rs의 Subcommand enum, crates/uv/src/lib.rs의 run과 run_project의 분기, crates/uv/src/commands/mod.rs의 재내보내기, Cargo.toml의 실행 파일을 읽고 썼다. 형식은 watch/expected와 같음(docs/BUILD-GUIDE.md 7.5). 주간 감시에는 넣지 않음",
+  "about": "손으로 뽑은 uv 진입점 정답 목록(10-5). uv --help와 서브커맨드마다 --help(이 VM에서 디버그 빌드), crates/uv-cli/src/lib.rs의 Subcommand enum, crates/uv/src/lib.rs의 run과 run_project의 분기, crates/uv/src/commands/mod.rs의 재내보내기, Cargo.toml의 실행 파일을 읽고 썼다. 형식은 watch/expected와 같음(docs/BUILD-GUIDE.md 7.5). 주간 감시에는 넣지 않음. featureCases는 기본이 아닌 feature로 색인한 데이터의 정답(12-2, docs/BUILD-GUIDE.md 7.5). 기본 feature의 정답은 entries 그대로",
   "target": "uv",
   "commit": "cb44dfa2757fbf52952119c0e4b55d2a3c9be4ec",
   "read": [
@@ -755,6 +755,48 @@
     {
       "what": "uvx와 uvw의 동작(uv tool uvx, uv 실행)",
       "why": "두 실행 파일은 같은 폴더의 uv 실행 파일을 exec나 자식 프로세스로 띄움. 프로세스 경계라 엣지가 없음"
+    }
+  ],
+  "featureCases": [
+    {
+      "features": [
+        "self-update"
+      ],
+      "why": "self-update를 켜면 crates/uv/src/lib.rs:1475의 #[cfg(feature = \"self-update\")] 분기가 컴파일되고 그 안의 commands::self_update(crates/uv/src/commands/mod.rs:41 #[cfg(feature = \"self-update\")] 재내보내기, 72 mod self_update) 호출에 심볼이 생김. 인라인 대신 그 함수가 핸들러",
+      "read": "crates/uv/src/lib.rs:1475 Commands::Self_(SelfNamespace { command: SelfCommand::Update(SelfUpdateArgs { .. }) }) => commands::self_update(target_version, token, dry_run, printer, …).await, crates/uv/src/commands/self_update.rs:60 pub(crate) async fn self_update",
+      "replaces": [
+        "uv self update crates/uv/src/lib.rs:1475"
+      ],
+      "entries": [
+        {
+          "group": "CLI",
+          "verb": "CLI",
+          "path": "uv self update",
+          "id": "uv self update",
+          "handler": "uv::commands::self_update::self_update",
+          "reg": "crates/uv/src/lib.rs:1475"
+        }
+      ]
+    },
+    {
+      "features": [
+        "render"
+      ],
+      "why": "render를 켜면 crates/uv-dev/src/lib.rs:103의 #[cfg(feature = \"render\")] 분기가 컴파일되고 render_benchmarks::render_benchmarks(&args) 호출에 심볼이 생김",
+      "read": "crates/uv-dev/src/lib.rs:103 Cli::RenderBenchmarks(args) => render_benchmarks::render_benchmarks(&args)?, crates/uv-dev/src/render_benchmarks.rs:21 pub(crate) fn render_benchmarks",
+      "replaces": [
+        "uv-dev render-benchmarks crates/uv-dev/src/lib.rs:103"
+      ],
+      "entries": [
+        {
+          "group": "CLI",
+          "verb": "CLI",
+          "path": "uv-dev render-benchmarks",
+          "id": "uv-dev render-benchmarks",
+          "handler": "uv_dev::render_benchmarks::render_benchmarks",
+          "reg": "crates/uv-dev/src/lib.rs:103"
+        }
+      ]
     }
   ]
 }

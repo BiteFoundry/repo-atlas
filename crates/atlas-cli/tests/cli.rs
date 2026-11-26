@@ -931,3 +931,318 @@ fn append_gives_the_same_bytes_as_one_full_build() {
     );
     assert_eq!(o.status.code(), Some(2));
 }
+
+/// A stand-in for rust-analyzer: writes the settings it was given (or "no config") to
+/// ra-calls.txt in the folder it runs in and copies that folder's index.scip to --output. With
+/// FAKE_RA_WARN set it also logs rust-analyzer's warning that cargo metadata failed.
+const FAKE_RA: &str = r#"#!/bin/sh
+out=""
+cfg=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift ;;
+    --config-path) cfg="$2"; shift ;;
+  esac
+  shift
+done
+if [ -n "$cfg" ]; then cat "$cfg" >> ra-calls.txt; else printf 'no config' >> ra-calls.txt; fi
+echo >> ra-calls.txt
+if [ -n "$FAKE_RA_WARN" ]; then
+  echo 'WARN `cargo metadata` failed and returning succeeded result with `--no-deps` error=none of the selected packages contains this feature' >&2
+fi
+cp index.scip "$out"
+"#;
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let p = e.path();
+        if p.is_dir() {
+            copy_dir(&p, &to.join(e.file_name()));
+        } else {
+            std::fs::copy(&p, to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// The feature options reach rust-analyzer as its settings (a stand-in records them), the data,
+/// the report and the summary say which were used, atlas.toml's [index] counts unless the command
+/// line gives one, and names cargo would refuse stop the build before indexing.
+#[test]
+fn feature_options_go_to_rust_analyzer_and_into_the_data() {
+    let dir = tmp("features-mini");
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&fixture("extract-mini"), &dir);
+    let core = dir.join("crates/shop-core/Cargo.toml");
+    let toml = std::fs::read_to_string(&core).unwrap() + "\n[features]\nfast = []\n";
+    std::fs::write(&core, toml).unwrap();
+    let fake = dir.join("fake-ra.sh");
+    std::fs::write(&fake, FAKE_RA).unwrap();
+    let calls = dir.join("ra-calls.txt");
+    let ra = format!("sh {}", fake.display());
+    let (out, report) = (tmp("features.json"), tmp("features-report.json"));
+    let want: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture("extract-mini/atlas-data.json")).unwrap(),
+    )
+    .unwrap();
+    let build = |extra: &[&str], env: &[(&str, &str)]| {
+        let _ = std::fs::remove_file(&calls);
+        let _ = std::fs::remove_file(&out);
+        let mut c = Command::new(env!("CARGO_BIN_EXE_repo-atlas"));
+        c.arg("build").arg(&dir).args(["--rust-analyzer", &ra]);
+        c.arg("--out")
+            .arg(&out)
+            .arg("--report")
+            .arg(&report)
+            .args(extra);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let o = c.output().unwrap();
+        (o, std::fs::read_to_string(&calls).unwrap_or_default())
+    };
+    let read =
+        |p: &Path| -> Value { serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap() };
+    let data = || {
+        let mut d = read(&out);
+        d["repo"] = want["repo"].clone();
+        d["base"]["commit"] = want["base"]["commit"].clone();
+        d
+    };
+    let config = |c: &str| -> Value { serde_json::from_str(c.trim()).unwrap() };
+    let with_index = |index: Value| {
+        let mut w = want.clone();
+        w["index"] = index;
+        w
+    };
+
+    // no option: no settings for rust-analyzer, the data and report as before
+    let (o, c) = build(&[], &[]);
+    let stdout = ok(&o);
+    assert_eq!(c, "no config\n");
+    assert_eq!(data(), want);
+    assert!(read(&report).get("index").is_none());
+    assert!(!stdout.contains("cargo feature"), "{stdout}");
+    // rust-analyzer's no-deps warning is only looked at with feature options
+    ok(&build(&[], &[("FAKE_RA_WARN", "1")]).0);
+
+    let (o, c) = build(
+        &["--features", "shop-core/fast,fast", "--features", "fast"],
+        &[],
+    );
+    let stdout = ok(&o);
+    assert!(
+        stdout.contains("색인한 cargo feature: --features fast,shop-core/fast\n"),
+        "{stdout}"
+    );
+    assert_eq!(
+        config(&c),
+        serde_json::json!({"cargo": {"features": ["fast", "shop-core/fast"], "noDefaultFeatures": false}})
+    );
+    let index = serde_json::json!({"features": ["fast", "shop-core/fast"]});
+    assert_eq!(data(), with_index(index.clone()));
+    assert_eq!(read(&report)["index"], index);
+    // the field comes right after repo
+    let raw = std::fs::read_to_string(&out).unwrap();
+    assert!(raw.find("\"index\"").unwrap() < raw.find("\"crates\"").unwrap());
+
+    let (o, c) = build(&["--all-features"], &[]);
+    ok(&o);
+    assert_eq!(config(&c)["cargo"]["features"], "all");
+    assert_eq!(data(), with_index(serde_json::json!({"allFeatures": true})));
+
+    // a SCIP made before: nothing indexed, the setting is written as given
+    let scip = dir.join("index.scip").to_string_lossy().into_owned();
+    let (o, c) = build(&["--scip", &scip, "--features", "fast"], &[]);
+    ok(&o);
+    assert_eq!(c, "");
+    assert_eq!(
+        data(),
+        with_index(serde_json::json!({"features": ["fast"]}))
+    );
+
+    // refused before indexing
+    for (extra, msg) in [
+        (
+            &["--features", "nope"][..],
+            "nope: 이 feature가 있는 workspace 패키지가 없음",
+        ),
+        (
+            &["--features", "shop-api/fast"],
+            "패키지 shop-api에 feature fast가 없음",
+        ),
+        (
+            &["--features", "rand/x"],
+            "rand/x: rand는 workspace 패키지도 그 의존성도 아님",
+        ),
+        (
+            &["--all-features", "--features", "fast"],
+            "cannot be used with",
+        ),
+    ] {
+        let (o, c) = build(extra, &[]);
+        assert_eq!(o.status.code(), Some(2), "{extra:?}");
+        assert!(
+            text(&o.stderr).contains(msg),
+            "{extra:?}: {}",
+            text(&o.stderr)
+        );
+        assert_eq!(c, "", "{extra:?}");
+        assert!(!out.exists());
+    }
+    // rust-analyzer went on without the dependencies
+    let (o, c) = build(&["--features", "fast"], &[("FAKE_RA_WARN", "1")]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        text(&o.stderr).contains("의존성 없이 색인함"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(!c.is_empty() && !out.exists());
+
+    // atlas.toml's [index], unless the command line gives feature options
+    let atlas_toml = dir.join("atlas.toml");
+    let t = std::fs::read_to_string(&atlas_toml).unwrap() + "\n[index]\nfeatures = [\"fast\"]\n";
+    std::fs::write(&atlas_toml, t).unwrap();
+    let (o, c) = build(&[], &[]);
+    ok(&o);
+    assert_eq!(config(&c)["cargo"]["features"], serde_json::json!(["fast"]));
+    assert_eq!(data()["index"], serde_json::json!({"features": ["fast"]}));
+    let (o, c) = build(&["--no-default-features"], &[]);
+    ok(&o);
+    assert_eq!(
+        config(&c),
+        serde_json::json!({"cargo": {"features": [], "noDefaultFeatures": true}})
+    );
+    assert_eq!(
+        data()["index"],
+        serde_json::json!({"noDefaultFeatures": true})
+    );
+}
+
+const FEAT_WS: &str = "[workspace]\nresolver = \"3\"\nmembers = [\"crates/calc\"]\n";
+const FEAT_CALC_TOML: &str = "[package]\nname = \"calc\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nextra = []\n";
+const FEAT_ATLAS_TOML: &str = "[[commands]]\nid = \"one\"\ngroup = \"CLI\"\nverb = \"CLI\"\nlabel = \"calc one\"\nroot = \"calc::one\"\n";
+const FEAT_A: &str = "/// One.\npub fn one() -> u64 {\n    1\n}\n\n/// Two, with the feature.\n#[cfg(feature = \"extra\")]\npub fn two() -> u64 {\n    one() + 1\n}\n";
+const FEAT_B: &str = "/// One.\npub fn one() -> u64 {\n    1\n}\n\n/// Two, with the feature.\n#[cfg(feature = \"extra\")]\npub fn two() -> u64 {\n    one() + 1\n}\n\n/// Three, with the feature.\n#[cfg(feature = \"extra\")]\npub fn three() -> u64 {\n    two() + 1\n}\n";
+const FEAT_C: &str = "/// One.\npub fn one() -> u64 {\n    1\n}\n\n/// Three, with the feature.\n#[cfg(feature = \"extra\")]\npub fn three() -> u64 {\n    one() + 2\n}\n";
+
+/// History and --append index every commit with the same feature options (the real
+/// rust-analyzer): functions under a feature are in the data only with it, and --append refuses
+/// data indexed another way.
+#[test]
+fn history_and_append_keep_the_feature_options() {
+    let ra = Command::new("rust-analyzer").arg("--version").output();
+    if !ra.is_ok_and(|o| o.status.success()) {
+        eprintln!("rust-analyzer가 없어 건너뜀");
+        return;
+    }
+    let dir = tmp("features-repo");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    git_in(&dir, &["init", "--quiet"]);
+    let lib = "crates/calc/src/lib.rs";
+    let a = commit_files(
+        &dir,
+        "A one, two",
+        &[
+            ("Cargo.toml", FEAT_WS),
+            (".gitignore", "/target\n"),
+            ("atlas.toml", FEAT_ATLAS_TOML),
+            ("crates/calc/Cargo.toml", FEAT_CALC_TOML),
+            (lib, FEAT_A),
+        ],
+    );
+    let b = commit_files(&dir, "B three", &[(lib, FEAT_B)]);
+    commit_files(&dir, "C no two", &[(lib, FEAT_C)]);
+    let path = |n: &str| tmp(&format!("features-{n}.json"));
+    let s_ = |p: &PathBuf| p.to_string_lossy().into_owned();
+    let read = |p: &PathBuf| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    };
+    let ids = |d: &Value| -> Vec<String> {
+        d["base"]["functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let range = format!("{a}..HEAD");
+    let (full, plain) = (path("full"), path("plain"));
+    let out = ok(&build_in(
+        &dir,
+        &[
+            "--commits",
+            &range,
+            "--features",
+            "extra",
+            "--out",
+            &s_(&full),
+        ],
+    ));
+    assert!(
+        out.contains("색인한 cargo feature: --features extra\n"),
+        "{out}"
+    );
+    let d = read(&full);
+    assert_eq!(ids(&d), ["calc::one", "calc::two"]);
+    assert_eq!(d["index"], serde_json::json!({"features": ["extra"]}));
+    let added = &d["commits"][0]["delta"]["functions"]["added"];
+    assert_eq!(added[0]["id"], "calc::three");
+    ok(&build_in(
+        &dir,
+        &["--commits", &range, "--out", &s_(&plain)],
+    ));
+    let p = read(&plain);
+    assert_eq!(ids(&p), ["calc::one"]);
+    assert!(p.get("index").is_none());
+    assert!(
+        p["commits"][0]["delta"].get("functions").is_none(),
+        "{}",
+        p["commits"][0]
+    );
+
+    let part = path("part");
+    ok(&build_in(
+        &dir,
+        &[
+            "--commits",
+            &format!("{a}..{b}"),
+            "--features",
+            "extra",
+            "--out",
+            &s_(&part),
+        ],
+    ));
+    let before = std::fs::read(&part).unwrap();
+    for extra in [
+        &[][..],
+        &["--all-features"],
+        &["--features", "extra", "--no-default-features"],
+    ] {
+        let mut args: Vec<String> = vec!["--append".into(), s_(&part)];
+        args.extend(extra.iter().map(|s| s.to_string()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let o = build_in(&dir, &args);
+        assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", text(&o.stdout));
+        assert!(
+            text(&o.stderr).contains("기존 데이터는 --features extra로 색인했고 이번 설정은"),
+            "{}",
+            text(&o.stderr)
+        );
+        assert!(std::fs::read(&part).unwrap() == before);
+    }
+    let out = ok(&build_in(
+        &dir,
+        &["--append", &s_(&part), "--features", "extra"],
+    ));
+    assert!(out.contains("이어 붙인 커밋 1 (데이터의 커밋 2)"), "{out}");
+    assert!(
+        std::fs::read(&part).unwrap() == std::fs::read(&full).unwrap(),
+        "append와 한 번에 만든 데이터가 다름: {} {}",
+        part.display(),
+        full.display()
+    );
+}

@@ -59,6 +59,9 @@ const USAGE = `사용법: node scripts/scale-real.mjs --work <폴더> [옵션]
   --jobs <N>           history 단계의 build --jobs (기본 1). jobs 단계는 같은 커밋을 이 값으로 다시 만들고
                        history 단계의 결과와 바이트 단위로 견줌
   --index <a,b>        index 단계에서 돌릴 rust-analyzer 설정 (기본 전부: ${Object.keys(INDEX_CONFIGS).join(', ')})
+  --features <a,b>     색인할 cargo feature. build, history, jobs 단계의 repo-atlas build에 넘기고 index 단계의
+                       rust-analyzer 설정에 더함. 결과는 <work>/out/<대상>-features-<이름들>에 따로 씀
+  --all-features, --no-default-features  위와 같이 넘김
   --runs <N>           웹 화면과 데스크톱을 잴 횟수 (기본 3)
 종료 코드: 0 모든 단계가 끝남, 1 실패한 단계 있음, 2 사용법이나 준비 문제`;
 
@@ -84,6 +87,9 @@ function parseArgs(argv) {
       case '--jobs': o.jobs = Number(val()); break;
       case '--runs': o.runs = Number(val()); break;
       case '--index': o.index = val().split(',').filter(Boolean); break;
+      case '--features': o.features = [...(o.features ?? []), ...val().split(/[\s,]+/).filter(Boolean)]; break;
+      case '--all-features': o.allFeatures = true; break;
+      case '--no-default-features': o.noDefaultFeatures = true; break;
       case '-h': case '--help': console.log(USAGE); process.exit(0);
       default: fail('모르는 인자: ' + a + '\n' + USAGE);
     }
@@ -363,7 +369,11 @@ const bin = path.resolve(opt.bin ?? path.join(ROOT, 'target/release/repo-atlas')
 if (!fs.existsSync(bin)) fail('repo-atlas 실행 파일이 없음: ' + bin + ' (cargo build --release -p atlas-cli)');
 const repo = path.join(work, 'repos', opt.target);
 const wsDir = path.join(repo, target.dir);
-const out = path.join(work, 'out', opt.target);
+// the cargo feature options, as repo-atlas build takes them; another setting writes another folder
+const features = [...new Set(opt.features ?? [])].sort();
+const featArgs = [...(opt.allFeatures ? ['--all-features'] : []), ...(opt.noDefaultFeatures ? ['--no-default-features'] : []), ...(features.length ? ['--features', features.join(',')] : [])];
+const featName = [...(opt.allFeatures ? ['all'] : []), ...(opt.noDefaultFeatures ? ['no-default'] : []), ...features].join('-').replace(/[^\w.-]+/g, '_');
+const out = path.join(work, 'out', opt.target + (featName ? '-features-' + featName : ''));
 fs.mkdirSync(out, { recursive: true });
 const log = path.join(out, 'scale.log');
 const toolchain = opt.toolchain ?? /channel\s*=\s*"([^"]+)"/.exec(fs.readFileSync(path.join(ROOT, 'rust-toolchain.toml'), 'utf8'))?.[1];
@@ -373,7 +383,7 @@ if (opt.cargoHome !== 'inherit') env.CARGO_HOME = path.resolve(opt.cargoHome ?? 
 
 const reportFile = path.join(out, 'scale-report.json');
 const report = fs.existsSync(reportFile) ? JSON.parse(fs.readFileSync(reportFile, 'utf8')) : { steps: {} };
-Object.assign(report, { target: opt.target, url: target.url, commit: target.commit, date: target.date, host: { cpus: os.cpus().length, memGB: Math.round(os.totalmem() / 2 ** 30) } });
+Object.assign(report, { target: opt.target, url: target.url, commit: target.commit, date: target.date, features: featArgs.join(' '), host: { cpus: os.cpus().length, memGB: Math.round(os.totalmem() / 2 ** 30) } });
 const save = () => fs.writeFileSync(reportFile, JSON.stringify(report, null, 1) + '\n');
 let failed = 0;
 function record(name, r, extra = {}) {
@@ -423,7 +433,7 @@ save();
 if (steps.includes('fetch')) record('fetch', await measure('cargo', ['fetch', '--locked'], { cwd: wsDir, env, log }));
 
 if (steps.includes('build')) {
-  const r = await measure(bin, ['build', wsDir, '--out', data, '--report', path.join(out, 'report.json'), '--name', opt.target], { cwd: out, env, log, timeoutMin: 120 });
+  const r = await measure(bin, ['build', wsDir, '--out', data, '--report', path.join(out, 'report.json'), '--name', opt.target, ...featArgs], { cwd: out, env, log, timeoutMin: 120 });
   record('build', r, index(r.out));
   if (fs.existsSync(data)) report.data = dataNumbers(data);
   save();
@@ -450,7 +460,7 @@ if (steps.includes('validate') || steps.includes('pack')) {
 
 if (steps.includes('history')) {
   const h = target.history;
-  const jobs = ['--jobs', String(opt.jobs)];
+  const jobs = ['--jobs', String(opt.jobs), ...featArgs];
   const r = await measure(bin, ['build', wsDir, '--commits', 'HEAD~' + h + '..HEAD~1', '--out', hist, '--name', opt.target, ...jobs], { cwd: out, env, log, timeoutMin: 240 });
   record('history', r, { snapshots: h, jobs: opt.jobs, ...index(r.out) });
   const a = await measure(bin, ['build', wsDir, '--append', hist, '--out', histFull, '--name', opt.target, ...jobs], { cwd: out, env, log, timeoutMin: 120 });
@@ -463,7 +473,7 @@ if (steps.includes('jobs')) {
   if (!fs.existsSync(hist)) fail('history 단계의 결과가 없음: ' + hist);
   const h = target.history;
   const out2 = path.join(out, 'history-j' + opt.jobs + '.json');
-  const r = await measure(bin, ['build', wsDir, '--commits', 'HEAD~' + h + '..HEAD~1', '--out', out2, '--name', opt.target, '--jobs', String(opt.jobs)], { cwd: out, env, log, timeoutMin: 240 });
+  const r = await measure(bin, ['build', wsDir, '--commits', 'HEAD~' + h + '..HEAD~1', '--out', out2, '--name', opt.target, '--jobs', String(opt.jobs), ...featArgs], { cwd: out, env, log, timeoutMin: 240 });
   const same = fs.existsSync(out2) && Buffer.compare(fs.readFileSync(out2), fs.readFileSync(hist)) === 0;
   record('jobs ' + opt.jobs, r, { snapshots: h, jobs: opt.jobs, sameAsJobs1: same, ...index(r.out) });
 }
@@ -477,14 +487,17 @@ if (steps.includes('index')) {
     if (!(name in INDEX_CONFIGS)) fail('모르는 설정: ' + name);
     const scip = path.join(out, 'index-' + name + '.scip');
     const args = ['scip', '.', '--output', scip, ...(INDEX_CONFIGS[name].args ?? [])];
-    if (INDEX_CONFIGS[name].config) {
+    // the feature options as repo-atlas build gives them to rust-analyzer
+    const config = structuredClone(INDEX_CONFIGS[name].config ?? {});
+    if (featArgs.length) config.cargo = { ...config.cargo, features: opt.allFeatures ? 'all' : features, noDefaultFeatures: !!opt.noDefaultFeatures };
+    if (Object.keys(config).length) {
       const cfg = path.join(out, 'index-' + name + '.json');
-      fs.writeFileSync(cfg, JSON.stringify(INDEX_CONFIGS[name].config) + '\n');
+      fs.writeFileSync(cfg, JSON.stringify(config) + '\n');
       args.push('--config-path', cfg);
     }
     const r = await measure('rust-analyzer', args, { cwd: wsDir, env, log, timeoutMin: 120 });
     const d = path.join(out, 'data-index-' + name + '.json');
-    const x = await measure(bin, ['build', wsDir, '--scip', scip, '--out', d, '--name', opt.target], { cwd: out, env, log });
+    const x = await measure(bin, ['build', wsDir, '--scip', scip, '--out', d, '--name', opt.target, ...featArgs], { cwd: out, env, log });
     const extra = { scipBytes: size(scip), extractSecs: +x.secs.toFixed(1) };
     if (fs.existsSync(d)) {
       extra.data = dataNumbers(d);
@@ -559,14 +572,27 @@ if (steps.includes('desktop')) {
 
 // ---------- entry points ----------
 
-// the same matching as checkEntries in watch.mjs (docs/BUILD-GUIDE.md 7.5)
+// The entries for data indexed with the data's cargo features (`index`): a case of
+// `featureCases` counts when the data has all its features (or allFeatures), and its entries take
+// the place of the ones it names in `replaces` (an entry's id or inline line). Without
+// featureCases, or for data with the default features, `entries` as they are (docs/BUILD-GUIDE.md 7.5)
+function entriesFor(expected, d) {
+  const idx = d.index ?? {};
+  const on = new Set(idx.features ?? []);
+  const cases = (expected.featureCases ?? []).filter((c) => idx.allFeatures || c.features.every((f) => on.has(f)));
+  const replaced = new Set(cases.flatMap((c) => c.replaces ?? []));
+  const entries = expected.entries.filter((e) => !replaced.has(e.inline ?? e.id)).concat(cases.flatMap((c) => c.entries ?? []));
+  return { entries, cases: cases.map((c) => c.features.join(',')) };
+}
+// the same matching as checkEntries in watch.mjs (docs/BUILD-GUIDE.md 7.5), on entriesFor
 function checkEntries(expected, d, rep) {
   const cmds = new Map(d.base.commands.map((c) => [c.id, c]));
   const inline = rep.adapters?.inlineHandlers ?? [];
-  const r = { expected: expected.entries.length, found: 0, missing: [], handler: [], extra: [], outOfScope: (expected.outOfScope ?? []).length };
+  const { entries, cases } = entriesFor(expected, d);
+  const r = { expected: entries.length, found: 0, missing: [], handler: [], extra: [], outOfScope: (expected.outOfScope ?? []).length, featureCases: cases };
   const ids = new Set();
   const lines = new Set();
-  for (const e of expected.entries) {
+  for (const e of entries) {
     if (e.inline !== undefined) {
       lines.add(e.inline);
       if (inline.includes(e.inline)) r.found++;
@@ -640,14 +666,14 @@ if (S.desktop?.runs) {
 const rs = report.rust ?? {};
 const d = report.data ?? {};
 md.unshift(
-  '== ' + opt.target + ' ' + target.commit.slice(0, 12) + ' (' + target.date + '), Rust 파일 ' + rs.files + ', ' + rs.lines + '줄 (가장 긴 파일 ' + rs.longest + '줄)',
+  '== ' + opt.target + ' ' + target.commit.slice(0, 12) + ' (' + target.date + ')' + (featArgs.length ? ' ' + featArgs.join(' ') : '') + ', Rust 파일 ' + rs.files + ', ' + rs.lines + '줄 (가장 긴 파일 ' + rs.longest + '줄)',
   '함수 ' + d.functions + ', 엣지 ' + d.edgesTotal + ' (' + Object.entries(d.edges ?? {}).map(([k, n]) => k + ' ' + n).join(', ') + '), 커맨드 ' + d.commands + ', 테스트 ' + d.tests + ', crate ' + d.crates + ', 함수가 있는 파일 ' + d.files + ', 코드 ' + d.codeMB + 'MB, 가장 긴 함수 ' + d.longestFunctionLines + '줄, 한 함수의 가장 많은 엣지 ' + d.maxOutEdges,
   ...(report.history ? ['히스토리 데이터: 커밋 ' + report.history.commits + ', 기준 스냅샷(가장 오래된 커밋)의 함수 ' + report.history.functions + ', 엣지 ' + report.history.edgesTotal] : []),
   '',
 );
 const en = report.entries;
 if (en) {
-  md.push('', '진입점 (watch/large/' + opt.target + '-expected.json): 정답 ' + en.expected + ' 중 찾음 ' + en.found + ', 놓침 ' + en.missing.length + ', 핸들러 다름 ' + en.handler.length + ', 더 찾음 ' + en.extra.length + ', 범위 밖 ' + en.outOfScope);
+  md.push('', '진입점 (watch/large/' + opt.target + '-expected.json' + (en.featureCases?.length ? ', feature 경우 ' + en.featureCases.join(' / ') : '') + '): 정답 ' + en.expected + ' 중 찾음 ' + en.found + ', 놓침 ' + en.missing.length + ', 핸들러 다름 ' + en.handler.length + ', 더 찾음 ' + en.extra.length + ', 범위 밖 ' + en.outOfScope);
   for (const [k, list] of [['놓침', en.missing], ['핸들러 다름', en.handler], ['더 찾음', en.extra]]) for (const x of list) md.push('- ' + k + ': ' + x);
 }
 const text = md.join('\n') + '\n';

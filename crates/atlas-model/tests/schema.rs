@@ -28,3 +28,37 @@ fn other_schema_is_refused() {
         Err(LoadError::Schema { .. })
     ));
 }
+
+/// `index` (the cargo features the data was indexed with) is read, checked and written back as
+/// it was; wrong types and unknown keys are refused like everywhere else, at `where: root`.
+#[test]
+fn index_settings_are_optional_and_checked() {
+    let mut v = common::read_json("strata/atlas-data.json");
+    v["index"] = serde_json::json!({"features": ["self-update", "uv-dev/render"], "noDefaultFeatures": true});
+    assert!(atlas_model::validate(&v).ok());
+    let atlas = Atlas::from_value(v.clone()).unwrap();
+    let index = atlas.index.as_ref().unwrap();
+    assert_eq!(index.all_features, None);
+    assert_eq!(index.no_default_features, Some(true));
+    assert_eq!(serde_json::to_value(&atlas).unwrap(), v);
+    for (bad, code) in [
+        (
+            serde_json::json!({"features": "self-update"}),
+            "field_type_invalid",
+        ),
+        (serde_json::json!({"features": [1]}), "field_type_invalid"),
+        (
+            serde_json::json!({"allFeatures": "yes"}),
+            "field_type_invalid",
+        ),
+        (serde_json::json!({"feature": ["a"]}), "field_unknown"),
+        (serde_json::json!("all"), "field_type_invalid"),
+    ] {
+        let mut w = v.clone();
+        w["index"] = bad.clone();
+        let r = atlas_model::validate(&w);
+        let codes: Vec<&str> = r.errors.iter().map(|e| e.code).collect();
+        assert_eq!(codes, [code], "{bad}");
+        assert_eq!(r.errors[0].location, "root", "{bad}");
+    }
+}

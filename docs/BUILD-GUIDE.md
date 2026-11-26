@@ -36,7 +36,8 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 모르면 모두 잇는 쪽으로 둠: `dyn Trait` 값, 부르는 곳이 하나도 보이지 않는 매개변수, 매크로 안이나 함수 값으로만 불리는 함수, 저장소 밖 trait의 구현 메서드(`Iterator::next`처럼 표준 라이브러리가 부름), 연관 타입(`T::Item`), 타입을 읽지 못한 식(구조체 리터럴, 클로저 반환값), 집합이 24개를 넘거나 타입이 6겹보다 깊을 때. 구체 타입인데 그 trait의 구현이 하나도 맞지 않으면 그 자리는 좁히지 않음
   - 닫힌 세계로 봄: 저장소 안의 부르는 곳(시험 코드 포함)만 셈. 라이브러리의 공개 함수를 저장소 밖에서 다른 타입으로 부를 수 있다는 것은 세지 않음
 - `f(x)?`는 `From::from`으로 오류를 바꾸지만 SCIP에는 그 호출의 참조가 없음(`crates/atlas-extract/src/convert.rs`). 다음이 모두 맞으면 `?`가 있는 함수에서 workspace의 `impl From<E0> for E`가 정의한 `from`으로 call 엣지를 잇고 `conf: "inferred"` 표시: `?` 바로 앞이 함수나 메서드 호출(`.await` 포함)이고 그 함수가 workspace 함수이며 `-> Result<_, E0>`(표준 `Result`)로 선언됨, `?`가 든 함수가 `-> Result<_, E>`로 선언됨, `?`가 클로저나 `async` 블록 안이 아님, E0과 E와 구현의 두 타입이 이름이 아니라 인덱스의 같은 심볼(`use … as ResolveError` 별칭도 같은 심볼). 타입 인자가 있는 오류 타입, `Result` 별칭(`anyhow::Result<T>`), `Box<E>`, `.into()`는 세지 않음. `.into()`는 저장소 밖의 포괄 구현(`anyhow::Error`)이 많아 타입만으로 정하기 어려움
-- build.rs가 만든 코드(prost, tonic 생성 코드)는 `cargo check`로 OUT_DIR을 먼저 채워야 인덱스에 들어감
+- build.rs가 만든 코드(prost, tonic 생성 코드)는 `cargo check`로 OUT_DIR을 먼저 채워야 인덱스에 들어감. rust-analyzer가 색인 전에 빌드 스크립트와 proc-macro를 이 `cargo check`로 빌드함
+- rust-analyzer는 옵션이 없으면 기본 feature로 색인함. 기본이 아닌 feature 아래 코드(`#[cfg(feature = "…")]`)는 분석하지 않아 그 안의 호출에 심볼이 없고 함수도 없음. 켜려면 `build --features`(2.7)
 - 한 패키지의 target(라이브러리, 실행 파일)끼리는 rust-analyzer가 같은 경로의 항목에 같은 심볼을 씀(uv의 `crates/uv/src/lib.rs`의 `main`과 `src/bin/uv.rs`의 `main`). 심볼 하나에 정의가 여러 target에 있으면 참조가 있는 파일의 target(그 target의 루트 파일이거나 루트 파일의 모듈 폴더 안: `src/lib.rs`는 `src/`, `src/bin/uv.rs`는 `src/bin/uv/`)으로 고름. 라이브러리 코드는 라이브러리의 정의만, 실행 파일 코드는 자기 정의와 라이브러리의 정의만 닿음. 둘 다 있으면 경로가 라이브러리 이름으로 시작할 때(`uv::main(…)`, `use uv::main as uv_main;` 뒤의 `uv_main(…)`)와 자기 정의가 부르는 함수 자신일 때 라이브러리 쪽. 그 밖에는 전처럼 같은 파일, 같은 폴더에 가까운 정의
 - 라이브러리가 부르는 구현: 저장소 밖 trait의 구현 메서드(`impl Display for Key`의 `fmt`, `impl From<E> for Error`의 `from`)에 `libTrait`으로 trait 경로를 적음(DATA-SCHEMA 3장). 엣지는 더하지 않음. 그런 함수는 표준 라이브러리나 serde 같은 바깥 코드가 부르므로, 어느 커맨드에서도 닿지 않아도 쓰이지 않는 함수가 아님. validate, 화면, 터미널 앱은 닿지 않는 함수를 이것과 나머지로 나눠 보임
 - 조건 라벨: 호출이 if, match arm, `if let` 안에 있으면 syn으로 조건식 원문을 잘라 `cond`에 넣음(`[item.cents > 1_000_000]`). 4단계에서 사람 말로 바꿈
@@ -117,11 +118,19 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 히스토리 worktree를 만들고 지우는 git 명령은 대상 저장소의 git hook을 돌리지 않음(`core.hooksPath=/dev/null`). 대상의 빌드 스크립트가 hook을 깔 수 있음(qdrant의 dev-dependency rusty-hook은 `cargo check` 때 `post-checkout` hook을 깔고, 그 hook은 `cargo install rusty-hook`을 돌린 뒤 `PATH`에서 그 도구를 찾지 못하면 실패함. `git worktree add`는 post-checkout hook의 종료 코드를 돌려줌)
 - `repo-atlas build <폴더> --append atlas-data.json [--to <커밋>] [--out <파일>]`: 데이터의 마지막 커밋 뒤부터 `--to`(기본 HEAD)까지 first-parent 커밋만 색인해 커밋으로 더함. 앞 스냅샷은 데이터의 변경분을 다시 적용해 얻으므로 마지막 커밋을 다시 색인하지 않음. `--out`이 없으면 그 파일을 고쳐 씀(다 만든 뒤 한 번에 씀)
   - 결과는 같은 범위를 `--commits`로 한 번에 만든 것과 바이트 단위로 같음(`crates/atlas-cli/tests/cli.rs`의 `append_gives_the_same_bytes_as_one_full_build`)
-  - 거부(종료 코드 2, 파일은 그대로): 데이터에 커밋 히스토리가 없음, 데이터 검사 오류, 마지막 커밋을 저장소에서 못 찾음, 마지막 커밋이 끝 커밋의 조상이 아님(rebase, force push, 다른 브랜치), 조상이지만 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). 검사 오류가 아니면 처음부터 `--commits`로 다시 만들면 됨
+  - 거부(종료 코드 2, 파일은 그대로): 데이터의 feature 설정(`index`)과 이번 설정이 다름(아래), 데이터에 커밋 히스토리가 없음, 데이터 검사 오류, 마지막 커밋을 저장소에서 못 찾음, 마지막 커밋이 끝 커밋의 조상이 아님(rebase, force push, 다른 브랜치), 조상이지만 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). 검사 오류가 아니면 처음부터 `--commits`로 다시 만들면 됨
   - 새 커밋이 없으면(마지막 커밋이 끝 커밋과 같음) 오류가 아님. "새 커밋 없음"을 보이고 종료 코드 0. 데이터는 그대로 두고, `--out`이 다른 파일이면 그대로 복사함
   - `--commits`, `--last`, `--scip`과 함께 쓸 수 없음. 저장소 이름, `policy`, `couplings`, `ui`, 기준 스냅샷은 기존 데이터의 것을 그대로 둠. `atlas.toml`을 바꿨으면 `--commits`로 다시 만듦
   - 짧은 sha의 길이는 git이 저장소 크기에 맞춰 정함. 저장소가 커져 길이가 바뀌면 붙인 커밋만 긴 sha가 됨(검사와 `diff`에는 문제없음)
-- `atlas.toml`(선택): 추출이 스스로 알 수 없는 것을 적음. `[repo]` 이름과 배지, `exclude` 경로 접두어, `[policy]` 전체 실행 규칙, `[[couplings]]` 호출 그래프에 안 보이는 데이터 결합, `[[commands]]` 어댑터가 못 찾는 진입점(주기 작업 등), `[ui]` 시작 커맨드와 예시 질문. 모르는 키는 오류. 형식은 `crates/atlas-extract/src/config.rs` 맨 위 주석
+- `repo-atlas build <폴더> --features a,b`(그리고 `--all-features`, `--no-default-features`): 이 cargo feature로 색인함
+  - 이름은 쉼표나 빈칸으로 나누고 옵션을 여러 번 줘도 됨. cargo가 workspace 루트에서 받는 것과 같음: 그냥 이름은 그 feature가 있는 workspace 패키지마다 켬(uv의 `self-update`는 `uv`와 `uv-cli`), `패키지/feature`는 그 패키지에서만, 패키지 자리가 의존성 이름이면 그 의존성의 feature. `--all-features`는 다른 둘과 함께 쓸 수 없음
+  - rust-analyzer에는 `scip --config-path`로 설정 `cargo.features`(이름 목록, `--all-features`면 `"all"`)와 `cargo.noDefaultFeatures`를 줌. rust-analyzer는 이 설정을 자기 `cargo metadata`와 빌드 스크립트, proc-macro를 빌드하는 `cargo check`에 넘기므로 OUT_DIR도 같은 feature로 채워짐(작은 workspace의 build.rs가 `CARGO_FEATURE_*`를 보고 만든 파일로 확인함)
+  - 색인 전에 이름을 검사함(`cargo metadata --no-deps`의 패키지와 feature). rust-analyzer 1.99.1은 cargo가 받지 않는 이름이면 `cargo metadata`가 실패한 뒤 `--no-deps`로 다시 읽어 의존성 없이 색인하고 종료 코드 0을 돌려주기 때문. 의존성의 feature는 이 출력에 없어 검사하지 못하므로, feature 옵션이 있을 때 rust-analyzer 로그에 그 경고(`returning succeeded result with --no-deps`)가 있으면 build를 멈춤
+  - 쓴 설정은 데이터의 `index`(DATA-SCHEMA 2장), `--report`의 `index`, 요약의 "색인한 cargo feature" 줄에 남음. 옵션이 없으면 셋 다 없고 데이터와 보고서는 전과 바이트 단위로 같음
+  - `atlas.toml`의 `[index]`(`features`, `all_features`, `no_default_features`)로도 줌. 명령줄에 셋 중 하나라도 있으면 `[index]`는 통째로 보지 않음
+  - `--scip`과 함께 주면 색인하지 않으므로, 그 SCIP을 같은 설정으로 만들었다고 보고 이름을 검사한 뒤 적기만 함
+  - 히스토리(`--commits`, `--last`)는 모든 커밋을 같은 설정으로 색인하고 커밋마다 이름을 검사함(그 커밋에 없는 feature면 멈춤). `--append`는 데이터의 `index`와 이번 설정(명령줄이나 `atlas.toml`)이 다르면 거부함. 한 데이터 안에서 커밋마다 feature가 다르면 feature 때문에 생긴 함수가 그 커밋의 변경처럼 보이기 때문. 설정을 바꾸려면 `--commits`로 다시 만듦
+- `atlas.toml`(선택): 추출이 스스로 알 수 없는 것을 적음. `[repo]` 이름과 배지, `exclude` 경로 접두어, `[policy]` 전체 실행 규칙, `[[couplings]]` 호출 그래프에 안 보이는 데이터 결합, `[[commands]]` 어댑터가 못 찾는 진입점(주기 작업 등), `[ui]` 시작 커맨드와 예시 질문, `[index]` 색인할 cargo feature. 모르는 키는 오류. 형식은 `crates/atlas-extract/src/config.rs` 맨 위 주석
 - 히스토리를 만들 때 `atlas.toml`은 커밋마다 읽지 않고 지금 폴더의 것 하나를 모든 스냅샷에 씀
 
 ## 3. 1.2M줄 규모 대응
@@ -336,6 +345,7 @@ node scripts/watch.mjs --reuse --edge-sample  # 엣지 확인용 표본을 <out>
 - `outOfScope`: 진입점이지만 어댑터가 다루지 않는 것과 이유(clap이 더하는 `help`, `std::env::args`를 손으로 나누는 인자 처리, 채널에서도 받는 타이머 루프). 세지 않고 표에 수만 보임
 - 맞추기: `id` 항목은 그 id의 커맨드가 있어야 하고 루트 함수가 `handler`와 같아야 함. `inline` 항목은 `inlineHandlers`에 그 줄이 있어야 함. 없으면 "놓침", 루트가 다르면 "핸들러 다름", 목록에 없는 커맨드와 인라인 줄은 "더 찾음"
 - 놓침이나 핸들러 다름이 하나라도 있으면 종료 1. 세 수는 기준 수치(`entrypoints.*`)에도 들어가 더 찾음이 늘어도 "바뀜"
+- `featureCases`(선택, 지금은 `watch/large/`의 uv와 qdrant 목록만): 기본이 아닌 feature로 색인했을 때 달라지는 정답. 항목마다 `features`(이름 목록), `why`, `replaces`(빠지는 항목의 `id`나 `inline` 값), `entries`(더하는 항목, 형식은 위와 같음). 데이터의 `index.features`에 `features`가 모두 있거나(`--features`에 준 이름 그대로) `index.allFeatures`이면 그 경우를 씀. 기본 feature로 만든 데이터에는 쓰지 않으므로 `entries`는 그대로 기본 feature의 정답. `scale-real.mjs`가 읽고, `watch.mjs`는 읽지 않음(네 대상의 목록에는 없음)
 - 정답 목록은 대상의 고정 커밋에서 씀(`commit`). 커밋을 옮기면 목록도 다시 읽고 고칠 것. `--expected <폴더>`로 다른 목록을 줄 수 있음
 
 ### 7.6 큰 저장소 측정
@@ -356,7 +366,10 @@ node scripts/watch.mjs --reuse --edge-sample  # 엣지 확인용 표본을 <out>
 node scripts/scale-real.mjs --work ~/scale --target qdrant                         # 기본 단계 전부
 node scripts/scale-real.mjs --work ~/scale --target qdrant --steps jobs --jobs 2   # history와 같은 커밋을 --jobs 2로
 node scripts/scale-real.mjs --work ~/scale --target qdrant --steps index           # rust-analyzer 설정마다 색인
+node scripts/scale-real.mjs --work ~/scale --target uv --steps build --features self-update,render   # feature를 켜고
 ```
+
+- `--features`, `--all-features`, `--no-default-features`: build, history, jobs 단계의 `repo-atlas build`에 그대로 넘기고, index 단계에서는 rust-analyzer 설정에 `cargo.features`와 `cargo.noDefaultFeatures`를 더하고 `build --scip`에 같은 옵션을 줌. 결과는 `<work>/out/<대상>-features-<이름들>`에 따로 쓰고, 진입점은 정답 목록의 `featureCases`(7.5)를 넣어 맞춤
 
 - 단계: clone, fetch, build, validate, pack, history(`--commits HEAD~3..HEAD~1`와 `--append`), jobs, index, tui, web, desktop. jobs와 index는 색인을 여러 번 더 하므로 `--steps`로 줄 때만 돎
 - jobs: history 단계와 같은 커밋을 `--jobs N`으로 만들어 `history-jN.json`에 쓰고, `--jobs 1`의 `history.json`과 바이트 단위로 같은지 적음. rust-analyzer가 N개 동시에 뜨므로 메모리도 N배 가까이 듦

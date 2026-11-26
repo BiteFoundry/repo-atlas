@@ -30,6 +30,7 @@ cargo build --release
 - `build --last <N>`, `build --commits <A..B>`: 커밋 히스토리를 넣음. 기준 커밋과 그 뒤 first-parent 커밋마다 임시 worktree에서 다시 색인하므로 커밋 수만큼 오래 걸림. 대상 폴더는 git 저장소여야 함
 - `build --append <파일> [--to <커밋>]`: 히스토리가 있는 데이터에 마지막 커밋 뒤 first-parent 커밋만 색인해 붙임(CI용). 결과는 `--commits`로 한 번에 만든 것과 같음. `--out`이 없으면 그 파일을 고쳐 씀. 거부하는 경우와 새 커밋이 없을 때는 `docs/BUILD-GUIDE.md` 2.7
 - `build --statechart <폴더>`: TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 `trace.json`으로 상태 차트를 넣고, 구현 함수가 없거나 어느 커맨드에서도 닿지 않는 action을 보고함. 데이터만 있으면 `build --data <파일> --statechart <폴더>`. 화면에 `상태 차트` 탭이 생김(같은 두 상태 사이 전이는 서로 다른 쪽으로 휘어 그림). 형식은 `docs/BUILD-GUIDE.md` 4장
+- `build --features <a,b>`, `--all-features`, `--no-default-features`: 이 cargo feature로 색인함(옵션이 없으면 기본 feature). rust-analyzer와 그것이 빌드 스크립트에 돌리는 `cargo check`에 넘기고, 데이터의 `index`와 보고서, 요약에 적음. `atlas.toml`의 `[index]`로도 주고 명령줄이 앞섬. 히스토리와 `--append`도 같은 설정으로 색인하고, `--append`는 기존 데이터와 설정이 다르면 거부함(`docs/BUILD-GUIDE.md` 2.7)
 - `build --jobs <N>`: 히스토리(`--commits`, `--last`, `--append`)에서 커밋 N개를 동시에 색인함(기본 1). 커밋마다 따로 색인하므로 결과는 같고, rust-analyzer가 N개 떠서 메모리도 N배(uv에서 하나에 약 7GB). 히스토리용 임시 worktree는 대상 저장소의 target 폴더를 같이 써서 의존성의 빌드 스크립트와 proc-macro를 커밋마다 다시 빌드하지 않음
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
@@ -106,7 +107,7 @@ node scripts/scale-real.mjs --work ~/scale   # 큰 실제 저장소(uv, Rust 59�
 node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상(qdrant, actix-web와 tonic, Rust 59만 줄). protoc이 있어야 함
 ```
 
-`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3(uv)과 `docs/RESULT-rust-11.md`의 11-3(qdrant)
+`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌. `--features <a,b>`는 모든 `build`에 같은 feature 옵션을 넘기고 결과를 따로 씀(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3(uv)과 `docs/RESULT-rust-11.md`의 11-3(qdrant)
 
 ## 폴더
 

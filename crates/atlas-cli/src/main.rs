@@ -69,11 +69,20 @@ enum Command {
         #[arg(long)]
         statechart: Option<PathBuf>,
         /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
-        #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name"])]
+        #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features"])]
         data: Option<PathBuf>,
         /// 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수. rust-analyzer 하나가 큰 저장소에서 수 GB를 씀
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
         jobs: u16,
+        /// 색인할 cargo feature. 쉼표로 나누고 패키지/feature도 됨: --features self-update,uv-dev/render. rust-analyzer와 그것이 빌드 스크립트에 돌리는 cargo check에 넘기고 데이터의 index에 적음. 셋 중 하나라도 주면 atlas.toml의 [index]는 보지 않음
+        #[arg(long, value_delimiter = ',')]
+        features: Vec<String>,
+        /// 모든 feature를 켜고 색인 (cargo --all-features)
+        #[arg(long, conflicts_with_all = ["features", "no_default_features"])]
+        all_features: bool,
+        /// 기본 feature를 끄고 색인 (cargo --no-default-features)
+        #[arg(long)]
+        no_default_features: bool,
     },
     /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
     Validate {
@@ -309,6 +318,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
             statechart,
             data,
             jobs,
+            features,
+            all_features,
+            no_default_features,
         } => {
             if let Some(data) = data {
                 let sc = statechart.context("--statechart")?;
@@ -329,6 +341,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 append: append.clone(),
                 to: to.clone(),
                 jobs: usize::from(jobs),
+                features: (!features.is_empty() || all_features || no_default_features)
+                    .then(|| build::Features::new(&features, all_features, no_default_features)),
             })?;
             let mut built = match outcome {
                 build::Outcome::Built(b) => b,
@@ -365,11 +379,16 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let text = json_value_pretty(&data) + "\n";
             std::fs::write(&out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
             if let Some(path) = report {
-                let r = match &chart_report {
-                    None => serde_json::to_string_pretty(&built.report),
-                    Some(c) => {
+                let r = match (&chart_report, &built.atlas.index) {
+                    (None, None) => serde_json::to_string_pretty(&built.report),
+                    (chart, index) => {
                         let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
-                        v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
+                        if let Some(i) = index {
+                            v["index"] = serde_json::to_value(i).context("보고서 직렬화")?;
+                        }
+                        if let Some(c) = chart {
+                            v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
+                        }
                         serde_json::to_string_pretty(&v)
                     }
                 }

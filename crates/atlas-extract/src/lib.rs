@@ -700,6 +700,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     let atlas = Atlas {
         schema: atlas_model::SCHEMA.into(),
         repo,
+        index: None,
         crates,
         base: Base {
             commit: input.commit.clone(),
