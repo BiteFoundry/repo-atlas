@@ -61,7 +61,7 @@ cargo build --release --manifest-path desktop/Cargo.toml
 
 뷰어는 `crates/atlas-engine`을 WebAssembly로 컴파일해 쓴다(`crates/atlas-wasm`). 데이터는 엔진이 들고, `viewer/src/engine.ts`는 화면이 묻는 함수, 엣지, 커맨드를 하나씩 받아 화면이 쓰는 객체로 바꾼다. 줄 단위 코드 비교(`lineDiff`)만 TypeScript에 남아 있다.
 
-화면 코드는 `viewer/src/app/`(TypeScript strict, Solid). 상태는 `store.ts`의 signal이고, 패널(커맨드 목록, 커맨드 머리글, 함수 상세, 영향 범위, 히스토리, 검색 결과)은 Solid 컴포넌트(`panels.tsx`)로 그린다. 호출 트리(`tree.ts`)와 그래프 지도(`graph.ts`)는 길거나 SVG라서 직접 그리고, `actions.ts`가 다시 그린다. 묶기는 `viewer/build.mjs`(esbuild, esbuild-plugin-solid)
+화면 코드는 `viewer/src/app/`(TypeScript strict, Solid). 상태는 `store.ts`의 signal이고, 패널(커맨드 목록, 커맨드 머리글, 함수 상세, 영향 범위, 히스토리, 검색 결과)은 Solid 컴포넌트(`panels.tsx`)로 그린다. 호출 트리(`tree.ts`)와 그래프 지도(`graph.ts`)는 길거나 SVG라서 직접 그리고, `actions.ts`가 다시 그린다. 노드 250개나 엣지 800개를 넘는 지도는 `mapcanvas.ts`가 canvas에 그리고, SVG에는 누르기와 키보드, 설명 풍선을 위한 노드만 남긴다. 묶기는 `viewer/build.mjs`(esbuild, esbuild-plugin-solid)
 
 ```
 ./scripts/build-viewer.sh    # viewer/dist/engine.js, app.js, atlas.wasm

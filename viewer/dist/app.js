@@ -1342,6 +1342,456 @@
     });
   }
 
+  // src/app/mapcanvas.ts
+  var TEXT = 0;
+  var VERB = 1;
+  var DIST = 2;
+  var SVGNS = "http://www.w3.org/2000/svg";
+  var none = (v) => !v || v === "none" || v === "transparent" || v === "rgba(0, 0, 0, 0)";
+  function inkOf(el) {
+    const s = getComputedStyle(el), dash = s.strokeDasharray;
+    return {
+      fill: s.fill,
+      stroke: s.stroke,
+      sw: parseFloat(s.strokeWidth) || 0,
+      dash: !dash || dash === "none" ? [] : dash.split(/[ ,]+/).map(parseFloat).filter((v) => v >= 0),
+      fo: +s.fillOpacity,
+      so: +s.strokeOpacity,
+      op: +s.opacity,
+      font: s.fontStyle + " " + s.fontWeight + " " + s.fontSize + " " + s.fontFamily,
+      size: parseFloat(s.fontSize) || 12,
+      strike: (s.textDecorationLine || s.textDecoration || "").indexOf("line-through") >= 0,
+      ls: s.letterSpacing,
+      show: s.display !== "none"
+    };
+  }
+  var ctx2d = (cv) => cv.getContext("2d", { willReadFrequently: true });
+  function joined(list, look, path) {
+    const out = /* @__PURE__ */ new Map();
+    for (const i of list) {
+      const k = look(i);
+      let p = out.get(k);
+      if (!p) out.set(k, p = new Path2D());
+      p.addPath(path(i));
+    }
+    return out;
+  }
+  function rrect(c, x, y, w, h, r) {
+    if (c.roundRect) {
+      c.roundRect(x, y, w, h, r);
+      return;
+    }
+    r = Math.min(r, w / 2, h / 2);
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+  var MapCanvas = class {
+    constructor(cv, host) {
+      this.cv = cv;
+      this.c = ctx2d(cv);
+      this.le = document.createElement("canvas");
+      this.ln = document.createElement("canvas");
+      const p = this.probe = document.createElementNS(SVGNS, "svg");
+      p.id = "gprobe";
+      p.setAttribute("aria-hidden", "true");
+      p.innerHTML = '<g class="gn"><rect class="box"/><text>x</text><text class="vb">x</text><text class="dn">x</text><g class="dm"><rect/><text>x</text></g></g><path class="ah"/><path class="ge"/><g class="gcl"><rect class="area"/><text>x</text></g><g class="gn"><g class="badge"><rect/><text>x</text></g></g>';
+      host.appendChild(p);
+      const gs = p.querySelectorAll(":scope > g");
+      this.pn = gs[0];
+      this.pc = gs[1];
+      this.pb = gs[2];
+      this.pe = p.querySelector(".ge");
+      this.ph = p.querySelector(".ah");
+    }
+    cv;
+    c;
+    probe;
+    pn;
+    pe;
+    ph;
+    pc;
+    pb;
+    inks = /* @__PURE__ */ new Map();
+    /** marks and badges of faded nodes, drawn whole and then faded (as the SVG fades a node), at the scale `spriteAt` */
+    sprites = /* @__PURE__ */ new Map();
+    spriteAt = 0;
+    map = null;
+    w = 0;
+    h = 0;
+    dpr = 1;
+    /** the two layers and what they were drawn for */
+    le;
+    ln;
+    lkey = "";
+    /** Colours follow the theme: forget them when it changes. */
+    restyle() {
+      this.inks.clear();
+      this.sprites.clear();
+      this.lkey = "";
+    }
+    setMap(m) {
+      this.map = m;
+      this.lkey = "";
+    }
+    resize(w, h) {
+      const dpr = window.devicePixelRatio || 1;
+      if (w === this.w && h === this.h && dpr === this.dpr) return false;
+      this.w = w;
+      this.h = h;
+      this.dpr = dpr;
+      this.lkey = "";
+      const W = Math.max(1, Math.round(w * dpr)), H = Math.max(1, Math.round(h * dpr));
+      for (const cv of [this.cv, this.le, this.ln]) {
+        cv.width = W;
+        cv.height = H;
+      }
+      this.cv.style.width = w + "px";
+      this.cv.style.height = h + "px";
+      return true;
+    }
+    ink(key, read) {
+      let v = this.inks.get(key);
+      if (v === void 0) {
+        v = read();
+        this.inks.set(key, v);
+      }
+      return v;
+    }
+    nodeInk(cls, dm) {
+      return this.ink("n" + cls + "|" + dm, () => {
+        const g = this.pn;
+        g.setAttribute("class", cls);
+        const t = g.children, dmg = t[4];
+        dmg.setAttribute("class", "dm" + (dm ? " d-" + dm : ""));
+        return { g: inkOf(g), box: inkOf(t[0]), text: inkOf(t[1]), vb: inkOf(t[2]), dn: inkOf(t[3]), dm: inkOf(dmg.children[0]), dmText: inkOf(dmg.children[1]) };
+      });
+    }
+    badgeInk(cls, ind) {
+      return this.ink("b" + cls + "|" + ind, () => {
+        this.pb.setAttribute("class", cls);
+        const b = this.pb.children[0];
+        b.setAttribute("class", "badge" + (ind ? " ind" : ""));
+        return { rect: inkOf(b.children[0]), text: inkOf(b.children[1]) };
+      });
+    }
+    edgeInk(cls) {
+      return this.ink("e" + cls, () => {
+        this.pe.setAttribute("class", cls);
+        return inkOf(this.pe);
+      });
+    }
+    headInk(cls) {
+      return this.ink("h" + cls, () => {
+        this.ph.setAttribute("class", cls);
+        return inkOf(this.ph);
+      });
+    }
+    clusterInk(cls) {
+      return this.ink("c" + cls, () => {
+        this.pc.setAttribute("class", cls);
+        return { area: inkOf(this.pc.children[0]), text: inkOf(this.pc.children[1]) };
+      });
+    }
+    color(v) {
+      return v ? this.ink("v" + v, () => getComputedStyle(this.probe).getPropertyValue(v).trim()) : "";
+    }
+    /** Draws the map at the view `vp` (the SVG's translate and scale). */
+    draw(vp2, L, sig) {
+      const m = this.map;
+      if (!m || !this.w || !this.h) return;
+      const key = [vp2.x, vp2.y, vp2.k, this.w, this.h, this.dpr, L.dim, sig].join(" ");
+      if (key !== this.lkey) {
+        this.layers(m, vp2, L);
+        this.lkey = key;
+      }
+      const c = this.c, d = this.dpr;
+      if (this.spriteAt !== d * vp2.k) {
+        this.sprites.clear();
+        this.spriteAt = d * vp2.k;
+      }
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      c.globalAlpha = 1;
+      c.clearRect(0, 0, this.cv.width, this.cv.height);
+      c.drawImage(this.le, 0, 0);
+      c.setTransform(d * vp2.k, 0, 0, d * vp2.k, d * vp2.x, d * vp2.y);
+      const offE = [], offN = [];
+      for (let i = 0; i < m.edges.length; i++) if (L.edgeOff(i)) offE.push(i);
+      for (let i = 0; i < m.nodes.length; i++) if (L.nodeOff(i)) offN.push(i);
+      const rank = (i) => {
+        const k = L.edge(i, false);
+        return k.indexOf(" up") >= 0 ? 2 : k.indexOf(" down") >= 0 ? 1 : 0;
+      };
+      offE.sort((a, b) => rank(a) - rank(b) || a - b);
+      this.edges(m, offE, (i) => L.edge(i, false));
+      this.heads(offE, (i) => L.head(i, false));
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      c.globalAlpha = 1;
+      c.drawImage(this.ln, 0, 0);
+      c.setTransform(d * vp2.k, 0, 0, d * vp2.k, d * vp2.x, d * vp2.y);
+      this.nodes(m, offN, (i) => L.node(i, false));
+      this.badges(m, L);
+      c.globalAlpha = 1;
+    }
+    layers(m, vp2, L) {
+      const keep = this.c, d = this.dpr, all = (n) => Array.from({ length: n }, (_, i) => i);
+      if (this.spriteAt !== d * vp2.k) {
+        this.sprites.clear();
+        this.spriteAt = d * vp2.k;
+      }
+      for (const [cv, f] of [
+        [this.le, () => {
+          this.clusters(m);
+          this.edges(m, all(m.edges.length), (i) => L.edge(i, true));
+          this.heads(all(m.edges.length), (i) => L.head(i, true));
+        }],
+        [this.ln, () => this.nodes(m, all(m.nodes.length), (i) => L.node(i, true))]
+      ]) {
+        const c = ctx2d(cv);
+        c.setTransform(1, 0, 0, 1, 0, 0);
+        c.globalAlpha = 1;
+        c.clearRect(0, 0, cv.width, cv.height);
+        c.setTransform(d * vp2.k, 0, 0, d * vp2.k, d * vp2.x, d * vp2.y);
+        this.c = c;
+        f();
+      }
+      this.c = keep;
+    }
+    clusters(m) {
+      const c = this.c;
+      for (const cl of m.clusters) {
+        const k = this.clusterInk(cl.cls), a = k.area;
+        for (const [x, y, w, h] of cl.rects) {
+          c.beginPath();
+          rrect(c, x, y, w, h, h > 20 ? 10 : 0);
+          if (!none(a.fill)) {
+            c.globalAlpha = a.fo * a.op;
+            c.fillStyle = a.fill;
+            c.fill();
+          }
+          if (!none(a.stroke) && a.sw) {
+            c.globalAlpha = a.so * a.op;
+            c.strokeStyle = a.stroke;
+            c.lineWidth = a.sw;
+            c.setLineDash(a.dash);
+            c.stroke();
+          }
+        }
+        const t = k.text, bar = this.color(cl.bar);
+        for (const [x, y] of cl.titles) {
+          if (bar) {
+            c.globalAlpha = 1;
+            c.fillStyle = bar;
+            c.beginPath();
+            rrect(c, x + 12, y + 12, 8, 8, 2);
+            c.fill();
+          }
+          c.globalAlpha = t.fo * t.op;
+          c.fillStyle = t.fill;
+          c.font = t.font;
+          this.spacing(t.ls);
+          c.fillText(cl.title, x + (cl.bar ? 26 : 12), y + 20);
+        }
+        this.spacing("0px");
+      }
+    }
+    spacing(ls) {
+      const c = this.c;
+      if ("letterSpacing" in c) c.letterSpacing = !ls || ls === "normal" ? "0px" : ls;
+    }
+    edges(m, list, cls) {
+      const c = this.c;
+      for (const [k, p] of joined(list, cls, (i) => m.edges[i])) {
+        const e = this.edgeInk(k);
+        if (none(e.stroke) || !e.sw) continue;
+        c.strokeStyle = e.stroke;
+        c.lineWidth = e.sw;
+        c.setLineDash(e.dash);
+        c.globalAlpha = e.so * e.op;
+        c.stroke(p);
+      }
+      c.setLineDash([]);
+    }
+    heads(list, head) {
+      const c = this.c, hs = list.map(head);
+      for (const [k, p] of joined(hs.map((_, j) => j), (j) => hs[j][1], (j) => hs[j][0])) {
+        const e = this.headInk(k);
+        if (none(e.fill)) continue;
+        c.fillStyle = e.fill;
+        c.globalAlpha = e.fo * e.op;
+        c.fill(p);
+      }
+    }
+    /** Nodes do not overlap, so each part is drawn for all nodes of a look at once. */
+    nodes(m, list, cls) {
+      const c = this.c, inks = list.map((i) => this.nodeInk(cls(i), m.nodes[i].dm));
+      const looks = /* @__PURE__ */ new Map();
+      list.forEach((i, j) => {
+        const k = inks[j], g = looks.get(k);
+        if (g) g.push(i);
+        else looks.set(k, [i]);
+      });
+      for (const [k, ids] of looks) {
+        const b = k.box, op = k.g.op;
+        c.beginPath();
+        for (const i of ids) {
+          const n = m.nodes[i];
+          rrect(c, n.x, n.y, n.w, n.h, n.rx);
+        }
+        if (!none(b.fill)) {
+          c.globalAlpha = op * b.fo;
+          c.fillStyle = b.fill;
+          c.fill();
+        }
+        if (!none(b.stroke) && b.sw) {
+          c.globalAlpha = op * b.so;
+          c.strokeStyle = b.stroke;
+          c.lineWidth = b.sw;
+          c.setLineDash(b.dash);
+          c.stroke();
+          c.setLineDash([]);
+        }
+        const bars = /* @__PURE__ */ new Map();
+        for (const i of ids) {
+          const bar = m.nodes[i].bar;
+          if (bar) {
+            const g = bars.get(bar);
+            if (g) g.push(i);
+            else bars.set(bar, [i]);
+          }
+        }
+        c.globalAlpha = op;
+        for (const [bar, bi] of bars) {
+          c.fillStyle = this.color(bar);
+          c.beginPath();
+          for (const i of bi) {
+            const n = m.nodes[i];
+            rrect(c, n.x + 5, n.y + 7, 3, n.h - 14, 1.5);
+          }
+          c.fill();
+        }
+      }
+      const groups = /* @__PURE__ */ new Map();
+      list.forEach((i, j) => {
+        const n = m.nodes[i], k = inks[j];
+        for (const [s, x, y, kind] of n.texts) {
+          const t = kind === VERB ? k.vb : kind === DIST ? k.dn : k.text, op = k.g.op * t.fo * t.op, key = t.font + "|" + t.fill + "|" + op;
+          const g = groups.get(key), row = [t, op, n, s, x, y];
+          if (g) g.push(row);
+          else groups.set(key, [row]);
+        }
+      });
+      for (const rows of groups.values()) {
+        const [t, op] = rows[0];
+        c.globalAlpha = op;
+        c.fillStyle = t.fill;
+        c.font = t.font;
+        for (const [, , n, s, x, y] of rows) {
+          c.fillText(s, n.x + x, n.y + y);
+          if (t.strike) {
+            const w = c.measureText(s).width;
+            c.fillRect(n.x + x, n.y + y - t.size * 0.3, w, Math.max(1, t.size / 14));
+          }
+        }
+      }
+      c.textAlign = "center";
+      for (const [k, ids] of looks) {
+        const marked2 = ids.filter((i) => m.nodes[i].dm);
+        if (!marked2.length) continue;
+        const op = k.g.op;
+        if (op < 1) {
+          c.globalAlpha = op;
+          for (const i of marked2) {
+            const n = m.nodes[i];
+            c.drawImage(this.sprite("m" + n.dm + n.dmLabel + k.dm.fill, 30, 15, (s) => this.mark(s, k, n.dmLabel)), n.x + n.w - 22, n.y - 8, 30, 15);
+          }
+          continue;
+        }
+        c.globalAlpha = op * k.dm.fo;
+        c.fillStyle = k.dm.fill;
+        c.beginPath();
+        for (const i of marked2) {
+          const n = m.nodes[i];
+          rrect(c, n.x + n.w - 22, n.y - 8, 30, 15, 4);
+        }
+        c.fill();
+        c.globalAlpha = op * k.dmText.fo;
+        c.fillStyle = k.dmText.fill;
+        c.font = k.dmText.font;
+        for (const i of marked2) {
+          const n = m.nodes[i];
+          c.fillText(n.dmLabel, n.x + n.w - 7, n.y + 3);
+        }
+      }
+      c.textAlign = "start";
+    }
+    /** A small picture of w x h map units, drawn at the scale of the map on screen. */
+    sprite(key, w, h, draw) {
+      let cv = this.sprites.get(key);
+      if (!cv) {
+        const s = this.spriteAt || 1;
+        cv = document.createElement("canvas");
+        cv.width = Math.max(1, Math.ceil(w * s));
+        cv.height = Math.max(1, Math.ceil(h * s));
+        const c = ctx2d(cv);
+        c.scale(cv.width / w, cv.height / h);
+        draw(c);
+        this.sprites.set(key, cv);
+      }
+      return cv;
+    }
+    mark(c, k, label) {
+      c.globalAlpha = k.dm.fo;
+      c.fillStyle = k.dm.fill;
+      c.beginPath();
+      rrect(c, 0, 0, 30, 15, 4);
+      c.fill();
+      c.globalAlpha = k.dmText.fo;
+      c.fillStyle = k.dmText.fill;
+      c.font = k.dmText.font;
+      c.textAlign = "center";
+      c.fillText(label, 15, 11);
+    }
+    badges(m, L) {
+      const c = this.c;
+      c.textAlign = "center";
+      m.nodes.forEach((n, i) => {
+        const b = L.badge(i);
+        if (!b) return;
+        const cls = L.node(i, false), op = this.nodeInk(cls, n.dm).g.op, k = this.badgeInk(cls, b.ind);
+        if (op < 1) {
+          c.globalAlpha = op;
+          c.drawImage(this.sprite("b" + b.label + b.w + k.rect.fill + k.text.fill, b.w, 20, (s) => {
+            s.globalAlpha = k.rect.fo;
+            s.fillStyle = k.rect.fill;
+            s.beginPath();
+            rrect(s, 0, 0, b.w, 20, 10);
+            s.fill();
+            s.globalAlpha = k.text.fo;
+            s.fillStyle = k.text.fill;
+            s.font = k.text.font;
+            s.textAlign = "center";
+            s.fillText(b.label, b.w / 2, 14);
+          }), n.x + b.x, n.y - 12, b.w, 20);
+          return;
+        }
+        c.globalAlpha = op * k.rect.fo;
+        c.fillStyle = k.rect.fill;
+        c.beginPath();
+        rrect(c, n.x + b.x, n.y - 12, b.w, 20, 10);
+        c.fill();
+        c.globalAlpha = op * k.text.fo;
+        c.fillStyle = k.text.fill;
+        c.font = k.text.font;
+        c.fillText(b.label, n.x + b.x + b.w / 2, n.y + 2);
+      });
+      c.textAlign = "start";
+    }
+  };
+
   // src/app/graph.ts
   var vp = { x: 0, y: 0, k: 1 };
   var GL = null;
@@ -1352,6 +1802,7 @@
     for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k];
     for (const k of Object.keys(LIMITS)) delete LIMITS[k];
     GL = null;
+    TW.clear();
   }
   function expandMap() {
     const key = gScope() === "all" ? "all" : cur();
@@ -1361,15 +1812,21 @@
   }
   var clearCachedLayouts = () => {
     for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k];
+    TW.clear();
   };
   var $ = (s) => document.querySelector(s);
   var MONO = '500 12px "JetBrains Mono", ui-monospace, monospace';
   var MONO_S = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
   var mctx = document.createElement("canvas").getContext("2d");
+  var TW = /* @__PURE__ */ new Map();
   function tw(s, font) {
+    const f = font || MONO, key = f + "\n" + s, got = TW.get(key);
+    if (got !== void 0) return got;
     if (!mctx) return s.length * 7.3;
-    mctx.font = font || MONO;
-    return mctx.measureText(s).width || s.length * 7.3;
+    if (mctx.font !== f) mctx.font = f;
+    const w = mctx.measureText(s).width || s.length * 7.3;
+    TW.set(key, w);
+    return w;
   }
   function buildLayout(key) {
     const cached = LAYOUTS[key];
@@ -1446,6 +1903,8 @@
     return '<g class="dm d-' + d + '" transform="translate(' + fx(w - pw + 8) + ',-8)"><rect width="' + pw + '" height="15" rx="4"/><text x="' + pw / 2 + '" y="11" text-anchor="middle">' + dlabel(d) + "</text></g>";
   }
   var FADE_LIMIT = 150;
+  var CANVAS_NODES = 250;
+  var CANVAS_EDGES = 800;
   var E_NONE = 0;
   var E_UP = 1;
   var E_DOWN = 2;
@@ -1469,6 +1928,10 @@
     return l ? { x, y, ux: dx / l, uy: dy / l, k, dd, cls, sz: {} } : { x, y, ux: 1, uy: 0, k, dd, cls, sz: {} };
   }
   var arrow = (h, sw) => h.sz[sw] || (h.sz[sw] = headD(h, sw));
+  var arrowPath = (h, sw) => {
+    const pp = h.pp || (h.pp = {});
+    return pp[sw] || (pp[sw] = new Path2D(arrow(h, sw)));
+  };
   function arrowLayers(hd) {
     const half = 3.15 * 2.4, cell = 2 * Math.hypot(half, 2.8 * 2.4), grid = /* @__PURE__ */ new Map(), out = [];
     const cx = hd.map((h) => h.x - h.ux * half), cy = hd.map((h) => h.y - h.uy * half);
@@ -1494,23 +1957,114 @@
   var N_DIM = 8;
   var N_CUR = 16;
   var NFLAGS = [[N_SEL, "sel"], [N_UP, "up"], [N_DOWN, "down"], [N_DIM, "dim"], [N_CUR, "cur"]];
+  function cvNode(n, x, y, ty, CRI, sp) {
+    const S = snap(), base = { x, y, w: +fx(n.w), h: n.h, rx: 7, bar: null, texts: [], dm: null, dmLabel: "" };
+    const mark = (d) => {
+      if (diff() && d) {
+        base.dm = d;
+        base.dmLabel = dlabel(d);
+      }
+    };
+    if (n.kind === "cmd" && n.c) {
+      const c = n.c;
+      base.rx = 17;
+      base.texts.push([c.verb, 14, ty, VERB], [c.label, +fx(24 + tw(c.verb, MONO_S)), ty, TEXT]);
+      mark(c.d);
+    } else if (n.kind !== "fn") {
+      if (n.kind === "crate") base.bar = "--cr" + CRI[n.ref];
+      base.texts.push([n.label, 16, ty, TEXT]);
+    } else {
+      const f = S.F[n.id], st = sp && sp.get(n.id);
+      base.bar = "--cr" + CRI[f.cr];
+      if (sp) base.texts.push([st ? String(st.d) : "–", 16, ty, DIST]);
+      base.texts.push([f.name, sp ? 36 : 16, ty, TEXT]);
+      mark(f.d);
+    }
+    return base;
+  }
+  var PAINTER = null;
+  var painter = () => PAINTER || (PAINTER = new MapCanvas($("#gcv"), $(".gwrap")));
+  function sizeCanvas() {
+    const w = $(".gwrap");
+    return painter().resize(w.clientWidth, w.clientHeight);
+  }
+  var FLAG_CLASSES = /* @__PURE__ */ new Set(["sel", "up", "down", "dim"]);
+  var baseClass = (g) => (g.getAttribute("class") || "").split(" ").filter((t) => !FLAG_CLASSES.has(t)).join(" ");
+  function nodeClass(base, fl) {
+    let s = base;
+    for (const [bit, c] of NFLAGS) if (bit !== N_CUR && fl & bit) s += " " + c;
+    return s;
+  }
+  var MO = null;
+  function syncBase(recs) {
+    const R = DR;
+    if (!R || !R.cv) return false;
+    let changed = false;
+    for (const r of recs) {
+      const g = r.target;
+      if (!g.classList.contains("gn")) continue;
+      const i = R.nodes.indexOf(g);
+      if (i < 0) continue;
+      const b = baseClass(g);
+      if (b !== R.base[i]) {
+        R.base[i] = b;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+  function paint() {
+    paintAsked = false;
+    const R = DR;
+    if (!R || !R.cv || view() !== "graph") return;
+    if (MO) syncBase(MO.takeRecords());
+    const dim = R.on, eBase = dim ? E_DIM : E_NONE, nOff = dim ? N_DIM : 0;
+    const looks = {
+      dim,
+      node: (i, b) => nodeClass(R.base[i], b ? nOff : R.ns[i]),
+      edge: (i, b) => R.hd[i].cls + E_CLASS[b ? eBase : R.es[i]],
+      head: (i, b) => {
+        const h = R.hd[i], st = b ? eBase : R.es[i];
+        return [arrowPath(h, strokeW(h, st)), "ah mk-" + headColor(h, st) + (st === E_DIM ? " dim" : "")];
+      },
+      nodeOff: (i) => (R.ns[i] & (N_SEL | N_UP | N_DOWN | N_DIM)) !== nOff,
+      edgeOff: (i) => R.es[i] !== eBase,
+      badge: (i) => R.bl[i]
+    };
+    painter().draw({ x: +fx(vp.x), y: +fx(vp.y), k: +vp.k.toFixed(4) }, looks, R.base.join("|"));
+  }
+  var paintAsked = false;
+  function askPaint() {
+    if (!DR || !DR.cv || paintAsked) return;
+    paintAsked = true;
+    requestAnimationFrame(() => {
+      if (paintAsked) paint();
+    });
+  }
   function renderGraph(keepVP) {
     const svg = $("#gsvg");
     const S = snap(), F = S.F, CRI = ctx().CRI;
     const L = GL = buildLayout(gScope() === "all" ? "all" : cur()), sp = gScope() === "cmd" ? shortest(cur()) : null;
-    let s = '<g id="vp">';
-    for (const c of L.clusters) {
+    const hd = [], many = Object.keys(L.pos).length > FADE_LIMIT, onCv = Object.keys(L.pos).length > CANVAS_NODES || L.edges.length > CANVAS_EDGES;
+    const cvm = onCv ? { nodes: [], edges: [], clusters: [] } : null;
+    let s = (onCv ? '<title id="getip"></title>' : "") + '<g id="vp">';
+    if (cvm) for (const c of L.clusters) cvm.clusters.push({ cls: "gcl" + (c.id === "cl:cmd" ? " gcl-cmd" : ""), rects: c.rects, titles: c.titles, title: c.title, bar: c.cr ? "--cr" + CRI[c.cr] : null });
+    else for (const c of L.clusters) {
       s += '<g class="gcl' + (c.id === "cl:cmd" ? " gcl-cmd" : "") + '">' + c.rects.map(([rx, ry, rw, rh]) => '<rect class="area" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '" rx="' + (rh > 20 ? 10 : 0) + '"/>').join("") + c.titles.map(([x, y]) => (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 12) + '" width="8" height="8" rx="2" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : "") + '<text x="' + fx(x + (c.cr ? 26 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + "</text>").join("") + "</g>";
     }
-    const hd = [], many = Object.keys(L.pos).length > FADE_LIMIT;
     for (const e of L.edges) {
       const h = headOf(e.pts, e.k, e.dd);
       hd.push(h);
+      if (cvm) {
+        cvm.edges.push(new Path2D(pathD(e.pts)));
+        continue;
+      }
       s += '<path class="' + h.cls + '" d="' + pathD(e.pts) + '"/>' + (many ? "" : '<path class="ah mk-' + headColor(h, E_NONE) + '" d="' + arrow(h, strokeW(h, E_NONE)) + '"/>');
     }
-    if (many) s += '<g class="ahs"></g>';
+    if (many && !cvm) s += '<g class="ahs"></g>';
     for (const n of L.nodes) {
       const x = n.x - n.w / 2, y = n.y - n.h / 2, ty = n.h / 2 + 4;
+      if (cvm) cvm.nodes.push(cvNode(n, x, y, ty, CRI, sp));
       if (n.kind === "cmd" && n.c) {
         const c = n.c;
         s += '<g class="gn cmdn' + (c.d ? " d-" + c.d : "") + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + "," + fx(y) + ')"><title>' + esc(c.verb + " " + c.label + " · " + c.desc) + '</title><rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="17"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text><g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + "</g>";
@@ -1524,6 +2078,11 @@
     }
     svg.innerHTML = s + "</g>";
     svg.classList.toggle("many", many);
+    svg.classList.toggle("cv", !!cvm);
+    const pc = painter();
+    pc.setMap(cvm);
+    $("#gcv").hidden = !cvm;
+    TIP = null;
     renderMini();
     const nodes = [...svg.querySelectorAll(".gn")], badges = [];
     nodes.forEach((g, i) => {
@@ -1541,10 +2100,18 @@
       ms: nodes.map(() => "mini-n"),
       heads: [...svg.querySelectorAll(".ge + .ah")],
       ahs: svg.querySelector(".ahs"),
-      lay: many ? arrowLayers(hd) : [],
+      lay: many && !cvm ? arrowLayers(hd) : [],
       looks: "",
-      ad: []
+      ad: [],
+      cv: cvm,
+      bl: nodes.map(() => null),
+      on: false,
+      base: []
     };
+    if (cvm) {
+      sizeCanvas();
+      DR.base = nodes.map(baseClass);
+    }
     if (keepVP) setVP();
     else initialView();
     applyHighlight();
@@ -1555,8 +2122,70 @@
     const i = DR.edges.indexOf(p), e = GL.edges[i];
     if (!e) return;
     const t = document.createElementNS("http://www.w3.org/2000/svg", "title");
-    t.textContent = nodeName(e.v) + " → " + nodeName(e.w) + (e.cond ? " " + e.cond : "") + (e.n > 1 ? " · 호출 " + e.n.toLocaleString() + "개" : "");
+    t.textContent = edgeText(e);
     p.appendChild(t);
+  }
+  var edgeText = (e) => nodeName(e.v) + " → " + nodeName(e.w) + (e.cond ? " " + e.cond : "") + (e.n > 1 ? " · 호출 " + e.n.toLocaleString() + "개" : "");
+  var TIP = null;
+  var CELL = 48;
+  function tipGrid(L) {
+    const seg = [], grid = /* @__PURE__ */ new Map();
+    const add = (x0, y0, x1, y1, ei) => {
+      const si = seg.length;
+      seg.push(x0, y0, x1, y1, ei);
+      for (let gx = Math.floor(Math.min(x0, x1) / CELL); gx <= Math.floor(Math.max(x0, x1) / CELL); gx++)
+        for (let gy = Math.floor(Math.min(y0, y1) / CELL); gy <= Math.floor(Math.max(y0, y1) / CELL); gy++) {
+          const k = gx + "," + gy, c = grid.get(k);
+          if (c) c.push(si);
+          else grid.set(k, [si]);
+        }
+    };
+    L.edges.forEach((e, ei) => {
+      const p = e.pts;
+      let x = p[0].x, y = p[0].y;
+      if (p.length === 2) {
+        add(x, y, p[1].x, p[1].y, ei);
+        return;
+      }
+      for (let i = 1; i < p.length - 1; i++) {
+        const last = i === p.length - 2, cx = p[i].x, cy = p[i].y, ex = last ? p[i + 1].x : (p[i].x + p[i + 1].x) / 2, ey = last ? p[i + 1].y : (p[i].y + p[i + 1].y) / 2, sx = x, sy = y;
+        for (let j = 1; j <= 6; j++) {
+          const t = j / 6, u = 1 - t, nx = u * u * sx + 2 * u * t * cx + t * t * ex, ny = u * u * sy + 2 * u * t * cy + t * t * ey;
+          add(x, y, nx, ny, ei);
+          x = nx;
+          y = ny;
+        }
+      }
+    });
+    return { seg, grid };
+  }
+  function edgeAt(px, py, tol) {
+    if (!GL) return -1;
+    const T = TIP || (TIP = tipGrid(GL)), seen = /* @__PURE__ */ new Set();
+    let best = -1, bd = tol * tol;
+    for (let gx = Math.floor((px - tol) / CELL); gx <= Math.floor((px + tol) / CELL); gx++)
+      for (let gy = Math.floor((py - tol) / CELL); gy <= Math.floor((py + tol) / CELL); gy++)
+        for (const si of T.grid.get(gx + "," + gy) || []) {
+          if (seen.has(si)) continue;
+          seen.add(si);
+          const [x0, y0, x1, y1] = T.seg.slice(si, si + 4), dx = x1 - x0, dy = y1 - y0, l = dx * dx + dy * dy;
+          const t = l ? Math.max(0, Math.min(1, ((px - x0) * dx + (py - y0) * dy) / l)) : 0, ex = x0 + t * dx - px, ey = y0 + t * dy - py, d = ex * ex + ey * ey;
+          if (d <= bd) {
+            bd = d;
+            best = T.seg[si + 4];
+          }
+        }
+    return best;
+  }
+  function edgeTip(svg, e) {
+    const t = document.getElementById("getip");
+    if (!t || !GL || !DR || !DR.cv) return;
+    let s = "";
+    if (e && !e.target.closest(".gn")) {
+      const r = svg.getBoundingClientRect(), i = edgeAt((e.clientX - r.left - vp.x) / vp.k, (e.clientY - r.top - vp.y) / vp.k, 4 / vp.k);
+      if (i >= 0) s = edgeText(GL.edges[i]);
+    }
+    if (t.textContent !== s) t.textContent = s;
   }
   var ADJ = /* @__PURE__ */ new WeakMap();
   function adjacency(L) {
@@ -1597,13 +2226,14 @@
       const fl = (id === S ? N_SEL : 0) | (isUp ? N_UP : 0) | (isDown ? N_DOWN : 0) | (on && id !== S && !isUp && !isDown ? N_DIM : 0) | (id === cmdCur ? N_CUR : 0);
       const was = R.ns[i];
       if (fl === was) return;
-      const g = R.nodes[i];
-      for (const [bit, c] of NFLAGS) if ((fl ^ was) & bit) g.classList.toggle(c, !!(fl & bit));
+      const g = R.nodes[i], dom = R.cv ? N_SEL | N_CUR : -1;
+      for (const [bit, c] of NFLAGS) if ((fl ^ was) & bit & dom) g.classList.toggle(c, !!(fl & bit));
       R.ns[i] = fl;
     });
     for (const [i, b] of R.badges) {
       const g = R.nodes[i], k = kin.get(L.nodes[i].id.slice(4));
       if (!k) {
+        R.bl[i] = null;
         if (b.style.display !== "none") b.style.display = "none";
         continue;
       }
@@ -1611,9 +2241,14 @@
       b.classList.toggle("ind", !!k.ind);
       if (b.style.display) b.style.display = "";
       const t = b.querySelector("text");
-      if (t.textContent === label) continue;
+      if (t.textContent === label) {
+        const was = R.bl[i];
+        if (was) was.ind = !!k.ind;
+        continue;
+      }
       const w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
       const bx = +g.querySelector(".box").getAttribute("width") - w + 8, r = b.querySelector("rect");
+      R.bl[i] = { label, ind: !!k.ind, x: +fx(bx), w: +fx(w) };
       set(r, "x", fx(bx));
       set(r, "y", "-12");
       set(r, "width", fx(w));
@@ -1628,12 +2263,14 @@
       const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
       const st = isUp ? E_UP : isDown ? E_DOWN : on ? E_DIM : E_NONE, was = R.es[i];
       if (st === was) return;
+      R.es[i] = st;
+      changed = true;
+      if (R.cv) return;
       const h = R.hd[i], sw = strokeW(h, st);
       R.edges[i].setAttribute("class", h.cls + E_CLASS[st]);
       if (!R.ahs && sw !== strokeW(h, was)) R.heads[i].setAttribute("d", arrow(h, sw));
-      R.es[i] = st;
-      changed = true;
     });
+    R.on = on;
     if (R.ahs && (changed || !R.looks)) drawHeads(R);
     L.nodes.forEach((n, i) => {
       const id = n.id, c = "mini-n" + (id === S ? " sel" : on && up.has(id) ? " up" : on && down.has(id) ? " down" : "");
@@ -1643,6 +2280,7 @@
       }
     });
     for (const h of mapHooks) h();
+    if (R.cv) paint();
   }
   function drawHeads(R) {
     const parts = /* @__PURE__ */ new Map(), cls = /* @__PURE__ */ new Map();
@@ -1729,6 +2367,7 @@
     const g = document.getElementById("vp");
     if (g) g.setAttribute("transform", "translate(" + fx(vp.x) + "," + fx(vp.y) + ") scale(" + vp.k.toFixed(4) + ")");
     updateMiniVP();
+    askPaint();
   }
   function fit() {
     if (!GL) return;
@@ -1787,7 +2426,20 @@
       const { width, height } = en.contentRect, px = (v) => width && height ? v + "px" : "";
       if (svg.style.width !== px(width)) svg.style.width = px(width);
       if (svg.style.height !== px(height)) svg.style.height = px(height);
+      if (DR && DR.cv && sizeCanvas()) paint();
     }).observe(svg.parentElement);
+    const restyle = () => {
+      if (PAINTER) {
+        PAINTER.restyle();
+        askPaint();
+      }
+    };
+    if (window.matchMedia) window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", restyle);
+    new MutationObserver(restyle).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    MO = new MutationObserver((recs) => {
+      if (syncBase(recs)) askPaint();
+    });
+    MO.observe(svg, { attributes: true, attributeFilter: ["class"], subtree: true });
     let dn = null;
     svg.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
@@ -1820,6 +2472,10 @@
       dn = null;
     });
     svg.addEventListener("pointerover", (e) => edgeTitle(e.target));
+    svg.addEventListener("pointermove", (e) => {
+      if (!dn || !dn.moved) edgeTip(svg, e);
+    });
+    svg.addEventListener("pointerleave", () => edgeTip(svg, null));
     svg.addEventListener("wheel", (e) => {
       e.preventDefault();
       const r = svg.getBoundingClientRect();
@@ -2957,7 +3613,7 @@
       const S = snap(), F = S.F, f = F[id], kin = kinship(id), reach = new Set(kin.map((k) => k.c.id));
       const un = S.CMDS.filter((c) => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
       const callers = callersOf(id), callees = S.E[id] || [];
-      const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP);
+      const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP, true);
       const link = (x, e) => (() => {
         var _el$53 = _tmpl$132(), _el$54 = _el$53.firstChild;
         _el$53.$$click = () => inspectLink(x);

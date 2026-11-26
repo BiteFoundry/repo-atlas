@@ -206,6 +206,15 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
 }
 #gsvg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; user-select: none; }
 #gsvg.dragging { cursor: grabbing; }
+/* a large map is painted on #gcv; the svg above keeps its nodes, unpainted, for the pointer, the keyboard and tooltips */
+#gcv { position: absolute; left: 0; top: 0; pointer-events: none; }
+#gsvg.cv .gn > :not(.box) { display: none; }
+#gsvg.cv .gn .box { fill: none; stroke: none; pointer-events: all; }
+#gsvg.cv .gn:hover .box { stroke: var(--accent); }
+#gsvg.cv .gn:focus-visible .box { stroke: var(--accent); stroke-width: 3; }
+/* the canvas reads each look from these hidden copies */
+#gprobe { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
+#gprobe, #gprobe * { transition: none !important; }
 .ghint { position: absolute; left: 10px; bottom: 8px; font-size: 11.5px; color: var(--faint); background: var(--panel); padding: 2px 8px; border-radius: 6px; pointer-events: none; }
 .gcl .area { fill: var(--sunk); stroke: none; }
 .gcl-cmd .area { fill: var(--accent-soft); stroke: var(--accent); stroke-opacity: .35; }
@@ -426,6 +435,7 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
         <span class="legend dlegend" id="dlegend" hidden><span class="lg"><i style="background:var(--d-add)"></i>추가</span><span class="lg"><i style="background:var(--d-mod)"></i>수정</span><span class="lg"><i style="background:var(--d-del)"></i>삭제</span></span>
       </div>
       <div class="gwrap">
+        <canvas id="gcv" hidden aria-hidden="true"></canvas>
         <svg id="gsvg" role="img" aria-label="호출 그래프 지도"></svg>
         <svg id="gmini" aria-label="미니맵: 눌러서 그 위치로 이동"></svg>
         <div class="ghint">드래그로 이동, 휠로 확대. 노드를 누르면 오른쪽에 상세가 열립니다</div>

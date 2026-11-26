@@ -97,8 +97,9 @@ export function Inspector(): JSX.Element {
     const S = snap(), F = S.F, f = F[id], kin = kinship(id), reach = new Set(kin.map(k => k.c.id));
     const un = S.CMDS.filter(c => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
     const callers = callersOf(id), callees = S.E[id] || [];
-    // a function many commands reach lists them all; the rows past the panel's height come a frame later
-    const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP);
+    // a function many commands reach lists them all; the rows past the panel's height come later,
+    // once clicks have stopped for a moment (drawing them took the processor from the next click)
+    const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP, true);
     const link = (x: string, e: EdgeV | null) => <button data-inspect={x} onClick={() => inspectLink(x)}><EkTag e={e} /><span>{F[x].name}</span></button>;
     return <>
       <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div><p>{f.sum}</p>{docRest(f) ? <p class="explain">{docRest(f)}</p> : null}{f.note ? <p class="note">{f.note}</p> : null}</section>
