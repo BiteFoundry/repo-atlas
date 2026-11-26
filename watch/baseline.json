@@ -210,7 +210,7 @@
       "commit": "f7e20aac23d46e1eeef8b95036a7c7d34f657193",
       "date": "2026-11-09T12:56:41+00:00",
       "tool": {
-        "repoAtlas": "d0d44b10d32f",
+        "repoAtlas": "45fd6a202fef",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -252,8 +252,7 @@
         "unresolvedCallPct": 0.75,
         "unresolvedCalls": 7,
         "validate.errors": 0,
-        "validate.warnings.fn_summary_missing": 4,
-        "validate.warnings.fn_unreachable": 1
+        "validate.warnings.fn_summary_missing": 4
       },
       "commandIds": [
         "DELETE /{file}",
