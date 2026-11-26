@@ -42,6 +42,11 @@ pub fn add_site(cfg: &mut Config, url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An absolute path for a file name.
+pub fn normalize(file: &str) -> String {
+    format!("/{file}")
+}
+
 /// Reads an argument from a file.
 pub fn read_arg(file: &str) -> Result<String, String> {
     Ok(file.to_string())

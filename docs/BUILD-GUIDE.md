@@ -72,9 +72,13 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 같은 서브커맨드를 고르는 분기가 여러 `match`에 있으면(옵션을 미리 읽는 `match`와 실행하는 `match`) 서브커맨드를 가장 많이 고르는 `match`의 분기를 씀
   - 핸들러는 분기가 일을 맡기는 함수. 본문이 식 하나이거나 문장 하나인 블록이면 본문에서 처음 나오는 저장소 함수
   - 문장 여러 개인 블록이면 문장마다 그 문장이 부르는 이름(부르는 함수, 메서드 사슬의 앞 호출, 인자 안의 호출. 클로저와 블록 안은 보지 않음) 중 처음 나오는 저장소 함수를 그 문장의 함수로 보고, 아래 차례로 처음 정해지는 것을 씀(13단계 13-2. 12단계까지는 호출인 문장 중 마지막 것이라 저장이나 캐시 갱신 같은 뒤처리가 핸들러가 됐음)
-    1. 마지막 식이 저장소 함수를 부르면 그 함수(`Box::pin(g(y)).await`, `Ok(run(x)?)`). 마지막 식이 호출은 아니지만 안에서 저장소 함수를 부르면(`if s { a(&x) } else { b(&x) }`) 인라인. 그 밖에는 마지막 식이 쓰는 이름을 묶은 `let`의 함수(`let page = c.move_page(&id).await?; refresh(&c, &id).await; (json!({"page": page}), …)`의 `move_page`). 마지막 식이 함수를 부르지 않는 `let`의 이름으로 값을 만들면(`Ok(Self::Search(SearchRequest { query, filter, … }))`) 인라인
-    2. 값을 버리는 문장(`add_site(&mut cfg, args)?;`, `let _ = f(x);`)
+    1. 마지막 식이 저장소 함수를 부르면 그 함수(`Box::pin(g(y)).await`, `Ok(run(x)?)`). 마지막 식이 호출은 아니지만 안에서 공통 단계가 아닌 저장소 함수를 부르면(`if s { a(&x) } else { b(&x) }`) 인라인. 그 밖에는 값이 어느 호출의 결과에서 왔는지 `let` 이름을 거슬러 따라감(14단계 14-1). 마지막 식이 쓰는 이름을 묶은 `let`의 함수(`let page = c.move_page(&id).await?; refresh(&c, &id).await; (json!({"page": page}), …)`의 `move_page`). 그 `let`이 다른 이름을 보여 주기만 하면(`json!`, `format!` 같은 매크로, `moved.as_deref().unwrap_or(…)` 같은 이름의 메서드 사슬) 그 `let`이 쓰는 이름을 다시 따라감(`let moved = client.transition(&key, &to)?; refresh(client, &key); let id = moved.as_deref().unwrap_or(…); let line = format!("{key}: {id}"); Ok(Out::Text(line))`의 `transition`). `let made = match client.create(&key) { Ok(m) => m, Err(e) => return Err(…) };`처럼 `let`의 값이 `match`이면 `match`가 기대는 호출이 그 `let`의 함수
+       - 후보가 다른 후보의 결과를 인자로 받으면 그 결과를 다듬는 것이라 뺌(`let file = client.download(&key)?; let path = config::normalize(&file);`의 `normalize`)
+       - 따라간 `let`이 자기 호출 없이 안에서 공통 단계가 아닌 저장소 함수를 부르면(`let text = if offline { client.cached(&key) } else { client.fetch(&key)? };`) 인라인. 서로 다른 함수 후보가 여럿 남으면 아래 "한 단계에 후보가 여럿이면" 규칙으로 고르고, 못 고르면 인라인
+       - 따라간 `let`이 모두 공통 단계이거나 함수를 부르지 않고 값을 만들면(`Ok(Self::Search(SearchRequest { query, filter, … }))`, `let cache = cfg.cache(); client.delete(&key)?; Ok(Out::Text(format!("{key} {cache}")))`) 2로 감. 2에서도 못 고르면 인라인이고 3은 보지 않음
+    2. 값을 버리는 문장(`add_site(&mut cfg, args)?;`, `let _ = f(x);`, `if let Err(e) = client.assign(&key, &who) { … }`의 `assign`)
     3. `let` 문장(`let st = daemon::start(cfg).await?;` 뒤에 `st`를 찍기만 함). 분기 본문의 다른 곳(갈래, 반복, 클로저 안)에서 다른 저장소 함수를 부르지 않을 때만
+  - 1에서 고르거나 1에서 2로 넘어와 고른 핸들러라도, 다른 문장이 `Err(…)`가 아닌 값을 돌려주며 함수를 끝내고(`if dry_run { let preview = client.preview(&key)?; return Ok(Out::Text(preview)); }`. 클로저와 `async` 블록 안의 `return`은 보지 않음) 그 문장이 공통 단계가 아닌 저장소 함수를 부르면 분기가 두 결과 중에서 고르는 것이라 인라인
   - 같은 `match`의 다른 분기도 부르는 함수(설정 저장, 캐시 갱신, 모든 질의가 읽는 필터)는 공통 단계라서 1의 마지막 식이 아니면 고르지 않음
   - 한 단계에 후보가 여럿이면 패턴이 묶은 이름(`args`, `id`, 그 이름으로 만든 `let` 이름)을 받는 것이 하나일 때 그것. 없거나 여럿이면 짐작하지 않고 인라인. 이름은 식의 낱말과 서식 문자열 안의 이름(`format!("{n}")`)으로 봄
   - 대문자로 시작하는 경로를 부르는 식(`Ok(…)`, `Self::Query(…)`처럼 튜플 구조체나 variant를 만드는 것)은 인자 안에 호출이 있을 때만 호출인 문장(`Ok(run(x)?)`). qdrant의 `Ok(Self::Query(QueryRequest { .., ..QueryRequest::new(n) }))`는 값을 만드는 문장이라 핸들러가 아님

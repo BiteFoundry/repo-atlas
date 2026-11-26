@@ -47,6 +47,63 @@ impl Client {
     pub fn show(&self, key: &str) -> Result<String, String> {
         Ok(key.to_string())
     }
+
+    /// Moves an issue; the transition it took, if the service names one.
+    pub fn transition(&self, key: &str, to: &str) -> Result<Option<String>, String> {
+        Ok((!key.is_empty()).then(|| to.to_string()))
+    }
+
+    /// Creates an issue.
+    pub fn create(&self, key: &str) -> Result<String, String> {
+        Ok(key.to_string())
+    }
+
+    /// Assigns an issue.
+    pub fn assign(&self, key: &str, who: &str) -> Result<(), String> {
+        let _ = (key, who);
+        Ok(())
+    }
+
+    /// Deletes an issue.
+    pub fn delete(&self, key: &str) -> Result<(), String> {
+        let _ = key;
+        Ok(())
+    }
+
+    /// Downloads an attachment.
+    pub fn download(&self, key: &str) -> Result<String, String> {
+        Ok(format!("{key}.bin"))
+    }
+
+    /// Previews an edit.
+    pub fn preview(&self, key: &str) -> Result<String, String> {
+        Ok(format!("~{key}"))
+    }
+
+    /// Edits an issue.
+    pub fn edit(&self, key: &str) -> Result<String, String> {
+        Ok(key.to_string())
+    }
+
+    /// The cached copy of an issue.
+    pub fn cached(&self, key: &str) -> String {
+        key.to_string()
+    }
+
+    /// Fetches an issue.
+    pub fn fetch(&self, key: &str) -> Result<String, String> {
+        Ok(key.to_string())
+    }
+
+    /// The status of a site.
+    pub fn status(&self, id: &str) -> Result<String, String> {
+        Ok(id.to_string())
+    }
+
+    /// The usage of a site.
+    pub fn usage(&self, id: &str) -> Result<usize, String> {
+        Ok(id.len())
+    }
 }
 
 /// Refreshes the local copy of an issue.

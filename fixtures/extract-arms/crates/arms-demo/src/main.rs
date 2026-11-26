@@ -37,6 +37,22 @@ enum Cmd {
     Sync { id: String },
     /// Shows an issue.
     Show { key: String },
+    /// Moves an issue to another status.
+    Transition { key: String, to: String },
+    /// Creates an issue.
+    Create { key: String },
+    /// Assigns an issue.
+    Assign { key: String, who: String },
+    /// Deletes an issue.
+    Delete { key: String },
+    /// Downloads an attachment.
+    Download { key: String },
+    /// Edits an issue, or previews the edit.
+    Edit { key: String, dry_run: bool },
+    /// Gets an issue from the cache or the service.
+    Get { key: String, offline: bool },
+    /// Reports the status and usage of a site.
+    Report { id: String },
 }
 
 enum Out {
@@ -135,6 +151,69 @@ fn run(cmd: Cmd, cfg: &mut Config, client: &Client) -> Result<Out, String> {
             Ok(Out::Text(String::new()))
         }
         Cmd::Show { key } => client.show(&key).map(Out::Text),
+        Cmd::Transition { key, to } => {
+            let moved = client.transition(&key, &to)?;
+            client::refresh(client, &key);
+            let id = moved.as_deref().unwrap_or(to.as_str());
+            let line = format!("{key}: {id}");
+            Ok(Out::Text(line))
+        }
+        Cmd::Create { key } => {
+            let made = match client.create(&key) {
+                Ok(m) => m,
+                Err(e) => return Err(format!("create {key}: {e}")),
+            };
+            client::refresh(client, &key);
+            let line = format!("{key}: {made}");
+            Ok(Out::Text(line))
+        }
+        Cmd::Assign { key, who } => {
+            let shown = if who.is_empty() {
+                "nobody".to_string()
+            } else {
+                who.clone()
+            };
+            if let Err(e) = client.assign(&key, &who) {
+                return Err(e);
+            }
+            client::refresh(client, &key);
+            Ok(Out::Text(shown))
+        }
+        Cmd::Delete { key } => {
+            let cache = cfg.cache();
+            client.delete(&key)?;
+            Ok(Out::Text(format!("{key} {cache}")))
+        }
+        Cmd::Download { key } => {
+            let file = client.download(&key)?;
+            let path = config::normalize(&file);
+            Ok(Out::Text(format!("{path} {file}")))
+        }
+        Cmd::Edit { key, dry_run } => {
+            if dry_run {
+                let preview = client.preview(&key)?;
+                return Ok(Out::Text(preview));
+            }
+            let edited = client.edit(&key)?;
+            client::refresh(client, &key);
+            let line = format!("{key}: {edited}");
+            Ok(Out::Text(line))
+        }
+        Cmd::Get { key, offline } => {
+            let text = if offline {
+                client.cached(&key)
+            } else {
+                client.fetch(&key)?
+            };
+            let line = format!("{key}: {text}");
+            Ok(Out::Text(line))
+        }
+        Cmd::Report { id } => {
+            let status = client.status(&id)?;
+            let usage = client.usage(&id)?;
+            let line = format!("{status} {usage}");
+            Ok(Out::Text(line))
+        }
     }
 }
 

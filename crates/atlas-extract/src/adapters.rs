@@ -606,6 +606,68 @@ fn shared_calls(ctx: &Ctx, doc: usize, match_at: Pos) -> HashSet<usize> {
         .collect()
 }
 
+/// Where an arm's value comes from: the `let` lines the value's names were bound by, followed back
+/// through the `let` lines that only show other names ([`ArmStmt::shows`]:
+/// `let payload = json!({… "id": id …}); Ok(payload)` with `let id = executed.as_ref().map(…)`).
+#[derive(Default)]
+struct Flow {
+    /// `let` lines whose own call (not a shared step) produced a name the value uses
+    calls: Vec<usize>,
+    /// a `let` the value uses computes it with repository calls that are not its own call
+    /// (`let page = if offline { cached(…) } else { fetch(…) }`)
+    choice: bool,
+    /// the value uses a `let` name at all
+    lets: bool,
+}
+
+/// [`Flow`] of the names statement `from` of an arm uses.
+fn value_flow(
+    ctx: &Ctx,
+    doc: usize,
+    stmts: &[crate::syntax::ArmStmt],
+    fns: &[Option<usize>],
+    shared: &HashSet<usize>,
+    from: usize,
+) -> Flow {
+    use crate::syntax::StmtKind;
+    let mut out = Flow::default();
+    let mut seen = HashSet::new();
+    let mut todo: Vec<(usize, &str)> = stmts[from]
+        .uses
+        .iter()
+        .map(|u| (from, u.as_str()))
+        .collect();
+    while let Some((at, n)) = todo.pop() {
+        // the last `let` before the statement that binds the name
+        let Some(k) = (0..at)
+            .rev()
+            .find(|&k| matches!(&stmts[k].kind, StmtKind::Let(m) if m.iter().any(|x| x == n)))
+        else {
+            continue;
+        };
+        if !seen.insert(k) {
+            continue;
+        }
+        out.lets = true;
+        match fns[k] {
+            Some(f) if !shared.contains(&f) => out.calls.push(k),
+            Some(_) => {}
+            None => {
+                if ctx
+                    .functions_in(doc, stmts[k].range)
+                    .iter()
+                    .any(|(_, i)| !shared.contains(i))
+                {
+                    out.choice = true;
+                } else if stmts[k].shows {
+                    todo.extend(stmts[k].uses.iter().map(|u| (k, u.as_str())));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The function an arm whose body is a block of several statements hands its work to
 /// (docs/BUILD-GUIDE.md 2.2), or none when the arm does the work in place. A statement's function
 /// is the first repository function among the names it calls ([`ArmStmt::heads`]).
@@ -614,16 +676,26 @@ fn shared_calls(ctx: &Ctx, doc: usize, match_at: Pos) -> HashSet<usize> {
 /// shared step, never the handler unless it is the last expression.
 ///
 /// 1. The arm's value: the last expression when it calls one. When the last expression calls
-///    repository functions inside it (`if s { a(&x) } else { b(&x) }`): in place. Else the `let`
-///    whose name the last expression uses
-///    (`let page = c.move_page(&id)?; refresh(&id); (json!({"page": page}), …)`). A value made of
-///    other `let` names (`Ok(Self::Search(SearchRequest { query, filter, … }))`): in place.
-/// 2. Else a statement whose value is dropped (`add_site(&mut cfg, args)?;`).
+///    repository functions inside it that are not shared steps (`if s { a(&x) } else { b(&x) }`):
+///    in place. Else the call the value comes from ([`value_flow`]):
+///    `let page = c.move_page(&id)?; refresh(&id); (json!({"page": page}), …)`, and through
+///    `let` lines that only show names
+///    (`let executed = c.transition(&key)?; let payload = json!({… executed …}); Ok(payload)`).
+///    A call whose arguments use another such call's result formats it
+///    (`let path = normalize(&downloaded.path)`) and drops out. A `let` the value uses that
+///    chooses among calls (`let page = if offline { … } else { … }`): in place. Several calls of
+///    different functions: in place.
+/// 2. Else a statement whose value is dropped (`add_site(&mut cfg, args)?;`, the call in
+///    `if let Err(e) = c.assign(&key).await { … }`).
 /// 3. Else a `let` (`let st = daemon::start(cfg).await?;` before printing `st`), only when the
-///    arm calls no other repository function anywhere in its body.
+///    arm calls no other repository function anywhere in its body, and only when the value uses
+///    no `let` name (`Ok(Self::Search(SearchRequest { query, filter, … }))` is built in place).
 ///
 /// Where several are left, the only one that receives what the pattern bound (`args`, `id`, or a
-/// `let` name made from them); none or several of those: in place.
+/// `let` name made from them); none or several of those: in place. When 1 or 2 found the handler
+/// and another statement returns a value of its own made with repository calls that are not shared
+/// steps (`if dry_run { let p = c.preview(…)?; return Ok(p); }`), the arm chooses between them: in
+/// place.
 fn block_handler(
     ctx: &Ctx,
     doc: usize,
@@ -666,41 +738,56 @@ fn block_handler(
         }
     };
     let last = stmts.len().checked_sub(1)?;
+    // another statement returns a value of its own made with calls that are not shared steps
+    let other_exit = || {
+        (0..last).any(|k| {
+            stmts[k].returns
+                && ctx
+                    .functions_in(doc, stmts[k].range)
+                    .iter()
+                    .any(|(_, i)| !shared.contains(i))
+        })
+    };
+    let mut value_lets = false;
     if stmts[last].kind == StmtKind::Value {
         if fns[last].is_some() {
             return fns[last];
         }
         // the last expression chooses among calls of its own (`if s { a(&x) } else { b(&x) }`): the
         // `let` lines prepare their arguments
-        if !ctx.functions_in(doc, stmts[last].range).is_empty() {
+        if ctx
+            .functions_in(doc, stmts[last].range)
+            .iter()
+            .any(|(_, i)| !shared.contains(i))
+        {
             return None;
         }
-        let tail = &stmts[last].uses;
-        // a name the last expression uses, from the last `let` that binds it
-        let ks: Vec<usize> = (0..last)
+        let flow = value_flow(ctx, doc, stmts, &fns, shared, last);
+        if flow.choice {
+            return None;
+        }
+        // a call that formats another one's result (`normalize(&downloaded.path)`) drops out
+        let ks: Vec<usize> = flow
+            .calls
+            .iter()
+            .copied()
             .filter(|&k| {
-                let StmtKind::Let(names) = &stmts[k].kind else {
-                    return false;
-                };
-                fns[k].is_some_and(|f| !shared.contains(&f))
-                    && names.iter().any(|n| {
-                        tail.contains(n)
-                            && !stmts[k + 1..last]
-                                .iter()
-                                .any(|s| matches!(&s.kind, StmtKind::Let(m) if m.contains(n)))
-                    })
+                !value_flow(ctx, doc, stmts, &fns, shared, k)
+                    .calls
+                    .iter()
+                    .any(|j| flow.calls.contains(j))
             })
             .collect();
         if !ks.is_empty() {
-            return pick(ks);
+            let distinct: HashSet<Option<usize>> = ks.iter().map(|&k| fns[k]).collect();
+            let h = if distinct.len() == 1 {
+                fns[ks[0]]
+            } else {
+                pick(ks)
+            };
+            return h.filter(|_| !other_exit());
         }
-        // a value made of what the `let` lines hold (`Ok(Self::Search(SearchRequest { query, … }))`)
-        // is built in place
-        if stmts[..last].iter().any(
-            |s| matches!(&s.kind, StmtKind::Let(names) if names.iter().any(|n| tail.contains(n))),
-        ) {
-            return None;
-        }
+        value_lets = flow.lets;
     }
     let ks: Vec<usize> = (0..stmts.len())
         .filter(|&k| {
@@ -708,7 +795,12 @@ fn block_handler(
         })
         .collect();
     if !ks.is_empty() {
-        return pick(ks);
+        return pick(ks).filter(|_| !(value_lets && other_exit()));
+    }
+    // a value made of what the `let` lines hold (`Ok(Self::Search(SearchRequest { query, … }))`)
+    // is built in place
+    if value_lets {
+        return None;
     }
     let known: HashSet<usize> = fns.iter().flatten().chain(shared).copied().collect();
     if ctx

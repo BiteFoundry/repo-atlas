@@ -51,6 +51,22 @@ fn each_arm_hands_its_work_to_the_call_it_is_about() {
         ("sync", "inline"),
         // one expression
         ("show", "client::Client::show"),
+        // the value is shown from `moved` through two `let` lines (14-1)
+        ("transition", "client::Client::transition"),
+        // `let made = match client.create(&key) { … }`: the call the `match` hangs on
+        ("create", "client::Client::create"),
+        // the value is prepared in place; the work is the call in `if let Err(e) = …`
+        ("assign", "client::Client::assign"),
+        // the value only uses what a shared step holds; the dropped call does the work
+        ("delete", "client::Client::delete"),
+        // `normalize(&file)` formats what `download` returned
+        ("download", "client::Client::download"),
+        // a preview returned early: the arm chooses between two calls
+        ("edit", "inline"),
+        // the value comes from an `if` between the cache and the service
+        ("get", "inline"),
+        // two different calls feed the value
+        ("report", "inline"),
     ];
     let expected: BTreeMap<String, String> = expected
         .iter()

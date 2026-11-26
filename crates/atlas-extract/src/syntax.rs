@@ -173,6 +173,12 @@ pub struct ArmStmt {
     pub kind: StmtKind,
     /// the names the statement mentions
     pub uses: Vec<String>,
+    /// a `let` whose value only shows other names: a macro (`json!({… executed …})`,
+    /// `format!(…)`) or a method chain on a name (`executed.as_ref().map(…)`)
+    pub shows: bool,
+    /// the statement returns from the function with a value other than `Err(…)`
+    /// (`if offline { …; return Ok(json!(…)); }`), not from a closure or `async` block in it
+    pub returns: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -525,6 +531,60 @@ fn is_call(e: &syn::Expr) -> bool {
     }
 }
 
+/// The call a statement's value hangs on when the statement is not a call itself: the scrutinee
+/// of `match c.create(&req).await { Ok(d) => d, Err(e) => … }` and of
+/// `if let Err(e) = c.assign(&key).await { … }` (the call whose error the statement handles).
+fn scrutinee_call(e: &syn::Expr) -> Option<&syn::Expr> {
+    match e {
+        syn::Expr::Match(m) if is_call(&m.expr) => Some(&m.expr),
+        syn::Expr::If(i) => match &*i.cond {
+            syn::Expr::Let(l)
+                if is_call(&l.expr)
+                    && matches!(&*l.pat, syn::Pat::TupleStruct(t)
+                        if t.path.segments.last().is_some_and(|s| s.ident == "Err")) =>
+            {
+                Some(&l.expr)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `x`, `x.y`, `&x`, `x.f().g(…)?`: a name, or a method chain on one.
+fn on_name(e: &syn::Expr) -> bool {
+    match e {
+        syn::Expr::Path(_) => true,
+        syn::Expr::Field(f) => on_name(&f.base),
+        syn::Expr::Reference(r) => on_name(&r.expr),
+        syn::Expr::Paren(p) => on_name(&p.expr),
+        syn::Expr::Try(t) => on_name(&t.expr),
+        syn::Expr::MethodCall(m) => on_name(&m.receiver),
+        _ => false,
+    }
+}
+
+/// See [`ArmStmt::returns`].
+fn returns_value(s: &syn::Stmt) -> bool {
+    struct Returns(bool);
+    impl<'ast> Visit<'ast> for Returns {
+        fn visit_expr_return(&mut self, r: &'ast syn::ExprReturn) {
+            let err = matches!(r.expr.as_deref(), Some(syn::Expr::Call(c))
+                if matches!(&*c.func, syn::Expr::Path(p) if p.path.is_ident("Err")));
+            if !err {
+                self.0 = true;
+            }
+            visit::visit_expr_return(self, r);
+        }
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut v = Returns(false);
+    v.visit_stmt(s);
+    v.0
+}
+
 /// Where the names a call statement calls are written (see [`ArmStmt::heads`]).
 fn call_heads(e: &syn::Expr, out: &mut Vec<Span>) {
     match e {
@@ -856,12 +916,17 @@ impl Walker<'_> {
     fn arm_stmt(&self, s: &syn::Stmt, last: bool) -> ArmStmt {
         let mut heads = Vec::new();
         let mut uses = Vec::new();
+        let mut shows = false;
         let kind = match s {
             syn::Stmt::Local(l) => {
                 if let Some(init) = &l.init {
                     if is_call(&init.expr) {
                         call_heads(&init.expr, &mut heads);
+                    } else if let Some(c) = scrutinee_call(&init.expr) {
+                        call_heads(c, &mut heads);
                     }
+                    shows = init.diverge.is_none()
+                        && (matches!(&*init.expr, syn::Expr::Macro(_)) || on_name(&init.expr));
                     idents(init.expr.to_token_stream(), &mut uses);
                     if let Some((_, e)) = &init.diverge {
                         idents(e.to_token_stream(), &mut uses);
@@ -878,11 +943,14 @@ impl Walker<'_> {
                 }
             }
             syn::Stmt::Expr(e, semi) => {
+                let value = matches!(e, syn::Expr::Return(_)) || (last && semi.is_none());
                 if is_call(e) {
                     call_heads(e, &mut heads);
+                } else if !value && let Some(c) = scrutinee_call(e) {
+                    call_heads(c, &mut heads);
                 }
                 idents(e.to_token_stream(), &mut uses);
-                if matches!(e, syn::Expr::Return(_)) || (last && semi.is_none()) {
+                if value {
                     StmtKind::Value
                 } else {
                     StmtKind::Dropped
@@ -899,6 +967,8 @@ impl Walker<'_> {
             heads: heads.into_iter().map(|h| self.pos(h.start())).collect(),
             kind,
             uses,
+            shows,
+            returns: returns_value(s),
         }
     }
 
