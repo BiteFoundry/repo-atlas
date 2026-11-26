@@ -497,7 +497,7 @@ if (steps.includes('index')) {
     }
     const r = await measure('rust-analyzer', args, { cwd: wsDir, env, log, timeoutMin: 120 });
     const d = path.join(out, 'data-index-' + name + '.json');
-    const x = await measure(bin, ['build', wsDir, '--scip', scip, '--out', d, '--name', opt.target, ...featArgs], { cwd: out, env, log });
+    const x = await measure(bin, ['build', wsDir, '--scip', scip, '--out', d, '--report', path.join(out, 'data-index-' + name + '.report.json'), '--name', opt.target, ...featArgs], { cwd: out, env, log });
     const extra = { scipBytes: size(scip), extractSecs: +x.secs.toFixed(1) };
     if (fs.existsSync(d)) {
       extra.data = dataNumbers(d);

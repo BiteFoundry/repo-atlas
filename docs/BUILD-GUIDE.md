@@ -373,6 +373,6 @@ node scripts/scale-real.mjs --work ~/scale --target uv --steps build --features 
 
 - 단계: clone, fetch, build, validate, pack, history(`--commits HEAD~3..HEAD~1`와 `--append`), jobs, index, tui, web, desktop. jobs와 index는 색인을 여러 번 더 하므로 `--steps`로 줄 때만 돎
 - jobs: history 단계와 같은 커밋을 `--jobs N`으로 만들어 `history-jN.json`에 쓰고, `--jobs 1`의 `history.json`과 바이트 단위로 같은지 적음. rust-analyzer가 N개 동시에 뜨므로 메모리도 N배 가까이 듦
-- index: `rust-analyzer scip`을 설정마다 돌려(`--index <a,b>`로 고름) SCIP을 만들고 `build --scip`으로 데이터를 만든 뒤, 기본 설정과 함수, 엣지, 커맨드, 테스트 수와 한쪽에만 있는 엣지 수를 견줌. 설정은 `--config-path`로 주는 LSP 설정 JSON(`default`, `no-test`, `no-build-scripts`, `no-test-no-build-scripts`)과 `--num-threads 8`(`threads-8`)
+- index: `rust-analyzer scip`을 설정마다 돌려(`--index <a,b>`로 고름) SCIP을 만들고 `build --scip`으로 데이터와 보고서(`data-index-<설정>.report.json`)를 만든 뒤, 기본 설정과 함수, 엣지, 커맨드, 테스트 수와 한쪽에만 있는 엣지 수를 견줌. 설정은 `--config-path`로 주는 LSP 설정 JSON(`default`, `no-test`, `no-build-scripts`, `no-test-no-build-scripts`)과 `--num-threads 8`(`threads-8`)
 - `--config-path`에서 rust-analyzer 1.99.1의 `scip`이 따르는 것과 따르지 않는 것: `cfg.setTest: false`는 따름. `cargo.buildScripts.enable: false`와 `procMacro.enable: false`는 따르지 않음(SCIP이 바이트 단위로 같음). 빌드 스크립트는 `cargo.buildScripts.overrideCommand: ["true"]`(아무것도 내지 않는 명령)로만 끌 수 있음
 - `repo-atlas build`는 이 설정을 쓰지 않음. qdrant에서 재 보니 데이터를 그대로 두고 빨라지는 설정이 없었음. `--num-threads`는 같은 시간, `setTest: false`는 21% 빠르지만 테스트가 모두 빠지고, 빌드 스크립트를 끄면 빌드된 target에서는 같은 시간이고 빈 target에서만 33% 빠르지만 proc-macro가 펼친 함수와 엣지가 빠짐. `scip` 시간의 90%는 rust-analyzer가 한 스레드로 SCIP을 쓰는 구간(`docs/RESULT-rust-11.md`의 11-3 절 7장)
