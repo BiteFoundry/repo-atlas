@@ -213,6 +213,43 @@ if ((exp.api || []).some(inStage)) {
   res.api = r;
 }
 res.unmappedFunctions = unmapped.length;
+cliCheck(exp, data, idToKey, inStage, res);
+
+// C2-3 CLI: for every expected CLI command whose root was found, a data command with that root and
+// exactly the expected path as its label, the same group and verb, reg (file suffix) and desc when
+// given; no data command matching a notCommands entry (by root key or by path). Problems are added
+// to res.commands.missing so that they count and show with the commands; details go to res.cli.
+function cliCheck(exp, data, idToKey, inStage, res) {
+  const cmds = data.base.commands || [];
+  const label = (c) => c.label ?? c.id;
+  const sameAt = (got, want) => {
+    const g = String(got ?? '').replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+    return g === want || g.endsWith('/' + want);
+  };
+  const r = { expected: 0, pathFound: 0, pathDiff: [], groupDiff: [], regDiff: [], descDiff: [], forbidden: [] };
+  for (const e of (exp.commands || []).filter((c) => c.group && c.root && inStage(c))) {
+    const same = cmds.filter((c) => idToKey.get(c.root) === e.root);
+    if (!same.length) continue; // missing: counted by the commands block
+    r.expected++;
+    const hit = same.find((c) => label(c) === e.path);
+    if (!hit) {
+      r.pathDiff.push(e.path + ' -> ' + e.root + ': 지금 ' + same.map(label).join(', '));
+      continue;
+    }
+    r.pathFound++;
+    if (hit.group !== e.group || hit.verb !== e.verb) r.groupDiff.push(e.path + ': 정답 ' + e.group + '/' + e.verb + ', 지금 ' + hit.group + '/' + hit.verb);
+    if (e.reg && !sameAt(hit.reg, e.reg)) r.regDiff.push(e.path + ': 정답 ' + e.reg + ', 지금 ' + hit.reg);
+    if (e.desc && hit.desc !== e.desc) r.descDiff.push(e.path + ': 정답 ' + JSON.stringify(e.desc) + ', 지금 ' + JSON.stringify(hit.desc));
+  }
+  for (const n of (exp.notCommands || []).filter(inStage)) {
+    for (const c of cmds) {
+      if ((n.root && idToKey.get(c.root) === n.root) || (n.path && label(c) === n.path)) r.forbidden.push(label(c) + ' -> ' + (idToKey.get(c.root) ?? c.root) + ' (' + n.at + ': ' + n.why + ')');
+    }
+  }
+  res.cli = r;
+  const tag = (t, xs) => xs.map((x) => t + ': ' + x);
+  res.commands.missing.push(...tag('CLI 경로 다름', r.pathDiff), ...tag('CLI 묶음 다름', r.groupDiff), ...tag('CLI 등록 위치 다름', r.regDiff), ...tag('CLI 설명 다름', r.descDiff), ...tag('있으면 안 되는 커맨드', r.forbidden));
+}
 
 const bad =
   res.functions.missing.length + res.functions.forbidden.length + res.edges.missing.length + res.edges.kindDiff.length + res.edges.forbidden.length +

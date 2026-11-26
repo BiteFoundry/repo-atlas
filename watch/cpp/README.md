@@ -5,6 +5,7 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 | 파일 | 내용 |
 |---|---|
 | `fixtures/cpp-mini/` | 합성 C++/C CMake 사례(표준 라이브러리만)와 손으로 쓴 정답 `expected.json` |
+| `fixtures/cpp-cli/` | C2-3 CLI 고정 사례(getopt, argv 비교 사슬, 이름 표, CLI11과 cxxopts 흉내)와 정답(7장) |
 | `watch/cpp/lz4.json`, `leveldb.json`, `ninja.json` | 공개 저장소의 고정 커밋, 빌드와 컴파일 명령 만드는 법, 진입점 정답, 호출 표본 30곳 |
 | `fixtures/cpp-http/`, `watch/cpp/file-server.json` | C2-4 HTTP와 gRPC: 합성 사례(shim으로 흉내 낸 cpp-httplib, Crow, Drogon, Boost.Beast, gRPC)와 공개 저장소 file-server의 라우트 정답. 규칙은 `docs/result-cpp2/C2-4-design.md` |
 | `watch/cpp/tools/cxxscan/` | 표본을 뽑을 때 쓴 libclang 스캐너(Rust, 이 저장소 workspace에 들지 않음). 추출기가 아님 |
@@ -25,10 +26,11 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 | `complete` | `true`면 함수와 엣지가 전부라서 정답에 없는 것을 "더 찾음"으로 셈(고정 사례). `false`면 표본(공개 저장소) |
 | `functions` | `{key, file, line, start?, target?, header?, lang?, internal?, macro?, stage?, note?}` |
 | `edges` | `{from, to, kind, at, stage, site?, macro?, via?, note?}`. `from`, `to`는 key |
-| `commands` | C1은 `{path, root, target, stage}`(main마다 하나), C2는 `{group, verb, path, root, reg, stage, note}` |
+| `commands` | C1은 `{path, root, target, stage}`(main마다 하나), C2는 `{group, verb, path, root, reg, desc?, stage, note}`. 핸들러 함수가 없으면 `root` 대신 `inline`(보고서 `inlineHandlers`의 줄) |
 | `tests`, `api` | 고정 사례의 시험(`{name, entry, at}`)과 `extern "C"` API(`{key, header, decl}`). 모두 C2 |
 | `notFunctions`, `notEdges` | 고정 사례에서 함수나 엣지가 되면 안 되는 것과 이유 |
-| `notCommands`, `routesComplete` | C2-4: 커맨드가 되면 안 되는 것과 이유. `routesComplete: true`면 HTTP와 gRPC 라우트가 전부라서 정답에 없는 라우트를 실패로 셈. 라우트 커맨드는 `{group: "HTTP API" 또는 "gRPC", verb, path, root, reg}`이고 `scripts/cpp-compare.mjs`의 `compareRoutes`가 동사, 경로, 루트, 등록 줄을 봄. net 엣지는 `via`와 `conf: "inferred"`를 Rust 데이터와 같이 적음 |
+| `notCommands` | 커맨드가 되면 안 되는 것(`{path?, root?, at, why, stage}`). 루트 key나 경로가 같은 데이터 커맨드가 있으면 안 됨(C2-3, C2-4가 같이 씀) |
+| `routesComplete` | C2-4: `true`면 HTTP와 gRPC 라우트가 전부라서 정답에 없는 라우트를 실패로 셈. 라우트 커맨드는 `{group: "HTTP API" 또는 "gRPC", verb, path, root, reg}`이고 `scripts/cpp-compare.mjs`의 `compareRoutes`가 동사, 경로, 루트, 등록 줄을 봄. net 엣지는 `via`와 `conf: "inferred"`를 Rust 데이터와 같이 적음 |
 | `outOfScope` | 진입점이지만 이 목록에서 세지 않는 것과 이유 |
 | `sample` | 표본의 씨앗, 모집단, 뽑는 법, 읽은 방법 |
 
@@ -50,7 +52,7 @@ node scripts/cpp-compare.mjs <정답> <데이터> --report <보고서> --json <�
 - 데이터의 `base` 스냅샷만 봄. 데이터 함수마다 `file`(앞의 `./`와 그 위 폴더는 무시하고 끝이 같으면 같은 파일)과 `line`이 같은 정답 함수의 key를 붙임. 한 줄에 정답 함수가 둘 이상이면 이름의 마지막 조각으로 고름
 - 함수: 찾음, 놓침, 두 번(같은 key에 데이터 함수가 여럿), 타깃 다름. `complete`이면 더 찾음과 있으면 안 됨(`notFunctions`의 줄)
 - 엣지: (from, to) 쌍이 데이터에 있고 종류가 같으면 찾음. 쌍은 있는데 종류가 다르면 "종류 다름", 쌍이 없으면 놓침. 종류별로도 셈. 표본은 곳 단위로 다 찾음, 일부만, 없음을 셈. `complete`이면 더 찾음과 있으면 안 됨(`notEdges`)
-- 커맨드: 정답의 `root` key를 루트로 하는 데이터 커맨드가 있으면 찾음. `inline` 항목은 `--report`의 `adapters.inlineHandlers`에서 찾음. 정답의 어느 루트에도 맞지 않는 데이터 커맨드는 "정답에 없는 커맨드"
+- 커맨드: 정답의 `root` key를 루트로 하는 데이터 커맨드가 있으면 찾음. `inline` 항목은 `--report`의 `adapters.inlineHandlers`에서 찾음. 정답의 어느 루트에도 맞지 않는 데이터 커맨드는 "정답에 없는 커맨드". CLI 커맨드(`group`이 있는 항목)는 루트가 맞은 데이터 커맨드 중 `label`이 `path`와 같은 것이 있어야 하고, `group`, `verb`, `reg`(파일 끝이 같으면 같음), `desc`(정답에 있을 때)도 같아야 함. `notCommands`에 맞는 데이터 커맨드는 "있으면 안 되는 커맨드". 이 셋은 놓친 커맨드 목록에 이유를 붙여 나오고 종료 코드 1(`cliCheck`, C2-3)
 - `--stage`: 셀 단계. 기본 `C1`, `all`이나 `C1,C2`처럼 줌. 엣지의 "더 찾음"은 단계와 상관없이 정답 전체에 없는 쌍
 - 종료 코드: 0 고른 단계의 항목을 모두 찾음, 1 놓침이나 종류 다름이나 있으면 안 되는 것이 있음, 2 입력 오류
 
@@ -82,7 +84,7 @@ gcc 13과 clang 18에서 `-Wall -Wextra` 경고 0으로 빌드됨(`CMakeLists.tx
 | 두 번역 단위에서 쓰는 헤더 inline 함수 | `mini::util::clamp_add` | C1(함수 하나) |
 | 함수를 부르는 매크로 | `MINI_LOG` | C3 |
 
-정답 수: 함수 48, 엣지 63(C1 call 45, C1 dyn 6, C2 spawn 2, C2 dyn 6, C3 call 4), 커맨드 8(C1 main 2, C2 CLI 6), 시험 3, `extern "C"` API 5, 있으면 안 되는 함수 5, 있으면 안 되는 엣지 3.
+정답 수: 함수 48, 엣지 63(C1 call 45, C1 dyn 6, C2 spawn 2, C2 dyn 6, C3 call 4), 커맨드 7(C1 main 2, C2 CLI 5), 있으면 안 되는 커맨드 1(`mini table`. 아래에 이름 표가 있는 묶음이라 C2-3에서 뺌), 시험 3, `extern "C"` API 5, 있으면 안 되는 함수 5, 있으면 안 되는 엣지 3.
 
 정답은 손으로 썼고, `cxxscan` 출력과 함수 48개, 엣지 쌍이 모두 같은지 봤다. 다른 곳은 둘이고 정답 쪽을 맞다고 봤다.
 
@@ -93,9 +95,9 @@ gcc 13과 clang 18에서 `-Wall -Wextra` 경고 0으로 빌드됨(`CMakeLists.tx
 
 | 이름 | 저장소 | 커밋 | 언어, 빌드 | 컴파일 명령 | 진입점 C1 | C2 |
 |---|---|---|---|---|---|---|
-| lz4 | lz4/lz4 (dev) | `4e51256` (2026-11-11) | C, Makefile | `bear -- make -j8`, 항목 22(파일 12) | `lz4`의 main | 없음(동작 방식은 옵션이라 outOfScope) |
+| lz4 | lz4/lz4 (dev) | `4e51256` (2026-11-11) | C, Makefile | `bear -- make -j8`, 항목 22(파일 12) | `lz4`의 main | 없음(동작 방식과 실행 이름은 옵션이 정하는 mode 값이라 커맨드가 아님. 있으면 안 되는 커맨드 6) |
 | leveldb | google/leveldb (main) | `bb74ef7` (2026-10-08) | C++, CMake | `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, 39 | `leveldbutil`의 main | `leveldbutil dump` |
-| ninja | ninja-build/ninja (master) | `1a8fee2` (2026-11-03) | C++, CMake, CLI | 같음, 35 | `ninja`의 main | `ninja -t <도구>` 17개 |
+| ninja | ninja-build/ninja (master) | `1a8fee2` (2026-11-03) | C++, CMake, CLI | 같음, 35 | `ninja`의 main | `ninja -t <도구>` 17개, `ninja -t targets all` 1개, 인라인 1개(`-t targets rule`), 있으면 안 되는 커맨드 4(`-d`, `-w` 등) |
 
 - 커밋: 기본 가지에서 커미터 날짜가 2026-11-11 이전인 마지막 것(`git log -1 --before=2026-11-11T23:59:59Z`)
 - 라이선스: lz4는 `lib/` BSD-2-Clause와 나머지 GPL-2.0-or-later, leveldb는 BSD-3-Clause, ninja는 Apache-2.0. 모두 읽기에 제약이 없음. 코드는 커밋하지 않음
@@ -142,3 +144,28 @@ node watch/cpp/tools/sample.mjs <work>/ninja-scan.json --exclude src/third_party
 ## 5. 고정 커밋을 옮길 때
 
 커밋을 바꾸면 빌드, 스캔, 표본을 다시 하고 30곳을 다시 읽은 뒤 정답 파일을 새로 씀. 같은 씨앗이라도 함수 목록이 바뀌면 다른 곳이 뽑힘.
+
+## 7. 고정 사례 `fixtures/cpp-cli` (C2-3)
+
+CLI 진입점을 찾는지 보는 합성 사례. C 정적 라이브러리 `cli_util`, 실행 파일 `optc`(C), `mbox`(C), `cpptool`, `c11tool`, `cxtool`. CLI11과 cxxopts는 이름과 모양만 흉내 낸 `shim/`이고, 따로 CMake 프로젝트로 빌드해(ExternalProject) `compile_commands.json`에 들지 않음. shim 헤더에는 선언만 있음. 설계와 규칙은 `docs/result-cpp2/C2-3-design.md`.
+
+```
+cmake -S fixtures/cpp-cli -B <build> -G Ninja
+ninja -C <build>
+<build>/optc -t stats a b; <build>/cpptool remote add x; <build>/c11tool remote rm r; <build>/cxtool build
+ln -s mbox <build>/mhello; <build>/mhello
+```
+
+| 다루는 것 | 곳 | 커맨드 |
+|---|---|---|
+| getopt_long 옵션 고리, 옵션 표 `struct option`, 옵션 값으로 찾는 `{"이름", 설명, 함수}` 표 | `src/optc/` | `optc -t stats`, `optc -t dump` |
+| `argv[optind]`의 strcmp 사슬, 고른 함수 안의 다음 낱말 사슬 | `src/optc/main.c` | `optc add`, `optc rm`, `optc remote add`, `optc remote show`, 인라인 `optc version` |
+| `argv[0]` 끝 이름으로 찾는 표(busybox 꼴)와 strcmp | `src/mbox/main.c` | `mhello`, `mcount`, `mbox mhello`, `mbox mcount`, `mver` |
+| `std::string ==`, `std::string_view` `compare`와 `==`, 멤버 함수 포인터 표, 낱말이 없어도 도는 안쪽 사슬 | `src/cpptool/` | `cpptool init`, `status`, `log`, `log short`, `log long`, `gc`, `remote add`, `remote list` |
+| CLI11 `add_subcommand`, `callback`(람다, 함수), `if (*sub)`, `parsed()`, `got_subcommand`, 중첩 | `src/c11tool/` | `c11tool add`, `list`, `remote add`, `remote rm`, `gc`, 인라인 `c11tool version` |
+| cxxopts `add_options()`, `parse_positional`, 위치 인자 값의 비교 | `src/cxtool/` | `cxtool build`, `cxtool clean` |
+
+정답 수: 함수 49(모두 C1), 엣지 74(C1 call 65, C2 dyn 8, C2 call 1), 커맨드 33(C1 main 5, C2 CLI 26, C2 인라인 2), 있으면 안 되는 커맨드 20, 있으면 안 되는 함수 3, 있으면 안 되는 엣지 3. 항목마다 같은 꼴의 음성 사례가 있음(`notCommands`).
+
+C1 함수와 직접 호출은 손으로 쓴 뒤 `cxxscan`(번역 단위마다 따로 돌려 합침) 출력과 견줘 함수 49개와 부르는 곳 78개(쌍 65)가 모두 같음을 봄. 한꺼번에 돌리면 `cxxscan`이 USR로 합쳐 함수가 45개가 됨. C 실행 파일 둘의 `main`은 USR `c:@F@main`, C++ 실행 파일 셋의 `main`은 `c:@F@main#I#**C#`로 같고, `src/optc/main.c`와 `src/mbox/main.c`의 static `usage`는 파일 이름이 같아 USR `c:main.c@F@usage`가 같기 때문. 추출기는 이것들을 하나로 합치면 안 됨.
+

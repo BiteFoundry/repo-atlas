@@ -447,7 +447,7 @@
       "path": "leveldbutil dump",
       "reg": "db/leveldbutil.cc:56",
       "stage": "C2",
-      "note": "argv[1]을 std::string으로 받아 == \"dump\"로 견줌(C2-3)",
+      "note": "argv[1]을 std::string으로 받아 == \"dump\"로 견줌(C2-3). 분기가 결과를 ok에 담고 이어 가지만 if/else 뒤에는 return뿐이라 커맨드. 낱말 하나만 견주어도 main의 argv[1]이면 커맨드",
       "root": "leveldb::HandleDumpCommand(Env *, char **, int) @db/leveldbutil.cc"
     }
   ],

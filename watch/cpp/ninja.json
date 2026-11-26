@@ -426,6 +426,30 @@
       "file": "src/ninja.cc",
       "line": 1358,
       "internal": true
+    },
+    {
+      "key": "ToolTargetsList(State *) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 606,
+      "internal": true,
+      "note": "C2-3: ninja -t targets all의 루트. ToolTargetsList는 오버로드 셋(553, 583, 606). 호출 표본의 함수가 아니라 C2 커맨드를 key로 맞추려고 적음. C1 함수 수에 들지 않게 stage C2",
+      "stage": "C2"
+    },
+    {
+      "key": "DebugEnable(const string &) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1463,
+      "internal": true,
+      "note": "C2-3 notCommands의 루트(-d, -w 옵션 값을 견주는 함수). 호출 표본의 함수가 아니라 C2 커맨드를 key로 맞추려고 적음. C1 함수 수에 들지 않게 stage C2",
+      "stage": "C2"
+    },
+    {
+      "key": "WarningEnable(const string &, Options *) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1507,
+      "internal": true,
+      "note": "C2-3 notCommands의 루트(-d, -w 옵션 값을 견주는 함수). 호출 표본의 함수가 아니라 C2 커맨드를 key로 맞추려고 적음. C1 함수 수에 들지 않게 stage C2",
+      "stage": "C2"
     }
   ],
   "commands": [
@@ -441,6 +465,7 @@
       "verb": "CLI",
       "path": "ninja -t browse",
       "reg": "src/ninja.cc:1388",
+      "desc": "browse dependency graph in a web browser",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolBrowse} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolBrowse(const Options *, int, char *[]) @src/ninja.cc"
@@ -450,6 +475,7 @@
       "verb": "CLI",
       "path": "ninja -t clean",
       "reg": "src/ninja.cc:1394",
+      "desc": "clean built files",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolClean} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolClean(const Options *, int, char *[]) @src/ninja.cc"
@@ -459,6 +485,7 @@
       "verb": "CLI",
       "path": "ninja -t commands",
       "reg": "src/ninja.cc:1396",
+      "desc": "list all commands required to rebuild given targets",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolCommands} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolCommands(const Options *, int, char *[]) @src/ninja.cc"
@@ -468,6 +495,7 @@
       "verb": "CLI",
       "path": "ninja -t inputs",
       "reg": "src/ninja.cc:1398",
+      "desc": "list all inputs required to rebuild given targets",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolInputs} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolInputs(const Options *, int, char *[]) @src/ninja.cc"
@@ -477,6 +505,7 @@
       "verb": "CLI",
       "path": "ninja -t multi-inputs",
       "reg": "src/ninja.cc:1400",
+      "desc": "print one or more sets of inputs required to build targets",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolMultiInputs} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolMultiInputs(const Options *, int, char *[]) @src/ninja.cc"
@@ -486,6 +515,7 @@
       "verb": "CLI",
       "path": "ninja -t deps",
       "reg": "src/ninja.cc:1402",
+      "desc": "show dependencies stored in the deps log",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolDeps} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolDeps(const Options *, int, char **) @src/ninja.cc"
@@ -495,6 +525,7 @@
       "verb": "CLI",
       "path": "ninja -t missingdeps",
       "reg": "src/ninja.cc:1404",
+      "desc": "check deps log dependencies on generated files",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolMissingDeps} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolMissingDeps(const Options *, int, char **) @src/ninja.cc"
@@ -504,6 +535,7 @@
       "verb": "CLI",
       "path": "ninja -t graph",
       "reg": "src/ninja.cc:1406",
+      "desc": "output graphviz dot file for targets",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolGraph} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolGraph(const Options *, int, char *[]) @src/ninja.cc"
@@ -513,6 +545,7 @@
       "verb": "CLI",
       "path": "ninja -t query",
       "reg": "src/ninja.cc:1408",
+      "desc": "show inputs/outputs for a path",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolQuery} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolQuery(const Options *, int, char *[]) @src/ninja.cc"
@@ -522,6 +555,7 @@
       "verb": "CLI",
       "path": "ninja -t targets",
       "reg": "src/ninja.cc:1410",
+      "desc": "list targets by their rule or depth in the DAG",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolTargets} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolTargets(const Options *, int, char *[]) @src/ninja.cc"
@@ -531,6 +565,7 @@
       "verb": "CLI",
       "path": "ninja -t compdb",
       "reg": "src/ninja.cc:1412",
+      "desc": "dump JSON compilation database to stdout",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolCompilationDatabase} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolCompilationDatabase(const Options *, int, char *[]) @src/ninja.cc"
@@ -540,6 +575,7 @@
       "verb": "CLI",
       "path": "ninja -t compdb-targets",
       "reg": "src/ninja.cc:1414",
+      "desc": "dump JSON compilation database for a given list of targets to stdout",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolCompilationDatabaseForTargets} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolCompilationDatabaseForTargets(const Options *, int, char *[]) @src/ninja.cc"
@@ -549,6 +585,7 @@
       "verb": "CLI",
       "path": "ninja -t recompact",
       "reg": "src/ninja.cc:1417",
+      "desc": "recompacts ninja-internal data structures",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolRecompact} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolRecompact(const Options *, int, char *[]) @src/ninja.cc"
@@ -558,6 +595,7 @@
       "verb": "CLI",
       "path": "ninja -t restat",
       "reg": "src/ninja.cc:1419",
+      "desc": "restats all outputs in the build log",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolRestat} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolRestat(const Options *, int, char *[]) @src/ninja.cc"
@@ -567,6 +605,7 @@
       "verb": "CLI",
       "path": "ninja -t rules",
       "reg": "src/ninja.cc:1421",
+      "desc": "list all rules",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolRules} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolRules(const Options *, int, char *[]) @src/ninja.cc"
@@ -576,6 +615,7 @@
       "verb": "CLI",
       "path": "ninja -t cleandead",
       "reg": "src/ninja.cc:1423",
+      "desc": "clean built files that are no longer produced by the manifest",
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolCleanDead} 표 kTools(멤버 함수 포인터, C2-3)",
       "root": "NinjaMain::ToolCleanDead(const Options *, int, char *[]) @src/ninja.cc"
@@ -588,12 +628,56 @@
       "stage": "C2",
       "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolUrtle} 표 kTools(멤버 함수 포인터, C2-3). 설명이 NULL이라 -t list에 안 보이는 숨은 도구",
       "root": "NinjaMain::ToolUrtle(const Options *, int, char **) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t targets all",
+      "reg": "src/ninja.cc:694",
+      "stage": "C2",
+      "note": "ToolTargets(ninja -t targets의 루트) 안에서 argv[0]을 \"rule\", \"depth\", \"all\"과 견주는 사슬(C2-3 안쪽 사슬). 사슬이 if (argc >= 1) 안에 있어 낱말이 없으면 ToolTargets가 제 일을 하므로 ninja -t targets도 커맨드로 남음",
+      "root": "ToolTargetsList(State *) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t targets rule",
+      "inline": "ninja -t targets rule src/ninja.cc:683",
+      "reg": "src/ninja.cc:683",
+      "stage": "C2",
+      "note": "분기 끝의 if (rule.empty())가 ToolTargetsSourceList와 ToolTargetsList(State *, const string &) 중에서 고름. Rust 규칙처럼 if 갈래 안에서만 부르는 블록이라 inline"
+    }
+  ],
+  "notCommands": [
+    {
+      "path": "ninja -t targets depth",
+      "at": "src/ninja.cc:691",
+      "why": "분기가 depth 값만 정하고 이어 감. 사슬 뒤에서 RootNodes, ToolTargetsList를 부르므로 커맨드가 아님",
+      "stage": "C2"
+    },
+    {
+      "path": "ninja -t list",
+      "at": "src/ninja.cc:1434",
+      "why": "ChooseTool 안의 tool_name == \"list\"는 옵션 값을 글자와 견주는 것. 옵션 값은 이름 표의 항목일 때만 커맨드. 핸들러 함수도 없음",
+      "stage": "C2"
+    },
+    {
+      "root": "DebugEnable(const string &) @src/ninja.cc",
+      "at": "src/ninja.cc:1869",
+      "why": "-d <모드>: getopt의 case 'd'가 부르는 함수. 옵션은 커맨드가 아니고(Rust의 clap 플래그와 같음), DebugEnable 안의 사슬은 전역 값만 바꿈",
+      "stage": "C2"
+    },
+    {
+      "root": "WarningEnable(const string &, Options *) @src/ninja.cc",
+      "at": "src/ninja.cc:1928",
+      "why": "-w <경고>: -d와 같음",
+      "stage": "C2"
     }
   ],
   "outOfScope": [
     {
       "what": "ninja -t list",
-      "why": "ChooseTool(src/ninja.cc:1434) 안에서 표를 찍고 끝남. 핸들러 함수가 없는 그 자리 코드"
+      "why": "ChooseTool(src/ninja.cc:1434) 안에서 표를 찍고 끝남. 옵션 값을 글자와 견주는 것이고 핸들러 함수가 없음(C2-3에서도 커맨드가 아님, notCommands)"
     },
     {
       "what": "ninja -t msvc, ninja -t wincodepage",
@@ -601,7 +685,7 @@
     },
     {
       "what": "ninja -d <모드>, ninja -w <경고>(각각 list 포함)",
-      "why": "DebugEnable, WarningEnable이 이름을 strcmp로 견주는 옵션. 서브 도구가 아님"
+      "why": "C2-3에서 커맨드로 두지 않기로 함(notCommands). -d, -w는 옵션이고 DebugEnable, WarningEnable이 이름을 견주어 전역 설정만 바꿈. 이름 표에서 함수를 고르는 -t와 다름"
     },
     {
       "what": "src/third_party/(emhash, rapidhash)",

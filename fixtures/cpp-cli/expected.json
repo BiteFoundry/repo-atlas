@@ -1,0 +1,1623 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "fixtures/cpp-cli의 손으로 쓴 정답(C2-3 CLI). getopt와 getopt_long, argv 문자열 비교 사슬(strcmp, std::string ==, std::string_view compare, argv[0] 끝 이름), {\"이름\", 함수} 표(C 함수 포인터, 멤버 함수 포인터), CLI11과 cxxopts 흉내(shim/)에서 CLI 커맨드를 찾는지 봄. C1 항목(함수, 직접 호출, main마다 실행 파일 커맨드)도 모두 적어 C2 작업이 C1을 깨지 않는지 봄. shim/은 ExternalProject로 따로 빌드해 compile_commands.json에 없고, 헤더에는 선언만 있어 저장소 함수가 아님(설치된 라이브러리와 같음). 설계는 docs/result-cpp2/C2-3-design.md, 형식은 watch/cpp/README.md",
+  "target": "cpp-cli",
+  "complete": true,
+  "stages": {
+    "C1": "함수, 직접 호출(call), main마다 실행 파일 커맨드",
+    "C2": "CLI 커맨드(group CLI, verb CLI, path, root, reg, desc), inline 항목, notCommands. 표를 도는 함수 포인터 호출과 함수 값 넘김의 엣지(종류는 C2-1이 정함)"
+  },
+  "build": {
+    "configure": "cmake -S fixtures/cpp-cli -B <build> -G Ninja",
+    "build": "ninja -C <build>",
+    "compileCommands": "<build>/compile_commands.json(항목 10, shim/의 파일은 없음)",
+    "check": "gcc 13과 clang 18에서 -Wall -Wextra 경고 0(shim 포함). 실행 예: <build>/optc -t stats a, <build>/cpptool remote add x, <build>/c11tool remote rm r, <build>/cxtool build. mhello, mcount, mver, mquiet은 <build>/mbox를 가리키는 심볼릭 링크로 돌림"
+  },
+  "targets": [
+    {
+      "name": "cli_util",
+      "type": "STATIC_LIBRARY",
+      "lang": "c",
+      "sources": [
+        "src/util.c"
+      ]
+    },
+    {
+      "name": "optc",
+      "type": "EXECUTABLE",
+      "lang": "c",
+      "sources": [
+        "src/optc/main.c",
+        "src/optc/tools.c"
+      ]
+    },
+    {
+      "name": "mbox",
+      "type": "EXECUTABLE",
+      "lang": "c",
+      "sources": [
+        "src/mbox/main.c"
+      ]
+    },
+    {
+      "name": "cpptool",
+      "type": "EXECUTABLE",
+      "sources": [
+        "src/cpptool/main.cpp",
+        "src/cpptool/ops.cpp",
+        "src/cpptool/remote.cpp"
+      ]
+    },
+    {
+      "name": "c11tool",
+      "type": "EXECUTABLE",
+      "sources": [
+        "src/c11tool/main.cpp",
+        "src/c11tool/items.cpp"
+      ]
+    },
+    {
+      "name": "cxtool",
+      "type": "EXECUTABLE",
+      "sources": [
+        "src/cxtool/main.cpp"
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "key": "cli_base_name(const char *)",
+      "file": "src/util.c",
+      "line": 8,
+      "target": "cli_util",
+      "lang": "c",
+      "stage": "C1"
+    },
+    {
+      "key": "cli_say(const char *)",
+      "file": "src/util.c",
+      "line": 13,
+      "target": "cli_util",
+      "lang": "c",
+      "stage": "C1"
+    },
+    {
+      "key": "cli_set_quiet()",
+      "file": "src/util.c",
+      "line": 20,
+      "target": "cli_util",
+      "lang": "c",
+      "stage": "C1"
+    },
+    {
+      "key": "usage() @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 17,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1",
+      "note": "src/mbox/main.c에도 같은 이름의 static usage가 있음. 두 파일 이름이 모두 main.c라 libclang USR(c:main.c@F@usage)이 같음"
+    },
+    {
+      "key": "print_version() @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 21,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "parse_color(const char *) @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 24,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "enable_debug() @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 34,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cmd_add(int, char **) @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 36,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cmd_rm(int, char **) @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 44,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "remote_add(int, char **) @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 60,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "remote_show(int, char **) @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 62,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cmd_remote(int, char **) @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 69,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/optc/main.c",
+      "file": "src/optc/main.c",
+      "line": 82,
+      "target": "optc",
+      "lang": "c",
+      "stage": "C1",
+      "note": "C 실행 파일 optc와 mbox의 main은 USR이 c:@F@main으로 같고 C++ 셋의 main은 c:@F@main#I#**C#로 같음. 타깃마다 따로인 함수"
+    },
+    {
+      "key": "tool_stats(int, char **) @src/optc/tools.c",
+      "file": "src/optc/tools.c",
+      "line": 7,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "tool_dump(int, char **) @src/optc/tools.c",
+      "file": "src/optc/tools.c",
+      "line": 13,
+      "target": "optc",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "optc_find_tool(const char *)",
+      "file": "src/optc/tools.c",
+      "line": 27,
+      "target": "optc",
+      "lang": "c",
+      "stage": "C1"
+    },
+    {
+      "key": "hello_main(int, char **) @src/mbox/main.c",
+      "file": "src/mbox/main.c",
+      "line": 8,
+      "target": "mbox",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "count_main(int, char **) @src/mbox/main.c",
+      "file": "src/mbox/main.c",
+      "line": 13,
+      "target": "mbox",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "mver_main() @src/mbox/main.c",
+      "file": "src/mbox/main.c",
+      "line": 19,
+      "target": "mbox",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "find_applet(const char *) @src/mbox/main.c",
+      "file": "src/mbox/main.c",
+      "line": 32,
+      "target": "mbox",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "init_log() @src/mbox/main.c",
+      "file": "src/mbox/main.c",
+      "line": 43,
+      "target": "mbox",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "init_env() @src/mbox/main.c",
+      "file": "src/mbox/main.c",
+      "line": 45,
+      "target": "mbox",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "usage() @src/mbox/main.c",
+      "file": "src/mbox/main.c",
+      "line": 58,
+      "target": "mbox",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1",
+      "note": "src/optc/main.c의 usage와 USR이 같음(파일 이름이 같은 static 함수)"
+    },
+    {
+      "key": "main(int, char **) @src/mbox/main.c",
+      "file": "src/mbox/main.c",
+      "line": 60,
+      "target": "mbox",
+      "lang": "c",
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/cpptool/main.cpp",
+      "file": "src/cpptool/main.cpp",
+      "line": 9,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::log_short() @src/cpptool/ops.cpp",
+      "file": "src/cpptool/ops.cpp",
+      "line": 13,
+      "target": "cpptool",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::log_long(const Args &) @src/cpptool/ops.cpp",
+      "file": "src/cpptool/ops.cpp",
+      "line": 15,
+      "target": "cpptool",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::usage()",
+      "file": "src/cpptool/ops.cpp",
+      "line": 24,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::run_init(const Args &)",
+      "file": "src/cpptool/ops.cpp",
+      "line": 26,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::run_status(bool)",
+      "file": "src/cpptool/ops.cpp",
+      "line": 28,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::run_log(const Args &)",
+      "file": "src/cpptool/ops.cpp",
+      "line": 31,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::run_gc()",
+      "file": "src/cpptool/ops.cpp",
+      "line": 43,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::run_external(std::string_view)",
+      "file": "src/cpptool/ops.cpp",
+      "line": 45,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::enable_trace()",
+      "file": "src/cpptool/ops.cpp",
+      "line": 50,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::Remote::dispatch(const Args &)",
+      "file": "src/cpptool/remote.cpp",
+      "line": 12,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::Remote::add(const Args &)",
+      "file": "src/cpptool/remote.cpp",
+      "line": 24,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "cpptool::Remote::list(const Args &)",
+      "file": "src/cpptool/remote.cpp",
+      "line": 36,
+      "target": "cpptool",
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/c11tool/main.cpp",
+      "file": "src/c11tool/main.cpp",
+      "line": 9,
+      "target": "c11tool",
+      "stage": "C1"
+    },
+    {
+      "key": "c11::add_item(const std::string &, int)",
+      "file": "src/c11tool/items.cpp",
+      "line": 15,
+      "target": "c11tool",
+      "stage": "C1"
+    },
+    {
+      "key": "c11::list_items(bool)",
+      "file": "src/c11tool/items.cpp",
+      "line": 20,
+      "target": "c11tool",
+      "stage": "C1"
+    },
+    {
+      "key": "c11::remote_add()",
+      "file": "src/c11tool/items.cpp",
+      "line": 22,
+      "target": "c11tool",
+      "stage": "C1"
+    },
+    {
+      "key": "c11::remote_rm(const std::string &)",
+      "file": "src/c11tool/items.cpp",
+      "line": 24,
+      "target": "c11tool",
+      "stage": "C1"
+    },
+    {
+      "key": "c11::gc()",
+      "file": "src/c11tool/items.cpp",
+      "line": 26,
+      "target": "c11tool",
+      "stage": "C1"
+    },
+    {
+      "key": "cx::usage()",
+      "file": "src/cxtool/main.cpp",
+      "line": 19,
+      "target": "cxtool",
+      "stage": "C1"
+    },
+    {
+      "key": "cx::list_targets()",
+      "file": "src/cxtool/main.cpp",
+      "line": 21,
+      "target": "cxtool",
+      "stage": "C1"
+    },
+    {
+      "key": "cx::use_json()",
+      "file": "src/cxtool/main.cpp",
+      "line": 23,
+      "target": "cxtool",
+      "stage": "C1"
+    },
+    {
+      "key": "cx::build(const std::vector<std::string> &)",
+      "file": "src/cxtool/main.cpp",
+      "line": 25,
+      "target": "cxtool",
+      "stage": "C1"
+    },
+    {
+      "key": "cx::clean()",
+      "file": "src/cxtool/main.cpp",
+      "line": 32,
+      "target": "cxtool",
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/cxtool/main.cpp",
+      "file": "src/cxtool/main.cpp",
+      "line": 36,
+      "target": "cxtool",
+      "stage": "C1"
+    }
+  ],
+  "edges": [
+    {
+      "from": "usage() @src/optc/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:18"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "print_version() @src/optc/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:21"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cmd_add(int, char **) @src/optc/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:38"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cmd_rm(int, char **) @src/optc/main.c",
+      "to": "usage() @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:54"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cmd_rm(int, char **) @src/optc/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:57"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "remote_add(int, char **) @src/optc/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:60"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "remote_add(int, char **) @src/optc/main.c",
+      "to": "usage() @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:60"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cmd_remote(int, char **) @src/optc/main.c",
+      "to": "usage() @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:71",
+        "src/optc/main.c:79"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cmd_remote(int, char **) @src/optc/main.c",
+      "to": "remote_add(int, char **) @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:74"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cmd_remote(int, char **) @src/optc/main.c",
+      "to": "remote_show(int, char **) @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:77"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "enable_debug() @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:95"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "usage() @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:101",
+        "src/optc/main.c:113",
+        "src/optc/main.c:122",
+        "src/optc/main.c:129",
+        "src/optc/main.c:148"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "print_version() @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:103"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "optc_find_tool(const char *)",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:111"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "parse_color(const char *) @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:117"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "cmd_add(int, char **) @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:133",
+        "src/optc/main.c:146"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "cmd_rm(int, char **) @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:136"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "cmd_remote(int, char **) @src/optc/main.c",
+      "kind": "call",
+      "at": [
+        "src/optc/main.c:139"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tool_dump(int, char **) @src/optc/tools.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/optc/tools.c:15"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "tool_stats(int, char **) @src/optc/tools.c",
+      "kind": "dyn",
+      "at": [
+        "src/optc/main.c:126"
+      ],
+      "stage": "C2",
+      "via": "kTools",
+      "note": "tool->run(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+    },
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "tool_dump(int, char **) @src/optc/tools.c",
+      "kind": "dyn",
+      "at": [
+        "src/optc/main.c:126"
+      ],
+      "stage": "C2",
+      "via": "kTools",
+      "note": "tool->run(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+    },
+    {
+      "from": "hello_main(int, char **) @src/mbox/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mbox/main.c:10"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "mver_main() @src/mbox/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mbox/main.c:19"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "usage() @src/mbox/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mbox/main.c:58"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "cli_base_name(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mbox/main.c:64"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "cli_set_quiet()",
+      "kind": "call",
+      "at": [
+        "src/mbox/main.c:66"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "mver_main() @src/mbox/main.c",
+      "kind": "call",
+      "at": [
+        "src/mbox/main.c:69"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "find_applet(const char *) @src/mbox/main.c",
+      "kind": "call",
+      "at": [
+        "src/mbox/main.c:71",
+        "src/mbox/main.c:75"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "usage() @src/mbox/main.c",
+      "kind": "call",
+      "at": [
+        "src/mbox/main.c:78"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "init_log() @src/mbox/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/mbox/main.c:62"
+      ],
+      "stage": "C2",
+      "via": "kHooks",
+      "note": "kHooks[i].init(). 시작 때 차례로 모두 부르는 표. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "init_env() @src/mbox/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/mbox/main.c:62"
+      ],
+      "stage": "C2",
+      "via": "kHooks",
+      "note": "kHooks[i].init(). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "hello_main(int, char **) @src/mbox/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/mbox/main.c:73",
+        "src/mbox/main.c:76"
+      ],
+      "stage": "C2",
+      "via": "kApplets",
+      "note": "a->main(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "count_main(int, char **) @src/mbox/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/mbox/main.c:73",
+        "src/mbox/main.c:76"
+      ],
+      "stage": "C2",
+      "via": "kApplets",
+      "note": "a->main(…). {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+    },
+    {
+      "from": "main(int, char **) @src/cpptool/main.cpp",
+      "to": "cpptool::enable_trace()",
+      "kind": "call",
+      "at": [
+        "src/cpptool/main.cpp:12"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cpptool/main.cpp",
+      "to": "cpptool::usage()",
+      "kind": "call",
+      "at": [
+        "src/cpptool/main.cpp:15",
+        "src/cpptool/main.cpp:20",
+        "src/cpptool/main.cpp:42"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cpptool/main.cpp",
+      "to": "cpptool::run_init(const Args &)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/main.cpp:23"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cpptool/main.cpp",
+      "to": "cpptool::run_status(bool)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/main.cpp:26"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cpptool/main.cpp",
+      "to": "cpptool::Remote::dispatch(const Args &)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/main.cpp:30"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cpptool/main.cpp",
+      "to": "cpptool::run_log(const Args &)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/main.cpp:34"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cpptool/main.cpp",
+      "to": "cpptool::run_gc()",
+      "kind": "call",
+      "at": [
+        "src/cpptool/main.cpp:37"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cpptool/main.cpp",
+      "to": "cpptool::run_external(std::string_view)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/main.cpp:40"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::log_short() @src/cpptool/ops.cpp",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:13"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::log_long(const Args &) @src/cpptool/ops.cpp",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:17"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::usage()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:24"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::run_init(const Args &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:26"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::run_status(bool)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:28"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::run_log(const Args &)",
+      "to": "cpptool::log_short() @src/cpptool/ops.cpp",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:34"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::run_log(const Args &)",
+      "to": "cpptool::log_long(const Args &) @src/cpptool/ops.cpp",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:37"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::run_log(const Args &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:40"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::run_gc()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/ops.cpp:43"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::Remote::dispatch(const Args &)",
+      "to": "cpptool::usage()",
+      "kind": "call",
+      "at": [
+        "src/cpptool/remote.cpp:14",
+        "src/cpptool/remote.cpp:21"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::Remote::add(const Args &)",
+      "to": "cpptool::usage()",
+      "kind": "call",
+      "at": [
+        "src/cpptool/remote.cpp:26"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::Remote::add(const Args &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/remote.cpp:30",
+        "src/cpptool/remote.cpp:33"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::Remote::list(const Args &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cpptool/remote.cpp:36"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpptool::Remote::dispatch(const Args &)",
+      "to": "cpptool::Remote::add(const Args &)",
+      "kind": "dyn",
+      "at": [
+        "src/cpptool/remote.cpp:18"
+      ],
+      "stage": "C2",
+      "via": "kEntries",
+      "note": "(this->*e.run)(args). 멤버 함수 포인터 표. libclang에서 CallExpr의 대상 참조가 없음. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+    },
+    {
+      "from": "cpptool::Remote::dispatch(const Args &)",
+      "to": "cpptool::Remote::list(const Args &)",
+      "kind": "dyn",
+      "at": [
+        "src/cpptool/remote.cpp:18"
+      ],
+      "stage": "C2",
+      "via": "kEntries",
+      "note": "(this->*e.run)(args). 멤버 함수 포인터 표. libclang에서 CallExpr의 대상 참조가 없음. {\"이름\", 함수} 표의 함수 포인터 필드로 부름. 종류와 via는 C2-1이 정함(cpp-mini의 kCommands와 같이 dyn으로 적어 둠)"
+    },
+    {
+      "from": "main(int, char **) @src/c11tool/main.cpp",
+      "to": "c11::add_item(const std::string &, int)",
+      "kind": "call",
+      "at": [
+        "src/c11tool/main.cpp:20"
+      ],
+      "stage": "C1",
+      "note": "callback에 넘긴 람다 안의 호출. 람다는 함수가 아니므로 감싼 main의 엣지(C1)"
+    },
+    {
+      "from": "main(int, char **) @src/c11tool/main.cpp",
+      "to": "c11::list_items(bool)",
+      "kind": "call",
+      "at": [
+        "src/c11tool/main.cpp:40"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/c11tool/main.cpp",
+      "to": "c11::remote_rm(const std::string &)",
+      "kind": "call",
+      "at": [
+        "src/c11tool/main.cpp:43"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/c11tool/main.cpp",
+      "to": "c11::gc()",
+      "kind": "call",
+      "at": [
+        "src/c11tool/main.cpp:46"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/c11tool/main.cpp",
+      "to": "c11::remote_add()",
+      "kind": "call",
+      "at": [
+        "src/c11tool/main.cpp:28"
+      ],
+      "stage": "C2",
+      "note": "callback(c11::remote_add): 함수를 값으로 넘김(호출식이 아님). CLI11이 parse 안에서 부름. Rust에서 함수 값 참조가 call 엣지인 것과 같이 call로 적어 둠. 종류는 C2-1(콜백 등록)이 정함"
+    },
+    {
+      "from": "c11::add_item(const std::string &, int)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11tool/items.cpp:17"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "c11::list_items(bool)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11tool/items.cpp:20"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "c11::remote_add()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11tool/items.cpp:22"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "c11::remote_rm(const std::string &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11tool/items.cpp:24"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cx::usage()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:19"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cx::list_targets()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:21"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cx::build(const std::vector<std::string> &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:27",
+        "src/cxtool/main.cpp:29"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cx::clean()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:32"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cxtool/main.cpp",
+      "to": "cx::list_targets()",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:54"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cxtool/main.cpp",
+      "to": "cx::use_json()",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:57"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cxtool/main.cpp",
+      "to": "cx::usage()",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:60",
+        "src/cxtool/main.cpp:69"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cxtool/main.cpp",
+      "to": "cx::build(const std::vector<std::string> &)",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:65"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cxtool/main.cpp",
+      "to": "cx::clean()",
+      "kind": "call",
+      "at": [
+        "src/cxtool/main.cpp:67"
+      ],
+      "stage": "C1"
+    }
+  ],
+  "commands": [
+    {
+      "path": "optc",
+      "root": "main(int, char **) @src/optc/main.c",
+      "target": "optc",
+      "stage": "C1",
+      "note": "실행 파일 optc의 main"
+    },
+    {
+      "path": "mbox",
+      "root": "main(int, char **) @src/mbox/main.c",
+      "target": "mbox",
+      "stage": "C1",
+      "note": "실행 파일 mbox의 main"
+    },
+    {
+      "path": "cpptool",
+      "root": "main(int, char **) @src/cpptool/main.cpp",
+      "target": "cpptool",
+      "stage": "C1",
+      "note": "실행 파일 cpptool의 main"
+    },
+    {
+      "path": "c11tool",
+      "root": "main(int, char **) @src/c11tool/main.cpp",
+      "target": "c11tool",
+      "stage": "C1",
+      "note": "실행 파일 c11tool의 main"
+    },
+    {
+      "path": "cxtool",
+      "root": "main(int, char **) @src/cxtool/main.cpp",
+      "target": "cxtool",
+      "stage": "C1",
+      "note": "실행 파일 cxtool의 main"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "optc add",
+      "root": "cmd_add(int, char **) @src/optc/main.c",
+      "reg": "src/optc/main.c:132",
+      "stage": "C2",
+      "note": "getopt_long 뒤의 낱말 argv[optind]을 strcmp로 견주는 사슬"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "optc rm",
+      "root": "cmd_rm(int, char **) @src/optc/main.c",
+      "reg": "src/optc/main.c:135",
+      "stage": "C2",
+      "note": "같은 사슬. rm 안의 getopt -f는 rm의 옵션"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "optc remote add",
+      "root": "remote_add(int, char **) @src/optc/main.c",
+      "reg": "src/optc/main.c:73",
+      "stage": "C2",
+      "note": "remote 분기가 넘긴 함수 cmd_remote 안에서 다음 낱말 argv[1]을 견주는 사슬. optc remote는 묶음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "optc remote show",
+      "root": "remote_show(int, char **) @src/optc/main.c",
+      "reg": "src/optc/main.c:76",
+      "stage": "C2",
+      "note": "같은 사슬"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "optc -t stats",
+      "root": "tool_stats(int, char **) @src/optc/tools.c",
+      "reg": "src/optc/tools.c:22",
+      "desc": "count the items",
+      "stage": "C2",
+      "note": "옵션 -t의 값(optarg)을 optc_find_tool이 {\"이름\", 설명, 함수} 표 kTools에서 strcmp로 찾음. 옵션 값이 이름 표에서 함수를 고르므로 커맨드(ninja -t와 같음)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "optc -t dump",
+      "root": "tool_dump(int, char **) @src/optc/tools.c",
+      "reg": "src/optc/tools.c:23",
+      "desc": "print the items",
+      "stage": "C2",
+      "note": "같은 표"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "optc version",
+      "inline": "optc version src/optc/main.c:141",
+      "reg": "src/optc/main.c:141",
+      "stage": "C2",
+      "note": "사슬의 분기가 printf만 하고 끝남. 핸들러 함수가 없어 보고서 inlineHandlers"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mhello",
+      "root": "hello_main(int, char **) @src/mbox/main.c",
+      "reg": "src/mbox/main.c:28",
+      "stage": "C2",
+      "note": "argv[0]의 끝 이름(cli_base_name)을 표 kApplets에서 strcmp로 찾음(busybox 꼴). 실행 이름으로 고르는 커맨드 줄이라 경로가 그 이름으로 시작함(Rust의 argv[0] 맨 위 이름과 같음)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mcount",
+      "root": "count_main(int, char **) @src/mbox/main.c",
+      "reg": "src/mbox/main.c:29",
+      "stage": "C2",
+      "note": "같은 표"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mbox mhello",
+      "root": "hello_main(int, char **) @src/mbox/main.c",
+      "reg": "src/mbox/main.c:28",
+      "stage": "C2",
+      "note": "같은 표를 argv[1]로도 찾음. 길마다 커맨드 하나, 핸들러와 등록 위치는 같음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mbox mcount",
+      "root": "count_main(int, char **) @src/mbox/main.c",
+      "reg": "src/mbox/main.c:29",
+      "stage": "C2",
+      "note": "같은 표, argv[1]"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mver",
+      "root": "mver_main() @src/mbox/main.c",
+      "reg": "src/mbox/main.c:68",
+      "stage": "C2",
+      "note": "argv[0]의 끝 이름을 strcmp로 견주는 분기"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cpptool init",
+      "root": "cpptool::run_init(const Args &)",
+      "reg": "src/cpptool/main.cpp:22",
+      "stage": "C2",
+      "note": "std::string cmd = argv[1]; cmd == \"init\""
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cpptool status",
+      "root": "cpptool::run_status(bool)",
+      "reg": "src/cpptool/main.cpp:25",
+      "stage": "C2",
+      "note": "std::string ==. 인자 안의 rest[0] == \"-s\"는 옵션"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cpptool log",
+      "root": "cpptool::run_log(const Args &)",
+      "reg": "src/cpptool/main.cpp:33",
+      "stage": "C2",
+      "note": "std::string_view의 compare(\"log\") == 0. run_log는 낱말이 없으면 제 일을 하므로 묶음이 아니고 커맨드로 남음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cpptool log short",
+      "root": "cpptool::log_short() @src/cpptool/ops.cpp",
+      "reg": "src/cpptool/ops.cpp:33",
+      "stage": "C2",
+      "note": "run_log 안에서 args[0]을 두 낱말과 견주는 사슬(낱말이 있을 때만)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cpptool log long",
+      "root": "cpptool::log_long(const Args &) @src/cpptool/ops.cpp",
+      "reg": "src/cpptool/ops.cpp:36",
+      "stage": "C2",
+      "note": "같은 사슬"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cpptool gc",
+      "root": "cpptool::run_gc()",
+      "reg": "src/cpptool/main.cpp:36",
+      "stage": "C2",
+      "note": "std::string_view =="
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cpptool remote add",
+      "root": "cpptool::Remote::add(const Args &)",
+      "reg": "src/cpptool/remote.cpp:8",
+      "stage": "C2",
+      "note": "remote 분기가 부르는 Remote::dispatch가 {\"이름\", 멤버 함수 포인터} 표 kEntries를 std::string_view ==로 찾음. cpptool remote는 묶음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cpptool remote list",
+      "root": "cpptool::Remote::list(const Args &)",
+      "reg": "src/cpptool/remote.cpp:9",
+      "stage": "C2",
+      "note": "같은 표"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11tool add",
+      "root": "c11::add_item(const std::string &, int)",
+      "reg": "src/c11tool/main.cpp:20",
+      "desc": "Add an item",
+      "stage": "C2",
+      "note": "CLI11 add_subcommand(\"add\")에 callback으로 넘긴 람다가 부르는 함수"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11tool list",
+      "root": "c11::list_items(bool)",
+      "reg": "src/c11tool/main.cpp:39",
+      "desc": "List the items",
+      "stage": "C2",
+      "note": "parse 뒤의 if (*list)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11tool remote add",
+      "root": "c11::remote_add()",
+      "reg": "src/c11tool/main.cpp:28",
+      "desc": "Add a remote",
+      "stage": "C2",
+      "note": "remote 아래 add_subcommand(\"add\")->callback(c11::remote_add). 함수를 값으로 넘김. c11tool remote는 묶음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11tool remote rm",
+      "root": "c11::remote_rm(const std::string &)",
+      "reg": "src/c11tool/main.cpp:42",
+      "desc": "Remove a remote",
+      "stage": "C2",
+      "note": "parse 뒤의 if (rm->parsed())"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11tool gc",
+      "root": "c11::gc()",
+      "reg": "src/c11tool/main.cpp:45",
+      "desc": "Collect garbage",
+      "stage": "C2",
+      "note": "parse 뒤의 app.got_subcommand(\"gc\"). 이름 글자로 정의 커맨드를 찾음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11tool version",
+      "inline": "c11tool version src/c11tool/main.cpp:34",
+      "reg": "src/c11tool/main.cpp:34",
+      "stage": "C2",
+      "note": "callback 람다가 std::puts만 부름. 핸들러 함수가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cxtool build",
+      "root": "cx::build(const std::vector<std::string> &)",
+      "reg": "src/cxtool/main.cpp:64",
+      "stage": "C2",
+      "note": "cxxopts parse_positional({\"command\", …})로 정한 위치 인자 command의 값을 std::string ==로 견줌. 분기가 rc에 담고 이어 가지만 사슬 뒤에는 return rc뿐이라 커맨드(leveldbutil dump와 같은 꼴)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "cxtool clean",
+      "root": "cx::clean()",
+      "reg": "src/cxtool/main.cpp:66",
+      "stage": "C2",
+      "note": "같은 사슬"
+    }
+  ],
+  "notCommands": [
+    {
+      "root": "print_version() @src/optc/main.c",
+      "at": "src/optc/main.c:102",
+      "why": "옵션 -V(--version)는 함수를 부르고 끝나도 옵션. Rust에서 clap의 --version, --help가 커맨드가 아닌 것과 같음",
+      "stage": "C2"
+    },
+    {
+      "root": "parse_color(const char *) @src/optc/main.c",
+      "at": "src/optc/main.c:116",
+      "why": "--color의 값을 strcmp로 견주는 parse_color는 값을 숫자로 바꿀 뿐. 옵션 값은 이름 표에서 함수를 고를 때만 커맨드(ninja -d, -w와 같음)",
+      "stage": "C2"
+    },
+    {
+      "root": "enable_debug() @src/optc/main.c",
+      "at": "src/optc/main.c:94",
+      "why": "환경 변수(getenv)를 견주는 분기. argv에서 온 낱말이 아님",
+      "stage": "C2"
+    },
+    {
+      "path": "optc x-",
+      "at": "src/optc/main.c:145",
+      "why": "strncmp(word, \"x-\", 2): 앞부분만 견줌. 낱말 전체가 같아야 커맨드",
+      "stage": "C2"
+    },
+    {
+      "path": "optc remote",
+      "root": "cmd_remote(int, char **) @src/optc/main.c",
+      "at": "src/optc/main.c:138",
+      "why": "아래 단계 낱말을 다시 나누는 분기라 묶음(Rust의 uv pip). cmd_remote는 낱말이 없으면 usage로 끝남",
+      "stage": "C2"
+    },
+    {
+      "path": "optc tool",
+      "at": "src/optc/main.c:83",
+      "why": "getopt_long의 struct option 표 kLong도 {\"이름\", …} 꼴이지만 함수가 없는 옵션 표",
+      "stage": "C2"
+    },
+    {
+      "path": "optc color",
+      "at": "src/optc/main.c:83",
+      "why": "같은 옵션 표",
+      "stage": "C2"
+    },
+    {
+      "root": "cli_set_quiet()",
+      "at": "src/mbox/main.c:65",
+      "why": "argv[0] 이름을 견주지만 분기가 설정만 하고 이어 감. 사슬 뒤에서 다른 저장소 함수(find_applet 등)를 부르므로 커맨드가 아님(lz4의 lz4cat, unlz4와 같은 꼴)",
+      "stage": "C2"
+    },
+    {
+      "root": "init_log() @src/mbox/main.c",
+      "at": "src/mbox/main.c:54",
+      "why": "시작 때 차례로 모두 부르는 {\"이름\", 함수} 표. 낱말로 찾지 않음",
+      "stage": "C2"
+    },
+    {
+      "root": "init_env() @src/mbox/main.c",
+      "at": "src/mbox/main.c:55",
+      "why": "같은 표",
+      "stage": "C2"
+    },
+    {
+      "root": "cpptool::usage()",
+      "at": "src/cpptool/main.cpp:19",
+      "why": "\"-h\", \"--help\": '-'로 시작하는 글자는 옵션",
+      "stage": "C2"
+    },
+    {
+      "path": "cpptool remote",
+      "root": "cpptool::Remote::dispatch(const Args &)",
+      "at": "src/cpptool/main.cpp:28",
+      "why": "묶음. Remote::dispatch는 낱말이 없으면 usage로 끝남",
+      "stage": "C2"
+    },
+    {
+      "root": "cpptool::run_external(std::string_view)",
+      "at": "src/cpptool/main.cpp:39",
+      "why": "word.substr(0, 4) == \"git-\": 앞부분만 견줌",
+      "stage": "C2"
+    },
+    {
+      "root": "cpptool::enable_trace()",
+      "at": "src/cpptool/main.cpp:11",
+      "why": "환경 변수를 견주는 분기",
+      "stage": "C2"
+    },
+    {
+      "path": "cpptool remote add origin",
+      "at": "src/cpptool/remote.cpp:29",
+      "why": "커맨드 핸들러 안에서 한 글자와 한 번만 견주는 것은 사용자가 준 값. 안쪽 사슬은 서로 다른 낱말 둘 이상과 견줄 때만",
+      "stage": "C2"
+    },
+    {
+      "path": "c11tool remote",
+      "at": "src/c11tool/main.cpp:26",
+      "why": "아래 커맨드가 있는 CLI11 커맨드는 묶음",
+      "stage": "C2"
+    },
+    {
+      "path": "c11tool debug",
+      "at": "src/c11tool/main.cpp:35",
+      "why": "정의만 있고 callback도 parse 뒤 확인도 없음. 핸들러가 없고 그 자리 코드도 없음(Rust에서 분기가 없는 variant와 같음)",
+      "stage": "C2"
+    },
+    {
+      "path": "c11tool -v",
+      "at": "src/c11tool/main.cpp:13",
+      "why": "add_flag, add_option은 옵션",
+      "stage": "C2"
+    },
+    {
+      "root": "cx::list_targets()",
+      "at": "src/cxtool/main.cpp:53",
+      "why": "result.count(\"list\")로 플래그를 보고 함수를 부름. 옵션이라 커맨드가 아님",
+      "stage": "C2"
+    },
+    {
+      "root": "cx::use_json()",
+      "at": "src/cxtool/main.cpp:56",
+      "why": "위치 인자가 아닌 옵션 --format의 값을 견줌",
+      "stage": "C2"
+    }
+  ],
+  "notFunctions": [
+    {
+      "what": "cpptool::Remote의 암시적 기본 생성자",
+      "at": "src/cpptool/remote.hpp:10",
+      "why": "컴파일러가 만든 함수(count_ = 0 초기화). 소스에 본문이 없음"
+    },
+    {
+      "what": "람다 둘",
+      "at": "src/c11tool/main.cpp:20, src/c11tool/main.cpp:34",
+      "why": "람다는 함수가 아니고 본문의 호출은 감싼 main의 엣지"
+    },
+    {
+      "what": "cxxopts::ParseResult의 암시적 생성자와 대입",
+      "at": "shim/include/cxxopts.hpp:45",
+      "why": "shim 헤더의 클래스에서 컴파일러가 만든 함수. shim은 저장소 함수가 아님"
+    }
+  ],
+  "notEdges": [
+    {
+      "from": "main(int, char **) @src/optc/main.c",
+      "to": "tool_stats(int, char **) @src/optc/tools.c",
+      "kind": "call",
+      "why": "tool->run(…)은 함수 포인터 호출. 직접 호출이 아님"
+    },
+    {
+      "from": "cpptool::Remote::dispatch(const Args &)",
+      "to": "cpptool::Remote::add(const Args &)",
+      "kind": "call",
+      "why": "(this->*e.run)(…)은 멤버 함수 포인터 호출"
+    },
+    {
+      "from": "main(int, char **) @src/mbox/main.c",
+      "to": "hello_main(int, char **) @src/mbox/main.c",
+      "kind": "call",
+      "why": "a->main(…)은 함수 포인터 호출"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "c11tool, cxtool의 --help와 cxtool -h",
+      "why": "라이브러리가 더하거나 플래그로 보는 도움말. Rust에서 clap이 더하는 help를 세지 않는 것과 같음"
+    }
+  ]
+}

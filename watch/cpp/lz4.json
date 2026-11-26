@@ -348,6 +348,48 @@
       "key": "main(int, const char **)",
       "file": "programs/lz4cli.c",
       "line": 498
+    },
+    {
+      "key": "BMK_benchFiles(const char **, unsigned int, int, int, const char *)",
+      "file": "programs/bench.c",
+      "line": 697,
+      "stage": "C2",
+      "note": "C2-3 notCommands의 루트(-b(벤치마크)). 호출 표본의 함수가 아님"
+    },
+    {
+      "key": "LZ4IO_displayCompressedFilesInfo(const char **, size_t)",
+      "file": "programs/lz4io.c",
+      "line": 3189,
+      "stage": "C2",
+      "note": "C2-3 notCommands의 루트(--list, -l 아닌 --list). 호출 표본의 함수가 아님"
+    },
+    {
+      "key": "LZ4IO_decompressFilename(const char *, const char *, const LZ4IO_prefs_t *)",
+      "file": "programs/lz4io.c",
+      "line": 2816,
+      "stage": "C2",
+      "note": "C2-3 notCommands의 루트(-d, -t, unlz4, lz4cat(DEFAULT_DECOMPRESSOR)). 호출 표본의 함수가 아님"
+    },
+    {
+      "key": "LZ4IO_decompressMultipleFilenames(const char **, int, const char *, const LZ4IO_prefs_t *)",
+      "file": "programs/lz4io.c",
+      "line": 2831,
+      "stage": "C2",
+      "note": "C2-3 notCommands의 루트(-d -m). 호출 표본의 함수가 아님"
+    },
+    {
+      "key": "LZ4IO_compressFilename(const char *, const char *, int, const LZ4IO_prefs_t *)",
+      "file": "programs/lz4io.c",
+      "line": 1789,
+      "stage": "C2",
+      "note": "C2-3 notCommands의 루트(-z와 기본 동작(DEFAULT_COMPRESSOR)). 호출 표본의 함수가 아님"
+    },
+    {
+      "key": "LZ4IO_compressMultipleFilenames(const char **, int, const char *, int, const LZ4IO_prefs_t *)",
+      "file": "programs/lz4io.c",
+      "line": 1807,
+      "stage": "C2",
+      "note": "C2-3 notCommands의 루트(-z -m). 호출 표본의 함수가 아님"
     }
   ],
   "commands": [
@@ -359,10 +401,48 @@
       "root": "main(int, const char **)"
     }
   ],
+  "notCommands": [
+    {
+      "root": "BMK_benchFiles(const char **, unsigned int, int, int, const char *)",
+      "at": "programs/lz4cli.c:882",
+      "why": "mode == om_bench일 때 부름. 동작 방식은 옵션(-b)이 mode 변수에 넣은 값이고, 낱말을 견주는 분기가 아님",
+      "stage": "C2"
+    },
+    {
+      "root": "LZ4IO_displayCompressedFilesInfo(const char **, size_t)",
+      "at": "programs/lz4cli.c:994",
+      "why": "mode == om_list(--list)일 때 부름. 옵션이 정한 mode 값으로 나눔",
+      "stage": "C2"
+    },
+    {
+      "root": "LZ4IO_decompressFilename(const char *, const char *, const LZ4IO_prefs_t *)",
+      "at": "programs/lz4cli.c:984",
+      "why": "mode == om_decompress(-d, -t, 실행 이름 unlz4와 lz4cat)일 때. 실행 이름은 strcmp가 아닌 저장소 함수 exeNameMatch로 견주고 mode만 정함",
+      "stage": "C2"
+    },
+    {
+      "root": "LZ4IO_decompressMultipleFilenames(const char **, int, const char *, const LZ4IO_prefs_t *)",
+      "at": "programs/lz4cli.c:984",
+      "why": "-d와 -m을 함께 줄 때",
+      "stage": "C2"
+    },
+    {
+      "root": "LZ4IO_compressFilename(const char *, const char *, int, const LZ4IO_prefs_t *)",
+      "at": "programs/lz4cli.c:996",
+      "why": "기본 동작과 -z. 옵션 조합(-m, -l)으로 다시 나뉨",
+      "stage": "C2"
+    },
+    {
+      "root": "LZ4IO_compressMultipleFilenames(const char **, int, const char *, int, const LZ4IO_prefs_t *)",
+      "at": "programs/lz4cli.c:996",
+      "why": "-z와 -m을 함께 줄 때",
+      "stage": "C2"
+    }
+  ],
   "outOfScope": [
     {
       "what": "lz4의 동작 방식(-z, -d, -t, -b, -l, --list)과 실행 파일 이름(unlz4, lz4cat, lz4c)",
-      "why": "main 안에서 strcmp와 switch로 mode 변수를 정한 뒤 나중에 분기함. 서브커맨드가 아니라 옵션이라 C2-3에서 다룰지 정함"
+      "why": "C2-3에서 커맨드로 두지 않기로 함(notCommands). 옵션(-z, -d, -t, -b, --list)과 실행 이름(exeNameMatch)은 mode 변수만 정하고, 일은 main 끝의 if (mode == …) 사슬이 다른 옵션(-m, -l)과 섞어 고름. 낱말을 견주는 분기가 아니고 Rust에서도 플래그는 커맨드가 아님. 모두 lz4 main 커맨드에서 닿음"
     },
     {
       "what": "lib/의 외부 연결 함수 147개(liblz4 공개 API)",

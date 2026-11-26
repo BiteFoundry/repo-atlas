@@ -1090,20 +1090,11 @@
     {
       "group": "CLI",
       "verb": "CLI",
-      "path": "mini table",
-      "root": "mini::cmd::dispatch(const char *, int, char **)",
-      "reg": "src/main.cpp:44",
-      "stage": "C2",
-      "note": "argv strcmp 분기. 아래 표로 다시 나뉨"
-    },
-    {
-      "group": "CLI",
-      "verb": "CLI",
       "path": "mini table count",
       "root": "mini::cmd::cmd_count(int, char **)",
       "reg": "src/commands.cpp:36",
       "stage": "C2",
-      "note": "{\"이름\", 함수} 표(C2-3)"
+      "note": "{\"이름\", 함수} 표 kCommands. dispatch(argv[2], …)가 table 분기 안에서 불리므로 경로가 mini table로 시작함(C2-3)"
     },
     {
       "group": "CLI",
@@ -1112,7 +1103,7 @@
       "root": "mini::cmd::cmd_sum(int, char **)",
       "reg": "src/commands.cpp:37",
       "stage": "C2",
-      "note": "{\"이름\", 함수} 표"
+      "note": "{\"이름\", 함수} 표 kCommands. dispatch(argv[2], …)가 table 분기 안에서 불리므로 경로가 mini table로 시작함(C2-3)"
     },
     {
       "group": "CLI",
@@ -1121,7 +1112,16 @@
       "root": "mini::cmd::cmd_help(int, char **)",
       "reg": "src/commands.cpp:38",
       "stage": "C2",
-      "note": "{\"이름\", 함수} 표"
+      "note": "{\"이름\", 함수} 표 kCommands. dispatch(argv[2], …)가 table 분기 안에서 불리므로 경로가 mini table로 시작함(C2-3)"
+    }
+  ],
+  "notCommands": [
+    {
+      "path": "mini table",
+      "root": "mini::cmd::dispatch(const char *, int, char **)",
+      "at": "src/main.cpp:44",
+      "why": "아래 단계 낱말을 표 kCommands로 다시 나누는 분기라 묶음. Rust에서 다른 서브커맨드의 앞부분인 서브커맨드(uv pip)가 커맨드가 아닌 것과 같음. dispatch는 낱말이 없을 때 제 일을 하지 않음(맞는 이름이 없으면 cmd_help). C1-2는 커맨드로 적었으나 C2-3에서 뺌",
+      "stage": "C2"
     }
   ],
   "tests": [
