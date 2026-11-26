@@ -1,0 +1,34 @@
+{
+  "packages": [
+    {
+      "name": "arms-demo",
+      "dir": "crates/arms-demo",
+      "targets": [
+        {
+          "name": "arms-demo",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/arms-demo/src/main.rs"
+        }
+      ],
+      "deps": [
+        "arms-derive"
+      ]
+    },
+    {
+      "name": "arms-derive",
+      "dir": "crates/arms-derive",
+      "targets": [
+        {
+          "name": "arms_derive",
+          "kind": [
+            "proc-macro"
+          ],
+          "src_path": "crates/arms-derive/src/lib.rs"
+        }
+      ],
+      "deps": []
+    }
+  ]
+}

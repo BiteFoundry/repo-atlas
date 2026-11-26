@@ -144,24 +144,24 @@
       "commit": "b59758e5a6effe3a9df3ec84a2f28d319d178234",
       "date": "2026-08-07T21:36:07-04:00",
       "tool": {
-        "repoAtlas": "d0d44b10d32f",
+        "repoAtlas": "954a2b8e1e61",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
       "metrics": {
         "adapters.exports": 0,
-        "adapters.inlineHandlers": 1,
+        "adapters.inlineHandlers": 0,
         "adapters.routes": 0,
         "adapters.rpcs": 5,
-        "adapters.subcommands": 3,
+        "adapters.subcommands": 4,
         "adapters.timers": 0,
         "adapters.unknownMessages": 3,
         "adapters.unmatchedRequests": 0,
         "callSites": 2841,
-        "commandGroups.CLI": 3,
+        "commandGroups.CLI": 4,
         "commandGroups.gRPC": 5,
         "commandGroups.실행 파일": 2,
-        "commands": 10,
+        "commands": 11,
         "condEdges": 183,
         "configMissingRoots": 0,
         "edges.call": 685,
@@ -202,6 +202,7 @@
         "gRPC Instrument.WatchTaskDetails",
         "gRPC Instrument.WatchUpdates",
         "tokio-console gen-completion",
+        "tokio-console gen-config",
         "xtask check-docs-images",
         "xtask gen-proto"
       ]

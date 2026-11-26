@@ -69,13 +69,21 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 서로 다른 variant가 같은 이름이 되면 어느 것도 버리지 않음. 뒤의 것 id에 ` #2`, ` #3`을 붙이고 보고서 `adapters.commandCollisions`에 `이름 파일:줄 파일:줄`로 남김(없으면 이 항목은 보고서에 없음)
   - 다른 서브커맨드의 앞부분인 서브커맨드(`uv pip`)는 커맨드가 아님. 그것만 고르는 분기(`Commands::Pip(PipNamespace { cert, .. }) => …`)는 옵션을 읽는 코드로 봄. 분기 안에서 바깥 분기가 고른 variant를 다시 나누는 `match`도 새 서브커맨드가 아님
   - 같은 서브커맨드를 고르는 분기가 여러 `match`에 있으면(옵션을 미리 읽는 `match`와 실행하는 `match`) 서브커맨드를 가장 많이 고르는 `match`의 분기를 씀
-  - 핸들러는 분기가 일을 맡기는 함수. 본문이 식 하나이거나 문장 하나인 블록이면 본문에서 처음 나오는 저장소 함수. 문장 여러 개인 블록이면 호출인 문장(`f(x)?;`, `Box::pin(g(y)).await`, 마지막 식) 중 저장소 함수를 부르는 마지막 문장의 첫 함수. `let` 문장은 인자를 준비하는 것이라 보지 않음. 대문자로 시작하는 경로를 부르는 식(`Ok(…)`, `Self::Query(…)`처럼 튜플 구조체나 variant를 만드는 것)은 인자 안에 호출이 있을 때만 호출인 문장(`Ok(run(x)?)`). qdrant의 `Ok(Self::Query(QueryRequest { .., ..QueryRequest::new(n) }))`는 값을 만드는 문장이라 핸들러가 아님
+  - 핸들러는 분기가 일을 맡기는 함수. 본문이 식 하나이거나 문장 하나인 블록이면 본문에서 처음 나오는 저장소 함수
+  - 문장 여러 개인 블록이면 문장마다 그 문장이 부르는 이름(부르는 함수, 메서드 사슬의 앞 호출, 인자 안의 호출. 클로저와 블록 안은 보지 않음) 중 처음 나오는 저장소 함수를 그 문장의 함수로 보고, 아래 차례로 처음 정해지는 것을 씀(13단계 13-2. 12단계까지는 호출인 문장 중 마지막 것이라 저장이나 캐시 갱신 같은 뒤처리가 핸들러가 됐음)
+    1. 마지막 식이 저장소 함수를 부르면 그 함수(`Box::pin(g(y)).await`, `Ok(run(x)?)`). 마지막 식이 호출은 아니지만 안에서 저장소 함수를 부르면(`if s { a(&x) } else { b(&x) }`) 인라인. 그 밖에는 마지막 식이 쓰는 이름을 묶은 `let`의 함수(`let page = c.move_page(&id).await?; refresh(&c, &id).await; (json!({"page": page}), …)`의 `move_page`). 마지막 식이 함수를 부르지 않는 `let`의 이름으로 값을 만들면(`Ok(Self::Search(SearchRequest { query, filter, … }))`) 인라인
+    2. 값을 버리는 문장(`add_site(&mut cfg, args)?;`, `let _ = f(x);`)
+    3. `let` 문장(`let st = daemon::start(cfg).await?;` 뒤에 `st`를 찍기만 함). 분기 본문의 다른 곳(갈래, 반복, 클로저 안)에서 다른 저장소 함수를 부르지 않을 때만
+  - 같은 `match`의 다른 분기도 부르는 함수(설정 저장, 캐시 갱신, 모든 질의가 읽는 필터)는 공통 단계라서 1의 마지막 식이 아니면 고르지 않음
+  - 한 단계에 후보가 여럿이면 패턴이 묶은 이름(`args`, `id`, 그 이름으로 만든 `let` 이름)을 받는 것이 하나일 때 그것. 없거나 여럿이면 짐작하지 않고 인라인. 이름은 식의 낱말과 서식 문자열 안의 이름(`format!("{n}")`)으로 봄
+  - 대문자로 시작하는 경로를 부르는 식(`Ok(…)`, `Self::Query(…)`처럼 튜플 구조체나 variant를 만드는 것)은 인자 안에 호출이 있을 때만 호출인 문장(`Ok(run(x)?)`). qdrant의 `Ok(Self::Query(QueryRequest { .., ..QueryRequest::new(n) }))`는 값을 만드는 문장이라 핸들러가 아님
+  - 고정 사례는 `fixtures/extract-arms`(시험 `crates/atlas-extract/tests/arms.rs`, 색인은 `cargo run -p atlas-extract --example arms-index`)
   - tonic 서비스 trait의 impl이 여럿이면(실제 서비스와 그것을 감싸 텔레메트리를 더하는 래퍼) 생성된 서버를 만드는 `XServer::new(…)`나 `with_interceptor(…)`의 인자가 이름으로 적은 타입(`PointsServer::new(PointsTelemetryWrapper::new(s))`의 `PointsTelemetryWrapper`)의 impl을 핸들러로 씀. tonic이 처음 부르는 함수가 그것이고, 래퍼에서 안쪽 서비스로는 call이나 dyn 엣지로 이어짐. 인자가 변수뿐이라 타입을 모르면 전처럼 모든 impl이 후보이고 파일 순서로 처음 것. 클라이언트 호출의 net 엣지도 고른 impl로만 감
   - 생성된 클라이언트의 서비스 메서드는 그 타입의 고유 메서드만. `self.inner.clone().list_files(…)`의 `clone` 같은 trait 메서드는 서버 호출이 아님
   - 주기 작업에서 `sleep(d)`의 인자가 변수이고 그 루프 안에서 그 변수에 다시 값을 넣으면(`d = (d * 2).min(max)`) 기다리는 시간을 늘리며 조건이나 다시 시작을 기다리는 루프라 `TIMER`로 보지 않음
   - 시험 코드(`#[test]`, `#[cfg(test)]` 모듈, `tests/`)가 만든 라우터와 앱은 진입점으로 세지 않음. 거기서 부르는 핸들러는 그 시험의 진입 함수가 됨
   - 미들웨어는 `layer`, `wrap` 인자 안에 값으로 넘긴 함수(`from_fn(require_key)`, `with_extractor(extract_tokens)`)만. 인자 안에서 부르는 함수(`Extension(config.github_token())`, `Limiter::new(n)`)는 라우터를 만들 때 한 번 부르는 것이라 그 함수의 call 엣지로 둠
-- 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(저장소 함수를 부르는 호출 문장이 없는 블록. `if`의 갈래 안에서만 부르는 블록도 여기에 듦. 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 `동사 경로 파일:줄`이나 `커맨드 파일:줄`로 남김. 함수로 빼면 잡힘
+- 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(위 규칙으로 고를 함수가 없는 블록. `if`의 갈래 안에서만 부르는 블록도 여기에 듦. 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 `동사 경로 파일:줄`이나 `커맨드 파일:줄`로 남김. 함수로 빼면 잡힘
 - 저장소 함수 없이 등록한 axum `fallback`, `fallback_service`, `nest_service`, `route_service`(tower-http `ServeDir` 같은 서비스)도 핸들러 함수가 없는 진입점이라 `inlineHandlers`에 `FALLBACK 파일:줄`, `SERVICE 경로 파일:줄`로 남김. `fallback(handler)`처럼 저장소 함수를 넘기면 아직 커맨드로 만들지 않고 call 엣지로 둠
 - 실제 저장소 넷의 진입점 정답 목록을 `watch/expected/`에 손으로 써 두고 감시에서 맞춤(7.5)
 

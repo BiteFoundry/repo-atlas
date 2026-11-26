@@ -155,9 +155,34 @@ pub struct Arm {
     pub inline: bool,
     /// where the `match` expression the arm belongs to starts
     pub match_at: Pos,
-    /// in a block of several statements: the statements that are a call (`f(x)?;`,
-    /// `Box::pin(g(y)).await`, the block's last expression), in order
-    pub call_stmts: Vec<Range>,
+    /// the names the pattern binds: `Cmd::Add(args)`, `Cmd::Remove { id, json }`
+    pub binds: Vec<String>,
+    /// in a block of several statements: its statements, in order (empty otherwise)
+    pub stmts: Vec<ArmStmt>,
+}
+
+/// A statement of an arm's block (see [`Arm::stmts`]).
+#[derive(Debug, Clone)]
+pub struct ArmStmt {
+    pub range: Range,
+    /// for a statement that is a call (`f(x)?;`, `let y = c.m(x).await?;`, `Box::pin(g(y)).await`):
+    /// where the names it calls are written, in source order. The called name, the receivers of a
+    /// method chain and the calls in the arguments, not what is inside closures and blocks
+    /// (`a.or_else(|| f())` gives `or_else` only)
+    pub heads: Vec<Pos>,
+    pub kind: StmtKind,
+    /// the names the statement mentions
+    pub uses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
+    /// the block's last expression (the arm's value) or a `return`
+    Value,
+    /// `let` with the names it binds
+    Let(Vec<String>),
+    /// a statement whose value is dropped: `f(x)?;`, `let _ = f(x);`, an `if` in the middle
+    Dropped,
 }
 
 /// A path in a pattern: `config::Cmd::Gen` and where its last segment is written.
@@ -500,6 +525,90 @@ fn is_call(e: &syn::Expr) -> bool {
     }
 }
 
+/// Where the names a call statement calls are written (see [`ArmStmt::heads`]).
+fn call_heads(e: &syn::Expr, out: &mut Vec<Span>) {
+    match e {
+        syn::Expr::Call(c) => {
+            if let syn::Expr::Path(p) = &*c.func
+                && let Some(s) = p.path.segments.last()
+            {
+                out.push(s.ident.span());
+            }
+            for a in &c.args {
+                call_heads(a, out);
+            }
+        }
+        syn::Expr::MethodCall(m) => {
+            call_heads(&m.receiver, out);
+            out.push(m.method.span());
+            for a in &m.args {
+                call_heads(a, out);
+            }
+        }
+        syn::Expr::Try(t) => call_heads(&t.expr, out),
+        syn::Expr::Await(a) => call_heads(&a.base, out),
+        syn::Expr::Paren(p) => call_heads(&p.expr, out),
+        syn::Expr::Reference(r) => call_heads(&r.expr, out),
+        syn::Expr::Field(f) => call_heads(&f.base, out),
+        syn::Expr::Return(r) => {
+            if let Some(x) = &r.expr {
+                call_heads(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The names a pattern binds (`x`, `ref mut y`, `v @ …`); a capitalized one is a constant.
+fn pat_names(p: &syn::Pat) -> Vec<String> {
+    struct Names(Vec<String>);
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_pat_ident(&mut self, i: &'ast syn::PatIdent) {
+            let n = i.ident.to_string();
+            if !n.starts_with(|c: char| c.is_ascii_uppercase()) {
+                self.0.push(n);
+            }
+            visit::visit_pat_ident(self, i);
+        }
+    }
+    let mut v = Names(Vec::new());
+    v.visit_pat(p);
+    v.0
+}
+
+/// Every identifier in some code, with the names a format string reads (`format!("{n} {key:?}")`).
+fn idents(ts: TokenStream, out: &mut Vec<String>) {
+    fn add(out: &mut Vec<String>, s: String) {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    for t in ts {
+        match t {
+            TokenTree::Group(g) => idents(g.stream(), out),
+            TokenTree::Ident(i) => add(out, i.to_string()),
+            TokenTree::Literal(l) => {
+                let Some(s) = first_str(&TokenTree::Literal(l)) else {
+                    continue;
+                };
+                for part in s.replace("{{", "").split('{').skip(1) {
+                    let name: String = part
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty()
+                        && !name.starts_with(|c: char| c.is_ascii_digit())
+                        && part[name.len()..].starts_with(['}', ':'])
+                    {
+                        add(out, name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A path whose last segment is capitalized: a tuple struct or an enum variant.
 fn is_constructor(f: &syn::Expr) -> bool {
     matches!(f, syn::Expr::Path(p) if p.path.segments.last().is_some_and(|s| {
@@ -741,6 +850,55 @@ impl Walker<'_> {
                 out
             }
             _ => vec![Vec::new()],
+        }
+    }
+
+    fn arm_stmt(&self, s: &syn::Stmt, last: bool) -> ArmStmt {
+        let mut heads = Vec::new();
+        let mut uses = Vec::new();
+        let kind = match s {
+            syn::Stmt::Local(l) => {
+                if let Some(init) = &l.init {
+                    if is_call(&init.expr) {
+                        call_heads(&init.expr, &mut heads);
+                    }
+                    idents(init.expr.to_token_stream(), &mut uses);
+                    if let Some((_, e)) = &init.diverge {
+                        idents(e.to_token_stream(), &mut uses);
+                    }
+                }
+                let names: Vec<String> = pat_names(&l.pat)
+                    .into_iter()
+                    .filter(|n| !n.starts_with('_'))
+                    .collect();
+                if names.is_empty() {
+                    StmtKind::Dropped
+                } else {
+                    StmtKind::Let(names)
+                }
+            }
+            syn::Stmt::Expr(e, semi) => {
+                if is_call(e) {
+                    call_heads(e, &mut heads);
+                }
+                idents(e.to_token_stream(), &mut uses);
+                if matches!(e, syn::Expr::Return(_)) || (last && semi.is_none()) {
+                    StmtKind::Value
+                } else {
+                    StmtKind::Dropped
+                }
+            }
+            syn::Stmt::Macro(m) => {
+                idents(m.mac.tokens.clone(), &mut uses);
+                StmtKind::Dropped
+            }
+            syn::Stmt::Item(_) => StmtKind::Dropped,
+        };
+        ArmStmt {
+            range: self.range(s.span()),
+            heads: heads.into_iter().map(|h| self.pos(h.start())).collect(),
+            kind,
+            uses,
         }
     }
 
@@ -1162,16 +1320,16 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 .find_map(|t| first_str(&t));
             let alts = self.pat_alts(&arm.pat);
             let range = self.range(arm.span());
-            let call_stmts = match &*arm.body {
-                syn::Expr::Block(b) if b.block.stmts.len() > 1 => b
-                    .block
-                    .stmts
-                    .iter()
-                    .filter_map(|s| match s {
-                        syn::Stmt::Expr(e, _) if is_call(e) => Some(self.range(e.span())),
-                        _ => None,
-                    })
-                    .collect(),
+            let stmts = match &*arm.body {
+                syn::Expr::Block(b) if b.block.stmts.len() > 1 => {
+                    let n = b.block.stmts.len();
+                    b.block
+                        .stmts
+                        .iter()
+                        .enumerate()
+                        .map(|(k, s)| self.arm_stmt(s, k + 1 == n))
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             let inline = match &*arm.body {
@@ -1191,7 +1349,8 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 range,
                 inline,
                 match_at,
-                call_stmts,
+                binds: pat_names(&arm.pat),
+                stmts,
             });
         }
         visit::visit_expr_match(self, e);
@@ -1646,13 +1805,43 @@ fn f() {
         assert_eq!(segs(&s.arms[1]), [vec!["A::F"]]);
         assert_eq!(s.arms[0].alts[0][2].at, Pos { line: 3, col: 28 });
         assert_eq!(s.arms[0].match_at, s.arms[1].match_at);
-        let starts: Vec<u32> = s.arms[0].call_stmts.iter().map(|r| r.start.line).collect();
-        assert_eq!(starts, [5, 6]);
-        assert!(s.arms[1].call_stmts.is_empty());
+        let kinds = |a: &Arm| -> Vec<(u32, usize, StmtKind)> {
+            a.stmts
+                .iter()
+                .map(|s| (s.range.start.line, s.heads.len(), s.kind.clone()))
+                .collect()
+        };
+        let y = || StmtKind::Let(vec!["y".into()]);
+        assert_eq!(
+            kinds(&s.arms[0]),
+            [
+                (4, 1, y()),
+                (5, 1, StmtKind::Dropped),
+                (6, 2, StmtKind::Value)
+            ]
+        );
+        // `Box::pin(k(y))`: the wrapper's name, then the call inside
+        assert_eq!(
+            s.arms[0].stmts[2].heads,
+            [Pos { line: 6, col: 17 }, Pos { line: 6, col: 21 }]
+        );
+        assert!(s.arms[0].stmts[1].uses.contains(&"y".to_string()));
+        let mut names = Vec::new();
+        idents(
+            quote::quote!(Ok(format!("{{x}} {n} {key:?} {0}", a.b))),
+            &mut names,
+        );
+        assert_eq!(names, ["Ok", "format", "n", "key", "a", "b"]);
+        assert_eq!(s.arms[0].binds, ["v"]);
+        assert!(s.arms[1].stmts.is_empty());
+        assert_eq!(s.arms[1].binds, ["z"]);
         // a value built with constructors is not a call; one around a call is
-        assert!(s.arms[2].call_stmts.is_empty());
-        let starts: Vec<u32> = s.arms[3].call_stmts.iter().map(|r| r.start.line).collect();
-        assert_eq!(starts, [14, 15]);
+        let q = StmtKind::Let(vec!["q".into()]);
+        assert_eq!(kinds(&s.arms[2]), [(10, 1, q), (11, 0, StmtKind::Value)]);
+        assert_eq!(
+            kinds(&s.arms[3]),
+            [(14, 1, StmtKind::Dropped), (15, 2, StmtKind::Value)]
+        );
         assert_eq!(
             s.uses,
             [

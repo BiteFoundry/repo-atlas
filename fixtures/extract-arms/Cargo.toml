@@ -1,0 +1,11 @@
+# A std-only workspace for the handler of a match arm whose body has several statements
+# (BUILD-GUIDE 2.2, crates/atlas-extract/tests/arms.rs). Not built by the repo-atlas workspace.
+# Rebuild the index with: cargo run -p atlas-extract --example arms-index
+[workspace]
+resolver = "3"
+members = ["crates/arms-demo", "crates/arms-derive"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false

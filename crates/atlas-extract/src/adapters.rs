@@ -575,6 +575,150 @@ fn clap_tree(
     }
 }
 
+/// The functions two or more arms of one `match` call: steps the subcommands share (saving the
+/// configuration, refreshing a cache), not what one of them hands its work to.
+fn shared_calls(ctx: &Ctx, doc: usize, match_at: Pos) -> HashSet<usize> {
+    let Some(syn) = &ctx.syntax[doc] else {
+        return HashSet::new();
+    };
+    let mut seen: HashMap<usize, usize> = HashMap::new();
+    for a in syn.arms.iter().filter(|a| a.match_at == match_at) {
+        let fns: HashSet<usize> = ctx
+            .functions_in(doc, a.body)
+            .into_iter()
+            .map(|(_, i)| i)
+            .collect();
+        for i in fns {
+            *seen.entry(i).or_default() += 1;
+        }
+    }
+    seen.into_iter()
+        .filter(|&(_, n)| n > 1)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The function an arm whose body is a block of several statements hands its work to
+/// (docs/BUILD-GUIDE.md 2.2), or none when the arm does the work in place. A statement's function
+/// is the first repository function among the names it calls ([`ArmStmt::heads`]).
+///
+/// What other arms of the same `match` call too (`cfg.save()?;`, a filter every query reads) is a
+/// shared step, never the handler unless it is the last expression.
+///
+/// 1. The arm's value: the last expression when it calls one. When the last expression calls
+///    repository functions inside it (`if s { a(&x) } else { b(&x) }`): in place. Else the `let`
+///    whose name the last expression uses
+///    (`let page = c.move_page(&id)?; refresh(&id); (json!({"page": page}), …)`). A value made of
+///    other `let` names (`Ok(Self::Search(SearchRequest { query, filter, … }))`): in place.
+/// 2. Else a statement whose value is dropped (`add_site(&mut cfg, args)?;`).
+/// 3. Else a `let` (`let st = daemon::start(cfg).await?;` before printing `st`), only when the
+///    arm calls no other repository function anywhere in its body.
+///
+/// Where several are left, the only one that receives what the pattern bound (`args`, `id`, or a
+/// `let` name made from them); none or several of those: in place.
+fn block_handler(
+    ctx: &Ctx,
+    doc: usize,
+    a: &crate::syntax::Arm,
+    shared: &HashSet<usize>,
+) -> Option<usize> {
+    use crate::syntax::StmtKind;
+    let stmts = &a.stmts;
+    let fns: Vec<Option<usize>> = stmts
+        .iter()
+        .map(|s| {
+            s.heads.iter().find_map(|&at| {
+                ctx.symbol_at(doc, at)
+                    .and_then(|sym| ctx.resolve(sym, doc, at))
+                    .filter(|&i| ctx.is_graph(i))
+            })
+        })
+        .collect();
+    let mut carried: HashSet<&str> = a.binds.iter().map(String::as_str).collect();
+    let mut receives = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        let r = s.uses.iter().any(|u| carried.contains(u.as_str()));
+        if r && let StmtKind::Let(names) = &s.kind {
+            carried.extend(names.iter().map(String::as_str));
+        }
+        receives.push(r);
+    }
+    let pick = |ks: Vec<usize>| -> Option<usize> {
+        if let [k] = ks.as_slice() {
+            return fns[*k];
+        }
+        match ks
+            .into_iter()
+            .filter(|&k| receives[k])
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            [k] => fns[*k],
+            _ => None,
+        }
+    };
+    let last = stmts.len().checked_sub(1)?;
+    if stmts[last].kind == StmtKind::Value {
+        if fns[last].is_some() {
+            return fns[last];
+        }
+        // the last expression chooses among calls of its own (`if s { a(&x) } else { b(&x) }`): the
+        // `let` lines prepare their arguments
+        if !ctx.functions_in(doc, stmts[last].range).is_empty() {
+            return None;
+        }
+        let tail = &stmts[last].uses;
+        // a name the last expression uses, from the last `let` that binds it
+        let ks: Vec<usize> = (0..last)
+            .filter(|&k| {
+                let StmtKind::Let(names) = &stmts[k].kind else {
+                    return false;
+                };
+                fns[k].is_some_and(|f| !shared.contains(&f))
+                    && names.iter().any(|n| {
+                        tail.contains(n)
+                            && !stmts[k + 1..last]
+                                .iter()
+                                .any(|s| matches!(&s.kind, StmtKind::Let(m) if m.contains(n)))
+                    })
+            })
+            .collect();
+        if !ks.is_empty() {
+            return pick(ks);
+        }
+        // a value made of what the `let` lines hold (`Ok(Self::Search(SearchRequest { query, … }))`)
+        // is built in place
+        if stmts[..last].iter().any(
+            |s| matches!(&s.kind, StmtKind::Let(names) if names.iter().any(|n| tail.contains(n))),
+        ) {
+            return None;
+        }
+    }
+    let ks: Vec<usize> = (0..stmts.len())
+        .filter(|&k| {
+            stmts[k].kind == StmtKind::Dropped && fns[k].is_some_and(|f| !shared.contains(&f))
+        })
+        .collect();
+    if !ks.is_empty() {
+        return pick(ks);
+    }
+    let known: HashSet<usize> = fns.iter().flatten().chain(shared).copied().collect();
+    if ctx
+        .functions_in(doc, a.body)
+        .iter()
+        .any(|(_, i)| !known.contains(i))
+    {
+        return None;
+    }
+    let ks: Vec<usize> = (0..stmts.len())
+        .filter(|&k| {
+            fns[k].is_some_and(|f| !shared.contains(&f))
+                && matches!(stmts[k].kind, StmtKind::Let(_))
+        })
+        .collect();
+    pick(ks)
+}
+
 pub(crate) fn find(ctx: &Ctx) -> Found {
     let docs = ctx.ix.documents.len();
     let mut f = Found {
@@ -1497,6 +1641,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 .push(format!("{} {}", words.join(" "), at.join(" ")));
         }
     }
+    let mut shared: HashMap<(usize, Pos), HashSet<usize>> = HashMap::new();
     for (k, p) in picks.iter().enumerate() {
         let Some(id) = ids.get(&k) else {
             continue;
@@ -1504,19 +1649,18 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         let (a, doc) = (p.arm, p.doc);
         let file = &ctx.ix.documents[doc].path;
         let label = p.words.join(" ");
-        // the function the arm hands the work to: in a block of several statements, the last
-        // statement that calls one (`let` lines prepare its arguments)
-        let first = if !a.call_stmts.is_empty() {
-            a.call_stmts
-                .iter()
-                .rev()
-                .find_map(|r| ctx.functions_in(doc, *r).first().copied())
+        // the function the arm hands the work to
+        let first = if !a.stmts.is_empty() {
+            let shared = shared
+                .entry((doc, a.match_at))
+                .or_insert_with(|| shared_calls(ctx, doc, a.match_at));
+            block_handler(ctx, doc, a, shared)
         } else if a.inline {
             None
         } else {
-            ctx.functions_in(doc, a.body).first().copied()
+            ctx.functions_in(doc, a.body).first().map(|&(_, i)| i)
         };
-        let Some((_, root)) = first else {
+        let Some(root) = first else {
             f.report
                 .inline_handlers
                 .push(format!("{id} {file}:{}", a.range.start.line + 1));
