@@ -239,6 +239,11 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `fixtures/extract-mcp/` | MCP 어댑터 고정 사례: 표준 라이브러리만 쓰는 workspace. 직접 만든 JSON-RPC 서버, `#[serde(tag = "method")]` enum으로 받는 서버, rmcp 꼴의 도구 라우터(속성 매크로는 아무것도 바꾸지 않는 로컬 proc-macro)와 손으로 만든 라우트(rmcp 타입은 `tools/sdk.rs`의 흉내). `tests/mcp.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example mcp-index`로 다시 만듦 |
 | `fixtures/cpp-core/` | C/C++ 고정 사례: CMake 프로젝트(라이브러리 하나, C++ 실행 파일, C 실행 파일), 표준 라이브러리만. 가상 함수, 오버로드, 템플릿, 람다, `static` 함수, 한정한 호출. 손으로 쓴 정답(`expected.json`)을 `crates/atlas-cpp/tests/core.rs`가 컴파일 명령과 CMake configure 두 길로 대조 |
 | `fixtures/cpp-mini/` | C/C++ 고정 사례: 표준 라이브러리만 쓰는 CMake 프로젝트(C 라이브러리 타깃 하나, C++ 타깃 셋). 클래스와 가상 함수, 오버로드, 템플릿, 람다, `std::thread`, 함수 포인터 표, argv 분기, `extern "C"` API, 시험 매크로 흉내. 손으로 쓴 정답 `expected.json`, 대조는 `scripts/cpp-compare.mjs`. 공개 저장소 정답은 `watch/cpp/` |
+| `fixtures/cpp-synth/` | C++ 데이터 고정 사례: 손으로 만든 `lang: cpp` 데이터(CMake 타깃 다섯, 커밋 셋)와 엔진 정답 파일, 터미널 화면 파일. 화면 말("타깃")과 C/C++ 코드 강조를 확인 |
+| `fixtures/cpp-indirect/` | C/C++ 간접 엣지 고정 사례(C2-1): 함수 포인터와 그 표, 콜백, `std::function`, 스레드(`spawn`), 큐와 조건 변수(`chan`), 주기 스레드. 손으로 쓴 정답 `expected.json` |
+| `fixtures/cpp-tests/` | C/C++ 시험과 공개 API 고정 사례(C2-2): gtest, Catch2, doctest 흉내 헤더, CTest, `extern "C"` API, 신호 처리기. 손으로 쓴 정답 |
+| `fixtures/cpp-cli/` | C/C++ CLI 고정 사례(C2-3): getopt, argv 분기, 커맨드 표, CLI11과 cxxopts 흉내 헤더. 손으로 쓴 정답 |
+| `fixtures/cpp-http/` | C/C++ HTTP와 gRPC 고정 사례(C2-4): cpp-httplib, Crow, Drogon, Boost.Beast, gRPC 흉내 헤더. 손으로 쓴 정답 |
 | `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |
