@@ -1,9 +1,10 @@
 //! `repo-atlas diff`: what changed between two commits, which commands it reaches, which tests to
-//! run, and the PR verdict. Text for people, JSON (the golden diff format plus `nextest`) for CI.
+//! run, and the PR verdict. Text for people, JSON (the golden diff format plus `nextest`, or
+//! `ctest` for C and C++ data) for CI.
 
 use anyhow::{Context, bail};
 use atlas_engine::{Diff, Engine, ImpactKind, Reason, RuleId, RuleLevel, Verdict, golden};
-use atlas_model::Snapshot;
+use atlas_model::{Lang, Snapshot};
 use std::fmt::Write as _;
 
 /// A commit by full sha or unique prefix.
@@ -43,9 +44,15 @@ pub fn range(
     Ok((bi, hi))
 }
 
-pub fn json(d: &Diff<'_>) -> serde_json::Value {
+/// `lang` is the data's (`repo.lang`): Rust data gets the nextest command, C and C++ data the
+/// ctest one.
+pub fn json(d: &Diff<'_>, lang: Lang) -> serde_json::Value {
     let mut v = golden::diff(d);
-    v["nextest"] = d.nextest().into();
+    if lang.is_c_family() {
+        v["ctest"] = d.ctest().into();
+    } else {
+        v["nextest"] = d.nextest().into();
+    }
     v
 }
 
@@ -173,7 +180,7 @@ pub fn text(engine: &Engine<'_>, d: &Diff<'_>, base: &Snapshot<'_>, head: &Snaps
         };
         let _ = writeln!(s, "  {}  {why}", t.name);
     }
-    let _ = writeln!(s, "\n{}", d.nextest());
+    let _ = writeln!(s, "\n{}", d.test_command(engine.atlas().repo.lang()));
     s
 }
 

@@ -17,8 +17,10 @@
 //! parsing processes.
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub mod cli;
 pub mod compdb;
+pub mod history;
 pub mod http;
 pub mod indirect;
 pub mod libclang;
@@ -110,6 +112,9 @@ pub struct BuildReport {
     pub tests_api: tests_api::Report,
     /// indirect edges (C2-1)
     pub indirect: indirect::Report,
+    /// what the parse cache did (C3-1); none without a cache
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<cache::Stats>,
 }
 
 /// The report's adapter part, with the field names of the Rust report's `adapters`.
@@ -212,6 +217,15 @@ pub fn libclang_available() -> Result<(), String> {
         );
         FAILED.get_or_init(|| e).clone()
     })
+}
+
+/// libclang's version (`Ubuntu clang version 18.1.3 (1ubuntu1)`), for the parse cache's key.
+pub fn libclang_version() -> Result<String, String> {
+    let _guard = lock();
+    let parser = parse::Parser::new()?;
+    let v = clang::get_version();
+    drop(parser);
+    Ok(v)
 }
 
 /// One libclang per process (the clang crate's rule): parsing in this process takes turns.
@@ -621,6 +635,20 @@ pub struct Built {
 }
 
 pub fn build(o: &Options) -> anyhow::Result<Built> {
+    build_with(o, &Extra::default())
+}
+
+/// What a build may use besides [`Options`] (C3-1): the parse cache, and the build folder CMake
+/// configured when the caller ran the configure (history) and gives its compile commands.
+#[derive(Default)]
+pub struct Extra<'a> {
+    pub cache: Option<&'a cache::Cache>,
+    pub cmake_build: Option<PathBuf>,
+}
+
+/// [`build`] with a parse cache: units whose result is in the cache are not parsed. The data is
+/// the same.
+pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let mut times = Vec::new();
     let t = Instant::now();
     libclang_available().map_err(|e| anyhow::anyhow!(e))?;
@@ -643,7 +671,7 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
         .clone()
         .or_else(|| cpp.compile_commands.as_ref().map(|c| root.join(c)));
     let (cc, cmake_build) = match compdb::find(&root, given.as_deref())? {
-        Some(p) => (p, None),
+        Some(p) => (p, extra.cmake_build.clone()),
         None if root.join("CMakeLists.txt").is_file() => {
             let build = compdb::build_dir(&root, cpp.build_dir.as_deref().map(Path::new))?;
             let cc = compdb::cmake_configure(&root, &build, &cpp.cmake_args)?;
@@ -684,7 +712,16 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
     let t = Instant::now();
     let jobs = o.jobs.max(1).min(units.len());
     let plain: Vec<Unit> = units.iter().map(|(_, u)| u.clone()).collect();
-    let tus = parse_all(&scope, &plain, jobs, o.worker)?;
+    let (tus, cache_stats) = match extra.cache {
+        Some(c) => {
+            let mut session = c.session(&scope, cmake_build.as_deref());
+            let tus = cache::parse(&mut session, &plain, |misses| {
+                parse_all(&scope, misses, jobs, o.worker)
+            })?;
+            (tus, Some(session.stats))
+        }
+        None => (parse_all(&scope, &plain, jobs, o.worker)?, None),
+    };
     times.push(("파싱", t.elapsed().as_secs_f64()));
 
     let t = Instant::now();
@@ -695,6 +732,7 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
     report.skipped_units = skipped;
     report.jobs = jobs;
+    report.cache = cache_stats;
     times.push(("합치기", t.elapsed().as_secs_f64()));
     Ok(Built {
         atlas,
@@ -1436,6 +1474,12 @@ pub fn text(b: &Built) -> String {
         s.push_str(&format!(
             "atlas.toml 커맨드 중 시작 함수가 없어 뺀 것: {}\n",
             r.config_missing_roots.join(", ")
+        ));
+    }
+    if let Some(c) = &r.cache {
+        s.push_str(&format!(
+            "파싱 캐시: 캐시에서 {}, 새로 파싱 {} (저장 {}, 저장하지 않음 {})\n",
+            c.hits, c.parsed, c.stored, c.not_stored
         ));
     }
     let times: Vec<String> = b

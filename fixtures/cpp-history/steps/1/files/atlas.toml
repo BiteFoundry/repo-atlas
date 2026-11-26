@@ -1,0 +1,3 @@
+# CALC_TEST (tests/test_main.cpp) registers a test the gtest way, as Suite.Name.
+[cpp]
+test_macros = ["CALC_TEST"]

@@ -117,10 +117,12 @@ dependencies = [
  "atlas-extract",
  "atlas-model",
  "clang",
+ "flate2",
  "indexmap",
  "pretty_assertions",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

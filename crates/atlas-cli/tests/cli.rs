@@ -1299,11 +1299,11 @@ fn cpp_build_is_the_same_with_more_processes() {
         fx.as_os_str(),
         OsStr::new("--lang"),
         OsStr::new("cpp"),
-        OsStr::new("--last"),
-        OsStr::new("2"),
+        OsStr::new("--scip"),
+        OsStr::new("x.scip"),
     ]);
     assert_eq!(o.status.code(), Some(2));
-    assert!(text(&o.stderr).contains("--last"), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("--scip"), "{}", text(&o.stderr));
     let o = run(&[
         OsStr::new("build"),
         fx.as_os_str(),

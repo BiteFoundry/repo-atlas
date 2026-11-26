@@ -1,0 +1,384 @@
+//! Parse cache (C3-1): the result of parsing one translation unit ([`Tu`]) kept on disk, so a
+//! file whose compile command and read files did not change is not parsed again, in the next
+//! commit of a history or in the next run.
+//!
+//! - key: the cache format, this program (a hash of its executable) and libclang's version, the
+//!   scope's excluded and generated paths, the unit's path in the repository, its compile command
+//!   and the content of its source file. Paths in the checkout and in the CMake build folder are
+//!   written as placeholders, so another checkout of the same commit (a history worktree) hits
+//! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
+//!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
+//!   every one of those files still has that content
+//! - a unit with an `#include` clang did not find is not stored: a file of that name added later
+//!   would change it
+//!
+//! The same inputs give the same `Tu` with or without the cache, so the data does not depend on
+//! it (`tests/history.rs` builds every commit both ways).
+use crate::parse::{Scope, Tu, Unit};
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Bumped when the entry layout or the meaning of a key changes.
+const FORMAT: &str = "repo-atlas-cpp-cache/1";
+/// Results kept per key (one source file with the headers of several commits).
+pub const VARIANTS: usize = 16;
+/// Placeholders for the checkout and the build folder in keys and stored results. A control
+/// character no path has; JSON writes it as `\u0001`.
+const ROOT: &str = "\u{1}R";
+const BUILD: &str = "\u{1}B";
+
+/// A cache folder opened for one run of `repo-atlas`.
+pub struct Cache {
+    dir: PathBuf,
+    /// what every key starts with: format, program, libclang
+    salt: String,
+    /// content hashes of files outside the checkout and the build folder (system headers),
+    /// read once per run
+    outside: Mutex<HashMap<PathBuf, Option<String>>>,
+}
+
+/// What one build did with the cache, for the report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stats {
+    /// units whose result came from the cache
+    pub hits: usize,
+    /// units parsed
+    pub parsed: usize,
+    /// parsed units stored
+    pub stored: usize,
+    /// parsed units not stored: an `#include` was not found, or libclang failed
+    pub not_stored: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    variants: Vec<Variant>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Variant {
+    /// (file with placeholders, content hash), sorted
+    deps: Vec<(String, String)>,
+    /// the `Tu` as JSON with placeholders, without `includes`
+    tu: String,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The content hash of a file, none when it cannot be read.
+fn file_hash(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(hex(&Sha256::digest(&bytes)[..16]))
+}
+
+impl Cache {
+    /// The default folder: `repo-atlas-cpp-cache` in the temporary directory.
+    pub fn default_dir() -> PathBuf {
+        std::env::temp_dir().join("repo-atlas-cpp-cache")
+    }
+
+    /// Opens (and makes) the cache in `dir` for this program and the libclang it loads.
+    pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("캐시 폴더 {} 만들기 실패", dir.display()))?;
+        let exe = std::env::current_exe().context("실행 파일 경로")?;
+        let program = file_hash(&exe).with_context(|| format!("{} 읽기 실패", exe.display()))?;
+        let clang = crate::libclang_version().map_err(|e| anyhow::anyhow!(e))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            salt: format!("{FORMAT}\n{program}\n{clang}"),
+            outside: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The cache for one checkout: its canonical root and, when CMake configured it, the build
+    /// folder.
+    pub fn session<'a>(&'a self, scope: &'a Scope, build: Option<&Path>) -> Session<'a> {
+        let build = build.and_then(|b| std::fs::canonicalize(b).ok());
+        Session {
+            cache: self,
+            scope,
+            build,
+            local: HashMap::new(),
+            stats: Stats::default(),
+        }
+    }
+}
+
+/// The cache while one checkout is built: file hashes inside it are read once per build.
+pub struct Session<'a> {
+    cache: &'a Cache,
+    scope: &'a Scope,
+    build: Option<PathBuf>,
+    /// content hashes of files in the checkout and the build folder
+    local: HashMap<PathBuf, Option<String>>,
+    pub stats: Stats,
+}
+
+/// The key of a unit and where its entry is.
+pub struct Key {
+    path: PathBuf,
+}
+
+impl Session<'_> {
+    /// `s` with the build folder and the checkout written as placeholders (the build folder first,
+    /// in case it is inside the checkout).
+    fn generic(&self, s: &str) -> String {
+        let mut s = s.to_string();
+        if let Some(b) = &self.build {
+            s = s.replace(&*b.to_string_lossy(), BUILD);
+        }
+        s.replace(&*self.scope.root.to_string_lossy(), ROOT)
+    }
+
+    /// A path with placeholders back in this checkout.
+    fn concrete(&self, s: &str) -> PathBuf {
+        let mut s = s.replace(ROOT, &self.scope.root.to_string_lossy());
+        if let Some(b) = &self.build {
+            s = s.replace(BUILD, &b.to_string_lossy());
+        }
+        PathBuf::from(s)
+    }
+
+    /// The same for a JSON text: the placeholders as JSON writes them.
+    fn json_generic(&self, text: &str) -> String {
+        let esc = |p: &Path| {
+            let q = serde_json::to_string(&*p.to_string_lossy()).unwrap_or_default();
+            q[1..q.len().saturating_sub(1)].to_string()
+        };
+        let mut s = text.to_string();
+        if let Some(b) = &self.build {
+            s = s.replace(&esc(b), "\\u0001B");
+        }
+        s.replace(&esc(&self.scope.root), "\\u0001R")
+    }
+
+    fn json_concrete(&self, text: &str) -> String {
+        let esc = |p: &Path| {
+            let q = serde_json::to_string(&*p.to_string_lossy()).unwrap_or_default();
+            q[1..q.len().saturating_sub(1)].to_string()
+        };
+        let mut s = text.replace("\\u0001R", &esc(&self.scope.root));
+        if let Some(b) = &self.build {
+            s = s.replace("\\u0001B", &esc(b));
+        }
+        s
+    }
+
+    fn hash(&mut self, path: &Path) -> Option<String> {
+        let inside = path.starts_with(&self.scope.root)
+            || self.build.as_ref().is_some_and(|b| path.starts_with(b));
+        if inside {
+            return self
+                .local
+                .entry(path.to_path_buf())
+                .or_insert_with(|| file_hash(path))
+                .clone();
+        }
+        let mut outside = self.cache.outside.lock().unwrap_or_else(|e| e.into_inner());
+        outside
+            .entry(path.to_path_buf())
+            .or_insert_with(|| file_hash(path))
+            .clone()
+    }
+
+    /// The key of `unit`; none when its source file cannot be read.
+    pub fn key(&mut self, unit: &Unit) -> Option<Key> {
+        let content = self.hash(&unit.file)?;
+        let mut h = Sha256::new();
+        let mut put = |s: &str| {
+            h.update(s.as_bytes());
+            h.update([0u8]);
+        };
+        put(&self.cache.salt);
+        put(&self.scope.exclude.join("\n"));
+        put(&self.scope.generated.join("\n"));
+        put(&self.generic(&unit.file.to_string_lossy()));
+        put(&self.generic(&unit.dir.to_string_lossy()));
+        for a in &unit.args {
+            put(&self.generic(a));
+        }
+        put(&content);
+        let k = hex(&h.finalize());
+        Some(Key {
+            path: self.cache.dir.join(&k[..2]).join(format!("{k}.json.gz")),
+        })
+    }
+
+    fn read(path: &Path) -> Option<Entry> {
+        let file = std::fs::File::open(path).ok()?;
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(file)
+            .read_to_string(&mut text)
+            .ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// The stored result of `key` whose read files all still have their content.
+    pub fn get(&mut self, key: &Key) -> Option<Tu> {
+        let entry = Self::read(&key.path)?;
+        let found = entry.variants.iter().find(|v| {
+            v.deps
+                .iter()
+                .all(|(p, h)| self.hash(&self.concrete(p)).as_deref() == Some(h.as_str()))
+        })?;
+        let tu: Tu = serde_json::from_str(&self.json_concrete(&found.tu)).ok()?;
+        self.stats.hits += 1;
+        Some(tu)
+    }
+
+    /// Stores a parsed result under `key` (newest first, [`VARIANTS`] at most). Writing goes
+    /// through a temporary file and a rename, so a reader never sees half an entry; a failed
+    /// write only loses the entry.
+    pub fn put(&mut self, key: &Key, unit: &Unit, tu: &Tu) {
+        self.stats.parsed += 1;
+        if tu.missing_include || tu.failed.is_some() {
+            self.stats.not_stored += 1;
+            return;
+        }
+        let mut deps: Vec<(String, String)> = Vec::with_capacity(tu.includes.len());
+        for p in &tu.includes {
+            if *p == unit.file {
+                continue;
+            }
+            let Some(h) = self.hash(p) else {
+                self.stats.not_stored += 1;
+                return;
+            };
+            deps.push((self.generic(&p.to_string_lossy()), h));
+        }
+        deps.sort();
+        deps.dedup();
+        let mut stored = tu.clone();
+        stored.includes.clear();
+        let Ok(text) = serde_json::to_string(&stored) else {
+            self.stats.not_stored += 1;
+            return;
+        };
+        let mut entry = Self::read(&key.path).unwrap_or(Entry {
+            variants: Vec::new(),
+        });
+        entry.variants.retain(|v| v.deps != deps);
+        entry.variants.insert(
+            0,
+            Variant {
+                deps,
+                tu: self.json_generic(&text),
+            },
+        );
+        entry.variants.truncate(VARIANTS);
+        if write_entry(&key.path, &entry).is_ok() {
+            self.stats.stored += 1;
+        } else {
+            self.stats.not_stored += 1;
+        }
+    }
+}
+
+/// The results of `units` in their order: what `session` has, and the rest from `parse` (given
+/// the units the cache lacks, in order), stored after.
+pub fn parse(
+    session: &mut Session,
+    units: &[Unit],
+    parse: impl FnOnce(&[Unit]) -> anyhow::Result<Vec<Tu>>,
+) -> anyhow::Result<Vec<Tu>> {
+    let mut out: Vec<Option<Tu>> = Vec::with_capacity(units.len());
+    let mut keys: Vec<Option<Key>> = Vec::with_capacity(units.len());
+    let mut misses: Vec<Unit> = Vec::new();
+    for u in units {
+        let key = session.key(u);
+        let hit = key.as_ref().and_then(|k| session.get(k));
+        if hit.is_none() {
+            misses.push(u.clone());
+        }
+        out.push(hit);
+        keys.push(key);
+    }
+    let mut parsed = if misses.is_empty() {
+        Vec::new()
+    } else {
+        parse(&misses)?
+    }
+    .into_iter();
+    for (i, slot) in out.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
+        }
+        let tu = parsed.next().context("파싱 결과가 모자람")?;
+        match &keys[i] {
+            Some(k) => session.put(k, &units[i], &tu),
+            None => {
+                session.stats.parsed += 1;
+                session.stats.not_stored += 1;
+            }
+        }
+        *slot = Some(tu);
+    }
+    Ok(out.into_iter().map(|t| t.expect("every unit")).collect())
+}
+
+fn write_entry(path: &Path, entry: &Entry) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let text = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
+    {
+        let file = std::fs::File::create(&tmp)?;
+        let mut gz = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        gz.write_all(&text)?;
+        gz.finish()?;
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(root: &str) -> Scope {
+        Scope {
+            root: PathBuf::from(root),
+            exclude: Vec::new(),
+            generated: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn paths_become_placeholders_and_back() {
+        let c = Cache {
+            dir: PathBuf::from("/nowhere"),
+            salt: String::new(),
+            outside: Mutex::new(HashMap::new()),
+        };
+        let a = scope("/tmp/wt-a");
+        let mut s = c.session(&a, None);
+        s.build = Some(PathBuf::from("/tmp/wt-a/build"));
+        assert_eq!(s.generic("-I/tmp/wt-a/build/gen"), "-I\u{1}B/gen");
+        assert_eq!(s.generic("-I/tmp/wt-a/include"), "-I\u{1}R/include");
+        let json = r#"{"file":"/tmp/wt-a/x.h","b":"/tmp/wt-a/build/y.h"}"#;
+        let g = s.json_generic(json);
+        assert_eq!(g, r#"{"file":"\u0001R/x.h","b":"\u0001B/y.h"}"#);
+        let b = scope("/tmp/wt-b");
+        let mut t = c.session(&b, None);
+        t.build = Some(PathBuf::from("/tmp/bb"));
+        assert_eq!(
+            t.json_concrete(&g),
+            r#"{"file":"/tmp/wt-b/x.h","b":"/tmp/bb/y.h"}"#
+        );
+        assert_eq!(t.concrete("\u{1}R/a.h"), PathBuf::from("/tmp/wt-b/a.h"));
+    }
+}

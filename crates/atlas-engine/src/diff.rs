@@ -6,7 +6,7 @@ use crate::graph::{Graph, Ids, Node, Toward};
 use crate::view::View;
 use atlas_model::fx::FxIndexMap;
 use atlas_model::schema::{Atlas, Coupling, Edge, EdgeKind, Function, Test};
-use atlas_model::{History, Snapshot};
+use atlas_model::{History, Lang, Snapshot};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -833,4 +833,47 @@ impl Diff<'_> {
         }
         format!("cargo nextest run -E '{}'", parts.join(" |\n  "))
     }
+
+    /// The ctest command for this verdict (C and C++ data), as the viewer shows it: the selected
+    /// tests by name (gtest and Catch2 tests are registered as `Suite.Name`). ctest cannot pick the
+    /// tests of the targets that depend on another, so a widened selection runs them all.
+    pub fn ctest(&self) -> String {
+        const ALL: &str = "ctest --output-on-failure";
+        if self.verdict == Verdict::Full {
+            return ALL.into();
+        }
+        if self.verdict == Verdict::Widen && !self.hub_crates.is_empty() {
+            return format!(
+                "# 타깃 {}에 의존하는 테스트 전체\n{ALL}",
+                self.hub_crates.join(", ")
+            );
+        }
+        if self.tests.is_empty() {
+            return "# 선택된 테스트 없음".into();
+        }
+        let names: Vec<String> = self.tests.iter().map(|t| regex_escape(&t.name)).collect();
+        format!("{ALL} \\\n  -R '^({})$'", names.join("|"))
+    }
+
+    /// The command that runs the selected tests: [`Diff::nextest`] for Rust data, [`Diff::ctest`]
+    /// for C and C++ data (`repo.lang`).
+    pub fn test_command(&self, lang: Lang) -> String {
+        if lang.is_c_family() {
+            self.ctest()
+        } else {
+            self.nextest()
+        }
+    }
+}
+
+/// A test name as ctest's regular expression reads it literally.
+fn regex_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if r"\.^$|()[]{}*+?".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }

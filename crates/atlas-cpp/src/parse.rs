@@ -165,6 +165,14 @@ pub struct Tu {
     /// what C2-1 reads for indirect edges
     #[serde(default)]
     pub indirect: crate::indirect::Facts,
+    /// every file the unit read: the source file, the files of `-include` and what they include,
+    /// as clang names them; what the parse cache checks (C3-1, `cache.rs`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub includes: Vec<PathBuf>,
+    /// an `#include` clang did not find: a later file of that name would change the result, so
+    /// the unit is not cached
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing_include: bool,
 }
 
 const ERRORS_KEPT: usize = 5;
@@ -286,6 +294,8 @@ impl Parser {
             cli: crate::cli::Facts::default(),
             tests_api: Default::default(),
             indirect: Default::default(),
+            includes: Vec::new(),
+            missing_include: false,
         };
         let args = clang_args(unit);
         // relative paths in the arguments and #include are relative to the command's folder;
@@ -294,6 +304,7 @@ impl Parser {
             .parser(&unit.file)
             .arguments(&args)
             .keep_going(true)
+            .detailed_preprocessing_record(true)
             .parse();
         prof.lap("libclang");
         let parsed = match parsed {
@@ -338,6 +349,7 @@ impl Parser {
         prof.lap("indirect");
         tu.c = is_c(&unit.file, &args);
         tu.tests_api = crate::tests_api::scan(root, scope, tu.c);
+        (tu.includes, tu.missing_include) = includes(&parsed, unit, &args);
         prof.lap("tests_api");
         drop(parsed);
         prof.lap("dispose");
@@ -386,6 +398,46 @@ impl Profile {
             eprintln!("{line}");
         }
     }
+}
+
+/// The files `parsed` read, starting from the source file and the `-include` and `-imacros`
+/// files of `args`, through each file's `#include` directives; and whether a directive named a
+/// file clang did not find.
+fn includes(parsed: &clang::TranslationUnit, unit: &Unit, args: &[String]) -> (Vec<PathBuf>, bool) {
+    let mut roots = vec![unit.file.clone()];
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if (a == "-include" || a == "-imacros")
+            && let Some(f) = it.next()
+        {
+            roots.push(absolute(&unit.dir, f).into());
+        }
+    }
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut missing = false;
+    let mut stack: Vec<clang::source::File> = Vec::new();
+    for r in roots {
+        match parsed.get_file(&r) {
+            Some(f) => stack.push(f),
+            None => missing = true,
+        }
+    }
+    while let Some(f) = stack.pop() {
+        let path = f.get_path();
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        out.push(path);
+        for d in f.get_includes() {
+            match d.get_file() {
+                Some(g) => stack.push(g),
+                None => missing = true,
+            }
+        }
+    }
+    out.sort();
+    (out, missing)
 }
 
 fn canonical(p: &Path) -> PathBuf {

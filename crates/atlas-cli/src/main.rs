@@ -75,9 +75,9 @@ enum Command {
         #[arg(long)]
         statechart: Option<PathBuf>,
         /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
-        #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features"])]
+        #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache"])]
         data: Option<PathBuf>,
-        /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 8까지)
+        /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 8까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         jobs: Option<u16>,
         /// 색인할 cargo feature. 쉼표로 나누고 패키지/feature도 됨: --features self-update,uv-dev/render. rust-analyzer와 그것이 빌드 스크립트에 돌리는 cargo check에 넘기고 데이터의 index에 적음. 셋 중 하나라도 주면 atlas.toml의 [index]는 보지 않음
@@ -89,6 +89,12 @@ enum Command {
         /// 기본 feature를 끄고 색인 (cargo --no-default-features)
         #[arg(long)]
         no_default_features: bool,
+        /// C/C++: 파싱 결과 캐시 폴더. 기본은 임시 폴더의 repo-atlas-cpp-cache. 컴파일 명령과 읽은 파일이 같은 번역 단위는 다시 파싱하지 않는다
+        #[arg(long, conflicts_with = "no_cache")]
+        cache_dir: Option<PathBuf>,
+        /// C/C++: 파싱 결과 캐시를 쓰지 않음
+        #[arg(long)]
+        no_cache: bool,
     },
     /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
     Validate {
@@ -108,7 +114,7 @@ enum Command {
         /// 비교할 커밋 sha. 기본은 마지막 커밋
         #[arg(long)]
         head: Option<String>,
-        /// 출력 형식. json은 정답 파일의 비교 형식에 nextest 명령을 더한 것
+        /// 출력 형식. json은 정답 파일의 비교 형식에 시험 명령을 더한 것(Rust는 nextest, C/C++는 ctest)
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
     },
@@ -357,6 +363,17 @@ fn rerun_with_found_libclang() -> anyhow::Result<()> {
     std::process::exit(status.code().unwrap_or(2));
 }
 
+/// The history and cache options of a C/C++ build (C3-1).
+struct CppMore {
+    commits: Option<String>,
+    last: Option<usize>,
+    /// existing data and `--to`
+    append: Option<PathBuf>,
+    to: Option<String>,
+    cache_dir: Option<PathBuf>,
+    no_cache: bool,
+}
+
 /// `build` of a C/C++ repository (docs/PLAN-cpp.md, BUILD-GUIDE 2.8).
 #[allow(clippy::too_many_arguments)]
 fn build_cpp(
@@ -368,6 +385,7 @@ fn build_cpp(
     compile_commands: Option<PathBuf>,
     jobs: Option<u16>,
     statechart: Option<&Path>,
+    more: CppMore,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     rerun_with_found_libclang()?;
@@ -407,7 +425,7 @@ fn build_cpp(
         c.arg("cpp-worker");
         c
     };
-    let mut built = atlas_cpp::build(&atlas_cpp::Options {
+    let options = atlas_cpp::Options {
         dir: dir.to_path_buf(),
         compile_commands,
         jobs,
@@ -421,7 +439,96 @@ fn build_cpp(
         },
         commit,
         config: &config,
-    })?;
+    };
+    let cache = if more.no_cache {
+        None
+    } else {
+        atlas_cpp::libclang_available().map_err(|e| anyhow::anyhow!(e))?;
+        let d = more
+            .cache_dir
+            .clone()
+            .unwrap_or_else(atlas_cpp::cache::Cache::default_dir);
+        Some(atlas_cpp::cache::Cache::open(&d)?)
+    };
+    let range = match (more.commits, more.last, &more.append) {
+        (Some(_), Some(_), _) => {
+            return Err(Failure::Other(anyhow::anyhow!(
+                "--commits와 --last는 함께 쓸 수 없음"
+            )));
+        }
+        (Some(r), None, None) => Some(atlas_cpp::history::Range::Commits(r)),
+        (None, Some(n), None) => Some(atlas_cpp::history::Range::Last(n)),
+        (None, None, Some(path)) => {
+            let data = read_checked(path)?;
+            if !data.repo.lang().is_c_family() {
+                return Err(Failure::Other(anyhow::anyhow!(
+                    "{}는 Rust 데이터임. C/C++ 데이터에만 이어 붙임",
+                    path.display()
+                )));
+            }
+            Some(atlas_cpp::history::Range::Append {
+                data: Box::new(data),
+                to: more.to.clone(),
+            })
+        }
+        (None, None, None) => None,
+        _ => {
+            return Err(Failure::Other(anyhow::anyhow!(
+                "--append는 --commits, --last와 함께 쓸 수 없음"
+            )));
+        }
+    };
+    if range.is_none() && more.to.is_some() {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--to는 --append와 함께만 씀"
+        )));
+    }
+    let (mut built, summary) = match range {
+        None => {
+            let b = atlas_cpp::build_with(
+                &options,
+                &atlas_cpp::Extra {
+                    cache: cache.as_ref(),
+                    cmake_build: None,
+                },
+            )?;
+            let t = atlas_cpp::text(&b);
+            (b, t)
+        }
+        Some(range) => {
+            let outcome = atlas_cpp::history::build_history(&atlas_cpp::history::HistoryOptions {
+                options,
+                range,
+                cache: cache.as_ref(),
+            })?;
+            match outcome {
+                atlas_cpp::history::Outcome::Built(h) => {
+                    let t = atlas_cpp::history::text(&h);
+                    (h.built, t)
+                }
+                atlas_cpp::history::Outcome::UpToDate { last } => {
+                    let from = more.append.context("--append")?;
+                    if let Some(sc) = statechart {
+                        return chart_onto(&from, sc, Some(out), report, stdout);
+                    }
+                    let mut s = format!(
+                        "{}: 새 커밋 없음. 마지막 커밋 {last}이 {}와 같아 데이터를 그대로 둠\n",
+                        from.display(),
+                        more.to.as_deref().unwrap_or("HEAD")
+                    );
+                    if std::path::absolute(out).context("출력 경로")?
+                        != std::path::absolute(&from).context("기존 데이터 경로")?
+                    {
+                        std::fs::copy(&from, out)
+                            .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+                        s.push_str(&format!("{}에 그대로 복사함\n", out.display()));
+                    }
+                    stdout.write_all(s.as_bytes()).context("출력 실패")?;
+                    return Ok(());
+                }
+            }
+        }
+    };
     if let Some(dir) = statechart {
         chart::attach(&mut built.atlas, dir)?;
     }
@@ -439,7 +546,7 @@ fn build_cpp(
         std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))?;
     }
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
-    let mut s = format!("{}\n{}", shown.display(), atlas_cpp::text(&built));
+    let mut s = format!("{}\n{summary}", shown.display());
     if let Some(c) = &chart_report {
         s.push_str(&chart::text(c));
     }
@@ -479,6 +586,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
             features,
             all_features,
             no_default_features,
+            cache_dir,
+            no_cache,
         } => {
             if let Some(data) = data {
                 let sc = statechart.context("--statechart")?;
@@ -490,10 +599,6 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 let not = NotForCpp {
                     given: [
                         ("--scip", scip.is_some()),
-                        ("--commits", commits.is_some()),
-                        ("--last", last.is_some()),
-                        ("--append", append.is_some()),
-                        ("--to", to.is_some()),
                         ("--features", !features.is_empty()),
                         ("--all-features", all_features),
                         ("--no-default-features", no_default_features),
@@ -505,11 +610,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 };
                 if !not.given.is_empty() {
                     return Err(Failure::Other(anyhow::anyhow!(
-                        "C/C++ 빌드는 {}를 받지 않음 (C/C++ 히스토리는 아직 없음)",
+                        "C/C++ 빌드는 {}를 받지 않음",
                         not.given.join(", ")
                     )));
                 }
-                let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
+                let out = out
+                    .or_else(|| append.clone())
+                    .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
                 return build_cpp(
                     &dir,
                     &out,
@@ -519,12 +626,25 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     compile_commands,
                     jobs,
                     statechart.as_deref(),
+                    CppMore {
+                        commits,
+                        last,
+                        append,
+                        to,
+                        cache_dir,
+                        no_cache,
+                    },
                     &mut stdout,
                 );
             }
             if compile_commands.is_some() {
                 return Err(Failure::Other(anyhow::anyhow!(
                     "--compile-commands는 C/C++ 빌드(--lang cpp)에만 씀"
+                )));
+            }
+            if cache_dir.is_some() || no_cache {
+                return Err(Failure::Other(anyhow::anyhow!(
+                    "--cache-dir, --no-cache는 C/C++ 빌드(--lang cpp)에만 씀"
                 )));
             }
             let out = out
@@ -634,7 +754,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let (d, b, h) = diff::run(&engine, base.as_deref(), head.as_deref())?;
             let text = match format {
                 Format::Text => diff::text(&engine, &d, &b, &h),
-                Format::Json => json_value_pretty(&diff::json(&d)) + "\n",
+                Format::Json => json_value_pretty(&diff::json(&d, atlas.repo.lang())) + "\n",
             };
             stdout.write_all(text.as_bytes()).context("출력 실패")?;
             Ok(())

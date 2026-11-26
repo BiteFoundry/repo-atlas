@@ -62,40 +62,9 @@ fn rule_label(app: &App, r: RuleId) -> &'static str {
 }
 
 /// The command that runs the selected tests (the web viewer's `testCmd`): cargo nextest for
-/// Rust, ctest for C and C++ (gtest and Catch2 tests registered by name, `Suite.Name`). ctest
-/// cannot pick the tests of the targets that depend on another, so a widened selection runs them
-/// all.
+/// Rust, ctest for C and C++ ([`Diff::test_command`]).
 pub fn test_command(app: &App, d: &Diff) -> String {
-    if !app.lang.is_c_family() {
-        return d.nextest();
-    }
-    const ALL: &str = "ctest --output-on-failure";
-    if d.verdict == Verdict::Full {
-        return ALL.into();
-    }
-    if d.verdict == Verdict::Widen && !d.hub_crates.is_empty() {
-        return format!(
-            "# 타깃 {}에 의존하는 테스트 전체\n{ALL}",
-            d.hub_crates.join(", ")
-        );
-    }
-    if d.tests.is_empty() {
-        return "# 선택된 테스트 없음".into();
-    }
-    let names: Vec<String> = d.tests.iter().map(|t| regex_escape(&t.name)).collect();
-    format!("{ALL} \\\n  -R '^({})$'", names.join("|"))
-}
-
-/// A test name as ctest's regular expression reads it literally.
-fn regex_escape(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if r"\.^$|()[]{}*+?".contains(c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+    d.test_command(app.lang)
 }
 
 /// The title of snapshot `i` (0 is the base commit).

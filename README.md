@@ -154,7 +154,7 @@ cargo build --release
 - `build --append <파일> [--to <커밋>]`: 히스토리가 있는 데이터에 마지막 커밋 뒤 first-parent 커밋만 색인해 붙임(CI용). 결과는 `--commits`로 한 번에 만든 것과 같음. `--out`이 없으면 그 파일을 고쳐 씀. 거부하는 경우와 새 커밋이 없을 때는 `docs/BUILD-GUIDE.md` 2.7
 - `build --statechart <폴더>`: TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 `trace.json`으로 상태 차트를 넣고, 구현 함수가 없거나 어느 커맨드에서도 닿지 않는 action을 보고함. 데이터만 있으면 `build --data <파일> --statechart <폴더>`. 화면에 `상태 차트` 탭이 생김(같은 두 상태 사이 전이는 서로 다른 쪽으로 휘어 그림). 형식은 `docs/BUILD-GUIDE.md` 4장
 - `build --features <a,b>`, `--all-features`, `--no-default-features`: 이 cargo feature로 색인함(옵션이 없으면 기본 feature). rust-analyzer와 그것이 빌드 스크립트에 돌리는 `cargo check`에 넘기고, 데이터의 `index`와 보고서, 요약에 적음. `atlas.toml`의 `[index]`로도 주고 명령줄이 앞섬. 히스토리와 `--append`도 같은 설정으로 색인하고, `--append`는 기존 데이터와 설정이 다르면 거부함(`docs/BUILD-GUIDE.md` 2.7)
-- `build <폴더> --lang cpp`, `--compile-commands <파일>`: C/C++ 저장소에서 만듦(`--lang`이 없으면 폴더를 보고 고름). `--jobs <N>`은 번역 단위를 나눠 파싱할 프로세스 수(기본 코어 수, 8까지). `atlas.toml`의 `[cpp]`에 `compile_commands`, `cmake_args`, `build_dir`, `exclude`. 히스토리 옵션, `--scip`, feature 옵션은 아직 받지 않음. `docs/BUILD-GUIDE.md` 2.8
+- `build <폴더> --lang cpp`, `--compile-commands <파일>`: C/C++ 저장소에서 만듦(`--lang`이 없으면 폴더를 보고 고름). `--jobs <N>`은 번역 단위를 나눠 파싱할 프로세스 수(기본 코어 수, 8까지). `atlas.toml`의 `[cpp]`에 `compile_commands`, `cmake_args`, `build_dir`, `exclude`. 히스토리 옵션(`--commits`, `--last`, `--append`)은 Rust와 같고 커밋마다 필요할 때만 configure함. 파싱 결과 캐시(`--cache-dir`, `--no-cache`)로 바뀌지 않은 번역 단위는 다시 파싱하지 않음. `diff`는 C/C++ 데이터에서 ctest 명령을 보임. `--scip`, feature 옵션은 받지 않음. `docs/BUILD-GUIDE.md` 2.8
 - `build --jobs <N>`: 히스토리(`--commits`, `--last`, `--append`)에서 커밋 N개를 동시에 색인함(기본 1). 커밋마다 따로 색인하므로 결과는 같고, rust-analyzer가 N개 떠서 메모리도 N배(uv에서 하나에 약 7GB). 히스토리용 임시 worktree는 대상 저장소의 target 폴더를 같이 써서 의존성의 빌드 스크립트와 proc-macro를 커밋마다 다시 빌드하지 않음
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
@@ -265,6 +265,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `fixtures/cpp-tests/` | C/C++ 시험과 공개 API 고정 사례(C2-2): gtest, Catch2, doctest 흉내 헤더, CTest, `extern "C"` API, 신호 처리기. 손으로 쓴 정답 |
 | `fixtures/cpp-cli/` | C/C++ CLI 고정 사례(C2-3): getopt, argv 분기, 커맨드 표, CLI11과 cxxopts 흉내 헤더. 손으로 쓴 정답 |
 | `fixtures/cpp-http/` | C/C++ HTTP와 gRPC 고정 사례(C2-4): cpp-httplib, Crow, Drogon, Boost.Beast, gRPC 흉내 헤더. 손으로 쓴 정답 |
+| `fixtures/cpp-history/` | C/C++ 히스토리 고정 사례(C3-1): `make-repo.sh`가 `steps/`의 파일로 커밋 다섯의 git 저장소를 만듦(본문 변경, 헤더 변경, 문서만, 새 파일과 `CMakeLists.txt` 변경). 커밋마다 손으로 쓴 정답(configure 여부, 다시 파싱할 번역 단위 수, 바뀐 함수, 영향, 시험, 판정, ctest 명령) `expected.json` |
 | `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |
