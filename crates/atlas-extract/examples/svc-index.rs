@@ -33,10 +33,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .mut_or_insert_default()
         .arguments
         .clear();
+    // rust-analyzer on Windows writes document paths with `\`
+    for d in &mut idx.documents {
+        d.relative_path = d.relative_path.replace('\\', "/");
+    }
     let bytes = idx.write_to_bytes()?;
-    let home = std::env::var("HOME").unwrap_or_default();
-    if !home.is_empty() && bytes.windows(home.len()).any(|w| w == home.as_bytes()) {
-        return Err("색인에 홈 경로가 남아 있음".into());
+    for var in ["HOME", "USERPROFILE"] {
+        let home = std::env::var(var).unwrap_or_default();
+        if !home.is_empty() && bytes.windows(home.len()).any(|w| w == home.as_bytes()) {
+            return Err("색인에 홈 경로가 남아 있음".into());
+        }
     }
     std::fs::write(dir.join("index.scip"), &bytes)?;
     let ws = Workspace::load(&dir)?;

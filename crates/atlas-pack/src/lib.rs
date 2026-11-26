@@ -274,10 +274,10 @@ pub fn pack_atlas(
 /// The page with `tag` (the data script elements) in the data's place and `wasm` (the engine,
 /// gzip'd) in the engine's.
 fn page(viewer: &Viewer, tag: &str, wasm: &[u8]) -> anyhow::Result<String> {
-    let mut src = viewer
-        .template
+    let normalized = viewer.template.replace("\r\n", "\n");
+    let mut src = normalized
         .strip_prefix("<meta charset=\"utf-8\">\n")
-        .unwrap_or(&viewer.template)
+        .unwrap_or(&normalized)
         .to_string();
     let preconnect = Regex::new(r#"<link rel="preconnect"[^>]*>\n"#).expect("static pattern");
     src = preconnect.replace_all(&src, "").into_owned();

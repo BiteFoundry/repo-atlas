@@ -157,7 +157,7 @@ impl Index {
         let mut out = Index::default();
         for d in &idx.documents {
             let mut doc = Document {
-                path: d.relative_path.clone(),
+                path: d.relative_path.replace('\\', "/"),
                 defs: Vec::new(),
                 refs: Vec::new(),
                 locals: Vec::new(),
@@ -215,7 +215,7 @@ impl Index {
                     continue;
                 }
                 let bad = || IndexError::Range {
-                    path: d.relative_path.clone(),
+                    path: d.relative_path.replace('\\', "/"),
                     range: o.range.clone(),
                 };
                 let at = Range::from_scip(&o.range).ok_or_else(bad)?.start;
