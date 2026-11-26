@@ -1,0 +1,72 @@
+{
+  "_": "fixtures/cpp-core의 정답 (C1-1). crates/atlas-cpp/tests/core.rs가 compile_commands와 CMake File API 두 길로 만든 데이터를 이것과 대조한다",
+  "crates": ["app","shapes","tool"],
+  "functions": [
+    ["app::helper","helper (app/main.cpp)","app/main.cpp",5],
+    ["app::show","show","app/main.cpp",9],
+    ["app::main","main (app)","app/main.cpp",13],
+    ["shapes::helper@shapes/shape.cpp","helper (shapes/shape.cpp)","shapes/shape.cpp",5],
+    ["shapes::geo::Shape::~Shape","Shape::~Shape","shapes/shape.cpp",11],
+    ["shapes::geo::Shape::name","Shape::name","shapes/shape.cpp",13],
+    ["shapes::geo::Shape::describe","Shape::describe","shapes/shape.cpp",18],
+    ["shapes::geo::Circle::Circle","Circle::Circle","shapes/shape.cpp",22],
+    ["shapes::geo::Circle::area","Circle::area","shapes/shape.cpp",24],
+    ["shapes::geo::Square::name","Square::name","shapes/shape.cpp",28],
+    ["shapes::geo::scale(double, int)","scale(double, int)","shapes/shape.cpp",33],
+    ["shapes::geo::scale(double, double)","scale(double, double)","shapes/shape.cpp",37],
+    ["shapes::geo::Square::Square","Square::Square","shapes/shape.h",30],
+    ["shapes::geo::Square::area","Square::area","shapes/shape.h",31],
+    ["shapes::geo::max_of","max_of","shapes/shape.h",39],
+    ["shapes::geo::Box::Box","Box::Box","shapes/shape.h",47],
+    ["shapes::geo::Box::get","Box::get","shapes/shape.h",48],
+    ["shapes::geo::Box::bigger","Box::bigger","shapes/shape.h",49],
+    ["shapes::geo::twice","twice","shapes/shape.h",58],
+    ["shapes::clamp_value","clamp_value","shapes/util.cpp",7],
+    ["shapes::helper@shapes/util.cpp","helper (shapes/util.cpp)","shapes/util.cpp",13],
+    ["shapes::geo::sum_all","sum_all","shapes/util.cpp",19],
+    ["tool::usage","usage","tool/main.c",4],
+    ["tool::run","run","tool/main.c",9],
+    ["tool::main","main (tool)","tool/main.c",17]
+  ],
+  "edges": [
+    ["app::show","shapes::geo::Shape::describe","call"],
+    ["app::main","shapes::geo::Square::Square","call"],
+    ["app::main","app::show","call"],
+    ["app::main","shapes::geo::Box::Box","call"],
+    ["app::main","app::helper","call"],
+    ["app::main","shapes::geo::Box::bigger","call"],
+    ["app::main","shapes::geo::max_of","call"],
+    ["app::main","shapes::geo::sum_all","call"],
+    ["app::main","shapes::geo::twice","call"],
+    ["app::main","shapes::geo::Square::area","call"],
+    ["app::main","shapes::geo::Box::get","call"],
+    ["shapes::geo::Shape::describe","shapes::geo::Shape::name","call"],
+    ["shapes::geo::Shape::describe","shapes::geo::Square::name","dyn","inferred"],
+    ["shapes::geo::Shape::describe","shapes::geo::Circle::area","dyn","inferred"],
+    ["shapes::geo::Shape::describe","shapes::geo::Square::area","dyn","inferred"],
+    ["shapes::geo::Square::name","shapes::geo::Shape::name","call"],
+    ["shapes::geo::scale(double, int)","shapes::geo::scale(double, double)","call"],
+    ["shapes::geo::scale(double, int)","shapes::helper@shapes/shape.cpp","call"],
+    ["shapes::geo::Box::bigger","shapes::geo::max_of","call","inferred"],
+    ["shapes::geo::twice","shapes::geo::scale(double, int)","call"],
+    ["shapes::helper@shapes/util.cpp","shapes::clamp_value","call"],
+    ["shapes::geo::sum_all","shapes::helper@shapes/util.cpp","call"],
+    ["tool::run","tool::usage","call"],
+    ["tool::main","tool::run","call"]
+  ],
+  "commands": [
+    ["bin:app","app","app::main","app/main.cpp:13"],
+    ["bin:tool","tool","tool::main","tool/main.c:17"]
+  ],
+  "summaries": {
+    "shapes::geo::Shape::name": ["A name for printing.","A name for printing. Subclasses may override it."],
+    "shapes::geo::Shape::describe": ["Prints the name and the area."],
+    "shapes::geo::max_of": ["The larger of two values."],
+    "tool::run": ["Runs the tool."]
+  },
+  "code": {
+    "shapes::geo::Square::Square": "explicit Square(double s) : s_(s) {}",
+    "shapes::geo::max_of": "template <typename T>\nT max_of(T a, T b) {\n    return a < b ? b : a;\n}",
+    "tool::run": "int run(int argc, char** argv) {\n    if (argc < 2 || strcmp(argv[1], \"run\") != 0) {\n        usage();\n        return 1;\n    }\n    return 0;\n}"
+  }
+}

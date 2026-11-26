@@ -1,0 +1,1172 @@
+//! Builds repo-atlas data (docs/DATA-SCHEMA.md) from a C or C++ repository: its compile commands
+//! (found, or made by a CMake configure), libclang and the source files (docs/PLAN-cpp.md).
+//!
+//! - functions: every function, method, constructor, destructor and function template defined
+//!   with a body in a repository file outside system headers and excluded paths, merged across
+//!   translation units by USR (a template is one function; its instantiations are not)
+//! - edges: a call in a body is a `call`; a virtual call also reaches every repository override
+//!   of the called method (`dyn`, `conf: inferred`); calls in lambdas and local classes belong
+//!   to the function around them; a call in a template that depends on its parameters goes to the
+//!   repository functions its name can mean (`conf: inferred`)
+//! - crates: the CMake targets (executables and libraries, File API codemodel v2), otherwise the
+//!   top folders
+//! - commands: one per `main` (group "실행 파일"), and atlas.toml's
+//!
+//! The same compile commands and sources always give the same data, whatever the number of
+//! parsing processes.
+#![forbid(unsafe_code)]
+
+pub mod compdb;
+pub mod parse;
+
+use anyhow::{Context, bail};
+use atlas_extract::config::Config;
+use atlas_model::schema::{
+    Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub, Policy,
+    Repo,
+};
+use indexmap::IndexMap;
+use parse::{Call, Def, FnKind, Scope, Sites, Tu, Unit};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Starts one worker process: a command that runs [`worker`] on its stdin and writes the result to
+/// its stdout (`repo-atlas cpp-worker`).
+pub type WorkerCommand = dyn Fn() -> std::process::Command + Sync;
+
+pub struct Options<'a> {
+    /// the repository folder
+    pub dir: PathBuf,
+    /// `--compile-commands`: wins over atlas.toml's `[cpp] compile_commands`
+    pub compile_commands: Option<PathBuf>,
+    /// how many processes parse translation units at the same time
+    pub jobs: usize,
+    /// how to start a parsing process; without one everything is parsed in this process
+    pub worker: Option<&'a WorkerCommand>,
+    pub repo: Repo,
+    pub commit: BaseCommit,
+    pub config: &'a Config,
+}
+
+/// Numbers about the result, for judging its quality (BUILD-GUIDE 2.8).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildReport {
+    /// `cpp`, or `c` when every translation unit is C
+    pub lang: String,
+    /// the compile commands file read
+    pub compile_commands: String,
+    /// the build folder CMake configured, when it did
+    pub cmake_build_dir: Option<String>,
+    /// `cmake` (File API) or `folders` (top folders)
+    pub targets_from: String,
+    pub targets: usize,
+    pub translation_units: usize,
+    /// compile commands of files outside the repository or excluded, not parsed
+    pub skipped_units: usize,
+    /// processes that parsed
+    pub jobs: usize,
+    /// units libclang could not parse at all
+    pub failed_units: Vec<String>,
+    /// units with error diagnostics (their functions are still read)
+    pub units_with_errors: usize,
+    /// the first error messages, `unit: file:line: message`
+    pub errors: Vec<String>,
+    /// files with at least one function
+    pub files: usize,
+    pub functions: usize,
+    /// functions from templates (function templates, members of class templates)
+    pub template_functions: usize,
+    pub edges: IndexMap<String, usize>,
+    pub inferred_edges: usize,
+    /// `inferred_edges` over all edges, to 4 decimals
+    pub inferred_edge_ratio: f64,
+    pub call_sites: CallSites,
+    /// `call_sites.unresolved` over `call_sites.total`, to 4 decimals
+    pub unresolved_call_ratio: f64,
+    /// where the unresolved calls are: `file:line name` (the first 200)
+    pub unresolved_call_sites: Vec<String>,
+    pub commands: usize,
+    pub summary_missing: usize,
+    pub hub_threshold: u64,
+    pub hubs: Vec<String>,
+    /// commands in atlas.toml whose root function does not exist
+    pub config_missing_roots: Vec<String>,
+    /// functions no command reaches
+    pub unreached: usize,
+}
+
+/// Call expressions in the graph's functions (each translation unit's, summed: a function in a
+/// header counts once per unit that includes it).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallSites {
+    pub total: usize,
+    pub repo: usize,
+    pub external: usize,
+    pub indirect: usize,
+    pub dependent: usize,
+    pub unresolved: usize,
+    pub copies: usize,
+}
+
+const HUB_MIN: u64 = 5;
+const HUB_SHARE: f64 = 0.02;
+const UNRESOLVED_KEPT: usize = 200;
+const ERRORS_KEPT: usize = 20;
+
+fn ratio(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    ((part as f64) / (whole as f64) * 10_000.0).round() / 10_000.0
+}
+
+/// The repository record. The one place a `Repo` is made, so the language field of the data
+/// (`repo.lang`, C1-3) is one line here once atlas-model has it.
+fn repo_record(base: &Repo, config: &Config, _lang: &str) -> Repo {
+    let mut repo = base.clone();
+    if let Some(n) = &config.repo.name {
+        repo.name = n.clone();
+    }
+    repo.badge = config.repo.badge.clone().or(repo.badge);
+    repo.version = config.repo.version.clone().or(repo.version);
+    repo
+}
+
+fn default_policy() -> Policy {
+    Policy {
+        full_run_paths: vec![
+            r"(^|/)(CMakeLists\.txt|Makefile|meson\.build|configure\.ac|vcpkg\.json|conanfile\.(txt|py))$".into(),
+            r"\.cmake$".into(),
+            r"\.proto$".into(),
+        ],
+        full_run_label: Some("CMakeLists.txt, *.cmake, Makefile, meson.build, vcpkg, conan, .proto".into()),
+    }
+}
+
+/// Whether libclang can be loaded, with what to do when not.
+pub fn libclang_available() -> Result<(), String> {
+    let _guard = lock();
+    parse::Parser::new().map(drop).map_err(|e| {
+        format!(
+            "libclang을 불러오지 못함 ({e}). Ubuntu는 apt install libclang-18-dev(또는 libclang1-18), 다른 곳에 있으면 LIBCLANG_PATH=<libclang.so가 있는 폴더>"
+        )
+    })
+}
+
+/// One libclang per process (the clang crate's rule): parsing in this process takes turns.
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a worker process reads on stdin.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub scope: Scope,
+    pub units: Vec<Unit>,
+}
+
+/// The work of one parsing process: `input` is a [`Job`] as JSON, the result the units' [`Tu`]s as
+/// JSON, in the job's order.
+pub fn worker(input: &str) -> anyhow::Result<String> {
+    let job: Job = serde_json::from_str(input).context("작업 형식")?;
+    let tus = parse_here(&job.scope, &job.units)?;
+    Ok(serde_json::to_string(&tus)?)
+}
+
+fn parse_here(scope: &Scope, units: &[Unit]) -> anyhow::Result<Vec<Tu>> {
+    let _guard = lock();
+    let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    Ok(units.iter().map(|u| parser.parse(u, scope)).collect())
+}
+
+/// Parses `units` in `jobs` worker processes (unit `i` goes to process `i % jobs`, each in order)
+/// and gives the results in the units' order.
+fn parse_all(
+    scope: &Scope,
+    units: &[Unit],
+    jobs: usize,
+    worker: Option<&WorkerCommand>,
+) -> anyhow::Result<Vec<Tu>> {
+    let jobs = jobs.clamp(1, units.len().max(1));
+    let Some(start) = worker.filter(|_| jobs > 1) else {
+        return parse_here(scope, units);
+    };
+    let results: Vec<anyhow::Result<Vec<Tu>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..jobs)
+            .map(|k| {
+                let mine: Vec<Unit> = units.iter().skip(k).step_by(jobs).cloned().collect();
+                s.spawn(move || run_worker(start, scope, mine))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| bail!("파싱 스레드가 멈춤")))
+            .collect()
+    });
+    let mut parts = Vec::with_capacity(jobs);
+    for r in results {
+        parts.push(r?.into_iter());
+    }
+    let mut out = Vec::with_capacity(units.len());
+    for i in 0..units.len() {
+        out.push(
+            parts[i % jobs]
+                .next()
+                .context("파싱 프로세스의 결과가 모자람")?,
+        );
+    }
+    Ok(out)
+}
+
+fn run_worker(start: &WorkerCommand, scope: &Scope, units: Vec<Unit>) -> anyhow::Result<Vec<Tu>> {
+    use std::io::Write;
+    let job = serde_json::to_string(&Job {
+        scope: scope.clone(),
+        units,
+    })?;
+    let mut child = start()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("파싱 프로세스 실행 실패")?;
+    let mut stdin = child.stdin.take().context("stdin")?;
+    let writer = std::thread::spawn(move || stdin.write_all(job.as_bytes()));
+    let out = child.wait_with_output().context("파싱 프로세스")?;
+    writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("작업 쓰기 스레드가 멈춤"))?
+        .context("작업 쓰기")?;
+    if !out.status.success() {
+        let log = String::from_utf8_lossy(&out.stderr);
+        let tail: Vec<&str> = log.lines().rev().take(10).collect();
+        let tail: Vec<&str> = tail.into_iter().rev().collect();
+        bail!("파싱 프로세스 실패 ({})\n{}", out.status, tail.join("\n"));
+    }
+    serde_json::from_slice(&out.stdout).context("파싱 프로세스 출력 형식")
+}
+
+/// The comment text without its markers (`//`, `///`, `//!`, `/* */`, `/** */`, leading `*`).
+pub fn comment_text(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for l in raw.lines() {
+        let mut t = l.trim();
+        for p in [
+            "///<", "//!<", "///", "//!", "//", "/**<", "/*!<", "/**", "/*!", "/*",
+        ] {
+            if let Some(r) = t.strip_prefix(p) {
+                t = r;
+                break;
+            }
+        }
+        if let Some(r) = t.strip_suffix("*/") {
+            t = r;
+        }
+        let t = t.trim();
+        let t = t
+            .strip_prefix("* ")
+            .unwrap_or(if t == "*" { "" } else { t });
+        lines.push(t.to_string());
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// What a function's comment says about it: the text without markers and without a leading
+/// `@brief`; none for Doxygen blocks that document something else (`@page`, `@file`, …) and
+/// happen to stand right before it.
+pub fn doc_comment(raw: &str) -> Option<String> {
+    let text = comment_text(raw);
+    let first = text.split_whitespace().next().unwrap_or("");
+    let block = [
+        "page",
+        "mainpage",
+        "file",
+        "defgroup",
+        "addtogroup",
+        "dir",
+        "example",
+        "cond",
+    ];
+    if let Some(cmd) = first.strip_prefix('@').or_else(|| first.strip_prefix('\\'))
+        && block.contains(&cmd)
+    {
+        return None;
+    }
+    let text = ["@brief", "\\brief"]
+        .iter()
+        .find_map(|p| text.strip_prefix(p))
+        .map_or(text.as_str(), str::trim_start)
+        .to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The text of a definition from `start` to `end` (1-based line, 1-based byte column, end
+/// exclusive) with the common indentation removed, like the Rust extractor's.
+pub fn cut(text: &str, start: parse::At, end: parse::At) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (first, last) = (
+        start.line.checked_sub(1)? as usize,
+        end.line.checked_sub(1)? as usize,
+    );
+    if first > last || last >= lines.len() {
+        return None;
+    }
+    let mut taken: Vec<String> = Vec::with_capacity(last - first + 1);
+    for (i, l) in lines[first..=last].iter().enumerate() {
+        let mut l = l.to_string();
+        if i == last - first {
+            let e = (end.col.saturating_sub(1) as usize).min(l.len());
+            if l.is_char_boundary(e) {
+                l.truncate(e);
+            }
+        }
+        if i == 0 {
+            let s = (start.col.saturating_sub(1) as usize).min(l.len());
+            if l.is_char_boundary(s) {
+                l = format!("{}{}", " ".repeat(s), &l[s..]);
+            }
+        }
+        taken.push(l);
+    }
+    let indent = taken
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let code: Vec<&str> = taken
+        .iter()
+        .map(|l| {
+            if l.len() >= indent && l.is_char_boundary(indent) {
+                &l[indent..]
+            } else {
+                l.trim_start()
+            }
+        })
+        .collect();
+    let code = code.join("\n").trim_end().to_string();
+    (!code.is_empty()).then_some(code)
+}
+
+/// The directory segments two paths share.
+fn shared_dirs(a: &str, b: &str) -> usize {
+    let a: Vec<&str> = a.split('/').collect();
+    let b: Vec<&str> = b.split('/').collect();
+    a[..a.len().saturating_sub(1)]
+        .iter()
+        .zip(&b[..b.len().saturating_sub(1)])
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// A function merged from the translation units that define it.
+struct Merged {
+    def: Def,
+    /// units (by index) that define it, in order
+    units: Vec<usize>,
+    /// (call, unit index) in the order first seen
+    calls: Vec<(Call, usize)>,
+}
+
+/// How the targets were found.
+struct Targets {
+    list: Vec<compdb::Target>,
+    from_cmake: bool,
+    /// relative source path → target index
+    by_file: HashMap<String, usize>,
+}
+
+impl Targets {
+    fn from_cmake(list: Vec<compdb::Target>, scope: &Scope) -> Self {
+        let mut by_file = HashMap::new();
+        for (i, t) in list.iter().enumerate() {
+            for s in &t.sources {
+                if let Some(r) = scope.relative(s) {
+                    by_file.entry(r).or_insert(i);
+                }
+            }
+        }
+        Self {
+            list,
+            from_cmake: true,
+            by_file,
+        }
+    }
+
+    /// One target per top folder of the units' files; files at the top go to `top`.
+    fn from_folders(files: &[String], top: &str) -> Self {
+        let mut names: Vec<String> = files.iter().map(|f| top_folder(f, top)).collect();
+        names.sort();
+        names.dedup();
+        let list = names
+            .into_iter()
+            .map(|name| compdb::Target {
+                name,
+                executable: false,
+                sources: Vec::new(),
+            })
+            .collect();
+        Self {
+            list,
+            from_cmake: false,
+            by_file: HashMap::new(),
+        }
+    }
+
+    fn index_of(&self, name: &str) -> Option<usize> {
+        self.list.iter().position(|t| t.name == name)
+    }
+}
+
+fn top_folder(rel: &str, top: &str) -> String {
+    match rel.split_once('/') {
+        Some((d, _)) => d.to_string(),
+        None => top.to_string(),
+    }
+}
+
+/// The repository's units to parse, sorted by path, and the number left out.
+fn select_units(
+    all: Vec<Unit>,
+    scope: &Scope,
+    build: Option<&Path>,
+) -> (Vec<(String, Unit)>, usize) {
+    let total = all.len();
+    let build = build.and_then(|b| std::fs::canonicalize(b).ok());
+    let mut out: Vec<(String, Unit)> = all
+        .into_iter()
+        .filter(|u| build.as_ref().is_none_or(|b| !u.file.starts_with(b)))
+        .filter_map(|u| scope.relative(&u.file).map(|r| (r, u)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    let skipped = total - out.len();
+    (out, skipped)
+}
+
+pub struct Built {
+    pub atlas: Atlas,
+    pub report: BuildReport,
+    /// (step, seconds)
+    pub times: Vec<(&'static str, f64)>,
+}
+
+pub fn build(o: &Options) -> anyhow::Result<Built> {
+    let mut times = Vec::new();
+    let t = Instant::now();
+    libclang_available().map_err(|e| anyhow::anyhow!(e))?;
+    let root = std::fs::canonicalize(&o.dir)
+        .with_context(|| format!("{} 폴더가 없음", o.dir.display()))?;
+    let cpp = o.config.cpp.clone().unwrap_or_default();
+    let mut exclude = o.config.exclude.clone();
+    exclude.extend(cpp.exclude.iter().cloned());
+    let scope = Scope {
+        root: root.clone(),
+        exclude,
+    };
+    let given = o
+        .compile_commands
+        .clone()
+        .or_else(|| cpp.compile_commands.as_ref().map(|c| root.join(c)));
+    let (cc, cmake_build) = match compdb::find(&root, given.as_deref())? {
+        Some(p) => (p, None),
+        None if root.join("CMakeLists.txt").is_file() => {
+            let build = compdb::build_dir(&root, cpp.build_dir.as_deref().map(Path::new))?;
+            let cc = compdb::cmake_configure(&root, &build, &cpp.cmake_args)?;
+            (cc, Some(build))
+        }
+        None => bail!(
+            "{}에 compile_commands.json도 CMakeLists.txt도 없음. CMake가 아니면 bear -- make 같은 도구로 컴파일 명령을 만들고 --compile-commands로 줄 것",
+            root.display()
+        ),
+    };
+    let units = compdb::read(&cc)?;
+    // the File API reply next to the compile commands (CMake's build folder)
+    let build_of_cc = cc.parent().map(Path::to_path_buf);
+    let api_dir = cmake_build.clone().or(build_of_cc);
+    let (units, skipped) = select_units(units, &scope, cmake_build.as_deref());
+    if units.is_empty() {
+        bail!(
+            "{}에 이 저장소({})의 파일을 컴파일하는 명령이 없음",
+            cc.display(),
+            root.display()
+        );
+    }
+    let top = o.repo.name.clone();
+    let targets = match api_dir
+        .as_deref()
+        .map(compdb::file_api_targets)
+        .transpose()?
+        .flatten()
+    {
+        Some(list) if !list.is_empty() => Targets::from_cmake(list, &scope),
+        _ => Targets::from_folders(
+            &units.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
+            &top,
+        ),
+    };
+    times.push(("컴파일 명령", t.elapsed().as_secs_f64()));
+
+    let t = Instant::now();
+    let jobs = o.jobs.max(1).min(units.len());
+    let plain: Vec<Unit> = units.iter().map(|(_, u)| u.clone()).collect();
+    let tus = parse_all(&scope, &plain, jobs, o.worker)?;
+    times.push(("파싱", t.elapsed().as_secs_f64()));
+
+    let t = Instant::now();
+    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
+    let (atlas, mut report) = assemble(o, &scope, &targets, &units, &tus, &read);
+    report.compile_commands = cc.display().to_string();
+    report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
+    report.skipped_units = skipped;
+    report.jobs = jobs;
+    times.push(("합치기", t.elapsed().as_secs_f64()));
+    Ok(Built {
+        atlas,
+        report,
+        times,
+    })
+}
+
+/// The unit's target: the CMake target listing its file, else its top folder.
+fn unit_target(targets: &Targets, rel: &str, top: &str) -> Option<usize> {
+    targets
+        .by_file
+        .get(rel)
+        .copied()
+        .or_else(|| targets.index_of(&top_folder(rel, top)))
+}
+
+/// The data from the parsed units. `read` gives a repository file by its relative path.
+fn assemble(
+    o: &Options,
+    scope: &Scope,
+    targets: &Targets,
+    units: &[(String, Unit)],
+    tus: &[Tu],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> (Atlas, BuildReport) {
+    let _ = scope;
+    let top = o.repo.name.clone();
+    let mut report = BuildReport {
+        translation_units: units.len(),
+        targets_from: if targets.from_cmake {
+            "cmake"
+        } else {
+            "folders"
+        }
+        .into(),
+        ..BuildReport::default()
+    };
+    let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
+    report.lang = lang.into();
+    let mut sites = Sites::default();
+    for tu in tus {
+        if let Some(f) = &tu.failed {
+            report.failed_units.push(format!("{}: {f}", tu.file));
+        }
+        if tu.error_count > 0 {
+            report.units_with_errors += 1;
+            for e in &tu.errors {
+                if report.errors.len() < ERRORS_KEPT {
+                    report.errors.push(format!("{}: {e}", tu.file));
+                }
+            }
+        }
+        let s = &tu.sites;
+        sites.total += s.total;
+        sites.repo += s.repo;
+        sites.external += s.external;
+        sites.indirect += s.indirect;
+        sites.dependent += s.dependent;
+        sites.unresolved += s.unresolved;
+        sites.copies += s.copies;
+        for u in &s.unresolved_at {
+            if !sites.unresolved_at.contains(u) {
+                sites.unresolved_at.push(u.clone());
+            }
+        }
+    }
+    report.call_sites = CallSites {
+        total: sites.total,
+        repo: sites.repo,
+        external: sites.external,
+        indirect: sites.indirect,
+        dependent: sites.dependent,
+        unresolved: sites.unresolved,
+        copies: sites.copies,
+    };
+    report.unresolved_call_ratio = ratio(sites.unresolved, sites.total);
+    report.unresolved_call_sites = sites
+        .unresolved_at
+        .into_iter()
+        .take(UNRESOLVED_KEPT)
+        .collect();
+
+    // 1. definitions merged by (USR, file, line): one function seen by several units is one, and
+    // two programs' functions of the same name (each `main`) stay two
+    let mut merged: Vec<Merged> = Vec::new();
+    let mut by_key: HashMap<(String, String, u32), usize> = HashMap::new();
+    // virtual method → the methods it overrides directly
+    let mut bases: HashMap<String, Vec<String>> = HashMap::new();
+    for (ui, tu) in tus.iter().enumerate() {
+        for v in &tu.virtuals {
+            let e = bases.entry(v.usr.clone()).or_default();
+            for b in &v.overrides {
+                if !e.contains(b) {
+                    e.push(b.clone());
+                }
+            }
+        }
+        for d in &tu.defs {
+            let e = bases.entry(d.usr.clone()).or_default();
+            for b in &d.overrides {
+                if !e.contains(b) {
+                    e.push(b.clone());
+                }
+            }
+            let key = (d.usr.clone(), d.file.clone(), d.start.line);
+            match by_key.get(&key) {
+                Some(&i) => {
+                    let m = &mut merged[i];
+                    m.units.push(ui);
+                    for c in &d.calls {
+                        if !m.calls.iter().any(|(x, _)| x.usr == c.usr && x.at == c.at) {
+                            m.calls.push((c.clone(), ui));
+                        }
+                    }
+                }
+                None => {
+                    by_key.insert(key, merged.len());
+                    merged.push(Merged {
+                        def: d.clone(),
+                        units: vec![ui],
+                        calls: d.calls.iter().map(|c| (c.clone(), ui)).collect(),
+                    });
+                }
+            }
+        }
+    }
+    // file order, then where they start
+    merged.sort_by(|a, b| {
+        (a.def.file.as_str(), a.def.start).cmp(&(b.def.file.as_str(), b.def.start))
+    });
+    // code: functions whose text cannot be cut are left out
+    let mut texts: HashMap<String, Option<String>> = HashMap::new();
+    let mut codes: Vec<String> = Vec::with_capacity(merged.len());
+    merged.retain(|m| {
+        let text = texts
+            .entry(m.def.file.clone())
+            .or_insert_with(|| read(&m.def.file));
+        match text.as_deref().and_then(|t| cut(t, m.def.start, m.def.end)) {
+            Some(c) => {
+                codes.push(c);
+                true
+            }
+            None => false,
+        }
+    });
+
+    // 2. targets: the CMake target listing the file; a header goes to the target, among those
+    // of the units that include it, whose sources share the most folders with it
+    let unit_targets: Vec<Option<usize>> = units
+        .iter()
+        .map(|(r, _)| unit_target(targets, r, &top))
+        .collect();
+    let target_of: Vec<usize> = merged
+        .iter()
+        .map(|m| {
+            let f = &m.def.file;
+            if let Some(&t) = targets.by_file.get(f) {
+                return t;
+            }
+            if !targets.from_cmake {
+                return targets.index_of(&top_folder(f, &top)).unwrap_or(0);
+            }
+            let mut best: Option<(usize, usize)> = None;
+            for &u in &m.units {
+                let Some(t) = unit_targets[u] else { continue };
+                let near = targets.list[t]
+                    .sources
+                    .iter()
+                    .filter_map(|s| scope.relative(s))
+                    .map(|s| shared_dirs(&s, f))
+                    .max()
+                    .unwrap_or(0);
+                if best.is_none_or(|(_, n)| near > n) {
+                    best = Some((t, near));
+                }
+            }
+            best.map_or(0, |(t, _)| t)
+        })
+        .collect();
+
+    // 3. ids: target::namespace::class::name; overloads get their parameter types, then a
+    // repeated id the file, then #2, #3
+    let base_ids: Vec<String> = merged
+        .iter()
+        .zip(&target_of)
+        .map(|(m, &t)| {
+            let mut parts = vec![targets.list[t].name.clone()];
+            parts.extend(m.def.scope.iter().cloned());
+            parts.push(m.def.name.clone());
+            parts.join("::")
+        })
+        .collect();
+    let mut ids = base_ids.clone();
+    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, b) in base_ids.iter().enumerate() {
+        groups.entry(b.as_str()).or_default().push(i);
+    }
+    for list in groups.values() {
+        if list.len() < 2 {
+            continue;
+        }
+        let first = &merged[list[0]].def.params;
+        if list.iter().any(|&i| &merged[i].def.params != first) {
+            for &i in list {
+                ids[i] = format!("{}{}", base_ids[i], merged[i].def.params);
+            }
+        }
+    }
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for id in &ids {
+        *count.entry(id.clone()).or_default() += 1;
+    }
+    for (i, id) in ids.iter_mut().enumerate() {
+        if count[id.as_str()] > 1 {
+            *id = format!("{id}@{}", merged[i].def.file);
+        }
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for id in ids.iter_mut() {
+        let n = seen.entry(id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            *id = format!("{id}#{n}");
+        }
+    }
+
+    // 4. edges
+    let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, m) in merged.iter().enumerate() {
+        by_usr.entry(m.def.usr.as_str()).or_default().push(i);
+    }
+    // base method → methods overriding it, directly or through others
+    let mut overriders: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (m, list) in &bases {
+        for b in list {
+            overriders.entry(b.as_str()).or_default().push(m.as_str());
+        }
+    }
+    for v in overriders.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    let all_overrides = |usr: &str| -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let mut stack = vec![usr];
+        let mut seen = HashSet::from([usr]);
+        while let Some(u) = stack.pop() {
+            for &o in overriders.get(u).into_iter().flatten() {
+                if seen.insert(o) {
+                    out.push(o);
+                    stack.push(o);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    };
+    // the definition a call names: one of several of the same USR in the caller's target, else
+    // in the caller's file, else the first
+    let pick = |usr: &str, from: usize, unit: usize| -> Option<usize> {
+        let list = by_usr.get(usr)?;
+        if list.len() == 1 {
+            return Some(list[0]);
+        }
+        let t = unit_targets[unit];
+        list.iter()
+            .find(|&&i| Some(target_of[i]) == t)
+            .or_else(|| {
+                list.iter()
+                    .find(|&&i| merged[i].def.file == merged[from].def.file)
+            })
+            .or(list.first())
+            .copied()
+    };
+    struct Site {
+        to: usize,
+        kind: EdgeKind,
+        inferred: bool,
+    }
+    let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
+    let mut call_sites = vec![0u64; merged.len()];
+    for (from, m) in merged.iter().enumerate() {
+        for (c, unit) in &m.calls {
+            if let Some(to) = pick(&c.usr, from, *unit)
+                && to != from
+            {
+                out[from].push(Site {
+                    to,
+                    kind: EdgeKind::Call,
+                    inferred: c.inferred,
+                });
+                call_sites[to] += 1;
+            }
+            if c.dynamic {
+                for o in all_overrides(&c.usr) {
+                    if let Some(to) = pick(o, from, *unit)
+                        && to != from
+                    {
+                        out[from].push(Site {
+                            to,
+                            kind: EdgeKind::Dyn,
+                            inferred: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let mut edges = Vec::new();
+    for (from, list) in out.iter().enumerate() {
+        let mut done = HashSet::new();
+        for s in list {
+            if !done.insert(s.to) {
+                continue;
+            }
+            report.inferred_edges += usize::from(s.inferred);
+            *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
+            edges.push(Edge {
+                from: ids[from].clone(),
+                to: ids[s.to].clone(),
+                kind: s.kind,
+                cond: None,
+                via: None,
+                conf: s.inferred.then_some(Confidence::Inferred),
+            });
+        }
+    }
+
+    // 5. hubs and names
+    let mut called: Vec<u64> = call_sites.iter().copied().filter(|&n| n > 0).collect();
+    called.sort_unstable_by(|a, b| b.cmp(a));
+    let top_n = (((called.len() as f64) * HUB_SHARE) as usize).max(1);
+    let threshold = called
+        .get(top_n - 1)
+        .or(called.last())
+        .copied()
+        .unwrap_or(0)
+        .max(HUB_MIN);
+    report.hub_threshold = threshold;
+    // `Class::method` or `function`; a name several functions show gets, as far as each step tells
+    // them apart, its namespaces and its parameter types, and then its target or its file
+    let short = |m: &Merged| {
+        let mut p: Vec<&str> = m.def.scope[m.def.namespaces.min(m.def.scope.len())..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        p.push(&m.def.name);
+        p.join("::")
+    };
+    let mut names: Vec<String> = merged.iter().map(short).collect();
+    type Step<'a> = &'a dyn Fn(usize, &str) -> String;
+    let steps: [Step; 2] = [
+        &|i, _| {
+            let d = &merged[i].def;
+            let mut p = d.scope.clone();
+            p.push(d.name.clone());
+            p.join("::")
+        },
+        &|i, n| format!("{n}{}", merged[i].def.params),
+    ];
+    for step in steps {
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, n) in names.iter().enumerate() {
+            groups.entry(n.clone()).or_default().push(i);
+        }
+        for list in groups.into_values().filter(|l| l.len() > 1) {
+            let next: Vec<String> = list.iter().map(|&i| step(i, &names[i])).collect();
+            if next.iter().any(|n| n != &next[0]) {
+                for (&i, n) in list.iter().zip(next) {
+                    names[i] = n;
+                }
+            }
+        }
+    }
+    // still the same: the target when each is in another, else the file
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, n) in names.iter().enumerate() {
+        groups.entry(n.clone()).or_default().push(i);
+    }
+    for list in groups.into_values().filter(|l| l.len() > 1) {
+        let mut t: Vec<usize> = list.iter().map(|&i| target_of[i]).collect();
+        t.sort_unstable();
+        t.dedup();
+        let by_target = t.len() == list.len();
+        for &i in &list {
+            let tail = if by_target {
+                targets.list[target_of[i]].name.as_str()
+            } else {
+                merged[i].def.file.as_str()
+            };
+            names[i] = format!("{} ({tail})", names[i]);
+        }
+    }
+
+    // 6. records
+    let mut functions = Vec::with_capacity(merged.len());
+    let mut files = HashSet::new();
+    for (i, m) in merged.iter().enumerate() {
+        let d = &m.def;
+        files.insert(d.file.as_str());
+        let comment = d.comment.as_deref().and_then(doc_comment);
+        let summary = comment
+            .as_deref()
+            .and_then(atlas_extract::source::first_sentence);
+        let doc = comment
+            .as_deref()
+            .and_then(atlas_extract::source::first_paragraph);
+        report.summary_missing += usize::from(summary.is_none());
+        report.template_functions += usize::from(d.template);
+        let hub = (call_sites[i] >= threshold).then_some(Hub {
+            callers: call_sites[i],
+        });
+        if hub.is_some() {
+            report.hubs.push(ids[i].clone());
+        }
+        functions.push(Function {
+            id: ids[i].clone(),
+            symbol: Some(d.usr.clone()),
+            krate: targets.list[target_of[i]].name.clone(),
+            name: names[i].clone(),
+            file: d.file.clone(),
+            line: d.start.line,
+            summary,
+            keywords: None,
+            doc,
+            hash: atlas_model::hash::body_hash(&codes[i]),
+            code: codes[i].clone(),
+            hub,
+            note: None,
+            lib_trait: None,
+        });
+    }
+    report.files = files.len();
+
+    // 7. commands: one per `main`, named after its executable target, else its top folder when that
+    // has one `main`, else its file
+    let mains: Vec<usize> = merged
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m.def.name == "main" && m.def.scope.is_empty() && m.def.kind == FnKind::Function
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let mut per_target: HashMap<usize, usize> = HashMap::new();
+    for &i in &mains {
+        *per_target.entry(target_of[i]).or_default() += 1;
+    }
+    let mut commands: Vec<Command> = Vec::new();
+    for &i in &mains {
+        let d = &merged[i].def;
+        let t = &targets.list[target_of[i]];
+        // a folder target names a program only for a file in that folder, not for the files at the
+        // top (their target is the repository's name)
+        let folder = !targets.from_cmake && d.file.contains('/');
+        let label = if (t.executable || folder) && per_target[&target_of[i]] == 1 {
+            t.name.clone()
+        } else {
+            Path::new(&d.file)
+                .file_stem()
+                .map_or_else(|| d.file.clone(), |s| s.to_string_lossy().into_owned())
+        };
+        let mut id = format!("bin:{label}");
+        if commands.iter().any(|c| c.id == id) {
+            id = format!("{id}@{}", d.file);
+        }
+        commands.push(Command {
+            id,
+            group: "실행 파일".into(),
+            verb: "BIN".into(),
+            label,
+            root: ids[i].clone(),
+            desc: None,
+            reg: Some(format!("{}:{}", d.file, d.start.line)),
+        });
+    }
+    let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
+    for c in o.config.commands() {
+        if fn_ids.contains(c.root.as_str()) {
+            commands.push(c);
+        } else {
+            report
+                .config_missing_roots
+                .push(format!("{} → {}", c.id, c.root));
+        }
+    }
+    let mut seen_cmd = HashSet::new();
+    commands.retain(|c| seen_cmd.insert(c.id.clone()));
+
+    let used: HashSet<&str> = functions.iter().map(|f| f.krate.as_str()).collect();
+    let crates: Vec<Crate> = targets
+        .list
+        .iter()
+        .filter(|t| used.contains(t.name.as_str()))
+        .map(|t| Crate {
+            id: t.name.clone(),
+            name: t.name.clone(),
+        })
+        .collect();
+    report.targets = crates.len();
+    report.functions = functions.len();
+    report.inferred_edge_ratio = ratio(report.inferred_edges, edges.len());
+    report.commands = commands.len();
+    let cfg = o.config;
+    let atlas = Atlas {
+        schema: atlas_model::SCHEMA.into(),
+        repo: repo_record(&o.repo, cfg, lang),
+        index: None,
+        crates,
+        base: Base {
+            commit: o.commit.clone(),
+            functions,
+            edges,
+            commands,
+        },
+        commits: None,
+        tests: None,
+        couplings: cfg.couplings(),
+        policy: Some(cfg.policy().unwrap_or_else(default_policy)),
+        ui: cfg.ui(),
+        statechart: None,
+    };
+    let history = atlas_model::History::new(&atlas);
+    let u = atlas_engine::View::new(history.snapshot(0)).unreached();
+    report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
+    (atlas, report)
+}
+
+/// The report as lines for people.
+pub fn text(b: &Built) -> String {
+    let r = &b.report;
+    let edges: Vec<String> = r.edges.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    let c = &r.call_sites;
+    let mut s = format!(
+        "{} 번역 단위 {} (저장소 밖이나 제외 {}, 프로세스 {}), 타깃 {} ({}), 컴파일 명령 {}\n",
+        if r.lang == "c" { "C" } else { "C/C++" },
+        r.translation_units,
+        r.skipped_units,
+        r.jobs,
+        r.targets,
+        if r.targets_from == "cmake" {
+            "CMake File API"
+        } else {
+            "맨 위 폴더"
+        },
+        r.compile_commands
+    );
+    s.push_str(&format!(
+        "파일 {}, 함수 {} (템플릿 {}), 엣지 {} (추론 {}), 커맨드 {}\n",
+        r.files,
+        r.functions,
+        r.template_functions,
+        if edges.is_empty() {
+            "0".into()
+        } else {
+            edges.join(", ")
+        },
+        r.inferred_edges,
+        r.commands
+    ));
+    s.push_str(&format!(
+        "호출 지점 {}: 저장소 {}, 바깥 {}, 포인터와 람다 {}, 템플릿 의존 {}, 못 찾음 {}, 복사와 이동 생성자 {}\n",
+        c.total, c.repo, c.external, c.indirect, c.dependent, c.unresolved, c.copies
+    ));
+    s.push_str(&format!(
+        "요약 없음 {}, 공통 유틸 {} (호출 지점 {} 이상), 커맨드에서 닿지 않는 함수 {}\n",
+        r.summary_missing,
+        r.hubs.len(),
+        r.hub_threshold,
+        r.unreached
+    ));
+    if !r.failed_units.is_empty() {
+        s.push_str(&format!(
+            "파싱하지 못한 번역 단위 {}: {}\n",
+            r.failed_units.len(),
+            r.failed_units.join("; ")
+        ));
+    }
+    if r.units_with_errors > 0 {
+        s.push_str(&format!(
+            "오류가 난 번역 단위 {} (함수는 읽음). 처음 것: {}\n",
+            r.units_with_errors,
+            r.errors.first().map_or("", String::as_str)
+        ));
+    }
+    if !r.config_missing_roots.is_empty() {
+        s.push_str(&format!(
+            "atlas.toml 커맨드 중 시작 함수가 없어 뺀 것: {}\n",
+            r.config_missing_roots.join(", ")
+        ));
+    }
+    let times: Vec<String> = b
+        .times
+        .iter()
+        .map(|(k, v)| format!("{k} {v:.1}초"))
+        .collect();
+    s.push_str(&times.join(", "));
+    s.push('\n');
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_lose_their_markers() {
+        assert_eq!(comment_text("/// The area.\n/// More."), "The area.\nMore.");
+        assert_eq!(
+            comment_text("/**\n * Runs it.\n *\n * Then.\n */"),
+            "Runs it.\n\nThen."
+        );
+        assert_eq!(comment_text("// Prints."), "Prints.");
+        assert_eq!(comment_text("/* Runs the tool. */"), "Runs the tool.");
+        assert_eq!(doc_comment("/** @page Ex Read it. */"), None);
+        assert_eq!(
+            doc_comment("/// \\brief Reads it."),
+            Some("Reads it.".into())
+        );
+        assert_eq!(doc_comment("//"), None);
+    }
+
+    #[test]
+    fn definitions_are_cut_and_dedented() {
+        let src = "namespace a {\n    int f(int x) {\n        return x;\n    }\n    int g() { return 1; }  // c\n}\n";
+        let at = |line, col| parse::At { line, col };
+        assert_eq!(
+            cut(src, at(2, 5), at(4, 6)).as_deref(),
+            Some("int f(int x) {\n    return x;\n}")
+        );
+        assert_eq!(
+            cut(src, at(5, 5), at(5, 26)).as_deref(),
+            Some("int g() { return 1; }")
+        );
+        assert_eq!(cut(src, at(9, 1), at(9, 2)), None);
+    }
+
+    #[test]
+    fn folders_and_paths() {
+        assert_eq!(shared_dirs("a/b/c.h", "a/b/d.cpp"), 2);
+        assert_eq!(shared_dirs("a/c.h", "b/d.cpp"), 0);
+        assert_eq!(top_folder("src/x.c", "r"), "src");
+        assert_eq!(top_folder("x.c", "r"), "r");
+    }
+}

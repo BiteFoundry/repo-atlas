@@ -171,6 +171,40 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - `atlas.toml`(선택): 추출이 스스로 알 수 없는 것을 적음. `[repo]` 이름과 배지, `exclude` 경로 접두어, `[policy]` 전체 실행 규칙, `[[couplings]]` 호출 그래프에 안 보이는 데이터 결합, `[[commands]]` 어댑터가 못 찾는 진입점(주기 작업 등), `[ui]` 시작 커맨드와 예시 질문, `[index]` 색인할 cargo feature. 모르는 키는 오류. 형식은 `crates/atlas-extract/src/config.rs` 맨 위 주석
 - 히스토리를 만들 때 `atlas.toml`은 커밋마다 읽지 않고 지금 폴더의 것 하나를 모든 스냅샷에 씀
 
+### 2.8 C/C++ 저장소
+
+`docs/PLAN-cpp.md`의 C1-1. 추출기는 `crates/atlas-cpp`이고 데이터 형식(`repo-atlas/1`), 검사, 패킹, 화면은 Rust와 같음.
+
+- `repo-atlas build <폴더>`: 폴더에 `Cargo.toml`이 없고 `compile_commands.json`(폴더나 `build/`)이나 `CMakeLists.txt`가 있으면 C/C++로 만듦. `--lang rust|cpp`로 고르고, `--compile-commands`를 주면 C/C++
+- 준비: libclang(배포판 clang 18의 `libclang-18.so.1`). 실행할 때 불러오므로 없으면 C/C++ build만 안내와 함께 멈추고 Rust build는 영향이 없음. 찾지 못하는 곳에 있으면 `LIBCLANG_PATH=<폴더>`
+- 컴파일 명령을 찾는 차례: `--compile-commands <파일>`, `atlas.toml`의 `[cpp] compile_commands`, 폴더의 `compile_commands.json`, `build/compile_commands.json`. 모두 없고 `CMakeLists.txt`가 있으면 `cmake -S <폴더> -B <빌드 폴더> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`으로 configure만 하고 빌드는 하지 않음
+  - 빌드 폴더는 `$TMPDIR/repo-atlas-cmake-<저장소 경로의 해시>`. 다음 실행이 같은 폴더를 다시 쓰고, 대상 저장소 안에는 아무것도 쓰지 않음. `[cpp] build_dir`로 바꾸고 `[cpp] cmake_args`로 CMake 인자(`-DBUILD_TESTING=OFF` 등)를 줌. ninja가 없으면 CMake의 기본 생성기
+  - Makefile 저장소는 `bear -- make`로 `compile_commands.json`을 만들어 `--compile-commands`로 줌. meson은 빌드 폴더에 이 파일을 씀
+  - 빌드가 만드는 헤더(`config.h`, protobuf 생성 코드 등)를 읽는 저장소는 먼저 빌드해 두어야 오류 없이 읽힘. 오류가 난 번역 단위도 읽힌 함수는 넣고, 보고서에 그런 번역 단위 수와 처음 메시지를 남김
+- 타깃(데이터의 `crates`): CMake File API(codemodel v2)의 실행 파일과 라이브러리, CMake가 정한 차례(이름 순). configure할 때 쿼리를 넣고, 주어진 컴파일 명령 파일 옆에 응답(`.cmake/api/v1/reply`)이 있으면 그것도 읽음. 없으면 맨 위 폴더마다 하나(맨 위에 있는 파일은 저장소 이름)
+  - 함수의 타깃: 그 파일을 소스로 가진 타깃. 헤더는 그 헤더의 함수를 읽은 번역 단위들의 타깃 가운데 소스 폴더가 헤더와 가장 많이 겹치는 것
+- 파싱: 컴파일 명령마다(같은 파일이 여럿이면 처음 것) libclang으로 읽음. clang crate는 한 프로세스에 libclang 하나만 허용하므로 번역 단위를 `--jobs N`개 프로세스(`repo-atlas cpp-worker`)에 나눔. 기본은 코어 수(8까지). 결과는 번역 단위 경로 차례로 합치므로 N과 상관없이 같은 데이터
+  - 컴파일 명령에서 컴파일러, 소스 파일, `-c`, `-o`, 의존 파일 옵션(`-MD`, `-MF` 등)을 빼고 `-w`(경고 끔)와 `-fparse-all-comments`(`//` 주석도 함수에 붙임)를 더함
+- 함수: 저장소 안(시스템 헤더, 저장소 밖 파일, `exclude`와 `[cpp] exclude`의 경로가 아닌 곳)에 본문과 함께 정의된 함수, 메서드, 생성자, 소멸자, 변환 함수, 함수 템플릿. `= default`와 선언만 있는 것은 빠짐
+  - 여러 번역 단위(헤더)에서 보이는 함수는 USR로 하나. USR이 같아도 파일이나 줄이 다르면(프로그램마다 있는 `main`) 따로
+  - 템플릿: 정의 하나가 함수 하나. 인스턴스(`Box<int>::get`)를 부르면 템플릿의 정의(`Box::get`)로 감. 명시적 특수화는 다른 정의라 다른 함수
+  - 람다와 함수 안의 지역 클래스는 따로 함수가 아니고, 그 안의 호출은 감싼 함수의 것(Rust 클로저와 같음)
+- id: `타깃::이름공간::클래스::이름`(`shapes::geo::Shape::describe`). 같은 id가 둘 이상이고 매개변수 타입이 다르면 매개변수를 붙임(`shapes::geo::scale(double, int)`, const 메서드는 ` const`까지). 그래도 겹치면(한 타깃의 `static` 함수 둘, 한 타깃의 `main` 둘) `@파일`, 그다음 `#2`. 익명 이름공간은 경로에서 빠지고 내부 연결로 봄. `symbol`은 USR
+- `name`: `클래스::이름`이나 `이름`. 같은 이름이 여럿이면 차례로 이름공간, 매개변수를 붙이고, 그래도 같으면 뒤에 `(타깃)`(모두 다른 타깃일 때)이나 `(파일)`
+- 엣지
+  - `call`: 본문의 호출 식. 함수, 멤버 함수, 연산자 오버로드, 생성자(`Square sq(2.0)`, `new T(…)`). 복사와 이동 생성자는 대부분 컴파일러가 넣은 것이라 뺌. 소멸자는 범위 끝과 `delete`의 호출이 소스에 식으로 보이지 않아 `x.~T()`로 직접 부를 때만
+  - `dyn`(`conf: inferred`): 가상 함수 호출(한정하지 않은 `p->f()`, `r.f()`)이면, 부른 메서드에 저장소 안 정의가 있을 때의 `call`에 더해 그 메서드의 저장소 안 override마다. 중간 클래스가 선언만 한 override도 사슬로 따라감. `Base::f()`처럼 한정한 호출과 객체 자체에 부르는 호출은 `call`만
+  - 템플릿 안에서 템플릿 매개변수에 기대는 호출(`max_of(v_, x)`)은 그 이름이 가리킬 수 있는 저장소 함수마다 `call`(`conf: inferred`). 이름이 저장소 밖 함수만 가리키면(`memcpy`) 바깥 호출로 셈. 매개변수에 기대는 객체의 멤버 호출(`items_.push(x)`)은 대상을 정할 수 없어 못 찾은 호출
+  - 매크로가 펼친 코드 안의 호출도 libclang의 AST에 있으므로 셈. 위치는 매크로를 쓴 곳
+  - 같은 두 함수 사이의 엣지는 하나(처음 것의 종류). 자기 자신을 부르는 것은 넣지 않음. `cond`는 아직 없음
+- `summary`, `doc`: clang이 함수나 그 선언에 붙인 주석의 첫 문장과 첫 문단. `///`, `/** */`뿐 아니라 바로 위의 `//`, `/* */` 주석도. Doxygen의 `@brief`는 떼고, `@page`, `@file`처럼 다른 것을 설명하는 블록은 쓰지 않음
+- `code`, `hash`: 정의의 처음(템플릿 머리, 반환 타입)부터 `}`까지에서 공통 들여쓰기를 뺀 것. 해시는 Rust와 같은 해시 v1(`atlas_model::hash::body_hash`)
+- 커맨드: 맨 위 이름공간의 `main`마다 `실행 파일` 그룹의 `BIN` 커맨드(Rust의 실행 파일 커맨드와 같은 꼴). 이름은 그 파일을 소스로 가진 CMake 실행 파일 타깃, 폴더 타깃이면 그 폴더에 `main`이 하나일 때 폴더 이름, 아니면(맨 위의 파일 포함) 파일 이름. `atlas.toml`의 `[[commands]]`도 받음
+- `policy` 기본: `CMakeLists.txt`, `*.cmake`, `Makefile`, `meson.build`, `configure.ac`, `vcpkg.json`, `conanfile`, `.proto`가 바뀌면 전체 실행
+- 보고서(`--report`): `lang`(`cpp`, 모든 번역 단위가 C면 `c`), `compileCommands`, `cmakeBuildDir`, `targetsFrom`(`cmake`나 `folders`), `targets`, `translationUnits`, `skippedUnits`(저장소 밖이나 제외), `jobs`, `failedUnits`, `unitsWithErrors`, `errors`(처음 20), `files`, `functions`, `templateFunctions`, `edges`, `inferredEdges`, `callSites`(`repo`, `external`, `indirect`는 함수 포인터, 변수, 람다, `dependent`, `unresolved`, `copies`. 헤더의 함수는 그 헤더를 읽은 번역 단위마다 셈), `unresolvedCallSites`(처음 200, `파일:줄 호출`), `summaryMissing`, `hubs`, `unreached`
+- 데이터의 `repo.lang`(C1-3)은 형식에 들어온 뒤 `crates/atlas-cpp/src/lib.rs`의 `repo_record` 한 곳에서 채움
+- 아직 없는 것: 히스토리(`--commits`, `--last`, `--append`. C/C++ build는 이 옵션과 `--scip`, feature 옵션을 받지 않음)와 커밋별 색인(C3), 시험(C2-2), 함수 포인터와 스레드 같은 간접 엣지(C2-1), CLI와 HTTP 진입점(C2-3, C2-4)
+
 ## 3. 1.2M줄 규모 대응
 
 | 항목 | 추정치 | 근거 |

@@ -14,6 +14,7 @@ path = "src/main.rs"
 atlas-model.workspace = true
 atlas-engine.workspace = true
 atlas-extract.workspace = true
+atlas-cpp.workspace = true
 atlas-tui.workspace = true
 atlas-pack = { workspace = true, features = ["clap"] }
 serde.workspace = true

@@ -1,5 +1,5 @@
-//! repo-atlas: builds atlas data from a Rust workspace, checks it, and packs it with the viewer into
-//! one offline HTML file.
+//! repo-atlas: builds atlas data from a Rust workspace or a C/C++ repository, checks it, and packs
+//! it with the viewer into one offline HTML file.
 #![forbid(unsafe_code)]
 
 mod build;
@@ -30,11 +30,17 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Command {
-    /// Rust workspace에서 atlas-data를 만든다. rust-analyzer scip으로 색인하고 결과를 검사한다
+    /// Rust workspace나 C/C++ 저장소에서 atlas-data를 만든다. Rust는 rust-analyzer scip, C/C++는 libclang으로 색인하고 결과를 검사한다
     Build {
-        /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태). --data를 쓰면 없음
+        /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)나 C/C++ 저장소 폴더. --data를 쓰면 없음
         #[arg(required_unless_present = "data")]
         dir: Option<PathBuf>,
+        /// 언어. 기본은 폴더를 보고 고름: Cargo.toml이 있으면 rust, 없고 compile_commands.json(폴더나 build/)이나 CMakeLists.txt가 있으면 cpp
+        #[arg(long, value_enum)]
+        lang: Option<Lang>,
+        /// C/C++: 컴파일 명령 파일 (JSON compilation database). 없으면 폴더의 compile_commands.json, build/compile_commands.json을 찾고, 그것도 없으면 CMakeLists.txt를 cmake로 configure만 함
+        #[arg(long)]
+        compile_commands: Option<PathBuf>,
         /// 출력 파일. 기본은 atlas-data.json, --append일 때는 그 파일
         #[arg(long)]
         out: Option<PathBuf>,
@@ -71,9 +77,9 @@ enum Command {
         /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
         #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features"])]
         data: Option<PathBuf>,
-        /// 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수. rust-analyzer 하나가 큰 저장소에서 수 GB를 씀
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
-        jobs: u16,
+        /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 8까지)
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: Option<u16>,
         /// 색인할 cargo feature. 쉼표로 나누고 패키지/feature도 됨: --features self-update,uv-dev/render. rust-analyzer와 그것이 빌드 스크립트에 돌리는 cargo check에 넘기고 데이터의 index에 적음. 셋 중 하나라도 주면 atlas.toml의 [index]는 보지 않음
         #[arg(long, value_delimiter = ',')]
         features: Vec<String>,
@@ -111,6 +117,9 @@ enum Command {
         /// atlas-data JSON 파일
         file: PathBuf,
     },
+    /// build가 C/C++ 번역 단위를 나눠 파싱할 때 돌리는 프로세스. 표준 입력의 작업을 파싱해 표준 출력에 씀
+    #[command(hide = true)]
+    CppWorker,
     /// 검사를 통과한 데이터를 뷰어, 글꼴과 함께 HTML 한 파일로 묶는다
     Pack {
         /// atlas-data JSON 파일
@@ -125,6 +134,29 @@ enum Command {
         #[arg(long)]
         template: Option<PathBuf>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Lang {
+    Rust,
+    Cpp,
+}
+
+/// The language of the repository in `dir` when `--lang` is not given: Rust with a
+/// `Cargo.toml`, C/C++ without one when there are compile commands or a `CMakeLists.txt`.
+fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
+    if dir.join("Cargo.toml").is_file() {
+        return Lang::Rust;
+    }
+    let cpp = compile_commands
+        || [
+            "compile_commands.json",
+            "build/compile_commands.json",
+            "CMakeLists.txt",
+        ]
+        .iter()
+        .any(|f| dir.join(f).is_file());
+    if cpp { Lang::Cpp } else { Lang::Rust }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -300,11 +332,119 @@ fn chart_onto(
     }
 }
 
+/// Options of `build` a C/C++ build does not take, by name, when given.
+struct NotForCpp {
+    given: Vec<&'static str>,
+}
+
+/// `build` of a C/C++ repository (docs/PLAN-cpp.md, BUILD-GUIDE 2.8).
+#[allow(clippy::too_many_arguments)]
+fn build_cpp(
+    dir: &Path,
+    out: &Path,
+    name: Option<String>,
+    report: Option<&Path>,
+    config: Option<&Path>,
+    compile_commands: Option<PathBuf>,
+    jobs: Option<u16>,
+    statechart: Option<&Path>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let config = match config {
+        Some(p) => p.to_path_buf(),
+        None => dir.join("atlas.toml"),
+    };
+    let config = if config.exists() {
+        let text = std::fs::read_to_string(&config)
+            .with_context(|| format!("{} 읽기 실패", config.display()))?;
+        atlas_extract::config::Config::from_toml(&text).context("설정")?
+    } else {
+        atlas_extract::config::Config::default()
+    };
+    let name = match name {
+        Some(n) => n,
+        None => std::path::absolute(dir)
+            .context("폴더 경로")?
+            .file_name()
+            .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned()),
+    };
+    let commit = atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| {
+        atlas_model::schema::BaseCommit {
+            sha: "worktree".into(),
+            title: Some("커밋되지 않은 작업 트리".into()),
+            pr: None,
+            merged_at: None,
+        }
+    });
+    let jobs = jobs.map_or_else(
+        || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+        usize::from,
+    );
+    let exe = std::env::current_exe().context("실행 파일 경로")?;
+    let worker = move || {
+        let mut c = std::process::Command::new(&exe);
+        c.arg("cpp-worker");
+        c
+    };
+    let mut built = atlas_cpp::build(&atlas_cpp::Options {
+        dir: dir.to_path_buf(),
+        compile_commands,
+        jobs,
+        worker: Some(&worker),
+        repo: atlas_model::schema::Repo {
+            name,
+            badge: None,
+            example: None,
+            version: None,
+        },
+        commit,
+        config: &config,
+    })?;
+    if let Some(dir) = statechart {
+        chart::attach(&mut built.atlas, dir)?;
+    }
+    let chart_report = chart::report(&built.atlas)?;
+    let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
+    let checked = validate(&data);
+    std::fs::write(out, json_value_pretty(&data) + "\n")
+        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    if let Some(path) = report {
+        let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
+        if let Some(c) = &chart_report {
+            v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
+        }
+        let r = serde_json::to_string_pretty(&v).context("보고서 직렬화")?;
+        std::fs::write(path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))?;
+    }
+    let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    let mut s = format!("{}\n{}", shown.display(), atlas_cpp::text(&built));
+    if let Some(c) = &chart_report {
+        s.push_str(&chart::text(c));
+    }
+    s.push_str(&text_report(&checked));
+    stdout.write_all(s.as_bytes()).context("출력 실패")?;
+    if checked.ok() {
+        Ok(())
+    } else {
+        Err(Failure::Data)
+    }
+}
+
 fn run(cli: Cli) -> Result<(), Failure> {
     let mut stdout = std::io::stdout().lock();
     match cli.command {
+        Command::CppWorker => {
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
+                .context("작업 읽기")?;
+            let out = atlas_cpp::worker(&input)?;
+            stdout.write_all(out.as_bytes()).context("출력 실패")?;
+            Ok(())
+        }
         Command::Build {
             dir,
+            lang,
+            compile_commands,
             out,
             scip,
             name,
@@ -327,6 +467,48 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 return chart_onto(&data, &sc, out.as_deref(), report.as_deref(), &mut stdout);
             }
             let dir = dir.context("cargo workspace 폴더")?;
+            let lang = lang.unwrap_or_else(|| detect_lang(&dir, compile_commands.is_some()));
+            if lang == Lang::Cpp {
+                let not = NotForCpp {
+                    given: [
+                        ("--scip", scip.is_some()),
+                        ("--commits", commits.is_some()),
+                        ("--last", last.is_some()),
+                        ("--append", append.is_some()),
+                        ("--to", to.is_some()),
+                        ("--features", !features.is_empty()),
+                        ("--all-features", all_features),
+                        ("--no-default-features", no_default_features),
+                        ("--rust-analyzer", rust_analyzer != "rust-analyzer"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(n, g)| g.then_some(n))
+                    .collect(),
+                };
+                if !not.given.is_empty() {
+                    return Err(Failure::Other(anyhow::anyhow!(
+                        "C/C++ 빌드는 {}를 받지 않음 (C/C++ 히스토리는 아직 없음)",
+                        not.given.join(", ")
+                    )));
+                }
+                let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
+                return build_cpp(
+                    &dir,
+                    &out,
+                    name,
+                    report.as_deref(),
+                    config.as_deref(),
+                    compile_commands,
+                    jobs,
+                    statechart.as_deref(),
+                    &mut stdout,
+                );
+            }
+            if compile_commands.is_some() {
+                return Err(Failure::Other(anyhow::anyhow!(
+                    "--compile-commands는 C/C++ 빌드(--lang cpp)에만 씀"
+                )));
+            }
             let out = out
                 .or_else(|| append.clone())
                 .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
@@ -340,7 +522,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 last,
                 append: append.clone(),
                 to: to.clone(),
-                jobs: usize::from(jobs),
+                jobs: usize::from(jobs.unwrap_or(1)),
                 features: (!features.is_empty() || all_features || no_default_features)
                     .then(|| build::Features::new(&features, all_features, no_default_features)),
             })?;

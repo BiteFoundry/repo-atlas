@@ -1,0 +1,677 @@
+//! One translation unit through libclang: the function definitions in repository files, the calls
+//! in their bodies and the virtual methods they override. What a worker process sends back.
+use clang::{Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// A translation unit to parse: the source file and the compiler arguments of its compile
+/// command, as `compile_commands.json` has them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unit {
+    /// absolute path of the source file
+    pub file: PathBuf,
+    /// the folder the command runs in
+    pub dir: PathBuf,
+    /// the whole command line, compiler first
+    pub args: Vec<String>,
+}
+
+/// What the parser is told about the repository.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Scope {
+    /// the repository folder, canonical
+    pub root: PathBuf,
+    /// path prefixes relative to the root whose definitions are left out
+    pub exclude: Vec<String>,
+}
+
+impl Scope {
+    /// The path relative to the root of a file inside the repository and not excluded.
+    pub fn relative(&self, canonical: &Path) -> Option<String> {
+        let rel = canonical.strip_prefix(&self.root).ok()?;
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if rel.is_empty() || self.exclude.iter().any(|p| rel.starts_with(p.as_str())) {
+            return None;
+        }
+        Some(rel)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FnKind {
+    Function,
+    Method,
+    Constructor,
+    Destructor,
+    Conversion,
+}
+
+/// A position in a file: 1-based line, 1-based byte column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct At {
+    pub line: u32,
+    pub col: u32,
+}
+
+/// A call in a function body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Call {
+    /// the called function's USR; for a template or a member of a class template, the template's
+    pub usr: String,
+    /// a virtual call (not qualified, on an object): overrides may run instead
+    pub dynamic: bool,
+    /// a call in a template that depends on its parameters: the name's only candidates are
+    /// taken, not what an instantiation picks
+    pub inferred: bool,
+    pub at: At,
+}
+
+/// A function or method definition in a repository file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Def {
+    pub usr: String,
+    pub kind: FnKind,
+    /// a function template, or a member of a class template
+    pub template: bool,
+    /// enclosing namespaces and classes, outermost first (anonymous ones left out)
+    pub scope: Vec<String>,
+    /// how many of `scope` are namespaces (they come first)
+    pub namespaces: usize,
+    pub name: String,
+    /// `(double, int)`, with ` const` for a const method
+    pub params: String,
+    pub file: String,
+    /// where the definition starts (template header, return type) and ends (after its `}`)
+    pub start: At,
+    pub end: At,
+    /// internal linkage: `static`, or in an anonymous namespace
+    pub internal: bool,
+    /// the comment clang attaches to it (its own or its declaration's), as written
+    pub comment: Option<String>,
+    /// USRs of the virtual methods it overrides directly
+    pub overrides: Vec<String>,
+    pub calls: Vec<Call>,
+}
+
+/// A virtual method declared in a repository file and what it overrides, for the chain of
+/// overrides when a middle class only declares the method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Virtual {
+    pub usr: String,
+    pub overrides: Vec<String>,
+}
+
+/// Call expressions by what they reach, for the report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sites {
+    pub total: usize,
+    /// a function declared in a repository file (whether or not it has a body there)
+    pub repo: usize,
+    /// a function declared outside: the standard library, system headers, other libraries
+    pub external: usize,
+    /// through a function pointer, a member pointer, a variable or a lambda
+    pub indirect: usize,
+    /// a dependent call in a template, to the repository functions its name can mean
+    pub dependent: usize,
+    /// nothing clang can name: a dependent member call in a template, an unknown function
+    pub unresolved: usize,
+    /// copy and move constructor calls, mostly implicit, left out
+    pub copies: usize,
+    /// `file:line name` of the unresolved ones
+    pub unresolved_at: Vec<String>,
+}
+
+/// The result of one translation unit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tu {
+    /// the source file, relative to the root (or absolute when outside)
+    pub file: String,
+    /// libclang could not parse it at all
+    pub failed: Option<String>,
+    /// error diagnostics (the first few as text)
+    pub error_count: usize,
+    pub errors: Vec<String>,
+    pub defs: Vec<Def>,
+    pub virtuals: Vec<Virtual>,
+    pub sites: Sites,
+    /// C (not C++) by the language clang parsed it in
+    pub c: bool,
+}
+
+const ERRORS_KEPT: usize = 5;
+
+/// The arguments libclang gets for `unit`: the command without the compiler, the source file,
+/// the output and the dependency-file options; warnings off and every comment kept for summaries.
+pub fn clang_args(unit: &Unit) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = unit.args.iter().skip(1).peekable();
+    let same_file = |a: &str| {
+        let p = Path::new(a);
+        let p = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            unit.dir.join(p)
+        };
+        p == unit.file || std::fs::canonicalize(&p).ok() == std::fs::canonicalize(&unit.file).ok()
+    };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-c" | "-MD" | "-MMD" | "-MP" | "--" => {}
+            "-o" | "-MF" | "-MT" | "-MQ" => {
+                it.next();
+            }
+            _ if a.starts_with("-o") && a.len() > 2 => {}
+            _ if !a.starts_with('-') && same_file(a) => {}
+            _ => out.push(a.clone()),
+        }
+    }
+    // relative include paths are relative to the command's folder
+    let mut fixed = Vec::with_capacity(out.len() + 2);
+    let mut i = 0;
+    while i < out.len() {
+        let a = &out[i];
+        let dir_opt = ["-I", "-isystem", "-iquote", "-idirafter", "-include"];
+        if dir_opt.contains(&a.as_str()) && i + 1 < out.len() {
+            fixed.push(a.clone());
+            fixed.push(absolute(&unit.dir, &out[i + 1]));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix("-I")
+            && !rest.is_empty()
+        {
+            fixed.push(format!("-I{}", absolute(&unit.dir, rest)));
+        } else {
+            fixed.push(a.clone());
+        }
+        i += 1;
+    }
+    fixed.push("-w".into());
+    fixed.push("-fparse-all-comments".into());
+    fixed
+}
+
+fn absolute(dir: &Path, p: &str) -> String {
+    let path = Path::new(p);
+    if path.is_absolute() {
+        p.to_string()
+    } else {
+        dir.join(path).to_string_lossy().into_owned()
+    }
+}
+
+/// libclang loaded in this process, kept for every unit it parses.
+pub struct Parser {
+    clang: Clang,
+}
+
+impl Parser {
+    /// Loads libclang. Only one may exist in a process at a time, and it must stay on the thread
+    /// that made it.
+    pub fn new() -> Result<Self, String> {
+        Ok(Self {
+            clang: Clang::new()?,
+        })
+    }
+
+    pub fn parse(&self, unit: &Unit, scope: &Scope) -> Tu {
+        let index = Index::new(&self.clang, false, false);
+        let shown = scope
+            .relative(&canonical(&unit.file))
+            .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
+        let mut tu = Tu {
+            file: shown,
+            failed: None,
+            error_count: 0,
+            errors: Vec::new(),
+            defs: Vec::new(),
+            virtuals: Vec::new(),
+            sites: Sites::default(),
+            c: false,
+        };
+        let args = clang_args(unit);
+        // relative paths in the arguments and #include are relative to the command's folder;
+        // libclang reads them against the process's, so the unit is parsed by absolute paths
+        let parsed = index
+            .parser(&unit.file)
+            .arguments(&args)
+            .keep_going(true)
+            .parse();
+        let parsed = match parsed {
+            Ok(p) => p,
+            Err(e) => {
+                tu.failed = Some(format!("{e}"));
+                return tu;
+            }
+        };
+        for d in parsed.get_diagnostics() {
+            use clang::diagnostic::Severity;
+            if matches!(d.get_severity(), Severity::Error | Severity::Fatal) {
+                tu.error_count += 1;
+                if tu.errors.len() < ERRORS_KEPT {
+                    let loc = d.get_location().get_file_location();
+                    let at = loc
+                        .file
+                        .map(|f| {
+                            let p = canonical(&f.get_path());
+                            let shown = scope
+                                .relative(&p)
+                                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+                            format!("{shown}:{}: ", loc.line)
+                        })
+                        .unwrap_or_default();
+                    tu.errors.push(format!("{at}{}", d.get_text()));
+                }
+            }
+        }
+        let root = parsed.get_entity();
+        let mut w = Walker {
+            scope,
+            files: HashMap::new(),
+            tu: &mut tu,
+        };
+        w.walk_decls(root);
+        tu.c = root
+            .get_children()
+            .iter()
+            .find_map(|e| (e.is_in_main_file()).then(|| e.get_language()))
+            .flatten()
+            .is_some_and(|l| l == clang::Language::C)
+            || unit
+                .file
+                .extension()
+                .is_some_and(|e| e == "c" && !args.iter().any(|a| a == "c++" || a == "-xc++"));
+        tu
+    }
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+struct Walker<'a> {
+    scope: &'a Scope,
+    /// file path as clang gives it → relative path (None: outside or excluded)
+    files: HashMap<PathBuf, Option<String>>,
+    tu: &'a mut Tu,
+}
+
+fn is_function(k: EntityKind) -> bool {
+    matches!(
+        k,
+        EntityKind::FunctionDecl
+            | EntityKind::Method
+            | EntityKind::Constructor
+            | EntityKind::Destructor
+            | EntityKind::ConversionFunction
+            | EntityKind::FunctionTemplate
+    )
+}
+
+fn is_container(k: EntityKind) -> bool {
+    matches!(
+        k,
+        EntityKind::Namespace
+            | EntityKind::LinkageSpec
+            | EntityKind::ClassDecl
+            | EntityKind::StructDecl
+            | EntityKind::UnionDecl
+            | EntityKind::ClassTemplate
+            | EntityKind::ClassTemplatePartialSpecialization
+            | EntityKind::UnexposedDecl
+    )
+}
+
+fn has_body(e: &Entity) -> bool {
+    e.get_children()
+        .iter()
+        .any(|c| matches!(c.get_kind(), EntityKind::CompoundStmt | EntityKind::TryStmt))
+}
+
+/// The entity a use names, mapped to its template: a function template specialization to the
+/// template, a member of a class template specialization to the template's member.
+fn origin<'tu>(mut e: Entity<'tu>) -> Entity<'tu> {
+    for _ in 0..8 {
+        match e.get_template() {
+            Some(t) if t != e => e = t,
+            _ => break,
+        }
+    }
+    e
+}
+
+impl Walker<'_> {
+    /// The file an entity is written in (its expansion location), relative to the root.
+    fn file_of(&mut self, e: &Entity) -> Option<String> {
+        let loc = e.get_location()?;
+        if loc.is_in_system_header() {
+            return None;
+        }
+        let file = loc.get_expansion_location().file?;
+        let path = file.get_path();
+        if let Some(r) = self.files.get(&path) {
+            return r.clone();
+        }
+        let r = self.scope.relative(&canonical(&path));
+        self.files.insert(path, r.clone());
+        r
+    }
+
+    fn in_repo(&mut self, e: &Entity) -> bool {
+        self.file_of(e).is_some()
+    }
+
+    fn walk_decls(&mut self, parent: Entity) {
+        for e in parent.get_children() {
+            let k = e.get_kind();
+            if !is_container(k) && !is_function(k) {
+                continue;
+            }
+            // whole namespaces of system headers are skipped at once
+            match e.get_location() {
+                Some(l) if l.is_in_system_header() => continue,
+                None => continue,
+                _ => {}
+            }
+            if is_function(k) {
+                self.function(e);
+                continue;
+            }
+            // a namespace can be reopened in repository files after a system header's part, so
+            // it is entered wherever it is written; a class only in a repository file
+            let open = matches!(
+                k,
+                EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl
+            );
+            if open || self.in_repo(&e) {
+                self.walk_decls(e);
+            }
+        }
+    }
+
+    fn function(&mut self, e: Entity) {
+        let Some(file) = self.file_of(&e) else { return };
+        if e.is_virtual_method() && !e.is_definition() {
+            if let Some(usr) = e.get_usr() {
+                self.tu.virtuals.push(Virtual {
+                    usr: usr.0,
+                    overrides: overridden(&e),
+                });
+            }
+            return;
+        }
+        if !e.is_definition() || e.is_defaulted() || !has_body(&e) {
+            return;
+        }
+        let Some(usr) = e.get_usr() else { return };
+        let Some(range) = e.get_range() else { return };
+        let (s, t) = (
+            range.get_start().get_expansion_location(),
+            range.get_end().get_expansion_location(),
+        );
+        let kind = match e.get_kind() {
+            EntityKind::Method => FnKind::Method,
+            EntityKind::Constructor => FnKind::Constructor,
+            EntityKind::Destructor => FnKind::Destructor,
+            EntityKind::ConversionFunction => FnKind::Conversion,
+            EntityKind::FunctionTemplate => match e.get_semantic_parent().map(|p| p.get_kind()) {
+                Some(
+                    EntityKind::ClassDecl
+                    | EntityKind::StructDecl
+                    | EntityKind::ClassTemplate
+                    | EntityKind::ClassTemplatePartialSpecialization
+                    | EntityKind::UnionDecl,
+                ) => FnKind::Method,
+                _ => FnKind::Function,
+            },
+            _ => FnKind::Function,
+        };
+        let name = plain_name(&e.get_name().unwrap_or_default());
+        let display = e.get_display_name().unwrap_or_default();
+        let mut params = display
+            .strip_prefix(name.as_str())
+            .filter(|p| p.starts_with('('))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("({})", arg_types(&e).join(", ")));
+        if e.is_const_method() {
+            params.push_str(" const");
+        }
+        let (scope, namespaces, anonymous, in_template) = scope_of(&e);
+        let internal = anonymous
+            || matches!(
+                e.get_linkage(),
+                Some(Linkage::Internal | Linkage::UniqueExternal)
+            );
+        let mut calls = Vec::new();
+        self.calls(e, &mut calls);
+        self.tu.defs.push(Def {
+            usr: usr.0,
+            kind,
+            template: in_template || e.get_kind() == EntityKind::FunctionTemplate,
+            scope,
+            namespaces,
+            name,
+            params,
+            file,
+            start: At {
+                line: s.line,
+                col: s.column,
+            },
+            end: At {
+                line: t.line,
+                col: t.column,
+            },
+            internal,
+            comment: e.get_comment(),
+            overrides: overridden(&e),
+            calls,
+        });
+    }
+
+    /// Every call expression under `e`, lambdas and local classes included.
+    fn calls(&mut self, e: Entity, out: &mut Vec<Call>) {
+        let mut found: Vec<Entity> = Vec::new();
+        e.visit_children(|c, _| {
+            if c.get_kind() == EntityKind::CallExpr {
+                found.push(c);
+            }
+            EntityVisitResult::Recurse
+        });
+        for c in found {
+            let sites = &mut self.tu.sites;
+            sites.total += 1;
+            let at = c.get_location().map(|l| l.get_expansion_location()).map_or(
+                At { line: 0, col: 0 },
+                |l| At {
+                    line: l.line,
+                    col: l.column,
+                },
+            );
+            let Some(r) = c.get_reference() else {
+                let callee = c.get_children().into_iter().next();
+                let candidates = callee.as_ref().and_then(overload_set).unwrap_or_default();
+                let mut usrs = Vec::new();
+                for d in &candidates {
+                    let d = origin(*d);
+                    if is_function(d.get_kind())
+                        && self.in_repo(&d)
+                        && let Some(u) = d.get_usr()
+                    {
+                        usrs.push(u.0);
+                    }
+                }
+                if !usrs.is_empty() {
+                    self.tu.sites.dependent += 1;
+                    for usr in usrs {
+                        out.push(Call {
+                            usr,
+                            dynamic: false,
+                            inferred: true,
+                            at,
+                        });
+                    }
+                    continue;
+                }
+                if !candidates.is_empty() {
+                    // a dependent call whose name only means functions outside (`memcpy`)
+                    self.tu.sites.external += 1;
+                    continue;
+                }
+                self.tu.sites.unresolved += 1;
+                let file = c
+                    .get_location()
+                    .and_then(|l| l.get_expansion_location().file)
+                    .and_then(|f| self.scope.relative(&canonical(&f.get_path())))
+                    .unwrap_or_default();
+                let name = called_name(&c).unwrap_or_default();
+                self.tu
+                    .sites
+                    .unresolved_at
+                    .push(format!("{file}:{} {name}", at.line));
+                continue;
+            };
+            if !is_function(r.get_kind()) {
+                self.tu.sites.indirect += 1;
+                continue;
+            }
+            if r.is_copy_constructor() || r.is_move_constructor() {
+                self.tu.sites.copies += 1;
+                continue;
+            }
+            if r.get_kind() == EntityKind::Method
+                && r.get_name().as_deref() == Some("operator()")
+                && r.get_semantic_parent()
+                    .is_some_and(|p| p.get_name().is_none())
+            {
+                // a lambda called by name: its body is part of the function around it
+                self.tu.sites.indirect += 1;
+                continue;
+            }
+            let r = origin(r);
+            if !self.in_repo(&r) {
+                self.tu.sites.external += 1;
+                continue;
+            }
+            self.tu.sites.repo += 1;
+            let Some(usr) = r.get_usr() else { continue };
+            out.push(Call {
+                usr: usr.0,
+                dynamic: c.is_dynamic_call(),
+                inferred: false,
+                at,
+            });
+        }
+    }
+}
+
+/// The declarations an unresolved name in a template can mean: the `OverloadedDeclRef` under the
+/// callee expression (`f(x)`, `ns::f(x)`), not a member of a dependent object.
+fn overload_set<'tu>(callee: &Entity<'tu>) -> Option<Vec<Entity<'tu>>> {
+    let mut found = None;
+    if callee.get_kind() == EntityKind::OverloadedDeclRef {
+        return callee.get_overloaded_declarations();
+    }
+    if callee.get_kind() == EntityKind::MemberRefExpr {
+        return None;
+    }
+    callee.visit_children(|c, _| match c.get_kind() {
+        EntityKind::OverloadedDeclRef => {
+            found = c.get_overloaded_declarations();
+            EntityVisitResult::Break
+        }
+        EntityKind::MemberRefExpr | EntityKind::CallExpr => EntityVisitResult::Continue,
+        _ => EntityVisitResult::Recurse,
+    });
+    found
+}
+
+/// The call as written up to its first `(` (`f`, `x.f`, `new T`), for the report.
+fn called_name(c: &Entity) -> Option<String> {
+    let tokens = c.get_range()?.tokenize();
+    let words: Vec<String> = tokens
+        .iter()
+        .map(|t| t.get_spelling())
+        .take_while(|t| t != "(")
+        .take(8)
+        .collect();
+    let mut s = String::new();
+    for w in &words {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if word(s.chars().last()) && word(w.chars().next()) {
+            s.push(' ');
+        }
+        s.push_str(w);
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+/// A function's name without the template arguments clang writes on a class template's
+/// constructor (`Box<T>` → `Box`); operators keep theirs.
+fn plain_name(n: &str) -> String {
+    if n.starts_with("operator") || n.starts_with("~operator") {
+        return n.to_string();
+    }
+    match n.find('<') {
+        Some(i) if n.ends_with('>') => n[..i].to_string(),
+        _ => n.to_string(),
+    }
+}
+
+fn arg_types(e: &Entity) -> Vec<String> {
+    e.get_arguments()
+        .unwrap_or_default()
+        .iter()
+        .map(|a| {
+            a.get_type()
+                .map(|t| t.get_display_name())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn overridden(e: &Entity) -> Vec<String> {
+    e.get_overridden_methods()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|m| origin(m).get_usr().map(|u| u.0))
+        .collect()
+}
+
+/// The named namespaces and classes around `e`, outermost first, and how many of them are
+/// namespaces; whether one of them is an anonymous namespace; whether one is a class template.
+fn scope_of(e: &Entity) -> (Vec<String>, usize, bool, bool) {
+    let mut parts = Vec::new();
+    let mut namespaces = 0;
+    let mut anonymous = false;
+    let mut template = false;
+    let mut p = e.get_semantic_parent();
+    while let Some(x) = p {
+        match x.get_kind() {
+            EntityKind::TranslationUnit => break,
+            EntityKind::Namespace => match x.get_name() {
+                Some(n) if !x.is_anonymous() => {
+                    parts.push(n);
+                    namespaces += 1;
+                }
+                _ => anonymous = true,
+            },
+            EntityKind::ClassTemplate | EntityKind::ClassTemplatePartialSpecialization => {
+                template = true;
+                if let Some(n) = x.get_name() {
+                    parts.push(n);
+                }
+            }
+            EntityKind::ClassDecl | EntityKind::StructDecl | EntityKind::UnionDecl => {
+                if let Some(n) = x.get_name() {
+                    parts.push(n);
+                }
+            }
+            _ => {}
+        }
+        p = x.get_semantic_parent();
+    }
+    parts.reverse();
+    (parts, namespaces, anonymous, template)
+}

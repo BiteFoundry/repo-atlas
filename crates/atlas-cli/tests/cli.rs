@@ -1246,3 +1246,76 @@ fn history_and_append_keep_the_feature_options() {
         full.display()
     );
 }
+
+/// `build` of the C/C++ fixture through the binary: the language found from the folder, the same
+/// data from one parsing process and from three, and the options a C/C++ build refuses.
+#[test]
+fn cpp_build_is_the_same_with_more_processes() {
+    if let Err(e) = atlas_cpp::libclang_available() {
+        eprintln!("SKIP: libclang이 없어 C/C++ build를 건너뜀: {e}");
+        return;
+    }
+    let fx = std::fs::canonicalize(fixture("cpp-core")).unwrap();
+    let include = format!("-I{}", fx.join("shapes").display());
+    let dir = tmp("cpp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = |file: &str, compiler: &str| {
+        let f = fx.join(file).display().to_string();
+        serde_json::json!({"directory": dir.display().to_string(), "file": f,
+            "command": format!("{compiler} -std=c++17 {include} -o x.o -c {f}")})
+    };
+    let cc = serde_json::json!([
+        entry("app/main.cpp", "c++"),
+        entry("shapes/shape.cpp", "c++"),
+        entry("shapes/util.cpp", "c++"),
+        serde_json::json!({"directory": dir.display().to_string(),
+            "file": fx.join("tool/main.c").display().to_string(),
+            "arguments": ["cc", "-c", fx.join("tool/main.c").display().to_string()]}),
+    ]);
+    let cc_path = dir.join("compile_commands.json");
+    std::fs::write(&cc_path, cc.to_string()).unwrap();
+    let mut outs = Vec::new();
+    for jobs in ["1", "3"] {
+        let out = dir.join(format!("data-{jobs}.json"));
+        let o = run(&[
+            OsStr::new("build"),
+            fx.as_os_str(),
+            OsStr::new("--compile-commands"),
+            cc_path.as_os_str(),
+            OsStr::new("--jobs"),
+            OsStr::new(jobs),
+            OsStr::new("--out"),
+            out.as_os_str(),
+        ]);
+        assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
+        let s = text(&o.stdout);
+        assert!(s.contains(&format!("프로세스 {jobs})")), "{s}");
+        assert!(s.contains("함수 25 (템플릿 4)"), "{s}");
+        outs.push(std::fs::read(&out).unwrap());
+    }
+    assert!(outs[0] == outs[1], "jobs 1 and 3 differ");
+    let o = run(&[
+        OsStr::new("build"),
+        fx.as_os_str(),
+        OsStr::new("--lang"),
+        OsStr::new("cpp"),
+        OsStr::new("--last"),
+        OsStr::new("2"),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(text(&o.stderr).contains("--last"), "{}", text(&o.stderr));
+    let o = run(&[
+        OsStr::new("build"),
+        fx.as_os_str(),
+        OsStr::new("--lang"),
+        OsStr::new("rust"),
+        OsStr::new("--compile-commands"),
+        cc_path.as_os_str(),
+    ]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        text(&o.stderr).contains("--compile-commands"),
+        "{}",
+        text(&o.stderr)
+    );
+}

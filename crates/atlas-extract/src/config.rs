@@ -31,6 +31,12 @@
 //! features = ["self-update"]           # --features, --all-features, --no-default-features win
 //! all_features = false
 //! no_default_features = false
+//!
+//! [cpp]                                # C and C++ repositories (BUILD-GUIDE 2.8); build's
+//! compile_commands = "out/compile_commands.json"   # --compile-commands wins
+//! cmake_args = ["-DWITH_TESTS=OFF"]    # given to the CMake configure
+//! build_dir = "/tmp/proj-build"        # where CMake configures (default: the temporary folder)
+//! exclude = ["third_party/"]           # more path prefixes left out, for C and C++ only
 //! ```
 use atlas_model::schema::{Command, Coupling, Policy, Ui, UiStart};
 use serde::Deserialize;
@@ -49,6 +55,23 @@ pub struct Config {
     pub commands: Vec<CommandConfig>,
     pub ui: Option<UiConfig>,
     pub index: Option<IndexConfig>,
+    pub cpp: Option<CppConfig>,
+}
+
+/// `[cpp]`: how a C or C++ repository is indexed. Rust builds do not read it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CppConfig {
+    /// the compile commands file, relative to the repository
+    pub compile_commands: Option<String>,
+    /// arguments for the CMake configure
+    #[serde(default)]
+    pub cmake_args: Vec<String>,
+    /// the folder CMake configures into
+    pub build_dir: Option<String>,
+    /// path prefixes left out of the map, besides the top-level `exclude`
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 /// `[index]`: the cargo feature options for indexing, as on cargo's command line.
@@ -203,5 +226,17 @@ mod tests {
         assert_eq!(i.features, ["a", "p/b"]);
         assert!(i.no_default_features && !i.all_features);
         assert!(Config::from_toml("[index]\nfeature = [\"a\"]\n").is_err());
+        let c = Config::from_toml(
+            "[cpp]\ncompile_commands = \"out/cc.json\"\ncmake_args = [\"-DX=1\"]\nexclude = [\"third_party/\"]\n",
+        )
+        .expect("cpp")
+        .cpp
+        .expect("[cpp]");
+        assert_eq!(c.compile_commands.as_deref(), Some("out/cc.json"));
+        assert_eq!(
+            (c.cmake_args.len(), c.exclude.len(), c.build_dir),
+            (1, 1, None)
+        );
+        assert!(Config::from_toml("[cpp]\ncmake_arg = []\n").is_err());
     }
 }

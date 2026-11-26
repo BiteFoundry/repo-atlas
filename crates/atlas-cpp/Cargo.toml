@@ -1,0 +1,24 @@
+[package]
+name = "atlas-cpp"
+description = "Builds repo-atlas data from a C or C++ repository: compile commands, libclang and the sources"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+atlas-model.workspace = true
+atlas-engine.workspace = true
+atlas-extract.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+anyhow.workspace = true
+clang = { version = "=2.1.0", features = ["runtime", "clang_10_0"] }
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

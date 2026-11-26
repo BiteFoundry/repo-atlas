@@ -14,6 +14,7 @@ cargo build --release                 # target/release/repo-atlas (뷰어와 글
 - Rust는 `rust-toolchain.toml`이 1.99.1로 고정하고, `rust-analyzer`와 `rust-src` 컴포넌트를 함께 받는다. 다른 폴더에서 쓰려면 `rustup component add rust-analyzer`로 PATH에 `rust-analyzer`가 있게 한다
 - 지도로 만들 저장소는 `cargo check --all-targets`가 통과해야 한다. build.rs가 코드를 만드는 저장소(prost, tonic)는 그 도구(`protoc` 등)도 있어야 한다
 - 메모리와 시간: rust-analyzer 색인이 거의 전부다. Rust 59만 줄(uv, qdrant)에서 커밋 하나에 6~10분, 메모리 7~9GB. 감시 대상 같은 작은 저장소(mdBook, tokio-console 등)는 20~40초
+- C/C++ 저장소는 libclang(배포판 clang 18의 `libclang-18.so.1`)이 있어야 하고, CMake 저장소는 `cmake`(ninja가 있으면 씀)도. Makefile 저장소는 `bear -- make`로 `compile_commands.json`을 만들어 둔다
 
 ### 2. 내 저장소의 지도 만들기
 
@@ -26,6 +27,7 @@ cargo build --release                 # target/release/repo-atlas (뷰어와 글
 - `pack`이 만든 HTML 하나를 브라우저로 연다. 네트워크 없이 열리고 외부 요청을 하지 않는다. 파일만 건네면 다른 사람도 볼 수 있음
 - 같은 저장소를 다시 만들 때 색인을 다시 하지 않으려면, 한 번 만든 SCIP 파일을 `--scip <파일>`로 준다(`rust-analyzer scip <폴더> --output <파일>`로 만듦)
 - 기본이 아닌 cargo feature 아래 코드도 보려면 `--features a,b`, `--all-features`, `--no-default-features`. 어떤 feature로 색인했는지 데이터에 남음
+- C/C++ 저장소: 폴더에 `Cargo.toml`이 없고 `compile_commands.json`(폴더나 `build/`)이나 `CMakeLists.txt`가 있으면 같은 `build`가 libclang으로 만든다(`--lang cpp`로 정할 수도 있음). 컴파일 명령이 없으면 CMake를 임시 폴더에 configure만 하고, 타깃은 CMake의 실행 파일과 라이브러리. 지금은 함수, 직접 호출, 가상 호출(`dyn`), `main`마다 실행 파일 커맨드까지. 자세한 것은 `docs/BUILD-GUIDE.md` 2.8
 - 진입점을 자동으로 찾는 프레임워크: axum, actix-web, tonic(단항과 스트리밍 RPC), clap(빌더와 derive), MCP 서버(직접 만든 JSON-RPC의 `tools/call`과 `#[serde(tag = "method")]` enum, rmcp `#[tool]`과 손으로 만든 `ToolRoute`, `with_async_tool`), wasm_bindgen, 주기 작업(타이머 루프), 실행 파일의 `main`. 다른 프레임워크(warp, rocket, poem 등)를 쓰면 커맨드가 비어 보이므로 아래 `atlas.toml`의 `[[commands]]`로 진입점을 직접 적는다
 
 ### 3. `atlas.toml` (선택)
@@ -131,6 +133,7 @@ cargo build --release
 - `build --append <파일> [--to <커밋>]`: 히스토리가 있는 데이터에 마지막 커밋 뒤 first-parent 커밋만 색인해 붙임(CI용). 결과는 `--commits`로 한 번에 만든 것과 같음. `--out`이 없으면 그 파일을 고쳐 씀. 거부하는 경우와 새 커밋이 없을 때는 `docs/BUILD-GUIDE.md` 2.7
 - `build --statechart <폴더>`: TLA+ statechart 산출물(`SPEC.tla`, `graph.dot`, `report.md`)과 `trace.json`으로 상태 차트를 넣고, 구현 함수가 없거나 어느 커맨드에서도 닿지 않는 action을 보고함. 데이터만 있으면 `build --data <파일> --statechart <폴더>`. 화면에 `상태 차트` 탭이 생김(같은 두 상태 사이 전이는 서로 다른 쪽으로 휘어 그림). 형식은 `docs/BUILD-GUIDE.md` 4장
 - `build --features <a,b>`, `--all-features`, `--no-default-features`: 이 cargo feature로 색인함(옵션이 없으면 기본 feature). rust-analyzer와 그것이 빌드 스크립트에 돌리는 `cargo check`에 넘기고, 데이터의 `index`와 보고서, 요약에 적음. `atlas.toml`의 `[index]`로도 주고 명령줄이 앞섬. 히스토리와 `--append`도 같은 설정으로 색인하고, `--append`는 기존 데이터와 설정이 다르면 거부함(`docs/BUILD-GUIDE.md` 2.7)
+- `build <폴더> --lang cpp`, `--compile-commands <파일>`: C/C++ 저장소에서 만듦(`--lang`이 없으면 폴더를 보고 고름). `--jobs <N>`은 번역 단위를 나눠 파싱할 프로세스 수(기본 코어 수, 8까지). `atlas.toml`의 `[cpp]`에 `compile_commands`, `cmake_args`, `build_dir`, `exclude`. 히스토리 옵션, `--scip`, feature 옵션은 아직 받지 않음. `docs/BUILD-GUIDE.md` 2.8
 - `build --jobs <N>`: 히스토리(`--commits`, `--last`, `--append`)에서 커밋 N개를 동시에 색인함(기본 1). 커밋마다 따로 색인하므로 결과는 같고, rust-analyzer가 N개 떠서 메모리도 N배(uv에서 하나에 약 7GB). 히스토리용 임시 worktree는 대상 저장소의 target 폴더를 같이 써서 의존성의 빌드 스크립트와 proc-macro를 커밋마다 다시 빌드하지 않음
 - `pack --out <파일>`: 출력 경로. 기본은 현재 폴더의 `repo-atlas.html`
 - `pack --encoding json`: 데이터를 압축 없이 넣음 (디버깅용)
@@ -217,6 +220,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `crates/atlas-engine` | 최단 경로, 촌수, diff, 영향 범위, 테스트 선택, 검색, 그래프 지도에 그릴 것(400개에서 자르기, crate로 접기). 정답 파일을 쓰는 example |
 | `crates/atlas-layout` | 그래프 지도의 계층 배치: 층, 교차 줄이기, crate 영역 열, 엣지 경로 |
 | `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, actix-web, tonic 단항과 스트리밍, clap, wasm_bindgen, 주기 작업 TIMER)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
+| `crates/atlas-cpp` | C/C++ 추출: 컴파일 명령 찾기와 CMake configure, CMake File API 타깃, libclang으로 함수, 직접 호출, 가상 호출, 본문과 해시, `main` 커맨드 |
 | `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `tui`, `pack` |
 | `crates/atlas-pack` | 오프라인 HTML 한 장 만들기(뷰어, 엔진, 데이터, 글꼴). `pack`과 데스크톱 앱이 같이 씀 |
 | `crates/atlas-tui` | 터미널 화면(ratatui). 키 입력별 화면 정답 파일은 `tests/screens/`, 다시 쓰기는 `UPDATE_SCREENS=1 cargo test -p atlas-tui` |
@@ -233,6 +237,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `fixtures/extract-clap/` | clap derive 이름 고정 사례: 표준 라이브러리만 쓰는 workspace(derive 이름만 흉내 낸 `clap-shim`). 중첩 서브커맨드, flatten, 여러 곳에서 쓰는 enum, argv[0]로 고르는 커맨드 줄 둘을 `tests/clap.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example clap-index`로 다시 만듦 |
 | `fixtures/extract-builder/` | clap 빌더 이름 고정 사례: 표준 라이브러리만 쓰는 workspace(빌더 API 이름만 흉내 낸 `clap-shim`). 정의와 분기의 중첩, 다른 함수의 분기, `if let … subcommand_matches` 사슬, 표로 부르는 묶음, argv[0]로 고르는 커맨드 줄 둘을 `tests/builder.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example builder-index`로 다시 만듦 |
 | `fixtures/extract-mcp/` | MCP 어댑터 고정 사례: 표준 라이브러리만 쓰는 workspace. 직접 만든 JSON-RPC 서버, `#[serde(tag = "method")]` enum으로 받는 서버, rmcp 꼴의 도구 라우터(속성 매크로는 아무것도 바꾸지 않는 로컬 proc-macro)와 손으로 만든 라우트(rmcp 타입은 `tools/sdk.rs`의 흉내). `tests/mcp.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example mcp-index`로 다시 만듦 |
+| `fixtures/cpp-core/` | C/C++ 고정 사례: CMake 프로젝트(라이브러리 하나, C++ 실행 파일, C 실행 파일), 표준 라이브러리만. 가상 함수, 오버로드, 템플릿, 람다, `static` 함수, 한정한 호출. 손으로 쓴 정답(`expected.json`)을 `crates/atlas-cpp/tests/core.rs`가 컴파일 명령과 CMake configure 두 길로 대조 |
 | `fixtures/cpp-mini/` | C/C++ 고정 사례: 표준 라이브러리만 쓰는 CMake 프로젝트(C 라이브러리 타깃 하나, C++ 타깃 셋). 클래스와 가상 함수, 오버로드, 템플릿, 람다, `std::thread`, 함수 포인터 표, argv 분기, `extern "C"` API, 시험 매크로 흉내. 손으로 쓴 정답 `expected.json`, 대조는 `scripts/cpp-compare.mjs`. 공개 저장소 정답은 `watch/cpp/` |
 | `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
