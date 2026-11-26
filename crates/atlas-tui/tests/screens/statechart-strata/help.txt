@@ -1,0 +1,41 @@
+── keys: ?
+ Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포함)  │  보는 중 a1f3c09 릴리스 0.9.0  │  함수 59 · 커맨드 12
+┌ 커맨드 12/12 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  5                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
+│▶● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ Wal::append                                       │
+│   객체 업로드 · 함수 31개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 돌려준다. 버킷 설정이 sync면 fsync까지 기다린다.  │
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
+│   객체 삭제 · 함수 30개 · 최대…││                                                   ││ 이 함수가 구현하는 전이 1 (s 상태 차트)           │
+│   POST /v1/buckets     ┌ 도움말 ────────────────────────────────────────────────────────────────────────────────┐wer = "none" → leader = │
+│   버킷 생성 · 함수 22개│ Tab / Shift-Tab, 1 2 3      칸 옮기기: 커맨드, 가운데(트리나 영향 범위), 함수          │ [버그 경로]            │
+│   GET /v1/health       │ t / i                       가운데 칸: 호출 트리 / 영향 범위                           │                        │
+│   상태 확인 (인증 없음)│ r                           히스토리: Enter 커밋 하나, b 기준, h 비교 끝               │                        │
+│ gRPC  2                │ [ ]                         앞 커밋, 뒤 커밋 하나 비교                                 │cket}/{key}  직접       │
+│   gRPC Admin.Compact   │ d                           비교 켜기와 끄기                                           │{bucket}/{key}  직접    │
+│   수동 컴팩션 (운영자용│ y                           다시 돌릴 테스트의 nextest 명령 복사 (OSC 52)              │pendEntries  직접       │
+│   gRPC Replication.Appe│ o                           브라우저로 열기: 같은 커맨드, 함수, 비교의 그래프 지도     │  · HTTP                │
+│   노드 간 복제 (피어 전│ ↑ ↓ / j k, PgUp PgDn, g G   이동                                                       │8개                     │
+│ CLI  4                 │ Enter                       커맨드 고르기, 트리 펼치기/접기, 링크 따라가기             │                        │
+│   CLI strata put       │ → ←  / l h                  트리 펼치기와 접기, 위 단계로                              │key} 에서 오는 경로     │
+│   파일 업로드 · 함수 34│ f                           커맨드 거르기                                              │ Wal::append            │
+│   CLI strata get       │ /                           코드 검색: 함수 이름, 요약, 키워드                         │                        │
+│   객체 내려받기 · 함수 │ c                           선택한 함수의 코드 전체                                    │                        │
+│   CLI strata compact   │ s                           상태 차트: 상태, 전이와 구현 함수, 버그 경로               │                        │
+│   수동 컴팩션 요청 · 함│ q, Ctrl-C                   끝내기                                                     │re                      │
+│   CLI strata migrate   │                                                                                        │ strata-core            │
+│   오프라인 데이터 마이 │ 촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계                         │                        │
+│ 내부 트리거  1         │ 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는                     │e                       │
+│   TIMER compaction_time│ 뜻입니다. 그래프 지도는 o 키로 연 웹 화면에서 봅니다.                                  │                        │
+│   백그라운드 주기 컴팩 └────────────────────────────────────────────────────────────────────────────────────────┘                        │
+│                                ││                                                   ││ 61 impl Wal {                                     │
+│                                ││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
+│                                ││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
+│                                ││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
+│                                ││                                                   ││ 65         if d == Durability::Sync {             │
+│                                ││                                                   ││ 66             self.fsync().await?;               │
+│                                ││                                                   ││ 67         }                                      │
+│                                ││                                                   ││ 68         Ok(seq)                                │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ 아무 키 닫기

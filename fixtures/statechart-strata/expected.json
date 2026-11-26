@@ -66,6 +66,11 @@
     "action": "Delete"
    },
    {
+    "from": "-8417046130744227193",
+    "to": "2788210549683904625",
+    "action": "Expire"
+   },
+   {
     "from": "2788210549683904625",
     "to": "7365940263106712044",
     "action": "Replicate"
@@ -130,6 +135,13 @@
    {
     "name": "Crash",
     "functions": []
+   },
+   {
+    "name": "Expire",
+    "functions": [
+     "engine_delete"
+    ],
+    "note": "만료도 Engine::delete로 툼스톤을 쓴다. 만료할 키를 고르는 코드는 이 목업 데이터에 없다"
    }
   ],
   "invariants": [
@@ -169,8 +181,8 @@
  "report": {
   "name": "ObjectLifecycle",
   "states": 6,
-  "transitions": 8,
-  "actions": 6,
+  "transitions": 9,
+  "actions": 7,
   "invariants": 2,
   "bugSteps": 4,
   "unmapped": [

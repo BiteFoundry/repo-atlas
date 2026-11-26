@@ -165,6 +165,57 @@ fn extract_svc() {
     record("extract-svc", CASES);
 }
 
+/// 11-5: the state chart (`s`), only for data that has one. The chart's rows go: each transition
+/// with its functions, then the bug path's steps (statechart-strata: Crash is the 11th row, the
+/// function Replicator::repair_range the 4th from the end).
+const CHART_CASES: &[(&str, u16, u16, &[&str])] = &[
+    ("start", 140, 40, &[""]),
+    ("help", 140, 40, &["?"]),
+    (
+        "chart",
+        140,
+        40,
+        &["s", "down down down down", "pgdn", "G", "esc"],
+    ),
+    (
+        "chart-go",
+        140,
+        40,
+        &[
+            "s enter",
+            "3",
+            "s",
+            "down down down down down down down down down down enter",
+            "esc",
+        ],
+    ),
+    (
+        "chart-off",
+        140,
+        40,
+        &["s G up up up up enter", "s enter", "s x esc"],
+    ),
+    ("chart-narrow", 90, 30, &["s", "G"]),
+];
+
+#[test]
+fn statechart_strata() {
+    record("statechart-strata", CHART_CASES);
+}
+
+/// Without a state chart the key does nothing and the key line and the help stay as they were.
+#[test]
+fn no_chart_without_statechart() {
+    for fixture in ["strata", "synth-small", "extract-mini", "extract-svc"] {
+        let atlas = load(fixture);
+        let mut app = App::new(&atlas).expect("app");
+        let before = screen(&mut app, 140, 40);
+        press(&mut app, "s", "");
+        assert_eq!(screen(&mut app, 140, 40), before, "{fixture}");
+        assert!(app.chart_picks().is_empty());
+    }
+}
+
 /// While a comparison is being made the old screen stays with a mark in the header; a result for
 /// a range asked for before the last one is not shown.
 #[test]

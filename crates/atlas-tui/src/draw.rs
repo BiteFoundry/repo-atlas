@@ -117,8 +117,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Results { .. } => results(f, body, app),
         Mode::Code { .. } => code_view(f, body, app),
-        Mode::Help => help(f, body),
+        Mode::Help => help(f, body, app.chart().is_some()),
         Mode::History { .. } => history(f, body, app),
+        Mode::Chart { .. } => crate::chart::chart_view(f, body, app),
         _ => {}
     }
 }
@@ -204,9 +205,15 @@ fn header(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn footer(f: &mut Frame, area: Rect, app: &App) {
+    // data with a state chart: its key before the help key
+    let chart = app.chart().is_some();
     let keys = |pairs: &[(&str, &str)]| {
         let mut v = Vec::new();
-        for (k, what) in pairs {
+        for &(k, what) in pairs {
+            if chart && k == "?" && matches!(app.mode, Mode::Normal) {
+                v.push(Span::styled(" s", Style::new().fg(Color::Cyan)));
+                v.push(Span::raw(" 상태 차트 "));
+            }
             v.push(Span::styled(format!(" {k}"), Style::new().fg(Color::Cyan)));
             v.push(Span::raw(format!(" {what} ")));
         }
@@ -235,6 +242,16 @@ fn footer(f: &mut Frame, area: Rect, app: &App) {
             ("Esc", "닫기"),
         ]),
         Mode::Help => keys(&[("아무 키", "닫기")]),
+        Mode::Chart { .. } if app.status.is_some() => Line::from(Span::styled(
+            format!(" {}", app.status.as_deref().unwrap_or("")),
+            Style::new().fg(Color::Yellow),
+        )),
+        Mode::Chart { .. } => keys(&[
+            ("↑↓", "이동"),
+            ("Enter", "호출 트리에서 보기"),
+            ("x", "트리 표시 지우기"),
+            ("Esc", "닫기"),
+        ]),
         Mode::History { .. } => keys(&[
             ("↑↓", "이동"),
             ("Enter", "이 커밋 하나 비교"),
@@ -514,6 +531,12 @@ fn tree_line(app: &App, r: &TreeRow) -> Line<'static> {
     if f.hub.is_some() {
         spans.push(Span::styled(" 공통 유틸", Style::new().fg(Color::LightRed)));
     }
+    if let Some(a) = app.chart_tag(r.id) {
+        spans.push(Span::styled(
+            format!(" [{a}]"),
+            Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+        ));
+    }
     if r.cyc {
         spans.push(Span::styled(" 순환", Style::new().fg(Color::LightRed)));
     } else if r.dup {
@@ -676,6 +699,35 @@ fn diff_section(app: &App, func: &Function, w: usize, rows: &mut Vec<Row>) {
     }
 }
 
+/// The state chart's transitions whose action this function implements (the web viewer's
+/// ChartSection), for data with a chart.
+fn chart_section(app: &App, id: &str, w: usize, rows: &mut Vec<Row>) {
+    let (Some(sc), ts) = (app.chart(), app.transitions_of(id)) else {
+        return;
+    };
+    if ts.is_empty() {
+        return;
+    }
+    let steps = crate::chart::bug_steps(sc);
+    let one = |s: &str| {
+        (sc.states.iter().find(|x| x.id == s))
+            .map_or(s.to_string(), |x| x.label.replace('\n', ", "))
+    };
+    rows.push(blank());
+    rows.push(Row::text(vec![label(format!(
+        "이 함수가 구현하는 전이 {} (s 상태 차트)",
+        ts.len()
+    ))]));
+    for i in ts {
+        let t = &sc.transitions[i];
+        let mut text = format!("  {} {} → {}", t.action, one(&t.from), one(&t.to));
+        if steps.contains(&Some(i)) {
+            text.push_str(" [버그 경로]");
+        }
+        rows.push(wrapped(&text, w, Style::new().fg(Color::Magenta)));
+    }
+}
+
 fn fn_row(app: &App, e: Option<&Edge>, id: &str) -> Row {
     let f = app.function(id);
     let mut spans = vec![Span::raw("  ")];
@@ -738,6 +790,7 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
     if let Some(n) = &func.note {
         rows.push(wrapped(n, w, Style::new().fg(Color::Yellow)));
     }
+    chart_section(app, id, w, &mut rows);
     diff_section(app, func, w, &mut rows);
     rows.push(blank());
     rows.push(Row::text(vec![label("커맨드와의 촌수")]));
@@ -978,8 +1031,8 @@ fn code_view(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(shown).block(block), area);
 }
 
-fn help(f: &mut Frame, area: Rect) {
-    let text = [
+fn help(f: &mut Frame, area: Rect, chart: bool) {
+    let mut text = vec![
         (
             "Tab / Shift-Tab, 1 2 3",
             "칸 옮기기: 커맨드, 가운데(트리나 영향 범위), 함수",
@@ -1001,6 +1054,10 @@ fn help(f: &mut Frame, area: Rect) {
         ("c", "선택한 함수의 코드 전체"),
         ("q, Ctrl-C", "끝내기"),
     ];
+    if chart {
+        let at = text.len() - 1;
+        text.insert(at, ("s", "상태 차트: 상태, 전이와 구현 함수, 버그 경로"));
+    }
     let mut lines: Vec<Line> = text
         .iter()
         .map(|(k, v)| {

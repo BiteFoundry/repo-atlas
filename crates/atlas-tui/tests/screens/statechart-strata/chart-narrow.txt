@@ -1,0 +1,62 @@
+── keys: s
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포
+┌ 커맨드 12/12 ──────────────────────────────────────────────────────────────────────────┐
+│ HT┌ 상태 차트 ObjectLifecycle · 상태 6 · 전이 9 ──────────────────────────────────┐    │
+│▶● │ Enter: 전이나 함수를 호출 트리에서 봅니다(구현 함수를 가장 많이 품은 커맨드). │    │
+│   │ 전이를 고르면 트리에서 그 구현 함수에 [action] 표시가 붙습니다.               │    │
+│   │                                                                               │    │
+│   │ 상태 6                                                                        │    │
+│   │   ● leader = "none", follower = "none"  시작                                  │    │
+│   │   ○ leader = "value", follower = "none"                                       │    │
+│   │   ○ leader = "value", follower = "value"                                      │    │
+│   │   ○ leader = "tomb", follower = "value"                                       │    │
+│   │   ○ leader = "tomb", follower = "tomb"                                        │    │
+│   │   ○ leader = "none", follower = "value"  [NoResurrection 위반]                │    │
+│ gR│                                                                               │    │
+│   │ 전이와 구현 함수 9                                                            │    │
+│   │▶ Put       leader = "none", follower = "none" → leader = "value", follower = "│    │
+│   │     put_object strata-api                                                     │    │
+│   │     Engine::put strata-core                                                   │    │
+│ CL│     Wal::append strata-storage                                                │    │
+│   │  Replicate leader = "value", follower = "none" → leader = "value", follower = │    │
+│   │     Replicator::enqueue strata-repl                                           │    │
+│   │     replication_loop strata-repl                                              │    │
+│   │     PeerClient::append_entries strata-repl                                    │    │
+│   │     ReplicationService::append_entries strata-grpc                            │    │
+│   │     Engine::apply_replicated strata-core                                      │    │
+│   │  Crash     leader = "value", follower = "none" → leader = "none", follower = "│    │
+│   │       구현 함수 없음 (trace.json에 없음)                                      │    │
+│ 내└───────────────────────────────────────────────────────────────────────────────┘    │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 호출 트리에서 보기  x 트리 표시 지우기  Esc 닫기
+── keys: G
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포
+┌ 커맨드 12/12 ──────────────────────────────────────────────────────────────────────────┐
+│ HT┌ 상태 차트 ObjectLifecycle · 상태 6 · 전이 9 ──────────────────────────────────┐    │
+│▶● │     Compactor::run strata-storage                                             │    │
+│   │     SsTable::merge strata-storage                                             │    │
+│   │     Tombstone::purge strata-storage                                           │    │
+│   │  Purge     leader = "tomb", follower = "tomb" → leader = "none", follower = "n│    │
+│   │     Compactor::run strata-storage                                             │    │
+│   │     SsTable::merge strata-storage                                             │    │
+│   │     Tombstone::purge strata-storage                                           │    │
+│   │  Repair    leader = "none", follower = "value" → leader = "value", follower = │    │
+│   │     Replicator::repair_range strata-repl 경로 밖                              │    │
+│   │                                                                               │    │
+│ gR│ action 7                                                                      │    │
+│   │ 구현 함수가 없는 action 1: Crash                                              │    │
+│   │ 어느 커맨드에서도 닿지 않는 함수가 있는 action 1: Repair                      │    │
+│   │ (Replicator::repair_range)                                                    │    │
+│   │ Replicate: 리더의 복제 큐에서 팔로워의 gRPC 핸들러까지. 팔로워 쪽 적용은      │    │
+│ CL│ Engine::apply_replicated                                                      │    │
+│   │ Expire: 만료도 Engine::delete로 툼스톤을 쓴다. 만료할 키를 고르는 코드는 이   │    │
+│   │ 목업 데이터에 없다                                                            │    │
+│   │                                                                               │    │
+│   │ 버그 경로: NoResurrection 위반까지 4단계                                      │    │
+│   │  1. Put leader = "none", follower = "none" → leader = "value", follower = "non│    │
+│   │  2. Replicate leader = "value", follower = "none" → leader = "value", follower│    │
+│   │  3. Delete leader = "value", follower = "value" → leader = "tomb", follower = │    │
+│   │▶ 4. Purge leader = "tomb", follower = "value" → leader = "none", follower = "v│    │
+│ 내└───────────────────────────────────────────────────────────────────────────────┘    │
+└────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 호출 트리에서 보기  x 트리 표시 지우기  Esc 닫기

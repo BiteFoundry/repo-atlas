@@ -1,0 +1,205 @@
+── keys: s enter
+ Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포함)  │  보는 중 a1f3c09 릴리스 0.9.0  │  함수 59 · 커맨드 12
+┌ 커맨드 12/12 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · put_object ────────────────────────────────┐
+│ HTTP API  5                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
+│▷● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ put_object                                        │
+│   객체 업로드 · 함수 31개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-api/src/routes/objects.rs:42  strata│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷│
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.│
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
+│   객체 삭제 · 함수 30개 · 최대…││                                                   ││ 이 함수가 구현하는 전이 1 (s 상태 차트)           │
+│   POST /v1/buckets             ││▶▾ 1 put_object strata-api [Put]                   ││ Put leader = "none", follower = "none" → leader = │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││ "value", follower = "none" [버그 경로]            │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││                                                   │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││ 커맨드와의 촌수                                   │
+│ gRPC  2                        ││     2 ObjectKey::from_path strata-core            ││▷   1촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   gRPC Admin.Compact           ││   ▾ 2 BucketRegistry::lookup strata-core          ││    3촌 CLI strata put  간접 · HTTP                │
+│   수동 컴팩션 (운영자용) · 함… ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││   호출 경로가 없는 커맨드 10개                    │
+│   gRPC Replication.AppendEntri…││     2 Quota::check strata-core [버킷에 쿼터가 있을││                                                   │
+│   노드 간 복제 (피어 전용) · … ││   ▾ 2 Engine::put strata-core [Put]               ││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
+│ CLI  4                         ││     ▸ 3 Wal::append strata-storage [Put]          ││ put_object                                        │
+│   CLI strata put               ││     ▸ 3 <dyn Store>::write strata-storage         ││                                                   │
+│   파일 업로드 · 함수 34개 · 최…││     ▸ 3 Replicator::enqueue strata-repl           ││ 호출하는 곳 1                                     │
+│   CLI strata get               ││     2 metrics::record strata-core 공통 유틸       ││   [HTTP ⇢] StrataClient::put strata-cli           │
+│   객체 내려받기 · 함수 17개 · …││     2 ApiError::into_response strata-api [쿼터 초 ││ 호출하는 대상 7                                   │
+│   CLI strata compact           ││                                                   ││   [미들웨어] auth::require_token strata-api       │
+│   수동 컴팩션 요청 · 함수 9개 …││                                                   ││   ObjectKey::from_path strata-core                │
+│   CLI strata migrate           ││                                                   ││   BucketRegistry::lookup strata-core              │
+│   오프라인 데이터 마이그레이션…││                                                   ││   Quota::check strata-core                        │
+│ 내부 트리거  1                 ││                                                   ││   Engine::put strata-core                         │
+│   TIMER compaction_timer (10분)││                                                   ││   metrics::record strata-core                     │
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││   ApiError::into_response strata-api              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 42 pub async fn put_object(                       │
+│                                ││                                                   ││ 43     State(app): State<AppState>,               │
+│                                ││                                                   ││ 44     Path((bucket, key)): Path<(String, String)>│
+│                                ││                                                   ││ 45     body: Bytes,                               │
+│                                ││                                                   ││ 46 ) -> Result<StatusCode, ApiError> {            │
+│                                ││                                                   ││ 47     let key = ObjectKey::from_path(&bucket, &ke│
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ Put: 구현 함수 3개 중 3개가 PUT /v1/objects/{bucket}/{key}에서 닿음. 트리에 [Put] 표시
+── keys: 3
+ Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포함)  │  보는 중 a1f3c09 릴리스 0.9.0  │  함수 59 · 커맨드 12
+┌ 커맨드 12/12 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · put_object ────────────────────────────────┐
+│ HTTP API  5                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
+│▷● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ put_object                                        │
+│   객체 업로드 · 함수 31개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-api/src/routes/objects.rs:42  strata│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷│
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.│
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
+│   객체 삭제 · 함수 30개 · 최대…││                                                   ││ 이 함수가 구현하는 전이 1 (s 상태 차트)           │
+│   POST /v1/buckets             ││▷▾ 1 put_object strata-api [Put]                   ││ Put leader = "none", follower = "none" → leader = │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││ "value", follower = "none" [버그 경로]            │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││                                                   │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││ 커맨드와의 촌수                                   │
+│ gRPC  2                        ││     2 ObjectKey::from_path strata-core            ││▶   1촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   gRPC Admin.Compact           ││   ▾ 2 BucketRegistry::lookup strata-core          ││    3촌 CLI strata put  간접 · HTTP                │
+│   수동 컴팩션 (운영자용) · 함… ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││   호출 경로가 없는 커맨드 10개                    │
+│   gRPC Replication.AppendEntri…││     2 Quota::check strata-core [버킷에 쿼터가 있을││                                                   │
+│   노드 간 복제 (피어 전용) · … ││   ▾ 2 Engine::put strata-core [Put]               ││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
+│ CLI  4                         ││     ▸ 3 Wal::append strata-storage [Put]          ││ put_object                                        │
+│   CLI strata put               ││     ▸ 3 <dyn Store>::write strata-storage         ││                                                   │
+│   파일 업로드 · 함수 34개 · 최…││     ▸ 3 Replicator::enqueue strata-repl           ││ 호출하는 곳 1                                     │
+│   CLI strata get               ││     2 metrics::record strata-core 공통 유틸       ││   [HTTP ⇢] StrataClient::put strata-cli           │
+│   객체 내려받기 · 함수 17개 · …││     2 ApiError::into_response strata-api [쿼터 초 ││ 호출하는 대상 7                                   │
+│   CLI strata compact           ││                                                   ││   [미들웨어] auth::require_token strata-api       │
+│   수동 컴팩션 요청 · 함수 9개 …││                                                   ││   ObjectKey::from_path strata-core                │
+│   CLI strata migrate           ││                                                   ││   BucketRegistry::lookup strata-core              │
+│   오프라인 데이터 마이그레이션…││                                                   ││   Quota::check strata-core                        │
+│ 내부 트리거  1                 ││                                                   ││   Engine::put strata-core                         │
+│   TIMER compaction_timer (10분)││                                                   ││   metrics::record strata-core                     │
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││   ApiError::into_response strata-api              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 42 pub async fn put_object(                       │
+│                                ││                                                   ││ 43     State(app): State<AppState>,               │
+│                                ││                                                   ││ 44     Path((bucket, key)): Path<(String, String)>│
+│                                ││                                                   ││ 45     body: Bytes,                               │
+│                                ││                                                   ││ 46 ) -> Result<StatusCode, ApiError> {            │
+│                                ││                                                   ││ 47     let key = ObjectKey::from_path(&bucket, &ke│
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  s 상태 차트  ? 도움말  q 끝
+── keys: s
+ Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포함)  │  보는 중 a1f3c09 릴리스 0.9.0  │  함수 59 · 커맨드 12
+┌ 커맨드 12/12 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · put_object ────────────────────────────────┐
+│ HTTP ┌ 상태 차트 ObjectLifecycle · 상태 6 · 전이 9 ───────────────────────────────────────────────────────────────────────────────┐      │
+│▷● PUT│ Enter: 전이나 함수를 호출 트리에서 봅니다(구현 함수를 가장 많이 품은 커맨드). 전이를 고르면 트리에서 그 구현 함수에        │      │
+│   객 │ [action] 표시가 붙습니다.                                                                                                  │strata│
+│   GET│                                                                                                                            │  버킷│
+│   객 │ 상태 6                                                                                                                     │ 긴다.│
+│   DEL│   ● leader = "none", follower = "none"  시작                                                                               │      │
+│   객 │   ○ leader = "value", follower = "none"                                                                                    │      │
+│   POS│   ○ leader = "value", follower = "value"                                                                                   │der = │
+│   버 │   ○ leader = "tomb", follower = "value"                                                                                    │      │
+│   GET│   ○ leader = "tomb", follower = "tomb"                                                                                     │      │
+│   상 │   ○ leader = "none", follower = "value"  [NoResurrection 위반]                                                             │      │
+│ gRPC │                                                                                                                            │      │
+│   gRP│ 전이와 구현 함수 9                                                                                                         │      │
+│   수 │▶ Put       leader = "none", follower = "none" → leader = "value", follower = "none"  [버그 경로 1단계]  트리에 표시 중     │      │
+│   gRP│     put_object strata-api                                                                                                  │      │
+│   노 │     Engine::put strata-core                                                                                                │      │
+│ CLI  │     Wal::append strata-storage                                                                                             │      │
+│   CLI│  Replicate leader = "value", follower = "none" → leader = "value", follower = "value"  [버그 경로 2단계]                   │      │
+│   파 │     Replicator::enqueue strata-repl                                                                                        │      │
+│   CLI│     replication_loop strata-repl                                                                                           │      │
+│   객 │     PeerClient::append_entries strata-repl                                                                                 │      │
+│   CLI│     ReplicationService::append_entries strata-grpc                                                                         │      │
+│   수 │     Engine::apply_replicated strata-core                                                                                   │      │
+│   CLI│  Crash     leader = "value", follower = "none" → leader = "none", follower = "none"                                        │      │
+│   오 │       구현 함수 없음 (trace.json에 없음)                                                                                   │      │
+│ 내부 │  Delete    leader = "value", follower = "value" → leader = "tomb", follower = "value"  [버그 경로 3단계]                   │      │
+│   TIM│     delete_object strata-api                                                                                               │      │
+│   백 │     Engine::delete strata-core                                                                                             │      │
+│      │  Expire    leader = "value", follower = "value" → leader = "tomb", follower = "value"                                      │      │
+│      │     Engine::delete strata-core                                                                                             │      │
+│      │  Replicate leader = "tomb", follower = "value" → leader = "tomb", follower = "tomb"                                        │      │
+│      │     Replicator::enqueue strata-repl                                                                                        │      │
+│      │     replication_loop strata-repl                                                                                           │ring)>│
+│      │     PeerClient::append_entries strata-repl                                                                                 │      │
+│      │     ReplicationService::append_entries strata-grpc                                                                         │      │
+│      └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘t, &ke│
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 호출 트리에서 보기  x 트리 표시 지우기  Esc 닫기
+── keys: down down down down down down down down down down enter
+ Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포함)  │  보는 중 a1f3c09 릴리스 0.9.0  │  함수 59 · 커맨드 12
+┌ 커맨드 12/12 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · put_object ────────────────────────────────┐
+│ HTTP ┌ 상태 차트 ObjectLifecycle · 상태 6 · 전이 9 ───────────────────────────────────────────────────────────────────────────────┐      │
+│▷● PUT│ Enter: 전이나 함수를 호출 트리에서 봅니다(구현 함수를 가장 많이 품은 커맨드). 전이를 고르면 트리에서 그 구현 함수에        │      │
+│   객 │ [action] 표시가 붙습니다.                                                                                                  │strata│
+│   GET│                                                                                                                            │  버킷│
+│   객 │ 상태 6                                                                                                                     │ 긴다.│
+│   DEL│   ● leader = "none", follower = "none"  시작                                                                               │      │
+│   객 │   ○ leader = "value", follower = "none"                                                                                    │      │
+│   POS│   ○ leader = "value", follower = "value"                                                                                   │der = │
+│   버 │   ○ leader = "tomb", follower = "value"                                                                                    │      │
+│   GET│   ○ leader = "tomb", follower = "tomb"                                                                                     │      │
+│   상 │   ○ leader = "none", follower = "value"  [NoResurrection 위반]                                                             │      │
+│ gRPC │                                                                                                                            │      │
+│   gRP│ 전이와 구현 함수 9                                                                                                         │      │
+│   수 │  Put       leader = "none", follower = "none" → leader = "value", follower = "none"  [버그 경로 1단계]                     │      │
+│   gRP│     put_object strata-api                                                                                                  │      │
+│   노 │     Engine::put strata-core                                                                                                │      │
+│ CLI  │     Wal::append strata-storage                                                                                             │      │
+│   CLI│  Replicate leader = "value", follower = "none" → leader = "value", follower = "value"  [버그 경로 2단계]                   │      │
+│   파 │     Replicator::enqueue strata-repl                                                                                        │      │
+│   CLI│     replication_loop strata-repl                                                                                           │      │
+│   객 │     PeerClient::append_entries strata-repl                                                                                 │      │
+│   CLI│     ReplicationService::append_entries strata-grpc                                                                         │      │
+│   수 │     Engine::apply_replicated strata-core                                                                                   │      │
+│   CLI│▶ Crash     leader = "value", follower = "none" → leader = "none", follower = "none"  트리에 표시 중                        │      │
+│   오 │       구현 함수 없음 (trace.json에 없음)                                                                                   │      │
+│ 내부 │  Delete    leader = "value", follower = "value" → leader = "tomb", follower = "value"  [버그 경로 3단계]                   │      │
+│   TIM│     delete_object strata-api                                                                                               │      │
+│   백 │     Engine::delete strata-core                                                                                             │      │
+│      │  Expire    leader = "value", follower = "value" → leader = "tomb", follower = "value"                                      │      │
+│      │     Engine::delete strata-core                                                                                             │      │
+│      │  Replicate leader = "tomb", follower = "value" → leader = "tomb", follower = "tomb"                                        │      │
+│      │     Replicator::enqueue strata-repl                                                                                        │      │
+│      │     replication_loop strata-repl                                                                                           │ring)>│
+│      │     PeerClient::append_entries strata-repl                                                                                 │      │
+│      │     ReplicationService::append_entries strata-grpc                                                                         │      │
+│      └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘t, &ke│
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ Crash: trace.json에 이 action을 구현하는 함수가 없습니다
+── keys: esc
+ Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포함)  │  보는 중 a1f3c09 릴리스 0.9.0  │  함수 59 · 커맨드 12
+┌ 커맨드 12/12 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · put_object ────────────────────────────────┐
+│ HTTP API  5                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
+│▷● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ put_object                                        │
+│   객체 업로드 · 함수 31개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-api/src/routes/objects.rs:42  strata│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 객체 업로드를 받는 HTTP 핸들러. 키를 검증하고 버킷│
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 설정(쿼터, 내구성)을 읽은 뒤 엔진에 쓰기를 맡긴다.│
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
+│   객체 삭제 · 함수 30개 · 최대…││                                                   ││ 이 함수가 구현하는 전이 1 (s 상태 차트)           │
+│   POST /v1/buckets             ││▷▾ 1 put_object strata-api                         ││ Put leader = "none", follower = "none" → leader = │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││ "value", follower = "none" [버그 경로]            │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││                                                   │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││ 커맨드와의 촌수                                   │
+│ gRPC  2                        ││     2 ObjectKey::from_path strata-core            ││▶   1촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   gRPC Admin.Compact           ││   ▾ 2 BucketRegistry::lookup strata-core          ││    3촌 CLI strata put  간접 · HTTP                │
+│   수동 컴팩션 (운영자용) · 함… ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││   호출 경로가 없는 커맨드 10개                    │
+│   gRPC Replication.AppendEntri…││     2 Quota::check strata-core [버킷에 쿼터가 있을││                                                   │
+│   노드 간 복제 (피어 전용) · … ││   ▾ 2 Engine::put strata-core                     ││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
+│ CLI  4                         ││     ▸ 3 Wal::append strata-storage                ││ put_object                                        │
+│   CLI strata put               ││     ▸ 3 <dyn Store>::write strata-storage         ││                                                   │
+│   파일 업로드 · 함수 34개 · 최…││     ▸ 3 Replicator::enqueue strata-repl           ││ 호출하는 곳 1                                     │
+│   CLI strata get               ││     2 metrics::record strata-core 공통 유틸       ││   [HTTP ⇢] StrataClient::put strata-cli           │
+│   객체 내려받기 · 함수 17개 · …││     2 ApiError::into_response strata-api [쿼터 초 ││ 호출하는 대상 7                                   │
+│   CLI strata compact           ││                                                   ││   [미들웨어] auth::require_token strata-api       │
+│   수동 컴팩션 요청 · 함수 9개 …││                                                   ││   ObjectKey::from_path strata-core                │
+│   CLI strata migrate           ││                                                   ││   BucketRegistry::lookup strata-core              │
+│   오프라인 데이터 마이그레이션…││                                                   ││   Quota::check strata-core                        │
+│ 내부 트리거  1                 ││                                                   ││   Engine::put strata-core                         │
+│   TIMER compaction_timer (10분)││                                                   ││   metrics::record strata-core                     │
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││   ApiError::into_response strata-api              │
+│                                ││                                                   ││                                                   │
+│                                ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 42 pub async fn put_object(                       │
+│                                ││                                                   ││ 43     State(app): State<AppState>,               │
+│                                ││                                                   ││ 44     Path((bucket, key)): Path<(String, String)>│
+│                                ││                                                   ││ 45     body: Bytes,                               │
+│                                ││                                                   ││ 46 ) -> Result<StatusCode, ApiError> {            │
+│                                ││                                                   ││ 47     let key = ObjectKey::from_path(&bucket, &ke│
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  s 상태 차트  ? 도움말  q 끝

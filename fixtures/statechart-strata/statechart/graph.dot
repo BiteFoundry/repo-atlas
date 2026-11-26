@@ -9,6 +9,7 @@ color="white"
 4209617219330146818 -> -1736281729302650734 [label="Crash",color="7",fontcolor="7"];
 -8417046130744227193 [label="/\\ leader = \"value\"\n/\\ follower = \"value\""];
 -8417046130744227193 -> 2788210549683904625 [label="Delete",color="4",fontcolor="4"];
+-8417046130744227193 -> 2788210549683904625 [label="Expire",color="8",fontcolor="8"];
 2788210549683904625 [label="/\\ leader = \"tomb\"\n/\\ follower = \"value\""];
 2788210549683904625 -> 7365940263106712044 [label="Replicate",color="3",fontcolor="3"];
 2788210549683904625 -> -5094517820641195372 [label="Purge",color="5",fontcolor="5"];
@@ -19,6 +20,7 @@ color="white"
 }
 subgraph cluster_legend {graph[style=bold];label = "Next State Actions" style="solid"
 node [ labeljust="l",colorscheme="paired12",style=filled,shape=record ]
+Expire [label="Expire",fillcolor=8]
 Crash [label="Crash",fillcolor=7]
 Repair [label="Repair",fillcolor=6]
 Purge [label="Purge",fillcolor=5]

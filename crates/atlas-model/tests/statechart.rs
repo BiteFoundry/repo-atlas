@@ -28,7 +28,7 @@ fn chart_reads_and_writes_back_the_same() {
     let atlas = Atlas::from_value(d.clone()).unwrap();
     let sc = atlas.statechart.as_ref().unwrap();
     assert_eq!(sc.states.len(), 6);
-    assert_eq!(sc.transitions.len(), 8);
+    assert_eq!(sc.transitions.len(), 9);
     assert_eq!(serde_json::to_value(&atlas).unwrap(), d);
 }
 

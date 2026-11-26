@@ -221,6 +221,10 @@ pub enum Mode<'a> {
     History {
         sc: Scroll,
     },
+    /// The state chart (only for data that has one)
+    Chart {
+        sc: Scroll,
+    },
 }
 
 /// What a selectable row of the function panel leads to.
@@ -276,6 +280,8 @@ pub struct App<'a> {
     /// Crate number of each graph node of `view` (u32::MAX for nodes that are not functions)
     pub node_crate: Vec<u32>,
     pub crate_count: usize,
+    /// The state chart's transition chosen last (its index): the call tree tags its functions
+    pub chart_mark: Option<usize>,
 }
 
 /// Each graph node's crate as a number, so a pass over many nodes needs no string lookups.
@@ -418,6 +424,7 @@ impl<'a> App<'a> {
             detail: Scroll::default(),
             page: 10,
             summary: None,
+            chart_mark: None,
         };
         let start = atlas.ui.as_ref().and_then(|u| u.start.as_ref());
         let c0 = start
@@ -836,7 +843,7 @@ impl<'a> App<'a> {
     }
 
     /// The function the tree's cursor is on changed: the function panel shows it from the top.
-    fn inspect(&mut self, id: &'a str) {
+    pub(crate) fn inspect(&mut self, id: &'a str) {
         self.inspected = id;
         self.detail = Scroll {
             follow: true,
@@ -1087,6 +1094,32 @@ impl<'a> App<'a> {
                 sc.follow = true;
                 self.mode = Mode::History { sc };
             }
+            Mode::Chart { mut sc } => {
+                let picks = self.chart_picks();
+                let (n, page) = (picks.len(), usize::from(self.page.max(2)) / 2);
+                match k.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('s') => return Action::None,
+                    KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                        if let Some(&p) = picks.get(sc.cursor)
+                            && self.chart_go(p)
+                        {
+                            return Action::None;
+                        }
+                    }
+                    KeyCode::Char('x') => self.chart_mark = None,
+                    c if up(c) => sc.cursor = sc.cursor.saturating_sub(1),
+                    c if down(c) => sc.cursor = (sc.cursor + 1).min(n.saturating_sub(1)),
+                    KeyCode::PageUp => sc.cursor = sc.cursor.saturating_sub(page),
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        sc.cursor = (sc.cursor + page).min(n.saturating_sub(1))
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => sc.cursor = 0,
+                    KeyCode::End | KeyCode::Char('G') => sc.cursor = n.saturating_sub(1),
+                    _ => {}
+                }
+                sc.follow = true;
+                self.mode = Mode::Chart { sc };
+            }
             Mode::Code { offset } => {
                 let page = usize::from(self.page.max(2)) - 1;
                 let offset = match k.code {
@@ -1155,6 +1188,7 @@ impl<'a> App<'a> {
                 }
             }
             KeyCode::Char('d') => self.toggle_diff(),
+            KeyCode::Char('s') if self.chart().is_some() => self.open_chart(),
             KeyCode::Char('[') if self.target().2 > 0 => self.choose_commit(self.target().2 - 1),
             KeyCode::Char(']') if self.target().2 + 1 < self.engine.history().len() => {
                 self.choose_commit(self.target().2 + 1)

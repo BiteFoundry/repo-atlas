@@ -125,7 +125,7 @@ fn statechart_onto_data_gives_the_fixture() {
     assert_eq!(r["statechart"], expected["report"]);
     let stdout = text(&out.stdout);
     for line in [
-        "상태 차트 ObjectLifecycle: 상태 6, 전이 8, action 6, 규칙 2, 버그 경로 4단계\n",
+        "상태 차트 ObjectLifecycle: 상태 6, 전이 9, action 7, 규칙 2, 버그 경로 4단계\n",
         "구현 함수가 없는 action 1: Crash\n",
         "어느 커맨드에서도 닿지 않는 함수가 있는 action 1: Repair (repair_range)\n",
         "WARN  sc_action_unmapped",

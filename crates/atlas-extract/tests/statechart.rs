@@ -59,7 +59,15 @@ fn spec_parts() {
     assert_eq!(spec.variables, ["leader", "follower"]);
     assert_eq!(
         spec.actions,
-        ["Put", "Replicate", "Delete", "Purge", "Repair", "Crash"]
+        [
+            "Put",
+            "Replicate",
+            "Delete",
+            "Purge",
+            "Repair",
+            "Crash",
+            "Expire"
+        ]
     );
     assert_eq!(spec.invariants, ["TypeOK", "NoResurrection"]);
     assert_eq!(
@@ -75,6 +83,7 @@ fn spec_parts() {
             "Purge",
             "Repair",
             "Crash",
+            "Expire",
             "Next",
             "Spec",
             "NoResurrection"
@@ -118,7 +127,7 @@ After == x' = 9
 fn dot_reading() {
     let dot = parse_dot(&files().dot).unwrap();
     assert_eq!(dot.nodes.len(), 6, "the legend's nodes are left out");
-    assert_eq!(dot.edges.len(), 8);
+    assert_eq!(dot.edges.len(), 9);
     let text = r#"/* header */
 # preprocessor line
 digraph "G" {

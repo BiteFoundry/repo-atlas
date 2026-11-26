@@ -1,7 +1,7 @@
 # ObjectLifecycle 검사 결과
 
 - 모델: SPEC.tla, 설정은 SPEC.tla 머리의 INVARIANT 두 줄
-- TLC: 상태 6개, 전이 8개, 깊이 5
+- TLC: 상태 6개, 전이 9개, 깊이 5
 - 결과: NoResurrection 위반 1건
 
 ## 버그 경로

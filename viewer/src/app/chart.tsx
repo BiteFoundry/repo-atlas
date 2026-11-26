@@ -107,7 +107,39 @@ function lay(sc: Statechart): Laid {
   const out: Laid = { nodes: new Map(), edges: [], w: p.w, h: p.h };
   sc.states.forEach((s, i) => out.nodes.set(s.id, { x: p.nodes[i][0], y: p.nodes[i][1], w: nodes[i][0], h: nodes[i][1] }));
   for (const e of p.edges) { const pts: { x: number; y: number }[] = []; for (let j = 0; j < e.length; j += 2) pts.push({ x: e[j], y: e[j + 1] }); out.edges.push(pts); }
+  spread(sc, out);
   return (LAID = out);
+}
+/** Transitions between the same two states (either way) get one route from the layout, their ends a
+ * port apart, so they read as one line. Each is bowed to its own side, far enough from the others
+ * for the action labels to sit side by side; the ends stay at the layout's ports. */
+function spread(sc: Statechart, out: Laid): void {
+  const groups = new Map<string, number[]>();
+  sc.transitions.forEach((t, i) => {
+    if (t.from === t.to || !out.edges[i] || out.edges[i].length < 2) return;
+    const k = t.from < t.to ? t.from + '\n' + t.to : t.to + '\n' + t.from;
+    const g = groups.get(k); if (g) g.push(i); else groups.set(k, [i]);
+  });
+  for (const [k, g] of groups) {
+    if (g.length < 2) continue;
+    const [ia, ib] = k.split('\n'), A = out.nodes.get(ia), B = out.nodes.get(ib); if (!A || !B) continue;
+    // the side to move along: across the ranks (states in one rank: down)
+    const [nx, ny] = Math.abs(B.y - A.y) > 1 ? [1, 0] : [0, 1];
+    const lines = g.map(i => { const p = out.edges[i].map(q => ({ ...q })); const back = sc.transitions[i].from !== ia; return { i, back, p: back ? p.reverse() : p }; });
+    const side = (p: { x: number; y: number }[]) => ((p[0].x + p[p.length - 1].x) / 2) * nx + ((p[0].y + p[p.length - 1].y) / 2) * ny;
+    lines.sort((a, b) => side(a.p) - side(b.p) || a.i - b.i);
+    const gap = Math.min(90, Math.max(...g.map(i => tw(sc.transitions[i].action) + 16)) + 8);
+    lines.forEach((l, j) => {
+      const o = (j - (g.length - 1) / 2) * gap, p = l.p, last = p.length - 1;
+      const a = p[0], b = p[last];
+      let q: { x: number; y: number }[];
+      // between neighbouring ranks one arc (its control twice as far out as the curve gets);
+      // a longer route keeps its bends, moved aside
+      if (p.length <= 5) q = [a, { x: (a.x + b.x) / 2 + nx * 2 * o, y: (a.y + b.y) / 2 + ny * 2 * o }, b];
+      else q = [a, ...p.slice(1, last).map(v => ({ x: v.x + nx * o, y: v.y + ny * o })), b];
+      out.edges[l.i] = l.back ? q.reverse() : q;
+    });
+  }
 }
 function pathD(p: { x: number; y: number }[]): string {
   let d = 'M' + fx(p[0].x) + ',' + fx(p[0].y);

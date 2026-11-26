@@ -2186,7 +2186,52 @@
       });
       out.edges.push(pts);
     }
+    spread(sc, out);
     return LAID = out;
+  }
+  function spread(sc, out) {
+    const groups = /* @__PURE__ */ new Map();
+    sc.transitions.forEach((t, i) => {
+      if (t.from === t.to || !out.edges[i] || out.edges[i].length < 2) return;
+      const k = t.from < t.to ? t.from + "\n" + t.to : t.to + "\n" + t.from;
+      const g = groups.get(k);
+      if (g) g.push(i);
+      else groups.set(k, [i]);
+    });
+    for (const [k, g] of groups) {
+      if (g.length < 2) continue;
+      const [ia, ib] = k.split("\n"), A = out.nodes.get(ia), B = out.nodes.get(ib);
+      if (!A || !B) continue;
+      const [nx, ny] = Math.abs(B.y - A.y) > 1 ? [1, 0] : [0, 1];
+      const lines = g.map((i) => {
+        const p = out.edges[i].map((q) => ({
+          ...q
+        }));
+        const back = sc.transitions[i].from !== ia;
+        return {
+          i,
+          back,
+          p: back ? p.reverse() : p
+        };
+      });
+      const side = (p) => (p[0].x + p[p.length - 1].x) / 2 * nx + (p[0].y + p[p.length - 1].y) / 2 * ny;
+      lines.sort((a, b) => side(a.p) - side(b.p) || a.i - b.i);
+      const gap = Math.min(90, Math.max(...g.map((i) => tw2(sc.transitions[i].action) + 16)) + 8);
+      lines.forEach((l, j) => {
+        const o = (j - (g.length - 1) / 2) * gap, p = l.p, last = p.length - 1;
+        const a = p[0], b = p[last];
+        let q;
+        if (p.length <= 5) q = [a, {
+          x: (a.x + b.x) / 2 + nx * 2 * o,
+          y: (a.y + b.y) / 2 + ny * 2 * o
+        }, b];
+        else q = [a, ...p.slice(1, last).map((v) => ({
+          x: v.x + nx * o,
+          y: v.y + ny * o
+        })), b];
+        out.edges[l.i] = l.back ? q.reverse() : q;
+      });
+    }
   }
   function pathD2(p) {
     let d = "M" + fx2(p[0].x) + "," + fx2(p[0].y);

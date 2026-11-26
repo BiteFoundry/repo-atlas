@@ -50,7 +50,7 @@ fn every_list_of_the_report() {
     assert_eq!(
         got,
         serde_json::json!({
-            "name": "ObjectLifecycle", "states": 6, "transitions": 9, "actions": 7, "invariants": 2,
+            "name": "ObjectLifecycle", "states": 6, "transitions": 10, "actions": 8, "invariants": 2,
             "unmapped": ["Crash", "Idle"],
             "unused": ["Idle"],
             "unchecked": ["TypeOK"],

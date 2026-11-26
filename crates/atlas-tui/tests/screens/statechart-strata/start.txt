@@ -1,0 +1,41 @@
+── keys: 
+ Repo Atlas strata 목업 · 가상 예시 데이터 (상태 차트 포함)  │  보는 중 a1f3c09 릴리스 0.9.0  │  함수 59 · 커맨드 12
+┌ 커맨드 12/12 ──────────────────┐┌ 호출 트리 14줄 ───────────────────────────────────┐┌ 함수 · Wal::append ───────────────────────────────┐
+│ HTTP API  5                    ││ PUT /v1/objects/{bucket}/{key}                    ││ 선택한 함수                                       │
+│▶● PUT /v1/objects/{bucket}/{ke…││ 객체 업로드                                       ││ Wal::append                                       │
+│   객체 업로드 · 함수 31개 · 최…││ 등록 위치 crates/strata-api/src/server.rs:57 ·    ││ crates/strata-storage/src/wal.rs:61  strata-storag│
+│   GET /v1/objects/{bucket}/{ke…││ 핸들러 put_object                                 ││ 레코드를 WAL 파일 끝에 붙이고 시퀀스 번호를       │
+│   객체 조회 · 함수 15개 · 최대…││ 도달하는 함수 31개 · 거치는 crate 5개 ·           ││ 돌려준다. 버킷 설정이 sync면 fsync까지 기다린다.  │
+│   DELETE /v1/objects/{bucket}/…││ 비동기·네트워크 경계 3곳                          ││                                                   │
+│   객체 삭제 · 함수 30개 · 최대…││                                                   ││ 이 함수가 구현하는 전이 1 (s 상태 차트)           │
+│   POST /v1/buckets             ││ ▾ 1 put_object strata-api                         ││ Put leader = "none", follower = "none" → leader = │
+│   버킷 생성 · 함수 22개 · 최대…││   ▾ 2 [미들웨어] auth::require_token strata-api   ││ "value", follower = "none" [버그 경로]            │
+│   GET /v1/health               ││     ▸ 3 Authenticator::verify_token strata-core   ││                                                   │
+│   상태 확인 (인증 없음) · 함수…││       3 ApiError::into_response strata-api [토큰이││ 커맨드와의 촌수                                   │
+│ gRPC  2                        ││     2 ObjectKey::from_path strata-core            ││▷   3촌 PUT /v1/objects/{bucket}/{key}  직접       │
+│   gRPC Admin.Compact           ││   ▾ 2 BucketRegistry::lookup strata-core          ││    3촌 DELETE /v1/objects/{bucket}/{key}  직접    │
+│   수동 컴팩션 (운영자용) · 함… ││     ▸ 3 <dyn Store>::get strata-storage [메모리 캐││    3촌 gRPC Replication.AppendEntries  직접       │
+│   gRPC Replication.AppendEntri…││     2 Quota::check strata-core [버킷에 쿼터가 있을││    5촌 CLI strata put  간접 · HTTP                │
+│   노드 간 복제 (피어 전용) · … ││   ▾ 2 Engine::put strata-core                     ││   호출 경로가 없는 커맨드 8개                     │
+│ CLI  4                         ││▷    ▸ 3 Wal::append strata-storage                ││                                                   │
+│   CLI strata put               ││     ▸ 3 <dyn Store>::write strata-storage         ││ PUT /v1/objects/{bucket}/{key} 에서 오는 경로     │
+│   파일 업로드 · 함수 34개 · 최…││     ▸ 3 Replicator::enqueue strata-repl           ││ put_object → Engine::put → Wal::append            │
+│   CLI strata get               ││     2 metrics::record strata-core 공통 유틸       ││                                                   │
+│   객체 내려받기 · 함수 17개 · …││     2 ApiError::into_response strata-api [쿼터 초 ││ 호출하는 곳 3                                     │
+│   CLI strata compact           ││                                                   ││   Engine::put strata-core                         │
+│   수동 컴팩션 요청 · 함수 9개 …││                                                   ││   Engine::delete strata-core                      │
+│   CLI strata migrate           ││                                                   ││   Engine::apply_replicated strata-core            │
+│   오프라인 데이터 마이그레이션…││                                                   ││ 호출하는 대상 1                                   │
+│ 내부 트리거  1                 ││                                                   ││   Wal::fsync strata-storage                       │
+│   TIMER compaction_timer (10분)││                                                   ││                                                   │
+│   백그라운드 주기 컴팩션 · 함… ││                                                   ││ 코드                                              │
+│                                ││                                                   ││ 61 impl Wal {                                     │
+│                                ││                                                   ││ 62     pub async fn append(&self, rec: Record<'_>,│
+│                                ││                                                   ││ 63         let seq = self.next_seq.fetch_add(1, Or│
+│                                ││                                                   ││ 64         self.writer.lock().await.write_all(&rec│
+│                                ││                                                   ││ 65         if d == Durability::Sync {             │
+│                                ││                                                   ││ 66             self.fsync().await?;               │
+│                                ││                                                   ││ 67         }                                      │
+│                                ││                                                   ││ 68         Ok(seq)                                │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  s 상태 차트  ? 도움말  q 끝

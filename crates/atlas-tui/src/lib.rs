@@ -1,11 +1,13 @@
-//! Repo Atlas in the terminal: the command list, the call tree, kinship, callers and callees, and
-//! code, over the same engine as the web viewer. There is no graph map here; the web viewer has it.
+//! Repo Atlas in the terminal: the command list, the call tree, kinship, callers and callees, code,
+//! and the state chart when the data has one, over the same engine as the web viewer. There is no
+//! graph map here; the web viewer has it.
 //!
 //! [`App`] holds the state and answers keys without touching the terminal, so tests drive it with
 //! key lists and compare what [`screen`] draws with text files.
 #![forbid(unsafe_code)]
 
 mod app;
+mod chart;
 mod code;
 mod draw;
 mod impact;
@@ -14,6 +16,7 @@ mod text;
 pub use app::{
     Action, App, Cur, Focus, Job, Link, Middle, Ready, Request, compute, compute_until, line_diff,
 };
+pub use chart::ChartPick;
 
 use atlas_engine::Engine;
 use atlas_model::Atlas;
@@ -80,11 +83,15 @@ pub fn run(atlas: &Atlas, open: &mut dyn FnMut(&str) -> Result<String, String>) 
         let (tx, done) = worker(s, app.engine.clone());
         app.worker = Some(tx);
         let mut terminal = ratatui::try_init()?;
-        let result = event_loop(&mut terminal, &mut app, &done, open);
+        // a panic must drop the worker's sender too: the scope waits for the worker, which ends
+        // with its sender, so a panic with the sender still in the app would hang instead of ending
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            event_loop(&mut terminal, &mut app, &done, open)
+        }));
         ratatui::restore();
         // the worker ends with its sender; the scope waits for a comparison it is still making
         app.worker = None;
-        result
+        result.unwrap_or_else(|p| std::panic::resume_unwind(p))
     })
 }
 

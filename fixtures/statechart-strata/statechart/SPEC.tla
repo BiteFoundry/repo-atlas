@@ -52,7 +52,12 @@ Crash == /\ leader = "value" /\ follower = "none"
          /\ leader' = "none"
          /\ UNCHANGED follower
 
-Next == Put \/ Replicate \/ Delete \/ Purge \/ Repair \/ Crash
+\* 수명(TTL)이 지난 키를 만료시킨다. 삭제와 같은 두 상태 사이를 지나지만 다른 action이다.
+Expire == /\ leader = "value" /\ follower = "value"
+          /\ leader' = "tomb"
+          /\ UNCHANGED follower
+
+Next == Put \/ Replicate \/ Delete \/ Purge \/ Repair \/ Crash \/ Expire
 
 Spec == Init /\ [][Next]_vars
 
