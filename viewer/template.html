@@ -97,6 +97,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .cmd:hover { background: var(--sunk); }
 .cmd[aria-current="true"] { background: var(--accent-soft); }
 .cmd .p { font-family: var(--f-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.cmd .p .tg, .kin .tg { font-family: var(--f-ui); font-size: 12px; color: var(--muted); }
 .cmd .m { grid-column: 2; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .verb { font-family: var(--f-mono); font-size: 10.5px; font-weight: 500; padding: 1px 6px; border-radius: 4px; background: var(--sunk); color: var(--muted); min-width: 48px; text-align: center; display: inline-block; }
 .verb.PUT, .verb.POST { color: var(--k-chan); background: var(--k-chan-soft); }
@@ -109,6 +110,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .chead { display: flex; flex-direction: column; gap: 8px; }
 .ctitle { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .ctitle h1 { margin: 0; font-family: var(--f-mono); font-size: 19px; font-weight: 500; overflow-wrap: anywhere; }
+.ctitle .ctg { font-size: 13px; color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 1px 8px; white-space: nowrap; }
 .cdesc { color: var(--muted); }
 .cmeta { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .cmeta b { color: var(--fg); font-weight: 600; }

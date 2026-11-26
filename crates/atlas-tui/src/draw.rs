@@ -411,12 +411,27 @@ fn commands(f: &mut Frame, area: Rect, app: &mut App) {
             _ => String::new(),
         };
         rows.push(Row::pick(vec![
-            Line::from(vec![
-                Span::styled(mark, Style::new().fg(Color::Cyan)),
-                verb(&c.verb),
-                Span::raw(" "),
-                Span::raw(fit(&c.label, w.saturating_sub(3 + width(&c.verb)))),
-            ]),
+            {
+                let mut l1 = vec![
+                    Span::styled(mark, Style::new().fg(Color::Cyan)),
+                    verb(&c.verb),
+                    Span::raw(" "),
+                ];
+                let room = w.saturating_sub(3 + width(&c.verb));
+                match app.command_target(c) {
+                    // the target after the path tells same-looking commands apart; the path is
+                    // cut first so the target stays in sight
+                    Some(t) => {
+                        let tag = format!(" · {t}");
+                        let path = fit(&c.label, room.saturating_sub(width(&tag)).max(1));
+                        let left = room.saturating_sub(width(&path));
+                        l1.push(Span::raw(path));
+                        l1.push(Span::styled(fit(&tag, left), dim()));
+                    }
+                    None => l1.push(Span::raw(fit(&c.label, room))),
+                }
+                Line::from(l1)
+            },
             {
                 let mut l2 = vec![Span::raw("  ")];
                 let badge = app
@@ -567,11 +582,15 @@ fn tree(f: &mut Frame, area: Rect, app: &mut App) {
     let (crates, bounds) = summary(app);
     let c = app.command();
     let s = &app.view().snapshot;
-    let mut rows = vec![Row::text(vec![Line::from(vec![
+    let mut title = vec![
         verb(&c.verb),
         Span::raw(" "),
         Span::styled(c.label.clone(), Style::new().add_modifier(Modifier::BOLD)),
-    ])])];
+    ];
+    if let Some(t) = app.command_target(c) {
+        title.push(Span::styled(format!(" · {t}"), dim()));
+    }
+    let mut rows = vec![Row::text(vec![Line::from(title)])];
     if let Some(d) = &c.desc {
         rows.push(wrapped(d, w, Style::new()));
     }
@@ -903,7 +922,13 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
                 Style::new().add_modifier(Modifier::BOLD),
             ),
             verb(&k.command.verb),
-            Span::raw(format!(" {}  ", k.command.label)),
+            Span::raw(format!(" {}", k.command.label)),
+            Span::styled(
+                app.command_target(k.command)
+                    .map_or(String::new(), |t| format!(" · {t}")),
+                dim(),
+            ),
+            Span::raw("  "),
             dir,
         ])]));
     }

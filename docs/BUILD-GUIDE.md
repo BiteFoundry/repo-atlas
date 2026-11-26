@@ -209,7 +209,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 람다 안의 호출은 그대로 감싼 함수의 `call` 엣지. 등록 자체(`svr.Get("/x", f)`의 `f`)는 호출이 아니라 엣지가 없음. Rust는 라우트에 넘긴 클로저 안의 참조를 엣지로 두지 않는 점이 다름
   - gRPC: 생성된 서비스 클래스(정적 `service_full_name()`이 있는 클래스 안의 `Service`, `WithCallbackMethod_X` 등)의 메서드를 저장소 클래스가 override하면 `gRPC` 그룹 커맨드. id는 `gRPC 서비스.메서드`, `reg`는 그 정의. 클라이언트 쪽 `StubInterface`를 override한 것(시험용 가짜)은 커맨드가 아님
   - 시험 프로그램의 라우트는 커맨드가 아님. 지금은 CMake 빌드 폴더의 `CTestTestfile.cmake`에서 `add_test`가 돌리는 실행 파일 타깃을 시험으로 봄(`lib.rs`의 `Targets.tests`, C2-2가 시험 탐지로 바꿀 자리)
-  - 같은 id가 둘 이상이면 모두 넣고, 타깃이 다르면 뒤에 ` (타깃)`, 같은 타깃 안이면 ` #2`를 붙임. 보고서 `adapters.commandCollisions`에 `id 등록1 등록2 …`
+  - 같은 id가 둘 이상이면 모두 넣고, 타깃이 다르면 뒤에 ` (타깃)`, 같은 타깃 안이면 ` #2`를 붙임. 보고서 `adapters.commandCollisions`에 `id 등록1 등록2 …`. 웹 뷰어(데스크톱 앱도 같음)와 터미널 화면은 C/C++ 데이터에서 동사와 경로가 같은 커맨드가 둘 이상이면 커맨드 목록, 커맨드 머리, 함수 상세의 촌수 목록에서 경로 뒤에 핸들러의 타깃을 붙임(`/orders · shop_crow`)
   - `net` 엣지(`conf: inferred`): `httplib::Client`(`ClientImpl`, `SSLClient`)의 `Get`, `Post` 등에 글자 그대로 준 URL의 경로가 라우트와 맞으면 요청한 함수에서 핸들러로. `via`는 `GET /api/orders ⇢`. 생성된 gRPC 스텁(`Stub`, `StubInterface`)의 메서드 호출(`Async`, `PrepareAsync` 접두사는 뗌)은 같은 이름의 서비스 메서드로, `via`는 `gRPC 서비스.메서드 ⇢`. 맞는 라우트가 없으면 `adapters.unmatchedRequests`
   - 스텁 인터페이스가 생성된 코드나 제외 경로에 있어도 가상 호출이면 저장소 안의 override로 `dyn` 엣지가 감
 - `policy` 기본: `CMakeLists.txt`, `*.cmake`, `Makefile`, `meson.build`, `configure.ac`, `vcpkg.json`, `conanfile`, `.proto`가 바뀌면 전체 실행

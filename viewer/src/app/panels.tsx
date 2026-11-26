@@ -16,6 +16,25 @@ function ImpactBadge(p: { c: Cmd }): JSX.Element {
   return x ? <span class={'ib k-' + x.kind}>{x.kind === 'new' ? '새 커맨드' : '영향 ' + x.d + '촌 · ' + KIND_LABEL[x.kind]}</span> : null;
 }
 
+/** (verb, label) pairs more than one command of a snapshot has. */
+const SHARED = new WeakMap<Snap, Set<string>>();
+/** In C and C++ data, the target of a command's handler when another command has the same verb
+ * and label (programs of one repository that each serve `GET /orders`), else ''. Rust data is
+ * drawn as before: its crates are named in the command ids already, and a commit there can add a
+ * second command of the same verb and path. */
+function cmdTarget(S: Snap, c: Cmd): string {
+  if (!cFamily()) return '';
+  let shared = SHARED.get(S);
+  if (!shared) {
+    const seen = new Set<string>(); shared = new Set();
+    for (const o of S.CMDS) { const k = o.verb + ' ' + o.label; if (seen.has(k)) shared.add(k); else seen.add(k); }
+    SHARED.set(S, shared);
+  }
+  if (!shared.has(c.verb + ' ' + c.label)) return '';
+  const f = S.F[c.root];
+  return f ? ctx().CR[f.cr] || f.cr : '';
+}
+
 /** Commands the list draws at once (more than a tall window shows), and then after each frame
  * (the engine counts them 64 at a time). */
 const CATALOG_FIRST = 32, CATALOG_STEP = 64;
@@ -43,7 +62,7 @@ export function Catalog(): JSX.Element {
     return <For each={list.filter(([, cs]) => drawn(cs[0]))}>{([g, cs]) => <div class="grp"><div class="label"><span>{g}</span><span>{cs.length}</span></div>
       <For each={cs.filter(drawn)}>{c => {
         const s = stats().get(c.id) as { n: number; far: number };
-        return <button class="cmd" data-cmd={c.id} aria-current={c.id === cur() ? 'true' : 'false'} onClick={() => selectCmd(c.id)}><span class={'verb ' + c.verb}>{c.verb}</span><span class="p">{c.label}</span><span class="m">{c.desc} · 함수 {s.n}개 · 최대 {s.far}촌</span><ImpactBadge c={c} /></button>;
+        return <button class="cmd" data-cmd={c.id} aria-current={c.id === cur() ? 'true' : 'false'} onClick={() => selectCmd(c.id)}><span class={'verb ' + c.verb}>{c.verb}</span><span class="p">{c.label}{(t => t ? <span class="tg"> · {t}</span> : null)(cmdTarget(S, c))}</span><span class="m">{c.desc} · 함수 {s.n}개 · 최대 {s.far}촌</span><ImpactBadge c={c} /></button>;
       }}</For></div>}</For>;
   })()}</>;
 }
@@ -54,7 +73,7 @@ export function Head(): JSX.Element {
     const reached = ENG.cmdStats(S, [c.id]).get(c.id) as { n: number };
     const x = impactOf(c.id);
     return <>
-      <div class="ctitle"><span class={'verb ' + c.verb}>{c.verb}</span><h1>{c.label}</h1></div>
+      <div class="ctitle"><span class={'verb ' + c.verb}>{c.verb}</span><h1>{c.label}</h1>{(t => t ? <span class="ctg">{t}</span> : null)(cmdTarget(S, c))}</div>
       <div class="cdesc">{c.desc}</div>
       {x ? <div class="cimpact">이번 비교의 영향: <b>{x.kind === 'new' ? '새로 추가된 커맨드' : x.d + '촌 ' + KIND_LABEL[x.kind]}</b>{x.kind === 'new' ? '' : ', ' + S.F[x.via].name + ' 경유'}</div> : null}
       <div class="cmeta"><span>등록 위치 <span class="mono">{c.reg}</span></span><span>핸들러 <span class="mono">{S.F[c.root].name}</span></span></div>
@@ -106,7 +125,7 @@ export function Inspector(): JSX.Element {
       <DiffSection f={f} />
       <ChartSection id={id} />
       <section><span class="label">커맨드와의 촌수</span>
-        {kin.length ? <div class="kin"><For each={kin.slice(0, kinShown())}>{k => <button data-reveal={k.c.id} onClick={() => { reveal(k.c.id, id, true); focusIfGraph(); }}><span class="c"><span class={'verb ' + k.c.verb}>{k.c.verb}</span><span>{k.c.label}</span></span>
+        {kin.length ? <div class="kin"><For each={kin.slice(0, kinShown())}>{k => <button data-reveal={k.c.id} onClick={() => { reveal(k.c.id, id, true); focusIfGraph(); }}><span class="c"><span class={'verb ' + k.c.verb}>{k.c.verb}</span><span>{k.c.label}{(t => t ? <small class="tg"> · {t}</small> : null)(cmdTarget(S, k.c))}</span></span>
           <span class="chon">{k.d}<small>촌</small></span>
           {k.ind ? <span class="dir i">간접 · {k.via.join(', ')}</span> : <span class="dir d">직접</span>}</button>}</For></div> : <NoKin id={id} />}
         <p class="explain">촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.</p>

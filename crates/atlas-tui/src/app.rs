@@ -836,6 +836,26 @@ impl<'a> App<'a> {
         self.crate_names.get(id).copied().unwrap_or("")
     }
 
+    /// In C and C++ data, the target of a command's handler when another command of the snapshot
+    /// has the same verb and label (programs of one repository serving `GET /orders` each), else
+    /// `None`. Rust data is drawn as before, though a commit there can add a second command of the
+    /// same verb and path (the viewer has the same rule).
+    pub fn command_target(&self, c: &Command) -> Option<&'a str> {
+        if !self.lang.is_c_family() {
+            return None;
+        }
+        let s = &self.view().snapshot;
+        let same = s
+            .commands
+            .iter()
+            .any(|o| o.id != c.id && o.verb == c.verb && o.label == c.label);
+        if !same {
+            return None;
+        }
+        let f = s.functions.get(c.root.as_str())?;
+        Some(self.crate_name(&f.krate)).filter(|n| !n.is_empty())
+    }
+
     pub fn command_index(&self, id: &str) -> Option<usize> {
         self.view()
             .snapshot
