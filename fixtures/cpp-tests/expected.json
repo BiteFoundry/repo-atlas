@@ -1,0 +1,1510 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "fixtures/cpp-tests의 손으로 쓴 정답(C2-2 시험과 공개 API). 함수와 엣지는 C1 추출기가 낼 것(stage C1). 시험(tests), 시험 전용 코드(testCode), FFI 커맨드(api), 신호 처리기 커맨드(commands의 SIGNAL)는 C2-2가 낼 것(stage C2). 형식은 watch/cpp/README.md와 docs/result-cpp2/C2-2-design.md",
+  "target": "cpp-tests",
+  "complete": true,
+  "stages": {
+    "C1": "함수, 직접 호출, main마다 실행 파일 커맨드. 시험 타깃의 함수도 C1에서는 함수로 나옴(testCode)",
+    "C2": "시험(gtest, Catch2, doctest, ctest), 시험 전용 코드를 그래프에서 뺌, extern \"C\"와 공개 헤더와 visibility의 FFI 커맨드, 신호 처리기 커맨드"
+  },
+  "build": {
+    "configure": "cmake -S fixtures/cpp-tests -B <build> -G Ninja",
+    "build": "ninja -C <build>",
+    "compileCommands": "<build>/compile_commands.json (CMakeLists.txt가 CMAKE_EXPORT_COMPILE_COMMANDS를 켬)",
+    "ctest": "ctest --test-dir <build> --show-only=json-v1 이 add_test 7개와 그 명령, CMakeLists.txt의 줄을 줌",
+    "exclude": [
+      "shim/"
+    ],
+    "check": "gcc 13과 clang 18에서 -Wall -Wextra 경고 0. ctest 7개 통과. <build>/tests_gtest --gtest_list_tests, tests_catch --list-tests, tests_doctest --list-test-cases가 시험 이름을 찍음"
+  },
+  "targets": [
+    {
+      "name": "tkcore",
+      "type": "STATIC_LIBRARY",
+      "sources": [
+        "src/core/ring.cpp",
+        "src/core/stats.cpp",
+        "src/core/signals.cpp"
+      ],
+      "note": "POSITION_INDEPENDENT_CODE, CXX_VISIBILITY_PRESET hidden. 설치하지 않음"
+    },
+    {
+      "name": "tkapi",
+      "type": "SHARED_LIBRARY",
+      "sources": [
+        "src/api/tk_api.cpp"
+      ],
+      "installed": true,
+      "note": "CXX_VISIBILITY_PRESET hidden. TK_API를 붙인 것만 내보냄(nm -D로 확인한 것은 결과 문서)"
+    },
+    {
+      "name": "tkc",
+      "type": "STATIC_LIBRARY",
+      "lang": "c",
+      "sources": [
+        "src/c/tkc.c"
+      ],
+      "installed": true
+    },
+    {
+      "name": "tkcli",
+      "type": "EXECUTABLE",
+      "sources": [
+        "src/cli/main.cpp"
+      ],
+      "installed": true,
+      "note": "add_test로도 돌지만 설치되는 프로그램이라 시험 타깃이 아님"
+    },
+    {
+      "name": "tk_selfcheck",
+      "type": "EXECUTABLE",
+      "lang": "c",
+      "sources": [
+        "tools/selfcheck.c"
+      ],
+      "test": true,
+      "note": "add_test로 돌고 설치하지 않으므로 시험 전용 타깃"
+    },
+    {
+      "name": "tests_gtest",
+      "type": "EXECUTABLE",
+      "sources": [
+        "tests/gtest/ring_test.cpp",
+        "tests/gtest/param_test.cpp",
+        "tests/gtest/helpers.cpp"
+      ],
+      "test": true,
+      "note": "gtest 사례가 있어 시험 전용 타깃. main은 gtest_main_shim"
+    },
+    {
+      "name": "tests_catch",
+      "type": "EXECUTABLE",
+      "sources": [
+        "tests/catch/catch_test.cpp"
+      ],
+      "test": true,
+      "note": "main은 catch2_main_shim"
+    },
+    {
+      "name": "tests_doctest",
+      "type": "EXECUTABLE",
+      "sources": [
+        "tests/doctest/main.cpp",
+        "tests/doctest/api_test.cpp"
+      ],
+      "test": true,
+      "note": "main은 shim/doctest의 헤더가 DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN으로 만듦"
+    },
+    {
+      "name": "gtest_main_shim, catch2_main_shim (그리고 INTERFACE gtest_shim, doctest_shim)",
+      "type": "STATIC_LIBRARY",
+      "sources": [
+        "shim/gtest/src/gtest_main.cc",
+        "shim/catch2/src/catch_main.cpp"
+      ],
+      "excluded": true,
+      "note": "시험 틀 흉내. 실제 저장소의 third_party/googletest 자리라 추출에서 뺌"
+    }
+  ],
+  "functions": [
+    {
+      "key": "tk::Ring::size() const",
+      "file": "include/tk/ring.hpp",
+      "line": 16,
+      "header": true,
+      "stage": "C1",
+      "note": "설치 헤더 클래스 안의 inline 메서드"
+    },
+    {
+      "key": "tk::Ring::full() const",
+      "file": "include/tk/ring.hpp",
+      "line": 17,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "tk_ring_empty(const tk_ring *) @include/tk/tk.h",
+      "file": "include/tk/tk.h",
+      "line": 28,
+      "header": true,
+      "internal": true,
+      "stage": "C1",
+      "note": "공개 헤더의 static inline. 내부 연결이라 API가 아님(notApi)"
+    },
+    {
+      "key": "tk_ring::tk_ring(int)",
+      "file": "src/api/tk_api.cpp",
+      "line": 11,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk_ring_new(int)",
+      "file": "src/api/tk_api.cpp",
+      "line": 17,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk_ring_push(tk_ring *, int)",
+      "file": "src/api/tk_api.cpp",
+      "line": 19,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk_ring_count(const tk_ring *)",
+      "file": "src/api/tk_api.cpp",
+      "line": 21,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk_ring_sum(const tk_ring *)",
+      "file": "src/api/tk_api.cpp",
+      "line": 23,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk_ring_free(tk_ring *)",
+      "file": "src/api/tk_api.cpp",
+      "line": 25,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk_version()",
+      "file": "src/api/tk_api.cpp",
+      "line": 27,
+      "target": "tkapi",
+      "stage": "C1",
+      "note": "C++ 번역 단위라 (void)가 아니라 ()"
+    },
+    {
+      "key": "tk_debug_dump(const tk_ring *)",
+      "file": "src/api/tk_api.cpp",
+      "line": 29,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk_bridge_sum(const tk_ring *)",
+      "file": "src/api/tk_api.cpp",
+      "line": 31,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::hidden_offset()",
+      "file": "src/api/tk_api.cpp",
+      "line": 39,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::plugin_abi()",
+      "file": "src/api/tk_api.cpp",
+      "line": 41,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk_plugin_entry()",
+      "file": "src/api/tk_api.cpp",
+      "line": 45,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "clampi(int, int, int) @src/c/tkc.c",
+      "file": "src/c/tkc.c",
+      "line": 3,
+      "target": "tkc",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "tkc_unlisted(int)",
+      "file": "src/c/tkc.c",
+      "line": 7,
+      "target": "tkc",
+      "lang": "c",
+      "stage": "C1"
+    },
+    {
+      "key": "tkc_sum(const int *, int)",
+      "file": "src/c/tkc.c",
+      "line": 9,
+      "target": "tkc",
+      "lang": "c",
+      "stage": "C1"
+    },
+    {
+      "key": "tkc_max(const int *, int)",
+      "file": "src/c/tkc.c",
+      "line": 15,
+      "target": "tkc",
+      "lang": "c",
+      "stage": "C1"
+    },
+    {
+      "key": "largest(const std::vector<int> &) @src/cli/main.cpp",
+      "file": "src/cli/main.cpp",
+      "line": 13,
+      "target": "tkcli",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/cli/main.cpp",
+      "file": "src/cli/main.cpp",
+      "line": 15,
+      "target": "tkcli",
+      "stage": "C1",
+      "note": "tools/selfcheck.c의 main과 USR(c:@F@main)이 같음. 다른 실행 파일의 함수라 둘 다 있어야 함"
+    },
+    {
+      "key": "tk::Ring::Ring(std::size_t)",
+      "file": "src/core/ring.cpp",
+      "line": 7,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::Ring::push(int)",
+      "file": "src/core/ring.cpp",
+      "line": 9,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::Ring::pop()",
+      "file": "src/core/ring.cpp",
+      "line": 16,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::Ring::at(std::size_t) const",
+      "file": "src/core/ring.cpp",
+      "line": 23,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::tk_on_stop(int)",
+      "file": "src/core/signals.cpp",
+      "line": 13,
+      "target": "tkcore",
+      "stage": "C1",
+      "note": "namespace tk 안의 extern \"C\" 함수. 링커 이름은 tk_on_stop"
+    },
+    {
+      "key": "tk::on_reload(int) @src/core/signals.cpp",
+      "file": "src/core/signals.cpp",
+      "line": 17,
+      "target": "tkcore",
+      "internal": true,
+      "stage": "C1",
+      "note": "이름 없는 namespace"
+    },
+    {
+      "key": "tk::on_info(int, siginfo_t *, void *) @src/core/signals.cpp",
+      "file": "src/core/signals.cpp",
+      "line": 19,
+      "target": "tkcore",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "tk::on_never(int) @src/core/signals.cpp",
+      "file": "src/core/signals.cpp",
+      "line": 21,
+      "target": "tkcore",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "tk::events::signal(int)",
+      "file": "src/core/signals.cpp",
+      "line": 30,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::install_handlers()",
+      "file": "src/core/signals.cpp",
+      "line": 37,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::stop_requested()",
+      "file": "src/core/signals.cpp",
+      "line": 63,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::reload_count()",
+      "file": "src/core/signals.cpp",
+      "line": 65,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::sum(const Ring &)",
+      "file": "src/core/stats.cpp",
+      "line": 5,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::mean(const Ring &)",
+      "file": "src/core/stats.cpp",
+      "line": 11,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::version()",
+      "file": "src/core/stats.cpp",
+      "line": 13,
+      "target": "tkcore",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::SelfTest::TestBody() const @src/core/stats.cpp",
+      "file": "src/core/stats.cpp",
+      "line": 19,
+      "target": "tkcore",
+      "internal": true,
+      "stage": "C1",
+      "note": "이름만 TestBody인 라이브러리 메서드. 시험이 아님(notTests)"
+    },
+    {
+      "key": "tk::self_test()",
+      "file": "src/core/stats.cpp",
+      "line": 27,
+      "target": "tkcore",
+      "stage": "C1"
+    }
+  ],
+  "edges": [
+    {
+      "from": "tk_ring_empty(const tk_ring *) @include/tk/tk.h",
+      "to": "tk_ring_count(const tk_ring *)",
+      "kind": "call",
+      "at": [
+        "include/tk/tk.h:28"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk_ring::tk_ring(int)",
+      "to": "tk::Ring::Ring(std::size_t)",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:11"
+      ],
+      "stage": "C1",
+      "note": "멤버 초기화의 생성자 호출"
+    },
+    {
+      "from": "tk_ring_new(int)",
+      "to": "tk_ring::tk_ring(int)",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:17"
+      ],
+      "stage": "C1",
+      "note": "new 식의 생성자 호출"
+    },
+    {
+      "from": "tk_ring_push(tk_ring *, int)",
+      "to": "tk::Ring::push(int)",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:19"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk_ring_count(const tk_ring *)",
+      "to": "tk::Ring::size() const",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:21"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk_ring_sum(const tk_ring *)",
+      "to": "tk_bridge_sum(const tk_ring *)",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:23"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk_version()",
+      "to": "tk::version()",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:27"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk_debug_dump(const tk_ring *)",
+      "to": "tk_ring_count(const tk_ring *)",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:29"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk_bridge_sum(const tk_ring *)",
+      "to": "tk::sum(const Ring &)",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:31"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::plugin_abi()",
+      "to": "tk_version()",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:41"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::plugin_abi()",
+      "to": "tk::hidden_offset()",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:41"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk_plugin_entry()",
+      "to": "tk::plugin_abi()",
+      "kind": "call",
+      "at": [
+        "src/api/tk_api.cpp:45"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tkc_unlisted(int)",
+      "to": "clampi(int, int, int) @src/c/tkc.c",
+      "kind": "call",
+      "at": [
+        "src/c/tkc.c:7"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tkc_sum(const int *, int)",
+      "to": "tkc_unlisted(int)",
+      "kind": "call",
+      "at": [
+        "src/c/tkc.c:11"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tkc_max(const int *, int)",
+      "to": "tkc_unlisted(int)",
+      "kind": "call",
+      "at": [
+        "src/c/tkc.c:16",
+        "src/c/tkc.c:18"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "largest(const std::vector<int> &) @src/cli/main.cpp",
+      "to": "tkc_max(const int *, int)",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:13"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "tk::install_handlers()",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:16"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "tk::Ring::Ring(std::size_t)",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:18"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "tk::Ring::push(int)",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:21"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "tk::sum(const Ring &)",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:23"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "tk::mean(const Ring &)",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:23"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "largest(const std::vector<int> &) @src/cli/main.cpp",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:23"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "tk_version()",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:23"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "tk_plugin_entry()",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:24"
+      ],
+      "stage": "C1",
+      "note": "파일 안의 extern \"C\" 선언을 거친 공유 라이브러리 함수"
+    },
+    {
+      "from": "main(int, char **) @src/cli/main.cpp",
+      "to": "tk::stop_requested()",
+      "kind": "call",
+      "at": [
+        "src/cli/main.cpp:25"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::Ring::push(int)",
+      "to": "tk::Ring::full() const",
+      "kind": "call",
+      "at": [
+        "src/core/ring.cpp:10"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::install_handlers()",
+      "to": "tk::events::signal(int)",
+      "kind": "call",
+      "at": [
+        "src/core/signals.cpp:60"
+      ],
+      "stage": "C1",
+      "note": "저장소의 함수 signal(int). C 라이브러리의 signal이 아님"
+    },
+    {
+      "from": "tk::sum(const Ring &)",
+      "to": "tk::Ring::size() const",
+      "kind": "call",
+      "at": [
+        "src/core/stats.cpp:7"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::sum(const Ring &)",
+      "to": "tk::Ring::at(std::size_t) const",
+      "kind": "call",
+      "at": [
+        "src/core/stats.cpp:7"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::mean(const Ring &)",
+      "to": "tk::Ring::size() const",
+      "kind": "call",
+      "at": [
+        "src/core/stats.cpp:11"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::mean(const Ring &)",
+      "to": "tk::sum(const Ring &)",
+      "kind": "call",
+      "at": [
+        "src/core/stats.cpp:11"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::SelfTest::TestBody() const @src/core/stats.cpp",
+      "to": "tk::Ring::Ring(std::size_t)",
+      "kind": "call",
+      "at": [
+        "src/core/stats.cpp:20"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::SelfTest::TestBody() const @src/core/stats.cpp",
+      "to": "tk::Ring::push(int)",
+      "kind": "call",
+      "at": [
+        "src/core/stats.cpp:21"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::self_test()",
+      "to": "tk::SelfTest::TestBody() const @src/core/stats.cpp",
+      "kind": "call",
+      "at": [
+        "src/core/stats.cpp:27"
+      ],
+      "stage": "C1"
+    }
+  ],
+  "commands": [
+    {
+      "path": "tkcli",
+      "root": "main(int, char **) @src/cli/main.cpp",
+      "target": "tkcli",
+      "stage": "C1",
+      "note": "실행 파일 tkcli의 main. tk_selfcheck의 main은 C2에서 시험 전용이라 커맨드가 아님(testCode)"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "SIGNAL",
+      "path": "tk::tk_on_stop (SIGINT, SIGTERM)",
+      "root": "tk::tk_on_stop(int)",
+      "reg": "src/core/signals.cpp:38",
+      "signals": [
+        "SIGINT",
+        "SIGTERM"
+      ],
+      "field": "signal",
+      "stage": "C2",
+      "note": "std::signal(SIGINT, tk_on_stop)과 ::signal(SIGTERM, &tk_on_stop). 처리기 하나에 커맨드 하나, reg는 첫 등록"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "SIGNAL",
+      "path": "tk::on_reload (SIGHUP)",
+      "root": "tk::on_reload(int) @src/core/signals.cpp",
+      "reg": "src/core/signals.cpp:45",
+      "signals": [
+        "SIGHUP"
+      ],
+      "field": "sa_handler",
+      "stage": "C2",
+      "note": "sa.sa_handler = on_reload(43줄) 뒤 sigaction(SIGHUP, &sa, nullptr). glibc는 sa_handler를 매크로로 __sigaction_handler.sa_handler로 바꿈"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "SIGNAL",
+      "path": "tk::on_info (SIGUSR1)",
+      "root": "tk::on_info(int, siginfo_t *, void *) @src/core/signals.cpp",
+      "reg": "src/core/signals.cpp:51",
+      "signals": [
+        "SIGUSR1"
+      ],
+      "field": "sa_sigaction",
+      "stage": "C2",
+      "note": "SA_SIGINFO와 sa_sigaction"
+    }
+  ],
+  "tests": [
+    {
+      "name": "Ring.StartsEmpty",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::size() const"
+      ],
+      "at": "tests/gtest/ring_test.cpp:7",
+      "stage": "C2",
+      "note": "TEST"
+    },
+    {
+      "name": "Ring.SumOfFilled",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::push(int)",
+        "tk::sum(const Ring &)"
+      ],
+      "at": "tests/gtest/ring_test.cpp:12",
+      "stage": "C2",
+      "note": "TEST. Ring::Ring과 Ring::push는 시험 전용 도우미 tk_test::filled_ring을 거쳐 닿음"
+    },
+    {
+      "name": "RingFixture.Mean",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::pop()",
+        "tk::Ring::push(int)",
+        "tk::Ring::size() const",
+        "tk::mean(const Ring &)"
+      ],
+      "at": "tests/gtest/ring_test.cpp:28",
+      "stage": "C2",
+      "note": "TEST_F. 고정 장치 RingFixture의 생성자, SetUp, TearDown이 닿는 함수도 entry"
+    },
+    {
+      "name": "RingFixture.PopOrder",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::pop()",
+        "tk::Ring::push(int)",
+        "tk::Ring::size() const"
+      ],
+      "at": "tests/gtest/ring_test.cpp:30",
+      "stage": "C2",
+      "note": "TEST_F"
+    },
+    {
+      "name": "CApi.CountAfterPush",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tk_ring_count(const tk_ring *)",
+        "tk_ring_free(tk_ring *)",
+        "tk_ring_new(int)",
+        "tk_ring_push(tk_ring *, int)"
+      ],
+      "at": "tests/gtest/ring_test.cpp:32",
+      "stage": "C2",
+      "note": "TEST"
+    },
+    {
+      "name": "Ring.DISABLED_Overflow",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::push(int)"
+      ],
+      "at": "tests/gtest/ring_test.cpp:41",
+      "stage": "C2",
+      "note": "DISABLED_ 접두어. gtest가 등록은 하지만 기본으로는 건너뜀. Rust의 #[ignore]처럼 시험으로 둠"
+    },
+    {
+      "name": "Small/CapacityTest.FillsToCapacity/*",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::push(int)",
+        "tk::Ring::size() const"
+      ],
+      "at": "tests/gtest/param_test.cpp:9",
+      "inst": "tests/gtest/param_test.cpp:16",
+      "stage": "C2",
+      "note": "TEST_P와 INSTANTIATE_TEST_SUITE_P 하나마다 시험 하나. 이름은 그 인스턴스를 고르는 --gtest_filter 꼴. 값 셋(/0, /1, /2)은 실행해야 알 수 있어 *"
+    },
+    {
+      "name": "Large/CapacityTest.FillsToCapacity/*",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::push(int)",
+        "tk::Ring::size() const"
+      ],
+      "at": "tests/gtest/param_test.cpp:9",
+      "inst": "tests/gtest/param_test.cpp:17",
+      "stage": "C2",
+      "note": "같은 TEST_P의 둘째 인스턴스"
+    },
+    {
+      "name": "SumTest/*.SumsThree",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tkc_sum(const int *, int)"
+      ],
+      "at": "tests/gtest/param_test.cpp:32",
+      "stage": "C2",
+      "note": "TYPED_TEST. 타입 둘(int, long)이 본문 하나를 씀"
+    },
+    {
+      "name": "Ints/MaxTest/*.PicksLargest",
+      "target": "tests_gtest",
+      "kind": "gtest",
+      "entry": [
+        "tkc_max(const int *, int)"
+      ],
+      "at": "tests/gtest/param_test.cpp:43",
+      "inst": "tests/gtest/param_test.cpp:49",
+      "stage": "C2",
+      "note": "TYPED_TEST_P, REGISTER_TYPED_TEST_SUITE_P, INSTANTIATE_TYPED_TEST_SUITE_P"
+    },
+    {
+      "name": "ring push and pop",
+      "target": "tests_catch",
+      "kind": "Catch2",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::full() const",
+        "tk::Ring::pop()",
+        "tk::Ring::push(int)"
+      ],
+      "at": "tests/catch/catch_test.cpp:6",
+      "stage": "C2",
+      "note": "TEST_CASE. SECTION 둘의 호출도 이 시험의 entry"
+    },
+    {
+      "name": "handlers start clear",
+      "target": "tests_catch",
+      "kind": "Catch2",
+      "entry": [
+        "tk::install_handlers()",
+        "tk::reload_count()",
+        "tk::stop_requested()"
+      ],
+      "at": "tests/catch/catch_test.cpp:21",
+      "stage": "C2",
+      "note": "TEST_CASE_METHOD. install_handlers는 고정 장치 HandlerFixture의 생성자를 거쳐 닿음"
+    },
+    {
+      "name": "ring wraps around",
+      "target": "tkcore",
+      "kind": "doctest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::at(std::size_t) const",
+        "tk::Ring::pop()",
+        "tk::Ring::push(int)"
+      ],
+      "at": "src/core/ring.cpp:28",
+      "stage": "C2",
+      "note": "라이브러리 소스 안의 doctest TEST_CASE. 타깃은 라이브러리 tkcore(Rust의 모듈 안 #[test]와 같음). tests_doctest가 링크해 실행함"
+    },
+    {
+      "name": "c api round trip",
+      "target": "tests_doctest",
+      "kind": "doctest",
+      "entry": [
+        "tk_ring_count(const tk_ring *)",
+        "tk_ring_free(tk_ring *)",
+        "tk_ring_new(int)",
+        "tk_ring_push(tk_ring *, int)",
+        "tk_ring_sum(const tk_ring *)"
+      ],
+      "at": "tests/doctest/api_test.cpp:6",
+      "stage": "C2",
+      "note": "TEST_CASE. SUBCASE 둘의 호출도 이 시험의 entry"
+    },
+    {
+      "name": "ring and c api agree",
+      "target": "tests_doctest",
+      "kind": "doctest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::push(int)",
+        "tk::Ring::size() const",
+        "tk_ring_count(const tk_ring *)",
+        "tk_ring_free(tk_ring *)",
+        "tk_ring_new(int)",
+        "tk_ring_push(tk_ring *, int)"
+      ],
+      "at": "tests/doctest/api_test.cpp:21",
+      "stage": "C2",
+      "note": "TEST_CASE"
+    },
+    {
+      "name": "selfcheck",
+      "target": "tk_selfcheck",
+      "kind": "ctest",
+      "entry": [
+        "tkc_max(const int *, int)",
+        "tkc_sum(const int *, int)"
+      ],
+      "at": "CMakeLists.txt:62",
+      "stage": "C2",
+      "note": "add_test로 등록한 실행 파일, 설치하지 않음. 시험 전용 타깃이라 main과 그 아래 함수(sum_of_three, max_of_two)를 거쳐 닿는 그래프 함수가 entry"
+    },
+    {
+      "name": "cli_sum",
+      "target": "tkcli",
+      "kind": "ctest",
+      "entry": [
+        "main(int, char **) @src/cli/main.cpp"
+      ],
+      "at": "CMakeLists.txt:63",
+      "stage": "C2",
+      "note": "add_test가 설치되는 프로그램 tkcli를 인자와 함께 돌림. 프로그램은 그래프에 그대로 있고 entry는 그 main"
+    },
+    {
+      "name": "cli_empty",
+      "target": "tkcli",
+      "kind": "ctest",
+      "entry": [
+        "main(int, char **) @src/cli/main.cpp"
+      ],
+      "at": "CMakeLists.txt:64",
+      "stage": "C2",
+      "note": "COMMAND $<TARGET_FILE:tkcli>. ctest가 경로로 풀어 줌"
+    }
+  ],
+  "testCode": [
+    {
+      "key": "Ring_StartsEmpty_Test::TestBody()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 7,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "Ring_SumOfFilled_Test::TestBody()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 12,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "RingFixture::RingFixture()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 17,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2",
+      "note": "고정 장치"
+    },
+    {
+      "key": "RingFixture::SetUp()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 18,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "RingFixture::TearDown()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 22,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "RingFixture_Mean_Test::TestBody()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 28,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "RingFixture_PopOrder_Test::TestBody()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 30,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "CApi_CountAfterPush_Test::TestBody()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 32,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "Ring_DISABLED_Overflow_Test::TestBody()",
+      "file": "tests/gtest/ring_test.cpp",
+      "line": 41,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "CapacityTest_FillsToCapacity_Test::TestBody()",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 9,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "CapacityTest_FillsToCapacity_Test::AddToRegistry()",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 9,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2",
+      "note": "TEST_P가 만든 등록 함수. TestBody와 같은 줄"
+    },
+    {
+      "key": "gtest_SmallCapacityTest_EvalGenerator_() @tests/gtest/param_test.cpp",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 16,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2",
+      "note": "INSTANTIATE_TEST_SUITE_P가 만든 함수"
+    },
+    {
+      "key": "gtest_LargeCapacityTest_EvalGenerator_() @tests/gtest/param_test.cpp",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 17,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "OrphanParamTest_NeverRuns_Test::TestBody()",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 22,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2",
+      "note": "돌지 않는 TEST_P 본문"
+    },
+    {
+      "key": "OrphanParamTest_NeverRuns_Test::AddToRegistry()",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 22,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "SumTest_SumsThree_Test<gtest_TypeParam_>::TestBody()",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 32,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2",
+      "note": "클래스 템플릿의 메서드"
+    },
+    {
+      "key": "gtest_suite_MaxTest_::PicksLargest<gtest_TypeParam_>::TestBody()",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 43,
+      "role": "test",
+      "target": "tests_gtest",
+      "stage": "C2"
+    },
+    {
+      "key": "gtest_suite_OrphanTypedTest_::NeverRuns<gtest_TypeParam_>::TestBody()",
+      "file": "tests/gtest/param_test.cpp",
+      "line": 57,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2",
+      "note": "돌지 않는 TYPED_TEST_P 본문"
+    },
+    {
+      "key": "tk_test::filled_ring(int)",
+      "file": "tests/gtest/helpers.cpp",
+      "line": 5,
+      "role": "helper",
+      "target": "tests_gtest",
+      "stage": "C2",
+      "note": "시험 전용 도우미(시험 타깃에만 컴파일됨)"
+    },
+    {
+      "key": "CATCH2_INTERNAL_TEST_0() @tests/catch/catch_test.cpp",
+      "file": "tests/catch/catch_test.cpp",
+      "line": 6,
+      "role": "test",
+      "target": "tests_catch",
+      "stage": "C2",
+      "note": "이름은 __COUNTER__로 만들어짐"
+    },
+    {
+      "key": "HandlerFixture::HandlerFixture()",
+      "file": "tests/catch/catch_test.cpp",
+      "line": 18,
+      "role": "helper",
+      "target": "tests_catch",
+      "stage": "C2",
+      "note": "TEST_CASE_METHOD의 고정 장치"
+    },
+    {
+      "key": "CATCH2_INTERNAL_TEST_4::test() @tests/catch/catch_test.cpp",
+      "file": "tests/catch/catch_test.cpp",
+      "line": 21,
+      "role": "test",
+      "target": "tests_catch",
+      "stage": "C2",
+      "note": "이름 없는 namespace의 구조체 메서드"
+    },
+    {
+      "key": "DOCTEST_ANON_FUNC_0() @src/core/ring.cpp",
+      "file": "src/core/ring.cpp",
+      "line": 28,
+      "role": "test",
+      "target": "tkcore",
+      "stage": "C2",
+      "note": "라이브러리 소스 안의 시험. C1에서는 tkcore의 함수, C2에서는 시험"
+    },
+    {
+      "key": "DOCTEST_ANON_FUNC_0() @tests/doctest/api_test.cpp",
+      "file": "tests/doctest/api_test.cpp",
+      "line": 6,
+      "role": "test",
+      "target": "tests_doctest",
+      "stage": "C2"
+    },
+    {
+      "key": "DOCTEST_ANON_FUNC_4() @tests/doctest/api_test.cpp",
+      "file": "tests/doctest/api_test.cpp",
+      "line": 21,
+      "role": "test",
+      "target": "tests_doctest",
+      "stage": "C2"
+    },
+    {
+      "key": "sum_of_three() @tools/selfcheck.c",
+      "file": "tools/selfcheck.c",
+      "line": 18,
+      "role": "helper",
+      "target": "tk_selfcheck",
+      "stage": "C2"
+    },
+    {
+      "key": "max_of_two() @tools/selfcheck.c",
+      "file": "tools/selfcheck.c",
+      "line": 23,
+      "role": "helper",
+      "target": "tk_selfcheck",
+      "stage": "C2"
+    },
+    {
+      "key": "main() @tools/selfcheck.c",
+      "file": "tools/selfcheck.c",
+      "line": 28,
+      "role": "main",
+      "target": "tk_selfcheck",
+      "stage": "C2",
+      "note": "C1에서는 실행 파일 커맨드의 루트. C2에서는 시험 전용 타깃이라 함수도 커맨드도 아니고 ctest selfcheck의 시작점"
+    }
+  ],
+  "api": [
+    {
+      "key": "tk_ring_new(int)",
+      "verb": "C",
+      "label": "tk_ring_new",
+      "reg": "include/tk/tk.h:18",
+      "stage": "C2",
+      "why": "공개 헤더(install(FILES)로 설치)의 extern \"C\" 선언, TK_API(visibility default)"
+    },
+    {
+      "key": "tk_ring_push(tk_ring *, int)",
+      "verb": "C",
+      "label": "tk_ring_push",
+      "reg": "include/tk/tk.h:19",
+      "stage": "C2",
+      "why": "공개 헤더(install(FILES)로 설치)의 extern \"C\" 선언, TK_API(visibility default)"
+    },
+    {
+      "key": "tk_ring_count(const tk_ring *)",
+      "verb": "C",
+      "label": "tk_ring_count",
+      "reg": "include/tk/tk.h:20",
+      "stage": "C2",
+      "why": "공개 헤더(install(FILES)로 설치)의 extern \"C\" 선언, TK_API(visibility default)"
+    },
+    {
+      "key": "tk_ring_sum(const tk_ring *)",
+      "verb": "C",
+      "label": "tk_ring_sum",
+      "reg": "include/tk/tk.h:21",
+      "stage": "C2",
+      "why": "공개 헤더(install(FILES)로 설치)의 extern \"C\" 선언, TK_API(visibility default)"
+    },
+    {
+      "key": "tk_ring_free(tk_ring *)",
+      "verb": "C",
+      "label": "tk_ring_free",
+      "reg": "include/tk/tk.h:22",
+      "stage": "C2",
+      "why": "공개 헤더(install(FILES)로 설치)의 extern \"C\" 선언, TK_API(visibility default)"
+    },
+    {
+      "key": "tk_version()",
+      "verb": "C",
+      "label": "tk_version",
+      "reg": "include/tk/tk.h:23",
+      "stage": "C2",
+      "why": "공개 헤더(install(FILES)로 설치)의 extern \"C\" 선언, TK_API(visibility default)"
+    },
+    {
+      "key": "tk_plugin_entry()",
+      "verb": "C",
+      "label": "tk_plugin_entry",
+      "reg": "src/api/tk_api.cpp:45",
+      "stage": "C2",
+      "why": "소스 파일의 extern \"C\" 정의에 붙은 TK_API(visibility default). 공개 헤더에는 없음"
+    },
+    {
+      "key": "tk::plugin_abi()",
+      "verb": "C++",
+      "label": "tk::plugin_abi",
+      "reg": "src/api/tk_api.cpp:41",
+      "stage": "C2",
+      "why": "C++ 함수에 붙은 __attribute__((visibility(\"default\"))). -fvisibility=hidden 라이브러리에서 내보내는 심볼"
+    },
+    {
+      "key": "tkc_sum(const int *, int)",
+      "verb": "C",
+      "label": "tkc_sum",
+      "reg": "include/tkc/tkc.h:9",
+      "stage": "C2",
+      "why": "공개 헤더(install(DIRECTORY)로 설치)의 C 함수 선언. 속성 없음"
+    },
+    {
+      "key": "tkc_max(const int *, int)",
+      "verb": "C",
+      "label": "tkc_max",
+      "reg": "include/tkc/tkc.h:10",
+      "stage": "C2",
+      "why": "같음"
+    }
+  ],
+  "notFunctions": [
+    {
+      "what": "shim/ 아래 함수 모두",
+      "at": "shim/gtest/include/gtest/gtest.h:22",
+      "why": "시험 틀 흉내(남의 코드 자리). 추출에서 뺄 경로(build.exclude)"
+    }
+  ],
+  "notEdges": [
+    {
+      "from": "tk::install_handlers()",
+      "to": "tk::tk_on_stop(int)",
+      "kind": "call",
+      "at": "src/core/signals.cpp:38",
+      "why": "신호 처리기를 등록하는 자리. 부르는 것이 아니라 함수 주소를 넘김. 처리기는 SIGNAL 커맨드의 루트"
+    },
+    {
+      "from": "tk::install_handlers()",
+      "to": "tk::on_reload(int) @src/core/signals.cpp",
+      "kind": "call",
+      "at": "src/core/signals.cpp:43",
+      "why": "신호 처리기를 등록하는 자리. 부르는 것이 아니라 함수 주소를 넘김. 처리기는 SIGNAL 커맨드의 루트"
+    },
+    {
+      "from": "tk::install_handlers()",
+      "to": "tk::on_info(int, siginfo_t *, void *) @src/core/signals.cpp",
+      "kind": "call",
+      "at": "src/core/signals.cpp:49",
+      "why": "신호 처리기를 등록하는 자리. 부르는 것이 아니라 함수 주소를 넘김. 처리기는 SIGNAL 커맨드의 루트"
+    },
+    {
+      "from": "tk::install_handlers()",
+      "to": "tk::on_never(int) @src/core/signals.cpp",
+      "kind": "call",
+      "at": "src/core/signals.cpp:54",
+      "why": "신호 처리기를 등록하는 자리. 부르는 것이 아니라 함수 주소를 넘김. 처리기는 SIGNAL 커맨드의 루트"
+    }
+  ],
+  "notTests": [
+    {
+      "name": "OrphanParamTest.NeverRuns",
+      "contains": "OrphanParamTest",
+      "at": "tests/gtest/param_test.cpp:22",
+      "why": "TEST_P인데 INSTANTIATE_TEST_SUITE_P가 없어 gtest가 돌리지 않음. 본문은 시험 전용 코드(testCode)"
+    },
+    {
+      "contains": "OrphanTypedTest",
+      "at": "tests/gtest/param_test.cpp:57",
+      "why": "TYPED_TEST_P를 REGISTER만 하고 INSTANTIATE하지 않음"
+    },
+    {
+      "contains": "RingFixture.RingFixture",
+      "at": "tests/gtest/ring_test.cpp:15",
+      "why": "testing::Test를 이은 고정 장치 클래스. TEST_F가 쓰는 것이고 시험이 아님"
+    },
+    {
+      "contains": "TestBody",
+      "at": "src/core/stats.cpp:19",
+      "why": "이름만 TestBody인 라이브러리 메서드. testing::Test를 잇지 않고 등록도 없음. 그래프 함수로 남음"
+    },
+    {
+      "name": "pop returns the first value",
+      "at": "tests/catch/catch_test.cpp:9",
+      "why": "SECTION은 시험 안의 갈래. 시험 단위는 TEST_CASE"
+    },
+    {
+      "name": "full after two pushes",
+      "at": "tests/catch/catch_test.cpp:10",
+      "why": "SECTION"
+    },
+    {
+      "name": "push counts",
+      "at": "tests/doctest/api_test.cpp:9",
+      "why": "SUBCASE는 시험 안의 갈래"
+    },
+    {
+      "name": "sum of pushed",
+      "at": "tests/doctest/api_test.cpp:13",
+      "why": "SUBCASE"
+    },
+    {
+      "name": "sum_of_three",
+      "at": "tools/selfcheck.c:18",
+      "why": "이 파일이 정의한 TEST_CASE 매크로. Catch2나 doctest의 등록이 없는 static 함수"
+    },
+    {
+      "name": "max_of_two",
+      "at": "tools/selfcheck.c:23",
+      "why": "같음"
+    },
+    {
+      "name": "gtest_all",
+      "at": "CMakeLists.txt:59",
+      "why": "시험 틀 타깃 tests_gtest를 돌리는 ctest. 시험은 그 안의 사례들이라 따로 만들지 않음"
+    },
+    {
+      "name": "catch_all",
+      "at": "CMakeLists.txt:60",
+      "why": "같음(tests_catch)"
+    },
+    {
+      "name": "doctest_all",
+      "at": "CMakeLists.txt:61",
+      "why": "같음(tests_doctest)"
+    },
+    {
+      "name": "cmake_echo",
+      "at": "CMakeLists.txt:65",
+      "why": "COMMAND가 저장소의 타깃이 아님(cmake -E echo)"
+    },
+    {
+      "name": "selfcheck_slow",
+      "at": "CMakeLists.txt:67",
+      "why": "if(TK_EXTRA_TESTS) 안. 옵션이 꺼져 있어 ctest에 없음"
+    }
+  ],
+  "notApi": [
+    {
+      "what": "tk_reserved(int)",
+      "at": "include/tk/tk.h:24",
+      "why": "공개 헤더에 TK_API로 선언했지만 저장소에 정의가 없음. 함수가 아님"
+    },
+    {
+      "what": "tk_ring_empty(const tk_ring *)",
+      "key": "tk_ring_empty(const tk_ring *) @include/tk/tk.h",
+      "at": "include/tk/tk.h:28",
+      "why": "공개 헤더의 static inline. 내부 연결"
+    },
+    {
+      "what": "tk_build_number",
+      "at": "include/tk/tk.h:26",
+      "why": "변수"
+    },
+    {
+      "what": "tk_visit_fn",
+      "at": "include/tk/tk.h:16",
+      "why": "함수 포인터 typedef"
+    },
+    {
+      "what": "tk_debug_dump(const tk_ring *)",
+      "key": "tk_debug_dump(const tk_ring *)",
+      "at": "include/tk/detail.h:11",
+      "why": "extern \"C\" 선언이 include/ 아래 헤더에 있지만 설치하지 않는 헤더. 설치 규칙이 있는 프로젝트에서는 설치되는 헤더만 공개"
+    },
+    {
+      "what": "tk_bridge_sum(const tk_ring *)",
+      "key": "tk_bridge_sum(const tk_ring *)",
+      "at": "src/api/bridge.h:7",
+      "why": "소스 옆의 내부 헤더에 있는 extern \"C\""
+    },
+    {
+      "what": "tk::hidden_offset()",
+      "key": "tk::hidden_offset()",
+      "at": "src/api/tk_api.cpp:39",
+      "why": "visibility(\"hidden\")"
+    },
+    {
+      "what": "tk::tk_on_stop(int)",
+      "key": "tk::tk_on_stop(int)",
+      "at": "src/core/signals.cpp:13",
+      "why": ".cpp 안의 extern \"C\" 정의. 공개 헤더 선언도 visibility 속성도 없음(신호 처리기로는 SIGNAL 커맨드)"
+    },
+    {
+      "what": "tkc_unlisted(int)",
+      "key": "tkc_unlisted(int)",
+      "at": "src/c/tkc.c:7",
+      "why": "외부 연결 C 함수지만 공개 헤더에 선언이 없음"
+    },
+    {
+      "what": "tk::version(), tk::sum(const Ring &), tk::Ring의 메서드, tk::install_handlers() 등",
+      "key": "tk::version()",
+      "at": "include/tk/ring.hpp:27",
+      "why": "설치 헤더(ring.hpp, signals.hpp)의 C++ 함수. C 연결도 visibility 속성도 없음. Rust의 pub fn이 FFI 커맨드가 아닌 것과 같음"
+    }
+  ],
+  "notSignals": [
+    {
+      "at": "src/core/signals.cpp:40",
+      "why": "signal(SIGPIPE, SIG_IGN). 처리기 함수가 없음"
+    },
+    {
+      "key": "tk::on_never(int) @src/core/signals.cpp",
+      "at": "src/core/signals.cpp:54",
+      "why": "unused.sa_handler에 넣기만 하고 그 변수를 sigaction에 넘기지 않음"
+    },
+    {
+      "at": "src/core/signals.cpp:58",
+      "why": "sigaction(SIGUSR2, nullptr, &old). 지금 처리기를 읽기만 함"
+    },
+    {
+      "key": "tk::events::signal(int)",
+      "at": "src/core/signals.cpp:60",
+      "why": "저장소의 함수 tk::events::signal(int). C 라이브러리의 signal이 아니고 처리기 인자도 없음(보통 call 엣지)"
+    }
+  ]
+}

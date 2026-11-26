@@ -390,6 +390,780 @@
       "line": 1807,
       "stage": "C2",
       "note": "C2-3 notCommands의 루트(-z -m). 호출 표본의 함수가 아님"
+    },
+    {
+      "key": "LZ4F_compressBegin_usingCDict(LZ4F_cctx *, void *, size_t, const LZ4F_CDict *, const LZ4F_preferences_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 1112,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_compressBegin_usingDict(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_preferences_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 1102,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_compressEnd(LZ4F_cctx *, void *, size_t, const LZ4F_compressOptions_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 2656,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_compressFrame_usingCDict(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_CDict *, const LZ4F_preferences_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 580,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_compressUpdate(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_compressOptions_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 2538,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_compressionLevel_max()",
+      "file": "lib/lz4frame.c",
+      "line": 409,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_createCDict(const void *, size_t)",
+      "file": "lib/lz4frame.c",
+      "line": 742,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_createCompressionContext(LZ4F_cctx **, unsigned int)",
+      "file": "lib/lz4frame.c",
+      "line": 785,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_createDecompressionContext(LZ4F_dctx **, unsigned int)",
+      "file": "lib/lz4frame.c",
+      "line": 2771,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_decompress_usingDict(LZ4F_dctx *, void *, size_t *, const void *, size_t *, const void *, size_t, const LZ4F_decompressOptions_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 3588,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_decompress(LZ4F_dctx *, void *, size_t *, const void *, size_t *, const LZ4F_decompressOptions_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 3171,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_freeCDict(LZ4F_CDict *)",
+      "file": "lib/lz4frame.c",
+      "line": 748,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_freeCompressionContext(LZ4F_cctx *)",
+      "file": "lib/lz4frame.c",
+      "line": 796,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_freeDecompressionContext(LZ4F_dctx *)",
+      "file": "lib/lz4frame.c",
+      "line": 2783,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_getErrorName(LZ4F_errorCode_t)",
+      "file": "lib/lz4frame.c",
+      "line": 355,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_getFrameInfo(LZ4F_dctx *, LZ4F_frameInfo_t *, const void *, size_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 2961,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_getVersion()",
+      "file": "lib/lz4frame.c",
+      "line": 407,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_headerSize(const void *, size_t)",
+      "file": "lib/lz4frame.c",
+      "line": 2920,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4F_resetDecompressionContext(LZ4F_dctx *)",
+      "file": "lib/lz4frame.c",
+      "line": 2804,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_attach_HC_dictionary(LZ4_streamHC_t *, const LZ4_streamHC_t *)",
+      "file": "lib/lz4hc.c",
+      "line": 1763,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_attach_dictionary(LZ4_stream_t *, const LZ4_stream_t *)",
+      "file": "lib/lz4.c",
+      "line": 1790,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressBound(int)",
+      "file": "lib/lz4.c",
+      "line": 779,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC2_continue(void *, const char *, char *, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2291,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC2_limitedOutput_continue(void *, const char *, char *, int, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2297,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC2_limitedOutput_withStateHC(void *, const char *, char *, int, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2255,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC2_limitedOutput(const char *, char *, int, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2251,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC2_withStateHC(void *, const char *, char *, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2254,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC2(const char *, char *, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2250,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC_continue(LZ4_streamHC_t *, const char *, char *, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2256,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC_limitedOutput_continue(LZ4_streamHC_t *, const char *, char *, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2257,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC_limitedOutput_withStateHC(void *, const char *, char *, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2253,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC_withStateHC(void *, const char *, char *, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2252,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compressHC(const char *, char *, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2248,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_HC_continue_destSize(LZ4_streamHC_t *, const char *, char *, int *, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1845,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_HC_continue(LZ4_streamHC_t *, const char *, char *, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1836,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_HC_destSize(void *, const char *, char *, int *, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1639,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_HC_extStateHC(void *, const char *, char *, int, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1612,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_continue(LZ4_stream_t *, const char *, char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2910,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_default(const char *, char *, int, int)",
+      "file": "lib/lz4.c",
+      "line": 1602,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_destSize(const char *, char *, int *, int)",
+      "file": "lib/lz4.c",
+      "line": 1636,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_fast_continue(LZ4_stream_t *, const char *, char *, int, int, int)",
+      "file": "lib/lz4.c",
+      "line": 1854,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_fast_extState(void *, const char *, char *, int, int, int)",
+      "file": "lib/lz4.c",
+      "line": 1552,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_fast(const char *, char *, int, int, int)",
+      "file": "lib/lz4.c",
+      "line": 1583,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_limitedOutput_continue(LZ4_stream_t *, const char *, char *, int, int)",
+      "file": "lib/lz4.c",
+      "line": 2906,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_limitedOutput_withState(void *, const char *, char *, int, int)",
+      "file": "lib/lz4.c",
+      "line": 2898,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_limitedOutput(const char *, char *, int, int)",
+      "file": "lib/lz4.c",
+      "line": 2890,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress_withState(void *, const char *, char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2902,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_compress(const char *, char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2894,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_createHC(const char *)",
+      "file": "lib/lz4hc.c",
+      "line": 2274,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_createStreamDecode()",
+      "file": "lib/lz4.c",
+      "line": 2687,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_createStreamHC()",
+      "file": "lib/lz4hc.c",
+      "line": 1655,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_createStream()",
+      "file": "lib/lz4.c",
+      "line": 1661,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_create(char *)",
+      "file": "lib/lz4.c",
+      "line": 2942,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decoderRingBufferSize(int)",
+      "file": "lib/lz4.c",
+      "line": 2734,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_fast_continue(LZ4_streamDecode_t *, const char *, char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2794,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_fast_usingDict(const char *, char *, int, const char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2874,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_fast_withPrefix64k(const char *, char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2614,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_safe_continue(LZ4_streamDecode_t *, const char *, char *, int, int)",
+      "file": "lib/lz4.c",
+      "line": 2754,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_safe_partial_usingDict(const char *, char *, int, int, int, const char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2858,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_safe_partial(const char *, char *, int, int, int)",
+      "file": "lib/lz4.c",
+      "line": 2577,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_safe_usingDict(const char *, char *, int, int, const char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2842,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_safe_withPrefix64k(const char *, char *, int, int)",
+      "file": "lib/lz4.c",
+      "line": 2597,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_decompress_safe(const char *, char *, int, int)",
+      "file": "lib/lz4.c",
+      "line": 2569,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_freeHC(void *)",
+      "file": "lib/lz4hc.c",
+      "line": 2282,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_freeStreamDecode(LZ4_streamDecode_t *)",
+      "file": "lib/lz4.c",
+      "line": 2693,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_freeStreamHC(LZ4_streamHC_t *)",
+      "file": "lib/lz4hc.c",
+      "line": 1665,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_freeStream(LZ4_stream_t *)",
+      "file": "lib/lz4.c",
+      "line": 1705,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_initStream(void *, size_t)",
+      "file": "lib/lz4.c",
+      "line": 1682,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_loadDictSlow(LZ4_stream_t *, const char *, int)",
+      "file": "lib/lz4.c",
+      "line": 1785,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_loadDict(LZ4_stream_t *, const char *, int)",
+      "file": "lib/lz4.c",
+      "line": 1780,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_resetStreamStateHC(void *, char *)",
+      "file": "lib/lz4hc.c",
+      "line": 2265,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_resetStreamState(void *, char *)",
+      "file": "lib/lz4.c",
+      "line": 2934,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_resetStream_fast(LZ4_stream_t *)",
+      "file": "lib/lz4.c",
+      "line": 1700,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_resetStream(LZ4_stream_t *)",
+      "file": "lib/lz4.c",
+      "line": 1694,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_saveDictHC(LZ4_streamHC_t *, char *, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1856,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_saveDict(LZ4_stream_t *, char *, int)",
+      "file": "lib/lz4.c",
+      "line": 1965,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_setStreamDecode(LZ4_streamDecode_t *, const char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2707,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_sizeofStateHC()",
+      "file": "lib/lz4hc.c",
+      "line": 1586,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_sizeofState()",
+      "file": "lib/lz4.c",
+      "line": 780,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_sizeofStreamStateHC()",
+      "file": "lib/lz4hc.c",
+      "line": 2261,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_sizeofStreamState()",
+      "file": "lib/lz4.c",
+      "line": 2932,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_slideInputBuffer(void *)",
+      "file": "lib/lz4.c",
+      "line": 2949,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_uncompress_unknownOutputSize(const char *, char *, int, int)",
+      "file": "lib/lz4.c",
+      "line": 2925,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_versionNumber()",
+      "file": "lib/lz4.c",
+      "line": 777,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4_versionString()",
+      "file": "lib/lz4.c",
+      "line": 778,
+      "target": "lz4",
+      "lang": "c",
+      "stage": "C2",
+      "note": "C2-2 API 대조용"
+    },
+    {
+      "key": "LZ4IO_mmapFaultHandler(int) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 1490,
+      "target": "lz4",
+      "internal": true,
+      "stage": "C2",
+      "note": "C2-2 신호 처리기"
     }
   ],
   "commands": [
@@ -399,6 +1173,19 @@
       "stage": "C1",
       "note": "programs/lz4의 main. make가 만드는 실행 파일은 이것 하나",
       "root": "main(int, const char **)"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "SIGNAL",
+      "path": "LZ4IO_mmapFaultHandler (SIGBUS)",
+      "root": "LZ4IO_mmapFaultHandler(int) @programs/lz4io.c",
+      "reg": "programs/lz4io.c:1525",
+      "signals": [
+        "SIGBUS"
+      ],
+      "field": "sa_handler",
+      "stage": "C2",
+      "note": "LZ4IO_mapInput이 busAction.sa_handler = LZ4IO_mmapFaultHandler(1523줄) 뒤 sigaction(SIGBUS, &busAction, ...). 1529, 1547줄의 sigaction은 저장해 둔 처리기를 되돌림(notSignals)"
     }
   ],
   "notCommands": [
@@ -446,7 +1233,7 @@
     },
     {
       "what": "lib/의 외부 연결 함수 147개(liblz4 공개 API)",
-      "why": "C2-2의 공개 헤더 API 몫"
+      "why": "C2-2가 api에 답함. 147개 중 내보내는 것(visibility default)은 100개, 나머지 47개는 notApi"
     }
   ],
   "sample": {
@@ -700,6 +1487,819 @@
       "kind": "call",
       "at": "lib/xxhash.c:574",
       "stage": "C1"
+    }
+  ],
+  "api": [
+    {
+      "key": "LZ4_compress(const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_compress",
+      "reg": "lib/lz4.c:811",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_limitedOutput(const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_limitedOutput",
+      "reg": "lib/lz4.c:812",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_withState(void *, const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_compress_withState",
+      "reg": "lib/lz4.c:813",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_limitedOutput_withState(void *, const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_limitedOutput_withState",
+      "reg": "lib/lz4.c:814",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_continue(LZ4_stream_t *, const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_compress_continue",
+      "reg": "lib/lz4.c:815",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_limitedOutput_continue(LZ4_stream_t *, const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_limitedOutput_continue",
+      "reg": "lib/lz4.c:816",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_uncompress(const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_uncompress",
+      "reg": "lib/lz4.c:817",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_uncompress_unknownOutputSize(const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_uncompress_unknownOutputSize",
+      "reg": "lib/lz4.c:818",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_create(char *)",
+      "verb": "C",
+      "label": "LZ4_create",
+      "reg": "lib/lz4.c:819",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_sizeofStreamState()",
+      "verb": "C",
+      "label": "LZ4_sizeofStreamState",
+      "reg": "lib/lz4.c:820",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_resetStreamState(void *, char *)",
+      "verb": "C",
+      "label": "LZ4_resetStreamState",
+      "reg": "lib/lz4.c:821",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_slideInputBuffer(void *)",
+      "verb": "C",
+      "label": "LZ4_slideInputBuffer",
+      "reg": "lib/lz4.c:822",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decompress_safe_withPrefix64k(const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_safe_withPrefix64k",
+      "reg": "lib/lz4.c:823",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decompress_fast_withPrefix64k(const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_fast_withPrefix64k",
+      "reg": "lib/lz4.c:824",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_versionNumber()",
+      "verb": "C",
+      "label": "LZ4_versionNumber",
+      "reg": "lib/lz4.h:146",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_versionString()",
+      "verb": "C",
+      "label": "LZ4_versionString",
+      "reg": "lib/lz4.h:147",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_default(const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_default",
+      "reg": "lib/lz4.h:195",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decompress_safe(const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_safe",
+      "reg": "lib/lz4.h:215",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressBound(int)",
+      "verb": "C",
+      "label": "LZ4_compressBound",
+      "reg": "lib/lz4.h:233",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_fast(const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_fast",
+      "reg": "lib/lz4.h:243",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_sizeofState()",
+      "verb": "C",
+      "label": "LZ4_sizeofState",
+      "reg": "lib/lz4.h:252",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_fast_extState(void *, const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_fast_extState",
+      "reg": "lib/lz4.h:253",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_destSize(const char *, char *, int *, int)",
+      "verb": "C",
+      "label": "LZ4_compress_destSize",
+      "reg": "lib/lz4.h:281",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decompress_safe_partial(const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_safe_partial",
+      "reg": "lib/lz4.h:317",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_createStream()",
+      "verb": "C",
+      "label": "LZ4_createStream",
+      "reg": "lib/lz4.h:340",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_freeStream(LZ4_stream_t *)",
+      "verb": "C",
+      "label": "LZ4_freeStream",
+      "reg": "lib/lz4.h:341",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_resetStream_fast(LZ4_stream_t *)",
+      "verb": "C",
+      "label": "LZ4_resetStream_fast",
+      "reg": "lib/lz4.h:367",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_loadDict(LZ4_stream_t *, const char *, int)",
+      "verb": "C",
+      "label": "LZ4_loadDict",
+      "reg": "lib/lz4.h:380",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_loadDictSlow(LZ4_stream_t *, const char *, int)",
+      "verb": "C",
+      "label": "LZ4_loadDictSlow",
+      "reg": "lib/lz4.h:389",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_attach_dictionary(LZ4_stream_t *, const LZ4_stream_t *)",
+      "verb": "C",
+      "label": "LZ4_attach_dictionary",
+      "reg": "lib/lz4.h:424",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4_compress_fast_continue(LZ4_stream_t *, const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_fast_continue",
+      "reg": "lib/lz4.h:450",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_saveDict(LZ4_stream_t *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_saveDict",
+      "reg": "lib/lz4.h:459",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_createStreamDecode()",
+      "verb": "C",
+      "label": "LZ4_createStreamDecode",
+      "reg": "lib/lz4.h:474",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_freeStreamDecode(LZ4_streamDecode_t *)",
+      "verb": "C",
+      "label": "LZ4_freeStreamDecode",
+      "reg": "lib/lz4.h:475",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_setStreamDecode(LZ4_streamDecode_t *, const char *, int)",
+      "verb": "C",
+      "label": "LZ4_setStreamDecode",
+      "reg": "lib/lz4.h:486",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decoderRingBufferSize(int)",
+      "verb": "C",
+      "label": "LZ4_decoderRingBufferSize",
+      "reg": "lib/lz4.h:499",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decompress_safe_continue(LZ4_streamDecode_t *, const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_safe_continue",
+      "reg": "lib/lz4.h:541",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4_decompress_safe_usingDict(const char *, char *, int, int, const char *, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_safe_usingDict",
+      "reg": "lib/lz4.h:555",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4_decompress_safe_partial_usingDict(const char *, char *, int, int, int, const char *, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_safe_partial_usingDict",
+      "reg": "lib/lz4.h:566",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4_initStream(void *, size_t)",
+      "verb": "C",
+      "label": "LZ4_initStream",
+      "reg": "lib/lz4.h:766",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decompress_fast(const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_fast",
+      "reg": "lib/lz4.h:852",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decompress_fast_continue(LZ4_streamDecode_t *, const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_fast_continue",
+      "reg": "lib/lz4.h:855",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_decompress_fast_usingDict(const char *, char *, int, const char *, int)",
+      "verb": "C",
+      "label": "LZ4_decompress_fast_usingDict",
+      "reg": "lib/lz4.h:857",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_resetStream(LZ4_stream_t *)",
+      "verb": "C",
+      "label": "LZ4_resetStream",
+      "reg": "lib/lz4.h:863",
+      "stage": "C2",
+      "macro": "LZ4_DEPRECATED"
+    },
+    {
+      "key": "LZ4F_isError(LZ4F_errorCode_t)",
+      "verb": "C",
+      "label": "LZ4F_isError",
+      "reg": "lib/lz4frame.h:119",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_getErrorName(LZ4F_errorCode_t)",
+      "verb": "C",
+      "label": "LZ4F_getErrorName",
+      "reg": "lib/lz4frame.h:120",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressFrame(void *, size_t, const void *, size_t, const LZ4F_preferences_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressFrame",
+      "reg": "lib/lz4frame.h:284",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressFrameBound(size_t, const LZ4F_preferences_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressFrameBound",
+      "reg": "lib/lz4frame.h:294",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressionLevel_max()",
+      "verb": "C",
+      "label": "LZ4F_compressionLevel_max",
+      "reg": "lib/lz4frame.h:300",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_getVersion()",
+      "verb": "C",
+      "label": "LZ4F_getVersion",
+      "reg": "lib/lz4frame.h:337",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_createCompressionContext(LZ4F_cctx **, unsigned int)",
+      "verb": "C",
+      "label": "LZ4F_createCompressionContext",
+      "reg": "lib/lz4frame.h:354",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_freeCompressionContext(LZ4F_cctx *)",
+      "verb": "C",
+      "label": "LZ4F_freeCompressionContext",
+      "reg": "lib/lz4frame.h:355",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressBegin(LZ4F_cctx *, void *, size_t, const LZ4F_preferences_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressBegin",
+      "reg": "lib/lz4frame.h:386",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressBound(size_t, const LZ4F_preferences_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressBound",
+      "reg": "lib/lz4frame.h:412",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressUpdate(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_compressOptions_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressUpdate",
+      "reg": "lib/lz4frame.h:429",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_flush(LZ4F_cctx *, void *, size_t, const LZ4F_compressOptions_t *)",
+      "verb": "C",
+      "label": "LZ4F_flush",
+      "reg": "lib/lz4frame.h:448",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressEnd(LZ4F_cctx *, void *, size_t, const LZ4F_compressOptions_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressEnd",
+      "reg": "lib/lz4frame.h:466",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_createDecompressionContext(LZ4F_dctx **, unsigned int)",
+      "verb": "C",
+      "label": "LZ4F_createDecompressionContext",
+      "reg": "lib/lz4frame.h:500",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_freeDecompressionContext(LZ4F_dctx *)",
+      "verb": "C",
+      "label": "LZ4F_freeDecompressionContext",
+      "reg": "lib/lz4frame.h:501",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_headerSize(const void *, size_t)",
+      "verb": "C",
+      "label": "LZ4F_headerSize",
+      "reg": "lib/lz4frame.h:521",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_getFrameInfo(LZ4F_dctx *, LZ4F_frameInfo_t *, const void *, size_t *)",
+      "verb": "C",
+      "label": "LZ4F_getFrameInfo",
+      "reg": "lib/lz4frame.h:567",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4F_decompress(LZ4F_dctx *, void *, size_t *, const void *, size_t *, const LZ4F_decompressOptions_t *)",
+      "verb": "C",
+      "label": "LZ4F_decompress",
+      "reg": "lib/lz4frame.h:625",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4F_resetDecompressionContext(LZ4F_dctx *)",
+      "verb": "C",
+      "label": "LZ4F_resetDecompressionContext",
+      "reg": "lib/lz4frame.h:636",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressBegin_usingDict(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_preferences_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressBegin_usingDict",
+      "reg": "lib/lz4frame.h:672",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4F_decompress_usingDict(LZ4F_dctx *, void *, size_t *, const void *, size_t *, const void *, size_t, const LZ4F_decompressOptions_t *)",
+      "verb": "C",
+      "label": "LZ4F_decompress_usingDict",
+      "reg": "lib/lz4frame.h:682",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4F_createCDict(const void *, size_t)",
+      "verb": "C",
+      "label": "LZ4F_createCDict",
+      "reg": "lib/lz4frame.h:708",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_freeCDict(LZ4F_CDict *)",
+      "verb": "C",
+      "label": "LZ4F_freeCDict",
+      "reg": "lib/lz4frame.h:709",
+      "stage": "C2",
+      "macro": "LZ4FLIB_API"
+    },
+    {
+      "key": "LZ4F_compressFrame_usingCDict(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_CDict *, const LZ4F_preferences_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressFrame_usingCDict",
+      "reg": "lib/lz4frame.h:725",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4F_compressBegin_usingCDict(LZ4F_cctx *, void *, size_t, const LZ4F_CDict *, const LZ4F_preferences_t *)",
+      "verb": "C",
+      "label": "LZ4F_compressBegin_usingCDict",
+      "reg": "lib/lz4frame.h:740",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4_compressHC(const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC",
+      "reg": "lib/lz4hc.c:2225",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC_limitedOutput(const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC_limitedOutput",
+      "reg": "lib/lz4hc.c:2226",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC2(const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC2",
+      "reg": "lib/lz4hc.c:2227",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC2_limitedOutput(const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC2_limitedOutput",
+      "reg": "lib/lz4hc.c:2228",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC_withStateHC(void *, const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC_withStateHC",
+      "reg": "lib/lz4hc.c:2229",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC_limitedOutput_withStateHC(void *, const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC_limitedOutput_withStateHC",
+      "reg": "lib/lz4hc.c:2230",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC2_withStateHC(void *, const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC2_withStateHC",
+      "reg": "lib/lz4hc.c:2231",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC2_limitedOutput_withStateHC(void *, const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC2_limitedOutput_withStateHC",
+      "reg": "lib/lz4hc.c:2232",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC_continue(LZ4_streamHC_t *, const char *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC_continue",
+      "reg": "lib/lz4hc.c:2233",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC_limitedOutput_continue(LZ4_streamHC_t *, const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC_limitedOutput_continue",
+      "reg": "lib/lz4hc.c:2234",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_createHC(const char *)",
+      "verb": "C",
+      "label": "LZ4_createHC",
+      "reg": "lib/lz4hc.c:2235",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_freeHC(void *)",
+      "verb": "C",
+      "label": "LZ4_freeHC",
+      "reg": "lib/lz4hc.c:2236",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_slideInputBufferHC(void *)",
+      "verb": "C",
+      "label": "LZ4_slideInputBufferHC",
+      "reg": "lib/lz4hc.c:2237",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC2_continue(void *, const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC2_continue",
+      "reg": "lib/lz4hc.c:2238",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compressHC2_limitedOutput_continue(void *, const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_compressHC2_limitedOutput_continue",
+      "reg": "lib/lz4hc.c:2239",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_sizeofStreamStateHC()",
+      "verb": "C",
+      "label": "LZ4_sizeofStreamStateHC",
+      "reg": "lib/lz4hc.c:2240",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_resetStreamStateHC(void *, char *)",
+      "verb": "C",
+      "label": "LZ4_resetStreamStateHC",
+      "reg": "lib/lz4hc.c:2241",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_createStreamHC()",
+      "verb": "C",
+      "label": "LZ4_createStreamHC",
+      "reg": "lib/lz4hc.h:112",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_freeStreamHC(LZ4_streamHC_t *)",
+      "verb": "C",
+      "label": "LZ4_freeStreamHC",
+      "reg": "lib/lz4hc.h:113",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_resetStreamHC_fast(LZ4_streamHC_t *, int)",
+      "verb": "C",
+      "label": "LZ4_resetStreamHC_fast",
+      "reg": "lib/lz4hc.h:160",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_loadDictHC(LZ4_streamHC_t *, const char *, int)",
+      "verb": "C",
+      "label": "LZ4_loadDictHC",
+      "reg": "lib/lz4hc.h:161",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_HC_continue(LZ4_streamHC_t *, const char *, char *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_HC_continue",
+      "reg": "lib/lz4hc.h:163",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_HC_continue_destSize(LZ4_streamHC_t *, const char *, char *, int *, int)",
+      "verb": "C",
+      "label": "LZ4_compress_HC_continue_destSize",
+      "reg": "lib/lz4hc.h:177",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_saveDictHC(LZ4_streamHC_t *, char *, int)",
+      "verb": "C",
+      "label": "LZ4_saveDictHC",
+      "reg": "lib/lz4hc.h:188",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_attach_HC_dictionary(LZ4_streamHC_t *, const LZ4_streamHC_t *)",
+      "verb": "C",
+      "label": "LZ4_attach_HC_dictionary",
+      "reg": "lib/lz4hc.h:216",
+      "stage": "C2"
+    },
+    {
+      "key": "LZ4_initStreamHC(void *, size_t)",
+      "verb": "C",
+      "label": "LZ4_initStreamHC",
+      "reg": "lib/lz4hc.h:285",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_resetStreamHC(LZ4_streamHC_t *, int)",
+      "verb": "C",
+      "label": "LZ4_resetStreamHC",
+      "reg": "lib/lz4hc.h:304",
+      "stage": "C2",
+      "macro": "LZ4_DEPRECATED"
+    },
+    {
+      "key": "LZ4_compress_HC(const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_HC",
+      "reg": "lib/lz4hc.h:69",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_sizeofStateHC()",
+      "verb": "C",
+      "label": "LZ4_sizeofStateHC",
+      "reg": "lib/lz4hc.h:82",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_HC_extStateHC(void *, const char *, char *, int, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_HC_extStateHC",
+      "reg": "lib/lz4hc.h:83",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    },
+    {
+      "key": "LZ4_compress_HC_destSize(void *, const char *, char *, int *, int, int)",
+      "verb": "C",
+      "label": "LZ4_compress_HC_destSize",
+      "reg": "lib/lz4hc.h:94",
+      "stage": "C2",
+      "macro": "LZ4LIB_API"
+    }
+  ],
+  "apiFound": {
+    "how": "c22scan으로 visibility 속성(VisibilityAttr 커서)이 붙은 선언이 있는 함수를 모음: 100개. lib/Makefile이 공유 라이브러리를 -fvisibility=hidden으로 만들고 LZ4LIB_API와 LZ4FLIB_API가 __attribute__((visibility(\"default\")))로 펼쳐짐",
+    "check": "nm -D --defined-only lib/liblz4.so.1.11.1의 T 심볼 100개와 이름이 모두 같음",
+    "reg": "속성이 붙은 헤더 선언(lib/lz4.h, lz4hc.h, lz4frame.h). 헤더에 속성 붙은 선언이 없는 30개는 .c 안의 속성 붙은 선언이나 정의(LZ4_DEPRECATED 함수 등)",
+    "public": "Makefile 저장소라 CMake 설치 정보가 없고 include/ 폴더도 없음. 그래서 visibility 속성 규칙만으로 찾음"
+  },
+  "notApi": [
+    {
+      "what": "lib/의 외부 연결 함수 중 visibility 속성이 없는 47개(LZ4_compress_forceExtDict 등 .c 사이 내부 함수, LZ4LIB_STATIC_API의 정적 링크 전용 함수, lib/lz4file.c, lib/xxhash.c의 LZ4_XXH*)",
+      "why": "속성이 없어 liblz4.so에서 내보내지 않음(nm -D에 없음). 공개 헤더 규칙을 쓸 설치 정보도 없음"
+    }
+  ],
+  "notSignals": [
+    {
+      "at": "programs/lz4io.c:1529",
+      "why": "sigaction(SIGBUS, &in->prevBusAction, NULL). 앞서 받아 둔 처리기를 되돌림. 처리기 함수를 넣는 대입이 없음"
+    },
+    {
+      "at": "programs/lz4io.c:1547",
+      "why": "같음(LZ4IO_unmapInput)"
     }
   ]
 }

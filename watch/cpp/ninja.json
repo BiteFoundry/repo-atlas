@@ -450,6 +450,22 @@
       "internal": true,
       "note": "C2-3 notCommands의 루트(-d, -w 옵션 값을 견주는 함수). 호출 표본의 함수가 아니라 C2 커맨드를 key로 맞추려고 적음. C1 함수 수에 들지 않게 stage C2",
       "stage": "C2"
+    },
+    {
+      "key": "SubprocessSet::SetInterruptedFlag(int)",
+      "file": "src/subprocess-posix.cc",
+      "line": 229,
+      "target": "ninja",
+      "stage": "C2",
+      "note": "C2-2 신호 처리기(static 멤버 함수)"
+    },
+    {
+      "key": "SubprocessSet::SigChldHandler(int, siginfo_t *, void *)",
+      "file": "src/subprocess-posix.cc",
+      "line": 233,
+      "target": "ninja",
+      "stage": "C2",
+      "note": "C2-2 신호 처리기"
     }
   ],
   "commands": [
@@ -646,6 +662,34 @@
       "reg": "src/ninja.cc:683",
       "stage": "C2",
       "note": "분기 끝의 if (rule.empty())가 ToolTargetsSourceList와 ToolTargetsList(State *, const string &) 중에서 고름. Rust 규칙처럼 if 갈래 안에서만 부르는 블록이라 inline"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "SIGNAL",
+      "path": "SubprocessSet::SetInterruptedFlag (SIGHUP, SIGINT, SIGTERM)",
+      "root": "SubprocessSet::SetInterruptedFlag(int)",
+      "reg": "src/subprocess-posix.cc:274",
+      "signals": [
+        "SIGHUP",
+        "SIGINT",
+        "SIGTERM"
+      ],
+      "field": "sa_handler",
+      "stage": "C2",
+      "note": "SubprocessSet 생성자: act.sa_handler = SetInterruptedFlag(266줄) 뒤 sigaction(SIGHUP, &act, nullptr)(274, SIGHUP을 무시하지 않을 때), SIGINT(278), SIGTERM(280)"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "SIGNAL",
+      "path": "SubprocessSet::SigChldHandler (SIGCHLD)",
+      "root": "SubprocessSet::SigChldHandler(int, siginfo_t *, void *)",
+      "reg": "src/subprocess-posix.cc:286",
+      "signals": [
+        "SIGCHLD"
+      ],
+      "field": "sa_sigaction",
+      "stage": "C2",
+      "note": "같은 변수 act를 memset으로 비우고 act.sa_sigaction = SigChldHandler(285줄) 뒤 sigaction(SIGCHLD, ...). sigaction 호출마다 그 앞의 마지막 대입을 봐야 함"
     }
   ],
   "notCommands": [
@@ -963,6 +1007,16 @@
       "kind": "call",
       "at": "src/graph.cc:728",
       "stage": "C1"
+    }
+  ],
+  "notSignals": [
+    {
+      "at": "src/subprocess-posix.cc:269",
+      "why": "sigaction(SIGHUP, nullptr, &old_hup_act_). 지금 처리기를 읽기만 함"
+    },
+    {
+      "at": "src/subprocess-posix.cc:309",
+      "why": "소멸자가 저장해 둔 처리기를 되돌림(309, 311, 313, 315줄). 처리기 함수 대입이 없음"
     }
   ]
 }

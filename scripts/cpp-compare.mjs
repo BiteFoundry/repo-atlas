@@ -191,27 +191,109 @@ const res = { expected: pos[0], data: pos[1], stages, complete: !!exp.complete }
   for (const c of cmds) if (!roots.has(rootKey(c))) r.extra.push(c.id + ' -> ' + (rootKey(c) ?? c.root + ' (정답에 없는 함수)'));
   res.commands = r;
 }
-// tests and extern "C" API (C2)
-if ((exp.tests || []).some(inStage)) {
-  const r = { expected: 0, found: 0, missing: [] };
-  for (const t of (exp.tests || []).filter(inStage)) {
-    r.expected++;
-    const ok = (data.tests || []).some((d) => (d.entry || []).map((id) => idToKey.get(id)).some((k) => t.entry.includes(k)));
-    if (ok) r.found++;
-    else r.missing.push(t.name + ' -> ' + t.entry.join(', '));
+// tests, public API (FFI) and signal handlers (C2-2, docs/result-cpp2/C2-2-design.md). Every check
+// that fails goes into the `missing` list of tests, api or commands with the reason in front.
+function compareTestsApi() {
+  const out = {};
+  const c2 = stages.includes('C2');
+  const keyOf = (id) => idToKey.get(id) ?? id + ' (정답 key 없음)';
+  const sameAt = (dataAt, expAt) => {
+    const [df, dl] = [norm(String(dataAt).replace(/:\d+$/, '')), String(dataAt).split(':').pop()];
+    return sameFile(df, expAt.replace(/:\d+$/, '')) && dl === expAt.split(':').pop();
+  };
+  const tests = (exp.tests || []).filter(inStage);
+  if (tests.length) {
+    const r = { expected: 0, found: 0, missing: [], extra: [], testCode: 0 };
+    const dts = data.tests || [];
+    const used = new Set();
+    for (const t of tests) {
+      r.expected++;
+      const tgt = (d) => crateName.get(d.crate) ?? d.crate;
+      const byName = dts.filter((d) => d.name === t.name);
+      const d = byName.find((x) => !t.target || tgt(x) === t.target) ?? byName[0];
+      if (!d) {
+        r.missing.push('없음: ' + t.name + (t.entry ? ' -> ' + t.entry.join(', ') : ''));
+        continue;
+      }
+      used.add(d);
+      const why = [];
+      if (t.target && tgt(d) !== t.target) why.push('타깃 ' + tgt(d) + ', 정답 ' + t.target);
+      if (t.kind && d.kind !== t.kind) why.push('kind ' + d.kind + ', 정답 ' + t.kind);
+      if (t.entry) {
+        const got = new Set((d.entry || []).map(keyOf));
+        const lack = t.entry.filter((k) => !got.has(k));
+        const more = [...got].filter((k) => !t.entry.includes(k));
+        if (lack.length || more.length) why.push('entry 놓침 [' + lack.join('; ') + '], 더 [' + more.join('; ') + ']');
+      }
+      if (why.length) r.missing.push('다름: ' + t.name + ': ' + why.join(' / '));
+      else r.found++;
+    }
+    if (exp.complete) for (const d of dts) if (!used.has(d)) r.extra.push(d.name);
+    if (c2) {
+      for (const n of exp.notTests || []) {
+        for (const d of dts) {
+          if (d.name === n.name || (n.contains && d.name.includes(n.contains))) r.missing.push('있으면 안 됨: ' + d.name + ' (' + n.why + ')');
+        }
+      }
+      for (const t of exp.testCode || []) {
+        r.testCode++;
+        const fn = data.base.functions.find((f) => sameFile(norm(f.file), t.file) && f.line === t.line);
+        if (fn) r.missing.push('그래프에 남음: ' + t.key + ' ' + t.file + ':' + t.line + ' (시험 ' + t.role + ' 코드는 함수가 아님)');
+      }
+    }
+    out.tests = r;
   }
-  res.tests = r;
-}
-if ((exp.api || []).some(inStage)) {
-  const r = { expected: 0, found: 0, missing: [] };
-  const roots = new Set((data.base.commands || []).map((c) => idToKey.get(c.root)));
-  for (const a of (exp.api || []).filter(inStage)) {
-    r.expected++;
-    if (roots.has(a.key)) r.found++;
-    else r.missing.push(a.key);
+  const apis = (exp.api || []).filter(inStage);
+  const ffi = (data.base.commands || []).filter((c) => c.group === 'FFI');
+  if (apis.length) {
+    const r = { expected: 0, found: 0, missing: [], extra: [] };
+    for (const a of apis) {
+      r.expected++;
+      const c = ffi.find((x) => idToKey.get(x.root) === a.key);
+      if (!c) {
+        r.missing.push('없음: ' + a.key);
+        continue;
+      }
+      const why = [];
+      if (a.verb && c.verb !== a.verb) why.push('verb ' + c.verb + ', 정답 ' + a.verb);
+      if (a.label && c.label !== a.label) why.push('label ' + c.label + ', 정답 ' + a.label);
+      if (a.reg && !(c.reg && sameAt(c.reg, a.reg))) why.push('reg ' + c.reg + ', 정답 ' + a.reg);
+      if (why.length) r.missing.push('다름: ' + a.key + ': ' + why.join(' / '));
+      else r.found++;
+    }
+    const keys = new Set(apis.map((a) => a.key));
+    if (exp.complete) for (const c of ffi) if (!keys.has(idToKey.get(c.root))) r.extra.push(c.id + ' -> ' + keyOf(c.root));
+    if (c2) for (const n of exp.notApi || []) for (const c of ffi) if (n.key && idToKey.get(c.root) === n.key) r.missing.push('있으면 안 됨: ' + c.id + ' (' + n.why + ')');
+    // FFI commands are answered here, not in commands
+    if (res.commands) res.commands.extra = res.commands.extra.filter((x) => !ffi.some((c) => x.startsWith(c.id + ' -> ') && keys.has(idToKey.get(c.root))));
+    out.api = r;
   }
-  res.api = r;
+  const sigs = (exp.commands || []).filter((e) => e.verb === 'SIGNAL' && inStage(e));
+  if (sigs.length && res.commands) {
+    const r = { expected: 0, found: 0 };
+    for (const e of sigs) {
+      r.expected++;
+      const c = (data.base.commands || []).find((x) => x.verb === 'SIGNAL' && idToKey.get(x.root) === e.root);
+      if (!c) continue; // counted as missing by the commands section
+      const why = [];
+      if (c.group !== e.group) why.push('group ' + c.group + ', 정답 ' + e.group);
+      for (const s of e.signals || []) if (!String(c.label).includes(s)) why.push('label에 ' + s + ' 없음');
+      if (e.reg && !(c.reg && sameAt(c.reg, e.reg))) why.push('reg ' + c.reg + ', 정답 ' + e.reg);
+      if (why.length) res.commands.missing.push('SIGNAL 다름: ' + e.root + ': ' + why.join(' / '));
+      else r.found++;
+    }
+    if (c2) {
+      for (const n of exp.notSignals || []) {
+        for (const c of data.base.commands || []) {
+          if (c.verb === 'SIGNAL' && ((n.key && idToKey.get(c.root) === n.key) || (c.reg && sameAt(c.reg, n.at)))) res.commands.missing.push('있으면 안 되는 SIGNAL: ' + c.id + ' (' + n.why + ')');
+        }
+      }
+    }
+    out.signals = r;
+  }
+  return out;
 }
+Object.assign(res, compareTestsApi());
 res.unmappedFunctions = unmapped.length;
 cliCheck(exp, data, idToKey, inStage, res);
 
@@ -272,8 +354,9 @@ for (const [k, v] of Object.entries(e.byKind)) row('엣지 ' + k, v);
 if (e.sites) out.push('| 호출 표본(곳) | ' + e.sites.expected + ' | ' + e.sites.found + ' | 일부만 ' + e.sites.partial + ', 없음 ' + e.sites.none + ' |');
 const c = res.commands;
 row('커맨드', c, '놓침 ' + c.missing.length + ', 정답에 없는 커맨드 ' + c.extra.length + (c.inlineFound + c.inlineMissing.length + c.inlineUnchecked ? ', 인라인 ' + c.inlineFound + '/' + (c.inlineFound + c.inlineMissing.length + c.inlineUnchecked) : ''));
-if (res.tests) row('시험', res.tests, '놓침 ' + res.tests.missing.length);
-if (res.api) row('extern "C" API', res.api, '놓침 ' + res.api.missing.length);
+if (res.tests) row('시험', res.tests, '맞지 않음 ' + res.tests.missing.length + (exp.complete ? ', 정답에 없는 시험 ' + res.tests.extra.length : '') + ', 시험 전용 코드 ' + res.tests.testCode);
+if (res.api) row('FFI API', res.api, '맞지 않음 ' + res.api.missing.length + (exp.complete ? ', 정답에 없는 FFI ' + res.api.extra.length : ''));
+if (res.signals) row('신호 처리기', res.signals, '');
 out.push('', '데이터 함수 ' + data.base.functions.length + '개 중 정답 key에 맞춘 것 ' + idToKey.size + '개, 못 맞춘 것 ' + unmapped.length + '개' + (ambiguous.length ? ', 겹친 것 ' + ambiguous.length + '개' : ''));
 const list = (title, xs) => {
   if (!xs.length) return;
@@ -295,8 +378,10 @@ if (!opt.quiet) {
   list('놓친 커맨드', c.missing);
   list('놓친 인라인 진입점', c.inlineMissing);
   list('정답에 없는 커맨드', c.extra);
-  if (res.tests) list('놓친 시험', res.tests.missing);
-  if (res.api) list('놓친 extern "C" API', res.api.missing);
+  if (res.tests) list('맞지 않는 시험', res.tests.missing);
+  if (res.tests && exp.complete) list('정답에 없는 시험', res.tests.extra);
+  if (res.api) list('맞지 않는 FFI API', res.api.missing);
+  if (res.api && exp.complete) list('정답에 없는 FFI', res.api.extra);
 }
 console.log(out.join('\n'));
 process.exit(res.ok ? 0 : 1);
