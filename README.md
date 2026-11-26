@@ -233,6 +233,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `fixtures/extract-clap/` | clap derive 이름 고정 사례: 표준 라이브러리만 쓰는 workspace(derive 이름만 흉내 낸 `clap-shim`). 중첩 서브커맨드, flatten, 여러 곳에서 쓰는 enum, argv[0]로 고르는 커맨드 줄 둘을 `tests/clap.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example clap-index`로 다시 만듦 |
 | `fixtures/extract-builder/` | clap 빌더 이름 고정 사례: 표준 라이브러리만 쓰는 workspace(빌더 API 이름만 흉내 낸 `clap-shim`). 정의와 분기의 중첩, 다른 함수의 분기, `if let … subcommand_matches` 사슬, 표로 부르는 묶음, argv[0]로 고르는 커맨드 줄 둘을 `tests/builder.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example builder-index`로 다시 만듦 |
 | `fixtures/extract-mcp/` | MCP 어댑터 고정 사례: 표준 라이브러리만 쓰는 workspace. 직접 만든 JSON-RPC 서버, `#[serde(tag = "method")]` enum으로 받는 서버, rmcp 꼴의 도구 라우터(속성 매크로는 아무것도 바꾸지 않는 로컬 proc-macro)와 손으로 만든 라우트(rmcp 타입은 `tools/sdk.rs`의 흉내). `tests/mcp.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example mcp-index`로 다시 만듦 |
+| `fixtures/cpp-mini/` | C/C++ 고정 사례: 표준 라이브러리만 쓰는 CMake 프로젝트(C 라이브러리 타깃 하나, C++ 타깃 셋). 클래스와 가상 함수, 오버로드, 템플릿, 람다, `std::thread`, 함수 포인터 표, argv 분기, `extern "C"` API, 시험 매크로 흉내. 손으로 쓴 정답 `expected.json`, 대조는 `scripts/cpp-compare.mjs`. 공개 저장소 정답은 `watch/cpp/` |
 | `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |

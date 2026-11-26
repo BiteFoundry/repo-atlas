@@ -4,7 +4,7 @@ Rust 추출기(`atlas-extract`)와 같은 데이터(`repo-atlas/1`)를 C와 C++ 
 
 ## 1. 정한 설계
 
-- 색인: 배포판 clang 18의 libclang을 `clang` crate(2.1.0, `clang-sys` 1.9.1, `runtime` 기능으로 실행할 때 불러옴)로 읽는다. 공식 scip-clang 바이너리는 받아서 돌리지 않는다. libclang이 없으면 C/C++ 빌드만 안내와 함께 실패하고 Rust 빌드는 영향이 없다
+- 색인: 배포판 clang 18의 libclang을 `clang` crate(2.1.0, `clang-sys` 1.9.1, `runtime` 기능으로 실행할 때 불러옴)로 읽는다. 사용자가 2026-11-26에 scip-clang 0.4.1(2026-10-22 배포, sha256 `a434d26a…59046`)을 쓰는 것을 승인했다. 심볼, 참조, override 관계를 이것으로 얻을지는 C1-1이 정확도와 코드 양을 보고 고르고 결과 문서에 적는다. libclang이 없으면 C/C++ 빌드만 안내와 함께 실패하고 Rust 빌드는 영향이 없다
 - 새 crate `crates/atlas-cpp`. `repo-atlas build <폴더>`가 `Cargo.toml`이 있으면 Rust, 없고 `compile_commands.json`이나 `CMakeLists.txt`가 있으면 C/C++로 감(`--lang rust|cpp`로 고름)
 - 컴파일 명령: `--compile-commands <파일>`, 폴더의 `compile_commands.json`, `build/compile_commands.json` 차례로 찾고, 없으면 `CMakeLists.txt`를 `cmake -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`으로 configure만 함. Makefile 저장소는 사용자가 `bear -- make`로 만들어 줌(문서에 적음)
 - 타깃: CMake File API의 실행 파일과 라이브러리가 데이터의 `crates`. CMake가 아니면 맨 위 폴더 단위
@@ -35,4 +35,4 @@ Rust 추출기(`atlas-extract`)와 같은 데이터(`repo-atlas/1`)를 C와 C++ 
 ## 4. 규칙
 
 - 14단계와 같음: 2026-11-11 이전 판만(crate, npm, 받는 저장소), 일반 User-Agent, 남의 저장소 코드는 커밋하지 않음, 잰 것만 씀, stop-slop-ko 검사 WARN 0, `scripts/check.sh` PASS, 커널 설정은 바꾸지 않음
-- 바깥 바이너리를 받아 실행하지 않음. 도구는 배포판 패키지(clang 18, cmake, ninja, bear는 설치함)와 crate만
+- 바깥 바이너리를 받아 실행하지 않음. 도구는 배포판 패키지(clang 18, cmake, ninja, bear는 설치함)와 crate만. 예외는 사용자가 승인한 scip-clang 0.4.1 하나
