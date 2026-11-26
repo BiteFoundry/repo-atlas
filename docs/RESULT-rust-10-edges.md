@@ -196,3 +196,21 @@ dyn 규칙은 trait 메서드 호출을 그 trait의 구현마다 잇는다(BUIL
 | S57 | rustypaste | mw | `server::version` → `auth::handle_unauthorized_error` | src/server.rs:620 | 맞음 | version이 등록된 scope의 `.wrap(ErrorHandlers::new().handler(StatusCode::UNAUTHORIZED, handle_unauthorized_error))` |
 | S58 | rustypaste | mw | `server::list` → `auth::extract_tokens` | src/server.rs:618 | 맞음 | list, 위 56과 같은 wrap |
 | S59 | rustypaste | mw | `server::serve` → `auth::extract_tokens` | src/server.rs:618 | 맞음 | serve, 위 56과 같은 wrap |
+
+
+## 7. 11-2 다시 판정
+
+11-2(일반화 코드의 dyn 엣지 좁히기와 `?`에서 `From` 구현으로 가는 엣지, BUILD-GUIDE 2.1)의 바이너리로 같은 고정 커밋의 데이터를 다시 만들고 위 표본을 다시 봤다. 색인은 위와 같은 rust-analyzer 1.99.1로 만든 것이다. 네 대상의 엣지는 1575개에서 1527개가 됐다. 빠진 48개는 모두 `conf: "inferred"`인 dyn 엣지이고 더해진 엣지는 없다.
+
+| 표본 | 엣지 | 남음 | 빠짐 | 남은 것 중 맞음 | 남은 것 중 건너뜀 | 남은 것 중 틀림 | 맞음 / 남음 |
+|---|---|---|---|---|---|---|---|
+| 무작위 U | 50 | 46 | 4 | 46 | 0 | 0 | 100% |
+| 층화 S | 59 | 57 | 2 | 56 | 1 | 0 | 98.2% |
+
+- 남은 엣지는 데이터에서 그대로이고 코드도 같은 커밋이라 위 판정을 그대로 씀
+- 빠진 U5, U16(건너뜀): from_success의 `other`는 `&WithOutput<…>`와 `&ExecuteResponse`라 `<&T as IsSuccess>` 구현만 남음. drop_closed의 R은 `Arc<…Stats>`라 `impl DroppedAt for Arc<T>`만 남음. 그 전달용 구현에서 구체 구현으로 가는 엣지는 남아 있음
+- 빠진 U33, S38, S40(틀림): `IdData<T>`의 T와 `Arc<T>`의 T를 부르는 곳(aggregator/mod.rs의 필드 타입)에서 따라가 TaskStats, ResourceStats, AsyncOpStats와 Task, Resource, AsyncOp를 가름
+- 빠진 U22(맞음): `with_preprocessor<P: Preprocessor>`를 저장소 안에서 부르는 것은 통합 시험의 Spy 타입뿐이라 LinkPreprocessor로 가는 엣지가 빠짐. 위에서는 공개 API라 넘어올 수 있다고 맞음으로 봤지만 11-2 규칙은 저장소 안의 부르는 곳만 셈(닫힌 세계). 맞았던 엣지를 하나 잃은 것이고 규칙을 정하며 받아들인 비용임
+- 남은 S23(건너뜀): `<&T as IsSuccess>`의 T는 with_coordinator의 응답 타입인데, 그 값이 클로저의 반환값이라 타입을 읽지 못해 좁히지 않음
+- 건너뜀을 틀림으로 세면 남은 엣지 기준 U 100%(46개 중 46), S 98.2%(57개 중 56)
+- 새 씨앗(20261126)으로 다시 뽑은 무작위 표본 60개의 판정은 docs/result-11/11-2.md 4장
