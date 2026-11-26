@@ -176,8 +176,8 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 `docs/PLAN-cpp.md`의 C1-1. 추출기는 `crates/atlas-cpp`이고 데이터 형식(`repo-atlas/1`), 검사, 패킹, 화면은 Rust와 같음.
 
 - `repo-atlas build <폴더>`: 폴더에 `Cargo.toml`이 없고 `compile_commands.json`(폴더나 `build/`)이나 `CMakeLists.txt`가 있으면 C/C++로 만듦. `--lang rust|cpp`로 고르고, `--compile-commands`를 주면 C/C++
-- 준비: libclang(배포판 clang 18의 `libclang-18.so.1`). 실행할 때 불러오므로 없으면 C/C++ build만 안내와 함께 멈추고 Rust build는 영향이 없음. 찾지 못하는 곳에 있으면 `LIBCLANG_PATH=<폴더>`
-- 컴파일 명령을 찾는 차례: `--compile-commands <파일>`, `atlas.toml`의 `[cpp] compile_commands`, 폴더의 `compile_commands.json`, `build/compile_commands.json`. 모두 없고 `CMakeLists.txt`가 있으면 `cmake -S <폴더> -B <빌드 폴더> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`으로 configure만 하고 빌드는 하지 않음
+- 준비: libclang(배포판 clang 18의 `libclang-18.so.1`, Windows는 LLVM의 `libclang.dll`, macOS는 `libclang.dylib`). 실행할 때 불러오므로 없으면 C/C++ build만 안내와 함께 멈추고 Rust build는 영향이 없음. 찾지 못하는 곳에 있으면 `LIBCLANG_PATH=<폴더>`
+- 컴파일 명령을 찾는 차례: `--compile-commands <파일>`, `atlas.toml`의 `[cpp] compile_commands`, 폴더의 `compile_commands.json`, `build/compile_commands.json`, Visual Studio "폴더 열기"의 `out/build/<프리셋>/compile_commands.json`(둘 이상이면 고르라는 오류). 모두 없고 `CMakeLists.txt`가 있으면 `cmake -S <폴더> -B <빌드 폴더> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`으로 configure만 하고 빌드는 하지 않음
   - 빌드 폴더는 `$TMPDIR/repo-atlas-cmake-<저장소 경로의 해시>`. 다음 실행이 같은 폴더를 다시 쓰고, 대상 저장소 안에는 아무것도 쓰지 않음. `[cpp] build_dir`로 바꾸고 `[cpp] cmake_args`로 CMake 인자(`-DBUILD_TESTING=OFF` 등)를 줌. ninja가 없으면 CMake의 기본 생성기
   - Makefile 저장소는 `bear -- make`로 `compile_commands.json`을 만들어 `--compile-commands`로 줌. meson은 빌드 폴더에 이 파일을 씀
   - 빌드가 만드는 헤더(`config.h`, protobuf 생성 코드 등)를 읽는 저장소는 먼저 빌드해 두어야 오류 없이 읽힘. 오류가 난 번역 단위도 읽힌 함수는 넣고, 보고서에 그런 번역 단위 수와 처음 메시지를 남김
@@ -186,6 +186,13 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 파싱: 컴파일 명령마다(같은 파일이 여럿이면 처음 것) libclang으로 읽음. clang crate는 한 프로세스에 libclang 하나만 허용하므로 번역 단위를 `--jobs N`개 프로세스(`repo-atlas cpp-worker`)에 나눔. 기본은 코어 수(8까지). 결과는 번역 단위 경로 차례로 합치므로 N과 상관없이 같은 데이터
   - 컴파일 명령에서 컴파일러, 소스 파일, `-c`, `-o`, 의존 파일 옵션(`-MD`, `-MF` 등)을 빼고 `-w`(경고 끔)와 `-fparse-all-comments`(`//` 주석도 함수에 붙임)를 더함
   - 번역 단위의 언어는 libclang이 읽는 언어: 마지막 `-x`(`c`, `c-header`면 C), 없으면 파일 끝말(`.c`, `.h`, `.i`면 C, 나머지는 C++). 선언의 언어(libclang은 C++ 번역 단위의 `int main()`도 C로 알림)로 정하지 않음. C 번역 단위의 함수는 모두 C 연결이고(공개 API 규칙 1), 보고서의 `lang`도 이것으로 정함
+- 다른 OS(C3-4, 쓰는 순서와 시험한 범위는 `docs/OS-SUPPORT.md`)
+  - libclang: clang-sys가 보는 곳(`LIBCLANG_PATH`가 있으면 그곳만, 없으면 `llvm-config`, `C:\Program Files*\LLVM`, Command Line Tools 등)에 없으면 `crates/atlas-cpp/src/libclang.rs`가 더 봄. Windows는 `PATH`의 폴더, `%ProgramFiles%\LLVM\bin`, `%LOCALAPPDATA%\Programs\LLVM\bin`, Scoop, `%VCINSTALLDIR%Tools\Llvm`. macOS는 `$HOMEBREW_PREFIX/opt/llvm/lib`, `/opt/homebrew/opt/llvm/lib`, `llvm@N`, MacPorts. 찾으면 `build`가 `LIBCLANG_PATH`를 정해 같은 명령을 한 번 더 실행함(프로세스가 자기 환경을 바꾸려면 unsafe 코드가 들기 때문). 없으면 OS마다 설치할 것을 적은 안내로 멈춤
+  - `command` 문자열: Windows에서, 또는 컴파일러가 Windows식(`C:\…`, `….exe`, `cl`, `clang-cl`)이면 Windows 프로그램의 규칙(`\`는 `"` 앞에서만 특별함)으로, 그 밖에는 POSIX 셸처럼 나눔. 응답 파일 `@파일`은 명령의 폴더에서 읽어 펼침(UTF-8, BOM이 있는 UTF-16). 없는 응답 파일은 뺌
+  - MSVC 명령(컴파일러가 `cl`이나 `clang-cl`, 또는 `--driver-mode=cl`): `/I`, `/D`, `/U`, `/FI`, `/external:I`, `/TC`, `/TP`, `/std:`, `/EHsc`, `/MD` 등을 clang 옵션으로 바꾸고 출력, 최적화, 경고, `/Zc:` 같은 나머지는 뺌(`compdb::msvc_to_clang`, 표는 `docs/OS-SUPPORT.md` 2.3). `--driver-mode=cl`을 libclang에 넘기지 않고 바꾸는 까닭: 뒤의 처리(`-I`의 상대 경로, `-x`로 정하는 언어)가 clang 옵션을 읽고, Linux에서도 같은 코드로 시험할 수 있음. LLVM의 Windows clang은 기본 타깃이 MSVC라 MSVC 헤더와 `-fms-compatibility`는 그대로 따라옴
+  - macOS: 명령에 `-isysroot`, `--sysroot`가 없으면 `SDKROOT`나 `xcrun --show-sdk-path`의 SDK를 `-isysroot`로 더함
+  - 경로: 저장소 폴더와 컴파일 명령의 파일은 `\\?\` 없는 꼴로 정리함(`paths::canonical`). 저장소 안인지는 `Path::strip_prefix`로 보고, 안 되면 Windows 경로에 한해 `\`와 `/`, 대소문자, `.`, `..`, `\\?\`, UNC를 가리지 않고 견줌(`paths::relative`). 그래서 데이터의 `file`과 id의 `@파일`은 어느 OS에서나 `/`로 나눈 같은 상대 경로. Linux와 macOS의 경로는 이 규칙에 들지 않아 결과가 그대로
+  - 파싱 프로세스는 `std::process::Command`로 같은 실행 파일(`current_exe`)의 `cpp-worker`를 띄우고 stdin과 stdout으로 JSON을 주고받음. fork나 신호를 쓰지 않으므로 Windows도 같은 코드
 - 함수: 저장소 안(시스템 헤더, 저장소 밖 파일, `exclude`와 `[cpp] exclude`의 경로가 아닌 곳)에 본문과 함께 정의된 함수, 메서드, 생성자, 소멸자, 변환 함수, 함수 템플릿. `= default`와 선언만 있는 것은 빠짐
   - 생성된 코드(C2-4): 파일 이름이 `[cpp] generated`의 끝말로 끝나는 파일은 파싱하지만 그 함수는 넣지 않고, 그리로 가는 호출은 라이브러리 헤더처럼 바깥 호출로 셈. 기본은 protobuf와 gRPC 출력(`.pb.h`, `.pb.cc`. `.grpc.pb.h`, `.grpc.pb.cc`도 여기에 듦). `generated = []`이면 생성된 코드의 함수도 넣음
   - 여러 번역 단위(헤더)에서 보이는 함수는 USR로 하나. USR이 같아도 파일이나 줄이 다르면(프로그램마다 있는 `main`) 따로

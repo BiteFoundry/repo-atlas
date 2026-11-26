@@ -21,7 +21,9 @@ pub mod cli;
 pub mod compdb;
 pub mod http;
 pub mod indirect;
+pub mod libclang;
 pub mod parse;
+pub mod paths;
 pub mod tables;
 pub mod tests_api;
 
@@ -194,13 +196,21 @@ fn default_policy() -> Policy {
     }
 }
 
-/// Whether libclang can be loaded, with what to do when not.
+/// Whether libclang can be loaded, with what to do when not on this OS ([`libclang::help`]).
+/// A failed load is remembered: the clang crate takes no second try in the process (it then says
+/// that an instance already exists, which would hide the first reason).
 pub fn libclang_available() -> Result<(), String> {
+    static FAILED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let _guard = lock();
+    if let Some(e) = FAILED.get() {
+        return Err(e.clone());
+    }
     parse::Parser::new().map(drop).map_err(|e| {
-        format!(
-            "libclang을 불러오지 못함 ({e}). Ubuntu는 apt install libclang-18-dev(또는 libclang1-18), 다른 곳에 있으면 LIBCLANG_PATH=<libclang.so가 있는 폴더>"
-        )
+        let e = format!(
+            "libclang을 불러오지 못함 ({e}). {}",
+            libclang::help(libclang::Os::current())
+        );
+        FAILED.get_or_init(|| e).clone()
     })
 }
 
@@ -484,10 +494,10 @@ fn select_units(
     build: Option<&Path>,
 ) -> (Vec<(String, Unit)>, usize) {
     let total = all.len();
-    let build = build.and_then(|b| std::fs::canonicalize(b).ok());
+    let build = build.and_then(|b| std::fs::canonicalize(b).ok().map(paths::simplify));
     let mut out: Vec<(String, Unit)> = all
         .into_iter()
-        .filter(|u| build.as_ref().is_none_or(|b| !u.file.starts_with(b)))
+        .filter(|u| build.as_ref().is_none_or(|b| !paths::within(&u.file, b)))
         .filter_map(|u| scope.relative(&u.file).map(|r| (r, u)))
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -507,6 +517,7 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
     let t = Instant::now();
     libclang_available().map_err(|e| anyhow::anyhow!(e))?;
     let root = std::fs::canonicalize(&o.dir)
+        .map(paths::simplify)
         .with_context(|| format!("{} 폴더가 없음", o.dir.display()))?;
     let cpp = o.config.cpp.clone().unwrap_or_default();
     let mut exclude = o.config.exclude.clone();

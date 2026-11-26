@@ -30,6 +30,27 @@ cargo build --release                 # target/release/repo-atlas (뷰어와 글
 - C/C++ 저장소: 폴더에 `Cargo.toml`이 없고 `compile_commands.json`(폴더나 `build/`)이나 `CMakeLists.txt`가 있으면 같은 `build`가 libclang으로 만든다(`--lang cpp`로 정할 수도 있음). 컴파일 명령이 없으면 CMake를 임시 폴더에 configure만 하고, 타깃은 CMake의 실행 파일과 라이브러리. 지금은 함수, 직접 호출, 가상 호출(`dyn`), `main`마다 실행 파일 커맨드까지. 자세한 것은 `docs/BUILD-GUIDE.md` 2.8
 - 진입점을 자동으로 찾는 프레임워크: axum, actix-web, tonic(단항과 스트리밍 RPC), clap(빌더와 derive), MCP 서버(직접 만든 JSON-RPC의 `tools/call`과 `#[serde(tag = "method")]` enum, rmcp `#[tool]`과 손으로 만든 `ToolRoute`, `with_async_tool`), wasm_bindgen, 주기 작업(타이머 루프), 실행 파일의 `main`. 다른 프레임워크(warp, rocket, poem 등)를 쓰면 커맨드가 비어 보이므로 아래 `atlas.toml`의 `[[commands]]`로 진입점을 직접 적는다
 
+#### C/C++ 저장소
+
+필요한 것은 libclang, 그리고 CMake 저장소는 `cmake`(ninja가 있으면 씀), CMake가 아닌 저장소는 `compile_commands.json`이다. Makefile 저장소는 `bear -- make`로 이 파일을 만들어 `--compile-commands`로 준다. 같은 `build` 명령이 폴더를 보고 C/C++로 만든다.
+
+```
+# Linux (Ubuntu): apt install libclang-18-dev cmake ninja-build
+./target/release/repo-atlas build ~/src/mycpp --out mycpp.json
+bear -- make && ./target/release/repo-atlas build . --compile-commands compile_commands.json --out mycpp.json
+
+# Windows: winget install LLVM.LLVM Kitware.CMake Ninja-build.Ninja, Visual Studio Build Tools(C++)
+# "x64 Native Tools Command Prompt for VS 2022"에서
+repo-atlas.exe build C:\src\mycpp --out mycpp.json
+
+# macOS: xcode-select --install 또는 brew install llvm cmake ninja
+./target/release/repo-atlas build ~/src/mycpp --out mycpp.json
+```
+
+- libclang은 실행할 때 불러온다. 없으면 C/C++ build만 OS마다 무엇을 설치할지 안내하고 멈춘다. 찾지 못하는 곳에 있으면 `LIBCLANG_PATH=<폴더>`
+- Windows의 `cl.exe`, `clang-cl` 컴파일 명령도 읽는다. Visual Studio 생성기는 `compile_commands.json`을 만들지 않으므로 Ninja로 configure한다. 데이터의 파일 경로와 id는 OS와 상관없이 `/`로 나눈 상대 경로
+- OS마다 시험한 것, 될 것으로 보는 것, Windows에서 시험하는 순서는 `docs/OS-SUPPORT.md`. 추출 규칙은 `docs/BUILD-GUIDE.md` 2.8
+
 ### 3. `atlas.toml` (선택)
 
 저장소 폴더에 두면 `build`가 읽는다(`--config`로 다른 파일). 모두 선택이고 모르는 키는 오류.

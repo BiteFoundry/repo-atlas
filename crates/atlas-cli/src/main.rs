@@ -337,6 +337,26 @@ struct NotForCpp {
     given: Vec<&'static str>,
 }
 
+/// When libclang does not load from where clang-sys looks but is in a folder
+/// `atlas_cpp::libclang::extra_dir` knows (`PATH` and Program Files on Windows, Homebrew on macOS),
+/// runs this same command again with `LIBCLANG_PATH` set to it and ends with its exit code: a
+/// process cannot set its own environment without unsafe code, and the worker processes inherit
+/// it (docs/OS-SUPPORT.md).
+fn rerun_with_found_libclang() -> anyhow::Result<()> {
+    if atlas_cpp::libclang_available().is_ok() {
+        return Ok(());
+    }
+    let Some(found) = atlas_cpp::libclang::extra_dir() else {
+        return Ok(());
+    };
+    let status = std::process::Command::new(std::env::current_exe().context("실행 파일 경로")?)
+        .args(std::env::args_os().skip(1))
+        .env("LIBCLANG_PATH", &found)
+        .status()
+        .with_context(|| format!("LIBCLANG_PATH={}로 다시 실행 실패", found.display()))?;
+    std::process::exit(status.code().unwrap_or(2));
+}
+
 /// `build` of a C/C++ repository (docs/PLAN-cpp.md, BUILD-GUIDE 2.8).
 #[allow(clippy::too_many_arguments)]
 fn build_cpp(
@@ -350,6 +370,7 @@ fn build_cpp(
     statechart: Option<&Path>,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
+    rerun_with_found_libclang()?;
     let config = match config {
         Some(p) => p.to_path_buf(),
         None => dir.join("atlas.toml"),
