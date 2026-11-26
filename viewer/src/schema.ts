@@ -15,7 +15,8 @@ export interface Commit { sha: string; title?: string; pr?: number; mergedAt?: s
 export interface Policy { fullRunPaths: string[]; fullRunLabel?: string }
 export interface Atlas {
   schema: 'repo-atlas/1';
-  repo: { name: string; badge?: string; example?: boolean; version?: string };
+  /** lang: absent for Rust data (DATA-SCHEMA 2장) */
+  repo: { name: string; badge?: string; example?: boolean; version?: string; lang?: 'rust' | 'c' | 'cpp' };
   crates: { id: string; name: string }[];
   base: { commit: Commit; functions: Function[]; edges: Edge[]; commands: Command[] };
   commits?: Commit[];

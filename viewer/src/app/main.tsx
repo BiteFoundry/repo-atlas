@@ -10,7 +10,7 @@ import {
   ENG, ctx, setCtx, diff, diffOn, setDiffOn, hb, setHb, hh, setHh, setFilter, resultsOpen, setResultsOpen, setGEmph, view, snap,
 } from './store';
 import { Catalog, Head, ImpactView, Inspector, Results, Timeline, catalogTop } from './panels';
-import { esc } from './text';
+import { cFamily, esc } from './text';
 import { bindTree } from './tree';
 import { bindGraph, applyHighlight, clearCachedLayouts, fit, focusSel, renderGraph, zoomCenter } from './graph';
 import {
@@ -150,6 +150,12 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
   document.title = 'Repo Atlas · ' + DATA.repo.name;
   $('#reponame').textContent = DATA.repo.name;
   if (DATA.repo.badge) { $('#badge').textContent = DATA.repo.badge; $('#badge').hidden = false; }
+  // C and C++ data: long names may break in the change chips too
+  if (cFamily()) {
+    document.body.classList.add('cfam');
+    // the edge legends (the only edge tags on the page before the first command is drawn)
+    document.querySelectorAll('.ek.ek-dyn').forEach(e => { e.textContent = '가상 호출'; });
+  }
   if (UI0.searchPlaceholder) $<HTMLInputElement>('#q').placeholder = UI0.searchPlaceholder;
   if (UI0.catalogNote) { $('#catnote').textContent = UI0.catalogNote; $('#catnote').hidden = false; }
   $('#hist').hidden = !HAS_HIST; $('#vt-impact').hidden = !HAS_HIST;

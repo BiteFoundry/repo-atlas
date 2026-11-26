@@ -165,6 +165,42 @@ fn extract_svc() {
     record("extract-svc", CASES);
 }
 
+/// C1-3: C++ data (`repo.lang` = cpp): targets for crates, C/C++ highlighting, long C++ names at
+/// the smallest and a large terminal as well.
+const CPP_CASES: &[(&str, u16, u16, &[&str])] = &[
+    (
+        "small",
+        80,
+        24,
+        &[
+            "",
+            "t right down right down right down right",
+            "down down",
+            "c",
+            "esc / 'LruCache enter",
+            "enter 3",
+        ],
+    ),
+    (
+        "large",
+        160,
+        50,
+        &[
+            "",
+            "t right down right down right down right down right",
+            "/ 'run_workload enter",
+            "enter c",
+            "esc 2 i",
+        ],
+    ),
+];
+
+#[test]
+fn cpp_synth() {
+    record("cpp-synth", CASES);
+    record("cpp-synth", CPP_CASES);
+}
+
 /// 11-5: the state chart (`s`), only for data that has one. The chart's rows go: each transition
 /// with its functions, then the bug path's steps (statechart-strata: Crash is the 11th row, the
 /// function Replicator::repair_range the 4th from the end).
@@ -206,7 +242,13 @@ fn statechart_strata() {
 /// Without a state chart the key does nothing and the key line and the help stay as they were.
 #[test]
 fn no_chart_without_statechart() {
-    for fixture in ["strata", "synth-small", "extract-mini", "extract-svc"] {
+    for fixture in [
+        "strata",
+        "synth-small",
+        "extract-mini",
+        "extract-svc",
+        "cpp-synth",
+    ] {
         let atlas = load(fixture);
         let mut app = App::new(&atlas).expect("app");
         let before = screen(&mut app, 140, 40);

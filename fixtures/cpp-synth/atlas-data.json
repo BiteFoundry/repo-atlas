@@ -1,0 +1,816 @@
+{
+ "schema": "repo-atlas/1",
+ "repo": {
+  "name": "kvgrid",
+  "badge": "C++ 고정 사례 · 손으로 만든 데이터",
+  "example": true,
+  "version": "0.3.0",
+  "lang": "cpp"
+ },
+ "crates": [
+  {
+   "id": "kvcore",
+   "name": "kvcore"
+  },
+  {
+   "id": "kvnet",
+   "name": "kvnet"
+  },
+  {
+   "id": "kvd",
+   "name": "kvd"
+  },
+  {
+   "id": "kvctl",
+   "name": "kvctl"
+  },
+  {
+   "id": "kvbench",
+   "name": "kvbench"
+  }
+ ],
+ "base": {
+  "commit": {
+   "sha": "1c0de5a",
+   "title": "kvgrid 0.3.0",
+   "mergedAt": "11월 15일"
+  },
+  "functions": [
+   {
+    "id": "kvcore::kv_crc32",
+    "symbol": "cxx kvgrid kvcore kvcore::kv_crc32",
+    "crate": "kvcore",
+    "name": "kv_crc32",
+    "file": "src/core/crc32.c",
+    "line": 12,
+    "summary": "버퍼의 CRC-32 값을 계산한다. C로 쓴 extern \"C\" 함수.",
+    "code": "uint32_t kv_crc32(const unsigned char *buf, size_t len)\n{\n    uint32_t crc = 0xFFFFFFFFu;\n    /* table-driven, one byte at a time */\n    for (size_t i = 0; i < len; i++) {\n        crc = kv_crc_table[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);\n    }\n    return crc ^ 0xFFFFFFFFu;\n}",
+    "hub": {
+     "callers": 14
+    },
+    "keywords": [
+     "crc32",
+     "체크섬"
+    ],
+    "hash": "4c6e1f553e5379d3"
+   },
+   {
+    "id": "kvcore::kv::store::encode_record(const kv::store::Record &)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::encode_record(const kv::store::Record &)",
+    "crate": "kvcore",
+    "name": "encode_record",
+    "file": "src/core/record.cpp",
+    "line": 18,
+    "summary": "레코드를 길이, 키, 값, 체크섬 순서의 바이트 열로 만든다.",
+    "code": "std::vector<std::uint8_t> encode_record(const Record &rec)\n{\n    std::vector<std::uint8_t> out;\n    out.reserve(8 + rec.key.size() + rec.value.size());\n    put_u32(out, static_cast<std::uint32_t>(rec.key.size()));\n    put_u32(out, static_cast<std::uint32_t>(rec.value.size()));\n    out.insert(out.end(), rec.key.begin(), rec.key.end());\n    out.insert(out.end(), rec.value.begin(), rec.value.end());\n    put_u32(out, kv_crc32(out.data(), out.size()));\n    return out;\n}",
+    "hash": "acaa980e74b58402"
+   },
+   {
+    "id": "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+    "crate": "kvcore",
+    "name": "decode_record",
+    "file": "src/core/record.cpp",
+    "line": 31,
+    "summary": "바이트 열에서 레코드 하나를 읽는다. 길이가 모자라면 빈 값을 돌려준다.",
+    "code": "std::optional<Record> decode_record(std::span<const std::uint8_t> bytes)\n{\n    if (bytes.size() < 12) {\n        return std::nullopt; // header and checksum\n    }\n    const auto klen = get_u32(bytes, 0), vlen = get_u32(bytes, 4);\n    if (bytes.size() < 12 + klen + vlen) {\n        return std::nullopt;\n    }\n    Record rec;\n    rec.key.assign(reinterpret_cast<const char *>(&bytes[8]), klen);\n    rec.value.assign(reinterpret_cast<const char *>(&bytes[8 + klen]), vlen);\n    return rec;\n}",
+    "hash": "a009308e5098fdc9"
+   },
+   {
+    "id": "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+    "crate": "kvcore",
+    "name": "LruCache<std::string, std::shared_ptr<Entry>>::get(const std::string &)",
+    "file": "include/kv/lru_cache.hpp",
+    "line": 40,
+    "summary": "캐시에서 키를 찾고, 찾으면 가장 최근에 쓴 항목으로 옮긴다.",
+    "code": "template <typename K, typename V>\nstd::optional<V> LruCache<K, V>::get(const K &key)\n{\n    std::lock_guard<std::mutex> lock(mu_);\n    auto it = index_.find(key);\n    if (it == index_.end()) {\n        return std::nullopt;\n    }\n    order_.splice(order_.begin(), order_, it->second);\n    return it->second->second;\n}",
+    "hash": "06f5e5cd0d3c7079"
+   },
+   {
+    "id": "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+    "crate": "kvcore",
+    "name": "LruCache<std::string, std::shared_ptr<Entry>>::put(K, V)",
+    "file": "include/kv/lru_cache.hpp",
+    "line": 53,
+    "summary": "항목을 넣고, 용량을 넘으면 가장 오래 쓰지 않은 항목을 버린다.",
+    "code": "template <typename K, typename V>\nvoid LruCache<K, V>::put(K key, V value)\n{\n    std::lock_guard<std::mutex> lock(mu_);\n    if (auto it = index_.find(key); it != index_.end()) {\n        order_.erase(it->second);\n    }\n    order_.emplace_front(key, std::move(value));\n    index_[std::move(key)] = order_.begin();\n    if (order_.size() > capacity_) {\n        index_.erase(order_.back().first);\n        order_.pop_back();\n    }\n}",
+    "hash": "bbc3d1a029a1a6d2"
+   },
+   {
+    "id": "kvcore::kv::store::MemStorage::get(const std::string &)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::MemStorage::get(const std::string &)",
+    "crate": "kvcore",
+    "name": "MemStorage::get",
+    "file": "src/core/mem_storage.cpp",
+    "line": 9,
+    "summary": "메모리 표에서 키의 값을 찾는다.",
+    "code": "std::optional<std::string> MemStorage::get(const std::string &key) const\n{\n    std::shared_lock lock(mu_);\n    auto it = map_.find(key);\n    return it == map_.end() ? std::nullopt : std::optional<std::string>(it->second);\n}",
+    "keywords": [
+     "메모리 저장소"
+    ],
+    "hash": "245346dbf9c652b8"
+   },
+   {
+    "id": "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::MemStorage::put(std::string, std::string)",
+    "crate": "kvcore",
+    "name": "MemStorage::put",
+    "file": "src/core/mem_storage.cpp",
+    "line": 16,
+    "summary": "메모리 표에 값을 넣거나 바꾼다.",
+    "code": "void MemStorage::put(std::string key, std::string value)\n{\n    std::unique_lock lock(mu_);\n    map_.insert_or_assign(std::move(key), std::move(value));\n}",
+    "hash": "4890466241b4aaeb"
+   },
+   {
+    "id": "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+    "crate": "kvcore",
+    "name": "FileStorage::FileStorage(std::filesystem::path)",
+    "file": "src/core/file_storage.cpp",
+    "line": 14,
+    "summary": "데이터 파일을 열고 없으면 만든다.",
+    "code": "FileStorage::FileStorage(std::filesystem::path dir)\n    : dir_(std::move(dir)), cache_(1024)\n{\n    std::filesystem::create_directories(dir_);\n    fd_ = ::open((dir_ / \"data.kv\").c_str(), O_RDWR | O_CREAT | O_APPEND, 0644);\n    if (fd_ < 0) {\n        throw std::system_error(errno, std::generic_category(), \"open data.kv\");\n    }\n}",
+    "hash": "9846b7e064676e81"
+   },
+   {
+    "id": "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::FileStorage::get(const std::string &)",
+    "crate": "kvcore",
+    "name": "FileStorage::get",
+    "file": "src/core/file_storage.cpp",
+    "line": 24,
+    "summary": "캐시를 먼저 보고, 없으면 데이터 파일에서 레코드를 읽는다.",
+    "code": "std::optional<std::string> FileStorage::get(const std::string &key) const\n{\n    if (auto hit = cache_.get(key)) {\n        return (*hit)->value;\n    }\n    const auto off = offsets_.find(key);\n    if (off == offsets_.end()) {\n        return std::nullopt;\n    }\n    auto rec = decode_record(read_at(off->second));\n    return rec ? std::optional<std::string>(rec->value) : std::nullopt;\n}",
+    "keywords": [
+     "파일 저장소",
+     "디스크"
+    ],
+    "hash": "9ad8134211229bbb"
+   },
+   {
+    "id": "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::FileStorage::put(std::string, std::string)",
+    "crate": "kvcore",
+    "name": "FileStorage::put",
+    "file": "src/core/file_storage.cpp",
+    "line": 38,
+    "summary": "레코드를 데이터 파일 끝에 붙이고 캐시에 넣는다.",
+    "code": "void FileStorage::put(std::string key, std::string value)\n{\n    const auto bytes = encode_record(Record{key, value});\n    const auto off = ::lseek(fd_, 0, SEEK_END);\n    if (::write(fd_, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size())) {\n        throw std::system_error(errno, std::generic_category(), \"write data.kv\");\n    }\n#if defined(KV_FSYNC)\n    ::fsync(fd_);\n#endif\n    offsets_[key] = off;\n    cache_.put(std::move(key), std::make_shared<Entry>(Entry{std::move(value)}));\n}",
+    "hash": "c88c5759579fa520"
+   },
+   {
+    "id": "kvcore::kv::store::Storage::contains(const std::string &)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::Storage::contains(const std::string &)",
+    "crate": "kvcore",
+    "name": "Storage::contains",
+    "file": "include/kv/storage.h",
+    "line": 27,
+    "summary": "키가 있는지 본다. 가상 함수 get을 부른다.",
+    "code": "inline bool Storage::contains(const std::string &key) const\n{\n    return get(key).has_value();\n}",
+    "hash": "4c5f9dd8d9ea74ca"
+   },
+   {
+    "id": "kvcore::kv::store::open_storage(const kv::Config &)",
+    "symbol": "cxx kvgrid kvcore kvcore::kv::store::open_storage(const kv::Config &)",
+    "crate": "kvcore",
+    "name": "open_storage",
+    "file": "src/core/open.cpp",
+    "line": 8,
+    "summary": "설정의 저장소 종류에 맞는 Storage 구현을 만든다.",
+    "code": "std::unique_ptr<Storage> open_storage(const Config &cfg)\n{\n    if (cfg.storage == \"memory\") {\n        return std::make_unique<MemStorage>();\n    }\n    return std::make_unique<FileStorage>(cfg.data_dir);\n}",
+    "hash": "4100f090946072c1"
+   },
+   {
+    "id": "kvnet::parse_request(std::string_view)@src/net/http.cc",
+    "symbol": "cxx kvgrid kvnet kvnet::parse_request(std::string_view)@src/net/http.cc",
+    "crate": "kvnet",
+    "name": "parse_request",
+    "file": "src/net/http.cc",
+    "line": 21,
+    "summary": "요청 줄과 헤더를 읽어 Request를 만든다. 이 파일 안에서만 쓰는 static 함수.",
+    "code": "static std::optional<Request> parse_request(std::string_view raw)\n{\n    const auto eol = raw.find(\"\\r\\n\");\n    if (eol == std::string_view::npos) {\n        return std::nullopt;\n    }\n    Request req;\n    std::istringstream line{std::string(raw.substr(0, eol))};\n    line >> req.method >> req.path;\n    req.body = std::string(raw.substr(raw.find(\"\\r\\n\\r\\n\") + 4));\n    return req;\n}",
+    "hash": "132906c53c2a8946"
+   },
+   {
+    "id": "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+    "symbol": "cxx kvgrid kvnet kvnet::kv::net::write_response(int, const kv::net::Response &)",
+    "crate": "kvnet",
+    "name": "write_response",
+    "file": "src/net/http.cc",
+    "line": 35,
+    "summary": "응답 줄, 헤더, 본문을 소켓에 쓴다.",
+    "code": "void write_response(int fd, const Response &resp)\n{\n    std::string out = \"HTTP/1.1 \" + std::to_string(resp.status) + ' ' + reason(resp.status) + \"\\r\\n\";\n    out += \"Content-Length: \" + std::to_string(resp.body.size()) + \"\\r\\n\\r\\n\";\n    out += resp.body;\n    ::send(fd, out.data(), out.size(), MSG_NOSIGNAL);\n}",
+    "hash": "931cf8c271d74af5"
+   },
+   {
+    "id": "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "symbol": "cxx kvgrid kvnet kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "crate": "kvnet",
+    "name": "handle_get_key(kv::store::Storage &, const Request &, Response &)",
+    "file": "src/net/handlers.cpp",
+    "line": 12,
+    "summary": "GET /v1/keys/{key}: 저장소에서 값을 읽어 본문으로 돌려준다. 없으면 404.",
+    "code": "void handle_get_key(kv::store::Storage &store, const Request &req, Response &resp)\n{\n    const std::string key = req.path.substr(sizeof(\"/v1/keys/\") - 1);\n    if (auto value = store.get(key)) {\n        resp.status = 200;\n        resp.body = *value;\n    } else {\n        resp.status = 404;\n    }\n}",
+    "hash": "8b70806213bf0f56"
+   },
+   {
+    "id": "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "symbol": "cxx kvgrid kvnet kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "crate": "kvnet",
+    "name": "handle_put_key(kv::store::Storage &, const Request &, Response &)",
+    "file": "src/net/handlers.cpp",
+    "line": 23,
+    "summary": "PUT /v1/keys/{key}: 본문을 그 키의 값으로 저장한다.",
+    "code": "void handle_put_key(kv::store::Storage &store, const Request &req, Response &resp)\n{\n    const std::string key = req.path.substr(sizeof(\"/v1/keys/\") - 1);\n    store.put(key, req.body);\n    resp.status = 204;\n}",
+    "hash": "7c9ccd898b8d8acc"
+   },
+   {
+    "id": "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+    "symbol": "cxx kvgrid kvnet kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+    "crate": "kvnet",
+    "name": "Router::dispatch",
+    "file": "src/net/router.cpp",
+    "line": 17,
+    "summary": "요청의 메서드와 경로로 처리 함수를 고른다.",
+    "code": "void Router::dispatch(const Request &req, Response &resp) const\n{\n    if (req.path.rfind(\"/v1/keys/\", 0) != 0) {\n        resp.status = 404;\n        return;\n    }\n    if (req.method == \"GET\") {\n        handle_get_key(*store_, req, resp);\n    } else if (req.method == \"PUT\") {\n        handle_put_key(*store_, req, resp);\n    } else {\n        resp.status = 405;\n    }\n}",
+    "hash": "abc1d132127879f2"
+   },
+   {
+    "id": "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+    "symbol": "cxx kvgrid kvnet kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+    "crate": "kvnet",
+    "name": "Server::handle(const Request &, Response &)",
+    "file": "src/net/server.cpp",
+    "line": 48,
+    "summary": "라우터에 요청을 넘기고 처리 시간을 잰다.",
+    "code": "void Server::handle(const Request &req, Response &resp)\n{\n    const auto start = std::chrono::steady_clock::now();\n    router_.dispatch(req, resp);\n    stats_.record(req.method, std::chrono::steady_clock::now() - start);\n}",
+    "hash": "446b4d6c63f9b5b2"
+   },
+   {
+    "id": "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+    "symbol": "cxx kvgrid kvnet kvnet::kv::net::Server::handle(const kv::net::Request &)",
+    "crate": "kvnet",
+    "name": "Server::handle(const Request &)",
+    "file": "src/net/server.cpp",
+    "line": 41,
+    "summary": "요청 하나를 처리하고 응답을 돌려준다.",
+    "code": "Response Server::handle(const Request &req)\n{\n    Response resp;\n    handle(req, resp);\n    return resp;\n}",
+    "keywords": [
+     "요청 처리"
+    ],
+    "hash": "a8892c9b68835a58"
+   },
+   {
+    "id": "kvnet::kv::net::Server::run()",
+    "symbol": "cxx kvgrid kvnet kvnet::kv::net::Server::run()",
+    "crate": "kvnet",
+    "name": "Server::run",
+    "file": "src/net/server.cpp",
+    "line": 22,
+    "summary": "연결을 받아 요청을 읽고 처리한 뒤 응답을 쓴다.",
+    "code": "void Server::run()\n{\n    while (!stopping_.load(std::memory_order_relaxed)) {\n        const int fd = ::accept(listen_fd_, nullptr, nullptr);\n        if (fd < 0) {\n            continue;\n        }\n        char buf[8192];\n        const auto n = ::recv(fd, buf, sizeof buf, 0);\n        if (auto req = parse_request(std::string_view(buf, n > 0 ? n : 0))) {\n            write_response(fd, handle(*req));\n        }\n        ::close(fd);\n    }\n}",
+    "hash": "a48eecafe32439de"
+   },
+   {
+    "id": "kvnet::kv::net::Client::send(const kv::net::Request &)",
+    "symbol": "cxx kvgrid kvnet kvnet::kv::net::Client::send(const kv::net::Request &)",
+    "crate": "kvnet",
+    "name": "Client::send",
+    "file": "src/net/client.cpp",
+    "line": 15,
+    "summary": "서버에 요청을 보내고 응답을 읽는다.",
+    "code": "Response Client::send(const Request &req)\n{\n    const std::string wire = req.method + ' ' + req.path + \" HTTP/1.1\\r\\nContent-Length: \"\n        + std::to_string(req.body.size()) + \"\\r\\n\\r\\n\" + req.body;\n    ::send(fd_, wire.data(), wire.size(), 0);\n    return read_response(fd_);\n}",
+    "hash": "170cdfdc4b7d2e5c"
+   },
+   {
+    "id": "kvd::load_config(int, char **)",
+    "symbol": "cxx kvgrid kvd kvd::load_config(int, char **)",
+    "crate": "kvd",
+    "name": "load_config",
+    "file": "src/kvd/config.cpp",
+    "line": 10,
+    "summary": "명령줄 인자와 KV_DATA_DIR 환경 변수로 설정을 만든다.",
+    "code": "kv::Config load_config(int argc, char **argv)\n{\n    kv::Config cfg;\n    if (const char *dir = std::getenv(\"KV_DATA_DIR\")) {\n        cfg.data_dir = dir;\n    }\n    for (int i = 1; i + 1 < argc; i += 2) {\n        if (std::strcmp(argv[i], \"--storage\") == 0) cfg.storage = argv[i + 1];\n        if (std::strcmp(argv[i], \"--port\") == 0) cfg.port = std::atoi(argv[i + 1]);\n    }\n    return cfg;\n}",
+    "hash": "5f2f91bc3baf6fc6"
+   },
+   {
+    "id": "kvd::main",
+    "symbol": "cxx kvgrid kvd kvd::main",
+    "crate": "kvd",
+    "name": "main",
+    "file": "src/kvd/main.cpp",
+    "line": 8,
+    "summary": "kvd 서버의 시작점. 설정을 읽고 저장소를 연 뒤 서버를 돌린다.",
+    "code": "int main(int argc, char **argv)\n{\n    const kv::Config cfg = load_config(argc, argv);\n    auto store = kv::store::open_storage(cfg);\n    kv::net::Server server(cfg.port, kv::net::Router(store.get()));\n    std::cerr << \"kvd: listening on :\" << cfg.port << '\\n';\n    server.run();\n    return 0;\n}",
+    "hash": "e89bc6eaa2aae742"
+   },
+   {
+    "id": "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+    "symbol": "cxx kvgrid kvctl kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+    "crate": "kvctl",
+    "name": "print_usage",
+    "file": "src/kvctl/main.cpp",
+    "line": 9,
+    "summary": "사용법을 표준 오류에 쓴다.",
+    "code": "static void print_usage(const char *argv0)\n{\n    std::fprintf(stderr, \"usage: %s get <key> | put <key> <value>\\n\", argv0);\n}",
+    "hash": "1adeabf58bffe2e5"
+   },
+   {
+    "id": "kvctl::run_get(kv::net::Client &, const std::string &)",
+    "symbol": "cxx kvgrid kvctl kvctl::run_get(kv::net::Client &, const std::string &)",
+    "crate": "kvctl",
+    "name": "run_get",
+    "file": "src/kvctl/commands.cpp",
+    "line": 7,
+    "summary": "키의 값을 서버에서 받아 출력한다.",
+    "code": "int run_get(kv::net::Client &client, const std::string &key)\n{\n    const auto resp = client.send({\"GET\", \"/v1/keys/\" + key, \"\"});\n    if (resp.status != 200) {\n        std::cerr << key << \": not found\\n\";\n        return 1;\n    }\n    std::cout << resp.body << '\\n';\n    return 0;\n}",
+    "hash": "7dfbf166e783db32"
+   },
+   {
+    "id": "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+    "symbol": "cxx kvgrid kvctl kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+    "crate": "kvctl",
+    "name": "run_put",
+    "file": "src/kvctl/commands.cpp",
+    "line": 18,
+    "summary": "키에 값을 저장하도록 서버에 보낸다.",
+    "code": "int run_put(kv::net::Client &client, const std::string &key, const std::string &value)\n{\n    return client.send({\"PUT\", \"/v1/keys/\" + key, value}).status == 204 ? 0 : 1;\n}",
+    "hash": "a20e1bd702571b2a"
+   },
+   {
+    "id": "kvctl::main",
+    "symbol": "cxx kvgrid kvctl kvctl::main",
+    "crate": "kvctl",
+    "name": "main",
+    "file": "src/kvctl/main.cpp",
+    "line": 15,
+    "summary": "kvctl의 시작점. 첫 인자로 get, put을 고른다.",
+    "code": "int main(int argc, char **argv)\n{\n    if (argc < 3) {\n        print_usage(argv[0]);\n        return 2;\n    }\n    kv::net::Client client(\"127.0.0.1\", 7070);\n    const std::string_view cmd = argv[1];\n    if (cmd == \"get\") return run_get(client, argv[2]);\n    if (cmd == \"put\" && argc == 4) return run_put(client, argv[2], argv[3]);\n    print_usage(argv[0]);\n    return 2;\n}",
+    "hash": "476bdd256d3ef4ac"
+   },
+   {
+    "id": "kvbench::bench::Stopwatch::elapsed_ms()",
+    "symbol": "cxx kvgrid kvbench kvbench::bench::Stopwatch::elapsed_ms()",
+    "crate": "kvbench",
+    "name": "Stopwatch::elapsed_ms",
+    "file": "bench/stopwatch.hpp",
+    "line": 14,
+    "summary": "시작한 뒤 지난 시간을 밀리초로 돌려준다.",
+    "code": "double Stopwatch::elapsed_ms() const noexcept\n{\n    using ms = std::chrono::duration<double, std::milli>;\n    return std::chrono::duration_cast<ms>(clock::now() - start_).count();\n}",
+    "hash": "6108094252e56885"
+   },
+   {
+    "id": "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+    "symbol": "cxx kvgrid kvbench kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+    "crate": "kvbench",
+    "name": "run_workload<kv::store::MemStorage>(const Workload &, std::size_t)",
+    "file": "bench/workload.hpp",
+    "line": 22,
+    "summary": "정해진 비율로 put과 get을 섞어 돌리고 걸린 시간을 잰다.",
+    "code": "template <typename Store>\nResult run_workload(const Workload &w, std::size_t ops)\n{\n    Store store;\n    Stopwatch sw;\n    std::mt19937 rng(w.seed);\n    for (std::size_t i = 0; i < ops; ++i) {\n        const auto key = \"k\" + std::to_string(rng() % w.keys);\n        if (rng() % 100 < w.write_percent) {\n            store.put(key, std::string(w.value_size, 'x'));\n        } else {\n            (void)store.get(key);\n        }\n    }\n    return Result{ops, sw.elapsed_ms()};\n}",
+    "hash": "dd349a8a90bc5dfb"
+   },
+   {
+    "id": "kvbench::main",
+    "symbol": "cxx kvgrid kvbench kvbench::main",
+    "crate": "kvbench",
+    "name": "main",
+    "file": "bench/main.cpp",
+    "line": 6,
+    "summary": "벤치마크의 시작점. 쓰기 비율 셋으로 돌리고 표로 출력한다.",
+    "code": "int main()\n{\n    for (const unsigned pct : {5u, 50u, 95u}) {\n        const auto r = bench::run_workload<kv::store::MemStorage>({42, 10000, 64, pct}, 1'000'000);\n        std::printf(\"%3u%% writes: %8.1f ms\\n\", pct, r.ms);\n    }\n    return 0;\n}",
+    "hash": "654a167b8ded4230"
+   }
+  ],
+  "edges": [
+   {
+    "from": "kvd::main",
+    "to": "kvd::load_config(int, char **)",
+    "kind": "call"
+   },
+   {
+    "from": "kvd::main",
+    "to": "kvcore::kv::store::open_storage(const kv::Config &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvd::main",
+    "to": "kvnet::kv::net::Server::run()",
+    "kind": "call"
+   },
+   {
+    "from": "kvcore::kv::store::open_storage(const kv::Config &)",
+    "to": "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+    "kind": "call"
+   },
+   {
+    "from": "kvnet::kv::net::Server::run()",
+    "to": "kvnet::parse_request(std::string_view)@src/net/http.cc",
+    "kind": "call"
+   },
+   {
+    "from": "kvnet::kv::net::Server::run()",
+    "to": "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvnet::kv::net::Server::run()",
+    "to": "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+    "to": "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+    "to": "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+    "to": "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "kind": "call",
+    "cond": "[method = GET]"
+   },
+   {
+    "from": "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+    "to": "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "kind": "call",
+    "cond": "[method = PUT]"
+   },
+   {
+    "from": "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "to": "kvcore::kv::store::MemStorage::get(const std::string &)",
+    "kind": "dyn"
+   },
+   {
+    "from": "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "to": "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "kind": "dyn"
+   },
+   {
+    "from": "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "to": "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+    "kind": "dyn"
+   },
+   {
+    "from": "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    "to": "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+    "kind": "dyn"
+   },
+   {
+    "from": "kvcore::kv::store::Storage::contains(const std::string &)",
+    "to": "kvcore::kv::store::MemStorage::get(const std::string &)",
+    "kind": "dyn"
+   },
+   {
+    "from": "kvcore::kv::store::Storage::contains(const std::string &)",
+    "to": "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "kind": "dyn"
+   },
+   {
+    "from": "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "to": "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "to": "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+    "kind": "call"
+   },
+   {
+    "from": "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+    "to": "kvcore::kv::store::encode_record(const kv::store::Record &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+    "to": "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+    "kind": "call"
+   },
+   {
+    "from": "kvcore::kv::store::encode_record(const kv::store::Record &)",
+    "to": "kvcore::kv_crc32",
+    "kind": "call"
+   },
+   {
+    "from": "kvctl::main",
+    "to": "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+    "kind": "call"
+   },
+   {
+    "from": "kvctl::main",
+    "to": "kvctl::run_get(kv::net::Client &, const std::string &)",
+    "kind": "call",
+    "cond": "[argv[1] = get]"
+   },
+   {
+    "from": "kvctl::main",
+    "to": "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+    "kind": "call",
+    "cond": "[argv[1] = put]"
+   },
+   {
+    "from": "kvctl::run_get(kv::net::Client &, const std::string &)",
+    "to": "kvnet::kv::net::Client::send(const kv::net::Request &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+    "to": "kvnet::kv::net::Client::send(const kv::net::Request &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvbench::main",
+    "to": "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+    "kind": "call"
+   },
+   {
+    "from": "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+    "to": "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+    "kind": "call"
+   },
+   {
+    "from": "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+    "to": "kvcore::kv::store::MemStorage::get(const std::string &)",
+    "kind": "call"
+   },
+   {
+    "from": "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+    "to": "kvbench::bench::Stopwatch::elapsed_ms()",
+    "kind": "call"
+   }
+  ],
+  "commands": [
+   {
+    "id": "bin:kvd",
+    "group": "실행 파일",
+    "verb": "BIN",
+    "label": "kvd",
+    "root": "kvd::main",
+    "desc": "HTTP 키-값 서버",
+    "reg": "src/kvd/main.cpp:8"
+   },
+   {
+    "id": "bin:kvctl",
+    "group": "실행 파일",
+    "verb": "BIN",
+    "label": "kvctl",
+    "root": "kvctl::main",
+    "desc": "키-값 서버의 명령줄 클라이언트",
+    "reg": "src/kvctl/main.cpp:15"
+   },
+   {
+    "id": "bin:kvbench",
+    "group": "실행 파일",
+    "verb": "BIN",
+    "label": "kvbench",
+    "root": "kvbench::main",
+    "desc": "메모리 저장소 벤치마크",
+    "reg": "bench/main.cpp:6"
+   }
+  ]
+ },
+ "commits": [
+  {
+   "sha": "3f9a1c2",
+   "title": "FileStorage::get이 체크섬이 틀린 레코드를 건너뜀",
+   "pr": 57,
+   "mergedAt": "11월 18일",
+   "files": [
+    {
+     "path": "src/core/file_storage.cpp",
+     "add": 14,
+     "del": 2
+    },
+    {
+     "path": "include/kv/file_storage.h",
+     "add": 1,
+     "del": 0
+    }
+   ],
+   "delta": {
+    "functions": {
+     "added": [
+      {
+       "id": "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+       "symbol": "cxx kvgrid kvcore kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+       "crate": "kvcore",
+       "name": "FileStorage::verify",
+       "file": "src/core/file_storage.cpp",
+       "line": 52,
+       "summary": "레코드의 체크섬이 파일에 적힌 값과 같은지 본다.",
+       "code": "bool FileStorage::verify(const Record &rec, std::uint32_t stored) const\n{\n    const auto bytes = encode_record(rec);\n    return kv_crc32(bytes.data(), bytes.size() - 4) == stored;\n}",
+       "hash": "b39982d1e406b3a4"
+      }
+     ],
+     "modified": [
+      {
+       "id": "kvcore::kv::store::FileStorage::get(const std::string &)",
+       "symbol": "cxx kvgrid kvcore kvcore::kv::store::FileStorage::get(const std::string &)",
+       "crate": "kvcore",
+       "name": "FileStorage::get",
+       "file": "src/core/file_storage.cpp",
+       "line": 24,
+       "summary": "캐시를 먼저 보고, 없으면 데이터 파일에서 레코드를 읽는다. 체크섬이 틀린 레코드는 없는 것으로 본다.",
+       "code": "std::optional<std::string> FileStorage::get(const std::string &key) const\n{\n    if (auto hit = cache_.get(key)) {\n        return (*hit)->value;\n    }\n    const auto off = offsets_.find(key);\n    if (off == offsets_.end()) {\n        return std::nullopt;\n    }\n    const auto bytes = read_at(off->second);\n    auto rec = decode_record(bytes);\n    if (!rec || !verify(*rec, get_u32(bytes, bytes.size() - 4))) {\n        return std::nullopt; // torn or corrupted write\n    }\n    return rec->value;\n}",
+       "keywords": [
+        "파일 저장소",
+        "디스크",
+        "체크섬"
+       ],
+       "hash": "caf14ec7dd12bf5e"
+      }
+     ]
+    },
+    "edges": {
+     "added": [
+      {
+       "from": "kvcore::kv::store::FileStorage::get(const std::string &)",
+       "to": "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+       "kind": "call"
+      },
+      {
+       "from": "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+       "to": "kvcore::kv::store::encode_record(const kv::store::Record &)",
+       "kind": "call"
+      },
+      {
+       "from": "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+       "to": "kvcore::kv_crc32",
+       "kind": "call"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "sha": "8be04d7",
+   "title": "CMake 최소 버전을 3.20으로 올림",
+   "pr": 58,
+   "mergedAt": "11월 19일",
+   "files": [
+    {
+     "path": "CMakeLists.txt",
+     "add": 1,
+     "del": 1
+    }
+   ],
+   "delta": {}
+  },
+  {
+   "sha": "c51e9aa",
+   "title": "kvctl에 stats 서브커맨드 추가",
+   "pr": 61,
+   "mergedAt": "11월 21일",
+   "files": [
+    {
+     "path": "src/kvctl/main.cpp",
+     "add": 3,
+     "del": 2
+    },
+    {
+     "path": "src/kvctl/commands.cpp",
+     "add": 7,
+     "del": 0
+    }
+   ],
+   "delta": {
+    "functions": {
+     "added": [
+      {
+       "id": "kvctl::run_stats(kv::net::Client &)",
+       "symbol": "cxx kvgrid kvctl kvctl::run_stats(kv::net::Client &)",
+       "crate": "kvctl",
+       "name": "run_stats",
+       "file": "src/kvctl/commands.cpp",
+       "line": 23,
+       "summary": "서버의 요청 통계를 받아 출력한다.",
+       "code": "int run_stats(kv::net::Client &client)\n{\n    const auto resp = client.send({\"GET\", \"/v1/stats\", \"\"});\n    std::cout << resp.body << '\\n';\n    return resp.status == 200 ? 0 : 1;\n}",
+       "hash": "792331c3a0396356"
+      }
+     ],
+     "modified": [
+      {
+       "id": "kvctl::main",
+       "symbol": "cxx kvgrid kvctl kvctl::main",
+       "crate": "kvctl",
+       "name": "main",
+       "file": "src/kvctl/main.cpp",
+       "line": 15,
+       "summary": "kvctl의 시작점. 첫 인자로 get, put, stats를 고른다.",
+       "code": "int main(int argc, char **argv)\n{\n    if (argc < 2) {\n        print_usage(argv[0]);\n        return 2;\n    }\n    kv::net::Client client(\"127.0.0.1\", 7070);\n    const std::string_view cmd = argv[1];\n    if (cmd == \"stats\") return run_stats(client);\n    if (cmd == \"get\" && argc == 3) return run_get(client, argv[2]);\n    if (cmd == \"put\" && argc == 4) return run_put(client, argv[2], argv[3]);\n    print_usage(argv[0]);\n    return 2;\n}",
+       "hash": "a79a21b51ebf666f"
+      }
+     ]
+    },
+    "edges": {
+     "added": [
+      {
+       "from": "kvctl::main",
+       "to": "kvctl::run_stats(kv::net::Client &)",
+       "kind": "call",
+       "cond": "[argv[1] = stats]"
+      },
+      {
+       "from": "kvctl::run_stats(kv::net::Client &)",
+       "to": "kvnet::kv::net::Client::send(const kv::net::Request &)",
+       "kind": "call"
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "tests": [
+  {
+   "name": "Crc32Test.KnownVector",
+   "crate": "kvcore",
+   "kind": "단위",
+   "entry": [
+    "kvcore::kv_crc32"
+   ]
+  },
+  {
+   "name": "RecordTest.RoundTrip",
+   "crate": "kvcore",
+   "kind": "단위",
+   "entry": [
+    "kvcore::kv::store::encode_record(const kv::store::Record &)",
+    "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)"
+   ]
+  },
+  {
+   "name": "LruCacheTest.EvictsOldest",
+   "crate": "kvcore",
+   "kind": "단위",
+   "entry": [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)"
+   ]
+  },
+  {
+   "name": "FileStorageTest.ReopenKeepsValues",
+   "crate": "kvcore",
+   "kind": "통합",
+   "entry": [
+    "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+    "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+    "kvcore::kv::store::FileStorage::get(const std::string &)"
+   ]
+  },
+  {
+   "name": "ServerTest.GetMissingKeyIs404",
+   "crate": "kvnet",
+   "kind": "통합",
+   "entry": [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &)"
+   ]
+  },
+  {
+   "name": "KvctlTest.UsageOnNoArgs",
+   "crate": "kvctl",
+   "kind": "통합",
+   "entry": [
+    "kvctl::main"
+   ],
+   "since": "c51e9aa"
+  }
+ ],
+ "couplings": [
+  {
+   "id": "record-format",
+   "label": "레코드 형식",
+   "functions": [
+    "kvcore::kv::store::encode_record(const kv::store::Record &)",
+    "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)"
+   ],
+   "note": "encode_record가 쓰는 바이트 배치를 decode_record가 읽는다"
+  }
+ ],
+ "policy": {
+  "fullRunPaths": [
+   "(^|/)CMakeLists\\.txt$",
+   "\\.cmake$",
+   "(^|/)conanfile\\.(txt|py)$",
+   "(^|/)vcpkg\\.json$"
+  ],
+  "fullRunLabel": "CMakeLists.txt, *.cmake, conanfile, vcpkg.json"
+ },
+ "ui": {
+  "start": {
+   "command": "bin:kvd",
+   "function": "kvnet::kv::net::Server::handle(const kv::net::Request &)"
+  },
+  "samples": [
+   "요청은 어디서 처리돼?",
+   "체크섬은 어디서 계산해?",
+   "캐시에서 오래된 항목은 언제 지워져?"
+  ],
+  "searchPlaceholder": "kvgrid 코드에 대해 질문하세요"
+ }
+}

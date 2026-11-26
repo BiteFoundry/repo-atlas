@@ -5,8 +5,8 @@ import {
   ENG, ctx, snap, diff, cur, inspected, filter, results, setResultsOpen, diffOn, hb, hh,
   kinship, callersOf, pathTo, impactOf, type Cmd, type EdgeV, type Fn, type Snap,
 } from './store';
-import { DLABEL, KIND_LABEL, RULE_LABEL, VERDICT, dlabel, hl, reasonText, ruleDetail } from './text';
-import { CodeBlock, CrateChip, EkTag } from './bits';
+import { DLABEL, KIND_LABEL, VERDICT, cFamily, dlabel, hl, langWord, reasonText, ruleDetail, ruleLabel, unit } from './text';
+import { CodeBlock, CrateChip, EkTag, FileBadge, FnName } from './bits';
 import { progressive } from './later';
 import { selectCmd, reveal, inspectLink, revealFromSearch, chooseCommit, revealImpact, copyCommand, focusIfGraph } from './actions';
 import { ChartSection } from './chart';
@@ -58,7 +58,7 @@ export function Head(): JSX.Element {
       <div class="cdesc">{c.desc}</div>
       {x ? <div class="cimpact">이번 비교의 영향: <b>{x.kind === 'new' ? '새로 추가된 커맨드' : x.d + '촌 ' + KIND_LABEL[x.kind]}</b>{x.kind === 'new' ? '' : ', ' + S.F[x.via].name + ' 경유'}</div> : null}
       <div class="cmeta"><span>등록 위치 <span class="mono">{c.reg}</span></span><span>핸들러 <span class="mono">{S.F[c.root].name}</span></span></div>
-      <div class="cmeta"><span>도달하는 함수 <b>{reached.n}</b>개</span><span>거치는 crate <b>{Object.keys(byCrate).length}</b>개</span><span>비동기·네트워크 경계 <b>{bounds}</b>곳</span></div>
+      <div class="cmeta"><span>도달하는 함수 <b>{reached.n}</b>개</span><span>거치는 {unit()} <b>{Object.keys(byCrate).length}</b>개</span><span>비동기·네트워크 경계 <b>{bounds}</b>곳</span></div>
       <div class="crates">{Object.entries(byCrate).sort((a, b) => b[1] - a[1]).map(([cr, n]) => <CrateChip cr={cr} n={n} />)}</div>
     </>;
   })()}</>;
@@ -100,9 +100,9 @@ export function Inspector(): JSX.Element {
     // a function many commands reach lists them all; the rows past the panel's height come later,
     // once clicks have stopped for a moment (drawing them took the processor from the next click)
     const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP, true);
-    const link = (x: string, e: EdgeV | null) => <button data-inspect={x} onClick={() => inspectLink(x)}><EkTag e={e} /><span>{F[x].name}</span></button>;
+    const link = (x: string, e: EdgeV | null) => <button data-inspect={x} onClick={() => inspectLink(x)}><EkTag e={e} /><span><FnName n={F[x].name} /></span></button>;
     return <>
-      <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div>{f.lt ? <p class="libt">라이브러리가 부르는 구현: <span class="mono">{f.lt}</span></p> : null}<p>{f.sum}</p>{docRest(f) ? <p class="explain">{docRest(f)}</p> : null}{f.note ? <p class="note">{f.note}</p> : null}</section>
+      <section><span class="label">선택한 함수</span><h2><FnName n={f.name} /></h2><span class="loc">{f.file}:{f.line}<FileBadge path={f.file} /></span><div><CrateChip cr={f.cr} /></div>{f.lt ? <p class="libt">라이브러리가 부르는 구현: <span class="mono">{f.lt}</span></p> : null}<p>{f.sum}</p>{docRest(f) ? <p class="explain">{docRest(f)}</p> : null}{f.note ? <p class="note">{f.note}</p> : null}</section>
       <DiffSection f={f} />
       <ChartSection id={id} />
       <section><span class="label">커맨드와의 촌수</span>
@@ -115,7 +115,7 @@ export function Inspector(): JSX.Element {
       <section><span class="label">{c0.verb + ' ' + c0.label} 에서 오는 경로</span>
         {p ? <div class="trail">{p.map((s, i) => {
           const ind = !!(s.e && ENG.INDIRECT.has(s.e.k));
-          return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind && s.e ? s.e.via || '⇢' : '→'}</span> : null}<button data-go={s.id} onClick={() => { reveal(cur(), s.id, true); focusIfGraph(); }}>{F[s.id].name}</button></>;
+          return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind && s.e ? s.e.via || '⇢' : '→'}</span> : null}<button data-go={s.id} onClick={() => { reveal(cur(), s.id, true); focusIfGraph(); }}><FnName n={F[s.id].name} /></button></>;
         })}</div> : <p class="empty">현재 커맨드에서는 이 함수에 닿지 않습니다.</p>}
       </section>
       <section><span class="label">호출하는 곳 {callers.length}</span><div class="links">{callers.length ? callers.map(c => link(c.id, c.e)) : <span class="empty">{f.lt ? '없음. 라이브러리 코드가 부릅니다.' : '없음. 외부 커맨드의 핸들러입니다.'}</span>}</div>
@@ -154,7 +154,7 @@ export function Results(): JSX.Element {
     const top = r.rows.length ? r.rows[0].s : 1;
     return <>
       <header><span>"{r.q}" 결과 {r.rows.length}개</span><button id="rclose" onClick={() => setResultsOpen(false)}>닫기</button></header>
-      {r.rows.length ? r.rows.map(({ f, s, n }) => <button class="res" data-hit={f.id} onClick={() => revealFromSearch(f.id)}><span class="n">{f.name}</span><span class="bar" title="관련도"><i style={'width:' + Math.round(s / top * 100) + '%'}></i></span><span class="s">{f.sum || f.doc}</span>
+      {r.rows.length ? r.rows.map(({ f, s, n }) => <button class="res" data-hit={f.id} onClick={() => revealFromSearch(f.id)}><span class="n"><FnName n={f.name} /></span><span class="bar" title="관련도"><i style={'width:' + Math.round(s / top * 100) + '%'}></i></span><span class="s">{f.sum || f.doc}</span>
         <span class="w">{n ? '가장 가까운 커맨드 ' + n.c.verb + ' ' + n.c.label + ' · ' + n.d + '촌' + (n.ind ? ' · 간접' : '') : unreachedNote(f.id)}</span></button>)
         : <p class="empty">맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.</p>}
       <p class="explain" style="padding:8px 6px 2px">함수 이름, 모듈과 파일 경로(snake_case와 CamelCase 경계로 나눔), 요약, 문서 주석, 키워드를 BM25로 점수 매깁니다. 한국어는 조사를 하나 떼고 두 글자씩 끊어 맞춥니다. 어느 커맨드에서도 닿지 않는 함수는 낮추고, 상위 후보끼리 호출로 가까우면 올립니다.</p>
@@ -176,9 +176,19 @@ export function Timeline(): JSX.Element {
   })()}</>;
 }
 
-function nextestCmd(): string {
+/** The command that runs the selected tests (atlas-tui impact.rs test_command): cargo nextest
+ * for Rust, ctest for C and C++ (gtest and Catch2 tests registered by name). ctest cannot pick
+ * the tests of the targets that depend on another, so a widened selection runs them all. */
+function testCmd(): string {
   const D = diff();
   if (!D) return '';
+  if (cFamily()) {
+    const all = 'ctest --output-on-failure';
+    if (D.verdict === 'full') return all;
+    if (D.verdict === 'widen' && D.hubCrates.length) return '# 타깃 ' + D.hubCrates.join(', ') + '에 의존하는 테스트 전체\n' + all;
+    if (!D.tests.length) return '# 선택된 테스트 없음';
+    return all + " \\\n  -R '^(" + D.tests.map(t => t.name.replace(/[\\.^$|()[\]{}*+?]/g, '\\$&')).join('|') + ")$'";
+  }
   if (D.verdict === 'full') return 'cargo nextest run --workspace';
   const parts = D.tests.map(t => 'test(=' + t.name + ')');
   if (D.verdict === 'widen' && D.hubCrates.length) parts.unshift(...D.hubCrates.map(c => 'rdeps(' + c + ')'));
@@ -203,10 +213,10 @@ export function ImpactView(): JSX.Element {
     return <>
       <div class="ihead"><span class="label">{one ? '커밋 1개' : '커밋 ' + (D.hi - D.bi) + '개'}</span><h2>{one ? hc.title : bc.sha + ' 이후 ' + (D.hi - D.bi) + '개 커밋'}</h2>
         <span class="range">{bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + ' 머지 · 파일 ' + D.files.length + '개'}</span></div>
-      <div class={'verdict v-' + D.verdict}><span class="label">PR 단계 테스트 판정</span><h3>{vd[0]}</h3><p>{vd[1] + '. ' + (hit.length ? '걸린 규칙: ' + hit.map(r => RULE_LABEL[r.id]).join(', ') + '.' : '걸린 규칙이 없습니다.')}</p>
-        <div class="vstats"><span>바뀐 함수 <b>{fnN}</b>개 (추가 {D.n.add}, 수정 {D.n.mod}, 삭제 {D.n.del})</span><span>호출 관계 <b>+{D.eAdd} −{D.eDel}</b></span><span>영향받는 커맨드 <b>{D.impact.length}</b> / {S.CMDS.length}</span><span>실행할 테스트 <b>{D.verdict === 'full' ? total : D.tests.length}</b> / {total}{D.verdict === 'widen' && D.hubCrates.length ? ' + crate 범위' : ''}</span></div></div>
+      <div class={'verdict v-' + D.verdict}><span class="label">PR 단계 테스트 판정</span><h3>{vd[0]}</h3><p>{vd[1] + '. ' + (hit.length ? '걸린 규칙: ' + hit.map(r => ruleLabel(r.id)).join(', ') + '.' : '걸린 규칙이 없습니다.')}</p>
+        <div class="vstats"><span>바뀐 함수 <b>{fnN}</b>개 (추가 {D.n.add}, 수정 {D.n.mod}, 삭제 {D.n.del})</span><span>호출 관계 <b>+{D.eAdd} −{D.eDel}</b></span><span>영향받는 커맨드 <b>{D.impact.length}</b> / {S.CMDS.length}</span><span>실행할 테스트 <b>{D.verdict === 'full' ? total : D.tests.length}</b> / {total}{D.verdict === 'widen' && D.hubCrates.length ? ' + ' + unit() + ' 범위' : ''}</span></div></div>
       <section class="isec"><span class="label">영향받는 외부 커맨드 {D.impact.length}</span>
-        {D.impact.length ? null : <p class="iempty">바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.{D.verdict === 'full' ? ' 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.' : ''}</p>}
+        {D.impact.length ? null : <p class="iempty">바뀐 {langWord()} 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.{D.verdict === 'full' ? ' 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.' : ''}</p>}
         <For each={D.impact.slice(0, shownI())}>{x => {
           const why = x.kind === 'new' ? '이 비교에서 새로 등록된 커맨드입니다. 등록 위치 ' + x.c.reg :
             x.kind === 'data' ? F[x.via].name + '까지는 호출로 닿고, 거기서부터는 ' + (x.group ? x.group.label : '') + '으로 바뀐 코드와 이어집니다. 호출 경로에는 나타나지 않는 결합입니다.' :
@@ -215,7 +225,7 @@ export function ImpactView(): JSX.Element {
             <span class="chon">{x.d}<small>촌</small></span><div class="why"><span class={'kchip k-' + x.kind}>{KIND_LABEL[x.kind]}</span>
               <div class="ipath">{x.ids.map((id, i) => {
                 const e = x.edges[i - 1], ind = !!(e && ENG.INDIRECT.has(e.k));
-                return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind ? e.via || '⇢' : '→'}</span> : null}<button data-ireveal={x.c.id + '|' + id} class={i === x.ids.length - 1 ? 'hitfn' : undefined} onClick={() => revealImpact(x.c.id, id)}>{F[id].name}</button></>;
+                return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind ? e.via || '⇢' : '→'}</span> : null}<button data-ireveal={x.c.id + '|' + id} class={i === x.ids.length - 1 ? 'hitfn' : undefined} onClick={() => revealImpact(x.c.id, id)}><FnName n={F[id].name} /></button></>;
               })}</div><span class="ifoot">{why}</span></div></div>;
         }}</For>
       </section>
@@ -229,11 +239,11 @@ export function ImpactView(): JSX.Element {
             : <p class="iempty">바뀐 함수에 닿는 테스트가 없습니다.</p>}
           {D.verdict === 'full' ? <p class="ifoot">PR 단계에서는 테스트 {total}개를 모두 돌립니다.</p>
             : D.skipped.length ? <details class="unreach"><summary>이번에 건너뛰는 테스트 {D.skipped.length}개</summary><p class="mono">{D.skipped.map(t => t.name).join(', ')}</p></details> : null}
-          <div class="cmdline"><pre id="ncmd">{nextestCmd()}</pre><button id="ncopy" onClick={ev => copyCommand(ev.currentTarget)}>복사</button></div>
+          <div class="cmdline"><pre id="ncmd">{testCmd()}</pre><button id="ncopy" onClick={ev => copyCommand(ev.currentTarget)}>복사</button></div>
         </section>
-        <section class="isec"><span class="label">판정 규칙</span><ul class="rules">{D.rules.map(r => <li class={r.hit ? 'hit ' + r.level : ''}><span class="st">{r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음'}</span><b>{RULE_LABEL[r.id]}</b><span class="dt">{ruleDetail(r)}</span></li>)}</ul></section>
+        <section class="isec"><span class="label">판정 규칙</span><ul class="rules">{D.rules.map(r => <li class={r.hit ? 'hit ' + r.level : ''}><span class="st">{r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음'}</span><b>{ruleLabel(r.id)}</b><span class="dt">{ruleDetail(r)}</span></li>)}</ul></section>
         <section class="isec"><span class="label">바뀐 파일과 함수</span><div class="flist">{D.files.map(f => <span class="f"><span class="p">{f.path}</span><span class="pa">+{f.add}</span><span class="pd">−{f.del}</span>{one ? null : <span class="mono hnote">{f.sha}</span>}</span>)}</div>
-          {ch.length ? <div class="fnchips">{ch.map(id => <button data-inspect={id} onClick={() => inspectLink(id)}><span class={'dchip d-' + D.st[id]}>{DLABEL[D.st[id]]}</span>{F[id].name}</button>)}</div> : <p class="iempty">바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.</p>}</section>
+          {ch.length ? <div class="fnchips">{ch.map(id => <button data-inspect={id} onClick={() => inspectLink(id)}><span class={'dchip d-' + D.st[id]}>{DLABEL[D.st[id]]}</span><FnName n={F[id].name} /></button>)}</div> : <p class="iempty">{cFamily() ? '바뀐 ' + langWord() + ' 함수가 없습니다. 바뀐 것은 빌드 설정 같은 함수 밖의 파일뿐입니다.' : '바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.'}</p>}</section>
         <p class="ifoot">머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을 판정 규칙에 더합니다.</p>
         </>;
       })()}

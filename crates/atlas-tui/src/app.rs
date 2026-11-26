@@ -1,8 +1,8 @@
 //! The app's state and what each key does. Nothing here touches the terminal.
 
 use atlas_engine::{Change, Diff, Engine, Kin, Merged, Verdict, View};
-use atlas_model::Atlas;
 use atlas_model::schema::{Command, Edge, Function};
+use atlas_model::{Atlas, Lang};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -246,6 +246,8 @@ pub struct App<'a> {
     /// The cursors when the pending comparison was asked for
     marks: Option<Marks<'a>>,
     pub crate_names: HashMap<&'a str, &'a str>,
+    /// `repo.lang`: C and C++ data call crates targets and highlight code as C/C++
+    pub lang: Lang,
     /// The comparison: on or off, and its base and head snapshots (head alone when off)
     pub diff_on: bool,
     pub base: usize,
@@ -396,6 +398,7 @@ impl<'a> App<'a> {
             requests: 0,
             marks: None,
             crate_names,
+            lang: atlas.repo.lang(),
             diff_on,
             base,
             head,
@@ -801,6 +804,34 @@ impl<'a> App<'a> {
         self.view().snapshot.functions.get(id).copied()
     }
 
+    /// What the data's `crates` are: crates in Rust data, (CMake) targets in C and C++ data.
+    pub fn unit(&self) -> &'static str {
+        if self.lang.is_c_family() {
+            "타깃"
+        } else {
+            "crate"
+        }
+    }
+
+    /// The language in a sentence ("바뀐 Rust 함수").
+    pub fn lang_word(&self) -> &'static str {
+        match self.lang {
+            Lang::Rust => "Rust",
+            Lang::C => "C",
+            Lang::Cpp => "C++",
+        }
+    }
+
+    /// A function name for `w` columns: as it is in Rust data (the pane cuts it), shortened where
+    /// it is least missed in C and C++ data (`text::short_name`).
+    pub fn name_in(&self, name: &str, w: usize) -> String {
+        if self.lang.is_c_family() {
+            crate::text::short_name(name, w.max(8))
+        } else {
+            name.to_string()
+        }
+    }
+
     pub fn crate_name(&self, id: &str) -> &'a str {
         self.crate_names.get(id).copied().unwrap_or("")
     }
@@ -1193,7 +1224,7 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('o') => return Action::Open(self.web_hash()),
             KeyCode::Char('y') => match self.diff() {
-                Some(d) => return Action::Copy(d.nextest()),
+                Some(d) => return Action::Copy(crate::impact::test_command(self, d)),
                 None => self.status = Some("비교가 꺼져 있어 복사할 테스트 명령이 없습니다".into()),
             },
             c if self.focus == Focus::Tree && self.middle == Middle::Impact => {

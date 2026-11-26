@@ -1,0 +1,205 @@
+── keys: 2
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Server::handle(const Request &) ───────────┐
+│ 실행 파일  3                   ││ 커밋 1개                                          ││ 선택한 함수                                       │
+│▷● BIN kvd                      ││ kvctl에 stats 서브커맨드 추가                     ││ Server::handle(const Request &)                   │
+│   HTTP 키-값 서버 · 함수 22개 …││ 8be04d7..c51e9aa · PR #61 · 11월 21일 머지 · 파일 ││ src/net/server.cpp:41 [C++]  kvnet                │
+│   BIN kvctl                    ││ 2개                                               ││ 요청 하나를 처리하고 응답을 돌려준다.             │
+│   [영향 1촌 · 직접] 키-값 서버…││                                                   ││                                                   │
+│   BIN kvbench                  ││ PR 단계 테스트 판정                               ││ 커맨드와의 촌수                                   │
+│   메모리 저장소 벤치마크 · 함… ││ 선택 실행                                         ││▷   3촌 BIN kvd  직접                              │
+│                                ││ 영향받는 테스트만 돌려도 됩니다. 걸린 규칙이      ││   호출 경로가 없는 커맨드 2개                     │
+│                                ││ 없습니다.                                         ││                                                   │
+│                                ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ BIN kvd 에서 오는 경로                            │
+│                                ││ +2 −0 · 영향받는 커맨드 1 / 3 · 실행할 테스트 1 / ││ main → Server::run → Server::handle(const         │
+│                                ││ 6                                                 ││ Request &)                                        │
+│                                ││                                                   ││                                                   │
+│                                ││ 영향받는 외부 커맨드 1                            ││ 호출하는 곳 1                                     │
+│                                ││▶ 1촌 BIN kvctl [직접]                             ││   Server::run kvnet                               │
+│                                ││     main                                          ││ 호출하는 대상 1                                   │
+│                                ││     바뀐 함수 main까지 호출로 바로 닿습니다.      ││   Server::handle(…) kvnet                         │
+│                                ││                                                   ││                                                   │
+│                                ││ 다시 돌릴 테스트 1개                              ││ 코드                                              │
+│                                ││   KvctlTest.UsageOnNoArgs  통합  이 비교에서 추가 ││ 41 Response Server::handle(const Request &req)    │
+│                                ││ 이번에 건너뛰는 테스트 5개: Crc32Test.KnownVector,││ 42 {                                              │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest,  ││ 43     Response resp;                             │
+│                                ││ FileStorageTest.ReopenKeepsValues,                ││ 44     handle(req, resp);                         │
+│                                ││ ServerTest.GetMissingKeyIs404                     ││ 45     return resp;                               │
+│                                ││   ctest --output-on-failure \                     ││ 46 }                                              │
+│                                ││     -R '^(KvctlTest\.UsageOnNoArgs)$'             ││                                                   │
+│                                ││   y 키로 복사                                     ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││ 판정 규칙                                         ││                                                   │
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││                                                   │
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json││                                                   │
+│                                ││     변경 없음                                     ││                                                   │
+│                                ││   [해당 없음] 데이터로 결합된 코드 변경           ││                                                   │
+│                                ││     등록된 데이터 결합(레코드 형식)에 닿는 변경   ││                                                   │
+│                                ││     없음                                          ││                                                   │
+│                                ││   [해당 없음] 공통 유틸 변경                      ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 커맨드와 함수  Enter 트리에서 보기  y 테스트 명령 복사  r 히스토리  t 호출 트리  o 브라우저  ? 도움말  q 끝
+── keys: down
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Server::handle(const Request &) ───────────┐
+│ 실행 파일  3                   ││ 없습니다.                                         ││ 선택한 함수                                       │
+│▷● BIN kvd                      ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ Server::handle(const Request &)                   │
+│   HTTP 키-값 서버 · 함수 22개 …││ +2 −0 · 영향받는 커맨드 1 / 3 · 실행할 테스트 1 / ││ src/net/server.cpp:41 [C++]  kvnet                │
+│   BIN kvctl                    ││ 6                                                 ││ 요청 하나를 처리하고 응답을 돌려준다.             │
+│   [영향 1촌 · 직접] 키-값 서버…││                                                   ││                                                   │
+│   BIN kvbench                  ││ 영향받는 외부 커맨드 1                            ││ 커맨드와의 촌수                                   │
+│   메모리 저장소 벤치마크 · 함… ││  1촌 BIN kvctl [직접]                             ││▷   3촌 BIN kvd  직접                              │
+│                                ││     main                                          ││   호출 경로가 없는 커맨드 2개                     │
+│                                ││     바뀐 함수 main까지 호출로 바로 닿습니다.      ││                                                   │
+│                                ││                                                   ││ BIN kvd 에서 오는 경로                            │
+│                                ││ 다시 돌릴 테스트 1개                              ││ main → Server::run → Server::handle(const         │
+│                                ││   KvctlTest.UsageOnNoArgs  통합  이 비교에서 추가 ││ Request &)                                        │
+│                                ││ 이번에 건너뛰는 테스트 5개: Crc32Test.KnownVector,││                                                   │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest,  ││ 호출하는 곳 1                                     │
+│                                ││ FileStorageTest.ReopenKeepsValues,                ││   Server::run kvnet                               │
+│                                ││ ServerTest.GetMissingKeyIs404                     ││ 호출하는 대상 1                                   │
+│                                ││   ctest --output-on-failure \                     ││   Server::handle(…) kvnet                         │
+│                                ││     -R '^(KvctlTest\.UsageOnNoArgs)$'             ││                                                   │
+│                                ││   y 키로 복사                                     ││ 코드                                              │
+│                                ││                                                   ││ 41 Response Server::handle(const Request &req)    │
+│                                ││ 판정 규칙                                         ││ 42 {                                              │
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││ 43     Response resp;                             │
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json││ 44     handle(req, resp);                         │
+│                                ││     변경 없음                                     ││ 45     return resp;                               │
+│                                ││   [해당 없음] 데이터로 결합된 코드 변경           ││ 46 }                                              │
+│                                ││     등록된 데이터 결합(레코드 형식)에 닿는 변경   ││                                                   │
+│                                ││     없음                                          ││                                                   │
+│                                ││   [해당 없음] 공통 유틸 변경                      ││                                                   │
+│                                ││     공통 유틸로 표시된 함수 변경 없음             ││                                                   │
+│                                ││   [해당 없음] 가상 함수 구현체를 거치는 경로      ││                                                   │
+│                                ││     영향 경로에 가상 함수 호출 없음               ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││ 바뀐 파일과 함수                                  ││                                                   │
+│                                ││   src/kvctl/main.cpp +3 −2                        ││                                                   │
+│                                ││   src/kvctl/commands.cpp +7 −0                    ││                                                   │
+│                                ││▶  [수정] main                                     ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 커맨드와 함수  Enter 트리에서 보기  y 테스트 명령 복사  r 히스토리  t 호출 트리  o 브라우저  ? 도움말  q 끝
+── keys: enter
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · main ──────────────────────────────────────┐
+│ 실행 파일  3                   ││ 없습니다.                                         ││ 선택한 함수                                       │
+│   BIN kvd                      ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ main [수정]                                       │
+│   HTTP 키-값 서버 · 함수 22개 …││ +2 −0 · 영향받는 커맨드 1 / 3 · 실행할 테스트 1 / ││ src/kvctl/main.cpp:15 [C++]  kvctl                │
+│▷● BIN kvctl                    ││ 6                                                 ││ kvctl의 시작점. 첫 인자로 get, put, stats를       │
+│   [영향 1촌 · 직접] 키-값 서버…││                                                   ││ 고른다.                                           │
+│   BIN kvbench                  ││ 영향받는 외부 커맨드 1                            ││                                                   │
+│   메모리 저장소 벤치마크 · 함… ││  1촌 BIN kvctl [직접]                             ││ 이번 비교에서 바뀐 코드 [수정]                    │
+│                                ││     main                                          ││ c51e9aa kvctl에 stats 서브커맨드 추가             │
+│                                ││     바뀐 함수 main까지 호출로 바로 닿습니다.      ││ src/kvctl/main.cpp:15  +3 −2                      │
+│                                ││                                                   ││ 15  int main(int argc, char **argv)               │
+│                                ││ 다시 돌릴 테스트 1개                              ││ 16  {                                             │
+│                                ││   KvctlTest.UsageOnNoArgs  통합  이 비교에서 추가 ││ 17 -    if (argc < 3) {                           │
+│                                ││ 이번에 건너뛰는 테스트 5개: Crc32Test.KnownVector,││ 17 +    if (argc < 2) {                           │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest,  ││ 18          print_usage(argv[0]);                 │
+│                                ││ FileStorageTest.ReopenKeepsValues,                ││ 19          return 2;                             │
+│                                ││ ServerTest.GetMissingKeyIs404                     ││ 20      }                                         │
+│                                ││   ctest --output-on-failure \                     ││ 21      kv::net::Client client("127.0.0.1", 7070);│
+│                                ││     -R '^(KvctlTest\.UsageOnNoArgs)$'             ││ 22      const std::string_view cmd = argv[1];     │
+│                                ││   y 키로 복사                                     ││ 23 -    if (cmd == "get") return run_get(client, a│
+│                                ││                                                   ││ 23 +    if (cmd == "stats") return run_stats(clien│
+│                                ││ 판정 규칙                                         ││ 24 +    if (cmd == "get" && argc == 3) return run_│
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││ 25      if (cmd == "put" && argc == 4) return run_│
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json││ 26      print_usage(argv[0]);                     │
+│                                ││     변경 없음                                     ││ 27      return 2;                                 │
+│                                ││   [해당 없음] 데이터로 결합된 코드 변경           ││ 28  }                                             │
+│                                ││     등록된 데이터 결합(레코드 형식)에 닿는 변경   ││ 이 함수에 닿는 테스트 1                           │
+│                                ││     없음                                          ││ KvctlTest.UsageOnNoArgs                           │
+│                                ││   [해당 없음] 공통 유틸 변경                      ││                                                   │
+│                                ││     공통 유틸로 표시된 함수 변경 없음             ││ 커맨드와의 촌수                                   │
+│                                ││   [해당 없음] 가상 함수 구현체를 거치는 경로      ││▷   1촌 BIN kvctl  직접                            │
+│                                ││     영향 경로에 가상 함수 호출 없음               ││   호출 경로가 없는 커맨드 2개                     │
+│                                ││                                                   ││                                                   │
+│                                ││ 바뀐 파일과 함수                                  ││ BIN kvctl 에서 오는 경로                          │
+│                                ││   src/kvctl/main.cpp +3 −2                        ││ main                                              │
+│                                ││   src/kvctl/commands.cpp +7 −0                    ││                                                   │
+│                                ││▶  [수정] main                                     ││ 호출하는 곳 0                                     │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 커맨드와 함수  Enter 트리에서 보기  y 테스트 명령 복사  r 히스토리  t 호출 트리  o 브라우저  ? 도움말  q 끝
+── keys: i G
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · main ──────────────────────────────────────┐
+│ 실행 파일  3                   ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ 선택한 함수                                       │
+│   BIN kvd                      ││ +2 −0 · 영향받는 커맨드 1 / 3 · 실행할 테스트 1 / ││ main [수정]                                       │
+│   HTTP 키-값 서버 · 함수 22개 …││ 6                                                 ││ src/kvctl/main.cpp:15 [C++]  kvctl                │
+│▷● BIN kvctl                    ││                                                   ││ kvctl의 시작점. 첫 인자로 get, put, stats를       │
+│   [영향 1촌 · 직접] 키-값 서버…││ 영향받는 외부 커맨드 1                            ││ 고른다.                                           │
+│   BIN kvbench                  ││  1촌 BIN kvctl [직접]                             ││                                                   │
+│   메모리 저장소 벤치마크 · 함… ││     main                                          ││ 이번 비교에서 바뀐 코드 [수정]                    │
+│                                ││     바뀐 함수 main까지 호출로 바로 닿습니다.      ││ c51e9aa kvctl에 stats 서브커맨드 추가             │
+│                                ││                                                   ││ src/kvctl/main.cpp:15  +3 −2                      │
+│                                ││ 다시 돌릴 테스트 1개                              ││ 15  int main(int argc, char **argv)               │
+│                                ││   KvctlTest.UsageOnNoArgs  통합  이 비교에서 추가 ││ 16  {                                             │
+│                                ││ 이번에 건너뛰는 테스트 5개: Crc32Test.KnownVector,││ 17 -    if (argc < 3) {                           │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest,  ││ 17 +    if (argc < 2) {                           │
+│                                ││ FileStorageTest.ReopenKeepsValues,                ││ 18          print_usage(argv[0]);                 │
+│                                ││ ServerTest.GetMissingKeyIs404                     ││ 19          return 2;                             │
+│                                ││   ctest --output-on-failure \                     ││ 20      }                                         │
+│                                ││     -R '^(KvctlTest\.UsageOnNoArgs)$'             ││ 21      kv::net::Client client("127.0.0.1", 7070);│
+│                                ││   y 키로 복사                                     ││ 22      const std::string_view cmd = argv[1];     │
+│                                ││                                                   ││ 23 -    if (cmd == "get") return run_get(client, a│
+│                                ││ 판정 규칙                                         ││ 23 +    if (cmd == "stats") return run_stats(clien│
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││ 24 +    if (cmd == "get" && argc == 3) return run_│
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json││ 25      if (cmd == "put" && argc == 4) return run_│
+│                                ││     변경 없음                                     ││ 26      print_usage(argv[0]);                     │
+│                                ││   [해당 없음] 데이터로 결합된 코드 변경           ││ 27      return 2;                                 │
+│                                ││     등록된 데이터 결합(레코드 형식)에 닿는 변경   ││ 28  }                                             │
+│                                ││     없음                                          ││ 이 함수에 닿는 테스트 1                           │
+│                                ││   [해당 없음] 공통 유틸 변경                      ││ KvctlTest.UsageOnNoArgs                           │
+│                                ││     공통 유틸로 표시된 함수 변경 없음             ││                                                   │
+│                                ││   [해당 없음] 가상 함수 구현체를 거치는 경로      ││ 커맨드와의 촌수                                   │
+│                                ││     영향 경로에 가상 함수 호출 없음               ││▷   1촌 BIN kvctl  직접                            │
+│                                ││                                                   ││   호출 경로가 없는 커맨드 2개                     │
+│                                ││ 바뀐 파일과 함수                                  ││                                                   │
+│                                ││   src/kvctl/main.cpp +3 −2                        ││ BIN kvctl 에서 오는 경로                          │
+│                                ││   src/kvctl/commands.cpp +7 −0                    ││ main                                              │
+│                                ││   [수정] main                                     ││                                                   │
+│                                ││▶  [추가] run_stats                                ││ 호출하는 곳 0                                     │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 커맨드와 함수  Enter 트리에서 보기  y 테스트 명령 복사  r 히스토리  t 호출 트리  o 브라우저  ? 도움말  q 끝
+── keys: enter
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · run_stats ─────────────────────────────────┐
+│ 실행 파일  3                   ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ 선택한 함수                                       │
+│   BIN kvd                      ││ +2 −0 · 영향받는 커맨드 1 / 3 · 실행할 테스트 1 / ││ run_stats [추가]                                  │
+│   HTTP 키-값 서버 · 함수 22개 …││ 6                                                 ││ src/kvctl/commands.cpp:23 [C++]  kvctl            │
+│▷● BIN kvctl                    ││                                                   ││ 서버의 요청 통계를 받아 출력한다.                 │
+│   [영향 1촌 · 직접] 키-값 서버…││ 영향받는 외부 커맨드 1                            ││                                                   │
+│   BIN kvbench                  ││  1촌 BIN kvctl [직접]                             ││ 이번 비교에서 바뀐 코드 [추가]                    │
+│   메모리 저장소 벤치마크 · 함… ││     main                                          ││ c51e9aa kvctl에 stats 서브커맨드 추가             │
+│                                ││     바뀐 함수 main까지 호출로 바로 닿습니다.      ││ src/kvctl/commands.cpp:23  추가                   │
+│                                ││                                                   ││ 23 +int run_stats(kv::net::Client &client)        │
+│                                ││ 다시 돌릴 테스트 1개                              ││ 24 +{                                             │
+│                                ││   KvctlTest.UsageOnNoArgs  통합  이 비교에서 추가 ││ 25 +    const auto resp = client.send({"GET", "/v1│
+│                                ││ 이번에 건너뛰는 테스트 5개: Crc32Test.KnownVector,││ 26 +    std::cout << resp.body << '\n';           │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest,  ││ 27 +    return resp.status == 200 ? 0 : 1;        │
+│                                ││ FileStorageTest.ReopenKeepsValues,                ││ 28 +}                                             │
+│                                ││ ServerTest.GetMissingKeyIs404                     ││ 이 함수에 닿는 테스트 1                           │
+│                                ││   ctest --output-on-failure \                     ││ KvctlTest.UsageOnNoArgs                           │
+│                                ││     -R '^(KvctlTest\.UsageOnNoArgs)$'             ││                                                   │
+│                                ││   y 키로 복사                                     ││ 커맨드와의 촌수                                   │
+│                                ││                                                   ││▷   2촌 BIN kvctl  직접                            │
+│                                ││ 판정 규칙                                         ││   호출 경로가 없는 커맨드 2개                     │
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││                                                   │
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json││ BIN kvctl 에서 오는 경로                          │
+│                                ││     변경 없음                                     ││ main → run_stats                                  │
+│                                ││   [해당 없음] 데이터로 결합된 코드 변경           ││                                                   │
+│                                ││     등록된 데이터 결합(레코드 형식)에 닿는 변경   ││ 호출하는 곳 1                                     │
+│                                ││     없음                                          ││   main kvctl                                      │
+│                                ││   [해당 없음] 공통 유틸 변경                      ││ 호출하는 대상 1                                   │
+│                                ││     공통 유틸로 표시된 함수 변경 없음             ││   Client::send kvnet                              │
+│                                ││   [해당 없음] 가상 함수 구현체를 거치는 경로      ││                                                   │
+│                                ││     영향 경로에 가상 함수 호출 없음               ││ 코드                                              │
+│                                ││                                                   ││ 23 int run_stats(kv::net::Client &client)         │
+│                                ││ 바뀐 파일과 함수                                  ││ 24 {                                              │
+│                                ││   src/kvctl/main.cpp +3 −2                        ││ 25     const auto resp = client.send({"GET", "/v1/│
+│                                ││   src/kvctl/commands.cpp +7 −0                    ││ 26     std::cout << resp.body << '\n';            │
+│                                ││   [수정] main                                     ││ 27     return resp.status == 200 ? 0 : 1;         │
+│                                ││▶  [추가] run_stats                                ││ 28 }                                              │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 커맨드와 함수  Enter 트리에서 보기  y 테스트 명령 복사  r 히스토리  t 호출 트리  o 브라우저  ? 도움말  q 끝

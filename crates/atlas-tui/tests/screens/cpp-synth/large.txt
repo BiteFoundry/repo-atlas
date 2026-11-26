@@ -1,0 +1,255 @@
+── keys: 
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ──────────────────────────────────────────────────┐┌ 함수 · Server::handle(const Request &) ─────────────────────┐
+│ 실행 파일  3                   ││ 커밋 1개                                                    ││ 선택한 함수                                                 │
+│▶● BIN kvd                      ││ kvctl에 stats 서브커맨드 추가                               ││ Server::handle(const Request &)                             │
+│   HTTP 키-값 서버 · 함수 22개 …││ 8be04d7..c51e9aa · PR #61 · 11월 21일 머지 · 파일 2개       ││ src/net/server.cpp:41 [C++]  kvnet                          │
+│   BIN kvctl                    ││                                                             ││ 요청 하나를 처리하고 응답을 돌려준다.                       │
+│   [영향 1촌 · 직접] 키-값 서버…││ PR 단계 테스트 판정                                         ││                                                             │
+│   BIN kvbench                  ││ 선택 실행                                                   ││ 커맨드와의 촌수                                             │
+│   메모리 저장소 벤치마크 · 함… ││ 영향받는 테스트만 돌려도 됩니다. 걸린 규칙이 없습니다.      ││▷   3촌 BIN kvd  직접                                        │
+│                                ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계 +2 −0 ·  ││   호출 경로가 없는 커맨드 2개                               │
+│                                ││ 영향받는 커맨드 1 / 3 · 실행할 테스트 1 / 6                 ││                                                             │
+│                                ││                                                             ││ BIN kvd 에서 오는 경로                                      │
+│                                ││ 영향받는 외부 커맨드 1                                      ││ main → Server::run → Server::handle(const Request &)        │
+│                                ││▷ 1촌 BIN kvctl [직접]                                       ││                                                             │
+│                                ││     main                                                    ││ 호출하는 곳 1                                               │
+│                                ││     바뀐 함수 main까지 호출로 바로 닿습니다.                ││   Server::run kvnet                                         │
+│                                ││                                                             ││ 호출하는 대상 1                                             │
+│                                ││ 다시 돌릴 테스트 1개                                        ││   Server::handle(const Request &, Response &) kvnet         │
+│                                ││   KvctlTest.UsageOnNoArgs  통합  이 비교에서 추가된 테스트  ││                                                             │
+│                                ││ 이번에 건너뛰는 테스트 5개: Crc32Test.KnownVector,          ││ 코드                                                        │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest,            ││ 41 Response Server::handle(const Request &req)              │
+│                                ││ FileStorageTest.ReopenKeepsValues,                          ││ 42 {                                                        │
+│                                ││ ServerTest.GetMissingKeyIs404                               ││ 43     Response resp;                                       │
+│                                ││   ctest --output-on-failure \                               ││ 44     handle(req, resp);                                   │
+│                                ││     -R '^(KvctlTest\.UsageOnNoArgs)$'                       ││ 45     return resp;                                         │
+│                                ││   y 키로 복사                                               ││ 46 }                                                        │
+│                                ││                                                             ││                                                             │
+│                                ││ 판정 규칙                                                   ││                                                             │
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경                    ││                                                             │
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json 변경 없음││                                                             │
+│                                ││   [해당 없음] 데이터로 결합된 코드 변경                     ││                                                             │
+│                                ││     등록된 데이터 결합(레코드 형식)에 닿는 변경 없음        ││                                                             │
+│                                ││   [해당 없음] 공통 유틸 변경                                ││                                                             │
+│                                ││     공통 유틸로 표시된 함수 변경 없음                       ││                                                             │
+│                                ││   [해당 없음] 가상 함수 구현체를 거치는 경로                ││                                                             │
+│                                ││     영향 경로에 가상 함수 호출 없음                         ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││ 바뀐 파일과 함수                                            ││                                                             │
+│                                ││   src/kvctl/main.cpp +3 −2                                  ││                                                             │
+│                                ││   src/kvctl/commands.cpp +7 −0                              ││                                                             │
+│                                ││   [수정] main                                               ││                                                             │
+│                                ││   [추가] run_stats                                          ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││ 머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한      ││                                                             │
+│                                ││ 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을││                                                             │
+│                                ││ 판정 규칙에 더합니다.                                       ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+└────────────────────────────────┘└─────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ? 도움말  q 끝
+── keys: t right down right down right down right down right
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 호출 트리 14줄 ─────────────────────────────────────────────┐┌ 함수 · MemStorage::get ─────────────────────────────────────┐
+│ 실행 파일  3                   ││ BIN kvd                                                     ││ 선택한 함수                                                 │
+│▷● BIN kvd                      ││ HTTP 키-값 서버                                             ││ MemStorage::get                                             │
+│   HTTP 키-값 서버 · 함수 22개 …││ 등록 위치 src/kvd/main.cpp:8 · 핸들러 main                  ││ src/core/mem_storage.cpp:9 [C++]  kvcore                    │
+│   BIN kvctl                    ││ 도달하는 함수 22개 · 거치는 타깃 3개 · 비동기·네트워크 경계 ││ 메모리 표에서 키의 값을 찾는다.                             │
+│   [영향 1촌 · 직접] 키-값 서버…││ 0곳                                                         ││                                                             │
+│   BIN kvbench                  ││                                                             ││ 커맨드와의 촌수                                             │
+│   메모리 저장소 벤치마크 · 함… ││ ▾ 1 main kvd                                                ││▷   3촌 BIN kvbench  직접                                    │
+│                                ││     2 load_config kvd                                       ││    7촌 BIN kvd  직접                                        │
+│                                ││   ▾ 2 open_storage kvcore                                   ││   호출 경로가 없는 커맨드 1개                               │
+│                                ││       3 FileStorage::FileStorage(…) kvcore                  ││                                                             │
+│                                ││   ▾ 2 Server::run kvnet                                     ││ BIN kvd 에서 오는 경로                                      │
+│                                ││       3 parse_request kvnet                                 ││ main → Server::run → Server::handle(const Request &) →      │
+│                                ││     ▾ 3 Server::handle(const Request &) kvnet               ││ Server::handle(const Request &, Response &) →               │
+│                                ││       ▾ 4 Server::handle(const Request &, Response &) kvnet ││ Router::dispatch → handle_get_key(kv::store::Storage &,     │
+│                                ││         ▾ 5 Router::dispatch kvnet                          ││ const Request &, Response &) → MemStorage::get              │
+│                                ││           ▾ 6 handle_get_key(…) kvnet [method = GET]        ││                                                             │
+│                                ││▶              7 [가상 호출] MemStorage::get kvcore          ││ 호출하는 곳 3                                               │
+│                                ││             ▸ 7 [가상 호출] FileStorage::get kvcore         ││   [가상 호출] handle_get_key(…) kvnet                       │
+│                                ││           ▸ 6 handle_put_key(…) kvnet [method = PUT]        ││   [가상 호출] Storage::contains kvcore                      │
+│                                ││       3 write_response kvnet                                ││   run_workload<kv::store::MemStorage>(…) kvbench            │
+│                                ││                                                             ││ 호출하는 대상 0                                             │
+│                                ││                                                             ││   없음                                                      │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││ 코드                                                        │
+│                                ││                                                             ││  9 std::optional<std::string> MemStorage::get(const std::str│
+│                                ││                                                             ││ 10 {                                                        │
+│                                ││                                                             ││ 11     std::shared_lock lock(mu_);                          │
+│                                ││                                                             ││ 12     auto it = map_.find(key);                            │
+│                                ││                                                             ││ 13     return it == map_.end() ? std::nullopt : std::optiona│
+│                                ││                                                             ││ 14 }                                                        │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+└────────────────────────────────┘└─────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  →← 펼치기/접기  / 검색  i 영향 범위  r 히스토리  o 브라우저  ? 도움말  q 끝
+── keys: / 'run_workload enter
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 호출 트리 14줄 ─────────────────────────────────────────────┐┌ 함수 · MemStorage::get ─────────────────────────────────────┐
+│ 실행 파일  3  ┌ "run_workload" 결과 5개 ─────────────────────────────────────────────────────────────────────────────────────────────────────┐               │
+│▷● BIN kvd     │▶run_workload<kv::store::MemStorage>(const Workload &, std::size_t) ■■■■■■■■                                                  │               │
+│   HTTP 키-값  │   정해진 비율로 put과 get을 섞어 돌리고 걸린 시간을 잰다.                                                                    │               │
+│   BIN kvctl   │   가장 가까운 커맨드 BIN kvbench · 2촌                                                                                       │               │
+│   [영향 1촌 · │ run_stats ■■■□□□□□                                                                                                           │               │
+│   BIN kvbench │   서버의 요청 통계를 받아 출력한다.                                                                                          │               │
+│   메모리 저장 │   가장 가까운 커맨드 BIN kvctl · 2촌                                                                                         │               │
+│               │ run_get ■■■□□□□□                                                                                                             │               │
+│               │   키의 값을 서버에서 받아 출력한다.                                                                                          │               │
+│               │   가장 가까운 커맨드 BIN kvctl · 2촌                                                                                         │               │
+│               │ run_put ■■■□□□□□                                                                                                             │               │
+│               │   키에 값을 저장하도록 서버에 보낸다.                                                                                        │uest &) →      │
+│               │   가장 가까운 커맨드 BIN kvctl · 2촌                                                                                         │               │
+│               │ Server::run ■■■□□□□□                                                                                                         │Storage &,     │
+│               │   연결을 받아 요청을 읽고 처리한 뒤 응답을 쓴다.                                                                             │t              │
+│               │   가장 가까운 커맨드 BIN kvd · 2촌                                                                                           │               │
+│               │                                                                                                                              │               │
+│               │ 이름, 경로, 요약, 문서 주석의 BM25에 호출 그래프 보정을 더해 순위를 매깁니다(웹 화면과 같은 규칙).                           │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │nch            │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │(const std::str│
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │ : std::optiona│
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               │                                                                                                                              │               │
+│               └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘               │
+└────────────────────────────────┘└─────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 트리에서 보기  / 다시 검색  Esc 닫기
+── keys: enter c
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ run_workload<kv::store::MemStorage>(const Workload &, std::size_t)  bench/workload.hpp:22 [C++ 헤더]  kvbench ───────────────────────────────────────────────┐
+│ 22 │ template <typename Store>                                                                                                                               │
+│ 23 │ Result run_workload(const Workload &w, std::size_t ops)                                                                                                 │
+│ 24 │ {                                                                                                                                                       │
+│ 25 │     Store store;                                                                                                                                        │
+│ 26 │     Stopwatch sw;                                                                                                                                       │
+│ 27 │     std::mt19937 rng(w.seed);                                                                                                                           │
+│ 28 │     for (std::size_t i = 0; i < ops; ++i) {                                                                                                             │
+│ 29 │         const auto key = "k" + std::to_string(rng() % w.keys);                                                                                          │
+│ 30 │         if (rng() % 100 < w.write_percent) {                                                                                                            │
+│ 31 │             store.put(key, std::string(w.value_size, 'x'));                                                                                             │
+│ 32 │         } else {                                                                                                                                        │
+│ 33 │             (void)store.get(key);                                                                                                                       │
+│ 34 │         }                                                                                                                                               │
+│ 35 │     }                                                                                                                                                   │
+│ 36 │     return Result{ops, sw.elapsed_ms()};                                                                                                                │
+│ 37 │ }                                                                                                                                                       │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+│                                                                                                                                                              │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ PgUp PgDn 넘기기  g G 처음/끝  Esc 닫기
+── keys: esc 2 i
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ──────────────────────────────────────────────────┐┌ 함수 · run_workload<kv::store::MemStorage>(…) ──────────────┐
+│ 실행 파일  3                   ││ 커밋 1개                                                    ││ 선택한 함수                                                 │
+│   BIN kvd                      ││ kvctl에 stats 서브커맨드 추가                               ││ run_workload<kv::store::MemStorage>(const Workload &,       │
+│   HTTP 키-값 서버 · 함수 22개 …││ 8be04d7..c51e9aa · PR #61 · 11월 21일 머지 · 파일 2개       ││ std::size_t)                                                │
+│   BIN kvctl                    ││                                                             ││ bench/workload.hpp:22 [C++ 헤더]  kvbench                   │
+│   [영향 1촌 · 직접] 키-값 서버…││ PR 단계 테스트 판정                                         ││ 정해진 비율로 put과 get을 섞어 돌리고 걸린 시간을 잰다.     │
+│▷● BIN kvbench                  ││ 선택 실행                                                   ││                                                             │
+│   메모리 저장소 벤치마크 · 함… ││ 영향받는 테스트만 돌려도 됩니다. 걸린 규칙이 없습니다.      ││ 커맨드와의 촌수                                             │
+│                                ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계 +2 −0 ·  ││▷   2촌 BIN kvbench  직접                                    │
+│                                ││ 영향받는 커맨드 1 / 3 · 실행할 테스트 1 / 6                 ││   호출 경로가 없는 커맨드 2개                               │
+│                                ││                                                             ││                                                             │
+│                                ││ 영향받는 외부 커맨드 1                                      ││ BIN kvbench 에서 오는 경로                                  │
+│                                ││▶ 1촌 BIN kvctl [직접]                                       ││ main → run_workload<kv::store::MemStorage>(const Workload   │
+│                                ││     main                                                    ││ &, std::size_t)                                             │
+│                                ││     바뀐 함수 main까지 호출로 바로 닿습니다.                ││                                                             │
+│                                ││                                                             ││ 호출하는 곳 1                                               │
+│                                ││ 다시 돌릴 테스트 1개                                        ││   main kvbench                                              │
+│                                ││   KvctlTest.UsageOnNoArgs  통합  이 비교에서 추가된 테스트  ││ 호출하는 대상 3                                             │
+│                                ││ 이번에 건너뛰는 테스트 5개: Crc32Test.KnownVector,          ││   MemStorage::put kvcore                                    │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest,            ││   MemStorage::get kvcore                                    │
+│                                ││ FileStorageTest.ReopenKeepsValues,                          ││   Stopwatch::elapsed_ms kvbench                             │
+│                                ││ ServerTest.GetMissingKeyIs404                               ││                                                             │
+│                                ││   ctest --output-on-failure \                               ││ 코드                                                        │
+│                                ││     -R '^(KvctlTest\.UsageOnNoArgs)$'                       ││ 22 template <typename Store>                                │
+│                                ││   y 키로 복사                                               ││ 23 Result run_workload(const Workload &w, std::size_t ops)  │
+│                                ││                                                             ││ 24 {                                                        │
+│                                ││ 판정 규칙                                                   ││ 25     Store store;                                         │
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경                    ││ 26     Stopwatch sw;                                        │
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json 변경 없음││ 27     std::mt19937 rng(w.seed);                            │
+│                                ││   [해당 없음] 데이터로 결합된 코드 변경                     ││ 28     for (std::size_t i = 0; i < ops; ++i) {              │
+│                                ││     등록된 데이터 결합(레코드 형식)에 닿는 변경 없음        ││ 29         const auto key = "k" + std::to_string(rng() % w.k│
+│                                ││   [해당 없음] 공통 유틸 변경                                ││ 30         if (rng() % 100 < w.write_percent) {             │
+│                                ││     공통 유틸로 표시된 함수 변경 없음                       ││ 31             store.put(key, std::string(w.value_size, 'x')│
+│                                ││   [해당 없음] 가상 함수 구현체를 거치는 경로                ││ 32         } else {                                         │
+│                                ││     영향 경로에 가상 함수 호출 없음                         ││ 33             (void)store.get(key);                        │
+│                                ││                                                             ││ 34         }                                                │
+│                                ││ 바뀐 파일과 함수                                            ││ 35     }                                                    │
+│                                ││   src/kvctl/main.cpp +3 −2                                  ││ 36     return Result{ops, sw.elapsed_ms()};                 │
+│                                ││   src/kvctl/commands.cpp +7 −0                              ││ 37 }                                                        │
+│                                ││   [수정] main                                               ││                                                             │
+│                                ││   [추가] run_stats                                          ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││ 머지 후에는 전체 CI를 한 번 더 돌립니다. 거기서 실패한      ││                                                             │
+│                                ││ 테스트가 이 선택에서 빠져 있었다면 놓침으로 기록하고, 원인을││                                                             │
+│                                ││ 판정 규칙에 더합니다.                                       ││                                                             │
+│                                ││                                                             ││                                                             │
+│                                ││                                                             ││                                                             │
+└────────────────────────────────┘└─────────────────────────────────────────────────────────────┘└─────────────────────────────────────────────────────────────┘
+ ↑↓ 커맨드와 함수  Enter 트리에서 보기  y 테스트 명령 복사  r 히스토리  t 호출 트리  o 브라우저  ? 도움말  q 끝

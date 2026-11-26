@@ -51,13 +51,51 @@ fn verdict_text(v: Verdict) -> (&'static str, &'static str, Color) {
     }
 }
 
-fn rule_label(r: RuleId) -> &'static str {
+fn rule_label(app: &App, r: RuleId) -> &'static str {
     match r {
         RuleId::Deps => "의존성 또는 빌드 파일 변경",
         RuleId::Coupling => "데이터로 결합된 코드 변경",
         RuleId::Hub => "공통 유틸 변경",
+        RuleId::Dyn if app.lang.is_c_family() => "가상 함수 구현체를 거치는 경로",
         RuleId::Dyn => "dyn 구현체를 거치는 경로",
     }
+}
+
+/// The command that runs the selected tests (the web viewer's `testCmd`): cargo nextest for
+/// Rust, ctest for C and C++ (gtest and Catch2 tests registered by name, `Suite.Name`). ctest
+/// cannot pick the tests of the targets that depend on another, so a widened selection runs them
+/// all.
+pub fn test_command(app: &App, d: &Diff) -> String {
+    if !app.lang.is_c_family() {
+        return d.nextest();
+    }
+    const ALL: &str = "ctest --output-on-failure";
+    if d.verdict == Verdict::Full {
+        return ALL.into();
+    }
+    if d.verdict == Verdict::Widen && !d.hub_crates.is_empty() {
+        return format!(
+            "# 타깃 {}에 의존하는 테스트 전체\n{ALL}",
+            d.hub_crates.join(", ")
+        );
+    }
+    if d.tests.is_empty() {
+        return "# 선택된 테스트 없음".into();
+    }
+    let names: Vec<String> = d.tests.iter().map(|t| regex_escape(&t.name)).collect();
+    format!("{ALL} \\\n  -R '^({})$'", names.join("|"))
+}
+
+/// A test name as ctest's regular expression reads it literally.
+fn regex_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if r"\.^$|()[]{}*+?".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The title of snapshot `i` (0 is the base commit).
@@ -129,16 +167,20 @@ fn rule_detail(app: &App, r: &atlas_engine::Rule) -> String {
                 .join(", ")
         ),
         (Evidence::Hub { functions, crates }, true) => format!(
-            "{} 변경. 호출 지점이 많아 {}에 의존하는 crate 전체 테스트로 넓힌다.",
+            "{} 변경. 호출 지점이 많아 {}에 의존하는 {} 전체 테스트로 넓힌다.",
             functions
                 .iter()
                 .map(|id| name(app, id))
                 .collect::<Vec<_>>()
                 .join(", "),
-            crates.join(", ")
+            crates.join(", "),
+            app.unit()
         ),
         (Evidence::Hub { .. }, false) => "공통 유틸로 표시된 함수 변경 없음".into(),
         (Evidence::Dyn, true) => "구현체 전부를 영향 범위에 넣었다.".into(),
+        (Evidence::Dyn, false) if app.lang.is_c_family() => {
+            "영향 경로에 가상 함수 호출 없음".into()
+        }
         (Evidence::Dyn, false) => "영향 경로에 dyn 호출 없음".into(),
     }
 }
@@ -215,7 +257,7 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         .rules
         .iter()
         .filter(|r| r.hit && r.level != RuleLevel::Info)
-        .map(|r| rule_label(r.id))
+        .map(|r| rule_label(app, r.id))
         .collect();
     rows.push(Row::text(vec![label("PR 단계 테스트 판정")]));
     rows.push(Row::text(vec![Line::styled(
@@ -235,9 +277,9 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         d.tests.len()
     };
     let widen = if d.verdict == Verdict::Widen && !d.hub_crates.is_empty() {
-        " + crate 범위"
+        format!(" + {} 범위", app.unit())
     } else {
-        ""
+        String::new()
     };
     rows.push(wrapped(
         &format!(
@@ -260,8 +302,10 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         d.impact.len()
     ))]));
     if d.impact.is_empty() {
-        let mut t = "바뀐 Rust 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다."
-            .to_string();
+        let mut t = format!(
+            "바뀐 {} 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.",
+            app.lang_word()
+        );
         if d.verdict == Verdict::Full {
             t.push_str(" 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.");
         }
@@ -370,7 +414,7 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         ));
     }
     rows.push(Row::text(
-        d.nextest()
+        test_command(app, d)
             .lines()
             .map(|l| Line::styled(format!("  {l}"), Style::new().fg(Color::Yellow)))
             .collect(),
@@ -388,7 +432,10 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         };
         let mut lines = vec![Line::from(vec![
             Span::styled(format!("  [{}] ", st.0), Style::new().fg(st.1)),
-            Span::styled(rule_label(r.id), Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                rule_label(app, r.id),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
         ])];
         lines.extend(
             crate::text::wrap(&rule_detail(app, r), w.saturating_sub(4))
@@ -422,6 +469,14 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
                 ])]));
             }
         }
+        _ if app.lang.is_c_family() => rows.push(wrapped(
+            &format!(
+                "바뀐 {} 함수가 없습니다. 바뀐 것은 빌드 설정 같은 함수 밖의 파일뿐입니다.",
+                app.lang_word()
+            ),
+            w,
+            dim(),
+        )),
         _ => rows.push(wrapped(
             "바뀐 Rust 함수가 없습니다. 바뀐 것은 의존성 잠금 파일뿐입니다.",
             w,

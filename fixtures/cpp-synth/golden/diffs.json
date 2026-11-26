@@ -1,0 +1,677 @@
+[
+ {
+  "base": "1c0de5a",
+  "head": "3f9a1c2",
+  "functions": {
+   "added": [
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)"
+   ],
+   "modified": [
+    "kvcore::kv::store::FileStorage::get(const std::string &)"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t):call",
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv_crc32:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "src/core/file_storage.cpp",
+    "add": 14,
+    "del": 2,
+    "sha": "3f9a1c2"
+   },
+   {
+    "path": "include/kv/file_storage.h",
+    "add": 1,
+    "del": 0,
+    "sha": "3f9a1c2"
+   }
+  ],
+  "impact": [
+   {
+    "command": "bin:kvd",
+    "kind": "dir",
+    "d": 7,
+    "ind": 0,
+    "via": "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "path": [
+     "kvd::main",
+     "kvnet::kv::net::Server::run()",
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    "edgeKinds": [
+     "call",
+     "call",
+     "call",
+     "call",
+     "call",
+     "dyn"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "FileStorageTest.ReopenKeepsValues",
+    "reason": {
+     "kind": "call",
+     "fn": "kvcore::kv::store::FileStorage::get(const std::string &)",
+     "d": 1
+    }
+   },
+   {
+    "name": "ServerTest.GetMissingKeyIs404",
+    "reason": {
+     "kind": "call",
+     "fn": "kvcore::kv::store::FileStorage::get(const std::string &)",
+     "d": 5
+    }
+   }
+  ],
+  "skipped": [
+   "Crc32Test.KnownVector",
+   "RecordTest.RoundTrip",
+   "LruCacheTest.EvictsOldest"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": true,
+    "evidence": {}
+   }
+  ],
+  "verdict": "select"
+ },
+ {
+  "base": "1c0de5a",
+  "head": "8be04d7",
+  "functions": {
+   "added": [
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)"
+   ],
+   "modified": [
+    "kvcore::kv::store::FileStorage::get(const std::string &)"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t):call",
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv_crc32:call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "src/core/file_storage.cpp",
+    "add": 14,
+    "del": 2,
+    "sha": "3f9a1c2"
+   },
+   {
+    "path": "include/kv/file_storage.h",
+    "add": 1,
+    "del": 0,
+    "sha": "3f9a1c2"
+   },
+   {
+    "path": "CMakeLists.txt",
+    "add": 1,
+    "del": 1,
+    "sha": "8be04d7"
+   }
+  ],
+  "impact": [
+   {
+    "command": "bin:kvd",
+    "kind": "dir",
+    "d": 7,
+    "ind": 0,
+    "via": "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "path": [
+     "kvd::main",
+     "kvnet::kv::net::Server::run()",
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    "edgeKinds": [
+     "call",
+     "call",
+     "call",
+     "call",
+     "call",
+     "dyn"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "FileStorageTest.ReopenKeepsValues",
+    "reason": {
+     "kind": "call",
+     "fn": "kvcore::kv::store::FileStorage::get(const std::string &)",
+     "d": 1
+    }
+   },
+   {
+    "name": "ServerTest.GetMissingKeyIs404",
+    "reason": {
+     "kind": "call",
+     "fn": "kvcore::kv::store::FileStorage::get(const std::string &)",
+     "d": 5
+    }
+   }
+  ],
+  "skipped": [
+   "Crc32Test.KnownVector",
+   "RecordTest.RoundTrip",
+   "LruCacheTest.EvictsOldest"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "CMakeLists.txt"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": true,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "1c0de5a",
+  "head": "c51e9aa",
+  "functions": {
+   "added": [
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+    "kvctl::run_stats(kv::net::Client &)"
+   ],
+   "modified": [
+    "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "kvctl::main"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t):call",
+    "kvctl::main>kvctl::run_stats(kv::net::Client &):call",
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv_crc32:call",
+    "kvctl::run_stats(kv::net::Client &)>kvnet::kv::net::Client::send(const kv::net::Request &):call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "src/core/file_storage.cpp",
+    "add": 14,
+    "del": 2,
+    "sha": "3f9a1c2"
+   },
+   {
+    "path": "include/kv/file_storage.h",
+    "add": 1,
+    "del": 0,
+    "sha": "3f9a1c2"
+   },
+   {
+    "path": "CMakeLists.txt",
+    "add": 1,
+    "del": 1,
+    "sha": "8be04d7"
+   },
+   {
+    "path": "src/kvctl/main.cpp",
+    "add": 3,
+    "del": 2,
+    "sha": "c51e9aa"
+   },
+   {
+    "path": "src/kvctl/commands.cpp",
+    "add": 7,
+    "del": 0,
+    "sha": "c51e9aa"
+   }
+  ],
+  "impact": [
+   {
+    "command": "bin:kvctl",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "kvctl::main",
+    "path": [
+     "kvctl::main"
+    ],
+    "edgeKinds": []
+   },
+   {
+    "command": "bin:kvd",
+    "kind": "dir",
+    "d": 7,
+    "ind": 0,
+    "via": "kvcore::kv::store::FileStorage::get(const std::string &)",
+    "path": [
+     "kvd::main",
+     "kvnet::kv::net::Server::run()",
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    "edgeKinds": [
+     "call",
+     "call",
+     "call",
+     "call",
+     "call",
+     "dyn"
+    ]
+   }
+  ],
+  "tests": [
+   {
+    "name": "FileStorageTest.ReopenKeepsValues",
+    "reason": {
+     "kind": "call",
+     "fn": "kvcore::kv::store::FileStorage::get(const std::string &)",
+     "d": 1
+    }
+   },
+   {
+    "name": "ServerTest.GetMissingKeyIs404",
+    "reason": {
+     "kind": "call",
+     "fn": "kvcore::kv::store::FileStorage::get(const std::string &)",
+     "d": 5
+    }
+   },
+   {
+    "name": "KvctlTest.UsageOnNoArgs",
+    "reason": {
+     "kind": "new"
+    }
+   }
+  ],
+  "skipped": [
+   "Crc32Test.KnownVector",
+   "RecordTest.RoundTrip",
+   "LruCacheTest.EvictsOldest"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "CMakeLists.txt"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": true,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "3f9a1c2",
+  "head": "8be04d7",
+  "functions": {
+   "added": [],
+   "modified": [],
+   "removed": []
+  },
+  "edges": {
+   "added": [],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "CMakeLists.txt",
+    "add": 1,
+    "del": 1,
+    "sha": "8be04d7"
+   }
+  ],
+  "impact": [],
+  "tests": [],
+  "skipped": [
+   "Crc32Test.KnownVector",
+   "RecordTest.RoundTrip",
+   "LruCacheTest.EvictsOldest",
+   "FileStorageTest.ReopenKeepsValues",
+   "ServerTest.GetMissingKeyIs404"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "CMakeLists.txt"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "3f9a1c2",
+  "head": "c51e9aa",
+  "functions": {
+   "added": [
+    "kvctl::run_stats(kv::net::Client &)"
+   ],
+   "modified": [
+    "kvctl::main"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "kvctl::main>kvctl::run_stats(kv::net::Client &):call",
+    "kvctl::run_stats(kv::net::Client &)>kvnet::kv::net::Client::send(const kv::net::Request &):call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "CMakeLists.txt",
+    "add": 1,
+    "del": 1,
+    "sha": "8be04d7"
+   },
+   {
+    "path": "src/kvctl/main.cpp",
+    "add": 3,
+    "del": 2,
+    "sha": "c51e9aa"
+   },
+   {
+    "path": "src/kvctl/commands.cpp",
+    "add": 7,
+    "del": 0,
+    "sha": "c51e9aa"
+   }
+  ],
+  "impact": [
+   {
+    "command": "bin:kvctl",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "kvctl::main",
+    "path": [
+     "kvctl::main"
+    ],
+    "edgeKinds": []
+   }
+  ],
+  "tests": [
+   {
+    "name": "KvctlTest.UsageOnNoArgs",
+    "reason": {
+     "kind": "new"
+    }
+   }
+  ],
+  "skipped": [
+   "Crc32Test.KnownVector",
+   "RecordTest.RoundTrip",
+   "LruCacheTest.EvictsOldest",
+   "FileStorageTest.ReopenKeepsValues",
+   "ServerTest.GetMissingKeyIs404"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": true,
+    "evidence": {
+     "paths": [
+      "CMakeLists.txt"
+     ]
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "full"
+ },
+ {
+  "base": "8be04d7",
+  "head": "c51e9aa",
+  "functions": {
+   "added": [
+    "kvctl::run_stats(kv::net::Client &)"
+   ],
+   "modified": [
+    "kvctl::main"
+   ],
+   "removed": []
+  },
+  "edges": {
+   "added": [
+    "kvctl::main>kvctl::run_stats(kv::net::Client &):call",
+    "kvctl::run_stats(kv::net::Client &)>kvnet::kv::net::Client::send(const kv::net::Request &):call"
+   ],
+   "removed": []
+  },
+  "commandsAdded": [],
+  "files": [
+   {
+    "path": "src/kvctl/main.cpp",
+    "add": 3,
+    "del": 2,
+    "sha": "c51e9aa"
+   },
+   {
+    "path": "src/kvctl/commands.cpp",
+    "add": 7,
+    "del": 0,
+    "sha": "c51e9aa"
+   }
+  ],
+  "impact": [
+   {
+    "command": "bin:kvctl",
+    "kind": "dir",
+    "d": 1,
+    "ind": 0,
+    "via": "kvctl::main",
+    "path": [
+     "kvctl::main"
+    ],
+    "edgeKinds": []
+   }
+  ],
+  "tests": [
+   {
+    "name": "KvctlTest.UsageOnNoArgs",
+    "reason": {
+     "kind": "new"
+    }
+   }
+  ],
+  "skipped": [
+   "Crc32Test.KnownVector",
+   "RecordTest.RoundTrip",
+   "LruCacheTest.EvictsOldest",
+   "FileStorageTest.ReopenKeepsValues",
+   "ServerTest.GetMissingKeyIs404"
+  ],
+  "rules": [
+   {
+    "id": "deps",
+    "level": "full",
+    "hit": false,
+    "evidence": {
+     "paths": []
+    }
+   },
+   {
+    "id": "coupling",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "groups": []
+    }
+   },
+   {
+    "id": "hub",
+    "level": "widen",
+    "hit": false,
+    "evidence": {
+     "fns": [],
+     "crates": []
+    }
+   },
+   {
+    "id": "dyn",
+    "level": "info",
+    "hit": false,
+    "evidence": {}
+   }
+  ],
+  "verdict": "select"
+ }
+]

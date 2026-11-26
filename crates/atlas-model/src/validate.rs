@@ -10,7 +10,7 @@ use crate::js::{
     JsSet, StrictKeys, array, id_of, join_item, map_key, non_empty_str, object_entries,
     or_question, strict_eq, string, truthy,
 };
-use crate::{EDGE_KINDS, SCHEMA};
+use crate::{EDGE_KINDS, LANGS, SCHEMA};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Serialize;
@@ -119,6 +119,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("badge", STR, Optional),
             ("example", Ty::Bool, Optional),
             ("version", STR, Optional),
+            ("lang", STR, Optional),
         ],
         "index" => &[
             ("features", Ty::Arr(&STR), Optional),
@@ -917,6 +918,17 @@ pub fn validate(d: &Value) -> Report {
             "root",
             Value::Null,
             "repo.name 없음".into(),
+        );
+    }
+    // a string the screens do not know (a wrong type is field_type_invalid)
+    if let Some(Value::String(lang)) = repo.and_then(|r| get(r, "lang"))
+        && !LANGS.contains(&lang.as_str())
+    {
+        ck.err(
+            "repo_lang_invalid",
+            "root",
+            Value::String(lang.clone()),
+            format!("repo.lang이 {}가 아님: {lang}", LANGS.join(", ")),
         );
     }
     let mut crates = JsSet::default();

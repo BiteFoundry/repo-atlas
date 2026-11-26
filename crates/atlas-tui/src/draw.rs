@@ -6,6 +6,7 @@ use crate::code;
 use crate::impact::{change_chip, commit_title, history, impact};
 use crate::text::{fit, width, wrap};
 use atlas_engine::{Change, ImpactKind, Reached};
+use atlas_model::Lang;
 use atlas_model::schema::{Command, Edge, EdgeKind, Function};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -68,10 +69,11 @@ pub(crate) fn verb(v: &str) -> Span<'static> {
 }
 
 /// The web viewer's edge tags (text.ts `EK`): the edge's own name, else the kind's.
-pub(crate) fn edge_tag(e: Option<&Edge>) -> Option<Span<'static>> {
+pub(crate) fn edge_tag(lang: Lang, e: Option<&Edge>) -> Option<Span<'static>> {
     let e = e?;
     let (name, c) = match e.kind {
         EdgeKind::Mw => ("미들웨어", Color::Blue),
+        EdgeKind::Dyn if lang.is_c_family() => ("가상 호출", Color::Magenta),
         EdgeKind::Dyn => ("dyn 구현체", Color::Magenta),
         EdgeKind::Chan => ("채널 ⇢", Color::Yellow),
         EdgeKind::Net => ("네트워크 ⇢", Color::Cyan),
@@ -117,7 +119,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::Results { .. } => results(f, body, app),
         Mode::Code { .. } => code_view(f, body, app),
-        Mode::Help => help(f, body, app.chart().is_some()),
+        Mode::Help => help(f, body, app.chart().is_some(), app.lang),
         Mode::History { .. } => history(f, body, app),
         Mode::Chart { .. } => crate::chart::chart_view(f, body, app),
         _ => {}
@@ -484,7 +486,20 @@ fn summary(app: &mut App) -> (usize, usize) {
     (crates, bounds)
 }
 
-fn tree_line(app: &App, r: &TreeRow) -> Line<'static> {
+/// `name` cut so that the spans around it fit `w` columns (C and C++ data; Rust data keeps it).
+fn fit_name(lang: Lang, spans: &mut [Span<'static>], at: usize, w: usize) {
+    if !lang.is_c_family() {
+        return;
+    }
+    let others: usize = (spans.iter().enumerate())
+        .filter(|&(i, _)| i != at)
+        .map(|(_, s)| width(&s.content))
+        .sum();
+    let name = crate::text::short_name(&spans[at].content, w.saturating_sub(others).max(8));
+    spans[at].content = name.into();
+}
+
+fn tree_line(app: &App, r: &TreeRow, w: usize) -> Line<'static> {
     let f = app.function(r.id).expect("tree rows are functions");
     let caret = if !r.can_open {
         " "
@@ -498,7 +513,7 @@ fn tree_line(app: &App, r: &TreeRow) -> Line<'static> {
         Span::styled(format!("{caret} "), Style::new().fg(Color::Cyan)),
         Span::styled(format!("{} ", r.depth), dim()),
     ];
-    if let Some(t) = edge_tag(r.edge) {
+    if let Some(t) = edge_tag(app.lang, r.edge) {
         spans.push(t);
         spans.push(Span::raw(" "));
     }
@@ -508,6 +523,7 @@ fn tree_line(app: &App, r: &TreeRow) -> Line<'static> {
     } else {
         Style::new().add_modifier(Modifier::BOLD)
     };
+    let at = spans.len();
     spans.push(Span::styled(f.name.clone(), name_style));
     if let Some(ch) = app.change(r.id) {
         spans.push(Span::raw(" "));
@@ -542,6 +558,7 @@ fn tree_line(app: &App, r: &TreeRow) -> Line<'static> {
     } else if r.dup {
         spans.push(Span::styled(" 위에도 나옴", dim()));
     }
+    fit_name(app.lang, &mut spans, at, w);
     Line::from(spans)
 }
 
@@ -572,15 +589,16 @@ fn tree(f: &mut Frame, area: Rect, app: &mut App) {
     ));
     rows.push(wrapped(
         &format!(
-            "도달하는 함수 {}개 · 거치는 crate {crates}개 · 비동기·네트워크 경계 {bounds}곳",
-            app.stats[app.cmd].0
+            "도달하는 함수 {}개 · 거치는 {} {crates}개 · 비동기·네트워크 경계 {bounds}곳",
+            app.stats[app.cmd].0,
+            app.unit()
         ),
         w,
         dim(),
     ));
     rows.push(blank());
     for r in &app.rows {
-        rows.push(Row::pick(vec![tree_line(app, r)]));
+        rows.push(Row::pick(vec![tree_line(app, r, w)]));
     }
     if app.rows.is_empty() {
         rows.push(Row::text(vec![Line::styled(
@@ -668,7 +686,7 @@ fn diff_section(app: &App, func: &Function, w: usize, rows: &mut Vec<Row>) {
             _ => (" ", Style::new()),
         };
         let mut spans = vec![Span::styled(format!("{n:>digits$} {mark}"), dim())];
-        spans.extend(code::spans(l, st));
+        spans.extend(code::spans(app.lang, l, st));
         rows.push(Row::text(vec![Line::from(spans)]));
     }
     // selected tests whose entry functions reach this one
@@ -728,13 +746,14 @@ fn chart_section(app: &App, id: &str, w: usize, rows: &mut Vec<Row>) {
     }
 }
 
-fn fn_row(app: &App, e: Option<&Edge>, id: &str) -> Row {
+fn fn_row(app: &App, e: Option<&Edge>, id: &str, w: usize) -> Row {
     let f = app.function(id);
     let mut spans = vec![Span::raw("  ")];
-    if let Some(t) = edge_tag(e) {
+    if let Some(t) = edge_tag(app.lang, e) {
         spans.push(t);
         spans.push(Span::raw(" "));
     }
+    let at = spans.len();
     spans.push(Span::raw(f.map_or(id.to_string(), |f| f.name.clone())));
     if let Some(f) = f {
         spans.push(Span::styled(
@@ -742,7 +761,23 @@ fn fn_row(app: &App, e: Option<&Edge>, id: &str) -> Row {
             dim(),
         ));
     }
+    fit_name(app.lang, &mut spans, at, w);
     Row::pick(vec![Line::from(spans)])
+}
+
+/// `file:line`, with the kind of C or C++ file beside it (`code::file_badge`).
+fn location(app: &App, func: &Function) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(
+        format!("{}:{}", func.file, func.line),
+        Style::new().fg(Color::Yellow),
+    )];
+    if let Some(b) = code::file_badge(app.lang, &func.file) {
+        spans.push(Span::styled(
+            format!(" [{b}]"),
+            Style::new().fg(Color::Cyan),
+        ));
+    }
+    spans
 }
 
 /// Library implementations the detail names for a function under them.
@@ -808,25 +843,28 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
         return;
     };
     let v = &app.view();
+    let bold = Style::new().add_modifier(Modifier::BOLD).fg(Color::White);
+    // a long C or C++ name is shown whole, over as many lines as it needs
+    let mut name: Vec<Line<'static>> = if app.lang.is_c_family() && width(&func.name) > w {
+        (wrap(&func.name, w).into_iter())
+            .map(|l| Line::styled(l, bold))
+            .collect()
+    } else {
+        vec![Line::styled(func.name.clone(), bold)]
+    };
+    if let (Some(ch), Some(last)) = (app.change(id), name.last_mut()) {
+        last.spans.push(Span::raw(" "));
+        last.spans.push(change_chip(ch));
+    }
+    let mut loc = location(app, func);
+    loc.push(Span::styled(
+        format!("  {}", app.crate_name(&func.krate)),
+        dim(),
+    ));
     let mut rows = vec![
         Row::text(vec![label("선택한 함수")]),
-        Row::text(vec![Line::from(
-            [Span::styled(
-                func.name.clone(),
-                Style::new().add_modifier(Modifier::BOLD).fg(Color::White),
-            )]
-            .into_iter()
-            .chain(app.change(id).map(|_| Span::raw(" ")))
-            .chain(app.change(id).map(change_chip))
-            .collect::<Vec<_>>(),
-        )]),
-        Row::text(vec![Line::from(vec![
-            Span::styled(
-                format!("{}:{}", func.file, func.line),
-                Style::new().fg(Color::Yellow),
-            ),
-            Span::styled(format!("  {}", app.crate_name(&func.krate)), dim()),
-        ])]),
+        Row::text(name),
+        Row::text(vec![Line::from(loc)]),
     ];
     if let Some(t) = &func.lib_trait {
         rows.push(wrapped(
@@ -914,7 +952,7 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
         callers.len()
     ))]));
     for (from, _, e) in &callers {
-        rows.push(fn_row(app, Some(e), from));
+        rows.push(fn_row(app, Some(e), from, w));
     }
     if callers.is_empty() {
         rows.push(Row::text(vec![Line::styled(
@@ -932,7 +970,7 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
         callees.len()
     ))]));
     for e in callees {
-        rows.push(fn_row(app, Some(e), &e.to));
+        rows.push(fn_row(app, Some(e), &e.to, w));
     }
     if callees.is_empty() {
         rows.push(Row::text(vec![Line::styled("  없음", dim())]));
@@ -945,14 +983,14 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
             format!("{:>digits$} ", func.line as usize + i),
             dim(),
         )];
-        spans.extend(code::spans(l, Style::new()));
+        spans.extend(code::spans(app.lang, l, Style::new()));
         rows.push(Row::text(vec![Line::from(spans)]));
     }
     let focused = app.focus == Focus::Detail;
     pane(
         f,
         area,
-        format!("함수 · {}", func.name),
+        format!("함수 · {}", app.name_in(&func.name, w.saturating_sub(9))),
         &rows,
         &mut app.detail,
         focused,
@@ -1006,6 +1044,7 @@ fn results(f: &mut Frame, area: Rect, app: &mut App) {
             .collect(),
         _ => Vec::new(),
     };
+    let lang = app.lang;
     let Mode::Results { q, hits, sc } = &mut app.mode else {
         return;
     };
@@ -1023,13 +1062,15 @@ fn results(f: &mut Frame, area: Rect, app: &mut App) {
             ),
             None => note,
         };
+        let mut first = vec![
+            Span::styled(h.f.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+            Span::styled("■".repeat(bar), Style::new().fg(Color::Cyan)),
+            Span::styled("□".repeat(8 - bar.min(8)), dim()),
+        ];
+        fit_name(lang, &mut first, 0, w);
         rows.push(Row::pick(vec![
-            Line::from(vec![
-                Span::styled(h.f.name.clone(), Style::new().add_modifier(Modifier::BOLD)),
-                Span::raw(" "),
-                Span::styled("■".repeat(bar), Style::new().fg(Color::Cyan)),
-                Span::styled("□".repeat(8 - bar.min(8)), dim()),
-            ]),
+            Line::from(first),
             Line::raw(fit(
                 &format!("  {}", h.f.summary.as_deref().unwrap_or("")),
                 w,
@@ -1068,25 +1109,20 @@ fn code_view(f: &mut Frame, area: Rect, app: &mut App) {
                 format!(" {:>digits$} │ ", func.line as usize + i),
                 dim(),
             )];
-            spans.extend(code::spans(l, Style::new()));
+            spans.extend(code::spans(app.lang, l, Style::new()));
             Line::from(spans)
         })
         .collect();
+    let krate = app.crate_name(&func.krate);
+    let badge = code::file_badge(app.lang, &func.file).map_or(String::new(), |b| format!(" [{b}]"));
+    let place = format!("  {}:{}{badge}  {krate} ", func.file, func.line);
+    let room = usize::from(area.width.saturating_sub(4)).saturating_sub(width(&place));
+    let title = format!(" {}{place}", app.name_in(&func.name, room));
     let h = usize::from(area.height.saturating_sub(2));
     let Mode::Code { offset } = &mut app.mode else {
         return;
     };
     *offset = (*offset).min(lines.len().saturating_sub(h));
-    let title = format!(
-        " {}  {}:{}  {} ",
-        func.name,
-        func.file,
-        func.line,
-        app.crate_names
-            .get(func.krate.as_str())
-            .copied()
-            .unwrap_or("")
-    );
     let block = Block::bordered()
         .title(Span::styled(
             title,
@@ -1098,7 +1134,7 @@ fn code_view(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(shown).block(block), area);
 }
 
-fn help(f: &mut Frame, area: Rect, chart: bool) {
+fn help(f: &mut Frame, area: Rect, chart: bool, lang: Lang) {
     let mut text = vec![
         (
             "Tab / Shift-Tab, 1 2 3",
@@ -1108,7 +1144,14 @@ fn help(f: &mut Frame, area: Rect, chart: bool) {
         ("r", "히스토리: Enter 커밋 하나, b 기준, h 비교 끝"),
         ("[ ]", "앞 커밋, 뒤 커밋 하나 비교"),
         ("d", "비교 켜기와 끄기"),
-        ("y", "다시 돌릴 테스트의 nextest 명령 복사 (OSC 52)"),
+        (
+            "y",
+            if lang.is_c_family() {
+                "다시 돌릴 테스트의 ctest 명령 복사 (OSC 52)"
+            } else {
+                "다시 돌릴 테스트의 nextest 명령 복사 (OSC 52)"
+            },
+        ),
         (
             "o",
             "브라우저로 열기: 같은 커맨드, 함수, 비교의 그래프 지도",

@@ -393,6 +393,7 @@ fn snapshot(
             badge: None,
             example: None,
             version: None,
+            lang: None,
         },
         commit,
         config,

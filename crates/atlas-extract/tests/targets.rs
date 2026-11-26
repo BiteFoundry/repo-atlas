@@ -308,6 +308,7 @@ fn library_main_and_nested_subcommands() {
             badge: None,
             example: None,
             version: None,
+            lang: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

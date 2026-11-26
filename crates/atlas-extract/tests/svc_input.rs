@@ -23,6 +23,7 @@ pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
             badge: Some("어댑터 고정 사례".into()),
             example: Some(true),
             version: None,
+            lang: None,
         },
         commit: BaseCommit {
             sha: "0000000".into(),

@@ -1,0 +1,2129 @@
+[
+ {
+  "commit": "1c0de5a",
+  "functions": [
+   "kvcore::kv_crc32",
+   "kvcore::kv::store::encode_record(const kv::store::Record &)",
+   "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+   "kvcore::kv::store::MemStorage::get(const std::string &)",
+   "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+   "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+   "kvcore::kv::store::FileStorage::get(const std::string &)",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+   "kvcore::kv::store::Storage::contains(const std::string &)",
+   "kvcore::kv::store::open_storage(const kv::Config &)",
+   "kvnet::parse_request(std::string_view)@src/net/http.cc",
+   "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+   "kvnet::kv::net::Server::run()",
+   "kvnet::kv::net::Client::send(const kv::net::Request &)",
+   "kvd::load_config(int, char **)",
+   "kvd::main",
+   "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+   "kvctl::run_get(kv::net::Client &, const std::string &)",
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+   "kvctl::main",
+   "kvbench::bench::Stopwatch::elapsed_ms()",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+   "kvbench::main"
+  ],
+  "edges": [
+   "kvd::main>kvd::load_config(int, char **):call",
+   "kvd::main>kvcore::kv::store::open_storage(const kv::Config &):call",
+   "kvd::main>kvnet::kv::net::Server::run():call",
+   "kvcore::kv::store::open_storage(const kv::Config &)>kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path):call",
+   "kvnet::kv::net::Server::run()>kvnet::parse_request(std::string_view)@src/net/http.cc:call",
+   "kvnet::kv::net::Server::run()>kvnet::kv::net::Server::handle(const kv::net::Request &):call",
+   "kvnet::kv::net::Server::run()>kvnet::kv::net::write_response(int, const kv::net::Response &):call",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)>kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::MemStorage::get(const std::string &):dyn",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::FileStorage::get(const std::string &):dyn",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::MemStorage::put(std::string, std::string):dyn",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::FileStorage::put(std::string, std::string):dyn",
+   "kvcore::kv::store::Storage::contains(const std::string &)>kvcore::kv::store::MemStorage::get(const std::string &):dyn",
+   "kvcore::kv::store::Storage::contains(const std::string &)>kvcore::kv::store::FileStorage::get(const std::string &):dyn",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &):call",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::decode_record(std::span<const std::uint8_t>):call",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)>kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V):call",
+   "kvcore::kv::store::encode_record(const kv::store::Record &)>kvcore::kv_crc32:call",
+   "kvctl::main>kvctl::print_usage(const char *)@src/kvctl/main.cpp:call",
+   "kvctl::main>kvctl::run_get(kv::net::Client &, const std::string &):call",
+   "kvctl::main>kvctl::run_put(kv::net::Client &, const std::string &, const std::string &):call",
+   "kvctl::run_get(kv::net::Client &, const std::string &)>kvnet::kv::net::Client::send(const kv::net::Request &):call",
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)>kvnet::kv::net::Client::send(const kv::net::Request &):call",
+   "kvbench::main>kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvcore::kv::store::MemStorage::put(std::string, std::string):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvcore::kv::store::MemStorage::get(const std::string &):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvbench::bench::Stopwatch::elapsed_ms():call"
+  ],
+  "commands": [
+   "bin:kvd",
+   "bin:kvctl",
+   "bin:kvbench"
+  ],
+  "shortest": {
+   "bin:kvd": [
+    [
+     "kvcore::kv_crc32",
+     9,
+     0,
+     "kvcore::kv::store::encode_record(const kv::store::Record &)"
+    ],
+    [
+     "kvcore::kv::store::encode_record(const kv::store::Record &)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)"
+    ],
+    [
+     "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    [
+     "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    [
+     "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::get(const std::string &)",
+     7,
+     0,
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+     7,
+     0,
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+     3,
+     0,
+     "kvcore::kv::store::open_storage(const kv::Config &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::get(const std::string &)",
+     7,
+     0,
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+     7,
+     0,
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::open_storage(const kv::Config &)",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvnet::parse_request(std::string_view)@src/net/http.cc",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     6,
+     0,
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     6,
+     0,
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+     5,
+     0,
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+     4,
+     0,
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)"
+    ],
+    [
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::Server::run()",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvd::load_config(int, char **)",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvd::main",
+     1,
+     0,
+     null
+    ]
+   ],
+   "bin:kvctl": [
+    [
+     "kvnet::kv::net::Client::send(const kv::net::Request &)",
+     3,
+     0,
+     "kvctl::run_get(kv::net::Client &, const std::string &)"
+    ],
+    [
+     "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::run_get(kv::net::Client &, const std::string &)",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::main",
+     1,
+     0,
+     null
+    ]
+   ],
+   "bin:kvbench": [
+    [
+     "kvcore::kv::store::MemStorage::get(const std::string &)",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvbench::bench::Stopwatch::elapsed_ms()",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+     2,
+     0,
+     "kvbench::main"
+    ],
+    [
+     "kvbench::main",
+     1,
+     0,
+     null
+    ]
+   ]
+  },
+  "kinship": {
+   "kvcore::kv_crc32": [
+    [
+     "bin:kvd",
+     9,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::encode_record(const kv::store::Record &)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::MemStorage::get(const std::string &)": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::MemStorage::put(std::string, std::string)": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::get(const std::string &)": [
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)": [
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::Storage::contains(const std::string &)": [],
+   "kvcore::kv::store::open_storage(const kv::Config &)": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvnet::parse_request(std::string_view)@src/net/http.cc": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::write_response(int, const kv::net::Response &)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     6,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     6,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     5,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     4,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::run()": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Client::send(const kv::net::Request &)": [
+    [
+     "bin:kvctl",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvd::load_config(int, char **)": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvd::main": [
+    [
+     "bin:kvd",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvctl::print_usage(const char *)@src/kvctl/main.cpp": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_get(kv::net::Client &, const std::string &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::main": [
+    [
+     "bin:kvctl",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvbench::bench::Stopwatch::elapsed_ms()": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)": [
+    [
+     "bin:kvbench",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvbench::main": [
+    [
+     "bin:kvbench",
+     1,
+     0,
+     []
+    ]
+   ]
+  }
+ },
+ {
+  "commit": "3f9a1c2",
+  "functions": [
+   "kvcore::kv_crc32",
+   "kvcore::kv::store::encode_record(const kv::store::Record &)",
+   "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+   "kvcore::kv::store::MemStorage::get(const std::string &)",
+   "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+   "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+   "kvcore::kv::store::FileStorage::get(const std::string &)",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+   "kvcore::kv::store::Storage::contains(const std::string &)",
+   "kvcore::kv::store::open_storage(const kv::Config &)",
+   "kvnet::parse_request(std::string_view)@src/net/http.cc",
+   "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+   "kvnet::kv::net::Server::run()",
+   "kvnet::kv::net::Client::send(const kv::net::Request &)",
+   "kvd::load_config(int, char **)",
+   "kvd::main",
+   "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+   "kvctl::run_get(kv::net::Client &, const std::string &)",
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+   "kvctl::main",
+   "kvbench::bench::Stopwatch::elapsed_ms()",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+   "kvbench::main",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)"
+  ],
+  "edges": [
+   "kvd::main>kvd::load_config(int, char **):call",
+   "kvd::main>kvcore::kv::store::open_storage(const kv::Config &):call",
+   "kvd::main>kvnet::kv::net::Server::run():call",
+   "kvcore::kv::store::open_storage(const kv::Config &)>kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path):call",
+   "kvnet::kv::net::Server::run()>kvnet::parse_request(std::string_view)@src/net/http.cc:call",
+   "kvnet::kv::net::Server::run()>kvnet::kv::net::Server::handle(const kv::net::Request &):call",
+   "kvnet::kv::net::Server::run()>kvnet::kv::net::write_response(int, const kv::net::Response &):call",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)>kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::MemStorage::get(const std::string &):dyn",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::FileStorage::get(const std::string &):dyn",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::MemStorage::put(std::string, std::string):dyn",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::FileStorage::put(std::string, std::string):dyn",
+   "kvcore::kv::store::Storage::contains(const std::string &)>kvcore::kv::store::MemStorage::get(const std::string &):dyn",
+   "kvcore::kv::store::Storage::contains(const std::string &)>kvcore::kv::store::FileStorage::get(const std::string &):dyn",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &):call",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::decode_record(std::span<const std::uint8_t>):call",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t):call",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)>kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V):call",
+   "kvcore::kv::store::encode_record(const kv::store::Record &)>kvcore::kv_crc32:call",
+   "kvctl::main>kvctl::print_usage(const char *)@src/kvctl/main.cpp:call",
+   "kvctl::main>kvctl::run_get(kv::net::Client &, const std::string &):call",
+   "kvctl::main>kvctl::run_put(kv::net::Client &, const std::string &, const std::string &):call",
+   "kvctl::run_get(kv::net::Client &, const std::string &)>kvnet::kv::net::Client::send(const kv::net::Request &):call",
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)>kvnet::kv::net::Client::send(const kv::net::Request &):call",
+   "kvbench::main>kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvcore::kv::store::MemStorage::put(std::string, std::string):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvcore::kv::store::MemStorage::get(const std::string &):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvbench::bench::Stopwatch::elapsed_ms():call",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv_crc32:call"
+  ],
+  "commands": [
+   "bin:kvd",
+   "bin:kvctl",
+   "bin:kvbench"
+  ],
+  "shortest": {
+   "bin:kvd": [
+    [
+     "kvcore::kv_crc32",
+     9,
+     0,
+     "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)"
+    ],
+    [
+     "kvcore::kv::store::encode_record(const kv::store::Record &)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)"
+    ],
+    [
+     "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    [
+     "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    [
+     "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::get(const std::string &)",
+     7,
+     0,
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+     7,
+     0,
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+     3,
+     0,
+     "kvcore::kv::store::open_storage(const kv::Config &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::get(const std::string &)",
+     7,
+     0,
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+     7,
+     0,
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::open_storage(const kv::Config &)",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvnet::parse_request(std::string_view)@src/net/http.cc",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     6,
+     0,
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     6,
+     0,
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+     5,
+     0,
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+     4,
+     0,
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)"
+    ],
+    [
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::Server::run()",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvd::load_config(int, char **)",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvd::main",
+     1,
+     0,
+     null
+    ],
+    [
+     "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ]
+   ],
+   "bin:kvctl": [
+    [
+     "kvnet::kv::net::Client::send(const kv::net::Request &)",
+     3,
+     0,
+     "kvctl::run_get(kv::net::Client &, const std::string &)"
+    ],
+    [
+     "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::run_get(kv::net::Client &, const std::string &)",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::main",
+     1,
+     0,
+     null
+    ]
+   ],
+   "bin:kvbench": [
+    [
+     "kvcore::kv::store::MemStorage::get(const std::string &)",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvbench::bench::Stopwatch::elapsed_ms()",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+     2,
+     0,
+     "kvbench::main"
+    ],
+    [
+     "kvbench::main",
+     1,
+     0,
+     null
+    ]
+   ]
+  },
+  "kinship": {
+   "kvcore::kv_crc32": [
+    [
+     "bin:kvd",
+     9,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::encode_record(const kv::store::Record &)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::MemStorage::get(const std::string &)": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::MemStorage::put(std::string, std::string)": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::get(const std::string &)": [
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)": [
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::Storage::contains(const std::string &)": [],
+   "kvcore::kv::store::open_storage(const kv::Config &)": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvnet::parse_request(std::string_view)@src/net/http.cc": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::write_response(int, const kv::net::Response &)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     6,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     6,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     5,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     4,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::run()": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Client::send(const kv::net::Request &)": [
+    [
+     "bin:kvctl",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvd::load_config(int, char **)": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvd::main": [
+    [
+     "bin:kvd",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvctl::print_usage(const char *)@src/kvctl/main.cpp": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_get(kv::net::Client &, const std::string &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::main": [
+    [
+     "bin:kvctl",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvbench::bench::Stopwatch::elapsed_ms()": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)": [
+    [
+     "bin:kvbench",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvbench::main": [
+    [
+     "bin:kvbench",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ]
+  }
+ },
+ {
+  "commit": "8be04d7",
+  "functions": [
+   "kvcore::kv_crc32",
+   "kvcore::kv::store::encode_record(const kv::store::Record &)",
+   "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+   "kvcore::kv::store::MemStorage::get(const std::string &)",
+   "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+   "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+   "kvcore::kv::store::FileStorage::get(const std::string &)",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+   "kvcore::kv::store::Storage::contains(const std::string &)",
+   "kvcore::kv::store::open_storage(const kv::Config &)",
+   "kvnet::parse_request(std::string_view)@src/net/http.cc",
+   "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+   "kvnet::kv::net::Server::run()",
+   "kvnet::kv::net::Client::send(const kv::net::Request &)",
+   "kvd::load_config(int, char **)",
+   "kvd::main",
+   "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+   "kvctl::run_get(kv::net::Client &, const std::string &)",
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+   "kvctl::main",
+   "kvbench::bench::Stopwatch::elapsed_ms()",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+   "kvbench::main",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)"
+  ],
+  "edges": [
+   "kvd::main>kvd::load_config(int, char **):call",
+   "kvd::main>kvcore::kv::store::open_storage(const kv::Config &):call",
+   "kvd::main>kvnet::kv::net::Server::run():call",
+   "kvcore::kv::store::open_storage(const kv::Config &)>kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path):call",
+   "kvnet::kv::net::Server::run()>kvnet::parse_request(std::string_view)@src/net/http.cc:call",
+   "kvnet::kv::net::Server::run()>kvnet::kv::net::Server::handle(const kv::net::Request &):call",
+   "kvnet::kv::net::Server::run()>kvnet::kv::net::write_response(int, const kv::net::Response &):call",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)>kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::MemStorage::get(const std::string &):dyn",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::FileStorage::get(const std::string &):dyn",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::MemStorage::put(std::string, std::string):dyn",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::FileStorage::put(std::string, std::string):dyn",
+   "kvcore::kv::store::Storage::contains(const std::string &)>kvcore::kv::store::MemStorage::get(const std::string &):dyn",
+   "kvcore::kv::store::Storage::contains(const std::string &)>kvcore::kv::store::FileStorage::get(const std::string &):dyn",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &):call",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::decode_record(std::span<const std::uint8_t>):call",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t):call",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)>kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V):call",
+   "kvcore::kv::store::encode_record(const kv::store::Record &)>kvcore::kv_crc32:call",
+   "kvctl::main>kvctl::print_usage(const char *)@src/kvctl/main.cpp:call",
+   "kvctl::main>kvctl::run_get(kv::net::Client &, const std::string &):call",
+   "kvctl::main>kvctl::run_put(kv::net::Client &, const std::string &, const std::string &):call",
+   "kvctl::run_get(kv::net::Client &, const std::string &)>kvnet::kv::net::Client::send(const kv::net::Request &):call",
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)>kvnet::kv::net::Client::send(const kv::net::Request &):call",
+   "kvbench::main>kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvcore::kv::store::MemStorage::put(std::string, std::string):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvcore::kv::store::MemStorage::get(const std::string &):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvbench::bench::Stopwatch::elapsed_ms():call",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv_crc32:call"
+  ],
+  "commands": [
+   "bin:kvd",
+   "bin:kvctl",
+   "bin:kvbench"
+  ],
+  "shortest": {
+   "bin:kvd": [
+    [
+     "kvcore::kv_crc32",
+     9,
+     0,
+     "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)"
+    ],
+    [
+     "kvcore::kv::store::encode_record(const kv::store::Record &)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)"
+    ],
+    [
+     "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    [
+     "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    [
+     "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::get(const std::string &)",
+     7,
+     0,
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+     7,
+     0,
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+     3,
+     0,
+     "kvcore::kv::store::open_storage(const kv::Config &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::get(const std::string &)",
+     7,
+     0,
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+     7,
+     0,
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::open_storage(const kv::Config &)",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvnet::parse_request(std::string_view)@src/net/http.cc",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     6,
+     0,
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     6,
+     0,
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+     5,
+     0,
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+     4,
+     0,
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)"
+    ],
+    [
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::Server::run()",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvd::load_config(int, char **)",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvd::main",
+     1,
+     0,
+     null
+    ],
+    [
+     "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ]
+   ],
+   "bin:kvctl": [
+    [
+     "kvnet::kv::net::Client::send(const kv::net::Request &)",
+     3,
+     0,
+     "kvctl::run_get(kv::net::Client &, const std::string &)"
+    ],
+    [
+     "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::run_get(kv::net::Client &, const std::string &)",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::main",
+     1,
+     0,
+     null
+    ]
+   ],
+   "bin:kvbench": [
+    [
+     "kvcore::kv::store::MemStorage::get(const std::string &)",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvbench::bench::Stopwatch::elapsed_ms()",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+     2,
+     0,
+     "kvbench::main"
+    ],
+    [
+     "kvbench::main",
+     1,
+     0,
+     null
+    ]
+   ]
+  },
+  "kinship": {
+   "kvcore::kv_crc32": [
+    [
+     "bin:kvd",
+     9,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::encode_record(const kv::store::Record &)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::MemStorage::get(const std::string &)": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::MemStorage::put(std::string, std::string)": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::get(const std::string &)": [
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)": [
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::Storage::contains(const std::string &)": [],
+   "kvcore::kv::store::open_storage(const kv::Config &)": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvnet::parse_request(std::string_view)@src/net/http.cc": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::write_response(int, const kv::net::Response &)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     6,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     6,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     5,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     4,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::run()": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Client::send(const kv::net::Request &)": [
+    [
+     "bin:kvctl",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvd::load_config(int, char **)": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvd::main": [
+    [
+     "bin:kvd",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvctl::print_usage(const char *)@src/kvctl/main.cpp": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_get(kv::net::Client &, const std::string &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::main": [
+    [
+     "bin:kvctl",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvbench::bench::Stopwatch::elapsed_ms()": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)": [
+    [
+     "bin:kvbench",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvbench::main": [
+    [
+     "bin:kvbench",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ]
+  }
+ },
+ {
+  "commit": "c51e9aa",
+  "functions": [
+   "kvcore::kv_crc32",
+   "kvcore::kv::store::encode_record(const kv::store::Record &)",
+   "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+   "kvcore::kv::store::MemStorage::get(const std::string &)",
+   "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+   "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+   "kvcore::kv::store::FileStorage::get(const std::string &)",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+   "kvcore::kv::store::Storage::contains(const std::string &)",
+   "kvcore::kv::store::open_storage(const kv::Config &)",
+   "kvnet::parse_request(std::string_view)@src/net/http.cc",
+   "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+   "kvnet::kv::net::Server::run()",
+   "kvnet::kv::net::Client::send(const kv::net::Request &)",
+   "kvd::load_config(int, char **)",
+   "kvd::main",
+   "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+   "kvctl::run_get(kv::net::Client &, const std::string &)",
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+   "kvctl::main",
+   "kvbench::bench::Stopwatch::elapsed_ms()",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+   "kvbench::main",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+   "kvctl::run_stats(kv::net::Client &)"
+  ],
+  "edges": [
+   "kvd::main>kvd::load_config(int, char **):call",
+   "kvd::main>kvcore::kv::store::open_storage(const kv::Config &):call",
+   "kvd::main>kvnet::kv::net::Server::run():call",
+   "kvcore::kv::store::open_storage(const kv::Config &)>kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path):call",
+   "kvnet::kv::net::Server::run()>kvnet::parse_request(std::string_view)@src/net/http.cc:call",
+   "kvnet::kv::net::Server::run()>kvnet::kv::net::Server::handle(const kv::net::Request &):call",
+   "kvnet::kv::net::Server::run()>kvnet::kv::net::write_response(int, const kv::net::Response &):call",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)>kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)>kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &):call",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::MemStorage::get(const std::string &):dyn",
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::FileStorage::get(const std::string &):dyn",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::MemStorage::put(std::string, std::string):dyn",
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)>kvcore::kv::store::FileStorage::put(std::string, std::string):dyn",
+   "kvcore::kv::store::Storage::contains(const std::string &)>kvcore::kv::store::MemStorage::get(const std::string &):dyn",
+   "kvcore::kv::store::Storage::contains(const std::string &)>kvcore::kv::store::FileStorage::get(const std::string &):dyn",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &):call",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::decode_record(std::span<const std::uint8_t>):call",
+   "kvcore::kv::store::FileStorage::get(const std::string &)>kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t):call",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)>kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V):call",
+   "kvcore::kv::store::encode_record(const kv::store::Record &)>kvcore::kv_crc32:call",
+   "kvctl::main>kvctl::print_usage(const char *)@src/kvctl/main.cpp:call",
+   "kvctl::main>kvctl::run_get(kv::net::Client &, const std::string &):call",
+   "kvctl::main>kvctl::run_put(kv::net::Client &, const std::string &, const std::string &):call",
+   "kvctl::main>kvctl::run_stats(kv::net::Client &):call",
+   "kvctl::run_get(kv::net::Client &, const std::string &)>kvnet::kv::net::Client::send(const kv::net::Request &):call",
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)>kvnet::kv::net::Client::send(const kv::net::Request &):call",
+   "kvbench::main>kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvcore::kv::store::MemStorage::put(std::string, std::string):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvcore::kv::store::MemStorage::get(const std::string &):call",
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)>kvbench::bench::Stopwatch::elapsed_ms():call",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv::store::encode_record(const kv::store::Record &):call",
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)>kvcore::kv_crc32:call",
+   "kvctl::run_stats(kv::net::Client &)>kvnet::kv::net::Client::send(const kv::net::Request &):call"
+  ],
+  "commands": [
+   "bin:kvd",
+   "bin:kvctl",
+   "bin:kvbench"
+  ],
+  "shortest": {
+   "bin:kvd": [
+    [
+     "kvcore::kv_crc32",
+     9,
+     0,
+     "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)"
+    ],
+    [
+     "kvcore::kv::store::encode_record(const kv::store::Record &)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)"
+    ],
+    [
+     "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    [
+     "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ],
+    [
+     "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::get(const std::string &)",
+     7,
+     0,
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+     7,
+     0,
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)",
+     3,
+     0,
+     "kvcore::kv::store::open_storage(const kv::Config &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::get(const std::string &)",
+     7,
+     0,
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+     7,
+     0,
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvcore::kv::store::open_storage(const kv::Config &)",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvnet::parse_request(std::string_view)@src/net/http.cc",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::write_response(int, const kv::net::Response &)",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     6,
+     0,
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+     6,
+     0,
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+     5,
+     0,
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)"
+    ],
+    [
+     "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+     4,
+     0,
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)"
+    ],
+    [
+     "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+     3,
+     0,
+     "kvnet::kv::net::Server::run()"
+    ],
+    [
+     "kvnet::kv::net::Server::run()",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvd::load_config(int, char **)",
+     2,
+     0,
+     "kvd::main"
+    ],
+    [
+     "kvd::main",
+     1,
+     0,
+     null
+    ],
+    [
+     "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+     8,
+     0,
+     "kvcore::kv::store::FileStorage::get(const std::string &)"
+    ]
+   ],
+   "bin:kvctl": [
+    [
+     "kvnet::kv::net::Client::send(const kv::net::Request &)",
+     3,
+     0,
+     "kvctl::run_get(kv::net::Client &, const std::string &)"
+    ],
+    [
+     "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::run_get(kv::net::Client &, const std::string &)",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+     2,
+     0,
+     "kvctl::main"
+    ],
+    [
+     "kvctl::main",
+     1,
+     0,
+     null
+    ],
+    [
+     "kvctl::run_stats(kv::net::Client &)",
+     2,
+     0,
+     "kvctl::main"
+    ]
+   ],
+   "bin:kvbench": [
+    [
+     "kvcore::kv::store::MemStorage::get(const std::string &)",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvbench::bench::Stopwatch::elapsed_ms()",
+     3,
+     0,
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)"
+    ],
+    [
+     "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+     2,
+     0,
+     "kvbench::main"
+    ],
+    [
+     "kvbench::main",
+     1,
+     0,
+     null
+    ]
+   ]
+  },
+  "kinship": {
+   "kvcore::kv_crc32": [
+    [
+     "bin:kvd",
+     9,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::encode_record(const kv::store::Record &)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::decode_record(std::span<const std::uint8_t>)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::MemStorage::get(const std::string &)": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::MemStorage::put(std::string, std::string)": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ],
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::FileStorage(std::filesystem::path)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::get(const std::string &)": [
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::put(std::string, std::string)": [
+    [
+     "bin:kvd",
+     7,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::Storage::contains(const std::string &)": [],
+   "kvcore::kv::store::open_storage(const kv::Config &)": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvnet::parse_request(std::string_view)@src/net/http.cc": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::write_response(int, const kv::net::Response &)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     6,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     6,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     5,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)": [
+    [
+     "bin:kvd",
+     4,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::handle(const kv::net::Request &)": [
+    [
+     "bin:kvd",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Server::run()": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvnet::kv::net::Client::send(const kv::net::Request &)": [
+    [
+     "bin:kvctl",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvd::load_config(int, char **)": [
+    [
+     "bin:kvd",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvd::main": [
+    [
+     "bin:kvd",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvctl::print_usage(const char *)@src/kvctl/main.cpp": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_get(kv::net::Client &, const std::string &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvctl::main": [
+    [
+     "bin:kvctl",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvbench::bench::Stopwatch::elapsed_ms()": [
+    [
+     "bin:kvbench",
+     3,
+     0,
+     []
+    ]
+   ],
+   "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)": [
+    [
+     "bin:kvbench",
+     2,
+     0,
+     []
+    ]
+   ],
+   "kvbench::main": [
+    [
+     "bin:kvbench",
+     1,
+     0,
+     []
+    ]
+   ],
+   "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)": [
+    [
+     "bin:kvd",
+     8,
+     0,
+     []
+    ]
+   ],
+   "kvctl::run_stats(kv::net::Client &)": [
+    [
+     "bin:kvctl",
+     2,
+     0,
+     []
+    ]
+   ]
+  }
+ }
+]

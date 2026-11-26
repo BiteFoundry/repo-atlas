@@ -83,7 +83,40 @@ record!(Repo {
     pub example: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The source language (`rust`, `c`, `cpp`); absent for Rust data, so Rust data is written as
+    /// before. Read it with [`Repo::lang`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
 });
+
+/// What `repo.lang` says, for the screens: a C or C++ repository calls its crates targets and
+/// highlights code as C/C++.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lang {
+    #[default]
+    Rust,
+    C,
+    Cpp,
+}
+
+impl Lang {
+    /// C and C++ data: CMake targets in `crates`, C/C++ code bodies.
+    pub fn is_c_family(self) -> bool {
+        matches!(self, Lang::C | Lang::Cpp)
+    }
+}
+
+impl Repo {
+    /// The language, Rust when `lang` is absent. Validated data has no other value; one that got
+    /// past it anyway reads as Rust.
+    pub fn lang(&self) -> Lang {
+        match self.lang.as_deref() {
+            Some("c") => Lang::C,
+            Some("cpp") => Lang::Cpp,
+            _ => Lang::Rust,
+        }
+    }
+}
 
 record!(
     /// How `repo-atlas build` indexed the workspace (docs/DATA-SCHEMA.md 2장): the cargo feature

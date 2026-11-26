@@ -1,0 +1,17 @@
+{
+ "about": "Search questions for golden/search.json: the example ui.samples are added in front of these.",
+ "queries": [
+  "Server::handle",
+  "handle(const Request &)",
+  "LruCache",
+  "lru cache get",
+  "crc32",
+  "체크섬",
+  "kvctl",
+  "std::string",
+  "<",
+  "run_workload<kv::store::MemStorage>",
+  "요청 처리",
+  "디스크"
+ ]
+}

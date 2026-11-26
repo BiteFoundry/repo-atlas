@@ -1,0 +1,205 @@
+── keys: r
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Server::handle(const Request &) ───────────┐
+│ 실행 파일  3   ┌ 히스토리 4개 ─────────────────────────────────────────────────────────────────────────────────────────┐                 │
+│▶● BIN kvd      │   1c0de5a [릴리스] kvgrid 0.3.0                                                                       │                 │
+│   HTTP 키-값 서│     11월 15일                                                                                         │t                │
+│   BIN kvctl    │   3f9a1c2 [선택 실행] FileStorage::get이 체크섬이 틀린 레코드를 건너뜀                                │ 다.             │
+│   [영향 1촌 ·  │     PR #57 · 11월 18일                                                                                │                 │
+│   BIN kvbench  │   8be04d7 [전체 실행 필요] 기준 CMake 최소 버전을 3.20으로 올림                                       │                 │
+│   메모리 저장소│     PR #58 · 11월 19일                                                                                │                 │
+│                │▶┃ c51e9aa [선택 실행] 비교 kvctl에 stats 서브커맨드 추가                                              │                 │
+│                │     PR #61 · 11월 21일                                                                                │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │le(const         │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │Request &req)    │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘                 │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 이 커밋 하나 비교  b 기준으로  h 비교 끝으로  Esc 닫기
+── keys: up up
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 8be04d7..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Server::handle(const Request &) ───────────┐
+│ 실행 파일  3   ┌ 히스토리 4개 ─────────────────────────────────────────────────────────────────────────────────────────┐                 │
+│▶● BIN kvd      │   1c0de5a [릴리스] kvgrid 0.3.0                                                                       │                 │
+│   HTTP 키-값 서│     11월 15일                                                                                         │t                │
+│   BIN kvctl    │▶  3f9a1c2 [선택 실행] FileStorage::get이 체크섬이 틀린 레코드를 건너뜀                                │ 다.             │
+│   [영향 1촌 ·  │     PR #57 · 11월 18일                                                                                │                 │
+│   BIN kvbench  │   8be04d7 [전체 실행 필요] 기준 CMake 최소 버전을 3.20으로 올림                                       │                 │
+│   메모리 저장소│     PR #58 · 11월 19일                                                                                │                 │
+│                │ ┃ c51e9aa [선택 실행] 비교 kvctl에 stats 서브커맨드 추가                                              │                 │
+│                │     PR #61 · 11월 21일                                                                                │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │le(const         │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │Request &req)    │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                │                                                                                                       │                 │
+│                └───────────────────────────────────────────────────────────────────────────────────────────────────────┘                 │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 이 커밋 하나 비교  b 기준으로  h 비교 끝으로  Esc 닫기
+── keys: enter
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 1c0de5a..3f9a1c2 FileStorage::get이 체크섬이 틀린 레코드를 건너뜀  │  함수 31
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Server::handle(const Request &) ───────────┐
+│ 실행 파일  3                   ││ 커밋 1개                                          ││ 선택한 함수                                       │
+│▶● BIN kvd                      ││ FileStorage::get이 체크섬이 틀린 레코드를 건너뜀  ││ Server::handle(const Request &)                   │
+│   [영향 7촌 · 직접] HTTP 키-값…││ 1c0de5a..3f9a1c2 · PR #57 · 11월 18일 머지 · 파일 ││ src/net/server.cpp:41 [C++]  kvnet                │
+│   BIN kvctl                    ││ 2개                                               ││ 요청 하나를 처리하고 응답을 돌려준다.             │
+│   키-값 서버의 명령줄 클라이언…││                                                   ││                                                   │
+│   BIN kvbench                  ││ PR 단계 테스트 판정                               ││ 커맨드와의 촌수                                   │
+│   메모리 저장소 벤치마크 · 함… ││ 선택 실행                                         ││▷   3촌 BIN kvd  직접                              │
+│                                ││ 영향받는 테스트만 돌려도 됩니다. 걸린 규칙이      ││   호출 경로가 없는 커맨드 2개                     │
+│                                ││ 없습니다.                                         ││                                                   │
+│                                ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ BIN kvd 에서 오는 경로                            │
+│                                ││ +3 −0 · 영향받는 커맨드 1 / 3 · 실행할 테스트 2 / ││ main → Server::run → Server::handle(const         │
+│                                ││ 5                                                 ││ Request &)                                        │
+│                                ││                                                   ││                                                   │
+│                                ││ 영향받는 외부 커맨드 1                            ││ 호출하는 곳 1                                     │
+│                                ││▷ 7촌 BIN kvd [직접]                               ││   Server::run kvnet                               │
+│                                ││     main → Server::run → Server::handle(const     ││ 호출하는 대상 1                                   │
+│                                ││     Request &) → Server::handle(const Request &,  ││   Server::handle(…) kvnet                         │
+│                                ││     Response &) → Router::dispatch →              ││                                                   │
+│                                ││     handle_get_key(kv::store::Storage &, const    ││ 코드                                              │
+│                                ││     Request &, Response &) → FileStorage::get     ││ 41 Response Server::handle(const Request &req)    │
+│                                ││     바뀐 함수 FileStorage::get까지 호출로 바로    ││ 42 {                                              │
+│                                ││     닿습니다.                                     ││ 43     Response resp;                             │
+│                                ││                                                   ││ 44     handle(req, resp);                         │
+│                                ││ 다시 돌릴 테스트 2개                              ││ 45     return resp;                               │
+│                                ││   FileStorageTest.ReopenKeepsValues  통합  → FileS││ 46 }                                              │
+│                                ││   ServerTest.GetMissingKeyIs404  통합  → FileStora││                                                   │
+│                                ││ 이번에 건너뛰는 테스트 3개: Crc32Test.KnownVector,││                                                   │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest   ││                                                   │
+│                                ││   ctest --output-on-failure \                     ││                                                   │
+│                                ││     -R '^(FileStorageTest\.ReopenKeepsValues|Serve││                                                   │
+│                                ││   y 키로 복사                                     ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││ 판정 규칙                                         ││                                                   │
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││                                                   │
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json││                                                   │
+│                                ││     변경 없음                                     ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ? 도움말  q 끝
+── keys: r g b
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 1c0de5a..3f9a1c2 FileStorage::get이 체크섬이 틀린 레코드를 건너뜀  │  함수 31
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Server::handle(const Request &) ───────────┐
+│ 실행 파일  3                   ││ 커밋 1개                                          ││ 선택한 함수                                       │
+│▶● BIN kvd                      ││ FileStorage::get이 체크섬이 틀린 레코드를 건너뜀  ││ Server::handle(const Request &)                   │
+│   [영향 7촌 · 직접] HTTP 키-값…││ 1c0de5a..3f9a1c2 · PR #57 · 11월 18일 머지 · 파일 ││ src/net/server.cpp:41 [C++]  kvnet                │
+│   BIN kvctl                    ││ 2개                                               ││ 요청 하나를 처리하고 응답을 돌려준다.             │
+│   키-값 서버의 명령줄 클라이언…││                                                   ││                                                   │
+│   BIN kvbench                  ││ PR 단계 테스트 판정                               ││ 커맨드와의 촌수                                   │
+│   메모리 저장소 벤치마크 · 함… ││ 선택 실행                                         ││▷   3촌 BIN kvd  직접                              │
+│                                ││ 영향받는 테스트만 돌려도 됩니다. 걸린 규칙이      ││   호출 경로가 없는 커맨드 2개                     │
+│                                ││ 없습니다.                                         ││                                                   │
+│                                ││ 바뀐 함수 2개 (추가 1, 수정 1, 삭제 0) · 호출 관계││ BIN kvd 에서 오는 경로                            │
+│                                ││ +3 −0 · 영향받는 커맨드 1 / 3 · 실행할 테스트 2 / ││ main → Server::run → Server::handle(const         │
+│                                ││ 5                                                 ││ Request &)                                        │
+│                                ││                                                   ││                                                   │
+│                                ││ 영향받는 외부 커맨드 1                            ││ 호출하는 곳 1                                     │
+│                                ││▷ 7촌 BIN kvd [직접]                               ││   Server::run kvnet                               │
+│                                ││     main → Server::run → Server::handle(const     ││ 호출하는 대상 1                                   │
+│                                ││     Request &) → Server::handle(const Request &,  ││   Server::handle(…) kvnet                         │
+│                                ││     Response &) → Router::dispatch →              ││                                                   │
+│                                ││     handle_get_key(kv::store::Storage &, const    ││ 코드                                              │
+│                                ││     Request &, Response &) → FileStorage::get     ││ 41 Response Server::handle(const Request &req)    │
+│                                ││     바뀐 함수 FileStorage::get까지 호출로 바로    ││ 42 {                                              │
+│                                ││     닿습니다.                                     ││ 43     Response resp;                             │
+│                                ││                                                   ││ 44     handle(req, resp);                         │
+│                                ││ 다시 돌릴 테스트 2개                              ││ 45     return resp;                               │
+│                                ││   FileStorageTest.ReopenKeepsValues  통합  → FileS││ 46 }                                              │
+│                                ││   ServerTest.GetMissingKeyIs404  통합  → FileStora││                                                   │
+│                                ││ 이번에 건너뛰는 테스트 3개: Crc32Test.KnownVector,││                                                   │
+│                                ││ RecordTest.RoundTrip, LruCacheTest.EvictsOldest   ││                                                   │
+│                                ││   ctest --output-on-failure \                     ││                                                   │
+│                                ││     -R '^(FileStorageTest\.ReopenKeepsValues|Serve││                                                   │
+│                                ││   y 키로 복사                                     ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││ 판정 규칙                                         ││                                                   │
+│                                ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││                                                   │
+│                                ││     CMakeLists.txt, *.cmake, conanfile, vcpkg.json││                                                   │
+│                                ││     변경 없음                                     ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ? 도움말  q 끝
+── keys: r G h
+ Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든 데이터  │  비교 1c0de5a..c51e9aa kvctl에 stats 서브커맨드 추가  │  함수 32 · 커맨드 3
+┌ 커맨드 3/3 ────────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · Server::handle(const Request &) ───────────┐
+│ 실행 파일  3                   ││ 커밋 3개                                          ││ 선택한 함수                                       │
+│▶● BIN kvd                      ││ 1c0de5a 이후 3개 커밋                             ││ Server::handle(const Request &)                   │
+│   [영향 7촌 · 직접] HTTP 키-값…││ 1c0de5a..c51e9aa · 11월 21일 머지 · 파일 5개      ││ src/net/server.cpp:41 [C++]  kvnet                │
+│   BIN kvctl                    ││                                                   ││ 요청 하나를 처리하고 응답을 돌려준다.             │
+│   [영향 1촌 · 직접] 키-값 서버…││ PR 단계 테스트 판정                               ││                                                   │
+│   BIN kvbench                  ││ 전체 실행 필요                                    ││ 커맨드와의 촌수                                   │
+│   메모리 저장소 벤치마크 · 함… ││ 그래프로 영향 범위를 확정할 수 없어서 PR 단계에서 ││▷   3촌 BIN kvd  직접                              │
+│                                ││ 전체 테스트를 돌립니다. 걸린 규칙: 의존성 또는    ││   호출 경로가 없는 커맨드 2개                     │
+│                                ││ 빌드 파일 변경.                                   ││                                                   │
+│                                ││ 바뀐 함수 4개 (추가 2, 수정 2, 삭제 0) · 호출 관계││ BIN kvd 에서 오는 경로                            │
+│                                ││ +5 −0 · 영향받는 커맨드 2 / 3 · 실행할 테스트 6 / ││ main → Server::run → Server::handle(const         │
+│                                ││ 6                                                 ││ Request &)                                        │
+│                                ││                                                   ││                                                   │
+│                                ││ 영향받는 외부 커맨드 2                            ││ 호출하는 곳 1                                     │
+│                                ││▷ 1촌 BIN kvctl [직접]                             ││   Server::run kvnet                               │
+│                                ││     main                                          ││ 호출하는 대상 1                                   │
+│                                ││     바뀐 함수 main까지 호출로 바로 닿습니다.      ││   Server::handle(…) kvnet                         │
+│                                ││  7촌 BIN kvd [직접]                               ││                                                   │
+│                                ││     main → Server::run → Server::handle(const     ││ 코드                                              │
+│                                ││     Request &) → Server::handle(const Request &,  ││ 41 Response Server::handle(const Request &req)    │
+│                                ││     Response &) → Router::dispatch →              ││ 42 {                                              │
+│                                ││     handle_get_key(kv::store::Storage &, const    ││ 43     Response resp;                             │
+│                                ││     Request &, Response &) → FileStorage::get     ││ 44     handle(req, resp);                         │
+│                                ││     바뀐 함수 FileStorage::get까지 호출로 바로    ││ 45     return resp;                               │
+│                                ││     닿습니다.                                     ││ 46 }                                              │
+│                                ││                                                   ││                                                   │
+│                                ││ 다시 돌릴 테스트 (전체 실행. 아래는 그래프로 고른 ││                                                   │
+│                                ││   FileStorageTest.ReopenKeepsValues  통합  → FileS││                                                   │
+│                                ││   ServerTest.GetMissingKeyIs404  통합  → FileStora││                                                   │
+│                                ││   KvctlTest.UsageOnNoArgs  통합  이 비교에서 추가 ││                                                   │
+│                                ││ PR 단계에서는 테스트 6개를 모두 돌립니다.         ││                                                   │
+│                                ││   ctest --output-on-failure                       ││                                                   │
+│                                ││   y 키로 복사                                     ││                                                   │
+│                                ││                                                   ││                                                   │
+│                                ││ 판정 규칙                                         ││                                                   │
+│                                ││   [전체 실행] 의존성 또는 빌드 파일 변경          ││                                                   │
+└────────────────────────────────┘└───────────────────────────────────────────────────┘└───────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ? 도움말  q 끝

@@ -1,6 +1,6 @@
 // The call tree, drawn by hand: it can hold thousands of rows, opened lazily.
 import { snap, cur } from './store';
-import { codeBlockHTML, crateChipHTML, ekTagHTML, esc, dlabel } from './text';
+import { codeBlockHTML, crateChipHTML, ekTagHTML, esc, dlabel, nameHTML } from './text';
 import type { EdgeV } from './store';
 
 interface TreeNode extends HTMLDivElement { _depth: number; _anc: string[]; _auto: boolean; _rendered?: boolean }
@@ -19,7 +19,7 @@ function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[]): Tr
   node.innerHTML = '<div class="row' + (e && e.d === 'del' ? ' edel' : '') + '">' +
     '<button class="caret' + (canOpen ? '' : ' none') + '" aria-expanded="false" aria-label="하위 호출 펼치기"' + (canOpen ? '' : ' tabindex="-1"') + '>▸</button>' +
     '<span class="step" title="커맨드에서 이 갈래로 몇 번째 호출인지">' + depth + '</span>' + ekTagHTML(e) +
-    '<button class="fname">' + esc(f.name) + '</button>' + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + '</span>' : '') + crateChipHTML(f.cr) +
+    '<button class="fname">' + nameHTML(f.name) + '</button>' + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + '</span>' : '') + crateChipHTML(f.cr) +
     (e && e.cond ? '<span class="cond">' + esc(e.cond) + '</span>' : '') +
     (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === 'add' ? '호출 추가' : '호출 삭제') + '</span>' : '') +
     (f.hub ? '<span class="tag">공통 유틸 · ' + esc(f.hub) + '</span>' : '') +

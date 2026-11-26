@@ -20,10 +20,12 @@ pub mod schema;
 pub mod validate;
 
 pub use history::{History, Snapshot};
-pub use schema::{Atlas, LoadError};
+pub use schema::{Atlas, Lang, LoadError};
 pub use validate::{Issue, Report, validate};
 
 /// The only schema version this crate reads.
 pub const SCHEMA: &str = "repo-atlas/1";
 /// Edge kinds in the order the validator lists them.
 pub const EDGE_KINDS: [&str; 6] = ["call", "mw", "dyn", "chan", "spawn", "net"];
+/// Values of `repo.lang` in the order the validator lists them. Absent means `rust`.
+pub const LANGS: [&str; 3] = ["rust", "c", "cpp"];

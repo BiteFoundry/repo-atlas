@@ -1,0 +1,400 @@
+[
+ {
+  "q": "요청은 어디서 처리돼?",
+  "tokens": [
+   "요청",
+   "어디",
+   "디서",
+   "처리",
+   "리돼"
+  ],
+  "results": [
+   [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+    547
+   ],
+   [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+    479
+   ],
+   [
+    "kvnet::kv::net::Server::run()",
+    463
+   ],
+   [
+    "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+    445
+   ],
+   [
+    "kvnet::kv::net::Client::send(const kv::net::Request &)",
+    206
+   ],
+   [
+    "kvctl::run_stats(kv::net::Client &)",
+    206
+   ]
+  ]
+ },
+ {
+  "q": "체크섬은 어디서 계산해?",
+  "tokens": [
+   "체크",
+   "크섬",
+   "어디",
+   "디서",
+   "계산",
+   "산해"
+  ],
+  "results": [
+   [
+    "kvcore::kv_crc32",
+    679
+   ],
+   [
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+    525
+   ],
+   [
+    "kvcore::kv::store::encode_record(const kv::store::Record &)",
+    482
+   ],
+   [
+    "kvcore::kv::store::FileStorage::get(const std::string &)",
+    447
+   ]
+  ]
+ },
+ {
+  "q": "캐시에서 오래된 항목은 언제 지워져?",
+  "tokens": [
+   "캐시",
+   "오래",
+   "래된",
+   "항목",
+   "언제",
+   "지워",
+   "워져"
+  ],
+  "results": [
+   [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+    676
+   ],
+   [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+    505
+   ],
+   [
+    "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+    346
+   ],
+   [
+    "kvcore::kv::store::FileStorage::get(const std::string &)",
+    258
+   ]
+  ]
+ },
+ {
+  "q": "Server::handle",
+  "tokens": [
+   "server",
+   "handle"
+  ],
+  "results": [
+   [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+    855
+   ],
+   [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+    840
+   ],
+   [
+    "kvnet::kv::net::Server::run()",
+    547
+   ],
+   [
+    "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    356
+   ],
+   [
+    "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    356
+   ]
+  ]
+ },
+ {
+  "q": "handle(const Request &)",
+  "tokens": [
+   "handle",
+   "const",
+   "request"
+  ],
+  "results": [
+   [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+    794
+   ],
+   [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+    779
+   ],
+   [
+    "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    640
+   ],
+   [
+    "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    640
+   ],
+   [
+    "kvnet::parse_request(std::string_view)@src/net/http.cc",
+    328
+   ],
+   [
+    "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+    254
+   ]
+  ]
+ },
+ {
+  "q": "LruCache",
+  "tokens": [
+   "lru",
+   "cache",
+   "lrucache"
+  ],
+  "results": [
+   [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+    1134
+   ],
+   [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+    1076
+   ]
+  ]
+ },
+ {
+  "q": "lru cache get",
+  "tokens": [
+   "lru",
+   "cache",
+   "get"
+  ],
+  "results": [
+   [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+    959
+   ],
+   [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+    771
+   ],
+   [
+    "kvcore::kv::store::FileStorage::get(const std::string &)",
+    407
+   ],
+   [
+    "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    305
+   ],
+   [
+    "kvcore::kv::store::MemStorage::get(const std::string &)",
+    267
+   ],
+   [
+    "kvctl::run_get(kv::net::Client &, const std::string &)",
+    259
+   ]
+  ]
+ },
+ {
+  "q": "crc32",
+  "tokens": [
+   "crc32"
+  ],
+  "results": [
+   [
+    "kvcore::kv_crc32",
+    559
+   ]
+  ]
+ },
+ {
+  "q": "체크섬",
+  "tokens": [
+   "체크",
+   "크섬"
+  ],
+  "results": [
+   [
+    "kvcore::kv::store::FileStorage::verify(const kv::store::Record &, std::uint32_t)",
+    479
+   ],
+   [
+    "kvcore::kv::store::FileStorage::get(const std::string &)",
+    447
+   ],
+   [
+    "kvcore::kv::store::encode_record(const kv::store::Record &)",
+    444
+   ],
+   [
+    "kvcore::kv_crc32",
+    364
+   ]
+  ]
+ },
+ {
+  "q": "kvctl",
+  "tokens": [
+   "kvctl"
+  ],
+  "results": [
+   [
+    "kvctl::main",
+    309
+   ],
+   [
+    "kvctl::print_usage(const char *)@src/kvctl/main.cpp",
+    273
+   ],
+   [
+    "kvctl::run_stats(kv::net::Client &)",
+    245
+   ],
+   [
+    "kvctl::run_get(kv::net::Client &, const std::string &)",
+    234
+   ],
+   [
+    "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+    224
+   ]
+  ]
+ },
+ {
+  "q": "std::string",
+  "tokens": [
+   "std",
+   "string"
+  ],
+  "results": [
+   [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::get(const std::string &)",
+    363
+   ],
+   [
+    "kvcore::kv::store::LruCache<std::string, std::shared_ptr<kv::store::Entry>>::put(K, V)",
+    340
+   ],
+   [
+    "kvcore::kv::store::FileStorage::put(std::string, std::string)",
+    248
+   ],
+   [
+    "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+    210
+   ],
+   [
+    "kvctl::run_put(kv::net::Client &, const std::string &, const std::string &)",
+    201
+   ],
+   [
+    "kvcore::kv::store::FileStorage::get(const std::string &)",
+    190
+   ]
+  ]
+ },
+ {
+  "q": "<",
+  "tokens": [],
+  "results": []
+ },
+ {
+  "q": "run_workload<kv::store::MemStorage>",
+  "tokens": [
+   "run",
+   "workload",
+   "run_workload",
+   "kv",
+   "store",
+   "mem",
+   "storage",
+   "memstorage"
+  ],
+  "results": [
+   [
+    "kvbench::bench::run_workload<kv::store::MemStorage>(const bench::Workload &, std::size_t)",
+    2293
+   ],
+   [
+    "kvcore::kv::store::MemStorage::get(const std::string &)",
+    1413
+   ],
+   [
+    "kvcore::kv::store::MemStorage::put(std::string, std::string)",
+    1410
+   ],
+   [
+    "kvnet::kv::net::handle_get_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    506
+   ],
+   [
+    "kvnet::kv::net::handle_put_key(kv::store::Storage &, const kv::net::Request &, kv::net::Response &)",
+    506
+   ],
+   [
+    "kvnet::kv::net::Server::run()",
+    358
+   ]
+  ]
+ },
+ {
+  "q": "요청 처리",
+  "tokens": [
+   "요청",
+   "처리"
+  ],
+  "results": [
+   [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &)",
+    547
+   ],
+   [
+    "kvnet::kv::net::Server::handle(const kv::net::Request &, kv::net::Response &)",
+    479
+   ],
+   [
+    "kvnet::kv::net::Server::run()",
+    463
+   ],
+   [
+    "kvnet::kv::net::Router::dispatch(const kv::net::Request &, kv::net::Response &)",
+    445
+   ],
+   [
+    "kvnet::kv::net::Client::send(const kv::net::Request &)",
+    206
+   ],
+   [
+    "kvctl::run_stats(kv::net::Client &)",
+    206
+   ]
+  ]
+ },
+ {
+  "q": "디스크",
+  "tokens": [
+   "디스",
+   "스크"
+  ],
+  "results": [
+   [
+    "kvcore::kv::store::FileStorage::get(const std::string &)",
+    247
+   ]
+  ]
+ }
+]

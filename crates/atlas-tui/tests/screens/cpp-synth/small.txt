@@ -1,0 +1,150 @@
+── keys: 
+ 1 커맨드  2 영향 범위  3 함수  │  Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든
+┌ 커맨드 3/3 ──────────────────────────────────────────────────────────────────┐
+│ 실행 파일  3                                                                 │
+│▶● BIN kvd                                                                    │
+│   HTTP 키-값 서버 · 함수 22개 · 최대 9촌                                     │
+│   BIN kvctl                                                                  │
+│   [영향 1촌 · 직접] 키-값 서버의 명령줄 클라이언트 · 함수 6개 · 최대 3촌     │
+│   BIN kvbench                                                                │
+│   메모리 저장소 벤치마크 · 함수 5개 · 최대 3촌                               │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 고르기  f 거르기  / 검색  Tab 다음 칸  r 히스토리  o 브라우저  ?
+── keys: t right down right down right down right
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든
+┌ 호출 트리 14줄 ──────────────────────────────────────────────────────────────┐
+│ BIN kvd                                                                      │
+│ HTTP 키-값 서버                                                              │
+│ 등록 위치 src/kvd/main.cpp:8 · 핸들러 main                                   │
+│ 도달하는 함수 22개 · 거치는 타깃 3개 · 비동기·네트워크 경계 0곳              │
+│                                                                              │
+│ ▾ 1 main kvd                                                                 │
+│     2 load_config kvd                                                        │
+│   ▾ 2 open_storage kvcore                                                    │
+│       3 FileStorage::FileStorage(std::filesystem::path) kvcore               │
+│   ▾ 2 Server::run kvnet                                                      │
+│       3 parse_request kvnet                                                  │
+│     ▾ 3 Server::handle(const Request &) kvnet                                │
+│       ▾ 4 Server::handle(const Request &, Response &) kvnet                  │
+│         ▾ 5 Router::dispatch kvnet                                           │
+│▶          ▾ 6 handle_get_key(…) kvnet [method = GET]                         │
+│               7 [가상 호출] MemStorage::get kvcore                           │
+│             ▸ 7 [가상 호출] FileStorage::get kvcore                          │
+│           ▸ 6 handle_put_key(…) kvnet [method = PUT]                         │
+│       3 write_response kvnet                                                 │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  →← 펼치기/접기  / 검색  i 영향 범위  r 히스토리  o 브라우저  ? 도움말
+── keys: down down
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든
+┌ 호출 트리 14줄 ──────────────────────────────────────────────────────────────┐
+│ BIN kvd                                                                      │
+│ HTTP 키-값 서버                                                              │
+│ 등록 위치 src/kvd/main.cpp:8 · 핸들러 main                                   │
+│ 도달하는 함수 22개 · 거치는 타깃 3개 · 비동기·네트워크 경계 0곳              │
+│                                                                              │
+│ ▾ 1 main kvd                                                                 │
+│     2 load_config kvd                                                        │
+│   ▾ 2 open_storage kvcore                                                    │
+│       3 FileStorage::FileStorage(std::filesystem::path) kvcore               │
+│   ▾ 2 Server::run kvnet                                                      │
+│       3 parse_request kvnet                                                  │
+│     ▾ 3 Server::handle(const Request &) kvnet                                │
+│       ▾ 4 Server::handle(const Request &, Response &) kvnet                  │
+│         ▾ 5 Router::dispatch kvnet                                           │
+│           ▾ 6 handle_get_key(…) kvnet [method = GET]                         │
+│               7 [가상 호출] MemStorage::get kvcore                           │
+│▶            ▸ 7 [가상 호출] FileStorage::get kvcore                          │
+│           ▸ 6 handle_put_key(…) kvnet [method = PUT]                         │
+│       3 write_response kvnet                                                 │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  →← 펼치기/접기  / 검색  i 영향 범위  r 히스토리  o 브라우저  ? 도움말
+── keys: c
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든
+┌ FileStorage::get  src/core/file_storage.cpp:24 [C++]  kvcore ────────────────┐
+│ 24 │ std::optional<std::string> FileStorage::get(const std::string &key) cons│
+│ 25 │ {                                                                       │
+│ 26 │     if (auto hit = cache_.get(key)) {                                   │
+│ 27 │         return (*hit)->value;                                           │
+│ 28 │     }                                                                   │
+│ 29 │     const auto off = offsets_.find(key);                                │
+│ 30 │     if (off == offsets_.end()) {                                        │
+│ 31 │         return std::nullopt;                                            │
+│ 32 │     }                                                                   │
+│ 33 │     const auto bytes = read_at(off->second);                            │
+│ 34 │     auto rec = decode_record(bytes);                                    │
+│ 35 │     if (!rec || !verify(*rec, get_u32(bytes, bytes.size() - 4))) {      │
+│ 36 │         return std::nullopt; // torn or corrupted write                 │
+│ 37 │     }                                                                   │
+│ 38 │     return rec->value;                                                  │
+│ 39 │ }                                                                       │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ PgUp PgDn 넘기기  g G 처음/끝  Esc 닫기
+── keys: esc / 'LruCache enter
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든
+┌ 호출 트리 14줄 ──────────────────────────────────────────────────────────────┐
+│ BIN kv┌ "LruCache" 결과 2개 ─────────────────────────────────────────┐       │
+│ HTTP  │▶LruCache<…>::put(…) ■■■■■■■■                                 │       │
+│ 등록  │   항목을 넣고, 용량을 넘으면 가장 오래 쓰지 않은 항목을 버린…│       │
+│ 도달하│   가장 가까운 커맨드 BIN kvd · 8촌                           │       │
+│       │ LruCache<…>::get(…) ■■■■■■■■                                 │       │
+│ ▾ 1 ma│   캐시에서 키를 찾고, 찾으면 가장 최근에 쓴 항목으로 옮긴다. │       │
+│     2 │   가장 가까운 커맨드 BIN kvd · 8촌                           │       │
+│   ▾ 2 │                                                              │       │
+│       │ 이름, 경로, 요약, 문서 주석의 BM25에 호출 그래프 보정을 더해 │       │
+│   ▾ 2 │ 순위를 매깁니다(웹 화면과 같은 규칙).                        │       │
+│       │                                                              │       │
+│     ▾ │                                                              │       │
+│       │                                                              │       │
+│       │                                                              │       │
+│       │                                                              │       │
+│       │                                                              │       │
+│▶      │                                                              │       │
+│       │                                                              │       │
+│       │                                                              │       │
+│       └──────────────────────────────────────────────────────────────┘       │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 이동  Enter 트리에서 보기  / 다시 검색  Esc 닫기
+── keys: enter 3
+ 1 커맨드  2 호출 트리  3 함수  │  Repo Atlas kvgrid C++ 고정 사례 · 손으로 만든
+┌ 함수 · LruCache<std::string, std::shared_ptr<Entry>>::put(K, V) ─────────────┐
+│ 선택한 함수                                                                  │
+│ LruCache<std::string, std::shared_ptr<Entry>>::put(K, V)                     │
+│ include/kv/lru_cache.hpp:53 [C++ 헤더]  kvcore                               │
+│ 항목을 넣고, 용량을 넘으면 가장 오래 쓰지 않은 항목을 버린다.                │
+│                                                                              │
+│ 커맨드와의 촌수                                                              │
+│▶   8촌 BIN kvd  직접                                                         │
+│   호출 경로가 없는 커맨드 2개                                                │
+│                                                                              │
+│ BIN kvd 에서 오는 경로                                                       │
+│ main → Server::run → Server::handle(const Request &) → Server::handle(const  │
+│ Request &, Response &) → Router::dispatch →                                  │
+│ handle_put_key(kv::store::Storage &, const Request &, Response &) →          │
+│ FileStorage::put → LruCache<std::string, std::shared_ptr<Entry>>::put(K, V)  │
+│                                                                              │
+│ 호출하는 곳 1                                                                │
+│   FileStorage::put kvcore                                                    │
+│ 호출하는 대상 0                                                              │
+│   없음                                                                       │
+│                                                                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+ ↑↓ 링크  Enter 따라가기  PgUp PgDn 넘기기  c 코드  ? 도움말  q 끝

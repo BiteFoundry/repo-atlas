@@ -4,7 +4,7 @@
 // selection only changes classes. A large map is painted on a canvas instead (mapcanvas.ts), under
 // an SVG that keeps only its nodes, unpainted, for the pointer and the keyboard.
 import { ENG, ctx, snap, cur, diff, inspected, view, gScope, gEmph, shortest, kinship, type Cmd } from './store';
-import { dlabel, esc } from './text';
+import { cFamily, dlabel, esc, shortName, unit } from './text';
 import { MapCanvas, TEXT, VERB, DIST, type CvBadge, type CvLooks, type CvMap, type CvNode } from './mapcanvas';
 
 type Kind = 'cmd' | 'fn' | 'more' | 'crate' | 'group';
@@ -40,6 +40,11 @@ function tw(s: string, font?: string): number {
   const w = mctx.measureText(s).width || s.length * 7.3; TW.set(key, w); return w;
 }
 
+/** A function node's label: the name, or for a long C or C++ name one cut to NAME_MAX pixels
+ * (the tooltip keeps it whole). */
+const NAME_MAX = 360;
+const fnLabel = (name: string): string => cFamily() ? shortName(name, s => tw(s) <= NAME_MAX) : name;
+
 function buildLayout(key: string): Layout {
   const cached = LAYOUTS[key]; if (cached) return cached;
   const S = snap(), F = S.F, E = S.E, CR = ctx().CR, limit = LIMITS[key] || LIMIT, showD = key !== 'all';
@@ -50,7 +55,7 @@ function buildLayout(key: string): Layout {
     const base = { kind: n.kind, ref: n.ref, count: n.count, x: 0, y: 0 };
     switch (n.kind) {
       case 'cmd': { const c = S.CMD[n.ref]; return { ...base, id: 'cmd:' + n.ref, c, label: c.label, w: tw(c.verb, MONO_S) + tw(c.label) + 44, h: 34 }; }
-      case 'fn': return { ...base, id: n.ref, label: F[n.ref].name, w: tw(F[n.ref].name) + (showD ? 50 : 30), h: 30 };
+      case 'fn': { const label = fnLabel(F[n.ref].name); return { ...base, id: n.ref, label, w: tw(label) + (showD ? 50 : 30), h: 30 }; }
       case 'more': { const label = '+' + n.count.toLocaleString() + '개 더'; return { ...base, id: 'more:' + n.ref, label, w: tw(label) + 30, h: 30 }; }
       case 'crate': { const label = (CR[n.ref] || n.ref) + ' · 함수 ' + n.count.toLocaleString() + '개'; return { ...base, id: 'cr:' + n.ref, label, w: tw(label) + 30, h: 30 }; }
       default: { const label = n.ref + ' · 커맨드 ' + n.count.toLocaleString() + '개'; return { ...base, id: 'grp:' + n.ref, label, w: tw(label) + 30, h: 34 }; }
@@ -63,7 +68,7 @@ function buildLayout(key: string): Layout {
   nodes.forEach((n, i) => { [n.x, n.y] = placed.nodes[i]; L.nodes.push(n); L.pos[n.id] = n; });
   sc.regions.forEach((r, i) => {
     const { rects, titles } = placed.regions[i]; if (!rects.length) return;
-    const title = r.kind === 'cmd' ? '외부 커맨드' : r.kind === 'crates' ? 'crate (함수가 많아 crate 단위로 접음)' : CR[r.cr as string];
+    const title = r.kind === 'cmd' ? '외부 커맨드' : r.kind === 'crates' ? unit() + ' (함수가 많아 ' + unit() + ' 단위로 접음)' : CR[r.cr as string];
     L.clusters.push({ id: r.kind === 'cmd' ? 'cl:cmd' : r.kind === 'crates' ? 'cl:crates' : 'cl:' + r.cr, title, cr: r.cr || undefined, rects, titles });
   });
   sc.edges.forEach((e, i) => {
@@ -174,7 +179,7 @@ function cvNode(n: GNode, x: number, y: number, ty: number, CRI: Record<string, 
   const mark = (d: string | undefined) => { if (diff() && d) { base.dm = d; base.dmLabel = dlabel(d); } };
   if (n.kind === 'cmd' && n.c) { const c = n.c; base.rx = 17; base.texts.push([c.verb, 14, ty, VERB], [c.label, +fx(24 + tw(c.verb, MONO_S)), ty, TEXT]); mark(c.d); }
   else if (n.kind !== 'fn') { if (n.kind === 'crate') base.bar = '--cr' + CRI[n.ref]; base.texts.push([n.label, 16, ty, TEXT]); }
-  else { const f = S.F[n.id], st = sp && sp.get(n.id); base.bar = '--cr' + CRI[f.cr]; if (sp) base.texts.push([st ? String(st.d) : '–', 16, ty, DIST]); base.texts.push([f.name, sp ? 36 : 16, ty, TEXT]); mark(f.d); }
+  else { const f = S.F[n.id], st = sp && sp.get(n.id); base.bar = '--cr' + CRI[f.cr]; if (sp) base.texts.push([st ? String(st.d) : '–', 16, ty, DIST]); base.texts.push([n.label, sp ? 36 : 16, ty, TEXT]); mark(f.d); }
   return base;
 }
 let PAINTER: MapCanvas | null = null;
@@ -250,14 +255,14 @@ export function renderGraph(keepVP: boolean): void {
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="17"/><text class="vb" x="14" y="' + ty + '">' + esc(c.verb) + '</text><text x="' + fx(24 + tw(c.verb, MONO_S)) + '" y="' + ty + '">' + esc(c.label) + '</text>' +
         '<g class="badge" style="display:none"><rect/><text/></g>' + dmark(c.d, n.w) + '</g>';
     } else if (n.kind !== 'fn') {
-      const cls = n.kind === 'more' ? ' moren' : n.kind === 'crate' ? ' craten' : ' grpn', tip = n.kind === 'more' ? '이 crate에서 지도에 다 그리지 않은 함수 ' + n.count.toLocaleString() + '개. 누르면 400개 더 그립니다' : n.label;
+      const cls = n.kind === 'more' ? ' moren' : n.kind === 'crate' ? ' craten' : ' grpn', tip = n.kind === 'more' ? '이 ' + unit() + '에서 지도에 다 그리지 않은 함수 ' + n.count.toLocaleString() + '개. 누르면 400개 더 그립니다' : n.label;
       s += '<g class="gn' + cls + '" data-id="' + esc(n.id) + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(tip) + '</title>' +
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/>' + (n.kind === 'crate' ? '<rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[n.ref] + ')"/>' : '') +
         '<text x="16" y="' + ty + '">' + esc(n.label) + '</text></g>';
     } else { const f = F[n.id], st = sp && sp.get(n.id);
       s += '<g class="gn' + (n.lib ? ' lib' : '') + (f.d ? ' d-' + f.d : '') + '" data-id="' + n.id + '" tabindex="0" role="button" transform="translate(' + fx(x) + ',' + fx(y) + ')"><title>' + esc(f.name + ' · ' + (f.lt ? '라이브러리가 부르는 구현: ' + f.lt + ' · ' : '') + f.sum) + '</title>' +
         '<rect class="box" width="' + fx(n.w) + '" height="' + n.h + '" rx="7"/><rect x="5" y="7" width="3" height="' + (n.h - 14) + '" rx="1.5" style="fill:var(--cr' + CRI[f.cr] + ')"/>' +
-        (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : '–') + '</text>' : '') + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(f.name) + '</text>' + dmark(f.d, n.w) + '</g>';
+        (sp ? '<text class="dn" x="16" y="' + ty + '">' + (st ? st.d : '–') + '</text>' : '') + '<text x="' + (sp ? 36 : 16) + '" y="' + ty + '">' + esc(n.label) + '</text>' + dmark(f.d, n.w) + '</g>';
     }
   }
   svg.innerHTML = s + '</g>';

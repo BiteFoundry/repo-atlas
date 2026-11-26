@@ -20,7 +20,7 @@
 | 필드 | 필수 | 내용 |
 |---|---|---|
 | `schema` | 필수 | `"repo-atlas/1"`. 다르면 뷰어가 열지 않음 |
-| `repo` | 필수 | `name`, 선택: `badge`(헤더에 붙는 표시), `example`, `version` |
+| `repo` | 필수 | `name`, 선택: `badge`(헤더에 붙는 표시), `example`, `version`, `lang`(소스 언어. 아래) |
 | `index` | 선택 | `repo-atlas build`가 기본이 아닌 cargo feature로 색인했을 때 그 설정: `{features?: [이름], allFeatures?: true, noDefaultFeatures?: true}`. `features`는 `--features`(또는 `atlas.toml`의 `[index]`)에 준 이름을 정렬하고 겹친 것을 뺀 것(`["render", "self-update"]`, `uv-dev/render` 같은 이름도 그대로). 없으면 기본 feature로 색인한 데이터. 히스토리의 모든 스냅샷이 같은 설정. 화면과 엔진은 읽지 않고, `build --append`가 설정이 같은지 볼 때 씀(BUILD-GUIDE 2.7) |
 | `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
 | `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands` |
@@ -30,6 +30,17 @@
 | `policy` | 선택 | 전체 실행 규칙 |
 | `ui` | 선택 | 첫 화면, 검색 예시 질문, 안내 문구 |
 | `statechart` | 선택 | TLA+ 상태 차트와 action을 구현하는 함수 (11장). 있으면 뷰어에 상태 차트 탭이 생김 |
+
+**`repo.lang`**: 데이터를 만든 저장소의 언어. `rust`, `c`, `cpp` 중 하나이고 없으면 `rust`. 다른 문자열은 `repo_lang_invalid`, 문자열이 아니면 `field_type_invalid`(8장). Rust 추출기(`repo-atlas build`)는 넣지 않으므로 Rust 데이터는 이 필드가 생기기 전과 바이트 단위로 같고, 읽기, 검사, 패킹, 엔진 결과, 화면도 같음. 엔진은 읽지 않고 화면만 읽음.
+
+`c`나 `cpp`이면 웹, 터미널, 데스크톱(웹 화면을 씀)이 이렇게 보임. 예시는 `fixtures/cpp-synth/atlas-data.json`
+
+- `crates`는 CMake 타깃(실행 파일과 라이브러리)이라 화면의 "crate"를 "타깃"으로 씀: 거치는 타깃 수, 타깃 단위로 접은 지도, 공통 유틸 규칙의 넓힌 범위
+- `dyn` 엣지는 가상 함수 호출이라 "dyn 구현체" 대신 "가상 호출", 판정 규칙은 "가상 함수 구현체를 거치는 경로"
+- 코드 강조: 주석(`//`, 한 줄 안의 `/* */`, `*`로 시작하는 블록 주석 안의 줄), 접두사가 붙은 문자열과 문자(`u8"…"`, `L'x'`), 전처리 줄(`#if`, `#include`), C와 C++ 키워드, 대문자 매크로와 상수(`O_RDWR`), 대문자로 시작하는 타입, 자릿수 구분자가 있는 수(`1'000'000`)
+- 긴 함수 이름: 지도 노드는 360픽셀, 터미널은 칸 너비에 맞춰 매개변수 목록(`Server::handle(…)`), 템플릿 인자(`LruCache<…>::get(…)`), 앞쪽 이름공간(`…::get(…)`) 순으로 줄이고, 그래도 길면 끝을 자름. 지도의 툴팁과 함수 상세는 이름 전체. 웹의 목록과 트리는 `::`, 쉼표, 여는 괄호 뒤에서 줄을 바꿈
+- 파일 표시: 경로 옆에 `.c`는 C, `.cc`, `.cpp`, `.cxx`는 C++, `.h`는 헤더(`lang`이 `c`면 C 헤더), `.hpp`, `.hh`, `.hxx`는 C++ 헤더
+- 다시 돌릴 테스트 명령: `cargo nextest` 대신 `ctest --output-on-failure -R '^(이름|이름)$'`(테스트 이름의 정규식 문자는 앞에 `\`를 붙여 막음). 전체 실행과, 공통 유틸 규칙으로 넓힌 선택은 ctest가 의존 타깃으로 고를 수 없어 `ctest --output-on-failure` 전체
 
 ## 3. 함수 (function)
 
@@ -133,7 +144,7 @@
 
 | 대상 | 코드 |
 |---|---|
-| 형식 | `schema_mismatch`, `repo_name_missing`, `crate_duplicate`, `crate_name_missing`, `base_commit_missing` |
+| 형식 | `schema_mismatch`, `repo_name_missing`, `repo_lang_invalid`, `crate_duplicate`, `crate_name_missing`, `base_commit_missing` |
 | 함수 | `fn_field_missing`, `fn_line_not_int`, `fn_crate_unknown`, `fn_code_missing`, `fn_hash_mismatch`, `fn_duplicate` |
 | 필드 | `field_unknown`: 이 문서에 없는 필드. 오타를 잡음. `id`는 `base.functions[3].sumary` 같은 경로 |
 | 필드 | `field_type_invalid`: 필드 값의 형식이 틀림 (`keywords`가 문자열, `pr`이 음수, 배열 항목이 숫자 등). `id`는 `ui.samples[1]` 같은 경로. `null`은 필드가 없는 것으로 봄 |
