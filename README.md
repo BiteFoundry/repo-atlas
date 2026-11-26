@@ -105,7 +105,7 @@ node scripts/scale-real.mjs --work ~/scale   # 큰 실제 저장소(uv, Rust 59�
 node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상(qdrant, actix-web와 tonic, Rust 59만 줄). protoc이 있어야 함
 ```
 
-`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3(uv)과 `docs/result-11/11-3.md`(qdrant)
+`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3(uv)과 `docs/RESULT-rust-11.md`의 11-3(qdrant)
 
 ## 폴더
 
@@ -155,6 +155,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `docs/PLAN-rust-8.md`, `docs/RESULT-rust-8.md` | 8단계(검사 속도, CI 이어 붙이기, tonic과 actix-web 어댑터, 앱 마무리) 계획과 결과 |
 | `docs/PLAN-rust-9.md`, `docs/RESULT-rust-9.md` | 9단계(첫 화면 속도, 실제 저장소 감시, 주기 작업과 tonic 스트리밍, 앱 다듬기) 계획과 결과 |
 | `docs/PLAN-rust-10.md`, `docs/RESULT-rust-10.md`, `docs/RESULT-rust-10-edges.md` | 10단계(클릭 반응, 진입점과 엣지 정확도, 큰 실제 저장소 uv, 상태 차트) 계획과 결과, 엣지 판정표 |
+| `docs/PLAN-rust-11.md`, `docs/RESULT-rust-11.md` | 11단계(데스크톱 클릭과 canvas 지도, 제네릭 dyn 엣지 좁히기, 두 번째 큰 저장소 qdrant, BM25 검색, 터미널 상태 차트) 계획과 결과 |
 | `legacy/` | 분리 전 목업 (참고용) |
 
 ## 템플릿을 고치면서 보기

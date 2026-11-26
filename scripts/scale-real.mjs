@@ -4,7 +4,7 @@
 // web page in headless Chromium, desktop app) with its peak memory, and prints one table.
 // With watch/large/<name>-expected.json the entry points are matched against it as watch.mjs does.
 // Node built-ins only. Results: <work>/out/<name>/scale-report.{json,md}. See docs/RESULT-rust-10.md
-// (10-3) and docs/result-11/11-3.md.
+// (10-3) and docs/RESULT-rust-11.md (11-3).
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
