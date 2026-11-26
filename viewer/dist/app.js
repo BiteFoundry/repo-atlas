@@ -2116,8 +2116,10 @@
       sizeCanvas();
       DR.base = nodes.map(baseClass);
     }
-    if (keepVP) setVP();
-    else initialView();
+    measured(() => {
+      if (keepVP) setVP();
+      else initialView();
+    });
     applyHighlight();
   }
   var mapHooks = [];
@@ -2319,8 +2321,22 @@
     for (const n of GL.nodes) s += '<rect class="mini-n" data-id="' + n.id + '" x="' + fx(n.x - n.w / 2) + '" y="' + fx(n.y - n.h / 2) + '" width="' + fx(n.w) + '" height="' + n.h + '" rx="6"/>';
     m.innerHTML = s + '<rect class="mini-vp" id="minivp"/>';
   }
+  var BOX = null;
+  function measured(f) {
+    if (BOX) {
+      f();
+      return;
+    }
+    BOX = $("#gsvg").getBoundingClientRect();
+    try {
+      f();
+    } finally {
+      BOX = null;
+    }
+  }
+  var mapBox = () => BOX || $("#gsvg").getBoundingClientRect();
   function updateMiniVP() {
-    const r = $("#gsvg").getBoundingClientRect(), v = document.getElementById("minivp");
+    const r = mapBox(), v = document.getElementById("minivp");
     if (!v || !r.width) return;
     v.setAttribute("x", fx(-vp.x / vp.k));
     v.setAttribute("y", fx(-vp.y / vp.k));
@@ -2328,7 +2344,7 @@
     v.setAttribute("height", fx(r.height / vp.k));
   }
   function centerOn(gx, gy, k) {
-    const r = $("#gsvg").getBoundingClientRect();
+    const r = mapBox();
     vp = { k, x: r.width / 2 - gx * k, y: r.height / 2 - gy * k };
     setVP();
   }
@@ -2359,7 +2375,7 @@
       y0 = Math.min(y0, n.y - n.h / 2);
       y1 = Math.max(y1, n.y + n.h / 2);
     }
-    const r = $("#gsvg").getBoundingClientRect();
+    const r = mapBox();
     const kf = 0.9 * Math.min(r.width / (x1 - x0 + 40), r.height / (y1 - y0 + 40));
     if (kf >= 0.7) {
       centerOn((x0 + x1) / 2, (y0 + y1) / 2, Math.min(1, kf));
@@ -2375,11 +2391,13 @@
   }
   function fit() {
     if (!GL) return;
-    const r = $("#gsvg").getBoundingClientRect();
-    if (!r.width) return;
-    const k = Math.min(r.width / GL.w, r.height / GL.h, 1.15);
-    vp = { k, x: (r.width - GL.w * k) / 2, y: (r.height - GL.h * k) / 2 };
-    setVP();
+    measured(() => {
+      const r = mapBox();
+      if (!r.width || !GL) return;
+      const k = Math.min(r.width / GL.w, r.height / GL.h, 1.15);
+      vp = { k, x: (r.width - GL.w * k) / 2, y: (r.height - GL.h * k) / 2 };
+      setVP();
+    });
   }
   function zoomAt(f, px, py) {
     const k = Math.min(3, Math.max(0.12, vp.k * f));
@@ -2390,7 +2408,7 @@
   }
   function focusSel() {
     const id = inspected(), n = GL && id && GL.pos[id];
-    if (n) centerOn(n.x, n.y, Math.max(vp.k, 0.85));
+    if (n) measured(() => centerOn(n.x, n.y, Math.max(vp.k, 0.85)));
   }
   function zoomCenter(f) {
     const r = $("#gsvg").getBoundingClientRect();

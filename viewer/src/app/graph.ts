@@ -274,7 +274,7 @@ export function renderGraph(keepVP: boolean): void {
     cv: cvm, bl: nodes.map(() => null), on: false, base: [],
   };
   if (cvm) { sizeCanvas(); DR.base = nodes.map(baseClass); }
-  if (keepVP) setVP(); else initialView();
+  measured(() => { if (keepVP) setVP(); else initialView(); });
   applyHighlight();
 }
 
@@ -420,11 +420,21 @@ function renderMini(): void {
   for (const n of GL.nodes) s += '<rect class="mini-n" data-id="' + n.id + '" x="' + fx(n.x - n.w / 2) + '" y="' + fx(n.y - n.h / 2) + '" width="' + fx(n.w) + '" height="' + n.h + '" rx="6"/>';
   m.innerHTML = s + '<rect class="mini-vp" id="minivp"/>';
 }
+/** The map's box while the view is being placed (see `measured`), else null. */
+let BOX: DOMRect | null = null;
+/** Runs `f` with the map's box read once. Each step that places the view moves the map or the
+ * minimap's frame; reading the box again after that made the browser lay the page out again. */
+function measured(f: () => void): void {
+  if (BOX) { f(); return; }
+  BOX = $('#gsvg').getBoundingClientRect();
+  try { f(); } finally { BOX = null; }
+}
+const mapBox = (): DOMRect => BOX || $('#gsvg').getBoundingClientRect();
 function updateMiniVP(): void {
-  const r = $('#gsvg').getBoundingClientRect(), v = document.getElementById('minivp'); if (!v || !r.width) return;
+  const r = mapBox(), v = document.getElementById('minivp'); if (!v || !r.width) return;
   v.setAttribute('x', fx(-vp.x / vp.k)); v.setAttribute('y', fx(-vp.y / vp.k)); v.setAttribute('width', fx(r.width / vp.k)); v.setAttribute('height', fx(r.height / vp.k));
 }
-function centerOn(gx: number, gy: number, k: number): void { const r = $('#gsvg').getBoundingClientRect(); vp = { k, x: r.width / 2 - gx * k, y: r.height / 2 - gy * k }; setVP(); }
+function centerOn(gx: number, gy: number, k: number): void { const r = mapBox(); vp = { k, x: r.width / 2 - gx * k, y: r.height / 2 - gy * k }; setVP(); }
 function initialView(): void {
   fit(); if (!GL || vp.k >= 0.75) return;
   const id = inspected(), S = id && GL.pos[id];
@@ -435,7 +445,7 @@ function initialView(): void {
   while (q.length) { const u = q.pop() as string; for (const v of rev[u] || []) if (!seen.has(v)) { seen.add(v); q.push(v); } }
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   for (const s of seen) { const n = GL.pos[s]; x0 = Math.min(x0, n.x - n.w / 2); x1 = Math.max(x1, n.x + n.w / 2); y0 = Math.min(y0, n.y - n.h / 2); y1 = Math.max(y1, n.y + n.h / 2); }
-  const r = $('#gsvg').getBoundingClientRect();
+  const r = mapBox();
   const kf = 0.9 * Math.min(r.width / (x1 - x0 + 40), r.height / (y1 - y0 + 40));
   if (kf >= 0.7) { centerOn((x0 + x1) / 2, (y0 + y1) / 2, Math.min(1, kf)); return; }
   // the chain does not fit: keep the selected function in view, low enough to show its nearest callers
@@ -445,12 +455,15 @@ function setVP(): void {
   const g = document.getElementById('vp'); if (g) g.setAttribute('transform', 'translate(' + fx(vp.x) + ',' + fx(vp.y) + ') scale(' + vp.k.toFixed(4) + ')'); updateMiniVP(); askPaint();
 }
 export function fit(): void {
-  if (!GL) return; const r = $('#gsvg').getBoundingClientRect(); if (!r.width) return;
-  const k = Math.min(r.width / GL.w, r.height / GL.h, 1.15);
-  vp = { k, x: (r.width - GL.w * k) / 2, y: (r.height - GL.h * k) / 2 }; setVP();
+  if (!GL) return;
+  measured(() => {
+    const r = mapBox(); if (!r.width || !GL) return;
+    const k = Math.min(r.width / GL.w, r.height / GL.h, 1.15);
+    vp = { k, x: (r.width - GL.w * k) / 2, y: (r.height - GL.h * k) / 2 }; setVP();
+  });
 }
 export function zoomAt(f: number, px: number, py: number): void { const k = Math.min(3, Math.max(0.12, vp.k * f)); vp.x = px - (px - vp.x) * (k / vp.k); vp.y = py - (py - vp.y) * (k / vp.k); vp.k = k; setVP(); }
-export function focusSel(): void { const id = inspected(), n = GL && id && GL.pos[id]; if (n) centerOn(n.x, n.y, Math.max(vp.k, 0.85)); }
+export function focusSel(): void { const id = inspected(), n = GL && id && GL.pos[id]; if (n) measured(() => centerOn(n.x, n.y, Math.max(vp.k, 0.85))); }
 export function zoomCenter(f: number): void { const r = $('#gsvg').getBoundingClientRect(); zoomAt(f, r.width / 2, r.height / 2); }
 
 /** Pointer and key handling on the map and the minimap. `pick` gets a node id (`cmd:<id>` for commands). */
