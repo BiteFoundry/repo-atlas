@@ -1,0 +1,2276 @@
+{
+  "about": "손으로 확인한 qdrant 진입점 정답 목록(11-3). 저장소 코드의 등록(actix-web 라우트 속성과 .service, tonic의 add_service와 proto의 rpc, clap Subcommand enum과 그것을 나누는 match, cargo metadata의 실행 파일, spawn한 주기 루프)을 읽는 작은 스크립트로 초안을 만들고, 래퍼, cfg, 인라인 분기, 주기 작업은 하나씩 소스를 열어 정했다. 형식은 watch/expected와 같음(docs/BUILD-GUIDE.md 7.5). 주간 감시에는 넣지 않음",
+  "target": "qdrant",
+  "commit": "09bb4ca503634d37cd41551eca2e5b5cb44939f7",
+  "read": [
+    "src/actix/mod.rs:57 #[get(\"/\")] index, 182~226 App::new()의 .service와 .configure(config_*_api), src/actix/api/*.rs의 #[get|post|put|patch|delete(\"…\")] 속성과 config_*_api의 cfg.service(…), src/actix/metrics_service.rs의 config_metrics_api(GET /metrics를 한 번 더 등록)",
+    "src/tonic/mod.rs:182~220 공개 gRPC 서버, 323~360 내부 gRPC 서버의 add_service(XServer::new(…)). Points, Snapshots, ShardSnapshots는 *TelemetryWrapper::new(…)로 감싸 등록하므로 그 래퍼의 메서드가 처음 불리는 함수",
+    "lib/api/src/grpc/proto/*.proto의 service와 rpc 101개, src/tonic/api/*.rs와 src/tonic/mod.rs의 impl <Service> for <Type>",
+    "lib/edge/tools/edge_tool/src/args.rs:22 enum Command와 main.rs:43 match, lib/edge/tools/shard_query/src/cli.rs:190 enum Command와 request.rs:51 PreparedRequest::build의 match, lib/edge/tools/shard_update/src/cli.rs(서브커맨드 없음), src/main.rs, src/segment_inspector.rs, src/model_testing.rs의 Parser 구조체(서브커맨드 없음)",
+    "cargo metadata --no-deps의 bin target 11개",
+    "src와 lib에서 loop나 while 안의 sleep( 37곳을 뽑아 함수 이름과 인자를 보고, spawn하거나 주기처럼 보이는 것은 소스를 열어 봄. Interval의 tick은 없음"
+  ],
+  "entries": [
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/audit/logs",
+      "id": "POST /audit/logs",
+      "handler": "qdrant::actix::api::audit_api::get_audit_logs",
+      "at": "src/actix/api/audit_api.rs:48",
+      "reg": "src/actix/api/audit_api.rs:101"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/cluster",
+      "id": "GET /cluster",
+      "handler": "qdrant::actix::api::cluster_api::cluster_status",
+      "at": "src/actix/api/cluster_api.rs:50",
+      "reg": "src/actix/api/cluster_api.rs:292"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/cluster/recover",
+      "id": "POST /cluster/recover",
+      "handler": "qdrant::actix::api::cluster_api::recover_current_peer",
+      "at": "src/actix/api/cluster_api.rs:61",
+      "reg": "src/actix/api/cluster_api.rs:294"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/cluster/peer/{peer_id}",
+      "id": "DELETE /cluster/peer/{peer_id}",
+      "handler": "qdrant::actix::api::cluster_api::remove_peer",
+      "at": "src/actix/api/cluster_api.rs:76",
+      "reg": "src/actix/api/cluster_api.rs:293"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/cluster/metadata/keys",
+      "id": "GET /cluster/metadata/keys",
+      "handler": "qdrant::actix::api::cluster_api::get_cluster_metadata_keys",
+      "at": "src/actix/api/cluster_api.rs:114",
+      "reg": "src/actix/api/cluster_api.rs:296"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/cluster/metadata/keys/{key}",
+      "id": "GET /cluster/metadata/keys/{key}",
+      "handler": "qdrant::actix::api::cluster_api::get_cluster_metadata_key",
+      "at": "src/actix/api/cluster_api.rs:134",
+      "reg": "src/actix/api/cluster_api.rs:297"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/cluster/metadata/keys/{key}",
+      "id": "PUT /cluster/metadata/keys/{key}",
+      "handler": "qdrant::actix::api::cluster_api::update_cluster_metadata_key",
+      "at": "src/actix/api/cluster_api.rs:155",
+      "reg": "src/actix/api/cluster_api.rs:298"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/cluster/metadata/keys/{key}",
+      "id": "DELETE /cluster/metadata/keys/{key}",
+      "handler": "qdrant::actix::api::cluster_api::delete_cluster_metadata_key",
+      "at": "src/actix/api/cluster_api.rs:179",
+      "reg": "src/actix/api/cluster_api.rs:299"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/cluster/telemetry",
+      "id": "GET /cluster/telemetry",
+      "handler": "qdrant::actix::api::cluster_api::get_cluster_telemetry",
+      "at": "src/actix/api/cluster_api.rs:202",
+      "reg": "src/actix/api/cluster_api.rs:295"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections",
+      "id": "GET /collections",
+      "handler": "qdrant::actix::api::collections_api::get_collections",
+      "at": "src/actix/api/collections_api.rs:38",
+      "reg": "src/actix/api/collections_api.rs:330"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/aliases",
+      "id": "GET /aliases",
+      "handler": "qdrant::actix::api::collections_api::get_aliases",
+      "at": "src/actix/api/collections_api.rs:49",
+      "reg": "src/actix/api/collections_api.rs:336"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}",
+      "id": "GET /collections/{collection_name}",
+      "handler": "qdrant::actix::api::collections_api::get_collection",
+      "at": "src/actix/api/collections_api.rs:60",
+      "reg": "src/actix/api/collections_api.rs:331"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/exists",
+      "id": "GET /collections/{collection_name}/exists",
+      "handler": "qdrant::actix::api::collections_api::get_collection_existence",
+      "at": "src/actix/api/collections_api.rs:78",
+      "reg": "src/actix/api/collections_api.rs:332"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/aliases",
+      "id": "GET /collections/{collection_name}/aliases",
+      "handler": "qdrant::actix::api::collections_api::get_collection_aliases",
+      "at": "src/actix/api/collections_api.rs:95",
+      "reg": "src/actix/api/collections_api.rs:337"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}",
+      "id": "PUT /collections/{collection_name}",
+      "handler": "qdrant::actix::api::collections_api::create_collection",
+      "at": "src/actix/api/collections_api.rs:112",
+      "reg": "src/actix/api/collections_api.rs:333"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PATCH",
+      "path": "/collections/{collection_name}",
+      "id": "PATCH /collections/{collection_name}",
+      "handler": "qdrant::actix::api::collections_api::update_collection",
+      "at": "src/actix/api/collections_api.rs:138",
+      "reg": "src/actix/api/collections_api.rs:334"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/collections/{collection_name}",
+      "id": "DELETE /collections/{collection_name}",
+      "handler": "qdrant::actix::api::collections_api::delete_collection",
+      "at": "src/actix/api/collections_api.rs:164",
+      "reg": "src/actix/api/collections_api.rs:335"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/aliases",
+      "id": "POST /collections/aliases",
+      "handler": "qdrant::actix::api::collections_api::update_aliases",
+      "at": "src/actix/api/collections_api.rs:184",
+      "reg": "src/actix/api/collections_api.rs:329"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/cluster",
+      "id": "GET /collections/{collection_name}/cluster",
+      "handler": "qdrant::actix::api::collections_api::get_cluster_info",
+      "at": "src/actix/api/collections_api.rs:202",
+      "reg": "src/actix/api/collections_api.rs:338"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/cluster",
+      "id": "POST /collections/{collection_name}/cluster",
+      "handler": "qdrant::actix::api::collections_api::update_collection_cluster",
+      "at": "src/actix/api/collections_api.rs:219",
+      "reg": "src/actix/api/collections_api.rs:341"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/optimizations",
+      "id": "GET /collections/{collection_name}/optimizations",
+      "handler": "qdrant::actix::api::collections_api::get_optimizations",
+      "at": "src/actix/api/collections_api.rs:280",
+      "reg": "src/actix/api/collections_api.rs:339"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/memory",
+      "id": "GET /collections/{collection_name}/memory",
+      "handler": "qdrant::actix::api::collections_api::get_collection_memory",
+      "at": "src/actix/api/collections_api.rs:304",
+      "reg": "src/actix/api/collections_api.rs:340"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/count",
+      "id": "POST /collections/{collection_name}/points/count",
+      "handler": "qdrant::actix::api::count_api::count_points",
+      "at": "src/actix/api/count_api.rs:19",
+      "reg": "src/actix/mod.rs:172"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/debugger",
+      "id": "GET /debugger",
+      "handler": "qdrant::actix::api::debug_api::get_debugger_config",
+      "at": "src/actix/api/debug_api.rs:8",
+      "reg": "src/actix/api/debug_api.rs:131"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PATCH",
+      "path": "/debugger",
+      "id": "PATCH /debugger",
+      "handler": "qdrant::actix::api::debug_api::update_debugger_config",
+      "at": "src/actix/api/debug_api.rs:20",
+      "reg": "src/actix/api/debug_api.rs:132"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/discover",
+      "id": "POST /collections/{collection_name}/points/discover",
+      "handler": "qdrant::actix::api::discover_api::discover_points",
+      "at": "src/actix/api/discover_api.rs:22",
+      "reg": "src/actix/api/discover_api.rs:147"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/discover/batch",
+      "id": "POST /collections/{collection_name}/points/discover/batch",
+      "handler": "qdrant::actix::api::discover_api::discover_batch_points",
+      "at": "src/actix/api/discover_api.rs:87",
+      "reg": "src/actix/api/discover_api.rs:148"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/facet",
+      "id": "POST /collections/{collection_name}/facet",
+      "handler": "qdrant::actix::api::facet_api::facet",
+      "at": "src/actix/api/facet_api.rs:20",
+      "reg": "src/actix/api/facet_api.rs:82"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/issues",
+      "id": "GET /issues",
+      "handler": "qdrant::actix::api::issues_api::get_issues",
+      "at": "src/actix/api/issues_api.rs:8",
+      "reg": "src/actix/api/issues_api.rs:44"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/issues",
+      "id": "DELETE /issues",
+      "handler": "qdrant::actix::api::issues_api::clear_issues",
+      "at": "src/actix/api/issues_api.rs:33",
+      "reg": "src/actix/api/issues_api.rs:45"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/points",
+      "id": "POST /collections/{collection_name}/shards/{shard}/points",
+      "handler": "qdrant::actix::api::local_shard_api::get_points",
+      "at": "src/actix/api/local_shard_api.rs:39",
+      "reg": "src/actix/api/local_shard_api.rs:32"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/points/scroll",
+      "id": "POST /collections/{collection_name}/shards/{shard}/points/scroll",
+      "handler": "qdrant::actix::api::local_shard_api::scroll_points",
+      "at": "src/actix/api/local_shard_api.rs:82",
+      "reg": "src/actix/api/local_shard_api.rs:33"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/points/count",
+      "id": "POST /collections/{collection_name}/shards/{shard}/points/count",
+      "handler": "qdrant::actix::api::local_shard_api::count_points",
+      "at": "src/actix/api/local_shard_api.rs:159",
+      "reg": "src/actix/api/local_shard_api.rs:34"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/cleanup",
+      "id": "POST /collections/{collection_name}/shards/{shard}/cleanup",
+      "handler": "qdrant::actix::api::local_shard_api::cleanup_shard",
+      "at": "src/actix/api/local_shard_api.rs:240",
+      "reg": "src/actix/api/local_shard_api.rs:35"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/profiler/slow_requests",
+      "id": "GET /profiler/slow_requests",
+      "handler": "qdrant::actix::api::profiler_api::get_slow_requests",
+      "at": "src/actix/api/profiler_api.rs:34",
+      "reg": "src/actix/api/profiler_api.rs:91"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/profiler/consensus_lag",
+      "id": "GET /profiler/consensus_lag",
+      "handler": "qdrant::actix::api::profiler_api::get_consensus_lag",
+      "at": "src/actix/api/profiler_api.rs:60",
+      "reg": "src/actix/api/profiler_api.rs:92"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/query",
+      "id": "POST /collections/{collection_name}/points/query",
+      "handler": "qdrant::actix::api::query_api::query_points",
+      "at": "src/actix/api/query_api.rs:34",
+      "reg": "src/actix/api/query_api.rs:274"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/query/batch",
+      "id": "POST /collections/{collection_name}/points/query/batch",
+      "handler": "qdrant::actix::api::query_api::query_points_batch",
+      "at": "src/actix/api/query_api.rs:114",
+      "reg": "src/actix/api/query_api.rs:275"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/query/groups",
+      "id": "POST /collections/{collection_name}/points/query/groups",
+      "handler": "qdrant::actix::api::query_api::query_points_groups",
+      "at": "src/actix/api/query_api.rs:204",
+      "reg": "src/actix/api/query_api.rs:276"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/quotas",
+      "id": "GET /quotas",
+      "handler": "qdrant::actix::api::quota_api::get_quotas",
+      "at": "src/actix/api/quota_api.rs:29",
+      "reg": "src/actix/api/quota_api.rs:132"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/quotas",
+      "id": "PUT /quotas",
+      "handler": "qdrant::actix::api::quota_api::update_quotas",
+      "at": "src/actix/api/quota_api.rs:109",
+      "reg": "src/actix/api/quota_api.rs:132"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/recommend",
+      "id": "POST /collections/{collection_name}/points/recommend",
+      "handler": "qdrant::actix::api::recommend_api::recommend_points",
+      "at": "src/actix/api/recommend_api.rs:31",
+      "reg": "src/actix/api/recommend_api.rs:245"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/recommend/batch",
+      "id": "POST /collections/{collection_name}/points/recommend/batch",
+      "handler": "qdrant::actix::api::recommend_api::recommend_batch_points",
+      "at": "src/actix/api/recommend_api.rs:130",
+      "reg": "src/actix/api/recommend_api.rs:246"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/recommend/groups",
+      "id": "POST /collections/{collection_name}/points/recommend/groups",
+      "handler": "qdrant::actix::api::recommend_api::recommend_point_groups",
+      "at": "src/actix/api/recommend_api.rs:188",
+      "reg": "src/actix/api/recommend_api.rs:247"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/points/{id}",
+      "id": "GET /collections/{collection_name}/points/{id}",
+      "handler": "qdrant::actix::api::retrieve_api::get_point",
+      "at": "src/actix/api/retrieve_api.rs:74",
+      "reg": "src/actix/mod.rs:173"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points",
+      "id": "POST /collections/{collection_name}/points",
+      "handler": "qdrant::actix::api::retrieve_api::get_points",
+      "at": "src/actix/api/retrieve_api.rs:131",
+      "reg": "src/actix/mod.rs:174"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/scroll",
+      "id": "POST /collections/{collection_name}/points/scroll",
+      "handler": "qdrant::actix::api::retrieve_api::scroll_points",
+      "at": "src/actix/api/retrieve_api.rs:193",
+      "reg": "src/actix/mod.rs:171"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/search",
+      "id": "POST /collections/{collection_name}/points/search",
+      "handler": "qdrant::actix::api::search_api::search_points",
+      "at": "src/actix/api/search_api.rs:28",
+      "reg": "src/actix/api/search_api.rs:343"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/search/batch",
+      "id": "POST /collections/{collection_name}/points/search/batch",
+      "handler": "qdrant::actix::api::search_api::batch_search_points",
+      "at": "src/actix/api/search_api.rs:92",
+      "reg": "src/actix/api/search_api.rs:344"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/search/groups",
+      "id": "POST /collections/{collection_name}/points/search/groups",
+      "handler": "qdrant::actix::api::search_api::search_point_groups",
+      "at": "src/actix/api/search_api.rs:169",
+      "reg": "src/actix/api/search_api.rs:345"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/search/matrix/pairs",
+      "id": "POST /collections/{collection_name}/points/search/matrix/pairs",
+      "handler": "qdrant::actix::api::search_api::search_points_matrix_pairs",
+      "at": "src/actix/api/search_api.rs:226",
+      "reg": "src/actix/api/search_api.rs:346"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/search/matrix/offsets",
+      "id": "POST /collections/{collection_name}/points/search/matrix/offsets",
+      "handler": "qdrant::actix::api::search_api::search_points_matrix_offsets",
+      "at": "src/actix/api/search_api.rs:284",
+      "reg": "src/actix/api/search_api.rs:347"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/telemetry",
+      "id": "GET /telemetry",
+      "handler": "qdrant::actix::api::service_api::telemetry",
+      "at": "src/actix/api/service_api.rs:48",
+      "reg": "src/actix/api/service_api.rs:262"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/metrics",
+      "id": "GET /metrics",
+      "handler": "qdrant::actix::api::service_api::metrics",
+      "at": "src/actix/api/service_api.rs:93",
+      "reg": "src/actix/api/service_api.rs:263"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/stacktrace",
+      "id": "GET /stacktrace",
+      "handler": "qdrant::actix::api::service_api::get_stacktrace",
+      "at": "src/actix/api/service_api.rs:143",
+      "reg": "src/actix/api/service_api.rs:264"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/healthz",
+      "id": "GET /healthz",
+      "handler": "qdrant::actix::api::service_api::healthz",
+      "at": "src/actix/api/service_api.rs:151",
+      "reg": "src/actix/api/service_api.rs:265"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/livez",
+      "id": "GET /livez",
+      "handler": "qdrant::actix::api::service_api::livez",
+      "at": "src/actix/api/service_api.rs:156",
+      "reg": "src/actix/api/service_api.rs:266"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/readyz",
+      "id": "GET /readyz",
+      "handler": "qdrant::actix::api::service_api::readyz",
+      "at": "src/actix/api/service_api.rs:161",
+      "reg": "src/actix/api/service_api.rs:267"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/logger",
+      "id": "GET /logger",
+      "handler": "qdrant::actix::api::service_api::get_logger_config",
+      "at": "src/actix/api/service_api.rs:186",
+      "reg": "src/actix/api/service_api.rs:268"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/logger",
+      "id": "POST /logger",
+      "handler": "qdrant::actix::api::service_api::update_logger_config",
+      "at": "src/actix/api/service_api.rs:202",
+      "reg": "src/actix/api/service_api.rs:269"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/truncate_unapplied_wal",
+      "id": "POST /collections/{collection_name}/truncate_unapplied_wal",
+      "handler": "qdrant::actix::api::service_api::truncate_unapplied_wal",
+      "at": "src/actix/api/service_api.rs:234",
+      "reg": "src/actix/api/service_api.rs:270"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/shards",
+      "id": "GET /collections/{collection_name}/shards",
+      "handler": "qdrant::actix::api::shards_api::list_shard_keys",
+      "at": "src/actix/api/shards_api.rs:18",
+      "reg": "src/actix/api/shards_api.rs:95"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}/shards",
+      "id": "PUT /collections/{collection_name}/shards",
+      "handler": "qdrant::actix::api::shards_api::create_shard_key",
+      "at": "src/actix/api/shards_api.rs:35",
+      "reg": "src/actix/api/shards_api.rs:96"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/delete",
+      "id": "POST /collections/{collection_name}/shards/delete",
+      "handler": "qdrant::actix::api::shards_api::delete_shard_key",
+      "at": "src/actix/api/shards_api.rs:65",
+      "reg": "src/actix/api/shards_api.rs:97"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/snapshots",
+      "id": "GET /collections/{collection_name}/snapshots",
+      "handler": "qdrant::actix::api::snapshot_api::list_snapshots",
+      "at": "src/actix/api/snapshot_api.rs:153",
+      "reg": "src/actix/api/snapshot_api.rs:976"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/snapshots",
+      "id": "POST /collections/{collection_name}/snapshots",
+      "handler": "qdrant::actix::api::snapshot_api::create_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:170",
+      "reg": "src/actix/api/snapshot_api.rs:977"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/snapshots/upload",
+      "id": "POST /collections/{collection_name}/snapshots/upload",
+      "handler": "qdrant::actix::api::snapshot_api::upload_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:194",
+      "reg": "src/actix/api/snapshot_api.rs:978"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}/snapshots/recover",
+      "id": "PUT /collections/{collection_name}/snapshots/recover",
+      "handler": "qdrant::actix::api::snapshot_api::recover_from_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:252",
+      "reg": "src/actix/api/snapshot_api.rs:979"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/snapshots/{snapshot_name}",
+      "id": "GET /collections/{collection_name}/snapshots/{snapshot_name}",
+      "handler": "qdrant::actix::api::snapshot_api::get_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:288",
+      "reg": "src/actix/api/snapshot_api.rs:980"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/snapshots",
+      "id": "GET /snapshots",
+      "handler": "qdrant::actix::api::snapshot_api::list_full_snapshots",
+      "at": "src/actix/api/snapshot_api.rs:310",
+      "reg": "src/actix/api/snapshot_api.rs:981"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/snapshots",
+      "id": "POST /snapshots",
+      "handler": "qdrant::actix::api::snapshot_api::create_full_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:321",
+      "reg": "src/actix/api/snapshot_api.rs:982"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/snapshots/{snapshot_name}",
+      "id": "GET /snapshots/{snapshot_name}",
+      "handler": "qdrant::actix::api::snapshot_api::get_full_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:331",
+      "reg": "src/actix/api/snapshot_api.rs:983"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/snapshots/{snapshot_name}",
+      "id": "DELETE /snapshots/{snapshot_name}",
+      "handler": "qdrant::actix::api::snapshot_api::delete_full_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:344",
+      "reg": "src/actix/api/snapshot_api.rs:984"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/collections/{collection_name}/snapshots/{snapshot_name}",
+      "id": "DELETE /collections/{collection_name}/snapshots/{snapshot_name}",
+      "handler": "qdrant::actix::api::snapshot_api::delete_collection_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:359",
+      "reg": "src/actix/api/snapshot_api.rs:985"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshots",
+      "id": "GET /collections/{collection_name}/shards/{shard}/snapshots",
+      "handler": "qdrant::actix::api::snapshot_api::list_shard_snapshots",
+      "at": "src/actix/api/snapshot_api.rs:379",
+      "reg": "src/actix/api/snapshot_api.rs:986"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshots",
+      "id": "POST /collections/{collection_name}/shards/{shard}/snapshots",
+      "handler": "qdrant::actix::api::snapshot_api::create_shard_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:404",
+      "reg": "src/actix/api/snapshot_api.rs:987"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshot",
+      "id": "GET /collections/{collection_name}/shards/{shard}/snapshot",
+      "handler": "qdrant::actix::api::snapshot_api::stream_shard_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:431",
+      "reg": "src/actix/api/snapshot_api.rs:988"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshots/recover",
+      "id": "PUT /collections/{collection_name}/shards/{shard}/snapshots/recover",
+      "handler": "qdrant::actix::api::snapshot_api::recover_shard_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:455",
+      "reg": "src/actix/api/snapshot_api.rs:989"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshots/upload",
+      "id": "POST /collections/{collection_name}/shards/{shard}/snapshots/upload",
+      "handler": "qdrant::actix::api::snapshot_api::upload_shard_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:506",
+      "reg": "src/actix/api/snapshot_api.rs:990"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshots/{snapshot}",
+      "id": "GET /collections/{collection_name}/shards/{shard}/snapshots/{snapshot}",
+      "handler": "qdrant::actix::api::snapshot_api::download_shard_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:580",
+      "reg": "src/actix/api/snapshot_api.rs:991"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshots/{snapshot}",
+      "id": "DELETE /collections/{collection_name}/shards/{shard}/snapshots/{snapshot}",
+      "handler": "qdrant::actix::api::snapshot_api::delete_shard_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:616",
+      "reg": "src/actix/api/snapshot_api.rs:992"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshot/partial/create",
+      "id": "POST /collections/{collection_name}/shards/{shard}/snapshot/partial/create",
+      "handler": "qdrant::actix::api::snapshot_api::create_partial_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:646",
+      "reg": "src/actix/api/snapshot_api.rs:993"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshot/partial/recover",
+      "id": "POST /collections/{collection_name}/shards/{shard}/snapshot/partial/recover",
+      "handler": "qdrant::actix::api::snapshot_api::recover_partial_snapshot",
+      "at": "src/actix/api/snapshot_api.rs:674",
+      "reg": "src/actix/api/snapshot_api.rs:994"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshot/partial/recover_from",
+      "id": "POST /collections/{collection_name}/shards/{shard}/snapshot/partial/recover_from",
+      "handler": "qdrant::actix::api::snapshot_api::recover_partial_snapshot_from",
+      "at": "src/actix/api/snapshot_api.rs:769",
+      "reg": "src/actix/api/snapshot_api.rs:995"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/collections/{collection_name}/shards/{shard}/snapshot/partial/manifest",
+      "id": "GET /collections/{collection_name}/shards/{shard}/snapshot/partial/manifest",
+      "handler": "qdrant::actix::api::snapshot_api::get_partial_snapshot_manifest",
+      "at": "src/actix/api/snapshot_api.rs:943",
+      "reg": "src/actix/api/snapshot_api.rs:996"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}/points",
+      "id": "PUT /collections/{collection_name}/points",
+      "handler": "qdrant::actix::api::update_api::upsert_points",
+      "at": "src/actix/api/update_api.rs:34",
+      "reg": "src/actix/api/update_api.rs:473"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/delete",
+      "id": "POST /collections/{collection_name}/points/delete",
+      "handler": "qdrant::actix::api::update_api::delete_points",
+      "at": "src/actix/api/update_api.rs:81",
+      "reg": "src/actix/api/update_api.rs:474"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}/points/vectors",
+      "id": "PUT /collections/{collection_name}/points/vectors",
+      "handler": "qdrant::actix::api::update_api::update_vectors",
+      "at": "src/actix/api/update_api.rs:114",
+      "reg": "src/actix/api/update_api.rs:475"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/vectors/delete",
+      "id": "POST /collections/{collection_name}/points/vectors/delete",
+      "handler": "qdrant::actix::api::update_api::delete_vectors",
+      "at": "src/actix/api/update_api.rs:161",
+      "reg": "src/actix/api/update_api.rs:476"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/payload",
+      "id": "POST /collections/{collection_name}/points/payload",
+      "handler": "qdrant::actix::api::update_api::set_payload",
+      "at": "src/actix/api/update_api.rs:194",
+      "reg": "src/actix/api/update_api.rs:477"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}/points/payload",
+      "id": "PUT /collections/{collection_name}/points/payload",
+      "handler": "qdrant::actix::api::update_api::overwrite_payload",
+      "at": "src/actix/api/update_api.rs:227",
+      "reg": "src/actix/api/update_api.rs:478"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/payload/delete",
+      "id": "POST /collections/{collection_name}/points/payload/delete",
+      "handler": "qdrant::actix::api::update_api::delete_payload",
+      "at": "src/actix/api/update_api.rs:260",
+      "reg": "src/actix/api/update_api.rs:479"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/payload/clear",
+      "id": "POST /collections/{collection_name}/points/payload/clear",
+      "handler": "qdrant::actix::api::update_api::clear_payload",
+      "at": "src/actix/api/update_api.rs:293",
+      "reg": "src/actix/api/update_api.rs:480"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/collections/{collection_name}/points/batch",
+      "id": "POST /collections/{collection_name}/points/batch",
+      "handler": "qdrant::actix::api::update_api::update_batch",
+      "at": "src/actix/api/update_api.rs:326",
+      "reg": "src/actix/api/update_api.rs:483"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}/index",
+      "id": "PUT /collections/{collection_name}/index",
+      "handler": "qdrant::actix::api::update_api::create_field_index",
+      "at": "src/actix/api/update_api.rs:373",
+      "reg": "src/actix/api/update_api.rs:481"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/collections/{collection_name}/index/{field_name}",
+      "id": "DELETE /collections/{collection_name}/index/{field_name}",
+      "handler": "qdrant::actix::api::update_api::delete_field_index",
+      "at": "src/actix/api/update_api.rs:409",
+      "reg": "src/actix/api/update_api.rs:482"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/collections/{collection_name}/vectors/{vector_name}",
+      "id": "PUT /collections/{collection_name}/vectors/{vector_name}",
+      "handler": "qdrant::actix::api::vector_name_api::create_vector_name",
+      "at": "src/actix/api/vector_name_api.rs:24",
+      "reg": "src/actix/api/vector_name_api.rs:91"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/collections/{collection_name}/vectors/{vector_name}",
+      "id": "DELETE /collections/{collection_name}/vectors/{vector_name}",
+      "handler": "qdrant::actix::api::vector_name_api::delete_vector_name",
+      "at": "src/actix/api/vector_name_api.rs:59",
+      "reg": "src/actix/api/vector_name_api.rs:91"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/",
+      "id": "GET /",
+      "handler": "qdrant::actix::index",
+      "at": "src/actix/mod.rs:58",
+      "reg": "src/actix/mod.rs:150"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Qdrant.HealthCheck",
+      "id": "gRPC Qdrant.HealthCheck",
+      "handler": "qdrant::tonic::<QdrantService as Qdrant>::health_check",
+      "at": "src/tonic/mod.rs:70",
+      "reg": "src/tonic/mod.rs:185",
+      "proto": "lib/api/src/grpc/proto/qdrant.proto:18"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.Get",
+      "id": "gRPC Collections.Get",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::get",
+      "at": "src/tonic/api/collections_api.rs:64",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:10"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.List",
+      "id": "gRPC Collections.List",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::list",
+      "at": "src/tonic/api/collections_api.rs:83",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:12"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.Create",
+      "id": "gRPC Collections.Create",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::create",
+      "at": "src/tonic/api/collections_api.rs:100",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:14"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.Update",
+      "id": "gRPC Collections.Update",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::update",
+      "at": "src/tonic/api/collections_api.rs:108",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:16"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.Delete",
+      "id": "gRPC Collections.Delete",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::delete",
+      "at": "src/tonic/api/collections_api.rs:116",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:18"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.UpdateAliases",
+      "id": "gRPC Collections.UpdateAliases",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::update_aliases",
+      "at": "src/tonic/api/collections_api.rs:124",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:20"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.ListCollectionAliases",
+      "id": "gRPC Collections.ListCollectionAliases",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::list_collection_aliases",
+      "at": "src/tonic/api/collections_api.rs:132",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:22"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.ListAliases",
+      "id": "gRPC Collections.ListAliases",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::list_aliases",
+      "at": "src/tonic/api/collections_api.rs:154",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:25"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.CollectionClusterInfo",
+      "id": "gRPC Collections.CollectionClusterInfo",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::collection_cluster_info",
+      "at": "src/tonic/api/collections_api.rs:197",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:27"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.CollectionExists",
+      "id": "gRPC Collections.CollectionExists",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::collection_exists",
+      "at": "src/tonic/api/collections_api.rs:174",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:30"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.UpdateCollectionClusterSetup",
+      "id": "gRPC Collections.UpdateCollectionClusterSetup",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::update_collection_cluster_setup",
+      "at": "src/tonic/api/collections_api.rs:221",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:33"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.CreateShardKey",
+      "id": "gRPC Collections.CreateShardKey",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::create_shard_key",
+      "at": "src/tonic/api/collections_api.rs:272",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:36"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.DeleteShardKey",
+      "id": "gRPC Collections.DeleteShardKey",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::delete_shard_key",
+      "at": "src/tonic/api/collections_api.rs:310",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:38"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Collections.ListShardKeys",
+      "id": "gRPC Collections.ListShardKeys",
+      "handler": "qdrant::tonic::api::collections_api::<CollectionsService as Collections>::list_shard_keys",
+      "at": "src/tonic/api/collections_api.rs:250",
+      "reg": "src/tonic/mod.rs:191",
+      "proto": "lib/api/src/grpc/proto/collections_service.proto:40"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Upsert",
+      "id": "gRPC Points.Upsert",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::upsert",
+      "at": "src/tonic/api/telemetry_wrapper.rs:44",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:11",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::upsert"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Delete",
+      "id": "gRPC Points.Delete",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::delete",
+      "at": "src/tonic/api/telemetry_wrapper.rs:54",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:13",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::delete"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Get",
+      "id": "gRPC Points.Get",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::get",
+      "at": "src/tonic/api/telemetry_wrapper.rs:64",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:15",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::get"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.UpdateVectors",
+      "id": "gRPC Points.UpdateVectors",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::update_vectors",
+      "at": "src/tonic/api/telemetry_wrapper.rs:71",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:17",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::update_vectors"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.DeleteVectors",
+      "id": "gRPC Points.DeleteVectors",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::delete_vectors",
+      "at": "src/tonic/api/telemetry_wrapper.rs:81",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:19",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::delete_vectors"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.SetPayload",
+      "id": "gRPC Points.SetPayload",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::set_payload",
+      "at": "src/tonic/api/telemetry_wrapper.rs:91",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:21",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::set_payload"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.OverwritePayload",
+      "id": "gRPC Points.OverwritePayload",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::overwrite_payload",
+      "at": "src/tonic/api/telemetry_wrapper.rs:101",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:23",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::overwrite_payload"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.DeletePayload",
+      "id": "gRPC Points.DeletePayload",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::delete_payload",
+      "at": "src/tonic/api/telemetry_wrapper.rs:111",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:25",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::delete_payload"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.ClearPayload",
+      "id": "gRPC Points.ClearPayload",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::clear_payload",
+      "at": "src/tonic/api/telemetry_wrapper.rs:121",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:27",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::clear_payload"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.CreateFieldIndex",
+      "id": "gRPC Points.CreateFieldIndex",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::create_field_index",
+      "at": "src/tonic/api/telemetry_wrapper.rs:141",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:29",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::create_field_index"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.DeleteFieldIndex",
+      "id": "gRPC Points.DeleteFieldIndex",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::delete_field_index",
+      "at": "src/tonic/api/telemetry_wrapper.rs:151",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:32",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::delete_field_index"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.CreateVectorName",
+      "id": "gRPC Points.CreateVectorName",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::create_vector_name",
+      "at": "src/tonic/api/telemetry_wrapper.rs:161",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:35",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::create_vector_name"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.DeleteVectorName",
+      "id": "gRPC Points.DeleteVectorName",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::delete_vector_name",
+      "at": "src/tonic/api/telemetry_wrapper.rs:171",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:37",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::delete_vector_name"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Search",
+      "id": "gRPC Points.Search",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::search",
+      "at": "src/tonic/api/telemetry_wrapper.rs:181",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:42",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::search"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.SearchBatch",
+      "id": "gRPC Points.SearchBatch",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::search_batch",
+      "at": "src/tonic/api/telemetry_wrapper.rs:191",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:49",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::search_batch"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.SearchGroups",
+      "id": "gRPC Points.SearchGroups",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::search_groups",
+      "at": "src/tonic/api/telemetry_wrapper.rs:201",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:56",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::search_groups"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Scroll",
+      "id": "gRPC Points.Scroll",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::scroll",
+      "at": "src/tonic/api/telemetry_wrapper.rs:211",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:60",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::scroll"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Recommend",
+      "id": "gRPC Points.Recommend",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::recommend",
+      "at": "src/tonic/api/telemetry_wrapper.rs:221",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:65",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::recommend"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.RecommendBatch",
+      "id": "gRPC Points.RecommendBatch",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::recommend_batch",
+      "at": "src/tonic/api/telemetry_wrapper.rs:231",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:72",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::recommend_batch"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.RecommendGroups",
+      "id": "gRPC Points.RecommendGroups",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::recommend_groups",
+      "at": "src/tonic/api/telemetry_wrapper.rs:241",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:79",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::recommend_groups"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Discover",
+      "id": "gRPC Points.Discover",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::discover",
+      "at": "src/tonic/api/telemetry_wrapper.rs:251",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:103",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::discover"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.DiscoverBatch",
+      "id": "gRPC Points.DiscoverBatch",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::discover_batch",
+      "at": "src/tonic/api/telemetry_wrapper.rs:261",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:109",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::discover_batch"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Count",
+      "id": "gRPC Points.Count",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::count",
+      "at": "src/tonic/api/telemetry_wrapper.rs:271",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:113",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::count"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.UpdateBatch",
+      "id": "gRPC Points.UpdateBatch",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::update_batch",
+      "at": "src/tonic/api/telemetry_wrapper.rs:131",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:116",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::update_batch"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Query",
+      "id": "gRPC Points.Query",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::query",
+      "at": "src/tonic/api/telemetry_wrapper.rs:281",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:120",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::query"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.QueryBatch",
+      "id": "gRPC Points.QueryBatch",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::query_batch",
+      "at": "src/tonic/api/telemetry_wrapper.rs:291",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:124",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::query_batch"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.QueryGroups",
+      "id": "gRPC Points.QueryGroups",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::query_groups",
+      "at": "src/tonic/api/telemetry_wrapper.rs:301",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:128",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::query_groups"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.Facet",
+      "id": "gRPC Points.Facet",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::facet",
+      "at": "src/tonic/api/telemetry_wrapper.rs:311",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:132",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::facet"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.SearchMatrixPairs",
+      "id": "gRPC Points.SearchMatrixPairs",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::search_matrix_pairs",
+      "at": "src/tonic/api/telemetry_wrapper.rs:321",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:134",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::search_matrix_pairs"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Points.SearchMatrixOffsets",
+      "id": "gRPC Points.SearchMatrixOffsets",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<PointsTelemetryWrapper<T> as Points>::search_matrix_offsets",
+      "at": "src/tonic/api/telemetry_wrapper.rs:331",
+      "reg": "src/tonic/mod.rs:197",
+      "proto": "lib/api/src/grpc/proto/points_service.proto:137",
+      "inner": [
+        "qdrant::tonic::api::points_api::<PointsService as Points>::search_matrix_offsets"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Snapshots.Create",
+      "id": "gRPC Snapshots.Create",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<SnapshotsTelemetryWrapper<T> as Snapshots>::create",
+      "at": "src/tonic/api/telemetry_wrapper.rs:356",
+      "reg": "src/tonic/mod.rs:203",
+      "proto": "lib/api/src/grpc/proto/snapshots_service.proto:10",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<SnapshotsService as Snapshots>::create"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Snapshots.List",
+      "id": "gRPC Snapshots.List",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<SnapshotsTelemetryWrapper<T> as Snapshots>::list",
+      "at": "src/tonic/api/telemetry_wrapper.rs:366",
+      "reg": "src/tonic/mod.rs:203",
+      "proto": "lib/api/src/grpc/proto/snapshots_service.proto:12",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<SnapshotsService as Snapshots>::list"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Snapshots.Delete",
+      "id": "gRPC Snapshots.Delete",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<SnapshotsTelemetryWrapper<T> as Snapshots>::delete",
+      "at": "src/tonic/api/telemetry_wrapper.rs:376",
+      "reg": "src/tonic/mod.rs:203",
+      "proto": "lib/api/src/grpc/proto/snapshots_service.proto:14",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<SnapshotsService as Snapshots>::delete"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Snapshots.CreateFull",
+      "id": "gRPC Snapshots.CreateFull",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<SnapshotsTelemetryWrapper<T> as Snapshots>::create_full",
+      "at": "src/tonic/api/telemetry_wrapper.rs:386",
+      "reg": "src/tonic/mod.rs:203",
+      "proto": "lib/api/src/grpc/proto/snapshots_service.proto:16",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<SnapshotsService as Snapshots>::create_full"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Snapshots.ListFull",
+      "id": "gRPC Snapshots.ListFull",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<SnapshotsTelemetryWrapper<T> as Snapshots>::list_full",
+      "at": "src/tonic/api/telemetry_wrapper.rs:393",
+      "reg": "src/tonic/mod.rs:203",
+      "proto": "lib/api/src/grpc/proto/snapshots_service.proto:18",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<SnapshotsService as Snapshots>::list_full"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Snapshots.DeleteFull",
+      "id": "gRPC Snapshots.DeleteFull",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<SnapshotsTelemetryWrapper<T> as Snapshots>::delete_full",
+      "at": "src/tonic/api/telemetry_wrapper.rs:400",
+      "reg": "src/tonic/mod.rs:203",
+      "proto": "lib/api/src/grpc/proto/snapshots_service.proto:20",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<SnapshotsService as Snapshots>::delete_full"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Health.Check",
+      "id": "gRPC Health.Check",
+      "handler": "qdrant::tonic::<HealthService as Health>::check",
+      "at": "src/tonic/mod.rs:84",
+      "reg": "src/tonic/mod.rs:209",
+      "proto": "lib/api/src/grpc/proto/health_check.proto:23"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "StorageRead.ListFiles",
+      "id": "gRPC StorageRead.ListFiles",
+      "handler": "qdrant::tonic::api::storage_read_api::<StorageReadService<S> as StorageRead>::list_files",
+      "at": "src/tonic/api/storage_read_api/mod.rs:75",
+      "reg": "src/tonic/mod.rs:215",
+      "proto": "lib/api/src/grpc/proto/storage_read_service.proto:23"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "StorageRead.FileExists",
+      "id": "gRPC StorageRead.FileExists",
+      "handler": "qdrant::tonic::api::storage_read_api::<StorageReadService<S> as StorageRead>::file_exists",
+      "at": "src/tonic/api/storage_read_api/mod.rs:44",
+      "reg": "src/tonic/mod.rs:215",
+      "proto": "lib/api/src/grpc/proto/storage_read_service.proto:25"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "StorageRead.FileLength",
+      "id": "gRPC StorageRead.FileLength",
+      "handler": "qdrant::tonic::api::storage_read_api::<StorageReadService<S> as StorageRead>::file_length",
+      "at": "src/tonic/api/storage_read_api/mod.rs:126",
+      "reg": "src/tonic/mod.rs:215",
+      "proto": "lib/api/src/grpc/proto/storage_read_service.proto:27"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "StorageRead.ReadBytes",
+      "id": "gRPC StorageRead.ReadBytes",
+      "handler": "qdrant::tonic::api::storage_read_api::<StorageReadService<S> as StorageRead>::read_bytes",
+      "at": "src/tonic/api/storage_read_api/mod.rs:162",
+      "reg": "src/tonic/mod.rs:215",
+      "proto": "lib/api/src/grpc/proto/storage_read_service.proto:29"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "StorageRead.ReadBytesStream",
+      "id": "gRPC StorageRead.ReadBytesStream",
+      "handler": "qdrant::tonic::api::storage_read_api::<StorageReadService<S> as StorageRead>::read_bytes_stream",
+      "at": "src/tonic/api/storage_read_api/mod.rs:208",
+      "reg": "src/tonic/mod.rs:215",
+      "proto": "lib/api/src/grpc/proto/storage_read_service.proto:31"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "StorageRead.ReadWhole",
+      "id": "gRPC StorageRead.ReadWhole",
+      "handler": "qdrant::tonic::api::storage_read_api::<StorageReadService<S> as StorageRead>::read_whole",
+      "at": "src/tonic/api/storage_read_api/mod.rs:277",
+      "reg": "src/tonic/mod.rs:215",
+      "proto": "lib/api/src/grpc/proto/storage_read_service.proto:33"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "StorageRead.ReadBatch",
+      "id": "gRPC StorageRead.ReadBatch",
+      "handler": "qdrant::tonic::api::storage_read_api::<StorageReadService<S> as StorageRead>::read_batch",
+      "at": "src/tonic/api/storage_read_api/mod.rs:314",
+      "reg": "src/tonic/mod.rs:215",
+      "proto": "lib/api/src/grpc/proto/storage_read_service.proto:35"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "QdrantInternal.GetConsensusCommit",
+      "id": "gRPC QdrantInternal.GetConsensusCommit",
+      "handler": "qdrant::tonic::api::qdrant_internal_api::<QdrantInternalService as QdrantInternal>::get_consensus_commit",
+      "at": "src/tonic/api/qdrant_internal_api.rs:56",
+      "reg": "src/tonic/mod.rs:330",
+      "proto": "lib/api/src/grpc/proto/qdrant_internal_service.proto:11"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "QdrantInternal.WaitOnConsensusCommit",
+      "id": "gRPC QdrantInternal.WaitOnConsensusCommit",
+      "handler": "qdrant::tonic::api::qdrant_internal_api::<QdrantInternalService as QdrantInternal>::wait_on_consensus_commit",
+      "at": "src/tonic/api/qdrant_internal_api.rs:66",
+      "reg": "src/tonic/mod.rs:330",
+      "proto": "lib/api/src/grpc/proto/qdrant_internal_service.proto:15"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "QdrantInternal.GetTelemetry",
+      "id": "gRPC QdrantInternal.GetTelemetry",
+      "handler": "qdrant::tonic::api::qdrant_internal_api::<QdrantInternalService as QdrantInternal>::get_telemetry",
+      "at": "src/tonic/api/qdrant_internal_api.rs:82",
+      "reg": "src/tonic/mod.rs:330",
+      "proto": "lib/api/src/grpc/proto/qdrant_internal_service.proto:19"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "QdrantInternal.GetAuditLog",
+      "id": "gRPC QdrantInternal.GetAuditLog",
+      "handler": "qdrant::tonic::api::qdrant_internal_api::<QdrantInternalService as QdrantInternal>::get_audit_log",
+      "at": "src/tonic/api/qdrant_internal_api.rs:162",
+      "reg": "src/tonic/mod.rs:330",
+      "proto": "lib/api/src/grpc/proto/qdrant_internal_service.proto:22"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "QdrantInternal.GetQuotaUsage",
+      "id": "gRPC QdrantInternal.GetQuotaUsage",
+      "handler": "qdrant::tonic::api::qdrant_internal_api::<QdrantInternalService as QdrantInternal>::get_quota_usage",
+      "at": "src/tonic/api/qdrant_internal_api.rs:126",
+      "reg": "src/tonic/mod.rs:330",
+      "proto": "lib/api/src/grpc/proto/qdrant_internal_service.proto:25"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "QdrantInternal.GetConsensusAppliedLog",
+      "id": "gRPC QdrantInternal.GetConsensusAppliedLog",
+      "handler": "qdrant::tonic::api::qdrant_internal_api::<QdrantInternalService as QdrantInternal>::get_consensus_applied_log",
+      "at": "src/tonic/api/qdrant_internal_api.rs:153",
+      "reg": "src/tonic/mod.rs:330",
+      "proto": "lib/api/src/grpc/proto/qdrant_internal_service.proto:28"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "CollectionsInternal.Get",
+      "id": "gRPC CollectionsInternal.Get",
+      "handler": "qdrant::tonic::api::collections_internal_api::<CollectionsInternalService as CollectionsInternal>::get",
+      "at": "src/tonic/api/collections_internal_api.rs:41",
+      "reg": "src/tonic/mod.rs:336",
+      "proto": "lib/api/src/grpc/proto/collections_internal_service.proto:10"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "CollectionsInternal.Initiate",
+      "id": "gRPC CollectionsInternal.Initiate",
+      "handler": "qdrant::tonic::api::collections_internal_api::<CollectionsInternalService as CollectionsInternal>::initiate",
+      "at": "src/tonic/api/collections_internal_api.rs:64",
+      "reg": "src/tonic/mod.rs:336",
+      "proto": "lib/api/src/grpc/proto/collections_internal_service.proto:13"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "CollectionsInternal.WaitForShardState",
+      "id": "gRPC CollectionsInternal.WaitForShardState",
+      "handler": "qdrant::tonic::api::collections_internal_api::<CollectionsInternalService as CollectionsInternal>::wait_for_shard_state",
+      "at": "src/tonic/api/collections_internal_api.rs:90",
+      "reg": "src/tonic/mod.rs:336",
+      "proto": "lib/api/src/grpc/proto/collections_internal_service.proto:16"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "CollectionsInternal.GetShardRecoveryPoint",
+      "id": "gRPC CollectionsInternal.GetShardRecoveryPoint",
+      "handler": "qdrant::tonic::api::collections_internal_api::<CollectionsInternalService as CollectionsInternal>::get_shard_recovery_point",
+      "at": "src/tonic/api/collections_internal_api.rs:135",
+      "reg": "src/tonic/mod.rs:336",
+      "proto": "lib/api/src/grpc/proto/collections_internal_service.proto:19"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "CollectionsInternal.UpdateShardCutoffPoint",
+      "id": "gRPC CollectionsInternal.UpdateShardCutoffPoint",
+      "handler": "qdrant::tonic::api::collections_internal_api::<CollectionsInternalService as CollectionsInternal>::update_shard_cutoff_point",
+      "at": "src/tonic/api/collections_internal_api.rs:175",
+      "reg": "src/tonic/mod.rs:336",
+      "proto": "lib/api/src/grpc/proto/collections_internal_service.proto:22"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "CollectionsInternal.GetShardOptimizations",
+      "id": "gRPC CollectionsInternal.GetShardOptimizations",
+      "handler": "qdrant::tonic::api::collections_internal_api::<CollectionsInternalService as CollectionsInternal>::get_shard_optimizations",
+      "at": "src/tonic/api/collections_internal_api.rs:218",
+      "reg": "src/tonic/mod.rs:336",
+      "proto": "lib/api/src/grpc/proto/collections_internal_service.proto:25"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "CollectionsInternal.GetShardMemoryReport",
+      "id": "gRPC CollectionsInternal.GetShardMemoryReport",
+      "handler": "qdrant::tonic::api::collections_internal_api::<CollectionsInternalService as CollectionsInternal>::get_shard_memory_report",
+      "at": "src/tonic/api/collections_internal_api.rs:270",
+      "reg": "src/tonic/mod.rs:336",
+      "proto": "lib/api/src/grpc/proto/collections_internal_service.proto:28"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.Upsert",
+      "id": "gRPC PointsInternal.Upsert",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::upsert",
+      "at": "src/tonic/api/points_internal_api.rs:542",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:11"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.Sync",
+      "id": "gRPC PointsInternal.Sync",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::sync",
+      "at": "src/tonic/api/points_internal_api.rs:991",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:12"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.Delete",
+      "id": "gRPC PointsInternal.Delete",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::delete",
+      "at": "src/tonic/api/points_internal_api.rs:556",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:13"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.UpdateVectors",
+      "id": "gRPC PointsInternal.UpdateVectors",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::update_vectors",
+      "at": "src/tonic/api/points_internal_api.rs:566",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:14"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.DeleteVectors",
+      "id": "gRPC PointsInternal.DeleteVectors",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::delete_vectors",
+      "at": "src/tonic/api/points_internal_api.rs:580",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:16"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.SetPayload",
+      "id": "gRPC PointsInternal.SetPayload",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::set_payload",
+      "at": "src/tonic/api/points_internal_api.rs:591",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:18"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.OverwritePayload",
+      "id": "gRPC PointsInternal.OverwritePayload",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::overwrite_payload",
+      "at": "src/tonic/api/points_internal_api.rs:601",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:20"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.DeletePayload",
+      "id": "gRPC PointsInternal.DeletePayload",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::delete_payload",
+      "at": "src/tonic/api/points_internal_api.rs:612",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:22"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.ClearPayload",
+      "id": "gRPC PointsInternal.ClearPayload",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::clear_payload",
+      "at": "src/tonic/api/points_internal_api.rs:623",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:24"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.CreateFieldIndex",
+      "id": "gRPC PointsInternal.CreateFieldIndex",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::create_field_index",
+      "at": "src/tonic/api/points_internal_api.rs:634",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:26"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.DeleteFieldIndex",
+      "id": "gRPC PointsInternal.DeleteFieldIndex",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::delete_field_index",
+      "at": "src/tonic/api/points_internal_api.rs:643",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:28"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.CreateVectorName",
+      "id": "gRPC PointsInternal.CreateVectorName",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::create_vector_name",
+      "at": "src/tonic/api/points_internal_api.rs:652",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:31"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.DeleteVectorName",
+      "id": "gRPC PointsInternal.DeleteVectorName",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::delete_vector_name",
+      "at": "src/tonic/api/points_internal_api.rs:663",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:33"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.UpdateBatch",
+      "id": "gRPC PointsInternal.UpdateBatch",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::update_batch",
+      "at": "src/tonic/api/points_internal_api.rs:674",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:36"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.CoreSearchBatch",
+      "id": "gRPC PointsInternal.CoreSearchBatch",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::core_search_batch",
+      "at": "src/tonic/api/points_internal_api.rs:820",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:38"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.Scroll",
+      "id": "gRPC PointsInternal.Scroll",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::scroll",
+      "at": "src/tonic/api/points_internal_api.rs:895",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:40"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.Count",
+      "id": "gRPC PointsInternal.Count",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::count",
+      "at": "src/tonic/api/points_internal_api.rs:961",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:41"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.Recommend",
+      "id": "gRPC PointsInternal.Recommend",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::recommend",
+      "at": "src/tonic/api/points_internal_api.rs:861",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:42"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.Get",
+      "id": "gRPC PointsInternal.Get",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::get",
+      "at": "src/tonic/api/points_internal_api.rs:928",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:43"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.QueryBatch",
+      "id": "gRPC PointsInternal.QueryBatch",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::query_batch",
+      "at": "src/tonic/api/points_internal_api.rs:1006",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:44"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "PointsInternal.Facet",
+      "id": "gRPC PointsInternal.Facet",
+      "handler": "qdrant::tonic::api::points_internal_api::<PointsInternalService as PointsInternal>::facet",
+      "at": "src/tonic/api/points_internal_api.rs:1035",
+      "reg": "src/tonic/mod.rs:342",
+      "proto": "lib/api/src/grpc/proto/points_internal_service.proto:46"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "ShardSnapshots.Create",
+      "id": "gRPC ShardSnapshots.Create",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<ShardSnapshotsTelemetryWrapper<T> as ShardSnapshots>::create",
+      "at": "src/tonic/api/telemetry_wrapper.rs:421",
+      "reg": "src/tonic/mod.rs:348",
+      "proto": "lib/api/src/grpc/proto/shard_snapshots_service.proto:10",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<ShardSnapshotsService as ShardSnapshots>::create"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "ShardSnapshots.List",
+      "id": "gRPC ShardSnapshots.List",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<ShardSnapshotsTelemetryWrapper<T> as ShardSnapshots>::list",
+      "at": "src/tonic/api/telemetry_wrapper.rs:431",
+      "reg": "src/tonic/mod.rs:348",
+      "proto": "lib/api/src/grpc/proto/shard_snapshots_service.proto:12",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<ShardSnapshotsService as ShardSnapshots>::list"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "ShardSnapshots.Delete",
+      "id": "gRPC ShardSnapshots.Delete",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<ShardSnapshotsTelemetryWrapper<T> as ShardSnapshots>::delete",
+      "at": "src/tonic/api/telemetry_wrapper.rs:441",
+      "reg": "src/tonic/mod.rs:348",
+      "proto": "lib/api/src/grpc/proto/shard_snapshots_service.proto:14",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<ShardSnapshotsService as ShardSnapshots>::delete"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "ShardSnapshots.Recover",
+      "id": "gRPC ShardSnapshots.Recover",
+      "handler": "qdrant::tonic::api::telemetry_wrapper::<ShardSnapshotsTelemetryWrapper<T> as ShardSnapshots>::recover",
+      "at": "src/tonic/api/telemetry_wrapper.rs:451",
+      "reg": "src/tonic/mod.rs:348",
+      "proto": "lib/api/src/grpc/proto/shard_snapshots_service.proto:16",
+      "inner": [
+        "qdrant::tonic::api::snapshots_api::<ShardSnapshotsService as ShardSnapshots>::recover"
+      ]
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Raft.Send",
+      "id": "gRPC Raft.Send",
+      "handler": "qdrant::tonic::api::raft_api::<RaftService as Raft>::send",
+      "at": "src/tonic/api/raft_api.rs:38",
+      "reg": "src/tonic/mod.rs:356",
+      "proto": "lib/api/src/grpc/proto/raft_service.proto:10"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Raft.WhoIs",
+      "id": "gRPC Raft.WhoIs",
+      "handler": "qdrant::tonic::api::raft_api::<RaftService as Raft>::who_is",
+      "at": "src/tonic/api/raft_api.rs:51",
+      "reg": "src/tonic/mod.rs:356",
+      "proto": "lib/api/src/grpc/proto/raft_service.proto:13"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Raft.AddPeerToKnown",
+      "id": "gRPC Raft.AddPeerToKnown",
+      "handler": "qdrant::tonic::api::raft_api::<RaftService as Raft>::add_peer_to_known",
+      "at": "src/tonic/api/raft_api.rs:64",
+      "reg": "src/tonic/mod.rs:356",
+      "proto": "lib/api/src/grpc/proto/raft_service.proto:17"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Raft.AddPeerAsParticipant",
+      "id": "gRPC Raft.AddPeerAsParticipant",
+      "handler": "qdrant::tonic::api::raft_api::<RaftService as Raft>::add_peer_as_participant",
+      "at": "src/tonic/api/raft_api.rs:184",
+      "reg": "src/tonic/mod.rs:356",
+      "proto": "lib/api/src/grpc/proto/raft_service.proto:23"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-tool create",
+      "id": "edge-tool create",
+      "handler": "edge_tool::create::run",
+      "reg": "lib/edge/tools/edge_tool/src/main.rs:44"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-tool upsert",
+      "id": "edge-tool upsert",
+      "handler": "edge_tool::upsert::run",
+      "reg": "lib/edge/tools/edge_tool/src/main.rs:45"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-tool load-beir",
+      "id": "edge-tool load-beir",
+      "handler": "edge_tool::beir::run",
+      "reg": "lib/edge/tools/edge_tool/src/main.rs:46"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-tool optimize",
+      "id": "edge-tool optimize",
+      "handler": "edge_tool::optimize::run",
+      "reg": "lib/edge/tools/edge_tool/src/main.rs:47"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-tool upload",
+      "id": "edge-tool upload",
+      "handler": "edge_tool::upload::run",
+      "reg": "lib/edge/tools/edge_tool/src/main.rs:48"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-shard-query scroll",
+      "inline": "edge-shard-query scroll lib/edge/tools/shard_query/src/request.rs:52",
+      "reg": "lib/edge/tools/shard_query/src/request.rs:52",
+      "why": "PreparedRequest::build의 분기. 인자를 요청 값(ScrollRequest 등)으로 바꾸는 코드를 분기 안에 씀. 맡기는 저장소 함수가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-shard-query search",
+      "inline": "edge-shard-query search lib/edge/tools/shard_query/src/request.rs:81",
+      "reg": "lib/edge/tools/shard_query/src/request.rs:81",
+      "why": "PreparedRequest::build의 분기. 인자를 요청 값(ScrollRequest 등)으로 바꾸는 코드를 분기 안에 씀. 맡기는 저장소 함수가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-shard-query search-sparse",
+      "inline": "edge-shard-query search-sparse lib/edge/tools/shard_query/src/request.rs:124",
+      "reg": "lib/edge/tools/shard_query/src/request.rs:124",
+      "why": "PreparedRequest::build의 분기. 인자를 요청 값(ScrollRequest 등)으로 바꾸는 코드를 분기 안에 씀. 맡기는 저장소 함수가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-shard-query text",
+      "inline": "edge-shard-query text lib/edge/tools/shard_query/src/request.rs:160",
+      "reg": "lib/edge/tools/shard_query/src/request.rs:160",
+      "why": "PreparedRequest::build의 분기. 인자를 요청 값(ScrollRequest 등)으로 바꾸는 코드를 분기 안에 씀. 맡기는 저장소 함수가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-shard-query count",
+      "inline": "edge-shard-query count lib/edge/tools/shard_query/src/request.rs:212",
+      "reg": "lib/edge/tools/shard_query/src/request.rs:212",
+      "why": "PreparedRequest::build의 분기. 인자를 요청 값(ScrollRequest 등)으로 바꾸는 코드를 분기 안에 씀. 맡기는 저장소 함수가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "edge-shard-query facet",
+      "inline": "edge-shard-query facet lib/edge/tools/shard_query/src/request.rs:225",
+      "reg": "lib/edge/tools/shard_query/src/request.rs:225",
+      "why": "PreparedRequest::build의 분기. 인자를 요청 값(ScrollRequest 등)으로 바꾸는 코드를 분기 안에 씀. 맡기는 저장소 함수가 없음"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "wal-ctl",
+      "id": "bin:wal-ctl",
+      "handler": "wal::main",
+      "at": "lib/wal/src/bin/wal-ctl.rs:43"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "uniffi-bindgen",
+      "id": "bin:uniffi-bindgen",
+      "handler": "qdrant_edge_ffi_bindgen::main",
+      "at": "lib/edge/ffi/bindgen/main.rs:1"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "edge-tool",
+      "id": "bin:edge-tool",
+      "handler": "edge_tool::main",
+      "at": "lib/edge/tools/edge_tool/src/main.rs:27"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "edge-shard-query",
+      "id": "bin:edge-shard-query",
+      "handler": "edge_shard_query::main",
+      "at": "lib/edge/tools/shard_query/src/main.rs:232"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "edge-shard-update",
+      "id": "bin:edge-shard-update",
+      "handler": "edge_shard_update::main",
+      "at": "lib/edge/tools/shard_update/src/main.rs:164"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "model_testing",
+      "id": "bin:model_testing",
+      "handler": "qdrant::main@src/model_testing.rs",
+      "at": "src/model_testing.rs:170"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "qdrant",
+      "id": "bin:qdrant",
+      "handler": "qdrant::main@src/main.rs",
+      "at": "src/main.rs:370"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "schema_generator",
+      "id": "bin:schema_generator",
+      "handler": "qdrant::main@src/schema_generator.rs",
+      "at": "src/schema_generator.rs:106"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "segment_inspector",
+      "id": "bin:segment_inspector",
+      "handler": "qdrant::main@src/segment_inspector.rs",
+      "at": "src/segment_inspector.rs:32"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "wal_inspector",
+      "id": "bin:wal_inspector",
+      "handler": "qdrant::main@src/wal_inspector.rs",
+      "at": "src/wal_inspector.rs:14"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "wal_pop",
+      "id": "bin:wal_pop",
+      "handler": "qdrant::main@src/wal_pop.rs",
+      "at": "src/wal_pop.rs:6"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "TIMER",
+      "path": "TelemetryReporter::run",
+      "id": "TIMER qdrant::common::telemetry_reporting::TelemetryReporter::run",
+      "handler": "qdrant::common::telemetry_reporting::TelemetryReporter::run",
+      "at": "src/common/telemetry_reporting.rs:75",
+      "reg": "src/main.rs:702"
+    },
+    {
+      "group": "내부 트리거",
+      "verb": "TIMER",
+      "path": "UpdateWorkers::flush_worker_fn",
+      "id": "TIMER collection::update_workers::flush_workers::UpdateWorkers::flush_worker_fn",
+      "handler": "collection::update_workers::flush_workers::UpdateWorkers::flush_worker_fn",
+      "at": "lib/collection/src/update_workers/flush_workers.rs:131",
+      "reg": "lib/collection/src/update_handler.rs:255"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "GET /collections/{collection_name}/shards/{shard}/wal, GET /collections/{collection_name}/shards/{shard}/recovery_point (src/actix/api/debug_api.rs:33 mod staging), POST /collections/{collection_name}/debug (src/actix/api/update_api.rs:434)",
+      "why": "staging 기능(기본 기능이 아님)을 켰을 때만 컴파일됨(#[cfg(feature = \"staging\")]). rust-analyzer가 기본 기능으로 색인해 함수가 없음"
+    },
+    {
+      "what": "/dashboard 아래 웹 UI (src/actix/web_ui.rs:41 web_ui_factory)",
+      "why": "actix_files::Files로 정적 파일을 주는 서비스. 핸들러 함수가 없고, 정적 파일 폴더가 있을 때만 등록함"
+    },
+    {
+      "what": "gRPC 서버 반사(src/tonic/mod.rs:182~183 reflection_service_v1, v1alpha)",
+      "why": "tonic_reflection이 만든 서비스. 저장소 코드가 없음"
+    },
+    {
+      "what": "내부 gRPC 서버의 QdrantServer(src/tonic/mod.rs:324), metrics 서버의 GET /metrics(src/actix/metrics_service.rs:26)",
+      "why": "같은 핸들러를 다른 서버에 한 번 더 등록. 같은 id라 한 번만 셈"
+    },
+    {
+      "what": "wal-ctl check, entry, append (lib/wal/src/bin/wal-ctl.rs:1)",
+      "why": "clap이 아니라 docopt로 인자를 읽음. 어댑터 대상(clap 빌더와 derive)이 아님. 실행 파일은 bin:wal-ctl로 셈"
+    },
+    {
+      "what": "edge-tool help, edge-shard-query help 등",
+      "why": "clap이 스스로 더하는 help 서브커맨드. 저장소 코드가 없음"
+    },
+    {
+      "what": "lib/edge/ffi의 #[uniffi::export] 함수와 메서드(Swift, Kotlin 바인딩), lib/edge/python의 #[pyfunction], #[pymethods](Python 바인딩)",
+      "why": "FFI 어댑터는 #[wasm_bindgen]과 #[no_mangle]만 봄. uniffi와 pyo3가 만드는 바깥 함수는 매크로 안에서 생겨 이번 범위 밖"
+    },
+    {
+      "what": "src/main.rs:334 spawn_deadlock_checker (10초마다 교착 검사)",
+      "why": "service_debug 기능(기본 기능이 아님)에서만 컴파일됨. 색인에 함수가 없음"
+    },
+    {
+      "what": "lib/common/common/src/budget.rs:216 ResourceBudget::notify_on_budget_available, src/consensus.rs:135 합의 스레드의 다시 시작 루프",
+      "why": "sleep(delay) 뒤에 delay = (delay * 2).min(…)처럼 기다리는 시간을 늘리는 루프. 주기 작업이 아니라 조건이나 다시 시작을 기다리는 것이라 TIMER가 아님(11-3 규칙)"
+    },
+    {
+      "what": "lib/api/src/grpc/transport_channel_pool.rs:238 check_connectability, lib/storage/src/content_manager/consensus_manager.rs:894 wait_for_consensus_commit, lib/collection/src/shards/transfer/mod.rs의 *_confirm_and_retry 등",
+      "why": "연결이나 합의를 기다리며 다시 해 보는 루프. spawn한 함수의 주기 작업이 아님"
+    },
+    {
+      "what": "reqwest 요청 5곳(lib/common/dataset/src/lib.rs:76, lib/storage/src/content_manager/snapshots/download_tar.rs:180, src/common/error_reporting.rs:42, src/common/inference/service.rs:223, src/common/telemetry_reporting.rs:60)",
+      "why": "바깥 서비스(데이터셋, 스냅샷 URL, 오류 보고, 추론, 텔레메트리)로 보내는 요청. 진입점이 아니고, 보고서 unmatchedRequests에 남음"
+    }
+  ]
+}

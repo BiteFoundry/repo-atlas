@@ -108,6 +108,8 @@ const TONIC_CLIENT_SETUP: [&str; 8] = [
 
 /// Crates whose `sleep` a periodic job waits on (`tokio::time`, `std::thread`, `async_std::task`).
 const SLEEP_CRATES: [&str; 3] = ["tokio", "std", "async-std"];
+/// Constructors of a generated server that take the service implementation.
+const TONIC_SERVER_NEW: [&str; 2] = ["new", "with_interceptor"];
 
 /// What a loop waits on.
 enum Wait {
@@ -117,8 +119,51 @@ enum Wait {
     Sleep(Pos),
 }
 
+/// A `sleep(d)` whose duration is a variable the loop assigns again (`d = (d * 2).min(max)`): a
+/// retry or a wait for a condition that backs off, not a job that runs every period.
+fn backoff_sleep(ctx: &Ctx, doc: usize, at: Pos, range: Range) -> bool {
+    let (Some(syn), Some(text)) = (&ctx.syntax[doc], ctx.text(doc)) else {
+        return false;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(arg) = syn
+        .calls
+        .iter()
+        .find(|c| c.at == at)
+        .and_then(|c| c.args.first())
+    else {
+        return false;
+    };
+    let Some(var) = lines
+        .get(arg.start.line as usize)
+        .filter(|_| arg.start.line == arg.end.line)
+        .and_then(|l| l.get(arg.start.col as usize..arg.end.col as usize))
+        .map(str::trim)
+        .filter(|v| {
+            v.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+                && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    else {
+        return false;
+    };
+    let body = lines
+        .get(
+            range.start.line as usize
+                ..=(range.end.line as usize).min(lines.len().saturating_sub(1)),
+        )
+        .unwrap_or_default();
+    body.iter().any(|l| {
+        let t = l.trim_start();
+        t.strip_prefix(var).is_some_and(|rest| {
+            let rest = rest.trim_start();
+            let op = rest.trim_start_matches(['+', '-', '*', '/']);
+            op.starts_with('=') && !op.starts_with("==")
+        })
+    })
+}
+
 /// The timer a loop waits on. A loop that also receives from a channel is driven by its messages
-/// (a debounce), not by the clock.
+/// (a debounce), not by the clock. A sleep that backs off (`backoff_sleep`) is not a timer.
 fn loop_wait(ctx: &Ctx, doc: usize, range: Range) -> Option<Wait> {
     let refs = &ctx.ix.documents[doc].refs;
     let from = refs.partition_point(|r| r.at < range.start);
@@ -141,6 +186,7 @@ fn loop_wait(ctx: &Ctx, doc: usize, range: Range) -> Option<Wait> {
             && ["time/", "thread/", "task/"]
                 .iter()
                 .any(|p| r.symbol.contains(p))
+            && !backoff_sleep(ctx, doc, r.at, range)
         {
             wait = Some(Wait::Sleep(r.at));
         }
@@ -391,6 +437,9 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     let mut rpc_calls: Vec<(usize, usize, Pos, String, String, String)> = Vec::new();
     // spawn calls: (doc, where the name is written, arguments)
     let mut spawns: Vec<(usize, Pos, Vec<Range>)> = Vec::new();
+    // generated servers and the type each is built over: (module, service) → types
+    // (`PointsServer::new(PointsTelemetryWrapper::new(s))` → PointsTelemetryWrapper)
+    let mut servers: HashMap<(String, String), HashSet<String>> = HashMap::new();
 
     // actix-web route attributes: handler → (verb, path, attribute position)
     let mut attr_routes: HashMap<usize, AttrRoutes> = HashMap::new();
@@ -650,8 +699,23 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 }
                 continue;
             }
-            if let Some(module) = tonic_module(&sym, "_client")
+            if let Some(module) = tonic_module(&sym, "_server")
                 && let Some((ty, _)) = sym.impl_of()
+                && let Some(service) = crate::symbol::short_type(ty).strip_suffix("Server")
+                && TONIC_SERVER_NEW.contains(&name)
+            {
+                if !in_tests && let Some(t) = &c.arg_type {
+                    servers
+                        .entry((module.to_string(), service.to_string()))
+                        .or_default()
+                        .insert(t.clone());
+                }
+                continue;
+            }
+            // the service methods are inherent methods of the generated client; `clone()` and
+            // other trait methods on it are not calls to the server
+            if let Some(module) = tonic_module(&sym, "_client")
+                && let Some((ty, None)) = sym.impl_of()
                 && let Some(service) = crate::symbol::short_type(ty).strip_suffix("Client")
                 && !TONIC_CLIENT_SETUP.contains(&name)
                 && let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i))
@@ -869,11 +933,12 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     // tonic: the methods of an impl of a generated server trait that take a tonic::Request
     // (module, service, method) → (label, handler)
     let mut rpcs: Vec<(String, String, String, String, usize)> = Vec::new();
+    // (module, service, method, label, handler, doc, where the method name is written)
+    let mut impls: Vec<(String, String, String, String, usize, usize, Pos)> = Vec::new();
     for doc in 0..docs {
         let Some(syn) = &ctx.syntax[doc] else {
             continue;
         };
-        let file = &ctx.ix.documents[doc].path;
         for ti in &syn.trait_impls {
             let Some(tr) = ctx.symbol_at(doc, ti.trait_at).and_then(Symbol::parse) else {
                 continue;
@@ -901,25 +966,55 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                     continue;
                 }
                 let label = format!("{service}.{}", camel(method));
-                f.commands.push(Command {
-                    id: format!("gRPC {label}"),
-                    group: "gRPC".into(),
-                    verb: "gRPC".into(),
-                    label: label.clone(),
-                    root: ctx.ids[i].clone(),
-                    desc: ctx.summary(i),
-                    reg: Some(format!("{file}:{}", at.line + 1)),
-                });
-                rpcs.push((
+                impls.push((
                     module.to_string(),
                     service.clone(),
                     method.clone(),
                     label,
                     i,
+                    doc,
+                    *at,
                 ));
-                f.report.rpcs += 1;
             }
         }
+    }
+    // A service with several impls (a wrapper that adds telemetry around the real one): the one
+    // the server is built over is what tonic calls. Without such a constructor, all are kept and
+    // the first one in file order wins as before
+    let self_type = |i: usize| ctx.display(i).rsplit_once("::").map(|(t, _)| t.to_string());
+    let over = |module: &str, service: &str| -> Option<&HashSet<String>> {
+        let types = servers.get(&(module.to_string(), service.to_string()))?;
+        impls
+            .iter()
+            .any(|(m, s, _, _, i, _, _)| {
+                m == module && s == service && self_type(*i).is_some_and(|t| types.contains(&t))
+            })
+            .then_some(types)
+    };
+    for (module, service, method, label, i, doc, at) in &impls {
+        if over(module, service)
+            .is_some_and(|types| !self_type(*i).is_some_and(|t| types.contains(&t)))
+        {
+            continue;
+        }
+        let file = &ctx.ix.documents[*doc].path;
+        f.commands.push(Command {
+            id: format!("gRPC {label}"),
+            group: "gRPC".into(),
+            verb: "gRPC".into(),
+            label: label.clone(),
+            root: ctx.ids[*i].clone(),
+            desc: ctx.summary(*i),
+            reg: Some(format!("{file}:{}", at.line + 1)),
+        });
+        rpcs.push((
+            module.clone(),
+            service.clone(),
+            method.clone(),
+            label.clone(),
+            *i,
+        ));
+        f.report.rpcs += 1;
     }
     for (doc, from, at, module, service, method) in rpc_calls {
         let hits: Vec<&(String, String, String, String, usize)> = rpcs

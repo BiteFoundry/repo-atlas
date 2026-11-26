@@ -62,7 +62,10 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 패턴 안의 경로를 바깥부터 모두 봄. `Commands::Pip(PipNamespace { command: PipCommand::Install(args) })`는 `uv pip install`. or 패턴(`A(x) | B(x)`)과 `v @ (…)`는 갈래마다 커맨드 하나. enum이 다른 패키지에 있으면(uv의 `uv-cli`) 패턴의 variant 자리 SCIP 심볼로 그 패키지의 enum을 찾음. `#[command(flatten)]` variant는 이름을 더하지 않음(그 enum의 variant는 위 단계의 서브커맨드)
   - 다른 서브커맨드의 앞부분인 서브커맨드(`uv pip`)는 커맨드가 아님. 그것만 고르는 분기(`Commands::Pip(PipNamespace { cert, .. }) => …`)는 옵션을 읽는 코드로 봄. 분기 안에서 바깥 분기가 고른 variant를 다시 나누는 `match`도 새 서브커맨드가 아님
   - 같은 서브커맨드를 고르는 분기가 여러 `match`에 있으면(옵션을 미리 읽는 `match`와 실행하는 `match`) 서브커맨드를 가장 많이 고르는 `match`의 분기를 씀
-  - 핸들러는 분기가 일을 맡기는 함수. 본문이 식 하나이거나 문장 하나인 블록이면 본문에서 처음 나오는 저장소 함수. 문장 여러 개인 블록이면 호출인 문장(`f(x)?;`, `Box::pin(g(y)).await`, 마지막 식) 중 저장소 함수를 부르는 마지막 문장의 첫 함수. `let` 문장은 인자를 준비하는 것이라 보지 않음
+  - 핸들러는 분기가 일을 맡기는 함수. 본문이 식 하나이거나 문장 하나인 블록이면 본문에서 처음 나오는 저장소 함수. 문장 여러 개인 블록이면 호출인 문장(`f(x)?;`, `Box::pin(g(y)).await`, 마지막 식) 중 저장소 함수를 부르는 마지막 문장의 첫 함수. `let` 문장은 인자를 준비하는 것이라 보지 않음. 대문자로 시작하는 경로를 부르는 식(`Ok(…)`, `Self::Query(…)`처럼 튜플 구조체나 variant를 만드는 것)은 인자 안에 호출이 있을 때만 호출인 문장(`Ok(run(x)?)`). qdrant의 `Ok(Self::Query(QueryRequest { .., ..QueryRequest::new(n) }))`는 값을 만드는 문장이라 핸들러가 아님
+  - tonic 서비스 trait의 impl이 여럿이면(실제 서비스와 그것을 감싸 텔레메트리를 더하는 래퍼) 생성된 서버를 만드는 `XServer::new(…)`나 `with_interceptor(…)`의 인자가 이름으로 적은 타입(`PointsServer::new(PointsTelemetryWrapper::new(s))`의 `PointsTelemetryWrapper`)의 impl을 핸들러로 씀. tonic이 처음 부르는 함수가 그것이고, 래퍼에서 안쪽 서비스로는 call이나 dyn 엣지로 이어짐. 인자가 변수뿐이라 타입을 모르면 전처럼 모든 impl이 후보이고 파일 순서로 처음 것. 클라이언트 호출의 net 엣지도 고른 impl로만 감
+  - 생성된 클라이언트의 서비스 메서드는 그 타입의 고유 메서드만. `self.inner.clone().list_files(…)`의 `clone` 같은 trait 메서드는 서버 호출이 아님
+  - 주기 작업에서 `sleep(d)`의 인자가 변수이고 그 루프 안에서 그 변수에 다시 값을 넣으면(`d = (d * 2).min(max)`) 기다리는 시간을 늘리며 조건이나 다시 시작을 기다리는 루프라 `TIMER`로 보지 않음
   - 시험 코드(`#[test]`, `#[cfg(test)]` 모듈, `tests/`)가 만든 라우터와 앱은 진입점으로 세지 않음. 거기서 부르는 핸들러는 그 시험의 진입 함수가 됨
   - 미들웨어는 `layer`, `wrap` 인자 안에 값으로 넘긴 함수(`from_fn(require_key)`, `with_extractor(extract_tokens)`)만. 인자 안에서 부르는 함수(`Extension(config.github_token())`, `Limiter::new(n)`)는 라우터를 만들 때 한 번 부르는 것이라 그 함수의 call 엣지로 둠
 - 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(저장소 함수를 부르는 호출 문장이 없는 블록. `if`의 갈래 안에서만 부르는 블록도 여기에 듦. 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 `동사 경로 파일:줄`이나 `커맨드 파일:줄`로 남김. 함수로 빼면 잡힘
@@ -110,6 +113,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 변경분의 `removed`(함수 id, 엣지 from과 to, 커맨드 id)는 정렬해서 씀. 그래서 변경분은 앞 스냅샷에 무엇이 있는지로만 정해지고 레코드 순서와는 상관없음
 - 함수 레코드는 통째로 비교함. 본문은 그대로이고 줄 번호만 바뀐 함수도 `modified`에 들어가고, 화면과 `diff`는 해시가 바뀐 것만 변경으로 셈
 - 커밋마다 색인하므로 시간은 커밋 수에 비례함. CI에서는 처음 한 번 `--commits`나 `--last`로 만들고, 그 뒤로는 `--append`로 새 커밋만 붙임
+- 히스토리 worktree를 만들고 지우는 git 명령은 대상 저장소의 git hook을 돌리지 않음(`core.hooksPath=/dev/null`). 대상의 빌드 스크립트가 hook을 깔 수 있음(qdrant의 dev-dependency rusty-hook은 `cargo check` 때 `post-checkout` hook을 깔고, 그 hook은 `cargo install rusty-hook`을 돌린 뒤 `PATH`에서 그 도구를 찾지 못하면 실패함. `git worktree add`는 post-checkout hook의 종료 코드를 돌려줌)
 - `repo-atlas build <폴더> --append atlas-data.json [--to <커밋>] [--out <파일>]`: 데이터의 마지막 커밋 뒤부터 `--to`(기본 HEAD)까지 first-parent 커밋만 색인해 커밋으로 더함. 앞 스냅샷은 데이터의 변경분을 다시 적용해 얻으므로 마지막 커밋을 다시 색인하지 않음. `--out`이 없으면 그 파일을 고쳐 씀(다 만든 뒤 한 번에 씀)
   - 결과는 같은 범위를 `--commits`로 한 번에 만든 것과 바이트 단위로 같음(`crates/atlas-cli/tests/cli.rs`의 `append_gives_the_same_bytes_as_one_full_build`)
   - 거부(종료 코드 2, 파일은 그대로): 데이터에 커밋 히스토리가 없음, 데이터 검사 오류, 마지막 커밋을 저장소에서 못 찾음, 마지막 커밋이 끝 커밋의 조상이 아님(rebase, force push, 다른 브랜치), 조상이지만 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). 검사 오류가 아니면 처음부터 `--commits`로 다시 만들면 됨
@@ -331,3 +335,29 @@ node scripts/watch.mjs --reuse --edge-sample  # 엣지 확인용 표본을 <out>
 - 맞추기: `id` 항목은 그 id의 커맨드가 있어야 하고 루트 함수가 `handler`와 같아야 함. `inline` 항목은 `inlineHandlers`에 그 줄이 있어야 함. 없으면 "놓침", 루트가 다르면 "핸들러 다름", 목록에 없는 커맨드와 인라인 줄은 "더 찾음"
 - 놓침이나 핸들러 다름이 하나라도 있으면 종료 1. 세 수는 기준 수치(`entrypoints.*`)에도 들어가 더 찾음이 늘어도 "바뀜"
 - 정답 목록은 대상의 고정 커밋에서 씀(`commit`). 커밋을 옮기면 목록도 다시 읽고 고칠 것. `--expected <폴더>`로 다른 목록을 줄 수 있음
+
+### 7.6 큰 저장소 측정
+
+주간 감시와 따로, 색인에 10분 안팎이 드는 큰 저장소에서 단계마다 시간과 최대 메모리를 잰다. 결과는 `docs/RESULT-rust-10.md`(10-3, uv)와 `docs/result-11/11-3.md`(qdrant).
+
+| 파일 | 내용 |
+|---|---|
+| `scripts/scale-real.mjs` | 대상을 `--work` 폴더에 받고 단계마다 벽시계 시간과 프로세스 트리의 최대 RSS를 잼. 결과는 `<work>/out/<대상>/scale-report.{json,md}` |
+| `watch/large/<대상>-expected.json` | 큰 저장소의 진입점 정답 목록. 형식과 맞추는 법은 7.5와 같음. `scale-real.mjs`가 build 단계의 데이터와 보고서로 맞춰 표 아래에 보임(목록의 `commit`이 대상과 같을 때만) |
+
+| 대상 | 저장소 | 커밋 | 보는 것 | 더 드는 것 |
+|---|---|---|---|---|
+| uv | astral-sh/uv | `cb44dfa` (2026-11-10) | clap derive CLI, 실행 파일 일곱 | |
+| qdrant | qdrant/qdrant | `09bb4ca` (2026-11-11) | actix-web 속성 라우트 99개, tonic 서비스 11개(rpc 101개, 텔레메트리 래퍼), clap 도구 둘, 실행 파일 열하나 | 빌드 스크립트의 prost-build가 `protoc`을 부름(`PROTOC`이나 `PATH`). 없으면 시작하지 않음 |
+
+```
+node scripts/scale-real.mjs --work ~/scale --target qdrant                         # 기본 단계 전부
+node scripts/scale-real.mjs --work ~/scale --target qdrant --steps jobs --jobs 2   # history와 같은 커밋을 --jobs 2로
+node scripts/scale-real.mjs --work ~/scale --target qdrant --steps index           # rust-analyzer 설정마다 색인
+```
+
+- 단계: clone, fetch, build, validate, pack, history(`--commits HEAD~3..HEAD~1`와 `--append`), jobs, index, tui, web, desktop. jobs와 index는 색인을 여러 번 더 하므로 `--steps`로 줄 때만 돎
+- jobs: history 단계와 같은 커밋을 `--jobs N`으로 만들어 `history-jN.json`에 쓰고, `--jobs 1`의 `history.json`과 바이트 단위로 같은지 적음. rust-analyzer가 N개 동시에 뜨므로 메모리도 N배 가까이 듦
+- index: `rust-analyzer scip`을 설정마다 돌려(`--index <a,b>`로 고름) SCIP을 만들고 `build --scip`으로 데이터를 만든 뒤, 기본 설정과 함수, 엣지, 커맨드, 테스트 수와 한쪽에만 있는 엣지 수를 견줌. 설정은 `--config-path`로 주는 LSP 설정 JSON(`default`, `no-test`, `no-build-scripts`, `no-test-no-build-scripts`)과 `--num-threads 8`(`threads-8`)
+- `--config-path`에서 rust-analyzer 1.99.1의 `scip`이 따르는 것과 따르지 않는 것: `cfg.setTest: false`는 따름. `cargo.buildScripts.enable: false`와 `procMacro.enable: false`는 따르지 않음(SCIP이 바이트 단위로 같음). 빌드 스크립트는 `cargo.buildScripts.overrideCommand: ["true"]`(아무것도 내지 않는 명령)로만 끌 수 있음
+- `repo-atlas build`는 이 설정을 쓰지 않음. qdrant에서 재 보니 데이터를 그대로 두고 빨라지는 설정이 없었음. `--num-threads`는 같은 시간, `setTest: false`는 21% 빠르지만 테스트가 모두 빠지고, 빌드 스크립트를 끄면 빌드된 target에서는 같은 시간이고 빈 target에서만 33% 빠르지만 proc-macro가 펼친 함수와 엣지가 빠짐. `scip` 시간의 90%는 rust-analyzer가 한 스레드로 SCIP을 쓰는 구간(`docs/result-11/11-3.md` 7장)

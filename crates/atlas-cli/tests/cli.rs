@@ -769,6 +769,15 @@ fn append_gives_the_same_bytes_as_one_full_build() {
     let [a, b, c, _d, s, _e] = &shas[..] else {
         panic!()
     };
+    // a failing hook in the repository (qdrant's build installs rusty-hook's) does not stop the
+    // history worktrees: `git worktree add` runs post-checkout and gives its exit code
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = dir.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let path = |n: &str| tmp(&format!("append-{n}.json"));
     let s_ = |p: &PathBuf| p.to_string_lossy().into_owned();
     let full = path("full");

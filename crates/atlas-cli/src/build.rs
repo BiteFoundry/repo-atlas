@@ -94,8 +94,13 @@ fn index_with_rust_analyzer(
     Ok(bytes)
 }
 
+/// Runs git in `dir` without the repository's hooks: a build script there may have installed some
+/// (qdrant's dev-dependency rusty-hook writes a `post-checkout` hook that runs `cargo install` and
+/// then fails when the installed tool is not on `PATH`, which fails `git worktree add`), and the
+/// history worktrees are not the user's checkouts.
 fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     let out = std::process::Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null"])
         .args(args)
         .current_dir(dir)
         .output()
@@ -199,16 +204,21 @@ impl<'a> Worktree<'a> {
         let tmp = std::env::temp_dir();
         let stable = tmp.join(format!("repo-atlas-wt-{:016x}-{job}", h.finish()));
         let mine = tmp.join(format!("repo-atlas-wt-{}-{job}", std::process::id()));
+        let mut last = None;
         for path in [stable, mine] {
             if path.exists() {
                 continue;
             }
             let p = path.to_string_lossy().into_owned();
-            if git(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]).is_ok() {
-                return Ok(Self { repo, path });
+            match git(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]) {
+                Ok(_) => return Ok(Self { repo, path }),
+                Err(e) => last = Some(e),
             }
         }
-        bail!("임시 worktree를 만들지 못함 ({})", tmp.display())
+        match last {
+            Some(e) => bail!("임시 worktree를 만들지 못함 ({}): {e}", tmp.display()),
+            None => bail!("임시 worktree를 만들지 못함 ({})", tmp.display()),
+        }
     }
 }
 

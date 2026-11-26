@@ -2,7 +2,9 @@
 // Large real repository run: clones a public Rust repository at a pinned commit outside this repo,
 // then times every step (dependency fetch, build, validate, pack, history and append, terminal app,
 // web page in headless Chromium, desktop app) with its peak memory, and prints one table.
-// Node built-ins only. Results: <work>/out/<name>/scale-report.{json,md}. See docs/RESULT-rust-10.md (10-3).
+// With watch/large/<name>-expected.json the entry points are matched against it as watch.mjs does.
+// Node built-ins only. Results: <work>/out/<name>/scale-report.{json,md}. See docs/RESULT-rust-10.md
+// (10-3) and docs/result-11/11-3.md.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,19 +23,42 @@ const TARGETS = {
     dir: '.',
     history: 3,
   },
+  // actix-web REST API, tonic gRPC (generated code is committed in lib/api/src/grpc/), clap tools.
+  // Build scripts run prost-build, which needs protoc (PROTOC or PATH); qdrant's CI uses 34.1
+  qdrant: {
+    url: 'https://github.com/qdrant/qdrant.git',
+    commit: '09bb4ca503634d37cd41551eca2e5b5cb44939f7',
+    date: '2026-11-11',
+    dir: '.',
+    history: 3,
+    needs: ['protoc'],
+  },
 };
-const STEPS = ['clone', 'fetch', 'build', 'validate', 'pack', 'history', 'tui', 'web', 'desktop'];
+const STEPS = ['clone', 'fetch', 'build', 'validate', 'pack', 'history', 'jobs', 'index', 'tui', 'web', 'desktop'];
+// rust-analyzer settings the index step tries (`rust-analyzer scip --config-path`). scip ignores
+// cargo.buildScripts.enable and procMacro.enable (the index comes out byte for byte the same), so
+// build scripts are turned off by a command that prints nothing: no OUT_DIR, no proc-macro dylibs.
+// --num-threads only sets the threads that fill the caches before the index is written
+const INDEX_CONFIGS = {
+  default: {},
+  'no-test': { config: { cfg: { setTest: false } } },
+  'no-build-scripts': { config: { cargo: { buildScripts: { overrideCommand: ['true'] } } } },
+  'no-test-no-build-scripts': { config: { cfg: { setTest: false }, cargo: { buildScripts: { overrideCommand: ['true'] } } } },
+  'threads-8': { args: ['--num-threads', '8'] },
+};
 
 const USAGE = `사용법: node scripts/scale-real.mjs --work <폴더> [옵션]
   --work <폴더>        저장소, 의존성, 결과를 둘 폴더 (이 저장소 밖. 기본 $XDG_CACHE_HOME/repo-atlas-scale)
   --target <이름>      대상 (기본 uv. 대상: ${Object.keys(TARGETS).join(', ')})
-  --steps <a,b>        이 단계만 (기본 전부: ${STEPS.join(',')}). 앞 단계의 결과 파일을 씀
+  --steps <a,b>        이 단계만 (기본 jobs와 index를 뺀 전부: ${STEPS.join(',')}). 앞 단계의 결과 파일을 씀
   --bin <파일>         repo-atlas 실행 파일 (기본 target/release/repo-atlas)
   --desktop <파일>     데스크톱 앱 (기본 desktop/target/release/repo-atlas-desktop, 없으면 건너뜀)
   --chrome <파일>      Chromium (기본 CHROME 환경 변수, 없으면 ~/.cache/ms-playwright의 headless shell)
   --cargo-home <폴더>  의존성을 받을 CARGO_HOME (기본 <work>/cargo-home, inherit이면 지금 설정)
   --toolchain <이름>   대상을 색인할 툴체인 (기본 rust-toolchain.toml의 channel)
-  --jobs <N>           history 단계의 build --jobs (기본 1)
+  --jobs <N>           history 단계의 build --jobs (기본 1). jobs 단계는 같은 커밋을 이 값으로 다시 만들고
+                       history 단계의 결과와 바이트 단위로 견줌
+  --index <a,b>        index 단계에서 돌릴 rust-analyzer 설정 (기본 전부: ${Object.keys(INDEX_CONFIGS).join(', ')})
   --runs <N>           웹 화면과 데스크톱을 잴 횟수 (기본 3)
 종료 코드: 0 모든 단계가 끝남, 1 실패한 단계 있음, 2 사용법이나 준비 문제`;
 
@@ -58,6 +83,7 @@ function parseArgs(argv) {
       case '--toolchain': o.toolchain = val(); break;
       case '--jobs': o.jobs = Number(val()); break;
       case '--runs': o.runs = Number(val()); break;
+      case '--index': o.index = val().split(',').filter(Boolean); break;
       case '-h': case '--help': console.log(USAGE); process.exit(0);
       default: fail('모르는 인자: ' + a + '\n' + USAGE);
     }
@@ -325,7 +351,8 @@ function dataNumbers(file) {
 
 const opt = parseArgs(process.argv.slice(2));
 const target = TARGETS[opt.target] ?? fail('모르는 대상: ' + opt.target);
-const steps = opt.steps ?? STEPS;
+// jobs and index index the target several more times: only when asked for
+const steps = opt.steps ?? STEPS.filter((s) => s !== 'jobs' && s !== 'index');
 for (const s of steps) if (!STEPS.includes(s)) fail('모르는 단계: ' + s);
 const cache = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache');
 const work = path.resolve(opt.work ?? path.join(cache, 'repo-atlas-scale'));
@@ -384,6 +411,12 @@ if (steps.includes('clone')) {
   if (head() !== target.commit) fail('저장소가 ' + target.commit + '에 있지 않음: ' + repo);
 }
 if (!fs.existsSync(wsDir)) fail('저장소가 없음: ' + wsDir + ' (clone 단계를 먼저)');
+// tools the target's build scripts run. Without them rust-analyzer still indexes, but the build
+// scripts fail and code they generate is missing
+for (const t of target.needs ?? []) {
+  const envName = t.toUpperCase();
+  if (env[envName] ? !fs.existsSync(env[envName]) : spawnSync('sh', ['-c', 'command -v ' + t]).status !== 0) fail(t + '가 없음: ' + envName + ' 환경 변수나 PATH로 줄 것 (대상의 빌드 스크립트가 씀)');
+}
 report.rust = countRust(repo);
 save();
 
@@ -423,6 +456,48 @@ if (steps.includes('history')) {
   const a = await measure(bin, ['build', wsDir, '--append', hist, '--out', histFull, '--name', opt.target, ...jobs], { cwd: out, env, log, timeoutMin: 120 });
   record('append', a, index(a.out));
   await validateAndPack(' (history)', histFull, histPage);
+}
+
+if (steps.includes('jobs')) {
+  // the same commits as the history step, with --jobs N: time, memory, and the same bytes
+  if (!fs.existsSync(hist)) fail('history 단계의 결과가 없음: ' + hist);
+  const h = target.history;
+  const out2 = path.join(out, 'history-j' + opt.jobs + '.json');
+  const r = await measure(bin, ['build', wsDir, '--commits', 'HEAD~' + h + '..HEAD~1', '--out', out2, '--name', opt.target, '--jobs', String(opt.jobs)], { cwd: out, env, log, timeoutMin: 240 });
+  const same = fs.existsSync(out2) && Buffer.compare(fs.readFileSync(out2), fs.readFileSync(hist)) === 0;
+  record('jobs ' + opt.jobs, r, { snapshots: h, jobs: opt.jobs, sameAsJobs1: same, ...index(r.out) });
+}
+
+if (steps.includes('index')) {
+  // rust-analyzer settings that may index faster, and what each does to the data
+  const names = opt.index ?? Object.keys(INDEX_CONFIGS);
+  const edgeSet = (file) => new Set(JSON.parse(fs.readFileSync(file, 'utf8')).base.edges.map((e) => e.from + ' ' + e.to + ' ' + (e.kind ?? 'call')));
+  let base = null;
+  for (const name of names) {
+    if (!(name in INDEX_CONFIGS)) fail('모르는 설정: ' + name);
+    const scip = path.join(out, 'index-' + name + '.scip');
+    const args = ['scip', '.', '--output', scip, ...(INDEX_CONFIGS[name].args ?? [])];
+    if (INDEX_CONFIGS[name].config) {
+      const cfg = path.join(out, 'index-' + name + '.json');
+      fs.writeFileSync(cfg, JSON.stringify(INDEX_CONFIGS[name].config) + '\n');
+      args.push('--config-path', cfg);
+    }
+    const r = await measure('rust-analyzer', args, { cwd: wsDir, env, log, timeoutMin: 120 });
+    const d = path.join(out, 'data-index-' + name + '.json');
+    const x = await measure(bin, ['build', wsDir, '--scip', scip, '--out', d, '--name', opt.target], { cwd: out, env, log });
+    const extra = { scipBytes: size(scip), extractSecs: +x.secs.toFixed(1) };
+    if (fs.existsSync(d)) {
+      extra.data = dataNumbers(d);
+      if (name === 'default') base = edgeSet(d);
+      else if (base) {
+        const e = edgeSet(d);
+        extra.edgesOnlyDefault = [...base].filter((k) => !e.has(k)).length;
+        extra.edgesOnlyThis = [...e].filter((k) => !base.has(k)).length;
+      }
+    }
+    record('index ' + name, r, extra);
+    fs.rmSync(scip, { force: true });
+  }
 }
 
 if (steps.includes('tui') && fs.existsSync(histFull)) {
@@ -482,6 +557,41 @@ if (steps.includes('desktop')) {
   }
 }
 
+// ---------- entry points ----------
+
+// the same matching as checkEntries in watch.mjs (docs/BUILD-GUIDE.md 7.5)
+function checkEntries(expected, d, rep) {
+  const cmds = new Map(d.base.commands.map((c) => [c.id, c]));
+  const inline = rep.adapters?.inlineHandlers ?? [];
+  const r = { expected: expected.entries.length, found: 0, missing: [], handler: [], extra: [], outOfScope: (expected.outOfScope ?? []).length };
+  const ids = new Set();
+  const lines = new Set();
+  for (const e of expected.entries) {
+    if (e.inline !== undefined) {
+      lines.add(e.inline);
+      if (inline.includes(e.inline)) r.found++;
+      else r.missing.push(e.inline + ' (인라인)');
+      continue;
+    }
+    ids.add(e.id);
+    const c = cmds.get(e.id);
+    if (!c) r.missing.push(e.id + (e.handler ? ' → ' + e.handler : ''));
+    else if (e.handler && c.root !== e.handler) r.handler.push(e.id + ': 정답 ' + e.handler + ', 지금 ' + c.root);
+    else r.found++;
+  }
+  for (const c of d.base.commands) if (!ids.has(c.id)) r.extra.push(c.id + ' → ' + c.root);
+  for (const l of inline) if (!lines.has(l)) r.extra.push(l + ' (인라인)');
+  return r;
+}
+// the hand-written list in watch/large, against the data and report of the build step
+const expectedFile = path.join(ROOT, 'watch/large', opt.target + '-expected.json');
+const reportJson = path.join(out, 'report.json');
+if (fs.existsSync(expectedFile) && fs.existsSync(data) && fs.existsSync(reportJson)) {
+  const expected = JSON.parse(fs.readFileSync(expectedFile, 'utf8'));
+  if (expected.commit !== target.commit) console.error('진입점: ' + expectedFile + '의 커밋이 대상과 달라 맞추지 않음');
+  else report.entries = checkEntries(expected, JSON.parse(fs.readFileSync(data, 'utf8')), JSON.parse(fs.readFileSync(reportJson, 'utf8')));
+}
+
 // ---------- table ----------
 
 if (fs.existsSync(data)) report.data = dataNumbers(data);
@@ -505,6 +615,13 @@ const rows = [
   row('build --append (커밋 1)', 'append', S.append?.index !== undefined ? '색인 ' + S.append.index + '초' : ''),
   row('validate (히스토리)', 'validate (history)'),
   row('pack (히스토리)', 'pack (history)', packNote(S['pack (history)'])),
+  ...Object.keys(S).filter((k) => k.startsWith('jobs ')).map((k) => row('build --commits --' + k + ' (스냅샷 ' + S[k].snapshots + ')', k, (S[k].index !== undefined ? '색인 합 ' + S[k].index + '초, ' : '') + (S[k].sameAsJobs1 ? '--jobs 1과 같은 바이트' : '--jobs 1과 다름'))),
+  ...Object.keys(S).filter((k) => k.startsWith('index ')).map((k) => {
+    const s = S[k];
+    const n = s.data ? '함수 ' + s.data.functions + ', 엣지 ' + s.data.edgesTotal + ', 커맨드 ' + s.data.commands + ', 테스트 ' + s.data.tests : '';
+    const diff = s.edgesOnlyDefault !== undefined ? ', 기본에만 있는 엣지 ' + s.edgesOnlyDefault + ', 이것에만 ' + s.edgesOnlyThis : '';
+    return row('rust-analyzer scip (' + k.slice(6) + ')', k, 'SCIP ' + mb(s.scipBytes ?? 0) + ', ' + n + diff);
+  }),
   row('터미널 timing example', 'tui', S.tui ? '열기 ' + S.tui.open + 'ms, 키 가운데 ' + S.tui.keyMedian + 'ms, [ 가운데 ' + S.tui.bracketMedian + 'ms' : ''),
 ].filter(Boolean);
 const head = ['단계', '시간', '최대 메모리', '가장 큰 프로세스', '부하', '비고'];
@@ -525,9 +642,14 @@ const d = report.data ?? {};
 md.unshift(
   '== ' + opt.target + ' ' + target.commit.slice(0, 12) + ' (' + target.date + '), Rust 파일 ' + rs.files + ', ' + rs.lines + '줄 (가장 긴 파일 ' + rs.longest + '줄)',
   '함수 ' + d.functions + ', 엣지 ' + d.edgesTotal + ' (' + Object.entries(d.edges ?? {}).map(([k, n]) => k + ' ' + n).join(', ') + '), 커맨드 ' + d.commands + ', 테스트 ' + d.tests + ', crate ' + d.crates + ', 함수가 있는 파일 ' + d.files + ', 코드 ' + d.codeMB + 'MB, 가장 긴 함수 ' + d.longestFunctionLines + '줄, 한 함수의 가장 많은 엣지 ' + d.maxOutEdges,
-  ...(report.history ? ['히스토리 데이터: 커밋 ' + report.history.commits + ', 마지막 스냅샷의 함수 ' + report.history.functions + ', 엣지 ' + report.history.edgesTotal] : []),
+  ...(report.history ? ['히스토리 데이터: 커밋 ' + report.history.commits + ', 기준 스냅샷(가장 오래된 커밋)의 함수 ' + report.history.functions + ', 엣지 ' + report.history.edgesTotal] : []),
   '',
 );
+const en = report.entries;
+if (en) {
+  md.push('', '진입점 (watch/large/' + opt.target + '-expected.json): 정답 ' + en.expected + ' 중 찾음 ' + en.found + ', 놓침 ' + en.missing.length + ', 핸들러 다름 ' + en.handler.length + ', 더 찾음 ' + en.extra.length + ', 범위 밖 ' + en.outOfScope);
+  for (const [k, list] of [['놓침', en.missing], ['핸들러 다름', en.handler], ['더 찾음', en.extra]]) for (const x of list) md.push('- ' + k + ': ' + x);
+}
 const text = md.join('\n') + '\n';
 fs.writeFileSync(path.join(out, 'scale-report.md'), text);
 console.log(text);

@@ -102,9 +102,10 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   # 검사만(파싱 뺀 것)의 시간
 /usr/bin/time -v ./target/release/repo-atlas diff /tmp/synth.json --format json > /dev/null
 node scripts/scale-real.mjs --work ~/scale   # 큰 실제 저장소(uv, Rust 59만 줄)를 받아 단계마다 시간과 최대 메모리를 잼
+node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상(qdrant, actix-web와 tonic, Rust 59만 줄). protoc이 있어야 함
 ```
 
-`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3
+`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3(uv)과 `docs/result-11/11-3.md`(qdrant)
 
 ## 폴더
 

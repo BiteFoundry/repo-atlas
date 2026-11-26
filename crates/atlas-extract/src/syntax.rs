@@ -407,9 +407,12 @@ fn use_names(t: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec<(String, 
     }
 }
 
-/// A statement or arm body that is a call, under `?`, `.await`, `return` and parentheses.
+/// A statement or arm body that is a call, under `?`, `.await`, `return` and parentheses. A
+/// constructor (`Ok(…)`, `Self::Query(…)`) builds a value around its arguments: it is a call only
+/// when one of them is (`Ok(run(x)?)`).
 fn is_call(e: &syn::Expr) -> bool {
     match e {
+        syn::Expr::Call(c) if is_constructor(&c.func) => c.args.iter().any(is_call),
         syn::Expr::Call(_) | syn::Expr::MethodCall(_) => true,
         syn::Expr::Try(t) => is_call(&t.expr),
         syn::Expr::Await(a) => is_call(&a.base),
@@ -417,6 +420,13 @@ fn is_call(e: &syn::Expr) -> bool {
         syn::Expr::Return(r) => r.expr.as_deref().is_some_and(is_call),
         _ => false,
     }
+}
+
+/// A path whose last segment is capitalized: a tuple struct or an enum variant.
+fn is_constructor(f: &syn::Expr) -> bool {
+    matches!(f, syn::Expr::Path(p) if p.path.segments.last().is_some_and(|s| {
+        s.ident.to_string().starts_with(|c: char| c.is_ascii_uppercase())
+    }))
 }
 
 /// Most alternatives kept for one pattern.
@@ -1465,6 +1475,14 @@ fn f() {
             Box::pin(k(y)).await
         }
         A::F(z) if z => {}
+        A::G(w) => {
+            let q = w.r()?;
+            Ok(Self::Q(R { a: q, ..R::new(1) }))
+        }
+        A::H(w) => {
+            log(w);
+            Ok(run(w)?)
+        }
     }
 }
 ";
@@ -1485,6 +1503,10 @@ fn f() {
         let starts: Vec<u32> = s.arms[0].call_stmts.iter().map(|r| r.start.line).collect();
         assert_eq!(starts, [5, 6]);
         assert!(s.arms[1].call_stmts.is_empty());
+        // a value built with constructors is not a call; one around a call is
+        assert!(s.arms[2].call_stmts.is_empty());
+        let starts: Vec<u32> = s.arms[3].call_stmts.iter().map(|r| r.start.line).collect();
+        assert_eq!(starts, [14, 15]);
         assert_eq!(
             s.uses,
             [

@@ -1026,6 +1026,11 @@ impl<'a> Ctx<'a> {
         &self.defs[i].item.code
     }
 
+    /// A document's source text (`None` for files outside the workspace).
+    pub fn text(&self, doc: usize) -> Option<&'a str> {
+        self.texts[doc].as_deref()
+    }
+
     pub fn range(&self, i: usize) -> Range {
         self.defs[i].range
     }
