@@ -80,7 +80,7 @@ pub struct Request<'a> {
 }
 
 /// What showing a comparison needs that takes long on a large atlas: the merged snapshot and the
-/// diff, the command list's numbers, the search index and the crate numbers. Made by [`compute`],
+/// diff, the command list's numbers and the crate numbers. Made by [`compute`],
 /// on any thread, and put on screen by [`App::apply`].
 pub struct Ready<'a> {
     pub req: Request<'a>,
@@ -131,10 +131,8 @@ pub fn compute_until<'a>(
     if stop() {
         return None;
     }
-    view.search(""); // builds the search index here rather than on the first query
-    if stop() {
-        return None;
-    }
+    // the search index is not built here: with BM25 (11-4) it took 200-300 ms of every change on
+    // 56k functions. The first search after a change builds it instead
     let (node_crate, crate_count) = node_crates(view);
     if let Some(c) = req.command {
         if stop() {

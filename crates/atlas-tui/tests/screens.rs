@@ -382,7 +382,7 @@ fn newer_request_stops_older() {
     };
     assert!(stop_at(usize::MAX));
     let steps = asked.get();
-    assert_eq!(steps, 5);
+    assert_eq!(steps, 4);
     for n in 0..steps {
         assert!(!stop_at(n), "stopped after step {n}");
         assert_eq!(asked.get(), n + 1);

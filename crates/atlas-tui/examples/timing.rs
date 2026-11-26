@@ -323,9 +323,9 @@ fn measure<'a>(
         _ => (true, h0 - 2, h0 - 1),
     };
     let names: &[&str] = if on {
-        &["merged", "diff", "stats", "search index", "crates"]
+        &["merged", "diff", "stats", "crates"]
     } else {
-        &["view", "stats", "search index", "crates"]
+        &["view", "stats", "crates"]
     };
     for _ in 0..3 {
         let req = Request {
