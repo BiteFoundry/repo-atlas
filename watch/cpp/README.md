@@ -190,3 +190,20 @@ ln -s mbox <build>/mhello; <build>/mhello
 
 C1 함수와 직접 호출은 손으로 쓴 뒤 `cxxscan`(번역 단위마다 따로 돌려 합침) 출력과 견줘 함수 49개와 부르는 곳 78개(쌍 65)가 모두 같음을 봄. 한꺼번에 돌리면 `cxxscan`이 USR로 합쳐 함수가 45개가 됨. C 실행 파일 둘의 `main`은 USR `c:@F@main`, C++ 실행 파일 셋의 `main`은 `c:@F@main#I#**C#`로 같고, `src/optc/main.c`와 `src/mbox/main.c`의 static `usage`는 파일 이름이 같아 USR `c:main.c@F@usage`가 같기 때문. 추출기는 이것들을 하나로 합치면 안 됨.
 
+
+## 8. 큰 저장소 둘 (C3-3)
+
+C3-3이 속도와 메모리를 재려고 고른 큰 공개 저장소 둘의 정답이다. 감시(`docs/BUILD-GUIDE.md` 7.7)의 대상이기도 하다. 형식은 1장과 같고 표본 뽑기는 4.2장과 같다.
+
+| 이름 | 저장소 | 커밋 | 언어, 빌드 | 컴파일 명령 | 진입점 C1 | C2 |
+|---|---|---|---|---|---|---|
+| curl | curl/curl (master) | `f16e78e` (2026-11-11) | C, CMake | configure만, 항목 250(파일 234) | `curl`, `curlinfo`의 main | 공개 C API 100(`include/curl/*.h`의 `CURL_EXTERN`) |
+| rocksdb | facebook/rocksdb (main) | `46d8a26` (2026-11-11) | C++20, CMake | configure만, 항목 777(파일 402) | 도구 실행 파일 11개의 main | 공개 C API 1,793(`include/rocksdb/c.h`), visibility 속성이 붙은 C++ 함수 6 |
+
+- 라이선스: curl은 curl 라이선스(MIT 계열), rocksdb는 Apache-2.0과 GPL-2.0 중 고름(`LICENSE.Apache`, `COPYING`). 읽기만 하고 코드는 커밋하지 않음
+- 빌드 준비: configure 앞에 File API 쿼리(`build/.cmake/api/v1/query/codemodel-v2`)를 두어 데이터의 타깃이 CMake 타깃 이름이 됨. 둘 다 빌드하지 않아도 libclang이 모든 번역 단위를 오류 없이 읽음(configure가 만드는 `curl_config.h`, `build_version.cc`만 씀)
+- curl은 시험과 `docs/examples`(실행 파일 131개)를 끔. rocksdb는 gflags가 없어 `-DWITH_GFLAGS=OFF`, 시험과 벤치마크(`WITH_TESTS`, `WITH_BENCHMARK_TOOLS`)를 끔. gflags가 없는 빌드의 도구 main 일곱은 설치 안내만 찍는 `int main()`(gflags가 있을 때의 `main(int, char **)`는 `#else` 쪽)
+- 스캔: `cxxscan`을 번역 단위의 네 토막(파일마다 처음 항목, 차례 그대로)에 함께 돌리고 토막 차례로 합침(정의와 호출은 처음 것). 한 번에 돌린 것과 같은 결과임을 ninja와 leveldb에서 `sample.mjs --check`로 봄(30곳 같음)
+- 공개 API는 헤더 글을 읽어 모음: curl은 `CURL_EXTERN`, rocksdb는 `extern ROCKSDB_LIBRARY_API`로 시작하는 선언의 함수 이름과 그 줄, rocksdb C++ 6개는 `__attribute__((__visibility__("default")))`가 붙은 선언. 정의는 cxxscan의 정의와 이름으로 이음. 정답 파일의 `apiFound`에 적음
+- 가상 호출의 표본은 불린 메서드에 정의가 있으면 그것을 `call`, 재정의를 `dyn`으로 적음(BUILD-GUIDE 2.8). 불린 메서드가 순수 가상이면 모두 `dyn`이고 엣지의 `note`에 그 선언 줄을 적음
+- rocksdb의 `sample.mjs --check`는 "다름 3"을 냄. #16과 #27은 래퍼가 `target_->`로 같은 메서드를 불러 재정의 목록에 부르는 함수 자신이 있는 곳이고, 자기 자신을 부르는 것은 엣지가 아니므로 정답에서 뺌. #23은 지역 구조체의 메서드 안에서 부르는 곳이라 정답의 `from`이 감싼 함수(`GetEntityFromBatch`)임. cxxscan은 둘 다 그대로 보므로 다르다고 함

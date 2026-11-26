@@ -21,10 +21,13 @@ concurrency:
 jobs:
   watch:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # Rust 넷과 C/C++ 다섯(rocksdb는 한도 60분)
+    timeout-minutes: 240
     env:
       CARGO_HTTP_USER_AGENT: "repo-atlas-build (generic client)"
       CARGO_TERM_COLOR: never
+      # C/C++ 대상(BUILD-GUIDE 7.7)의 libclang. ubuntu-24.04 러너에 LLVM 18이 있음
+      LIBCLANG_PATH: /usr/lib/llvm-18/lib
     steps:
       - uses: actions/checkout@v4
 
@@ -35,6 +38,14 @@ jobs:
           rustup show active-toolchain
           rust-analyzer --version
           node --version
+
+      # C/C++ 대상의 빌드 준비: lz4는 bear, curl의 configure는 개발 헤더를 찾음. cmake, ninja는 러너에 있음
+      - name: C/C++ 준비
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bear libclang-18-dev libssl-dev zlib1g-dev libzstd-dev libpsl-dev libnghttp2-dev
+          cmake --version | head -1
+          ninja --version
 
       - uses: actions/cache@v4
         with:

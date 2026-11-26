@@ -268,6 +268,7 @@ impl Parser {
     }
 
     pub fn parse(&self, unit: &Unit, scope: &Scope) -> Tu {
+        let mut prof = Profile::start(unit);
         let index = Index::new(&self.clang, false, false);
         let shown = scope
             .relative(&canonical(&unit.file))
@@ -294,6 +295,7 @@ impl Parser {
             .arguments(&args)
             .keep_going(true)
             .parse();
+        prof.lap("libclang");
         let parsed = match parsed {
             Ok(p) => p,
             Err(e) => {
@@ -321,6 +323,7 @@ impl Parser {
                 }
             }
         }
+        prof.lap("diagnostics");
         let root = parsed.get_entity();
         let mut w = Walker {
             scope,
@@ -328,11 +331,60 @@ impl Parser {
             tu: &mut tu,
         };
         w.walk_decls(root);
+        prof.lap("walk");
         tu.http = crate::http::collect(root, scope);
+        prof.lap("http");
         tu.indirect = crate::indirect::collect(root, scope, &mut tu.defs);
+        prof.lap("indirect");
         tu.c = is_c(&unit.file, &args);
         tu.tests_api = crate::tests_api::scan(root, scope, tu.c);
+        prof.lap("tests_api");
+        drop(parsed);
+        prof.lap("dispose");
+        prof.finish(&tu);
         tu
+    }
+}
+
+/// Per-unit phase times on stderr when `ATLAS_CPP_PROFILE` is set (C3-3): one line per unit,
+/// `profile <file> <phase>=<seconds> … defs=<n> calls=<n>`. For finding where a large repository's
+/// time goes; the data does not change.
+struct Profile {
+    on: Option<Laps>,
+}
+
+/// The time of the phase now running, the unit's file and the phases done.
+type Laps = (std::time::Instant, String, Vec<(&'static str, f64)>);
+
+impl Profile {
+    fn start(unit: &Unit) -> Self {
+        let on = std::env::var_os("ATLAS_CPP_PROFILE").map(|_| {
+            (
+                std::time::Instant::now(),
+                unit.file.to_string_lossy().into_owned(),
+                Vec::new(),
+            )
+        });
+        Self { on }
+    }
+
+    fn lap(&mut self, phase: &'static str) {
+        if let Some((t, _, laps)) = &mut self.on {
+            laps.push((phase, t.elapsed().as_secs_f64()));
+            *t = std::time::Instant::now();
+        }
+    }
+
+    fn finish(&self, tu: &Tu) {
+        if let Some((_, file, laps)) = &self.on {
+            let mut line = format!("profile {file}");
+            for (p, s) in laps {
+                line.push_str(&format!(" {p}={s:.4}"));
+            }
+            let calls: usize = tu.defs.iter().map(|d| d.calls.len()).sum();
+            line.push_str(&format!(" defs={} calls={calls}", tu.defs.len()));
+            eprintln!("{line}");
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 {
-  "about": "repo-atlas 실제 저장소 감시 대상. 규칙과 쓰는 법은 docs/BUILD-GUIDE.md 7장. 커밋은 2026-11-11 이전 것으로 고정한다",
+  "about": "repo-atlas 실제 저장소 감시 대상. 규칙과 쓰는 법은 docs/BUILD-GUIDE.md 7장. 커밋은 2026-11-11 이전 것으로 고정한다. lang이 cpp인 대상(C3-3)은 커밋, 주소, 빌드 단계를 정답 파일(answer, 기본 watch/cpp/<이름>.json)에서 읽는다",
   "thresholds": {
     "*": {
       "abs": 2,
@@ -52,6 +52,22 @@
     "unresolvedCallPct": {
       "abs": 0.1,
       "rel": 0
+    },
+    "answer.*": {
+      "abs": 0,
+      "rel": 0
+    },
+    "translationUnits": {
+      "abs": 0,
+      "rel": 0
+    },
+    "failedUnits": {
+      "abs": 0,
+      "rel": 0
+    },
+    "unitsWithErrors": {
+      "abs": 0,
+      "rel": 0
     }
   },
   "targets": [
@@ -99,6 +115,66 @@
         "미들웨어(mw)",
         "spawn"
       ]
+    },
+    {
+      "name": "lz4",
+      "lang": "cpp",
+      "adapters": [
+        "C, Makefile(bear)",
+        "main",
+        "신호 처리기",
+        "공개 C API(FFI)"
+      ]
+    },
+    {
+      "name": "leveldb",
+      "lang": "cpp",
+      "adapters": [
+        "C++, CMake",
+        "가상 호출(dyn)",
+        "argv 비교 CLI",
+        "공개 C API와 내보낸 클래스(FFI)"
+      ]
+    },
+    {
+      "name": "ninja",
+      "lang": "cpp",
+      "adapters": [
+        "C++, CMake",
+        "{\"이름\", 함수} 표의 CLI 도구",
+        "인라인 핸들러",
+        "신호 처리기"
+      ]
+    },
+    {
+      "name": "curl",
+      "lang": "cpp",
+      "adapters": [
+        "C, CMake, 큰 저장소",
+        "공개 C API(FFI)",
+        "함수 포인터 표(dyn)"
+      ]
+    },
+    {
+      "name": "rocksdb",
+      "lang": "cpp",
+      "timeoutMinutes": 60,
+      "memoryLimitMB": 8192,
+      "adapters": [
+        "C++, CMake, 큰 저장소",
+        "가상 호출(dyn)",
+        "spawn, chan",
+        "공개 C API(FFI)"
+      ]
     }
-  ]
+  ],
+  "limits": {
+    "rust": {
+      "minutes": 40
+    },
+    "cpp": {
+      "minutes": 20,
+      "memoryMB": 3072
+    }
+  }
 }

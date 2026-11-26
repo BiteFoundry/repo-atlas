@@ -456,11 +456,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
     let mut stdout = std::io::stdout().lock();
     match cli.command {
         Command::CppWorker => {
-            let mut input = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)
-                .context("작업 읽기")?;
-            let out = atlas_cpp::worker(&input)?;
-            stdout.write_all(out.as_bytes()).context("출력 실패")?;
+            atlas_cpp::worker_lines(std::io::stdin().lock(), &mut stdout)?;
             Ok(())
         }
         Command::Build {

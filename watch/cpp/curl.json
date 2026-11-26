@@ -1,0 +1,1854 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "curl(C, CMake)의 진입점과 호출 표본 정답(C3-3, 큰 저장소 감시 대상). 형식과 만드는 법은 watch/cpp/README.md. 함수는 key와 정의 위치 file:line으로 적고, 대조는 scripts/cpp-compare.mjs",
+  "target": "curl",
+  "url": "https://github.com/curl/curl",
+  "branch": "master",
+  "commit": "f16e78e6f3f75125744caec465c0a19a9944c822",
+  "commitDate": "2026-11-11T23:16:19+01:00",
+  "lang": "c",
+  "license": "curl 라이선스(MIT 계열, COPYING). 읽기만 하고 커밋하지 않음",
+  "pinned": "기본 가지에서 커미터 날짜가 2026-11-11 이전인 마지막 커밋(git log -1 --before=2026-11-11T23:59:59Z)",
+  "build": {
+    "tool": "CMake",
+    "steps": [
+      "git -c http.userAgent=\"repo-atlas-build (generic client)\" clone https://github.com/curl/curl && git checkout f16e78e6f3f75125744caec465c0a19a9944c822",
+      "cmake -E make_directory build/.cmake/api/v1/query && cmake -E touch build/.cmake/api/v1/query/codemodel-v2",
+      "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF -DENABLE_CURL_MANUAL=OFF -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DCURL_USE_LIBSSH2=OFF -DUSE_LIBIDN2=OFF -DCURL_BROTLI=OFF"
+    ],
+    "compileCommands": "build/compile_commands.json",
+    "entries": 250,
+    "files": 234,
+    "outputs": [],
+    "seconds": {
+      "configure": 33.5,
+      "loadAverage1m": 15.8
+    },
+    "note": "configure만 함(빌드하지 않음). configure가 만드는 build/lib/curl_config.h 말고는 생성 헤더가 없어 libclang이 234개 번역 단위를 오류 없이 읽음. File API 쿼리를 configure 앞에 두어 데이터의 타깃이 CMake 타깃 이름(curl, curlinfo, curltool, libcurl_shared). 받는 의존성은 배포판 패키지의 OpenSSL, zlib, zstd, libpsl, nghttp2 헤더. lib/curlx의 16개 파일은 libcurl과 curl 도구에 두 번 들어 있음(250항목에 파일 234). 시험(BUILD_TESTING)과 docs/examples(BUILD_EXAMPLES, 실행 파일 131개)는 끔"
+  },
+  "complete": false,
+  "functions": [
+    {
+      "key": "Curl_eapi_leave(struct Curl_eapi_guard *)",
+      "file": "lib/api.c",
+      "line": 296
+    },
+    {
+      "key": "Curl_bufq_init2(struct bufq *, size_t, size_t, int)",
+      "file": "lib/bufq.c",
+      "line": 218
+    },
+    {
+      "key": "h2_tunnel_go_state(struct Curl_cfilter *, struct tunnel_stream *, h2_tunnel_state, struct Curl_easy *, bool) @lib/cf-h2-proxy.c",
+      "file": "lib/cf-h2-proxy.c",
+      "line": 124,
+      "internal": true
+    },
+    {
+      "key": "inspect_response(struct Curl_cfilter *, struct Curl_easy *, struct tunnel_stream *) @lib/cf-h2-proxy.c",
+      "file": "lib/cf-h2-proxy.c",
+      "line": 799,
+      "internal": true
+    },
+    {
+      "key": "cf_hc_baller_needs_flush(struct cf_hc_baller *, struct Curl_easy *) @lib/cf-https-connect.c",
+      "file": "lib/cf-https-connect.c",
+      "line": 95,
+      "internal": true
+    },
+    {
+      "key": "Curl_conn_is_ssl(struct connectdata *, int8_t)",
+      "file": "lib/cfilters.c",
+      "line": 529
+    },
+    {
+      "key": "Curl_conn_cf_needs_flush(struct Curl_cfilter *, struct Curl_easy *)",
+      "file": "lib/cfilters.c",
+      "line": 671
+    },
+    {
+      "key": "Curl_conn_recv(struct Curl_easy *, int8_t, char *, size_t, size_t *)",
+      "file": "lib/cfilters.c",
+      "line": 1025
+    },
+    {
+      "key": "cpool_bundle_get_oldest_idle(struct cpool *, struct cpool_bundle *, const struct curltime *) @lib/conncache.c",
+      "file": "lib/conncache.c",
+      "line": 333,
+      "internal": true
+    },
+    {
+      "key": "strstore(struct Curl_str *, const char *, size_t) @lib/cookie.c",
+      "file": "lib/cookie.c",
+      "line": 261,
+      "internal": true
+    },
+    {
+      "key": "storecookie(struct tempcookie *, const struct Curl_str *, const char *, const char *) @lib/cookie.c",
+      "file": "lib/cookie.c",
+      "line": 376,
+      "internal": true
+    },
+    {
+      "key": "curl_share_init()",
+      "file": "lib/curl_share.c",
+      "line": 71
+    },
+    {
+      "key": "curl_share_setopt(CURLSH *, CURLSHoption, ...)",
+      "file": "lib/curl_share.c",
+      "line": 194
+    },
+    {
+      "key": "curl_share_cleanup(CURLSH *)",
+      "file": "lib/curl_share.c",
+      "line": 359
+    },
+    {
+      "key": "Curl_failf(struct Curl_easy *, const char *, ...)",
+      "file": "lib/curl_trc.c",
+      "line": 176
+    },
+    {
+      "key": "Curl_trc_multi(struct Curl_easy *, const char *, ...)",
+      "file": "lib/curl_trc.c",
+      "line": 383
+    },
+    {
+      "key": "Curl_trc_dns(struct Curl_easy *, const char *, ...)",
+      "file": "lib/curl_trc.c",
+      "line": 418
+    },
+    {
+      "key": "curlx_dyn_init(struct dynbuf *, size_t)",
+      "file": "lib/curlx/dynbuf.c",
+      "line": 38
+    },
+    {
+      "key": "curlx_str_number(const char **, curl_off_t *, curl_off_t)",
+      "file": "lib/curlx/strparse.c",
+      "line": 213
+    },
+    {
+      "key": "unescape_word(const char *) @lib/dict.c",
+      "file": "lib/dict.c",
+      "line": 70,
+      "internal": true
+    },
+    {
+      "key": "curl_global_init(long)",
+      "file": "lib/easy.c",
+      "line": 233
+    },
+    {
+      "key": "curl_global_init_mem(long, curl_malloc_callback, curl_free_callback, curl_realloc_callback, curl_strdup_callback, curl_calloc_callback)",
+      "file": "lib/easy.c",
+      "line": 249
+    },
+    {
+      "key": "curl_global_cleanup()",
+      "file": "lib/easy.c",
+      "line": 289
+    },
+    {
+      "key": "curl_global_trace(const char *)",
+      "file": "lib/easy.c",
+      "line": 330
+    },
+    {
+      "key": "curl_global_sslset(curl_sslbackend, const char *, const curl_ssl_backend ***)",
+      "file": "lib/easy.c",
+      "line": 350
+    },
+    {
+      "key": "curl_easy_init()",
+      "file": "lib/easy.c",
+      "line": 368
+    },
+    {
+      "key": "curl_easy_perform(CURL *)",
+      "file": "lib/easy.c",
+      "line": 849
+    },
+    {
+      "key": "curl_easy_cleanup(CURL *)",
+      "file": "lib/easy.c",
+      "line": 883
+    },
+    {
+      "key": "curl_easy_getinfo(CURL *, CURLINFO, ...)",
+      "file": "lib/easy.c",
+      "line": 902
+    },
+    {
+      "key": "curl_easy_duphandle(CURL *)",
+      "file": "lib/easy.c",
+      "line": 1002
+    },
+    {
+      "key": "curl_easy_reset(CURL *)",
+      "file": "lib/easy.c",
+      "line": 1135
+    },
+    {
+      "key": "curl_easy_pause(CURL *, int)",
+      "file": "lib/easy.c",
+      "line": 1188
+    },
+    {
+      "key": "curl_easy_recv(CURL *, void *, size_t, size_t *)",
+      "file": "lib/easy.c",
+      "line": 1294
+    },
+    {
+      "key": "curl_easy_send(CURL *, const void *, size_t, size_t *)",
+      "file": "lib/easy.c",
+      "line": 1365
+    },
+    {
+      "key": "curl_easy_upkeep(CURL *)",
+      "file": "lib/easy.c",
+      "line": 1390
+    },
+    {
+      "key": "curl_easy_ssls_import(CURL *, const char *, const unsigned char *, size_t, const unsigned char *, size_t)",
+      "file": "lib/easy.c",
+      "line": 1403
+    },
+    {
+      "key": "curl_easy_ssls_export(CURL *, curl_ssls_export_cb *, void *)",
+      "file": "lib/easy.c",
+      "line": 1431
+    },
+    {
+      "key": "curl_easy_option_by_name(const char *)",
+      "file": "lib/easygetopt.c",
+      "line": 53
+    },
+    {
+      "key": "curl_easy_option_by_id(CURLoption)",
+      "file": "lib/easygetopt.c",
+      "line": 59
+    },
+    {
+      "key": "curl_easy_option_next(const struct curl_easyoption *)",
+      "file": "lib/easygetopt.c",
+      "line": 65
+    },
+    {
+      "key": "curl_escape(const char *, int)",
+      "file": "lib/escape.c",
+      "line": 36
+    },
+    {
+      "key": "curl_unescape(const char *, int)",
+      "file": "lib/escape.c",
+      "line": 42
+    },
+    {
+      "key": "curl_easy_escape(CURL *, const char *, int)",
+      "file": "lib/escape.c",
+      "line": 156
+    },
+    {
+      "key": "curl_easy_unescape(CURL *, const char *, int, int *)",
+      "file": "lib/escape.c",
+      "line": 312
+    },
+    {
+      "key": "curl_free(void *)",
+      "file": "lib/escape.c",
+      "line": 339
+    },
+    {
+      "key": "curl_formadd(struct curl_httppost **, struct curl_httppost **, ...)",
+      "file": "lib/formdata.c",
+      "line": 617
+    },
+    {
+      "key": "curl_formget(struct curl_httppost *, void *, curl_formget_callback)",
+      "file": "lib/formdata.c",
+      "line": 635
+    },
+    {
+      "key": "curl_formfree(struct curl_httppost *)",
+      "file": "lib/formdata.c",
+      "line": 673
+    },
+    {
+      "key": "ftp_statemach(struct Curl_easy *, struct ftp_conn *, bool *) @lib/ftp.c",
+      "file": "lib/ftp.c",
+      "line": 2201,
+      "internal": true
+    },
+    {
+      "key": "curl_getenv(const char *)",
+      "file": "lib/getenv.c",
+      "line": 26
+    },
+    {
+      "key": "curl_easy_header(CURL *, const char *, size_t, unsigned int, int, struct curl_header **)",
+      "file": "lib/headers.c",
+      "line": 56
+    },
+    {
+      "key": "curl_easy_nextheader(CURL *, unsigned int, int, struct curl_header *)",
+      "file": "lib/headers.c",
+      "line": 218
+    },
+    {
+      "key": "Curl_http_follow(struct Curl_easy *, const char *, followtype)",
+      "file": "lib/http.c",
+      "line": 1301
+    },
+    {
+      "key": "curl_pushheader_bynum(struct curl_pushheaders *, size_t)",
+      "file": "lib/http2.c",
+      "line": 680
+    },
+    {
+      "key": "curl_pushheader_byname(struct curl_pushheaders *, const char *)",
+      "file": "lib/http2.c",
+      "line": 696
+    },
+    {
+      "key": "cf_h2_adjust_pollset(struct Curl_cfilter *, struct Curl_easy *, struct easy_pollset *) @lib/http2.c",
+      "file": "lib/http2.c",
+      "line": 2374,
+      "internal": true
+    },
+    {
+      "key": "digest_flush_stale(struct Curl_easy *, struct digestdata *, struct Curl_peer *, struct Curl_creds *) @lib/http_digest.c",
+      "file": "lib/http_digest.c",
+      "line": 38,
+      "internal": true
+    },
+    {
+      "key": "match_header(struct curl_slist *, const char *, size_t) @lib/mime.c",
+      "file": "lib/mime.c",
+      "line": 244,
+      "internal": true
+    },
+    {
+      "key": "search_header(struct curl_slist *, const char *, size_t) @lib/mime.c",
+      "file": "lib/mime.c",
+      "line": 255,
+      "internal": true
+    },
+    {
+      "key": "qp_lookahead_eol(struct mime_encoder_state *, int, size_t) @lib/mime.c",
+      "file": "lib/mime.c",
+      "line": 449,
+      "internal": true
+    },
+    {
+      "key": "encoder_qp_read(char *, size_t, bool, curl_mimepart *) @lib/mime.c",
+      "file": "lib/mime.c",
+      "line": 463,
+      "internal": true
+    },
+    {
+      "key": "curl_mime_free(curl_mime *)",
+      "file": "lib/mime.c",
+      "line": 1094
+    },
+    {
+      "key": "curl_mime_init(void *)",
+      "file": "lib/mime.c",
+      "line": 1246
+    },
+    {
+      "key": "curl_mime_addpart(curl_mime *)",
+      "file": "lib/mime.c",
+      "line": 1278
+    },
+    {
+      "key": "curl_mime_name(curl_mimepart *, const char *)",
+      "file": "lib/mime.c",
+      "line": 1303
+    },
+    {
+      "key": "curl_mime_filename(curl_mimepart *, const char *)",
+      "file": "lib/mime.c",
+      "line": 1320
+    },
+    {
+      "key": "curl_mime_data(curl_mimepart *, const char *, size_t)",
+      "file": "lib/mime.c",
+      "line": 1337
+    },
+    {
+      "key": "curl_mime_filedata(curl_mimepart *, const char *)",
+      "file": "lib/mime.c",
+      "line": 1364
+    },
+    {
+      "key": "curl_mime_type(curl_mimepart *, const char *)",
+      "file": "lib/mime.c",
+      "line": 1412
+    },
+    {
+      "key": "curl_mime_encoder(curl_mimepart *, const char *)",
+      "file": "lib/mime.c",
+      "line": 1438
+    },
+    {
+      "key": "curl_mime_headers(curl_mimepart *, struct curl_slist *, int)",
+      "file": "lib/mime.c",
+      "line": 1461
+    },
+    {
+      "key": "curl_mime_data_cb(curl_mimepart *, curl_off_t, curl_read_callback, curl_seek_callback, curl_free_callback, void *)",
+      "file": "lib/mime.c",
+      "line": 1479
+    },
+    {
+      "key": "curl_mime_subparts(curl_mimepart *, curl_mime *)",
+      "file": "lib/mime.c",
+      "line": 1553
+    },
+    {
+      "key": "curl_mvsnprintf(char *, size_t, const char *, struct __va_list_tag *)",
+      "file": "lib/mprintf.c",
+      "line": 1247
+    },
+    {
+      "key": "curl_msnprintf(char *, size_t, const char *, ...)",
+      "file": "lib/mprintf.c",
+      "line": 1272
+    },
+    {
+      "key": "curl_mvaprintf(const char *, struct __va_list_tag *)",
+      "file": "lib/mprintf.c",
+      "line": 1395
+    },
+    {
+      "key": "curl_maprintf(const char *, ...)",
+      "file": "lib/mprintf.c",
+      "line": 1417
+    },
+    {
+      "key": "curl_msprintf(char *, const char *, ...)",
+      "file": "lib/mprintf.c",
+      "line": 1444
+    },
+    {
+      "key": "curl_mvfprintf(FILE *, const char *, struct __va_list_tag *)",
+      "file": "lib/mprintf.c",
+      "line": 1476
+    },
+    {
+      "key": "curl_mfprintf(FILE *, const char *, ...)",
+      "file": "lib/mprintf.c",
+      "line": 1488
+    },
+    {
+      "key": "curl_mprintf(const char *, ...)",
+      "file": "lib/mprintf.c",
+      "line": 1498
+    },
+    {
+      "key": "curl_mvsprintf(char *, const char *, struct __va_list_tag *)",
+      "file": "lib/mprintf.c",
+      "line": 1508
+    },
+    {
+      "key": "curl_mvprintf(const char *, struct __va_list_tag *)",
+      "file": "lib/mprintf.c",
+      "line": 1515
+    },
+    {
+      "key": "curl_multi_init()",
+      "file": "lib/multi.c",
+      "line": 378
+    },
+    {
+      "key": "curl_multi_add_handle(CURLM *, CURL *)",
+      "file": "lib/multi.c",
+      "line": 586
+    },
+    {
+      "key": "curl_multi_remove_handle(CURLM *, CURL *)",
+      "file": "lib/multi.c",
+      "line": 893
+    },
+    {
+      "key": "curl_multi_fdset(CURLM *, fd_set *, fd_set *, fd_set *, int *)",
+      "file": "lib/multi.c",
+      "line": 1277
+    },
+    {
+      "key": "curl_multi_waitfds(CURLM *, struct curl_waitfd *, unsigned int, unsigned int *)",
+      "file": "lib/multi.c",
+      "line": 1332
+    },
+    {
+      "key": "curl_multi_wait(CURLM *, struct curl_waitfd *, unsigned int, int, int *)",
+      "file": "lib/multi.c",
+      "line": 1681
+    },
+    {
+      "key": "curl_multi_poll(CURLM *, struct curl_waitfd *, unsigned int, int, int *)",
+      "file": "lib/multi.c",
+      "line": 1697
+    },
+    {
+      "key": "curl_multi_wakeup(CURLM *)",
+      "file": "lib/multi.c",
+      "line": 1713
+    },
+    {
+      "key": "curl_multi_perform(CURLM *, int *)",
+      "file": "lib/multi.c",
+      "line": 3023
+    },
+    {
+      "key": "curl_multi_cleanup(CURLM *)",
+      "file": "lib/multi.c",
+      "line": 3035
+    },
+    {
+      "key": "curl_multi_info_read(CURLM *, int *)",
+      "file": "lib/multi.c",
+      "line": 3145
+    },
+    {
+      "key": "curl_multi_setopt(CURLM *, CURLMoption, ...)",
+      "file": "lib/multi.c",
+      "line": 3385
+    },
+    {
+      "key": "curl_multi_socket(CURLM *, curl_socket_t, int *)",
+      "file": "lib/multi.c",
+      "line": 3519
+    },
+    {
+      "key": "curl_multi_socket_action(CURLM *, curl_socket_t, int, int *)",
+      "file": "lib/multi.c",
+      "line": 3531
+    },
+    {
+      "key": "curl_multi_socket_all(CURLM *, int *)",
+      "file": "lib/multi.c",
+      "line": 3544
+    },
+    {
+      "key": "curl_multi_timeout(CURLM *, long *)",
+      "file": "lib/multi.c",
+      "line": 3617
+    },
+    {
+      "key": "curl_multi_assign(CURLM *, curl_socket_t, void *)",
+      "file": "lib/multi.c",
+      "line": 3916
+    },
+    {
+      "key": "curl_multi_get_handles(CURLM *)",
+      "file": "lib/multi.c",
+      "line": 3997
+    },
+    {
+      "key": "curl_multi_get_offt(CURLM *, CURLMinfo_offt, curl_off_t *)",
+      "file": "lib/multi.c",
+      "line": 4027
+    },
+    {
+      "key": "curl_multi_notify_enable(CURLM *, unsigned int)",
+      "file": "lib/multi.c",
+      "line": 4295
+    },
+    {
+      "key": "curl_multi_notify_disable(CURLM *, unsigned int)",
+      "file": "lib/multi.c",
+      "line": 4307
+    },
+    {
+      "key": "curl_getdate(const char *, const time_t *)",
+      "file": "lib/parsedate.c",
+      "line": 677
+    },
+    {
+      "key": "peer_parse_host(struct Curl_easy *, struct peer_parse *, bool) @lib/peer.c",
+      "file": "lib/peer.c",
+      "line": 183,
+      "internal": true
+    },
+    {
+      "key": "Curl_peer_from_connect_to(struct Curl_easy *, const struct Curl_peer *, const char *, struct Curl_peer **)",
+      "file": "lib/peer.c",
+      "line": 471
+    },
+    {
+      "key": "Curl_pp_statemach(struct Curl_easy *, struct pingpong *, bool, bool)",
+      "file": "lib/pingpong.c",
+      "line": 62
+    },
+    {
+      "key": "pingpong_read(struct Curl_easy *, int8_t, char *, size_t, size_t *) @lib/pingpong.c",
+      "file": "lib/pingpong.c",
+      "line": 214,
+      "internal": true
+    },
+    {
+      "key": "pop3_state_command_resp(struct Curl_easy *, int, pop3state) @lib/pop3.c",
+      "file": "lib/pop3.c",
+      "line": 1208,
+      "internal": true
+    },
+    {
+      "key": "curl_easy_setopt(CURL *, CURLoption, ...)",
+      "file": "lib/setopt.c",
+      "line": 2928
+    },
+    {
+      "key": "curl_slist_append(struct curl_slist *, const char *)",
+      "file": "lib/slist.c",
+      "line": 85
+    },
+    {
+      "key": "curl_slist_free_all(struct curl_slist *)",
+      "file": "lib/slist.c",
+      "line": 125
+    },
+    {
+      "key": "smtp_parse_address(struct Curl_easy *, const char *, char **, struct hostname *, const char **) @lib/smtp.c",
+      "file": "lib/smtp.c",
+      "line": 252,
+      "internal": true
+    },
+    {
+      "key": "curl_strequal(const char *, const char *)",
+      "file": "lib/strequal.c",
+      "line": 76
+    },
+    {
+      "key": "curl_strnequal(const char *, const char *, size_t)",
+      "file": "lib/strequal.c",
+      "line": 87
+    },
+    {
+      "key": "curl_easy_strerror(CURLcode)",
+      "file": "lib/strerror.c",
+      "line": 34
+    },
+    {
+      "key": "curl_multi_strerror(CURLMcode)",
+      "file": "lib/strerror.c",
+      "line": 326
+    },
+    {
+      "key": "curl_share_strerror(CURLSHcode)",
+      "file": "lib/strerror.c",
+      "line": 385
+    },
+    {
+      "key": "curl_url_strerror(CURLUcode)",
+      "file": "lib/strerror.c",
+      "line": 420
+    },
+    {
+      "key": "send_negotiation(struct Curl_easy *, int, int) @lib/telnet.c",
+      "file": "lib/telnet.c",
+      "line": 225,
+      "internal": true
+    },
+    {
+      "key": "set_local_option(struct Curl_easy *, struct TELNET *, int, int) @lib/telnet.c",
+      "file": "lib/telnet.c",
+      "line": 315,
+      "internal": true
+    },
+    {
+      "key": "u32_ptrset_get_index(struct u32_ptrset *, uint32_t, uint32_t *) @lib/u32_ptrset.c",
+      "file": "lib/u32_ptrset.c",
+      "line": 164,
+      "internal": true
+    },
+    {
+      "key": "Curl_u32_ptrset_get(struct u32_ptrset *, uint32_t)",
+      "file": "lib/u32_ptrset.c",
+      "line": 195
+    },
+    {
+      "key": "Curl_u8_strset_get(struct u8_strset *, uint8_t)",
+      "file": "lib/u8_strset.c",
+      "line": 198
+    },
+    {
+      "key": "Curl_uint32_spbset_remove(struct uint32_spbset *, uint32_t)",
+      "file": "lib/uint-spbset.c",
+      "line": 194
+    },
+    {
+      "key": "url_find_or_create_conn(struct Curl_easy *, const struct curltime *) @lib/url.c",
+      "file": "lib/url.c",
+      "line": 2223,
+      "internal": true
+    },
+    {
+      "key": "Curl_conn_meta_get(struct connectdata *, const char *)",
+      "file": "lib/url.c",
+      "line": 2524
+    },
+    {
+      "key": "curl_url()",
+      "file": "lib/urlapi.c",
+      "line": 1413
+    },
+    {
+      "key": "curl_url_cleanup(CURLU *)",
+      "file": "lib/urlapi.c",
+      "line": 1418
+    },
+    {
+      "key": "curl_url_dup(const CURLU *)",
+      "file": "lib/urlapi.c",
+      "line": 1435
+    },
+    {
+      "key": "curl_url_get(const CURLU *, CURLUPart, char **, unsigned int)",
+      "file": "lib/urlapi.c",
+      "line": 1693
+    },
+    {
+      "key": "curl_url_set(CURLU *, CURLUPart, const char *, unsigned int)",
+      "file": "lib/urlapi.c",
+      "line": 2107
+    },
+    {
+      "key": "Curl_async_thrdd_multi_destroy(struct Curl_multi *, bool)",
+      "file": "lib/vdns/asyn-thrdd.c",
+      "line": 511
+    },
+    {
+      "key": "curl_version()",
+      "file": "lib/version.c",
+      "line": 140
+    },
+    {
+      "key": "curl_version_info(CURLversion)",
+      "file": "lib/version.c",
+      "line": 572
+    },
+    {
+      "key": "cf_ssl_scache_get(struct Curl_easy *) @lib/vtls/vtls_scache.c",
+      "file": "lib/vtls/vtls_scache.c",
+      "line": 382,
+      "internal": true
+    },
+    {
+      "key": "Curl_ssl_scache_create(size_t, size_t, struct Curl_ssl_scache **)",
+      "file": "lib/vtls/vtls_scache.c",
+      "line": 639
+    },
+    {
+      "key": "Curl_ssl_scache_unlock(struct Curl_easy *)",
+      "file": "lib/vtls/vtls_scache.c",
+      "line": 723
+    },
+    {
+      "key": "Curl_ssl_scache_add_obj(struct Curl_cfilter *, struct Curl_easy *, const char *, void *, Curl_ssl_scache_obj_dtor *)",
+      "file": "lib/vtls/vtls_scache.c",
+      "line": 1069
+    },
+    {
+      "key": "ws_cw_init(struct Curl_easy *, struct Curl_cwriter *) @lib/ws.c",
+      "file": "lib/ws.c",
+      "line": 607,
+      "internal": true
+    },
+    {
+      "key": "curl_ws_recv(CURL *, void *, size_t, size_t *, const struct curl_ws_frame **)",
+      "file": "lib/ws.c",
+      "line": 1682
+    },
+    {
+      "key": "curl_ws_send(CURL *, const void *, size_t, size_t *, curl_off_t, unsigned int)",
+      "file": "lib/ws.c",
+      "line": 1941
+    },
+    {
+      "key": "curl_ws_meta(CURL *)",
+      "file": "lib/ws.c",
+      "line": 2035
+    },
+    {
+      "key": "curl_ws_start_frame(CURL *, unsigned int, curl_off_t)",
+      "file": "lib/ws.c",
+      "line": 2057
+    },
+    {
+      "key": "setopt_bad(CURLcode) @src/config2setopts.c",
+      "file": "src/config2setopts.c",
+      "line": 51,
+      "internal": true
+    },
+    {
+      "key": "url_proto_and_rewrite(char **, struct OperationConfig *, const char **) @src/config2setopts.c",
+      "file": "src/config2setopts.c",
+      "line": 143,
+      "internal": true
+    },
+    {
+      "key": "credentials_and_headers_setopts(struct OperationConfig *, CURL *) @src/config2setopts.c",
+      "file": "src/config2setopts.c",
+      "line": 951,
+      "internal": true
+    },
+    {
+      "key": "main() @src/curlinfo.c",
+      "file": "src/curlinfo.c",
+      "line": 281
+    },
+    {
+      "key": "easysrc_addf(struct slist_wc **, const char *, ...)",
+      "file": "src/tool_easysrc.c",
+      "line": 120
+    },
+    {
+      "key": "GetSizeParameter(const char *, curl_off_t *)",
+      "file": "src/tool_getparam.c",
+      "line": 569,
+      "note": "UNITTEST(시험 빌드가 아니면 static) 함수. compile_commands.json의 build/src/CMakeFiles/curltool.dir/Unity/unity_0_c.c(curltool의 unity 빌드, -DUNITTESTS)가 이 파일을 다시 #include해서 같은 곳에 외부 연결 판(USR c:@F@GetSizeParameter)도 보임. cxxscan은 둘을 같은 USR로 합쳐 외부 연결로 보므로 key에 @파일이 없음. 데이터에 두 번 나오는 것(대조의 '두 번 1')은 그 때문이고 정답은 하나"
+    },
+    {
+      "key": "proto_token(const char *)",
+      "file": "src/tool_libinfo.c",
+      "line": 195
+    },
+    {
+      "key": "main(int, char **) @src/tool_main.c",
+      "file": "src/tool_main.c",
+      "line": 152
+    },
+    {
+      "key": "single_transfer_cleanup()",
+      "file": "src/tool_operate.c",
+      "line": 322
+    },
+    {
+      "key": "libcurl_generate_mime(CURL *, struct OperationConfig *, struct tool_mime *, int *) @src/tool_setopt.c",
+      "file": "src/tool_setopt.c",
+      "line": 537,
+      "internal": true
+    },
+    {
+      "key": "glob_cleanup(struct URLGlob *)",
+      "file": "src/tool_urlglob.c",
+      "line": 609
+    }
+  ],
+  "commands": [
+    {
+      "path": "curl",
+      "target": "curl",
+      "stage": "C1",
+      "note": "src/tool_main.c의 main. _WIN32에서는 wmain(이 빌드에 없음)",
+      "root": "main(int, char **) @src/tool_main.c"
+    },
+    {
+      "path": "curlinfo",
+      "target": "curlinfo",
+      "stage": "C1",
+      "note": "src/curlinfo.c의 main(void). 빌드 설정을 찍는 도우미 실행 파일(add_executable(curlinfo EXCLUDE_FROM_ALL ...))이고 compile_commands.json에 들어 있음. cxxscan은 두 main을 USR(c:@F@main)로 합쳐 이것을 따로 보이지 않으므로 손으로 적음",
+      "root": "main() @src/curlinfo.c"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "curl의 명령줄 옵션(src/tool_getparam.c의 aliases 표, {\"이름\", 동작, 값 종류})",
+      "why": "옵션 이름을 열거형 값으로 바꾸는 표이고 함수를 가리키지 않음. curl에는 하위 커맨드가 없고 옵션은 Rust에서도 커맨드가 아님. 모두 curl main 커맨드에서 닿음"
+    },
+    {
+      "what": "include/curl/*.h의 CURL_EXTERN 함수 100개(libcurl 공개 API)",
+      "why": "C2-2 규칙(공개 헤더의 C 연결 함수)으로 api에 답함"
+    },
+    {
+      "what": "tests/(libtest, unit, tunit), docs/examples",
+      "why": "BUILD_TESTING=OFF, BUILD_EXAMPLES=OFF라 compile_commands.json에 없음"
+    },
+    {
+      "what": "CURLOPT_WRITEFUNCTION 같은 사용자 콜백",
+      "why": "라이브러리를 쓰는 쪽이 넘기는 함수라 이 저장소의 진입점이 아님. lib 안에서 부르는 곳은 함수 포인터 호출(간접 호출)"
+    }
+  ],
+  "sample": {
+    "seed": 20261111,
+    "frame": "compile_commands.json의 번역 단위에서 본 저장소 안 함수 정의 3152개(= default 제외). 그중 저장소 안 함수를 부르는 곳이 있는 것 2353개, 부르는 곳 14135개",
+    "method": "watch/cpp/README.md의 표본 뽑기. 함수 목록을 (file, line) 순으로 놓고 mulberry32(seed)로 섞은 뒤 차례로 보며, 부르는 곳이 있는 함수마다 그 안의 부르는 곳 하나를 같은 난수로 고름. 30개가 될 때까지(함수 43개를 봄). 생성자와 소멸자 호출, = default 함수 호출, 제외 폴더의 함수로 가는 호출은 뺌. 스캔은 번역 단위를 넷으로 나눠 함께 돌리고 단위 차례로 합침(C3-3, 한 번에 돈 것과 같음)",
+    "read": "30곳 모두 소스의 부르는 줄, 부르는 함수, 불리는 함수의 정의를 손으로 읽고 맞는지 봄. 매크로로 부르는 곳은 매크로 정의(lib/curl_trc.h, lib/api.h, lib/urldata.h, lib/http2.c, src/tool_setopt.h)도 읽음",
+    "sites": 30
+  },
+  "edges": [
+    {
+      "site": 1,
+      "from": "Curl_u32_ptrset_get(struct u32_ptrset *, uint32_t)",
+      "to": "u32_ptrset_get_index(struct u32_ptrset *, uint32_t, uint32_t *) @lib/u32_ptrset.c",
+      "kind": "call",
+      "at": "lib/u32_ptrset.c:199",
+      "stage": "C1"
+    },
+    {
+      "site": 2,
+      "from": "smtp_parse_address(struct Curl_easy *, const char *, char **, struct hostname *, const char **) @lib/smtp.c",
+      "to": "Curl_failf(struct Curl_easy *, const char *, ...)",
+      "kind": "call",
+      "at": "lib/smtp.c:265",
+      "stage": "C1",
+      "note": "failf는 이름만 바꾸는 매크로(lib/curl_trc.h:62 #define failf Curl_failf)라 소스에 쓰인 호출"
+    },
+    {
+      "site": 3,
+      "from": "cf_hc_baller_needs_flush(struct cf_hc_baller *, struct Curl_easy *) @lib/cf-https-connect.c",
+      "to": "Curl_conn_cf_needs_flush(struct Curl_cfilter *, struct Curl_easy *)",
+      "kind": "call",
+      "at": "lib/cf-https-connect.c:98",
+      "stage": "C1"
+    },
+    {
+      "site": 4,
+      "from": "Curl_peer_from_connect_to(struct Curl_easy *, const struct Curl_peer *, const char *, struct Curl_peer **)",
+      "to": "peer_parse_host(struct Curl_easy *, struct peer_parse *, bool) @lib/peer.c",
+      "kind": "call",
+      "at": "lib/peer.c:514",
+      "stage": "C1"
+    },
+    {
+      "site": 5,
+      "from": "ftp_statemach(struct Curl_easy *, struct ftp_conn *, bool *) @lib/ftp.c",
+      "to": "Curl_pp_statemach(struct Curl_easy *, struct pingpong *, bool, bool)",
+      "kind": "call",
+      "at": "lib/ftp.c:2205",
+      "stage": "C1"
+    },
+    {
+      "site": 6,
+      "from": "Curl_ssl_scache_add_obj(struct Curl_cfilter *, struct Curl_easy *, const char *, void *, Curl_ssl_scache_obj_dtor *)",
+      "to": "cf_ssl_scache_get(struct Curl_easy *) @lib/vtls/vtls_scache.c",
+      "kind": "call",
+      "at": "lib/vtls/vtls_scache.c:1075",
+      "stage": "C1"
+    },
+    {
+      "site": 7,
+      "from": "curl_easy_nextheader(CURL *, unsigned int, int, struct curl_header *)",
+      "to": "Curl_eapi_leave(struct Curl_eapi_guard *)",
+      "kind": "call",
+      "at": "lib/headers.c:294",
+      "stage": "C3",
+      "note": "CURL_EAPI_LEAVE(&guard)는 Curl_eapi_leave(g)로 펼쳐지는 매크로(lib/api.h:164). 매크로 본문 안의 호출"
+    },
+    {
+      "site": 8,
+      "from": "url_find_or_create_conn(struct Curl_easy *, const struct curltime *) @lib/url.c",
+      "to": "Curl_conn_is_ssl(struct connectdata *, int8_t)",
+      "kind": "call",
+      "at": "lib/url.c:2297",
+      "stage": "C1",
+      "note": "VERBOSE(...) 매크로의 인자에 쓴 호출이라 C1"
+    },
+    {
+      "site": 9,
+      "from": "single_transfer_cleanup()",
+      "to": "glob_cleanup(struct URLGlob *)",
+      "kind": "call",
+      "at": "src/tool_operate.c:326",
+      "stage": "C1"
+    },
+    {
+      "site": 10,
+      "from": "cpool_bundle_get_oldest_idle(struct cpool *, struct cpool_bundle *, const struct curltime *) @lib/conncache.c",
+      "to": "Curl_uint32_spbset_remove(struct uint32_spbset *, uint32_t)",
+      "kind": "call",
+      "at": "lib/conncache.c:356",
+      "stage": "C1"
+    },
+    {
+      "site": 11,
+      "from": "ws_cw_init(struct Curl_easy *, struct Curl_cwriter *) @lib/ws.c",
+      "to": "Curl_bufq_init2(struct bufq *, size_t, size_t, int)",
+      "kind": "call",
+      "at": "lib/ws.c:612",
+      "stage": "C1"
+    },
+    {
+      "site": 12,
+      "from": "curl_share_setopt(CURLSH *, CURLSHoption, ...)",
+      "to": "Curl_ssl_scache_create(size_t, size_t, struct Curl_ssl_scache **)",
+      "kind": "call",
+      "at": "lib/curl_share.c:256",
+      "stage": "C1"
+    },
+    {
+      "site": 13,
+      "from": "digest_flush_stale(struct Curl_easy *, struct digestdata *, struct Curl_peer *, struct Curl_creds *) @lib/http_digest.c",
+      "to": "Curl_trc_multi(struct Curl_easy *, const char *, ...)",
+      "kind": "call",
+      "at": "lib/http_digest.c:51",
+      "stage": "C3",
+      "note": "CURL_TRC_M(lib/curl_trc.h:147)의 본문이 Curl_trc_multi를 부름"
+    },
+    {
+      "site": 14,
+      "from": "Curl_http_follow(struct Curl_easy *, const char *, followtype)",
+      "to": "Curl_u8_strset_get(struct u8_strset *, uint8_t)",
+      "kind": "call",
+      "at": "lib/http.c:1360",
+      "stage": "C3",
+      "note": "CURL_EASY_STR(lib/urldata.h:1211)의 본문이 Curl_u8_strset_get을 부름"
+    },
+    {
+      "site": 15,
+      "from": "credentials_and_headers_setopts(struct OperationConfig *, CURL *) @src/config2setopts.c",
+      "to": "setopt_bad(CURLcode) @src/config2setopts.c",
+      "kind": "call",
+      "at": "src/config2setopts.c:965",
+      "stage": "C3",
+      "note": "MY_SETOPT_STR(src/tool_setopt.h:119, :141 두 판 모두)의 본문이 setopt_bad를 부름"
+    },
+    {
+      "site": 16,
+      "from": "cf_h2_adjust_pollset(struct Curl_cfilter *, struct Curl_easy *, struct easy_pollset *) @lib/http2.c",
+      "to": "Curl_u32_ptrset_get(struct u32_ptrset *, uint32_t)",
+      "kind": "call",
+      "at": "lib/http2.c:2390",
+      "stage": "C3",
+      "note": "H2_STREAM_CTX(lib/http2.c:258)의 본문이 Curl_u32_ptrset_get을 부름"
+    },
+    {
+      "site": 17,
+      "from": "inspect_response(struct Curl_cfilter *, struct Curl_easy *, struct tunnel_stream *) @lib/cf-h2-proxy.c",
+      "to": "h2_tunnel_go_state(struct Curl_cfilter *, struct tunnel_stream *, h2_tunnel_state, struct Curl_easy *, bool) @lib/cf-h2-proxy.c",
+      "kind": "call",
+      "at": "lib/cf-h2-proxy.c:813",
+      "stage": "C1"
+    },
+    {
+      "site": 18,
+      "from": "search_header(struct curl_slist *, const char *, size_t) @lib/mime.c",
+      "to": "match_header(struct curl_slist *, const char *, size_t) @lib/mime.c",
+      "kind": "call",
+      "at": "lib/mime.c:261",
+      "stage": "C1"
+    },
+    {
+      "site": 19,
+      "from": "set_local_option(struct Curl_easy *, struct TELNET *, int, int) @lib/telnet.c",
+      "to": "send_negotiation(struct Curl_easy *, int, int) @lib/telnet.c",
+      "kind": "call",
+      "at": "lib/telnet.c:361",
+      "stage": "C1"
+    },
+    {
+      "site": 20,
+      "from": "pop3_state_command_resp(struct Curl_easy *, int, pop3state) @lib/pop3.c",
+      "to": "Curl_conn_meta_get(struct connectdata *, const char *)",
+      "kind": "call",
+      "at": "lib/pop3.c:1215",
+      "stage": "C1"
+    },
+    {
+      "site": 21,
+      "from": "Curl_ssl_scache_unlock(struct Curl_easy *)",
+      "to": "cf_ssl_scache_get(struct Curl_easy *) @lib/vtls/vtls_scache.c",
+      "kind": "call",
+      "at": "lib/vtls/vtls_scache.c:725",
+      "stage": "C1"
+    },
+    {
+      "site": 22,
+      "from": "GetSizeParameter(const char *, curl_off_t *)",
+      "to": "curlx_str_number(const char **, curl_off_t *, curl_off_t)",
+      "kind": "call",
+      "at": "src/tool_getparam.c:579",
+      "stage": "C1",
+      "note": "UNITTEST는 시험 빌드(UNITTESTS)가 아니면 static(lib/curl_setup.h:1546)이라 내부 연결"
+    },
+    {
+      "site": 23,
+      "from": "Curl_async_thrdd_multi_destroy(struct Curl_multi *, bool)",
+      "to": "Curl_trc_dns(struct Curl_easy *, const char *, ...)",
+      "kind": "call",
+      "at": "lib/vdns/asyn-thrdd.c:515",
+      "stage": "C3",
+      "note": "CURL_TRC_DNS(lib/curl_trc.h:167)의 본문이 Curl_trc_dns를 부름"
+    },
+    {
+      "site": 24,
+      "from": "pingpong_read(struct Curl_easy *, int8_t, char *, size_t, size_t *) @lib/pingpong.c",
+      "to": "Curl_conn_recv(struct Curl_easy *, int8_t, char *, size_t, size_t *)",
+      "kind": "call",
+      "at": "lib/pingpong.c:220",
+      "stage": "C1"
+    },
+    {
+      "site": 25,
+      "from": "libcurl_generate_mime(CURL *, struct OperationConfig *, struct tool_mime *, int *) @src/tool_setopt.c",
+      "to": "easysrc_addf(struct slist_wc **, const char *, ...)",
+      "kind": "call",
+      "at": "src/tool_setopt.c:558",
+      "stage": "C1"
+    },
+    {
+      "site": 26,
+      "from": "unescape_word(const char *) @lib/dict.c",
+      "to": "curlx_dyn_init(struct dynbuf *, size_t)",
+      "kind": "call",
+      "at": "lib/dict.c:75",
+      "stage": "C1"
+    },
+    {
+      "site": 27,
+      "from": "proto_token(const char *)",
+      "to": "curl_strequal(const char *, const char *)",
+      "kind": "call",
+      "at": "src/tool_libinfo.c:202",
+      "stage": "C1"
+    },
+    {
+      "site": 28,
+      "from": "url_proto_and_rewrite(char **, struct OperationConfig *, const char **) @src/config2setopts.c",
+      "to": "curl_url()",
+      "kind": "call",
+      "at": "src/config2setopts.c:148",
+      "stage": "C1"
+    },
+    {
+      "site": 29,
+      "from": "encoder_qp_read(char *, size_t, bool, curl_mimepart *) @lib/mime.c",
+      "to": "qp_lookahead_eol(struct mime_encoder_state *, int, size_t) @lib/mime.c",
+      "kind": "call",
+      "at": "lib/mime.c:528",
+      "stage": "C1"
+    },
+    {
+      "site": 30,
+      "from": "storecookie(struct tempcookie *, const struct Curl_str *, const char *, const char *) @lib/cookie.c",
+      "to": "strstore(struct Curl_str *, const char *, size_t) @lib/cookie.c",
+      "kind": "call",
+      "at": "lib/cookie.c:380",
+      "stage": "C1"
+    }
+  ],
+  "api": [
+    {
+      "key": "curl_strequal(const char *, const char *)",
+      "verb": "C",
+      "label": "curl_strequal",
+      "reg": "include/curl/curl.h:2453",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_strnequal(const char *, const char *, size_t)",
+      "verb": "C",
+      "label": "curl_strnequal",
+      "reg": "include/curl/curl.h:2454",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_init(void *)",
+      "verb": "C",
+      "label": "curl_mime_init",
+      "reg": "include/curl/curl.h:2471",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_free(curl_mime *)",
+      "verb": "C",
+      "label": "curl_mime_free",
+      "reg": "include/curl/curl.h:2480",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_addpart(curl_mime *)",
+      "verb": "C",
+      "label": "curl_mime_addpart",
+      "reg": "include/curl/curl.h:2490",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_name(curl_mimepart *, const char *)",
+      "verb": "C",
+      "label": "curl_mime_name",
+      "reg": "include/curl/curl.h:2499",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_filename(curl_mimepart *, const char *)",
+      "verb": "C",
+      "label": "curl_mime_filename",
+      "reg": "include/curl/curl.h:2508",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_type(curl_mimepart *, const char *)",
+      "verb": "C",
+      "label": "curl_mime_type",
+      "reg": "include/curl/curl.h:2518",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_encoder(curl_mimepart *, const char *)",
+      "verb": "C",
+      "label": "curl_mime_encoder",
+      "reg": "include/curl/curl.h:2527",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_data(curl_mimepart *, const char *, size_t)",
+      "verb": "C",
+      "label": "curl_mime_data",
+      "reg": "include/curl/curl.h:2537",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_filedata(curl_mimepart *, const char *)",
+      "verb": "C",
+      "label": "curl_mime_filedata",
+      "reg": "include/curl/curl.h:2547",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_data_cb(curl_mimepart *, curl_off_t, curl_read_callback, curl_seek_callback, curl_free_callback, void *)",
+      "verb": "C",
+      "label": "curl_mime_data_cb",
+      "reg": "include/curl/curl.h:2557",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_subparts(curl_mimepart *, curl_mime *)",
+      "verb": "C",
+      "label": "curl_mime_subparts",
+      "reg": "include/curl/curl.h:2571",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mime_headers(curl_mimepart *, struct curl_slist *, int)",
+      "verb": "C",
+      "label": "curl_mime_headers",
+      "reg": "include/curl/curl.h:2580",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_formadd(struct curl_httppost **, struct curl_httppost **, ...)",
+      "verb": "C",
+      "label": "curl_formadd",
+      "reg": "include/curl/curl.h:2662",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_formget(struct curl_httppost *, void *, curl_formget_callback)",
+      "verb": "C",
+      "label": "curl_formget",
+      "reg": "include/curl/curl.h:2688",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_formfree(struct curl_httppost *)",
+      "verb": "C",
+      "label": "curl_formfree",
+      "reg": "include/curl/curl.h:2698",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_getenv(const char *)",
+      "verb": "C",
+      "label": "curl_getenv",
+      "reg": "include/curl/curl.h:2708",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_version()",
+      "verb": "C",
+      "label": "curl_version",
+      "reg": "include/curl/curl.h:2717",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_escape(CURL *, const char *, int)",
+      "verb": "C",
+      "label": "curl_easy_escape",
+      "reg": "include/curl/curl.h:2728",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_escape(const char *, int)",
+      "verb": "C",
+      "label": "curl_escape",
+      "reg": "include/curl/curl.h:2733",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_unescape(CURL *, const char *, int, int *)",
+      "verb": "C",
+      "label": "curl_easy_unescape",
+      "reg": "include/curl/curl.h:2747",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_unescape(const char *, int)",
+      "verb": "C",
+      "label": "curl_unescape",
+      "reg": "include/curl/curl.h:2753",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_free(void *)",
+      "verb": "C",
+      "label": "curl_free",
+      "reg": "include/curl/curl.h:2764",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_global_init(long)",
+      "verb": "C",
+      "label": "curl_global_init",
+      "reg": "include/curl/curl.h:2777",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_global_init_mem(long, curl_malloc_callback, curl_free_callback, curl_realloc_callback, curl_strdup_callback, curl_calloc_callback)",
+      "verb": "C",
+      "label": "curl_global_init_mem",
+      "reg": "include/curl/curl.h:2792",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_global_cleanup()",
+      "verb": "C",
+      "label": "curl_global_cleanup",
+      "reg": "include/curl/curl.h:2807",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_global_trace(const char *)",
+      "verb": "C",
+      "label": "curl_global_trace",
+      "reg": "include/curl/curl.h:2820",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_global_sslset(curl_sslbackend, const char *, const curl_ssl_backend ***)",
+      "verb": "C",
+      "label": "curl_global_sslset",
+      "reg": "include/curl/curl.h:2867",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_slist_append(struct curl_slist *, const char *)",
+      "verb": "C",
+      "label": "curl_slist_append",
+      "reg": "include/curl/curl.h:2878",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_slist_free_all(struct curl_slist *)",
+      "verb": "C",
+      "label": "curl_slist_free_all",
+      "reg": "include/curl/curl.h:2888",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_getdate(const char *, const time_t *)",
+      "verb": "C",
+      "label": "curl_getdate",
+      "reg": "include/curl/curl.h:2899",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_share_init()",
+      "verb": "C",
+      "label": "curl_share_init",
+      "reg": "include/curl/curl.h:3109",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_share_setopt(CURLSH *, CURLSHoption, ...)",
+      "verb": "C",
+      "label": "curl_share_setopt",
+      "reg": "include/curl/curl.h:3110",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_share_cleanup(CURLSH *)",
+      "verb": "C",
+      "label": "curl_share_cleanup",
+      "reg": "include/curl/curl.h:3111",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_version_info(CURLversion)",
+      "verb": "C",
+      "label": "curl_version_info",
+      "reg": "include/curl/curl.h:3249",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_strerror(CURLcode)",
+      "verb": "C",
+      "label": "curl_easy_strerror",
+      "reg": "include/curl/curl.h:3260",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_share_strerror(CURLSHcode)",
+      "verb": "C",
+      "label": "curl_share_strerror",
+      "reg": "include/curl/curl.h:3271",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_pause(CURL *, int)",
+      "verb": "C",
+      "label": "curl_easy_pause",
+      "reg": "include/curl/curl.h:3282",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_ssls_import(CURL *, const char *, const unsigned char *, size_t, const unsigned char *, size_t)",
+      "verb": "C",
+      "label": "curl_easy_ssls_import",
+      "reg": "include/curl/curl.h:3301",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_ssls_export(CURL *, curl_ssls_export_cb *, void *)",
+      "verb": "C",
+      "label": "curl_easy_ssls_export",
+      "reg": "include/curl/curl.h:3332",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_init()",
+      "verb": "C",
+      "label": "curl_easy_init",
+      "reg": "include/curl/easy.h:41",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_setopt(CURL *, CURLoption, ...)",
+      "verb": "C",
+      "label": "curl_easy_setopt",
+      "reg": "include/curl/easy.h:42",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_perform(CURL *)",
+      "verb": "C",
+      "label": "curl_easy_perform",
+      "reg": "include/curl/easy.h:43",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_cleanup(CURL *)",
+      "verb": "C",
+      "label": "curl_easy_cleanup",
+      "reg": "include/curl/easy.h:44",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_getinfo(CURL *, CURLINFO, ...)",
+      "verb": "C",
+      "label": "curl_easy_getinfo",
+      "reg": "include/curl/easy.h:59",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_duphandle(CURL *)",
+      "verb": "C",
+      "label": "curl_easy_duphandle",
+      "reg": "include/curl/easy.h:73",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_reset(CURL *)",
+      "verb": "C",
+      "label": "curl_easy_reset",
+      "reg": "include/curl/easy.h:86",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_recv(CURL *, void *, size_t, size_t *)",
+      "verb": "C",
+      "label": "curl_easy_recv",
+      "reg": "include/curl/easy.h:96",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_send(CURL *, const void *, size_t, size_t *)",
+      "verb": "C",
+      "label": "curl_easy_send",
+      "reg": "include/curl/easy.h:107",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_upkeep(CURL *)",
+      "verb": "C",
+      "label": "curl_easy_upkeep",
+      "reg": "include/curl/easy.h:117",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_header(CURL *, const char *, size_t, unsigned int, int, struct curl_header **)",
+      "verb": "C",
+      "label": "curl_easy_header",
+      "reg": "include/curl/header.h:58",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_nextheader(CURL *, unsigned int, int, struct curl_header *)",
+      "verb": "C",
+      "label": "curl_easy_nextheader",
+      "reg": "include/curl/header.h:65",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mprintf(const char *, ...)",
+      "verb": "C",
+      "label": "curl_mprintf",
+      "reg": "include/curl/mprintf.h:56",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mfprintf(FILE *, const char *, ...)",
+      "verb": "C",
+      "label": "curl_mfprintf",
+      "reg": "include/curl/mprintf.h:58",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_msprintf(char *, const char *, ...)",
+      "verb": "C",
+      "label": "curl_msprintf",
+      "reg": "include/curl/mprintf.h:60",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_msnprintf(char *, size_t, const char *, ...)",
+      "verb": "C",
+      "label": "curl_msnprintf",
+      "reg": "include/curl/mprintf.h:62",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mvprintf(const char *, struct __va_list_tag *)",
+      "verb": "C",
+      "label": "curl_mvprintf",
+      "reg": "include/curl/mprintf.h:65",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mvfprintf(FILE *, const char *, struct __va_list_tag *)",
+      "verb": "C",
+      "label": "curl_mvfprintf",
+      "reg": "include/curl/mprintf.h:67",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mvsprintf(char *, const char *, struct __va_list_tag *)",
+      "verb": "C",
+      "label": "curl_mvsprintf",
+      "reg": "include/curl/mprintf.h:69",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mvsnprintf(char *, size_t, const char *, struct __va_list_tag *)",
+      "verb": "C",
+      "label": "curl_mvsnprintf",
+      "reg": "include/curl/mprintf.h:71",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_maprintf(const char *, ...)",
+      "verb": "C",
+      "label": "curl_maprintf",
+      "reg": "include/curl/mprintf.h:74",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_mvaprintf(const char *, struct __va_list_tag *)",
+      "verb": "C",
+      "label": "curl_mvaprintf",
+      "reg": "include/curl/mprintf.h:76",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_init()",
+      "verb": "C",
+      "label": "curl_multi_init",
+      "reg": "include/curl/multi.h:126",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_add_handle(CURLM *, CURL *)",
+      "verb": "C",
+      "label": "curl_multi_add_handle",
+      "reg": "include/curl/multi.h:135",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_remove_handle(CURLM *, CURL *)",
+      "verb": "C",
+      "label": "curl_multi_remove_handle",
+      "reg": "include/curl/multi.h:145",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_fdset(CURLM *, fd_set *, fd_set *, fd_set *, int *)",
+      "verb": "C",
+      "label": "curl_multi_fdset",
+      "reg": "include/curl/multi.h:157",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_wait(CURLM *, struct curl_waitfd *, unsigned int, int, int *)",
+      "verb": "C",
+      "label": "curl_multi_wait",
+      "reg": "include/curl/multi.h:171",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_poll(CURLM *, struct curl_waitfd *, unsigned int, int, int *)",
+      "verb": "C",
+      "label": "curl_multi_poll",
+      "reg": "include/curl/multi.h:185",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_wakeup(CURLM *)",
+      "verb": "C",
+      "label": "curl_multi_wakeup",
+      "reg": "include/curl/multi.h:198",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_perform(CURLM *, int *)",
+      "verb": "C",
+      "label": "curl_multi_perform",
+      "reg": "include/curl/multi.h:216",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_cleanup(CURLM *)",
+      "verb": "C",
+      "label": "curl_multi_cleanup",
+      "reg": "include/curl/multi.h:229",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_info_read(CURLM *, int *)",
+      "verb": "C",
+      "label": "curl_multi_info_read",
+      "reg": "include/curl/multi.h:259",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_strerror(CURLMcode)",
+      "verb": "C",
+      "label": "curl_multi_strerror",
+      "reg": "include/curl/multi.h:271",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_socket(CURLM *, curl_socket_t, int *)",
+      "verb": "C",
+      "label": "curl_multi_socket",
+      "reg": "include/curl/multi.h:317",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_socket_action(CURLM *, curl_socket_t, int, int *)",
+      "verb": "C",
+      "label": "curl_multi_socket_action",
+      "reg": "include/curl/multi.h:319",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_socket_all(CURLM *, int *)",
+      "verb": "C",
+      "label": "curl_multi_socket_all",
+      "reg": "include/curl/multi.h:325",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_timeout(CURLM *, long *)",
+      "verb": "C",
+      "label": "curl_multi_timeout",
+      "reg": "include/curl/multi.h:343",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_setopt(CURLM *, CURLMoption, ...)",
+      "verb": "C",
+      "label": "curl_multi_setopt",
+      "reg": "include/curl/multi.h:438",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_assign(CURLM *, curl_socket_t, void *)",
+      "verb": "C",
+      "label": "curl_multi_assign",
+      "reg": "include/curl/multi.h:450",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_get_handles(CURLM *)",
+      "verb": "C",
+      "label": "curl_multi_get_handles",
+      "reg": "include/curl/multi.h:463",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_get_offt(CURLM *, CURLMinfo_offt, curl_off_t *)",
+      "verb": "C",
+      "label": "curl_multi_get_offt",
+      "reg": "include/curl/multi.h:492",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_pushheader_bynum(struct curl_pushheaders *, size_t)",
+      "verb": "C",
+      "label": "curl_pushheader_bynum",
+      "reg": "include/curl/multi.h:511",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_pushheader_byname(struct curl_pushheaders *, const char *)",
+      "verb": "C",
+      "label": "curl_pushheader_byname",
+      "reg": "include/curl/multi.h:513",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_waitfds(CURLM *, struct curl_waitfd *, unsigned int, unsigned int *)",
+      "verb": "C",
+      "label": "curl_multi_waitfds",
+      "reg": "include/curl/multi.h:531",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_notify_disable(CURLM *, unsigned int)",
+      "verb": "C",
+      "label": "curl_multi_notify_disable",
+      "reg": "include/curl/multi.h:551",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_multi_notify_enable(CURLM *, unsigned int)",
+      "verb": "C",
+      "label": "curl_multi_notify_enable",
+      "reg": "include/curl/multi.h:554",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_option_by_name(const char *)",
+      "verb": "C",
+      "label": "curl_easy_option_by_name",
+      "reg": "include/curl/options.h:59",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_option_by_id(CURLoption)",
+      "verb": "C",
+      "label": "curl_easy_option_by_id",
+      "reg": "include/curl/options.h:62",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_easy_option_next(const struct curl_easyoption *)",
+      "verb": "C",
+      "label": "curl_easy_option_next",
+      "reg": "include/curl/options.h:65",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_url()",
+      "verb": "C",
+      "label": "curl_url",
+      "reg": "include/curl/urlapi.h:114",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_url_cleanup(CURLU *)",
+      "verb": "C",
+      "label": "curl_url_cleanup",
+      "reg": "include/curl/urlapi.h:121",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_url_dup(const CURLU *)",
+      "verb": "C",
+      "label": "curl_url_dup",
+      "reg": "include/curl/urlapi.h:127",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_url_get(const CURLU *, CURLUPart, char **, unsigned int)",
+      "verb": "C",
+      "label": "curl_url_get",
+      "reg": "include/curl/urlapi.h:134",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_url_set(CURLU *, CURLUPart, const char *, unsigned int)",
+      "verb": "C",
+      "label": "curl_url_set",
+      "reg": "include/curl/urlapi.h:142",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_url_strerror(CURLUcode)",
+      "verb": "C",
+      "label": "curl_url_strerror",
+      "reg": "include/curl/urlapi.h:150",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_ws_recv(CURL *, void *, size_t, size_t *, const struct curl_ws_frame **)",
+      "verb": "C",
+      "label": "curl_ws_recv",
+      "reg": "include/curl/websockets.h:55",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_ws_send(CURL *, const void *, size_t, size_t *, curl_off_t, unsigned int)",
+      "verb": "C",
+      "label": "curl_ws_send",
+      "reg": "include/curl/websockets.h:70",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_ws_start_frame(CURL *, unsigned int, curl_off_t)",
+      "verb": "C",
+      "label": "curl_ws_start_frame",
+      "reg": "include/curl/websockets.h:84",
+      "stage": "C2"
+    },
+    {
+      "key": "curl_ws_meta(CURL *)",
+      "verb": "C",
+      "label": "curl_ws_meta",
+      "reg": "include/curl/websockets.h:92",
+      "stage": "C2"
+    }
+  ],
+  "apiFound": {
+    "how": "include/curl/*.h의 글을 읽어 CURL_EXTERN으로 시작하는 선언 100개의 함수 이름과 이름이 있는 줄을 모음(CURL_DEPRECATED(...) 같은 대문자 매크로는 건너뜀). 100개 모두 정의가 lib/에 있고 cxxscan의 정의와 이름으로 이음",
+    "public": "include/curl/은 lib/CMakeLists.txt의 install(FILES ...)로 설치되는 헤더(File API installers). C 저장소라 공개 헤더의 C 연결 함수 규칙만 듦",
+    "check": "데이터의 FFI 커맨드 100개와 이름, reg(헤더 줄)가 모두 같음"
+  },
+  "notSignals": [
+    {
+      "at": "src/tool_main.c:186",
+      "why": "signal(SIGPIPE, SIG_IGN). 무시만 하고 처리기 함수가 없음"
+    },
+    {
+      "at": "lib/transfer.c:553",
+      "why": "signal(SIGPIPE, SIG_IGN)로 바꾸고 앞의 처리기를 받아 둠"
+    },
+    {
+      "at": "lib/multi.c:1981",
+      "why": "signal(SIGPIPE, data->state.prev_signal). 받아 둔 처리기를 되돌림"
+    }
+  ]
+}

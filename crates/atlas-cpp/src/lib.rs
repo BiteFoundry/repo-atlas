@@ -40,8 +40,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Starts one worker process: a command that runs [`worker`] on its stdin and writes the result to
-/// its stdout (`repo-atlas cpp-worker`).
+/// Starts one worker process: a command that runs [`worker_lines`] on its stdin and stdout
+/// (`repo-atlas cpp-worker`).
 pub type WorkerCommand = dyn Fn() -> std::process::Command + Sync;
 
 pub struct Options<'a> {
@@ -227,6 +227,26 @@ pub struct Job {
     pub units: Vec<Unit>,
 }
 
+/// Section times of one step on stderr when `ATLAS_CPP_PROFILE` is set (C3-3).
+pub struct Laps {
+    on: Option<(Instant, String)>,
+}
+
+impl Laps {
+    pub fn new(what: &str) -> Self {
+        Self {
+            on: std::env::var_os("ATLAS_CPP_PROFILE").map(|_| (Instant::now(), what.to_string())),
+        }
+    }
+
+    pub fn lap(&mut self, section: &str) {
+        if let Some((t, what)) = &mut self.on {
+            eprintln!("profile {what} {section}={:.4}", t.elapsed().as_secs_f64());
+            *t = Instant::now();
+        }
+    }
+}
+
 /// The work of one parsing process: `input` is a [`Job`] as JSON, the result the units' [`Tu`]s as
 /// JSON, in the job's order.
 pub fn worker(input: &str) -> anyhow::Result<String> {
@@ -241,23 +261,78 @@ fn parse_here(scope: &Scope, units: &[Unit]) -> anyhow::Result<Vec<Tu>> {
     Ok(units.iter().map(|u| parser.parse(u, scope)).collect())
 }
 
-/// Parses `units` in `jobs` worker processes (unit `i` goes to process `i % jobs`, each in order)
-/// and gives the results in the units' order.
+/// The work of one parsing process, a unit at a time (C3-3): the first line of `input` is the
+/// [`Scope`] as JSON, every next line a [`Unit`]; for each unit one line with its [`Tu`] goes to
+/// `output` as soon as it is parsed. Ends at the end of `input`.
+pub fn worker_lines(
+    input: impl std::io::BufRead,
+    mut output: impl std::io::Write,
+) -> anyhow::Result<()> {
+    let _guard = lock();
+    let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    let mut lines = input.lines();
+    let scope: Scope = match lines.next() {
+        Some(l) => serde_json::from_str(&l.context("작업 읽기")?).context("작업 형식")?,
+        None => return Ok(()),
+    };
+    for line in lines {
+        let line = line.context("작업 읽기")?;
+        if line.is_empty() {
+            continue;
+        }
+        let unit: Unit = serde_json::from_str(&line).context("작업 형식")?;
+        let tu = parser.parse(&unit, &scope);
+        serde_json::to_writer(&mut output, &tu)?;
+        output.write_all(b"\n")?;
+        output.flush().context("결과 쓰기")?;
+    }
+    Ok(())
+}
+
+/// Parses `units` in `jobs` worker processes and gives the results in the units' order. The
+/// processes take the units from one queue, the largest source files first, so that one slow
+/// process does not hold up the end (C3-3); a result is read as soon as its unit is parsed. Which
+/// process parses a unit does not change its result.
 fn parse_all(
     scope: &Scope,
     units: &[Unit],
     jobs: usize,
     worker: Option<&WorkerCommand>,
 ) -> anyhow::Result<Vec<Tu>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
         return parse_here(scope, units);
     };
-    let results: Vec<anyhow::Result<Vec<Tu>>> = std::thread::scope(|s| {
+    let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by_key(|&i| (std::cmp::Reverse(size(&units[i])), i));
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let slots: Mutex<Vec<Option<Tu>>> = Mutex::new((0..units.len()).map(|_| None).collect());
+    let scope_line = serde_json::to_string(scope)?;
+    let (next, stop, slots, order) = (&next, &stop, &slots, &order);
+    let results: Vec<anyhow::Result<()>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..jobs)
-            .map(|k| {
-                let mine: Vec<Unit> = units.iter().skip(k).step_by(jobs).cloned().collect();
-                s.spawn(move || run_worker(start, scope, mine))
+            .map(|_| {
+                let take = || {
+                    if stop.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    order.get(next.fetch_add(1, Ordering::Relaxed)).copied()
+                };
+                let put = |i: usize, tu: Tu| {
+                    slots.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(tu);
+                };
+                let (start, scope_line) = (start, &scope_line);
+                s.spawn(move || {
+                    let r = run_worker(start, scope_line, units, &take, &put);
+                    if r.is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    r
+                })
             })
             .collect();
         handles
@@ -265,47 +340,80 @@ fn parse_all(
             .map(|h| h.join().unwrap_or_else(|_| bail!("파싱 스레드가 멈춤")))
             .collect()
     });
-    let mut parts = Vec::with_capacity(jobs);
     for r in results {
-        parts.push(r?.into_iter());
+        r?;
     }
-    let mut out = Vec::with_capacity(units.len());
-    for i in 0..units.len() {
-        out.push(
-            parts[i % jobs]
-                .next()
-                .context("파싱 프로세스의 결과가 모자람")?,
-        );
-    }
-    Ok(out)
+    let slots = std::mem::take(&mut *slots.lock().unwrap_or_else(|e| e.into_inner()));
+    slots
+        .into_iter()
+        .map(|t| t.context("파싱 프로세스의 결과가 모자람"))
+        .collect()
 }
 
-fn run_worker(start: &WorkerCommand, scope: &Scope, units: Vec<Unit>) -> anyhow::Result<Vec<Tu>> {
-    use std::io::Write;
-    let job = serde_json::to_string(&Job {
-        scope: scope.clone(),
-        units,
-    })?;
+/// One worker process: gives it units from `take` one at a time and hands each result to `put`.
+fn run_worker(
+    start: &WorkerCommand,
+    scope_line: &str,
+    units: &[Unit],
+    take: &dyn Fn() -> Option<usize>,
+    put: &dyn Fn(usize, Tu),
+) -> anyhow::Result<()> {
+    use std::io::{BufRead, Read, Write};
+    let profile = std::env::var_os("ATLAS_CPP_PROFILE").is_some();
     let mut child = start()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(if profile {
+            std::process::Stdio::inherit()
+        } else {
+            std::process::Stdio::piped()
+        })
         .spawn()
         .context("파싱 프로세스 실행 실패")?;
+    // the process's messages, kept for when it fails
+    let log = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = e.read_to_end(&mut buf);
+            buf
+        })
+    });
     let mut stdin = child.stdin.take().context("stdin")?;
-    let writer = std::thread::spawn(move || stdin.write_all(job.as_bytes()));
-    let out = child.wait_with_output().context("파싱 프로세스")?;
-    writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("작업 쓰기 스레드가 멈춤"))?
-        .context("작업 쓰기")?;
-    if !out.status.success() {
-        let log = String::from_utf8_lossy(&out.stderr);
+    let mut stdout = std::io::BufReader::new(child.stdout.take().context("stdout")?);
+    let mut work = || -> anyhow::Result<()> {
+        writeln!(stdin, "{scope_line}").context("작업 쓰기")?;
+        let mut line = String::new();
+        while let Some(i) = take() {
+            writeln!(stdin, "{}", serde_json::to_string(&units[i])?).context("작업 쓰기")?;
+            stdin.flush().context("작업 쓰기")?;
+            line.clear();
+            if stdout.read_line(&mut line).context("파싱 프로세스 출력")? == 0 {
+                bail!(
+                    "파싱 프로세스가 {}의 결과 없이 끝남",
+                    units[i].file.display()
+                );
+            }
+            put(
+                i,
+                serde_json::from_str(&line).context("파싱 프로세스 출력 형식")?,
+            );
+        }
+        Ok(())
+    };
+    let worked = work();
+    drop(stdin);
+    let status = child.wait().context("파싱 프로세스")?;
+    let log = log
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    if !status.success() || worked.is_err() {
         let tail: Vec<&str> = log.lines().rev().take(10).collect();
         let tail: Vec<&str> = tail.into_iter().rev().collect();
-        bail!("파싱 프로세스 실패 ({})\n{}", out.status, tail.join("\n"));
+        let why = worked.err().map(|e| format!("{e:#}\n")).unwrap_or_default();
+        bail!("파싱 프로세스 실패 ({status})\n{why}{}", tail.join("\n"));
     }
-    serde_json::from_slice(&out.stdout).context("파싱 프로세스 출력 형식")
+    Ok(())
 }
 
 /// The comment text without its markers (`//`, `///`, `//!`, `/* */`, `/** */`, leading `*`).
@@ -615,6 +723,7 @@ fn assemble(
     read: &dyn Fn(&str) -> Option<String>,
 ) -> (Atlas, BuildReport) {
     let _ = scope;
+    let mut laps = Laps::new("assemble");
     let top = o.repo.name.clone();
     let mut report = BuildReport {
         translation_units: units.len(),
@@ -629,6 +738,9 @@ fn assemble(
     let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
     report.lang = lang.into();
     let mut sites = Sites::default();
+    // C3-3: a set beside the list, so that a large repository's tens of thousands of unresolved
+    // calls are not compared with each other (the list keeps its first-seen order)
+    let mut unresolved_seen: HashSet<&str> = HashSet::new();
     for tu in tus {
         if let Some(f) = &tu.failed {
             report.failed_units.push(format!("{}: {f}", tu.file));
@@ -650,7 +762,7 @@ fn assemble(
         sites.unresolved += s.unresolved;
         sites.copies += s.copies;
         for u in &s.unresolved_at {
-            if !sites.unresolved_at.contains(u) {
+            if unresolved_seen.insert(u.as_str()) {
                 sites.unresolved_at.push(u.clone());
             }
         }
@@ -671,10 +783,15 @@ fn assemble(
         .take(UNRESOLVED_KEPT)
         .collect();
 
+    laps.lap("sites");
     // 1. definitions merged by (USR, file, line): one function seen by several units is one, and
     // two programs' functions of the same name (each `main`) stay two
     let mut merged: Vec<Merged> = Vec::new();
     let mut by_key: HashMap<(String, String, u32), usize> = HashMap::new();
+    // C3-3: (merged index, callee, position) of the calls already kept. A header function read by
+    // hundreds of units brings its calls from each; looking them up in the kept list was
+    // quadratic in a large C++ repository
+    let mut kept_calls: HashSet<(usize, &str, parse::At)> = HashSet::new();
     // virtual method → the methods it overrides directly
     let mut bases: HashMap<String, Vec<String>> = HashMap::new();
     for (ui, tu) in tus.iter().enumerate() {
@@ -699,12 +816,15 @@ fn assemble(
                     let m = &mut merged[i];
                     m.units.push(ui);
                     for c in &d.calls {
-                        if !m.calls.iter().any(|(x, _)| x.usr == c.usr && x.at == c.at) {
+                        if kept_calls.insert((i, c.usr.as_str(), c.at)) {
                             m.calls.push((c.clone(), ui));
                         }
                     }
                 }
                 None => {
+                    for c in &d.calls {
+                        kept_calls.insert((merged.len(), c.usr.as_str(), c.at));
+                    }
                     by_key.insert(key, merged.len());
                     merged.push(Merged {
                         def: d.clone(),
@@ -715,6 +835,7 @@ fn assemble(
             }
         }
     }
+    laps.lap("merge");
     // file order, then where they start
     merged.sort_by(|a, b| {
         (a.def.file.as_str(), a.def.start).cmp(&(b.def.file.as_str(), b.def.start))
@@ -735,12 +856,25 @@ fn assemble(
         }
     });
 
+    laps.lap("code");
     // 2. targets: the CMake target listing the file; a header goes to the target, among those
     // of the units that include it, whose sources share the most folders with it
     let unit_targets: Vec<Option<usize>> = units
         .iter()
         .map(|(r, _)| unit_target(targets, r, &top))
         .collect();
+    // C3-3: each target's sources made relative once, and the nearness of a target to a file
+    // worked out once (a header's functions are many, and each was read by many units)
+    let rel_sources: Vec<Vec<String>> = if targets.from_cmake {
+        targets
+            .list
+            .iter()
+            .map(|t| t.sources.iter().filter_map(|s| scope.relative(s)).collect())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut nearness: HashMap<(usize, &str), usize> = HashMap::new();
     let target_of: Vec<usize> = merged
         .iter()
         .map(|m| {
@@ -754,13 +888,13 @@ fn assemble(
             let mut best: Option<(usize, usize)> = None;
             for &u in &m.units {
                 let Some(t) = unit_targets[u] else { continue };
-                let near = targets.list[t]
-                    .sources
-                    .iter()
-                    .filter_map(|s| scope.relative(s))
-                    .map(|s| shared_dirs(&s, f))
-                    .max()
-                    .unwrap_or(0);
+                let near = *nearness.entry((t, f.as_str())).or_insert_with(|| {
+                    rel_sources[t]
+                        .iter()
+                        .map(|s| shared_dirs(s, f))
+                        .max()
+                        .unwrap_or(0)
+                });
                 if best.is_none_or(|(_, n)| near > n) {
                     best = Some((t, near));
                 }
@@ -768,6 +902,7 @@ fn assemble(
             best.map_or(0, |(t, _)| t)
         })
         .collect();
+    laps.lap("targets");
     // tests and the code only tests use leave the graph (C2-2)
     let mut c2 = tests_api::Found::new(&tests_api::Input {
         config: o.config,
@@ -779,6 +914,7 @@ fn assemble(
         target_of: &target_of,
     });
 
+    laps.lap("tests_api");
     // 3. ids: target::namespace::class::name; overloads get their parameter types, then a
     // repeated id the file, then #2, #3
     let base_ids: Vec<String> = merged
@@ -825,6 +961,7 @@ fn assemble(
         }
     }
 
+    laps.lap("ids");
     // 4. edges
     let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, m) in merged.iter().enumerate() {
@@ -910,6 +1047,7 @@ fn assemble(
             }
         }
     }
+    laps.lap("edges");
     // indirect edges after the direct ones: a pair keeps its first kind
     let ind = indirect::resolve(
         tus,
@@ -923,6 +1061,7 @@ fn assemble(
             bases: &bases,
         },
     );
+    laps.lap("indirect");
     for e in &ind.edges {
         out[e.from].push(Site {
             to: e.to,
@@ -959,6 +1098,7 @@ fn assemble(
         .map(|l| l.iter().map(|s| s.to).collect())
         .collect();
     let tests = c2.tests(&adj, &ids, targets);
+    laps.lap("edge_list_tests");
 
     // 5. hubs and names
     let mut called: Vec<u64> = call_sites.iter().copied().filter(|&n| n > 0).collect();
@@ -1026,6 +1166,7 @@ fn assemble(
         }
     }
 
+    laps.lap("names");
     // 6. records
     let mut functions = Vec::with_capacity(merged.len());
     let mut files = HashSet::new();
@@ -1069,6 +1210,7 @@ fn assemble(
     }
     report.files = files.len();
 
+    laps.lap("records");
     // 7. commands: one per `main`, named after its executable target, else its top folder when that
     // has one `main`, else its file
     let mains: Vec<usize> = merged
@@ -1225,9 +1367,11 @@ fn assemble(
         ui: cfg.ui(),
         statechart: None,
     };
+    laps.lap("commands");
     let history = atlas_model::History::new(&atlas);
     let u = atlas_engine::View::new(history.snapshot(0)).unreached();
     report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
+    laps.lap("unreached");
     (atlas, report)
 }
 

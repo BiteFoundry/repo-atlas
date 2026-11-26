@@ -3,9 +3,13 @@
 // Clones each target in watch/targets.json at its pinned commit into a cache folder outside this repo,
 // runs repo-atlas build --report, and compares the numbers with watch/baseline.json.
 // Also checks the commands against the hand-written entry points in watch/expected/<target>.json.
+// C/C++ targets (`lang: "cpp"`, C3-3) take their pinned commit and their configure and compile
+// commands steps from their answer file (watch/cpp/<target>.json, `build`), and are compared with
+// it by scripts/cpp-compare.mjs. Every build has its wall time and the peak memory of its process
+// tree, with a time limit and, when given, a memory limit.
 // Exit codes: 0 all within thresholds, 1 something moved or an expected entry point is missing,
 // 2 errors (clone, build, missing baseline).
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,10 +32,12 @@ const USAGE = `사용법: node scripts/watch.mjs [옵션]
   --update             기준 수치를 이번 결과로 고쳐 씀
   --all                같은 항목도 표에 모두 보임
   --edge-sample        엣지 확인용 표본(무작위 50개와 대상별, 종류별 층화 표본)을 <out>/edge-sample.json에 씀
+  --lang <rust|cpp>    이 언어의 대상만
+  --jobs <N>           C/C++ 대상의 파싱 프로세스 수 (기본은 대상의 jobs, 없으면 4)
 종료 코드: 0 기준 안, 1 바뀐 수치 있음 또는 정답 목록의 진입점을 놓침, 2 오류`;
 
 function parseArgs(argv) {
-  const o = { commits: {}, only: null, update: false, reuse: false, all: false, edgeSample: false };
+  const o = { commits: {}, only: null, update: false, reuse: false, all: false, edgeSample: false, lang: null, jobs: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => {
@@ -59,6 +65,16 @@ function parseArgs(argv) {
       case '--update': o.update = true; break;
       case '--all': o.all = true; break;
       case '--edge-sample': o.edgeSample = true; break;
+      case '--lang': {
+        o.lang = val();
+        if (o.lang !== 'rust' && o.lang !== 'cpp') fail('--lang은 rust나 cpp: ' + o.lang);
+        break;
+      }
+      case '--jobs': {
+        o.jobs = Number(val());
+        if (!Number.isInteger(o.jobs) || o.jobs < 1) fail('--jobs는 1 이상의 정수');
+        break;
+      }
       case '-h': case '--help': console.log(USAGE); process.exit(0);
       default: fail('모르는 인자: ' + a + '\n' + USAGE);
     }
@@ -104,6 +120,83 @@ function step(what, r, okCodes = [0]) {
   return r;
 }
 
+/** The process and every descendant (threads' children too), from /proc. */
+function processTree(pid) {
+  const all = [pid];
+  for (let i = 0; i < all.length; i++) {
+    let kids = '';
+    try {
+      for (const t of fs.readdirSync('/proc/' + all[i] + '/task')) kids += fs.readFileSync('/proc/' + all[i] + '/task/' + t + '/children', 'utf8') + ' ';
+    } catch {}
+    for (const p of kids.split(/\s+/).filter(Boolean)) all.push(Number(p));
+  }
+  return all;
+}
+function rssKb(pid, key = 'VmRSS') {
+  try {
+    return Number(new RegExp(key + ':\\s+(\\d+)').exec(fs.readFileSync('/proc/' + pid + '/status', 'utf8'))?.[1] ?? 0);
+  } catch {
+    return 0;
+  }
+}
+const loadavg1 = () => Math.round(os.loadavg()[0] * 100) / 100;
+
+/**
+ * run() for the build step: the same command and limits, without blocking, so that the resident
+ * memory of the process tree is sampled every 200 ms (C3-3). Gives {code, out, secs, mem} with
+ * mem = {mainMB, childrenMB, treeMB} peaks (children: rust-analyzer, or the C/C++ parse workers
+ * summed) and the 1-minute load average before and after.
+ */
+function runMeasured(cmd, args, { cwd, env, log, timeoutMin = 30 }) {
+  fs.appendFileSync(log, '\n$ ' + [cmd, ...args].join(' ') + '   (' + cwd + ')\n');
+  return new Promise((resolve) => {
+    const load = [loadavg1()];
+    const t = performance.now();
+    const ch = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    const keep = (d) => {
+      out += d;
+      if (out.length > 1 << 27) out = out.slice(-(1 << 26));
+      fs.appendFileSync(log, d);
+    };
+    ch.stdout.on('data', keep);
+    ch.stderr.on('data', keep);
+    let main = 0;
+    let kids = 0;
+    let all = 0;
+    const sample = () => {
+      if (!ch.pid) return;
+      const [me, ...rest] = processTree(ch.pid);
+      main = Math.max(main, rssKb(me, 'VmHWM'));
+      const k = rest.reduce((n, p) => n + rssKb(p), 0);
+      kids = Math.max(kids, k);
+      all = Math.max(all, k + rssKb(me));
+    };
+    const iv = setInterval(sample, 200);
+    let timedOut = false;
+    const kill = setTimeout(() => {
+      timedOut = true;
+      for (const p of processTree(ch.pid).reverse()) {
+        try {
+          process.kill(p, 'SIGKILL');
+        } catch {}
+      }
+    }, timeoutMin * 60_000);
+    let error = null;
+    ch.on('error', (e) => (error = e));
+    ch.on('close', (code, signal) => {
+      clearInterval(iv);
+      clearTimeout(kill);
+      const secs = (performance.now() - t) / 1000;
+      const c = timedOut ? 'timeout' : error ? String(error.message) : code ?? signal;
+      fs.appendFileSync(log, '[exit ' + c + ', ' + secs.toFixed(1) + 's]\n');
+      load.push(loadavg1());
+      const mb = (kb) => Math.round(kb / 102.4) / 10;
+      resolve({ code: c, out, secs, mem: { mainMB: mb(main), childrenMB: mb(kids), treeMB: mb(Math.max(all, main)) }, load });
+    });
+  });
+}
+
 // ---------- numbers ----------
 
 /** Flat metrics from the build report and the data. */
@@ -144,6 +237,56 @@ function metricsOf(report, data, checked) {
   return sortKeys(m);
 }
 
+/**
+ * Flat metrics of a C/C++ target (C3-3): the build report (BUILD-GUIDE 2.8), the data, validate
+ * and the comparison with its answer file (`answer.*`: every count of scripts/cpp-compare.mjs
+ * --json, lists by their length).
+ */
+function cppMetricsOf(report, data, checked, cmp) {
+  const m = {};
+  m.translationUnits = report.translationUnits;
+  m.failedUnits = (report.failedUnits ?? []).length;
+  m.unitsWithErrors = report.unitsWithErrors;
+  m.files = report.files;
+  m.functions = report.functions;
+  m.templateFunctions = report.templateFunctions;
+  for (const [k, v] of Object.entries(report.edges ?? {})) m['edges.' + k] = v;
+  m.inferredEdges = report.inferredEdges;
+  const pct = (x) => Math.round((x ?? 0) * 10000) / 100;
+  m.inferredEdgePct = pct(report.inferredEdgeRatio);
+  m.callSites = report.callSites?.total ?? 0;
+  m.unresolvedCalls = report.callSites?.unresolved ?? 0;
+  m.unresolvedCallPct = pct(report.unresolvedCallRatio);
+  m.commands = report.commands;
+  for (const c of data.base.commands) m['commandGroups.' + c.group] = (m['commandGroups.' + c.group] ?? 0) + 1;
+  m.tests = (data.tests ?? []).length;
+  m.summaryMissing = report.summaryMissing;
+  m.hubs = report.hubs.length;
+  m.hubThreshold = report.hubThreshold;
+  m.unreached = report.unreached;
+  const a = report.adapters ?? {};
+  for (const k of ['routes', 'rpcs', 'subcommands']) m['adapters.' + k] = a[k] ?? 0;
+  m['adapters.unmatchedRequests'] = (a.unmatchedRequests ?? []).length;
+  m['adapters.inlineHandlers'] = (a.inlineHandlers ?? []).length;
+  m['indirect.sites'] = report.indirect?.sites ?? 0;
+  m['indirect.unresolved'] = report.indirect?.unresolved ?? 0;
+  m.configMissingRoots = (report.configMissingRoots ?? []).length;
+  m['validate.errors'] = checked.errors.length;
+  for (const w of checked.warnings) m['validate.warnings.' + w.code] = (m['validate.warnings.' + w.code] ?? 0) + 1;
+  const flat = (o, pre) => {
+    for (const [k, v] of Object.entries(o ?? {})) {
+      if (typeof v === 'number') m[pre + k] = v;
+      else if (Array.isArray(v)) m[pre + k] = v.length;
+      else if (v && typeof v === 'object') flat(v, pre + k + '.');
+    }
+  };
+  if (cmp) {
+    const { expected: _e, data: _d, stages: _s, complete: _c, ok: _o, ...rest } = cmp;
+    flat(rest, 'answer.');
+  }
+  return sortKeys(m);
+}
+
 const sortKeys = (o) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 const LABELS = {
@@ -179,10 +322,18 @@ const LABELS = {
   'adapters.unmatchedRequests': '맞는 라우트 없는 요청',
   'adapters.inlineHandlers': '인라인 핸들러',
   'validate.errors': '검사 오류',
+  translationUnits: '번역 단위',
+  failedUnits: '읽지 못한 번역 단위',
+  unitsWithErrors: '오류가 난 번역 단위',
+  templateFunctions: '템플릿 함수',
+  unreached: '닿지 않는 함수',
+  'indirect.sites': '간접 호출 곳',
+  'indirect.unresolved': '대상 없는 간접 호출',
+  memoryOver: '메모리 한도 넘음(MB)',
 };
 function label(k) {
   if (LABELS[k]) return LABELS[k];
-  const pre = [['edges.', '엣지 '], ['commandGroups.', '커맨드 묶음 '], ['testKinds.', '테스트 종류 '], ['validate.warnings.', '검사 경고 ']];
+  const pre = [['edges.', '엣지 '], ['commandGroups.', '커맨드 묶음 '], ['testKinds.', '테스트 종류 '], ['validate.warnings.', '검사 경고 '], ['answer.', '정답 대조 ']];
   for (const [p, l] of pre) if (k.startsWith(p)) return l + k.slice(p.length);
   return k;
 }
@@ -363,18 +514,39 @@ if (!fs.existsSync(bin)) fail('repo-atlas 실행 파일이 없음: ' + bin + ' (
 const config = JSON.parse(fs.readFileSync(targetsPath, 'utf8'));
 const expectedDir = path.resolve(opt.expected ?? path.join(ROOT, 'watch/expected'));
 const baseline = fs.existsSync(baselinePath) ? JSON.parse(fs.readFileSync(baselinePath, 'utf8')) : { schema: 'repo-atlas-watch/1', targets: {} };
+/** Time limit (minutes; the build is killed) and memory limit (MB of the process tree; over it the
+ * target counts as moved) of a target: its own, else `limits.<lang>` of targets.json. */
+function limitOf(t) {
+  const d = config.limits?.[t.lang ?? 'rust'] ?? {};
+  return { minutes: t.timeoutMinutes ?? d.minutes ?? 40, memoryMB: t.memoryLimitMB ?? d.memoryMB ?? null };
+}
+const mbText = (x) => (x === undefined || x === null ? '-' : x >= 1024 ? (x / 1024).toFixed(2) + 'GB' : Math.round(x) + 'MB');
+
 let targets = config.targets;
+if (opt.lang) targets = targets.filter((t) => (t.lang ?? 'rust') === opt.lang);
 if (opt.only) {
   const unknown = opt.only.filter((n) => !targets.some((t) => t.name === n));
   if (unknown.length) fail('대상 목록에 없음: ' + unknown.join(', '));
   targets = targets.filter((t) => opt.only.includes(t.name));
+}
+// C/C++ targets (C3-3): url, commit and build steps come from the answer file
+for (const t of targets) {
+  if (t.lang !== 'cpp') continue;
+  const file = path.resolve(ROOT, t.answer ?? path.join('watch/cpp', t.name + '.json'));
+  if (!fs.existsSync(file)) fail(t.name + '의 정답 파일이 없음: ' + file);
+  t.answerFile = file;
+  const a = JSON.parse(fs.readFileSync(file, 'utf8'));
+  t.url ??= a.url;
+  t.commit ??= a.commit;
+  t.steps ??= (a.build?.steps ?? []).filter((x) => !/^git\b.*\bclone\b/.test(x));
+  t.compileCommands ??= /^[^\s(]+/.exec(a.build?.compileCommands ?? '')?.[0] ?? 'compile_commands.json';
 }
 for (const n of Object.keys(opt.commits)) if (!targets.some((t) => t.name === n)) fail('--commit의 대상이 목록에 없음: ' + n);
 if (opt.update && Object.keys(opt.commits).length) fail('--update와 --commit은 함께 쓰지 않음. 커밋을 바꾸려면 targets.json의 commit을 고칠 것');
 
 const toolchainFile = fs.readFileSync(path.join(ROOT, 'rust-toolchain.toml'), 'utf8');
 const toolchain = opt.toolchain ?? /channel\s*=\s*"([^"]+)"/.exec(toolchainFile)?.[1];
-const env = { ...process.env, CARGO_HTTP_USER_AGENT: UA, CARGO_TERM_COLOR: 'never', GIT_TERMINAL_PROMPT: '0' };
+const env = { ...process.env, CARGO_HTTP_USER_AGENT: UA, GIT_HTTP_USER_AGENT: UA, CARGO_TERM_COLOR: 'never', GIT_TERMINAL_PROMPT: '0' };
 if (toolchain) env.RUSTUP_TOOLCHAIN = toolchain;
 
 fs.mkdirSync(path.join(work, 'repos'), { recursive: true });
@@ -391,7 +563,8 @@ console.log('작업 폴더 ' + work + ', 결과 ' + out + '\n');
 const results = [];
 for (const t of targets) {
   const commit = opt.commits[t.name] ?? t.commit;
-  const r = { name: t.name, url: t.url, dir: t.dir ?? '.', commit, pinned: t.commit, times: {}, status: 'ok' };
+  const cpp = t.lang === 'cpp';
+  const r = { name: t.name, lang: t.lang ?? 'rust', url: t.url, dir: t.dir ?? '.', commit, pinned: t.commit, times: {}, status: 'ok' };
   results.push(r);
   const log = path.join(out, t.name + '.log');
   fs.writeFileSync(log, '');
@@ -414,13 +587,47 @@ for (const t of targets) {
     const have = run('git', ['cat-file', '-e', commit + '^{commit}'], { cwd: repoDir, env, log }).code === 0;
     if (!have) step('git fetch', run('git', ['fetch', '-q', '--depth', '1', '--no-tags', 'origin', commit], { cwd: repoDir, env, log, timeoutMin: 15 }));
     step('git checkout', run('git', ['-c', 'advice.detachedHead=false', 'checkout', '-q', '--force', commit], { cwd: repoDir, env, log }));
-    step('git clean', run('git', ['clean', '-fdq'], { cwd: repoDir, env, log }));
+    // C/C++: the build folder of the same commit and steps stays (BUILD-GUIDE 7.7)
+    const ccFile = cpp ? path.join(repoDir, t.compileCommands) : null;
+    const stepsStamp = cpp ? path.join(work, 'repos', t.name + '.steps.json') : null;
+    const stepsKey = cpp ? JSON.stringify({ commit, steps: t.steps }) : null;
+    const prepared = cpp && fs.existsSync(ccFile) && fs.existsSync(stepsStamp) && fs.readFileSync(stepsStamp, 'utf8') === stepsKey;
+    if (!prepared) step('git clean', run('git', ['clean', '-fdq'], { cwd: repoDir, env, log }));
     r.times.clone = (performance.now() - t0) / 1000;
     r.cached = have;
     r.date = run('git', ['show', '-s', '--format=%cI', 'HEAD'], { cwd: repoDir, env, log }).out.trim();
     r.title = run('git', ['show', '-s', '--format=%s', 'HEAD'], { cwd: repoDir, env, log }).out.trim();
     if (reusable) {
       r.reused = true;
+    } else if (cpp) {
+      // 2. configure and compile commands: the answer file's build steps, in the repository
+      const t1 = performance.now();
+      if (!prepared) {
+        fs.rmSync(stepsStamp, { force: true });
+        for (const x of t.steps) step(x, run('sh', ['-c', x], { cwd: repoDir, env, log, timeoutMin: t.stepMinutes ?? 30 }));
+        if (!fs.existsSync(ccFile)) throw new Error('빌드 단계가 컴파일 명령을 만들지 않음: ' + ccFile);
+        fs.writeFileSync(stepsStamp, stepsKey);
+      }
+      r.times.fetch = (performance.now() - t1) / 1000;
+      r.prepared = prepared;
+      // 3. index, extract, check
+      for (const f of [dataFile, reportFile, stamp]) fs.rmSync(f, { force: true });
+      r.jobs = opt.jobs ?? t.jobs ?? 4;
+      const args = ['build', repoDir, '--lang', 'cpp', '--compile-commands', ccFile, '--out', dataFile, '--report', reportFile, '--name', t.name, '--jobs', String(r.jobs)];
+      if (t.config) args.push('--config', path.join(repoDir, t.config));
+      const b = step('repo-atlas build', await runMeasured(bin, args, { cwd: repoDir, env, log, timeoutMin: limitOf(t).minutes }), [0, 1]);
+      r.times.build = b.secs;
+      r.mem = b.mem;
+      r.load = b.load;
+      r.buildExit = b.code;
+      const tm = (k) => {
+        const m = new RegExp(k + ' ([0-9.]+)초').exec(b.out);
+        return m ? Number(m[1]) : undefined;
+      };
+      r.times.index = tm('파싱');
+      r.times.extract = tm('합치기');
+      if (!fs.existsSync(dataFile) || !fs.existsSync(reportFile)) throw new Error('repo-atlas build가 데이터나 보고서를 쓰지 않음 (종료 ' + b.code + ')\n' + b.out.trim().split('\n').slice(-15).join('\n'));
+      fs.writeFileSync(stamp, commit + '\n');
     } else {
       // 2. dependencies (the target's own Cargo.lock)
       const locked = t.locked !== false && fs.existsSync(path.join(wsDir, 'Cargo.lock'));
@@ -429,8 +636,10 @@ for (const t of targets) {
       for (const f of [dataFile, reportFile, stamp]) fs.rmSync(f, { force: true });
       const args = ['build', wsDir, '--out', dataFile, '--report', reportFile, '--name', t.name];
       if (t.config) args.push('--config', path.join(repoDir, t.config));
-      const b = step('repo-atlas build', run(bin, args, { cwd: wsDir, env, log, timeoutMin: t.timeoutMinutes ?? 40 }), [0, 1]);
+      const b = step('repo-atlas build', await runMeasured(bin, args, { cwd: wsDir, env, log, timeoutMin: limitOf(t).minutes }), [0, 1]);
       r.times.build = b.secs;
+      r.mem = b.mem;
+      r.load = b.load;
       r.buildExit = b.code;
       const tm = (k) => {
         const m = new RegExp(k + ' ([0-9.]+)초').exec(b.out);
@@ -446,9 +655,19 @@ for (const t of targets) {
     const checked = JSON.parse(v.out.slice(v.out.indexOf('{')));
     const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
     const data = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
-    const metrics = metricsOf(report, data, checked);
+    let metrics;
+    if (cpp) {
+      // 4. the answer file, every stage (watch/cpp/README.md 2장)
+      const cmpFile = path.join(out, t.name + '.compare.json');
+      fs.rmSync(cmpFile, { force: true });
+      const c = run(process.execPath, [path.join(ROOT, 'scripts/cpp-compare.mjs'), t.answerFile, dataFile, '--report', reportFile, '--stage', 'all', '--json', cmpFile, '--quiet'], { cwd: out, env, log });
+      if ((c.code !== 0 && c.code !== 1) || !fs.existsSync(cmpFile)) throw new Error('cpp-compare 실패 (종료 ' + c.code + ')\n' + c.out.trim().split('\n').slice(-15).join('\n'));
+      const cmp = JSON.parse(fs.readFileSync(cmpFile, 'utf8'));
+      r.answer = { file: path.relative(ROOT, t.answerFile), ok: cmp.ok, counts: answerCounts(cmp) };
+      metrics = cppMetricsOf(report, data, checked, cmp);
+    } else metrics = metricsOf(report, data, checked);
     const expFile = path.join(expectedDir, t.name + '.json');
-    if (fs.existsSync(expFile)) {
+    if (!cpp && fs.existsSync(expFile)) {
       const expected = JSON.parse(fs.readFileSync(expFile, 'utf8'));
       r.entry = checkEntries(expected, data, report);
       r.entry.commit = expected.commit;
@@ -460,7 +679,7 @@ for (const t of targets) {
     r.commandIds = data.base.commands.map((c) => c.id).sort();
     const tt = r.times;
     console.log(
-      (r.reused ? '(이전 결과를 씀) ' : '') + '받기 ' + secs(tt.clone) + (r.cached ? '(캐시)' : '') + ', 의존성 ' + secs(tt.fetch) + ', 색인 ' + secs(tt.index) + ', 추출 ' + secs(tt.extract) + ', build 전체 ' + secs(tt.build),
+      (r.reused ? '(이전 결과를 씀) ' : '') + '받기 ' + secs(tt.clone) + (r.cached ? '(캐시)' : '') + ', ' + (cpp ? '빌드 준비 ' : '의존성 ') + secs(tt.fetch) + (r.prepared ? '(캐시)' : '') + ', ' + (cpp ? '파싱 ' : '색인 ') + secs(tt.index) + ', ' + (cpp ? '합치기 ' : '추출 ') + secs(tt.extract) + ', build 전체 ' + secs(tt.build) + (r.mem ? ', 최대 메모리 ' + mbText(r.mem.treeMB) + ', 부하 ' + r.load.join('→') : ''),
     );
   } catch (e) {
     r.status = 'error';
@@ -470,8 +689,23 @@ for (const t of targets) {
   }
 }
 
+/** found/expected of each part of a cpp-compare result (C3-3). */
+function answerCounts(cmp) {
+  const parts = [['functions', '함수'], ['edges', '엣지'], ['commands', '커맨드'], ['tests', '시험'], ['api', '공개 API'], ['signals', '신호 처리기'], ['routes', '라우트'], ['indirect', '간접 엣지']];
+  const out = [];
+  for (const [k, l] of parts) if (cmp[k] && typeof cmp[k].expected === 'number') out.push(l + ' ' + cmp[k].found + '/' + cmp[k].expected);
+  if (cmp.edges?.sites) out.push('호출 표본 ' + cmp.edges.sites.found + '/' + cmp.edges.sites.expected);
+  if (cmp.commands && typeof cmp.commands.inlineFound === 'number' && cmp.commands.inlineFound + cmp.commands.inlineMissing > 0) out.push('인라인 ' + cmp.commands.inlineFound + '/' + (cmp.commands.inlineFound + cmp.commands.inlineMissing));
+  return out;
+}
+
 /** Lines about the expected entry points of one target. */
 function entryLines(r) {
+  if (r.answer) {
+    const m = r.metrics ?? {};
+    const bad = ['answer.functions.missing', 'answer.edges.missing', 'answer.edges.kindDiff', 'answer.commands.missing', 'answer.commands.inlineMissing'].reduce((n, k) => n + (m[k] ?? 0), 0);
+    return ['정답 대조 (' + r.answer.file + ', 모든 단계): ' + r.answer.counts.join(', ') + (r.answer.ok ? '' : '. 놓치거나 다른 것 ' + bad + '개는 기준 수치(answer.*)와 맞춤')];
+  }
   const e = r.entry;
   if (!e) return r.metrics ? ['진입점 정답 목록 없음 (' + path.join(path.relative(ROOT, expectedDir) || '.', r.name + '.json') + ')'] : [];
   const out = ['진입점: 정답 ' + e.expected + '개(커맨드 ' + e.commands + ', 인라인 ' + e.inline + ') 중 찾음 ' + e.found + ', 놓침 ' + e.missing.length + ', 핸들러 다름 ' + e.handler.length + ', 더 찾음 ' + e.extra.length + (e.outOfScope ? ', 범위 밖으로 둔 것 ' + e.outOfScope : '')];
@@ -510,6 +744,8 @@ for (const r of results) {
   }
   const c = compare(r, base, { ...thresholds, ...(t.thresholds ?? {}) });
   if (base.commit !== r.commit) c.rows.unshift({ key: 'commit', base: base.commit.slice(0, 12), now: r.commit.slice(0, 12), delta: 0, abs: 0, rel: 0, status: 'moved', commit: true });
+  const memLimit = limitOf(t).memoryMB;
+  if (memLimit && r.mem && r.mem.treeMB > memLimit) c.rows.unshift({ key: 'memoryLimit', base: memLimit, now: r.mem.treeMB, delta: 0, abs: 0, rel: 0, status: 'moved', memory: true });
   r.rows = c.rows;
   r.added = c.added;
   r.removed = c.removed;
@@ -517,7 +753,7 @@ for (const r of results) {
   const changed = c.rows.filter((x) => x.status !== 'same');
   if (!opt.update) r.status = moved.length ? 'moved' : 'ok';
   const shown = opt.all ? c.rows : changed;
-  const cellsOf = (x) => (x.commit ? ['커밋', 'commit', x.base, x.now, '-', '0', STATUS.moved] : cells(x));
+  const cellsOf = (x) => (x.commit ? ['커밋', 'commit', x.base, x.now, '-', '0', STATUS.moved] : x.memory ? ['최대 메모리(한도)', 'memoryLimit', mbText(x.base), mbText(x.now), '-', '-', STATUS.moved] : cells(x));
   if (shown.length) {
     text.push(textTable(HEAD, shown.map(cellsOf), RIGHT));
     md.push(mdTable(HEAD, shown.map(cellsOf)));
@@ -534,18 +770,34 @@ for (const r of results) {
   summary.push([r.name, r.commit.slice(0, 12), opt.update ? '기준 고침' : moved.length ? '바뀜' : '통과', String(c.rows.length), String(moved.length)]);
 }
 
-const timeHead = ['대상', '받기', '의존성', '색인', '추출', 'build 전체'];
+const timeHead = ['대상', '받기', '의존성', '색인', '추출', 'build 전체', '최대 메모리', '부하(1분)'];
 const entryHead = ['대상', '정답', '커맨드', '인라인', '찾음', '놓침', '핸들러 다름', '더 찾음', '범위 밖'];
 const entryRows = results.filter((r) => r.entry).map((r) => [r.name, ...['expected', 'commands', 'inline', 'found'].map((k) => String(r.entry[k])), ...['missing', 'handler', 'extra'].map((k) => String(r.entry[k].length)), String(r.entry.outOfScope)]);
-const timeRows = results.map((r) => [r.name, secs(r.times.clone) + (r.cached ? '(캐시)' : ''), secs(r.times.fetch), secs(r.times.index), secs(r.times.extract), secs(r.times.build)]);
+const loadText = (r) => (r.load ? r.load.join('→') : '-');
+const timeRows = results.filter((r) => r.lang !== 'cpp').map((r) => [r.name, secs(r.times.clone) + (r.cached ? '(캐시)' : ''), secs(r.times.fetch), secs(r.times.index), secs(r.times.extract), secs(r.times.build), mbText(r.mem?.treeMB), loadText(r)]);
+// C/C++ (C3-3): the build folder's steps, libclang parsing, merging; memory of the main process,
+// of the parse processes together, of the whole tree, and the target's limits
+const cppTimeHead = ['대상', '받기', '빌드 준비', '파싱', '합치기', 'build 전체', '프로세스', '본 프로세스', '파싱 프로세스 합', '최대 메모리', '한도', '부하(1분)'];
+const cppTimeRows = results
+  .filter((r) => r.lang === 'cpp')
+  .map((r) => {
+    const l = limitOf(config.targets.find((x) => x.name === r.name));
+    return [r.name, secs(r.times.clone) + (r.cached ? '(캐시)' : ''), secs(r.times.fetch) + (r.prepared ? '(캐시)' : ''), secs(r.times.index), secs(r.times.extract), secs(r.times.build), String(r.jobs ?? '-'), mbText(r.mem?.mainMB), mbText(r.mem?.childrenMB), mbText(r.mem?.treeMB), l.minutes + '분' + (l.memoryMB ? ', ' + mbText(l.memoryMB) : ''), loadText(r)];
+  });
+const answerHead = ['대상', '정답 파일', '대조 (모든 단계)'];
+const answerRows = results.filter((r) => r.answer).map((r) => [r.name, r.answer.file, r.answer.counts.join(', ')]);
 const sumHead = ['대상', '커밋', '결과', '항목', '바뀜'];
 console.log(text.join('\n'));
 console.log(textTable(sumHead, summary, [false, false, false, true, true]));
 if (entryRows.length) console.log('\n진입점 (정답 목록 대비)\n' + textTable(entryHead, entryRows, [false, true, true, true, true, true, true, true, true]));
-console.log('\n' + textTable(timeHead, timeRows, [false, true, true, true, true, true]));
+if (answerRows.length) console.log('\nC/C++ 정답 대조\n' + textTable(answerHead, answerRows, [false, false, false]));
+if (timeRows.length) console.log('\n' + textTable(timeHead, timeRows, [false, true, true, true, true, true, true, false]));
+if (cppTimeRows.length) console.log('\nC/C++ 시간과 메모리\n' + textTable(cppTimeHead, cppTimeRows, [false, true, true, true, true, true, true, true, true, true, false, false]));
 md.push('## 요약', '', mdTable(sumHead, summary), '');
 if (entryRows.length) md.push('## 진입점 (정답 목록 대비)', '', mdTable(entryHead, entryRows), '');
-md.push('## 시간', '', mdTable(timeHead, timeRows), '');
+if (answerRows.length) md.push('## C/C++ 정답 대조', '', mdTable(answerHead, answerRows), '');
+if (timeRows.length) md.push('## 시간', '', mdTable(timeHead, timeRows), '');
+if (cppTimeRows.length) md.push('## C/C++ 시간과 메모리', '', mdTable(cppTimeHead, cppTimeRows), '');
 
 if (opt.edgeSample) {
   const datas = results.filter((r) => r.metrics).map((r) => [r.name, JSON.parse(fs.readFileSync(path.join(out, r.name + '.json'), 'utf8'))]);

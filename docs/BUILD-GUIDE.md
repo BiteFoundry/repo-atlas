@@ -184,6 +184,8 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 타깃(데이터의 `crates`): CMake File API(codemodel v2)의 실행 파일과 라이브러리, CMake가 정한 차례(이름 순). configure할 때 쿼리를 넣고, 주어진 컴파일 명령 파일 옆에 응답(`.cmake/api/v1/reply`)이 있으면 그것도 읽음. 없으면 맨 위 폴더마다 하나(맨 위에 있는 파일은 저장소 이름)
   - 함수의 타깃: 그 파일을 소스로 가진 타깃. 헤더는 그 헤더의 함수를 읽은 번역 단위들의 타깃 가운데 소스 폴더가 헤더와 가장 많이 겹치는 것
 - 파싱: 컴파일 명령마다(같은 파일이 여럿이면 처음 것) libclang으로 읽음. clang crate는 한 프로세스에 libclang 하나만 허용하므로 번역 단위를 `--jobs N`개 프로세스(`repo-atlas cpp-worker`)에 나눔. 기본은 코어 수(8까지). 결과는 번역 단위 경로 차례로 합치므로 N과 상관없이 같은 데이터
+  - 나누는 법(C3-3): 프로세스들이 큐 하나에서 번역 단위를 하나씩 가져감(소스 파일이 큰 것부터). 프로세스는 첫 줄로 범위(`Scope`)를, 다음 줄마다 번역 단위 하나를 받고, 읽는 대로 그 결과를 한 줄로 돌려줌. 결과는 번역 단위 차례의 자리에 넣으므로 어느 프로세스가 읽었는지와 상관없음
+  - `ATLAS_CPP_PROFILE=1`: 번역 단위마다 libclang, 진단, 함수 걷기, HTTP, 간접 엣지, 시험과 API, 해제에 걸린 초와 정의, 호출 수를 한 줄씩(`profile <파일> libclang=… walk=…`), 합치기의 구간마다 걸린 초를(`profile assemble <구간>=…`) 표준 오류에 씀. 데이터는 바뀌지 않음
   - 컴파일 명령에서 컴파일러, 소스 파일, `-c`, `-o`, 의존 파일 옵션(`-MD`, `-MF` 등)을 빼고 `-w`(경고 끔)와 `-fparse-all-comments`(`//` 주석도 함수에 붙임)를 더함
   - 번역 단위의 언어는 libclang이 읽는 언어: 마지막 `-x`(`c`, `c-header`면 C), 없으면 파일 끝말(`.c`, `.h`, `.i`면 C, 나머지는 C++). 선언의 언어(libclang은 C++ 번역 단위의 `int main()`도 C로 알림)로 정하지 않음. C 번역 단위의 함수는 모두 C 연결이고(공개 API 규칙 1), 보고서의 `lang`도 이것으로 정함
 - 다른 OS(C3-4, 쓰는 순서와 시험한 범위는 `docs/OS-SUPPORT.md`)
@@ -482,3 +484,34 @@ node scripts/scale-real.mjs --work ~/scale --target uv --steps build --features 
 - index: `rust-analyzer scip`을 설정마다 돌려(`--index <a,b>`로 고름) SCIP을 만들고 `build --scip`으로 데이터와 보고서(`data-index-<설정>.report.json`)를 만든 뒤, 기본 설정과 함수, 엣지, 커맨드, 테스트 수와 한쪽에만 있는 엣지 수를 견줌. 설정은 `--config-path`로 주는 LSP 설정 JSON(`default`, `no-test`, `no-build-scripts`, `no-test-no-build-scripts`)과 `--num-threads 8`(`threads-8`)
 - `--config-path`에서 rust-analyzer 1.99.1의 `scip`이 따르는 것과 따르지 않는 것: `cfg.setTest: false`는 따름. `cargo.buildScripts.enable: false`와 `procMacro.enable: false`는 따르지 않음(SCIP이 바이트 단위로 같음). 빌드 스크립트는 `cargo.buildScripts.overrideCommand: ["true"]`(아무것도 내지 않는 명령)로만 끌 수 있음
 - `repo-atlas build`는 이 설정을 쓰지 않음. qdrant에서 재 보니 데이터를 그대로 두고 빨라지는 설정이 없었음. `--num-threads`는 같은 시간, `setTest: false`는 21% 빠르지만 테스트가 모두 빠지고, 빌드 스크립트를 끄면 빌드된 target에서는 같은 시간이고 빈 target에서만 33% 빠르지만 proc-macro가 펼친 함수와 엣지가 빠짐. `scip` 시간의 90%는 rust-analyzer가 한 스레드로 SCIP을 쓰는 구간(`docs/RESULT-rust-11.md`의 11-3 절 7장)
+
+### 7.7 C/C++ 대상 (C3-3)
+
+감시는 Rust 대상 넷과 함께 C/C++ 대상 다섯을 돌린다. `watch/targets.json`의 항목에 `lang: "cpp"`를 두면 C/C++ 대상이다. 주소, 커밋, 빌드 단계는 그 대상의 정답 파일(`answer`, 기본 `watch/cpp/<이름>.json`, 형식은 `watch/cpp/README.md`)에서 읽는다.
+
+| 이름 | 저장소 | 커밋 | 빌드 준비 | 보는 것 |
+|---|---|---|---|---|
+| lz4 | lz4/lz4 | `4e51256` (2026-11-11) | `make clean`, `bear -- make -j8` | C, Makefile, main, 신호 처리기, 공개 C API |
+| leveldb | google/leveldb | `bb74ef7` (2026-10-08) | CMake configure와 `ninja -C build` | 가상 호출, argv 비교 CLI, 공개 API |
+| ninja | ninja-build/ninja | `1a8fee2` (2026-11-03) | CMake configure와 `ninja -C build` | `{"이름", 함수}` 표의 CLI 도구, 인라인 핸들러, 신호 처리기 |
+| curl | curl/curl | `f16e78e` (2026-11-11) | File API 쿼리와 CMake configure(빌드하지 않음) | 큰 C 저장소(번역 단위 234, 함수 3,153), 공개 C API 100 |
+| rocksdb | facebook/rocksdb | `46d8a26` (2026-11-11) | File API 쿼리와 CMake configure(빌드하지 않음) | 큰 C++ 저장소(번역 단위 402, 함수 17,944), 가상 호출, spawn과 chan, 공개 C API 1,793 |
+
+대상마다 하는 일:
+
+1. 받기: Rust 대상과 같음(`git fetch --depth 1`). git은 `GIT_HTTP_USER_AGENT="repo-atlas-build (generic client)"`로 돎
+2. 빌드 준비: 정답 파일 `build.steps` 가운데 `git clone` 단계를 뺀 것을 차례로 저장소 폴더에서 `sh -c`로 돌림(단계마다 30분, `stepMinutes`로 바꿈). 컴파일 명령 파일은 `build.compileCommands`의 첫 낱말(`build/compile_commands.json`). 같은 커밋과 같은 단계로 만든 기록(`<work>/repos/<이름>.steps.json`)과 컴파일 명령 파일이 있으면 단계를 다시 돌리지 않고 `git clean`도 하지 않음(빌드 폴더를 그대로 씀)
+3. 색인과 추출: `repo-atlas build <폴더> --lang cpp --compile-commands <파일> --jobs N --report`. N은 `--jobs`, 대상의 `jobs`, 없으면 4
+4. 검사: `repo-atlas validate --format json`
+5. 정답 대조: `node scripts/cpp-compare.mjs <정답> <데이터> --report <보고서> --stage all --json <out>/<이름>.compare.json`. 놓친 항목이 있어도(종료 1) 오류가 아니고, 수가 기준 수치(`answer.*`)와 같은지만 봄. 알고 있는 놓침(leveldb의 가상 호출 6곳, ninja의 자유 `operator==`)이 고쳐지면 "바뀜"으로 나오므로 그 커밋에서 `--update`로 기준을 고침
+
+수치는 7.3의 표에 더해 `translationUnits`, `failedUnits`, `unitsWithErrors`, `templateFunctions`, `unreached`, `indirect.sites`, `indirect.unresolved`와 `answer.*`(cpp-compare `--json` 결과의 모든 수, 목록은 길이)를 씀. `unresolvedCalls`는 보고서 `callSites.unresolved`. 새 키의 허용 범위는 `answer.*`, `translationUnits`, `failedUnits`, `unitsWithErrors`가 0이고 나머지는 7.3과 같음.
+
+시간과 메모리:
+
+- 모든 대상(Rust 포함)의 `repo-atlas build`를 200ms마다 `/proc`로 보아 본 프로세스, 자식 프로세스의 합(rust-analyzer, C/C++ 파싱 프로세스), 프로세스 트리 전체의 최대 RSS를 재고, 앞뒤의 1분 부하 평균을 적음. 시간과 메모리는 기준 수치에 넣지 않음(부하에 따라 바뀜)
+- 한도: `limits.<lang>.minutes`를 넘으면 build를 멈추고 오류(종료 2), `limits.<lang>.memoryMB`를 넘으면 그 대상이 "바뀜"(종료 1). 대상의 `timeoutMinutes`, `memoryLimitMB`가 덮어씀. Rust는 전처럼 40분이고 메모리 한도가 없음. C/C++ 기본은 20분, 3GB이고 rocksdb는 60분, 8GB
+- `watch-report.md`: 요약 표와 대상별 표는 Rust 대상과 같은 꼴. 그 아래 "C/C++ 정답 대조"(대상마다 함수, 엣지, 커맨드, 시험, 공개 API, 신호 처리기, 라우트, 간접 엣지, 호출 표본의 찾음/정답)와 "C/C++ 시간과 메모리"(받기, 빌드 준비, 파싱, 합치기, build 전체, 프로세스 수, 본 프로세스, 파싱 프로세스 합, 최대 메모리, 한도, 부하). Rust 대상의 "시간" 표에도 최대 메모리와 부하 칸이 있음
+- `--lang rust`나 `--lang cpp`로 한 언어의 대상만 돌림
+
+준비: libclang 18(`LIBCLANG_PATH`), cmake, ninja, bear(lz4), curl이 configure에서 찾는 OpenSSL, zlib, zstd, libpsl, nghttp2의 개발 헤더. 큰 저장소 둘의 측정값과 줄인 것은 `docs/result-cpp3/C3-3.md`.
