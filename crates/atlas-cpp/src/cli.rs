@@ -1,0 +1,1784 @@
+//! CLI commands of C and C++ programs (C2-3, docs/result-cpp2/C2-3-design.md): words compared in
+//! `if` chains (`strcmp(argv[1], "add") == 0`, `cmd == "init"`, `word.compare("log") == 0`), words
+//! looked up in `{"name", function}` tables (`tables.rs`), the name a program runs as
+//! (`argv[0]`), getopt options whose value is looked up in a table (`ninja -t browse`), CLI11
+//! subcommands and the positional word of cxxopts. They become commands of the group `CLI` the way
+//! clap subcommands do in Rust: the path of words is the id and the label, the function the branch
+//! hands its work to is the root, the branch is the registration.
+//!
+//! Each worker reads the shapes in the functions it parses ([`scan`], into [`Facts`]); [`commands`]
+//! puts the translation units together against the graph's functions.
+use crate::parse::{At, Tu};
+use crate::tables::{self, Table, Use};
+use atlas_model::schema::Command;
+use clang::{Entity, EntityKind, EvaluationResult};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// A function definition by what merges it across units: USR, file and the line it starts on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FnRef {
+    pub usr: String,
+    pub file: String,
+    pub line: u32,
+}
+
+impl FnRef {
+    pub fn of(d: &crate::parse::Def) -> Self {
+        Self {
+            usr: d.usr.clone(),
+            file: d.file.clone(),
+            line: d.start.line,
+        }
+    }
+}
+
+/// Where a compared string comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Word {
+    /// `main`'s first word: `argv[1]`, `argv[optind]`
+    Argv,
+    /// the name `main` runs as: `argv[0]`, or a call made with it (`basename(argv[0])`)
+    Argv0,
+    /// a parameter of the function (by index), what its callers pass
+    Param(u32),
+    /// `optarg` under a getopt `case`: the option as written (`-t`, `--color`)
+    Optarg(String),
+    /// a cxxopts positional value, with the program name `cxxopts::Options` gives
+    Positional(Option<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StmtKind {
+    /// `return`
+    Value,
+    /// an expression whose value is dropped (`f(x);`, `rc = f(x);`)
+    Dropped,
+    /// a declaration (`int r = f(x);`)
+    Let,
+    /// `if`, loops, blocks
+    Other,
+}
+
+/// A statement of a branch body, for picking its handler as BUILD-GUIDE 2.2 does for Rust arms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    /// USRs of the repository functions it calls, in order
+    pub calls: Vec<String>,
+    /// it has a `return` inside
+    pub returns: bool,
+    /// variables it reads
+    pub uses: Vec<String>,
+    /// variables it declares
+    pub binds: Vec<String>,
+}
+
+/// An `if` whose condition compares a word with whole strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    pub func: FnRef,
+    pub word: Word,
+    /// the strings it compares the word with (`||` gives several)
+    pub literals: Vec<String>,
+    /// the `if`
+    pub at: At,
+    /// the block holding the chain (the first `if` of an `else if` chain sits in it)
+    pub block: At,
+    /// where the chain's first `if` ends
+    pub top_end: At,
+    pub body: Vec<Stmt>,
+    /// every way through the body returns or exits
+    pub ends: bool,
+    /// inside an `if` that checks how many words there are (`if (argc >= 1)`, `!args.empty()`)
+    pub guarded: bool,
+}
+
+/// A call of a repository function with a word as an argument.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordCall {
+    pub func: FnRef,
+    pub callee: String,
+    pub arg: u32,
+    pub word: Word,
+    /// the word branch the call is in (its `if`)
+    pub branch: Option<At>,
+}
+
+/// A loop over a table that compares an element's string with a word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lookup {
+    pub func: FnRef,
+    pub table: String,
+    pub word: Word,
+    pub at: At,
+    pub guarded: bool,
+}
+
+/// A CLI11 subcommand with a place that picks it (a `callback`, or an `if` after parsing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cli11 {
+    pub func: FnRef,
+    /// the name the `CLI::App` is given
+    pub program: Option<String>,
+    /// the subcommand names below the app
+    pub path: Vec<String>,
+    pub desc: Option<String>,
+    /// a function given to `callback`
+    pub handler: Option<String>,
+    /// the lambda's or the `if`'s body
+    pub body: Vec<Stmt>,
+    pub ends: bool,
+    pub at: At,
+}
+
+/// The repository calls of a function with word branches, for what follows a chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnCalls {
+    pub func: FnRef,
+    pub calls: Vec<(At, String)>,
+}
+
+/// What one translation unit gives for the CLI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<Branch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<WordCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<Table>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<Use>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lookups: Vec<Lookup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cli11: Vec<Cli11>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fn_calls: Vec<FnCalls>,
+}
+
+impl Facts {
+    pub fn is_empty(&self) -> bool {
+        self.branches.is_empty()
+            && self.calls.is_empty()
+            && self.tables.is_empty()
+            && self.uses.is_empty()
+            && self.lookups.is_empty()
+            && self.cli11.is_empty()
+    }
+
+    pub fn append(&mut self, mut o: Facts) {
+        self.branches.append(&mut o.branches);
+        self.calls.append(&mut o.calls);
+        for t in o.tables {
+            if !self.tables.iter().any(|x| x.usr == t.usr) {
+                self.tables.push(t);
+            }
+        }
+        self.uses.append(&mut o.uses);
+        self.lookups.append(&mut o.lookups);
+        self.cli11.append(&mut o.cli11);
+        self.fn_calls.append(&mut o.fn_calls);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the parse step
+
+const COMPARE_FNS: [&str; 4] = ["strcmp", "strcasecmp", "_stricmp", "stricmp"];
+const EXIT_FNS: [&str; 6] = ["exit", "_exit", "_Exit", "abort", "quick_exit", "errx"];
+
+fn pos(e: &Entity) -> At {
+    e.get_location()
+        .map(|l| l.get_expansion_location())
+        .map_or(At { line: 0, col: 0 }, |l| At {
+            line: l.line,
+            col: l.column,
+        })
+}
+
+fn end_of(e: &Entity) -> At {
+    e.get_range()
+        .map(|r| r.get_end().get_expansion_location())
+        .map_or(At { line: 0, col: 0 }, |l| At {
+            line: l.line,
+            col: l.column,
+        })
+}
+
+fn start_of(e: &Entity) -> At {
+    e.get_range()
+        .map(|r| r.get_start().get_expansion_location())
+        .map_or(pos(e), |l| At {
+            line: l.line,
+            col: l.column,
+        })
+}
+
+/// The function template or class template member a specialization comes from.
+fn origin(mut e: Entity) -> Entity {
+    for _ in 0..8 {
+        match e.get_template() {
+            Some(t) if t != e => e = t,
+            _ => break,
+        }
+    }
+    e
+}
+
+fn is_fn(k: EntityKind) -> bool {
+    matches!(
+        k,
+        EntityKind::FunctionDecl
+            | EntityKind::Method
+            | EntityKind::Constructor
+            | EntityKind::Destructor
+            | EntityKind::ConversionFunction
+            | EntityKind::FunctionTemplate
+    )
+}
+
+/// The tokens of an expression written in one place (not across a macro), with their offsets;
+/// none for a long or split range, so that reading them stays cheap.
+fn tokens(e: &Entity) -> Vec<(u32, String)> {
+    const LONGEST: u32 = 2000;
+    let Some(r) = e.get_range() else {
+        return Vec::new();
+    };
+    let (a, b) = (
+        r.get_start().get_file_location(),
+        r.get_end().get_file_location(),
+    );
+    let same = match (a.file, b.file) {
+        (Some(x), Some(y)) => x.get_path() == y.get_path(),
+        _ => false,
+    };
+    if !same || b.offset < a.offset || b.offset - a.offset > LONGEST {
+        return Vec::new();
+    }
+    r.tokenize()
+        .into_iter()
+        .map(|t| {
+            (
+                t.get_range().get_start().get_file_location().offset,
+                t.get_spelling(),
+            )
+        })
+        .collect()
+}
+
+/// The binary operator's spelling: the first operator token after its left side.
+fn op_of(e: &Entity) -> Option<String> {
+    let kids = e.get_children();
+    let lhs = kids.first()?;
+    let lhs_end = lhs.get_range()?.get_end().get_file_location().offset;
+    let ops = [
+        "==", "!=", "&&", "||", "<", ">", "<=", ">=", "=", "+", "-", "*", "/", "%", "&", "|", "^",
+        "<<", ">>",
+    ];
+    tokens(e)
+        .into_iter()
+        .filter(|(at, _)| *at >= lhs_end)
+        .map(|(_, s)| s)
+        .find(|s| ops.contains(&s.as_str()))
+}
+
+fn first_token(e: &Entity) -> Option<String> {
+    tokens(e).into_iter().next().map(|(_, s)| s)
+}
+
+fn is_zero(e: &Entity) -> bool {
+    let e = tables::strip(*e);
+    e.get_kind() == EntityKind::IntegerLiteral
+        && matches!(
+            e.evaluate(),
+            Some(EvaluationResult::SignedInteger(0) | EvaluationResult::UnsignedInteger(0))
+        )
+}
+
+fn int_value(e: &Entity) -> Option<i64> {
+    match e.evaluate()? {
+        EvaluationResult::SignedInteger(v) => Some(v),
+        EvaluationResult::UnsignedInteger(v) => i64::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+fn called<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
+    (e.get_kind() == EntityKind::CallExpr)
+        .then(|| e.get_reference())
+        .flatten()
+}
+
+fn name_of(e: &Entity) -> String {
+    e.get_name().unwrap_or_default()
+}
+
+/// A method of `ns::class` (by the names of its parents).
+fn member_of(r: &Entity, ns: &str, class: &str) -> bool {
+    let Some(p) = r.get_semantic_parent() else {
+        return false;
+    };
+    p.get_name().as_deref() == Some(class)
+        && p.get_semantic_parent()
+            .and_then(|n| n.get_name())
+            .as_deref()
+            == Some(ns)
+}
+
+/// The object a member call is made on (`x` in `x.f()`, `x->f()`).
+fn receiver<'tu>(call: &Entity<'tu>) -> Option<Entity<'tu>> {
+    let m = call.get_children().into_iter().next()?;
+    let m = tables::strip(m);
+    if m.get_kind() != EntityKind::MemberRefExpr {
+        return None;
+    }
+    m.get_children().into_iter().next()
+}
+
+/// The arguments of a call (`get_arguments`, else the children after the callee).
+fn args_of<'tu>(call: &Entity<'tu>) -> Vec<Entity<'tu>> {
+    call.get_arguments()
+        .unwrap_or_else(|| call.get_children().into_iter().skip(1).collect())
+}
+
+/// What a value is, conversions taken off: implicit casts, a string made from a `char *`
+/// (`std::string(x)`, `std::string_view{x}`), `x.c_str()`.
+fn unwrap(e: Entity<'_>) -> Entity<'_> {
+    let mut e = tables::strip(e);
+    for _ in 0..8 {
+        let Some(r) = called(&e) else { break };
+        let next = match r.get_kind() {
+            EntityKind::Constructor => e.get_children().into_iter().next(),
+            EntityKind::Method if matches!(name_of(&r).as_str(), "c_str" | "data") => receiver(&e),
+            EntityKind::ConversionFunction => {
+                receiver(&e).or_else(|| e.get_children().into_iter().next())
+            }
+            _ => None,
+        };
+        match next {
+            Some(n) => e = tables::strip(n),
+            None => break,
+        }
+    }
+    e
+}
+
+/// The string of a literal, conversions taken off.
+fn literal(e: &Entity) -> Option<String> {
+    tables::string_value(&unwrap(*e))
+}
+
+/// The other side of a whole-word comparison.
+enum Other {
+    Lit(String),
+    /// a member (`t->name`, `kApplets[i].name`): a table's string when in a loop over a table
+    Field,
+}
+
+/// `a` and `b` compared: the word side and the other.
+fn sides<'tu>(a: Entity<'tu>, b: Entity<'tu>) -> Option<(Entity<'tu>, Other)> {
+    if let Some(s) = literal(&a) {
+        return Some((b, Other::Lit(s)));
+    }
+    if let Some(s) = literal(&b) {
+        return Some((a, Other::Lit(s)));
+    }
+    let field = |e: &Entity| unwrap(*e).get_kind() == EntityKind::MemberRefExpr;
+    if field(&a) {
+        return Some((b, Other::Field));
+    }
+    if field(&b) {
+        return Some((a, Other::Field));
+    }
+    None
+}
+
+/// `strcmp(a, b)` and the like: its two arguments.
+fn compare_call<'tu>(e: &Entity<'tu>) -> Option<(Entity<'tu>, Entity<'tu>)> {
+    let e = tables::strip(*e);
+    let r = called(&e)?;
+    if !COMPARE_FNS.contains(&name_of(&r).as_str()) {
+        return None;
+    }
+    let a = args_of(&e);
+    (a.len() == 2).then(|| (a[0], a[1]))
+}
+
+/// A comparison of a whole string: `strcmp(w, "x") == 0`, `!strcmp(w, "x")`, `w == "x"` on
+/// `std::string` or `std::string_view`, `w.compare("x") == 0`.
+fn comparison<'tu>(e: Entity<'tu>) -> Option<(Entity<'tu>, Other)> {
+    let e = tables::strip(e);
+    match e.get_kind() {
+        EntityKind::BinaryOperator => {
+            // the shape first; the operator (from the tokens) only for what fits
+            let k = e.get_children();
+            if k.len() != 2 {
+                return None;
+            }
+            let call = if is_zero(&k[1]) {
+                k[0]
+            } else if is_zero(&k[0]) {
+                k[1]
+            } else {
+                return None;
+            };
+            let found = match compare_call(&call) {
+                Some((a, b)) => sides(a, b),
+                None => {
+                    let call = tables::strip(call);
+                    let r = called(&call)?;
+                    if name_of(&r) != "compare" || r.get_kind() != EntityKind::Method {
+                        return None;
+                    }
+                    let a = args_of(&call);
+                    let obj = receiver(&call)?;
+                    (a.len() == 1).then(|| sides(obj, a[0])).flatten()
+                }
+            }?;
+            (op_of(&e).as_deref() == Some("==")).then_some(found)
+        }
+        EntityKind::UnaryOperator => {
+            let inner = e.get_children().into_iter().next()?;
+            let (a, b) = compare_call(&inner)?;
+            let found = sides(a, b)?;
+            (first_token(&e).as_deref() == Some("!")).then_some(found)
+        }
+        EntityKind::CallExpr => {
+            let r = e.get_reference()?;
+            if name_of(&r) != "operator==" {
+                return None;
+            }
+            let k: Vec<Entity> = e
+                .get_children()
+                .into_iter()
+                .filter(|c| {
+                    let callee = tables::strip(*c)
+                        .get_reference()
+                        .is_some_and(|f| name_of(&f) == "operator==");
+                    let t = if callee { Vec::new() } else { tokens(c) };
+                    !callee && !(t.len() == 1 && t[0].1 == "==")
+                })
+                .collect();
+            (k.len() == 2).then(|| sides(k[0], k[1])).flatten()
+        }
+        _ => None,
+    }
+}
+
+/// The comparisons in a condition, through `&&`, `||` and parentheses.
+fn comparisons<'tu>(cond: Entity<'tu>, out: &mut Vec<(Entity<'tu>, Other)>) {
+    let c = tables::strip(cond);
+    if let Some(x) = comparison(c) {
+        out.push(x);
+        return;
+    }
+    if c.get_kind() == EntityKind::BinaryOperator {
+        let mut inner = Vec::new();
+        for k in c.get_children() {
+            comparisons(k, &mut inner);
+        }
+        if !inner.is_empty() && matches!(op_of(&c).as_deref(), Some("&&" | "||")) {
+            out.extend(inner);
+        }
+    }
+}
+
+/// Every way through `s` returns or exits.
+fn ends(s: &Entity) -> bool {
+    match s.get_kind() {
+        EntityKind::ReturnStmt => true,
+        EntityKind::CompoundStmt => s
+            .get_children()
+            .iter()
+            .rev()
+            .find(|c| c.get_kind() != EntityKind::NullStmt)
+            .is_some_and(ends),
+        EntityKind::IfStmt => {
+            let (_, then, other) = if_parts(s);
+            match (then, other) {
+                (Some(t), Some(o)) => ends(&t) && ends(&o),
+                _ => false,
+            }
+        }
+        _ => {
+            let e = tables::strip(*s);
+            called(&e).is_some_and(|r| EXIT_FNS.contains(&name_of(&r).as_str()))
+        }
+    }
+}
+
+/// An `if`'s condition, body and `else` (the C++17 `if (init; cond)` form has more children).
+fn if_parts<'tu>(
+    s: &Entity<'tu>,
+) -> (
+    Option<Entity<'tu>>,
+    Option<Entity<'tu>>,
+    Option<Entity<'tu>>,
+) {
+    let k = s.get_children();
+    match k.len() {
+        0 | 1 => (k.first().copied(), None, None),
+        2 => (Some(k[0]), Some(k[1]), None),
+        3 => (Some(k[0]), Some(k[1]), Some(k[2])),
+        n => (Some(k[n - 3]), Some(k[n - 2]), Some(k[n - 1])),
+    }
+}
+
+/// A condition that checks how many words there are: `argc >= 1`, `!args.empty()`.
+fn is_count_check(cond: &Entity, params: &[Entity]) -> bool {
+    // the names first; the tokens only for a condition that reads a parameter or calls `empty`
+    let mut named = false;
+    cond.visit_children(|c, _| {
+        let hit = match c.get_kind() {
+            EntityKind::DeclRefExpr => c
+                .get_reference()
+                .is_some_and(|r| params.contains(&r) || r.get_name().as_deref() == Some("argc")),
+            EntityKind::MemberRefExpr => {
+                matches!(c.get_name().as_deref(), Some("empty" | "size"))
+            }
+            _ => false,
+        };
+        named |= hit;
+        if hit {
+            clang::EntityVisitResult::Break
+        } else {
+            clang::EntityVisitResult::Recurse
+        }
+    });
+    if !named {
+        return false;
+    }
+    let tokens: Vec<String> = tokens(cond).into_iter().map(|(_, s)| s).collect();
+    if tokens.iter().any(|t| t == "empty" || t == "size") {
+        return true;
+    }
+    let relational = tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "<" | ">" | "<=" | ">="));
+    let names: Vec<String> = params.iter().filter_map(|p| p.get_name()).collect();
+    relational && tokens.iter().any(|t| t == "argc" || names.contains(t))
+}
+
+struct Node {
+    parent: Option<usize>,
+    name: Option<String>,
+    desc: Option<String>,
+    picks: Vec<Pick>,
+}
+
+struct Pick {
+    handler: Option<String>,
+    body: Vec<Stmt>,
+    ends: bool,
+    at: At,
+}
+
+/// Walks one function body.
+struct Scan<'a, 'tu> {
+    func: FnRef,
+    params: Vec<Entity<'tu>>,
+    main: bool,
+    file_of: &'a mut dyn FnMut(&Entity) -> Option<String>,
+    out: Facts,
+    locals: HashMap<Entity<'tu>, Word>,
+    long_opts: HashMap<i64, String>,
+    case: Option<String>,
+    /// tables named in each loop around
+    loops: Vec<Vec<String>>,
+    branch: Option<At>,
+    guarded: bool,
+    /// the block the statement being walked sits in
+    block: At,
+    seen_tables: HashSet<String>,
+    // cxxopts
+    program: Option<String>,
+    positional: Vec<String>,
+    // CLI11
+    nodes: Vec<Node>,
+    apps: HashMap<Entity<'tu>, usize>,
+    made: HashMap<At, usize>,
+}
+
+/// The CLI shapes in the function `e` (a definition with a body), known by `func`.
+pub(crate) fn scan(
+    e: Entity,
+    func: FnRef,
+    file_of: &mut dyn FnMut(&Entity) -> Option<String>,
+) -> Facts {
+    let params = e.get_arguments().unwrap_or_default();
+    let main = e.get_name().as_deref() == Some("main")
+        && e.get_kind() == EntityKind::FunctionDecl
+        && !e.get_semantic_parent().is_some_and(|p| {
+            matches!(
+                p.get_kind(),
+                EntityKind::Namespace | EntityKind::ClassDecl | EntityKind::StructDecl
+            )
+        })
+        && params.len() >= 2;
+    let Some(body) = e
+        .get_children()
+        .into_iter()
+        .find(|c| c.get_kind() == EntityKind::CompoundStmt)
+    else {
+        return Facts::default();
+    };
+    let mut s = Scan {
+        func,
+        params,
+        main,
+        file_of,
+        out: Facts::default(),
+        locals: HashMap::new(),
+        long_opts: HashMap::new(),
+        case: None,
+        loops: Vec::new(),
+        branch: None,
+        guarded: false,
+        block: start_of(&body),
+        seen_tables: HashSet::new(),
+        program: None,
+        positional: Vec::new(),
+        nodes: Vec::new(),
+        apps: HashMap::new(),
+        made: HashMap::new(),
+    };
+    s.node(body);
+    s.finish_cli11();
+    if !s.out.branches.is_empty() {
+        let calls = s.repo_calls(body);
+        s.out.fn_calls.push(FnCalls {
+            func: s.func.clone(),
+            calls,
+        });
+    }
+    s.out
+}
+
+impl<'tu> Scan<'_, 'tu> {
+    fn in_repo(&mut self, e: &Entity) -> bool {
+        (self.file_of)(e).is_some()
+    }
+
+    /// The repository functions called under `e`, in order.
+    fn repo_calls(&mut self, e: Entity<'tu>) -> Vec<(At, String)> {
+        let mut found = Vec::new();
+        if e.get_kind() == EntityKind::CallExpr {
+            found.push(e);
+        }
+        e.visit_children(|c, _| {
+            if c.get_kind() == EntityKind::CallExpr {
+                found.push(c);
+            }
+            clang::EntityVisitResult::Recurse
+        });
+        let mut out = Vec::new();
+        for c in found {
+            let Some(r) = c.get_reference() else { continue };
+            if !is_fn(r.get_kind()) || r.is_copy_constructor() || r.is_move_constructor() {
+                continue;
+            }
+            let r = origin(r);
+            if !self.in_repo(&r) {
+                continue;
+            }
+            if let Some(u) = r.get_usr() {
+                out.push((pos(&c), u.0));
+            }
+        }
+        out
+    }
+
+    fn stmt_of(&mut self, s: Entity<'tu>) -> Option<Stmt> {
+        let kind = match s.get_kind() {
+            EntityKind::NullStmt => return None,
+            EntityKind::ReturnStmt => StmtKind::Value,
+            EntityKind::DeclStmt => StmtKind::Let,
+            EntityKind::IfStmt
+            | EntityKind::ForStmt
+            | EntityKind::WhileStmt
+            | EntityKind::DoStmt
+            | EntityKind::ForRangeStmt
+            | EntityKind::SwitchStmt
+            | EntityKind::CompoundStmt
+            | EntityKind::TryStmt => StmtKind::Other,
+            _ => StmtKind::Dropped,
+        };
+        let mut calls: Vec<String> = Vec::new();
+        for (_, u) in self.repo_calls(s) {
+            if !calls.contains(&u) {
+                calls.push(u);
+            }
+        }
+        let mut returns = kind == StmtKind::Value;
+        let mut uses = Vec::new();
+        s.visit_children(|c, _| {
+            match c.get_kind() {
+                EntityKind::ReturnStmt => returns = true,
+                EntityKind::DeclRefExpr => {
+                    if let Some(n) = c.get_name()
+                        && !uses.contains(&n)
+                    {
+                        uses.push(n);
+                    }
+                }
+                _ => {}
+            }
+            clang::EntityVisitResult::Recurse
+        });
+        let binds = if kind == StmtKind::Let {
+            s.get_children()
+                .iter()
+                .filter(|c| c.get_kind() == EntityKind::VarDecl)
+                .filter_map(|c| c.get_name())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(Stmt {
+            kind,
+            calls,
+            returns,
+            uses,
+            binds,
+        })
+    }
+
+    fn body_of(&mut self, s: Entity<'tu>) -> Vec<Stmt> {
+        let list = if s.get_kind() == EntityKind::CompoundStmt {
+            s.get_children()
+        } else {
+            vec![s]
+        };
+        list.into_iter().filter_map(|x| self.stmt_of(x)).collect()
+    }
+
+    fn param_index(&self, r: &Entity) -> Option<u32> {
+        self.params
+            .iter()
+            .position(|p| p == r)
+            .and_then(|i| u32::try_from(i).ok())
+    }
+
+    /// The word a value is, when it is one.
+    fn word_of(&mut self, e: Entity<'tu>) -> Option<Word> {
+        let e = unwrap(e);
+        match e.get_kind() {
+            EntityKind::DeclRefExpr => {
+                let r = e.get_reference()?;
+                match r.get_kind() {
+                    EntityKind::ParmDecl => {
+                        let i = self.param_index(&r)?;
+                        (!self.main).then_some(Word::Param(i))
+                    }
+                    EntityKind::VarDecl => {
+                        if let Some(w) = self.locals.get(&r) {
+                            return Some(w.clone());
+                        }
+                        if r.get_name().as_deref() == Some("optarg") && !self.in_repo(&r) {
+                            return self.case.clone().map(Word::Optarg);
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            EntityKind::ArraySubscriptExpr => {
+                let k = e.get_children();
+                if k.len() != 2 {
+                    return None;
+                }
+                let base = unwrap(k[0]);
+                if base.get_kind() != EntityKind::DeclRefExpr {
+                    return None;
+                }
+                let r = base.get_reference()?;
+                let i = self.param_index(&r)?;
+                let index = tables::strip(k[1]);
+                let optind = index.get_kind() == EntityKind::DeclRefExpr
+                    && index.get_name().as_deref() == Some("optind");
+                let n = if index.get_kind() == EntityKind::IntegerLiteral {
+                    int_value(&index)
+                } else {
+                    None
+                };
+                if self.main {
+                    if i != 1 {
+                        return None;
+                    }
+                    return match (n, optind) {
+                        (Some(0), _) => Some(Word::Argv0),
+                        (Some(1), _) | (_, true) => Some(Word::Argv),
+                        _ => None,
+                    };
+                }
+                (n.is_some() || optind).then_some(Word::Param(i))
+            }
+            EntityKind::CallExpr => {
+                let r = e.get_reference()?;
+                let n = name_of(&r);
+                if n == "operator[]" {
+                    let k = e.get_children();
+                    let base = unwrap(*k.first()?);
+                    let index = tables::strip(*k.last()?);
+                    if base.get_kind() != EntityKind::DeclRefExpr
+                        || index.get_kind() != EntityKind::IntegerLiteral
+                    {
+                        return None;
+                    }
+                    let i = self.param_index(&base.get_reference()?)?;
+                    return (!self.main).then_some(Word::Param(i));
+                }
+                if n == "as" && member_of(&r, "cxxopts", "OptionValue") {
+                    let sub = tables::strip(receiver(&e)?);
+                    let s = called(&sub)?;
+                    if name_of(&s) != "operator[]" {
+                        return None;
+                    }
+                    let key = sub.get_children().last().and_then(literal)?;
+                    return self
+                        .positional
+                        .contains(&key)
+                        .then(|| Word::Positional(self.program.clone()));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// A local made from a word, or from a call given `argv[0]` (`cli_base_name(argv[0])`).
+    fn local_word(&mut self, init: Entity<'tu>) -> Option<Word> {
+        if let Some(w) = self.word_of(init) {
+            return Some(w);
+        }
+        let e = unwrap(init);
+        if e.get_kind() == EntityKind::CallExpr {
+            for a in args_of(&e) {
+                if self.word_of(a) == Some(Word::Argv0) {
+                    return Some(Word::Argv0);
+                }
+            }
+        }
+        None
+    }
+
+    fn node(&mut self, e: Entity<'tu>) {
+        match e.get_kind() {
+            EntityKind::CompoundStmt => {
+                let saved = self.block;
+                self.block = start_of(&e);
+                for c in e.get_children() {
+                    self.node(c);
+                }
+                self.block = saved;
+            }
+            EntityKind::IfStmt => self.if_stmt(e, None),
+            EntityKind::SwitchStmt => {
+                let saved = self.case.take();
+                for c in e.get_children() {
+                    self.node(c);
+                }
+                self.case = saved;
+            }
+            EntityKind::CaseStmt => {
+                let k = e.get_children();
+                self.case = k.first().and_then(|v| self.case_option(v));
+                for c in k.into_iter().skip(1) {
+                    self.node(c);
+                }
+            }
+            EntityKind::DefaultStmt => {
+                self.case = None;
+                for c in e.get_children() {
+                    self.node(c);
+                }
+            }
+            EntityKind::ForStmt
+            | EntityKind::WhileStmt
+            | EntityKind::DoStmt
+            | EntityKind::ForRangeStmt => {
+                self.loops.push(Vec::new());
+                for c in e.get_children() {
+                    self.node(c);
+                }
+                self.loops.pop();
+            }
+            EntityKind::VarDecl => self.var(e),
+            EntityKind::DeclRefExpr => self.reference(e),
+            EntityKind::CallExpr => {
+                self.call(e);
+                for c in e.get_children() {
+                    self.node(c);
+                }
+            }
+            _ => {
+                for c in e.get_children() {
+                    self.node(c);
+                }
+            }
+        }
+    }
+
+    /// `case 't':` as the option `-t`; a number as the long option with that value.
+    fn case_option(&self, v: &Entity) -> Option<String> {
+        let n = int_value(&tables::strip(*v)).or_else(|| int_value(v))?;
+        if (33..=126).contains(&n) {
+            return Some(format!("-{}", n as u8 as char));
+        }
+        self.long_opts.get(&n).map(|l| format!("--{l}"))
+    }
+
+    fn var(&mut self, e: Entity<'tu>) {
+        let ty = e
+            .get_type()
+            .map(|t| t.get_display_name())
+            .unwrap_or_default();
+        let init = e.get_children().into_iter().rfind(|c| {
+            c.get_kind() != EntityKind::TypeRef && c.get_kind() != EntityKind::NamespaceRef
+        });
+        let bare = ty.trim_start_matches("const ").trim();
+        if bare == "CLI::App" {
+            let mut strings = Vec::new();
+            e.visit_children(|c, _| {
+                if let Some(s) = tables::string_value(&c) {
+                    strings.push(s);
+                }
+                clang::EntityVisitResult::Recurse
+            });
+            self.apps.insert(e, self.nodes.len());
+            self.nodes.push(Node {
+                parent: None,
+                name: strings.get(1).cloned(),
+                desc: strings.first().cloned(),
+                picks: Vec::new(),
+            });
+        } else if bare == "cxxopts::Options" {
+            let mut first = None;
+            e.visit_children(|c, _| {
+                if first.is_none() {
+                    first = tables::string_value(&c);
+                }
+                clang::EntityVisitResult::Recurse
+            });
+            self.program = first;
+        } else if bare.starts_with("CLI::App") && bare.ends_with('*') {
+            if let Some(i) = init
+                && let Some(n) = self.app_node(i)
+            {
+                self.apps.insert(e, n);
+            }
+        } else if let Some(i) = init
+            && let Some(w) = self.local_word(i)
+        {
+            self.locals.insert(e, w);
+        }
+        for c in e.get_children() {
+            self.node(c);
+        }
+    }
+
+    fn reference(&mut self, e: Entity<'tu>) {
+        let Some(r) = e.get_reference() else { return };
+        if r.get_kind() != EntityKind::VarDecl {
+            return;
+        }
+        let Some(usr) = r.get_usr().map(|u| u.0) else {
+            return;
+        };
+        if !self.seen_tables.contains(&usr) {
+            self.seen_tables.insert(usr.clone());
+            match tables::table_of(r, &mut *self.file_of) {
+                Some(t) => self.out.tables.push(t),
+                None => return,
+            }
+        } else if !self.out.tables.iter().any(|t| t.usr == usr) {
+            return;
+        }
+        let iterates = !self.loops.is_empty();
+        if let Some(l) = self.loops.last_mut()
+            && !l.contains(&usr)
+        {
+            l.push(usr.clone());
+        }
+        let u = Use {
+            table: usr,
+            func: self.func.clone(),
+            iterates,
+        };
+        if !self.out.uses.contains(&u) {
+            self.out.uses.push(u);
+        }
+    }
+
+    fn call(&mut self, e: Entity<'tu>) {
+        let Some(r) = e.get_reference() else { return };
+        let n = name_of(&r);
+        if matches!(n.as_str(), "getopt_long" | "getopt_long_only") {
+            self.long_options(&e);
+            return;
+        }
+        if member_of(&r, "CLI", "App") {
+            match n.as_str() {
+                "add_subcommand" => {
+                    self.app_node(e);
+                }
+                "callback" => self.callback(e),
+                _ => {}
+            }
+            return;
+        }
+        if n == "parse_positional" && member_of(&r, "cxxopts", "Options") {
+            e.visit_children(|c, _| {
+                if let Some(s) = tables::string_value(&c) {
+                    self.positional.push(s);
+                }
+                clang::EntityVisitResult::Recurse
+            });
+            return;
+        }
+        if !is_fn(r.get_kind()) {
+            return;
+        }
+        let r = origin(r);
+        if !self.in_repo(&r) {
+            return;
+        }
+        let Some(callee) = r.get_usr().map(|u| u.0) else {
+            return;
+        };
+        for (i, a) in args_of(&e).into_iter().enumerate() {
+            if let Some(w) = self.word_of(a) {
+                self.out.calls.push(WordCall {
+                    func: self.func.clone(),
+                    callee: callee.clone(),
+                    arg: u32::try_from(i).unwrap_or(u32::MAX),
+                    word: w,
+                    branch: self.branch,
+                });
+            }
+        }
+    }
+
+    /// `struct option` values to long names, from getopt_long's fourth argument.
+    fn long_options(&mut self, call: &Entity<'tu>) {
+        let Some(a) = args_of(call).get(3).copied() else {
+            return;
+        };
+        let a = tables::strip(a);
+        let Some(var) = a.get_reference() else { return };
+        let def = var.get_definition().unwrap_or(var);
+        let Some(init) = def
+            .get_children()
+            .into_iter()
+            .find(|c| c.get_kind() == EntityKind::InitListExpr)
+        else {
+            return;
+        };
+        for el in init.get_children() {
+            let k = el.get_children();
+            if k.len() < 4 {
+                continue;
+            }
+            let (Some(name), Some(v)) = (literal(&k[0]), int_value(&tables::strip(k[3]))) else {
+                continue;
+            };
+            self.long_opts.entry(v).or_insert(name);
+        }
+    }
+
+    /// The CLI11 subcommand an expression names: an app variable, a `CLI::App *` variable, an
+    /// `add_subcommand` call (made into a node the first time).
+    fn app_node(&mut self, e: Entity<'tu>) -> Option<usize> {
+        let mut e = tables::strip(e);
+        for _ in 0..4 {
+            if e.get_kind() == EntityKind::UnaryOperator {
+                e = tables::strip(e.get_children().into_iter().next()?);
+            }
+        }
+        match e.get_kind() {
+            EntityKind::DeclRefExpr => self.apps.get(&e.get_reference()?).copied(),
+            EntityKind::CallExpr => {
+                let r = e.get_reference()?;
+                if !member_of(&r, "CLI", "App") {
+                    return None;
+                }
+                match name_of(&r).as_str() {
+                    "add_subcommand" => {
+                        let at = pos(&e);
+                        if let Some(&n) = self.made.get(&at) {
+                            return Some(n);
+                        }
+                        let parent = self.app_node(receiver(&e)?)?;
+                        let a = args_of(&e);
+                        let name = a.first().and_then(literal);
+                        let desc = a.get(1).and_then(literal);
+                        let n = self.nodes.len();
+                        self.nodes.push(Node {
+                            parent: Some(parent),
+                            name,
+                            desc,
+                            picks: Vec::new(),
+                        });
+                        self.made.insert(at, n);
+                        Some(n)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn callback(&mut self, e: Entity<'tu>) {
+        let Some(n) = receiver(&e).and_then(|r| self.app_node(r)) else {
+            return;
+        };
+        let Some(arg) = args_of(&e).into_iter().next() else {
+            return;
+        };
+        let mut lambda = None;
+        let mut func = None;
+        arg.visit_children(|c, _| match c.get_kind() {
+            EntityKind::LambdaExpr => {
+                lambda = Some(c);
+                clang::EntityVisitResult::Break
+            }
+            EntityKind::DeclRefExpr => {
+                if let Some(r) = c.get_reference()
+                    && is_fn(r.get_kind())
+                {
+                    func = r.get_usr().map(|u| u.0);
+                    return clang::EntityVisitResult::Break;
+                }
+                clang::EntityVisitResult::Recurse
+            }
+            _ => clang::EntityVisitResult::Recurse,
+        });
+        let body = lambda
+            .and_then(|l| {
+                l.get_children()
+                    .into_iter()
+                    .find(|c| c.get_kind() == EntityKind::CompoundStmt)
+            })
+            .map(|b| self.body_of(b))
+            .unwrap_or_default();
+        self.nodes[n].picks.push(Pick {
+            handler: func,
+            body,
+            ends: true,
+            at: pos(&e),
+        });
+    }
+
+    /// An `if` after parsing that asks whether a subcommand ran: `*sub`, `sub->parsed()`,
+    /// `app.got_subcommand("name")`.
+    fn cli11_pick(&mut self, cond: Entity<'tu>) -> Option<usize> {
+        let c = tables::strip(cond);
+        let r = called(&c)?;
+        if !member_of(&r, "CLI", "App") {
+            return None;
+        }
+        match name_of(&r).as_str() {
+            "operator bool" => {
+                let inner = receiver(&c).or_else(|| c.get_children().into_iter().next())?;
+                self.app_node(inner)
+            }
+            "parsed" => self.app_node(receiver(&c)?),
+            "got_subcommand" => {
+                let parent = self.app_node(receiver(&c)?)?;
+                let name = args_of(&c).first().and_then(literal)?;
+                self.nodes
+                    .iter()
+                    .position(|x| x.parent == Some(parent) && x.name.as_deref() == Some(&name))
+            }
+            _ => None,
+        }
+    }
+
+    fn finish_cli11(&mut self) {
+        let has_children: HashSet<usize> = self.nodes.iter().filter_map(|n| n.parent).collect();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if has_children.contains(&i) || n.parent.is_none() {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut at = Some(i);
+            let mut program = None;
+            while let Some(k) = at {
+                let x = &self.nodes[k];
+                if x.parent.is_none() {
+                    program = x.name.clone();
+                    break;
+                }
+                path.push(x.name.clone().unwrap_or_default());
+                at = x.parent;
+            }
+            path.reverse();
+            for p in &n.picks {
+                self.out.cli11.push(Cli11 {
+                    func: self.func.clone(),
+                    program: program.clone(),
+                    path: path.clone(),
+                    desc: n.desc.clone(),
+                    handler: p.handler.clone(),
+                    body: p.body.clone(),
+                    ends: p.ends,
+                    at: p.at,
+                });
+            }
+        }
+    }
+
+    /// An `if`: a word branch when its condition compares a word with strings, a lookup when it
+    /// compares a word with a table's string in a loop over the table.
+    fn if_stmt(&mut self, e: Entity<'tu>, top: Option<(At, At)>) {
+        let (cond, then, other) = if_parts(&e);
+        let Some(cond) = cond else { return };
+        let (block, top_end) = top.unwrap_or((self.block, end_of(&e)));
+        let mut found = Vec::new();
+        comparisons(cond, &mut found);
+        let mut word: Option<Word> = None;
+        let mut literals = Vec::new();
+        for (side, other) in found {
+            let Some(w) = self.word_of(side) else {
+                continue;
+            };
+            match other {
+                Other::Lit(s) => {
+                    if word.as_ref().is_none_or(|x| *x == w) {
+                        word = Some(w);
+                        if !literals.contains(&s) {
+                            literals.push(s);
+                        }
+                    }
+                }
+                Other::Field => {
+                    if let Some(t) = self.loops.iter().rev().find(|l| !l.is_empty()) {
+                        for table in t.clone() {
+                            let l = Lookup {
+                                func: self.func.clone(),
+                                table,
+                                word: w.clone(),
+                                at: pos(&e),
+                                guarded: self.guarded,
+                            };
+                            if !self.out.lookups.contains(&l) {
+                                self.out.lookups.push(l);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let pick = self.cli11_pick(cond);
+        self.node(cond);
+        let saved = (self.branch, self.guarded);
+        if let Some(then) = then {
+            if let Some(w) = word.clone() {
+                let body = self.body_of(then);
+                self.out.branches.push(Branch {
+                    func: self.func.clone(),
+                    word: w,
+                    literals,
+                    at: pos(&e),
+                    block,
+                    top_end,
+                    body,
+                    ends: ends(&then),
+                    guarded: self.guarded,
+                });
+                self.branch = Some(pos(&e));
+            } else if let Some(n) = pick {
+                let body = self.body_of(then);
+                self.nodes[n].picks.push(Pick {
+                    handler: None,
+                    body,
+                    ends: ends(&then),
+                    at: pos(&e),
+                });
+            } else if other.is_none() && is_count_check(&cond, &self.params) {
+                self.guarded = true;
+            }
+            self.node(then);
+        }
+        (self.branch, self.guarded) = saved;
+        if let Some(o) = other {
+            if o.get_kind() == EntityKind::IfStmt && word.is_some() {
+                self.if_stmt(o, Some((block, top_end)));
+            } else {
+                self.node(o);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// putting the units together
+
+/// The graph's functions, as `commands` needs them.
+pub(crate) struct Graph<'a> {
+    pub ids: &'a [String],
+    /// per function: its key and target
+    pub keys: Vec<FnRef>,
+    pub target_of: &'a [usize],
+    /// (index of a `main`, its executable's name)
+    pub bins: &'a [(usize, String)],
+    /// per function: the first sentence of its doc comment
+    pub summaries: Vec<Option<String>>,
+}
+
+/// The report's CLI part, named as Rust's (`adapters` in the report).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adapters {
+    /// CLI commands made
+    pub subcommands: usize,
+    /// branches with no handler function that end in place: `path file:line`
+    pub inline_handlers: Vec<String>,
+    /// one path given by different branches: the path and where each is
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_collisions: Vec<String>,
+}
+
+pub(crate) struct Out {
+    pub commands: Vec<Command>,
+    pub report: Adapters,
+}
+
+/// A path of words leading to a word site.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Path {
+    words: Vec<String>,
+    /// an option's value (`ninja -t`): only a table makes commands below it
+    option: bool,
+    /// the word of `main` itself (one string is enough to make a command)
+    direct: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Cand {
+    words: Vec<String>,
+    root: Option<usize>,
+    file: String,
+    line: u32,
+    desc: Option<String>,
+    guarded: bool,
+}
+
+const PATH_WORDS: usize = 8;
+const PATHS_MAX: usize = 64;
+const ROUNDS: usize = 16;
+
+/// The CLI commands of the units' facts.
+pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
+    let n = g.keys.len();
+    let mut by_key: HashMap<&FnRef, usize> = HashMap::new();
+    let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, k) in g.keys.iter().enumerate() {
+        by_key.insert(k, i);
+        by_usr.entry(k.usr.as_str()).or_default().push(i);
+    }
+    let function = |f: &FnRef| by_key.get(f).copied();
+    // the definition of a USR nearest a function: in its target, else its file, else the first
+    let resolve = |usr: &str, near: Option<usize>| -> Option<usize> {
+        let list = by_usr.get(usr)?;
+        if list.len() == 1 || near.is_none() {
+            return list.first().copied();
+        }
+        let near = near?;
+        list.iter()
+            .find(|&&i| g.target_of[i] == g.target_of[near])
+            .or_else(|| list.iter().find(|&&i| g.keys[i].file == g.keys[near].file))
+            .or(list.first())
+            .copied()
+    };
+    let bin_of = |f: usize| -> Option<String> {
+        if let Some((_, l)) = g.bins.iter().find(|(m, _)| *m == f) {
+            return Some(l.clone());
+        }
+        let same: Vec<&(usize, String)> = g
+            .bins
+            .iter()
+            .filter(|(m, _)| g.target_of[*m] == g.target_of[f])
+            .collect();
+        if let [one] = same.as_slice() {
+            return Some(one.1.clone());
+        }
+        if let Some((_, l)) = g
+            .bins
+            .iter()
+            .find(|(m, _)| g.keys[*m].file == g.keys[f].file)
+        {
+            return Some(l.clone());
+        }
+        match g.bins {
+            [one] => Some(one.1.clone()),
+            _ => None,
+        }
+    };
+
+    // facts once each: a function in a header is seen by every unit that includes it
+    let mut branches: Vec<(&Branch, usize)> = Vec::new();
+    let mut calls: Vec<(&WordCall, usize)> = Vec::new();
+    let mut lookups: Vec<(&Lookup, usize)> = Vec::new();
+    let mut cli11: Vec<(&Cli11, usize)> = Vec::new();
+    let mut fn_calls: HashMap<usize, &FnCalls> = HashMap::new();
+    {
+        let mut seen_b = HashSet::new();
+        let mut seen_c = HashSet::new();
+        let mut seen_l = HashSet::new();
+        let mut seen_x = HashSet::new();
+        for tu in tus {
+            let f = &tu.cli;
+            for b in &f.branches {
+                if let Some(i) = function(&b.func)
+                    && seen_b.insert((i, b.at))
+                {
+                    branches.push((b, i));
+                }
+            }
+            for c in &f.calls {
+                if let Some(i) = function(&c.func)
+                    && seen_c.insert((i, c.callee.clone(), c.arg, c.word.clone(), c.branch))
+                {
+                    calls.push((c, i));
+                }
+            }
+            for l in &f.lookups {
+                if let Some(i) = function(&l.func)
+                    && seen_l.insert((i, l.table.clone(), l.at))
+                {
+                    lookups.push((l, i));
+                }
+            }
+            for x in &f.cli11 {
+                if let Some(i) = function(&x.func)
+                    && seen_x.insert((i, x.at, x.path.clone()))
+                {
+                    cli11.push((x, i));
+                }
+            }
+            for fc in &f.fn_calls {
+                if let Some(i) = function(&fc.func) {
+                    fn_calls.entry(i).or_insert(fc);
+                }
+            }
+        }
+    }
+    let tables = tables::resolve(tus, &function, &resolve);
+    let table_of = |usr: &str| tables.iter().find(|t| t.usr == usr);
+
+    // chains: the branches of one function comparing one word in one block
+    type ChainKey = (usize, At, Word);
+    let mut chains: HashMap<ChainKey, (BTreeSet<String>, At)> = HashMap::new();
+    for (b, i) in &branches {
+        let c = chains
+            .entry((*i, b.block, b.word.clone()))
+            .or_insert_with(|| (BTreeSet::new(), b.top_end));
+        c.0.extend(b.literals.iter().filter(|l| !is_option(l)).cloned());
+        if b.top_end > c.1 {
+            c.1 = b.top_end;
+        }
+    }
+    // the handler of a body, by the graph's functions
+    let handler_of = |body: &[Stmt], near: usize| -> Option<usize> {
+        let fns: Vec<Option<usize>> = body
+            .iter()
+            .map(|s| s.calls.iter().find_map(|u| resolve(u, Some(near))))
+            .collect();
+        pick_handler(body, &fns)
+    };
+    let after_calls = |i: usize, end: At| -> bool {
+        fn_calls.get(&i).is_some_and(|fc| {
+            fc.calls
+                .iter()
+                .any(|(at, u)| *at > end && resolve(u, Some(i)).is_some())
+        })
+    };
+
+    let mut handler_paths: HashMap<usize, BTreeSet<Path>> = HashMap::new();
+    let mut param_paths: HashMap<(usize, u32), BTreeSet<Path>> = HashMap::new();
+    let word_paths = |f: usize,
+                      w: &Word,
+                      handler_paths: &HashMap<usize, BTreeSet<Path>>,
+                      param_paths: &HashMap<(usize, u32), BTreeSet<Path>>|
+     -> Vec<Path> {
+        let top = |words: Vec<String>, option: bool| Path {
+            words,
+            option,
+            direct: true,
+        };
+        match w {
+            Word::Argv => bin_of(f).map(|b| top(vec![b], false)).into_iter().collect(),
+            Word::Argv0 => vec![top(Vec::new(), false)],
+            Word::Positional(p) => p
+                .clone()
+                .or_else(|| bin_of(f))
+                .map(|b| top(vec![b], false))
+                .into_iter()
+                .collect(),
+            Word::Optarg(o) => bin_of(f)
+                .map(|b| top(vec![b, o.clone()], true))
+                .into_iter()
+                .collect(),
+            Word::Param(k) => {
+                let mut out: BTreeSet<Path> = BTreeSet::new();
+                for p in param_paths.get(&(f, *k)).into_iter().flatten() {
+                    out.insert(Path {
+                        direct: false,
+                        ..p.clone()
+                    });
+                }
+                for p in handler_paths.get(&f).into_iter().flatten() {
+                    out.insert(p.clone());
+                }
+                out.into_iter().collect()
+            }
+        }
+    };
+
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut inline: Vec<(Vec<String>, String, u32, bool)> = Vec::new();
+    for _ in 0..ROUNDS {
+        cands.clear();
+        inline.clear();
+        let mut grew = false;
+        // words passed down
+        for (c, f) in &calls {
+            if c.branch.is_some() {
+                continue;
+            }
+            let Some(to) = resolve(&c.callee, Some(*f)) else {
+                continue;
+            };
+            for p in word_paths(*f, &c.word, &handler_paths, &param_paths) {
+                let set = param_paths.entry((to, c.arg)).or_default();
+                if set.len() < PATHS_MAX && set.insert(p) {
+                    grew = true;
+                }
+            }
+        }
+        // branches
+        for (b, f) in &branches {
+            let (lits, end) = &chains[&(*f, b.block, b.word.clone())];
+            let h = handler_of(&b.body, *f);
+            let falls = !b.ends && after_calls(*f, *end);
+            for p in word_paths(*f, &b.word, &handler_paths, &param_paths) {
+                if p.option || (!p.direct && lits.len() < 2) || p.words.len() >= PATH_WORDS {
+                    continue;
+                }
+                for l in b.literals.iter().filter(|l| !is_option(l)) {
+                    let mut words = p.words.clone();
+                    words.push(l.clone());
+                    match h {
+                        Some(h) if !falls => cands.push(Cand {
+                            words,
+                            root: Some(h),
+                            file: b.func.file.clone(),
+                            line: b.at.line,
+                            desc: None,
+                            guarded: b.guarded,
+                        }),
+                        None if b.ends => {
+                            inline.push((words, b.func.file.clone(), b.at.line, b.guarded))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // tables
+        for (l, f) in &lookups {
+            let Some(t) = table_of(&l.table) else {
+                continue;
+            };
+            for p in word_paths(*f, &l.word, &handler_paths, &param_paths) {
+                if p.words.len() >= PATH_WORDS {
+                    continue;
+                }
+                for e in &t.entries {
+                    let mut words = p.words.clone();
+                    words.push(e.name.clone());
+                    cands.push(Cand {
+                        words,
+                        root: Some(e.func),
+                        file: t.file.clone(),
+                        line: e.line,
+                        desc: e.desc.clone(),
+                        guarded: l.guarded,
+                    });
+                }
+            }
+        }
+        // CLI11
+        for (x, f) in &cli11 {
+            let Some(program) = x.program.clone().or_else(|| bin_of(*f)) else {
+                continue;
+            };
+            let mut words = vec![program];
+            words.extend(x.path.iter().cloned());
+            let h = x
+                .handler
+                .as_deref()
+                .and_then(|u| resolve(u, Some(*f)))
+                .or_else(|| handler_of(&x.body, *f));
+            match h {
+                Some(h) => cands.push(Cand {
+                    words,
+                    root: Some(h),
+                    file: x.func.file.clone(),
+                    line: x.at.line,
+                    desc: x.desc.clone(),
+                    guarded: false,
+                }),
+                None if x.ends => inline.push((words, x.func.file.clone(), x.at.line, false)),
+                None => {}
+            }
+        }
+        for c in &cands {
+            if let Some(r) = c.root {
+                let set = handler_paths.entry(r).or_default();
+                let p = Path {
+                    words: c.words.clone(),
+                    option: false,
+                    direct: false,
+                };
+                if set.len() < PATHS_MAX && set.insert(p) {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    // a command with commands below it is a group, unless the words below are looked at only
+    // when there are some (the function does its own work without one)
+    let below = |words: &Vec<String>| {
+        cands
+            .iter()
+            .map(|c| (&c.words, c.guarded))
+            .chain(inline.iter().map(|x| (&x.0, x.3)))
+            .any(|(w, guarded)| !guarded && w.len() > words.len() && w.starts_with(words))
+    };
+    let mut kept: Vec<&Cand> = cands
+        .iter()
+        .filter(|c| c.root.is_some() && !c.words.is_empty() && !below(&c.words))
+        .collect();
+    kept.sort_by(|a, b| {
+        (a.words.join(" "), &a.file, a.line, a.root).cmp(&(
+            b.words.join(" "),
+            &b.file,
+            b.line,
+            b.root,
+        ))
+    });
+    kept.dedup_by(|a, b| {
+        a.words == b.words && a.root == b.root && a.file == b.file && a.line == b.line
+    });
+
+    let mut report = Adapters::default();
+    let mut commands: Vec<Command> = Vec::new();
+    let mut count: HashMap<String, usize> = HashMap::new();
+    let mut places: HashMap<String, Vec<String>> = HashMap::new();
+    for c in &kept {
+        let Some(root) = c.root.filter(|&r| r < n) else {
+            continue;
+        };
+        let path = c.words.join(" ");
+        let k = count.entry(path.clone()).or_default();
+        *k += 1;
+        let reg = format!("{}:{}", c.file, c.line);
+        places.entry(path.clone()).or_default().push(reg.clone());
+        let label = if *k == 1 {
+            path.clone()
+        } else {
+            format!("{path} #{k}")
+        };
+        commands.push(Command {
+            id: label.clone(),
+            group: "CLI".into(),
+            verb: "CLI".into(),
+            label,
+            root: g.ids[root].clone(),
+            desc: c.desc.clone().or_else(|| g.summaries[root].clone()),
+            reg: Some(reg),
+        });
+    }
+    let mut paths: Vec<&String> = places.keys().collect();
+    paths.sort();
+    for p in paths {
+        if places[p].len() > 1 {
+            report
+                .command_collisions
+                .push(format!("{p}: {}", places[p].join(", ")));
+        }
+    }
+    let mut inl: Vec<String> = inline
+        .iter()
+        .filter(|x| !x.0.is_empty() && !below(&x.0))
+        .map(|(w, f, l, _)| format!("{} {f}:{l}", w.join(" ")))
+        .collect();
+    inl.sort();
+    inl.dedup();
+    report.inline_handlers = inl;
+    report.subcommands = commands.len();
+    Out { commands, report }
+}
+
+fn is_option(s: &str) -> bool {
+    s.starts_with('-')
+}
+
+/// The function a branch body hands its work to, by the rules of BUILD-GUIDE 2.2 for a Rust arm:
+/// one statement gives its first repository function; else the returned value's call (directly or
+/// through a declaration it reads); else the one function of the statements whose value is
+/// dropped; else the one declaration's, when nothing else calls the repository. A last statement
+/// that chooses among calls of its own (`if (x) return a(); else return b();`) is in place.
+fn pick_handler(body: &[Stmt], fns: &[Option<usize>]) -> Option<usize> {
+    let last = body.len().checked_sub(1)?;
+    if body.len() == 1 && body[0].kind != StmtKind::Other {
+        return fns[0];
+    }
+    let s = &body[last];
+    if s.kind == StmtKind::Value {
+        if fns[last].is_some() {
+            return fns[last];
+        }
+        let from: HashSet<usize> = (0..last)
+            .filter(|&k| {
+                body[k].kind == StmtKind::Let && body[k].binds.iter().any(|b| s.uses.contains(b))
+            })
+            .filter_map(|k| fns[k])
+            .collect();
+        if from.len() == 1 {
+            return from.into_iter().next();
+        }
+    }
+    if s.kind == StmtKind::Other && s.returns && fns[last].is_some() {
+        return None;
+    }
+    let dropped: HashSet<usize> = (0..body.len())
+        .filter(|&k| body[k].kind == StmtKind::Dropped)
+        .filter_map(|k| fns[k])
+        .collect();
+    if !dropped.is_empty() {
+        return (dropped.len() == 1)
+            .then(|| dropped.into_iter().next())
+            .flatten();
+    }
+    let lets: Vec<usize> = (0..body.len())
+        .filter(|&k| body[k].kind == StmtKind::Let)
+        .filter_map(|k| fns[k])
+        .collect();
+    let others = (0..body.len()).any(|k| body[k].kind != StmtKind::Let && fns[k].is_some());
+    match lets.as_slice() {
+        [one] if !others => Some(*one),
+        _ => None,
+    }
+}

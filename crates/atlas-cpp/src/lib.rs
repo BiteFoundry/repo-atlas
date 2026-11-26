@@ -10,15 +10,18 @@
 //!   repository functions its name can mean (`conf: inferred`)
 //! - crates: the CMake targets (executables and libraries, File API codemodel v2), otherwise the
 //!   top folders
-//! - commands: one per `main` (group "실행 파일"), and atlas.toml's
+//! - commands: one per `main` (group "실행 파일"), the CLI commands of `cli.rs` (group "CLI"),
+//!   and atlas.toml's
 //!
 //! The same compile commands and sources always give the same data, whatever the number of
 //! parsing processes.
 #![forbid(unsafe_code)]
 
+pub mod cli;
 pub mod compdb;
 pub mod http;
 pub mod parse;
+pub mod tables;
 
 use anyhow::{Context, bail};
 use atlas_extract::config::Config;
@@ -97,9 +100,42 @@ pub struct BuildReport {
     pub config_missing_roots: Vec<String>,
     /// functions no command reaches
     pub unreached: usize,
-    /// HTTP routes and gRPC services (C2-4), when the repository has any
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adapters: Option<http::AdapterReport>,
+    /// entry points the adapters found (C2-3 CLI, C2-4 HTTP and gRPC), with Rust's names
+    pub adapters: Adapters,
+}
+
+/// The report's adapter part, with the field names of the Rust report's `adapters`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Adapters {
+    /// HTTP routes (C2-4)
+    pub routes: usize,
+    /// gRPC service methods (C2-4)
+    pub rpcs: usize,
+    /// CLI commands (C2-3)
+    pub subcommands: usize,
+    /// HTTP requests whose path matched no route, gRPC calls that matched no service method
+    pub unmatched_requests: Vec<String>,
+    /// routes and CLI branches handled by code written in place rather than a function
+    pub inline_handlers: Vec<String>,
+    /// commands that got the same id: the id and where each is registered. All are kept
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_collisions: Vec<String>,
+}
+
+impl Adapters {
+    fn add_http(&mut self, r: http::AdapterReport) {
+        self.routes += r.routes;
+        self.rpcs += r.rpcs;
+        self.unmatched_requests.extend(r.unmatched_requests);
+        self.inline_handlers.extend(r.inline_handlers);
+        self.command_collisions.extend(r.command_collisions);
+    }
+    fn add_cli(&mut self, r: cli::Adapters) {
+        self.subcommands += r.subcommands;
+        self.inline_handlers.extend(r.inline_handlers);
+        self.command_collisions.extend(r.command_collisions);
+    }
 }
 
 /// Call expressions in the graph's functions (each translation unit's, summed: a function in a
@@ -989,19 +1025,29 @@ fn assemble(
         *per_target.entry(target_of[i]).or_default() += 1;
     }
     let mut commands: Vec<Command> = Vec::new();
+    let mut bins: Vec<(usize, String)> = Vec::new();
     for &i in &mains {
         let d = &merged[i].def;
         let t = &targets.list[target_of[i]];
         // a folder target names a program only for a file in that folder, not for the files at the
         // top (their target is the repository's name)
         let folder = !targets.from_cmake && d.file.contains('/');
-        let label = if (t.executable || folder) && per_target[&target_of[i]] == 1 {
+        let stem = Path::new(&d.file)
+            .file_stem()
+            .map_or_else(|| d.file.clone(), |s| s.to_string_lossy().into_owned());
+        let one = per_target[&target_of[i]] == 1;
+        let label = if (t.executable || folder) && one {
             t.name.clone()
         } else {
-            Path::new(&d.file)
-                .file_stem()
-                .map_or_else(|| d.file.clone(), |s| s.to_string_lossy().into_owned())
+            stem.clone()
         };
+        // CLI paths start with the program's name: the executable target's, else the file's
+        let program = if t.executable && one {
+            t.name.clone()
+        } else {
+            stem
+        };
+        bins.push((i, program));
         let mut id = format!("bin:{label}");
         if commands.iter().any(|c| c.id == id) {
             id = format!("{id}@{}", d.file);
@@ -1038,9 +1084,19 @@ fn assemble(
         *report.edges.entry(e.kind.as_str().to_string()).or_default() += 1;
         edges.push(e);
     }
-    if found.report != http::AdapterReport::default() {
-        report.adapters = Some(found.report);
-    }
+    report.adapters.add_http(found.report);
+    let cli = cli::commands(
+        &cli::Graph {
+            ids: &ids,
+            keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
+            target_of: &target_of,
+            bins: &bins,
+            summaries: functions.iter().map(|f| f.summary.clone()).collect(),
+        },
+        tus,
+    );
+    commands.extend(cli.commands);
+    report.adapters.add_cli(cli.report);
     let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
     for c in o.config.commands() {
         if fn_ids.contains(c.root.as_str()) {

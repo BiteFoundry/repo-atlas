@@ -151,6 +151,9 @@ pub struct Tu {
     /// routes, gRPC services and client requests (C2-4)
     #[serde(default, skip_serializing_if = "crate::http::TuHttp::is_empty")]
     pub http: crate::http::TuHttp,
+    /// what the CLI commands are made from (C2-3)
+    #[serde(default, skip_serializing_if = "crate::cli::Facts::is_empty")]
+    pub cli: crate::cli::Facts,
 }
 
 const ERRORS_KEPT: usize = 5;
@@ -244,6 +247,7 @@ impl Parser {
             sites: Sites::default(),
             c: false,
             http: Default::default(),
+            cli: crate::cli::Facts::default(),
         };
         let args = clang_args(unit);
         // relative paths in the arguments and #include are relative to the command's folder;
@@ -461,6 +465,13 @@ impl Walker<'_> {
             );
         let mut calls = Vec::new();
         self.calls(e, &mut calls);
+        let key = crate::cli::FnRef {
+            usr: usr.0.clone(),
+            file: file.clone(),
+            line: s.line,
+        };
+        let cli = crate::cli::scan(e, key, &mut |x| self.file_of(x));
+        self.tu.cli.append(cli);
         self.tu.defs.push(Def {
             usr: usr.0,
             kind,

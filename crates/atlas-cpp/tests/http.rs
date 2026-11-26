@@ -186,7 +186,7 @@ fn routes_grpc_methods_and_requests_as_the_answer_has_them() {
     }
 
     // the report: inline handlers, collisions, nothing unmatched
-    let a = b.report.adapters.as_ref().expect("adapters");
+    let a = &b.report.adapters;
     let inline: BTreeSet<String> = commands
         .iter()
         .filter_map(|c| c.get("inline").and_then(Value::as_str).map(String::from))
