@@ -1,0 +1,884 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "ninja(C++, CMake, -t 서브 도구가 있는 CLI)의 진입점과 호출 표본 정답(C1-2). 서브 도구는 C2. 형식과 만드는 법은 watch/cpp/README.md",
+  "target": "ninja",
+  "url": "https://github.com/ninja-build/ninja",
+  "branch": "master",
+  "commit": "1a8fee23135e57cda12d47aedb19f795353fa13c",
+  "commitDate": "2026-11-03T20:31:58+01:00",
+  "lang": "cpp",
+  "license": "Apache-2.0(COPYING). 읽기만 하고 커밋하지 않음",
+  "pinned": "기본 가지에서 커미터 날짜가 2026-11-11 이전인 마지막 커밋(git log -1 --before=2026-11-11T23:59:59Z). 받은 날(2026-11-26) 기본 가지의 끝은 a00b184d0cc3658ce2f5d2a81c7d86569d950b57(2026-11-20)",
+  "build": {
+    "tool": "CMake",
+    "steps": [
+      "git clone https://github.com/ninja-build/ninja && git checkout 1a8fee23135e57cda12d47aedb19f795353fa13c",
+      "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF",
+      "ninja -C build"
+    ],
+    "compileCommands": "build/compile_commands.json",
+    "entries": 35,
+    "files": 35,
+    "outputs": [
+      "build/ninja"
+    ],
+    "seconds": 12.1,
+    "note": "시험을 켜면 CMake가 googletest를 내려받으므로 껐음. compile_commands.json은 arguments가 아니라 command 문자열이고 -DNINJA_PYTHON=\\\"python\\\"처럼 셸 이스케이프가 들어 있음. 셸 규칙으로 나누지 않으면 src/browse.cc가 파싱 오류. src/browse.cc는 빌드가 만든 build/build/browse_py.h를 읽음"
+  },
+  "complete": false,
+  "functions": [
+    {
+      "key": "State::Dump()",
+      "file": "src/state.cc",
+      "line": 201
+    },
+    {
+      "key": "Pool::name() const",
+      "file": "src/state.h",
+      "line": 47
+    },
+    {
+      "key": "GetWorkingDirectory()",
+      "file": "src/util.cc",
+      "line": 1001
+    },
+    {
+      "key": "Fatal(const char *)",
+      "file": "src/util.cc",
+      "line": 67
+    },
+    {
+      "key": "EvalString::Evaluate(Env *) const",
+      "file": "src/eval_env.cc",
+      "line": 111
+    },
+    {
+      "key": "BindingEnv::LookupVariable(StringPiece)",
+      "file": "src/eval_env.cc",
+      "line": 21
+    },
+    {
+      "key": "EdgeEnv::LookupVariable(StringPiece)",
+      "file": "src/graph.cc",
+      "line": 629
+    },
+    {
+      "key": "StatusFormatEnv::LookupVariable(StringPiece) @src/status_printer.cc",
+      "file": "src/status_printer.cc",
+      "line": 51,
+      "internal": true
+    },
+    {
+      "key": "Plan::RefreshDyndepDependents(DependencyScan *, const std::vector<Node *> &, string *)",
+      "file": "src/build.cc",
+      "line": 399
+    },
+    {
+      "key": "Plan::AddTarget(const Node *, string *)",
+      "file": "src/build.cc",
+      "line": 95
+    },
+    {
+      "key": "Pool::EdgeScheduled(const Edge &)",
+      "file": "src/state.cc",
+      "line": 26
+    },
+    {
+      "key": "Edge::weight() const",
+      "file": "src/graph.h",
+      "line": 242
+    },
+    {
+      "key": "IsValidationOnlyEdge(const Edge *) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1078,
+      "internal": true
+    },
+    {
+      "key": "Node::out_edges() const",
+      "file": "src/graph.h",
+      "line": 116
+    },
+    {
+      "key": "VisibleInputCharsIterator::NextChar()",
+      "file": "src/elide_middle.cc",
+      "line": 171
+    },
+    {
+      "key": "AnsiColorSequenceIterator::NextSequence()",
+      "file": "src/elide_middle.cc",
+      "line": 60
+    },
+    {
+      "key": "BuildLog::Recompact(const std::string &, const BuildLogUser &, std::string *)",
+      "file": "src/build_log.cc",
+      "line": 340
+    },
+    {
+      "key": "BuildLog::WriteEntry(FILE *, const LogEntry &)",
+      "file": "src/build_log.cc",
+      "line": 334
+    },
+    {
+      "key": "Edge::GetUnescapedRspfile() const",
+      "file": "src/graph.cc",
+      "line": 754
+    },
+    {
+      "key": "PosixJobserverClient::Release(Jobserver::Slot) @src/jobserver-posix.cc",
+      "file": "src/jobserver-posix.cc",
+      "line": 63,
+      "internal": true
+    },
+    {
+      "key": "Jobserver::Slot::IsValid() const",
+      "file": "src/jobserver.h",
+      "line": 76
+    },
+    {
+      "key": "Edge::maybe_phonycycle_diagnostic() const",
+      "file": "src/graph.cc",
+      "line": 795
+    },
+    {
+      "key": "Edge::is_phony() const",
+      "file": "src/graph.cc",
+      "line": 787
+    },
+    {
+      "key": "State::AddDefault(StringPiece, string *)",
+      "file": "src/state.cc",
+      "line": 159
+    },
+    {
+      "key": "StringPiece::AsString() const",
+      "file": "src/string_piece.h",
+      "line": 50
+    },
+    {
+      "key": "CLParser::FilterInputFilename(string)",
+      "file": "src/clparser.cc",
+      "line": 69
+    },
+    {
+      "key": "EndsWith(const string &, const string &) @src/clparser.cc",
+      "file": "src/clparser.cc",
+      "line": 36,
+      "internal": true
+    },
+    {
+      "key": "BuildLog::Restat(const StringPiece, const DiskInterface &, const int, char **, std::string *const)",
+      "file": "src/build_log.cc",
+      "line": 380
+    },
+    {
+      "key": "Metrics::NewMetric(const string &)",
+      "file": "src/metrics.cc",
+      "line": 73
+    },
+    {
+      "key": "Parser::ExpectToken(Lexer::Token, string *)",
+      "file": "src/parser.cc",
+      "line": 40
+    },
+    {
+      "key": "Lexer::TokenErrorHint(Token)",
+      "file": "src/lexer.cc",
+      "line": 101
+    },
+    {
+      "key": "RecomputeOutputsDirtyCache::CachedLogEntry::LookupByOutput(const BuildLog *, const Node *) @src/graph.cc",
+      "file": "src/graph.cc",
+      "line": 151,
+      "internal": true
+    },
+    {
+      "key": "Node::path() const",
+      "file": "src/graph.h",
+      "line": 84
+    },
+    {
+      "key": "Parser::Load(const string &, string *, Lexer *)",
+      "file": "src/parser.cc",
+      "line": 22
+    },
+    {
+      "key": "RealDiskInterface::ReadFile(const string &, string *, string *)",
+      "file": "src/disk_interface.cc",
+      "line": 332
+    },
+    {
+      "key": "GetProcessorCount()",
+      "file": "src/util.cc",
+      "line": 823
+    },
+    {
+      "key": "ParseCPUFromCGroup()",
+      "file": "src/util.cc",
+      "line": 805
+    },
+    {
+      "key": "State::AddIn(Edge *, StringPiece, uint64_t)",
+      "file": "src/state.cc",
+      "line": 128
+    },
+    {
+      "key": "State::GetNode(StringPiece, uint64_t)",
+      "file": "src/state.cc",
+      "line": 95
+    },
+    {
+      "key": "Stopwatch::Elapsed() const",
+      "file": "src/metrics.cc",
+      "line": 102
+    },
+    {
+      "key": "TimerToMicros(double) @src/metrics.cc",
+      "file": "src/metrics.cc",
+      "line": 47,
+      "internal": true
+    },
+    {
+      "key": "Plan::EdgeWanted(const Edge *)",
+      "file": "src/build.cc",
+      "line": 153
+    },
+    {
+      "key": "BuildLog::OpenForWrite(const std::string &, const BuildLogUser &, std::string *)",
+      "file": "src/build_log.cc",
+      "line": 77
+    },
+    {
+      "key": "DyndepParser::ParseDyndepVersion(string *)",
+      "file": "src/dyndep_parser.cc",
+      "line": 77
+    },
+    {
+      "key": "Lexer::Error(const string &, string *)",
+      "file": "src/lexer.cc",
+      "line": 29
+    },
+    {
+      "key": "CompdbTargets::CreateFromArgs(int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1254,
+      "internal": true
+    },
+    {
+      "key": "Error(const char *)",
+      "file": "src/util.cc",
+      "line": 104
+    },
+    {
+      "key": "DyndepParser::Parse(const string &, const string &, string *)",
+      "file": "src/dyndep_parser.cc",
+      "line": 33
+    },
+    {
+      "key": "Lexer::Start(StringPiece, StringPiece)",
+      "file": "src/lexer.cc",
+      "line": 72
+    },
+    {
+      "key": "ScopedMetric::~ScopedMetric()",
+      "file": "src/metrics.cc",
+      "line": 63
+    },
+    {
+      "key": "HighResTimer() @src/metrics.cc",
+      "file": "src/metrics.cc",
+      "line": 33,
+      "internal": true
+    },
+    {
+      "key": "ParseMountInfo(map<string, CGroupSubSys> &)",
+      "file": "src/util.cc",
+      "line": 691
+    },
+    {
+      "key": "operator==(const StringPiece &, const StringPiece &)",
+      "file": "src/string_piece.h",
+      "line": 38
+    },
+    {
+      "key": "Subprocess::~Subprocess()",
+      "file": "src/subprocess-posix.cc",
+      "line": 48
+    },
+    {
+      "key": "Subprocess::Finish()",
+      "file": "src/subprocess-posix.cc",
+      "line": 178
+    },
+    {
+      "key": "NinjaMain::ToolRestat(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1183,
+      "internal": true
+    },
+    {
+      "key": "Edge::EvaluateCommand(const bool) const",
+      "file": "src/graph.cc",
+      "line": 725
+    },
+    {
+      "key": "Edge::GetBinding(StringPiece) const",
+      "file": "src/graph.cc",
+      "line": 735
+    },
+    {
+      "key": "main(int, char **)",
+      "file": "src/ninja.cc",
+      "line": 2065
+    },
+    {
+      "key": "NinjaMain::ToolBrowse(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 530,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolClean(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 984,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolCommands(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 795,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolInputs(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 837,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolMultiInputs(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 916,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolDeps(const Options *, int, char **) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 619,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolMissingDeps(const Options *, int, char **) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 659,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolGraph(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 449,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolQuery(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 466,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolTargets(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 679,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolCompilationDatabase(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1111,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolCompilationDatabaseForTargets(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1316,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolRecompact(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1172,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolRules(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 719,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolCleanDead(const Options *, int, char *[]) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1033,
+      "internal": true
+    },
+    {
+      "key": "NinjaMain::ToolUrtle(const Options *, int, char **) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1358,
+      "internal": true
+    }
+  ],
+  "commands": [
+    {
+      "path": "ninja",
+      "target": "ninja",
+      "stage": "C1",
+      "note": "build/ninja의 main. real_main을 부름",
+      "root": "main(int, char **)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t browse",
+      "reg": "src/ninja.cc:1388",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolBrowse} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolBrowse(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t clean",
+      "reg": "src/ninja.cc:1394",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolClean} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolClean(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t commands",
+      "reg": "src/ninja.cc:1396",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolCommands} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolCommands(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t inputs",
+      "reg": "src/ninja.cc:1398",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolInputs} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolInputs(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t multi-inputs",
+      "reg": "src/ninja.cc:1400",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolMultiInputs} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolMultiInputs(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t deps",
+      "reg": "src/ninja.cc:1402",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolDeps} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolDeps(const Options *, int, char **) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t missingdeps",
+      "reg": "src/ninja.cc:1404",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolMissingDeps} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolMissingDeps(const Options *, int, char **) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t graph",
+      "reg": "src/ninja.cc:1406",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolGraph} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolGraph(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t query",
+      "reg": "src/ninja.cc:1408",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolQuery} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolQuery(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t targets",
+      "reg": "src/ninja.cc:1410",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolTargets} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolTargets(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t compdb",
+      "reg": "src/ninja.cc:1412",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolCompilationDatabase} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolCompilationDatabase(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t compdb-targets",
+      "reg": "src/ninja.cc:1414",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolCompilationDatabaseForTargets} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolCompilationDatabaseForTargets(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t recompact",
+      "reg": "src/ninja.cc:1417",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolRecompact} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolRecompact(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t restat",
+      "reg": "src/ninja.cc:1419",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolRestat} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolRestat(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t rules",
+      "reg": "src/ninja.cc:1421",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolRules} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolRules(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t cleandead",
+      "reg": "src/ninja.cc:1423",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolCleanDead} 표 kTools(멤버 함수 포인터, C2-3)",
+      "root": "NinjaMain::ToolCleanDead(const Options *, int, char *[]) @src/ninja.cc"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "ninja -t urtle",
+      "reg": "src/ninja.cc:1425",
+      "stage": "C2",
+      "note": "{\"이름\", 설명, 시점, &NinjaMain::ToolUrtle} 표 kTools(멤버 함수 포인터, C2-3). 설명이 NULL이라 -t list에 안 보이는 숨은 도구",
+      "root": "NinjaMain::ToolUrtle(const Options *, int, char **) @src/ninja.cc"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "ninja -t list",
+      "why": "ChooseTool(src/ninja.cc:1434) 안에서 표를 찍고 끝남. 핸들러 함수가 없는 그 자리 코드"
+    },
+    {
+      "what": "ninja -t msvc, ninja -t wincodepage",
+      "why": "#ifdef _WIN32 안이라 Linux 빌드에 없음"
+    },
+    {
+      "what": "ninja -d <모드>, ninja -w <경고>(각각 list 포함)",
+      "why": "DebugEnable, WarningEnable이 이름을 strcmp로 견주는 옵션. 서브 도구가 아님"
+    },
+    {
+      "what": "src/third_party/(emhash, rapidhash)",
+      "why": "저장소에 넣어 둔 남의 코드. 호출 표본에서 뺐음. 함수 수에는 들어갈 수 있음"
+    }
+  ],
+  "sample": {
+    "seed": 20261111,
+    "frame": "compile_commands.json의 번역 단위에서 본 저장소 안 함수 정의 604개(= default 제외, src/third_party/ 제외). 그중 저장소 안 함수를 부르는 곳이 있는 것 334개, 부르는 곳 1418개",
+    "method": "watch/cpp/README.md의 표본 뽑기. 함수 목록을 (file, line) 순으로 놓고 mulberry32(seed)로 섞은 뒤 차례로 보며, 부르는 곳이 있는 함수마다 그 안의 부르는 곳 하나를 같은 난수로 고름. 30개가 될 때까지(함수 49개를 봄). 생성자와 소멸자 호출, = default 함수 호출, 제외 폴더의 함수로 가는 호출은 뺌",
+    "read": "30곳 모두 소스의 부르는 줄, 부르는 함수, 불리는 함수의 정의를 손으로 읽고 맞는지 봄",
+    "sites": 30
+  },
+  "edges": [
+    {
+      "site": 1,
+      "from": "State::Dump()",
+      "to": "Pool::name() const",
+      "kind": "call",
+      "at": "src/state.cc:215",
+      "stage": "C1"
+    },
+    {
+      "site": 2,
+      "from": "GetWorkingDirectory()",
+      "to": "Fatal(const char *)",
+      "kind": "call",
+      "at": "src/util.cc:1010",
+      "stage": "C1"
+    },
+    {
+      "site": 3,
+      "from": "EvalString::Evaluate(Env *) const",
+      "to": "BindingEnv::LookupVariable(StringPiece)",
+      "kind": "dyn",
+      "at": "src/eval_env.cc:121",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 3,
+      "from": "EvalString::Evaluate(Env *) const",
+      "to": "EdgeEnv::LookupVariable(StringPiece)",
+      "kind": "dyn",
+      "at": "src/eval_env.cc:121",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 3,
+      "from": "EvalString::Evaluate(Env *) const",
+      "to": "StatusFormatEnv::LookupVariable(StringPiece) @src/status_printer.cc",
+      "kind": "dyn",
+      "at": "src/eval_env.cc:121",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 4,
+      "from": "Plan::RefreshDyndepDependents(DependencyScan *, const std::vector<Node *> &, string *)",
+      "to": "Plan::AddTarget(const Node *, string *)",
+      "kind": "call",
+      "at": "src/build.cc:426",
+      "stage": "C1"
+    },
+    {
+      "site": 5,
+      "from": "Pool::EdgeScheduled(const Edge &)",
+      "to": "Edge::weight() const",
+      "kind": "call",
+      "at": "src/state.cc:28",
+      "stage": "C1"
+    },
+    {
+      "site": 6,
+      "from": "IsValidationOnlyEdge(const Edge *) @src/ninja.cc",
+      "to": "Node::out_edges() const",
+      "kind": "call",
+      "at": "src/ninja.cc:1081",
+      "stage": "C1"
+    },
+    {
+      "site": 7,
+      "from": "VisibleInputCharsIterator::NextChar()",
+      "to": "AnsiColorSequenceIterator::NextSequence()",
+      "kind": "call",
+      "at": "src/elide_middle.cc:174",
+      "stage": "C1"
+    },
+    {
+      "site": 8,
+      "from": "BuildLog::Recompact(const std::string &, const BuildLogUser &, std::string *)",
+      "to": "BuildLog::WriteEntry(FILE *, const LogEntry &)",
+      "kind": "call",
+      "at": "src/build_log.cc:365",
+      "stage": "C1"
+    },
+    {
+      "site": 9,
+      "from": "Edge::GetUnescapedRspfile() const",
+      "to": "EdgeEnv::LookupVariable(StringPiece)",
+      "kind": "call",
+      "at": "src/graph.cc:756",
+      "stage": "C1",
+      "note": "값 객체(EdgeEnv env)에 부르는 가상 함수라 정적으로 정해짐. clang_Cursor_isDynamicCall은 참. dyn으로 나와도 대상은 같음"
+    },
+    {
+      "site": 10,
+      "from": "PosixJobserverClient::Release(Jobserver::Slot) @src/jobserver-posix.cc",
+      "to": "Jobserver::Slot::IsValid() const",
+      "kind": "call",
+      "at": "src/jobserver-posix.cc:64",
+      "stage": "C1"
+    },
+    {
+      "site": 11,
+      "from": "Edge::maybe_phonycycle_diagnostic() const",
+      "to": "Edge::is_phony() const",
+      "kind": "call",
+      "at": "src/graph.cc:799",
+      "stage": "C1"
+    },
+    {
+      "site": 12,
+      "from": "State::AddDefault(StringPiece, string *)",
+      "to": "StringPiece::AsString() const",
+      "kind": "call",
+      "at": "src/state.cc:162",
+      "stage": "C1"
+    },
+    {
+      "site": 13,
+      "from": "CLParser::FilterInputFilename(string)",
+      "to": "EndsWith(const string &, const string &) @src/clparser.cc",
+      "kind": "call",
+      "at": "src/clparser.cc:72",
+      "stage": "C1"
+    },
+    {
+      "site": 14,
+      "from": "BuildLog::Restat(const StringPiece, const DiskInterface &, const int, char **, std::string *const)",
+      "to": "Metrics::NewMetric(const string &)",
+      "kind": "call",
+      "at": "src/build_log.cc:384",
+      "stage": "C3",
+      "macro": "METRIC_RECORD",
+      "note": "매크로 METRIC_RECORD 본문 안의 호출"
+    },
+    {
+      "site": 15,
+      "from": "Parser::ExpectToken(Lexer::Token, string *)",
+      "to": "Lexer::TokenErrorHint(Token)",
+      "kind": "call",
+      "at": "src/parser.cc:45",
+      "stage": "C1"
+    },
+    {
+      "site": 16,
+      "from": "RecomputeOutputsDirtyCache::CachedLogEntry::LookupByOutput(const BuildLog *, const Node *) @src/graph.cc",
+      "to": "Node::path() const",
+      "kind": "call",
+      "at": "src/graph.cc:159",
+      "stage": "C1"
+    },
+    {
+      "site": 17,
+      "from": "Parser::Load(const string &, string *, Lexer *)",
+      "to": "RealDiskInterface::ReadFile(const string &, string *, string *)",
+      "kind": "dyn",
+      "at": "src/parser.cc:29",
+      "stage": "C1",
+      "note": "가상 함수 호출. 컴파일된 번역 단위의 override는 이것 하나"
+    },
+    {
+      "site": 18,
+      "from": "GetProcessorCount()",
+      "to": "ParseCPUFromCGroup()",
+      "kind": "call",
+      "at": "src/util.cc:873",
+      "stage": "C1"
+    },
+    {
+      "site": 19,
+      "from": "State::AddIn(Edge *, StringPiece, uint64_t)",
+      "to": "State::GetNode(StringPiece, uint64_t)",
+      "kind": "call",
+      "at": "src/state.cc:129",
+      "stage": "C1"
+    },
+    {
+      "site": 20,
+      "from": "Stopwatch::Elapsed() const",
+      "to": "TimerToMicros(double) @src/metrics.cc",
+      "kind": "call",
+      "at": "src/metrics.cc:104",
+      "stage": "C1"
+    },
+    {
+      "site": 21,
+      "from": "Plan::EdgeWanted(const Edge *)",
+      "to": "Edge::is_phony() const",
+      "kind": "call",
+      "at": "src/build.cc:155",
+      "stage": "C1"
+    },
+    {
+      "site": 22,
+      "from": "BuildLog::OpenForWrite(const std::string &, const BuildLogUser &, std::string *)",
+      "to": "BuildLog::Recompact(const std::string &, const BuildLogUser &, std::string *)",
+      "kind": "call",
+      "at": "src/build_log.cc:80",
+      "stage": "C1"
+    },
+    {
+      "site": 23,
+      "from": "DyndepParser::ParseDyndepVersion(string *)",
+      "to": "Lexer::Error(const string &, string *)",
+      "kind": "call",
+      "at": "src/dyndep_parser.cc:89",
+      "stage": "C1"
+    },
+    {
+      "site": 24,
+      "from": "CompdbTargets::CreateFromArgs(int, char *[]) @src/ninja.cc",
+      "to": "Error(const char *)",
+      "kind": "call",
+      "at": "src/ninja.cc:1286",
+      "stage": "C1"
+    },
+    {
+      "site": 25,
+      "from": "DyndepParser::Parse(const string &, const string &, string *)",
+      "to": "Lexer::Start(StringPiece, StringPiece)",
+      "kind": "call",
+      "at": "src/dyndep_parser.cc:35",
+      "stage": "C1"
+    },
+    {
+      "site": 26,
+      "from": "ScopedMetric::~ScopedMetric()",
+      "to": "HighResTimer() @src/metrics.cc",
+      "kind": "call",
+      "at": "src/metrics.cc:69",
+      "stage": "C1"
+    },
+    {
+      "site": 27,
+      "from": "ParseMountInfo(map<string, CGroupSubSys> &)",
+      "to": "operator==(const StringPiece &, const StringPiece &)",
+      "kind": "call",
+      "at": "src/util.cc:702",
+      "stage": "C1",
+      "note": "연산자 호출(StringPiece의 operator==, \"cgroup\"은 암시적으로 StringPiece가 됨)"
+    },
+    {
+      "site": 28,
+      "from": "Subprocess::~Subprocess()",
+      "to": "Subprocess::Finish()",
+      "kind": "call",
+      "at": "src/subprocess-posix.cc:53",
+      "stage": "C1"
+    },
+    {
+      "site": 29,
+      "from": "NinjaMain::ToolRestat(const Options *, int, char *[]) @src/ninja.cc",
+      "to": "Error(const char *)",
+      "kind": "call",
+      "at": "src/ninja.cc:1217",
+      "stage": "C1"
+    },
+    {
+      "site": 30,
+      "from": "Edge::EvaluateCommand(const bool) const",
+      "to": "Edge::GetBinding(StringPiece) const",
+      "kind": "call",
+      "at": "src/graph.cc:728",
+      "stage": "C1"
+    }
+  ]
+}

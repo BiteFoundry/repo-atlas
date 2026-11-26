@@ -1,0 +1,625 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "lz4(C, Makefile)의 진입점과 호출 표본 정답(C1-2). 형식과 만드는 법은 watch/cpp/README.md. 함수는 key와 정의 위치 file:line으로 적고, 대조는 scripts/cpp-compare.mjs",
+  "target": "lz4",
+  "url": "https://github.com/lz4/lz4",
+  "branch": "dev",
+  "commit": "4e51256ad0b365eda09f8247cd573bcbeb60ef3f",
+  "commitDate": "2026-11-11T15:39:47-08:00",
+  "lang": "c",
+  "license": "lib/ BSD-2-Clause, 나머지 GPL-2.0-or-later(LICENSE). 읽기만 하고 커밋하지 않음",
+  "pinned": "기본 가지에서 커미터 날짜가 2026-11-11 이전인 마지막 커밋(git log -1 --before=2026-11-11T23:59:59Z). 받은 날(2026-11-26) 기본 가지의 끝은 5a6e92db8ba05acf5f5b58c07a26875ec2214fc2(2026-11-26)",
+  "build": {
+    "tool": "Makefile",
+    "steps": [
+      "git clone https://github.com/lz4/lz4 && git checkout 4e51256ad0b365eda09f8247cd573bcbeb60ef3f",
+      "make clean",
+      "bear -- make -j8"
+    ],
+    "compileCommands": "compile_commands.json(저장소 맨 위)",
+    "entries": 22,
+    "files": 12,
+    "outputs": [
+      "lib/liblz4.a",
+      "lib/liblz4.so.1.11.1",
+      "programs/lz4"
+    ],
+    "seconds": 11.8,
+    "note": "make가 lib을 정적, 공유 두 판으로 따로 컴파일해 lib의 같은 파일이 여러 번 들어 있음(22개 항목에 파일 12개). 파일 단위로 한 번만 읽을 것. lz4hc.c는 lz4.c를 #include하므로 lz4.c의 static 함수가 두 번역 단위에서 보임(같은 파일, 같은 줄)"
+  },
+  "complete": false,
+  "functions": [
+    {
+      "key": "BMK_benchFileTable(const char **, unsigned int, int, int, const char *, int) @programs/bench.c",
+      "file": "programs/bench.c",
+      "line": 605,
+      "internal": true
+    },
+    {
+      "key": "UTIL_getTotalFileSize(const char **, unsigned int) @programs/util.h",
+      "file": "programs/util.h",
+      "line": 366,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_flush(LZ4F_cctx *, void *, size_t, const LZ4F_compressOptions_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 2619
+    },
+    {
+      "key": "LZ4F_emitPending(LZ4F_cctx_t *, BYTE *, size_t, size_t) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 2568,
+      "internal": true
+    },
+    {
+      "key": "LZ4HC_compress_optimal_internal(LZ4HC_CCtx_internal *, const char *const, char *, int *, int, const int, const int, const int, const limitedOutput_directive, const dictCtx_directive, const HCfavor_e, LZ4HC_optimal_t *const) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 2033,
+      "start": 2032,
+      "internal": true
+    },
+    {
+      "key": "LZ4HC_encodeLastLiterals(const BYTE **, BYTE **, const BYTE **, const BYTE *, limitedOutput_directive, BYTE *) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 401,
+      "internal": true
+    },
+    {
+      "key": "XXH_readLE32(const void *, XXH_endianness) @lib/xxhash.c",
+      "file": "lib/xxhash.c",
+      "line": 242,
+      "internal": true
+    },
+    {
+      "key": "XXH_readLE32_align(const void *, XXH_endianness, XXH_alignment) @lib/xxhash.c",
+      "file": "lib/xxhash.c",
+      "line": 234,
+      "internal": true
+    },
+    {
+      "key": "XXH64_digest_endian(const XXH64_state_t *, XXH_endianness) @lib/xxhash.c",
+      "file": "lib/xxhash.c",
+      "line": 981,
+      "internal": true
+    },
+    {
+      "key": "XXH64_finalize(U64, const void *, size_t, XXH_endianness, XXH_alignment) @lib/xxhash.c",
+      "file": "lib/xxhash.c",
+      "line": 702,
+      "start": 701,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_compressBegin(LZ4F_cctx *, void *, size_t, const LZ4F_preferences_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 1093
+    },
+    {
+      "key": "LZ4F_compressBegin_internal(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_CDict *, const LZ4F_preferences_t *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 952,
+      "internal": true
+    },
+    {
+      "key": "LZ4_resetStreamHC(LZ4_streamHC_t *, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1698
+    },
+    {
+      "key": "LZ4_initStreamHC(void *, size_t)",
+      "file": "lib/lz4hc.c",
+      "line": 1675
+    },
+    {
+      "key": "LZ4IO_readAndProcess(void *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 843,
+      "internal": true
+    },
+    {
+      "key": "TPool_setJobError(int)",
+      "file": "programs/threadpool.c",
+      "line": 522
+    },
+    {
+      "key": "LZ4F_pool_thread(void *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1591,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_pool_work(LZ4F_poolWorker_t *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1562,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_compressFrame(void *, size_t, const void *, size_t, const LZ4F_preferences_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 649
+    },
+    {
+      "key": "LZ4F_free(void *, LZ4F_CustomMem) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 154,
+      "internal": true
+    },
+    {
+      "key": "LZ4_readLE16(const void *) @lib/lz4.c",
+      "file": "lib/lz4.c",
+      "line": 430,
+      "internal": true
+    },
+    {
+      "key": "LZ4_read16(const void *) @lib/lz4.c",
+      "file": "lib/lz4.c",
+      "line": 393,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_compressBound(size_t, const LZ4F_preferences_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 1128
+    },
+    {
+      "key": "LZ4F_getBlockSize(LZ4F_blockSizeID_t)",
+      "file": "lib/lz4frame.c",
+      "line": 411
+    },
+    {
+      "key": "LZ4_uncompress(const char *, char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2921
+    },
+    {
+      "key": "LZ4_decompress_fast(const char *, char *, int)",
+      "file": "lib/lz4.c",
+      "line": 2586
+    },
+    {
+      "key": "BMK_benchCLevel(void *, size_t, const char *, int, int, const size_t *, unsigned int, const char *, int) @programs/bench.c",
+      "file": "programs/bench.c",
+      "line": 535,
+      "internal": true
+    },
+    {
+      "key": "LZ4_loadDictHC(LZ4_streamHC_t *, const char *, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1732
+    },
+    {
+      "key": "LZ4HC_getCLevelParams(int) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 119,
+      "internal": true
+    },
+    {
+      "key": "LZ4_compressHC_limitedOutput(const char *, char *, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 2249
+    },
+    {
+      "key": "LZ4_compress_HC(const char *, char *, int, int, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1619
+    },
+    {
+      "key": "LZ4_slideInputBufferHC(void *)",
+      "file": "lib/lz4hc.c",
+      "line": 2303
+    },
+    {
+      "key": "LZ4_resetStreamHC_fast(LZ4_streamHC_t *, int)",
+      "file": "lib/lz4hc.c",
+      "line": 1704
+    },
+    {
+      "key": "LZ4F_pool_pop(LZ4F_pool_t *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1553,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_mt_freeJobs(LZ4F_mtCtx_t *, LZ4F_CustomMem) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 2087,
+      "internal": true
+    },
+    {
+      "key": "LZ4HC_FindLongestMatch(LZ4HC_CCtx_internal *const, const BYTE *, const BYTE *const, int, const dictCtx_directive, const HCfavor_e) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 1945,
+      "start": 1944,
+      "internal": true
+    },
+    {
+      "key": "LZ4HC_InsertAndGetWiderMatch(LZ4HC_CCtx_internal *const, const BYTE *const, const BYTE *const, const BYTE *const, int, const int, const int, const int, const dictCtx_directive, const HCfavor_e) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 1050,
+      "start": 1049,
+      "internal": true
+    },
+    {
+      "key": "LZ4_writeLE16(void *, U16) @lib/lz4.c",
+      "file": "lib/lz4.c",
+      "line": 452,
+      "internal": true
+    },
+    {
+      "key": "LZ4_isLittleEndian() @lib/lz4.c",
+      "file": "lib/lz4.c",
+      "line": 363,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_readOpen_advanced(LZ4_readFile_t **, FILE *, LZ4F_CustomMem)",
+      "file": "lib/lz4file.c",
+      "line": 180
+    },
+    {
+      "key": "returnErrorCode(LZ4F_errorCodes) @lib/lz4file.c",
+      "file": "lib/lz4file.c",
+      "line": 68,
+      "internal": true
+    },
+    {
+      "key": "BMK_frameBound(size_t, const LZ4F_preferences_t *) @programs/bench.c",
+      "file": "programs/bench.c",
+      "line": 165,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_compressFrameBound(size_t, const LZ4F_preferences_t *)",
+      "file": "lib/lz4frame.c",
+      "line": 470
+    },
+    {
+      "key": "LZ4F_writeOpen(LZ4_writeFile_t **, FILE *, const LZ4F_preferences_t *)",
+      "file": "lib/lz4file.c",
+      "line": 553
+    },
+    {
+      "key": "LZ4F_writeOpen_advanced(LZ4_writeFile_t **, FILE *, const LZ4F_preferences_t *, LZ4F_CustomMem)",
+      "file": "lib/lz4file.c",
+      "line": 497
+    },
+    {
+      "key": "UTIL_getFileSize(const char *) @programs/util.h",
+      "file": "programs/util.h",
+      "line": 355,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_mt_freeInBuffs(LZ4F_mtCtx_t *, LZ4F_CustomMem) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 2076,
+      "internal": true
+    },
+    {
+      "key": "LZ4IO_compressFrame(unsigned long long *, unsigned char[4], const cRess_t *, LZ4IO_cInput_t *, FILE *, const char *, LZ4F_preferences_t, const LZ4IO_prefs_t *const) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 1613,
+      "start": 1612,
+      "internal": true
+    },
+    {
+      "key": "LZ4IO_releaseInput(LZ4IO_cInput_t *, size_t) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 1568,
+      "internal": true
+    },
+    {
+      "key": "LZ4MID_hash8Ptr(const void *) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 162,
+      "internal": true
+    },
+    {
+      "key": "LZ4_readLE64(const void *) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 164,
+      "internal": true
+    },
+    {
+      "key": "LZ4IO_jobSize(const LZ4F_preferences_t *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 1348,
+      "internal": true
+    },
+    {
+      "key": "LZ4F_isError(LZ4F_errorCode_t)",
+      "file": "lib/lz4frame.c",
+      "line": 350
+    },
+    {
+      "key": "LZ4_XXH32_hashFromCanonical(const XXH32_canonical_t *)",
+      "file": "lib/xxhash.c",
+      "line": 572,
+      "note": "소스에 쓴 이름과 다름(매크로로 바뀐 이름 LZ4_XXH32_hashFromCanonical)"
+    },
+    {
+      "key": "XXH_readBE32(const void *) @lib/xxhash.c",
+      "file": "lib/xxhash.c",
+      "line": 247,
+      "internal": true
+    },
+    {
+      "key": "main(int, const char **)",
+      "file": "programs/lz4cli.c",
+      "line": 498
+    }
+  ],
+  "commands": [
+    {
+      "path": "lz4",
+      "target": "lz4",
+      "stage": "C1",
+      "note": "programs/lz4의 main. make가 만드는 실행 파일은 이것 하나",
+      "root": "main(int, const char **)"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "lz4의 동작 방식(-z, -d, -t, -b, -l, --list)과 실행 파일 이름(unlz4, lz4cat, lz4c)",
+      "why": "main 안에서 strcmp와 switch로 mode 변수를 정한 뒤 나중에 분기함. 서브커맨드가 아니라 옵션이라 C2-3에서 다룰지 정함"
+    },
+    {
+      "what": "lib/의 외부 연결 함수 147개(liblz4 공개 API)",
+      "why": "C2-2의 공개 헤더 API 몫"
+    }
+  ],
+  "sample": {
+    "seed": 20261111,
+    "frame": "compile_commands.json의 번역 단위에서 본 저장소 안 함수 정의 580개(= default 제외). 그중 저장소 안 함수를 부르는 곳이 있는 것 362개, 부르는 곳 1661개",
+    "method": "watch/cpp/README.md의 표본 뽑기. 함수 목록을 (file, line) 순으로 놓고 mulberry32(seed)로 섞은 뒤 차례로 보며, 부르는 곳이 있는 함수마다 그 안의 부르는 곳 하나를 같은 난수로 고름. 30개가 될 때까지(함수 48개를 봄). 생성자와 소멸자 호출, = default 함수 호출, 제외 폴더의 함수로 가는 호출은 뺌",
+    "read": "30곳 모두 소스의 부르는 줄, 부르는 함수, 불리는 함수의 정의를 손으로 읽고 맞는지 봄",
+    "sites": 30
+  },
+  "edges": [
+    {
+      "site": 1,
+      "from": "BMK_benchFileTable(const char **, unsigned int, int, int, const char *, int) @programs/bench.c",
+      "to": "UTIL_getTotalFileSize(const char **, unsigned int) @programs/util.h",
+      "kind": "call",
+      "at": "programs/bench.c:613",
+      "stage": "C1"
+    },
+    {
+      "site": 2,
+      "from": "LZ4F_flush(LZ4F_cctx *, void *, size_t, const LZ4F_compressOptions_t *)",
+      "to": "LZ4F_emitPending(LZ4F_cctx_t *, BYTE *, size_t, size_t) @lib/lz4frame.c",
+      "kind": "call",
+      "at": "lib/lz4frame.c:2638",
+      "stage": "C1"
+    },
+    {
+      "site": 3,
+      "from": "LZ4HC_compress_optimal_internal(LZ4HC_CCtx_internal *, const char *const, char *, int *, int, const int, const int, const int, const limitedOutput_directive, const dictCtx_directive, const HCfavor_e, LZ4HC_optimal_t *const) @lib/lz4hc.c",
+      "to": "LZ4HC_encodeLastLiterals(const BYTE **, BYTE **, const BYTE **, const BYTE *, limitedOutput_directive, BYTE *) @lib/lz4hc.c",
+      "kind": "call",
+      "at": "lib/lz4hc.c:2173",
+      "stage": "C1"
+    },
+    {
+      "site": 4,
+      "from": "XXH_readLE32(const void *, XXH_endianness) @lib/xxhash.c",
+      "to": "XXH_readLE32_align(const void *, XXH_endianness, XXH_alignment) @lib/xxhash.c",
+      "kind": "call",
+      "at": "lib/xxhash.c:244",
+      "stage": "C1"
+    },
+    {
+      "site": 5,
+      "from": "XXH64_digest_endian(const XXH64_state_t *, XXH_endianness) @lib/xxhash.c",
+      "to": "XXH64_finalize(U64, const void *, size_t, XXH_endianness, XXH_alignment) @lib/xxhash.c",
+      "kind": "call",
+      "at": "lib/xxhash.c:1002",
+      "stage": "C1"
+    },
+    {
+      "site": 6,
+      "from": "LZ4F_compressBegin(LZ4F_cctx *, void *, size_t, const LZ4F_preferences_t *)",
+      "to": "LZ4F_compressBegin_internal(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_CDict *, const LZ4F_preferences_t *) @lib/lz4frame.c",
+      "kind": "call",
+      "at": "lib/lz4frame.c:1097",
+      "stage": "C1"
+    },
+    {
+      "site": 7,
+      "from": "LZ4_resetStreamHC(LZ4_streamHC_t *, int)",
+      "to": "LZ4_initStreamHC(void *, size_t)",
+      "kind": "call",
+      "at": "lib/lz4hc.c:1700",
+      "stage": "C1"
+    },
+    {
+      "site": 8,
+      "from": "LZ4IO_readAndProcess(void *) @programs/lz4io.c",
+      "to": "TPool_setJobError(int)",
+      "kind": "call",
+      "at": "programs/lz4io.c:867",
+      "stage": "C3",
+      "macro": "JOB_ERROR",
+      "note": "매크로 JOB_ERROR 본문 안의 호출"
+    },
+    {
+      "site": 9,
+      "from": "LZ4F_pool_thread(void *) @lib/lz4frame.c",
+      "to": "LZ4F_pool_work(LZ4F_poolWorker_t *) @lib/lz4frame.c",
+      "kind": "call",
+      "at": "lib/lz4frame.c:1593",
+      "stage": "C1"
+    },
+    {
+      "site": 10,
+      "from": "LZ4F_compressFrame(void *, size_t, const void *, size_t, const LZ4F_preferences_t *)",
+      "to": "LZ4F_free(void *, LZ4F_CustomMem) @lib/lz4frame.c",
+      "kind": "call",
+      "at": "lib/lz4frame.c:685",
+      "stage": "C1"
+    },
+    {
+      "site": 11,
+      "from": "LZ4_readLE16(const void *) @lib/lz4.c",
+      "to": "LZ4_read16(const void *) @lib/lz4.c",
+      "kind": "call",
+      "at": "lib/lz4.c:433",
+      "stage": "C1"
+    },
+    {
+      "site": 12,
+      "from": "LZ4F_compressBound(size_t, const LZ4F_preferences_t *)",
+      "to": "LZ4F_getBlockSize(LZ4F_blockSizeID_t)",
+      "kind": "call",
+      "at": "lib/lz4frame.c:1150",
+      "stage": "C1"
+    },
+    {
+      "site": 13,
+      "from": "LZ4_uncompress(const char *, char *, int)",
+      "to": "LZ4_decompress_fast(const char *, char *, int)",
+      "kind": "call",
+      "at": "lib/lz4.c:2923",
+      "stage": "C1"
+    },
+    {
+      "site": 14,
+      "from": "BMK_benchCLevel(void *, size_t, const char *, int, int, const size_t *, unsigned int, const char *, int) @programs/bench.c",
+      "to": "LZ4F_getBlockSize(LZ4F_blockSizeID_t)",
+      "kind": "call",
+      "at": "programs/bench.c:549",
+      "stage": "C1"
+    },
+    {
+      "site": 15,
+      "from": "LZ4_loadDictHC(LZ4_streamHC_t *, const char *, int)",
+      "to": "LZ4HC_getCLevelParams(int) @lib/lz4hc.c",
+      "kind": "call",
+      "at": "lib/lz4hc.c:1751",
+      "stage": "C1"
+    },
+    {
+      "site": 16,
+      "from": "LZ4_compressHC_limitedOutput(const char *, char *, int, int)",
+      "to": "LZ4_compress_HC(const char *, char *, int, int, int)",
+      "kind": "call",
+      "at": "lib/lz4hc.c:2249",
+      "stage": "C1"
+    },
+    {
+      "site": 17,
+      "from": "LZ4_slideInputBufferHC(void *)",
+      "to": "LZ4_resetStreamHC_fast(LZ4_streamHC_t *, int)",
+      "kind": "call",
+      "at": "lib/lz4hc.c:2307",
+      "stage": "C1"
+    },
+    {
+      "site": 18,
+      "from": "LZ4F_pool_work(LZ4F_poolWorker_t *) @lib/lz4frame.c",
+      "to": "LZ4F_pool_pop(LZ4F_pool_t *) @lib/lz4frame.c",
+      "kind": "call",
+      "at": "lib/lz4frame.c:1576",
+      "stage": "C1"
+    },
+    {
+      "site": 19,
+      "from": "LZ4F_mt_freeJobs(LZ4F_mtCtx_t *, LZ4F_CustomMem) @lib/lz4frame.c",
+      "to": "LZ4F_free(void *, LZ4F_CustomMem) @lib/lz4frame.c",
+      "kind": "call",
+      "at": "lib/lz4frame.c:2094",
+      "stage": "C1"
+    },
+    {
+      "site": 20,
+      "from": "LZ4HC_FindLongestMatch(LZ4HC_CCtx_internal *const, const BYTE *, const BYTE *const, int, const dictCtx_directive, const HCfavor_e) @lib/lz4hc.c",
+      "to": "LZ4HC_InsertAndGetWiderMatch(LZ4HC_CCtx_internal *const, const BYTE *const, const BYTE *const, const BYTE *const, int, const int, const int, const int, const dictCtx_directive, const HCfavor_e) @lib/lz4hc.c",
+      "kind": "call",
+      "at": "lib/lz4hc.c:1954",
+      "stage": "C1"
+    },
+    {
+      "site": 21,
+      "from": "LZ4_writeLE16(void *, U16) @lib/lz4.c",
+      "to": "LZ4_isLittleEndian() @lib/lz4.c",
+      "kind": "call",
+      "at": "lib/lz4.c:454",
+      "stage": "C1"
+    },
+    {
+      "site": 22,
+      "from": "LZ4F_readOpen_advanced(LZ4_readFile_t **, FILE *, LZ4F_CustomMem)",
+      "to": "returnErrorCode(LZ4F_errorCodes) @lib/lz4file.c",
+      "kind": "call",
+      "at": "lib/lz4file.c:190",
+      "stage": "C3",
+      "macro": "RETURN_ERROR",
+      "note": "매크로 RETURN_ERROR 본문 안의 호출"
+    },
+    {
+      "site": 23,
+      "from": "BMK_frameBound(size_t, const LZ4F_preferences_t *) @programs/bench.c",
+      "to": "LZ4F_compressFrameBound(size_t, const LZ4F_preferences_t *)",
+      "kind": "call",
+      "at": "programs/bench.c:167",
+      "stage": "C1"
+    },
+    {
+      "site": 24,
+      "from": "LZ4F_writeOpen(LZ4_writeFile_t **, FILE *, const LZ4F_preferences_t *)",
+      "to": "LZ4F_writeOpen_advanced(LZ4_writeFile_t **, FILE *, const LZ4F_preferences_t *, LZ4F_CustomMem)",
+      "kind": "call",
+      "at": "lib/lz4file.c:555",
+      "stage": "C1"
+    },
+    {
+      "site": 25,
+      "from": "UTIL_getTotalFileSize(const char **, unsigned int) @programs/util.h",
+      "to": "UTIL_getFileSize(const char *) @programs/util.h",
+      "kind": "call",
+      "at": "programs/util.h:371",
+      "stage": "C1"
+    },
+    {
+      "site": 26,
+      "from": "LZ4F_mt_freeInBuffs(LZ4F_mtCtx_t *, LZ4F_CustomMem) @lib/lz4frame.c",
+      "to": "LZ4F_free(void *, LZ4F_CustomMem) @lib/lz4frame.c",
+      "kind": "call",
+      "at": "lib/lz4frame.c:2080",
+      "stage": "C1"
+    },
+    {
+      "site": 27,
+      "from": "LZ4IO_compressFrame(unsigned long long *, unsigned char[4], const cRess_t *, LZ4IO_cInput_t *, FILE *, const char *, LZ4F_preferences_t, const LZ4IO_prefs_t *const) @programs/lz4io.c",
+      "to": "LZ4IO_releaseInput(LZ4IO_cInput_t *, size_t) @programs/lz4io.c",
+      "kind": "call",
+      "at": "programs/lz4io.c:1686",
+      "stage": "C1"
+    },
+    {
+      "site": 28,
+      "from": "LZ4MID_hash8Ptr(const void *) @lib/lz4hc.c",
+      "to": "LZ4_readLE64(const void *) @lib/lz4hc.c",
+      "kind": "call",
+      "at": "lib/lz4hc.c:162",
+      "stage": "C1"
+    },
+    {
+      "site": 29,
+      "from": "LZ4IO_jobSize(const LZ4F_preferences_t *) @programs/lz4io.c",
+      "to": "LZ4F_isError(LZ4F_errorCode_t)",
+      "kind": "call",
+      "at": "programs/lz4io.c:1351",
+      "stage": "C1"
+    },
+    {
+      "site": 30,
+      "from": "LZ4_XXH32_hashFromCanonical(const XXH32_canonical_t *)",
+      "to": "XXH_readBE32(const void *) @lib/xxhash.c",
+      "kind": "call",
+      "at": "lib/xxhash.c:574",
+      "stage": "C1"
+    }
+  ]
+}

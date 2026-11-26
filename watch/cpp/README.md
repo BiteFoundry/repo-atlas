@@ -1,0 +1,142 @@
+# C/C++ 정답 목록
+
+C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 고정 사례 하나(`fixtures/cpp-mini`)와 공개 저장소 셋(lz4, leveldb, ninja)이다. C1-2에서 만들었다. 대조는 `scripts/cpp-compare.mjs`가 한다.
+
+| 파일 | 내용 |
+|---|---|
+| `fixtures/cpp-mini/` | 합성 C++/C CMake 사례(표준 라이브러리만)와 손으로 쓴 정답 `expected.json` |
+| `watch/cpp/lz4.json`, `leveldb.json`, `ninja.json` | 공개 저장소의 고정 커밋, 빌드와 컴파일 명령 만드는 법, 진입점 정답, 호출 표본 30곳 |
+| `watch/cpp/tools/cxxscan/` | 표본을 뽑을 때 쓴 libclang 스캐너(Rust, 이 저장소 workspace에 들지 않음). 추출기가 아님 |
+| `watch/cpp/tools/sample.mjs` | 스캐너 출력에서 씨앗 난수로 표본을 뽑고, 정답 파일의 표본과 같은지 봄 |
+| `scripts/cpp-compare.mjs` | 정답과 repo-atlas 데이터 대조 |
+
+남의 저장소 코드는 커밋하지 않는다. 정답 파일에는 함수 이름과 위치만 있다.
+
+## 1. 정답 형식 (`repo-atlas-cpp-expected/1`)
+
+추출기의 함수 id 형식과 상관없이 쓰려고, 함수를 key와 정의 위치로 적는다. 대조 스크립트는 데이터 함수의 `file`과 `line`으로 key를 찾으므로 id가 어떻게 생겼든 맞출 수 있다.
+
+| 필드 | 내용 |
+|---|---|
+| `schema` | `"repo-atlas-cpp-expected/1"` |
+| `target`, `url`, `branch`, `commit`, `commitDate`, `license`, `pinned` | 대상과 고정 커밋(공개 저장소만) |
+| `build` | 받기, configure, 빌드 명령, 컴파일 명령 파일의 위치, 항목 수, 파일 수, 나온 파일, 걸린 초 |
+| `complete` | `true`면 함수와 엣지가 전부라서 정답에 없는 것을 "더 찾음"으로 셈(고정 사례). `false`면 표본(공개 저장소) |
+| `functions` | `{key, file, line, start?, target?, header?, lang?, internal?, macro?, stage?, note?}` |
+| `edges` | `{from, to, kind, at, stage, site?, macro?, via?, note?}`. `from`, `to`는 key |
+| `commands` | C1은 `{path, root, target, stage}`(main마다 하나), C2는 `{group, verb, path, root, reg, stage, note}` |
+| `tests`, `api` | 고정 사례의 시험(`{name, entry, at}`)과 `extern "C"` API(`{key, header, decl}`). 모두 C2 |
+| `notFunctions`, `notEdges` | 고정 사례에서 함수나 엣지가 되면 안 되는 것과 이유 |
+| `outOfScope` | 진입점이지만 이 목록에서 세지 않는 것과 이유 |
+| `sample` | 표본의 씨앗, 모집단, 뽑는 법, 읽은 방법 |
+
+- `key`: 한정 이름과 매개변수 타입. `mini::geo::scale(double, double)`, 상수 메서드는 뒤에 ` const`, 템플릿은 `mini::Stack<T>::push(const T &)`. 내부 연결(`static`, 이름 없는 namespace) 함수는 뒤에 ` @파일`. key는 사람이 읽는 이름이고 데이터의 id와 같을 필요가 없음
+- `line`: 정의의 이름이 있는 줄(libclang 커서 위치의 줄). `start`가 있으면 선언이 그 줄에서 시작함(`template <typename T>` 다음 줄에 이름이 있는 함수 등). 대조는 `start`부터 `line`까지의 줄을 모두 받음. 클래스 안에 선언하고 밖에 정의한 메서드는 밖의 정의 줄
+- `target`: CMake 타깃 이름(데이터의 crate 이름과 견줌). `header: true`인 헤더 정의 함수(inline, 템플릿)는 여러 타깃에서 보이므로 견주지 않음
+- `kind`: `call`(직접 호출), `dyn`(가상 함수 호출, 저장소 안의 정의마다 하나), `spawn`(C2), 함수 포인터 표는 C2에서 정할 종류를 `dyn`으로 적어 둠
+- `stage`: `C1`은 C1 추출기가 맞출 것(함수, 직접 호출, 가상 호출, main). `C2`는 간접 엣지, 시험, CLI, `extern "C"` API. `C3`은 매크로 본문 안의 호출(PLAN-cpp C3의 "매크로로 부르는 호출"). 매크로 인자로 쓴 호출은 소스에 쓰인 호출이라 C1
+- `site`: 공개 저장소의 호출 표본 번호. 가상 함수 호출 한 곳은 대상마다 엣지 하나라서 같은 번호의 엣지가 여럿
+
+## 2. 대조
+
+```
+node scripts/cpp-compare.mjs fixtures/cpp-mini/expected.json <atlas-data.json>
+node scripts/cpp-compare.mjs watch/cpp/ninja.json <atlas-data.json> --stage all
+node scripts/cpp-compare.mjs <정답> <데이터> --report <보고서> --json <결과.json> --quiet
+```
+
+- 데이터의 `base` 스냅샷만 봄. 데이터 함수마다 `file`(앞의 `./`와 그 위 폴더는 무시하고 끝이 같으면 같은 파일)과 `line`이 같은 정답 함수의 key를 붙임. 한 줄에 정답 함수가 둘 이상이면 이름의 마지막 조각으로 고름
+- 함수: 찾음, 놓침, 두 번(같은 key에 데이터 함수가 여럿), 타깃 다름. `complete`이면 더 찾음과 있으면 안 됨(`notFunctions`의 줄)
+- 엣지: (from, to) 쌍이 데이터에 있고 종류가 같으면 찾음. 쌍은 있는데 종류가 다르면 "종류 다름", 쌍이 없으면 놓침. 종류별로도 셈. 표본은 곳 단위로 다 찾음, 일부만, 없음을 셈. `complete`이면 더 찾음과 있으면 안 됨(`notEdges`)
+- 커맨드: 정답의 `root` key를 루트로 하는 데이터 커맨드가 있으면 찾음. `inline` 항목은 `--report`의 `adapters.inlineHandlers`에서 찾음. 정답의 어느 루트에도 맞지 않는 데이터 커맨드는 "정답에 없는 커맨드"
+- `--stage`: 셀 단계. 기본 `C1`, `all`이나 `C1,C2`처럼 줌. 엣지의 "더 찾음"은 단계와 상관없이 정답 전체에 없는 쌍
+- 종료 코드: 0 고른 단계의 항목을 모두 찾음, 1 놓침이나 종류 다름이나 있으면 안 되는 것이 있음, 2 입력 오류
+
+## 3. 고정 사례 `fixtures/cpp-mini`
+
+C 정적 라이브러리 `mini_clib`, C++ 정적 라이브러리 `mini_core`, 실행 파일 `mini`와 `mini_tests`. 파일 15개(정답 제외), 497줄.
+
+```
+cmake -S fixtures/cpp-mini -B <build> -G Ninja
+ninja -C <build>            # <build>/compile_commands.json도 생김
+<build>/mini area; <build>/mini table count; <build>/mini_tests
+```
+
+gcc 13과 clang 18에서 `-Wall -Wextra` 경고 0으로 빌드됨(`CMakeLists.txt`가 켬).
+
+| 다루는 것 | 곳 | 단계 |
+|---|---|---|
+| 이름공간, 이름 없는 namespace | `mini::geo`, `mini::jobs`, `mini::cmd`, `mini::util`, `mini_test` | C1 |
+| 추상 기반 클래스와 구현 둘, 기반 포인터와 참조로 부르는 가상 함수 | `Shape`, `Circle`, `Square`, `total_area`, `describe` | C1 dyn |
+| 오버로드 | `scale(int, int)`, `scale(double, double)` | C1 |
+| 함수 템플릿, 클래스 템플릿, 인스턴스를 거친 호출 | `max_of<T>`, `Stack<T>`, `run_templates` | C1 |
+| 람다(바로 부름, 변수에 담음, `std::sort`에 넘김) | `run_lambdas` | C1(감싼 함수의 엣지) |
+| `std::thread`, `std::async`로 시작하는 함수 | `run_threads` | C2 spawn |
+| `{"이름", 함수}` 표와 도는 분기 | `kCommands`, `dispatch` | C2 |
+| main의 argv strcmp 분기 | `src/main.cpp` | C1은 직접 호출, C2는 CLI 커맨드 |
+| 두 .c 파일의 같은 이름 static 함수 | `check`(counter.c, names.c) | C1 |
+| `extern "C"` API를 C++에서 부름 | `include/mini/clib.h`, `cmd_count` | C1 호출, C2 API |
+| gtest 흉내 시험 매크로(gtest 없음) | `MINI_TEST`, `CHECK`, `Registrar` | 함수와 호출 C1, 시험 C2, 매크로 본문 호출 C3 |
+| 두 번역 단위에서 쓰는 헤더 inline 함수 | `mini::util::clamp_add` | C1(함수 하나) |
+| 함수를 부르는 매크로 | `MINI_LOG` | C3 |
+
+정답 수: 함수 48, 엣지 63(C1 call 45, C1 dyn 6, C2 spawn 2, C2 dyn 6, C3 call 4), 커맨드 8(C1 main 2, C2 CLI 6), 시험 3, `extern "C"` API 5, 있으면 안 되는 함수 5, 있으면 안 되는 엣지 3.
+
+정답은 손으로 썼고, `cxxscan` 출력과 함수 48개, 엣지 쌍이 모두 같은지 봤다. 다른 곳은 둘이고 정답 쪽을 맞다고 봤다.
+
+- `Stack<T>::push` 안의 `note_push(items_.size())`: 인자가 `T`에 따라 정해지는 의존 이름 호출이라 libclang에서는 `CallExpr`의 참조가 비어 있고 `OverloadedDeclRef`로만 보임. 실제로는 `mini::note_push` 하나를 부르므로 C1 엣지로 둠
+- `Circle c(1.0); c.area()`: 값 객체에 부르는 가상 함수라 정적으로 정해짐. `clang_Cursor_isDynamicCall`은 이것도 참. 정답은 `call`이고 `dyn`으로 나오면 "종류 다름"(대상은 같음)
+
+## 4. 공개 저장소 셋
+
+| 이름 | 저장소 | 커밋 | 언어, 빌드 | 컴파일 명령 | 진입점 C1 | C2 |
+|---|---|---|---|---|---|---|
+| lz4 | lz4/lz4 (dev) | `4e51256` (2026-11-11) | C, Makefile | `bear -- make -j8`, 항목 22(파일 12) | `lz4`의 main | 없음(동작 방식은 옵션이라 outOfScope) |
+| leveldb | google/leveldb (main) | `bb74ef7` (2026-10-08) | C++, CMake | `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, 39 | `leveldbutil`의 main | `leveldbutil dump` |
+| ninja | ninja-build/ninja (master) | `1a8fee2` (2026-11-03) | C++, CMake, CLI | 같음, 35 | `ninja`의 main | `ninja -t <도구>` 17개 |
+
+- 커밋: 기본 가지에서 커미터 날짜가 2026-11-11 이전인 마지막 것(`git log -1 --before=2026-11-11T23:59:59Z`)
+- 라이선스: lz4는 `lib/` BSD-2-Clause와 나머지 GPL-2.0-or-later, leveldb는 BSD-3-Clause, ninja는 Apache-2.0. 모두 읽기에 제약이 없음. 코드는 커밋하지 않음
+- 빌드 명령은 각 JSON의 `build.steps`. 시험을 켜면 leveldb는 git submodule, ninja는 googletest 내려받기가 필요해 껐음. 세 저장소 모두 이 VM에서 빌드됨(lz4 11.8초, leveldb 9.1초, ninja 12.1초, 부하 평균 1분 값 4.1)
+- 진입점 C1은 `compile_commands.json`에 든 번역 단위의 `main`. 셋 모두 하나씩. ninja의 `-t` 도구는 `src/ninja.cc`의 표 `kTools`(`{"이름", 설명, 시점, &NinjaMain::Tool...}`, 멤버 함수 포인터)를 읽고 썼음. `_WIN32`의 둘, 표 밖에서 처리하는 `-t list`는 outOfScope
+
+### 4.1 다시 만들기
+
+```
+git -c http.userAgent="repo-atlas-build (generic client)" clone https://github.com/ninja-build/ninja <work>/ninja
+git -C <work>/ninja checkout 1a8fee23135e57cda12d47aedb19f795353fa13c
+# build.steps의 configure와 빌드
+CARGO_TARGET_DIR=<work>/target cargo build --release --locked --manifest-path watch/cpp/tools/cxxscan/Cargo.toml
+LIBCLANG_PATH=/usr/lib/llvm-18/lib <work>/target/release/cxxscan <work>/ninja/build/compile_commands.json <work>/ninja <work>/ninja-scan.json
+node watch/cpp/tools/sample.mjs <work>/ninja-scan.json --exclude src/third_party/ --check watch/cpp/ninja.json
+```
+
+- `cxxscan`은 `clang` 2.1.0(`runtime`)으로 배포판 libclang 18을 불러, 번역 단위마다 저장소 안의 함수 정의(USR로 하나로 합침), `CallExpr`과 그 대상, `clang_Cursor_isDynamicCall`, override 관계, 매크로 펼침 범위를 JSON으로 씀. `command` 문자열은 셸 규칙으로 나눔
+- `sample.mjs`: 아래 규칙으로 30곳을 뽑아 보이고, `--check`면 정답 파일의 표본(곳마다 부르는 함수, 부르는 줄, 불리는 함수의 위치)과 같은지 봄. 세 저장소 모두 같음을 확인함
+
+### 4.2 표본 뽑기
+
+1. 모집단: 스캐너가 본 저장소 안 함수 정의 중 `= default`가 아닌 것. ninja는 넣어 둔 남의 코드 `src/third_party/`(emhash, rapidhash)를 뺌
+2. 부르는 곳: 그 함수 본문(람다 안 포함)의 호출 중 대상이 저장소 안의 정의인 것. 가상 함수 호출은 부른 메서드와 그 override 중 정의가 있는 것 전부가 대상. 생성자와 소멸자 호출, `= default` 함수 호출, 뺀 폴더로 가는 호출은 넣지 않음(복사와 암시적 변환 생성자가 소스에 보이지 않는 호출이라 손으로 읽을 수 없음. 생성자 호출은 고정 사례에서 봄)
+3. 함수 목록을 (file, line) 순으로 놓고 mulberry32(씨앗 20261111)로 섞음(Fisher-Yates). 차례로 보며 부르는 곳이 있는 함수면 그 안의 한 곳을 같은 난수로 고름. 30곳이 될 때까지
+4. 30곳마다 부르는 줄, 부르는 함수, 불리는 함수의 정의를 손으로 읽음. 가상 함수 호출은 저장소에서 override를 찾아(`grep`) 스캐너의 대상 목록과 같은지 봄
+
+| 대상 | 모집단 함수 | 부르는 곳이 있는 함수 | 부르는 곳 | 본 함수 | 엣지 | 가상 호출 곳 | 매크로 본문 곳(C3) |
+|---|---|---|---|---|---|---|---|
+| lz4 | 580 | 362 | 1,661 | 48 | 30 | 0 | 2(`JOB_ERROR`, `RETURN_ERROR`) |
+| leveldb | 869 | 526 | 2,257 | 52 | 48 | 7(대상 1~7개) | 0 |
+| ninja | 604 | 334 | 1,418 | 49 | 32 | 2(대상 3개, 1개) | 1(`METRIC_RECORD`) |
+
+### 4.3 읽으며 본 것(추출기가 알아 둘 것)
+
+- 값 객체에 부르는 가상 함수(ninja 9번 `EdgeEnv env; env.LookupVariable(...)`)는 정답이 `call`. `clang_Cursor_isDynamicCall`은 참
+- 기반 클래스에 정의가 있는 가상 함수(leveldb 19번 `Env::RemoveFile`, 25번 `Env::NewAppendableFile`)는 기반의 정의도 대상. `EnvWrapper`처럼 자기에게 다시 가는 대상도 있음
+- 연산자 호출(ninja 27번 `StringPiece`의 `operator==`)도 호출. 상수 문자열이 암시적 생성자로 바뀜
+- 헤더 정의 함수: leveldb 엣지 48개 중 15개는 부르는 곳이 헤더(`include/leveldb/*.h`, `table/iterator_wrapper.h` 등) 안
+- 매크로가 바꾼 이름: lz4의 `xxhash.c` 공개 함수는 `XXH_NAMESPACE`로 `LZ4_XXH32_...`가 됨. 정답 key는 libclang이 준 바뀐 이름이고 `note`에 적음
+- 컴파일 명령: lz4의 `bear -- make`는 lib의 같은 파일이 정적, 공유 두 판으로 여러 번 들어 있음(항목 22, 파일 12). `lz4hc.c`는 `lz4.c`를 `#include`해서 `lz4.c`의 static 함수가 두 번역 단위에서 보임. CMake는 `arguments`가 아니라 `command` 문자열을 쓰고 셸 이스케이프(`-DNINJA_PYTHON=\"python\"`)가 들어 있음. 공백으로만 나누면 ninja의 `src/browse.cc`가 파싱 오류
+- 템플릿 안의 의존 이름 호출은 libclang에서 대상이 비어 보임(고정 사례 `Stack<T>::push`)
+
+## 5. 고정 커밋을 옮길 때
+
+커밋을 바꾸면 빌드, 스캔, 표본을 다시 하고 30곳을 다시 읽은 뒤 정답 파일을 새로 씀. 같은 씨앗이라도 함수 목록이 바뀌면 다른 곳이 뽑힘.

@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+// Compares a C/C++ expected-answer file (fixtures/cpp-mini/expected.json, watch/cpp/<repo>.json;
+// format in watch/cpp/README.md) with repo-atlas data. The data's function ids are not used as keys:
+// every data function is mapped to an expected key by its file and line, so the script works with
+// whatever id format the extractor picks.
+//
+//   node scripts/cpp-compare.mjs <expected.json> <atlas-data.json> [--report <report.json>]
+//        [--stage C1|C2|C3|all|C1,C2] [--json <out.json>] [--quiet]
+//
+// Exit: 0 when every item of the chosen stages (default C1) is found with the same kind,
+// 1 when something is missing or differs, 2 on bad input.
+import { readFileSync, writeFileSync } from 'node:fs';
+
+const argv = process.argv.slice(2);
+const opt = { stage: 'C1' };
+const pos = [];
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === '--report' || a === '--stage' || a === '--json') opt[a.slice(2)] = argv[++i];
+  else if (a === '--quiet') opt.quiet = true;
+  else if (a === '-h' || a === '--help') usage(0);
+  else if (a.startsWith('--')) usage(2, '모르는 옵션: ' + a);
+  else pos.push(a);
+}
+if (pos.length !== 2) usage(2);
+function usage(code, msg) {
+  if (msg) console.error(msg);
+  console.error('쓰는 법: node scripts/cpp-compare.mjs <정답.json> <atlas-data.json> [--report <보고서.json>] [--stage C1|C2|C3|all|C1,C2] [--json <결과.json>] [--quiet]');
+  process.exit(code);
+}
+const read = (p) => {
+  try {
+    return JSON.parse(readFileSync(p, 'utf8'));
+  } catch (e) {
+    console.error('읽지 못함: ' + p + ': ' + e.message);
+    process.exit(2);
+  }
+};
+const exp = read(pos[0]);
+const data = read(pos[1]);
+const report = opt.report ? read(opt.report) : null;
+if (exp.schema !== 'repo-atlas-cpp-expected/1') usage(2, '정답 파일의 schema가 repo-atlas-cpp-expected/1이 아님');
+if (data.schema !== 'repo-atlas/1' || !data.base) usage(2, '데이터 파일이 repo-atlas/1이 아님');
+const stages = opt.stage === 'all' ? ['C1', 'C2', 'C3'] : opt.stage.split(',');
+const inStage = (x) => stages.includes(x.stage || 'C1');
+
+// ---- functions: data id -> expected key, by (file, line)
+const norm = (f) => String(f || '').replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+const sameFile = (dataFile, expFile) => dataFile === expFile || dataFile.endsWith('/' + expFile);
+const crateName = new Map((data.crates || []).map((c) => [c.id, c.name]));
+const expFns = exp.functions || [];
+const byLine = new Map(); // line -> expected functions that may sit there
+for (const f of expFns) {
+  for (let l = f.start ?? f.line; l <= f.line; l++) {
+    if (!byLine.has(l)) byLine.set(l, []);
+    byLine.get(l).push(f);
+  }
+}
+const lastName = (key) => key.replace(/\(.*$/, '').split('::').pop().replace(/<.*>$/, '');
+const idToKey = new Map();
+const keyToIds = new Map();
+const ambiguous = [];
+const unmapped = [];
+for (const fn of data.base.functions) {
+  const file = norm(fn.file);
+  let cand = (byLine.get(fn.line) || []).filter((f) => sameFile(file, f.file));
+  if (cand.length > 1) {
+    const named = cand.filter((f) => String(fn.name || fn.id).includes(lastName(f.key)));
+    if (named.length >= 1) cand = named;
+    if (cand.length > 1) {
+      const exact = cand.filter((f) => f.line === fn.line);
+      if (exact.length) cand = exact;
+    }
+  }
+  if (cand.length === 1) {
+    idToKey.set(fn.id, cand[0].key);
+    if (!keyToIds.has(cand[0].key)) keyToIds.set(cand[0].key, []);
+    keyToIds.get(cand[0].key).push(fn.id);
+  } else if (cand.length > 1) ambiguous.push(fn.id + ' (' + fn.file + ':' + fn.line + ')');
+  else unmapped.push(fn);
+}
+const dataFn = new Map(data.base.functions.map((f) => [f.id, f]));
+
+const res = { expected: pos[0], data: pos[1], stages, complete: !!exp.complete };
+// functions
+{
+  const r = { expected: 0, found: 0, missing: [], duplicated: [], targetDiff: [], extra: [], forbidden: [], ambiguous };
+  for (const f of expFns) {
+    if (!inStage(f)) continue;
+    r.expected++;
+    const ids = keyToIds.get(f.key) || [];
+    if (!ids.length) r.missing.push(f.key + '  ' + f.file + ':' + f.line);
+    else {
+      r.found++;
+      if (ids.length > 1) r.duplicated.push(f.key + ': ' + ids.join(', '));
+      const crate = crateName.get(dataFn.get(ids[0]).crate) ?? dataFn.get(ids[0]).crate;
+      if (f.target && !f.header && crate !== f.target) r.targetDiff.push(f.key + ': 정답 ' + f.target + ', 지금 ' + crate);
+    }
+  }
+  if (exp.complete) {
+    const forbidden = (exp.notFunctions || []).flatMap((n) => String(n.at).split(', ').map((a) => ({ a, what: n.what })));
+    for (const fn of unmapped) {
+      const at = norm(fn.file) + ':' + fn.line;
+      const hit = forbidden.find((n) => sameFile(norm(fn.file), n.a.replace(/:\d+$/, '')) && Number(n.a.split(':').pop()) === fn.line);
+      if (hit) r.forbidden.push(fn.id + '  ' + at + ' (' + hit.what + ')');
+      else r.extra.push(fn.id + '  ' + at);
+    }
+  }
+  res.functions = r;
+}
+// edges
+{
+  const pairs = new Map(); // "from\tto" -> Set(kind)
+  let toUnmapped = 0;
+  for (const e of data.base.edges) {
+    const a = idToKey.get(e.from);
+    const b = idToKey.get(e.to);
+    if (a === undefined || b === undefined) {
+      toUnmapped++;
+      continue;
+    }
+    const k = a + '\t' + b;
+    if (!pairs.has(k)) pairs.set(k, new Set());
+    pairs.get(k).add(e.kind);
+  }
+  const r = { expected: 0, found: 0, kindDiff: [], missing: [], extra: [], forbidden: [], toUnmappedFunctions: toUnmapped, byKind: {} };
+  const sites = new Map();
+  for (const e of exp.edges || []) {
+    if (!inStage(e)) continue;
+    r.expected++;
+    const bk = (r.byKind[e.kind] ??= { expected: 0, found: 0 });
+    bk.expected++;
+    const got = pairs.get(e.from + '\t' + e.to);
+    const label = e.from + ' -> ' + e.to + ' [' + e.kind + '] ' + (Array.isArray(e.at) ? e.at[0] : e.at);
+    let ok = false;
+    if (!got) r.missing.push(label + (keyToIds.has(e.from) && keyToIds.has(e.to) ? '' : ' (함수 없음)'));
+    else if (!got.has(e.kind)) r.kindDiff.push(label + ': 지금 ' + [...got].join(','));
+    else {
+      r.found++;
+      bk.found++;
+      ok = true;
+    }
+    if (e.site !== undefined) {
+      const s = sites.get(e.site) ?? { all: 0, ok: 0, any: 0 };
+      s.all++;
+      if (ok) s.ok++;
+      if (got) s.any++;
+      sites.set(e.site, s);
+    }
+  }
+  if (sites.size) {
+    const v = [...sites.values()];
+    r.sites = { expected: v.length, found: v.filter((s) => s.ok === s.all).length, partial: v.filter((s) => s.any > 0 && s.ok < s.all).length, none: v.filter((s) => s.any === 0).length };
+  }
+  if (exp.complete) {
+    const known = new Set((exp.edges || []).map((e) => e.from + '\t' + e.to));
+    const bad = (exp.notEdges || []).filter((n) => n.to);
+    for (const [k, kinds] of pairs) {
+      const [a, b] = k.split('\t');
+      const hit = bad.find((n) => n.from === a && n.to === b && kinds.has(n.kind));
+      if (hit) r.forbidden.push(a + ' -> ' + b + ' [' + hit.kind + '] (' + hit.why + ')');
+      if (!known.has(k)) r.extra.push(a + ' -> ' + b + ' [' + [...kinds].join(',') + ']');
+    }
+  }
+  res.edges = r;
+}
+// commands
+{
+  const cmds = data.base.commands || [];
+  const rootKey = (c) => idToKey.get(c.root);
+  const r = { expected: 0, found: 0, missing: [], inlineFound: 0, inlineMissing: [], inlineUnchecked: 0, extra: [] };
+  const used = new Set();
+  const inline = report?.adapters?.inlineHandlers;
+  for (const e of exp.commands || []) {
+    if (!inStage(e)) continue;
+    r.expected++;
+    if (e.inline !== undefined) {
+      if (!inline) r.inlineUnchecked++;
+      else if (inline.includes(e.inline)) r.inlineFound++;
+      else r.inlineMissing.push(e.path + ' (' + e.inline + ')');
+      continue;
+    }
+    const hit = cmds.filter((c) => rootKey(c) === e.root && !used.has(c.id));
+    const pick = hit.find((c) => e.path && String(c.label ?? c.id).includes(e.path.split(' ').pop())) ?? hit[0];
+    if (pick) {
+      r.found++;
+      used.add(pick.id);
+    } else r.missing.push(e.path + ' -> ' + e.root);
+  }
+  const roots = new Set((exp.commands || []).map((e) => e.root));
+  for (const c of cmds) if (!roots.has(rootKey(c))) r.extra.push(c.id + ' -> ' + (rootKey(c) ?? c.root + ' (정답에 없는 함수)'));
+  res.commands = r;
+}
+// tests and extern "C" API (C2)
+if ((exp.tests || []).some(inStage)) {
+  const r = { expected: 0, found: 0, missing: [] };
+  for (const t of (exp.tests || []).filter(inStage)) {
+    r.expected++;
+    const ok = (data.tests || []).some((d) => (d.entry || []).map((id) => idToKey.get(id)).some((k) => t.entry.includes(k)));
+    if (ok) r.found++;
+    else r.missing.push(t.name + ' -> ' + t.entry.join(', '));
+  }
+  res.tests = r;
+}
+if ((exp.api || []).some(inStage)) {
+  const r = { expected: 0, found: 0, missing: [] };
+  const roots = new Set((data.base.commands || []).map((c) => idToKey.get(c.root)));
+  for (const a of (exp.api || []).filter(inStage)) {
+    r.expected++;
+    if (roots.has(a.key)) r.found++;
+    else r.missing.push(a.key);
+  }
+  res.api = r;
+}
+res.unmappedFunctions = unmapped.length;
+
+const bad =
+  res.functions.missing.length + res.functions.forbidden.length + res.edges.missing.length + res.edges.kindDiff.length + res.edges.forbidden.length +
+  res.commands.missing.length + res.commands.inlineMissing.length + (res.tests?.missing.length ?? 0) + (res.api?.missing.length ?? 0);
+res.ok = bad === 0;
+if (opt.json) writeFileSync(opt.json, JSON.stringify(res, null, 1) + '\n');
+
+const out = [];
+const row = (name, r, extra = '') => out.push('| ' + name + ' | ' + r.expected + ' | ' + r.found + ' | ' + extra + ' |');
+out.push('# ' + (exp.target || pos[0]) + ' 대조 (' + stages.join(', ') + ')', '');
+out.push('| 항목 | 정답 | 찾음 | 그 밖 |', '|---|---|---|---|');
+const f = res.functions;
+row('함수', f, '놓침 ' + f.missing.length + (exp.complete ? ', 더 찾음 ' + f.extra.length + ', 있으면 안 됨 ' + f.forbidden.length : '') + ', 두 번 ' + f.duplicated.length + ', 타깃 다름 ' + f.targetDiff.length);
+const e = res.edges;
+row('엣지', e, '놓침 ' + e.missing.length + ', 종류 다름 ' + e.kindDiff.length + (exp.complete ? ', 더 찾음 ' + e.extra.length + ', 있으면 안 됨 ' + e.forbidden.length : ''));
+for (const [k, v] of Object.entries(e.byKind)) row('엣지 ' + k, v);
+if (e.sites) out.push('| 호출 표본(곳) | ' + e.sites.expected + ' | ' + e.sites.found + ' | 일부만 ' + e.sites.partial + ', 없음 ' + e.sites.none + ' |');
+const c = res.commands;
+row('커맨드', c, '놓침 ' + c.missing.length + ', 정답에 없는 커맨드 ' + c.extra.length + (c.inlineFound + c.inlineMissing.length + c.inlineUnchecked ? ', 인라인 ' + c.inlineFound + '/' + (c.inlineFound + c.inlineMissing.length + c.inlineUnchecked) : ''));
+if (res.tests) row('시험', res.tests, '놓침 ' + res.tests.missing.length);
+if (res.api) row('extern "C" API', res.api, '놓침 ' + res.api.missing.length);
+out.push('', '데이터 함수 ' + data.base.functions.length + '개 중 정답 key에 맞춘 것 ' + idToKey.size + '개, 못 맞춘 것 ' + unmapped.length + '개' + (ambiguous.length ? ', 겹친 것 ' + ambiguous.length + '개' : ''));
+const list = (title, xs) => {
+  if (!xs.length) return;
+  out.push('', title + ' (' + xs.length + ')');
+  for (const x of xs.slice(0, 40)) out.push('- ' + x);
+  if (xs.length > 40) out.push('- 그 밖 ' + (xs.length - 40) + '개');
+};
+if (!opt.quiet) {
+  list('놓친 함수', f.missing);
+  list('있으면 안 되는 함수', f.forbidden);
+  list('정답에 없는 함수', f.extra);
+  list('두 번 나온 함수', f.duplicated);
+  list('타깃이 다른 함수', f.targetDiff);
+  list('겹쳐 맞추지 못한 데이터 함수', f.ambiguous);
+  list('놓친 엣지', e.missing);
+  list('종류가 다른 엣지', e.kindDiff);
+  list('있으면 안 되는 엣지', e.forbidden);
+  list('정답에 없는 엣지', e.extra);
+  list('놓친 커맨드', c.missing);
+  list('놓친 인라인 진입점', c.inlineMissing);
+  list('정답에 없는 커맨드', c.extra);
+  if (res.tests) list('놓친 시험', res.tests.missing);
+  if (res.api) list('놓친 extern "C" API', res.api.missing);
+}
+console.log(out.join('\n'));
+process.exit(res.ok ? 0 : 1);

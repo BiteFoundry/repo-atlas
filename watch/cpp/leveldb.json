@@ -1,0 +1,883 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "leveldb(C++, CMake)의 진입점과 호출 표본 정답(C1-2). 형식과 만드는 법은 watch/cpp/README.md",
+  "target": "leveldb",
+  "url": "https://github.com/google/leveldb",
+  "branch": "main",
+  "commit": "bb74ef739973a70ca9f0d90788a1da89b788c0ad",
+  "commitDate": "2026-10-08T12:15:26-07:00",
+  "lang": "cpp",
+  "license": "BSD-3-Clause(LICENSE). 읽기만 하고 커밋하지 않음",
+  "pinned": "기본 가지에서 커미터 날짜가 2026-11-11 이전인 마지막 커밋(git log -1 --before=2026-11-11T23:59:59Z). 받은 날(2026-11-26) 기본 가지의 끝은 29465588d3dfdc80fba5e198037582b8fdb5dd60(2026-11-12)",
+  "build": {
+    "tool": "CMake",
+    "steps": [
+      "git clone https://github.com/google/leveldb && git checkout bb74ef739973a70ca9f0d90788a1da89b788c0ad",
+      "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DLEVELDB_BUILD_TESTS=OFF -DLEVELDB_BUILD_BENCHMARKS=OFF",
+      "ninja -C build"
+    ],
+    "compileCommands": "build/compile_commands.json",
+    "entries": 39,
+    "files": 39,
+    "outputs": [
+      "build/libleveldb.a",
+      "build/leveldbutil"
+    ],
+    "seconds": 9.1,
+    "note": "시험과 벤치마크를 켜면 git submodule(third_party/googletest, third_party/benchmark)이 필요해 껐음. 그래서 *_test.cc와 db_bench는 compile_commands.json에 없음"
+  },
+  "complete": false,
+  "functions": [
+    {
+      "key": "leveldb::DBImpl::RecordReadSample(Slice)",
+      "file": "db/db_impl.cc",
+      "line": 1180
+    },
+    {
+      "key": "leveldb::DBImpl::MaybeScheduleCompaction()",
+      "file": "db/db_impl.cc",
+      "line": 668
+    },
+    {
+      "key": "leveldb::LRUCache::SetCapacity(size_t) @util/cache.cc",
+      "file": "util/cache.cc",
+      "line": 337,
+      "internal": true
+    },
+    {
+      "key": "leveldb::LRUCache::FinishErase(LRUHandle *) @util/cache.cc",
+      "file": "util/cache.cc",
+      "line": 309,
+      "internal": true
+    },
+    {
+      "key": "leveldb::Status::Status(const Status &)",
+      "file": "include/leveldb/status.h",
+      "line": 103
+    },
+    {
+      "key": "leveldb::Status::CopyState(const char *)",
+      "file": "util/status.cc",
+      "line": 13
+    },
+    {
+      "key": "leveldb::Version::LevelFileNumIterator::value() const",
+      "file": "db/version_set.cc",
+      "line": 193
+    },
+    {
+      "key": "leveldb::EncodeFixed64(char *, uint64_t)",
+      "file": "util/coding.h",
+      "line": 64
+    },
+    {
+      "key": "leveldb::DumpLog(Env *, const std::string &, WritableFile *) @db/dumpfile.cc",
+      "file": "db/dumpfile.cc",
+      "line": 122,
+      "internal": true
+    },
+    {
+      "key": "leveldb::PrintLogContents(Env *, const std::string &, void (*)(uint64_t, Slice, WritableFile *), WritableFile *) @db/dumpfile.cc",
+      "file": "db/dumpfile.cc",
+      "line": 54,
+      "internal": true
+    },
+    {
+      "key": "leveldb::BloomHash(const Slice &) @util/bloom.cc",
+      "file": "util/bloom.cc",
+      "line": 13,
+      "internal": true
+    },
+    {
+      "key": "leveldb::Slice::data() const",
+      "file": "include/leveldb/slice.h",
+      "line": 46
+    },
+    {
+      "key": "leveldb::WriteStringToFileSync(Env *, const Slice &, const std::string &)",
+      "file": "util/env.cc",
+      "line": 76
+    },
+    {
+      "key": "leveldb::DoWriteStringToFile(Env *, const Slice &, const std::string &, bool) @util/env.cc",
+      "file": "util/env.cc",
+      "line": 50,
+      "internal": true
+    },
+    {
+      "key": "leveldb_create_default_env()",
+      "file": "db/c.cc",
+      "line": 535
+    },
+    {
+      "key": "leveldb::Env::Default()",
+      "file": "util/env_posix.cc",
+      "line": 924
+    },
+    {
+      "key": "leveldb_iter_prev(leveldb_iterator_t *)",
+      "file": "db/c.cc",
+      "line": 306
+    },
+    {
+      "key": "leveldb::Block::Iter::Prev()",
+      "file": "table/block.cc",
+      "line": 143
+    },
+    {
+      "key": "leveldb::MemTableIterator::Prev()",
+      "file": "db/memtable.cc",
+      "line": 60
+    },
+    {
+      "key": "leveldb::Version::LevelFileNumIterator::Prev()",
+      "file": "db/version_set.cc",
+      "line": 181
+    },
+    {
+      "key": "leveldb::DBIter::Prev() @db/db_iter.cc",
+      "file": "db/db_iter.cc",
+      "line": 209,
+      "internal": true
+    },
+    {
+      "key": "leveldb::EmptyIterator::Prev() @table/iterator.cc",
+      "file": "table/iterator.cc",
+      "line": 53,
+      "internal": true
+    },
+    {
+      "key": "leveldb::MergingIterator::Prev() @table/merger.cc",
+      "file": "table/merger.cc",
+      "line": 81,
+      "internal": true
+    },
+    {
+      "key": "leveldb::TwoLevelIterator::Prev() @table/two_level_iterator.cc",
+      "file": "table/two_level_iterator.cc",
+      "line": 109,
+      "internal": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
+      "file": "include/leveldb/env.h",
+      "line": 390
+    },
+    {
+      "key": "leveldb::PosixEnv::GetTestDirectory(std::string *) @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 700,
+      "internal": true
+    },
+    {
+      "key": "leveldb::InMemoryEnv::GetTestDirectory(std::string *) @helpers/memenv/memenv.cc",
+      "file": "helpers/memenv/memenv.cc",
+      "line": 368,
+      "internal": true
+    },
+    {
+      "key": "leveldb::Repairer::NewTableIterator(const FileMetaData &) @db/repair.cc",
+      "file": "db/repair.cc",
+      "line": 227,
+      "internal": true
+    },
+    {
+      "key": "leveldb::TableCache::NewIterator(const ReadOptions &, uint64_t, uint64_t, Table **)",
+      "file": "db/table_cache.cc",
+      "line": 78
+    },
+    {
+      "key": "leveldb::EscapeString(const Slice &)",
+      "file": "util/logging.cc",
+      "line": 43
+    },
+    {
+      "key": "leveldb::AppendEscapedStringTo(std::string *, const Slice &)",
+      "file": "util/logging.cc",
+      "line": 23
+    },
+    {
+      "key": "leveldb::DumpFile(Env *, const std::string &, WritableFile *)",
+      "file": "db/dumpfile.cc",
+      "line": 214
+    },
+    {
+      "key": "leveldb::GuessType(const std::string &, FileType *) @db/dumpfile.cc",
+      "file": "db/dumpfile.cc",
+      "line": 26,
+      "internal": true
+    },
+    {
+      "key": "leveldb::InternalKey::DebugString() const",
+      "file": "db/dbformat.cc",
+      "line": 33
+    },
+    {
+      "key": "leveldb::ParsedInternalKey::DebugString() const",
+      "file": "db/dbformat.cc",
+      "line": 26
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
+      "file": "include/leveldb/env.h",
+      "line": 348
+    },
+    {
+      "key": "leveldb::PosixEnv::NewRandomAccessFile(const std::string &, RandomAccessFile **) @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 540,
+      "internal": true
+    },
+    {
+      "key": "leveldb::InMemoryEnv::NewRandomAccessFile(const std::string &, RandomAccessFile **) @helpers/memenv/memenv.cc",
+      "file": "helpers/memenv/memenv.cc",
+      "line": 244,
+      "internal": true
+    },
+    {
+      "key": "leveldb::DBImpl::CleanupCompaction(CompactionState *)",
+      "file": "db/db_impl.cc",
+      "line": 789
+    },
+    {
+      "key": "leveldb::port::Mutex::AssertHeld()",
+      "file": "port/port_stdcxx.h",
+      "line": 61
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
+      "file": "include/leveldb/env.h",
+      "line": 352
+    },
+    {
+      "key": "leveldb::PosixEnv::NewWritableFile(const std::string &, WritableFile **) @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 573,
+      "internal": true
+    },
+    {
+      "key": "leveldb::InMemoryEnv::NewWritableFile(const std::string &, WritableFile **) @helpers/memenv/memenv.cc",
+      "file": "helpers/memenv/memenv.cc",
+      "line": 256,
+      "internal": true
+    },
+    {
+      "key": "leveldb_compact_range(leveldb_t *, const char *, size_t, const char *, size_t)",
+      "file": "db/c.cc",
+      "line": 263
+    },
+    {
+      "key": "leveldb::DBImpl::CompactRange(const Slice *, const Slice *)",
+      "file": "db/db_impl.cc",
+      "line": 582
+    },
+    {
+      "key": "leveldb::Env::DeleteFile(const std::string &)",
+      "file": "util/env.cc",
+      "line": 29
+    },
+    {
+      "key": "leveldb::Env::RemoveFile(const std::string &)",
+      "file": "util/env.cc",
+      "line": 28
+    },
+    {
+      "key": "leveldb::EnvWrapper::RemoveFile(const std::string &)",
+      "file": "include/leveldb/env.h",
+      "line": 365
+    },
+    {
+      "key": "leveldb::PosixEnv::RemoveFile(const std::string &) @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 618,
+      "internal": true
+    },
+    {
+      "key": "leveldb::InMemoryEnv::RemoveFile(const std::string &) @helpers/memenv/memenv.cc",
+      "file": "helpers/memenv/memenv.cc",
+      "line": 321,
+      "internal": true
+    },
+    {
+      "key": "leveldb::Repairer::FindFiles() @db/repair.cc",
+      "file": "db/repair.cc",
+      "line": 98,
+      "internal": true
+    },
+    {
+      "key": "leveldb::Status::IOError(const Slice &, const Slice &)",
+      "file": "include/leveldb/status.h",
+      "line": 52
+    },
+    {
+      "key": "leveldb::IteratorWrapper::Set(Iterator *)",
+      "file": "table/iterator_wrapper.h",
+      "line": 26
+    },
+    {
+      "key": "leveldb::IteratorWrapper::Update()",
+      "file": "table/iterator_wrapper.h",
+      "line": 78
+    },
+    {
+      "key": "leveldb::MemTableInserter::Delete(const Slice &) @db/write_batch.cc",
+      "file": "db/write_batch.cc",
+      "line": 125,
+      "internal": true
+    },
+    {
+      "key": "leveldb::MemTable::Add(SequenceNumber, ValueType, const Slice &, const Slice &)",
+      "file": "db/memtable.cc",
+      "line": 76
+    },
+    {
+      "key": "leveldb::InMemoryEnv::GetChildren(const std::string &, std::vector<std::string> *) @helpers/memenv/memenv.cc",
+      "file": "helpers/memenv/memenv.cc",
+      "line": 294,
+      "internal": true
+    },
+    {
+      "key": "leveldb::Slice::starts_with(const Slice &) const",
+      "file": "include/leveldb/slice.h",
+      "line": 87
+    },
+    {
+      "key": "leveldb::DBImpl::TEST_CompactMemTable()",
+      "file": "db/db_impl.cc",
+      "line": 643
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
+      "file": "include/leveldb/env.h",
+      "line": 355
+    },
+    {
+      "key": "leveldb::Env::NewAppendableFile(const std::string &, WritableFile **)",
+      "file": "util/env.cc",
+      "line": 21
+    },
+    {
+      "key": "leveldb::PosixEnv::NewAppendableFile(const std::string &, WritableFile **) @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 586,
+      "internal": true
+    },
+    {
+      "key": "leveldb::InMemoryEnv::NewAppendableFile(const std::string &, WritableFile **) @helpers/memenv/memenv.cc",
+      "file": "helpers/memenv/memenv.cc",
+      "line": 276,
+      "internal": true
+    },
+    {
+      "key": "leveldb::VersionSet::ApproximateOffsetOf(Version *, const InternalKey &)",
+      "file": "db/version_set.cc",
+      "line": 1117
+    },
+    {
+      "key": "leveldb::InternalKeyComparator::Compare(const InternalKey &, const InternalKey &) const",
+      "file": "db/dbformat.h",
+      "line": 166
+    },
+    {
+      "key": "leveldb::TwoLevelIterator::SkipEmptyDataBlocksBackward() @table/two_level_iterator.cc",
+      "file": "table/two_level_iterator.cc",
+      "line": 128,
+      "internal": true
+    },
+    {
+      "key": "leveldb::IteratorWrapper::Valid() const",
+      "file": "table/iterator_wrapper.h",
+      "line": 37
+    },
+    {
+      "key": "leveldb::Version::RecordReadSample(Slice)",
+      "file": "db/version_set.cc",
+      "line": 415
+    },
+    {
+      "key": "leveldb::Version::UpdateStats(const GetStats &)",
+      "file": "db/version_set.cc",
+      "line": 402
+    },
+    {
+      "key": "leveldb::CorruptionReporter::Corruption(size_t, const Status &) @db/dumpfile.cc",
+      "file": "db/dumpfile.cc",
+      "line": 41,
+      "internal": true
+    },
+    {
+      "key": "leveldb::AppendNumberTo(std::string *, uint64_t)",
+      "file": "util/logging.cc",
+      "line": 17
+    },
+    {
+      "key": "leveldb::PosixEnv::GetFileSize(const std::string &, uint64_t *) @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 639,
+      "internal": true
+    },
+    {
+      "key": "leveldb::Status::OK()",
+      "file": "include/leveldb/status.h",
+      "line": 37
+    },
+    {
+      "key": "main(int, char **)",
+      "file": "db/leveldbutil.cc",
+      "line": 48
+    },
+    {
+      "key": "leveldb::HandleDumpCommand(Env *, char **, int) @db/leveldbutil.cc",
+      "file": "db/leveldbutil.cc",
+      "line": 25,
+      "internal": true
+    }
+  ],
+  "commands": [
+    {
+      "path": "leveldbutil",
+      "target": "leveldbutil",
+      "stage": "C1",
+      "note": "build/leveldbutil의 main. 시험과 벤치마크를 끈 빌드의 실행 파일은 이것 하나",
+      "root": "main(int, char **)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "leveldbutil dump",
+      "reg": "db/leveldbutil.cc:56",
+      "stage": "C2",
+      "note": "argv[1]을 std::string으로 받아 == \"dump\"로 견줌(C2-3)",
+      "root": "leveldb::HandleDumpCommand(Env *, char **, int) @db/leveldbutil.cc"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "include/leveldb/c.h의 extern \"C\" API(db/c.cc의 leveldb_ 함수 77개)",
+      "why": "C2-2의 FFI 그룹 몫"
+    },
+    {
+      "what": "*_test.cc, db_bench",
+      "why": "시험과 벤치마크를 끈 빌드라 compile_commands.json에 없음"
+    }
+  ],
+  "sample": {
+    "seed": 20261111,
+    "frame": "compile_commands.json의 번역 단위에서 본 저장소 안 함수 정의 869개(= default 제외). 그중 저장소 안 함수를 부르는 곳이 있는 것 526개, 부르는 곳 2257개",
+    "method": "watch/cpp/README.md의 표본 뽑기. 함수 목록을 (file, line) 순으로 놓고 mulberry32(seed)로 섞은 뒤 차례로 보며, 부르는 곳이 있는 함수마다 그 안의 부르는 곳 하나를 같은 난수로 고름. 30개가 될 때까지(함수 52개를 봄). 생성자와 소멸자 호출, = default 함수 호출, 제외 폴더의 함수로 가는 호출은 뺌",
+    "read": "30곳 모두 소스의 부르는 줄, 부르는 함수, 불리는 함수의 정의를 손으로 읽고 맞는지 봄",
+    "sites": 30
+  },
+  "edges": [
+    {
+      "site": 1,
+      "from": "leveldb::DBImpl::RecordReadSample(Slice)",
+      "to": "leveldb::DBImpl::MaybeScheduleCompaction()",
+      "kind": "call",
+      "at": "db/db_impl.cc:1183",
+      "stage": "C1"
+    },
+    {
+      "site": 2,
+      "from": "leveldb::LRUCache::SetCapacity(size_t) @util/cache.cc",
+      "to": "leveldb::LRUCache::FinishErase(LRUHandle *) @util/cache.cc",
+      "kind": "call",
+      "at": "util/cache.cc:343",
+      "stage": "C1"
+    },
+    {
+      "site": 3,
+      "from": "leveldb::Status::Status(const Status &)",
+      "to": "leveldb::Status::CopyState(const char *)",
+      "kind": "call",
+      "at": "include/leveldb/status.h:104",
+      "stage": "C1"
+    },
+    {
+      "site": 4,
+      "from": "leveldb::Version::LevelFileNumIterator::value() const",
+      "to": "leveldb::EncodeFixed64(char *, uint64_t)",
+      "kind": "call",
+      "at": "db/version_set.cc:196",
+      "stage": "C1"
+    },
+    {
+      "site": 5,
+      "from": "leveldb::DumpLog(Env *, const std::string &, WritableFile *) @db/dumpfile.cc",
+      "to": "leveldb::PrintLogContents(Env *, const std::string &, void (*)(uint64_t, Slice, WritableFile *), WritableFile *) @db/dumpfile.cc",
+      "kind": "call",
+      "at": "db/dumpfile.cc:123",
+      "stage": "C1"
+    },
+    {
+      "site": 6,
+      "from": "leveldb::BloomHash(const Slice &) @util/bloom.cc",
+      "to": "leveldb::Slice::data() const",
+      "kind": "call",
+      "at": "util/bloom.cc:14",
+      "stage": "C1"
+    },
+    {
+      "site": 7,
+      "from": "leveldb::WriteStringToFileSync(Env *, const Slice &, const std::string &)",
+      "to": "leveldb::DoWriteStringToFile(Env *, const Slice &, const std::string &, bool) @util/env.cc",
+      "kind": "call",
+      "at": "util/env.cc:78",
+      "stage": "C1"
+    },
+    {
+      "site": 8,
+      "from": "leveldb_create_default_env()",
+      "to": "leveldb::Env::Default()",
+      "kind": "call",
+      "at": "db/c.cc:537",
+      "stage": "C1"
+    },
+    {
+      "site": 9,
+      "from": "leveldb_iter_prev(leveldb_iterator_t *)",
+      "to": "leveldb::Block::Iter::Prev()",
+      "kind": "dyn",
+      "at": "db/c.cc:306",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 7개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 9,
+      "from": "leveldb_iter_prev(leveldb_iterator_t *)",
+      "to": "leveldb::MemTableIterator::Prev()",
+      "kind": "dyn",
+      "at": "db/c.cc:306",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 7개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 9,
+      "from": "leveldb_iter_prev(leveldb_iterator_t *)",
+      "to": "leveldb::Version::LevelFileNumIterator::Prev()",
+      "kind": "dyn",
+      "at": "db/c.cc:306",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 7개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 9,
+      "from": "leveldb_iter_prev(leveldb_iterator_t *)",
+      "to": "leveldb::DBIter::Prev() @db/db_iter.cc",
+      "kind": "dyn",
+      "at": "db/c.cc:306",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 7개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 9,
+      "from": "leveldb_iter_prev(leveldb_iterator_t *)",
+      "to": "leveldb::EmptyIterator::Prev() @table/iterator.cc",
+      "kind": "dyn",
+      "at": "db/c.cc:306",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 7개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 9,
+      "from": "leveldb_iter_prev(leveldb_iterator_t *)",
+      "to": "leveldb::MergingIterator::Prev() @table/merger.cc",
+      "kind": "dyn",
+      "at": "db/c.cc:306",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 7개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 9,
+      "from": "leveldb_iter_prev(leveldb_iterator_t *)",
+      "to": "leveldb::TwoLevelIterator::Prev() @table/two_level_iterator.cc",
+      "kind": "dyn",
+      "at": "db/c.cc:306",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 7개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 10,
+      "from": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
+      "to": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:391",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 10,
+      "from": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
+      "to": "leveldb::PosixEnv::GetTestDirectory(std::string *) @util/env_posix.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:391",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 10,
+      "from": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
+      "to": "leveldb::InMemoryEnv::GetTestDirectory(std::string *) @helpers/memenv/memenv.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:391",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 11,
+      "from": "leveldb::Repairer::NewTableIterator(const FileMetaData &) @db/repair.cc",
+      "to": "leveldb::TableCache::NewIterator(const ReadOptions &, uint64_t, uint64_t, Table **)",
+      "kind": "call",
+      "at": "db/repair.cc:232",
+      "stage": "C1"
+    },
+    {
+      "site": 12,
+      "from": "leveldb::EscapeString(const Slice &)",
+      "to": "leveldb::AppendEscapedStringTo(std::string *, const Slice &)",
+      "kind": "call",
+      "at": "util/logging.cc:45",
+      "stage": "C1"
+    },
+    {
+      "site": 13,
+      "from": "leveldb::DumpFile(Env *, const std::string &, WritableFile *)",
+      "to": "leveldb::GuessType(const std::string &, FileType *) @db/dumpfile.cc",
+      "kind": "call",
+      "at": "db/dumpfile.cc:216",
+      "stage": "C1"
+    },
+    {
+      "site": 14,
+      "from": "leveldb::InternalKey::DebugString() const",
+      "to": "leveldb::ParsedInternalKey::DebugString() const",
+      "kind": "call",
+      "at": "db/dbformat.cc:36",
+      "stage": "C1"
+    },
+    {
+      "site": 15,
+      "from": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
+      "to": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:350",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 15,
+      "from": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
+      "to": "leveldb::PosixEnv::NewRandomAccessFile(const std::string &, RandomAccessFile **) @util/env_posix.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:350",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 15,
+      "from": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
+      "to": "leveldb::InMemoryEnv::NewRandomAccessFile(const std::string &, RandomAccessFile **) @helpers/memenv/memenv.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:350",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 16,
+      "from": "leveldb::DBImpl::CleanupCompaction(CompactionState *)",
+      "to": "leveldb::port::Mutex::AssertHeld()",
+      "kind": "call",
+      "at": "db/db_impl.cc:790",
+      "stage": "C1"
+    },
+    {
+      "site": 17,
+      "from": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
+      "to": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:353",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 17,
+      "from": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
+      "to": "leveldb::PosixEnv::NewWritableFile(const std::string &, WritableFile **) @util/env_posix.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:353",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 17,
+      "from": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
+      "to": "leveldb::InMemoryEnv::NewWritableFile(const std::string &, WritableFile **) @helpers/memenv/memenv.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:353",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 18,
+      "from": "leveldb_compact_range(leveldb_t *, const char *, size_t, const char *, size_t)",
+      "to": "leveldb::DBImpl::CompactRange(const Slice *, const Slice *)",
+      "kind": "dyn",
+      "at": "db/c.cc:267",
+      "stage": "C1",
+      "note": "가상 함수 호출. 컴파일된 번역 단위의 override는 이것 하나"
+    },
+    {
+      "site": 19,
+      "from": "leveldb::Env::DeleteFile(const std::string &)",
+      "to": "leveldb::Env::RemoveFile(const std::string &)",
+      "kind": "dyn",
+      "at": "util/env.cc:29",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부). 부른 메서드 자신의 정의(override하지 않은 클래스에서 불림)"
+    },
+    {
+      "site": 19,
+      "from": "leveldb::Env::DeleteFile(const std::string &)",
+      "to": "leveldb::EnvWrapper::RemoveFile(const std::string &)",
+      "kind": "dyn",
+      "at": "util/env.cc:29",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 19,
+      "from": "leveldb::Env::DeleteFile(const std::string &)",
+      "to": "leveldb::PosixEnv::RemoveFile(const std::string &) @util/env_posix.cc",
+      "kind": "dyn",
+      "at": "util/env.cc:29",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 19,
+      "from": "leveldb::Env::DeleteFile(const std::string &)",
+      "to": "leveldb::InMemoryEnv::RemoveFile(const std::string &) @helpers/memenv/memenv.cc",
+      "kind": "dyn",
+      "at": "util/env.cc:29",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 20,
+      "from": "leveldb::Repairer::FindFiles() @db/repair.cc",
+      "to": "leveldb::Status::IOError(const Slice &, const Slice &)",
+      "kind": "call",
+      "at": "db/repair.cc:105",
+      "stage": "C1"
+    },
+    {
+      "site": 21,
+      "from": "leveldb::IteratorWrapper::Set(Iterator *)",
+      "to": "leveldb::IteratorWrapper::Update()",
+      "kind": "call",
+      "at": "table/iterator_wrapper.h:32",
+      "stage": "C1"
+    },
+    {
+      "site": 22,
+      "from": "leveldb::MemTableInserter::Delete(const Slice &) @db/write_batch.cc",
+      "to": "leveldb::MemTable::Add(SequenceNumber, ValueType, const Slice &, const Slice &)",
+      "kind": "call",
+      "at": "db/write_batch.cc:126",
+      "stage": "C1"
+    },
+    {
+      "site": 23,
+      "from": "leveldb::InMemoryEnv::GetChildren(const std::string &, std::vector<std::string> *) @helpers/memenv/memenv.cc",
+      "to": "leveldb::Slice::starts_with(const Slice &) const",
+      "kind": "call",
+      "at": "helpers/memenv/memenv.cc:303",
+      "stage": "C1"
+    },
+    {
+      "site": 24,
+      "from": "leveldb::DBImpl::CompactRange(const Slice *, const Slice *)",
+      "to": "leveldb::DBImpl::TEST_CompactMemTable()",
+      "kind": "call",
+      "at": "db/db_impl.cc:593",
+      "stage": "C1"
+    },
+    {
+      "site": 25,
+      "from": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
+      "to": "leveldb::Env::NewAppendableFile(const std::string &, WritableFile **)",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:356",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부). 부른 메서드 자신의 정의(override하지 않은 클래스에서 불림)"
+    },
+    {
+      "site": 25,
+      "from": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
+      "to": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:356",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 25,
+      "from": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
+      "to": "leveldb::PosixEnv::NewAppendableFile(const std::string &, WritableFile **) @util/env_posix.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:356",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 25,
+      "from": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
+      "to": "leveldb::InMemoryEnv::NewAppendableFile(const std::string &, WritableFile **) @helpers/memenv/memenv.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/env.h:356",
+      "stage": "C1",
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+    },
+    {
+      "site": 26,
+      "from": "leveldb::VersionSet::ApproximateOffsetOf(Version *, const InternalKey &)",
+      "to": "leveldb::InternalKeyComparator::Compare(const InternalKey &, const InternalKey &) const",
+      "kind": "call",
+      "at": "db/version_set.cc:1125",
+      "stage": "C1",
+      "note": "InternalKey를 받는 오버로드. 가상 함수 Compare(const Slice &, const Slice &)가 아님"
+    },
+    {
+      "site": 27,
+      "from": "leveldb::TwoLevelIterator::SkipEmptyDataBlocksBackward() @table/two_level_iterator.cc",
+      "to": "leveldb::IteratorWrapper::Valid() const",
+      "kind": "call",
+      "at": "table/two_level_iterator.cc:131",
+      "stage": "C1"
+    },
+    {
+      "site": 28,
+      "from": "leveldb::Version::RecordReadSample(Slice)",
+      "to": "leveldb::Version::UpdateStats(const GetStats &)",
+      "kind": "call",
+      "at": "db/version_set.cc:448",
+      "stage": "C1"
+    },
+    {
+      "site": 29,
+      "from": "leveldb::CorruptionReporter::Corruption(size_t, const Status &) @db/dumpfile.cc",
+      "to": "leveldb::AppendNumberTo(std::string *, uint64_t)",
+      "kind": "call",
+      "at": "db/dumpfile.cc:43",
+      "stage": "C1"
+    },
+    {
+      "site": 30,
+      "from": "leveldb::PosixEnv::GetFileSize(const std::string &, uint64_t *) @util/env_posix.cc",
+      "to": "leveldb::Status::OK()",
+      "kind": "call",
+      "at": "util/env_posix.cc:646",
+      "stage": "C1"
+    }
+  ]
+}
