@@ -1,0 +1,139 @@
+{
+ "about": "임시 질문 세트. 사람이 쓴 것이 아니라 11-4 에이전트가 코드와 함수 목록을 읽고 검색 결과를 보기 전에 쓴 것. 사람이 쓴 세트가 오면 바꾼다. expect의 함수 중 하나가 상위 1개(또는 5개) 안에 있으면 맞힌 것으로 센다. 쓰는 법: watch/questions/README.md",
+ "provisional": true,
+ "author": "agent (11-4)",
+ "data": {
+  "fixture": "fixtures/strata/atlas-data.json",
+  "snapshot": "last"
+ },
+ "lang": "ko",
+ "questions": [
+  {
+   "q": "버킷 이름은 어떤 규칙으로 검사해?",
+   "expect": [
+    "validate_name"
+   ]
+  },
+  {
+   "q": "업로드 크기가 쿼터를 넘으면 어디서 막혀?",
+   "expect": [
+    "quota_check"
+   ]
+  },
+  {
+   "q": "블룸 필터는 어디서 확인해?",
+   "expect": [
+    "bloom",
+    "sst_get"
+   ]
+  },
+  {
+   "q": "memtable이 가득 차면 flush는 누가 예약해?",
+   "expect": [
+    "lsm_write",
+    "flush_notify"
+   ]
+  },
+  {
+   "q": "WAL을 다시 읽어서 복구하는 코드",
+   "expect": [
+    "wal_replay"
+   ]
+  },
+  {
+   "q": "수동 컴팩션 요청을 받는 gRPC 핸들러는?",
+   "expect": [
+    "grpc_compact"
+   ]
+  },
+  {
+   "q": "주기적으로 컴팩션을 돌리는 타이머",
+   "expect": [
+    "compact_timer"
+   ]
+  },
+  {
+   "q": "SSTable 파일은 어디서 새로 만들어?",
+   "expect": [
+    "sst_write"
+   ]
+  },
+  {
+   "q": "만료된 툼스톤은 언제 버려져?",
+   "expect": [
+    "sst_merge",
+    "purge"
+   ]
+  },
+  {
+   "q": "토큰 검증 결과를 얼마나 캐시해?",
+   "expect": [
+    "verify_token",
+    "token_cache"
+   ]
+  },
+  {
+   "q": "팔로워가 리더에게 받은 레코드를 적용하는 곳",
+   "expect": [
+    "engine_apply",
+    "grpc_append"
+   ]
+  },
+  {
+   "q": "에러를 HTTP 상태 코드로 바꾸는 곳",
+   "expect": [
+    "api_error"
+   ]
+  },
+  {
+   "q": "객체 키 길이 제한은 어디서 검사해?",
+   "expect": [
+    "from_path"
+   ]
+  },
+  {
+   "q": "서버를 멈추고 데이터 디렉터리를 마이그레이션하는 명령",
+   "expect": [
+    "cli_migrate",
+    "migrate"
+   ]
+  },
+  {
+   "q": "표준 입력에서 업로드할 내용을 읽는 함수",
+   "expect": [
+    "read_input"
+   ]
+  },
+  {
+   "q": "디스크 블록을 캐시에 올리는 곳",
+   "expect": [
+    "cache_load"
+   ]
+  },
+  {
+   "q": "로드밸런서 상태 확인은 무엇을 보나?",
+   "expect": [
+    "health",
+    "engine_health"
+   ]
+  },
+  {
+   "q": "Prometheus 카운터는 어디서 올려?",
+   "expect": [
+    "metrics"
+   ]
+  },
+  {
+   "q": "복제 레코드를 몇 개씩 묶어서 보내?",
+   "expect": [
+    "repl_loop"
+   ]
+  },
+  {
+   "q": "디스크 여유 공간을 확인하는 곳",
+   "expect": [
+    "wal_writable"
+   ]
+  }
+ ]
+}

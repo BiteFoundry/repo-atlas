@@ -1,0 +1,227 @@
+{
+ "about": "임시 질문 세트. 사람이 쓴 것이 아니라 11-4 에이전트가 코드와 함수 목록을 읽고 검색 결과를 보기 전에 쓴 것. 사람이 쓴 세트가 오면 바꾼다. expect의 함수 중 하나가 상위 1개(또는 5개) 안에 있으면 맞힌 것으로 센다. 쓰는 법: watch/questions/README.md",
+ "provisional": true,
+ "author": "agent (11-4)",
+ "data": {
+  "target": "mdbook",
+  "url": "https://github.com/rust-lang/mdBook",
+  "commit": "cca0f83415e7cb485f49329a55d28927468c623d",
+  "note": "watch/targets.json의 mdbook 고정 커밋을 repo-atlas build로 만든 데이터"
+ },
+ "lang": "en",
+ "questions": [
+  {
+   "q": "Where is SUMMARY.md parsed?",
+   "expect": [
+    "mdbook_summary::parse_summary",
+    "mdbook_summary::SummaryParser<'a>::parse"
+   ]
+  },
+  {
+   "q": "How is the book loaded from disk?",
+   "expect": [
+    "mdbook_driver::load::load_book_from_disk",
+    "mdbook_driver::mdbook::MDBook::load"
+   ]
+  },
+  {
+   "q": "convert markdown to html",
+   "expect": [
+    "mdbook_html::html::render_markdown"
+   ]
+  },
+  {
+   "q": "Where does a chapter get added to the search index?",
+   "expect": [
+    "mdbook_html::html_handlebars::search::index_chapter"
+   ]
+  },
+  {
+   "q": "write the search index files",
+   "expect": [
+    "mdbook_html::html_handlebars::search::create_files",
+    "mdbook_html::html_handlebars::search::write_to_json"
+   ]
+  },
+  {
+   "q": "escape special characters for HTML",
+   "expect": [
+    "mdbook_core::utils::html::escape_html",
+    "mdbook_core::utils::html::escape_html_attribute"
+   ]
+  },
+  {
+   "q": "make heading ids unique",
+   "expect": [
+    "mdbook_html::utils::unique_id",
+    "mdbook_html::html::print::make_ids_unique"
+   ]
+  },
+  {
+   "q": "rebuild the book when a source file changes",
+   "expect": [
+    "mdbook::cmd::watch::rebuild_on_change",
+    "mdbook::cmd::watch::native::rebuild_on_change",
+    "mdbook::cmd::watch::poller::rebuild_on_change"
+   ]
+  },
+  {
+   "q": "Which preprocessors run for a renderer?",
+   "expect": [
+    "mdbook_driver::mdbook::determine_preprocessors",
+    "mdbook_driver::mdbook::preprocessor_should_run"
+   ]
+  },
+  {
+   "q": "override config values from environment variables",
+   "expect": [
+    "mdbook_core::config::Config::update_from_env",
+    "mdbook_core::config::parse_env"
+   ]
+  },
+  {
+   "q": "expand {{#include}} links in chapters",
+   "expect": [
+    "mdbook_driver::builtin_preprocessors::links::replace_all",
+    "mdbook_driver::builtin_preprocessors::links::<LinkPreprocessor as Preprocessor>::run",
+    "mdbook_driver::builtin_preprocessors::links::find_links"
+   ]
+  },
+  {
+   "q": "take only a range of lines from an included file",
+   "expect": [
+    "mdbook_driver::builtin_preprocessors::links::take_lines::take_lines"
+   ]
+  },
+  {
+   "q": "hide lines starting with # in Rust code blocks",
+   "expect": [
+    "mdbook_html::html::hide_lines::hide_lines_rust",
+    "mdbook_html::html::hide_lines::hide_lines"
+   ]
+  },
+  {
+   "q": "add fn main around rust examples",
+   "expect": [
+    "mdbook_html::html::hide_lines::wrap_rust_main"
+   ]
+  },
+  {
+   "q": "render the print page with every chapter",
+   "expect": [
+    "mdbook_html::html::print::render_print_page",
+    "mdbook_html::html_handlebars::hbs_renderer::HtmlHandlebars::render_print_page"
+   ]
+  },
+  {
+   "q": "copy the default theme into the book",
+   "expect": [
+    "mdbook_html::theme::Theme::copy_theme",
+    "mdbook_driver::init::BookBuilder::copy_across_theme"
+   ]
+  },
+  {
+   "q": "create a new book with mdbook init",
+   "expect": [
+    "mdbook::cmd::init::execute",
+    "mdbook_driver::init::BookBuilder::build"
+   ]
+  },
+  {
+   "q": "get the author name from git",
+   "expect": [
+    "mdbook::cmd::init::get_author_name"
+   ]
+  },
+  {
+   "q": "websocket live reload when serving",
+   "expect": [
+    "mdbook::cmd::serve::websocket_connection",
+    "mdbook::cmd::serve::serve"
+   ]
+  },
+  {
+   "q": "run rustdoc tests for the code in the book",
+   "expect": [
+    "mdbook_driver::mdbook::MDBook::test",
+    "mdbook_driver::mdbook::MDBook::test_chapter",
+    "mdbook::cmd::test::execute"
+   ]
+  },
+  {
+   "q": "delete the build output directory",
+   "expect": [
+    "mdbook::cmd::clean::execute"
+   ]
+  },
+  {
+   "q": "write redirect pages",
+   "expect": [
+    "mdbook_html::html_handlebars::hbs_renderer::HtmlHandlebars::emit_redirects",
+    "mdbook_html::html_handlebars::hbs_renderer::HtmlHandlebars::emit_redirect"
+   ]
+  },
+  {
+   "q": "show a byte count in a human readable way",
+   "expect": [
+    "mdbook::cmd::clean::human_readable_bytes"
+   ]
+  },
+  {
+   "q": "relative ../ path back to the root",
+   "expect": [
+    "mdbook_core::utils::fs::path_to_root"
+   ]
+  },
+  {
+   "q": "move footnote definitions to the end of the page",
+   "expect": [
+    "mdbook_html::html::tree::MarkdownTreeBuilder<'opts, 'event, EventIter>::collect_footnote_defs"
+   ]
+  },
+  {
+   "q": "rewrite .md links to .html",
+   "expect": [
+    "mdbook_html::html::tree::fix_link",
+    "mdbook_html::html::tree::fix_html_link"
+   ]
+  },
+  {
+   "q": "parse numbered chapters in the summary",
+   "expect": [
+    "mdbook_summary::SummaryParser<'a>::parse_numbered"
+   ]
+  },
+  {
+   "q": "error on duplicate files in SUMMARY.md",
+   "expect": [
+    "mdbook_summary::SummaryParser<'a>::check_for_duplicates"
+   ]
+  },
+  {
+   "q": "run an external renderer command",
+   "expect": [
+    "mdbook_driver::builtin_renderers::<CmdRenderer as Renderer>::render"
+   ]
+  },
+  {
+   "q": "anchor links on headers",
+   "expect": [
+    "mdbook_html::html::tree::MarkdownTreeBuilder<'opts, 'event, EventIter>::add_header_links"
+   ]
+  },
+  {
+   "q": "404 page",
+   "expect": [
+    "mdbook_html::html_handlebars::hbs_renderer::HtmlHandlebars::render_404",
+    "mdbook_core::config::HtmlConfig::get_404_output_file"
+   ]
+  },
+  {
+   "q": "where is book.toml read",
+   "expect": [
+    "mdbook_core::config::Config::from_disk"
+   ]
+  }
+ ]
+}
