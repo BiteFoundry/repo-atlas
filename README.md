@@ -26,7 +26,7 @@ cargo build --release                 # target/release/repo-atlas (뷰어와 글
 - `pack`이 만든 HTML 하나를 브라우저로 연다. 네트워크 없이 열리고 외부 요청을 하지 않는다. 파일만 건네면 다른 사람도 볼 수 있음
 - 같은 저장소를 다시 만들 때 색인을 다시 하지 않으려면, 한 번 만든 SCIP 파일을 `--scip <파일>`로 준다(`rust-analyzer scip <폴더> --output <파일>`로 만듦)
 - 기본이 아닌 cargo feature 아래 코드도 보려면 `--features a,b`, `--all-features`, `--no-default-features`. 어떤 feature로 색인했는지 데이터에 남음
-- 진입점을 자동으로 찾는 프레임워크: axum, actix-web, tonic(단항과 스트리밍 RPC), clap(빌더와 derive), MCP 서버(직접 만든 JSON-RPC의 `tools/call`, rmcp `#[tool]`), wasm_bindgen, 주기 작업(타이머 루프), 실행 파일의 `main`. 다른 프레임워크(warp, rocket, poem 등)를 쓰면 커맨드가 비어 보이므로 아래 `atlas.toml`의 `[[commands]]`로 진입점을 직접 적는다
+- 진입점을 자동으로 찾는 프레임워크: axum, actix-web, tonic(단항과 스트리밍 RPC), clap(빌더와 derive), MCP 서버(직접 만든 JSON-RPC의 `tools/call`과 `#[serde(tag = "method")]` enum, rmcp `#[tool]`과 손으로 만든 `ToolRoute`, `with_async_tool`), wasm_bindgen, 주기 작업(타이머 루프), 실행 파일의 `main`. 다른 프레임워크(warp, rocket, poem 등)를 쓰면 커맨드가 비어 보이므로 아래 `atlas.toml`의 `[[commands]]`로 진입점을 직접 적는다
 
 ### 3. `atlas.toml` (선택)
 
@@ -232,7 +232,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `fixtures/extract-generic/` | 엣지 규칙 고정 사례: 표준 라이브러리만 쓰는 workspace. 일반화 함수의 dyn 엣지 좁히기와 `?`에서 `From` 구현으로 가는 엣지를 `tests/generic.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example generic-index`로 다시 만듦 |
 | `fixtures/extract-clap/` | clap derive 이름 고정 사례: 표준 라이브러리만 쓰는 workspace(derive 이름만 흉내 낸 `clap-shim`). 중첩 서브커맨드, flatten, 여러 곳에서 쓰는 enum, argv[0]로 고르는 커맨드 줄 둘을 `tests/clap.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example clap-index`로 다시 만듦 |
 | `fixtures/extract-builder/` | clap 빌더 이름 고정 사례: 표준 라이브러리만 쓰는 workspace(빌더 API 이름만 흉내 낸 `clap-shim`). 정의와 분기의 중첩, 다른 함수의 분기, `if let … subcommand_matches` 사슬, 표로 부르는 묶음, argv[0]로 고르는 커맨드 줄 둘을 `tests/builder.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example builder-index`로 다시 만듦 |
-| `fixtures/extract-mcp/` | MCP 어댑터 고정 사례: 표준 라이브러리만 쓰는 workspace. 직접 만든 JSON-RPC 서버와 rmcp 꼴의 도구 라우터(속성 매크로는 아무것도 바꾸지 않는 로컬 proc-macro). `tests/mcp.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example mcp-index`로 다시 만듦 |
+| `fixtures/extract-mcp/` | MCP 어댑터 고정 사례: 표준 라이브러리만 쓰는 workspace. 직접 만든 JSON-RPC 서버, `#[serde(tag = "method")]` enum으로 받는 서버, rmcp 꼴의 도구 라우터(속성 매크로는 아무것도 바꾸지 않는 로컬 proc-macro)와 손으로 만든 라우트(rmcp 타입은 `tools/sdk.rs`의 흉내). `tests/mcp.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example mcp-index`로 다시 만듦 |
 | `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |

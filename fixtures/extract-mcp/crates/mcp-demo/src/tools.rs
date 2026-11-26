@@ -19,3 +19,7 @@ pub fn save_item(args: &str) -> String {
 pub fn remove_item(id: &str) -> String {
     format!("removed {id}")
 }
+
+pub mod routes;
+pub mod sdk;
+pub mod tagged;

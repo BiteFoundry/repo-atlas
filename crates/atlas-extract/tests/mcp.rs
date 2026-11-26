@@ -1,6 +1,7 @@
 //! fixtures/extract-mcp: MCP tools become commands (BUILD-GUIDE 2.2). A JSON-RPC server written by
 //! hand, whose `tools/call` arm checks the arguments with one `match` on the tool name and runs the
-//! tool with another, and a tool router in the rmcp style.
+//! tool with another, a tool router in the rmcp style, and rmcp routes made by hand
+//! (`tools/routes.rs`, with stand-ins for rmcp's types in `tools/sdk.rs`).
 use pretty_assertions::assert_eq;
 
 mod mcp_input;
@@ -29,6 +30,8 @@ fn every_tool_is_a_command_with_its_handler_and_description() {
         .collect();
     let main = "crates/mcp-demo/src/main.rs";
     let router = "crates/mcp-demo/src/router.rs";
+    let routes = "crates/mcp-demo/src/tools/routes.rs";
+    let tagged = "crates/mcp-demo/src/tools/tagged.rs";
     assert_eq!(
         tools,
         [
@@ -67,6 +70,19 @@ fn every_tool_is_a_command_with_its_handler_and_description() {
                 "Removes an item by id.",
                 &format!("{main}:64")
             ],
+            // a `#[serde(tag = "method")]` enum: the arm on the variant renamed `tools/call`
+            [
+                "lookup",
+                "tools::tagged::lookup",
+                "Looks a word up.",
+                &format!("{tagged}:47")
+            ],
+            [
+                "define",
+                "tools::tagged::define",
+                "Defines a word.",
+                &format!("{tagged}:48")
+            ],
             // rmcp: `#[tool(description = …)]`, then `name = …` with the doc comment
             [
                 "increment",
@@ -80,20 +96,68 @@ fn every_tool_is_a_command_with_its_handler_and_description() {
                 "Reads the counter.",
                 &format!("{router}:18")
             ],
+            // routes made by hand, where `ToolRoute::new_dyn` is written: the tool is a `let` name
+            // and the closure calls one function
+            [
+                "ping",
+                "tools::routes::ping",
+                "Answers a ping.",
+                &format!("{routes}:52")
+            ],
+            // `ToolRoute::new(Tool::new(…), Server::echo)`
+            [
+                "echo",
+                "tools::routes::Server::echo",
+                "Echoes the text.",
+                &format!("{routes}:58")
+            ],
+            // `with_route((make_tool("shout", "…"), Server::shout))`
+            [
+                "shout",
+                "tools::routes::Server::shout",
+                "Shouts the text.",
+                &format!("{routes}:62")
+            ],
+            // `with_route(Server::whisper.name("whisper").description("…"))`
+            [
+                "whisper",
+                "tools::routes::Server::whisper",
+                "Whispers the text.",
+                &format!("{routes}:63")
+            ],
+            // `with_async_tool::<StatsTool>()`: the name and description from `impl ToolBase`
+            [
+                "stats",
+                "tools::routes::<StatsTool as AsyncTool<Server>>::invoke",
+                "Reports item statistics.",
+                &format!("{routes}:71")
+            ],
+            // `with_sync_tool::<SizeTool>()` without `description()`: the doc comment of `invoke`
+            [
+                "size",
+                "tools::routes::<SizeTool as SyncTool<Server>>::invoke",
+                "Adds up the lengths of the items.",
+                &format!("{routes}:72")
+            ],
         ]
     );
-    assert_eq!(report.adapters.mcp_tools, 7);
-    // written in place: no function to start from
+    assert_eq!(report.adapters.mcp_tools, 15);
+    // written in place: no function to start from (`tally`: a closure that calls two functions)
     assert_eq!(
         report.adapters.inline_handlers,
-        [format!("MCP sync_all {main}:68")]
+        [
+            format!("MCP sync_all {main}:68"),
+            format!("MCP tally {routes}:64")
+        ]
     );
     // `check_args` names the same tools but runs before the dispatch; `route` is reached from no
-    // `tools/call` arm; `listed_only` has no arm; `test_only` is in a test; `reset` has no `#[tool]`
+    // `tools/call` arm; `listed_only` has no arm; `test_only` and `test_route` are in tests;
+    // `reset` has no `#[tool]`; the routes named from `jobs` have no literal name; `audit` is matched
+    // under `Event::Called`, whose enum has no `tag = "method"`
     let ids: Vec<&str> = atlas.base.commands.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(
         ids.iter().filter(|i| i.starts_with("MCP ")).count(),
-        7,
+        15,
         "{ids:?}"
     );
     for c in &atlas.base.commands {
