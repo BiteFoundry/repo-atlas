@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod adapters;
+mod clap_builder;
 pub mod config;
 mod convert;
 mod generic;

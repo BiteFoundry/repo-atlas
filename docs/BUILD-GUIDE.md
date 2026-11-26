@@ -50,7 +50,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 | axum | `Router::route(경로, get(handler))` 호출, nest와 merge의 경로 접두어 합치기 |
 | actix-web | `#[get("/...")]` 같은 속성 매크로, `web::resource` 등록 |
 | tonic | 생성된 서비스 trait의 `impl XxxService for` 블록 메서드 |
-| clap | derive Subcommand enum과 main의 match 분기 |
+| clap | derive Subcommand enum, 빌더의 `Command::new` 정의, 그것으로 나누는 match 분기 |
 | 프로세스 시작 | `fn main`, `#[tokio::main]`, Cargo.toml의 [[bin]] |
 | 내부 트리거 | `tokio::spawn` 안의 interval 루프 같은 주기 작업 |
 | FFI | `extern "C"`, `#[no_mangle]`, wasm_bindgen |
@@ -58,7 +58,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 
 - 어댑터가 못 찾은 핸들러 후보(pub async fn인데 호출자가 없는 함수)를 목록으로 뽑아 사람이 확인
 - 커맨드마다 등록 위치(파일:줄)를 남김
-- `repo-atlas build`가 지금 하는 것: axum(`route`, `nest`, `merge`, `layer`, `route_layer`), actix-web(`#[get]` 등의 속성, `route`, `resource`, `scope`, `configure`, `service`, `wrap`), tonic(생성된 `*_server` trait을 구현한 메서드, 생성된 클라이언트 호출의 net 엣지), clap 빌더(`match m.subcommand() { Some(("build", m)) => … }`)와 derive, `#[wasm_bindgen]`, `#[no_mangle]`, 실행 파일 `main`, 주기 작업(spawn한 함수 안의 `interval.tick()`이나 `sleep` 루프를 `TIMER` 커맨드로, 주기가 `Duration` 글자 그대로면 이름 뒤에 붙임)
+- `repo-atlas build`가 지금 하는 것: axum(`route`, `nest`, `merge`, `layer`, `route_layer`), actix-web(`#[get]` 등의 속성, `route`, `resource`, `scope`, `configure`, `service`, `wrap`), tonic(생성된 `*_server` trait을 구현한 메서드, 생성된 클라이언트 호출의 net 엣지), clap 빌더(`match m.subcommand() { Some(("build", m)) => … }`, `if let Some(m) = m.subcommand_matches("build")`)와 derive, `#[wasm_bindgen]`, `#[no_mangle]`, 실행 파일 `main`, 주기 작업(spawn한 함수 안의 `interval.tick()`이나 `sleep` 루프를 `TIMER` 커맨드로, 주기가 `Duration` 글자 그대로면 이름 뒤에 붙임)
   - axum `route`의 둘째 인자가 저장소 함수로 메서드 라우터를 만들면(`get_or_post(meta_crates)`, 그 함수 본문이 `get(h).post(h)`) 그 함수 본문의 메서드가 동사, `route`에 적은 함수가 핸들러
   - clap derive의 분기는 `Some(Cmd::Gen)`, `Ok(…)`처럼 감싼 패턴과 `impl Cmd` 안의 `Self::Gen`도 봄
   - clap derive의 enum은 `#[derive(Subcommand)]`와 `#[derive(Parser)]`. `#[command(external_subcommand)]` variant는 이름이 정해지지 않아 뺌. variant 이름은 `#[command(name = "…")]`이 있으면 그것, 없으면 enum의 `#[command(rename_all = "…")]`(`snake_case`, `camelCase` 등 clap의 이름) 아니면 clap처럼 kebab-case로 바꾸고 대문자가 이어지면 한 낱말로 봄(`GenerateJSONSchema`는 `generate-json-schema`). 별칭(`alias`, `visible_alias`)은 이름을 바꾸지 않고 커맨드를 더 만들지 않음
@@ -70,6 +70,14 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 서로 다른 variant가 같은 이름이 되면 어느 것도 버리지 않음. 뒤의 것 id에 ` #2`, ` #3`을 붙이고 보고서 `adapters.commandCollisions`에 `이름 파일:줄 파일:줄`로 남김(없으면 이 항목은 보고서에 없음)
   - 다른 서브커맨드의 앞부분인 서브커맨드(`uv pip`)는 커맨드가 아님. 그것만 고르는 분기(`Commands::Pip(PipNamespace { cert, .. }) => …`)는 옵션을 읽는 코드로 봄. 분기 안에서 바깥 분기가 고른 variant를 다시 나누는 `match`도 새 서브커맨드가 아님
   - 같은 서브커맨드를 고르는 분기가 여러 `match`에 있으면(옵션을 미리 읽는 `match`와 실행하는 `match`) 서브커맨드를 가장 많이 고르는 `match`의 분기를 씀
+  - clap 빌더(`crates/atlas-extract/src/clap_builder.rs`, 14단계 14-2)의 이름도 맨 위 커맨드부터 위 단계 이름을 모두 넣은 전체 경로. 커맨드 정의와 분기를 따로 읽고 이름으로 맞춤
+    - 정의: `Command::new("x")`(`App::new`, `SubCommand::with_name`도. `std::process::Command`는 아님)에 `.subcommand(…)`, `.subcommands([…])`(`vec![…]`도)로 붙인 커맨드. 붙이는 것은 그 자리의 `Command::new` 사슬, 그것을 담은 변수(`let mut app = …; app = app.subcommand(…)`), 커맨드를 돌려주는 저장소 함수(`cmd::init::make_subcommand()`. 그 함수 안에서 다른 커맨드에 붙지 않은 `Command::new`). 이름은 `.name("…")`이 있으면 그것, 없으면 `Command::new`의 글자. 별칭(`alias`, `visible_alias`)은 커맨드를 더 만들지 않음. 맨 위 커맨드의 이름이 글자가 아니면(`Command::new(crate_name!())`) 그 파일의 실행 파일 이름
+    - 분기: `m.subcommand()`, `m.subcommand_name()`, `m.subcommand().unwrap()`(`expect`)에 거는 `match`, 그 `match`의 `Some(s)` 분기가 묶은 이름에 다시 거는 `match s { ("show", c) => … }`, `if let Some(m) = x.subcommand_matches("a") { … } else if let …` 사슬. 패턴의 첫 문자열이 이름
+    - 분기의 위 단계는 그 분기를 둘러싼 분기. 없으면 그 `match`가 있는 함수를 본문에서 부르는 분기(`Some(("db", m)) => db::run(m)`. 여럿이면 길마다 하나). 아래 분기를 품거나 넘겨 주는 분기는 묶음이라 커맨드가 아님
+    - 정의에 맞추기: 맨 위 분기의 `match`가 고르는 이름을 서브커맨드로 가장 많이 가진 정의 커맨드에서 시작해 분기 이름을 따라 내려감. 같은 수가 여럿이면 그 `match`와 같은 파일의 정의. 그래서 표로 부르는 함수(`HANDLERS`의 `user::run`)의 `match`도 `tool user list`가 됨. 서브커맨드가 있는 정의 커맨드는 묶음이라 커맨드가 아님(`rustup show`처럼 서브커맨드 없이도 돌아가는 묶음도. derive와 같음). 정의를 못 찾으면 전처럼 분기가 있는 파일의 실행 파일 이름과 분기 이름들
+    - 서로 다른 정의 커맨드가 같은 이름이 되면(argv[0]로 고르는 커맨드 줄 둘이 모두 `tool`) derive처럼 둘 다 남기고 뒤의 것에 ` #2`, 보고서 `commandCollisions`. 같은 정의 커맨드를 여러 `match`가 고르면 위의 가장 많이 고르는 `match`를 씀
+    - 설명은 그 정의 커맨드의 `.about("…")`, 없으면 핸들러의 문서 주석
+    - 고정 사례는 `fixtures/extract-builder`(시험 `crates/atlas-extract/tests/builder.rs`, 색인은 `cargo run -p atlas-extract --example builder-index`)
   - 핸들러는 분기가 일을 맡기는 함수. 본문이 식 하나이거나 문장 하나인 블록이면 본문에서 처음 나오는 저장소 함수
   - 문장 여러 개인 블록이면 문장마다 그 문장이 부르는 이름(부르는 함수, 메서드 사슬의 앞 호출, 인자 안의 호출. 클로저와 블록 안은 보지 않음) 중 처음 나오는 저장소 함수를 그 문장의 함수로 보고, 아래 차례로 처음 정해지는 것을 씀(13단계 13-2. 12단계까지는 호출인 문장 중 마지막 것이라 저장이나 캐시 갱신 같은 뒤처리가 핸들러가 됐음)
     1. 마지막 식이 저장소 함수를 부르면 그 함수(`Box::pin(g(y)).await`, `Ok(run(x)?)`). 마지막 식이 호출은 아니지만 안에서 공통 단계가 아닌 저장소 함수를 부르면(`if s { a(&x) } else { b(&x) }`) 인라인. 그 밖에는 값이 어느 호출의 결과에서 왔는지 `let` 이름을 거슬러 따라감(14단계 14-1). 마지막 식이 쓰는 이름을 묶은 `let`의 함수(`let page = c.move_page(&id).await?; refresh(&c, &id).await; (json!({"page": page}), …)`의 `move_page`). 그 `let`이 다른 이름을 보여 주기만 하면(`json!`, `format!` 같은 매크로, `moved.as_deref().unwrap_or(…)` 같은 이름의 메서드 사슬) 그 `let`이 쓰는 이름을 다시 따라감(`let moved = client.transition(&key, &to)?; refresh(client, &key); let id = moved.as_deref().unwrap_or(…); let line = format!("{key}: {id}"); Ok(Out::Text(line))`의 `transition`). `let made = match client.create(&key) { Ok(m) => m, Err(e) => return Err(…) };`처럼 `let`의 값이 `match`이면 `match`가 기대는 호출이 그 `let`의 함수

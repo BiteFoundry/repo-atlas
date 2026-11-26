@@ -1,0 +1,13 @@
+# A std-only workspace for clap builder naming (BUILD-GUIDE 2.2, crates/atlas-extract/tests/builder.rs):
+# subcommands nested in the definition and in the dispatch, a dispatch in another function, an
+# `if let … subcommand_matches` chain, a group reached through a table, two command lines picked by
+# argv[0]. clap-shim stands in for clap's builder API. Not built by the repo-atlas workspace.
+# Rebuild the index with: cargo run -p atlas-extract --example builder-index
+[workspace]
+resolver = "3"
+members = ["crates/clap-shim", "crates/tool"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false

@@ -5,6 +5,7 @@
 use crate::index::{Pos, Range};
 use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
 use quote::ToTokens;
+use std::collections::{HashMap, HashSet};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
@@ -191,6 +192,31 @@ pub enum StmtKind {
     Dropped,
 }
 
+/// A clap builder command: `Command::new("name")` (also `App::new`, `SubCommand::with_name`) and
+/// what the calls on it add, through a method chain or a variable that holds it.
+#[derive(Debug, Clone)]
+pub struct BuilderCmd {
+    /// where the `Command::new(…)` call starts: the command's key in its file
+    pub at: Pos,
+    /// the literal name, or the one `.name("…")` gives; none when it is not a literal
+    /// (`Command::new(crate_name!())`)
+    pub name: Option<String>,
+    /// `.about("…")`
+    pub about: Option<String>,
+    /// what `.subcommand(…)` and `.subcommands([…])` add
+    pub subs: Vec<BuilderSub>,
+}
+
+/// A subcommand a [`BuilderCmd`] adds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuilderSub {
+    /// a command built in the same file (its [`BuilderCmd::at`])
+    Here(Pos),
+    /// what a function returns: where its name is written in the call
+    /// (`.subcommand(cmd::init::make_subcommand())`)
+    Call(Pos),
+}
+
 /// A path in a pattern: `config::Cmd::Gen` and where its last segment is written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatPath {
@@ -273,6 +299,11 @@ pub struct Syntax {
     pub strings: Vec<(Pos, String)>,
     /// `Command::new("name").about("text")`
     pub abouts: Vec<(String, String)>,
+    /// clap builder commands (`Command::new("name")`) with the subcommands they add
+    pub builders: Vec<BuilderCmd>,
+    /// `if let Some(m) = matches.subcommand_matches("name") { … }`, an `else if` chain of them
+    /// sharing `match_at`: arms of a clap builder dispatch, kept apart from [`Syntax::arms`]
+    pub sub_ifs: Vec<Arm>,
     /// function name position → signature text
     pub signatures: Vec<(Pos, String)>,
     /// function name position → the whole item, attributes and doc comments included
@@ -389,6 +420,56 @@ struct Walker<'a> {
     inline_mods: usize,
     /// how many closures and `async` blocks are around the code being walked, in this function
     closures: usize,
+    /// [`Syntax::builders`] by where their `Command::new` is
+    builder_at: HashMap<Pos, usize>,
+    /// variables of this function that hold a builder command (`let mut app = Command::new(…)`),
+    /// latest last
+    builder_vars: Vec<(String, Pos)>,
+    /// the `if` expressions that are the `else if` of a chain already read
+    else_ifs: HashSet<Pos>,
+}
+
+/// `Command::new(…)`, `clap::Command::new(…)`, `App::new(…)`, `SubCommand::with_name(…)`; not
+/// `std::process::Command::new`
+fn builder_new(c: &syn::ExprCall) -> bool {
+    let syn::Expr::Path(p) = &*c.func else {
+        return false;
+    };
+    let segs = path_segments(&p.path);
+    let [.., t, f] = segs.as_slice() else {
+        return false;
+    };
+    ((f == "new" && (t == "Command" || t == "App")) || (f == "with_name" && t == "SubCommand"))
+        && !segs.iter().any(|s| s == "process")
+}
+
+/// The bottom of a method chain: `Command::new("a").about(…).arg(…)` → `Command::new("a")`
+fn chain_base(mut e: &syn::Expr) -> &syn::Expr {
+    loop {
+        match e {
+            syn::Expr::MethodCall(m) => e = &m.receiver,
+            syn::Expr::Paren(p) => e = &p.expr,
+            _ => return e,
+        }
+    }
+}
+
+fn lit_str(e: Option<&syn::Expr>) -> Option<String> {
+    match e? {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) => Some(s.value()),
+        _ => None,
+    }
+}
+
+/// A variable's name: `app`
+fn plain_ident(e: &syn::Expr) -> Option<String> {
+    match e {
+        syn::Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(ToString::to_string),
+        _ => None,
+    }
 }
 
 fn one_line(s: &str) -> String {
@@ -852,6 +933,173 @@ pub fn parse_type(text: &str) -> Option<TyRaw> {
 }
 
 impl Walker<'_> {
+    /// The builder command a `Command::new(…)` call makes (added on first sight).
+    fn builder_node(&mut self, c: &syn::ExprCall) -> Pos {
+        let at = self.pos(c.span().start());
+        if !self.builder_at.contains_key(&at) {
+            self.builder_at.insert(at, self.out.builders.len());
+            self.out.builders.push(BuilderCmd {
+                at,
+                name: lit_str(c.args.first()),
+                about: None,
+                subs: Vec::new(),
+            });
+        }
+        at
+    }
+
+    /// The builder command an expression stands for: a chain from `Command::new(…)` or a variable
+    /// that holds one.
+    fn builder_of(&mut self, e: &syn::Expr) -> Option<Pos> {
+        match chain_base(e) {
+            syn::Expr::Call(c) if builder_new(c) => Some(self.builder_node(c)),
+            base => {
+                let n = plain_ident(base)?;
+                self.builder_vars
+                    .iter()
+                    .rev()
+                    .find(|(v, _)| *v == n)
+                    .map(|&(_, at)| at)
+            }
+        }
+    }
+
+    /// What `.subcommand(e)` adds.
+    fn builder_sub(&mut self, e: &syn::Expr) -> Option<BuilderSub> {
+        if let syn::Expr::Call(c) = chain_base(e)
+            && !builder_new(c)
+        {
+            let syn::Expr::Path(p) = &*c.func else {
+                return None;
+            };
+            let last = p.path.segments.last()?;
+            return Some(BuilderSub::Call(self.pos(last.ident.span().start())));
+        }
+        self.builder_of(e).map(BuilderSub::Here)
+    }
+
+    /// What a method call adds to a builder command: `.subcommand`, `.subcommands`, `.name`,
+    /// `.about`.
+    fn builder_method(&mut self, e: &syn::ExprMethodCall) {
+        match e.method.to_string().as_str() {
+            "subcommand" | "subcommands" => {
+                if let Some(parent) = self.builder_of(&e.receiver) {
+                    let parsed: Vec<syn::Expr> = match e.args.first() {
+                    Some(syn::Expr::Macro(m)) if e.method == "subcommands" => m
+                        .mac
+                        .parse_body_with(
+                            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                        )
+                        .map(|p| p.into_iter().collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                    // the visitor does not walk a macro's body: `.name` and `.subcommand` there
+                    for x in &parsed {
+                        self.builder_chain(x);
+                    }
+                    let args: Vec<&syn::Expr> = match e.args.first() {
+                        Some(syn::Expr::Array(a)) if e.method == "subcommands" => {
+                            a.elems.iter().collect()
+                        }
+                        Some(syn::Expr::Macro(_)) if e.method == "subcommands" => {
+                            parsed.iter().collect()
+                        }
+                        Some(a) => vec![a],
+                        None => Vec::new(),
+                    };
+                    for a in args {
+                        if let Some(s) = self.builder_sub(a) {
+                            let k = self.builder_at[&parent];
+                            if !self.out.builders[k].subs.contains(&s) {
+                                self.out.builders[k].subs.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            m @ ("name" | "about") => {
+                if let Some(v) = lit_str(e.args.first())
+                    && let Some(at) = self.builder_of(&e.receiver)
+                {
+                    let b = &mut self.out.builders[self.builder_at[&at]];
+                    if m == "name" {
+                        b.name = Some(v);
+                    } else {
+                        b.about.get_or_insert_with(|| one_line(&v));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// [`Walker::builder_method`] for every call of a chain and of the chains in its arguments.
+    fn builder_chain(&mut self, e: &syn::Expr) {
+        match e {
+            syn::Expr::MethodCall(m) => {
+                self.builder_method(m);
+                self.builder_chain(&m.receiver);
+                for a in &m.args {
+                    self.builder_chain(a);
+                }
+            }
+            syn::Expr::Paren(p) => self.builder_chain(&p.expr),
+            _ => {}
+        }
+    }
+
+    /// `if let Some(m) = x.subcommand_matches("name") { … } else if let …`: one arm per `if` of
+    /// the chain
+    fn sub_ifs(&mut self, e: &syn::ExprIf) {
+        let start = self.pos(e.if_token.span.start());
+        if self.else_ifs.contains(&start) {
+            return;
+        }
+        let mut cur = e;
+        loop {
+            if let syn::Expr::Let(l) = &*cur.cond
+                && let syn::Expr::MethodCall(m) = &*l.expr
+                && m.method == "subcommand_matches"
+                && let Some(name) = lit_str(m.args.first())
+            {
+                let stmts = &cur.then_branch.stmts;
+                let n = stmts.len();
+                let then = self.range(cur.then_branch.span());
+                self.out.sub_ifs.push(Arm {
+                    scrutinee: one_line(&self.text(l.expr.span())),
+                    pat_str: Some(name),
+                    alts: Vec::new(),
+                    body: then,
+                    range: Range {
+                        start: self.pos(cur.if_token.span.start()),
+                        end: then.end,
+                    },
+                    inline: n > 1,
+                    match_at: start,
+                    binds: pat_names(&l.pat),
+                    stmts: if n > 1 {
+                        stmts
+                            .iter()
+                            .enumerate()
+                            .map(|(k, s)| self.arm_stmt(s, k + 1 == n))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+            let Some((_, other)) = &cur.else_branch else {
+                break;
+            };
+            let syn::Expr::If(next) = &**other else {
+                break;
+            };
+            self.else_ifs.insert(self.pos(next.if_token.span.start()));
+            cur = next;
+        }
+    }
+
     fn pat_path(&self, p: &syn::Path) -> PatPath {
         let mut segs = path_segments(p);
         // `Self::GenProto` inside `impl Command` names `Command::GenProto`
@@ -1240,6 +1488,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         c.method = true;
         c.recv = Some(recv);
         c.turbofish = turbofish;
+        self.builder_method(e);
         if e.method == "about"
             && let Some(syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(about),
@@ -1346,7 +1595,34 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         visit::visit_expr_while(self, e);
     }
 
+    fn visit_local(&mut self, l: &'ast syn::Local) {
+        let name = match &l.pat {
+            syn::Pat::Ident(i) => Some(i.ident.to_string()),
+            syn::Pat::Type(t) => match &*t.pat {
+                syn::Pat::Ident(i) => Some(i.ident.to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let (Some(n), Some(init)) = (name, &l.init)
+            && let Some(at) = self.builder_of(&init.expr)
+        {
+            self.builder_vars.push((n, at));
+        }
+        visit::visit_local(self, l);
+    }
+
+    fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
+        if let Some(n) = plain_ident(&a.left)
+            && let Some(at) = self.builder_of(&a.right)
+        {
+            self.builder_vars.push((n, at));
+        }
+        visit::visit_expr_assign(self, a);
+    }
+
     fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
+        self.sub_ifs(e);
         let cond = one_line(&self.text(e.cond.span()));
         let then = self.range(e.then_branch.span());
         self.out.conds.push(Cond {
@@ -1561,8 +1837,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.exports(&f.attrs, &f.sig.ident, None);
         self.attr_route(&f.attrs, &f.sig.ident);
         let closures = std::mem::take(&mut self.closures);
+        let vars = std::mem::take(&mut self.builder_vars);
         visit::visit_item_fn(self, f);
         self.closures = closures;
+        self.builder_vars = vars;
     }
 
     fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
@@ -1640,8 +1918,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
         let closures = std::mem::take(&mut self.closures);
+        let vars = std::mem::take(&mut self.builder_vars);
         visit::visit_impl_item_fn(self, f);
         self.closures = closures;
+        self.builder_vars = vars;
     }
 
     fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
@@ -1720,6 +2000,9 @@ pub fn parse(text: &str) -> Option<Syntax> {
         self_types: Vec::new(),
         inline_mods: 0,
         closures: 0,
+        builder_at: HashMap::new(),
+        builder_vars: Vec::new(),
+        else_ifs: HashSet::new(),
     };
     w.visit_file(&file);
     let mut out = w.out;
@@ -1964,6 +2247,70 @@ fn f() {
                 r#"PipNs false None ["PipCmd"] []"#,
             ]
         );
+    }
+
+    #[test]
+    fn builder_commands() {
+        let src = "fn cli() -> Command {\n    let mut app = clap::Command::new(\"app\").about(\"The app\")\n        .subcommand(Command::new(\"remote\").subcommand(Command::new(\"add\").alias(\"a\")))\n        .subcommands(vec![db::command(), Command::new(\"ls\").name(\"list\")]);\n    app = app.subcommand(App::new(crate_name!()));\n    std::process::Command::new(\"git\").arg(\"x\");\n    app\n}\nfn run(m: &ArgMatches) {\n    if let Some(s) = m.subcommand_matches(\"remote\") {\n        a(s);\n    } else if let Some(_) = m.subcommand_matches(\"list\") {\n        b();\n        c();\n    }\n}\n";
+        let s = parse(src).expect("parse");
+        let names: Vec<(Option<&str>, Option<&str>, usize)> = s
+            .builders
+            .iter()
+            .map(|b| (b.name.as_deref(), b.about.as_deref(), b.subs.len()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (Some("app"), Some("The app"), 4),
+                (Some("list"), None, 0),
+                (Some("remote"), None, 1),
+                (Some("add"), None, 0),
+                (None, None, 0),
+            ]
+        );
+        let app = &s.builders[0];
+        // the remote chain, db::command() (where `command` is written), the renamed `ls`, the
+        // `crate_name!()` one added through the variable
+        assert!(app.subs.contains(&BuilderSub::Here(s.builders[2].at)));
+        assert!(
+            app.subs
+                .contains(&BuilderSub::Call(Pos { line: 3, col: 30 }))
+        );
+        assert!(app.subs.contains(&BuilderSub::Here(s.builders[1].at)));
+        assert!(app.subs.contains(&BuilderSub::Here(s.builders[4].at)));
+        let ifs: Vec<(&str, &str, Vec<String>, bool, u32)> = s
+            .sub_ifs
+            .iter()
+            .map(|a| {
+                (
+                    a.pat_str.as_deref().unwrap_or(""),
+                    a.scrutinee.as_str(),
+                    a.binds.clone(),
+                    a.inline,
+                    a.range.start.line,
+                )
+            })
+            .collect();
+        assert_eq!(
+            ifs,
+            [
+                (
+                    "remote",
+                    "m.subcommand_matches(\"remote\")",
+                    vec!["s".to_string()],
+                    false,
+                    9
+                ),
+                (
+                    "list",
+                    "m.subcommand_matches(\"list\")",
+                    Vec::new(),
+                    true,
+                    11
+                ),
+            ]
+        );
+        assert_eq!(s.sub_ifs[0].match_at, s.sub_ifs[1].match_at);
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! | actix-web | `#[get("/p")]` 등과 `service`, `route`, `resource`, `scope`, `configure`, `wrap` | HTTP 커맨드, 핸들러 → 미들웨어 `mw` 엣지 |
 //! | tonic | 생성된 `*_server` trait을 구현한 impl의 메서드 | gRPC 커맨드(`Inventory.GetStock`) |
 //! | gRPC 클라이언트 | 생성된 `*_client`의 `XClient` 메서드 호출 | 서비스 메서드로 `net` 엣지 (inferred) |
-//! | clap 빌더 | `match m.subcommand() { Some(("build", m)) => … }` | CLI 커맨드 |
+//! | clap 빌더 (`clap_builder.rs`) | `Command::new`에 `.subcommand`로 붙인 정의와 `match m.subcommand() { Some(("build", m)) => … }`, `if let … subcommand_matches("build")` 분기. 이름은 맨 위 커맨드부터의 전체 경로 | CLI 커맨드, 이름이 겹치면 보고서 `commandCollisions` |
 //! | clap derive | `#[derive(Subcommand)]`, `#[derive(Parser)]` enum과 그 variant로 나뉘는 `match`(다른 패키지의 enum, 중첩 패턴, `flatten`). 이름은 Parser부터의 전체 경로 | CLI 커맨드, 이름이 겹치면 보고서 `commandCollisions` |
 //! | FFI | `#[wasm_bindgen]`, `#[no_mangle]` | FFI 커맨드 |
 //! | 주기 작업 | spawn한 함수의 `loop`나 `while`이 `Interval::tick`이나 `sleep`을 기다림 | 내부 트리거 커맨드(`TIMER`), 주기가 리터럴이면 라벨에 |
@@ -412,7 +412,7 @@ fn join_path(prefix: &str, path: &str) -> String {
 }
 
 /// The binary a source file belongs to.
-fn bin_of(ctx: &Ctx, file: &str) -> String {
+pub(crate) fn bin_of(ctx: &Ctx, file: &str) -> String {
     let Some(p) = ctx.ws.package_of(file) else {
         return "?".into();
     };
@@ -1500,6 +1500,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         }
     }
     let tree = clap_tree(&variants, &clap_types);
+    let builder = crate::clap_builder::find(ctx, &abouts);
     // (doc, arm, words after the binary, description, the variant it picks) for each alternative of
     // an arm that picks a subcommand
     struct Pick<'s> {
@@ -1508,6 +1509,8 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         words: Vec<String>,
         desc: Option<String>,
         last: Option<*const crate::syntax::Variant>,
+        /// the builder command it names (crate::clap_builder)
+        node: Option<usize>,
     }
     let lookup = |doc: usize, pkg: &str, p: &crate::syntax::PatPath| {
         let [.., e, v] = p.segs.as_slice() else {
@@ -1551,19 +1554,8 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             {
                 continue;
             }
-            if a.scrutinee.ends_with(".subcommand()") || a.scrutinee.ends_with(".subcommand_name()")
-            {
-                if let Some(n) = a.pat_str.clone() {
-                    let desc = abouts.get(&(pkg.clone(), n.clone())).cloned();
-                    named.push((
-                        a,
-                        vec![Alt {
-                            names: vec![n],
-                            desc,
-                            picked: Vec::new(),
-                        }],
-                    ));
-                }
+            // a builder dispatch: crate::clap_builder names it
+            if builder.arms.contains(&(doc, a.range.start)) {
                 continue;
             }
             let alts: Vec<Alt> = a
@@ -1683,11 +1675,20 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                         words,
                         desc: desc.clone(),
                         last: picked.last().map(|v| std::ptr::from_ref(*v)),
+                        node: None,
                     });
                 }
             }
         }
     }
+    picks.extend(builder.picks.into_iter().map(|p| Pick {
+        doc: p.doc,
+        arm: p.arm,
+        words: p.words,
+        desc: p.desc,
+        last: None,
+        node: p.node,
+    }));
     // a subcommand that has subcommands of its own (`uv pip` for `uv pip install`) is not a
     // command: an arm that picks only it reads its arguments
     let groups: HashSet<&[String]> = picks
@@ -1700,14 +1701,18 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     for p in &picks {
         *per_match.entry((p.doc, p.arm.match_at)).or_default() += 1;
     }
-    let mut best: HashMap<(&[String], Option<*const crate::syntax::Variant>), usize> =
-        HashMap::new();
+    type Key<'k> = (
+        &'k [String],
+        Option<*const crate::syntax::Variant>,
+        Option<usize>,
+    );
+    let mut best: HashMap<Key, usize> = HashMap::new();
     for (k, p) in picks.iter().enumerate() {
         if groups.contains(p.words.as_slice()) {
             continue;
         }
         let size = per_match[&(p.doc, p.arm.match_at)];
-        best.entry((p.words.as_slice(), p.last))
+        best.entry((p.words.as_slice(), p.last, p.node))
             .and_modify(|b| {
                 let q = &picks[*b];
                 if size > per_match[&(q.doc, q.arm.match_at)] {

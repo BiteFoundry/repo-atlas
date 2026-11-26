@@ -231,6 +231,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `fixtures/extract-svc/` | 어댑터 고정 사례: tonic gRPC 서버(단항과 스트리밍 메서드, 주기 작업)와 actix-web 앞단(생성 코드를 커밋해 protoc 없이 빌드), 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example svc-index`로 다시 만듦 |
 | `fixtures/extract-generic/` | 엣지 규칙 고정 사례: 표준 라이브러리만 쓰는 workspace. 일반화 함수의 dyn 엣지 좁히기와 `?`에서 `From` 구현으로 가는 엣지를 `tests/generic.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example generic-index`로 다시 만듦 |
 | `fixtures/extract-clap/` | clap derive 이름 고정 사례: 표준 라이브러리만 쓰는 workspace(derive 이름만 흉내 낸 `clap-shim`). 중첩 서브커맨드, flatten, 여러 곳에서 쓰는 enum, argv[0]로 고르는 커맨드 줄 둘을 `tests/clap.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example clap-index`로 다시 만듦 |
+| `fixtures/extract-builder/` | clap 빌더 이름 고정 사례: 표준 라이브러리만 쓰는 workspace(빌더 API 이름만 흉내 낸 `clap-shim`). 정의와 분기의 중첩, 다른 함수의 분기, `if let … subcommand_matches` 사슬, 표로 부르는 묶음, argv[0]로 고르는 커맨드 줄 둘을 `tests/builder.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example builder-index`로 다시 만듦 |
 | `fixtures/extract-mcp/` | MCP 어댑터 고정 사례: 표준 라이브러리만 쓰는 workspace. 직접 만든 JSON-RPC 서버와 rmcp 꼴의 도구 라우터(속성 매크로는 아무것도 바꾸지 않는 로컬 proc-macro). `tests/mcp.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example mcp-index`로 다시 만듦 |
 | `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
