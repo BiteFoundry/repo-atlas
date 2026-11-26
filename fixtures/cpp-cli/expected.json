@@ -1619,5 +1619,31 @@
       "what": "c11tool, cxtool의 --help와 cxtool -h",
       "why": "라이브러리가 더하거나 플래그로 보는 도움말. Rust에서 clap이 더하는 help를 세지 않는 것과 같음"
     }
+  ],
+  "api": [
+    {
+      "key": "cli_base_name(const char *)",
+      "verb": "C",
+      "label": "cli_base_name",
+      "reg": "include/cli/util.h:8",
+      "stage": "C2",
+      "why": "include/ 아래 헤더의 extern \"C\" 선언(설치 규칙이 없는 CMake 프로젝트의 공개 헤더, cpp-mini의 include/mini/clib.h와 같은 꼴). C2-2 FFI 그룹"
+    },
+    {
+      "key": "cli_say(const char *)",
+      "verb": "C",
+      "label": "cli_say",
+      "reg": "include/cli/util.h:11",
+      "stage": "C2",
+      "why": "include/ 아래 헤더의 extern \"C\" 선언(설치 규칙이 없는 CMake 프로젝트의 공개 헤더, cpp-mini의 include/mini/clib.h와 같은 꼴). C2-2 FFI 그룹"
+    },
+    {
+      "key": "cli_set_quiet()",
+      "verb": "C",
+      "label": "cli_set_quiet",
+      "reg": "include/cli/util.h:14",
+      "stage": "C2",
+      "why": "include/ 아래 헤더의 extern \"C\" 선언(설치 규칙이 없는 CMake 프로젝트의 공개 헤더, cpp-mini의 include/mini/clib.h와 같은 꼴). C2-2 FFI 그룹"
+    }
   ]
 }

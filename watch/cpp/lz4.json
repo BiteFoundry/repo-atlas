@@ -395,7 +395,6 @@
       "key": "LZ4F_compressBegin_usingCDict(LZ4F_cctx *, void *, size_t, const LZ4F_CDict *, const LZ4F_preferences_t *)",
       "file": "lib/lz4frame.c",
       "line": 1112,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -404,7 +403,6 @@
       "key": "LZ4F_compressBegin_usingDict(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_preferences_t *)",
       "file": "lib/lz4frame.c",
       "line": 1102,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -413,7 +411,6 @@
       "key": "LZ4F_compressEnd(LZ4F_cctx *, void *, size_t, const LZ4F_compressOptions_t *)",
       "file": "lib/lz4frame.c",
       "line": 2656,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -422,7 +419,6 @@
       "key": "LZ4F_compressFrame_usingCDict(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_CDict *, const LZ4F_preferences_t *)",
       "file": "lib/lz4frame.c",
       "line": 580,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -431,7 +427,6 @@
       "key": "LZ4F_compressUpdate(LZ4F_cctx *, void *, size_t, const void *, size_t, const LZ4F_compressOptions_t *)",
       "file": "lib/lz4frame.c",
       "line": 2538,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -440,7 +435,6 @@
       "key": "LZ4F_compressionLevel_max()",
       "file": "lib/lz4frame.c",
       "line": 409,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -449,7 +443,6 @@
       "key": "LZ4F_createCDict(const void *, size_t)",
       "file": "lib/lz4frame.c",
       "line": 742,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -458,7 +451,7 @@
       "key": "LZ4F_createCompressionContext(LZ4F_cctx **, unsigned int)",
       "file": "lib/lz4frame.c",
       "line": 785,
-      "target": "lz4",
+      "start": 784,
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -467,7 +460,7 @@
       "key": "LZ4F_createDecompressionContext(LZ4F_dctx **, unsigned int)",
       "file": "lib/lz4frame.c",
       "line": 2771,
-      "target": "lz4",
+      "start": 2770,
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -476,7 +469,6 @@
       "key": "LZ4F_decompress_usingDict(LZ4F_dctx *, void *, size_t *, const void *, size_t *, const void *, size_t, const LZ4F_decompressOptions_t *)",
       "file": "lib/lz4frame.c",
       "line": 3588,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -485,7 +477,6 @@
       "key": "LZ4F_decompress(LZ4F_dctx *, void *, size_t *, const void *, size_t *, const LZ4F_decompressOptions_t *)",
       "file": "lib/lz4frame.c",
       "line": 3171,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -494,7 +485,6 @@
       "key": "LZ4F_freeCDict(LZ4F_CDict *)",
       "file": "lib/lz4frame.c",
       "line": 748,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -503,7 +493,6 @@
       "key": "LZ4F_freeCompressionContext(LZ4F_cctx *)",
       "file": "lib/lz4frame.c",
       "line": 796,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -512,7 +501,6 @@
       "key": "LZ4F_freeDecompressionContext(LZ4F_dctx *)",
       "file": "lib/lz4frame.c",
       "line": 2783,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -521,7 +509,6 @@
       "key": "LZ4F_getErrorName(LZ4F_errorCode_t)",
       "file": "lib/lz4frame.c",
       "line": 355,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -530,7 +517,6 @@
       "key": "LZ4F_getFrameInfo(LZ4F_dctx *, LZ4F_frameInfo_t *, const void *, size_t *)",
       "file": "lib/lz4frame.c",
       "line": 2961,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -539,7 +525,6 @@
       "key": "LZ4F_getVersion()",
       "file": "lib/lz4frame.c",
       "line": 407,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -548,7 +533,6 @@
       "key": "LZ4F_headerSize(const void *, size_t)",
       "file": "lib/lz4frame.c",
       "line": 2920,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -557,7 +541,6 @@
       "key": "LZ4F_resetDecompressionContext(LZ4F_dctx *)",
       "file": "lib/lz4frame.c",
       "line": 2804,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -566,7 +549,6 @@
       "key": "LZ4_attach_HC_dictionary(LZ4_streamHC_t *, const LZ4_streamHC_t *)",
       "file": "lib/lz4hc.c",
       "line": 1763,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -575,7 +557,6 @@
       "key": "LZ4_attach_dictionary(LZ4_stream_t *, const LZ4_stream_t *)",
       "file": "lib/lz4.c",
       "line": 1790,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -584,7 +565,6 @@
       "key": "LZ4_compressBound(int)",
       "file": "lib/lz4.c",
       "line": 779,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -593,7 +573,6 @@
       "key": "LZ4_compressHC2_continue(void *, const char *, char *, int, int)",
       "file": "lib/lz4hc.c",
       "line": 2291,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -602,7 +581,6 @@
       "key": "LZ4_compressHC2_limitedOutput_continue(void *, const char *, char *, int, int, int)",
       "file": "lib/lz4hc.c",
       "line": 2297,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -611,7 +589,6 @@
       "key": "LZ4_compressHC2_limitedOutput_withStateHC(void *, const char *, char *, int, int, int)",
       "file": "lib/lz4hc.c",
       "line": 2255,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -620,7 +597,6 @@
       "key": "LZ4_compressHC2_limitedOutput(const char *, char *, int, int, int)",
       "file": "lib/lz4hc.c",
       "line": 2251,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -629,7 +605,6 @@
       "key": "LZ4_compressHC2_withStateHC(void *, const char *, char *, int, int)",
       "file": "lib/lz4hc.c",
       "line": 2254,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -638,7 +613,6 @@
       "key": "LZ4_compressHC2(const char *, char *, int, int)",
       "file": "lib/lz4hc.c",
       "line": 2250,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -647,7 +621,6 @@
       "key": "LZ4_compressHC_continue(LZ4_streamHC_t *, const char *, char *, int)",
       "file": "lib/lz4hc.c",
       "line": 2256,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -656,7 +629,6 @@
       "key": "LZ4_compressHC_limitedOutput_continue(LZ4_streamHC_t *, const char *, char *, int, int)",
       "file": "lib/lz4hc.c",
       "line": 2257,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -665,7 +637,6 @@
       "key": "LZ4_compressHC_limitedOutput_withStateHC(void *, const char *, char *, int, int)",
       "file": "lib/lz4hc.c",
       "line": 2253,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -674,7 +645,6 @@
       "key": "LZ4_compressHC_withStateHC(void *, const char *, char *, int)",
       "file": "lib/lz4hc.c",
       "line": 2252,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -683,7 +653,6 @@
       "key": "LZ4_compressHC(const char *, char *, int)",
       "file": "lib/lz4hc.c",
       "line": 2248,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -692,7 +661,6 @@
       "key": "LZ4_compress_HC_continue_destSize(LZ4_streamHC_t *, const char *, char *, int *, int)",
       "file": "lib/lz4hc.c",
       "line": 1845,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -701,7 +669,6 @@
       "key": "LZ4_compress_HC_continue(LZ4_streamHC_t *, const char *, char *, int, int)",
       "file": "lib/lz4hc.c",
       "line": 1836,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -710,7 +677,6 @@
       "key": "LZ4_compress_HC_destSize(void *, const char *, char *, int *, int, int)",
       "file": "lib/lz4hc.c",
       "line": 1639,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -719,7 +685,6 @@
       "key": "LZ4_compress_HC_extStateHC(void *, const char *, char *, int, int, int)",
       "file": "lib/lz4hc.c",
       "line": 1612,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -728,7 +693,6 @@
       "key": "LZ4_compress_continue(LZ4_stream_t *, const char *, char *, int)",
       "file": "lib/lz4.c",
       "line": 2910,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -737,7 +701,6 @@
       "key": "LZ4_compress_default(const char *, char *, int, int)",
       "file": "lib/lz4.c",
       "line": 1602,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -746,7 +709,6 @@
       "key": "LZ4_compress_destSize(const char *, char *, int *, int)",
       "file": "lib/lz4.c",
       "line": 1636,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -755,7 +717,6 @@
       "key": "LZ4_compress_fast_continue(LZ4_stream_t *, const char *, char *, int, int, int)",
       "file": "lib/lz4.c",
       "line": 1854,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -764,7 +725,6 @@
       "key": "LZ4_compress_fast_extState(void *, const char *, char *, int, int, int)",
       "file": "lib/lz4.c",
       "line": 1552,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -773,7 +733,6 @@
       "key": "LZ4_compress_fast(const char *, char *, int, int, int)",
       "file": "lib/lz4.c",
       "line": 1583,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -782,7 +741,6 @@
       "key": "LZ4_compress_limitedOutput_continue(LZ4_stream_t *, const char *, char *, int, int)",
       "file": "lib/lz4.c",
       "line": 2906,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -791,7 +749,6 @@
       "key": "LZ4_compress_limitedOutput_withState(void *, const char *, char *, int, int)",
       "file": "lib/lz4.c",
       "line": 2898,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -800,7 +757,6 @@
       "key": "LZ4_compress_limitedOutput(const char *, char *, int, int)",
       "file": "lib/lz4.c",
       "line": 2890,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -809,7 +765,6 @@
       "key": "LZ4_compress_withState(void *, const char *, char *, int)",
       "file": "lib/lz4.c",
       "line": 2902,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -818,7 +773,6 @@
       "key": "LZ4_compress(const char *, char *, int)",
       "file": "lib/lz4.c",
       "line": 2894,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -827,7 +781,6 @@
       "key": "LZ4_createHC(const char *)",
       "file": "lib/lz4hc.c",
       "line": 2274,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -836,7 +789,6 @@
       "key": "LZ4_createStreamDecode()",
       "file": "lib/lz4.c",
       "line": 2687,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -845,7 +797,6 @@
       "key": "LZ4_createStreamHC()",
       "file": "lib/lz4hc.c",
       "line": 1655,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -854,7 +805,6 @@
       "key": "LZ4_createStream()",
       "file": "lib/lz4.c",
       "line": 1661,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -863,7 +813,6 @@
       "key": "LZ4_create(char *)",
       "file": "lib/lz4.c",
       "line": 2942,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -872,7 +821,6 @@
       "key": "LZ4_decoderRingBufferSize(int)",
       "file": "lib/lz4.c",
       "line": 2734,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -881,7 +829,7 @@
       "key": "LZ4_decompress_fast_continue(LZ4_streamDecode_t *, const char *, char *, int)",
       "file": "lib/lz4.c",
       "line": 2794,
-      "target": "lz4",
+      "start": 2793,
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -890,7 +838,6 @@
       "key": "LZ4_decompress_fast_usingDict(const char *, char *, int, const char *, int)",
       "file": "lib/lz4.c",
       "line": 2874,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -899,7 +846,6 @@
       "key": "LZ4_decompress_fast_withPrefix64k(const char *, char *, int)",
       "file": "lib/lz4.c",
       "line": 2614,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -908,7 +854,6 @@
       "key": "LZ4_decompress_safe_continue(LZ4_streamDecode_t *, const char *, char *, int, int)",
       "file": "lib/lz4.c",
       "line": 2754,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -917,7 +862,6 @@
       "key": "LZ4_decompress_safe_partial_usingDict(const char *, char *, int, int, int, const char *, int)",
       "file": "lib/lz4.c",
       "line": 2858,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -926,7 +870,6 @@
       "key": "LZ4_decompress_safe_partial(const char *, char *, int, int, int)",
       "file": "lib/lz4.c",
       "line": 2577,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -935,7 +878,6 @@
       "key": "LZ4_decompress_safe_usingDict(const char *, char *, int, int, const char *, int)",
       "file": "lib/lz4.c",
       "line": 2842,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -944,7 +886,6 @@
       "key": "LZ4_decompress_safe_withPrefix64k(const char *, char *, int, int)",
       "file": "lib/lz4.c",
       "line": 2597,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -953,7 +894,6 @@
       "key": "LZ4_decompress_safe(const char *, char *, int, int)",
       "file": "lib/lz4.c",
       "line": 2569,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -962,7 +902,6 @@
       "key": "LZ4_freeHC(void *)",
       "file": "lib/lz4hc.c",
       "line": 2282,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -971,7 +910,6 @@
       "key": "LZ4_freeStreamDecode(LZ4_streamDecode_t *)",
       "file": "lib/lz4.c",
       "line": 2693,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -980,7 +918,6 @@
       "key": "LZ4_freeStreamHC(LZ4_streamHC_t *)",
       "file": "lib/lz4hc.c",
       "line": 1665,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -989,7 +926,6 @@
       "key": "LZ4_freeStream(LZ4_stream_t *)",
       "file": "lib/lz4.c",
       "line": 1705,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -998,7 +934,6 @@
       "key": "LZ4_initStream(void *, size_t)",
       "file": "lib/lz4.c",
       "line": 1682,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1007,7 +942,6 @@
       "key": "LZ4_loadDictSlow(LZ4_stream_t *, const char *, int)",
       "file": "lib/lz4.c",
       "line": 1785,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1016,7 +950,6 @@
       "key": "LZ4_loadDict(LZ4_stream_t *, const char *, int)",
       "file": "lib/lz4.c",
       "line": 1780,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1025,7 +958,6 @@
       "key": "LZ4_resetStreamStateHC(void *, char *)",
       "file": "lib/lz4hc.c",
       "line": 2265,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1034,7 +966,6 @@
       "key": "LZ4_resetStreamState(void *, char *)",
       "file": "lib/lz4.c",
       "line": 2934,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1043,7 +974,6 @@
       "key": "LZ4_resetStream_fast(LZ4_stream_t *)",
       "file": "lib/lz4.c",
       "line": 1700,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1052,7 +982,6 @@
       "key": "LZ4_resetStream(LZ4_stream_t *)",
       "file": "lib/lz4.c",
       "line": 1694,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1061,7 +990,6 @@
       "key": "LZ4_saveDictHC(LZ4_streamHC_t *, char *, int)",
       "file": "lib/lz4hc.c",
       "line": 1856,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1070,7 +998,6 @@
       "key": "LZ4_saveDict(LZ4_stream_t *, char *, int)",
       "file": "lib/lz4.c",
       "line": 1965,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1079,7 +1006,6 @@
       "key": "LZ4_setStreamDecode(LZ4_streamDecode_t *, const char *, int)",
       "file": "lib/lz4.c",
       "line": 2707,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1088,7 +1014,6 @@
       "key": "LZ4_sizeofStateHC()",
       "file": "lib/lz4hc.c",
       "line": 1586,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1097,7 +1022,6 @@
       "key": "LZ4_sizeofState()",
       "file": "lib/lz4.c",
       "line": 780,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1106,7 +1030,6 @@
       "key": "LZ4_sizeofStreamStateHC()",
       "file": "lib/lz4hc.c",
       "line": 2261,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1115,7 +1038,6 @@
       "key": "LZ4_sizeofStreamState()",
       "file": "lib/lz4.c",
       "line": 2932,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1124,7 +1046,6 @@
       "key": "LZ4_slideInputBuffer(void *)",
       "file": "lib/lz4.c",
       "line": 2949,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1133,7 +1054,6 @@
       "key": "LZ4_uncompress_unknownOutputSize(const char *, char *, int, int)",
       "file": "lib/lz4.c",
       "line": 2925,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1142,7 +1062,6 @@
       "key": "LZ4_versionNumber()",
       "file": "lib/lz4.c",
       "line": 777,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1151,7 +1070,6 @@
       "key": "LZ4_versionString()",
       "file": "lib/lz4.c",
       "line": 778,
-      "target": "lz4",
       "lang": "c",
       "stage": "C2",
       "note": "C2-2 API 대조용"
@@ -1160,7 +1078,6 @@
       "key": "LZ4IO_mmapFaultHandler(int) @programs/lz4io.c",
       "file": "programs/lz4io.c",
       "line": 1490,
-      "target": "lz4",
       "internal": true,
       "stage": "C2",
       "note": "C2-2 신호 처리기"

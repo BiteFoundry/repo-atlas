@@ -120,7 +120,8 @@
 
 ## 7. 테스트, 데이터 결합, 정책, 화면
 
-**테스트**: `{name, crate, kind?, entry, since?}`
+**테스트**: `{name, crate, kind?, framework?, entry, since?}`
+- `framework`: C/C++ 시험의 시험 틀(`gtest`, `Catch2`, `doctest`, `ctest`, 또는 `atlas.toml`의 `[cpp] test_macros`에 적은 매크로 이름). Rust 데이터에는 없음
 - `entry`: 테스트가 직접 부르는 함수 `id` 목록. 여기서 바뀐 함수에 닿으면 선택됨
 - `since`: 이 테스트가 추가된 커밋의 `sha`. 그 커밋을 포함하는 비교에서는 "추가된 테스트"로 선택
 - 실제 제품에서는 커버리지로 `entry`가 놓치는 런타임 호출을 보정

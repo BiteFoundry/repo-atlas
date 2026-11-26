@@ -436,7 +436,6 @@
       "key": "leveldb_open(const leveldb_options_t *, const char *, char **)",
       "file": "db/c.cc",
       "line": 168,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -444,7 +443,6 @@
       "key": "leveldb_close(leveldb_t *)",
       "file": "db/c.cc",
       "line": 179,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -452,7 +450,6 @@
       "key": "leveldb_put(leveldb_t *, const leveldb_writeoptions_t *, const char *, size_t, const char *, size_t, char **)",
       "file": "db/c.cc",
       "line": 184,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -460,7 +457,6 @@
       "key": "leveldb_delete(leveldb_t *, const leveldb_writeoptions_t *, const char *, size_t, char **)",
       "file": "db/c.cc",
       "line": 191,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -468,7 +464,6 @@
       "key": "leveldb_write(leveldb_t *, const leveldb_writeoptions_t *, leveldb_writebatch_t *, char **)",
       "file": "db/c.cc",
       "line": 196,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -476,7 +471,6 @@
       "key": "leveldb_get(leveldb_t *, const leveldb_readoptions_t *, const char *, size_t, size_t *, char **)",
       "file": "db/c.cc",
       "line": 201,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -484,7 +478,6 @@
       "key": "leveldb_create_iterator(leveldb_t *, const leveldb_readoptions_t *)",
       "file": "db/c.cc",
       "line": 219,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -492,7 +485,6 @@
       "key": "leveldb_create_snapshot(leveldb_t *)",
       "file": "db/c.cc",
       "line": 226,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -500,7 +492,6 @@
       "key": "leveldb_release_snapshot(leveldb_t *, const leveldb_snapshot_t *)",
       "file": "db/c.cc",
       "line": 232,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -508,7 +499,6 @@
       "key": "leveldb_property_value(leveldb_t *, const char *)",
       "file": "db/c.cc",
       "line": 238,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -516,7 +506,6 @@
       "key": "leveldb_approximate_sizes(leveldb_t *, int, const char *const *, const size_t *, const char *const *, const size_t *, uint64_t *)",
       "file": "db/c.cc",
       "line": 248,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -524,7 +513,6 @@
       "key": "leveldb_destroy_db(const leveldb_options_t *, const char *, char **)",
       "file": "db/c.cc",
       "line": 273,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -532,7 +520,6 @@
       "key": "leveldb_repair_db(const leveldb_options_t *, const char *, char **)",
       "file": "db/c.cc",
       "line": 278,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -540,7 +527,6 @@
       "key": "leveldb_iter_destroy(leveldb_iterator_t *)",
       "file": "db/c.cc",
       "line": 283,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -548,7 +534,6 @@
       "key": "leveldb_iter_valid(const leveldb_iterator_t *)",
       "file": "db/c.cc",
       "line": 288,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -556,7 +541,6 @@
       "key": "leveldb_iter_seek_to_first(leveldb_iterator_t *)",
       "file": "db/c.cc",
       "line": 292,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -564,7 +548,6 @@
       "key": "leveldb_iter_seek_to_last(leveldb_iterator_t *)",
       "file": "db/c.cc",
       "line": 296,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -572,7 +555,6 @@
       "key": "leveldb_iter_seek(leveldb_iterator_t *, const char *, size_t)",
       "file": "db/c.cc",
       "line": 300,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -580,7 +562,6 @@
       "key": "leveldb_iter_next(leveldb_iterator_t *)",
       "file": "db/c.cc",
       "line": 304,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -588,7 +569,6 @@
       "key": "leveldb_iter_key(const leveldb_iterator_t *, size_t *)",
       "file": "db/c.cc",
       "line": 308,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -596,7 +576,6 @@
       "key": "leveldb_iter_value(const leveldb_iterator_t *, size_t *)",
       "file": "db/c.cc",
       "line": 314,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -604,7 +583,6 @@
       "key": "leveldb_iter_get_error(const leveldb_iterator_t *, char **)",
       "file": "db/c.cc",
       "line": 320,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -612,7 +590,6 @@
       "key": "leveldb_writebatch_create()",
       "file": "db/c.cc",
       "line": 324,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -620,7 +597,6 @@
       "key": "leveldb_writebatch_destroy(leveldb_writebatch_t *)",
       "file": "db/c.cc",
       "line": 328,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -628,7 +604,6 @@
       "key": "leveldb_writebatch_clear(leveldb_writebatch_t *)",
       "file": "db/c.cc",
       "line": 330,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -636,7 +611,6 @@
       "key": "leveldb_writebatch_put(leveldb_writebatch_t *, const char *, size_t, const char *, size_t)",
       "file": "db/c.cc",
       "line": 332,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -644,7 +618,6 @@
       "key": "leveldb_writebatch_delete(leveldb_writebatch_t *, const char *, size_t)",
       "file": "db/c.cc",
       "line": 337,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -652,7 +625,6 @@
       "key": "leveldb_writebatch_iterate(const leveldb_writebatch_t *, void *, void (*)(void *, const char *, size_t, const char *, size_t), void (*)(void *, const char *, size_t))",
       "file": "db/c.cc",
       "line": 342,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -660,7 +632,6 @@
       "key": "leveldb_writebatch_append(leveldb_writebatch_t *, const leveldb_writebatch_t *)",
       "file": "db/c.cc",
       "line": 366,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -668,7 +639,6 @@
       "key": "leveldb_options_create()",
       "file": "db/c.cc",
       "line": 371,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -676,7 +646,6 @@
       "key": "leveldb_options_destroy(leveldb_options_t *)",
       "file": "db/c.cc",
       "line": 373,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -684,7 +653,6 @@
       "key": "leveldb_options_set_comparator(leveldb_options_t *, leveldb_comparator_t *)",
       "file": "db/c.cc",
       "line": 375,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -692,7 +660,6 @@
       "key": "leveldb_options_set_filter_policy(leveldb_options_t *, leveldb_filterpolicy_t *)",
       "file": "db/c.cc",
       "line": 380,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -700,7 +667,6 @@
       "key": "leveldb_options_set_create_if_missing(leveldb_options_t *, uint8_t)",
       "file": "db/c.cc",
       "line": 385,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -708,7 +674,6 @@
       "key": "leveldb_options_set_error_if_exists(leveldb_options_t *, uint8_t)",
       "file": "db/c.cc",
       "line": 389,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -716,7 +681,6 @@
       "key": "leveldb_options_set_paranoid_checks(leveldb_options_t *, uint8_t)",
       "file": "db/c.cc",
       "line": 393,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -724,7 +688,6 @@
       "key": "leveldb_options_set_env(leveldb_options_t *, leveldb_env_t *)",
       "file": "db/c.cc",
       "line": 397,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -732,7 +695,6 @@
       "key": "leveldb_options_set_info_log(leveldb_options_t *, leveldb_logger_t *)",
       "file": "db/c.cc",
       "line": 401,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -740,7 +702,6 @@
       "key": "leveldb_options_set_write_buffer_size(leveldb_options_t *, size_t)",
       "file": "db/c.cc",
       "line": 405,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -748,7 +709,6 @@
       "key": "leveldb_options_set_max_open_files(leveldb_options_t *, int)",
       "file": "db/c.cc",
       "line": 409,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -756,7 +716,6 @@
       "key": "leveldb_options_set_cache(leveldb_options_t *, leveldb_cache_t *)",
       "file": "db/c.cc",
       "line": 413,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -764,7 +723,6 @@
       "key": "leveldb_options_set_block_size(leveldb_options_t *, size_t)",
       "file": "db/c.cc",
       "line": 417,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -772,7 +730,6 @@
       "key": "leveldb_options_set_block_restart_interval(leveldb_options_t *, int)",
       "file": "db/c.cc",
       "line": 421,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -780,7 +737,6 @@
       "key": "leveldb_options_set_max_file_size(leveldb_options_t *, size_t)",
       "file": "db/c.cc",
       "line": 425,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -788,7 +744,6 @@
       "key": "leveldb_options_set_compression(leveldb_options_t *, int)",
       "file": "db/c.cc",
       "line": 429,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -796,7 +751,6 @@
       "key": "leveldb_comparator_create(void *, void (*)(void *), int (*)(void *, const char *, size_t, const char *, size_t), const char *(*)(void *))",
       "file": "db/c.cc",
       "line": 433,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -804,7 +758,6 @@
       "key": "leveldb_comparator_destroy(leveldb_comparator_t *)",
       "file": "db/c.cc",
       "line": 446,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -812,7 +765,6 @@
       "key": "leveldb_filterpolicy_create(void *, void (*)(void *), char *(*)(void *, const char *const *, const size_t *, int, size_t *), uint8_t (*)(void *, const char *, size_t, const char *, size_t), const char *(*)(void *))",
       "file": "db/c.cc",
       "line": 448,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -820,7 +772,6 @@
       "key": "leveldb_filterpolicy_destroy(leveldb_filterpolicy_t *)",
       "file": "db/c.cc",
       "line": 465,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -828,7 +779,6 @@
       "key": "leveldb_filterpolicy_create_bloom(int)",
       "file": "db/c.cc",
       "line": 469,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -836,7 +786,6 @@
       "key": "leveldb_readoptions_create()",
       "file": "db/c.cc",
       "line": 494,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -844,7 +793,6 @@
       "key": "leveldb_readoptions_destroy(leveldb_readoptions_t *)",
       "file": "db/c.cc",
       "line": 498,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -852,7 +800,6 @@
       "key": "leveldb_readoptions_set_verify_checksums(leveldb_readoptions_t *, uint8_t)",
       "file": "db/c.cc",
       "line": 500,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -860,7 +807,6 @@
       "key": "leveldb_readoptions_set_fill_cache(leveldb_readoptions_t *, uint8_t)",
       "file": "db/c.cc",
       "line": 505,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -868,7 +814,6 @@
       "key": "leveldb_readoptions_set_snapshot(leveldb_readoptions_t *, const leveldb_snapshot_t *)",
       "file": "db/c.cc",
       "line": 509,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -876,7 +821,6 @@
       "key": "leveldb_writeoptions_create()",
       "file": "db/c.cc",
       "line": 514,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -884,7 +828,6 @@
       "key": "leveldb_writeoptions_destroy(leveldb_writeoptions_t *)",
       "file": "db/c.cc",
       "line": 518,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -892,7 +835,6 @@
       "key": "leveldb_writeoptions_set_sync(leveldb_writeoptions_t *, uint8_t)",
       "file": "db/c.cc",
       "line": 520,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -900,7 +842,6 @@
       "key": "leveldb_cache_create_lru(size_t)",
       "file": "db/c.cc",
       "line": 524,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -908,7 +849,6 @@
       "key": "leveldb_cache_destroy(leveldb_cache_t *)",
       "file": "db/c.cc",
       "line": 530,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -916,7 +856,6 @@
       "key": "leveldb_env_destroy(leveldb_env_t *)",
       "file": "db/c.cc",
       "line": 542,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -924,7 +863,6 @@
       "key": "leveldb_env_get_test_directory(leveldb_env_t *)",
       "file": "db/c.cc",
       "line": 547,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -932,7 +870,6 @@
       "key": "leveldb_free(void *)",
       "file": "db/c.cc",
       "line": 559,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -940,7 +877,6 @@
       "key": "leveldb_major_version()",
       "file": "db/c.cc",
       "line": 561,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -948,7 +884,6 @@
       "key": "leveldb_minor_version()",
       "file": "db/c.cc",
       "line": 563,
-      "target": "leveldb",
       "stage": "C2",
       "note": "C2-2 API 대조용(include/leveldb/c.h)"
     },
@@ -987,6 +922,7 @@
       "key": "leveldb::SkipList::Insert(const Key &)",
       "file": "db/skiplist.h",
       "line": 335,
+      "start": 334,
       "stage": "C2",
       "note": "C2-2 시험 entry 대조용",
       "header": true
@@ -1451,6 +1387,597 @@
       "line": 71,
       "stage": "C2",
       "note": "C2-2 시험 entry 대조용"
+    },
+    {
+      "key": "leveldb::ParsedInternalKey::ParsedInternalKey(const Slice &, const SequenceNumber &, ValueType)",
+      "file": "db/dbformat.h",
+      "line": 75,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용",
+      "header": true
+    },
+    {
+      "key": "leveldb::InternalKeyComparator::InternalKeyComparator(const Comparator *)",
+      "file": "db/dbformat.h",
+      "line": 107,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::Slice(const std::string &)",
+      "file": "include/leveldb/slice.h",
+      "line": 36,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용",
+      "header": true
+    },
+    {
+      "key": "leveldb::port::CondVar::CondVar(Mutex *)",
+      "file": "port/port_stdcxx.h",
+      "line": 71,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용",
+      "header": true
+    },
+    {
+      "key": "leveldb::Random::Random(uint32_t)",
+      "file": "util/random.h",
+      "line": 20,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용",
+      "header": true
+    },
+    {
+      "key": "leveldb::ParsedInternalKey::ParsedInternalKey()",
+      "file": "db/dbformat.h",
+      "line": 74,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용",
+      "header": true
+    },
+    {
+      "key": "leveldb::MemTable::MemTable(const InternalKeyComparator &)",
+      "file": "db/memtable.cc",
+      "line": 21,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용"
+    },
+    {
+      "key": "leveldb::WriteBatch::WriteBatch()",
+      "file": "db/write_batch.cc",
+      "line": 29,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용"
+    },
+    {
+      "key": "leveldb::Slice::Slice(const char *, size_t)",
+      "file": "include/leveldb/slice.h",
+      "line": 33,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::Slice(const char *)",
+      "file": "include/leveldb/slice.h",
+      "line": 39,
+      "stage": "C2",
+      "note": "C2-2 시험 entry 대조용",
+      "header": true
+    },
+    {
+      "key": "leveldb::DB::Put(const WriteOptions &, const Slice &, const Slice &)",
+      "file": "db/db_impl.cc",
+      "line": 1489,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::DB::Delete(const WriteOptions &, const Slice &)",
+      "file": "db/db_impl.cc",
+      "line": 1495,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::DB::Open(const Options &, const std::string &, DB **)",
+      "file": "db/db_impl.cc",
+      "line": 1503,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::WriteBatch::Clear()",
+      "file": "db/write_batch.cc",
+      "line": 35,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::WriteBatch::ApproximateSize() const",
+      "file": "db/write_batch.cc",
+      "line": 40,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::WriteBatch::Iterate(Handler *) const",
+      "file": "db/write_batch.cc",
+      "line": 42,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::WriteBatch::Append(const WriteBatch &)",
+      "file": "db/write_batch.cc",
+      "line": 111,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Cache::Prune()",
+      "file": "include/leveldb/cache.h",
+      "line": 94,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Cache::SetCapacity(size_t)",
+      "file": "include/leveldb/cache.h",
+      "line": 102,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Range::Range(const Slice &, const Slice &)",
+      "file": "include/leveldb/db.h",
+      "line": 37,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::EnvWrapper(Env *)",
+      "file": "include/leveldb/env.h",
+      "line": 338,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewSequentialFile(const std::string &, SequentialFile **)",
+      "file": "include/leveldb/env.h",
+      "line": 345,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::FileExists(const std::string &)",
+      "file": "include/leveldb/env.h",
+      "line": 358,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::GetChildren(const std::string &, std::vector<std::string> *)",
+      "file": "include/leveldb/env.h",
+      "line": 361,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::CreateDir(const std::string &)",
+      "file": "include/leveldb/env.h",
+      "line": 368,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::RemoveDir(const std::string &)",
+      "file": "include/leveldb/env.h",
+      "line": 371,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::GetFileSize(const std::string &, uint64_t *)",
+      "file": "include/leveldb/env.h",
+      "line": 374,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::RenameFile(const std::string &, const std::string &)",
+      "file": "include/leveldb/env.h",
+      "line": 377,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::LockFile(const std::string &, FileLock **)",
+      "file": "include/leveldb/env.h",
+      "line": 380,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::UnlockFile(FileLock *)",
+      "file": "include/leveldb/env.h",
+      "line": 383,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::StartThread(void (*)(void *), void *)",
+      "file": "include/leveldb/env.h",
+      "line": 387,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewLogger(const std::string &, Logger **)",
+      "file": "include/leveldb/env.h",
+      "line": 393,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::NowMicros()",
+      "file": "include/leveldb/env.h",
+      "line": 396,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::EnvWrapper::SleepForMicroseconds(int)",
+      "file": "include/leveldb/env.h",
+      "line": 397,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::Slice()",
+      "file": "include/leveldb/slice.h",
+      "line": 30,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::empty() const",
+      "file": "include/leveldb/slice.h",
+      "line": 52,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::begin() const",
+      "file": "include/leveldb/slice.h",
+      "line": 54,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::end() const",
+      "file": "include/leveldb/slice.h",
+      "line": 55,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::operator[](size_t) const",
+      "file": "include/leveldb/slice.h",
+      "line": 59,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::clear()",
+      "file": "include/leveldb/slice.h",
+      "line": 65,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::remove_prefix(size_t)",
+      "file": "include/leveldb/slice.h",
+      "line": 71,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Slice::compare(const Slice &) const",
+      "file": "include/leveldb/slice.h",
+      "line": 103,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::Status()",
+      "file": "include/leveldb/status.h",
+      "line": 27,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::~Status()",
+      "file": "include/leveldb/status.h",
+      "line": 28,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::Status(Status &&)",
+      "file": "include/leveldb/status.h",
+      "line": 33,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::NotFound(const Slice &, const Slice &)",
+      "file": "include/leveldb/status.h",
+      "line": 40,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::NotSupported(const Slice &, const Slice &)",
+      "file": "include/leveldb/status.h",
+      "line": 46,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::InvalidArgument(const Slice &, const Slice &)",
+      "file": "include/leveldb/status.h",
+      "line": 49,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::IsNotFound() const",
+      "file": "include/leveldb/status.h",
+      "line": 60,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::IsCorruption() const",
+      "file": "include/leveldb/status.h",
+      "line": 63,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::IsIOError() const",
+      "file": "include/leveldb/status.h",
+      "line": 66,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::IsNotSupportedError() const",
+      "file": "include/leveldb/status.h",
+      "line": 69,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::IsInvalidArgument() const",
+      "file": "include/leveldb/status.h",
+      "line": 72,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Status::operator=(const Status &)",
+      "file": "include/leveldb/status.h",
+      "line": 106,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)",
+      "header": true
+    },
+    {
+      "key": "leveldb::Iterator::Iterator()",
+      "file": "table/iterator.cc",
+      "line": 9,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Iterator::~Iterator()",
+      "file": "table/iterator.cc",
+      "line": 14,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Iterator::RegisterCleanup(CleanupFunction, void *, void *)",
+      "file": "table/iterator.cc",
+      "line": 26,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Table::Open(const Options &, RandomAccessFile *, uint64_t, Table **)",
+      "file": "table/table.cc",
+      "line": 38,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Table::~Table()",
+      "file": "table/table.cc",
+      "line": 134,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Table::NewIterator(const ReadOptions &) const",
+      "file": "table/table.cc",
+      "line": 208,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Table::ApproximateOffsetOf(const Slice &) const",
+      "file": "table/table.cc",
+      "line": 244,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::TableBuilder(const Options &, WritableFile *)",
+      "file": "table/table_builder.cc",
+      "line": 65,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::~TableBuilder()",
+      "file": "table/table_builder.cc",
+      "line": 72,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::ChangeOptions(const Options &)",
+      "file": "table/table_builder.cc",
+      "line": 78,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::Add(const Slice &, const Slice &)",
+      "file": "table/table_builder.cc",
+      "line": 94,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::Flush()",
+      "file": "table/table_builder.cc",
+      "line": 125,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::status() const",
+      "file": "table/table_builder.cc",
+      "line": 211,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::Finish()",
+      "file": "table/table_builder.cc",
+      "line": 213,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::Abandon()",
+      "file": "table/table_builder.cc",
+      "line": 270,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::NumEntries() const",
+      "file": "table/table_builder.cc",
+      "line": 276,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::TableBuilder::FileSize() const",
+      "file": "table/table_builder.cc",
+      "line": 278,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Cache::~Cache()",
+      "file": "util/cache.cc",
+      "line": 18,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Env::RemoveDir(const std::string &)",
+      "file": "util/env.cc",
+      "line": 25,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Env::DeleteDir(const std::string &)",
+      "file": "util/env.cc",
+      "line": 26,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::EnvWrapper::~EnvWrapper()",
+      "file": "util/env.cc",
+      "line": 106,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::FilterPolicy::~FilterPolicy()",
+      "file": "util/filter_policy.cc",
+      "line": 9,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Options::Options()",
+      "file": "util/options.cc",
+      "line": 12,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Status::ToString() const",
+      "file": "util/status.cc",
+      "line": 38,
+      "stage": "C2",
+      "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
     }
   ],
   "commands": [
@@ -1931,930 +2458,933 @@
     {
       "name": "AutoCompactTest.ReadAll",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/autocompact_test.cc:106",
       "stage": "C2"
     },
     {
       "name": "AutoCompactTest.ReadHalf",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/autocompact_test.cc:108",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.Recovery",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:193",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.RecoverWriteError",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:204",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.NewFileErrorDuringWrite",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:210",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.TableFile",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:227",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.TableFileRepair",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:238",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.TableFileIndexData",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:254",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.MissingDescriptor",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:264",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.SequenceNumberRecovery",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:271",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.CorruptedDescriptor",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:292",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.CompactionInputError",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:309",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.CompactionInputErrorParanoid",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:324",
       "stage": "C2"
     },
     {
       "name": "CorruptionTest.UnrelatedKeys",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/corruption_test.cc:345",
       "stage": "C2"
     },
     {
       "name": "DBTest.Empty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:571",
       "stage": "C2"
     },
     {
       "name": "DBTest.EmptyKey",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:578",
       "stage": "C2"
     },
     {
       "name": "DBTest.EmptyValue",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:587",
       "stage": "C2"
     },
     {
       "name": "DBTest.ReadWrite",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:598",
       "stage": "C2"
     },
     {
       "name": "DBTest.PutDeleteGet",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:609",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetFromImmutableLayer",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:620",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetFromVersions",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:640",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetMemUsage",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:648",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetSnapshot",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:659",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetIdenticalSnapshots",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:677",
       "stage": "C2"
     },
     {
       "name": "DBTest.IterateOverEmptySnapshot",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:702",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetLevel0Ordering",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:726",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetOrderedByLevels",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:741",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetPicksCorrectFile",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:753",
       "stage": "C2"
     },
     {
       "name": "DBTest.GetEncountersEmptyLevel",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:768",
       "stage": "C2"
     },
     {
       "name": "DBTest.IterEmpty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:806",
       "stage": "C2"
     },
     {
       "name": "DBTest.IterSingle",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:821",
       "stage": "C2"
     },
     {
       "name": "DBTest.IterMulti",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:859",
       "stage": "C2"
     },
     {
       "name": "DBTest.IterSmallAndLargeMix",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:942",
       "stage": "C2"
     },
     {
       "name": "DBTest.IterMultiWithDelete",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:980",
       "stage": "C2"
     },
     {
       "name": "DBTest.IterMultiWithDeleteAndCompaction",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:997",
       "stage": "C2"
     },
     {
       "name": "DBTest.Recover",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1017",
       "stage": "C2"
     },
     {
       "name": "DBTest.RecoveryWithEmptyLog",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1039",
       "stage": "C2"
     },
     {
       "name": "DBTest.RecoverDuringMemtableCompaction",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1053",
       "stage": "C2"
     },
     {
       "name": "DBTest.MinorCompactionsHappen",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1082",
       "stage": "C2"
     },
     {
       "name": "DBTest.RecoverWithLargeLog",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1107",
       "stage": "C2"
     },
     {
       "name": "DBTest.CompactionsGenerateMultipleFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1131",
       "stage": "C2"
     },
     {
       "name": "DBTest.RepeatedWritesToSameKey",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1157",
       "stage": "C2"
     },
     {
       "name": "DBTest.SparseMerge",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1176",
       "stage": "C2"
     },
     {
       "name": "DBTest.ApproximateSizes",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1226",
       "stage": "C2"
     },
     {
       "name": "DBTest.ApproximateSizes_MixOfSmallAndLarge",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1285",
       "stage": "C2"
     },
     {
       "name": "DBTest.IteratorPinsRef",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1328",
       "stage": "C2"
     },
     {
       "name": "DBTest.Snapshot",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1351",
       "stage": "C2"
     },
     {
       "name": "DBTest.HiddenValuesAreRemoved",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1380",
       "stage": "C2"
     },
     {
       "name": "DBTest.DeletionMarkers1",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1411",
       "stage": "C2"
     },
     {
       "name": "DBTest.DeletionMarkers2",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1440",
       "stage": "C2"
     },
     {
       "name": "DBTest.OverlapInLevel0",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1466",
       "stage": "C2"
     },
     {
       "name": "DBTest.L0_CompactionBug_Issue44_a",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1508",
       "stage": "C2"
     },
     {
       "name": "DBTest.L0_CompactionBug_Issue44_b",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1525",
       "stage": "C2"
     },
     {
       "name": "DBTest.Fflush_Issue474",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1551",
       "stage": "C2"
     },
     {
       "name": "DBTest.ComparatorCheck",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1560",
       "stage": "C2"
     },
     {
       "name": "DBTest.CustomComparator",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1583",
       "stage": "C2"
     },
     {
       "name": "DBTest.ManualCompaction",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1639",
       "stage": "C2"
     },
     {
       "name": "DBTest.DBOpen_Options",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1673",
       "stage": "C2"
     },
     {
       "name": "DBTest.DestroyEmptyDir",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1712",
       "stage": "C2"
     },
     {
       "name": "DBTest.DestroyOpenDB",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1746",
       "stage": "C2"
     },
     {
       "name": "DBTest.Locking",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1770",
       "stage": "C2"
     },
     {
       "name": "DBTest.NoSpace",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1777",
       "stage": "C2"
     },
     {
       "name": "DBTest.NonWritableFileSystem",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1797",
       "stage": "C2"
     },
     {
       "name": "DBTest.WriteSyncError",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1818",
       "stage": "C2"
     },
     {
       "name": "DBTest.ManifestWriteError",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1849",
       "stage": "C2"
     },
     {
       "name": "DBTest.MissingSSTFile",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1889",
       "stage": "C2"
     },
     {
       "name": "DBTest.StillReadSST",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1906",
       "stage": "C2"
     },
     {
       "name": "DBTest.FilesDeletedAfterCompaction",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1922",
       "stage": "C2"
     },
     {
       "name": "DBTest.BloomFilter",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1933",
       "stage": "C2"
     },
     {
       "name": "DBTest.LogCloseError",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:1980",
       "stage": "C2"
     },
     {
       "name": "DBTest.MultiThreaded",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:2072",
       "stage": "C2"
     },
     {
       "name": "DBTest.Randomized",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/db_test.cc:2292",
       "stage": "C2"
     },
     {
       "name": "FormatTest.InternalKey_EncodeDecode",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/dbformat_test.cc:45",
       "stage": "C2"
     },
     {
       "name": "FormatTest.InternalKey_DecodeFromEmpty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/dbformat_test.cc:67",
       "stage": "C2"
     },
     {
       "name": "FormatTest.InternalKeyShortSeparator",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/dbformat_test.cc:73",
       "stage": "C2"
     },
     {
       "name": "FormatTest.InternalKeyShortestSuccessor",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/dbformat_test.cc:107",
       "stage": "C2",
       "entry": [
         "leveldb::AppendInternalKey(std::string *, const ParsedInternalKey &)",
         "leveldb::BytewiseComparator()",
-        "leveldb::InternalKeyComparator::FindShortSuccessor(std::string *) const"
+        "leveldb::InternalKeyComparator::FindShortSuccessor(std::string *) const",
+        "leveldb::InternalKeyComparator::InternalKeyComparator(const Comparator *)",
+        "leveldb::ParsedInternalKey::ParsedInternalKey(const Slice &, const SequenceNumber &, ValueType)",
+        "leveldb::Slice::Slice(const std::string &)"
       ],
       "note": "표본(씨앗 20261111): entry를 손으로 읽어 확인함"
     },
     {
       "name": "FormatTest.ParsedInternalKeyDebugString",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/dbformat_test.cc:114",
       "stage": "C2"
     },
     {
       "name": "FormatTest.InternalKeyDebugString",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/dbformat_test.cc:120",
       "stage": "C2"
     },
     {
       "name": "FileNameTest.Parse",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/filename_test.cc:14",
       "stage": "C2"
     },
     {
       "name": "FileNameTest.Construction",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/filename_test.cc:73",
       "stage": "C2"
     },
     {
       "name": "LogTest.Empty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:261",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadWrite",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:263",
       "stage": "C2"
     },
     {
       "name": "LogTest.ManyBlocks",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:276",
       "stage": "C2"
     },
     {
       "name": "LogTest.Fragmentation",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:286",
       "stage": "C2"
     },
     {
       "name": "LogTest.MarginalTrailer",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:296",
       "stage": "C2"
     },
     {
       "name": "LogTest.MarginalTrailer2",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:309",
       "stage": "C2"
     },
     {
       "name": "LogTest.ShortTrailer",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:322",
       "stage": "C2"
     },
     {
       "name": "LogTest.AlignedEof",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:334",
       "stage": "C2"
     },
     {
       "name": "LogTest.OpenForAppend",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:342",
       "stage": "C2"
     },
     {
       "name": "LogTest.RandomRead",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:351",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadError",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:366",
       "stage": "C2"
     },
     {
       "name": "LogTest.BadRecordType",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:374",
       "stage": "C2"
     },
     {
       "name": "LogTest.TruncatedTrailingRecordIsIgnored",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:384",
       "stage": "C2"
     },
     {
       "name": "LogTest.BadLength",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:393",
       "stage": "C2"
     },
     {
       "name": "LogTest.BadLengthAtEndIsIgnored",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:404",
       "stage": "C2"
     },
     {
       "name": "LogTest.ChecksumMismatch",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:412",
       "stage": "C2"
     },
     {
       "name": "LogTest.UnexpectedMiddleType",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:420",
       "stage": "C2"
     },
     {
       "name": "LogTest.UnexpectedLastType",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:429",
       "stage": "C2"
     },
     {
       "name": "LogTest.UnexpectedFullType",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:438",
       "stage": "C2"
     },
     {
       "name": "LogTest.UnexpectedFirstType",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:449",
       "stage": "C2"
     },
     {
       "name": "LogTest.MissingLastIsIgnored",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:460",
       "stage": "C2"
     },
     {
       "name": "LogTest.PartialLastIsIgnored",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:469",
       "stage": "C2"
     },
     {
       "name": "LogTest.SkipIntoMultiRecord",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:478",
       "stage": "C2"
     },
     {
       "name": "LogTest.ErrorJoinsRecords",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:494",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadStart",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:517",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadSecondOneOff",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:519",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadSecondTenThousand",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:521",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadSecondStart",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:523",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadThirdOneOff",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:525",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadThirdStart",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:527",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadFourthOneOff",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:529",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadFourthFirstBlockTrailer",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:531",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadFourthMiddleBlock",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:535",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadFourthLastBlock",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:539",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadFourthStart",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:543",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadInitialOffsetIntoBlockPadding",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:549",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadEnd",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:553",
       "stage": "C2"
     },
     {
       "name": "LogTest.ReadPastEnd",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/log_test.cc:555",
       "stage": "C2"
     },
     {
       "name": "RecoveryTest.ManifestReused",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/recovery_test.cc:161",
       "stage": "C2"
     },
     {
       "name": "RecoveryTest.LargeManifestCompacted",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/recovery_test.cc:178",
       "stage": "C2"
     },
     {
       "name": "RecoveryTest.NoLogFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/recovery_test.cc:210",
       "stage": "C2"
     },
     {
       "name": "RecoveryTest.LogFileReuse",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/recovery_test.cc:219",
       "stage": "C2"
     },
     {
       "name": "RecoveryTest.MultipleMemTables",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/recovery_test.cc:250",
       "stage": "C2"
     },
     {
       "name": "RecoveryTest.MultipleLogFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/recovery_test.cc:279",
       "stage": "C2"
     },
     {
       "name": "RecoveryTest.ManifestMissing",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/recovery_test.cc:325",
       "stage": "C2"
     },
     {
       "name": "SkipTest.Empty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/skiplist_test.cc:35",
       "stage": "C2"
     },
     {
       "name": "SkipTest.InsertAndLookup",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/skiplist_test.cc:51",
       "stage": "C2"
     },
     {
       "name": "SkipTest.ConcurrentWithoutThreads",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/skiplist_test.cc:289",
       "stage": "C2"
     },
     {
       "name": "SkipTest.Concurrent1",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/skiplist_test.cc:362",
       "stage": "C2"
     },
     {
       "name": "SkipTest.Concurrent2",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/skiplist_test.cc:363",
       "stage": "C2"
     },
     {
       "name": "SkipTest.Concurrent3",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/skiplist_test.cc:364",
       "stage": "C2"
     },
     {
       "name": "SkipTest.Concurrent4",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/skiplist_test.cc:365",
       "stage": "C2",
       "entry": [
@@ -2863,7 +3393,9 @@
         "leveldb::Hash(const char *, size_t, uint32_t)",
         "leveldb::PosixEnv::Schedule(void (*)(void *), void *) @util/env_posix.cc",
         "leveldb::Random::Next()",
+        "leveldb::Random::Random(uint32_t)",
         "leveldb::SkipList::Insert(const Key &)",
+        "leveldb::port::CondVar::CondVar(Mutex *)",
         "leveldb::port::CondVar::Wait()",
         "leveldb::port::Mutex::Lock()",
         "leveldb::port::Mutex::Unlock()"
@@ -2873,126 +3405,126 @@
     {
       "name": "SkipTest.Concurrent5",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/skiplist_test.cc:366",
       "stage": "C2"
     },
     {
       "name": "VersionEditTest.EncodeDecode",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_edit_test.cc:21",
       "stage": "C2"
     },
     {
       "name": "FindFileTest.Empty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:54",
       "stage": "C2"
     },
     {
       "name": "FindFileTest.Single",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:62",
       "stage": "C2"
     },
     {
       "name": "FindFileTest.Multiple",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:92",
       "stage": "C2"
     },
     {
       "name": "FindFileTest.MultipleNullBoundaries",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:130",
       "stage": "C2"
     },
     {
       "name": "FindFileTest.OverlapSequenceChecks",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:150",
       "stage": "C2"
     },
     {
       "name": "FindFileTest.OverlappingFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:159",
       "stage": "C2"
     },
     {
       "name": "AddBoundaryInputsTest.TestEmptyFileSets",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:208",
       "stage": "C2"
     },
     {
       "name": "AddBoundaryInputsTest.TestEmptyLevelFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:214",
       "stage": "C2"
     },
     {
       "name": "AddBoundaryInputsTest.TestEmptyCompactionFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:226",
       "stage": "C2"
     },
     {
       "name": "AddBoundaryInputsTest.TestNoBoundaryFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:238",
       "stage": "C2"
     },
     {
       "name": "AddBoundaryInputsTest.TestOneBoundaryFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:259",
       "stage": "C2"
     },
     {
       "name": "AddBoundaryInputsTest.TestTwoBoundaryFiles",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:281",
       "stage": "C2"
     },
     {
       "name": "AddBoundaryInputsTest.TestDisjoinFilePointers",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/version_set_test.cc:304",
       "stage": "C2"
     },
     {
       "name": "WriteBatchTest.Empty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/write_batch_test.cc:54",
       "stage": "C2"
     },
     {
       "name": "WriteBatchTest.Multiple",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/write_batch_test.cc:60",
       "stage": "C2"
     },
     {
       "name": "WriteBatchTest.Corruption",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/write_batch_test.cc:75",
       "stage": "C2",
       "entry": [
@@ -3012,6 +3544,8 @@
         "leveldb::EmptyIterator::Valid() const @table/iterator.cc",
         "leveldb::EmptyIterator::key() const @table/iterator.cc",
         "leveldb::EmptyIterator::value() const @table/iterator.cc",
+        "leveldb::InternalKeyComparator::InternalKeyComparator(const Comparator *)",
+        "leveldb::MemTable::MemTable(const InternalKeyComparator &)",
         "leveldb::MemTable::NewIterator()",
         "leveldb::MemTable::Ref()",
         "leveldb::MemTable::Unref()",
@@ -3027,6 +3561,10 @@
         "leveldb::MergingIterator::value() const @table/merger.cc",
         "leveldb::NumberToString(uint64_t)",
         "leveldb::ParseInternalKey(const Slice &, ParsedInternalKey *)",
+        "leveldb::ParsedInternalKey::ParsedInternalKey()",
+        "leveldb::Slice::Slice(const char *)",
+        "leveldb::Slice::Slice(const char *, size_t)",
+        "leveldb::Slice::Slice(const std::string &)",
         "leveldb::Slice::ToString() const",
         "leveldb::Slice::data() const",
         "leveldb::Slice::size() const",
@@ -3045,6 +3583,7 @@
         "leveldb::Version::LevelFileNumIterator::value() const",
         "leveldb::WriteBatch::Delete(const Slice &)",
         "leveldb::WriteBatch::Put(const Slice &, const Slice &)",
+        "leveldb::WriteBatch::WriteBatch()",
         "leveldb::WriteBatchInternal::Contents(const WriteBatch *)",
         "leveldb::WriteBatchInternal::Count(const WriteBatch *)",
         "leveldb::WriteBatchInternal::InsertInto(const WriteBatch *, MemTable *)",
@@ -3056,161 +3595,161 @@
     {
       "name": "WriteBatchTest.Append",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/write_batch_test.cc:89",
       "stage": "C2"
     },
     {
       "name": "WriteBatchTest.ApproximateSize",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "db/write_batch_test.cc:115",
       "stage": "C2"
     },
     {
       "name": "MemEnvTest.Basics",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "helpers/memenv/memenv_test.cc:26",
       "stage": "C2"
     },
     {
       "name": "MemEnvTest.ReadWrite",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "helpers/memenv/memenv_test.cc:94",
       "stage": "C2"
     },
     {
       "name": "MemEnvTest.Locks",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "helpers/memenv/memenv_test.cc:137",
       "stage": "C2"
     },
     {
       "name": "MemEnvTest.Misc",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "helpers/memenv/memenv_test.cc:145",
       "stage": "C2"
     },
     {
       "name": "MemEnvTest.LargeWrite",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "helpers/memenv/memenv_test.cc:160",
       "stage": "C2"
     },
     {
       "name": "MemEnvTest.OverwriteOpenFile",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "helpers/memenv/memenv_test.cc:193",
       "stage": "C2"
     },
     {
       "name": "MemEnvTest.DBTest",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "helpers/memenv/memenv_test.cc:216",
       "stage": "C2"
     },
     {
       "name": "FilterBlockTest.EmptyBuilder",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/filter_block_test.cc:44",
       "stage": "C2"
     },
     {
       "name": "FilterBlockTest.SingleChunk",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/filter_block_test.cc:53",
       "stage": "C2"
     },
     {
       "name": "FilterBlockTest.MultiChunk",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/filter_block_test.cc:74",
       "stage": "C2"
     },
     {
       "name": "Harness.Empty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:613",
       "stage": "C2"
     },
     {
       "name": "Harness.ZeroRestartPointsInBlock",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:624",
       "stage": "C2"
     },
     {
       "name": "Harness.SimpleEmptyKey",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:643",
       "stage": "C2"
     },
     {
       "name": "Harness.SimpleSingle",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:652",
       "stage": "C2"
     },
     {
       "name": "Harness.SimpleMulti",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:661",
       "stage": "C2"
     },
     {
       "name": "Harness.SimpleSpecialKey",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:672",
       "stage": "C2"
     },
     {
       "name": "Harness.Randomized",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:681",
       "stage": "C2"
     },
     {
       "name": "Harness.RandomizedLongDB",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:701",
       "stage": "C2"
     },
     {
       "name": "MemTableTest.Simple",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:725",
       "stage": "C2"
     },
     {
       "name": "TableTest.ApproximateOffsetOfPlain",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:759",
       "stage": "C2"
     },
     {
       "name": "CompressionTests/CompressionTableTest.ApproximateOffsetOfCompressed/*",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "table/table_test.cc:806",
       "inst": "table/table_test.cc:802",
       "stage": "C2",
@@ -3219,196 +3758,196 @@
     {
       "name": "ArenaTest.Empty",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/arena_test.cc:12",
       "stage": "C2"
     },
     {
       "name": "ArenaTest.Simple",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/arena_test.cc:14",
       "stage": "C2"
     },
     {
       "name": "BloomTest.EmptyFilter",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/bloom_test.cc:82",
       "stage": "C2"
     },
     {
       "name": "BloomTest.Small",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/bloom_test.cc:87",
       "stage": "C2"
     },
     {
       "name": "BloomTest.VaryingLengths",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/bloom_test.cc:109",
       "stage": "C2"
     },
     {
       "name": "CacheTest.HitAndMiss",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:67",
       "stage": "C2"
     },
     {
       "name": "CacheTest.Erase",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:90",
       "stage": "C2"
     },
     {
       "name": "CacheTest.EntriesArePinned",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:109",
       "stage": "C2"
     },
     {
       "name": "CacheTest.EvictionPolicy",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:134",
       "stage": "C2"
     },
     {
       "name": "CacheTest.UseExceedsCacheSize",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:153",
       "stage": "C2"
     },
     {
       "name": "CacheTest.HeavyEntries",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:170",
       "stage": "C2"
     },
     {
       "name": "CacheTest.NewId",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:197",
       "stage": "C2"
     },
     {
       "name": "CacheTest.Prune",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:203",
       "stage": "C2"
     },
     {
       "name": "CacheTest.ZeroSizeCache",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:216",
       "stage": "C2"
     },
     {
       "name": "CacheTest.SetCapacity",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/cache_test.cc:224",
       "stage": "C2"
     },
     {
       "name": "Coding.Fixed32",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:13",
       "stage": "C2"
     },
     {
       "name": "Coding.Fixed64",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:27",
       "stage": "C2"
     },
     {
       "name": "Coding.EncodingOutput",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:55",
       "stage": "C2"
     },
     {
       "name": "Coding.Varint32",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:77",
       "stage": "C2"
     },
     {
       "name": "Coding.Varint64",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:98",
       "stage": "C2"
     },
     {
       "name": "Coding.Varint32Overflow",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:133",
       "stage": "C2"
     },
     {
       "name": "Coding.Varint32Truncation",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:140",
       "stage": "C2"
     },
     {
       "name": "Coding.Varint64Overflow",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:153",
       "stage": "C2"
     },
     {
       "name": "Coding.Varint64Truncation",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:160",
       "stage": "C2"
     },
     {
       "name": "Coding.Strings",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/coding_test.cc:173",
       "stage": "C2"
     },
     {
       "name": "CRC.StandardResults",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/crc32c_test.cc:12",
       "stage": "C2"
     },
     {
       "name": "CRC.Values",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/crc32c_test.cc:41",
       "stage": "C2"
     },
     {
       "name": "CRC.Extend",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/crc32c_test.cc:43",
       "stage": "C2",
       "entry": [
@@ -3420,42 +3959,42 @@
     {
       "name": "CRC.Mask",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/crc32c_test.cc:47",
       "stage": "C2"
     },
     {
       "name": "EnvPosixTest.TestOpenOnRead",
       "target": "env_posix_test",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/env_posix_test.cc:184",
       "stage": "C2"
     },
     {
       "name": "EnvPosixTest.TestCloseOnExecSequentialFile",
       "target": "env_posix_test",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/env_posix_test.cc:217",
       "stage": "C2"
     },
     {
       "name": "EnvPosixTest.TestCloseOnExecRandomAccessFile",
       "target": "env_posix_test",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/env_posix_test.cc:234",
       "stage": "C2"
     },
     {
       "name": "EnvPosixTest.TestCloseOnExecWritableFile",
       "target": "env_posix_test",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/env_posix_test.cc:262",
       "stage": "C2"
     },
     {
       "name": "EnvPosixTest.TestCloseOnExecAppendableFile",
       "target": "env_posix_test",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/env_posix_test.cc:279",
       "stage": "C2",
       "entry": [
@@ -3472,6 +4011,8 @@
         "leveldb::PosixEnv::GetTestDirectory(std::string *) @util/env_posix.cc",
         "leveldb::PosixEnv::NewAppendableFile(const std::string &, WritableFile **) @util/env_posix.cc",
         "leveldb::PosixEnv::RemoveFile(const std::string &) @util/env_posix.cc",
+        "leveldb::Slice::Slice(const char *)",
+        "leveldb::Slice::Slice(const std::string &)",
         "leveldb::Status::IOError(const Slice &, const Slice &)",
         "leveldb::WriteStringToFile(Env *, const Slice &, const std::string &)"
       ],
@@ -3480,84 +4021,84 @@
     {
       "name": "EnvPosixTest.TestCloseOnExecLockFile",
       "target": "env_posix_test",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/env_posix_test.cc:296",
       "stage": "C2"
     },
     {
       "name": "EnvPosixTest.TestCloseOnExecLogger",
       "target": "env_posix_test",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/env_posix_test.cc:313",
       "stage": "C2"
     },
     {
       "name": "HASH.SignedUnsignedIssue",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/hash_test.cc:11",
       "stage": "C2"
     },
     {
       "name": "Logging.NumberToString",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/logging_test.cc:15",
       "stage": "C2"
     },
     {
       "name": "Logging.ConsumeDecimalNumberRoundtrip",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/logging_test.cc:53",
       "stage": "C2"
     },
     {
       "name": "Logging.ConsumeDecimalNumberRoundtripWithPadding",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/logging_test.cc:75",
       "stage": "C2"
     },
     {
       "name": "Logging.ConsumeDecimalNumberOverflow",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/logging_test.cc:100",
       "stage": "C2"
     },
     {
       "name": "Logging.ConsumeDecimalNumberNoDigits",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/logging_test.cc:129",
       "stage": "C2"
     },
     {
       "name": "NoDestructorTest.StackInstance",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/no_destructor_test.cc:32",
       "stage": "C2"
     },
     {
       "name": "NoDestructorTest.StaticInstance",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/no_destructor_test.cc:38",
       "stage": "C2"
     },
     {
       "name": "Status.MoveConstructor",
       "target": "leveldb_tests",
-      "kind": "gtest",
+      "framework": "gtest",
       "at": "util/status_test.cc:14",
       "stage": "C2"
     },
     {
       "name": "c_test",
       "target": "c_test",
-      "kind": "ctest",
+      "framework": "ctest",
       "at": "CMakeLists.txt:391",
       "entry": [
         "leveldb_approximate_sizes(leveldb_t *, int, const char *const *, const size_t *, const char *const *, const size_t *, uint64_t *)",
@@ -3635,7 +4176,7 @@
   ],
   "testSample": {
     "seed": 20261111,
-    "rule": "TEST, TEST_F, TEST_P 쓰인 곳 218개를 (file, line) 순으로 놓고 mulberry32로 섞어(Fisher-Yates) 앞의 5개. entry는 본문(TEST_F는 고정 장치의 생성자, 소멸자, SetUp, TearDown도)에서 시험 전용 코드(*_test.cc, util/testutil.cc, util/testutil.h)를 거쳐 처음 닿는 라이브러리 함수. 가상 호출은 C1-2 표본처럼 정의가 있는 override 전부. 생성자와 소멸자, = default, 매크로 본문 안의 호출(C3)은 뺌",
+    "rule": "TEST, TEST_F, TEST_P 쓰인 곳 218개를 (file, line) 순으로 놓고 mulberry32로 섞어(Fisher-Yates) 앞의 5개. entry는 본문(TEST_F는 고정 장치의 생성자, 소멸자, SetUp, TearDown도)에서 시험 전용 코드(*_test.cc, util/testutil.cc, util/testutil.h)를 거쳐 처음 닿는 라이브러리 함수. 가상 호출은 C1-2 표본처럼 정의가 있는 override 전부. 생성자 호출은 C1처럼 넣음(암묵 변환 Slice(const std::string &) 포함). 소멸자(암묵 호출), = default, 매크로 본문 안의 호출(C3)은 뺌",
     "tests": [
       "SkipTest.Concurrent4",
       "WriteBatchTest.Corruption",
@@ -4193,17 +4734,778 @@
       "label": "leveldb_minor_version",
       "reg": "include/leveldb/c.h:264",
       "stage": "C2"
+    },
+    {
+      "key": "leveldb::DB::Put(const WriteOptions &, const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::DB::Put",
+      "reg": "include/leveldb/db.h:66",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::DB::Delete(const WriteOptions &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::DB::Delete",
+      "reg": "include/leveldb/db.h:73",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::DB::Open(const Options &, const std::string &, DB **)",
+      "verb": "C++",
+      "label": "leveldb::DB::Open",
+      "reg": "include/leveldb/db.h:53",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::WriteBatch::WriteBatch()",
+      "verb": "C++",
+      "label": "leveldb::WriteBatch::WriteBatch",
+      "reg": "include/leveldb/write_batch.h:42",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::WriteBatch::Clear()",
+      "verb": "C++",
+      "label": "leveldb::WriteBatch::Clear",
+      "reg": "include/leveldb/write_batch.h:57",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::WriteBatch::ApproximateSize() const",
+      "verb": "C++",
+      "label": "leveldb::WriteBatch::ApproximateSize",
+      "reg": "include/leveldb/write_batch.h:63",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::WriteBatch::Iterate(Handler *) const",
+      "verb": "C++",
+      "label": "leveldb::WriteBatch::Iterate",
+      "reg": "include/leveldb/write_batch.h:73",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::WriteBatch::Put(const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::WriteBatch::Put",
+      "reg": "include/leveldb/write_batch.h:51",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::WriteBatch::Delete(const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::WriteBatch::Delete",
+      "reg": "include/leveldb/write_batch.h:54",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::WriteBatch::Append(const WriteBatch &)",
+      "verb": "C++",
+      "label": "leveldb::WriteBatch::Append",
+      "reg": "include/leveldb/write_batch.h:70",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Cache::Prune()",
+      "verb": "C++",
+      "label": "leveldb::Cache::Prune",
+      "reg": "include/leveldb/cache.h:94",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Cache::SetCapacity(size_t)",
+      "verb": "C++",
+      "label": "leveldb::Cache::SetCapacity",
+      "reg": "include/leveldb/cache.h:102",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Range::Range(const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::Range::Range",
+      "reg": "include/leveldb/db.h:37",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::EnvWrapper(Env *)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::EnvWrapper",
+      "reg": "include/leveldb/env.h:338",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::target() const",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::target",
+      "reg": "include/leveldb/env.h:342",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewSequentialFile(const std::string &, SequentialFile **)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::NewSequentialFile",
+      "reg": "include/leveldb/env.h:345",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::NewRandomAccessFile",
+      "reg": "include/leveldb/env.h:348",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::NewWritableFile",
+      "reg": "include/leveldb/env.h:352",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::NewAppendableFile",
+      "reg": "include/leveldb/env.h:355",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::FileExists(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::FileExists",
+      "reg": "include/leveldb/env.h:358",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::GetChildren(const std::string &, std::vector<std::string> *)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::GetChildren",
+      "reg": "include/leveldb/env.h:361",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::RemoveFile(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::RemoveFile",
+      "reg": "include/leveldb/env.h:365",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::CreateDir(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::CreateDir",
+      "reg": "include/leveldb/env.h:368",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::RemoveDir(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::RemoveDir",
+      "reg": "include/leveldb/env.h:371",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::GetFileSize(const std::string &, uint64_t *)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::GetFileSize",
+      "reg": "include/leveldb/env.h:374",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::RenameFile(const std::string &, const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::RenameFile",
+      "reg": "include/leveldb/env.h:377",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::LockFile(const std::string &, FileLock **)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::LockFile",
+      "reg": "include/leveldb/env.h:380",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::UnlockFile(FileLock *)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::UnlockFile",
+      "reg": "include/leveldb/env.h:383",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::Schedule(void (*)(void *), void *)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::Schedule",
+      "reg": "include/leveldb/env.h:384",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::StartThread(void (*)(void *), void *)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::StartThread",
+      "reg": "include/leveldb/env.h:387",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::GetTestDirectory",
+      "reg": "include/leveldb/env.h:390",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::NewLogger(const std::string &, Logger **)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::NewLogger",
+      "reg": "include/leveldb/env.h:393",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::NowMicros()",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::NowMicros",
+      "reg": "include/leveldb/env.h:396",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::SleepForMicroseconds(int)",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::SleepForMicroseconds",
+      "reg": "include/leveldb/env.h:397",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::Slice()",
+      "verb": "C++",
+      "label": "leveldb::Slice::Slice()",
+      "reg": "include/leveldb/slice.h:30",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::Slice(const char *, size_t)",
+      "verb": "C++",
+      "label": "leveldb::Slice::Slice(const char *, size_t)",
+      "reg": "include/leveldb/slice.h:33",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::Slice(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::Slice::Slice(const std::string &)",
+      "reg": "include/leveldb/slice.h:36",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::Slice(const char *)",
+      "verb": "C++",
+      "label": "leveldb::Slice::Slice(const char *)",
+      "reg": "include/leveldb/slice.h:39",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::data() const",
+      "verb": "C++",
+      "label": "leveldb::Slice::data",
+      "reg": "include/leveldb/slice.h:46",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::size() const",
+      "verb": "C++",
+      "label": "leveldb::Slice::size",
+      "reg": "include/leveldb/slice.h:49",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::empty() const",
+      "verb": "C++",
+      "label": "leveldb::Slice::empty",
+      "reg": "include/leveldb/slice.h:52",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::begin() const",
+      "verb": "C++",
+      "label": "leveldb::Slice::begin",
+      "reg": "include/leveldb/slice.h:54",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::end() const",
+      "verb": "C++",
+      "label": "leveldb::Slice::end",
+      "reg": "include/leveldb/slice.h:55",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::operator[](size_t) const",
+      "verb": "C++",
+      "label": "leveldb::Slice::operator[]",
+      "reg": "include/leveldb/slice.h:59",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::clear()",
+      "verb": "C++",
+      "label": "leveldb::Slice::clear",
+      "reg": "include/leveldb/slice.h:65",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::remove_prefix(size_t)",
+      "verb": "C++",
+      "label": "leveldb::Slice::remove_prefix",
+      "reg": "include/leveldb/slice.h:71",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::ToString() const",
+      "verb": "C++",
+      "label": "leveldb::Slice::ToString",
+      "reg": "include/leveldb/slice.h:78",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::starts_with(const Slice &) const",
+      "verb": "C++",
+      "label": "leveldb::Slice::starts_with",
+      "reg": "include/leveldb/slice.h:87",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Slice::compare(const Slice &) const",
+      "verb": "C++",
+      "label": "leveldb::Slice::compare",
+      "reg": "include/leveldb/slice.h:84",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::Status()",
+      "verb": "C++",
+      "label": "leveldb::Status::Status()",
+      "reg": "include/leveldb/status.h:27",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::~Status()",
+      "verb": "C++",
+      "label": "leveldb::Status::~Status",
+      "reg": "include/leveldb/status.h:28",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::Status(Status &&)",
+      "verb": "C++",
+      "label": "leveldb::Status::Status(Status &&)",
+      "reg": "include/leveldb/status.h:33",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::OK()",
+      "verb": "C++",
+      "label": "leveldb::Status::OK",
+      "reg": "include/leveldb/status.h:37",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::NotFound(const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::Status::NotFound",
+      "reg": "include/leveldb/status.h:40",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::Corruption(const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::Status::Corruption",
+      "reg": "include/leveldb/status.h:43",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::NotSupported(const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::Status::NotSupported",
+      "reg": "include/leveldb/status.h:46",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::InvalidArgument(const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::Status::InvalidArgument",
+      "reg": "include/leveldb/status.h:49",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::IOError(const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::Status::IOError",
+      "reg": "include/leveldb/status.h:52",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::ok() const",
+      "verb": "C++",
+      "label": "leveldb::Status::ok",
+      "reg": "include/leveldb/status.h:57",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::IsNotFound() const",
+      "verb": "C++",
+      "label": "leveldb::Status::IsNotFound",
+      "reg": "include/leveldb/status.h:60",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::IsCorruption() const",
+      "verb": "C++",
+      "label": "leveldb::Status::IsCorruption",
+      "reg": "include/leveldb/status.h:63",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::IsIOError() const",
+      "verb": "C++",
+      "label": "leveldb::Status::IsIOError",
+      "reg": "include/leveldb/status.h:66",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::IsNotSupportedError() const",
+      "verb": "C++",
+      "label": "leveldb::Status::IsNotSupportedError",
+      "reg": "include/leveldb/status.h:69",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::IsInvalidArgument() const",
+      "verb": "C++",
+      "label": "leveldb::Status::IsInvalidArgument",
+      "reg": "include/leveldb/status.h:72",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::Status(const Status &)",
+      "verb": "C++",
+      "label": "leveldb::Status::Status(const Status &)",
+      "reg": "include/leveldb/status.h:30",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::operator=(const Status &)",
+      "verb": "C++",
+      "label": "leveldb::Status::operator=(const Status &)",
+      "reg": "include/leveldb/status.h:31",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::operator=(Status &&)",
+      "verb": "C++",
+      "label": "leveldb::Status::operator=(Status &&)",
+      "reg": "include/leveldb/status.h:34",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Iterator::Iterator()",
+      "verb": "C++",
+      "label": "leveldb::Iterator::Iterator",
+      "reg": "include/leveldb/iterator.h:26",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Iterator::~Iterator()",
+      "verb": "C++",
+      "label": "leveldb::Iterator::~Iterator",
+      "reg": "include/leveldb/iterator.h:31",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Iterator::RegisterCleanup(CleanupFunction, void *, void *)",
+      "verb": "C++",
+      "label": "leveldb::Iterator::RegisterCleanup",
+      "reg": "include/leveldb/iterator.h:81",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Table::Open(const Options &, RandomAccessFile *, uint64_t, Table **)",
+      "verb": "C++",
+      "label": "leveldb::Table::Open",
+      "reg": "include/leveldb/table.h:40",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Table::~Table()",
+      "verb": "C++",
+      "label": "leveldb::Table::~Table",
+      "reg": "include/leveldb/table.h:46",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Table::NewIterator(const ReadOptions &) const",
+      "verb": "C++",
+      "label": "leveldb::Table::NewIterator",
+      "reg": "include/leveldb/table.h:51",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Table::ApproximateOffsetOf(const Slice &) const",
+      "verb": "C++",
+      "label": "leveldb::Table::ApproximateOffsetOf",
+      "reg": "include/leveldb/table.h:59",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::TableBuilder(const Options &, WritableFile *)",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::TableBuilder",
+      "reg": "include/leveldb/table_builder.h:33",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::~TableBuilder()",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::~TableBuilder",
+      "reg": "include/leveldb/table_builder.h:39",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::ChangeOptions(const Options &)",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::ChangeOptions",
+      "reg": "include/leveldb/table_builder.h:47",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::Add(const Slice &, const Slice &)",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::Add",
+      "reg": "include/leveldb/table_builder.h:52",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::Flush()",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::Flush",
+      "reg": "include/leveldb/table_builder.h:58",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::status() const",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::status",
+      "reg": "include/leveldb/table_builder.h:61",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::Finish()",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::Finish",
+      "reg": "include/leveldb/table_builder.h:66",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::Abandon()",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::Abandon",
+      "reg": "include/leveldb/table_builder.h:73",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::NumEntries() const",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::NumEntries",
+      "reg": "include/leveldb/table_builder.h:76",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::TableBuilder::FileSize() const",
+      "verb": "C++",
+      "label": "leveldb::TableBuilder::FileSize",
+      "reg": "include/leveldb/table_builder.h:80",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Cache::~Cache()",
+      "verb": "C++",
+      "label": "leveldb::Cache::~Cache",
+      "reg": "include/leveldb/cache.h:43",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Env::NewAppendableFile(const std::string &, WritableFile **)",
+      "verb": "C++",
+      "label": "leveldb::Env::NewAppendableFile",
+      "reg": "include/leveldb/env.h:110",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Env::RemoveDir(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::Env::RemoveDir",
+      "reg": "include/leveldb/env.h:153",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Env::DeleteDir(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::Env::DeleteDir",
+      "reg": "include/leveldb/env.h:162",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Env::RemoveFile(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::Env::RemoveFile",
+      "reg": "include/leveldb/env.h:130",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Env::DeleteFile(const std::string &)",
+      "verb": "C++",
+      "label": "leveldb::Env::DeleteFile",
+      "reg": "include/leveldb/env.h:139",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::EnvWrapper::~EnvWrapper()",
+      "verb": "C++",
+      "label": "leveldb::EnvWrapper::~EnvWrapper",
+      "reg": "include/leveldb/env.h:339",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Env::Default()",
+      "verb": "C++",
+      "label": "leveldb::Env::Default",
+      "reg": "include/leveldb/env.h:65",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::FilterPolicy::~FilterPolicy()",
+      "verb": "C++",
+      "label": "leveldb::FilterPolicy::~FilterPolicy",
+      "reg": "include/leveldb/filter_policy.h:29",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Options::Options()",
+      "verb": "C++",
+      "label": "leveldb::Options::Options",
+      "reg": "include/leveldb/options.h:36",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
+    },
+    {
+      "key": "leveldb::Status::ToString() const",
+      "verb": "C++",
+      "label": "leveldb::Status::ToString",
+      "reg": "include/leveldb/status.h:76",
+      "stage": "C2",
+      "rule": "LEVELDB_EXPORT 클래스의 public 멤버"
     }
   ],
   "apiFound": {
     "how": "c22scan으로 include/leveldb/c.h의 함수 선언(extern \"C\" 블록 안, 68개)과 db/c.cc의 정의를 USR로 이음. 손으로: c.h에서 LEVELDB_EXPORT로 시작하는 선언 줄이 68개(한 줄에 하나), 정의가 모두 db/c.cc에 있음",
     "public": "c.h는 install(FILES ...)(CMakeLists.txt:478, LEVELDB_INSTALL 기본 ON)로 설치되는 헤더. target_sources의 PUBLIC 소스(196줄)이기도 함. 정적 빌드에서 LEVELDB_EXPORT는 빈 매크로라 visibility 속성은 없음",
-    "note": "C1-2의 outOfScope는 77개로 적었지만 실제 C API는 68개. db/c.cc의 나머지는 C API 구조체(leveldb_comparator_t 등)의 메서드와 static 도우미"
+    "note": "C1-2의 outOfScope는 77개로 적었지만 실제 C API는 68개. db/c.cc의 나머지는 C API 구조체(leveldb_comparator_t 등)의 메서드와 static 도우미",
+    "classes": "이끔이 답 3: 공개 헤더에서 기본 visibility나 내보내기 매크로가 붙은 클래스의 public 멤버 함수는 API. c22scan으로 include/leveldb/의 설치 헤더에서 class 다음에 LEVELDB_EXPORT가 오는 클래스를 모으고, access가 Public인 선언 중 정의가 저장소 안에 있는 함수(= default, = delete 뺌)를 고름: 95개. reg는 클래스 안 선언 줄. 정적 빌드라 LEVELDB_EXPORT는 빈 매크로지만 소스의 표시로 봄"
   },
   "notApi": [
     {
-      "what": "include/leveldb/*.h의 C++ 클래스와 함수(DB::Open, Env 등)",
-      "why": "C 연결이 아님. LEVELDB_EXPORT는 공유 라이브러리 빌드에서만 클래스에 visibility를 붙임(이 빌드는 정적)"
+      "what": "include/leveldb/*.h의 LEVELDB_EXPORT가 없는 클래스와 private, protected 멤버, 설치하지 않는 헤더(db/, util/ 등)의 클래스",
+      "why": "클래스 규칙(이끔이 답 3)은 공개 헤더에서 내보내기 표시가 있는 클래스의 public 멤버만 API로 봄"
     },
     {
       "what": "db/c.cc의 leveldb_comparator_t::Compare 등 메서드, SaveError, CopyString",

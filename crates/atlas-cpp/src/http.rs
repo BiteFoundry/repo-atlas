@@ -1172,8 +1172,8 @@ pub struct Context<'a> {
     pub functions: &'a [Function],
     /// each unit's target name, in the units' order
     pub unit_targets: &'a [Option<String>],
-    /// targets that are test programs (CMake `add_test`): their routes are not entry points.
-    /// C2-2 (tests) may replace how this is found; [`ctest_targets`] reads it now
+    /// targets that are test programs: their routes are not entry points. C2-2 decides them
+    /// (`tests_api`: a test framework's cases or CTest's `add_test`, and not installed)
     pub test_targets: &'a HashSet<String>,
 }
 
@@ -1181,52 +1181,6 @@ pub struct Found {
     pub commands: Vec<Command>,
     pub edges: Vec<Edge>,
     pub report: AdapterReport,
-}
-
-/// The executables CTest runs (`add_test`), by target name, from `CTestTestfile.cmake` files
-/// under a CMake build folder.
-pub fn ctest_targets(build: Option<&Path>) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let Some(build) = build else { return out };
-    let mut stack = vec![build.to_path_buf()];
-    let mut seen = 0;
-    while let Some(d) = stack.pop() {
-        seen += 1;
-        if seen > 2000 {
-            break;
-        }
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                let name = e.file_name();
-                if !name.to_string_lossy().starts_with('.')
-                    && !name.to_string_lossy().ends_with(".dir")
-                {
-                    stack.push(p);
-                }
-                continue;
-            }
-            if e.file_name() != "CTestTestfile.cmake" {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            for line in text.lines().filter(|l| l.starts_with("add_test(")) {
-                // add_test([=[name]=] "/build/shop_route_test" …)
-                if let Some(q) = line.split('"').nth(1) {
-                    let exe = Path::new(q)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned());
-                    out.extend(exe);
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Commands, edges and the report from every unit's findings, in unit order (deterministic).
@@ -1238,18 +1192,16 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
             by_usr.entry(s.as_str()).or_default().push(i);
         }
     }
-    // the function a reference means: by USR and definition file, then the unit's target
+    // the function a reference means: by USR and definition file, then the unit's target. A
+    // definition file with no graph function of that USR is code left out of the graph (test
+    // code, C2-2), not another program's function of the same USR (`main`)
     let lookup = |r: &FnRef, unit: usize| -> Option<usize> {
         let list = by_usr.get(r.usr.as_str())?;
         let mut c: Vec<usize> = list.clone();
         if let Some(file) = &r.file {
-            let same: Vec<usize> = c
-                .iter()
-                .copied()
-                .filter(|&i| &ctx.functions[i].file == file)
-                .collect();
-            if !same.is_empty() {
-                c = same;
+            c.retain(|&i| &ctx.functions[i].file == file);
+            if c.is_empty() {
+                return None;
             }
         }
         if c.len() > 1

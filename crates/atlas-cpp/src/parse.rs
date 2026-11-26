@@ -154,6 +154,9 @@ pub struct Tu {
     /// what the CLI commands are made from (C2-3)
     #[serde(default, skip_serializing_if = "crate::cli::Facts::is_empty")]
     pub cli: crate::cli::Facts,
+    /// tests, API and signal handlers (C2-2)
+    #[serde(default)]
+    pub tests_api: crate::tests_api::Facts,
 }
 
 const ERRORS_KEPT: usize = 5;
@@ -248,6 +251,7 @@ impl Parser {
             c: false,
             http: Default::default(),
             cli: crate::cli::Facts::default(),
+            tests_api: Default::default(),
         };
         let args = clang_args(unit);
         // relative paths in the arguments and #include are relative to the command's folder;
@@ -302,6 +306,7 @@ impl Parser {
                 .file
                 .extension()
                 .is_some_and(|e| e == "c" && !args.iter().any(|a| a == "c++" || a == "-xc++"));
+        tu.tests_api = crate::tests_api::scan(root, scope, tu.c);
         tu
     }
 }
@@ -362,12 +367,11 @@ fn origin<'tu>(mut e: Entity<'tu>) -> Entity<'tu> {
 }
 
 impl Walker<'_> {
-    /// The file an entity is written in (its expansion location), relative to the root.
+    /// The file an entity is written in (its expansion location), relative to the root. A
+    /// repository file counts even when an `-isystem` path reaches it (CMake gives test targets
+    /// the repository root that way).
     fn file_of(&mut self, e: &Entity) -> Option<String> {
         let loc = e.get_location()?;
-        if loc.is_in_system_header() {
-            return None;
-        }
         let file = loc.get_expansion_location().file?;
         let path = file.get_path();
         if let Some(r) = self.files.get(&path) {
@@ -390,7 +394,7 @@ impl Walker<'_> {
             }
             // whole namespaces of system headers are skipped at once
             match e.get_location() {
-                Some(l) if l.is_in_system_header() => continue,
+                Some(l) if l.is_in_system_header() && !self.in_repo(&e) => continue,
                 None => continue,
                 _ => {}
             }

@@ -187,8 +187,9 @@ fn cli_commands_match_the_answer() {
     let inline_got: BTreeSet<String> = b.report.adapters.inline_handlers.iter().cloned().collect();
     assert_eq!(inline_got, inline_want);
     assert!(b.report.adapters.command_collisions.is_empty());
+    // FFI commands (C2-2) say a function is a public API, not that a branch is a command
     for n in exp["notCommands"].as_array().expect("notCommands") {
-        for c in cmds {
+        for c in cmds.iter().filter(|c| c.group != "FFI") {
             let by_root = s(n, "root").is_some_and(|r| key_of(&c.root) == r);
             let by_path = s(n, "path").is_some_and(|p| c.label == p);
             assert!(!by_root && !by_path, "{} matches {n}", c.label);

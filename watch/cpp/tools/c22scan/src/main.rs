@@ -156,6 +156,7 @@ fn walk(o: &mut Out, e: Entity, func: Option<String>) {
                         "file": rf, "line": line, "def": c.is_definition(), "defaulted": c.is_defaulted(),
                         "linkage": format!("{:?}", c.get_linkage()), "cLinkage": cl,
                         "visAttr": vis_attr, "vis": format!("{:?}", c.get_visibility()),
+                        "access": c.get_accessibility().map(|a| format!("{a:?}")),
                         "macro": mac, "bases": bases, "tu": tu})
                 });
             }

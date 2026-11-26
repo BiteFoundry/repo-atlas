@@ -455,7 +455,6 @@
       "key": "SubprocessSet::SetInterruptedFlag(int)",
       "file": "src/subprocess-posix.cc",
       "line": 229,
-      "target": "ninja",
       "stage": "C2",
       "note": "C2-2 신호 처리기(static 멤버 함수)"
     },
@@ -463,7 +462,6 @@
       "key": "SubprocessSet::SigChldHandler(int, siginfo_t *, void *)",
       "file": "src/subprocess-posix.cc",
       "line": 233,
-      "target": "ninja",
       "stage": "C2",
       "note": "C2-2 신호 처리기"
     }

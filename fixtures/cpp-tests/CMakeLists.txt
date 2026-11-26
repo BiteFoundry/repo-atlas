@@ -27,7 +27,7 @@ set_target_properties(tkcore PROPERTIES POSITION_INDEPENDENT_CODE ON
                                         CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 
 # The C API (include/tk/tk.h) as a shared library: only what is marked TK_API is exported
-add_library(tkapi SHARED src/api/tk_api.cpp)
+add_library(tkapi SHARED src/api/tk_api.cpp src/api/counter.cpp)
 target_include_directories(tkapi PUBLIC include)
 target_link_libraries(tkapi PRIVATE tkcore)
 set_target_properties(tkapi PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
@@ -52,7 +52,8 @@ add_executable(tests_doctest tests/doctest/main.cpp tests/doctest/api_test.cpp)
 target_link_libraries(tests_doctest PRIVATE tkcore tkapi doctest_shim)
 
 install(TARGETS tkapi tkc tkcli)
-install(FILES include/tk/tk.h include/tk/ring.hpp include/tk/signals.hpp DESTINATION include/tk)
+install(FILES include/tk/tk.h include/tk/ring.hpp include/tk/signals.hpp include/tk/counter.hpp
+        DESTINATION include/tk)
 install(DIRECTORY include/tkc DESTINATION include)
 
 enable_testing()

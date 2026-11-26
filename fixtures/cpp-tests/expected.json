@@ -4,7 +4,7 @@
   "target": "cpp-tests",
   "complete": true,
   "stages": {
-    "C1": "함수, 직접 호출, main마다 실행 파일 커맨드. 시험 타깃의 함수도 C1에서는 함수로 나옴(testCode)",
+    "C1": "함수, 직접 호출, main마다 실행 파일 커맨드. 시험 코드(testCode)는 어느 단계에서도 그래프에 없음",
     "C2": "시험(gtest, Catch2, doctest, ctest), 시험 전용 코드를 그래프에서 뺌, extern \"C\"와 공개 헤더와 visibility의 FFI 커맨드, 신호 처리기 커맨드"
   },
   "build": {
@@ -32,7 +32,8 @@
       "name": "tkapi",
       "type": "SHARED_LIBRARY",
       "sources": [
-        "src/api/tk_api.cpp"
+        "src/api/tk_api.cpp",
+        "src/api/counter.cpp"
       ],
       "installed": true,
       "note": "CXX_VISIBILITY_PRESET hidden. TK_API를 붙인 것만 내보냄(nm -D로 확인한 것은 결과 문서)"
@@ -213,6 +214,41 @@
       "key": "tk_plugin_entry()",
       "file": "src/api/tk_api.cpp",
       "line": 45,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::Counter::Counter(int)",
+      "file": "src/api/counter.cpp",
+      "line": 7,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::Counter::add(int)",
+      "file": "src/api/counter.cpp",
+      "line": 9,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::Counter::value() const",
+      "file": "src/api/counter.cpp",
+      "line": 11,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::Counter::step() const",
+      "file": "src/api/counter.cpp",
+      "line": 13,
+      "target": "tkapi",
+      "stage": "C1"
+    },
+    {
+      "key": "tk::DebugProbe::peek() const",
+      "file": "src/api/counter.cpp",
+      "line": 15,
       "target": "tkapi",
       "stage": "C1"
     },
@@ -503,6 +539,33 @@
       "stage": "C1"
     },
     {
+      "from": "tk::Counter::add(int)",
+      "to": "tk::Counter::step() const",
+      "kind": "call",
+      "at": [
+        "src/api/counter.cpp:9"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::DebugProbe::peek() const",
+      "to": "tk::Counter::Counter(int)",
+      "kind": "call",
+      "at": [
+        "src/api/counter.cpp:15"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "tk::DebugProbe::peek() const",
+      "to": "tk::Counter::value() const",
+      "kind": "call",
+      "at": [
+        "src/api/counter.cpp:15"
+      ],
+      "stage": "C1"
+    },
+    {
       "from": "tkc_unlisted(int)",
       "to": "clampi(int, int, int) @src/c/tkc.c",
       "kind": "call",
@@ -710,7 +773,7 @@
       "root": "main(int, char **) @src/cli/main.cpp",
       "target": "tkcli",
       "stage": "C1",
-      "note": "실행 파일 tkcli의 main. tk_selfcheck의 main은 C2에서 시험 전용이라 커맨드가 아님(testCode)"
+      "note": "실행 파일 tkcli의 main. tk_selfcheck의 main은 시험 전용이라 커맨드가 아님(testCode)"
     },
     {
       "group": "내부 트리거",
@@ -757,7 +820,7 @@
     {
       "name": "Ring.StartsEmpty",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::size() const"
@@ -769,7 +832,7 @@
     {
       "name": "Ring.SumOfFilled",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::push(int)",
@@ -782,7 +845,7 @@
     {
       "name": "RingFixture.Mean",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::pop()",
@@ -797,7 +860,7 @@
     {
       "name": "RingFixture.PopOrder",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::pop()",
@@ -811,7 +874,7 @@
     {
       "name": "CApi.CountAfterPush",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tk_ring_count(const tk_ring *)",
         "tk_ring_free(tk_ring *)",
@@ -825,7 +888,7 @@
     {
       "name": "Ring.DISABLED_Overflow",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::push(int)"
@@ -837,7 +900,7 @@
     {
       "name": "Small/CapacityTest.FillsToCapacity/*",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::push(int)",
@@ -851,7 +914,7 @@
     {
       "name": "Large/CapacityTest.FillsToCapacity/*",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::push(int)",
@@ -865,7 +928,7 @@
     {
       "name": "SumTest/*.SumsThree",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tkc_sum(const int *, int)"
       ],
@@ -876,7 +939,7 @@
     {
       "name": "Ints/MaxTest/*.PicksLargest",
       "target": "tests_gtest",
-      "kind": "gtest",
+      "framework": "gtest",
       "entry": [
         "tkc_max(const int *, int)"
       ],
@@ -888,7 +951,7 @@
     {
       "name": "ring push and pop",
       "target": "tests_catch",
-      "kind": "Catch2",
+      "framework": "Catch2",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::full() const",
@@ -902,7 +965,7 @@
     {
       "name": "handlers start clear",
       "target": "tests_catch",
-      "kind": "Catch2",
+      "framework": "Catch2",
       "entry": [
         "tk::install_handlers()",
         "tk::reload_count()",
@@ -915,7 +978,7 @@
     {
       "name": "ring wraps around",
       "target": "tkcore",
-      "kind": "doctest",
+      "framework": "doctest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::at(std::size_t) const",
@@ -929,7 +992,7 @@
     {
       "name": "c api round trip",
       "target": "tests_doctest",
-      "kind": "doctest",
+      "framework": "doctest",
       "entry": [
         "tk_ring_count(const tk_ring *)",
         "tk_ring_free(tk_ring *)",
@@ -944,7 +1007,7 @@
     {
       "name": "ring and c api agree",
       "target": "tests_doctest",
-      "kind": "doctest",
+      "framework": "doctest",
       "entry": [
         "tk::Ring::Ring(std::size_t)",
         "tk::Ring::push(int)",
@@ -961,34 +1024,34 @@
     {
       "name": "selfcheck",
       "target": "tk_selfcheck",
-      "kind": "ctest",
+      "framework": "ctest",
       "entry": [
         "tkc_max(const int *, int)",
         "tkc_sum(const int *, int)"
       ],
-      "at": "CMakeLists.txt:62",
+      "at": "CMakeLists.txt:63",
       "stage": "C2",
       "note": "add_test로 등록한 실행 파일, 설치하지 않음. 시험 전용 타깃이라 main과 그 아래 함수(sum_of_three, max_of_two)를 거쳐 닿는 그래프 함수가 entry"
     },
     {
       "name": "cli_sum",
       "target": "tkcli",
-      "kind": "ctest",
+      "framework": "ctest",
       "entry": [
         "main(int, char **) @src/cli/main.cpp"
       ],
-      "at": "CMakeLists.txt:63",
+      "at": "CMakeLists.txt:64",
       "stage": "C2",
       "note": "add_test가 설치되는 프로그램 tkcli를 인자와 함께 돌림. 프로그램은 그래프에 그대로 있고 entry는 그 main"
     },
     {
       "name": "cli_empty",
       "target": "tkcli",
-      "kind": "ctest",
+      "framework": "ctest",
       "entry": [
         "main(int, char **) @src/cli/main.cpp"
       ],
-      "at": "CMakeLists.txt:64",
+      "at": "CMakeLists.txt:65",
       "stage": "C2",
       "note": "COMMAND $<TARGET_FILE:tkcli>. ctest가 경로로 풀어 줌"
     }
@@ -1187,7 +1250,7 @@
       "role": "test",
       "target": "tkcore",
       "stage": "C2",
-      "note": "라이브러리 소스 안의 시험. C1에서는 tkcore의 함수, C2에서는 시험"
+      "note": "라이브러리 소스 안의 시험. 함수가 아니라 시험"
     },
     {
       "key": "DOCTEST_ANON_FUNC_0() @tests/doctest/api_test.cpp",
@@ -1228,7 +1291,7 @@
       "role": "main",
       "target": "tk_selfcheck",
       "stage": "C2",
-      "note": "C1에서는 실행 파일 커맨드의 루트. C2에서는 시험 전용 타깃이라 함수도 커맨드도 아니고 ctest selfcheck의 시작점"
+      "note": "시험 전용 타깃이라 함수도 커맨드도 아니고 ctest selfcheck의 시작점"
     }
   ],
   "api": [
@@ -1309,6 +1372,30 @@
       "verb": "C",
       "label": "tkc_max",
       "reg": "include/tkc/tkc.h:10",
+      "stage": "C2",
+      "why": "같음"
+    },
+    {
+      "key": "tk::Counter::Counter(int)",
+      "verb": "C++",
+      "label": "tk::Counter::Counter",
+      "reg": "include/tk/counter.hpp:11",
+      "stage": "C2",
+      "why": "설치 헤더의 class TK_API Counter(클래스에 visibility default)의 public 멤버 함수"
+    },
+    {
+      "key": "tk::Counter::add(int)",
+      "verb": "C++",
+      "label": "tk::Counter::add",
+      "reg": "include/tk/counter.hpp:12",
+      "stage": "C2",
+      "why": "같음"
+    },
+    {
+      "key": "tk::Counter::value() const",
+      "verb": "C++",
+      "label": "tk::Counter::value",
+      "reg": "include/tk/counter.hpp:13",
       "stage": "C2",
       "why": "같음"
     }
@@ -1404,31 +1491,43 @@
     },
     {
       "name": "gtest_all",
-      "at": "CMakeLists.txt:59",
+      "at": "CMakeLists.txt:60",
       "why": "시험 틀 타깃 tests_gtest를 돌리는 ctest. 시험은 그 안의 사례들이라 따로 만들지 않음"
     },
     {
       "name": "catch_all",
-      "at": "CMakeLists.txt:60",
+      "at": "CMakeLists.txt:61",
       "why": "같음(tests_catch)"
     },
     {
       "name": "doctest_all",
-      "at": "CMakeLists.txt:61",
+      "at": "CMakeLists.txt:62",
       "why": "같음(tests_doctest)"
     },
     {
       "name": "cmake_echo",
-      "at": "CMakeLists.txt:65",
+      "at": "CMakeLists.txt:66",
       "why": "COMMAND가 저장소의 타깃이 아님(cmake -E echo)"
     },
     {
       "name": "selfcheck_slow",
-      "at": "CMakeLists.txt:67",
+      "at": "CMakeLists.txt:68",
       "why": "if(TK_EXTRA_TESTS) 안. 옵션이 꺼져 있어 ctest에 없음"
     }
   ],
   "notApi": [
+    {
+      "what": "tk::Counter::step() const",
+      "key": "tk::Counter::step() const",
+      "at": "include/tk/counter.hpp:16",
+      "why": "내보내는 클래스의 private 멤버 함수"
+    },
+    {
+      "what": "tk::DebugProbe::peek() const",
+      "key": "tk::DebugProbe::peek() const",
+      "at": "include/tk/detail.h:23",
+      "why": "class TK_API DebugProbe의 public 멤버지만 설치하지 않는 헤더(detail.h)의 클래스"
+    },
     {
       "what": "tk_reserved(int)",
       "at": "include/tk/tk.h:24",

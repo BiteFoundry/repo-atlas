@@ -14,4 +14,16 @@ int tk_debug_dump(const tk_ring *r);
 }
 #endif
 
+#ifdef __cplusplus
+namespace tk {
+
+// Exported like tk::Counter, but this header is not installed.
+class TK_API DebugProbe {
+ public:
+  int peek() const;
+};
+
+}  // namespace tk
+#endif
+
 #endif

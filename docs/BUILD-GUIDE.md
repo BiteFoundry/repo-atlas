@@ -190,6 +190,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 여러 번역 단위(헤더)에서 보이는 함수는 USR로 하나. USR이 같아도 파일이나 줄이 다르면(프로그램마다 있는 `main`) 따로
   - 템플릿: 정의 하나가 함수 하나. 인스턴스(`Box<int>::get`)를 부르면 템플릿의 정의(`Box::get`)로 감. 명시적 특수화는 다른 정의라 다른 함수
   - 람다와 함수 안의 지역 클래스는 따로 함수가 아니고, 그 안의 호출은 감싼 함수의 것(Rust 클로저와 같음)
+  - 빌드가 저장소 폴더를 `-isystem`으로 주어(CMake가 시험 타깃에 하는 것) 저장소 헤더가 시스템 헤더로 읽혀도 저장소 안 파일이면 그 함수와 호출을 넣음
 - id: `타깃::이름공간::클래스::이름`(`shapes::geo::Shape::describe`). 같은 id가 둘 이상이고 매개변수 타입이 다르면 매개변수를 붙임(`shapes::geo::scale(double, int)`, const 메서드는 ` const`까지). 그래도 겹치면(한 타깃의 `static` 함수 둘, 한 타깃의 `main` 둘) `@파일`, 그다음 `#2`. 익명 이름공간은 경로에서 빠지고 내부 연결로 봄. `symbol`은 USR
 - `name`: `클래스::이름`이나 `이름`. 같은 이름이 여럿이면 차례로 이름공간, 매개변수를 붙이고, 그래도 같으면 뒤에 `(타깃)`(모두 다른 타깃일 때)이나 `(파일)`
 - 엣지
@@ -208,14 +209,27 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 핸들러: 넘긴 함수, 멤버 함수 포인터(`&C::m`, `std::bind`), 저장소 함수 하나만 부르는 람다(그 함수), 그런 람다를 담은 지역 변수. 저장소 함수를 하나도 안 부르거나 둘 이상 부르는 람다는 커맨드가 아니라 보고서의 `adapters.inlineHandlers`(`동사 경로 파일:줄`). 대체 응답(`set_error_handler`, `CROW_CATCHALL_ROUTE`)은 `FALLBACK 파일:줄`, 정적 파일(`set_mount_point`)은 `SERVICE 경로 파일:줄`로 보고만 함
   - 람다 안의 호출은 그대로 감싼 함수의 `call` 엣지. 등록 자체(`svr.Get("/x", f)`의 `f`)는 호출이 아니라 엣지가 없음. Rust는 라우트에 넘긴 클로저 안의 참조를 엣지로 두지 않는 점이 다름
   - gRPC: 생성된 서비스 클래스(정적 `service_full_name()`이 있는 클래스 안의 `Service`, `WithCallbackMethod_X` 등)의 메서드를 저장소 클래스가 override하면 `gRPC` 그룹 커맨드. id는 `gRPC 서비스.메서드`, `reg`는 그 정의. 클라이언트 쪽 `StubInterface`를 override한 것(시험용 가짜)은 커맨드가 아님
-  - 시험 프로그램의 라우트는 커맨드가 아님. 지금은 CMake 빌드 폴더의 `CTestTestfile.cmake`에서 `add_test`가 돌리는 실행 파일 타깃을 시험으로 봄(`lib.rs`의 `Targets.tests`, C2-2가 시험 탐지로 바꿀 자리)
+  - 시험 프로그램(C2-2의 시험 타깃)의 라우트는 커맨드가 아님
   - 같은 id가 둘 이상이면 모두 넣고, 타깃이 다르면 뒤에 ` (타깃)`, 같은 타깃 안이면 ` #2`를 붙임. 보고서 `adapters.commandCollisions`에 `id 등록1 등록2 …`. 웹 뷰어(데스크톱 앱도 같음)와 터미널 화면은 C/C++ 데이터에서 동사와 경로가 같은 커맨드가 둘 이상이면 커맨드 목록, 커맨드 머리, 함수 상세의 촌수 목록에서 경로 뒤에 핸들러의 타깃을 붙임(`/orders · shop_crow`)
   - `net` 엣지(`conf: inferred`): `httplib::Client`(`ClientImpl`, `SSLClient`)의 `Get`, `Post` 등에 글자 그대로 준 URL의 경로가 라우트와 맞으면 요청한 함수에서 핸들러로. `via`는 `GET /api/orders ⇢`. 생성된 gRPC 스텁(`Stub`, `StubInterface`)의 메서드 호출(`Async`, `PrepareAsync` 접두사는 뗌)은 같은 이름의 서비스 메서드로, `via`는 `gRPC 서비스.메서드 ⇢`. 맞는 라우트가 없으면 `adapters.unmatchedRequests`
   - 스텁 인터페이스가 생성된 코드나 제외 경로에 있어도 가상 호출이면 저장소 안의 override로 `dyn` 엣지가 감
+- 시험, 공개 API, 신호 처리기(C2-2, `crates/atlas-cpp/src/tests_api.rs`, 설계는 `docs/result-cpp2/C2-2-design.md`)
+  - 시험은 등록하는 식으로 찾음. gtest는 `MakeAndRegisterTestInfo`(`TEST`, `TEST_F`), `AddTestPattern`과 `AddTestSuiteInstantiation`(`TEST_P`, 이름 `접두사/묶음.이름/*`), `TypeParameterizedTest::Register`(`TYPED_TEST`, `TYPED_TEST_P`, 이름 `접두사/묶음/*.이름`). Catch2는 이름공간 범위의 `Catch::AutoReg`, doctest는 `regTest`. 인스턴스가 없는 `TEST_P`와 `TYPED_TEST_P`는 시험이 아님
+  - `[cpp] test_macros = ["MY_TEST"]`: 저장소가 스스로 만든 시험 매크로. 그 매크로가 쓴 이름공간 범위 변수가 저장소 함수를 가리키면 그 함수가 시험 본문이고, 변수 초기값의 첫 문자열이 이름. gtest, Catch2, doctest는 이 설정 없이 찾음
+  - ctest: 빌드 폴더의 `CTestTestfile.cmake`(`subdirs`로 이어진 것까지)의 `add_test`. 시험 틀의 시험이 없는 시험 프로그램이면 그 `main`에서 시작하는 시험 하나, 시험이 아닌 프로그램(같은 실행 파일을 옵션을 주어 돌림)이면 `entry`가 그 `main`. 시험 틀의 시험이 있는 프로그램은 따로 적지 않음
+  - 시험 타깃: File API가 있으면 설치하지 않는 실행 파일 중 시험 틀의 시험이 있거나 ctest가 돌리는 것. 없으면 시험 본문이 있는 번역 단위를 시험 단위로 봄
+  - Rust의 `Role::Test`, `Role::TestOnly`처럼 시험 본문과 시험 단위에서만 보이는 함수는 그래프(함수, 엣지, 커맨드, 허브의 부르는 곳 수)에 넣지 않음. 시험 프로그램의 `main`도 커맨드가 아님. 시험 프로그램의 HTTP 라우트(C2-4)와 시험 코드 안의 CLI 비교(C2-3)도 커맨드가 아님
+  - 데이터의 `tests`: `{name, crate, framework, entry}`. `crate`는 시험 타깃, `entry`는 시험 본문(`TEST_F`는 고정 장치와 그 부모의 생성자, 소멸자, `SetUp`, `TearDown`도)에서 시험 전용 코드를 거쳐 처음 닿는 그래프 함수. `kind`는 쓰지 않음
+  - 공개 API는 `FFI` 그룹 커맨드(Rust의 `extern "C"` 커맨드와 같은 꼴). id는 `동사 label`, 동사는 `C`나 `C++`, `label`은 C 연결이면 링커 이름, 아니면 한정 이름(겹치면 매개변수를 붙임), `reg`는 공개 헤더의 선언(없으면 클래스 안 선언, 그다음 표시가 붙은 선언), `desc`는 요약. 내부 연결이 아니고 `visibility("hidden")`이 아닌 그래프 함수 가운데 다음 하나에 드는 것
+    - 공개 헤더에 C 연결로 선언한, 멤버가 아닌 함수
+    - `visibility("default")`나 `dllexport`가 붙은 선언이 있는 함수
+    - 공개 헤더의 내보내는 클래스(기본 visibility나 `dllexport`가 붙거나, `class`와 이름 사이에 매크로를 쓴 클래스)의 public 멤버 함수
+  - 공개 헤더: 설치 규칙이 있는 CMake 프로젝트는 File API `installers`가 설치하는 파일과 폴더의 헤더. 설치 규칙이 없으면 `include/` 아래 헤더. CMake가 아닌 저장소는 visibility 규칙만 씀
+  - 신호 처리기: 저장소 밖의 `signal`, `bsd_signal`, `sigset`, `sigaction`에 넘긴 저장소 함수. `sigaction`은 같은 함수에서 그 호출 앞의 마지막 `변수.sa_handler`나 `변수.sa_sigaction` 대입으로 처리기를 정함. `내부 트리거` 그룹의 `SIGNAL` 커맨드(Rust의 타이머처럼 저장소 안에 부르는 곳 없이 시작하는 코드), `label`은 `이름 (SIGINT, SIGTERM)`, `reg`는 처음 등록한 곳. 등록은 호출이 아니라 엣지가 없음
 - `policy` 기본: `CMakeLists.txt`, `*.cmake`, `Makefile`, `meson.build`, `configure.ac`, `vcpkg.json`, `conanfile`, `.proto`가 바뀌면 전체 실행
-- 보고서(`--report`): `lang`(`cpp`, 모든 번역 단위가 C면 `c`), `compileCommands`, `cmakeBuildDir`, `targetsFrom`(`cmake`나 `folders`), `targets`, `translationUnits`, `skippedUnits`(저장소 밖이나 제외), `jobs`, `failedUnits`, `unitsWithErrors`, `errors`(처음 20), `files`, `functions`, `templateFunctions`, `edges`, `inferredEdges`, `callSites`(`repo`, `external`, `indirect`는 함수 포인터, 변수, 람다, `dependent`, `unresolved`, `copies`. 헤더의 함수는 그 헤더를 읽은 번역 단위마다 셈), `unresolvedCallSites`(처음 200, `파일:줄 호출`), `summaryMissing`, `hubs`, `unreached`, `adapters`(`routes`, `rpcs`, `subcommands`, `unmatchedRequests`, `inlineHandlers`, `commandCollisions`. 키는 Rust 보고서와 같고, Rust처럼 늘 씀. `commandCollisions`는 없으면 쓰지 않음)
+- 보고서(`--report`): `lang`(`cpp`, 모든 번역 단위가 C면 `c`), `compileCommands`, `cmakeBuildDir`, `targetsFrom`(`cmake`나 `folders`), `targets`, `translationUnits`, `skippedUnits`(저장소 밖이나 제외), `jobs`, `failedUnits`, `unitsWithErrors`, `errors`(처음 20), `files`, `functions`, `templateFunctions`, `edges`, `inferredEdges`, `callSites`(`repo`, `external`, `indirect`는 함수 포인터, 변수, 람다, `dependent`, `unresolved`, `copies`. 헤더의 함수는 그 헤더를 읽은 번역 단위마다 셈), `unresolvedCallSites`(처음 200, `파일:줄 호출`), `summaryMissing`, `hubs`, `unreached`, `adapters`(`routes`, `rpcs`, `subcommands`, `unmatchedRequests`, `inlineHandlers`, `commandCollisions`. 키는 Rust 보고서와 같고, Rust처럼 늘 씀. `commandCollisions`는 없으면 쓰지 않음), `testsApi`(`tests`는 시험 틀마다 시험 수, `testsWithoutEntry`, `testFunctions`, `testOnlyFunctions`, `testTargets`, `api`, `signalHandlers`, `unmatched`는 함수를 찾지 못한 시험 등록)
 - 데이터의 `repo.lang`(C1-3)은 형식에 들어온 뒤 `crates/atlas-cpp/src/lib.rs`의 `repo_record` 한 곳에서 채움
-- 아직 없는 것: 히스토리(`--commits`, `--last`, `--append`. C/C++ build는 이 옵션과 `--scip`, feature 옵션을 받지 않음)와 커밋별 색인(C3), 시험(C2-2), 함수 포인터와 스레드 같은 간접 엣지(C2-1), CLI 진입점(C2-3)
+- 아직 없는 것: 히스토리(`--commits`, `--last`, `--append`. C/C++ build는 이 옵션과 `--scip`, feature 옵션을 받지 않음)와 커밋별 색인(C3), 함수 포인터와 스레드 같은 간접 엣지(C2-1), CLI 진입점(C2-3)
 
 ## 3. 1.2M줄 규모 대응
 

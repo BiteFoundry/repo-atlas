@@ -642,6 +642,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             name: d.sym.crate_path(),
             krate: Some(d.sym.package.clone()),
             kind: Some(if d.integration { "통합" } else { "단위" }.into()),
+            framework: None,
             entry: Some(entry),
             since: None,
         });

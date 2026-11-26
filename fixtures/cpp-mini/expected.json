@@ -1127,27 +1127,110 @@
   "tests": [
     {
       "name": "Shapes.CircleArea",
+      "target": "mini_tests",
+      "framework": "MINI_TEST",
       "entry": [
-        "Shapes_CircleArea() @tests/test_main.cpp"
+        "mini::geo::Circle::Circle(double)",
+        "mini::geo::Circle::area() const"
       ],
       "at": "tests/test_main.cpp:54",
       "stage": "C2",
-      "note": "gtest 흉내 매크로 MINI_TEST(C2-2)"
+      "note": "atlas.toml [cpp] test_macros = [\"MINI_TEST\"](C2-2). entry는 시험 전용 코드(mini_test::near, check)를 거쳐 처음 닿는 그래프 함수. 시험 본문은 함수가 아님(testCode)"
     },
     {
       "name": "Jobs.Sum",
+      "target": "mini_tests",
+      "framework": "MINI_TEST",
       "entry": [
-        "Jobs_Sum() @tests/test_main.cpp"
+        "mini::jobs::compute_sum(int)"
       ],
       "at": "tests/test_main.cpp:59",
       "stage": "C2"
     },
     {
       "name": "Stack.PushPop",
+      "target": "mini_tests",
+      "framework": "MINI_TEST",
       "entry": [
-        "Stack_PushPop() @tests/test_main.cpp"
+        "mini::Stack<T>::pop()",
+        "mini::Stack<T>::push(const T &)"
       ],
       "at": "tests/test_main.cpp:61",
+      "stage": "C2"
+    }
+  ],
+  "testCode": [
+    {
+      "key": "mini_test::registry()",
+      "file": "tests/test_main.cpp",
+      "line": 17,
+      "role": "helper",
+      "target": "mini_tests",
+      "stage": "C2",
+      "note": "functions에 stage C1로 적혀 있지만 시험 전용 타깃 mini_tests의 코드라 어느 단계에서도 그래프에 없음(Rust의 Role::Test, Role::TestOnly). 대조는 testCode의 key를 함수로 기대하지 않고, 그 엣지와 mini_tests의 실행 파일 커맨드도 기대하지 않음"
+    },
+    {
+      "key": "mini_test::Registrar::Registrar(const char *, void (*)())",
+      "file": "tests/test_main.cpp",
+      "line": 25,
+      "role": "helper",
+      "target": "mini_tests",
+      "stage": "C2"
+    },
+    {
+      "key": "mini_test::check(bool, const char *, const char *, int)",
+      "file": "tests/test_main.cpp",
+      "line": 28,
+      "role": "helper",
+      "target": "mini_tests",
+      "stage": "C2"
+    },
+    {
+      "key": "mini_test::near(double, double)",
+      "file": "tests/test_main.cpp",
+      "line": 35,
+      "role": "helper",
+      "target": "mini_tests",
+      "stage": "C2"
+    },
+    {
+      "key": "mini_test::run_all()",
+      "file": "tests/test_main.cpp",
+      "line": 37,
+      "role": "helper",
+      "target": "mini_tests",
+      "stage": "C2"
+    },
+    {
+      "key": "Shapes_CircleArea() @tests/test_main.cpp",
+      "file": "tests/test_main.cpp",
+      "line": 54,
+      "role": "test",
+      "target": "mini_tests",
+      "stage": "C2"
+    },
+    {
+      "key": "Jobs_Sum() @tests/test_main.cpp",
+      "file": "tests/test_main.cpp",
+      "line": 59,
+      "role": "test",
+      "target": "mini_tests",
+      "stage": "C2"
+    },
+    {
+      "key": "Stack_PushPop() @tests/test_main.cpp",
+      "file": "tests/test_main.cpp",
+      "line": 61,
+      "role": "test",
+      "target": "mini_tests",
+      "stage": "C2"
+    },
+    {
+      "key": "main() @tests/test_main.cpp",
+      "file": "tests/test_main.cpp",
+      "line": 67,
+      "role": "main",
+      "target": "mini_tests",
       "stage": "C2"
     }
   ],
@@ -1157,35 +1240,50 @@
       "header": "include/mini/clib.h",
       "decl": "include/mini/clib.h:10",
       "stage": "C2",
-      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)"
+      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)",
+      "verb": "C",
+      "label": "counter_new",
+      "reg": "include/mini/clib.h:10"
     },
     {
       "key": "counter_add(struct mini_counter *, int)",
       "header": "include/mini/clib.h",
       "decl": "include/mini/clib.h:11",
       "stage": "C2",
-      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)"
+      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)",
+      "verb": "C",
+      "label": "counter_add",
+      "reg": "include/mini/clib.h:11"
     },
     {
       "key": "counter_get(const struct mini_counter *)",
       "header": "include/mini/clib.h",
       "decl": "include/mini/clib.h:12",
       "stage": "C2",
-      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)"
+      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)",
+      "verb": "C",
+      "label": "counter_get",
+      "reg": "include/mini/clib.h:12"
     },
     {
       "key": "counter_free(struct mini_counter *)",
       "header": "include/mini/clib.h",
       "decl": "include/mini/clib.h:13",
       "stage": "C2",
-      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)"
+      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)",
+      "verb": "C",
+      "label": "counter_free",
+      "reg": "include/mini/clib.h:13"
     },
     {
       "key": "names_lookup(const char *)",
       "header": "include/mini/clib.h",
       "decl": "include/mini/clib.h:14",
       "stage": "C2",
-      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)"
+      "note": "extern \"C\" 블록 안의 공개 헤더 선언(C2-2 FFI 그룹)",
+      "verb": "C",
+      "label": "names_lookup",
+      "reg": "include/mini/clib.h:14"
     }
   ],
   "notFunctions": [

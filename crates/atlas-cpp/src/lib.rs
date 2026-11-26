@@ -22,6 +22,7 @@ pub mod compdb;
 pub mod http;
 pub mod parse;
 pub mod tables;
+pub mod tests_api;
 
 use anyhow::{Context, bail};
 use atlas_extract::config::Config;
@@ -102,6 +103,8 @@ pub struct BuildReport {
     pub unreached: usize,
     /// entry points the adapters found (C2-3 CLI, C2-4 HTTP and gRPC), with Rust's names
     pub adapters: Adapters,
+    /// tests, FFI API and signal handlers (C2-2)
+    pub tests_api: tests_api::Report,
 }
 
 /// The report's adapter part, with the field names of the Rust report's `adapters`.
@@ -420,9 +423,6 @@ struct Targets {
     from_cmake: bool,
     /// relative source path → target index
     by_file: HashMap<String, usize>,
-    /// names of the targets that are test programs. C2-4 reads CTest's `add_test` for it
-    /// ([`http::ctest_targets`]); C2-2 (tests) is where this is meant to be decided
-    tests: HashSet<String>,
 }
 
 impl Targets {
@@ -439,7 +439,6 @@ impl Targets {
             list,
             from_cmake: true,
             by_file,
-            tests: HashSet::new(),
         }
     }
 
@@ -460,7 +459,6 @@ impl Targets {
             list,
             from_cmake: false,
             by_file: HashMap::new(),
-            tests: HashSet::new(),
         }
     }
 
@@ -547,7 +545,7 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
         );
     }
     let top = o.repo.name.clone();
-    let mut targets = match api_dir
+    let targets = match api_dir
         .as_deref()
         .map(compdb::file_api_targets)
         .transpose()?
@@ -559,7 +557,6 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
             &top,
         ),
     };
-    targets.tests = http::ctest_targets(api_dir.as_deref());
     times.push(("컴파일 명령", t.elapsed().as_secs_f64()));
 
     let t = Instant::now();
@@ -570,7 +567,8 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
 
     let t = Instant::now();
     let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
-    let (atlas, mut report) = assemble(o, &scope, &targets, &units, &tus, &read);
+    let project = tests_api::Project::read(api_dir.as_deref(), &scope);
+    let (atlas, mut report) = assemble(o, &scope, &targets, &project, &units, &tus, &read);
     report.compile_commands = cc.display().to_string();
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
     report.skipped_units = skipped;
@@ -597,6 +595,7 @@ fn assemble(
     o: &Options,
     scope: &Scope,
     targets: &Targets,
+    project: &tests_api::Project,
     units: &[(String, Unit)],
     tus: &[Tu],
     read: &dyn Fn(&str) -> Option<String>,
@@ -755,6 +754,16 @@ fn assemble(
             best.map_or(0, |(t, _)| t)
         })
         .collect();
+    // tests and the code only tests use leave the graph (C2-2)
+    let mut c2 = tests_api::Found::new(&tests_api::Input {
+        config: o.config,
+        project,
+        targets,
+        unit_targets: &unit_targets,
+        tus,
+        merged: &merged,
+        target_of: &target_of,
+    });
 
     // 3. ids: target::namespace::class::name; overloads get their parameter types, then a
     // repeated id the file, then #2, #3
@@ -867,7 +876,7 @@ fn assemble(
                     kind: EdgeKind::Call,
                     inferred: c.inferred,
                 });
-                call_sites[to] += 1;
+                call_sites[to] += usize::from(c2.graph(from)) as u64;
             }
             if c.dynamic {
                 for o in all_overrides(&c.usr) {
@@ -886,9 +895,12 @@ fn assemble(
     }
     let mut edges = Vec::new();
     for (from, list) in out.iter().enumerate() {
+        if !c2.graph(from) {
+            continue;
+        }
         let mut done = HashSet::new();
         for s in list {
-            if !done.insert(s.to) {
+            if !c2.graph(s.to) || !done.insert(s.to) {
                 continue;
             }
             report.inferred_edges += usize::from(s.inferred);
@@ -903,6 +915,12 @@ fn assemble(
             });
         }
     }
+
+    let adj: Vec<Vec<usize>> = out
+        .iter()
+        .map(|l| l.iter().map(|s| s.to).collect())
+        .collect();
+    let tests = c2.tests(&adj, &ids, targets);
 
     // 5. hubs and names
     let mut called: Vec<u64> = call_sites.iter().copied().filter(|&n| n > 0).collect();
@@ -974,6 +992,9 @@ fn assemble(
     let mut functions = Vec::with_capacity(merged.len());
     let mut files = HashSet::new();
     for (i, m) in merged.iter().enumerate() {
+        if !c2.graph(i) {
+            continue;
+        }
         let d = &m.def;
         files.insert(d.file.as_str());
         let comment = d.comment.as_deref().and_then(doc_comment);
@@ -1015,8 +1036,11 @@ fn assemble(
     let mains: Vec<usize> = merged
         .iter()
         .enumerate()
-        .filter(|(_, m)| {
-            m.def.name == "main" && m.def.scope.is_empty() && m.def.kind == FnKind::Function
+        .filter(|(i, m)| {
+            m.def.name == "main"
+                && m.def.scope.is_empty()
+                && m.def.kind == FnKind::Function
+                && c2.graph(*i)
         })
         .map(|(i, _)| i)
         .collect();
@@ -1062,7 +1086,18 @@ fn assemble(
             reg: Some(format!("{}:{}", d.file, d.start.line)),
         });
     }
-    // routes and gRPC services (C2-4)
+    let summary_of = |k: usize| {
+        merged[k]
+            .def
+            .comment
+            .as_deref()
+            .and_then(doc_comment)
+            .and_then(|c| atlas_extract::source::first_sentence(&c))
+    };
+    commands.extend(c2.commands(&ids, &merged, &summary_of));
+    report.tests_api = c2.report.clone();
+    // routes and gRPC services (C2-4); routes in test programs (C2-2) are not entry points
+    let test_targets: HashSet<String> = c2.report.test_targets.iter().cloned().collect();
     let found = {
         let names: Vec<Option<String>> = unit_targets
             .iter()
@@ -1074,7 +1109,7 @@ fn assemble(
             &http::Context {
                 functions: &functions,
                 unit_targets: &names,
-                test_targets: &targets.tests,
+                test_targets: &test_targets,
             },
         )
     };
@@ -1091,7 +1126,8 @@ fn assemble(
             keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
             target_of: &target_of,
             bins: &bins,
-            summaries: functions.iter().map(|f| f.summary.clone()).collect(),
+            summaries: (0..merged.len()).map(summary_of).collect(),
+            graph: (0..merged.len()).map(|k| c2.graph(k)).collect(),
         },
         tus,
     );
@@ -1137,7 +1173,7 @@ fn assemble(
             commands,
         },
         commits: None,
-        tests: None,
+        tests: (!tests.is_empty()).then_some(tests),
         couplings: cfg.couplings(),
         policy: Some(cfg.policy().unwrap_or_else(default_policy)),
         ui: cfg.ui(),

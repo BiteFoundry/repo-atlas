@@ -1329,6 +1329,9 @@ pub(crate) struct Graph<'a> {
     pub bins: &'a [(usize, String)],
     /// per function: the first sentence of its doc comment
     pub summaries: Vec<Option<String>>,
+    /// per function: false for tests and the code only tests use (C2-2), whose comparisons
+    /// are not commands
+    pub graph: Vec<bool>,
 }
 
 /// The report's CLI part, named as Rust's (`adapters` in the report).
@@ -1382,7 +1385,7 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
         by_key.insert(k, i);
         by_usr.entry(k.usr.as_str()).or_default().push(i);
     }
-    let function = |f: &FnRef| by_key.get(f).copied();
+    let function = |f: &FnRef| by_key.get(f).copied().filter(|&i| g.graph[i]);
     // the definition of a USR nearest a function: in its target, else its file, else the first
     let resolve = |usr: &str, near: Option<usize>| -> Option<usize> {
         let list = by_usr.get(usr)?;

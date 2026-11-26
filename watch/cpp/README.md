@@ -27,7 +27,9 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 | `functions` | `{key, file, line, start?, target?, header?, lang?, internal?, macro?, stage?, note?}` |
 | `edges` | `{from, to, kind, at, stage, site?, macro?, via?, note?}`. `from`, `to`는 key |
 | `commands` | C1은 `{path, root, target, stage}`(main마다 하나), C2는 `{group, verb, path, root, reg, desc?, stage, note}`. 핸들러 함수가 없으면 `root` 대신 `inline`(보고서 `inlineHandlers`의 줄) |
-| `tests`, `api` | 고정 사례의 시험(`{name, entry, at}`)과 `extern "C"` API(`{key, header, decl}`). 모두 C2 |
+| `tests`, `testCode` | 시험(`{name, target, framework, entry?, at, stage, note?}`, `entry`는 key 목록)과 시험 전용 코드(`{key, file, line, role, target, stage, note}`). 시험 본문과 시험만 닿는 코드는 Rust의 `Role::Test`, `Role::TestOnly`처럼 어느 단계에서도 그래프에 넣지 않음. 대조는 `testCode`의 key를 `functions`, `edges`, `commands`에서 기대하지 않고, 데이터에 있으면 "있으면 안 됨"으로 셈 |
+| `api`, `apiFound`, `notApi` | 공개 API(`{key, verb, label, reg, stage, header?, decl?, macro?, rule?}`, `verb`는 `C`나 `C++`), 찾은 방법, API가 아닌 것과 이유. 모두 C2 |
+| `notTests`, `notSignals`, `testSample`, `buildTests` | 시험이나 신호 처리기가 아닌 것과 이유, 시험 entry 표본, 시험까지 빌드하는 명령 |
 | `notFunctions`, `notEdges` | 고정 사례에서 함수나 엣지가 되면 안 되는 것과 이유 |
 | `notCommands` | 커맨드가 되면 안 되는 것(`{path?, root?, at, why, stage}`). 루트 key나 경로가 같은 데이터 커맨드가 있으면 안 됨(C2-3, C2-4가 같이 씀) |
 | `routesComplete` | C2-4: `true`면 HTTP와 gRPC 라우트가 전부라서 정답에 없는 라우트를 실패로 셈. 라우트 커맨드는 `{group: "HTTP API" 또는 "gRPC", verb, path, root, reg}`이고 `scripts/cpp-compare.mjs`의 `compareRoutes`가 동사, 경로, 루트, 등록 줄을 봄. net 엣지는 `via`와 `conf: "inferred"`를 Rust 데이터와 같이 적음 |

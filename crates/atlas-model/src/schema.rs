@@ -298,6 +298,10 @@ record!(Test {
     pub krate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// the test framework of a C/C++ test (`gtest`, `Catch2`, `doctest`, `ctest`, or a
+    /// `[cpp] test_macros` name)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framework: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

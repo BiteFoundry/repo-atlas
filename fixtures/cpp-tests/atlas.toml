@@ -1,0 +1,3 @@
+# The test framework stand-ins are not the repository's code (shim/README.md).
+[cpp]
+exclude = ["shim/"]

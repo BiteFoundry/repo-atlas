@@ -70,6 +70,7 @@ fn changed(a: &Atlas) -> Atlas {
         name: "tests::discount_halves".into(),
         krate: Some("shop-core".into()),
         kind: Some("단위".into()),
+        framework: None,
         entry: Some(vec!["shop_core::discount".into()]),
         since: None,
     });

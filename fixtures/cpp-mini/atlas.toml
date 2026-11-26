@@ -1,0 +1,3 @@
+# MINI_TEST (tests/test_main.cpp) registers a test the gtest way.
+[cpp]
+test_macros = ["MINI_TEST"]

@@ -87,9 +87,27 @@ fn routes_grpc_methods_and_requests_as_the_answer_has_them() {
     let v = atlas_model::validate(&data);
     assert!(v.ok(), "{:?}", v.errors);
 
+    // the test program's code (C2-2, the answer's testCode) is not in the graph, like Rust's
+    // Role::Test and Role::TestOnly: not its functions, their edges or its main's command
+    let test_code: BTreeSet<String> = exp["testCode"]
+        .as_array()
+        .expect("testCode")
+        .iter()
+        .map(|t| s(t, "key"))
+        .collect();
+    assert_eq!(
+        data["tests"][0]["name"], "route_test",
+        "the CTest test program is a test"
+    );
+
     // functions: the answer's key for each data id, by file and line
     let mut key_at: HashMap<(String, u64), (String, String)> = HashMap::new();
-    for f in exp["functions"].as_array().expect("functions") {
+    for f in exp["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .filter(|f| !test_code.contains(&s(f, "key")))
+    {
         let at = (s(f, "file"), f["line"].as_u64().expect("line"));
         let old = key_at.insert(at.clone(), (s(f, "key"), s(f, "target")));
         assert!(old.is_none(), "two answer functions at {at:?}");
@@ -125,6 +143,7 @@ fn routes_grpc_methods_and_requests_as_the_answer_has_them() {
         .as_array()
         .expect("edges")
         .iter()
+        .filter(|e| !test_code.contains(&s(e, "from")) && !test_code.contains(&s(e, "to")))
         .map(|e| (s(e, "from"), s(e, "to"), s(e, "kind"), s(e, "via")))
         .collect();
     assert_eq!(got, want);
@@ -137,7 +156,7 @@ fn routes_grpc_methods_and_requests_as_the_answer_has_them() {
     let commands = exp["commands"].as_array().expect("commands");
     let mains: BTreeSet<String> = commands
         .iter()
-        .filter(|c| s(c, "stage") == "C1")
+        .filter(|c| s(c, "stage") == "C1" && !test_code.contains(&s(c, "root")))
         .map(|c| s(c, "root"))
         .collect();
     let got_mains: BTreeSet<String> = base

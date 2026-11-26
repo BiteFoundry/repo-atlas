@@ -209,6 +209,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("name", STR, Checked),
             ("crate", STR, Optional),
             ("kind", STR, Optional),
+            ("framework", STR, Optional),
             ("entry", Ty::Arr(&STR), Optional),
             ("since", STR, Optional),
         ],

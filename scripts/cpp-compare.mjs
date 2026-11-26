@@ -218,7 +218,7 @@ function compareTestsApi() {
       used.add(d);
       const why = [];
       if (t.target && tgt(d) !== t.target) why.push('타깃 ' + tgt(d) + ', 정답 ' + t.target);
-      if (t.kind && d.kind !== t.kind) why.push('kind ' + d.kind + ', 정답 ' + t.kind);
+      if (t.framework && d.framework !== t.framework) why.push('framework ' + d.framework + ', 정답 ' + t.framework);
       if (t.entry) {
         const got = new Set((d.entry || []).map(keyOf));
         const lack = t.entry.filter((k) => !got.has(k));
@@ -235,14 +235,33 @@ function compareTestsApi() {
           if (d.name === n.name || (n.contains && d.name.includes(n.contains))) r.missing.push('있으면 안 됨: ' + d.name + ' (' + n.why + ')');
         }
       }
-      for (const t of exp.testCode || []) {
-        r.testCode++;
-        const fn = data.base.functions.find((f) => sameFile(norm(f.file), t.file) && f.line === t.line);
-        if (fn) r.missing.push('그래프에 남음: ' + t.key + ' ' + t.file + ':' + t.line + ' (시험 ' + t.role + ' 코드는 함수가 아님)');
-      }
     }
+    r.testCode = (exp.testCode || []).length;
     out.tests = r;
   }
+  // test code (Rust's Role::Test and Role::TestOnly) is not in the graph at any stage: an answer
+  // that lists it as functions (cpp-mini, cpp-http) does not expect it, its edges or its main's
+  // command, and a data function at its place is one that must not be there
+  const gone = new Set((exp.testCode || []).map((t) => t.key));
+  for (const t of exp.testCode || []) {
+    const fn = data.base.functions.find((f) => sameFile(norm(f.file), t.file) && f.line === t.line);
+    if (fn) res.functions.forbidden.push(t.key + ' ' + t.file + ':' + t.line + ' (시험 ' + t.role + ' 코드는 그래프에 넣지 않음)');
+  }
+  const drop = (sec, keep) => {
+    const before = sec.missing.length;
+    sec.missing = sec.missing.filter(keep);
+    sec.expected -= before - sec.missing.length;
+  };
+  drop(res.functions, (x) => !gone.has(x.split('  ')[0]));
+  drop(res.commands, (x) => !gone.has(x.split(' -> ').pop()));
+  drop(res.edges, (x) => {
+    const [from, rest] = x.split(' -> ');
+    const to = rest.replace(/ \[[^\]]*\] .*$/, '');
+    if (!gone.has(from) && !gone.has(to)) return true;
+    const kind = rest.match(/ \[([^\]]*)\] /)?.[1];
+    if (res.edges.byKind[kind]) res.edges.byKind[kind].expected--;
+    return false;
+  });
   const apis = (exp.api || []).filter(inStage);
   const ffi = (data.base.commands || []).filter((c) => c.group === 'FFI');
   if (apis.length) {
@@ -325,8 +344,9 @@ function cliCheck(exp, data, idToKey, inStage, res) {
     if (e.reg && !sameAt(hit.reg, e.reg)) r.regDiff.push(e.path + ': 정답 ' + e.reg + ', 지금 ' + hit.reg);
     if (e.desc && hit.desc !== e.desc) r.descDiff.push(e.path + ': 정답 ' + JSON.stringify(e.desc) + ', 지금 ' + JSON.stringify(hit.desc));
   }
+  // FFI commands (C2-2) say a function is a public API, not that a branch is a command
   for (const n of (exp.notCommands || []).filter(inStage)) {
-    for (const c of cmds) {
+    for (const c of cmds.filter((c) => c.group !== 'FFI')) {
       if ((n.root && idToKey.get(c.root) === n.root) || (n.path && label(c) === n.path)) r.forbidden.push(label(c) + ' -> ' + (idToKey.get(c.root) ?? c.root) + ' (' + n.at + ': ' + n.why + ')');
     }
   }

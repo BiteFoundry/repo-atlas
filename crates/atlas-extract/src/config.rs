@@ -37,6 +37,7 @@
 //! cmake_args = ["-DWITH_TESTS=OFF"]    # given to the CMake configure
 //! build_dir = "/tmp/proj-build"        # where CMake configures (default: the temporary folder)
 //! exclude = ["third_party/"]           # more path prefixes left out, for C and C++ only
+//! test_macros = ["MY_TEST"]            # the repository's own macros that register a test
 //! ```
 use atlas_model::schema::{Command, Coupling, Policy, Ui, UiStart};
 use serde::Deserialize;
@@ -75,6 +76,10 @@ pub struct CppConfig {
     /// file name endings of generated code, parsed but left out of the map like a library;
     /// `None`: protobuf and gRPC output (`.pb.h`, `.pb.cc`), `[]`: none
     pub generated: Option<Vec<String>>,
+    /// macros of the repository's own that define a test the gtest way: a namespace-scope
+    /// variable registering a function (gtest, Catch2 and doctest are found without it)
+    #[serde(default)]
+    pub test_macros: Vec<String>,
 }
 
 /// `[index]`: the cargo feature options for indexing, as on cargo's command line.
