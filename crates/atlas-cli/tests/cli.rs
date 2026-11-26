@@ -776,6 +776,25 @@ fn append_gives_the_same_bytes_as_one_full_build() {
         &dir,
         &["--commits", &format!("{a}..HEAD"), "--out", &s_(&full)],
     ));
+    // five snapshots in three jobs (2, 2, 1), each in its own worktree: the same bytes
+    let parallel = path("parallel");
+    ok(&build_in(
+        &dir,
+        &[
+            "--commits",
+            &format!("{a}..HEAD"),
+            "--jobs",
+            "3",
+            "--out",
+            &s_(&parallel),
+        ],
+    ));
+    assert!(
+        std::fs::read(&parallel).unwrap() == std::fs::read(&full).unwrap(),
+        "--jobs 3과 차례로 만든 데이터가 다름: {} {}",
+        parallel.display(),
+        full.display()
+    );
     let grown = path("grown");
     ok(&build_in(
         &dir,

@@ -5,6 +5,7 @@ use atlas_extract::history::{self, Step};
 use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
 use atlas_model::schema::{Atlas, BaseCommit, FileChange, Repo};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub struct Options {
@@ -22,6 +23,8 @@ pub struct Options {
     pub append: Option<PathBuf>,
     /// with `append`: the last commit to add (HEAD by default)
     pub to: Option<String>,
+    /// history: how many commits are indexed at the same time, each in its own worktree
+    pub jobs: usize,
 }
 
 pub enum Outcome {
@@ -45,12 +48,27 @@ pub struct Built {
 }
 
 /// `ra` is a program and its leading arguments, split on spaces (`rustup run 1.99.1 rust-analyzer`).
-fn index_with_rust_analyzer(dir: &Path, ra: &str) -> anyhow::Result<Vec<u8>> {
-    let out_file = std::env::temp_dir().join(format!("repo-atlas-{}.scip", std::process::id()));
+/// `target_dir`: where cargo builds the build scripts and proc macros rust-analyzer needs (the
+/// checkout's own `target/` when `None`).
+fn index_with_rust_analyzer(
+    dir: &Path,
+    ra: &str,
+    target_dir: Option<&Path>,
+) -> anyhow::Result<Vec<u8>> {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let out_file = std::env::temp_dir().join(format!(
+        "repo-atlas-{}-{}.scip",
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut words = ra.split_whitespace();
     let program = words.next().context("--rust-analyzer가 비어 있음")?;
     let hint = "대상 저장소의 툴체인에 rust-analyzer가 없으면 rustup component add rust-analyzer, 또는 --rust-analyzer \"rustup run <툴체인> rust-analyzer\"";
-    let status = std::process::Command::new(program)
+    let mut command = std::process::Command::new(program);
+    if let Some(t) = target_dir {
+        command.env("CARGO_TARGET_DIR", t);
+    }
+    let status = command
         .args(words)
         .args(["scip", "."])
         .arg("--output")
@@ -126,6 +144,7 @@ fn snapshot(
     config: &Config,
     commit: BaseCommit,
     times: &mut Vec<(&'static str, f64)>,
+    target_dir: Option<&Path>,
 ) -> anyhow::Result<(Atlas, BuildReport)> {
     let t = Instant::now();
     let workspace =
@@ -133,7 +152,7 @@ fn snapshot(
     let bytes = match scip {
         Some(b) => b,
         None => {
-            let b = index_with_rust_analyzer(dir, &o.rust_analyzer)?;
+            let b = index_with_rust_analyzer(dir, &o.rust_analyzer, target_dir)?;
             times.push(("색인", t.elapsed().as_secs_f64()));
             b
         }
@@ -166,11 +185,58 @@ struct Worktree<'a> {
     path: PathBuf,
 }
 
+impl<'a> Worktree<'a> {
+    /// A detached worktree of `repo` at `rev` for history job `job`. Its path is the same each run
+    /// (from the repository's path and the job), so the build scripts and proc macros cargo builds
+    /// there for rust-analyzer are found again in the shared target folder next time. A path still
+    /// there (another run of the same repository, or one that was killed) gives a path of this
+    /// process instead.
+    fn add(repo: &'a Path, job: usize, rev: &str) -> anyhow::Result<Self> {
+        use std::hash::{Hash, Hasher};
+        let _ = git(repo, &["worktree", "prune"]);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::path::absolute(repo)?.hash(&mut h);
+        let tmp = std::env::temp_dir();
+        let stable = tmp.join(format!("repo-atlas-wt-{:016x}-{job}", h.finish()));
+        let mine = tmp.join(format!("repo-atlas-wt-{}-{job}", std::process::id()));
+        for path in [stable, mine] {
+            if path.exists() {
+                continue;
+            }
+            let p = path.to_string_lossy().into_owned();
+            if git(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]).is_ok() {
+                return Ok(Self { repo, path });
+            }
+        }
+        bail!("임시 worktree를 만들지 못함 ({})", tmp.display())
+    }
+}
+
 impl Drop for Worktree<'_> {
     fn drop(&mut self) {
         let p = self.path.to_string_lossy().into_owned();
         let _ = git(self.repo, &["worktree", "remove", "--force", &p]);
     }
+}
+
+/// The target folder of the checkout at `dir` (`cargo metadata`), for the history worktrees: the
+/// dependencies' build scripts and proc macros are then built once, not once per worktree. `None`
+/// when `CARGO_TARGET_DIR` is set (cargo already uses one folder) or cargo does not say.
+fn shared_target_dir(dir: &Path) -> Option<PathBuf> {
+    if std::env::var_os("CARGO_TARGET_DIR").is_some() {
+        return None;
+    }
+    let out = std::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(dir)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    v.get("target_directory")?.as_str().map(PathBuf::from)
 }
 
 /// Whether `a` is an ancestor of `b` (or the same commit).
@@ -203,8 +269,61 @@ struct Extracted {
     atlas: Atlas,
 }
 
+/// What one history job extracted: the snapshots of its commits in order, the last one's report
+/// and the step times.
+type Chunk = (
+    Vec<(BaseCommit, Atlas)>,
+    BuildReport,
+    Vec<(&'static str, f64)>,
+);
+
+/// Extracts `shas` (numbers `first`.. of `total`) one after another in worktree `job`.
+fn walk_chunk(
+    o: &Options,
+    config: &Config,
+    job: usize,
+    shas: &[String],
+    (first, total): (usize, usize),
+    target_dir: Option<&Path>,
+) -> anyhow::Result<Chunk> {
+    let start = shas.first().context("색인할 커밋이 없음")?;
+    let wt = Worktree::add(&o.dir, job, start)?;
+    let mut out = Vec::with_capacity(shas.len());
+    let mut report = BuildReport::default();
+    let mut times = Vec::new();
+    for (i, sha) in shas.iter().enumerate() {
+        let t = Instant::now();
+        if i > 0 {
+            git(&wt.path, &["checkout", "--quiet", "--detach", sha])?;
+        }
+        let commit = atlas_extract::git::commit(&o.dir, sha)?;
+        let (atlas, r) = snapshot(
+            &wt.path,
+            None,
+            o,
+            config,
+            commit.clone(),
+            &mut times,
+            target_dir,
+        )
+        .with_context(|| format!("커밋 {sha}"))?;
+        eprintln!(
+            "[{}/{total}] {} {:.1}초  {}",
+            first + i + 1,
+            commit.sha,
+            t.elapsed().as_secs_f64(),
+            commit.title.as_deref().unwrap_or("")
+        );
+        report = r;
+        out.push((commit, atlas));
+    }
+    Ok((out, report, times))
+}
+
 /// Checks out each of `shas` in a temporary worktree and extracts it. `prev` is the commit before
-/// the first one; without it the first is the base snapshot and has no changed files.
+/// the first one; without it the first is the base snapshot and has no changed files. With
+/// `o.jobs` above 1 the commits are split into that many runs of consecutive commits, each in its
+/// own worktree and thread; every snapshot is extracted on its own, so the result is the same.
 fn walk(
     o: &Options,
     config: &Config,
@@ -212,54 +331,63 @@ fn walk(
     shas: &[String],
     times: &mut Vec<(&'static str, f64)>,
 ) -> anyhow::Result<(Vec<Extracted>, BuildReport)> {
-    let wt = Worktree {
-        repo: &o.dir,
-        path: std::env::temp_dir().join(format!("repo-atlas-wt-{}", std::process::id())),
-    };
-    let wt_path = wt.path.to_string_lossy().into_owned();
-    let first = shas.first().context("색인할 커밋이 없음")?;
-    git(
-        &o.dir,
-        &["worktree", "add", "--detach", "--quiet", &wt_path, first],
-    )?;
+    if shas.is_empty() {
+        bail!("색인할 커밋이 없음");
+    }
     let total = shas.len();
+    let target = shared_target_dir(&o.dir);
+    // as even as can be: 5 commits in 3 jobs are 2, 2, 1
+    let jobs = o.jobs.clamp(1, total);
+    let mut ranges = Vec::with_capacity(jobs);
+    let mut at = 0;
+    for job in 0..jobs {
+        let n = total / jobs + usize::from(job < total % jobs);
+        ranges.push(at..at + n);
+        at += n;
+    }
+    let chunks: Vec<anyhow::Result<Chunk>> = std::thread::scope(|s| {
+        let running: Vec<_> = ranges
+            .into_iter()
+            .enumerate()
+            .map(|(job, r)| {
+                let target = target.as_deref();
+                let first = r.start;
+                let list = &shas[r];
+                s.spawn(move || walk_chunk(o, config, job, list, (first, total), target))
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|h| h.join().expect("history job"))
+            .collect()
+    });
     let mut out = Vec::with_capacity(total);
     let mut report = BuildReport::default();
-    for (i, sha) in shas.iter().enumerate() {
-        let t = Instant::now();
-        if i > 0 {
-            git(&wt.path, &["checkout", "--quiet", "--detach", sha])?;
-        }
-        let commit = atlas_extract::git::commit(&o.dir, sha)?;
-        let (atlas, r) = snapshot(&wt.path, None, o, config, commit.clone(), times)
-            .with_context(|| format!("커밋 {sha}"))?;
-        eprintln!(
-            "[{}/{total}] {} {:.1}초  {}",
-            i + 1,
-            commit.sha,
-            t.elapsed().as_secs_f64(),
-            commit.title.as_deref().unwrap_or("")
-        );
+    for chunk in chunks {
+        let (list, r, t) = chunk?;
+        times.extend(t);
         report = r;
-        let before = if i > 0 {
-            Some(shas[i - 1].as_str())
-        } else {
-            prev
-        };
-        let files = match before {
-            Some(p) => Some(history::numstat(&git(
-                &o.dir,
-                &["diff", "--numstat", "--no-renames", p, sha],
-            )?)),
-            None => None,
-        };
-        out.push(Extracted {
-            commit,
-            files,
-            atlas,
-        });
+        for (commit, atlas) in list {
+            let i = out.len();
+            let before = if i > 0 {
+                Some(shas[i - 1].as_str())
+            } else {
+                prev
+            };
+            let files = match before {
+                Some(p) => Some(history::numstat(&git(
+                    &o.dir,
+                    &["diff", "--numstat", "--no-renames", p, &shas[i]],
+                )?)),
+                None => None,
+            };
+            out.push(Extracted {
+                commit,
+                files,
+                atlas,
+            });
+        }
     }
-    drop(wt);
     Ok((out, report))
 }
 
@@ -316,7 +444,7 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
             pr: None,
             merged_at: None,
         });
-        let (atlas, report) = snapshot(&o.dir, scip, o, &config, commit, &mut times)?;
+        let (atlas, report) = snapshot(&o.dir, scip, o, &config, commit, &mut times, None)?;
         return Ok(Outcome::Built(Box::new(Built {
             atlas,
             report,

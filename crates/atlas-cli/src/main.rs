@@ -71,6 +71,9 @@ enum Command {
         /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
         #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name"])]
         data: Option<PathBuf>,
+        /// 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수. rust-analyzer 하나가 큰 저장소에서 수 GB를 씀
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+        jobs: u16,
     },
     /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
     Validate {
@@ -302,6 +305,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             to,
             statechart,
             data,
+            jobs,
         } => {
             if let Some(data) = data {
                 let sc = statechart.context("--statechart")?;
@@ -321,6 +325,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 last,
                 append: append.clone(),
                 to: to.clone(),
+                jobs: usize::from(jobs),
             })?;
             let mut built = match outcome {
                 build::Outcome::Built(b) => b,
