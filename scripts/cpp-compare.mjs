@@ -453,6 +453,7 @@ function compareIndirect(exp, data, idToKey, inStage, res, out, opt) {
   }
 }
 compareIndirect(exp, data, idToKey, inStage, res, out, opt);
+compareCollisions(exp, report, res, out);
 compareProgramNames(exp, data, idToKey, inStage, res, out, opt, report);
 
 console.log(out.join('\n'));
@@ -531,4 +532,17 @@ function compareProgramNames(exp, data, idToKey, inStage, res, out, opt, report)
       for (const x of xs.slice(0, 40)) out.push('- ' + x);
     }
   }
+}
+
+// C3-5: the answer's `commandCollisions` (one route registered in several places with the same
+// verb, path and root, which compareRoutes sees once) must be the report's adapters.commandCollisions
+function compareCollisions(exp, report, res, out) {
+  if (!exp.commandCollisions || !report) return;
+  const want = [...exp.commandCollisions].sort();
+  const got = [...(report.adapters?.commandCollisions ?? [])].sort();
+  const missing = want.filter((x) => !got.includes(x));
+  const extra = got.filter((x) => !want.includes(x));
+  if (missing.length || extra.length) res.ok = false;
+  out.push('', '| 커맨드 충돌(같은 동사와 경로의 등록 곳) | ' + want.length + ' | ' + (want.length - missing.length) + ' | 놓침 ' + missing.length + ', 정답에 없음 ' + extra.length + ' |');
+  for (const x of [...missing.map((m) => '놓침: ' + m), ...extra.map((m) => '정답에 없음: ' + m)]) out.push('- ' + x);
 }

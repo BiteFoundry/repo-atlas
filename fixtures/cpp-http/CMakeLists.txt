@@ -34,3 +34,17 @@ enable_testing()
 add_executable(shop_route_test tests/route_test.cpp)
 target_link_libraries(shop_route_test PRIVATE shop_core shop_shims)
 add_test(NAME route_test COMMAND shop_route_test)
+
+# C3-5: Beast || and early returns, route tables; fallbacks given functions; a gRPC async server;
+# a Crow blueprint written as a class
+add_executable(shop_beast2 src/beast2_main.cpp)
+target_link_libraries(shop_beast2 PRIVATE shop_core shop_shims)
+
+add_executable(shop_fallback src/fallback_main.cpp)
+target_link_libraries(shop_fallback PRIVATE shop_core shop_shims)
+
+add_executable(shop_grpc_async src/grpc_async_main.cpp)
+target_link_libraries(shop_grpc_async PRIVATE shop_core shop_shims)
+
+add_executable(shop_crowbp src/crow_bp_main.cpp)
+target_link_libraries(shop_crowbp PRIVATE shop_core shop_shims)

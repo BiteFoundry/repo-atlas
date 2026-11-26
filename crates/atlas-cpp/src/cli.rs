@@ -6,6 +6,15 @@
 //! clap subcommands do in Rust: the path of words is the id and the label, the function the branch
 //! hands its work to is the root, the branch is the registration.
 //!
+//! C3-5 adds: tables in `std::map` and `std::unordered_map` looked up with `find`, `at`, `count`,
+//! `contains` or `[]` (`tables.rs`), tables a macro writes, `argv[2]` and later words (their path
+//! is the words compared at the places before them, around or in the same `&&`), a word variable
+//! assigned after its declaration (`cmd = argv[1];`), branches that end in a call of a function
+//! declared noreturn (`[[noreturn]]`, `__attribute__((noreturn))`, `_Noreturn`) or in a `throw`,
+//! CLI11 subcommands defined in functions that get the app (`void add_x(CLI::App &app)`) or return
+//! a subcommand, and a CLI11 or cxxopts copy kept in the repository (`vendored.rs`: its functions
+//! are not repository functions here, so never a handler).
+//!
 //! Each worker reads the shapes in the functions it parses ([`scan`], into [`Facts`]); [`commands`]
 //! puts the translation units together against the graph's functions.
 use crate::parse::{At, Tu};
@@ -39,6 +48,9 @@ impl FnRef {
 pub enum Word {
     /// `main`'s first word: `argv[1]`, `argv[optind]`
     Argv,
+    /// `main`'s word at a later place: `argv[2]`, `argv[3]` (C3-5)
+    #[serde(rename = "argvat")]
+    ArgvAt(u32),
     /// the name `main` runs as: `argv[0]`, or a call made with it (`basename(argv[0])`)
     Argv0,
     /// a parameter of the function (by index), what its callers pass
@@ -94,6 +106,9 @@ pub struct Branch {
     pub ends: bool,
     /// inside an `if` that checks how many words there are (`if (argc >= 1)`, `!args.empty()`)
     pub guarded: bool,
+    /// for `argv[n]`: the words compared at `argv[1]` … `argv[n-1]` around it or in the same `&&`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefix: Vec<String>,
 }
 
 /// A call of a repository function with a word as an argument.
@@ -117,14 +132,33 @@ pub struct Lookup {
     pub guarded: bool,
 }
 
+/// Where a CLI11 subcommand's path starts: the function's own `CLI::App` (with the name it is
+/// given), or a parameter that gets an app or a subcommand from the callers (C3-5).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppRoot {
+    Program(Option<String>),
+    Param(u32),
+}
+
+/// A part of a CLI11 subcommand's path below its root.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Step {
+    /// `add_subcommand("name")`
+    Name(String),
+    /// what a repository function returns when given this node as argument `arg`
+    /// (`CLI::App *remote = add_remote(&app);`)
+    Ret { callee: String, arg: u32 },
+}
+
 /// A CLI11 subcommand with a place that picks it (a `callback`, or an `if` after parsing).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cli11 {
     pub func: FnRef,
-    /// the name the `CLI::App` is given
-    pub program: Option<String>,
-    /// the subcommand names below the app
-    pub path: Vec<String>,
+    pub root: AppRoot,
+    /// the subcommand names below the root
+    pub path: Vec<Step>,
     pub desc: Option<String>,
     /// a function given to `callback`
     pub handler: Option<String>,
@@ -132,6 +166,24 @@ pub struct Cli11 {
     pub body: Vec<Stmt>,
     pub ends: bool,
     pub at: At,
+}
+
+/// A CLI11 app or subcommand given to a repository function (`add_store_commands(app)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppPass {
+    pub func: FnRef,
+    pub callee: String,
+    pub arg: u32,
+    pub root: AppRoot,
+    pub path: Vec<Step>,
+}
+
+/// A CLI11 subcommand a function returns, below one of its parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRet {
+    pub func: FnRef,
+    pub param: u32,
+    pub path: Vec<Step>,
 }
 
 /// The repository calls of a function with word branches, for what follows a chain.
@@ -158,6 +210,10 @@ pub struct Facts {
     pub cli11: Vec<Cli11>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fn_calls: Vec<FnCalls>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_passes: Vec<AppPass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_rets: Vec<AppRet>,
 }
 
 impl Facts {
@@ -168,6 +224,8 @@ impl Facts {
             && self.uses.is_empty()
             && self.lookups.is_empty()
             && self.cli11.is_empty()
+            && self.app_passes.is_empty()
+            && self.app_rets.is_empty()
     }
 
     pub fn append(&mut self, mut o: Facts) {
@@ -182,6 +240,8 @@ impl Facts {
         self.lookups.append(&mut o.lookups);
         self.cli11.append(&mut o.cli11);
         self.fn_calls.append(&mut o.fn_calls);
+        self.app_passes.append(&mut o.app_passes);
+        self.app_rets.append(&mut o.app_rets);
     }
 }
 
@@ -487,6 +547,26 @@ fn comparisons<'tu>(cond: Entity<'tu>, out: &mut Vec<(Entity<'tu>, Other)>) {
     }
 }
 
+/// A function declared not to return (C3-5): `__attribute__((noreturn))` shows in its type;
+/// `[[noreturn]]` and `_Noreturn` are attributes of a declaration (written there, or as a macro
+/// whose name says it, `NORETURN`); the C library's exits.
+fn is_noreturn(r: &Entity) -> bool {
+    if EXIT_FNS.contains(&name_of(r).as_str()) {
+        return true;
+    }
+    let decls = [Some(*r), Some(r.get_canonical_entity()), r.get_definition()];
+    decls.into_iter().flatten().any(|d| {
+        d.get_type()
+            .is_some_and(|t| t.get_display_name().contains("noreturn"))
+            || d.get_children().iter().any(|c| {
+                c.get_kind() == EntityKind::UnexposedAttr
+                    && tokens(c)
+                        .iter()
+                        .any(|(_, t)| t.to_ascii_lowercase().replace('_', "").contains("noreturn"))
+            })
+    })
+}
+
 /// Every way through `s` returns or exits.
 fn ends(s: &Entity) -> bool {
     match s.get_kind() {
@@ -506,7 +586,7 @@ fn ends(s: &Entity) -> bool {
         }
         _ => {
             let e = tables::strip(*s);
-            called(&e).is_some_and(|r| EXIT_FNS.contains(&name_of(&r).as_str()))
+            e.get_kind() == EntityKind::ThrowExpr || called(&e).is_some_and(|r| is_noreturn(&r))
         }
     }
 }
@@ -563,11 +643,26 @@ fn is_count_check(cond: &Entity, params: &[Entity]) -> bool {
     relational && tokens.iter().any(|t| t == "argc" || names.contains(t))
 }
 
+/// The type of a `CLI::App &` or `CLI::App *` variable or parameter.
+fn app_ref_type(t: &str) -> bool {
+    let bare = t.trim_start_matches("const ").trim();
+    bare.starts_with("CLI::App") && (bare.ends_with('*') || bare.ends_with('&'))
+}
+
+fn is_app_ref(e: &Entity) -> bool {
+    e.get_type()
+        .is_some_and(|t| app_ref_type(&t.get_display_name()))
+}
+
 struct Node {
     parent: Option<usize>,
     name: Option<String>,
     desc: Option<String>,
     picks: Vec<Pick>,
+    /// a top node: where its path starts
+    root: Option<AppRoot>,
+    /// a node a repository function returns: (its USR, the argument given the parent)
+    ret: Option<(String, u32)>,
 }
 
 struct Pick {
@@ -601,6 +696,8 @@ struct Scan<'a, 'tu> {
     nodes: Vec<Node>,
     apps: HashMap<Entity<'tu>, usize>,
     made: HashMap<At, usize>,
+    /// the `argv[n]` branches around the statement being walked: (n, the string)
+    argv_ctx: Vec<(u32, String)>,
 }
 
 /// The CLI shapes in the function `e` (a definition with a body), known by `func`.
@@ -645,7 +742,23 @@ pub(crate) fn scan(
         nodes: Vec::new(),
         apps: HashMap::new(),
         made: HashMap::new(),
+        argv_ctx: Vec::new(),
     };
+    // a parameter that gets a CLI11 app or subcommand (`void add_x(CLI::App &app)`)
+    for (i, p) in s.params.clone().into_iter().enumerate() {
+        if is_app_ref(&p) {
+            let n = s.nodes.len();
+            s.nodes.push(Node {
+                parent: None,
+                name: None,
+                desc: None,
+                picks: Vec::new(),
+                root: Some(AppRoot::Param(u32::try_from(i).unwrap_or(u32::MAX))),
+                ret: None,
+            });
+            s.apps.insert(p, n);
+        }
+    }
     s.node(body);
     s.finish_cli11();
     if !s.out.branches.is_empty() {
@@ -682,7 +795,8 @@ impl<'tu> Scan<'_, 'tu> {
                 continue;
             }
             let r = origin(r);
-            if !self.in_repo(&r) {
+            // a function that does not return ends the branch like `exit`; it is not its work
+            if !self.in_repo(&r) || is_noreturn(&r) {
                 continue;
             }
             if let Some(u) = r.get_usr() {
@@ -812,6 +926,9 @@ impl<'tu> Scan<'_, 'tu> {
                     return match (n, optind) {
                         (Some(0), _) => Some(Word::Argv0),
                         (Some(1), _) | (_, true) => Some(Word::Argv),
+                        (Some(k), _) if (2..=8).contains(&k) => {
+                            Some(Word::ArgvAt(u32::try_from(k).unwrap_or(u32::MAX)))
+                        }
                         _ => None,
                     };
                 }
@@ -909,6 +1026,21 @@ impl<'tu> Scan<'_, 'tu> {
             }
             EntityKind::VarDecl => self.var(e),
             EntityKind::DeclRefExpr => self.reference(e),
+            EntityKind::ReturnStmt => {
+                self.app_return(e);
+                for c in e.get_children() {
+                    self.node(c);
+                }
+            }
+            EntityKind::BinaryOperator => {
+                let k = e.get_children();
+                if k.len() == 2 {
+                    self.assignment(k[0], k[1], &e);
+                }
+                for c in k {
+                    self.node(c);
+                }
+            }
             EntityKind::CallExpr => {
                 self.call(e);
                 for c in e.get_children() {
@@ -955,6 +1087,8 @@ impl<'tu> Scan<'_, 'tu> {
                 name: strings.get(1).cloned(),
                 desc: strings.first().cloned(),
                 picks: Vec::new(),
+                root: Some(AppRoot::Program(strings.get(1).cloned())),
+                ret: None,
             });
         } else if bare == "cxxopts::Options" {
             let mut first = None;
@@ -965,7 +1099,7 @@ impl<'tu> Scan<'_, 'tu> {
                 clang::EntityVisitResult::Recurse
             });
             self.program = first;
-        } else if bare.starts_with("CLI::App") && bare.ends_with('*') {
+        } else if app_ref_type(bare) {
             if let Some(i) = init
                 && let Some(n) = self.app_node(i)
             {
@@ -1031,6 +1165,20 @@ impl<'tu> Scan<'_, 'tu> {
             }
             return;
         }
+        if n == "operator=" {
+            let k = e.get_children();
+            if let (Some(a), Some(b)) = (k.first(), k.last())
+                && k.len() >= 2
+            {
+                self.assignment(*a, *b, &e);
+            }
+        }
+        if matches!(
+            n.as_str(),
+            "find" | "at" | "count" | "contains" | "operator[]"
+        ) {
+            self.map_lookup(e, &n);
+        }
         if n == "parse_positional" && member_of(&r, "cxxopts", "Options") {
             e.visit_children(|c, _| {
                 if let Some(s) = tables::string_value(&c) {
@@ -1051,6 +1199,21 @@ impl<'tu> Scan<'_, 'tu> {
             return;
         };
         for (i, a) in args_of(&e).into_iter().enumerate() {
+            if let Some(n) = self.app_node(a)
+                && let Some((root, path)) = self.chain(n)
+            {
+                let p = AppPass {
+                    func: self.func.clone(),
+                    callee: callee.clone(),
+                    arg: u32::try_from(i).unwrap_or(u32::MAX),
+                    root,
+                    path,
+                };
+                if !self.out.app_passes.contains(&p) {
+                    self.out.app_passes.push(p);
+                }
+                continue;
+            }
             if let Some(w) = self.word_of(a) {
                 self.out.calls.push(WordCall {
                     func: self.func.clone(),
@@ -1104,7 +1267,7 @@ impl<'tu> Scan<'_, 'tu> {
             EntityKind::CallExpr => {
                 let r = e.get_reference()?;
                 if !member_of(&r, "CLI", "App") {
-                    return None;
+                    return self.app_from_call(e, r);
                 }
                 match name_of(&r).as_str() {
                     "add_subcommand" => {
@@ -1122,6 +1285,8 @@ impl<'tu> Scan<'_, 'tu> {
                             name,
                             desc,
                             picks: Vec::new(),
+                            root: None,
+                            ret: None,
                         });
                         self.made.insert(at, n);
                         Some(n)
@@ -1130,6 +1295,157 @@ impl<'tu> Scan<'_, 'tu> {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// A repository function that returns a subcommand of the app it is given
+    /// (`CLI::App *add_remote(CLI::App *app)`): a node below the one given, whose path is what
+    /// that function returns.
+    fn app_from_call(&mut self, e: Entity<'tu>, r: Entity<'tu>) -> Option<usize> {
+        let at = pos(&e);
+        if let Some(&n) = self.made.get(&at) {
+            return Some(n);
+        }
+        let returns_app = r
+            .get_result_type()
+            .is_some_and(|t| app_ref_type(&t.get_display_name()));
+        if !returns_app || !is_fn(r.get_kind()) {
+            return None;
+        }
+        let r = origin(r);
+        if !self.in_repo(&r) {
+            return None;
+        }
+        let usr = r.get_usr()?.0;
+        let (i, parent) = args_of(&e)
+            .into_iter()
+            .enumerate()
+            .find_map(|(i, a)| self.app_node(a).map(|n| (i, n)))?;
+        let n = self.nodes.len();
+        self.nodes.push(Node {
+            parent: Some(parent),
+            name: None,
+            desc: None,
+            picks: Vec::new(),
+            root: None,
+            ret: Some((usr, u32::try_from(i).unwrap_or(u32::MAX))),
+        });
+        self.made.insert(at, n);
+        Some(n)
+    }
+
+    /// A node's root and its path below it.
+    fn chain(&self, n: usize) -> Option<(AppRoot, Vec<Step>)> {
+        let mut path = Vec::new();
+        let mut at = Some(n);
+        for _ in 0..64 {
+            let x = &self.nodes[at?];
+            if let Some(r) = &x.root {
+                path.reverse();
+                return Some((r.clone(), path));
+            }
+            match &x.ret {
+                Some((callee, arg)) => path.push(Step::Ret {
+                    callee: callee.clone(),
+                    arg: *arg,
+                }),
+                None => path.push(Step::Name(x.name.clone().unwrap_or_default())),
+            }
+            at = x.parent;
+        }
+        None
+    }
+
+    /// `return sub;` of a subcommand below a parameter.
+    fn app_return(&mut self, e: Entity<'tu>) {
+        if !self
+            .nodes
+            .iter()
+            .any(|n| matches!(n.root, Some(AppRoot::Param(_))))
+        {
+            return;
+        }
+        let Some(v) = e.get_children().into_iter().next() else {
+            return;
+        };
+        let Some(n) = self.app_node(v) else { return };
+        if let Some((AppRoot::Param(param), path)) = self.chain(n) {
+            let r = AppRet {
+                func: self.func.clone(),
+                param,
+                path,
+            };
+            if !self.out.app_rets.contains(&r) {
+                self.out.app_rets.push(r);
+            }
+        }
+    }
+
+    /// `w = argv[1];` (C) or `w = argv[1]` on a `std::string` (`operator=`): a local variable
+    /// declared before gets a word.
+    fn assignment(&mut self, lhs: Entity<'tu>, rhs: Entity<'tu>, at: &Entity<'tu>) {
+        let l = tables::strip(lhs);
+        if l.get_kind() != EntityKind::DeclRefExpr {
+            return;
+        }
+        let Some(var) = l.get_reference() else { return };
+        if var.get_kind() != EntityKind::VarDecl
+            || !var
+                .get_semantic_parent()
+                .is_some_and(|p| is_fn(p.get_kind()))
+        {
+            return;
+        }
+        let Some(w) = self.local_word(rhs) else {
+            return;
+        };
+        let is_assign = at.get_kind() == EntityKind::CallExpr || op_of(at).as_deref() == Some("=");
+        if is_assign {
+            self.locals.insert(var, w);
+        }
+    }
+
+    /// `t.find(w)`, `t.at(w)`, `t.count(w)`, `t.contains(w)`, `t[w]` on a table variable
+    /// (`std::map` of functions): the word looked up in the table.
+    fn map_lookup(&mut self, e: Entity<'tu>, n: &str) {
+        let k = e.get_children();
+        let (obj, key) = if n == "operator[]" {
+            match (k.first(), k.last()) {
+                (Some(a), Some(b)) if k.len() >= 3 => (Some(*a), Some(*b)),
+                _ => (None, None),
+            }
+        } else {
+            (receiver(&e), args_of(&e).into_iter().next())
+        };
+        let (Some(obj), Some(key)) = (obj, key) else {
+            return;
+        };
+        let obj = unwrap(obj);
+        if obj.get_kind() != EntityKind::DeclRefExpr {
+            return;
+        }
+        let Some(usr) = obj
+            .get_reference()
+            .filter(|r| r.get_kind() == EntityKind::VarDecl)
+            .and_then(|r| r.get_usr())
+            .map(|u| u.0)
+        else {
+            return;
+        };
+        self.reference(obj);
+        if !self.out.tables.iter().any(|t| t.usr == usr) {
+            return;
+        }
+        let Some(w) = self.word_of(key) else { return };
+        let l = Lookup {
+            func: self.func.clone(),
+            table: usr,
+            word: w,
+            at: pos(&e),
+            guarded: self.guarded,
+        };
+        if !self.out.lookups.contains(&l) {
+            self.out.lookups.push(l);
         }
     }
 
@@ -1202,26 +1518,16 @@ impl<'tu> Scan<'_, 'tu> {
     fn finish_cli11(&mut self) {
         let has_children: HashSet<usize> = self.nodes.iter().filter_map(|n| n.parent).collect();
         for (i, n) in self.nodes.iter().enumerate() {
-            if has_children.contains(&i) || n.parent.is_none() {
+            if has_children.contains(&i) || n.root.is_some() || n.picks.is_empty() {
                 continue;
             }
-            let mut path = Vec::new();
-            let mut at = Some(i);
-            let mut program = None;
-            while let Some(k) = at {
-                let x = &self.nodes[k];
-                if x.parent.is_none() {
-                    program = x.name.clone();
-                    break;
-                }
-                path.push(x.name.clone().unwrap_or_default());
-                at = x.parent;
-            }
-            path.reverse();
+            let Some((root, path)) = self.chain(i) else {
+                continue;
+            };
             for p in &n.picks {
                 self.out.cli11.push(Cli11 {
                     func: self.func.clone(),
-                    program: program.clone(),
+                    root: root.clone(),
                     path: path.clone(),
                     desc: n.desc.clone(),
                     handler: p.handler.clone(),
@@ -1243,13 +1549,26 @@ impl<'tu> Scan<'_, 'tu> {
         comparisons(cond, &mut found);
         let mut word: Option<Word> = None;
         let mut literals = Vec::new();
+        // `main`'s words by place, for `argv[2]` and later: (place, string)
+        let mut places: Vec<(u32, String)> = Vec::new();
         for (side, other) in found {
             let Some(w) = self.word_of(side) else {
                 continue;
             };
             match other {
                 Other::Lit(s) => {
-                    if word.as_ref().is_none_or(|x| *x == w) {
+                    if let Some(k) = argv_place(&w) {
+                        places.push((k, s.clone()));
+                    }
+                    let later = match (&word, argv_place(&w)) {
+                        (Some(x), Some(k)) => argv_place(x).is_some_and(|j| k > j),
+                        _ => false,
+                    };
+                    if later {
+                        word = Some(w);
+                        literals.clear();
+                        literals.push(s);
+                    } else if word.as_ref().is_none_or(|x| *x == w) {
                         word = Some(w);
                         if !literals.contains(&s) {
                             literals.push(s);
@@ -1274,12 +1593,41 @@ impl<'tu> Scan<'_, 'tu> {
                 }
             }
         }
+        // the words before an `argv[n]`: compared in this condition or around it
+        let place = word.as_ref().and_then(argv_place);
+        let mut prefix = Vec::new();
+        if let Some(n) = place {
+            for k in 1..n {
+                let here = places.iter().find(|(j, _)| *j == k).map(|x| x.1.clone());
+                let around = self
+                    .argv_ctx
+                    .iter()
+                    .rev()
+                    .find(|(j, _)| *j == k)
+                    .map(|x| x.1.clone());
+                match here.or(around) {
+                    Some(s) => prefix.push(s),
+                    None => {
+                        prefix.clear();
+                        break;
+                    }
+                }
+            }
+        }
         let pick = self.cli11_pick(cond);
         self.node(cond);
         let saved = (self.branch, self.guarded);
+        let ctx_len = self.argv_ctx.len();
         if let Some(then) = then {
             if let Some(w) = word.clone() {
                 let body = self.body_of(then);
+                if let (Some(n), [one]) = (place, literals.as_slice()) {
+                    for (k, s) in prefix.iter().enumerate() {
+                        self.argv_ctx
+                            .push((u32::try_from(k).unwrap_or(0) + 1, s.clone()));
+                    }
+                    self.argv_ctx.push((n, one.clone()));
+                }
                 self.out.branches.push(Branch {
                     func: self.func.clone(),
                     word: w,
@@ -1290,6 +1638,7 @@ impl<'tu> Scan<'_, 'tu> {
                     body,
                     ends: ends(&then),
                     guarded: self.guarded,
+                    prefix,
                 });
                 self.branch = Some(pos(&e));
             } else if let Some(n) = pick {
@@ -1305,6 +1654,7 @@ impl<'tu> Scan<'_, 'tu> {
             }
             self.node(then);
         }
+        self.argv_ctx.truncate(ctx_len);
         (self.branch, self.guarded) = saved;
         if let Some(o) = other {
             if o.get_kind() == EntityKind::IfStmt && word.is_some() {
@@ -1313,6 +1663,15 @@ impl<'tu> Scan<'_, 'tu> {
                 self.node(o);
             }
         }
+    }
+}
+
+/// The place of a word of `main`: 1 for `argv[1]`, `n` for `argv[n]`.
+fn argv_place(w: &Word) -> Option<u32> {
+    match w {
+        Word::Argv => Some(1),
+        Word::ArgvAt(n) => Some(*n),
+        _ => None,
     }
 }
 
@@ -1474,6 +1833,7 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
     }
     let tables = tables::resolve(tus, &function, &resolve);
     let table_of = |usr: &str| tables.iter().find(|t| t.usr == usr);
+    let apps = AppPaths::new(tus, &function, &resolve, &bin_of);
 
     // chains: the branches of one function comparing one word in one block
     type ChainKey = (usize, At, Word);
@@ -1517,6 +1877,8 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
         };
         match w {
             Word::Argv => bin_of(f).map(|b| top(vec![b], false)).into_iter().collect(),
+            // its path comes with the branch (the words before it)
+            Word::ArgvAt(_) => Vec::new(),
             Word::Argv0 => vec![top(Vec::new(), false)],
             Word::Positional(p) => p
                 .clone()
@@ -1570,7 +1932,21 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
             let (lits, end) = &chains[&(*f, b.block, b.word.clone())];
             let h = handler_of(&b.body, *f);
             let falls = !b.ends && after_calls(*f, *end);
-            for p in word_paths(*f, &b.word, &handler_paths, &param_paths) {
+            let paths = match b.word {
+                Word::ArgvAt(n) if b.prefix.len() + 1 == n as usize => bin_of(*f)
+                    .map(|bin| Path {
+                        words: std::iter::once(bin)
+                            .chain(b.prefix.iter().cloned())
+                            .collect(),
+                        option: false,
+                        direct: true,
+                    })
+                    .into_iter()
+                    .collect(),
+                Word::ArgvAt(_) => Vec::new(),
+                _ => word_paths(*f, &b.word, &handler_paths, &param_paths),
+            };
+            for p in paths {
                 if p.option || (!p.direct && lits.len() < 2) || p.words.len() >= PATH_WORDS {
                     continue;
                 }
@@ -1609,7 +1985,7 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
                     cands.push(Cand {
                         words,
                         root: Some(e.func),
-                        file: t.file.clone(),
+                        file: e.file.clone(),
                         line: e.line,
                         desc: e.desc.clone(),
                         guarded: l.guarded,
@@ -1619,27 +1995,27 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
         }
         // CLI11
         for (x, f) in &cli11 {
-            let Some(program) = x.program.clone().or_else(|| bin_of(*f)) else {
-                continue;
-            };
-            let mut words = vec![program];
-            words.extend(x.path.iter().cloned());
             let h = x
                 .handler
                 .as_deref()
                 .and_then(|u| resolve(u, Some(*f)))
                 .or_else(|| handler_of(&x.body, *f));
-            match h {
-                Some(h) => cands.push(Cand {
-                    words,
-                    root: Some(h),
-                    file: x.func.file.clone(),
-                    line: x.at.line,
-                    desc: x.desc.clone(),
-                    guarded: false,
-                }),
-                None if x.ends => inline.push((words, x.func.file.clone(), x.at.line, false)),
-                None => {}
+            for words in apps.expand(*f, &x.root, &x.path, &resolve, &bin_of) {
+                if words.len() > PATH_WORDS {
+                    continue;
+                }
+                match h {
+                    Some(h) => cands.push(Cand {
+                        words,
+                        root: Some(h),
+                        file: x.func.file.clone(),
+                        line: x.at.line,
+                        desc: x.desc.clone(),
+                        guarded: false,
+                    }),
+                    None if x.ends => inline.push((words, x.func.file.clone(), x.at.line, false)),
+                    None => {}
+                }
             }
         }
         for c in &cands {
@@ -1732,6 +2108,127 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
     report.inline_handlers = inl;
     report.subcommands = commands.len();
     Out { commands, report }
+}
+
+/// CLI11 paths across functions (C3-5): the paths each app parameter gets from its callers and
+/// the subcommands functions return below a parameter.
+struct AppPaths {
+    params: HashMap<(usize, u32), BTreeSet<Vec<String>>>,
+    rets: HashMap<usize, Vec<(u32, Vec<Step>)>>,
+}
+
+type Resolve<'a> = dyn Fn(&str, Option<usize>) -> Option<usize> + 'a;
+type BinOf<'a> = dyn Fn(usize) -> Option<String> + 'a;
+
+impl AppPaths {
+    fn new(
+        tus: &[Tu],
+        function: &dyn Fn(&FnRef) -> Option<usize>,
+        resolve: &Resolve,
+        bin_of: &BinOf,
+    ) -> Self {
+        let mut a = Self {
+            params: HashMap::new(),
+            rets: HashMap::new(),
+        };
+        let mut passes: Vec<(&AppPass, usize)> = Vec::new();
+        for tu in tus {
+            for r in &tu.cli.app_rets {
+                if let Some(f) = function(&r.func) {
+                    let list = a.rets.entry(f).or_default();
+                    if !list.iter().any(|x| x.0 == r.param && x.1 == r.path) {
+                        list.push((r.param, r.path.clone()));
+                    }
+                }
+            }
+            for p in &tu.cli.app_passes {
+                if let Some(f) = function(&p.func)
+                    && !passes.iter().any(|(q, g)| *g == f && *q == p)
+                {
+                    passes.push((p, f));
+                }
+            }
+        }
+        for _ in 0..ROUNDS {
+            let mut grew = false;
+            for (p, f) in &passes {
+                let Some(to) = resolve(&p.callee, Some(*f)) else {
+                    continue;
+                };
+                for path in a.expand(*f, &p.root, &p.path, resolve, bin_of) {
+                    let set = a.params.entry((to, p.arg)).or_default();
+                    if set.len() < PATHS_MAX && path.len() <= PATH_WORDS && set.insert(path) {
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        a
+    }
+
+    /// The whole paths (program name first) of a node of function `f`.
+    fn expand(
+        &self,
+        f: usize,
+        root: &AppRoot,
+        path: &[Step],
+        resolve: &Resolve,
+        bin_of: &BinOf,
+    ) -> Vec<Vec<String>> {
+        let bases: Vec<Vec<String>> = match root {
+            AppRoot::Program(p) => p
+                .clone()
+                .or_else(|| bin_of(f))
+                .map(|b| vec![b])
+                .into_iter()
+                .collect(),
+            AppRoot::Param(k) => self
+                .params
+                .get(&(f, *k))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default(),
+        };
+        self.below(f, bases, path, resolve, 0)
+    }
+
+    fn below(
+        &self,
+        f: usize,
+        mut paths: Vec<Vec<String>>,
+        steps: &[Step],
+        resolve: &Resolve,
+        depth: usize,
+    ) -> Vec<Vec<String>> {
+        if depth > 8 {
+            return Vec::new();
+        }
+        for s in steps {
+            match s {
+                Step::Name(n) => {
+                    for p in &mut paths {
+                        p.push(n.clone());
+                    }
+                }
+                Step::Ret { callee, arg } => {
+                    let Some(c) = resolve(callee, Some(f)) else {
+                        return Vec::new();
+                    };
+                    let mut next = Vec::new();
+                    for (param, tail) in self.rets.get(&c).into_iter().flatten() {
+                        if param == arg {
+                            next.extend(self.below(c, paths.clone(), tail, resolve, depth + 1));
+                        }
+                    }
+                    paths = next;
+                }
+            }
+            paths.truncate(PATHS_MAX);
+        }
+        paths
+    }
 }
 
 fn is_option(s: &str) -> bool {

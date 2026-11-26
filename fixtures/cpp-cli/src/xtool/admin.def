@@ -1,0 +1,3 @@
+/* xtool admin commands: one ADMIN(name, description) per line, read by src/xtool/main.c */
+ADMIN(gc, "collect garbage")
+ADMIN(check, "check the store")

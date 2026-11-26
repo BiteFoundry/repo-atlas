@@ -10,6 +10,7 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 | `fixtures/cpp-precise/` | C3-2 정확도의 합성 사례와 정답(끝 장) |
 | `watch/cpp/lz4.json`, `leveldb.json`, `ninja.json` | 공개 저장소의 고정 커밋, 빌드와 컴파일 명령 만드는 법, 진입점 정답, 호출 표본 30곳 |
 | `fixtures/cpp-http/`, `watch/cpp/file-server.json` | C2-4 HTTP와 gRPC: 합성 사례(shim으로 흉내 낸 cpp-httplib, Crow, Drogon, Boost.Beast, gRPC)와 공개 저장소 file-server의 라우트 정답. 규칙은 `docs/result-cpp2/C2-4-design.md` |
+| `watch/cpp/cxxopts.json`, `crow_example1.json`, `grpc-cpp-async.json` | C3-5 공개 저장소 정답: cxxopts의 Catch2 시험, crow_example1의 Crow 라우트와 블루프린트, grpc-cpp-async의 gRPC 비동기 서버. 고른 이유와 수치는 `docs/result-cpp3/C3-5.md` |
 | `watch/cpp/tools/cxxscan/` | 표본을 뽑을 때 쓴 libclang 스캐너(Rust, 이 저장소 workspace에 들지 않음). 추출기가 아님 |
 | `watch/cpp/tools/sample.mjs` | 스캐너 출력에서 씨앗 난수로 표본을 뽑고, 정답 파일의 표본과 같은지 봄 |
 | `scripts/cpp-compare.mjs` | 정답과 repo-atlas 데이터 대조 |
@@ -35,6 +36,7 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 | `notFunctions`, `notEdges` | 고정 사례에서 함수나 엣지가 되면 안 되는 것과 이유 |
 | `notCommands` | 커맨드가 되면 안 되는 것(`{path?, root?, at, why, stage}`). 루트 key나 경로가 같은 데이터 커맨드가 있으면 안 됨(C2-3, C2-4가 같이 씀) |
 | `routesComplete` | C2-4: `true`면 HTTP와 gRPC 라우트가 전부라서 정답에 없는 라우트를 실패로 셈. 라우트 커맨드는 `{group: "HTTP API" 또는 "gRPC", verb, path, root, reg}`이고 `scripts/cpp-compare.mjs`의 `compareRoutes`가 동사, 경로, 루트, 등록 줄을 봄. net 엣지는 `via`와 `conf: "inferred"`를 Rust 데이터와 같이 적음 |
+| `commandCollisions` | C3-5: 보고서 `adapters.commandCollisions`와 같아야 할 줄 목록(`id 등록1 등록2 …`). 있을 때만 `compareCollisions`가 봄 |
 | `outOfScope` | 진입점이지만 이 목록에서 세지 않는 것과 이유 |
 | `indirect` | C2-1의 간접 호출 곳 목록(6장) |
 | `sample` | 표본의 씨앗, 모집단, 뽑는 법, 읽은 방법 |

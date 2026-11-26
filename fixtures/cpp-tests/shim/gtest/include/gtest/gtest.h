@@ -1,7 +1,7 @@
 // Self-written stand-in for the GoogleTest names repo-atlas looks at (shim/README.md). Not
 // GoogleTest code: only the macro names and the shape they expand to imitate it (a test class
 // with TestBody and a static registration, parameterized and typed registries). Enough to build
-// and run the fixture's tests; `--gtest_list_tests` prints the full test names.
+// and run the fixture's tests; `--gtest_list_tests` prints the test names as gtest lays them out.
 #ifndef SHIM_GTEST_GTEST_H
 #define SHIM_GTEST_GTEST_H
 
@@ -229,7 +229,15 @@ inline bool Disabled(const std::string &name) {
 inline int RunAllTests() {
   ExpandParameterized();
   if (ListOnly()) {
-    for (auto &t : Registry()) std::printf("%s\n", t->name.c_str());
+    // gtest's layout, which CMake's gtest_discover_tests reads: "Suite." then "  name" lines
+    std::string suite;
+    for (auto &t : Registry()) {
+      std::size_t dot = t->name.find('.');
+      std::string s = t->name.substr(0, dot + 1);
+      if (s != suite) std::printf("%s\n", s.c_str());
+      suite = s;
+      std::printf("  %s\n", t->name.substr(dot + 1).c_str());
+    }
     return 0;
   }
   int run = 0, failed = 0, disabled = 0;

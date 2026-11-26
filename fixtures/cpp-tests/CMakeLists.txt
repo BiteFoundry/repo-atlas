@@ -48,7 +48,7 @@ target_link_libraries(tests_gtest PRIVATE tkcore tkapi tkc gtest_main_shim)
 add_executable(tests_catch tests/catch/catch_test.cpp)
 target_link_libraries(tests_catch PRIVATE tkcore catch2_main_shim)
 
-add_executable(tests_doctest tests/doctest/main.cpp tests/doctest/api_test.cpp)
+add_executable(tests_doctest tests/doctest/main.cpp tests/doctest/api_test.cpp tests/doctest/suite_test.cpp)
 target_link_libraries(tests_doctest PRIVATE tkcore tkapi doctest_shim)
 
 install(TARGETS tkapi tkc tkcli)
@@ -67,3 +67,11 @@ add_test(NAME cmake_echo COMMAND ${CMAKE_COMMAND} -E echo ok)
 if(TK_EXTRA_TESTS)
   add_test(NAME selfcheck_slow COMMAND tk_selfcheck --slow)
 endif()
+
+# C3-5: typed and value-parameterized tests split over files, run through gtest_discover_tests
+# (CMake's GoogleTest module asks the program for its tests with --gtest_list_tests after the build)
+add_executable(tests_gtest2 tests/gtest2/stack_narrow.cpp tests/gtest2/stack_wide.cpp
+                            tests/gtest2/fill_test.cpp tests/gtest2/fill_values.cpp)
+target_link_libraries(tests_gtest2 PRIVATE tkcore gtest_main_shim)
+include(GoogleTest)
+gtest_discover_tests(tests_gtest2)

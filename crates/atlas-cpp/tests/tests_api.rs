@@ -242,7 +242,7 @@ fn cpp_tests_fixture() {
     assert_eq!(data["base"]["edges"].as_array().unwrap().len(), want.len());
 
     assert_eq!(tests_in(&data, &keys), tests_of(&exp));
-    assert_eq!(tests_of(&exp).len(), 18);
+    assert_eq!(tests_of(&exp).len(), 24);
     assert_eq!(commands_in(&data, &keys, "FFI"), api_of(&exp));
     assert_eq!(api_of(&exp).len(), 13);
 
@@ -283,6 +283,7 @@ fn cpp_tests_fixture() {
             "tests_catch",
             "tests_doctest",
             "tests_gtest",
+            "tests_gtest2",
             "tk_selfcheck"
         ]
     );

@@ -317,6 +317,56 @@ fn named_var<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
     found
 }
 
+/// A class that derives from `crow::Blueprint` (C3-5).
+fn blueprint_class(class: &Entity) -> bool {
+    matches!(
+        class.get_kind(),
+        EntityKind::StructDecl | EntityKind::ClassDecl
+    ) && class.get_children().iter().any(|b| {
+        b.get_kind() == EntityKind::BaseSpecifier
+            && b.get_type()
+                .and_then(|t| t.get_declaration())
+                .is_some_and(|d| qualified(&origin(d)) == "crow::Blueprint")
+    })
+}
+
+/// What a blueprint expression stands for: its variable's USR, or (C3-5) the USR of the class
+/// derived from `crow::Blueprint` it is (`*this` in its constructor, a variable of that class).
+fn blueprint_key(e: &Entity, var_only: bool) -> Option<String> {
+    let mut this = None;
+    let look = |c: &Entity| c.get_kind() == EntityKind::ThisExpr;
+    if look(e) {
+        this = Some(*e);
+    }
+    if this.is_none() {
+        e.visit_children(|c, _| {
+            if look(&c) {
+                this = Some(c);
+                return EntityVisitResult::Break;
+            }
+            EntityVisitResult::Recurse
+        });
+    }
+    if let Some(t) = this {
+        let class = t
+            .get_type()
+            .and_then(|t| t.get_pointee_type())
+            .and_then(|t| t.get_declaration())?;
+        return blueprint_class(&class)
+            .then(|| class.get_usr().map(|u| u.0))
+            .flatten();
+    }
+    let v = named_var(e).filter(|v| !var_only || v.get_kind() == EntityKind::VarDecl)?;
+    if let Some(class) = v
+        .get_type()
+        .and_then(|t| t.get_declaration())
+        .filter(blueprint_class)
+    {
+        return class.get_usr().map(|u| u.0);
+    }
+    v.get_usr().map(|u| u.0)
+}
+
 /// The object a member call is made on: the expression under its `MemberRefExpr`.
 fn receiver<'tu>(call: &Entity<'tu>) -> Option<Entity<'tu>> {
     let m = call
@@ -338,6 +388,10 @@ struct Reader<'s> {
     scope: &'s Scope,
     files: HashMap<PathBuf, Option<String>>,
     out: TuHttp,
+    /// header-only libraries kept in the repository (`vendored.rs`): library code, not handlers
+    libs: Vec<String>,
+    /// route tables read, with the verb they were read under
+    seen_tables: HashSet<(String, Option<String>)>,
 }
 
 fn canonical(p: &Path) -> PathBuf {
@@ -351,6 +405,8 @@ pub fn collect(root: Entity, scope: &Scope) -> TuHttp {
         scope,
         files: HashMap::new(),
         out: TuHttp::default(),
+        libs: crate::vendored::libraries(root, scope),
+        seen_tables: HashSet::new(),
     };
     r.decls(root);
     r.out
@@ -389,7 +445,10 @@ impl Reader<'_> {
 
     /// A function declared in a repository file (whether or not this unit has its body).
     fn repo_function(&mut self, r: &Entity) -> bool {
-        is_function(r.get_kind()) && !is_lambda_call(r) && self.file_of(&origin(*r)).is_some()
+        is_function(r.get_kind())
+            && !is_lambda_call(r)
+            && self.file_of(&origin(*r)).is_some()
+            && !crate::vendored::of(&origin(*r), &self.libs)
     }
 
     fn decls(&mut self, parent: Entity) {
@@ -400,6 +459,11 @@ impl Reader<'_> {
                 _ => {}
             }
             match e.get_kind() {
+                EntityKind::Namespace if crate::vendored::of(&e, &self.libs) => {}
+                EntityKind::Namespace
+                    if e.get_name().is_some_and(|n| self.libs.contains(&n))
+                        && e.get_semantic_parent()
+                            .is_some_and(|p| p.get_kind() == EntityKind::TranslationUnit) => {}
                 EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl => {
                     self.decls(e)
                 }
@@ -451,6 +515,27 @@ impl Reader<'_> {
         });
         if let Some(prefix) = prefix {
             self.out.blueprints.push(Blueprint { usr: usr.0, prefix });
+        }
+    }
+
+    /// A class made from `crow::Blueprint` (C3-5): `struct Users : crow::Blueprint { Users(); }`
+    /// whose constructor gives the prefix (`: crow::Blueprint("user")`) and adds routes on `*this`.
+    /// The blueprint is the class (its USR): every variable of it serves the same routes.
+    fn blueprint_base(&mut self, c: &Entity, ctor: &Entity) {
+        let Some(class) = ctor.get_semantic_parent().filter(|k| blueprint_class(k)) else {
+            return;
+        };
+        let (Some(usr), Some(prefix)) = (
+            class.get_usr(),
+            c.get_arguments()
+                .and_then(|a| a.into_iter().next())
+                .and_then(|a| literal(&a)),
+        ) else {
+            return;
+        };
+        let b = Blueprint { usr: usr.0, prefix };
+        if !self.out.blueprints.contains(&b) {
+            self.out.blueprints.push(b);
         }
     }
 
@@ -531,11 +616,26 @@ impl Reader<'_> {
             let name = r.get_name().unwrap_or_default();
             let class = class_of(&r).unwrap_or_default();
             match (class.as_str(), name.as_str()) {
+                ("crow::Blueprint", "Blueprint") if f.get_kind() == EntityKind::Constructor => {
+                    self.blueprint_base(&c, &f);
+                }
                 ("httplib::Server", n) if HTTPLIB_VERBS.contains(&n) => {
                     self.httplib_route(&c, &from, &verb_name(n));
                 }
                 ("httplib::Server", "set_error_handler") => {
-                    self.inline(&c, &from, "FALLBACK", String::new());
+                    // a repository function given by name as the fallback is a command (C3-5)
+                    let handler = c
+                        .get_arguments()
+                        .and_then(|a| a.into_iter().next())
+                        .and_then(|h| self.named_handler(&h));
+                    self.route(
+                        &c,
+                        &from,
+                        vec!["FALLBACK".into()],
+                        String::new(),
+                        handler,
+                        None,
+                    );
                 }
                 ("httplib::Server", "set_mount_point") => {
                     if let Some(p) = first_literal(&c) {
@@ -568,6 +668,7 @@ impl Reader<'_> {
                     self.drogon_method(&c, &f, &from);
                 }
                 (k, "target") if k.starts_with("boost::beast::http::") => beast = true,
+                (_, n) if n.starts_with("Request") && self.async_request(&c, &r, &from) => {}
                 _ => self.stub_call(&c, &r, &from),
             }
         }
@@ -616,6 +717,32 @@ impl Reader<'_> {
         // `const auto h = [](…) {…}; svr.Get("/x", h);`
         let l = var.and_then(|v| first_kind(&v, EntityKind::LambdaExpr))?;
         self.lambda(&l)
+    }
+
+    /// The handler of a fallback (C3-5): a repository function given by name. A lambda stays an
+    /// inline report even when it calls one repository function, as before C3-5 (Rust leaves
+    /// `fallback(handler)` a call edge; only a function nothing in the repository calls is made a
+    /// command here).
+    fn named_handler<'tu>(&mut self, e: &Entity<'tu>) -> Option<FnRef> {
+        if first_kind(e, EntityKind::LambdaExpr).is_some() {
+            return None;
+        }
+        let mut named = None;
+        let mut look = |c: &Entity<'tu>| {
+            if c.get_kind() == EntityKind::DeclRefExpr
+                && let Some(r) = c.get_reference()
+                && named.is_none()
+            {
+                named = Some(r);
+            }
+        };
+        look(e);
+        e.visit_children(|c, _| {
+            look(&c);
+            EntityVisitResult::Recurse
+        });
+        let r = named?;
+        self.repo_function(&r).then(|| self.fn_ref(&r)).flatten()
     }
 
     /// A lambda's handler: the one repository function it calls, else none (inline).
@@ -718,7 +845,15 @@ impl Reader<'_> {
         });
         let Some((call, kind)) = rule else { return };
         if kind == "catchall_route" {
-            self.inline(&call, from, "FALLBACK", String::new());
+            let handler = self.named_handler(h);
+            self.route(
+                &call,
+                from,
+                vec!["FALLBACK".into()],
+                String::new(),
+                handler,
+                None,
+            );
             return;
         }
         let Some(path) = call
@@ -729,15 +864,12 @@ impl Reader<'_> {
             return;
         };
         let blueprint = if kind == "new_rule_tagged" {
-            // the prefix comes from the blueprint variable; without one the route is not read
-            let Some(usr) = receiver(&call)
-                .and_then(|r| named_var(&r))
-                .filter(|v| v.get_kind() == EntityKind::VarDecl)
-                .and_then(|v| v.get_usr())
-            else {
+            // the prefix comes from the blueprint variable (or, C3-5, the blueprint class whose
+            // constructor adds the route on `*this`); without one the route is not read
+            let Some(usr) = receiver(&call).and_then(|r| blueprint_key(&r, true)) else {
                 return;
             };
-            Some(usr.0)
+            Some(usr)
         } else {
             None
         };
@@ -753,24 +885,17 @@ impl Reader<'_> {
         let child = c
             .get_arguments()
             .and_then(|a| a.into_iter().next())
-            .and_then(|a| named_var(&a))
-            .and_then(|v| v.get_usr());
+            .and_then(|a| blueprint_key(&a, false));
         let Some(child) = child else { return };
         let parent = if under_blueprint {
-            let Some(p) = receiver(c)
-                .and_then(|r| named_var(&r))
-                .and_then(|v| v.get_usr())
-            else {
+            let Some(p) = receiver(c).and_then(|r| blueprint_key(&r, false)) else {
                 return;
             };
-            Some(p.0)
+            Some(p)
         } else {
             None
         };
-        let m = Mount {
-            parent,
-            child: child.0,
-        };
+        let m = Mount { parent, child };
         if !self.out.mounts.contains(&m) {
             self.out.mounts.push(m);
         }
@@ -822,6 +947,51 @@ impl Reader<'_> {
         self.route(c, from, verbs, strip_query(&path), handler, None);
     }
 
+    /// `service->RequestX(&ctx, &req, &responder, cq, cq, tag)` of a generated async service
+    /// (`WithAsyncMethod_X` in a class with `service_full_name()`, C3-5): the function that asks
+    /// for the call is where it is served (a call object's `Proceed`), so it is the command's root.
+    fn async_request(&mut self, c: &Entity, r: &Entity, from: &Option<FnRef>) -> bool {
+        if r.get_kind() != EntityKind::Method {
+            return false;
+        }
+        let Some(p) = r.get_semantic_parent().map(origin) else {
+            return false;
+        };
+        let Some(method) = p
+            .get_name()
+            .and_then(|n| n.strip_prefix("WithAsyncMethod_").map(str::to_string))
+        else {
+            return false;
+        };
+        if r.get_name().as_deref() != Some(&format!("Request{method}")) {
+            return false;
+        }
+        let Some(outer) = p.get_semantic_parent() else {
+            return false;
+        };
+        let generated = outer.get_children().iter().any(|x| {
+            x.get_kind() == EntityKind::Method
+                && x.get_name().as_deref() == Some("service_full_name")
+        });
+        let (Some(service), Some(from), Some(reg)) = (outer.get_name(), from.clone(), self.loc(c))
+        else {
+            return false;
+        };
+        if !generated {
+            return false;
+        }
+        let rpc = Rpc {
+            method: from,
+            service,
+            name: method,
+            reg,
+        };
+        if !self.out.rpcs.contains(&rpc) {
+            self.out.rpcs.push(rpc);
+        }
+        true
+    }
+
     /// A call of a generated gRPC client's method (`StubInterface`, `Stub` in a class with
     /// `service_full_name()`): a request to `Service.Method`.
     fn stub_call(&mut self, c: &Entity, r: &Entity, from: &Option<FnRef>) {
@@ -867,10 +1037,26 @@ impl Reader<'_> {
 
     /// A hand-written Beast router: `if` conditions that compare `req.target()` (or a local
     /// variable made from it) with a literal path, the verb from `req.method() == verb::x` in the
-    /// same `&&` chain or the `case verb::x:` of a `switch (req.method())` around it.
+    /// same `&&` chain or the `case verb::x:` of a `switch (req.method())` around it. C3-5: paths
+    /// joined with `||`; the verb of an `if (req.method() == verb::x)` around; early returns
+    /// (`if (req.method() != verb::x) return …;` gives the verb to the rest of the block,
+    /// `if (req.target() != "/x") return …;` makes the rest of the block the route `/x`); route
+    /// tables (`tables.rs`) looked up with the path (`kRoutes.find(std::string(req.target()))`) or
+    /// walked by a loop that compares it with an element's string.
     fn beast(&mut self, e: Entity, from: &Option<FnRef>, case: Option<&str>) {
+        let block = e.get_kind() == EntityKind::CompoundStmt;
+        self.beast_list(&e.get_children(), block, from, case);
+    }
+
+    fn beast_list(
+        &mut self,
+        kids: &[Entity],
+        block: bool,
+        from: &Option<FnRef>,
+        case: Option<&str>,
+    ) {
         let mut case_verb: Option<String> = case.map(str::to_string);
-        for c in e.get_children() {
+        for (i, &c) in kids.iter().enumerate() {
             match c.get_kind() {
                 EntityKind::LambdaExpr => {}
                 EntityKind::SwitchStmt => {
@@ -887,15 +1073,173 @@ impl Reader<'_> {
                     }
                 }
                 EntityKind::IfStmt => {
+                    if block && let Some(g) = beast_guard(&c) {
+                        match g {
+                            Guard::Verb(v) => case_verb = Some(v),
+                            Guard::Path(path, at) => {
+                                let handler = self.calls_one_of(&kids[i + 1..]);
+                                let verb = case_verb.clone().unwrap_or_else(|| "ANY".into());
+                                self.route(&at, from, vec![verb], path, handler, None);
+                            }
+                        }
+                        continue;
+                    }
                     self.beast_if(&c, from, case_verb.as_deref());
-                    self.beast(c, from, case_verb.as_deref());
+                    let ch = c.get_children();
+                    match (method_only(&c), ch.len()) {
+                        (Some(v), 2 | 3) => {
+                            self.beast_list(&ch[1..2], false, from, Some(&v));
+                            self.beast_list(&ch[2..], false, from, case_verb.as_deref());
+                        }
+                        _ => self.beast(c, from, case_verb.as_deref()),
+                    }
                 }
                 EntityKind::CaseStmt | EntityKind::DefaultStmt => {
                     case_verb = None;
                     self.beast(c, from, None);
                 }
-                _ => self.beast(c, from, case_verb.as_deref()),
+                EntityKind::ForRangeStmt | EntityKind::ForStmt => {
+                    self.beast_table_loop(&c, from, case_verb.as_deref());
+                    self.beast(c, from, case_verb.as_deref());
+                }
+                EntityKind::CompoundStmt
+                | EntityKind::WhileStmt
+                | EntityKind::DoStmt
+                | EntityKind::TryStmt => self.beast(c, from, case_verb.as_deref()),
+                _ => {
+                    self.beast_lookup(&c, from, case_verb.as_deref());
+                    self.beast(c, from, case_verb.as_deref());
+                }
             }
+        }
+    }
+
+    /// Routes of a table (`tables.rs`): one per element whose name is a path.
+    fn table_routes(&mut self, var: Entity, from: &Option<FnRef>, verb: Option<&str>) {
+        let Some(usr) = var.get_usr() else { return };
+        if !self.seen_tables.insert((usr.0, verb.map(str::to_string))) {
+            return;
+        }
+        let Some(t) = crate::tables::table_of(var, &mut |x| self.file_of(x)) else {
+            return;
+        };
+        let verb = verb.unwrap_or("ANY").to_string();
+        for e in &t.entries {
+            if !e.name.starts_with('/') {
+                continue;
+            }
+            self.out.routes.push(Route {
+                verbs: vec![verb.clone()],
+                path: e.name.clone(),
+                handler: Some(FnRef {
+                    usr: e.func.clone(),
+                    file: None,
+                }),
+                reg: Loc {
+                    file: e.file.clone().unwrap_or_else(|| t.file.clone()),
+                    line: e.at.line,
+                },
+                from: from.clone(),
+                blueprint: None,
+            });
+        }
+    }
+
+    /// `t.find(path)`, `t.at(path)`, `t.count(path)`, `t.contains(path)` with the request's path,
+    /// `t` a table variable, in the statement `s` (not in lambdas).
+    fn beast_lookup<'tu>(&mut self, s: &Entity<'tu>, from: &Option<FnRef>, verb: Option<&str>) {
+        let mut found: Vec<Entity<'tu>> = Vec::new();
+        let mut look = |c: Entity<'tu>| {
+            if c.get_kind() != EntityKind::CallExpr {
+                return;
+            }
+            let Some(r) = c.get_reference() else { return };
+            if !matches!(
+                r.get_name().as_deref(),
+                Some("find" | "at" | "count" | "contains")
+            ) {
+                return;
+            }
+            let Some(arg) = c.get_arguments().and_then(|a| a.into_iter().next()) else {
+                return;
+            };
+            if !is_target(&arg) {
+                return;
+            }
+            if let Some(obj) = receiver(&c).and_then(|o| named_var(&o))
+                && obj.get_kind() == EntityKind::VarDecl
+            {
+                found.push(obj);
+            }
+        };
+        look(*s);
+        s.visit_children(|c, _| {
+            if c.get_kind() == EntityKind::LambdaExpr {
+                return EntityVisitResult::Continue;
+            }
+            look(c);
+            EntityVisitResult::Recurse
+        });
+        for v in found {
+            self.table_routes(v, from, verb);
+        }
+    }
+
+    /// A loop over a table whose body compares the request's path with an element's string
+    /// (`for (const Route &r : kRoutes) if (req.target() == r.path) return r.run(req);`).
+    fn beast_table_loop<'tu>(&mut self, l: &Entity<'tu>, from: &Option<FnRef>, verb: Option<&str>) {
+        let ch = l.get_children();
+        let Some((body, head)) = ch.split_last() else {
+            return;
+        };
+        let mut compares = false;
+        body.visit_children(|c, _| {
+            if let Some((a, b)) = equality(&c) {
+                let field = |x: &Entity| {
+                    let mut x = *x;
+                    for _ in 0..8 {
+                        match x.get_kind() {
+                            EntityKind::UnexposedExpr
+                            | EntityKind::ParenExpr
+                            | EntityKind::CallExpr
+                                if x.get_children().len() == 1 =>
+                            {
+                                x = x.get_children()[0]
+                            }
+                            _ => break,
+                        }
+                    }
+                    x.get_kind() == EntityKind::MemberRefExpr
+                };
+                if (is_target(&a) && field(&b)) || (is_target(&b) && field(&a)) {
+                    compares = true;
+                    return EntityVisitResult::Break;
+                }
+            }
+            EntityVisitResult::Recurse
+        });
+        if !compares {
+            return;
+        }
+        let mut tables: Vec<Entity<'tu>> = Vec::new();
+        for h in head {
+            let mut look = |c: Entity<'tu>| {
+                if c.get_kind() == EntityKind::DeclRefExpr
+                    && let Some(v) = c.get_reference()
+                    && v.get_kind() == EntityKind::VarDecl
+                    && !tables.contains(&v)
+                {
+                    tables.push(v);
+                }
+            };
+            look(*h);
+            h.visit_children(|c, _| {
+                look(c);
+                EntityVisitResult::Recurse
+            });
+        }
+        for v in tables {
+            self.table_routes(v, from, verb);
         }
     }
 
@@ -946,6 +1290,21 @@ impl Reader<'_> {
         let (Some(cond), Some(then)) = (ch.first(), ch.get(1)) else {
             return;
         };
+        // `a || b`: each side a route of the same body (C3-5)
+        let mut alts = Vec::new();
+        or_terms(cond, &mut alts);
+        for alt in alts {
+            self.beast_alt(&alt, then, from, case);
+        }
+    }
+
+    fn beast_alt(
+        &mut self,
+        cond: &Entity,
+        then: &Entity,
+        from: &Option<FnRef>,
+        case: Option<&str>,
+    ) {
         let mut terms = Vec::new();
         and_terms(cond, &mut terms);
         let mut path: Option<(String, Entity)> = None;
@@ -972,6 +1331,37 @@ impl Reader<'_> {
             .unwrap_or_else(|| "ANY".into());
         let handler = self.calls_one(then);
         self.route(&at, from, vec![verb], path, handler, None);
+    }
+
+    /// The one repository function some statements call, else none.
+    fn calls_one_of<'tu>(&mut self, stmts: &[Entity<'tu>]) -> Option<FnRef> {
+        let mut found: Vec<FnRef> = Vec::new();
+        for s in stmts {
+            let mut called: Vec<Entity<'tu>> = Vec::new();
+            let mut look = |c: Entity<'tu>| {
+                if c.get_kind() == EntityKind::CallExpr
+                    && let Some(r) = c.get_reference()
+                {
+                    called.push(r);
+                }
+            };
+            look(*s);
+            s.visit_children(|c, _| {
+                look(c);
+                EntityVisitResult::Recurse
+            });
+            for r in called {
+                if !self.repo_function(&r) || r.get_kind() == EntityKind::Constructor {
+                    continue;
+                }
+                if let Some(f) = self.fn_ref(&r)
+                    && !found.iter().any(|x| x.usr == f.usr)
+                {
+                    found.push(f);
+                }
+            }
+        }
+        (found.len() == 1).then(|| found.remove(0))
     }
 
     /// The one repository function a statement calls, else none.
@@ -1065,6 +1455,15 @@ fn is_target(e: &Entity) -> bool {
                 .is_some_and(|r| r.get_kind() == EntityKind::Constructor);
         if (x.get_kind() == EntityKind::UnexposedExpr || copy) && ch.len() == 1 {
             x = ch[0];
+        } else if x.get_kind() == EntityKind::FunctionalCastExpr
+            && let Some(&l) = ch.last()
+        {
+            // `std::string(req.target())` (C3-5)
+            x = l;
+        } else if copy && let Some(&a) = x.get_arguments().and_then(|a| a.first().copied()).as_ref()
+        {
+            // a `std::string` made from the path and an allocator
+            x = a;
         } else {
             break;
         }
@@ -1101,6 +1500,116 @@ fn and_terms<'tu>(e: &Entity<'tu>, out: &mut Vec<Entity<'tu>>) {
         return;
     }
     out.push(x);
+}
+
+/// The alternatives of `||` chains in a condition.
+fn or_terms<'tu>(e: &Entity<'tu>, out: &mut Vec<Entity<'tu>>) {
+    let mut x = *e;
+    while matches!(
+        x.get_kind(),
+        EntityKind::UnexposedExpr | EntityKind::ParenExpr
+    ) && x.get_children().len() == 1
+    {
+        x = x.get_children()[0];
+    }
+    if x.get_kind() == EntityKind::BinaryOperator && binary_op(&x).as_deref() == Some("||") {
+        for c in x.get_children() {
+            or_terms(&c, out);
+        }
+        return;
+    }
+    out.push(x);
+}
+
+/// What an early return checks (C3-5).
+enum Guard<'tu> {
+    /// `if (req.method() != verb::x) return …;`
+    Verb(String),
+    /// `if (req.target() != "/x") return …;` and the comparison
+    Path(String, Entity<'tu>),
+}
+
+/// An `if` without `else` that returns when the method or the path is not one value.
+fn beast_guard<'tu>(s: &Entity<'tu>) -> Option<Guard<'tu>> {
+    let ch = s.get_children();
+    if ch.len() != 2 {
+        return None;
+    }
+    let then = ch[1];
+    let returns = match then.get_kind() {
+        EntityKind::ReturnStmt => true,
+        EntityKind::CompoundStmt => then
+            .get_children()
+            .last()
+            .is_some_and(|l| l.get_kind() == EntityKind::ReturnStmt),
+        _ => false,
+    };
+    if !returns {
+        return None;
+    }
+    let mut c = ch[0];
+    while matches!(
+        c.get_kind(),
+        EntityKind::UnexposedExpr | EntityKind::ParenExpr
+    ) && c.get_children().len() == 1
+    {
+        c = c.get_children()[0];
+    }
+    let (a, b) = inequality(&c)?;
+    for (x, y) in [(a, b), (b, a)] {
+        if has_beast_call(&x, "method")
+            && let Some(v) = verbs_in(&y).into_iter().next()
+        {
+            return Some(Guard::Verb(v));
+        }
+        if is_target(&x)
+            && let Some(p) = literal(&y)
+            && p.starts_with('/')
+        {
+            return Some(Guard::Path(p, c));
+        }
+    }
+    None
+}
+
+/// The verb of an `if` whose condition is only `req.method() == verb::x`.
+fn method_only(s: &Entity) -> Option<String> {
+    let mut c = *s.get_children().first()?;
+    while matches!(
+        c.get_kind(),
+        EntityKind::UnexposedExpr | EntityKind::ParenExpr
+    ) && c.get_children().len() == 1
+    {
+        c = c.get_children()[0];
+    }
+    let (a, b) = equality(&c)?;
+    [(a, b), (b, a)]
+        .into_iter()
+        .find(|(x, _)| has_beast_call(x, "method"))
+        .and_then(|(_, y)| verbs_in(&y).into_iter().next())
+}
+
+/// The two sides of `a != b`, built in or an `operator!=` call.
+fn inequality<'tu>(e: &Entity<'tu>) -> Option<(Entity<'tu>, Entity<'tu>)> {
+    match e.get_kind() {
+        EntityKind::BinaryOperator if binary_op(e).as_deref() == Some("!=") => {
+            let ch = e.get_children();
+            Some((*ch.first()?, *ch.get(1)?))
+        }
+        EntityKind::CallExpr
+            if e.get_reference()
+                .and_then(|r| r.get_name())
+                .is_some_and(|n| n == "operator!=") =>
+        {
+            let args = e.get_arguments()?;
+            if args.len() == 2 {
+                return Some((args[0], args[1]));
+            }
+            let ch = e.get_children();
+            Some((*ch.first()?, *ch.last()?))
+        }
+        _ => None,
+    }
 }
 
 /// The two sides of `a == b`, built in or an `operator==` call.
@@ -1281,8 +1790,17 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
                 if !seen.insert((verb.clone(), path.clone(), reg.clone())) {
                     continue;
                 }
-                let fixed = verb == "FALLBACK" || verb == "SERVICE";
+                let fixed = verb == "SERVICE";
                 match handler.filter(|_| !fixed) {
+                    // a fallback given a function: what answers any path no route takes
+                    Some(h) if verb == "FALLBACK" => cmds.push(Cmd {
+                        id: "FALLBACK *".into(),
+                        verb: verb.clone(),
+                        label: "*".into(),
+                        group: "HTTP API",
+                        handler: h,
+                        reg: reg.clone(),
+                    }),
                     Some(h) => {
                         cmds.push(Cmd {
                             id: format!("{verb} {path}"),

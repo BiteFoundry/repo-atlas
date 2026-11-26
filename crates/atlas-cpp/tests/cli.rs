@@ -205,8 +205,8 @@ fn cli_commands_match_the_answer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Two C programs' `main` share the USR `c:@F@main`, three C++ ones `c:@F@main#I#**C#`, and the
-/// static `usage` of optc and mbox share `c:main.c@F@usage`. Functions are merged by USR, file and
+/// Four C programs' `main` share the USR `c:@F@main`, six C++ ones `c:@F@main#I#**C#`, and the
+/// static `usage` of optc, mbox, xtool and deep share `c:main.c@F@usage`. Functions are merged by USR, file and
 /// line, so each stays its own and calls go to the one of the caller's program.
 #[test]
 fn functions_of_one_usr_in_two_programs_stay_apart() {
@@ -225,7 +225,7 @@ fn functions_of_one_usr_in_two_programs_stay_apart() {
         })
         .map(|x| (x.id.as_str(), x.file.as_str()))
         .collect();
-    assert_eq!(mains.len(), 5, "{mains:?}");
+    assert_eq!(mains.len(), 10, "{mains:?}");
     let usage: Vec<&atlas_model::schema::Function> = f
         .iter()
         .filter(|x| x.symbol.as_deref() == Some("c:main.c@F@usage"))
@@ -233,7 +233,12 @@ fn functions_of_one_usr_in_two_programs_stay_apart() {
     let files: BTreeSet<&str> = usage.iter().map(|x| x.file.as_str()).collect();
     assert_eq!(
         files,
-        BTreeSet::from(["src/mbox/main.c", "src/optc/main.c"])
+        BTreeSet::from([
+            "src/deep/main.c",
+            "src/mbox/main.c",
+            "src/optc/main.c",
+            "src/xtool/main.c"
+        ])
     );
     for u in &usage {
         let main = f

@@ -28,6 +28,11 @@ pub struct Scope {
     /// library's (C2-4)
     #[serde(default)]
     pub generated: Vec<String>,
+    /// the project's public headers (C3-5): files and folders (ending in `/`) relative to the
+    /// root. A library marker in one of them is the project's own library, not a vendored copy
+    /// (`vendored.rs`)
+    #[serde(default)]
+    pub public: Vec<String>,
 }
 
 impl Scope {
@@ -44,6 +49,13 @@ impl Scope {
             return None;
         }
         Some(rel)
+    }
+
+    /// A file (relative to the root) among [`Scope::public`].
+    pub fn is_public(&self, rel: &str) -> bool {
+        self.public
+            .iter()
+            .any(|p| p == rel || (p.ends_with('/') && rel.starts_with(p.as_str())))
     }
 
     /// [`Scope::relative`] for a file whose functions are shown: not generated code.
@@ -182,6 +194,10 @@ pub struct Tu {
     /// the unit is not cached
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing_include: bool,
+    /// header-only libraries the unit has a copy of in the repository, by namespace (C3-5,
+    /// `vendored.rs`): their functions are left out
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vendored: Vec<String>,
 }
 
 const ERRORS_KEPT: usize = 5;
@@ -305,6 +321,7 @@ impl Parser {
             indirect: Default::default(),
             includes: Vec::new(),
             missing_include: false,
+            vendored: Vec::new(),
         };
         let args = clang_args(unit);
         // relative paths in the arguments and #include are relative to the command's folder;
@@ -345,6 +362,7 @@ impl Parser {
         }
         prof.lap("diagnostics");
         let root = parsed.get_entity();
+        tu.vendored = crate::vendored::libraries(root, scope);
         let mut w = Walker {
             scope,
             files: HashMap::new(),
@@ -556,6 +574,9 @@ impl Walker<'_> {
 
     fn function(&mut self, e: Entity) {
         let Some(file) = self.file_of(&e) else { return };
+        if crate::vendored::of(&e, &self.tu.vendored) {
+            return;
+        }
         if e.is_virtual_method() && !e.is_definition() {
             if let Some(usr) = e.get_usr() {
                 self.tu.virtuals.push(Virtual {
@@ -614,7 +635,10 @@ impl Walker<'_> {
             file: file.clone(),
             line: s.line,
         };
-        let cli = crate::cli::scan(e, key, &mut |x| self.file_of(x));
+        let libs = self.tu.vendored.clone();
+        let cli = crate::cli::scan(e, key, &mut |x| {
+            self.file_of(x).filter(|_| !crate::vendored::of(x, &libs))
+        });
         self.tu.cli.append(cli);
         self.tu.defs.push(Def {
             usr: usr.0,

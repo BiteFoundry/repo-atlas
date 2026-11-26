@@ -11,11 +11,11 @@
     "configure": "cmake -S fixtures/cpp-tests -B <build> -G Ninja",
     "build": "ninja -C <build>",
     "compileCommands": "<build>/compile_commands.json (CMakeLists.txt가 CMAKE_EXPORT_COMPILE_COMMANDS를 켬)",
-    "ctest": "ctest --test-dir <build> --show-only=json-v1 이 add_test 7개와 그 명령, CMakeLists.txt의 줄을 줌",
+    "ctest": "ctest --test-dir <build> --show-only=json-v1 이 add_test 7개와 그 명령, CMakeLists.txt의 줄을 줌. gtest_discover_tests(tests_gtest2)는 빌드 뒤 사례 다섯을 ctest에 더함(C3-5)",
     "exclude": [
       "shim/"
     ],
-    "check": "gcc 13과 clang 18에서 -Wall -Wextra 경고 0. ctest 7개 통과. <build>/tests_gtest --gtest_list_tests, tests_catch --list-tests, tests_doctest --list-test-cases가 시험 이름을 찍음"
+    "check": "gcc 13과 clang 18에서 -Wall -Wextra 경고 0. ctest 12개(add_test 7, gtest_discover_tests 5) 통과. <build>/tests_gtest와 tests_gtest2 --gtest_list_tests, tests_catch --list-tests, tests_doctest --list-test-cases가 시험 이름을 찍음"
   },
   "targets": [
     {
@@ -91,10 +91,24 @@
       "type": "EXECUTABLE",
       "sources": [
         "tests/doctest/main.cpp",
-        "tests/doctest/api_test.cpp"
+        "tests/doctest/api_test.cpp",
+        "tests/doctest/suite_test.cpp"
       ],
       "test": true,
       "note": "main은 shim/doctest의 헤더가 DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN으로 만듦"
+    },
+    {
+      "name": "tests_gtest2",
+      "type": "EXECUTABLE",
+      "sources": [
+        "tests/gtest2/stack_narrow.cpp",
+        "tests/gtest2/stack_wide.cpp",
+        "tests/gtest2/fill_test.cpp",
+        "tests/gtest2/fill_values.cpp"
+      ],
+      "test": true,
+      "by": "C3-5",
+      "note": "add_test 없이 gtest_discover_tests(CMakeLists.txt:77)로만 ctest에 오름. gtest 사례가 있어 시험 전용 타깃"
     },
     {
       "name": "gtest_main_shim, catch2_main_shim (그리고 INTERFACE gtest_shim, doctest_shim)",
@@ -1054,6 +1068,91 @@
       "at": "CMakeLists.txt:65",
       "stage": "C2",
       "note": "COMMAND $<TARGET_FILE:tkcli>. ctest가 경로로 풀어 줌"
+    },
+    {
+      "name": "Narrow/StackTest/*.PushThenPop",
+      "target": "tests_gtest2",
+      "framework": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::pop()",
+        "tk::Ring::push(int)"
+      ],
+      "at": "tests/gtest2/stack_cases.hpp:15",
+      "inst": "tests/gtest2/stack_narrow.cpp:4",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "TYPED_TEST_P와 REGISTER는 헤더에, INSTANTIATE_TYPED_TEST_SUITE_P는 그 헤더를 넣는 파일 둘에. INSTANTIATE마다 시험 하나"
+    },
+    {
+      "name": "Wide/StackTest/*.PushThenPop",
+      "target": "tests_gtest2",
+      "framework": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::pop()",
+        "tk::Ring::push(int)"
+      ],
+      "at": "tests/gtest2/stack_cases.hpp:15",
+      "inst": "tests/gtest2/stack_wide.cpp:4",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 헤더 본문의 둘째 인스턴스. 타입 둘(long, long long)은 *"
+    },
+    {
+      "name": "Few/FillTest.MeanOfSame/*",
+      "target": "tests_gtest2",
+      "framework": "gtest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::push(int)",
+        "tk::mean(const Ring &)"
+      ],
+      "at": "tests/gtest2/fill_test.cpp:5",
+      "inst": "tests/gtest2/fill_values.cpp:4",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "TEST_P와 INSTANTIATE_TEST_SUITE_P가 다른 파일에 있음. 같은 타깃의 번역 단위를 모두 본 뒤 이음"
+    },
+    {
+      "name": "suite ring sum",
+      "target": "tests_doctest",
+      "framework": "doctest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::push(int)",
+        "tk::sum(const Ring &)"
+      ],
+      "at": "tests/doctest/suite_test.cpp:9",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "TEST_SUITE(\"ring\") { } 블록 안. 시험 이름은 TEST_CASE의 글자 그대로(doctest의 --list-test-cases, -tc와 같음). 묶음 이름은 이름에 붙이지 않음"
+    },
+    {
+      "name": "suite c version",
+      "target": "tests_doctest",
+      "framework": "doctest",
+      "entry": [
+        "tk_version()"
+      ],
+      "at": "tests/doctest/suite_test.cpp:19",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "TEST_SUITE_BEGIN(\"capi\")와 TEST_SUITE_END 사이"
+    },
+    {
+      "name": "decorated ring full",
+      "target": "tests_doctest",
+      "framework": "doctest",
+      "entry": [
+        "tk::Ring::Ring(std::size_t)",
+        "tk::Ring::full() const",
+        "tk::Ring::push(int)"
+      ],
+      "at": "tests/doctest/suite_test.cpp:23",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "* doctest::test_suite(\"decorated\") 꾸밈. 이름은 첫 글자열"
     }
   ],
   "testCode": [
@@ -1292,6 +1391,82 @@
       "target": "tk_selfcheck",
       "stage": "C2",
       "note": "시험 전용 타깃이라 함수도 커맨드도 아니고 ctest selfcheck의 시작점"
+    },
+    {
+      "key": "gtest_suite_StackTest_::PushThenPop<gtest_TypeParam_>::TestBody()",
+      "file": "tests/gtest2/stack_cases.hpp",
+      "line": 15,
+      "role": "test",
+      "target": "tests_gtest2",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "헤더에 있는 TYPED_TEST_P 본문. 번역 단위 둘이 보아도 하나"
+    },
+    {
+      "key": "FillTest_MeanOfSame_Test::TestBody()",
+      "file": "tests/gtest2/fill_test.cpp",
+      "line": 5,
+      "role": "test",
+      "target": "tests_gtest2",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "key": "FillTest_MeanOfSame_Test::AddToRegistry()",
+      "file": "tests/gtest2/fill_test.cpp",
+      "line": 5,
+      "role": "helper",
+      "target": "tests_gtest2",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "TEST_P가 만든 등록 함수"
+    },
+    {
+      "key": "gtest_FewFillTest_EvalGenerator_() @tests/gtest2/fill_values.cpp",
+      "file": "tests/gtest2/fill_values.cpp",
+      "line": 4,
+      "role": "helper",
+      "target": "tests_gtest2",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "INSTANTIATE_TEST_SUITE_P가 만든 함수"
+    },
+    {
+      "key": "DOCTEST_ANON_SUITE_0::doctest_detail_test_suite_ns::getCurrentTestSuite() @tests/doctest/suite_test.cpp",
+      "file": "tests/doctest/suite_test.cpp",
+      "line": 8,
+      "role": "helper",
+      "target": "tests_doctest",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "TEST_SUITE가 만든 이름공간 안의 함수. 시험 파일의 코드라 그래프에 없음"
+    },
+    {
+      "key": "DOCTEST_ANON_SUITE_0::DOCTEST_ANON_FUNC_1() @tests/doctest/suite_test.cpp",
+      "file": "tests/doctest/suite_test.cpp",
+      "line": 9,
+      "role": "test",
+      "target": "tests_doctest",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "key": "DOCTEST_ANON_FUNC_4() @tests/doctest/suite_test.cpp",
+      "file": "tests/doctest/suite_test.cpp",
+      "line": 19,
+      "role": "test",
+      "target": "tests_doctest",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "key": "DOCTEST_ANON_FUNC_8() @tests/doctest/suite_test.cpp",
+      "file": "tests/doctest/suite_test.cpp",
+      "line": 23,
+      "role": "test",
+      "target": "tests_doctest",
+      "stage": "C2",
+      "by": "C3-5"
     }
   ],
   "api": [
@@ -1513,6 +1688,42 @@
       "name": "selfcheck_slow",
       "at": "CMakeLists.txt:68",
       "why": "if(TK_EXTRA_TESTS) 안. 옵션이 꺼져 있어 ctest에 없음"
+    },
+    {
+      "name": "Narrow/StackTest/0.PushThenPop",
+      "at": "CMakeLists.txt:77",
+      "by": "C3-5",
+      "why": "gtest_discover_tests가 빌드 뒤 --gtest_list_tests로 만든 ctest 이름(사례마다 하나). 같은 사례가 소스의 등록으로 이미 시험이라 따로 만들지 않음. CTestTestfile.cmake에는 add_test가 아니라 include(...)로만 있음"
+    },
+    {
+      "name": "Wide/StackTest/0.PushThenPop",
+      "at": "CMakeLists.txt:77",
+      "by": "C3-5",
+      "why": "gtest_discover_tests가 빌드 뒤 --gtest_list_tests로 만든 ctest 이름(사례마다 하나). 같은 사례가 소스의 등록으로 이미 시험이라 따로 만들지 않음. CTestTestfile.cmake에는 add_test가 아니라 include(...)로만 있음"
+    },
+    {
+      "name": "Wide/StackTest/1.PushThenPop",
+      "at": "CMakeLists.txt:77",
+      "by": "C3-5",
+      "why": "gtest_discover_tests가 빌드 뒤 --gtest_list_tests로 만든 ctest 이름(사례마다 하나). 같은 사례가 소스의 등록으로 이미 시험이라 따로 만들지 않음. CTestTestfile.cmake에는 add_test가 아니라 include(...)로만 있음"
+    },
+    {
+      "name": "Few/FillTest.MeanOfSame/0",
+      "at": "CMakeLists.txt:77",
+      "by": "C3-5",
+      "why": "gtest_discover_tests가 빌드 뒤 --gtest_list_tests로 만든 ctest 이름(사례마다 하나). 같은 사례가 소스의 등록으로 이미 시험이라 따로 만들지 않음. CTestTestfile.cmake에는 add_test가 아니라 include(...)로만 있음"
+    },
+    {
+      "name": "Few/FillTest.MeanOfSame/1",
+      "at": "CMakeLists.txt:77",
+      "by": "C3-5",
+      "why": "gtest_discover_tests가 빌드 뒤 --gtest_list_tests로 만든 ctest 이름(사례마다 하나). 같은 사례가 소스의 등록으로 이미 시험이라 따로 만들지 않음. CTestTestfile.cmake에는 add_test가 아니라 include(...)로만 있음"
+    },
+    {
+      "name": "ring/suite ring sum",
+      "at": "tests/doctest/suite_test.cpp:9",
+      "by": "C3-5",
+      "why": "묶음 이름을 시험 이름에 붙이지 않음"
     }
   ],
   "notApi": [

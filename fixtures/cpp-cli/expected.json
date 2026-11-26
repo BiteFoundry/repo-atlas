@@ -1,6 +1,6 @@
 {
   "schema": "repo-atlas-cpp-expected/1",
-  "about": "fixtures/cpp-cli의 손으로 쓴 정답(C2-3 CLI). getopt와 getopt_long, argv 문자열 비교 사슬(strcmp, std::string ==, std::string_view compare, argv[0] 끝 이름), {\"이름\", 함수} 표(C 함수 포인터, 멤버 함수 포인터), CLI11과 cxxopts 흉내(shim/)에서 CLI 커맨드를 찾는지 봄. C1 항목(함수, 직접 호출, main마다 실행 파일 커맨드)도 모두 적어 C2 작업이 C1을 깨지 않는지 봄. shim/은 ExternalProject로 따로 빌드해 compile_commands.json에 없고, 헤더에는 선언만 있어 저장소 함수가 아님(설치된 라이브러리와 같음). 설계는 docs/result-cpp2/C2-3-design.md, 형식은 watch/cpp/README.md",
+  "about": "fixtures/cpp-cli의 손으로 쓴 정답(C2-3 CLI). getopt와 getopt_long, argv 문자열 비교 사슬(strcmp, std::string ==, std::string_view compare, argv[0] 끝 이름), {\"이름\", 함수} 표(C 함수 포인터, 멤버 함수 포인터), CLI11과 cxxopts 흉내(shim/)에서 CLI 커맨드를 찾는지 봄. C1 항목(함수, 직접 호출, main마다 실행 파일 커맨드)도 모두 적어 C2 작업이 C1을 깨지 않는지 봄. shim/은 ExternalProject로 따로 빌드해 compile_commands.json에 없고, 헤더에는 선언만 있어 저장소 함수가 아님(설치된 라이브러리와 같음). 설계는 docs/result-cpp2/C2-3-design.md, 형식은 watch/cpp/README.md. C3-5에서 실행 파일 다섯(mapcli, xtool, c11split, c11v, deep)을 더함: std::map과 unordered_map 표, 매크로로 만든 표, 여러 함수에 걸친 CLI11 정의, 저장소 안의 헤더 전용 CLI11, argv[2] 뒤 낱말, 선언 뒤 대입한 낱말 변수, 돌아오지 않는 함수로 끝나는 갈래. 더한 항목은 by: \"C3-5\"",
   "target": "cpp-cli",
   "complete": true,
   "stages": {
@@ -10,7 +10,7 @@
   "build": {
     "configure": "cmake -S fixtures/cpp-cli -B <build> -G Ninja",
     "build": "ninja -C <build>",
-    "compileCommands": "<build>/compile_commands.json(항목 10, shim/의 파일은 없음)",
+    "compileCommands": "<build>/compile_commands.json(항목 19, shim/의 파일은 없음. C3-5 전에는 10)",
     "check": "gcc 13과 clang 18에서 -Wall -Wextra 경고 0(shim 포함). 실행 예: <build>/optc -t stats a, <build>/cpptool remote add x, <build>/c11tool remote rm r, <build>/cxtool build. mhello, mcount, mver, mquiet은 <build>/mbox를 가리키는 심볼릭 링크로 돌림"
   },
   "targets": [
@@ -61,6 +61,47 @@
       "type": "EXECUTABLE",
       "sources": [
         "src/cxtool/main.cpp"
+      ]
+    },
+    {
+      "name": "mapcli",
+      "type": "EXECUTABLE",
+      "sources": [
+        "src/mapcli/main.cpp",
+        "src/mapcli/cmds.cpp"
+      ]
+    },
+    {
+      "name": "xtool",
+      "type": "EXECUTABLE",
+      "lang": "c",
+      "sources": [
+        "src/xtool/main.c"
+      ]
+    },
+    {
+      "name": "c11split",
+      "type": "EXECUTABLE",
+      "sources": [
+        "src/c11split/main.cpp",
+        "src/c11split/jobs.cpp"
+      ]
+    },
+    {
+      "name": "c11v",
+      "type": "EXECUTABLE",
+      "sources": [
+        "src/c11v/main.cpp",
+        "src/c11v/show.cpp"
+      ]
+    },
+    {
+      "name": "deep",
+      "type": "EXECUTABLE",
+      "lang": "c",
+      "sources": [
+        "src/deep/main.c",
+        "src/deep/ops.c"
       ]
     }
   ],
@@ -454,6 +495,327 @@
       "line": 36,
       "target": "cxtool",
       "stage": "C1"
+    },
+    {
+      "key": "mapcli::usage()",
+      "file": "src/mapcli/cmds.cpp",
+      "line": 14,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "mapcli::push(const Args &)",
+      "file": "src/mapcli/cmds.cpp",
+      "line": 16,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "mapcli::pop(const Args &)",
+      "file": "src/mapcli/cmds.cpp",
+      "line": 23,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "mapcli::config_get(const Args &)",
+      "file": "src/mapcli/cmds.cpp",
+      "line": 25,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "mapcli::config_set(const Args &)",
+      "file": "src/mapcli/cmds.cpp",
+      "line": 27,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "mapcli::config(const Args &)",
+      "file": "src/mapcli/cmds.cpp",
+      "line": 30,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "mapcli::set_level(const Args &)",
+      "file": "src/mapcli/cmds.cpp",
+      "line": 45,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "mapcli::fail(const std::string &)",
+      "file": "src/mapcli/cmds.cpp",
+      "line": 55,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "main(int, char **) @src/mapcli/main.cpp",
+      "file": "src/mapcli/main.cpp",
+      "line": 20,
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "usage() @src/xtool/main.c",
+      "file": "src/xtool/main.c",
+      "line": 39,
+      "target": "xtool",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "cmd_init(int, char **) @src/xtool/main.c",
+      "file": "src/xtool/main.c",
+      "line": 41,
+      "target": "xtool",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "cmd_stat(int, char **) @src/xtool/main.c",
+      "file": "src/xtool/main.c",
+      "line": 46,
+      "target": "xtool",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "cmd_admin(int, char **) @src/xtool/main.c",
+      "file": "src/xtool/main.c",
+      "line": 53,
+      "target": "xtool",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "admin_gc(int, char **) @src/xtool/main.c",
+      "file": "src/xtool/main.c",
+      "line": 65,
+      "target": "xtool",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "admin_check(int, char **) @src/xtool/main.c",
+      "file": "src/xtool/main.c",
+      "line": 71,
+      "target": "xtool",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "main(int, char **) @src/xtool/main.c",
+      "file": "src/xtool/main.c",
+      "line": 76,
+      "target": "xtool",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "split::put()",
+      "file": "src/c11split/jobs.cpp",
+      "line": 7,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "split::drop()",
+      "file": "src/c11split/jobs.cpp",
+      "line": 9,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "split::remote_add()",
+      "file": "src/c11split/jobs.cpp",
+      "line": 11,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "split::remote_rm()",
+      "file": "src/c11split/jobs.cpp",
+      "line": 13,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "split::ghost()",
+      "file": "src/c11split/jobs.cpp",
+      "line": 15,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "add_store_commands(CLI::App &) @src/c11split/main.cpp",
+      "file": "src/c11split/main.cpp",
+      "line": 7,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "add_remote(CLI::App *) @src/c11split/main.cpp",
+      "file": "src/c11split/main.cpp",
+      "line": 13,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "add_ghost(CLI::App &)",
+      "file": "src/c11split/main.cpp",
+      "line": 20,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "main(int, char **) @src/c11split/main.cpp",
+      "file": "src/c11split/main.cpp",
+      "line": 22,
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "vend::show(const std::string &)",
+      "file": "src/c11v/show.cpp",
+      "line": 7,
+      "target": "c11v",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "vend::clear()",
+      "file": "src/c11v/show.cpp",
+      "line": 9,
+      "target": "c11v",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "main(int, char **) @src/c11v/main.cpp",
+      "file": "src/c11v/main.cpp",
+      "line": 9,
+      "target": "c11v",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "usage() @src/deep/main.c",
+      "file": "src/deep/main.c",
+      "line": 8,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5",
+      "internal": true
+    },
+    {
+      "key": "main(int, char **) @src/deep/main.c",
+      "file": "src/deep/main.c",
+      "line": 10,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "deep_die(const char *)",
+      "file": "src/deep/ops.c",
+      "line": 7,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "net_up()",
+      "file": "src/deep/ops.c",
+      "line": 12,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "net_down()",
+      "file": "src/deep/ops.c",
+      "line": 14,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "disk_mount(const char *)",
+      "file": "src/deep/ops.c",
+      "line": 16,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "disk_eject(const char *)",
+      "file": "src/deep/ops.c",
+      "line": 18,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "run_check(int, char **)",
+      "file": "src/deep/ops.c",
+      "line": 20,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "key": "run_default(const char *)",
+      "file": "src/deep/ops.c",
+      "line": 26,
+      "target": "deep",
+      "lang": "c",
+      "stage": "C1",
+      "by": "C3-5"
     }
   ],
   "edges": [
@@ -1153,6 +1515,581 @@
         "src/cxtool/main.cpp:67"
       ],
       "stage": "C1"
+    },
+    {
+      "from": "mapcli::usage()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:14"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::push(const Args &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:18"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::pop(const Args &)",
+      "to": "mapcli::usage()",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:23"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::pop(const Args &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:23"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::config_get(const Args &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:25"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::config_get(const Args &)",
+      "to": "mapcli::usage()",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:25"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::config_set(const Args &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:27"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::config_set(const Args &)",
+      "to": "mapcli::usage()",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:27"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::config(const Args &)",
+      "to": "mapcli::usage()",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:36",
+        "src/mapcli/cmds.cpp:40"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::set_level(const Args &)",
+      "to": "mapcli::fail(const std::string &)",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:49"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "mapcli::fail(const std::string &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/mapcli/cmds.cpp:56"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/mapcli/main.cpp",
+      "to": "mapcli::usage()",
+      "kind": "call",
+      "at": [
+        "src/mapcli/main.cpp:30",
+        "src/mapcli/main.cpp:37"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/mapcli/main.cpp",
+      "to": "mapcli::fail(const std::string &)",
+      "kind": "call",
+      "at": [
+        "src/mapcli/main.cpp:31"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "usage() @src/xtool/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:39"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "cmd_init(int, char **) @src/xtool/main.c",
+      "to": "usage() @src/xtool/main.c",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:43"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "cmd_init(int, char **) @src/xtool/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:43"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "cmd_stat(int, char **) @src/xtool/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:49"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "cmd_admin(int, char **) @src/xtool/main.c",
+      "to": "usage() @src/xtool/main.c",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:55",
+        "src/xtool/main.c:62"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "admin_gc(int, char **) @src/xtool/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:68"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "admin_check(int, char **) @src/xtool/main.c",
+      "to": "usage() @src/xtool/main.c",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:73"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "admin_check(int, char **) @src/xtool/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:73"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/xtool/main.c",
+      "to": "usage() @src/xtool/main.c",
+      "kind": "call",
+      "at": [
+        "src/xtool/main.c:78",
+        "src/xtool/main.c:85"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "cmd_admin(int, char **) @src/xtool/main.c",
+      "to": "admin_gc(int, char **) @src/xtool/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/xtool/main.c:59"
+      ],
+      "stage": "C2",
+      "by": "C3-5",
+      "via": "kAdmin 표",
+      "conf": "inferred",
+      "note": "kAdmin(admin.def가 쓴 원소)을 도는 c->run(…). C2-1이 매크로로 만든 표도 표로 읽음"
+    },
+    {
+      "from": "cmd_admin(int, char **) @src/xtool/main.c",
+      "to": "admin_check(int, char **) @src/xtool/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/xtool/main.c:59"
+      ],
+      "stage": "C2",
+      "by": "C3-5",
+      "via": "kAdmin 표",
+      "conf": "inferred",
+      "note": "kAdmin(admin.def가 쓴 원소)을 도는 c->run(…). C2-1이 매크로로 만든 표도 표로 읽음"
+    },
+    {
+      "from": "main(int, char **) @src/xtool/main.c",
+      "to": "cmd_init(int, char **) @src/xtool/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/xtool/main.c:82"
+      ],
+      "stage": "C2",
+      "by": "C3-5",
+      "via": "kCommands 표",
+      "conf": "inferred",
+      "note": "X-macro가 쓴 kCommands를 도는 c->run(…)"
+    },
+    {
+      "from": "main(int, char **) @src/xtool/main.c",
+      "to": "cmd_stat(int, char **) @src/xtool/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/xtool/main.c:82"
+      ],
+      "stage": "C2",
+      "by": "C3-5",
+      "via": "kCommands 표",
+      "conf": "inferred",
+      "note": "X-macro가 쓴 kCommands를 도는 c->run(…)"
+    },
+    {
+      "from": "main(int, char **) @src/xtool/main.c",
+      "to": "cmd_admin(int, char **) @src/xtool/main.c",
+      "kind": "dyn",
+      "at": [
+        "src/xtool/main.c:82"
+      ],
+      "stage": "C2",
+      "by": "C3-5",
+      "via": "kCommands 표",
+      "conf": "inferred",
+      "note": "X-macro가 쓴 kCommands를 도는 c->run(…)"
+    },
+    {
+      "from": "split::put()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11split/jobs.cpp:7"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "split::drop()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11split/jobs.cpp:9"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "split::remote_add()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11split/jobs.cpp:11"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "split::remote_rm()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11split/jobs.cpp:13"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "split::ghost()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11split/jobs.cpp:15"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "add_store_commands(CLI::App &) @src/c11split/main.cpp",
+      "to": "split::put()",
+      "kind": "call",
+      "at": [
+        "src/c11split/main.cpp:9"
+      ],
+      "stage": "C1",
+      "by": "C3-5",
+      "note": "callback 람다 안의 호출은 감싼 함수의 엣지"
+    },
+    {
+      "from": "add_remote(CLI::App *) @src/c11split/main.cpp",
+      "to": "split::remote_add()",
+      "kind": "call",
+      "at": [
+        "src/c11split/main.cpp:15"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/c11split/main.cpp",
+      "to": "add_store_commands(CLI::App &) @src/c11split/main.cpp",
+      "kind": "call",
+      "at": [
+        "src/c11split/main.cpp:24"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/c11split/main.cpp",
+      "to": "add_remote(CLI::App *) @src/c11split/main.cpp",
+      "kind": "call",
+      "at": [
+        "src/c11split/main.cpp:25"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/c11split/main.cpp",
+      "to": "split::remote_rm()",
+      "kind": "call",
+      "at": [
+        "src/c11split/main.cpp:29"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "vend::show(const std::string &)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11v/show.cpp:7"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "vend::clear()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/c11v/show.cpp:9"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/c11v/main.cpp",
+      "to": "vend::show(const std::string &)",
+      "kind": "call",
+      "at": [
+        "src/c11v/main.cpp:16"
+      ],
+      "stage": "C1",
+      "by": "C3-5",
+      "note": "app.get_name()은 넣어 둔 CLI11의 함수라 엣지가 없음"
+    },
+    {
+      "from": "deep_die(const char *)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/ops.c:8"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "net_up()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/ops.c:12"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "net_down()",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/ops.c:14"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "disk_mount(const char *)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/ops.c:16"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "disk_eject(const char *)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/ops.c:18"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "run_check(int, char **)",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/ops.c:22"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "usage() @src/deep/main.c",
+      "to": "cli_say(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:8"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/deep/main.c",
+      "to": "usage() @src/deep/main.c",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:13"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/deep/main.c",
+      "to": "net_up()",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:17"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/deep/main.c",
+      "to": "net_down()",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:20"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/deep/main.c",
+      "to": "deep_die(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:24",
+        "src/deep/main.c:33",
+        "src/deep/main.c:37",
+        "src/deep/main.c:40"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/deep/main.c",
+      "to": "disk_mount(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:28"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/deep/main.c",
+      "to": "disk_eject(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:31"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/deep/main.c",
+      "to": "run_check(int, char **)",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:36"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
+    },
+    {
+      "from": "main(int, char **) @src/deep/main.c",
+      "to": "run_default(const char *)",
+      "kind": "call",
+      "at": [
+        "src/deep/main.c:44",
+        "src/deep/main.c:46"
+      ],
+      "stage": "C1",
+      "by": "C3-5"
     }
   ],
   "commands": [
@@ -1449,6 +2386,290 @@
       "reg": "src/cxtool/main.cpp:66",
       "stage": "C2",
       "note": "같은 사슬"
+    },
+    {
+      "path": "mapcli",
+      "root": "main(int, char **) @src/mapcli/main.cpp",
+      "target": "mapcli",
+      "stage": "C1",
+      "by": "C3-5",
+      "note": "실행 파일 mapcli의 main"
+    },
+    {
+      "path": "xtool",
+      "root": "main(int, char **) @src/xtool/main.c",
+      "target": "xtool",
+      "stage": "C1",
+      "by": "C3-5",
+      "note": "실행 파일 xtool의 main"
+    },
+    {
+      "path": "c11split",
+      "root": "main(int, char **) @src/c11split/main.cpp",
+      "target": "c11split",
+      "stage": "C1",
+      "by": "C3-5",
+      "note": "실행 파일 c11split의 main"
+    },
+    {
+      "path": "c11v",
+      "root": "main(int, char **) @src/c11v/main.cpp",
+      "target": "c11v",
+      "stage": "C1",
+      "by": "C3-5",
+      "note": "실행 파일 c11v의 main"
+    },
+    {
+      "path": "deep",
+      "root": "main(int, char **) @src/deep/main.c",
+      "target": "deep",
+      "stage": "C1",
+      "by": "C3-5",
+      "note": "실행 파일 deep의 main"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mapcli push",
+      "root": "mapcli::push(const Args &)",
+      "reg": "src/mapcli/main.cpp:12",
+      "desc": "Pushes the words.",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "std::map<std::string, Handler> kCommands를 kCommands.find(name)로 찾음. name은 선언 뒤에 argv[1]을 대입한 std::string. 원소의 줄이 등록 위치"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mapcli pop",
+      "root": "mapcli::pop(const Args &)",
+      "reg": "src/mapcli/main.cpp:13",
+      "desc": "Pops one word.",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 표. &mapcli::pop"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mapcli level",
+      "root": "mapcli::set_level(const Args &)",
+      "reg": "src/mapcli/main.cpp:15",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 표. set_level 안의 kLevels는 함수가 없는 map이라 아래 단계가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mapcli help",
+      "root": "mapcli::usage()",
+      "reg": "src/mapcli/main.cpp:29",
+      "desc": "Prints the usage.",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "name == \"help\" 갈래가 [[noreturn]] fail로 끝남. 돌아오지 않는 함수는 갈래의 일이 아니라서 핸들러는 usage. 사슬 뒤에 저장소 함수 호출이 있어도 끝나는 갈래라 커맨드"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mapcli config get",
+      "root": "mapcli::config_get(const Args &)",
+      "reg": "src/mapcli/cmds.cpp:32",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "config 안의 함수 지역 static std::unordered_map<std::string_view, std::function>을 kSub.find(args[0])로 찾음. args는 표 원소 config의 매개변수라 경로가 mapcli config 다음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mapcli config set",
+      "root": "mapcli::config_set(const Args &)",
+      "reg": "src/mapcli/cmds.cpp:33",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 표. &config_set"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "xtool init",
+      "root": "cmd_init(int, char **) @src/xtool/main.c",
+      "reg": "src/xtool/main.c:22",
+      "desc": "create an empty store",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "X-macro 목록 XTOOL_COMMANDS(XTOOL_ENTRY)가 쓴 kCommands의 원소. 원소가 매크로 펼침이라 등록 위치는 목록 매크로를 쓴 줄(펼친 곳)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "xtool stat",
+      "root": "cmd_stat(int, char **) @src/xtool/main.c",
+      "reg": "src/xtool/main.c:22",
+      "desc": "print the store size",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 표"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "xtool admin gc",
+      "root": "admin_gc(int, char **) @src/xtool/main.c",
+      "reg": "src/xtool/admin.def:2",
+      "desc": "collect garbage",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "초기화 목록 안에서 #include한 admin.def의 ADMIN(…) 줄. 원소의 펼친 곳이 .def 파일이라 등록 위치는 그 파일의 줄. 낱말은 cmd_admin의 argv[1](매개변수)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "xtool admin check",
+      "root": "admin_check(int, char **) @src/xtool/main.c",
+      "reg": "src/xtool/admin.def:3",
+      "desc": "check the store",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 표"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11split put",
+      "root": "split::put()",
+      "reg": "src/c11split/main.cpp:9",
+      "desc": "Store a value",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "add_store_commands(CLI::App &app) 안의 정의와 callback 람다. app은 main의 CLI::App{…, \"c11split\"}을 넘겨받은 매개변수"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11split drop",
+      "root": "split::drop()",
+      "reg": "src/c11split/main.cpp:10",
+      "desc": "Drop a value",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 함수. callback(split::drop)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11split remote add",
+      "root": "split::remote_add()",
+      "reg": "src/c11split/main.cpp:15",
+      "desc": "Add a remote",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "add_remote(CLI::App *app)가 만든 remote 아래의 정의"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11split remote rm",
+      "root": "split::remote_rm()",
+      "reg": "src/c11split/main.cpp:28",
+      "desc": "Remove a remote",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "main이 add_remote의 반환값(remote) 아래에 정의하고 parse 뒤 if (*rm)으로 고름. 경로의 remote는 add_remote가 돌려주는 하위 커맨드"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11v show",
+      "root": "vend::show(const std::string &)",
+      "reg": "src/c11v/main.cpp:15",
+      "desc": "Show the items",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "저장소 안의 헤더 전용 CLI11(third_party/CLI11.hpp). 이름 CLI::App으로 알아봄. 본문이 vend::show와 app.get_name()을 부르지만 get_name은 라이브러리 함수"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11v clear",
+      "root": "vend::clear()",
+      "reg": "src/c11v/main.cpp:13",
+      "desc": "Clear the items",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "callback(vend::clear)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "c11v usage",
+      "inline": "c11v usage src/c11v/main.cpp:18",
+      "reg": "src/c11v/main.cpp:18",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "본문이 app.help()만 부름. 넣어 둔 CLI11의 함수는 저장소 함수가 아니라 핸들러가 없고 return 0으로 끝나 인라인(C2-3 단계에서는 CLI::App::help가 루트가 됐음)"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "deep net up",
+      "root": "net_up()",
+      "reg": "src/deep/main.c:16",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "strcmp(cmd, \"net\") == 0 && argc > 2 && strcmp(argv[2], \"up\") == 0. 같은 && 안의 argv[1] 글자가 경로의 앞. cmd는 선언 뒤에 argv[1]을 대입"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "deep net down",
+      "root": "net_down()",
+      "reg": "src/deep/main.c:19",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 꼴"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "deep disk mount",
+      "root": "disk_mount(const char *)",
+      "reg": "src/deep/main.c:27",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "disk 갈래 안에서 argv[2]로 초기화한 sub를 견줌. 경로의 앞은 둘레 갈래의 argv[1] 글자"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "deep disk eject",
+      "root": "disk_eject(const char *)",
+      "reg": "src/deep/main.c:30",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "같은 사슬"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "deep check",
+      "root": "run_check(int, char **)",
+      "reg": "src/deep/main.c:35",
+      "desc": "Checks the store.",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "갈래가 __attribute__((noreturn))인 저장소 함수 deep_die(매크로 DEEP_NORETURN)로 끝남. 사슬 뒤에 run_default 호출이 있어도 이어 가는 갈래가 아님"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "deep help",
+      "inline": "deep help src/deep/main.c:39",
+      "reg": "src/deep/main.c:39",
+      "stage": "C2",
+      "by": "C3-5",
+      "note": "본문이 돌아오지 않는 deep_die 하나뿐이라 핸들러가 없고 끝나는 갈래"
     }
   ],
   "notCommands": [
@@ -1573,6 +2794,64 @@
       "at": "src/cxtool/main.cpp:56",
       "why": "위치 인자가 아닌 옵션 --format의 값을 견줌",
       "stage": "C2"
+    },
+    {
+      "path": "mapcli config",
+      "at": "src/mapcli/main.cpp:14",
+      "why": "아래 단계(config get, set)가 있는 묶음",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "path": "mapcli level debug",
+      "at": "src/mapcli/cmds.cpp:47",
+      "why": "kLevels는 std::map<std::string, int>. 함수가 없는 map은 표가 아님",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "path": "xtool admin",
+      "at": "src/xtool/main.c:16",
+      "why": "아래 단계가 있는 묶음",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "path": "c11split remote",
+      "at": "src/c11split/main.cpp:14",
+      "why": "자식이 있는 CLI11 정의(묶음)",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "path": "c11split ghost",
+      "root": "split::ghost()",
+      "at": "src/c11split/main.cpp:20",
+      "why": "정의가 있는 add_ghost를 아무도 부르지 않아 앱이 없음. 경로를 정할 수 없음",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "path": "deep net",
+      "at": "src/deep/main.c:16",
+      "why": "아래 단계(argv[2])가 있는 묶음",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "path": "deep disk",
+      "at": "src/deep/main.c:22",
+      "why": "아래 단계가 있는 묶음",
+      "stage": "C2",
+      "by": "C3-5"
+    },
+    {
+      "path": "deep force",
+      "root": "run_default(const char *)",
+      "at": "src/deep/main.c:43",
+      "why": "argv[3]을 견주지만 argv[2]에서 견준 글자가 둘레에 없음. 앞 낱말을 정할 수 없어 커맨드가 아님. run_default는 사슬 뒤의 기본 처리",
+      "stage": "C2",
+      "by": "C3-5"
     }
   ],
   "notFunctions": [
@@ -1590,6 +2869,18 @@
       "what": "cxxopts::ParseResult의 암시적 생성자와 대입",
       "at": "shim/include/cxxopts.hpp:45",
       "why": "shim 헤더의 클래스에서 컴파일러가 만든 함수. shim은 저장소 함수가 아님"
+    },
+    {
+      "what": "넣어 둔 CLI11 흉내의 함수 여덟(CLI::App의 생성자, add_subcommand, callback, parse, operator bool, help, get_name, run)",
+      "at": "src/c11v/third_party/CLI11.hpp:16, 19, 24, 29, 39, 41, 49, 52",
+      "why": "맨 위 namespace CLI가 CLI::App::add_subcommand의 본문을 저장소 파일에 둠. 경로가 아니라 이름으로 라이브러리 사본으로 보고 설치된 라이브러리처럼 뺌(C3-5, crates/atlas-cpp/src/vendored.rs)",
+      "by": "C3-5"
+    },
+    {
+      "what": "c11split의 callback 람다 둘",
+      "at": "src/c11split/main.cpp:9, src/c11split/main.cpp:15",
+      "why": "람다는 함수가 아님",
+      "by": "C3-5"
     }
   ],
   "notEdges": [
@@ -1622,6 +2913,11 @@
     {
       "what": "c11tool, cxtool의 --help와 cxtool -h",
       "why": "라이브러리가 더하거나 플래그로 보는 도움말. Rust에서 clap이 더하는 help를 세지 않는 것과 같음"
+    },
+    {
+      "what": "mapcli의 it->second(rest)(main.cpp:35)와 it->second(args)(cmds.cpp:42)에서 표 원소로 가는 엣지",
+      "why": "std::map, std::unordered_map 원소를 거치는 호출. C2-1(간접 엣지)이 map 원소를 아직 따라가지 않아 엣지가 없음. 맞는 엣지는 main에서 push, pop, config, set_level로, config에서 config_get, config_set으로 가는 dyn(via kCommands 표, kSub 표). 이 묶음(C3-5)은 커맨드만 만듦",
+      "by": "C3-5"
     }
   ],
   "api": [

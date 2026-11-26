@@ -1,6 +1,11 @@
 //! `{"name", function}` tables (C2-3): arrays of structs whose initializer gives each element a name
-//! string and a function (`{"add", cmd_add}`, `{"add", &Remote::add}`, ninja's `kTools`). A table is
-//! found from the repository functions that use it, so a table nothing uses is not seen.
+//! string and a function (`{"add", cmd_add}`, `{"add", &Remote::add}`, ninja's `kTools`), and (C3-5)
+//! `std::map` and `std::unordered_map` variables made from such a list
+//! (`std::map<std::string, Handler> kCommands = {{"push", push}}`). Elements a macro writes (an
+//! X-macro list, a `.def` file included in the initializer) are read from what the macro expands
+//! to; an element's place is where its expansion is (the `.def` file's line, the line that uses the
+//! list macro). A table is found from the repository functions that use it, so a table nothing uses
+//! is not seen.
 //!
 //! The parse step records each table and each function that uses it ([`Table`], [`Use`]);
 //! [`resolve`] puts them together against the graph's functions. The CLI commands (`cli.rs`) use
@@ -35,6 +40,9 @@ pub struct Entry {
     pub func: String,
     /// where the element starts
     pub at: At,
+    /// the file the element is written in when it is not the table's (a `.def` file)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
 }
 
 /// A repository function that names a table.
@@ -63,14 +71,12 @@ pub(crate) fn table_of(
             TypeKind::ConstantArray | TypeKind::IncompleteArray
         )
     });
-    if !array {
+    if !array && !is_map(&def) {
         return None;
     }
     let file = file_of(&def)?;
-    let init = def
-        .get_children()
-        .into_iter()
-        .find(|c| c.get_kind() == EntityKind::InitListExpr)?;
+    // an array's list is its child; a map's is the argument of its constructor
+    let init = first_init_list(&def)?;
     let mut entries = Vec::new();
     for el in init.get_children() {
         if el.get_kind() != EntityKind::InitListExpr {
@@ -102,11 +108,13 @@ pub(crate) fn table_of(
                 line: l.line,
                 col: l.column,
             });
+        let el_file = file_of(&el).filter(|f| *f != file);
         entries.push(Entry {
             name: name.clone(),
             desc: strings.get(1).cloned(),
             func,
             at,
+            file: el_file,
         });
     }
     if entries.is_empty() {
@@ -120,6 +128,47 @@ pub(crate) fn table_of(
         line: loc.line,
         entries,
     })
+}
+
+/// A `std::map`, `std::unordered_map` (or the multi kinds) variable.
+fn is_map(var: &Entity) -> bool {
+    let Some(d) = var
+        .get_type()
+        .map(|t| t.get_canonical_type())
+        .and_then(|t| t.get_declaration())
+    else {
+        return false;
+    };
+    let d = d.get_template().unwrap_or(d);
+    let std = d
+        .get_semantic_parent()
+        .is_some_and(|p| p.get_name().as_deref() == Some("std"))
+        || d.get_semantic_parent()
+            .and_then(|p| p.get_semantic_parent())
+            .is_some_and(|p| p.get_name().as_deref() == Some("std"));
+    std && matches!(
+        d.get_name().as_deref(),
+        Some("map" | "unordered_map" | "multimap" | "unordered_multimap")
+    )
+}
+
+/// The first initializer list under `e` (breadth first): an array's, or the one a map's
+/// constructor gets.
+fn first_init_list<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
+    let mut level: Vec<Entity<'tu>> = e.get_children();
+    for _ in 0..12 {
+        if let Some(l) = level
+            .iter()
+            .find(|c| c.get_kind() == EntityKind::InitListExpr)
+        {
+            return Some(*l);
+        }
+        level = level.iter().flat_map(|c| c.get_children()).collect();
+        if level.is_empty() {
+            break;
+        }
+    }
+    None
 }
 
 /// The function a table element names: `cmd_add`, `&Remote::add`.
@@ -177,6 +226,8 @@ pub(crate) struct EntryInfo {
     /// the function, by index in the graph's functions
     pub func: usize,
     pub line: u32,
+    /// the file it is written in (the table's, or a `.def` file)
+    pub file: String,
 }
 
 /// A table against the graph: where it is, its elements whose function is in the graph, and the
@@ -252,6 +303,7 @@ pub(crate) fn resolve(
                     desc: e.desc.clone(),
                     func,
                     line: e.at.line,
+                    file: e.file.clone().unwrap_or_else(|| r.file.clone()),
                 })
             })
             .collect();

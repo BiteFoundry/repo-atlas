@@ -45,3 +45,24 @@ target_link_libraries(c11tool PRIVATE cli_util cli_shims)
 # cxxopts (stand-in)
 add_executable(cxtool src/cxtool/main.cpp)
 target_link_libraries(cxtool PRIVATE cli_util cli_shims)
+
+# C3-5: commands in std::map and std::unordered_map tables, a word assigned after its declaration,
+# a branch that ends in a [[noreturn]] function
+add_executable(mapcli src/mapcli/main.cpp src/mapcli/cmds.cpp)
+target_link_libraries(mapcli PRIVATE cli_util)
+
+# C3-5: command tables built by macros (X-macro list, .def file) (C)
+add_executable(xtool src/xtool/main.c)
+target_link_libraries(xtool PRIVATE cli_util)
+
+# C3-5: CLI11 (stand-in) subcommands defined in several functions
+add_executable(c11split src/c11split/main.cpp src/c11split/jobs.cpp)
+target_link_libraries(c11split PRIVATE cli_util cli_shims)
+
+# C3-5: a header-only CLI11 stand-in kept inside the repository
+add_executable(c11v src/c11v/main.cpp src/c11v/show.cpp)
+target_link_libraries(c11v PRIVATE cli_util)
+
+# C3-5: argv[2] and later, a word assigned after its declaration, noreturn branch ends (C)
+add_executable(deep src/deep/main.c src/deep/ops.c)
+target_link_libraries(deep PRIVATE cli_util)

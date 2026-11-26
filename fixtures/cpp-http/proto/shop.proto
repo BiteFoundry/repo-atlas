@@ -23,3 +23,9 @@ service Billing {
   rpc Refund(ChargeRequest) returns (ChargeReply);
   rpc History(ChargeRequest) returns (stream ChargeReply);
 }
+
+// served by src/grpc_async_main.cpp with the async API (C3-5)
+service Ledger {
+  rpc Append(ChargeRequest) returns (ChargeReply);
+  rpc Total(ChargeRequest) returns (ChargeReply);
+}

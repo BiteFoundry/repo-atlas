@@ -1,0 +1,344 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "crow_example1(Crow 예제 응용 프로그램, C++17, CMake)의 HTTP 라우트 정답(C3-5). 실행 파일 셋(crow-example1, bp_main, web_main)이 CROW_ROUTE와 블루프린트로 라우트를 등록함. 형식은 watch/cpp/README.md, 규칙은 docs/result-cpp2/C2-4-design.md와 docs/result-cpp3/C3-5.md",
+  "target": "crow_example1",
+  "url": "https://github.com/gittiver/crow_example1",
+  "branch": "main",
+  "commit": "7bb3091fa7f93d1a1a4dd56b964e7106980fe1ad",
+  "commitDate": "2026-09-07T15:05:04+02:00",
+  "lang": "cpp",
+  "license": "BSD-3-Clause(LICENSE). 읽기만 하고 커밋하지 않음. 받은 Crow, asio, tl::expected, CPM도 커밋하지 않음",
+  "pinned": "기본 가지 main에서 커미터 날짜가 2026-11-11 이전인 마지막 커밋",
+  "why": "Crow를 실제로 쓰는 작은 저장소(src/ 13개 파일). CROW_ROUTE에 .methods(동사 여럿), 미들웨어(CROW_LOGIN_REQUIRED, CROW_MIDDLEWARES), 경로 인자(<int>), 저장소 함수 하나를 부르는 람다와 여럿을 부르는 람다, crow::Blueprint를 이은 클래스의 블루프린트, 같은 라우트를 두 실행 파일이 등록함이 모두 있음",
+  "build": {
+    "tool": "CMake (CPM.cmake)",
+    "steps": [
+      "git -c http.userAgent=\"repo-atlas-build (generic client)\" clone --filter=blob:none https://github.com/gittiver/crow_example1 && git checkout 7bb3091fa7f93d1a1a4dd56b964e7106980fe1ad",
+      "CPM이 받는 것을 미리 받아 둠(같은 User-Agent): CrowCpp/Crow v1.3.4(2026-09-07), TartanLlama/expected v1.1.0, asio 1.38.2(2026-07-18), CPM.cmake v0.40.2. Catch2는 시험을 끈 빌드라 빈 CMakeLists.txt 하나로 대신함",
+      "mkdir -p <build>/.cmake/api/v1/query && touch <build>/.cmake/api/v1/query/codemodel-v2",
+      "cmake -S . -B <build> -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCPM_SOURCE_CACHE=<libs>/cpm-cache -DCPM_Crow_SOURCE=<libs>/crow-1.3.4 -DCPM_expected_SOURCE=<libs>/expected-1.1.0 -DCPM_Catch2_SOURCE=<libs>/catch2-stub -DASIO_INCLUDE_DIR=<libs>/asio-1.38.2/asio/include -DFETCHCONTENT_FULLY_DISCONNECTED=ON",
+      "repo-atlas build . --compile-commands <build>/compile_commands.json --jobs 4"
+    ],
+    "compileCommands": "<build>/compile_commands.json",
+    "entries": 7,
+    "seconds": {
+      "configure": 1.52,
+      "extract": 15.36,
+      "loadAverage1m": "3.66에서 3.80"
+    },
+    "maxRssKb": 333624,
+    "note": "Crow와 asio는 저장소 밖(<libs>)에 있어 그래프에 없음. ninja로 끝까지 빌드하면 2분 11초(부하 25.17에서 33.36)"
+  },
+  "complete": false,
+  "routesComplete": true,
+  "found": "읽은 방법: src/main.cpp, src/web_main.cpp, src/bp_user_registration.cpp, src/bp_main.cpp를 손으로 읽어 CROW_ROUTE, CROW_BP_ROUTE, register_blueprint를 모두 적음. 람다마다 부르는 저장소 함수를 세어 루트(하나일 때)와 인라인(그 밖)을 정함. 블루프린트의 경로는 Crow 1.3.4 include/crow/routing.h의 new_rule_tagged('/' + prefix_ + rule)로 확인",
+  "functions": [
+    {
+      "key": "Model::get_token()",
+      "file": "src/model.cpp",
+      "line": 82,
+      "target": "lib-crow-example1",
+      "stage": "C2"
+    },
+    {
+      "key": "Model::delete_(uint64_t)",
+      "file": "src/model.cpp",
+      "line": 33,
+      "target": "lib-crow-example1",
+      "stage": "C2"
+    },
+    {
+      "key": "main() @src/main.cpp",
+      "file": "src/main.cpp",
+      "line": 19,
+      "target": "crow-example1",
+      "stage": "C1"
+    },
+    {
+      "key": "main() @src/bp_main.cpp",
+      "file": "src/bp_main.cpp",
+      "line": 18,
+      "target": "bp_main",
+      "stage": "C1"
+    },
+    {
+      "key": "main() @src/web_main.cpp",
+      "file": "src/web_main.cpp",
+      "line": 18,
+      "target": "web_main",
+      "stage": "C1"
+    },
+    {
+      "key": "bp_user_registration::bp_user_registration()",
+      "file": "src/bp_user_registration.cpp",
+      "line": 7,
+      "target": "bp_main",
+      "stage": "C1",
+      "note": "crow::Blueprint를 이은 클래스의 생성자. 접두어(\"user\")와 라우트 둘을 여기서 정함. 소스를 crow-example1과 bp_main이 함께 빌드하고, 추출기는 소스 하나를 타깃 하나에 넣음(bp_main)"
+    }
+  ],
+  "commands": [
+    {
+      "path": "crow-example1",
+      "root": "main() @src/main.cpp",
+      "target": "crow-example1",
+      "stage": "C1",
+      "note": "실행 파일 crow-example1의 main"
+    },
+    {
+      "path": "bp_main",
+      "root": "main() @src/bp_main.cpp",
+      "target": "bp_main",
+      "stage": "C1",
+      "note": "실행 파일 bp_main의 main"
+    },
+    {
+      "path": "web_main",
+      "root": "main() @src/web_main.cpp",
+      "target": "web_main",
+      "stage": "C1",
+      "note": "실행 파일 web_main의 main"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/api/posts",
+      "reg": "src/main.cpp:22",
+      "stage": "C2",
+      "note": "model.posts()와 그 결과의 to_json()을 부름. 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "GET /api/posts src/main.cpp:22"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/api/posts",
+      "reg": "src/main.cpp:27",
+      "stage": "C2",
+      "note": "Post::from_json, error2json, Model::create. 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "POST /api/posts src/main.cpp:27"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/api/posts",
+      "reg": "src/main.cpp:42",
+      "stage": "C2",
+      "note": "from_json, error2json, Model::update. 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "PUT /api/posts src/main.cpp:42"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/api/posts/<int>",
+      "reg": "src/main.cpp:63",
+      "stage": "C2",
+      "note": "Model::read, error2json, to_json. 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "GET /api/posts/<int> src/main.cpp:63"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/api/posts/<int>",
+      "reg": "src/main.cpp:72",
+      "stage": "C2",
+      "note": "Model::delete_와 error2json. 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "DELETE /api/posts/<int> src/main.cpp:72"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/api/login",
+      "stage": "C2",
+      "note": ".methods(Get, Post) 동사마다 라우트 하나. .CROW_LOGIN_REQUIRED(app)(미들웨어) 뒤의 람다가 저장소 함수 Model::get_token 하나만 부름. 다른 실행 파일(main.cpp와 web_main.cpp)이 같은 동사, 경로, 루트로 등록해 compareRoutes는 하나로 봄. 그래서 reg 대신 at에 적고, 두 등록 곳은 commandCollisions로 견줌",
+      "root": "Model::get_token()",
+      "at": "src/main.cpp:82"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/api/login",
+      "stage": "C2",
+      "note": "같은 규칙의 둘째 동사. 다른 실행 파일(main.cpp와 web_main.cpp)이 같은 동사, 경로, 루트로 등록해 compareRoutes는 하나로 봄. 그래서 reg 대신 at에 적고, 두 등록 곳은 commandCollisions로 견줌",
+      "root": "Model::get_token()",
+      "at": "src/main.cpp:82"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/api/do_authenticated",
+      "reg": "src/main.cpp:96",
+      "stage": "C2",
+      "note": "CROW_LOG_INFO만 씀(Crow의 로거). 저장소 함수를 부르지 않음",
+      "inline": "POST /api/do_authenticated src/main.cpp:96"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/api/do_authenticated",
+      "reg": "src/main.cpp:96",
+      "stage": "C2",
+      "note": "같은 규칙의 둘째 동사",
+      "inline": "GET /api/do_authenticated src/main.cpp:96"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/user/user/register",
+      "reg": "src/bp_user_registration.cpp:10",
+      "stage": "C2",
+      "note": "CROW_BP_ROUTE((*this), \"/user/register\"). crow::Blueprint를 이은 클래스의 생성자가 *this에 규칙을 더하고 접두어는 기반 초기화 crow::Blueprint(\"user\")(C3-5). Crow는 '/' + 접두어 + 규칙으로 잇고, bp_main.cpp:22의 app.register_blueprint가 그 클래스의 변수를 앱에 붙임. 람다가 저장소 함수를 부르지 않음",
+      "inline": "GET /user/user/register src/bp_user_registration.cpp:10"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/user/user/profile/<int>",
+      "reg": "src/bp_user_registration.cpp:16",
+      "stage": "C2",
+      "note": "같은 블루프린트의 둘째 규칙",
+      "inline": "GET /user/user/profile/<int> src/bp_user_registration.cpp:16"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/posts",
+      "reg": "src/web_main.cpp:23",
+      "stage": "C2",
+      "note": "crow::mustache와 model.posts().to_json(). 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "GET /posts src/web_main.cpp:23"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/posts/edit/<int>",
+      "reg": "src/web_main.cpp:32",
+      "stage": "C2",
+      "note": "Model::read, Model::update, to_json. 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "GET /posts/edit/<int> src/web_main.cpp:32"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/posts/edit/<int>",
+      "reg": "src/web_main.cpp:32",
+      "stage": "C2",
+      "note": "같은 규칙의 둘째 동사",
+      "inline": "POST /posts/edit/<int> src/web_main.cpp:32"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/posts/add",
+      "reg": "src/web_main.cpp:54",
+      "stage": "C2",
+      "note": "Model::create, Model::read, to_json. 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "GET /posts/add src/web_main.cpp:54"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/posts/add",
+      "reg": "src/web_main.cpp:54",
+      "stage": "C2",
+      "note": "같은 규칙의 둘째 동사",
+      "inline": "POST /posts/add src/web_main.cpp:54"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/posts/delete/<int>",
+      "reg": "src/web_main.cpp:69",
+      "stage": "C2",
+      "note": "람다가 저장소 함수 Model::delete_ 하나만 부름(redirect와 code는 crow::response)",
+      "root": "Model::delete_(uint64_t)"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/api/posts",
+      "reg": "src/web_main.cpp:81",
+      "stage": "C2",
+      "note": "main.cpp:27과 같은 몸. 람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "POST /api/posts src/web_main.cpp:81"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "PUT",
+      "path": "/api/posts",
+      "reg": "src/web_main.cpp:95",
+      "stage": "C2",
+      "note": "람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "PUT /api/posts src/web_main.cpp:95"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/api/posts/<int>",
+      "reg": "src/web_main.cpp:116",
+      "stage": "C2",
+      "note": "람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "GET /api/posts/<int> src/web_main.cpp:116"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/api/posts/<int>",
+      "reg": "src/web_main.cpp:125",
+      "stage": "C2",
+      "note": "람다가 저장소 함수를 둘 이상 부름(설계 2.1). 인라인 보고",
+      "inline": "DELETE /api/posts/<int> src/web_main.cpp:125"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/api/login",
+      "stage": "C2",
+      "note": ".CROW_MIDDLEWARES(app, LoginRequiredMiddleware) 뒤. Model::get_token 하나. 다른 실행 파일(main.cpp와 web_main.cpp)이 같은 동사, 경로, 루트로 등록해 compareRoutes는 하나로 봄. 그래서 reg 대신 at에 적고, 두 등록 곳은 commandCollisions로 견줌",
+      "root": "Model::get_token()",
+      "at": "src/web_main.cpp:135"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/api/login",
+      "stage": "C2",
+      "note": "같은 규칙의 둘째 동사. 다른 실행 파일(main.cpp와 web_main.cpp)이 같은 동사, 경로, 루트로 등록해 compareRoutes는 하나로 봄. 그래서 reg 대신 at에 적고, 두 등록 곳은 commandCollisions로 견줌",
+      "root": "Model::get_token()",
+      "at": "src/web_main.cpp:135"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/api/do_authenticated",
+      "reg": "src/web_main.cpp:147",
+      "stage": "C2",
+      "note": "CROW_LOG_INFO만",
+      "inline": "POST /api/do_authenticated src/web_main.cpp:147"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/api/do_authenticated",
+      "reg": "src/web_main.cpp:147",
+      "stage": "C2",
+      "note": "같은 규칙의 둘째 동사",
+      "inline": "GET /api/do_authenticated src/web_main.cpp:147"
+    }
+  ],
+  "commandCollisions": [
+    "GET /api/login src/main.cpp:82 src/web_main.cpp:135",
+    "POST /api/login src/main.cpp:82 src/web_main.cpp:135"
+  ],
+  "outOfScope": [
+    {
+      "what": "LoginRequiredMiddleware",
+      "at": "src/auth.hpp:16",
+      "why": "Crow 미들웨어(before_handle, after_handle). 라우트가 아니라 라우트 앞뒤에 도는 코드라 커맨드로 세지 않음(Rust의 axum layer와 같은 처리)"
+    },
+    {
+      "what": "crow::mustache 템플릿과 static/",
+      "at": "src/template/",
+      "why": "라우트가 아님"
+    }
+  ]
+}

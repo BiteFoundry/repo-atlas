@@ -1,0 +1,670 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "cxxopts(C++11 헤더 하나짜리 옵션 해석 라이브러리)의 Catch2 시험 정답(C3-5). test/catch.hpp에 Catch2 v2.13.11을 넣어 둔 실제 Catch2 사용 저장소. 형식은 watch/cpp/README.md, 시험 규칙은 docs/result-cpp2/C2-2-design.md",
+  "target": "cxxopts",
+  "url": "https://github.com/jarro2783/cxxopts",
+  "branch": "master",
+  "commit": "90c04491c623bf5a20846715ecd48106c5d5b677",
+  "commitDate": "2026-11-11T12:20:44+11:00",
+  "lang": "cpp",
+  "license": "MIT(LICENSE). 읽기만 하고 커밋하지 않음. test/catch.hpp(Catch2, BSL-1.0)도 커밋하지 않음",
+  "pinned": "기본 가지 master에서 커미터 날짜가 2026-11-11 이전인 마지막 커밋",
+  "why": "Catch2를 실제로 쓰는 작은 저장소. TEST_CASE 56곳(그중 4곳은 #ifdef로 꺼짐)과 SECTION 33곳, 같은 시험 소스를 두 타깃(options_test, options_test_noregex)이 빌드함, 시험 틀 없는 ctest 프로그램, 저장소 타깃이 아닌 ctest가 함께 있음. 라이브러리 자신이 헤더 하나(include/cxxopts.hpp)라 C3-5의 넣어 둔 라이브러리 판정(vendored.rs)이 이 저장소의 cxxopts는 빼지 않는지도 봄",
+  "build": {
+    "tool": "CMake",
+    "steps": [
+      "git -c http.userAgent=\"repo-atlas-build (generic client)\" clone --filter=blob:none https://github.com/jarro2783/cxxopts && git checkout 90c04491c623bf5a20846715ecd48106c5d5b677",
+      "mkdir -p <build>/.cmake/api/v1/query && touch <build>/.cmake/api/v1/query/codemodel-v2",
+      "cmake -S . -B <build> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCXXOPTS_BUILD_TESTS=ON -DCXXOPTS_BUILD_EXAMPLES=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++",
+      "repo-atlas build . --config <atlas.toml> --compile-commands <build>/compile_commands.json --jobs 4"
+    ],
+    "config": "exclude = [\"test/catch.hpp\"] (넣어 둔 Catch2. file-server의 third_party/와 같은 처리)",
+    "compileCommands": "<build>/compile_commands.json",
+    "entries": 10,
+    "seconds": {
+      "configure": 0.62,
+      "extract": 16.93,
+      "loadAverage1m": "7.36에서 6.55"
+    },
+    "maxRssKb": 229952,
+    "note": "configure만으로 compile_commands.json과 File API 응답이 생김. File API 쿼리를 넣지 않고 빌드한 폴더로 만들면 타깃이 폴더(src, test)가 되고 시험 타깃을 알 수 없음. ninja로 끝까지 빌드하면 2분 12초(부하 20.41에서 27.79)이고 ctest가 시험을 돌림"
+  },
+  "complete": false,
+  "functions": [
+    {
+      "key": "cxxopts::values::abstract_value<T>::default_value(const std::string &)",
+      "file": "include/cxxopts.hpp",
+      "line": 1394,
+      "start": 1393,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::values::abstract_value<T>::disable_list_delimiter()",
+      "file": "include/cxxopts.hpp",
+      "line": 1418,
+      "start": 1417,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::value<T>()",
+      "file": "include/cxxopts.hpp",
+      "line": 1519,
+      "start": 1517,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::OptionValue::as<T>() const",
+      "file": "include/cxxopts.hpp",
+      "line": 1725,
+      "start": 1723,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::ParseResult::count(const std::string &) const",
+      "file": "include/cxxopts.hpp",
+      "line": 1921,
+      "start": 1920,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::ParseResult::operator[](const std::string &) const",
+      "file": "include/cxxopts.hpp",
+      "line": 1946,
+      "start": 1945,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::ParseResult::unmatched() const",
+      "file": "include/cxxopts.hpp",
+      "line": 1990,
+      "start": 1989,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::ParseResult::defaults() const",
+      "file": "include/cxxopts.hpp",
+      "line": 1996,
+      "start": 1995,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::Options::Options(std::string, std::string)",
+      "file": "include/cxxopts.hpp",
+      "line": 2112,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::Options::add_options(std::string)",
+      "file": "include/cxxopts.hpp",
+      "line": 2568,
+      "start": 2566,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::OptionAdder::operator()(const std::string &, const std::string &, const std::shared_ptr<const Value> &, std::string)",
+      "file": "include/cxxopts.hpp",
+      "line": 2575,
+      "start": 2573,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "cxxopts::Options::parse(int, const char *const *)",
+      "file": "include/cxxopts.hpp",
+      "line": 2759,
+      "start": 2757,
+      "header": true,
+      "stage": "C2",
+      "note": "헤더 하나짜리 라이브러리 include/cxxopts.hpp의 정의. 이 저장소가 만드는 라이브러리라 그래프 함수(설치하는 헤더라 넣어 둔 남의 코드로 보지 않음, C3-5)"
+    },
+    {
+      "key": "main(int, const char **) @src/example.cpp",
+      "file": "src/example.cpp",
+      "line": 194,
+      "target": "example",
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @test/link_a.cpp",
+      "file": "test/link_a.cpp",
+      "line": 3,
+      "target": "link_test",
+      "stage": "C1"
+    }
+  ],
+  "commands": [
+    {
+      "path": "example",
+      "root": "main(int, const char **) @src/example.cpp",
+      "target": "example",
+      "stage": "C1",
+      "note": "실행 파일 example의 main(CXXOPTS_BUILD_EXAMPLES)"
+    },
+    {
+      "path": "link_test",
+      "root": "main(int, char **) @test/link_a.cpp",
+      "target": "link_test",
+      "stage": "C1",
+      "note": "헤더를 두 번역 단위에 넣어 링크되는지 보는 프로그램. ctest가 돌리지 않아 시험 타깃이 아님"
+    }
+  ],
+  "tests": [
+    {
+      "name": "Distinct option names do not share parsed values",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:47",
+      "stage": "C2"
+    },
+    {
+      "name": "Distinct option names keep independent defaults",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:78",
+      "stage": "C2",
+      "entry": [
+        "cxxopts::OptionAdder::operator()(const std::string &, const std::string &, const std::shared_ptr<const Value> &, std::string)",
+        "cxxopts::OptionValue::as<T>() const",
+        "cxxopts::Options::Options(std::string, std::string)",
+        "cxxopts::Options::add_options(std::string)",
+        "cxxopts::Options::parse(int, const char *const *)",
+        "cxxopts::ParseResult::count(const std::string &) const",
+        "cxxopts::ParseResult::defaults() const",
+        "cxxopts::ParseResult::operator[](const std::string &) const",
+        "cxxopts::value<T>()",
+        "cxxopts::values::abstract_value<T>::default_value(const std::string &)"
+      ],
+      "note": "표본(씨앗 20261111): entry를 본문을 손으로 읽어 확인함. 시험 파일의 도우미 Argv와 Catch2의 CHECK 매크로는 시험 전용 코드나 바깥 코드"
+    },
+    {
+      "name": "Distinct option names keep independent value types",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:93",
+      "stage": "C2"
+    },
+    {
+      "name": "Basic options",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:105",
+      "stage": "C2"
+    },
+    {
+      "name": "Short options",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:183",
+      "stage": "C2"
+    },
+    {
+      "name": "Providing options values via equal sign",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:216",
+      "stage": "C2"
+    },
+    {
+      "name": "Valid/Invalid Option names",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:340",
+      "stage": "C2"
+    },
+    {
+      "name": "Option names as arbitrary characters and values parsing",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:383",
+      "stage": "C2"
+    },
+    {
+      "name": "No positional",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:456",
+      "stage": "C2"
+    },
+    {
+      "name": "All positional",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:471",
+      "stage": "C2"
+    },
+    {
+      "name": "Some positional explicit",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:500",
+      "stage": "C2"
+    },
+    {
+      "name": "No positional with extras",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:532",
+      "stage": "C2",
+      "entry": [
+        "cxxopts::OptionAdder::operator()(const std::string &, const std::string &, const std::shared_ptr<const Value> &, std::string)",
+        "cxxopts::Options::Options(std::string, std::string)",
+        "cxxopts::Options::add_options(std::string)",
+        "cxxopts::Options::parse(int, const char *const *)",
+        "cxxopts::ParseResult::unmatched() const",
+        "cxxopts::value<T>()"
+      ],
+      "note": "표본(씨앗 20261111): entry를 본문을 손으로 읽어 확인함. 시험 파일의 도우미 Argv와 Catch2의 CHECK 매크로는 시험 전용 코드나 바깥 코드"
+    },
+    {
+      "name": "Positional not valid",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:550",
+      "stage": "C2"
+    },
+    {
+      "name": "Positional with empty arguments",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:566",
+      "stage": "C2"
+    },
+    {
+      "name": "Positional with list delimiter",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:591",
+      "stage": "C2"
+    },
+    {
+      "name": "Multiple calls to parse_positionals",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:622",
+      "stage": "C2"
+    },
+    {
+      "name": "Empty with implicit value",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:665",
+      "stage": "C2"
+    },
+    {
+      "name": "Boolean without implicit value",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:683",
+      "stage": "C2"
+    },
+    {
+      "name": "Boolean spellings",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:744",
+      "stage": "C2"
+    },
+    {
+      "name": "Implicit value with disabled_args",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:779",
+      "stage": "C2"
+    },
+    {
+      "name": "Default values",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:842",
+      "stage": "C2"
+    },
+    {
+      "name": "List delimiter can be disabled per option",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:880",
+      "stage": "C2"
+    },
+    {
+      "name": "Disabled list delimiter preserves commas in repeated options",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:910",
+      "stage": "C2"
+    },
+    {
+      "name": "Disabled list delimiter applies to default values",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:935",
+      "stage": "C2",
+      "entry": [
+        "cxxopts::OptionAdder::operator()(const std::string &, const std::string &, const std::shared_ptr<const Value> &, std::string)",
+        "cxxopts::OptionValue::as<T>() const",
+        "cxxopts::Options::Options(std::string, std::string)",
+        "cxxopts::Options::add_options(std::string)",
+        "cxxopts::Options::parse(int, const char *const *)",
+        "cxxopts::ParseResult::operator[](const std::string &) const",
+        "cxxopts::value<T>()",
+        "cxxopts::values::abstract_value<T>::default_value(const std::string &)",
+        "cxxopts::values::abstract_value<T>::disable_list_delimiter()"
+      ],
+      "note": "표본(씨앗 20261111): entry를 본문을 손으로 읽어 확인함. 시험 파일의 도우미 Argv와 Catch2의 CHECK 매크로는 시험 전용 코드나 바깥 코드"
+    },
+    {
+      "name": "Parse into a reference",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:959",
+      "stage": "C2"
+    },
+    {
+      "name": "Integers",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:981",
+      "stage": "C2"
+    },
+    {
+      "name": "Leading zero integers",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1008",
+      "stage": "C2"
+    },
+    {
+      "name": "Unsigned integers",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1032",
+      "stage": "C2"
+    },
+    {
+      "name": "Integer bounds",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1047",
+      "stage": "C2"
+    },
+    {
+      "name": "Overflow on boundary",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1074",
+      "stage": "C2"
+    },
+    {
+      "name": "Integer overflow",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1109",
+      "stage": "C2"
+    },
+    {
+      "name": "Floats",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1130",
+      "stage": "C2"
+    },
+    {
+      "name": "Special floating point values",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1157",
+      "stage": "C2"
+    },
+    {
+      "name": "Invalid floats",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1188",
+      "stage": "C2"
+    },
+    {
+      "name": "Invalid integers",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1206",
+      "stage": "C2"
+    },
+    {
+      "name": "Booleans",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1220",
+      "stage": "C2"
+    },
+    {
+      "name": "std::vector",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1264",
+      "stage": "C2"
+    },
+    {
+      "name": "empty std::vector",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1284",
+      "stage": "C2"
+    },
+    {
+      "name": "Unrecognised options",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1362",
+      "stage": "C2"
+    },
+    {
+      "name": "Allow bad short syntax",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1393",
+      "stage": "C2"
+    },
+    {
+      "name": "Invalid option syntax",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1420",
+      "stage": "C2"
+    },
+    {
+      "name": "Options empty",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1436",
+      "stage": "C2"
+    },
+    {
+      "name": "Initializer list with group",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1561",
+      "stage": "C2"
+    },
+    {
+      "name": "Option add with add_option(string, Option)",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1598",
+      "stage": "C2"
+    },
+    {
+      "name": "Const array",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1632",
+      "stage": "C2"
+    },
+    {
+      "name": "Parameter follow option",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1638",
+      "stage": "C2"
+    },
+    {
+      "name": "Iterator",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1663",
+      "stage": "C2"
+    },
+    {
+      "name": "Iterator no args",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1714",
+      "stage": "C2"
+    },
+    {
+      "name": "No Options help",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1743",
+      "stage": "C2"
+    },
+    {
+      "name": "Ordering of multiple long options",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1767",
+      "stage": "C2"
+    },
+    {
+      "name": "Help output wrapping",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1798",
+      "stage": "C2"
+    },
+    {
+      "name": "wrap_text",
+      "target": "options_test",
+      "framework": "Catch2",
+      "at": "test/options.cpp:1992",
+      "stage": "C2"
+    },
+    {
+      "name": "options_test_noexceptions",
+      "target": "options_test_noexceptions",
+      "framework": "ctest",
+      "at": "test/CMakeLists.txt:38",
+      "entry": [
+        "cxxopts::OptionAdder::operator()(const std::string &, const std::string &, const std::shared_ptr<const Value> &, std::string)",
+        "cxxopts::OptionValue::as<T>() const",
+        "cxxopts::Options::Options(std::string, std::string)",
+        "cxxopts::Options::add_options(std::string)",
+        "cxxopts::Options::parse(int, const char *const *)",
+        "cxxopts::ParseResult::operator[](const std::string &) const",
+        "cxxopts::value<T>()",
+        "cxxopts::values::abstract_value<T>::default_value(const std::string &)"
+      ],
+      "stage": "C2",
+      "note": "foreach 안의 add_test(NAME ${test_target} ...). 시험 틀이 없는 시험 프로그램이라 main(test/no_exceptions.cpp:7)에서 닿는 그래프 함수가 entry. 손으로 읽어 확인함"
+    }
+  ],
+  "testSample": {
+    "seed": 20261111,
+    "rule": "켜진 TEST_CASE 52곳을 (file, line) 순으로 놓고 mulberry32로 섞어(Fisher-Yates, watch/cpp/tools/sample.mjs와 같은 섞기) 앞의 3개, 그리고 ctest 시험 하나. entry는 본문에서 시험 전용 코드(test/의 Argv)를 거쳐 처음 닿는 그래프 함수. 가상 호출은 정의가 있는 override 전부(default_value와 disable_list_delimiter는 abstract_value 하나)",
+    "tests": [
+      "Distinct option names keep independent defaults",
+      "Disabled list delimiter applies to default values",
+      "No positional with extras",
+      "options_test_noexceptions"
+    ],
+    "read": "본문과 include/cxxopts.hpp의 정의를 손으로 읽음"
+  },
+  "notTests": [
+    {
+      "name": "std::optional",
+      "at": "test/options.cpp:1319",
+      "why": "#ifdef CXXOPTS_HAS_OPTIONAL 또는 CXXOPTS_HAS_FILESYSTEM 안. 기본 빌드는 -std=c++11(cmake/cxxopts.cmake의 CMAKE_CXX_STANDARD 11)이라 꺼져 있어 컴파일되지 않음"
+    },
+    {
+      "name": "std::filesystem::path",
+      "at": "test/options.cpp:1342",
+      "why": "#ifdef CXXOPTS_HAS_OPTIONAL 또는 CXXOPTS_HAS_FILESYSTEM 안. 기본 빌드는 -std=c++11(cmake/cxxopts.cmake의 CMAKE_CXX_STANDARD 11)이라 꺼져 있어 컴파일되지 않음"
+    },
+    {
+      "name": "Optional value",
+      "at": "test/options.cpp:1455",
+      "why": "#ifdef CXXOPTS_HAS_OPTIONAL 또는 CXXOPTS_HAS_FILESYSTEM 안. 기본 빌드는 -std=c++11(cmake/cxxopts.cmake의 CMAKE_CXX_STANDARD 11)이라 꺼져 있어 컴파일되지 않음"
+    },
+    {
+      "name": "std::filesystem::path value",
+      "at": "test/options.cpp:1508",
+      "why": "#ifdef CXXOPTS_HAS_OPTIONAL 또는 CXXOPTS_HAS_FILESYSTEM 안. 기본 빌드는 -std=c++11(cmake/cxxopts.cmake의 CMAKE_CXX_STANDARD 11)이라 꺼져 있어 컴파일되지 않음"
+    },
+    {
+      "name": "Long names",
+      "at": "test/options.cpp:54",
+      "why": "SECTION은 시험 안의 갈래(33곳). 시험 단위는 TEST_CASE"
+    },
+    {
+      "name": "Short and additional long aliases",
+      "at": "test/options.cpp:66",
+      "why": "SECTION"
+    },
+    {
+      "name": "options",
+      "at": "test/CMakeLists.txt:23",
+      "why": "시험 틀 타깃 options_test를 돌리는 ctest. 시험은 그 안의 TEST_CASE들이라 따로 만들지 않음"
+    },
+    {
+      "name": "options_test_noexceptions_errors",
+      "at": "test/CMakeLists.txt:39",
+      "why": "COMMAND가 저장소 타깃이 아님(cmake -P check_no_exceptions.cmake)"
+    },
+    {
+      "name": "find-package-test",
+      "at": "test/CMakeLists.txt:56",
+      "why": "COMMAND가 ctest --build-and-test. 저장소 타깃이 아님"
+    },
+    {
+      "name": "add-subdirectory-test",
+      "at": "test/CMakeLists.txt:71",
+      "why": "같음"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "options_test_noexceptions_noregex",
+      "at": "test/CMakeLists.txt:38",
+      "why": "같은 소스 test/no_exceptions.cpp를 둘째 타깃이 빌드해 ctest가 돌리는 시험. 추출기는 소스 하나를 타깃 하나에 넣어(lib.rs Targets.by_file) 이 타깃의 main을 찾지 못하고 시험을 만들지 않음. C3-5에서 고치지 않은 것(결과 문서의 남은 것)"
+    },
+    {
+      "what": "options_no_regex",
+      "at": "test/CMakeLists.txt:28",
+      "why": "options_test_noregex를 돌리는 ctest. 사례는 options_test와 같은 test/options.cpp라 시험은 options_test 쪽에 한 번만 있음. options_test_noregex는 보고서 testTargets에 듦"
+    },
+    {
+      "what": "fuzzer",
+      "at": "test/fuzz.cpp",
+      "why": "CXXOPTS_ENABLE_FUZZING일 때만 만드는 타깃. 이 빌드에서는 꺼져 있음"
+    }
+  ]
+}

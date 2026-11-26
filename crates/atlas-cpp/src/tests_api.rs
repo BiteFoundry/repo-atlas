@@ -765,7 +765,11 @@ impl Project {
             if let Some(rest) = line.strip_prefix("add_test(") {
                 let words = cmake_words(rest);
                 if let (Some(name), Some(program)) = (words.first(), words.get(1)) {
-                    let program = PathBuf::from(program);
+                    let mut program = PathBuf::from(program);
+                    // `add_test(name prog)` (the old form) names a file in this folder (C3-5)
+                    if program.is_relative() && program.components().count() == 1 {
+                        program = dir.join(program);
+                    }
                     self.ctests.push(CTest {
                         name: name.clone(),
                         program: std::fs::canonicalize(&program).unwrap_or(program),
@@ -778,6 +782,18 @@ impl Project {
                     self.read_ctest(&dir.join(sub), depth + 1);
                 }
             }
+        }
+    }
+
+    /// What [`Project::public`] takes, as files and folders ending in `/` (C3-5, for
+    /// [`Scope::public`]).
+    pub fn public_paths(&self) -> Vec<String> {
+        if self.file_api && self.installs {
+            let mut out: Vec<String> = self.installed_files.iter().cloned().collect();
+            out.extend(self.installed_dirs.iter().cloned());
+            out
+        } else {
+            vec!["include/".into()]
         }
     }
 

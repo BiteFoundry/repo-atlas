@@ -1,0 +1,265 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "grpc-cpp-async(gRPC C++ 비동기 서버와 클라이언트 예제, C++17, CMake)의 gRPC 진입점 정답(C3-5). 비동기 서버 하나(talker), 동기 서버 하나(pinger), 동기와 비동기 클라이언트. 형식은 watch/cpp/README.md, 규칙은 docs/result-cpp2/C2-4-design.md와 docs/result-cpp3/C3-5.md",
+  "target": "grpc-cpp-async",
+  "url": "https://github.com/dmitriyrepin/grpc-cpp-async",
+  "branch": "master",
+  "commit": "1e94c4f0466befd0f5d7be284bc6ed2ef70aea87",
+  "commitDate": "2020-08-11T14:24:45+00:00",
+  "lang": "cpp",
+  "license": "MIT(LICENSE). 읽기만 하고 커밋하지 않음. 생성 코드(generated_proto/)와 빌드에 쓴 protobuf, gRPC, abseil, fmt도 커밋하지 않음",
+  "pinned": "기본 가지 master의 끝 커밋(2020-08-11). 2026-11-11 이전",
+  "why": "완료 큐(CompletionQueue)로 도는 gRPC 비동기 서버가 실제로 빌드되는 작은 저장소(src/ 16개 파일). RequestX를 부르는 핸들 클래스 둘, 태그를 돌리는 완료 큐 루프, 동기 서버, 동기 Stub과 PrepareAsyncX 클라이언트가 모두 있음",
+  "build": {
+    "tool": "CMake (Unix Makefiles)",
+    "steps": [
+      "git -c http.userAgent=\"repo-atlas-build (generic client)\" clone --filter=blob:none https://github.com/dmitriyrepin/grpc-cpp-async && git checkout 1e94c4f0466befd0f5d7be284bc6ed2ef70aea87",
+      "protoc 3.21.12를 protobuf-cpp-3.21.12 소스에서 빌드(9분 0초), grpc_cpp_plugin을 grpc v1.51.1과 abseil 20220623.1 소스에서 빌드, fmt 9.1.0. 모두 같은 User-Agent로 받음. find_package(Protobuf, gRPC, fmt)는 이 빌드를 가리키는 직접 쓴 CMake 설정 파일로 채움",
+      "mkdir -p build/.cmake/api/v1/query && touch build/.cmake/api/v1/query/codemodel-v2",
+      "cmake -S src -B build -G \"Unix Makefiles\" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DProtobuf_DIR=<shim>/protobuf -DgRPC_DIR=<shim>/gRPC -Dfmt_DIR=<shim>/fmt",
+      "make -C build -j4 (50초. protoc가 generated_proto/에 *.pb.h, *.grpc.pb.h를 만듦)",
+      "repo-atlas build . --compile-commands build/compile_commands.json --jobs 4"
+    ],
+    "compileCommands": "build/compile_commands.json",
+    "entries": 19,
+    "seconds": {
+      "reconfigure": 0.25,
+      "extract": 30.6,
+      "loadAverage1m": "11.02에서 12.80"
+    },
+    "maxRssKb": 217736,
+    "note": "generated_proto/는 저장소 폴더 안에 생기지만 *.pb.h, *.pb.cc는 [cpp] generated의 기본값이라 파싱만 하고 함수는 그래프에 넣지 않음"
+  },
+  "complete": false,
+  "routesComplete": true,
+  "found": "읽은 방법: src/의 모든 파일을 손으로 읽어 Service를 이은 클래스, RequestX 호출, Stub 호출을 적음. 생성된 talker.grpc.pb.h의 WithAsyncMethod_ShortHello, WithAsyncMethod_LongBye와 AsyncService typedef도 읽어 이름을 확인",
+  "functions": [
+    {
+      "key": "dgr::EndpointHandle_ShortHello::on_create(QueueTag *)",
+      "file": "src/talker/endpoint_handle-short_hello.h",
+      "line": 18,
+      "stage": "C2",
+      "header": true,
+      "note": "헤더 안 클래스의 메서드. talker_async_server.exe만 넣음"
+    },
+    {
+      "key": "dgr::EndpointHandle_LongBye::on_create(QueueTag *)",
+      "file": "src/talker/endpoint_handle-long_bye.h",
+      "line": 23,
+      "stage": "C2",
+      "header": true
+    },
+    {
+      "key": "PingerServiceImpl::Ping(grpc::ServerContext *, const dgr::PingRequest *, dgr::PingReply *)",
+      "file": "src/pinger/main_pinger_server.cpp",
+      "line": 12,
+      "target": "pinger_server.exe",
+      "stage": "C2"
+    },
+    {
+      "key": "dgr::PingerClient::ping(const std::string &, int32_t)",
+      "file": "src/pinger/pinger_client.h",
+      "line": 20,
+      "stage": "C2",
+      "header": true,
+      "note": "pinger_client.exe와 talker_async_server.exe가 함께 넣는 헤더"
+    },
+    {
+      "key": "dgr::PingerClientAsync::ping(const std::string &, int32_t, std::function<void (std::string)>)",
+      "file": "src/pinger/pinger_client_async.h",
+      "line": 25,
+      "stage": "C2",
+      "header": true,
+      "note": "pinger_client_async.exe와 talker_async_server.exe가 함께 넣는 헤더"
+    },
+    {
+      "key": "dgr::TalkerClient::short_hello(const std::string &)",
+      "file": "src/talker/talker_client.h",
+      "line": 19,
+      "stage": "C2",
+      "header": true
+    },
+    {
+      "key": "dgr::TalkerClient::long_bye(const std::string &, int32_t, bool)",
+      "file": "src/talker/talker_client.h",
+      "line": 35,
+      "stage": "C2",
+      "header": true
+    },
+    {
+      "key": "main(int, char **) @src/pinger/main_pinger_client.cpp",
+      "file": "src/pinger/main_pinger_client.cpp",
+      "line": 6,
+      "target": "pinger_client.exe",
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/pinger/main_pinger_client_async.cpp",
+      "file": "src/pinger/main_pinger_client_async.cpp",
+      "line": 42,
+      "target": "pinger_client_async.exe",
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/pinger/main_pinger_server.cpp",
+      "file": "src/pinger/main_pinger_server.cpp",
+      "line": 36,
+      "target": "pinger_server.exe",
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/talker/main_talker_async_server.cpp",
+      "file": "src/talker/main_talker_async_server.cpp",
+      "line": 51,
+      "target": "talker_async_server.exe",
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **) @src/talker/main_talker_client.cpp",
+      "file": "src/talker/main_talker_client.cpp",
+      "line": 13,
+      "target": "talker_client.exe",
+      "stage": "C1"
+    }
+  ],
+  "edges": [
+    {
+      "from": "dgr::PingerClient::ping(const std::string &, int32_t)",
+      "to": "PingerServiceImpl::Ping(grpc::ServerContext *, const dgr::PingRequest *, dgr::PingReply *)",
+      "kind": "net",
+      "at": [
+        "src/pinger/pinger_client.h:26"
+      ],
+      "stage": "C2",
+      "conf": "inferred",
+      "via": "gRPC Pinger.Ping ⇢",
+      "note": "동기 Stub의 Ping. Rust tonic의 gRPC 클라이언트 net 엣지(inferred)와 같은 규칙. 생성된 Stub의 메서드 호출이 같은 저장소의 서비스로 감"
+    },
+    {
+      "from": "dgr::PingerClientAsync::ping(const std::string &, int32_t, std::function<void (std::string)>)",
+      "to": "PingerServiceImpl::Ping(grpc::ServerContext *, const dgr::PingRequest *, dgr::PingReply *)",
+      "kind": "net",
+      "at": [
+        "src/pinger/pinger_client_async.h:32"
+      ],
+      "stage": "C2",
+      "conf": "inferred",
+      "via": "gRPC Pinger.Ping ⇢",
+      "note": "비동기 클라이언트 PrepareAsyncPing(C3-5)"
+    },
+    {
+      "from": "dgr::TalkerClient::short_hello(const std::string &)",
+      "to": "dgr::EndpointHandle_ShortHello::on_create(QueueTag *)",
+      "kind": "net",
+      "at": [
+        "src/talker/talker_client.h:24"
+      ],
+      "stage": "C2",
+      "conf": "inferred",
+      "via": "gRPC Talker.ShortHello ⇢",
+      "note": "받는 쪽은 비동기 서버라 RequestShortHello를 부르는 on_create가 루트"
+    },
+    {
+      "from": "dgr::TalkerClient::long_bye(const std::string &, int32_t, bool)",
+      "to": "dgr::EndpointHandle_LongBye::on_create(QueueTag *)",
+      "kind": "net",
+      "at": [
+        "src/talker/talker_client.h:42"
+      ],
+      "stage": "C2",
+      "conf": "inferred",
+      "via": "gRPC Talker.LongBye ⇢"
+    }
+  ],
+  "commands": [
+    {
+      "path": "pinger_client.exe",
+      "root": "main(int, char **) @src/pinger/main_pinger_client.cpp",
+      "target": "pinger_client.exe",
+      "stage": "C1",
+      "note": "실행 파일 pinger_client.exe의 main"
+    },
+    {
+      "path": "pinger_client_async.exe",
+      "root": "main(int, char **) @src/pinger/main_pinger_client_async.cpp",
+      "target": "pinger_client_async.exe",
+      "stage": "C1",
+      "note": "실행 파일 pinger_client_async.exe의 main"
+    },
+    {
+      "path": "pinger_server.exe",
+      "root": "main(int, char **) @src/pinger/main_pinger_server.cpp",
+      "target": "pinger_server.exe",
+      "stage": "C1",
+      "note": "실행 파일 pinger_server.exe의 main"
+    },
+    {
+      "path": "talker_async_server.exe",
+      "root": "main(int, char **) @src/talker/main_talker_async_server.cpp",
+      "target": "talker_async_server.exe",
+      "stage": "C1",
+      "note": "실행 파일 talker_async_server.exe의 main"
+    },
+    {
+      "path": "talker_client.exe",
+      "root": "main(int, char **) @src/talker/main_talker_client.cpp",
+      "target": "talker_client.exe",
+      "stage": "C1",
+      "note": "실행 파일 talker_client.exe의 main"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Pinger.Ping",
+      "root": "PingerServiceImpl::Ping(grpc::ServerContext *, const dgr::PingRequest *, dgr::PingReply *)",
+      "reg": "src/pinger/main_pinger_server.cpp:12",
+      "stage": "C2",
+      "note": "동기 API. 생성된 Pinger::Service의 가상 메서드를 override(C2-4 규칙)"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Talker.ShortHello",
+      "root": "dgr::EndpointHandle_ShortHello::on_create(QueueTag *)",
+      "reg": "src/talker/endpoint_handle-short_hello.h:19",
+      "stage": "C2",
+      "note": "비동기 API(Talker::AsyncService). 덮어쓸 메서드가 없고 service_->RequestShortHello(...)로 완료 큐에 요청을 걺. 그 호출을 하는 함수가 루트, 등록 줄은 그 호출(C3-5). 응답을 만드는 on_process는 완료 큐 루프(QueueTag::cb 콜백)를 거쳐 닿음"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Talker.LongBye",
+      "root": "dgr::EndpointHandle_LongBye::on_create(QueueTag *)",
+      "reg": "src/talker/endpoint_handle-long_bye.h:24",
+      "stage": "C2",
+      "note": "같은 규칙(RequestLongBye)"
+    }
+  ],
+  "notCommands": [
+    {
+      "what": "dgr::QueueTag::run_completion_queue_loop_forever(grpc::CompletionQueue *)",
+      "at": "src/shared/queue_tag.h:16",
+      "why": "완료 큐 루프. 태그의 콜백을 부르는 곳이고 서비스 메서드가 아님",
+      "stage": "C2"
+    },
+    {
+      "what": "dgr::EndpointQueueTagProcessor::on_create",
+      "at": "src/talker/endpoint_queue_tag_processor.h:33",
+      "why": "핸들의 on_create를 가상 호출로 부르는 쪽. RequestX를 직접 부르지 않음",
+      "root": "dgr::EndpointQueueTagProcessor::on_create(QueueTag *)",
+      "stage": "C2"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "on_process(QueueTag *) 둘",
+      "at": "src/talker/endpoint_handle-short_hello.h:22",
+      "why": "요청이 온 뒤 응답을 만드는 곳. 완료 큐가 태그를 돌려줄 때 콜백(QueueTag::cb)으로 닿아 정적으로 메서드 이름과 이어지지 않음. 루트는 RequestX를 부르는 on_create로 둠(결과 문서의 설계 선택)"
+    },
+    {
+      "what": "generated_proto/*.grpc.pb.cc의 Stub 메서드와 Service 메서드",
+      "at": "generated_proto/",
+      "why": "생성 코드. 그래프 함수가 아님(C2-4)"
+    }
+  ]
+}

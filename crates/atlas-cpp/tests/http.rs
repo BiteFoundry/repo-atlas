@@ -200,6 +200,9 @@ fn routes_grpc_methods_and_requests_as_the_answer_has_them() {
         "GET /orders (shop_crow)",
         "POST /orders (shop_drogon)",
         "gRPC Billing.Charge",
+        "FALLBACK *",
+        "FALLBACK * #2",
+        "gRPC Ledger.Total",
     ] {
         assert!(ids.contains(id), "{id}");
     }
@@ -214,8 +217,8 @@ fn routes_grpc_methods_and_requests_as_the_answer_has_them() {
         a.inline_handlers.iter().cloned().collect::<BTreeSet<_>>(),
         inline
     );
-    assert_eq!(a.routes, 26);
-    assert_eq!(a.rpcs, 5);
+    assert_eq!(a.routes, 38);
+    assert_eq!(a.rpcs, 7);
     assert!(
         a.unmatched_requests.is_empty(),
         "{:?}",
@@ -224,11 +227,14 @@ fn routes_grpc_methods_and_requests_as_the_answer_has_them() {
     assert_eq!(
         a.command_collisions,
         [
-            "GET /orders src/beast_main.cpp:53 src/crow_main.cpp:35 src/drogon_main.cpp:19",
+            "DELETE /admin/orders src/beast2_main.cpp:81 src/crow_main.cpp:38",
+            "FALLBACK * src/fallback_main.cpp:27 src/fallback_main.cpp:28",
+            "GET /orders src/beast2_main.cpp:49 src/beast_main.cpp:53 src/crow_main.cpp:35 src/drogon_main.cpp:19",
+            "GET /stock src/beast2_main.cpp:48 src/fallback_main.cpp:26",
             "POST /orders src/beast_main.cpp:49 src/crow_main.cpp:36 src/drogon_main.cpp:20",
         ]
     );
-    assert_eq!(b.report.edges.get("net"), Some(&2));
+    assert_eq!(b.report.edges.get("net"), Some(&3));
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

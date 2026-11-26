@@ -2,7 +2,8 @@
 // keeps only the names the generated code and the servers use: grpc::Service, Status, the sync
 // ServerContext, ServerReader, ServerWriter, ServerReaderWriter, the callback
 // CallbackServerContext and reactors, ServerBuilder, and the client's ClientContext and Channel.
-// Nothing is sent over a network.
+// For the async API (C3-5): CompletionQueue, ServerCompletionQueue, ServerAsyncResponseWriter and
+// ClientAsyncResponseReader. Nothing is sent over a network.
 #pragma once
 
 #include <memory>
@@ -91,6 +92,51 @@ class Service {
   virtual ~Service() = default;
 };
 
+// Tags come back from Next in the order they were queued (here, at once).
+class CompletionQueue {
+ public:
+  bool Next(void **tag, bool *ok) {
+    if (pending_.empty()) return false;
+    *tag = pending_.front();
+    pending_.erase(pending_.begin());
+    *ok = true;
+    return true;
+  }
+  void Queue(void *tag) { pending_.push_back(tag); }
+  void Shutdown() {}
+
+ private:
+  std::vector<void *> pending_;
+};
+
+class ServerCompletionQueue : public CompletionQueue {};
+
+template <class W>
+class ServerAsyncResponseWriter {
+ public:
+  explicit ServerAsyncResponseWriter(ServerContext *) {}
+  void Finish(const W &msg, const Status &s, void *) {
+    reply = msg;
+    status = s;
+  }
+  W reply;
+  Status status;
+};
+
+template <class R>
+class ClientAsyncResponseReader {
+ public:
+  explicit ClientAsyncResponseReader(CompletionQueue *cq) : cq_(cq) {}
+  void StartCall() {}
+  void Finish(R *, Status *status, void *tag) {
+    *status = Status::OK;
+    cq_->Queue(tag);
+  }
+
+ private:
+  CompletionQueue *cq_;
+};
+
 class ServerCredentials {};
 inline std::shared_ptr<ServerCredentials> InsecureServerCredentials() { return std::make_shared<ServerCredentials>(); }
 
@@ -111,6 +157,7 @@ class ServerBuilder {
     services_.push_back(service);
     return *this;
   }
+  std::unique_ptr<ServerCompletionQueue> AddCompletionQueue() { return std::make_unique<ServerCompletionQueue>(); }
   std::unique_ptr<Server> BuildAndStart() { return services_.empty() ? nullptr : std::make_unique<Server>(); }
 
  private:

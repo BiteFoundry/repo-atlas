@@ -28,6 +28,7 @@ pub mod parse;
 pub mod paths;
 pub mod tables;
 pub mod tests_api;
+pub mod vendored;
 
 use anyhow::{Context, bail};
 use atlas_extract::config::Config;
@@ -679,6 +680,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
             .generated
             .clone()
             .unwrap_or_else(|| vec![".pb.h".into(), ".pb.cc".into()]),
+        public: Vec::new(),
     };
     let given = o
         .compile_commands
@@ -758,6 +760,12 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     };
     times.push(("컴파일 명령", t.elapsed().as_secs_f64()));
 
+    let project = tests_api::Project::read(api_dir.as_deref(), &scope);
+    // a library in a header the project installs is its own, not vendored (vendored.rs, C3-5)
+    let scope = Scope {
+        public: project.public_paths(),
+        ..scope
+    };
     let t = Instant::now();
     let jobs = o.jobs.max(1).min(units.len());
     let plain: Vec<Unit> = units.iter().map(|(_, u)| u.clone()).collect();
@@ -775,7 +783,6 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
 
     let t = Instant::now();
     let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
-    let project = tests_api::Project::read(api_dir.as_deref(), &scope);
     let (atlas, mut report) = assemble(o, &scope, &targets, &project, &units, &tus, &read);
     report.compile_commands = cc.display().to_string();
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
