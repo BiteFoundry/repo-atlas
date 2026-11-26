@@ -48,7 +48,13 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 어댑터가 못 찾은 핸들러 후보(pub async fn인데 호출자가 없는 함수)를 목록으로 뽑아 사람이 확인
 - 커맨드마다 등록 위치(파일:줄)를 남김
 - `repo-atlas build`가 지금 하는 것: axum(`route`, `nest`, `merge`, `layer`, `route_layer`), actix-web(`#[get]` 등의 속성, `route`, `resource`, `scope`, `configure`, `service`, `wrap`), tonic(생성된 `*_server` trait을 구현한 메서드, 생성된 클라이언트 호출의 net 엣지), clap 빌더(`match m.subcommand() { Some(("build", m)) => … }`)와 derive, `#[wasm_bindgen]`, `#[no_mangle]`, 실행 파일 `main`, 주기 작업(spawn한 함수 안의 `interval.tick()`이나 `sleep` 루프를 `TIMER` 커맨드로, 주기가 `Duration` 글자 그대로면 이름 뒤에 붙임)
-- 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(문장 여러 개인 블록, 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 남김. 함수로 빼면 잡힘
+  - axum `route`의 둘째 인자가 저장소 함수로 메서드 라우터를 만들면(`get_or_post(meta_crates)`, 그 함수 본문이 `get(h).post(h)`) 그 함수 본문의 메서드가 동사, `route`에 적은 함수가 핸들러
+  - clap derive의 분기는 `Some(Cmd::Gen)`, `Ok(…)`처럼 감싼 패턴과 `impl Cmd` 안의 `Self::Gen`도 봄
+  - 시험 코드(`#[test]`, `#[cfg(test)]` 모듈, `tests/`)가 만든 라우터와 앱은 진입점으로 세지 않음. 거기서 부르는 핸들러는 그 시험의 진입 함수가 됨
+  - 미들웨어는 `layer`, `wrap` 인자 안에 값으로 넘긴 함수(`from_fn(require_key)`, `with_extractor(extract_tokens)`)만. 인자 안에서 부르는 함수(`Extension(config.github_token())`, `Limiter::new(n)`)는 라우터를 만들 때 한 번 부르는 것이라 그 함수의 call 엣지로 둠
+- 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(문장 여러 개인 블록, 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 `동사 경로 파일:줄`이나 `커맨드 파일:줄`로 남김. 함수로 빼면 잡힘
+- 저장소 함수 없이 등록한 axum `fallback`, `fallback_service`, `nest_service`, `route_service`(tower-http `ServeDir` 같은 서비스)도 핸들러 함수가 없는 진입점이라 `inlineHandlers`에 `FALLBACK 파일:줄`, `SERVICE 경로 파일:줄`로 남김. `fallback(handler)`처럼 저장소 함수를 넘기면 아직 커맨드로 만들지 않고 call 엣지로 둠
+- 실제 저장소 넷의 진입점 정답 목록을 `watch/expected/`에 손으로 써 두고 감시에서 맞춤(7.5)
 
 ### 2.3 경계 연결
 
@@ -212,8 +218,16 @@ JSON 객체 하나. 최상위 키는 `actions`, `variables`, `invariants`만 쓰
 ## 6. 품질 기준 (제안 목표)
 
 - 진입점: 라우터 정의와 CLI help 대비 누락 0
+  - 실제 저장소 넷은 정답 목록(`watch/expected/`)과 감시에서 맞춤(7.5). 핸들러 함수가 없는 진입점은 보고서 `inlineHandlers`의 줄과 맞춤
 - 호출 엣지: 무작위 50개 수동 확인 정확도 95% 이상
+  - 표본: `node scripts/watch.mjs --edge-sample`이 감시 대상 넷의 엣지 전부에서 고정 seed(20261125, mulberry32)로 50개를 뽑고, 대상과 종류마다 층화 표본(call 8, dyn 4, mw 4, spawn과 chan과 net은 전부)도 뽑아 `edge-sample.json`에 씀. 엣지마다 부르는 함수에서 불리는 함수 이름이 나오는 줄을 붙임
+  - 판정: 사람이 그 줄과 둘레 코드를 읽음. call은 그 자리의 호출(또는 값으로 넘긴 함수)이 그 함수로 풀리는지, 조건 라벨은 호출을 감싼 가장 안쪽 분기인지, spawn은 그 호출이 spawn 인자 안인지, chan과 net은 보내는 쪽과 받는 쪽이 같은 메시지 타입이나 같은 RPC인지, mw는 핸들러가 그 미들웨어가 감싼 라우터에 있는지. dyn은 그 자리의 trait 호출이 그 구현으로 바로 갈 수 있는 값이 프로그램 안에 있는지를 봄. `Arc<T>`, `&T` 같은 전달용 구현을 거쳐서만 닿는 구현은 "건너뜀", 닿을 수 없으면 "틀림"
+  - 결과와 판정 이유는 `docs/result-10/edges-sample.md`
+  - 엣지 규칙 중 정확도 때문에 둔 것: 부르는 함수의 crate와 구현의 crate를 함께 담는 프로그램이 없으면(어느 workspace 패키지도 두 crate에 모두 의존하지 않으면, `cargo metadata`의 일반 의존성 기준) 그 구현으로 dyn 엣지를 잇지 않음. `#[cfg(test)] mod tests;`로 다른 파일에 둔 시험 모듈의 함수도 그래프에서 뺌
 - 미해결 호출 비율과 inferred 엣지 비율을 보고서에 명시
+  - 호출식: syn이 찾은 함수 호출과 메서드 호출(`f(…)`, `x.m(…)`) 중 그래프 함수 안에 있는 것. 매크로 인자 안은 syn이 풀지 않아 세지 않음. SCIP가 함수가 아닌 것으로 푸는 것(`Some(x)`, 튜플 구조체 만들기)은 호출이 아니라 뺌. 보고서 `callSites`에 나눠 셈: `workspace`(색인에 정의가 있는 workspace 함수), `external`(다른 crate와 std), `local`(변수나 인자에 담은 클로저와 함수 값), `noSymbol`, `noDefinition`
+  - 미해결 호출(`unresolvedCalls`) = `noSymbol` + `noDefinition`. `noSymbol`은 이름 자리에 SCIP 심볼도 지역 변수도 없는 호출로, 거의 이번 빌드에서 꺼진 `cfg` 아래 코드(rust-analyzer가 분석하지 않음). `noDefinition`은 workspace 패키지의 심볼인데 색인 어디에도 정의가 없는 것으로, derive나 다른 매크로가 쓴 impl(`#[derive(Clone)]`의 `clone`), `include!`로 넣은 생성 코드
+  - `unresolvedCallRatio` = `unresolvedCalls` / `callSites.total`, `inferredEdgeRatio` = inferred 엣지 / 전체 엣지. 둘 다 소수 넷째 자리. 자리마다 `파일:줄 이름 (no symbol|no definition)`은 `unresolvedCallSites`
 - 질문 세트 top-5 적중률 80% 이상
 - 네트워크 차단 상태에서 콘솔 에러 0, 외부 요청 0
 - 로컬에서 첫 화면 3초 이내, 노드 클릭 반응 100ms 이내
@@ -249,6 +263,7 @@ node scripts/watch.mjs                        # 전부. 저장소는 ~/.cache/re
 node scripts/watch.mjs --only mdbook --all    # 하나만, 같은 항목도 표에 보임
 node scripts/watch.mjs --commit mdbook=<sha>  # 이번만 다른 커밋으로
 node scripts/watch.mjs --update               # 기준 수치를 이번 결과로 고쳐 씀
+node scripts/watch.mjs --reuse --edge-sample  # 엣지 확인용 표본을 <out>/edge-sample.json에 씀(6장)
 ```
 
 대상마다 하는 일:
@@ -257,6 +272,7 @@ node scripts/watch.mjs --update               # 기준 수치를 이번 결과�
 2. 의존성: `cargo fetch --locked`. 대상 저장소의 `target/`은 지우지 않아 두 번째부터 빌드 스크립트와 proc-macro를 다시 빌드하지 않음
 3. 색인과 추출: `repo-atlas build <폴더> --report`. 툴체인은 이 저장소 `rust-toolchain.toml`의 channel을 `RUSTUP_TOOLCHAIN`으로 줘서, 대상 저장소의 툴체인 파일 대신 씀(`--toolchain`으로 바꿈)
 4. 검사: `repo-atlas validate --format json`으로 경고를 코드별로 셈
+5. 진입점: `watch/expected/<이름>.json`이 있으면 커맨드와 `inlineHandlers`를 그 목록과 맞춤(7.5)
 
 - cargo와 git은 `CARGO_HTTP_USER_AGENT="repo-atlas-build (generic client)"`로 돎
 - 작업 폴더나 결과 폴더가 이 저장소 안이면 시작하지 않음(종료 2). 대상 저장소의 코드가 커밋되지 않게 하려는 것
@@ -266,7 +282,10 @@ node scripts/watch.mjs --update               # 기준 수치를 이번 결과�
 
 | 키 | 출처 |
 |---|---|
-| `files`, `functions`, `edges.<종류>`, `inferredEdges`, `commands`, `tests`, `testsWithoutEntry`, `summaryMissing`, `traitDeclarations`, `hubThreshold` | `build --report` |
+| `files`, `functions`, `edges.<종류>`, `inferredEdges`, `commands`, `tests`, `testsWithoutEntry`, `summaryMissing`, `traitDeclarations`, `hubThreshold`, `unresolvedCalls` | `build --report` |
+| `callSites` | 보고서 `callSites.total` |
+| `inferredEdgePct`, `unresolvedCallPct` | 보고서 `inferredEdgeRatio`, `unresolvedCallRatio`를 백분율로(소수 둘째 자리) |
+| `entrypoints.missing`, `entrypoints.handler`, `entrypoints.extra` | 정답 목록과 맞춘 결과(7.5)의 놓침, 핸들러 다름, 더 찾음 수 |
 | `hubs`, `unreadable`, `unparsed`, `handlerCandidates`, `configMissingRoots`, `adapters.unmatchedRequests`, `adapters.inlineHandlers` | 보고서 목록의 길이 |
 | `adapters.routes`, `adapters.rpcs`, `adapters.subcommands`, `adapters.exports`, `adapters.unknownMessages` | 보고서 `adapters` |
 | `commandGroups.<묶음>`, `testKinds.<종류>`, `condEdges`(조건이 붙은 엣지) | 데이터에서 셈 |
@@ -275,12 +294,21 @@ node scripts/watch.mjs --update               # 기준 수치를 이번 결과�
 
 - 걸린 시간은 수치에 넣지 않음(부하에 따라 바뀜). 표에만 보임
 - 허용 범위는 `targets.json`의 `thresholds`. 키 그대로인 항목이 먼저, 없으면 `edges.*`처럼 `*`로 끝나는 것 중 가장 긴 것, 그것도 없으면 0. 대상 항목에 `thresholds`를 두면 그 대상만 덮어씀
-- 차이의 절댓값이 `abs` 이하이거나 기준값의 `rel` 배 이하이면 "허용", 넘으면 "바뀜". 지금 값: 커맨드, 커맨드 묶음, 커맨드 id, 어댑터, 테스트, 검사 오류, 공통 유틸 기준은 0. 엣지는 3 또는 1%, 나머지는 2 또는 1%
+- 차이의 절댓값이 `abs` 이하이거나 기준값의 `rel` 배 이하이면 "허용", 넘으면 "바뀜". 지금 값: 커맨드, 커맨드 묶음, 커맨드 id, 어댑터, 진입점, 테스트, 검사 오류, 공통 유틸 기준은 0. 두 비율(`inferredEdgePct`, `unresolvedCallPct`)은 0.1%p. 엣지는 3 또는 1%, 나머지는 2 또는 1%
 - 기준을 만든 커밋과 지금 커밋이 다르면 그것도 "바뀜" 한 줄로 셈
-- 종료 코드: 0 모두 기준 안, 1 바뀐 대상이 있음, 2 오류(받기, 의존성, 빌드 실패, 기준 수치 없음, 잘못된 인자). 오류와 바뀜이 함께 있으면 2
+- 종료 코드: 0 모두 기준 안, 1 바뀐 대상이 있거나 정답 목록의 진입점을 놓친 대상이 있음(`--update`일 때도), 2 오류(받기, 의존성, 빌드 실패, 기준 수치 없음, 잘못된 인자). 오류와 바뀜이 함께 있으면 2
 
 ### 7.4 결과와 기준 고치기
 
 - 화면에는 대상마다 같지 않은 항목의 표(항목, 키, 기준, 지금, 차이, 허용, 판정), 더해지거나 빠진 커맨드 id, 대상별 요약, 단계별 시간(받기, 의존성, 색인, 추출, build 전체)이 나옴
 - 결과 폴더(`--out`, 기본 `<work>/out`): `watch-report.md`(같은 표), `watch-report.json`(수치와 시간 전부), 대상마다 데이터 `<이름>.json`, 보고서 `<이름>.report.json`, 명령 기록 `<이름>.log`. CI는 `watch-report.md`를 작업 요약에도 붙이고, 데이터 JSON(대상 코드가 들어 있음)은 빼고 올림
 - 추출기를 일부러 바꾼 커밋에서는 `--update`로 기준을 다시 쓰고, `watch/baseline.json`의 바뀐 수치마다 이유를 그 커밋의 결과 문서에 씀
+
+### 7.5 진입점 정답 목록
+
+- `watch/expected/<대상>.json`: 대상 저장소의 라우터 정의(axum `Router`, actix-web `App`과 `scope`, 속성 라우트), tonic 서비스 impl, clap 정의(빌더, derive, 빌드할 수 있으면 `--help`), Cargo.toml의 실행 파일을 사람이 읽고 쓴 진입점 목록. `read`에 읽은 곳을 적음
+- 항목마다 `group`, `verb`, `path`(경로나 서브커맨드), 핸들러 함수가 있으면 커맨드 `id`와 `handler`(데이터의 함수 id), 정의 위치 `at`(파일:줄), 등록 위치 `reg`. 핸들러 함수가 없는 진입점(그 자리 클로저, 라이브러리 서비스)은 `id` 대신 보고서 `inlineHandlers`의 줄 그대로인 `inline`과 이유 `why`
+- `outOfScope`: 진입점이지만 어댑터가 다루지 않는 것과 이유(clap이 더하는 `help`, `std::env::args`를 손으로 나누는 인자 처리, 채널에서도 받는 타이머 루프). 세지 않고 표에 수만 보임
+- 맞추기: `id` 항목은 그 id의 커맨드가 있어야 하고 루트 함수가 `handler`와 같아야 함. `inline` 항목은 `inlineHandlers`에 그 줄이 있어야 함. 없으면 "놓침", 루트가 다르면 "핸들러 다름", 목록에 없는 커맨드와 인라인 줄은 "더 찾음"
+- 놓침이나 핸들러 다름이 하나라도 있으면 종료 1. 세 수는 기준 수치(`entrypoints.*`)에도 들어가 더 찾음이 늘어도 "바뀜"
+- 정답 목록은 대상의 고정 커밋에서 씀(`commit`). 커밋을 옮기면 목록도 다시 읽고 고칠 것. `--expected <폴더>`로 다른 목록을 줄 수 있음

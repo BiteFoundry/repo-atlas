@@ -40,6 +40,18 @@
     "hubThreshold": {
       "abs": 0,
       "rel": 0
+    },
+    "entrypoints.*": {
+      "abs": 0,
+      "rel": 0
+    },
+    "inferredEdgePct": {
+      "abs": 0.1,
+      "rel": 0
+    },
+    "unresolvedCallPct": {
+      "abs": 0.1,
+      "rel": 0
     }
   },
   "targets": [

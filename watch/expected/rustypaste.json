@@ -1,0 +1,98 @@
+{
+  "about": "손으로 뽑은 진입점 정답 목록. 대상 저장소의 라우터 정의, tonic 서비스 impl, clap 정의, Cargo.toml의 실행 파일을 읽고 썼다. scripts/watch.mjs가 추출한 커맨드와 보고서 inlineHandlers를 이 목록과 맞춘다(docs/BUILD-GUIDE.md 7.5)",
+  "target": "rustypaste",
+  "commit": "f7e20aac23d46e1eeef8b95036a7c7d34f657193",
+  "read": [
+    "src/server.rs:607 configure_routes (scope와 service, route, wrap)",
+    "src/server.rs의 #[get], #[post], #[delete], #[route] 속성",
+    "src/main.rs:252 App::new().configure(server::configure_routes)",
+    "Cargo.toml (실행 파일 rustypaste 하나, clap 없음)"
+  ],
+  "entries": [
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/",
+      "id": "GET /",
+      "handler": "rustypaste::server::index",
+      "at": "src/server.rs:58",
+      "reg": "src/server.rs:611"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/version",
+      "id": "GET /version",
+      "handler": "rustypaste::server::version",
+      "at": "src/server.rs:324",
+      "reg": "src/server.rs:612"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/list",
+      "id": "GET /list",
+      "handler": "rustypaste::server::list",
+      "at": "src/server.rs:511",
+      "reg": "src/server.rs:613"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/{file}",
+      "id": "GET /{file}",
+      "handler": "rustypaste::server::serve",
+      "at": "src/server.rs:111",
+      "reg": "src/server.rs:614"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "HEAD",
+      "path": "/{file}",
+      "id": "HEAD /{file}",
+      "handler": "rustypaste::server::serve",
+      "at": "src/server.rs:111",
+      "reg": "src/server.rs:614"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/",
+      "id": "POST /",
+      "handler": "rustypaste::server::upload",
+      "at": "src/server.rs:340",
+      "reg": "src/server.rs:615"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "DELETE",
+      "path": "/{file}",
+      "id": "DELETE /{file}",
+      "handler": "rustypaste::server::delete",
+      "at": "src/server.rs:279",
+      "reg": "src/server.rs:616"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "HEAD",
+      "path": "\"\"",
+      "inline": "HEAD \"\" src/server.rs:617",
+      "reg": "src/server.rs:617",
+      "why": "web::head().to(HttpResponse::MethodNotAllowed). 처리하는 것이 actix-web의 함수라 이 저장소에 핸들러 함수가 없음"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "rustypaste",
+      "id": "bin:rustypaste",
+      "handler": "rustypaste::main",
+      "at": "src/main.rs:238"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "src/main.rs:126 만료 파일 정리 스레드 (thread::spawn(move || loop { … }))",
+      "why": "켜져 있으면 thread::sleep(interval)로 도는 주기 루프지만, 꺼져 있으면 같은 루프가 config_receiver.recv()로 설정 변경을 기다림. 채널에서 받는 루프는 메시지로 움직이는 루프로 보는 9-3 규칙에 따라 주기 작업 커맨드로 만들지 않음. 루프 안에서 부르는 함수는 setup에서 spawn 엣지로 이어짐"
+    }
+  ]
+}

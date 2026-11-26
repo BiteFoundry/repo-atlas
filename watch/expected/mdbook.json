@@ -1,0 +1,145 @@
+{
+  "about": "손으로 뽑은 진입점 정답 목록. 대상 저장소의 라우터 정의, tonic 서비스 impl, clap 정의, Cargo.toml의 실행 파일을 읽고 썼다. scripts/watch.mjs가 추출한 커맨드와 보고서 inlineHandlers를 이 목록과 맞춘다(docs/BUILD-GUIDE.md 7.5)",
+  "target": "mdbook",
+  "commit": "cca0f83415e7cb485f49329a55d28927468c623d",
+  "read": [
+    "src/main.rs:24 match command.get_matches().subcommand(), src/main.rs:57 create_clap_command (init, build, test, clean, completions, cfg로 watch와 serve)",
+    "src/cmd/serve.rs:159 Router::new().route(…), fallback_service",
+    "Cargo.toml의 workspace members와 [[bin]] (mdbook, crates/mdbook-compare, crates/xtask, examples/remove-emphasis/mdbook-remove-emphasis, guide/guide-helper)",
+    "mdbook --help (이 VM에서 빌드해 봄)"
+  ],
+  "entries": [
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mdbook init",
+      "id": "mdbook init",
+      "handler": "mdbook::cmd::init::execute",
+      "at": "src/cmd/init.rs:32",
+      "reg": "src/main.rs:25"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mdbook build",
+      "id": "mdbook build",
+      "handler": "mdbook::cmd::build::execute",
+      "at": "src/cmd/build.rs:17",
+      "reg": "src/main.rs:26"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mdbook clean",
+      "id": "mdbook clean",
+      "handler": "mdbook::cmd::clean::execute",
+      "at": "src/cmd/clean.rs:19",
+      "reg": "src/main.rs:27"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mdbook watch",
+      "id": "mdbook watch",
+      "handler": "mdbook::cmd::watch::execute",
+      "at": "src/cmd/watch.rs:37",
+      "reg": "src/main.rs:29"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mdbook serve",
+      "id": "mdbook serve",
+      "handler": "mdbook::cmd::serve::execute",
+      "at": "src/cmd/serve.rs:58",
+      "reg": "src/main.rs:31"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mdbook test",
+      "id": "mdbook test",
+      "handler": "mdbook::cmd::test::execute",
+      "at": "src/cmd/test.rs:35",
+      "reg": "src/main.rs:32"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "mdbook completions",
+      "inline": "mdbook completions src/main.rs:33",
+      "reg": "src/main.rs:33",
+      "why": "분기 본문이 그 자리에서 부르는 클로저"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/__livereload",
+      "inline": "GET /{LIVE_RELOAD_ENDPOINT} src/cmd/serve.rs:160",
+      "reg": "src/cmd/serve.rs:160",
+      "why": "핸들러가 serve 안의 클로저 websocket_handler. 경로는 format!(\"/{LIVE_RELOAD_ENDPOINT}\")라 글자 그대로는 모름"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "FALLBACK",
+      "path": "*",
+      "inline": "FALLBACK src/cmd/serve.rs:161",
+      "reg": "src/cmd/serve.rs:161",
+      "why": "fallback_service(ServeDir::new(…)). 책 파일을 주는 tower-http 서비스, 핸들러 함수가 없음"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "mdbook",
+      "id": "bin:mdbook",
+      "handler": "mdbook::main",
+      "at": "src/main.rs:18"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "mdbook-compare",
+      "id": "bin:mdbook-compare",
+      "handler": "mdbook_compare::main",
+      "at": "crates/mdbook-compare/src/main.rs:14"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "xtask",
+      "id": "bin:xtask",
+      "handler": "xtask::main",
+      "at": "crates/xtask/src/main.rs:13"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "mdbook-remove-emphasis",
+      "id": "bin:mdbook-remove-emphasis",
+      "handler": "mdbook_remove_emphasis::main",
+      "at": "examples/remove-emphasis/mdbook-remove-emphasis/src/main.rs:10"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "guide-helper",
+      "id": "bin:guide-helper",
+      "handler": "guide_helper::main",
+      "at": "guide/guide-helper/src/main.rs:3"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "mdbook help",
+      "why": "clap이 스스로 더하는 help 서브커맨드"
+    },
+    {
+      "what": "xtask의 test-all, test-workspace, clippy, doc, fmt, semver-checks, eslint, gui, changelog, bump (crates/xtask/src/main.rs:20)",
+      "why": "clap이 아니라 std::env::args를 BTreeMap에서 찾는 손으로 쓴 인자 처리. 어댑터 대상(clap 빌더와 derive)이 아님"
+    },
+    {
+      "what": "guide-helper supports, mdbook-remove-emphasis supports",
+      "why": "std::env::args를 match로 나누는 손으로 쓴 인자 처리(mdBook 전처리기 규약)"
+    }
+  ]
+}

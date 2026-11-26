@@ -1,0 +1,215 @@
+{
+  "about": "손으로 뽑은 진입점 정답 목록. 대상 저장소의 라우터 정의, tonic 서비스 impl, clap 정의, Cargo.toml의 실행 파일을 읽고 썼다. scripts/watch.mjs가 추출한 커맨드와 보고서 inlineHandlers를 이 목록과 맞춘다(docs/BUILD-GUIDE.md 7.5)",
+  "target": "rust-playground",
+  "commit": "6e39b1942410a962c41ec2e1cfdc09792a5a7b45",
+  "read": [
+    "ui/src/server_axum.rs:86 Router::new()부터 .route 18줄, fallback_service, nest_service, layer",
+    "ui/src/server_axum.rs:184 get_or_post (get(handler).post(handler))",
+    "ui/Cargo.toml (실행 파일 ui 하나, clap 없음. 설정은 환경 변수)"
+  ],
+  "entries": [
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/evaluate.json",
+      "id": "POST /evaluate.json",
+      "handler": "ui::server_axum::evaluate",
+      "at": "src/server_axum.rs:229",
+      "reg": "src/server_axum.rs:90"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/compile",
+      "id": "POST /compile",
+      "handler": "ui::server_axum::compile",
+      "at": "src/server_axum.rs:244",
+      "reg": "src/server_axum.rs:91"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/execute",
+      "id": "POST /execute",
+      "handler": "ui::server_axum::execute",
+      "at": "src/server_axum.rs:259",
+      "reg": "src/server_axum.rs:92"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/format",
+      "id": "POST /format",
+      "handler": "ui::server_axum::format",
+      "at": "src/server_axum.rs:274",
+      "reg": "src/server_axum.rs:93"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/clippy",
+      "id": "POST /clippy",
+      "handler": "ui::server_axum::clippy",
+      "at": "src/server_axum.rs:289",
+      "reg": "src/server_axum.rs:94"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/miri",
+      "id": "POST /miri",
+      "handler": "ui::server_axum::miri",
+      "at": "src/server_axum.rs:304",
+      "reg": "src/server_axum.rs:95"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/macro-expansion",
+      "id": "POST /macro-expansion",
+      "handler": "ui::server_axum::macro_expansion",
+      "at": "src/server_axum.rs:319",
+      "reg": "src/server_axum.rs:96"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/meta/crates",
+      "id": "GET /meta/crates",
+      "handler": "ui::server_axum::meta_crates",
+      "at": "src/server_axum.rs:487",
+      "reg": "src/server_axum.rs:97",
+      "why": "get_or_post(meta_crates)가 GET과 POST를 함께 등록함"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/meta/crates",
+      "id": "POST /meta/crates",
+      "handler": "ui::server_axum::meta_crates",
+      "at": "src/server_axum.rs:487",
+      "reg": "src/server_axum.rs:97",
+      "why": "get_or_post(meta_crates)가 GET과 POST를 함께 등록함"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/meta/versions",
+      "id": "GET /meta/versions",
+      "handler": "ui::server_axum::meta_versions",
+      "at": "src/server_axum.rs:497",
+      "reg": "src/server_axum.rs:98"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/meta/gist",
+      "id": "POST /meta/gist",
+      "handler": "ui::server_axum::meta_gist_create",
+      "at": "src/server_axum.rs:547",
+      "reg": "src/server_axum.rs:99"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/meta/gist/",
+      "id": "POST /meta/gist/",
+      "handler": "ui::server_axum::meta_gist_create",
+      "at": "src/server_axum.rs:547",
+      "reg": "src/server_axum.rs:100"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/meta/gist/{id}",
+      "id": "GET /meta/gist/{id}",
+      "handler": "ui::server_axum::meta_gist_get",
+      "at": "src/server_axum.rs:559",
+      "reg": "src/server_axum.rs:101"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/metrics",
+      "id": "GET /metrics",
+      "handler": "ui::server_axum::metrics",
+      "at": "src/server_axum.rs:571",
+      "reg": "src/server_axum.rs:102"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/tokio-metrics",
+      "id": "GET /tokio-metrics",
+      "handler": "ui::server_axum::tokio_metrics",
+      "at": "src/server_axum.rs:592",
+      "reg": "src/server_axum.rs:103"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/websocket",
+      "id": "GET /websocket",
+      "handler": "ui::server_axum::websocket",
+      "at": "src/server_axum.rs:627",
+      "reg": "src/server_axum.rs:104"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "POST",
+      "path": "/nowebsocket",
+      "id": "POST /nowebsocket",
+      "handler": "ui::server_axum::nowebsocket",
+      "at": "src/server_axum.rs:644",
+      "reg": "src/server_axum.rs:105"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/internal/debug/whynowebsocket",
+      "id": "GET /internal/debug/whynowebsocket",
+      "handler": "ui::server_axum::whynowebsocket",
+      "at": "src/server_axum.rs:660",
+      "reg": "src/server_axum.rs:106"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "GET",
+      "path": "/internal/debug/tracked-containers",
+      "id": "GET /internal/debug/tracked-containers",
+      "handler": "ui::server_axum::tracked_containers",
+      "at": "src/server_axum.rs:664",
+      "reg": "src/server_axum.rs:107"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "FALLBACK",
+      "path": "*",
+      "inline": "FALLBACK src/server_axum.rs:87",
+      "reg": "src/server_axum.rs:87",
+      "why": "fallback_service(root_files). static_file_service가 만든 tower-http ServeDir가 정적 파일을 줌. 핸들러 함수가 없음"
+    },
+    {
+      "group": "HTTP API",
+      "verb": "SERVICE",
+      "path": "/assets",
+      "inline": "SERVICE /assets src/server_axum.rs:88",
+      "reg": "src/server_axum.rs:88",
+      "why": "nest_service(\"/assets\", asset_files). 위와 같은 ServeDir"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "ui",
+      "id": "bin:ui",
+      "handler": "ui::main",
+      "at": "src/main.rs:37"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "src/server_axum/cache.rs의 캐시 작업 루프(time::sleep과 rx.recv()를 select!로), src/server_axum/websocket.rs:440 active_execution_gc_interval",
+      "why": "채널에서 받는 루프라 9-3 규칙으로 주기 작업 커맨드로 만들지 않음. 앞의 것은 serve가 CacheTx::spawn에 넘긴 클로저로, 뒤의 것은 GET /websocket 핸들러 안에서 돎"
+    }
+  ]
+}

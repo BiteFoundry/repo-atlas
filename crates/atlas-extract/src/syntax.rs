@@ -103,6 +103,9 @@ pub struct Syntax {
     /// `Duration::from_secs(600)` and the like with a literal amount: the expression and its
     /// length in milliseconds
     pub durations: Vec<(Range, u64)>,
+    /// modules declared `#[cfg(test)] mod name;` at the top of the file, whose code is in another
+    /// file: the name and the `#[path]` it gives
+    pub test_mods: Vec<(String, Option<String>)>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -184,6 +187,10 @@ const LABEL_MAX: usize = 60;
 struct Walker<'a> {
     lines: Vec<&'a str>,
     out: Syntax,
+    /// the type of each `impl` block around the code being walked, innermost last
+    self_types: Vec<String>,
+    /// how many inline `mod x { … }` blocks are around the code being walked
+    inline_mods: usize,
 }
 
 fn one_line(s: &str) -> String {
@@ -218,6 +225,28 @@ fn kebab(ident: &str) -> String {
 
 fn path_segments(p: &syn::Path) -> Vec<String> {
     p.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+/// Path segments of a match arm's pattern: `Command::Add { .. }` → `["Command", "Add"]`. A
+/// pattern wrapped in `Some(…)` or `Ok(…)` gives the path inside (`Some(Cmd::Gen)`, where the
+/// subcommand is optional).
+fn pat_path(p: &syn::Pat) -> Vec<String> {
+    match p {
+        syn::Pat::Path(p) => path_segments(&p.path),
+        syn::Pat::TupleStruct(t) => {
+            let segs = path_segments(&t.path);
+            match (segs.as_slice(), t.elems.first()) {
+                ([w], Some(inner)) if t.elems.len() == 1 && (w == "Some" || w == "Ok") => {
+                    pat_path(inner)
+                }
+                _ => segs,
+            }
+        }
+        syn::Pat::Struct(p) => path_segments(&p.path),
+        syn::Pat::Reference(r) => pat_path(&r.pat),
+        syn::Pat::Paren(p) => pat_path(&p.pat),
+        _ => Vec::new(),
+    }
 }
 
 /// The type an expression names, for guessing what goes into a channel.
@@ -568,12 +597,14 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 .to_token_stream()
                 .into_iter()
                 .find_map(|t| first_str(&t));
-            let pat_path = match &arm.pat {
-                syn::Pat::Path(p) => path_segments(&p.path),
-                syn::Pat::TupleStruct(p) => path_segments(&p.path),
-                syn::Pat::Struct(p) => path_segments(&p.path),
-                _ => Vec::new(),
-            };
+            let mut pat_path = pat_path(&arm.pat);
+            // `Self::GenProto` inside `impl Command` names `Command::GenProto`
+            if pat_path.len() > 1
+                && pat_path[0] == "Self"
+                && let Some(t) = self.self_types.last()
+            {
+                pat_path[0] = t.clone();
+            }
             let range = self.range(arm.span());
             let inline = match &*arm.body {
                 syn::Expr::Closure(_) => true,
@@ -604,6 +635,39 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
         self.strings_in(m.tokens.clone());
         visit::visit_macro(self, m);
+    }
+
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        let cfg_test = m.attrs.iter().any(|a| {
+            attr_is(a, "cfg")
+                && a.meta
+                    .to_token_stream()
+                    .to_string()
+                    .split_whitespace()
+                    .collect::<String>()
+                    == "cfg(test)"
+        });
+        if m.content.is_none() && cfg_test && self.inline_mods == 0 {
+            let path = m
+                .attrs
+                .iter()
+                .find(|a| attr_is(a, "path"))
+                .and_then(|a| match &a.meta {
+                    syn::Meta::NameValue(nv) => match &nv.value {
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(s),
+                            ..
+                        }) => Some(s.value()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+            self.out.test_mods.push((m.ident.to_string(), path));
+        }
+        let inline = m.content.is_some();
+        self.inline_mods += usize::from(inline);
+        visit::visit_item_mod(self, m);
+        self.inline_mods -= usize::from(inline);
     }
 
     fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
@@ -652,6 +716,15 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         }
         let range = self.range(i.span());
         self.out.impl_blocks.push(range);
+        let self_type = match &*i.self_ty {
+            syn::Type::Path(tp) => tp
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
         if let Some((_, path, _)) = &i.trait_
             && let Some(last) = path.segments.last()
         {
@@ -673,7 +746,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 methods,
             });
         }
+        self.self_types.push(self_type);
         visit::visit_item_impl(self, i);
+        self.self_types.pop();
     }
 
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
@@ -704,6 +779,8 @@ pub fn parse(text: &str) -> Option<Syntax> {
     let mut w = Walker {
         lines: text.lines().collect(),
         out: Syntax::default(),
+        self_types: Vec::new(),
+        inline_mods: 0,
     };
     w.visit_file(&file);
     let mut out = w.out;
@@ -832,6 +909,32 @@ mod tests {
             .map(|v| (v.name.as_str(), v.doc.as_deref()))
             .collect();
         assert_eq!(v, [("list-all", Some("Lists items.")), ("rm", None)]);
+        let arms = "impl Cmd {\n    fn run(&self) {\n        match self {\n            Self::ListAll => a(),\n            _ => {}\n        }\n        match o {\n            Some(cli::Cmd::Remove { x }) => b(x),\n            Ok(&Cmd::ListAll) => {}\n            Some(x) => c(x),\n        }\n    }\n}\n";
+        let mods = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = \"t/x.rs\"]\nmod x;\n#[cfg(not(test))]\nmod y;\nmod z { #[cfg(test)] mod w; }\n#[cfg(test)]\nmod inline {}\n";
+        let m = parse(mods).expect("parse");
+        assert_eq!(
+            m.test_mods,
+            [
+                ("tests".to_string(), None),
+                ("x".to_string(), Some("t/x.rs".to_string()))
+            ]
+        );
+        let p = parse(arms).expect("parse");
+        let paths: Vec<Vec<&str>> = p
+            .arms
+            .iter()
+            .map(|a| a.pat_path.iter().map(String::as_str).collect())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                vec!["Cmd", "ListAll"],
+                vec![],
+                vec!["cli", "Cmd", "Remove"],
+                vec!["Cmd", "ListAll"],
+                vec![]
+            ]
+        );
         let e: Vec<(&str, &str)> = s
             .exports
             .iter()

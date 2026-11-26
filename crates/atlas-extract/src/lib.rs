@@ -55,6 +55,17 @@ pub struct BuildReport {
     pub functions: usize,
     pub edges: IndexMap<String, usize>,
     pub inferred_edges: usize,
+    /// `inferred_edges` over all edges, to 4 decimals
+    pub inferred_edge_ratio: f64,
+    /// call expressions in the graph's functions, by what the index says they call
+    pub call_sites: CallSites,
+    /// call expressions whose callee the index does not know (BUILD-GUIDE 6장): no symbol where
+    /// the called name is written and no local there, or a workspace symbol nothing defines
+    pub unresolved_calls: usize,
+    /// `unresolved_calls` over `call_sites.total`, to 4 decimals
+    pub unresolved_call_ratio: f64,
+    /// where the unresolved calls are: `file:line name`
+    pub unresolved_call_sites: Vec<String>,
     pub commands: usize,
     pub tests: usize,
     pub tests_without_entry: usize,
@@ -73,6 +84,34 @@ pub struct BuildReport {
     pub adapters: adapters::AdapterReport,
     /// commands in atlas.toml whose root function does not exist
     pub config_missing_roots: Vec<String>,
+}
+
+/// Call expressions (`f(…)`, `x.m(…)`, outside macro arguments) in the graph's functions. A
+/// tuple struct or enum variant built with call syntax (`Some(x)`) is not a call and is left out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallSites {
+    pub total: usize,
+    /// to a function defined in the index under a workspace package
+    pub workspace: usize,
+    /// to a symbol of another crate (std included)
+    pub external: usize,
+    /// to a local: a closure or function value in a variable or parameter
+    pub local: usize,
+    /// unresolved: no symbol where the called name is written and no local there (mostly code
+    /// under a `cfg` that is off for this build, which rust-analyzer does not analyze)
+    pub no_symbol: usize,
+    /// unresolved: a workspace symbol nothing in the index defines (an impl a derive or another
+    /// macro writes, code in a file the index leaves out)
+    pub no_definition: usize,
+}
+
+/// `part / whole` to 4 decimals, 0 for an empty whole.
+fn ratio(part: usize, whole: usize) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    ((part as f64) / (whole as f64) * 10_000.0).round() / 10_000.0
 }
 
 /// Fewest call sites for a hub, and the share of called functions above it at most.
@@ -132,6 +171,29 @@ fn default_policy() -> Policy {
     }
 }
 
+/// Where the code of `mod name;` declared in `file` lives, without `.rs`: `a/b.rs` → `a/b/name`,
+/// `a/mod.rs` (also `lib.rs`, `main.rs`) → `a/name`. A `#[path]` is relative to the file's folder.
+/// Both `<dir>.rs` and `<dir>/mod.rs`, and files under `<dir>/`, are the module's code.
+fn test_module_dir(file: &str, name: &str, path: Option<&str>) -> String {
+    let (dir, base) = file.rsplit_once('/').unwrap_or(("", file));
+    let join = |a: &str, b: &str| {
+        if a.is_empty() {
+            b.to_string()
+        } else {
+            format!("{a}/{b}")
+        }
+    };
+    if let Some(p) = path {
+        return join(dir, p.strip_suffix(".rs").unwrap_or(p));
+    }
+    let stem = base.strip_suffix(".rs").unwrap_or(base);
+    if ["mod", "lib", "main"].contains(&stem) {
+        join(dir, name)
+    } else {
+        join(&join(dir, stem), name)
+    }
+}
+
 /// The directory part two paths share, in segments.
 fn shared_dirs(a: &str, b: &str) -> usize {
     a.split('/')
@@ -183,11 +245,29 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         }
         syntax.push(s);
     }
+    // files of out-of-line test modules (`#[cfg(test)] mod tests;`) and the modules under them
+    let test_dirs: Vec<String> = ix
+        .documents
+        .iter()
+        .zip(&syntax)
+        .flat_map(|(d, s)| {
+            s.iter()
+                .flat_map(|s| s.test_mods.iter())
+                .map(|(name, path)| test_module_dir(&d.path, name, path.as_deref()))
+        })
+        .collect();
+    let in_test_file = |path: &str| {
+        test_dirs.iter().any(|t| {
+            path.strip_prefix(t.as_str())
+                .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+        })
+    };
     let mut defs: Vec<Def> = Vec::new();
     for (di, d) in ix.documents.iter().enumerate() {
         let Some(text) = &texts[di] else { continue };
         let lines: Vec<&str> = text.lines().collect();
         let integration = ws.in_package(&d.path).starts_with("tests/");
+        let test_file = in_test_file(&d.path);
         let syn = syntax[di].as_ref();
         for def in &d.defs {
             // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
@@ -217,6 +297,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             let role = if is_test_attr(&item.attrs) {
                 Role::Test
             } else if integration
+                || test_file
                 || test_modules
                     .iter()
                     .any(|m| def.symbol.starts_with(m.as_str()))
@@ -272,7 +353,9 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax);
     let found = adapters::find(&ctx);
+    count_calls(&ctx, &skip_doc, &members, &mut report);
 
+    let linkable = ws.linkable();
     let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
     let mut sites: Vec<u64> = vec![0; defs.len()];
     for (di, d) in ix.documents.iter().enumerate() {
@@ -317,7 +400,13 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 && let Some(list) = impls.get(&(trait_name(tr), m))
             {
                 for &to in list {
-                    if to != from {
+                    // an implementation in a crate no program links with the caller's crate
+                    // cannot be what the call reaches
+                    let together = linkable.as_ref().is_none_or(|l| {
+                        l.get(defs[from].sym.package.as_str())
+                            .is_some_and(|s| s.contains(defs[to].sym.package.as_str()))
+                    });
+                    if to != from && together {
                         out[from].push(Site {
                             to,
                             kind: EdgeKind::Dyn,
@@ -513,6 +602,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         .collect();
 
     report.functions = functions.len();
+    report.inferred_edge_ratio = ratio(report.inferred_edges, edges.len());
     report.commands = commands.len();
     report.tests = tests.len();
     let cfg = input.config;
@@ -540,6 +630,65 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         statechart: None,
     };
     (atlas, report)
+}
+
+/// Sorts the call expressions in the graph's functions by what the index says they call.
+fn count_calls(ctx: &Ctx, skip_doc: &[bool], members: &HashSet<&str>, report: &mut BuildReport) {
+    let defined: HashSet<&str> = ctx
+        .ix
+        .documents
+        .iter()
+        .flat_map(|d| d.defs.iter().map(|x| x.symbol.as_str()))
+        .collect();
+    let mut c = CallSites::default();
+    for (di, d) in ctx.ix.documents.iter().enumerate() {
+        let Some(syn) = ctx.syntax[di].as_ref().filter(|_| !skip_doc[di]) else {
+            continue;
+        };
+        for call in &syn.calls {
+            if !ctx.enclosing(di, call.at).is_some_and(|i| ctx.is_graph(i)) {
+                continue;
+            }
+            let unresolved = match ctx.symbol_at(di, call.at) {
+                // a constructor: `Some(x)`, `Wrapper(x)`
+                Some(raw) if !raw.ends_with(").") => continue,
+                Some(raw) => {
+                    let ours =
+                        Symbol::parse(raw).is_some_and(|s| members.contains(s.package.as_str()));
+                    if !ours {
+                        c.external += 1;
+                        None
+                    } else if defined.contains(raw) {
+                        c.workspace += 1;
+                        None
+                    } else {
+                        c.no_definition += 1;
+                        Some("no definition")
+                    }
+                }
+                None if d.locals.binary_search(&call.at).is_ok() => {
+                    c.local += 1;
+                    None
+                }
+                None => {
+                    c.no_symbol += 1;
+                    Some("no symbol")
+                }
+            };
+            c.total += 1;
+            if let Some(why) = unresolved {
+                report.unresolved_call_sites.push(format!(
+                    "{}:{} {} ({why})",
+                    d.path,
+                    call.at.line + 1,
+                    call.name
+                ));
+            }
+        }
+    }
+    report.unresolved_calls = c.no_symbol + c.no_definition;
+    report.unresolved_call_ratio = ratio(report.unresolved_calls, c.total);
+    report.call_sites = c;
 }
 
 /// One place a function reaches another.
@@ -740,4 +889,31 @@ fn bin_commands(ws: &Workspace, functions: &[Function]) -> Vec<Command> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn out_of_line_test_modules() {
+        assert_eq!(
+            test_module_dir("src/a/b.rs", "tests", None),
+            "src/a/b/tests"
+        );
+        assert_eq!(
+            test_module_dir("src/a/mod.rs", "tests", None),
+            "src/a/tests"
+        );
+        assert_eq!(test_module_dir("src/lib.rs", "t", None), "src/t");
+        assert_eq!(test_module_dir("lib.rs", "t", None), "t");
+        assert_eq!(test_module_dir("src/a.rs", "x", Some("t/x.rs")), "src/t/x");
+    }
+
+    #[test]
+    fn ratios() {
+        assert_eq!(ratio(35, 3220), 0.0109);
+        assert_eq!(ratio(1, 3), 0.3333);
+        assert_eq!(ratio(0, 0), 0.0);
+    }
 }

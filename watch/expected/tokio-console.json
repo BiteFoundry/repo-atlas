@@ -1,0 +1,119 @@
+{
+  "about": "손으로 뽑은 진입점 정답 목록. 대상 저장소의 라우터 정의, tonic 서비스 impl, clap 정의, Cargo.toml의 실행 파일을 읽고 썼다. scripts/watch.mjs가 추출한 커맨드와 보고서 inlineHandlers를 이 목록과 맞춘다(docs/BUILD-GUIDE.md 7.5)",
+  "target": "tokio-console",
+  "commit": "b59758e5a6effe3a9df3ec84a2f28d319d178234",
+  "read": [
+    "console-subscriber/src/lib.rs:1192 impl proto::instrument::instrument_server::Instrument for Server",
+    "console-api/proto/instrument.proto의 service Instrument (rpc 5개). trace.proto의 service Trace는 저장소 안에 구현이 없음",
+    "tokio-console/src/config.rs:261 #[derive(Subcommand)] enum OptionalCmd, tokio-console/src/main.rs:40 match args.subcmd",
+    "xtask/src/main.rs:23 #[derive(clap::Subcommand)] enum Command, xtask/src/main.rs:37 Command::run",
+    "tokio-console --help, xtask --help (이 VM에서 빌드해 봄)"
+  ],
+  "entries": [
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Instrument.WatchUpdates",
+      "id": "gRPC Instrument.WatchUpdates",
+      "handler": "console_subscriber::<Server as Instrument>::watch_updates",
+      "at": "console-subscriber/src/lib.rs:1199"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Instrument.WatchTaskDetails",
+      "id": "gRPC Instrument.WatchTaskDetails",
+      "handler": "console_subscriber::<Server as Instrument>::watch_task_details",
+      "at": "console-subscriber/src/lib.rs:1217"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Instrument.WatchState",
+      "id": "gRPC Instrument.WatchState",
+      "handler": "console_subscriber::<Server as Instrument>::watch_state",
+      "at": "console-subscriber/src/lib.rs:1254"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Instrument.Pause",
+      "id": "gRPC Instrument.Pause",
+      "handler": "console_subscriber::<Server as Instrument>::pause",
+      "at": "console-subscriber/src/lib.rs:1269"
+    },
+    {
+      "group": "gRPC",
+      "verb": "gRPC",
+      "path": "Instrument.Resume",
+      "id": "gRPC Instrument.Resume",
+      "handler": "console_subscriber::<Server as Instrument>::resume",
+      "at": "console-subscriber/src/lib.rs:1279"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "tokio-console gen-config",
+      "inline": "tokio-console gen-config tokio-console/src/main.rs:41",
+      "reg": "tokio-console/src/main.rs:41",
+      "why": "분기 본문이 문장 셋인 블록(gen_config_file을 부르고 println!, return). 맡길 함수 하나가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "tokio-console gen-completion",
+      "id": "tokio-console gen-completion",
+      "handler": "tokio_console::config::gen_completion",
+      "at": "tokio-console/src/config.rs:948",
+      "reg": "tokio-console/src/main.rs:47"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "xtask gen-proto",
+      "id": "xtask gen-proto",
+      "handler": "xtask::gen_proto",
+      "at": "xtask/src/main.rs:45",
+      "reg": "xtask/src/main.rs:39"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "xtask check-docs-images",
+      "id": "xtask check-docs-images",
+      "handler": "xtask::check_docs_rs_images",
+      "at": "xtask/src/main.rs:93",
+      "reg": "xtask/src/main.rs:40"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "tokio-console",
+      "id": "bin:tokio-console",
+      "handler": "tokio_console::main",
+      "at": "tokio-console/src/main.rs:30"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "xtask",
+      "id": "bin:xtask",
+      "handler": "xtask::main",
+      "at": "xtask/src/main.rs:31"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "tokio-console help, xtask help",
+      "why": "clap이 스스로 더하는 help 서브커맨드. 저장소 코드가 없음"
+    },
+    {
+      "what": "gRPC Trace.Watch (console-api/proto/trace.proto:11)",
+      "why": "생성된 trace_server::Trace를 구현한 impl이 저장소에 없음. 서버 쪽 진입점이 없음"
+    },
+    {
+      "what": "console-subscriber/src/aggregator/mod.rs:174 Aggregator::run (publish.tick()과 rpcs.recv()를 select!로 함께 기다리는 루프)",
+      "why": "채널에서 받는 루프라 9-3 규칙으로 주기 작업 커맨드로 만들지 않음. Server::serve에서 spawn으로 이어짐"
+    }
+  ]
+}

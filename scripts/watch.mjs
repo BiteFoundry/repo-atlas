@@ -2,7 +2,9 @@
 // Real-repository watch (docs/BUILD-GUIDE.md 7장).
 // Clones each target in watch/targets.json at its pinned commit into a cache folder outside this repo,
 // runs repo-atlas build --report, and compares the numbers with watch/baseline.json.
-// Exit codes: 0 all within thresholds, 1 something moved, 2 errors (clone, build, missing baseline).
+// Also checks the commands against the hand-written entry points in watch/expected/<target>.json.
+// Exit codes: 0 all within thresholds, 1 something moved or an expected entry point is missing,
+// 2 errors (clone, build, missing baseline).
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,6 +17,7 @@ const UA = 'repo-atlas-build (generic client)';
 const USAGE = `사용법: node scripts/watch.mjs [옵션]
   --targets <파일>     대상 목록 (기본 watch/targets.json)
   --baseline <파일>    기준 수치 (기본 watch/baseline.json)
+  --expected <폴더>    진입점 정답 목록 폴더 (기본 watch/expected, 대상마다 <이름>.json)
   --work <폴더>        저장소를 받아 둘 캐시 폴더 (기본 $XDG_CACHE_HOME/repo-atlas-watch, 없으면 ~/.cache/repo-atlas-watch)
   --out <폴더>         데이터, 보고서, 기록을 쓸 폴더 (기본 <work>/out)
   --bin <파일>         repo-atlas 실행 파일 (기본 target/release/repo-atlas)
@@ -24,10 +27,11 @@ const USAGE = `사용법: node scripts/watch.mjs [옵션]
   --reuse              out 폴더에 같은 커밋의 결과가 있으면 다시 만들지 않음
   --update             기준 수치를 이번 결과로 고쳐 씀
   --all                같은 항목도 표에 모두 보임
-종료 코드: 0 기준 안, 1 바뀐 수치 있음, 2 오류`;
+  --edge-sample        엣지 확인용 표본(무작위 50개와 대상별, 종류별 층화 표본)을 <out>/edge-sample.json에 씀
+종료 코드: 0 기준 안, 1 바뀐 수치 있음 또는 정답 목록의 진입점을 놓침, 2 오류`;
 
 function parseArgs(argv) {
-  const o = { commits: {}, only: null, update: false, reuse: false, all: false };
+  const o = { commits: {}, only: null, update: false, reuse: false, all: false, edgeSample: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const val = () => {
@@ -38,6 +42,7 @@ function parseArgs(argv) {
     switch (a) {
       case '--targets': o.targets = val(); break;
       case '--baseline': o.baseline = val(); break;
+      case '--expected': o.expected = val(); break;
       case '--work': o.work = val(); break;
       case '--out': o.out = val(); break;
       case '--bin': o.bin = val(); break;
@@ -53,6 +58,7 @@ function parseArgs(argv) {
       case '--reuse': o.reuse = true; break;
       case '--update': o.update = true; break;
       case '--all': o.all = true; break;
+      case '--edge-sample': o.edgeSample = true; break;
       case '-h': case '--help': console.log(USAGE); process.exit(0);
       default: fail('모르는 인자: ' + a + '\n' + USAGE);
     }
@@ -107,6 +113,11 @@ function metricsOf(report, data, checked) {
   m.functions = report.functions;
   for (const [k, v] of Object.entries(report.edges ?? {})) m['edges.' + k] = v;
   m.inferredEdges = report.inferredEdges;
+  const pct = (x) => Math.round((x ?? 0) * 10000) / 100;
+  m.inferredEdgePct = pct(report.inferredEdgeRatio);
+  m.callSites = report.callSites?.total ?? 0;
+  m.unresolvedCalls = report.unresolvedCalls ?? 0;
+  m.unresolvedCallPct = pct(report.unresolvedCallRatio);
   m.condEdges = data.base.edges.filter((e) => e.cond).length;
   m.commands = report.commands;
   for (const c of data.base.commands) m['commandGroups.' + c.group] = (m['commandGroups.' + c.group] ?? 0) + 1;
@@ -139,6 +150,13 @@ const LABELS = {
   files: '파일',
   functions: '함수',
   inferredEdges: '추론 엣지',
+  inferredEdgePct: '추론 엣지 비율(%)',
+  callSites: '호출식',
+  unresolvedCalls: '미해결 호출',
+  unresolvedCallPct: '미해결 호출 비율(%)',
+  'entrypoints.missing': '진입점 놓침',
+  'entrypoints.extra': '진입점 더 찾음',
+  'entrypoints.handler': '진입점 핸들러 다름',
   condEdges: '조건이 붙은 엣지',
   commands: '커맨드',
   commandIds: '커맨드 id (바뀐 수)',
@@ -205,6 +223,97 @@ function row(key, base, now, delta, t, unsigned = false) {
   return { key, base, now, delta, unsigned, abs: t.abs, rel: t.rel, status };
 }
 
+// ---------- expected entry points ----------
+
+/**
+ * Compares the data's commands and the report's inline handlers with a hand-written list
+ * (watch/expected/<target>.json). An entry with `id` must be a command whose root is `handler`;
+ * an entry with `inline` must be that line of `adapters.inlineHandlers`.
+ */
+function checkEntries(expected, data, report) {
+  const cmds = new Map(data.base.commands.map((c) => [c.id, c]));
+  const inline = report.adapters?.inlineHandlers ?? [];
+  const out = { expected: expected.entries.length, commands: 0, inline: 0, found: 0, missing: [], extra: [], handler: [], outOfScope: (expected.outOfScope ?? []).length };
+  const ids = new Set();
+  const lines = new Set();
+  for (const e of expected.entries) {
+    if (e.inline !== undefined) {
+      out.inline++;
+      lines.add(e.inline);
+      if (inline.includes(e.inline)) out.found++;
+      else out.missing.push(e.inline + ' (인라인)');
+      continue;
+    }
+    out.commands++;
+    ids.add(e.id);
+    const c = cmds.get(e.id);
+    if (!c) out.missing.push(e.id + (e.handler ? ' → ' + e.handler : ''));
+    else if (e.handler && c.root !== e.handler) out.handler.push(e.id + ': 정답 ' + e.handler + ', 지금 ' + c.root);
+    else out.found++;
+  }
+  for (const c of data.base.commands) if (!ids.has(c.id)) out.extra.push(c.id + ' → ' + c.root);
+  for (const l of inline) if (!lines.has(l)) out.extra.push(l + ' (인라인)');
+  return out;
+}
+
+// ---------- edge sample ----------
+
+const SAMPLE_SEED = 20261125;
+/** mulberry32: the same sequence on every machine. */
+function prng(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function shuffled(list, rnd) {
+  const a = list.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+const fnv = (s) => {
+  let h = 2166136261;
+  for (const ch of s) h = Math.imul(h ^ ch.charCodeAt(0), 16777619) >>> 0;
+  return h;
+};
+/** Per stratum (target, kind) at most this many edges. */
+const STRATA = { call: 8, dyn: 4, spawn: 99, chan: 99, net: 99, mw: 4 };
+
+/**
+ * Edges to check by hand against the source (docs/BUILD-GUIDE.md 6장): 50 drawn from all the
+ * targets' edges together, and per target and kind a stratum (every spawn, chan and net edge).
+ * Each comes with the lines of the calling function that name the callee.
+ */
+function edgeSample(datas) {
+  const all = [];
+  for (const [name, d] of datas) for (const e of d.base.edges) all.push({ target: name, ...e });
+  const uniform = shuffled(all, prng(SAMPLE_SEED)).slice(0, 50);
+  const strata = [];
+  for (const [name, d] of datas) {
+    for (const [kind, n] of Object.entries(STRATA)) {
+      const list = d.base.edges.filter((e) => e.kind === kind);
+      // one generator per stratum, so that one stratum changing does not move the others
+      for (const e of shuffled(list, prng(fnv(name + '/' + kind) ^ SAMPLE_SEED)).slice(0, n)) strata.push({ target: name, ...e });
+    }
+  }
+  const fns = new Map(datas.map(([name, d]) => [name, new Map(d.base.functions.map((f) => [f.id, f]))]));
+  const sheet = (e, i) => {
+    const a = fns.get(e.target).get(e.from);
+    const b = fns.get(e.target).get(e.to);
+    const short = b.name.replace(/ \(.*\)$/, '').split('::').pop();
+    const lines = a.code.split('\n').map((l, k) => [a.line + k, l.trim()]).filter(([, l]) => l.includes(short));
+    return { n: i + 1, ...e, fromAt: a.file + ':' + a.line, toAt: b.file + ':' + b.line, lines: lines.slice(0, 6).map(([n, l]) => n + ': ' + l.slice(0, 160)) };
+  };
+  return { seed: SAMPLE_SEED, edges: all.length, uniform: uniform.map(sheet), stratified: strata.map(sheet) };
+}
+
 // ---------- tables ----------
 
 const STATUS = { same: '같음', allowed: '허용', moved: '바뀜' };
@@ -252,6 +361,7 @@ for (const [what, dir] of [['--work', work], ['--out', out]]) {
 if (!fs.existsSync(bin)) fail('repo-atlas 실행 파일이 없음: ' + bin + ' (cargo build --release -p atlas-cli)');
 
 const config = JSON.parse(fs.readFileSync(targetsPath, 'utf8'));
+const expectedDir = path.resolve(opt.expected ?? path.join(ROOT, 'watch/expected'));
 const baseline = fs.existsSync(baselinePath) ? JSON.parse(fs.readFileSync(baselinePath, 'utf8')) : { schema: 'repo-atlas-watch/1', targets: {} };
 let targets = config.targets;
 if (opt.only) {
@@ -336,7 +446,17 @@ for (const t of targets) {
     const checked = JSON.parse(v.out.slice(v.out.indexOf('{')));
     const report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
     const data = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
-    r.metrics = metricsOf(report, data, checked);
+    const metrics = metricsOf(report, data, checked);
+    const expFile = path.join(expectedDir, t.name + '.json');
+    if (fs.existsSync(expFile)) {
+      const expected = JSON.parse(fs.readFileSync(expFile, 'utf8'));
+      r.entry = checkEntries(expected, data, report);
+      r.entry.commit = expected.commit;
+      metrics['entrypoints.missing'] = r.entry.missing.length;
+      metrics['entrypoints.extra'] = r.entry.extra.length;
+      metrics['entrypoints.handler'] = r.entry.handler.length;
+    }
+    r.metrics = sortKeys(metrics);
     r.commandIds = data.base.commands.map((c) => c.id).sort();
     const tt = r.times;
     console.log(
@@ -348,6 +468,16 @@ for (const t of targets) {
     console.log('오류');
     console.log('  ' + r.error.replaceAll('\n', '\n  ') + '\n  기록: ' + log);
   }
+}
+
+/** Lines about the expected entry points of one target. */
+function entryLines(r) {
+  const e = r.entry;
+  if (!e) return r.metrics ? ['진입점 정답 목록 없음 (' + path.join(path.relative(ROOT, expectedDir) || '.', r.name + '.json') + ')'] : [];
+  const out = ['진입점: 정답 ' + e.expected + '개(커맨드 ' + e.commands + ', 인라인 ' + e.inline + ') 중 찾음 ' + e.found + ', 놓침 ' + e.missing.length + ', 핸들러 다름 ' + e.handler.length + ', 더 찾음 ' + e.extra.length + (e.outOfScope ? ', 범위 밖으로 둔 것 ' + e.outOfScope : '')];
+  if (e.commit && e.commit !== r.commit) out.push('정답 목록은 커밋 ' + e.commit.slice(0, 12) + '에서 쓴 것');
+  for (const [k, l] of [['missing', '놓침'], ['handler', '핸들러 다름'], ['extra', '더 찾음']]) for (const x of e[k]) out.push(l + ': ' + x);
+  return out;
 }
 
 // ---------- compare ----------
@@ -369,6 +499,7 @@ for (const r of results) {
     continue;
   }
   if (!base) {
+    entryLines(r).forEach((l) => (text.push(l), md.push('- ' + l)));
     r.status = opt.update ? 'new' : 'error';
     const m = '기준 수치가 없음' + (opt.update ? '. 새로 씀' : '. --update로 만들 것');
     if (!opt.update) r.error = m;
@@ -397,22 +528,37 @@ for (const r of results) {
   if (c.added.length) tail.push('새 커맨드: ' + c.added.slice(0, 12).join(', ') + (c.added.length > 12 ? ' 외 ' + (c.added.length - 12) : ''));
   if (c.removed.length) tail.push('없어진 커맨드: ' + c.removed.slice(0, 12).join(', ') + (c.removed.length > 12 ? ' 외 ' + (c.removed.length - 12) : ''));
   if (base.tool?.rustAnalyzer && base.tool.rustAnalyzer !== raVersion) tail.push('기준을 만든 rust-analyzer: ' + base.tool.rustAnalyzer);
+  tail.push(...entryLines(r));
   text.push(...tail, '');
   md.push('', ...tail.map((l) => '- ' + l), '');
   summary.push([r.name, r.commit.slice(0, 12), opt.update ? '기준 고침' : moved.length ? '바뀜' : '통과', String(c.rows.length), String(moved.length)]);
 }
 
 const timeHead = ['대상', '받기', '의존성', '색인', '추출', 'build 전체'];
+const entryHead = ['대상', '정답', '커맨드', '인라인', '찾음', '놓침', '핸들러 다름', '더 찾음', '범위 밖'];
+const entryRows = results.filter((r) => r.entry).map((r) => [r.name, ...['expected', 'commands', 'inline', 'found'].map((k) => String(r.entry[k])), ...['missing', 'handler', 'extra'].map((k) => String(r.entry[k].length)), String(r.entry.outOfScope)]);
 const timeRows = results.map((r) => [r.name, secs(r.times.clone) + (r.cached ? '(캐시)' : ''), secs(r.times.fetch), secs(r.times.index), secs(r.times.extract), secs(r.times.build)]);
 const sumHead = ['대상', '커밋', '결과', '항목', '바뀜'];
 console.log(text.join('\n'));
 console.log(textTable(sumHead, summary, [false, false, false, true, true]));
+if (entryRows.length) console.log('\n진입점 (정답 목록 대비)\n' + textTable(entryHead, entryRows, [false, true, true, true, true, true, true, true, true]));
 console.log('\n' + textTable(timeHead, timeRows, [false, true, true, true, true, true]));
-md.push('## 요약', '', mdTable(sumHead, summary), '', '## 시간', '', mdTable(timeHead, timeRows), '');
+md.push('## 요약', '', mdTable(sumHead, summary), '');
+if (entryRows.length) md.push('## 진입점 (정답 목록 대비)', '', mdTable(entryHead, entryRows), '');
+md.push('## 시간', '', mdTable(timeHead, timeRows), '');
+
+if (opt.edgeSample) {
+  const datas = results.filter((r) => r.metrics).map((r) => [r.name, JSON.parse(fs.readFileSync(path.join(out, r.name + '.json'), 'utf8'))]);
+  const s = edgeSample(datas);
+  const file = path.join(out, 'edge-sample.json');
+  fs.writeFileSync(file, JSON.stringify(s, null, 1) + '\n');
+  console.log('\n엣지 표본: 전체 ' + s.edges + '개 중 무작위 ' + s.uniform.length + '개, 층화 ' + s.stratified.length + '개 → ' + file);
+}
 
 const errors = results.filter((r) => r.status === 'error').length;
 const movedCount = results.filter((r) => r.status === 'moved').length;
-const exit = errors ? 2 : movedCount ? 1 : 0;
+const entryFails = results.filter((r) => r.entry && (r.entry.missing.length || r.entry.handler.length)).length;
+const exit = errors ? 2 : movedCount || entryFails ? 1 : 0;
 
 if (opt.update) {
   const next = { ...(baseline.targets ?? {}) };
@@ -425,7 +571,7 @@ if (opt.update) {
   console.log('\n기준 수치를 고쳐 씀: ' + baselinePath);
 }
 
-const verdict = exit === 2 ? '오류 (종료 2)' : exit === 1 ? '바뀐 수치 있음 (종료 1)' : opt.update ? '기준 고침 (종료 0)' : '기준 안 (종료 0)';
+const verdict = exit === 2 ? '오류 (종료 2)' : exit === 1 ? (movedCount ? '바뀐 수치 있음' : '') + (movedCount && entryFails ? ', ' : '') + (entryFails ? '진입점 놓침' : '') + ' (종료 1)' : opt.update ? '기준 고침 (종료 0)' : '기준 안 (종료 0)';
 console.log('\n결과: ' + verdict);
 md.push('결과: ' + verdict, '');
 fs.writeFileSync(path.join(out, 'watch-report.md'), md.join('\n'));

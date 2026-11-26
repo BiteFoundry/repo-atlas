@@ -4,7 +4,8 @@
 //!
 //! | 어댑터 | 찾는 것 | 결과 |
 //! |---|---|---|
-//! | axum | `Router::route`, `nest`, `merge`, `layer`, `route_layer` | HTTP 커맨드, 핸들러 → 미들웨어 `mw` 엣지 |
+//! | axum | `Router::route`(메서드 라우터를 만드는 저장소 함수 `get_or_post(h)` 포함), `nest`, `merge`, `layer`, `route_layer` | HTTP 커맨드, 핸들러 → 미들웨어 `mw` 엣지 |
+//! | axum 서비스 | 저장소 함수 없이 등록한 `fallback`, `fallback_service`, `nest_service`, `route_service` | 보고서 `inlineHandlers` |
 //! | actix-web | `#[get("/p")]` 등과 `service`, `route`, `resource`, `scope`, `configure`, `wrap` | HTTP 커맨드, 핸들러 → 미들웨어 `mw` 엣지 |
 //! | tonic | 생성된 `*_server` trait을 구현한 impl의 메서드 | gRPC 커맨드(`Inventory.GetStock`) |
 //! | gRPC 클라이언트 | 생성된 `*_client`의 `XClient` 메서드 호출 | 서비스 메서드로 `net` 엣지 (inferred) |
@@ -15,6 +16,9 @@
 //! | spawn | `tokio::spawn`, `std::thread::spawn` 등의 인자 안 호출 | `spawn` 엣지 |
 //! | 채널 | `Sender::send(T…)`와 `Receiver<T>`를 `recv`하는 함수 | `chan` 엣지 (inferred) |
 //! | HTTP 클라이언트 | reqwest 요청과 같은 함수 안의 URL 문자열 | 라우트 핸들러로 `net` 엣지 (inferred) |
+//!
+//! Routers that test code builds are skipped. A middleware is a function handed over as a value in
+//! the `layer` or `wrap` argument; a function called there (`Limiter::new(n)`) stays a call.
 use crate::index::{Pos, Range};
 use crate::symbol::{Desc, Symbol};
 use crate::{Ctx, Site};
@@ -202,8 +206,46 @@ struct Route {
     path: String,
     /// where the handler is named; nesting and layers are judged from here
     at: Pos,
-    handler: usize,
+    /// `None`: no function of the workspace handles it (a closure, a library service); the route
+    /// goes to the report's `inlineHandlers` instead of the commands
+    handler: Option<usize>,
     reg: Pos,
+}
+
+/// Workspace functions handed over as values inside `range` (`from_fn(require_key)`), not
+/// called there: a middleware argument that calls `config.token()` or `Limiter::new(n)` runs that
+/// call once while the router is built, and the call stays a call.
+fn passed_functions(
+    ctx: &Ctx,
+    doc: usize,
+    syn: &crate::syntax::Syntax,
+    range: Range,
+) -> Vec<(Pos, usize)> {
+    ctx.functions_in(doc, range)
+        .into_iter()
+        .filter(|(at, _)| syn.calls.binary_search_by_key(at, |c| c.at).is_err())
+        .collect()
+}
+
+/// The verbs a helper that builds a method router registers: `fn get_or_post(h) -> MethodRouter {
+/// get(h).post(h) }` → `["GET", "POST"]`.
+fn helper_verbs(ctx: &Ctx, helper: usize) -> Vec<String> {
+    let doc = ctx.doc_of(helper);
+    let body = ctx.range(helper);
+    let Some(syn) = &ctx.syntax[doc] else {
+        return Vec::new();
+    };
+    let mut verbs: Vec<String> = Vec::new();
+    for m in syn.calls.iter().filter(|m| body.contains(m.at)) {
+        let routing = ctx
+            .symbol_at(doc, m.at)
+            .is_some_and(|raw| raw.contains(" axum ") && raw.contains("method_routing"));
+        let verb = m.name.to_uppercase();
+        if routing && VERBS.contains(&m.name.as_str()) && !verbs.contains(&verb) {
+            verbs.push(verb);
+        }
+    }
+    verbs
 }
 
 struct Wrap {
@@ -395,12 +437,18 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             };
             let name = sym.method().unwrap_or_default();
             let pkg = sym.package.as_str();
+            // routers that tests build are not the program's entry points
+            let in_tests = ctx.enclosing(doc, c.at).is_some_and(|i| !ctx.is_graph(i));
             if pkg == "axum" {
+                if in_tests {
+                    continue;
+                }
                 match (name, c.args.as_slice()) {
                     ("route", [path, router]) => {
                         let Some(path) = string_in(*path) else {
                             continue;
                         };
+                        let mut verbs = 0;
                         for m in syn.calls.iter().filter(|m| router.contains(m.at)) {
                             let Some(mraw) = ctx.symbol_at(doc, m.at) else {
                                 continue;
@@ -409,26 +457,84 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                             if !mraw.contains("method_routing") || !VERBS.contains(&verb) {
                                 continue;
                             }
+                            verbs += 1;
                             let Some(arg) = m.args.first() else { continue };
-                            match ctx.functions_in(doc, *arg).first() {
-                                Some(&(at, handler)) => {
-                                    f.skip.insert((doc, at));
-                                    routes.push(Route {
-                                        doc,
-                                        verb: verb.to_uppercase(),
-                                        path: path.clone(),
-                                        at,
-                                        handler,
-                                        reg: c.at,
-                                    });
-                                }
-                                None => f.report.inline_handlers.push(format!(
-                                    "{} {} {}",
-                                    verb.to_uppercase(),
-                                    path,
-                                    ctx.ix.documents[doc].path
-                                )),
+                            let handler = ctx.functions_in(doc, *arg).first().copied();
+                            if let Some((at, _)) = handler {
+                                f.skip.insert((doc, at));
                             }
+                            routes.push(Route {
+                                doc,
+                                verb: verb.to_uppercase(),
+                                path: path.clone(),
+                                at: handler.map_or(m.at, |h| h.0),
+                                handler: handler.map(|h| h.1),
+                                reg: c.at,
+                            });
+                        }
+                        if verbs > 0 {
+                            continue;
+                        }
+                        // `route("/x", get_or_post(handler))`: a workspace function that builds the
+                        // method router gives the verbs, the route's own argument the handler
+                        for m in syn.calls.iter().filter(|m| router.contains(m.at)) {
+                            let Some(helper) = ctx
+                                .symbol_at(doc, m.at)
+                                .and_then(|raw| ctx.resolve(raw, doc))
+                                .filter(|&h| ctx.is_graph(h))
+                            else {
+                                continue;
+                            };
+                            let hv = helper_verbs(ctx, helper);
+                            if hv.is_empty() {
+                                continue;
+                            }
+                            let handler = m
+                                .args
+                                .iter()
+                                .find_map(|a| ctx.functions_in(doc, *a).first().copied());
+                            if let Some((at, _)) = handler {
+                                f.skip.insert((doc, at));
+                            }
+                            for verb in hv {
+                                routes.push(Route {
+                                    doc,
+                                    verb,
+                                    path: path.clone(),
+                                    at: handler.map_or(m.at, |h| h.0),
+                                    handler: handler.map(|h| h.1),
+                                    reg: c.at,
+                                });
+                            }
+                            break;
+                        }
+                    }
+                    // a fallback or a mounted service (`ServeDir`) without a workspace function
+                    // behind it: reported, not a command
+                    ("fallback" | "fallback_service", [arg])
+                        if ctx.functions_in(doc, *arg).is_empty() =>
+                    {
+                        routes.push(Route {
+                            doc,
+                            verb: "FALLBACK".into(),
+                            path: String::new(),
+                            at: c.at,
+                            handler: None,
+                            reg: c.at,
+                        });
+                    }
+                    ("nest_service" | "route_service", [path, arg])
+                        if ctx.functions_in(doc, *arg).is_empty() =>
+                    {
+                        if let Some(path) = string_in(*path) {
+                            routes.push(Route {
+                                doc,
+                                verb: "SERVICE".into(),
+                                path,
+                                at: c.at,
+                                handler: None,
+                                reg: c.at,
+                            });
                         }
                     }
                     ("nest", [path, router]) => {
@@ -446,8 +552,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                         arg: *router,
                     }),
                     ("layer" | "route_layer", [arg]) => {
-                        let middleware: Vec<usize> = ctx
-                            .functions_in(doc, *arg)
+                        let middleware: Vec<usize> = passed_functions(ctx, doc, syn, *arg)
                             .into_iter()
                             .map(|(at, i)| {
                                 f.skip.insert((doc, at));
@@ -470,6 +575,9 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 continue;
             }
             if pkg == "actix-web" {
+                if in_tests {
+                    continue;
+                }
                 match (name, c.args.as_slice()) {
                     ("scope", [path]) => {
                         if let Some(prefix) = string_in(*path) {
@@ -516,8 +624,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                         }
                     }
                     ("wrap", [arg]) => {
-                        let middleware: Vec<usize> = ctx
-                            .functions_in(doc, *arg)
+                        let middleware: Vec<usize> = passed_functions(ctx, doc, syn, *arg)
                             .into_iter()
                             .map(|(at, i)| {
                                 f.skip.insert((doc, at));
@@ -620,23 +727,19 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 else {
                     continue;
                 };
-                match ctx.functions_in(doc, arg).first() {
-                    Some(&(at, handler)) => {
-                        f.skip.insert((doc, at));
-                        routes.push(Route {
-                            doc,
-                            verb,
-                            path: path.clone(),
-                            at,
-                            handler,
-                            reg: at,
-                        });
-                    }
-                    None => f
-                        .report
-                        .inline_handlers
-                        .push(format!("{verb} {path} {}", ctx.ix.documents[doc].path)),
+                let handler = ctx.functions_in(doc, arg).first().copied();
+                if let Some((at, _)) = handler {
+                    f.skip.insert((doc, at));
                 }
+                let at = handler.map_or(to, |h| h.0);
+                routes.push(Route {
+                    doc,
+                    verb,
+                    path: path.clone(),
+                    at,
+                    handler: handler.map(|h| h.1),
+                    reg: at,
+                });
             }
             ActixReg::Attr { doc, at, handler } => {
                 for (verb, path, _, _) in &attr_routes[&handler] {
@@ -645,7 +748,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                         verb: verb.clone(),
                         path: path.clone(),
                         at,
-                        handler,
+                        handler: Some(handler),
                         reg: at,
                     });
                 }
@@ -666,7 +769,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 verb: verb.clone(),
                 path: path.clone(),
                 at: *attr_at,
-                handler,
+                handler: Some(handler),
                 reg: *attr_at,
             });
         }
@@ -711,6 +814,20 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             }
         }
         let label = join_path(&prefix, &r.path);
+        let file = &ctx.ix.documents[r.doc].path;
+        let Some(handler) = r.handler else {
+            let label = if label.is_empty() && r.verb != "FALLBACK" {
+                "\"\"".to_string()
+            } else {
+                label
+            };
+            let words: Vec<String> = [r.verb.clone(), label, format!("{file}:{}", r.reg.line + 1)]
+                .into_iter()
+                .filter(|w| !w.is_empty())
+                .collect();
+            f.report.inline_handlers.push(words.join(" "));
+            continue;
+        };
         let mut mws: Vec<usize> = Vec::new();
         for &(d, p) in &ch {
             for l in layers
@@ -718,7 +835,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 .filter(|l| l.doc == d && l.receiver.contains(p))
             {
                 for &m in &l.middleware {
-                    if !mws.contains(&m) && m != r.handler {
+                    if !mws.contains(&m) && m != handler {
                         mws.push(m);
                     }
                 }
@@ -726,7 +843,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         }
         for m in mws {
             f.extra.push((
-                r.handler,
+                handler,
                 Site {
                     to: m,
                     kind: EdgeKind::Mw,
@@ -736,17 +853,16 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 },
             ));
         }
-        let file = &ctx.ix.documents[r.doc].path;
         f.commands.push(Command {
             id: format!("{} {label}", r.verb),
             group: "HTTP API".into(),
             verb: r.verb.clone(),
             label: label.clone(),
-            root: ctx.ids[r.handler].clone(),
-            desc: ctx.summary(r.handler),
+            root: ctx.ids[handler].clone(),
+            desc: ctx.summary(handler),
             reg: Some(format!("{file}:{}", r.reg.line + 1)),
         });
-        route_list.push((r.verb.clone(), label, r.handler));
+        route_list.push((r.verb.clone(), label, handler));
         f.report.routes += 1;
     }
 
@@ -915,7 +1031,9 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 ctx.functions_in(doc, a.body).first().copied()
             };
             let Some((_, root)) = first else {
-                f.report.inline_handlers.push(format!("{label} {file}"));
+                f.report
+                    .inline_handlers
+                    .push(format!("{label} {file}:{}", a.range.start.line + 1));
                 continue;
             };
             f.commands.push(Command {

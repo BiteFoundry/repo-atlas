@@ -104,6 +104,8 @@ pub struct Document {
     pub path: String,
     pub defs: Vec<Def>,
     pub refs: Vec<Ref>,
+    /// where a local symbol (a variable, a closure, a parameter) is written, sorted
+    pub locals: Vec<Pos>,
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +132,7 @@ impl Index {
                 path: d.relative_path.clone(),
                 defs: Vec::new(),
                 refs: Vec::new(),
+                locals: Vec::new(),
             };
             for s in &d.symbols {
                 let kind = match s.kind.enum_value() {
@@ -150,6 +153,9 @@ impl Index {
             }
             for o in &d.occurrences {
                 if o.symbol.starts_with("local ") {
+                    if let Some(r) = Range::from_scip(&o.range) {
+                        doc.locals.push(r.start);
+                    }
                     continue;
                 }
                 let bad = || IndexError::Range {
@@ -174,6 +180,7 @@ impl Index {
             }
             doc.defs.sort_by_key(|d| (d.range.start, d.at));
             doc.refs.sort_by_key(|r| r.at);
+            doc.locals.sort_unstable();
             out.documents.push(doc);
         }
         out.documents.sort_by(|a, b| a.path.cmp(&b.path));
