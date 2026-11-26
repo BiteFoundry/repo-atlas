@@ -186,6 +186,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 파싱: 컴파일 명령마다(같은 파일이 여럿이면 처음 것) libclang으로 읽음. clang crate는 한 프로세스에 libclang 하나만 허용하므로 번역 단위를 `--jobs N`개 프로세스(`repo-atlas cpp-worker`)에 나눔. 기본은 코어 수(8까지). 결과는 번역 단위 경로 차례로 합치므로 N과 상관없이 같은 데이터
   - 컴파일 명령에서 컴파일러, 소스 파일, `-c`, `-o`, 의존 파일 옵션(`-MD`, `-MF` 등)을 빼고 `-w`(경고 끔)와 `-fparse-all-comments`(`//` 주석도 함수에 붙임)를 더함
 - 함수: 저장소 안(시스템 헤더, 저장소 밖 파일, `exclude`와 `[cpp] exclude`의 경로가 아닌 곳)에 본문과 함께 정의된 함수, 메서드, 생성자, 소멸자, 변환 함수, 함수 템플릿. `= default`와 선언만 있는 것은 빠짐
+  - 생성된 코드(C2-4): 파일 이름이 `[cpp] generated`의 끝말로 끝나는 파일은 파싱하지만 그 함수는 넣지 않고, 그리로 가는 호출은 라이브러리 헤더처럼 바깥 호출로 셈. 기본은 protobuf와 gRPC 출력(`.pb.h`, `.pb.cc`. `.grpc.pb.h`, `.grpc.pb.cc`도 여기에 듦). `generated = []`이면 생성된 코드의 함수도 넣음
   - 여러 번역 단위(헤더)에서 보이는 함수는 USR로 하나. USR이 같아도 파일이나 줄이 다르면(프로그램마다 있는 `main`) 따로
   - 템플릿: 정의 하나가 함수 하나. 인스턴스(`Box<int>::get`)를 부르면 템플릿의 정의(`Box::get`)로 감. 명시적 특수화는 다른 정의라 다른 함수
   - 람다와 함수 안의 지역 클래스는 따로 함수가 아니고, 그 안의 호출은 감싼 함수의 것(Rust 클로저와 같음)
@@ -200,10 +201,21 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - `summary`, `doc`: clang이 함수나 그 선언에 붙인 주석의 첫 문장과 첫 문단. `///`, `/** */`뿐 아니라 바로 위의 `//`, `/* */` 주석도. Doxygen의 `@brief`는 떼고, `@page`, `@file`처럼 다른 것을 설명하는 블록은 쓰지 않음
 - `code`, `hash`: 정의의 처음(템플릿 머리, 반환 타입)부터 `}`까지에서 공통 들여쓰기를 뺀 것. 해시는 Rust와 같은 해시 v1(`atlas_model::hash::body_hash`)
 - 커맨드: 맨 위 이름공간의 `main`마다 `실행 파일` 그룹의 `BIN` 커맨드(Rust의 실행 파일 커맨드와 같은 꼴). 이름은 그 파일을 소스로 가진 CMake 실행 파일 타깃, 폴더 타깃이면 그 폴더에 `main`이 하나일 때 폴더 이름, 아니면(맨 위의 파일 포함) 파일 이름. `atlas.toml`의 `[[commands]]`도 받음
+- HTTP와 gRPC 진입점(C2-4, `crates/atlas-cpp/src/http.rs`, 설계는 `docs/result-cpp2/C2-4-design.md`). 프레임워크는 헤더 위치가 아니라 부른 선언의 한정 이름(`httplib::Server`, `crow::Crow`, `drogon::HttpAppFramework`, `boost::beast::http`)으로 알아봄
+  - 라우트는 `HTTP API` 그룹 커맨드. id는 `동사 경로`, `label`은 경로, `root`는 핸들러, `reg`는 등록한 곳. Rust의 axum, actix-web 커맨드와 같은 꼴
+  - cpp-httplib: `Server`의 `Get`, `Post`, `Put`, `Patch`, `Delete`, `Options`. Crow: `CROW_ROUTE`, `CROW_BP_ROUTE`의 `.methods(…)`(없으면 GET)와 `register_blueprint`로 이은 블루프린트 접두사. 등록하지 않은 블루프린트의 라우트는 넣지 않음. Drogon: `registerHandler`(동사가 없으면 ANY)와 컨트롤러의 `ADD_METHOD_TO`, `METHOD_ADD`(`/이름공간/클래스` 접두사). Boost.Beast: 라우터가 없으므로 `if` 조건에서 `req.target()`(이것으로 만든 지역 변수 포함)을 글자 그대로의 경로와 비교하는 것. 동사는 같은 `&&` 사슬의 `req.method() == verb::x`나 둘레의 `switch (req.method())`의 `case`, 없으면 ANY
+  - 경로가 글자 그대로가 아니면(`base + "/x"`) 넣지 않음. 정규식 경로(`R"(/a/(\d+))"`)와 매개변수(`:id`, `<int>`, `{id}`)는 쓴 그대로
+  - 핸들러: 넘긴 함수, 멤버 함수 포인터(`&C::m`, `std::bind`), 저장소 함수 하나만 부르는 람다(그 함수), 그런 람다를 담은 지역 변수. 저장소 함수를 하나도 안 부르거나 둘 이상 부르는 람다는 커맨드가 아니라 보고서의 `adapters.inlineHandlers`(`동사 경로 파일:줄`). 대체 응답(`set_error_handler`, `CROW_CATCHALL_ROUTE`)은 `FALLBACK 파일:줄`, 정적 파일(`set_mount_point`)은 `SERVICE 경로 파일:줄`로 보고만 함
+  - 람다 안의 호출은 그대로 감싼 함수의 `call` 엣지. 등록 자체(`svr.Get("/x", f)`의 `f`)는 호출이 아니라 엣지가 없음. Rust는 라우트에 넘긴 클로저 안의 참조를 엣지로 두지 않는 점이 다름
+  - gRPC: 생성된 서비스 클래스(정적 `service_full_name()`이 있는 클래스 안의 `Service`, `WithCallbackMethod_X` 등)의 메서드를 저장소 클래스가 override하면 `gRPC` 그룹 커맨드. id는 `gRPC 서비스.메서드`, `reg`는 그 정의. 클라이언트 쪽 `StubInterface`를 override한 것(시험용 가짜)은 커맨드가 아님
+  - 시험 프로그램의 라우트는 커맨드가 아님. 지금은 CMake 빌드 폴더의 `CTestTestfile.cmake`에서 `add_test`가 돌리는 실행 파일 타깃을 시험으로 봄(`lib.rs`의 `Targets.tests`, C2-2가 시험 탐지로 바꿀 자리)
+  - 같은 id가 둘 이상이면 모두 넣고, 타깃이 다르면 뒤에 ` (타깃)`, 같은 타깃 안이면 ` #2`를 붙임. 보고서 `adapters.commandCollisions`에 `id 등록1 등록2 …`
+  - `net` 엣지(`conf: inferred`): `httplib::Client`(`ClientImpl`, `SSLClient`)의 `Get`, `Post` 등에 글자 그대로 준 URL의 경로가 라우트와 맞으면 요청한 함수에서 핸들러로. `via`는 `GET /api/orders ⇢`. 생성된 gRPC 스텁(`Stub`, `StubInterface`)의 메서드 호출(`Async`, `PrepareAsync` 접두사는 뗌)은 같은 이름의 서비스 메서드로, `via`는 `gRPC 서비스.메서드 ⇢`. 맞는 라우트가 없으면 `adapters.unmatchedRequests`
+  - 스텁 인터페이스가 생성된 코드나 제외 경로에 있어도 가상 호출이면 저장소 안의 override로 `dyn` 엣지가 감
 - `policy` 기본: `CMakeLists.txt`, `*.cmake`, `Makefile`, `meson.build`, `configure.ac`, `vcpkg.json`, `conanfile`, `.proto`가 바뀌면 전체 실행
-- 보고서(`--report`): `lang`(`cpp`, 모든 번역 단위가 C면 `c`), `compileCommands`, `cmakeBuildDir`, `targetsFrom`(`cmake`나 `folders`), `targets`, `translationUnits`, `skippedUnits`(저장소 밖이나 제외), `jobs`, `failedUnits`, `unitsWithErrors`, `errors`(처음 20), `files`, `functions`, `templateFunctions`, `edges`, `inferredEdges`, `callSites`(`repo`, `external`, `indirect`는 함수 포인터, 변수, 람다, `dependent`, `unresolved`, `copies`. 헤더의 함수는 그 헤더를 읽은 번역 단위마다 셈), `unresolvedCallSites`(처음 200, `파일:줄 호출`), `summaryMissing`, `hubs`, `unreached`
+- 보고서(`--report`): `lang`(`cpp`, 모든 번역 단위가 C면 `c`), `compileCommands`, `cmakeBuildDir`, `targetsFrom`(`cmake`나 `folders`), `targets`, `translationUnits`, `skippedUnits`(저장소 밖이나 제외), `jobs`, `failedUnits`, `unitsWithErrors`, `errors`(처음 20), `files`, `functions`, `templateFunctions`, `edges`, `inferredEdges`, `callSites`(`repo`, `external`, `indirect`는 함수 포인터, 변수, 람다, `dependent`, `unresolved`, `copies`. 헤더의 함수는 그 헤더를 읽은 번역 단위마다 셈), `unresolvedCallSites`(처음 200, `파일:줄 호출`), `summaryMissing`, `hubs`, `unreached`, `adapters`(라우트나 gRPC가 있을 때만. `routes`, `rpcs`, `unmatchedRequests`, `inlineHandlers`, `commandCollisions`. 키는 Rust 보고서와 같음)
 - 데이터의 `repo.lang`(C1-3)은 형식에 들어온 뒤 `crates/atlas-cpp/src/lib.rs`의 `repo_record` 한 곳에서 채움
-- 아직 없는 것: 히스토리(`--commits`, `--last`, `--append`. C/C++ build는 이 옵션과 `--scip`, feature 옵션을 받지 않음)와 커밋별 색인(C3), 시험(C2-2), 함수 포인터와 스레드 같은 간접 엣지(C2-1), CLI와 HTTP 진입점(C2-3, C2-4)
+- 아직 없는 것: 히스토리(`--commits`, `--last`, `--append`. C/C++ build는 이 옵션과 `--scip`, feature 옵션을 받지 않음)와 커밋별 색인(C3), 시험(C2-2), 함수 포인터와 스레드 같은 간접 엣지(C2-1), CLI 진입점(C2-3)
 
 ## 3. 1.2M줄 규모 대응
 

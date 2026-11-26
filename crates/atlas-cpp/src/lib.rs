@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compdb;
+pub mod http;
 pub mod parse;
 
 use anyhow::{Context, bail};
@@ -96,6 +97,9 @@ pub struct BuildReport {
     pub config_missing_roots: Vec<String>,
     /// functions no command reaches
     pub unreached: usize,
+    /// HTTP routes and gRPC services (C2-4), when the repository has any
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapters: Option<http::AdapterReport>,
 }
 
 /// Call expressions in the graph's functions (each translation unit's, summed: a function in a
@@ -380,6 +384,9 @@ struct Targets {
     from_cmake: bool,
     /// relative source path → target index
     by_file: HashMap<String, usize>,
+    /// names of the targets that are test programs. C2-4 reads CTest's `add_test` for it
+    /// ([`http::ctest_targets`]); C2-2 (tests) is where this is meant to be decided
+    tests: HashSet<String>,
 }
 
 impl Targets {
@@ -396,6 +403,7 @@ impl Targets {
             list,
             from_cmake: true,
             by_file,
+            tests: HashSet::new(),
         }
     }
 
@@ -416,6 +424,7 @@ impl Targets {
             list,
             from_cmake: false,
             by_file: HashMap::new(),
+            tests: HashSet::new(),
         }
     }
 
@@ -468,6 +477,10 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
     let scope = Scope {
         root: root.clone(),
         exclude,
+        generated: cpp
+            .generated
+            .clone()
+            .unwrap_or_else(|| vec![".pb.h".into(), ".pb.cc".into()]),
     };
     let given = o
         .compile_commands
@@ -498,7 +511,7 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
         );
     }
     let top = o.repo.name.clone();
-    let targets = match api_dir
+    let mut targets = match api_dir
         .as_deref()
         .map(compdb::file_api_targets)
         .transpose()?
@@ -510,6 +523,7 @@ pub fn build(o: &Options) -> anyhow::Result<Built> {
             &top,
         ),
     };
+    targets.tests = http::ctest_targets(api_dir.as_deref());
     times.push(("컴파일 명령", t.elapsed().as_secs_f64()));
 
     let t = Instant::now();
@@ -1001,6 +1015,31 @@ fn assemble(
             desc: None,
             reg: Some(format!("{}:{}", d.file, d.start.line)),
         });
+    }
+    // routes and gRPC services (C2-4)
+    let found = {
+        let names: Vec<Option<String>> = unit_targets
+            .iter()
+            .map(|t| t.map(|t| targets.list[t].name.clone()))
+            .collect();
+        let per_unit: Vec<&http::TuHttp> = tus.iter().map(|t| &t.http).collect();
+        http::finish(
+            &per_unit,
+            &http::Context {
+                functions: &functions,
+                unit_targets: &names,
+                test_targets: &targets.tests,
+            },
+        )
+    };
+    commands.extend(found.commands);
+    for e in found.edges {
+        report.inferred_edges += 1;
+        *report.edges.entry(e.kind.as_str().to_string()).or_default() += 1;
+        edges.push(e);
+    }
+    if found.report != http::AdapterReport::default() {
+        report.adapters = Some(found.report);
     }
     let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
     for c in o.config.commands() {

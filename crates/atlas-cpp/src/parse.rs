@@ -24,6 +24,10 @@ pub struct Scope {
     pub root: PathBuf,
     /// path prefixes relative to the root whose definitions are left out
     pub exclude: Vec<String>,
+    /// file name endings of generated code (`.pb.cc`): parsed, their functions left out like a
+    /// library's (C2-4)
+    #[serde(default)]
+    pub generated: Vec<String>,
 }
 
 impl Scope {
@@ -35,6 +39,12 @@ impl Scope {
             return None;
         }
         Some(rel)
+    }
+
+    /// [`Scope::relative`] for a file whose functions are shown: not generated code.
+    pub fn shown(&self, canonical: &Path) -> Option<String> {
+        self.relative(canonical)
+            .filter(|r| !self.generated.iter().any(|g| r.ends_with(g.as_str())))
     }
 }
 
@@ -138,6 +148,9 @@ pub struct Tu {
     pub sites: Sites,
     /// C (not C++) by the language clang parsed it in
     pub c: bool,
+    /// routes, gRPC services and client requests (C2-4)
+    #[serde(default, skip_serializing_if = "crate::http::TuHttp::is_empty")]
+    pub http: crate::http::TuHttp,
 }
 
 const ERRORS_KEPT: usize = 5;
@@ -230,6 +243,7 @@ impl Parser {
             virtuals: Vec::new(),
             sites: Sites::default(),
             c: false,
+            http: Default::default(),
         };
         let args = clang_args(unit);
         // relative paths in the arguments and #include are relative to the command's folder;
@@ -273,6 +287,7 @@ impl Parser {
             tu: &mut tu,
         };
         w.walk_decls(root);
+        tu.http = crate::http::collect(root, scope);
         tu.c = root
             .get_children()
             .iter()
@@ -354,7 +369,7 @@ impl Walker<'_> {
         if let Some(r) = self.files.get(&path) {
             return r.clone();
         }
-        let r = self.scope.relative(&canonical(&path));
+        let r = self.scope.shown(&canonical(&path));
         self.files.insert(path, r.clone());
         r
     }
@@ -552,6 +567,19 @@ impl Walker<'_> {
             let r = origin(r);
             if !self.in_repo(&r) {
                 self.tu.sites.external += 1;
+                // a virtual call to a method declared outside (a generated gRPC stub interface)
+                // can still reach the repository's overrides of it
+                if c.is_dynamic_call()
+                    && r.get_kind() == EntityKind::Method
+                    && let Some(usr) = r.get_usr()
+                {
+                    out.push(Call {
+                        usr: usr.0,
+                        dynamic: true,
+                        inferred: false,
+                        at,
+                    });
+                }
                 continue;
             }
             self.tu.sites.repo += 1;

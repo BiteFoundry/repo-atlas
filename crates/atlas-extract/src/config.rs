@@ -72,6 +72,9 @@ pub struct CppConfig {
     /// path prefixes left out of the map, besides the top-level `exclude`
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// file name endings of generated code, parsed but left out of the map like a library;
+    /// `None`: protobuf and gRPC output (`.pb.h`, `.pb.cc`), `[]`: none
+    pub generated: Option<Vec<String>>,
 }
 
 /// `[index]`: the cargo feature options for indexing, as on cargo's command line.
