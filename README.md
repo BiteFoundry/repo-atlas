@@ -101,7 +101,10 @@ cargo run --release -p atlas-model --example synth -- /tmp/synth.json   # 함수
 /usr/bin/time -v ./target/release/repo-atlas validate /tmp/synth.json
 cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   # 검사만(파싱 뺀 것)의 시간
 /usr/bin/time -v ./target/release/repo-atlas diff /tmp/synth.json --format json > /dev/null
+node scripts/scale-real.mjs --work ~/scale   # 큰 실제 저장소(uv, Rust 59만 줄)를 받아 단계마다 시간과 최대 메모리를 잼
 ```
+
+`scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. 결과와 측정값은 `docs/result-10/10-3.md`
 
 ## 폴더
 
@@ -131,6 +134,7 @@ cargo run --release -p atlas-model --example validate_time -- /tmp/synth.json   
 | `scripts/check.sh` | 확인 명령 묶음 |
 | `scripts/check-desktop.sh` | 데스크톱 앱의 형식, clippy, 빌드 |
 | `scripts/watch.mjs`, `watch/` | 실제 저장소 감시: 대상 목록, 기준 수치, 비교 스크립트 |
+| `scripts/scale-real.mjs` | 큰 실제 저장소의 단계별 시간과 메모리 측정 |
 | `.github/workflows/watch.yml` | 실제 저장소 감시 CI(주 1회, 손으로도) |
 | `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1, 본문은 `vendor/fonts/OFL.txt`) |
 | `THIRD-PARTY-NOTICES.md` | 라이선스 고지 (아래 "라이선스 고지") |

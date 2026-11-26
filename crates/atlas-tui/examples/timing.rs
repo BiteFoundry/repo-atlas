@@ -316,7 +316,10 @@ fn main() {
             drop(ready);
         }
 
-        // cursors moved while a comparison is being made stay where they were put
+        // cursors moved while a comparison is being made stay where they were put. The filter
+        // above can match no command of a real repository: back to the whole list first
+        app.filter.clear();
+        app.cmds.cursor = 0;
         app.choose_commit(h0);
         wait(&mut app, &done, w, h);
         app.focus = Focus::Commands;
