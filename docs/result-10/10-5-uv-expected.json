@@ -1,0 +1,760 @@
+{
+  "about": "손으로 뽑은 uv 진입점 정답 목록(10-5). uv --help와 서브커맨드마다 --help(이 VM에서 디버그 빌드), crates/uv-cli/src/lib.rs의 Subcommand enum, crates/uv/src/lib.rs의 run과 run_project의 분기, crates/uv/src/commands/mod.rs의 재내보내기, Cargo.toml의 실행 파일을 읽고 썼다. 형식은 watch/expected와 같음(docs/BUILD-GUIDE.md 7.5). 주간 감시에는 넣지 않음",
+  "target": "uv",
+  "commit": "cb44dfa2757fbf52952119c0e4b55d2a3c9be4ec",
+  "read": [
+    "uv --help, uv auth|tool|python|pip|workspace|cache|self --help (uv 0.13.7 디버그 빌드, 기본 기능)",
+    "crates/uv-cli/src/lib.rs:345 enum Commands, 655 SelfCommand, 691 CacheCommand, 788 PipCommand, 859 ProjectCommand(#[command(flatten)]), 5167 AuthCommand, 5202 ToolCommand, 5805 PythonCommand, 6471 AuthHelperCommand, 7572 WorkspaceCommand, 7699 BuildBackendCommand. hide = true인 것은 hidden으로 표시",
+    "crates/uv/src/lib.rs:649 match *cli.command, 2255 run_project의 match *project_command",
+    "crates/uv-dev/src/lib.rs:44 #[derive(Parser)] enum Cli, 86 match cli",
+    "Cargo.toml의 실행 파일(uv, uvx, uvw, uv-build, uv-dev, uv-globfilter, normalize-pe-timestamps)"
+  ],
+  "entries": [
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv run",
+      "id": "uv run",
+      "handler": "uv_project_commands::run::run",
+      "reg": "crates/uv/src/lib.rs:2329"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv init",
+      "id": "uv init",
+      "handler": "uv_project_commands::init::init",
+      "reg": "crates/uv/src/lib.rs:2283"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv add",
+      "id": "uv add",
+      "handler": "uv_project_commands::add::add",
+      "reg": "crates/uv/src/lib.rs:2545"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv remove",
+      "id": "uv remove",
+      "handler": "uv_project_commands::remove::remove",
+      "reg": "crates/uv/src/lib.rs:2681"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv version",
+      "id": "uv version",
+      "handler": "uv_project_commands::version::project_version",
+      "reg": "crates/uv/src/lib.rs:2732"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv sync",
+      "id": "uv sync",
+      "handler": "uv_project_commands::sync::sync",
+      "reg": "crates/uv/src/lib.rs:2404"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv lock",
+      "id": "uv lock",
+      "handler": "uv_project_commands::lock::lock",
+      "reg": "crates/uv/src/lib.rs:2462"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv export",
+      "id": "uv export",
+      "handler": "uv_project_commands::export::export",
+      "reg": "crates/uv/src/lib.rs:2833"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tree",
+      "id": "uv tree",
+      "handler": "uv_project_commands::tree::tree",
+      "reg": "crates/uv/src/lib.rs:2785"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv format",
+      "id": "uv format",
+      "handler": "uv_project_commands::format::format",
+      "reg": "crates/uv/src/lib.rs:2886"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv check",
+      "id": "uv check",
+      "handler": "uv_project_commands::check::check",
+      "reg": "crates/uv/src/lib.rs:2912"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv audit",
+      "id": "uv audit",
+      "handler": "uv_project_commands::audit::audit",
+      "reg": "crates/uv/src/lib.rs:2971"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv venv",
+      "id": "uv venv",
+      "handler": "uv::commands::venv::venv",
+      "reg": "crates/uv/src/lib.rs:1370"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build",
+      "id": "uv build",
+      "handler": "uv_build_commands::build_frontend",
+      "reg": "crates/uv/src/lib.rs:1313"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv publish",
+      "id": "uv publish",
+      "handler": "uv_publish_commands::publish",
+      "reg": "crates/uv/src/lib.rs:2046"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv help",
+      "id": "uv help",
+      "handler": "uv::commands::help::help",
+      "reg": "crates/uv/src/lib.rs:705"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv upgrade",
+      "id": "uv upgrade",
+      "handler": "uv_project_commands::upgrade::upgrade",
+      "reg": "crates/uv/src/lib.rs:2515",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv clean",
+      "id": "uv clean",
+      "handler": "uv::commands::cache_clean::cache_clean",
+      "reg": "crates/uv/src/lib.rs:1283",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv generate-shell-completion",
+      "inline": "uv generate-shell-completion crates/uv/src/lib.rs:1510",
+      "reg": "crates/uv/src/lib.rs:1510",
+      "why": "숨은 커맨드. 분기 본문이 clap_complete의 generate를 부르고 Ok를 돌려줌. 저장소 함수가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv auth login",
+      "id": "uv auth login",
+      "handler": "uv::commands::auth::login::login",
+      "reg": "crates/uv/src/lib.rs:650"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv auth logout",
+      "id": "uv auth logout",
+      "handler": "uv::commands::auth::logout::logout",
+      "reg": "crates/uv/src/lib.rs:667"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv auth token",
+      "id": "uv auth token",
+      "handler": "uv::commands::auth::token::token",
+      "reg": "crates/uv/src/lib.rs:676"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv auth dir",
+      "id": "uv auth dir",
+      "handler": "uv::commands::auth::dir::dir",
+      "reg": "crates/uv/src/lib.rs:685"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv auth helper get",
+      "id": "uv auth helper get",
+      "handler": "uv::commands::auth::helper::helper",
+      "reg": "crates/uv/src/lib.rs:702",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool run",
+      "id": "uv tool run",
+      "handler": "uv_tool_commands::run::run",
+      "reg": "crates/uv/src/lib.rs:1514"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool uvx",
+      "id": "uv tool uvx",
+      "handler": "uv_tool_commands::run::run",
+      "reg": "crates/uv/src/lib.rs:1514",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool install",
+      "id": "uv tool install",
+      "handler": "uv_tool_commands::install::install",
+      "reg": "crates/uv/src/lib.rs:1642"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool upgrade",
+      "id": "uv tool upgrade",
+      "handler": "uv_tool_commands::upgrade::upgrade",
+      "reg": "crates/uv/src/lib.rs:1794"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool list",
+      "id": "uv tool list",
+      "handler": "uv_tool_commands::list::list",
+      "reg": "crates/uv/src/lib.rs:1744"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool audit",
+      "id": "uv tool audit",
+      "handler": "uv_tool_commands::audit::audit",
+      "reg": "crates/uv/src/lib.rs:1770"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool uninstall",
+      "id": "uv tool uninstall",
+      "handler": "uv_tool_commands::uninstall::uninstall",
+      "reg": "crates/uv/src/lib.rs:1828"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool update-shell",
+      "id": "uv tool update-shell",
+      "handler": "uv_tool_commands::update_shell::update_shell",
+      "reg": "crates/uv/src/lib.rs:1837"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv tool dir",
+      "id": "uv tool dir",
+      "handler": "uv_tool_commands::dir::dir",
+      "reg": "crates/uv/src/lib.rs:1843"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv python list",
+      "id": "uv python list",
+      "handler": "uv_python_commands::list::list",
+      "reg": "crates/uv/src/lib.rs:1853"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv python install",
+      "id": "uv python install",
+      "handler": "uv_python_commands::install::install",
+      "reg": "crates/uv/src/lib.rs:1881"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv python upgrade",
+      "id": "uv python upgrade",
+      "handler": "uv_python_commands::install::install",
+      "reg": "crates/uv/src/lib.rs:1914"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv python find",
+      "inline": "uv python find crates/uv/src/lib.rs:1957",
+      "reg": "crates/uv/src/lib.rs:1957",
+      "why": "분기 본문이 if로 나뉘어 스크립트면 python_find_script, 아니면 python_find를 부름. 맡길 함수 하나가 없음"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv python pin",
+      "id": "uv python pin",
+      "handler": "uv_python_commands::pin::pin",
+      "reg": "crates/uv/src/lib.rs:2002"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv python dir",
+      "id": "uv python dir",
+      "handler": "uv_python_commands::dir::dir",
+      "reg": "crates/uv/src/lib.rs:2030"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv python uninstall",
+      "id": "uv python uninstall",
+      "handler": "uv_python_commands::uninstall::uninstall",
+      "reg": "crates/uv/src/lib.rs:1948"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv python update-shell",
+      "id": "uv python update-shell",
+      "handler": "uv_python_commands::update_shell::update_shell",
+      "reg": "crates/uv/src/lib.rs:2040"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip compile",
+      "id": "uv pip compile",
+      "handler": "uv_pip_commands::compile::pip_compile",
+      "reg": "crates/uv/src/lib.rs:710"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip sync",
+      "id": "uv pip sync",
+      "handler": "uv_pip_commands::sync::pip_sync",
+      "reg": "crates/uv/src/lib.rs:833"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip install",
+      "id": "uv pip install",
+      "handler": "uv_pip_commands::install::pip_install",
+      "reg": "crates/uv/src/lib.rs:926"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip uninstall",
+      "id": "uv pip uninstall",
+      "handler": "uv_pip_commands::uninstall::pip_uninstall",
+      "reg": "crates/uv/src/lib.rs:1092"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip freeze",
+      "id": "uv pip freeze",
+      "handler": "uv_pip_commands::freeze::pip_freeze",
+      "reg": "crates/uv/src/lib.rs:1131"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip list",
+      "id": "uv pip list",
+      "handler": "uv_pip_commands::list::pip_list",
+      "reg": "crates/uv/src/lib.rs:1157"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip show",
+      "id": "uv pip show",
+      "handler": "uv_pip_commands::show::pip_show",
+      "reg": "crates/uv/src/lib.rs:1194"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip tree",
+      "id": "uv pip tree",
+      "handler": "uv_pip_commands::tree::pip_tree",
+      "reg": "crates/uv/src/lib.rs:1219"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip check",
+      "id": "uv pip check",
+      "handler": "uv_pip_commands::check::pip_check",
+      "reg": "crates/uv/src/lib.rs:1255"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv pip debug",
+      "inline": "uv pip debug crates/uv/src/lib.rs:1277",
+      "reg": "crates/uv/src/lib.rs:1277",
+      "why": "숨은 커맨드. 지원하지 않는다는 오류(Err(anyhow!(…)))만 돌려줌"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv workspace metadata",
+      "id": "uv workspace metadata",
+      "handler": "uv_workspace_commands::metadata::metadata",
+      "reg": "crates/uv/src/lib.rs:2095"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv workspace dir",
+      "id": "uv workspace dir",
+      "handler": "uv_workspace_commands::dir::dir",
+      "reg": "crates/uv/src/lib.rs:2143"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv workspace list",
+      "id": "uv workspace list",
+      "handler": "uv_workspace_commands::list::list",
+      "reg": "crates/uv/src/lib.rs:2154"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv cache clean",
+      "id": "uv cache clean",
+      "handler": "uv::commands::cache_clean::cache_clean",
+      "reg": "crates/uv/src/lib.rs:1283"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv cache prune",
+      "id": "uv cache prune",
+      "handler": "uv::commands::cache_prune::cache_prune",
+      "reg": "crates/uv/src/lib.rs:1290"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv cache dir",
+      "id": "uv cache dir",
+      "handler": "uv::commands::cache_dir::cache_dir",
+      "reg": "crates/uv/src/lib.rs:1296"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv cache size",
+      "id": "uv cache size",
+      "handler": "uv::commands::cache_size::cache_size",
+      "reg": "crates/uv/src/lib.rs:1302"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv self update",
+      "inline": "uv self update crates/uv/src/lib.rs:1475",
+      "reg": "crates/uv/src/lib.rs:1475",
+      "why": "self-update 기능(기본 기능이 아님)을 켰을 때만 컴파일되는 분기(#[cfg(feature = \"self-update\")]). rust-analyzer가 기본 기능으로 색인해 그 안의 commands::self_update 호출에 심볼이 없음. 이 빌드에서 uv self update는 #[cfg(not(feature = \"self-update\"))] Commands::Self_(_) 분기의 오류"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv self version",
+      "id": "uv self version",
+      "handler": "uv::commands::version::self_version",
+      "reg": "crates/uv/src/lib.rs:1493"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build-backend build-sdist",
+      "id": "uv build-backend build-sdist",
+      "handler": "uv::commands::build_backend::build_sdist",
+      "reg": "crates/uv/src/lib.rs:2169",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build-backend build-wheel",
+      "id": "uv build-backend build-wheel",
+      "handler": "uv::commands::build_backend::build_wheel",
+      "reg": "crates/uv/src/lib.rs:2172",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build-backend build-editable",
+      "id": "uv build-backend build-editable",
+      "handler": "uv::commands::build_backend::build_editable",
+      "reg": "crates/uv/src/lib.rs:2179",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build-backend get-requires-for-build-sdist",
+      "id": "uv build-backend get-requires-for-build-sdist",
+      "handler": "uv::commands::build_backend::get_requires_for_build_sdist",
+      "reg": "crates/uv/src/lib.rs:2186",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build-backend get-requires-for-build-wheel",
+      "id": "uv build-backend get-requires-for-build-wheel",
+      "handler": "uv::commands::build_backend::get_requires_for_build_wheel",
+      "reg": "crates/uv/src/lib.rs:2189",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build-backend prepare-metadata-for-build-wheel",
+      "id": "uv build-backend prepare-metadata-for-build-wheel",
+      "handler": "uv::commands::build_backend::prepare_metadata_for_build_wheel",
+      "reg": "crates/uv/src/lib.rs:2192",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build-backend get-requires-for-build-editable",
+      "id": "uv build-backend get-requires-for-build-editable",
+      "handler": "uv::commands::build_backend::get_requires_for_build_editable",
+      "reg": "crates/uv/src/lib.rs:2195",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv build-backend prepare-metadata-for-build-editable",
+      "id": "uv build-backend prepare-metadata-for-build-editable",
+      "handler": "uv::commands::build_backend::prepare_metadata_for_build_editable",
+      "reg": "crates/uv/src/lib.rs:2198",
+      "hidden": true
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev wheel-metadata",
+      "id": "uv-dev wheel-metadata",
+      "handler": "uv_dev::wheel_metadata::wheel_metadata",
+      "reg": "crates/uv-dev/src/lib.rs:87"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev validate-zip",
+      "id": "uv-dev validate-zip",
+      "handler": "uv_dev::validate_zip::validate_zip",
+      "reg": "crates/uv-dev/src/lib.rs:88"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev compile",
+      "id": "uv-dev compile",
+      "handler": "uv_dev::compile::compile",
+      "reg": "crates/uv-dev/src/lib.rs:89"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev clear-compile",
+      "id": "uv-dev clear-compile",
+      "handler": "uv_dev::clear_compile::clear_compile",
+      "reg": "crates/uv-dev/src/lib.rs:90"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev list-packages",
+      "id": "uv-dev list-packages",
+      "handler": "uv_dev::list_packages::list_packages",
+      "reg": "crates/uv-dev/src/lib.rs:91"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-all",
+      "id": "uv-dev generate-all",
+      "handler": "uv_dev::generate_all::main",
+      "reg": "crates/uv-dev/src/lib.rs:92"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-json-schema",
+      "id": "uv-dev generate-json-schema",
+      "handler": "uv_dev::generate_json_schema::main",
+      "reg": "crates/uv-dev/src/lib.rs:93"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-options-reference",
+      "id": "uv-dev generate-options-reference",
+      "handler": "uv_dev::generate_options_reference::main",
+      "reg": "crates/uv-dev/src/lib.rs:94"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-cli-reference",
+      "id": "uv-dev generate-cli-reference",
+      "handler": "uv_dev::generate_cli_reference::main",
+      "reg": "crates/uv-dev/src/lib.rs:95"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-dirhash-test-vectors",
+      "id": "uv-dev generate-dirhash-test-vectors",
+      "handler": "uv_dev::generate_dirhash_test_vectors::main",
+      "reg": "crates/uv-dev/src/lib.rs:96"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-env-vars-reference",
+      "id": "uv-dev generate-env-vars-reference",
+      "handler": "uv_dev::generate_env_vars_reference::main",
+      "reg": "crates/uv-dev/src/lib.rs:97"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-preview-features-reference",
+      "id": "uv-dev generate-preview-features-reference",
+      "handler": "uv_dev::generate_preview_features_reference::main",
+      "reg": "crates/uv-dev/src/lib.rs:98"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-scenario-tests",
+      "id": "uv-dev generate-scenario-tests",
+      "handler": "uv_dev::generate_scenarios::main",
+      "reg": "crates/uv-dev/src/lib.rs:101"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev generate-sysconfig-metadata",
+      "id": "uv-dev generate-sysconfig-metadata",
+      "handler": "uv_dev::generate_sysconfig_mappings::main",
+      "reg": "crates/uv-dev/src/lib.rs:102"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "uv-dev render-benchmarks",
+      "inline": "uv-dev render-benchmarks crates/uv-dev/src/lib.rs:103",
+      "reg": "crates/uv-dev/src/lib.rs:103",
+      "why": "render 기능(기본 기능이 아님)을 켰을 때만 있는 분기. 색인에 심볼이 없음"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "uv",
+      "id": "bin:uv",
+      "handler": "uv::main@crates/uv/src/bin/uv.rs",
+      "at": "crates/uv/src/bin/uv.rs:11"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "uvx",
+      "id": "bin:uvx",
+      "handler": "uv::main@crates/uv/src/bin/uvx.rs",
+      "at": "crates/uv/src/bin/uvx.rs:86"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "uvw",
+      "id": "bin:uvw",
+      "handler": "uv::main@crates/uv/src/bin/uvw.rs",
+      "at": "crates/uv/src/bin/uvw.rs:91"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "uv-build",
+      "id": "bin:uv-build",
+      "handler": "uv_build::main",
+      "at": "crates/uv-build/src/main.rs:16"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "uv-dev",
+      "id": "bin:uv-dev",
+      "handler": "uv_dev::main",
+      "at": "crates/uv-dev/src/main.rs:19"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "uv-globfilter",
+      "id": "bin:uv-globfilter",
+      "handler": "uv_globfilter::main",
+      "at": "crates/uv-globfilter/src/main.rs:9"
+    },
+    {
+      "group": "실행 파일",
+      "verb": "BIN",
+      "path": "normalize-pe-timestamps",
+      "id": "bin:normalize-pe-timestamps",
+      "handler": "uv_trampoline_builder::main",
+      "at": "crates/uv-trampoline-builder/src/bin/normalize-pe-timestamps.rs:97"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "uv cache clear, uv pip ls, uv tool update, uv venv의 virtualenv와 v 같은 별칭",
+      "why": "clap alias. 같은 분기로 가는 다른 이름이라 커맨드를 따로 두지 않음"
+    },
+    {
+      "what": "uv run <명령>의 ExternalCommand::Cmd(#[command(external_subcommand)])",
+      "why": "정해진 이름이 없는 외부 명령 인자. 서브커맨드가 아님"
+    },
+    {
+      "what": "uvx와 uvw의 동작(uv tool uvx, uv 실행)",
+      "why": "두 실행 파일은 같은 폴더의 uv 실행 파일을 exec나 자식 프로세스로 띄움. 프로세스 경계라 엣지가 없음"
+    }
+  ]
+}
