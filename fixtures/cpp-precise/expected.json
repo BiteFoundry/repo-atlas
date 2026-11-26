@@ -1,0 +1,748 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "C3-2 정확도 고정 사례(합성, 표준 라이브러리만): 멤버 포인터를 거친 가상 호출, 부른 메서드 자신의 정의로 가는 dyn, 값 객체, 클래스 안 friend 연산자, 템플릿 안의 의존 호출, 매크로 본문의 호출, 소멸자. 손으로 쓴 정답. 규칙은 docs/result-cpp3/C3-2.md",
+  "target": "cpp-precise",
+  "complete": true,
+  "build": {
+    "tool": "CMake",
+    "steps": [
+      "cmake -S fixtures/cpp-precise -B <build> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+      "ninja -C <build>"
+    ],
+    "note": "gcc 13과 clang 18에서 -Wall -Wextra 경고 0"
+  },
+  "targets": [
+    "precise",
+    "precise_core"
+  ],
+  "functions": [
+    {
+      "key": "precise::Wrapper::Wrapper(Env *)",
+      "file": "include/precise/env.h",
+      "line": 20,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::Wrapper::Open(const char *)",
+      "file": "include/precise/env.h",
+      "line": 21,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::Wrapper::Remove(const char *)",
+      "file": "include/precise/env.h",
+      "line": 22,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::operator==(const Name &, const Name &)",
+      "file": "include/precise/scope.h",
+      "line": 10,
+      "header": true,
+      "stage": "C3",
+      "note": "friend 함수를 클래스 안에서 정의함. ninja의 StringPiece operator==와 같은 꼴"
+    },
+    {
+      "key": "precise::View<Char>::View(const Char *, int)",
+      "file": "include/precise/text.h",
+      "line": 10,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::View<Char>::size() const",
+      "file": "include/precise/text.h",
+      "line": 11,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::View<Char>::data() const",
+      "file": "include/precise/text.h",
+      "line": 12,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::View<Char>::at(int) const",
+      "file": "include/precise/text.h",
+      "line": 13,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::View<Char>::at(int, Char) const",
+      "file": "include/precise/text.h",
+      "line": 14,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::View<Char>::front()",
+      "file": "include/precise/text.h",
+      "line": 15,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::View<Char>::front() const",
+      "file": "include/precise/text.h",
+      "line": 16,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::Text<Char>::Text(const Char *, int)",
+      "file": "include/precise/text.h",
+      "line": 26,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::Text<Char>::length() const",
+      "file": "include/precise/text.h",
+      "line": 27,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::count_of(const View<Char> &, Char)",
+      "file": "include/precise/text.h",
+      "line": 31,
+      "start": 30,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::head(View<Char>)",
+      "file": "include/precise/text.h",
+      "line": 41,
+      "start": 40,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::visit(H &)",
+      "file": "include/precise/text.h",
+      "line": 47,
+      "start": 46,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::Printer::on_item(int)",
+      "file": "include/precise/text.h",
+      "line": 54,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::Env::~Env()",
+      "file": "src/env.cpp",
+      "line": 7,
+      "target": "precise_core",
+      "stage": "C1",
+      "note": "소멸자는 함수. 부르는 엣지는 없음(C3-2 소멸자 규칙)"
+    },
+    {
+      "key": "precise::Env::Remove(const char *)",
+      "file": "src/env.cpp",
+      "line": 9,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::Env::Delete(const char *)",
+      "file": "src/env.cpp",
+      "line": 11,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::DiskEnv::Open(const char *)",
+      "file": "src/env.cpp",
+      "line": 13,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::DiskEnv::Remove(const char *)",
+      "file": "src/env.cpp",
+      "line": 15,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::MemEnv::Open(const char *)",
+      "file": "src/env.cpp",
+      "line": 17,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::use_envs(Env *)",
+      "file": "src/env.cpp",
+      "line": 19,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "run_envs() @src/precise.cpp",
+      "file": "src/precise.cpp",
+      "line": 9,
+      "target": "precise",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "run_scope() @src/precise.cpp",
+      "file": "src/precise.cpp",
+      "line": 15,
+      "target": "precise",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "main(int, char **)",
+      "file": "src/precise.cpp",
+      "line": 23,
+      "target": "precise",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::same_chars(const char *, const char *)",
+      "file": "src/scope.cpp",
+      "line": 8,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::log_line(const char *, int, int)",
+      "file": "src/scope.cpp",
+      "line": 10,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::release(int *) @src/scope.cpp",
+      "file": "src/scope.cpp",
+      "line": 12,
+      "target": "precise_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "precise::Guard::~Guard()",
+      "file": "src/scope.cpp",
+      "line": 14,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::scoped(int *)",
+      "file": "src/scope.cpp",
+      "line": 16,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::named(const char *, const char *)",
+      "file": "src/scope.cpp",
+      "line": 22,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::drop(Guard *)",
+      "file": "src/scope.cpp",
+      "line": 29,
+      "target": "precise_core",
+      "stage": "C1"
+    },
+    {
+      "key": "precise::text_demo()",
+      "file": "src/text.cpp",
+      "line": 5,
+      "target": "precise_core",
+      "stage": "C1"
+    }
+  ],
+  "edges": [
+    {
+      "from": "precise::Wrapper::Open(const char *)",
+      "to": "precise::DiskEnv::Open(const char *)",
+      "kind": "dyn",
+      "at": [
+        "include/precise/env.h:21"
+      ],
+      "stage": "C1",
+      "conf": "inferred",
+      "note": "target_->Open(…)은 저장소 안의 정의마다 dyn. Wrapper::Open 자신은 Rust처럼 엣지로 두지 않음"
+    },
+    {
+      "from": "precise::Wrapper::Open(const char *)",
+      "to": "precise::MemEnv::Open(const char *)",
+      "kind": "dyn",
+      "at": [
+        "include/precise/env.h:21"
+      ],
+      "stage": "C1",
+      "conf": "inferred",
+      "note": "target_->Open(…)"
+    },
+    {
+      "from": "precise::Wrapper::Remove(const char *)",
+      "to": "precise::Env::Remove(const char *)",
+      "kind": "dyn",
+      "at": [
+        "include/precise/env.h:22"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "부른 메서드 자신의 정의. override하는 클래스가 있으므로 call이 아니라 dyn(C3-2)"
+    },
+    {
+      "from": "precise::Wrapper::Remove(const char *)",
+      "to": "precise::DiskEnv::Remove(const char *)",
+      "kind": "dyn",
+      "at": [
+        "include/precise/env.h:22"
+      ],
+      "stage": "C1",
+      "conf": "inferred",
+      "note": "target_->Remove(…). Wrapper::Remove 자신은 엣지가 아님"
+    },
+    {
+      "from": "precise::operator==(const Name &, const Name &)",
+      "to": "precise::same_chars(const char *, const char *)",
+      "kind": "call",
+      "at": [
+        "include/precise/scope.h:10"
+      ],
+      "stage": "C3",
+      "note": "friend 함수 본문의 호출"
+    },
+    {
+      "from": "precise::Text<Char>::length() const",
+      "to": "precise::View<Char>::size() const",
+      "kind": "call",
+      "at": [
+        "include/precise/text.h:27"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "this->size()는 의존 기반 클래스 View<Char>의 멤버. 기반 클래스에서 찾음"
+    },
+    {
+      "from": "precise::count_of(const View<Char> &, Char)",
+      "to": "precise::View<Char>::size() const",
+      "kind": "call",
+      "at": [
+        "include/precise/text.h:33"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "v.size(): v의 타입 View<Char>가 가리키는 클래스 템플릿에서 이름으로 찾음"
+    },
+    {
+      "from": "precise::count_of(const View<Char> &, Char)",
+      "to": "precise::View<Char>::at(int) const",
+      "kind": "call",
+      "at": [
+        "include/precise/text.h:34"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "v.at(i): 인자 수가 하나인 at만"
+    },
+    {
+      "from": "precise::count_of(const View<Char> &, Char)",
+      "to": "precise::View<Char>::front() const",
+      "kind": "call",
+      "at": [
+        "include/precise/text.h:36"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "v.front(): v가 const 참조라 const 판만. int(…)는 변환이라 엣지가 아님"
+    },
+    {
+      "from": "precise::head(View<Char>)",
+      "to": "precise::View<Char>::View(const Char *, int)",
+      "kind": "call",
+      "at": [
+        "include/precise/text.h:42"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "View<Char>(…, 1): 의존 타입의 생성. 인자 수가 맞는 생성자"
+    },
+    {
+      "from": "precise::head(View<Char>)",
+      "to": "precise::View<Char>::data() const",
+      "kind": "call",
+      "at": [
+        "include/precise/text.h:42"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "v.data()"
+    },
+    {
+      "from": "precise::Env::Delete(const char *)",
+      "to": "precise::Env::Remove(const char *)",
+      "kind": "dyn",
+      "at": [
+        "src/env.cpp:11"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "한정하지 않은 가상 호출 Remove(name). 부른 메서드 자신의 정의도 dyn(C3-2, leveldb의 Env::DeleteFile과 같은 꼴)"
+    },
+    {
+      "from": "precise::Env::Delete(const char *)",
+      "to": "precise::DiskEnv::Remove(const char *)",
+      "kind": "dyn",
+      "at": [
+        "src/env.cpp:11"
+      ],
+      "stage": "C1",
+      "conf": "inferred",
+      "note": "override"
+    },
+    {
+      "from": "precise::Env::Delete(const char *)",
+      "to": "precise::Wrapper::Remove(const char *)",
+      "kind": "dyn",
+      "at": [
+        "src/env.cpp:11"
+      ],
+      "stage": "C1",
+      "conf": "inferred",
+      "note": "override"
+    },
+    {
+      "from": "precise::DiskEnv::Remove(const char *)",
+      "to": "precise::DiskEnv::Open(const char *)",
+      "kind": "call",
+      "at": [
+        "src/env.cpp:15"
+      ],
+      "stage": "C1",
+      "note": "Open(name)은 가상 호출이지만 DiskEnv::Open을 override하는 클래스가 없어 call"
+    },
+    {
+      "from": "precise::use_envs(Env *)",
+      "to": "precise::Env::Remove(const char *)",
+      "kind": "call",
+      "at": [
+        "src/env.cpp:21"
+      ],
+      "stage": "C3",
+      "note": "값 객체 mem.Remove(…): 정적으로 정해져 call 하나(C3-2). override로 가는 dyn은 없음"
+    },
+    {
+      "from": "precise::use_envs(Env *)",
+      "to": "precise::DiskEnv::Open(const char *)",
+      "kind": "dyn",
+      "at": [
+        "src/env.cpp:22"
+      ],
+      "stage": "C1",
+      "conf": "inferred",
+      "note": "env->Open(…). Env::Open은 순수 가상이라 정의가 없음"
+    },
+    {
+      "from": "precise::use_envs(Env *)",
+      "to": "precise::MemEnv::Open(const char *)",
+      "kind": "dyn",
+      "at": [
+        "src/env.cpp:22"
+      ],
+      "stage": "C1",
+      "conf": "inferred",
+      "note": "env->Open(…)"
+    },
+    {
+      "from": "precise::use_envs(Env *)",
+      "to": "precise::Wrapper::Open(const char *)",
+      "kind": "dyn",
+      "at": [
+        "src/env.cpp:22"
+      ],
+      "stage": "C1",
+      "conf": "inferred",
+      "note": "env->Open(…)"
+    },
+    {
+      "from": "precise::use_envs(Env *)",
+      "to": "precise::Env::Delete(const char *)",
+      "kind": "call",
+      "at": [
+        "src/env.cpp:23"
+      ],
+      "stage": "C1",
+      "note": "가상이 아닌 메서드"
+    },
+    {
+      "from": "run_envs() @src/precise.cpp",
+      "to": "precise::Wrapper::Wrapper(Env *)",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:11"
+      ],
+      "stage": "C1",
+      "note": "생성자 호출"
+    },
+    {
+      "from": "run_envs() @src/precise.cpp",
+      "to": "precise::use_envs(Env *)",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:12"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "run_scope() @src/precise.cpp",
+      "to": "precise::drop(Guard *)",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:17"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "run_scope() @src/precise.cpp",
+      "to": "precise::scoped(int *)",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:18"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "run_scope() @src/precise.cpp",
+      "to": "precise::named(const char *, const char *)",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:18"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **)",
+      "to": "run_envs() @src/precise.cpp",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:25"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **)",
+      "to": "run_scope() @src/precise.cpp",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:26"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main(int, char **)",
+      "to": "precise::text_demo()",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:27"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "precise::Guard::~Guard()",
+      "to": "precise::release(int *) @src/scope.cpp",
+      "kind": "call",
+      "at": [
+        "src/scope.cpp:14"
+      ],
+      "stage": "C1",
+      "note": "소멸자 본문의 호출은 엣지"
+    },
+    {
+      "from": "precise::scoped(int *)",
+      "to": "precise::log_line(const char *, int, int)",
+      "kind": "call",
+      "at": [
+        "src/scope.cpp:18"
+      ],
+      "stage": "C3",
+      "macro": "PRECISE_LOG",
+      "note": "매크로 PRECISE_LOG 본문 안의 호출. 매크로를 쓴 함수의 엣지, 줄은 매크로를 쓴 줄"
+    },
+    {
+      "from": "precise::named(const char *, const char *)",
+      "to": "precise::log_line(const char *, int, int)",
+      "kind": "call",
+      "at": [
+        "src/scope.cpp:25"
+      ],
+      "stage": "C3",
+      "macro": "PRECISE_LOG",
+      "note": "같은 매크로를 다른 함수에서 씀"
+    },
+    {
+      "from": "precise::named(const char *, const char *)",
+      "to": "precise::operator==(const Name &, const Name &)",
+      "kind": "call",
+      "at": [
+        "src/scope.cpp:26"
+      ],
+      "stage": "C3",
+      "note": "x == y는 friend operator== 호출"
+    },
+    {
+      "from": "precise::text_demo()",
+      "to": "precise::Text<Char>::Text(const Char *, int)",
+      "kind": "call",
+      "at": [
+        "src/text.cpp:6"
+      ],
+      "stage": "C1",
+      "note": "생성자 호출"
+    },
+    {
+      "from": "precise::text_demo()",
+      "to": "precise::visit(H &)",
+      "kind": "call",
+      "at": [
+        "src/text.cpp:8"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "precise::text_demo()",
+      "to": "precise::count_of(const View<Char> &, Char)",
+      "kind": "call",
+      "at": [
+        "src/text.cpp:9"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "precise::text_demo()",
+      "to": "precise::View<Char>::size() const",
+      "kind": "call",
+      "at": [
+        "src/text.cpp:9"
+      ],
+      "stage": "C1",
+      "note": "head<char>(t).size(): 템플릿 밖이라 libclang이 정함"
+    },
+    {
+      "from": "precise::text_demo()",
+      "to": "precise::head(View<Char>)",
+      "kind": "call",
+      "at": [
+        "src/text.cpp:9"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "precise::text_demo()",
+      "to": "precise::Text<Char>::length() const",
+      "kind": "call",
+      "at": [
+        "src/text.cpp:9"
+      ],
+      "stage": "C1"
+    }
+  ],
+  "commands": [
+    {
+      "path": "precise",
+      "root": "main(int, char **)",
+      "target": "precise",
+      "stage": "C1",
+      "note": "실행 파일 precise의 main"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "precise envs",
+      "root": "run_envs() @src/precise.cpp",
+      "reg": "src/precise.cpp:25",
+      "stage": "C2",
+      "note": "argv[1] strcmp 사슬. 경로 앞은 실행 파일 이름"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "precise scope",
+      "root": "run_scope() @src/precise.cpp",
+      "reg": "src/precise.cpp:26",
+      "stage": "C2",
+      "note": "같은 사슬"
+    },
+    {
+      "group": "CLI",
+      "verb": "CLI",
+      "path": "precise text",
+      "root": "precise::text_demo()",
+      "reg": "src/precise.cpp:27",
+      "stage": "C2",
+      "note": "같은 사슬"
+    }
+  ],
+  "notEdges": [
+    {
+      "from": "precise::Wrapper::Open(const char *)",
+      "to": "precise::Wrapper::Open(const char *)",
+      "kind": "dyn",
+      "why": "target_->Open(…)의 대상 중 자기 자신. Rust 추출기처럼 자기 자신으로 가는 엣지는 만들지 않음"
+    },
+    {
+      "from": "precise::Wrapper::Remove(const char *)",
+      "to": "precise::Wrapper::Remove(const char *)",
+      "kind": "dyn",
+      "why": "같음"
+    },
+    {
+      "from": "precise::use_envs(Env *)",
+      "to": "precise::DiskEnv::Remove(const char *)",
+      "kind": "dyn",
+      "why": "mem은 MemEnv 값 객체라 override가 불릴 수 없음"
+    },
+    {
+      "from": "precise::use_envs(Env *)",
+      "to": "precise::Wrapper::Remove(const char *)",
+      "kind": "dyn",
+      "why": "같음"
+    },
+    {
+      "from": "precise::visit(H &)",
+      "to": "precise::Printer::on_item(int)",
+      "kind": "call",
+      "why": "h.on_item(…)의 h는 템플릿 매개변수 타입. 어느 함수인지는 인스턴스가 정하고 libclang은 인스턴스 본문을 보이지 않음. 이름만 같은 함수로 잇지 않음"
+    },
+    {
+      "from": "precise::scoped(int *)",
+      "to": "precise::Guard::~Guard()",
+      "kind": "call",
+      "why": "범위 끝의 암시적 소멸자 호출. Rust의 Drop처럼 엣지가 아님(C3-2)"
+    },
+    {
+      "from": "precise::drop(Guard *)",
+      "to": "precise::Guard::~Guard()",
+      "kind": "call",
+      "why": "delete의 소멸자 호출. 엣지가 아님(C3-2)"
+    }
+  ],
+  "outOfScope": [
+    {
+      "what": "Text<Char>::Text의 기반 클래스 초기화 View<Char>(p, n)",
+      "why": "의존 기반 클래스의 초기화는 libclang에서 호출 식으로 나오지 않아 엣지가 없음. 정답에서도 셈하지 않음"
+    }
+  ]
+}

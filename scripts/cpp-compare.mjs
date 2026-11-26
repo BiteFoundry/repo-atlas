@@ -453,6 +453,7 @@ function compareIndirect(exp, data, idToKey, inStage, res, out, opt) {
   }
 }
 compareIndirect(exp, data, idToKey, inStage, res, out, opt);
+compareProgramNames(exp, data, idToKey, inStage, res, out, opt, report);
 
 console.log(out.join('\n'));
 process.exit(res.ok ? 0 : 1);
@@ -490,4 +491,44 @@ function compareRoutes(exp, data, idToKey, inStage, res) {
   }
   console.log(['| 항목 | 정답 | 찾음 | 그 밖 |', '|---|---|---|---|', ...lines, ''].join('\n'));
   return r;
+}
+
+// C3-2: the executable commands' labels (the answer's `path` of a C1 command) and the first word of
+// every CLI path of two words or more, which must be the label of an executable command. A label that differs fails
+// only when the report says the targets are CMake's (`targetsFrom` cmake or cmake-configure): top
+// folder targets cannot know a program's name. A CLI path that starts otherwise always fails.
+function compareProgramNames(exp, data, idToKey, inStage, res, out, opt, report) {
+  const want = (exp.commands || []).filter((e) => inStage(e) && !e.group && e.path && e.root && e.inline === undefined);
+  const cmds = data.base.commands || [];
+  const bins = cmds.filter((c) => c.verb === 'BIN');
+  if (!want.length && !bins.length) return;
+  const cmake = /^cmake/.test(report?.targetsFrom ?? '');
+  const r = { expected: want.length, found: 0, labelDiff: [], cli: 0, cliFound: 0, prefixDiff: [] };
+  for (const e of want) {
+    const b = bins.find((c) => idToKey.get(c.root) === e.root);
+    if (!b) continue;
+    if (b.label === e.path) r.found++;
+    else r.labelDiff.push(e.root + ': 정답 ' + e.path + ', 지금 ' + b.label);
+  }
+  const labels = new Set(bins.map((c) => c.label));
+  // a one-word path is a name the program runs as (argv[0], `mcount`), not checked
+  for (const c of cmds.filter((c) => c.group === 'CLI' && String(c.label).includes(' '))) {
+    r.cli++;
+    const first = String(c.label).split(' ')[0];
+    if (labels.has(first)) r.cliFound++;
+    else r.prefixDiff.push(c.label + ': 실행 파일 커맨드 ' + [...labels].join(', '));
+  }
+  res.programNames = r;
+  if ((cmake && r.labelDiff.length) || r.prefixDiff.length) res.ok = false;
+  if (opt.json) writeFileSync(opt.json, JSON.stringify(res, null, 1) + '\n');
+  out.push('', '## 실행 파일 이름 (C3-2)', '', '| 항목 | 정답 | 찾음 | 그 밖 |', '|---|---|---|---|');
+  out.push('| 실행 파일 커맨드 이름 | ' + r.expected + ' | ' + r.found + ' | 다름 ' + r.labelDiff.length + (cmake ? '' : ' (타깃이 CMake 것이 아니라 실패로 세지 않음)') + ' |');
+  out.push('| CLI 경로의 첫 낱말이 실행 파일 이름 | ' + r.cli + ' | ' + r.cliFound + ' | 다름 ' + r.prefixDiff.length + ' |');
+  if (!opt.quiet) {
+    for (const [title, xs] of [['이름이 다른 실행 파일 커맨드', r.labelDiff], ['첫 낱말이 실행 파일 이름이 아닌 CLI 경로', r.prefixDiff]]) {
+      if (!xs.length) continue;
+      out.push('', title + ' (' + xs.length + ')');
+      for (const x of xs.slice(0, 40)) out.push('- ' + x);
+    }
+  }
 }

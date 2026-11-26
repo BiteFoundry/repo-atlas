@@ -653,6 +653,73 @@ pub fn file_api_targets(build: &Path) -> anyhow::Result<Option<Vec<Target>>> {
     Ok(Some(out))
 }
 
+/// The options a CMake build folder was configured with, from its `CMakeCache.txt`, as `-D`
+/// arguments: the `BOOL` and `STRING` entries (the project's options, `CMAKE_BUILD_TYPE`), not
+/// CMake's own (`CMAKE_*`), the paths found or the internal ones. Empty without a cache.
+pub fn cache_options(build: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(build.join("CMakeCache.txt")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let Some((name, kind)) = key.split_once(':') else {
+            continue;
+        };
+        if !matches!(kind, "BOOL" | "STRING") {
+            continue;
+        }
+        if name.starts_with("CMAKE_") && name != "CMAKE_BUILD_TYPE" {
+            continue;
+        }
+        out.push(format!("-D{name}:{kind}={value}"));
+    }
+    out
+}
+
+/// The CMake targets for compile commands repo-atlas did not make (C3-2): the File API reply
+/// in their folder when CMake wrote one, else a configure-only run of the repository's
+/// `CMakeLists.txt` into a new temporary folder, with the options of the build folder's
+/// `CMakeCache.txt` and `extra` (atlas.toml `[cpp] cmake_args`). The folder is removed after.
+/// `Ok(None)`: not a CMake repository. `Err`: the configure failed (why).
+pub fn targets_for(
+    root: &Path,
+    cc: &Path,
+    extra: &[String],
+) -> Result<Option<(Vec<Target>, &'static str)>, String> {
+    let build = cc.parent().unwrap_or(Path::new("."));
+    if let Some(list) = file_api_targets(build).map_err(|e| format!("{e:#}"))?
+        && !list.is_empty()
+    {
+        return Ok(Some((list, "cmake")));
+    }
+    if !root.join("CMakeLists.txt").is_file() {
+        return Ok(None);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = std::env::temp_dir().join(format!(
+        "repo-atlas-cmake-targets-{}-{nanos}",
+        std::process::id()
+    ));
+    let mut args = cache_options(build);
+    args.extend(extra.iter().cloned());
+    let got = cmake_configure(root, &tmp, &args)
+        .and_then(|_| file_api_targets(&tmp))
+        .map_err(|e| format!("{e:#}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    match got? {
+        Some(list) if !list.is_empty() => Ok(Some((list, "cmake-configure"))),
+        _ => Err("cmake configure가 File API 응답을 쓰지 않음".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -132,7 +132,14 @@ fn from_compile_commands_with_folder_targets() {
     let path = dir.join("compile_commands.json");
     std::fs::write(&path, cc.to_string()).expect("write");
     let b = build(&Config::default(), Some(path));
-    assert_eq!(b.report.targets_from, "folders");
+    // the fixture is a CMake project: its targets come from a configure-only run (C3-2), with the
+    // same names as its top folders; without cmake they are the top folders
+    let cmake = std::process::Command::new("cmake")
+        .arg("--version")
+        .output()
+        .is_ok();
+    let from = if cmake { "cmake-configure" } else { "folders" };
+    assert_eq!(b.report.targets_from, from);
     check(&b);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -7,6 +7,7 @@ C/C++ 추출기(`crates/atlas-cpp`, PLAN-cpp.md)를 맞춰 볼 정답. 합성 �
 | `fixtures/cpp-mini/` | 합성 C++/C CMake 사례(표준 라이브러리만)와 손으로 쓴 정답 `expected.json` |
 | `fixtures/cpp-cli/` | C2-3 CLI 고정 사례(getopt, argv 비교 사슬, 이름 표, CLI11과 cxxopts 흉내)와 정답(7장) |
 | `fixtures/cpp-indirect/` | C2-1 간접 엣지의 합성 사례와 정답(6장) |
+| `fixtures/cpp-precise/` | C3-2 정확도의 합성 사례와 정답(끝 장) |
 | `watch/cpp/lz4.json`, `leveldb.json`, `ninja.json` | 공개 저장소의 고정 커밋, 빌드와 컴파일 명령 만드는 법, 진입점 정답, 호출 표본 30곳 |
 | `fixtures/cpp-http/`, `watch/cpp/file-server.json` | C2-4 HTTP와 gRPC: 합성 사례(shim으로 흉내 낸 cpp-httplib, Crow, Drogon, Boost.Beast, gRPC)와 공개 저장소 file-server의 라우트 정답. 규칙은 `docs/result-cpp2/C2-4-design.md` |
 | `watch/cpp/tools/cxxscan/` | 표본을 뽑을 때 쓴 libclang 스캐너(Rust, 이 저장소 workspace에 들지 않음). 추출기가 아님 |
@@ -207,3 +208,28 @@ C3-3이 속도와 메모리를 재려고 고른 큰 공개 저장소 둘의 정�
 - 공개 API는 헤더 글을 읽어 모음: curl은 `CURL_EXTERN`, rocksdb는 `extern ROCKSDB_LIBRARY_API`로 시작하는 선언의 함수 이름과 그 줄, rocksdb C++ 6개는 `__attribute__((__visibility__("default")))`가 붙은 선언. 정의는 cxxscan의 정의와 이름으로 이음. 정답 파일의 `apiFound`에 적음
 - 가상 호출의 표본은 불린 메서드에 정의가 있으면 그것을 `call`, 재정의를 `dyn`으로 적음(BUILD-GUIDE 2.8). 불린 메서드가 순수 가상이면 모두 `dyn`이고 엣지의 `note`에 그 선언 줄을 적음
 - rocksdb의 `sample.mjs --check`는 "다름 3"을 냄. #16과 #27은 래퍼가 `target_->`로 같은 메서드를 불러 재정의 목록에 부르는 함수 자신이 있는 곳이고, 자기 자신을 부르는 것은 엣지가 아니므로 정답에서 뺌. #23은 지역 구조체의 메서드 안에서 부르는 곳이라 정답의 `from`이 감싼 함수(`GetEntityFromBatch`)임. cxxscan은 둘 다 그대로 보므로 다르다고 함
+
+## 9. 고정 사례 `fixtures/cpp-precise`와 C3-2가 바꾼 정답
+
+C3-2(정확도)가 더했다. 규칙과 까닭은 `docs/result-cpp3/C3-2.md`에 있다. 표준 라이브러리만 쓰는 CMake 프로젝트(정적 라이브러리 `precise_core`, 실행 파일 `precise`)이고, gcc 13과 clang 18에서 `-Wall -Wextra` 경고 0.
+
+| 다루는 것 | 어디 | 정답 |
+|---|---|---|
+| 멤버 포인터를 거친 가상 호출 | `Wrapper::Open`, `Wrapper::Remove`의 `target_->` | 저장소 안 정의마다 `dyn`. 자기 자신은 엣지가 아님(`notEdges`) |
+| 부른 메서드 자신의 정의 | `Env::Delete` 안의 `Remove(name)`, `Wrapper::Remove`가 부르는 `Env::Remove` | override가 있으므로 `dyn`(C3) |
+| 값 객체의 가상 호출 | `use_envs`의 `MemEnv mem; mem.Remove(…)` | `call` 하나(C3). override로 가는 `dyn`은 없음 |
+| 클래스 안 `friend` 연산자 | `Name`의 `operator==` | 함수(C3)이고 `x == y`는 `call`(C3) |
+| 템플릿 안의 의존 호출 | `count_of`, `head`, `Text::length` | 객체 타입이 가리키는 클래스 템플릿과 그 기반에서 이름, 인자 수, const로 찾은 `call`(`conf: inferred`, C3) |
+| 템플릿 매개변수 타입 객체의 호출 | `visit`의 `h.on_item(1)` | 엣지 없음(`notEdges`). 이름이 같은 `Printer::on_item`으로 잇지 않음 |
+| 매크로 본문의 호출 | `PRECISE_LOG`를 쓴 `scoped`, `named` | 매크로를 쓴 함수의 `call`(C3). 줄은 매크로를 쓴 줄 |
+| 소멸자 | `Guard g{…}`의 범위 끝, `delete g` | 엣지 없음(`notEdges`). 소멸자 본문의 호출(`~Guard → release`)은 엣지 |
+| 실행 파일 이름과 CLI 경로 | `src/precise.cpp`의 `main`과 argv 비교 사슬 | `precise`, `precise envs` 등. 이미 있는 `compile_commands.json`으로도 같음 |
+
+정답 수: 함수 35(C1 34, C3 1), 엣지 38(C1 call 17, C1 dyn 8, C3 call 11, C3 dyn 2), 커맨드 4(C1 main 1, C2 CLI 3), 있으면 안 되는 엣지 7. 의존 기반 클래스의 초기화(`Text`의 `View<Char>(p, n)`)는 libclang에서 호출 식이 아니라 `outOfScope`에 적음. `crates/atlas-cpp/tests/precise.rs`가 세 길(repo-atlas의 CMake configure, 밖에서 만든 `compile_commands.json`, `CMakeLists.txt`가 없는 사본)로 만들어 대조함.
+
+C3-2가 고친 정답은 둘이다.
+
+- `watch/cpp/leveldb.json`: 표본 10, 15, 17, 25번에서 `EnvWrapper`의 메서드가 자기 자신으로 가는 `dyn` 4개를 빼고 `outOfScope`에 적음. Rust 추출기와 C/C++ 추출기 모두 자기 자신으로 가는 엣지(직접 재귀 포함)를 만들지 않기 때문. 엣지는 48개에서 44개
+- `fixtures/cpp-core/expected.json`: `Shape::describe`가 부르는 `name()`은 `Square`가 override하므로 `Shape::name`으로 가는 엣지가 `call`에서 `dyn`(`conf: inferred`)으로 바뀜. leveldb 19번, 25번(`Env::RemoveFile`, `Env::NewAppendableFile`)의 정답과 같은 규칙
+
+`scripts/cpp-compare.mjs`의 "실행 파일 이름 (C3-2)" 표는 C1 커맨드의 `path`와 데이터 `BIN` 커맨드의 `label`, 두 낱말 이상인 CLI 경로의 첫 낱말이 `BIN` 커맨드 이름인지를 본다. 이름이 다른 것은 보고서(`--report`)의 `targetsFrom`이 `cmake`나 `cmake-configure`일 때만 실패로 센다. 맨 위 폴더 타깃(lz4의 Makefile 빌드)은 프로그램 이름을 알 수 없어서다.

@@ -2199,6 +2199,10 @@
     {
       "what": "*_test.cc, db_bench",
       "why": "시험과 벤치마크를 끈 build라 compile_commands.json에 없음. 시험은 C2-2가 buildTests로 따로 빌드해 tests에 답함"
+    },
+    {
+      "what": "가상 호출이 그 호출을 쓴 함수 자신으로 가는 대상 4개(EnvWrapper가 target_->로 부르는 곳, 표본 10, 15, 17, 25번)",
+      "why": "Rust 추출기처럼 자기 자신으로 가는 엣지는 만들지 않음(C3-2). 직접 재귀 호출도 엣지가 없음. C1-2가 처음 쓴 정답에는 dyn으로 있었음"
     }
   ],
   "sample": {
@@ -2339,20 +2343,11 @@
     {
       "site": 10,
       "from": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
-      "to": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
-      "kind": "dyn",
-      "at": "include/leveldb/env.h:391",
-      "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
-    },
-    {
-      "site": 10,
-      "from": "leveldb::EnvWrapper::GetTestDirectory(std::string *)",
       "to": "leveldb::PosixEnv::GetTestDirectory(std::string *) @util/env_posix.cc",
       "kind": "dyn",
       "at": "include/leveldb/env.h:391",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 10,
@@ -2361,7 +2356,7 @@
       "kind": "dyn",
       "at": "include/leveldb/env.h:391",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 11,
@@ -2398,20 +2393,11 @@
     {
       "site": 15,
       "from": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
-      "to": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
-      "kind": "dyn",
-      "at": "include/leveldb/env.h:350",
-      "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
-    },
-    {
-      "site": 15,
-      "from": "leveldb::EnvWrapper::NewRandomAccessFile(const std::string &, RandomAccessFile **)",
       "to": "leveldb::PosixEnv::NewRandomAccessFile(const std::string &, RandomAccessFile **) @util/env_posix.cc",
       "kind": "dyn",
       "at": "include/leveldb/env.h:350",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 15,
@@ -2420,7 +2406,7 @@
       "kind": "dyn",
       "at": "include/leveldb/env.h:350",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 16,
@@ -2433,20 +2419,11 @@
     {
       "site": 17,
       "from": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
-      "to": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
-      "kind": "dyn",
-      "at": "include/leveldb/env.h:353",
-      "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
-    },
-    {
-      "site": 17,
-      "from": "leveldb::EnvWrapper::NewWritableFile(const std::string &, WritableFile **)",
       "to": "leveldb::PosixEnv::NewWritableFile(const std::string &, WritableFile **) @util/env_posix.cc",
       "kind": "dyn",
       "at": "include/leveldb/env.h:353",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 17,
@@ -2455,7 +2432,7 @@
       "kind": "dyn",
       "at": "include/leveldb/env.h:353",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 3개(컴파일된 번역 단위의 정의 전부). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 18,
@@ -2549,16 +2526,7 @@
       "kind": "dyn",
       "at": "include/leveldb/env.h:356",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부). 부른 메서드 자신의 정의(override하지 않은 클래스에서 불림)"
-    },
-    {
-      "site": 25,
-      "from": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
-      "to": "leveldb::EnvWrapper::NewAppendableFile(const std::string &, WritableFile **)",
-      "kind": "dyn",
-      "at": "include/leveldb/env.h:356",
-      "stage": "C1",
-      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부). 부른 메서드 자신의 정의(override하지 않은 클래스에서 불림). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 25,
@@ -2567,7 +2535,7 @@
       "kind": "dyn",
       "at": "include/leveldb/env.h:356",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 25,
@@ -2576,7 +2544,7 @@
       "kind": "dyn",
       "at": "include/leveldb/env.h:356",
       "stage": "C1",
-      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부)"
+      "note": "가상 함수 호출. 대상 4개(컴파일된 번역 단위의 정의 전부). 부른 함수 자신으로 가는 대상은 Rust처럼 엣지로 두지 않음(C3-2)"
     },
     {
       "site": 26,

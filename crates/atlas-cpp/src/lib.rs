@@ -70,8 +70,13 @@ pub struct BuildReport {
     pub compile_commands: String,
     /// the build folder CMake configured, when it did
     pub cmake_build_dir: Option<String>,
-    /// `cmake` (File API) or `folders` (top folders)
+    /// `cmake` (File API of the build folder), `cmake-configure` (File API of a configure-only
+    /// run into a temporary folder, for compile commands made outside; C3-2) or `folders` (top
+    /// folders)
     pub targets_from: String,
+    /// why the targets are the top folders although the repository is a CMake project
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets_note: Option<String>,
     pub targets: usize,
     pub translation_units: usize,
     /// compile commands of files outside the repository or excluded, not parsed
@@ -163,6 +168,10 @@ pub struct CallSites {
     pub dependent: usize,
     pub unresolved: usize,
     pub copies: usize,
+    /// conversions written as calls in templates (`char(c)`, `T(x)`), no function (C3-2)
+    pub conversions: usize,
+    /// of `unresolved`: member calls on an object of a template parameter's type (C3-2)
+    pub unresolved_type_param: usize,
 }
 
 const HUB_MIN: u64 = 5;
@@ -556,6 +565,8 @@ struct Merged {
 struct Targets {
     list: Vec<compdb::Target>,
     from_cmake: bool,
+    /// for the report: `cmake`, `cmake-configure` or `folders`
+    from: &'static str,
     /// relative source path → target index
     by_file: HashMap<String, usize>,
 }
@@ -573,6 +584,7 @@ impl Targets {
         Self {
             list,
             from_cmake: true,
+            from: "cmake",
             by_file,
         }
     }
@@ -593,6 +605,7 @@ impl Targets {
         Self {
             list,
             from_cmake: false,
+            from: "folders",
             by_file: HashMap::new(),
         }
     }
@@ -695,17 +708,52 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         );
     }
     let top = o.repo.name.clone();
-    let targets = match api_dir
-        .as_deref()
-        .map(compdb::file_api_targets)
-        .transpose()?
-        .flatten()
-    {
-        Some(list) if !list.is_empty() => Targets::from_cmake(list, &scope),
-        _ => Targets::from_folders(
+    let folders = || {
+        Targets::from_folders(
             &units.iter().map(|(r, _)| r.clone()).collect::<Vec<_>>(),
             &top,
-        ),
+        )
+    };
+    let mut targets_note = None;
+    let targets = if cmake_build.is_some() {
+        match api_dir
+            .as_deref()
+            .map(compdb::file_api_targets)
+            .transpose()?
+            .flatten()
+        {
+            Some(list) if !list.is_empty() => Targets::from_cmake(list, &scope),
+            _ => folders(),
+        }
+    } else {
+        // compile commands made outside: CMake's targets when the repository is a CMake
+        // project, else its top folders (C3-2)
+        match compdb::targets_for(&root, &cc, &cpp.cmake_args) {
+            Ok(Some((list, from))) => {
+                let mut t = Targets::from_cmake(list, &scope);
+                let outside = units
+                    .iter()
+                    .filter(|(r, _)| !t.by_file.contains_key(r))
+                    .count();
+                if outside == 0 {
+                    t.from = from;
+                    t
+                } else {
+                    targets_note = Some(format!(
+                        "CMake 타깃의 소스에 없는 번역 단위 {outside}개가 있어 맨 위 폴더를 타깃으로 씀"
+                    ));
+                    folders()
+                }
+            }
+            Ok(None) => folders(),
+            Err(e) => {
+                let first = e.lines().next().unwrap_or_default().to_string();
+                targets_note = Some(format!(
+                    "CMake 타깃을 얻지 못해 맨 위 폴더를 타깃으로 씀: {first}"
+                ));
+                folders()
+            }
+        }
     };
     times.push(("컴파일 명령", t.elapsed().as_secs_f64()));
 
@@ -731,6 +779,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     report.compile_commands = cc.display().to_string();
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
     report.skipped_units = skipped;
+    report.targets_note = targets_note;
     report.jobs = jobs;
     report.cache = cache_stats;
     times.push(("합치기", t.elapsed().as_secs_f64()));
@@ -765,12 +814,7 @@ fn assemble(
     let top = o.repo.name.clone();
     let mut report = BuildReport {
         translation_units: units.len(),
-        targets_from: if targets.from_cmake {
-            "cmake"
-        } else {
-            "folders"
-        }
-        .into(),
+        targets_from: targets.from.into(),
         ..BuildReport::default()
     };
     let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
@@ -799,6 +843,8 @@ fn assemble(
         sites.dependent += s.dependent;
         sites.unresolved += s.unresolved;
         sites.copies += s.copies;
+        sites.conversions += s.conversions;
+        sites.type_param += s.type_param;
         for u in &s.unresolved_at {
             if unresolved_seen.insert(u.as_str()) {
                 sites.unresolved_at.push(u.clone());
@@ -813,6 +859,8 @@ fn assemble(
         dependent: sites.dependent,
         unresolved: sites.unresolved,
         copies: sites.copies,
+        conversions: sites.conversions,
+        unresolved_type_param: sites.type_param,
     };
     report.unresolved_call_ratio = ratio(sites.unresolved, sites.total);
     report.unresolved_call_sites = sites
@@ -1058,19 +1106,34 @@ fn assemble(
     let mut call_sites = vec![0u64; merged.len()];
     for (from, m) in merged.iter().enumerate() {
         for (c, unit) in &m.calls {
+            // a virtual call reaches the called method's own definition only when the object's
+            // class does not override it: one more `dyn` among the overrides (C3-2)
+            let overrides = if c.dynamic {
+                all_overrides(&c.usr)
+            } else {
+                Vec::new()
+            };
             if let Some(to) = pick(&c.usr, from, *unit)
                 && to != from
             {
+                let dynamic = !overrides.is_empty();
                 out[from].push(Site {
                     to,
-                    kind: EdgeKind::Call,
-                    inferred: c.inferred,
+                    kind: if dynamic {
+                        EdgeKind::Dyn
+                    } else {
+                        EdgeKind::Call
+                    },
+                    inferred: c.inferred || dynamic,
                     via: None,
                 });
-                call_sites[to] += usize::from(c2.graph(from)) as u64;
+                // hubs count `call` edges, as Rust's do
+                if !dynamic {
+                    call_sites[to] += usize::from(c2.graph(from)) as u64;
+                }
             }
             if c.dynamic {
-                for o in all_overrides(&c.usr) {
+                for o in overrides {
                     if let Some(to) = pick(o, from, *unit)
                         && to != from
                     {
@@ -1114,11 +1177,19 @@ fn assemble(
             continue;
         }
         let mut done = HashSet::new();
+        // a `call` written plainly somewhere is certain even when a template's dependent call to
+        // the same function comes first (C3-2)
+        let certain: HashSet<usize> = list
+            .iter()
+            .filter(|s| s.kind == EdgeKind::Call && !s.inferred)
+            .map(|s| s.to)
+            .collect();
         for s in list {
             if !c2.graph(s.to) || !done.insert(s.to) {
                 continue;
             }
-            report.inferred_edges += usize::from(s.inferred);
+            let inferred = s.inferred && !(s.kind == EdgeKind::Call && certain.contains(&s.to));
+            report.inferred_edges += usize::from(inferred);
             *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
             edges.push(Edge {
                 from: ids[from].clone(),
@@ -1126,7 +1197,7 @@ fn assemble(
                 kind: s.kind,
                 cond: None,
                 via: s.via.clone(),
-                conf: s.inferred.then_some(Confidence::Inferred),
+                conf: inferred.then_some(Confidence::Inferred),
             });
         }
     }
@@ -1271,24 +1342,24 @@ fn assemble(
     for &i in &mains {
         let d = &merged[i].def;
         let t = &targets.list[target_of[i]];
-        // a folder target names a program only for a file in that folder, not for the files at the
-        // top (their target is the repository's name)
-        let folder = !targets.from_cmake && d.file.contains('/');
-        let stem = Path::new(&d.file)
+        // the program's name: its executable target's, else its file's (`src/ninja.cc` → ninja),
+        // or the folder's for a `main.c` (`app/main.cpp` → app). The label and the CLI paths
+        // (C2-3) both start with it (C3-2)
+        let path = Path::new(&d.file);
+        let stem = path
             .file_stem()
             .map_or_else(|| d.file.clone(), |s| s.to_string_lossy().into_owned());
+        let file_name = match path.parent().and_then(|p| p.file_name()) {
+            Some(dir) if stem == "main" => dir.to_string_lossy().into_owned(),
+            _ => stem,
+        };
         let one = per_target[&target_of[i]] == 1;
-        let label = if (t.executable || folder) && one {
+        let label = if t.executable && one {
             t.name.clone()
         } else {
-            stem.clone()
+            file_name
         };
-        // CLI paths start with the program's name: the executable target's, else the file's
-        let program = if t.executable && one {
-            t.name.clone()
-        } else {
-            stem
-        };
+        let program = label.clone();
         bins.push((i, program));
         let mut id = format!("bin:{label}");
         if commands.iter().any(|c| c.id == id) {

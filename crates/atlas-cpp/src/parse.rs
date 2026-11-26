@@ -134,6 +134,14 @@ pub struct Sites {
     pub unresolved: usize,
     /// copy and move constructor calls, mostly implicit, left out
     pub copies: usize,
+    /// a conversion written as a call in a template, naming no function: to a builtin type
+    /// (`char(c)`), to a template parameter (`T(x)`), an aggregate's `{…}` (C3-2)
+    #[serde(default)]
+    pub conversions: usize,
+    /// the unresolved ones that are a member call on an object of a template parameter's type
+    /// (`h.on_error(…)` with `H& h`): only an instantiation names the function (C3-2)
+    #[serde(default)]
+    pub type_param: usize,
     /// `file:line name` of the unresolved ones
     pub unresolved_at: Vec<String>,
 }
@@ -474,6 +482,8 @@ fn is_container(k: EntityKind) -> bool {
             | EntityKind::ClassTemplate
             | EntityKind::ClassTemplatePartialSpecialization
             | EntityKind::UnexposedDecl
+            // a friend function defined in its class (`friend bool operator==(…) {…}`, C3-2)
+            | EntityKind::FriendDecl
     )
 }
 
@@ -650,7 +660,21 @@ impl Walker<'_> {
             );
             let Some(r) = c.get_reference() else {
                 let callee = c.get_children().into_iter().next();
-                let candidates = callee.as_ref().and_then(overload_set).unwrap_or_default();
+                let mut candidates = callee.as_ref().and_then(overload_set).unwrap_or_default();
+                // C3-2: a member call or a construction in a template, looked up in the class
+                // its object's type names
+                let mut found = Dependent::Unknown;
+                if candidates.is_empty() {
+                    found = self.dependent(&c, callee.as_ref(), &e);
+                    match &found {
+                        Dependent::Candidates(list) => candidates = list.clone(),
+                        Dependent::Conversion => {
+                            self.tu.sites.conversions += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let mut usrs = Vec::new();
                 for d in &candidates {
                     let d = origin(*d);
@@ -673,12 +697,16 @@ impl Walker<'_> {
                     }
                     continue;
                 }
-                if !candidates.is_empty() {
-                    // a dependent call whose name only means functions outside (`memcpy`)
+                if !candidates.is_empty() || matches!(found, Dependent::Outside) {
+                    // a dependent call whose name only means functions outside (`memcpy`), a
+                    // member of a class outside (`std::vector<T>::push_back`)
                     self.tu.sites.external += 1;
                     continue;
                 }
                 self.tu.sites.unresolved += 1;
+                if matches!(found, Dependent::TypeParam) {
+                    self.tu.sites.type_param += 1;
+                }
                 let file = c
                     .get_location()
                     .and_then(|l| l.get_expansion_location().file)
@@ -714,6 +742,7 @@ impl Walker<'_> {
                 // a virtual call to a method declared outside (a generated gRPC stub interface)
                 // can still reach the repository's overrides of it
                 if c.is_dynamic_call()
+                    && !on_value_object(&c)
                     && r.get_kind() == EntityKind::Method
                     && let Some(usr) = r.get_usr()
                 {
@@ -730,12 +759,360 @@ impl Walker<'_> {
             let Some(usr) = r.get_usr() else { continue };
             out.push(Call {
                 usr: usr.0,
-                dynamic: c.is_dynamic_call(),
+                dynamic: c.is_dynamic_call() && !on_value_object(&c),
                 inferred: false,
                 at,
             });
         }
     }
+}
+
+/// What a dependent call in a template names, found from the types written in the template
+/// (C3-2). libclang does not show the bodies of instantiations, so the class a type names is
+/// looked up as written: its primary template's members.
+enum Dependent<'tu> {
+    /// the class's methods (or constructors) of that name and number of arguments
+    Candidates(Vec<Entity<'tu>>),
+    /// a conversion that names no function: to a builtin type, a template parameter, an aggregate
+    Conversion,
+    /// a member of a class outside the repository
+    Outside,
+    /// a member call on an object of a template parameter's type
+    TypeParam,
+    Unknown,
+}
+
+const TYPE_DEPTH: usize = 8;
+
+impl<'tu> Walker<'_> {
+    /// The functions a dependent call `c` in function `around` can mean, by the types written:
+    /// `s.size()` on a `basic_string_view<Char>` names that template's `size` methods,
+    /// `view<Char>(p, n)` its constructors.
+    fn dependent(
+        &mut self,
+        c: &Entity<'tu>,
+        callee: Option<&Entity<'tu>>,
+        around: &Entity<'tu>,
+    ) -> Dependent<'tu> {
+        // libclang counts the arguments of a call, not of a dependent construction
+        // (`Action<F>(p)`): those are the expressions after the type
+        let nargs = c.get_arguments().map_or_else(
+            || {
+                let kids = c.get_children();
+                let skip = usize::from(callee.is_some_and(|k| k.is_expression()));
+                kids.iter().skip(skip).filter(|k| k.is_expression()).count()
+            },
+            |a| a.len(),
+        );
+        // a member call: `x.f(…)`, `p->f(…)`, `f(…)` on this
+        if let Some(callee) = callee.filter(|k| k.get_kind() == EntityKind::MemberRefExpr) {
+            if let Some(list) = callee
+                .get_reference()
+                .filter(|r| r.get_kind() == EntityKind::OverloadedDeclRef)
+                .and_then(|r| r.get_overloaded_declarations())
+                .filter(|l| !l.is_empty())
+            {
+                return Dependent::Candidates(list);
+            }
+            let Some(name) = member_name(callee) else {
+                return Dependent::Unknown;
+            };
+            // a const object (`const view<Char>& s`, `this` in a const method) only takes const
+            // methods
+            let (class, constant) = match callee.get_children().first() {
+                Some(base) => {
+                    let Some(t) = base.get_type() else {
+                        return Dependent::Unknown;
+                    };
+                    match class_of(t) {
+                        Some(d) => (d, is_const_object(t)),
+                        None if is_type_param(t) => return Dependent::TypeParam,
+                        None => return Dependent::Unknown,
+                    }
+                }
+                // implicit `this`: the class of the method around the call
+                None => match around.get_semantic_parent() {
+                    Some(p) if is_class(p.get_kind()) => (p, around.is_const_method()),
+                    _ => return Dependent::Unknown,
+                },
+            };
+            if !self.in_repo(&class) {
+                return Dependent::Outside;
+            }
+            let mut list = members(class, &name, nargs, 0);
+            if constant && list.iter().any(|k| k.is_const_method()) {
+                list.retain(|k| k.is_const_method());
+            }
+            return if list.is_empty() {
+                Dependent::Unknown
+            } else {
+                Dependent::Candidates(list)
+            };
+        }
+        // a construction or a conversion: `T(x)`, `char(c)`, `view<Char>(p, n)`, `S<T>{a, b}`
+        let Some(t) = c.get_type() else {
+            return Dependent::Unknown;
+        };
+        if t.get_kind() == clang::TypeKind::Dependent {
+            return Dependent::Unknown;
+        }
+        let first = c
+            .get_range()
+            .and_then(|r| r.tokenize().first().map(|t| t.get_spelling()));
+        if first.as_deref().is_some_and(is_builtin_type_word) {
+            return Dependent::Conversion;
+        }
+        let Some(class) = class_of(t) else {
+            return if is_type_param(t) {
+                Dependent::Conversion
+            } else {
+                Dependent::Unknown
+            };
+        };
+        if !self.in_repo(&class) {
+            return Dependent::Outside;
+        }
+        let all = constructors(class);
+        if all.is_empty() {
+            return Dependent::Conversion;
+        }
+        let list: Vec<Entity> = all
+            .into_iter()
+            .filter(|k| !k.is_copy_constructor() && !k.is_move_constructor())
+            .filter(|k| takes(k, nargs))
+            .collect();
+        if list.is_empty() {
+            Dependent::Unknown
+        } else {
+            Dependent::Candidates(list)
+        }
+    }
+}
+
+fn is_class(k: EntityKind) -> bool {
+    matches!(
+        k,
+        EntityKind::ClassDecl
+            | EntityKind::StructDecl
+            | EntityKind::UnionDecl
+            | EntityKind::ClassTemplate
+            | EntityKind::ClassTemplatePartialSpecialization
+    )
+}
+
+/// The class (or class template) a type names: through pointers, references, typedefs and
+/// `Elaborated` types. A specialization of a class template that is still dependent names the
+/// template.
+fn class_of<'tu>(mut t: clang::Type<'tu>) -> Option<Entity<'tu>> {
+    for _ in 0..TYPE_DEPTH {
+        use clang::TypeKind as K;
+        if matches!(
+            t.get_kind(),
+            K::Pointer | K::LValueReference | K::RValueReference
+        ) {
+            t = t.get_pointee_type()?;
+            continue;
+        }
+        let d = t.get_declaration()?;
+        match d.get_kind() {
+            EntityKind::TypedefDecl | EntityKind::TypeAliasDecl => {
+                t = d.get_typedef_underlying_type()?;
+            }
+            k if is_class(k) => return Some(d),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether an object of type `t` (or the one it points or refers to) is const.
+fn is_const_object(mut t: clang::Type) -> bool {
+    use clang::TypeKind as K;
+    // the pointer's own `const` (`T* const p`) does not make the object const
+    for _ in 0..TYPE_DEPTH {
+        match t.get_kind() {
+            K::Pointer | K::LValueReference | K::RValueReference => match t.get_pointee_type() {
+                Some(p) => t = p,
+                None => return false,
+            },
+            _ => return t.is_const_qualified(),
+        }
+    }
+    false
+}
+
+/// A type that is (a pointer or reference to) a template's type parameter: nothing written says
+/// what it is.
+fn is_type_param(mut t: clang::Type) -> bool {
+    use clang::TypeKind as K;
+    for _ in 0..TYPE_DEPTH {
+        match t.get_kind() {
+            K::Pointer | K::LValueReference | K::RValueReference => match t.get_pointee_type() {
+                Some(p) => t = p,
+                None => return false,
+            },
+            K::Unexposed => return t.get_declaration().is_none(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The member a dependent member expression names (`s.size`, `p->template get<T>`): libclang
+/// gives it no name, so it is read from the tokens after the object's.
+fn member_name(callee: &Entity) -> Option<String> {
+    let all = callee.get_range()?.tokenize();
+    let skip = match callee.get_children().first() {
+        Some(base) => base.get_range()?.tokenize().len(),
+        None => 0,
+    };
+    let mut rest = all.iter().skip(skip).map(|t| t.get_spelling());
+    loop {
+        let w = rest.next()?;
+        match w.as_str() {
+            "." | "->" | "template" => continue,
+            _ if w.chars().all(|c| c.is_alphanumeric() || c == '_')
+                && w.chars().next().is_some_and(|c| !c.is_ascii_digit()) =>
+            {
+                // a qualified member (`x.Base::f`) is left to the unknown
+                return match rest.next().as_deref() {
+                    Some("::") => None,
+                    _ => Some(w),
+                };
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The methods named `name` that take `nargs` arguments in `class`, else in its bases (a name
+/// found in the class hides the bases').
+fn members<'tu>(class: Entity<'tu>, name: &str, nargs: usize, depth: usize) -> Vec<Entity<'tu>> {
+    if depth > TYPE_DEPTH {
+        return Vec::new();
+    }
+    let mut named = Vec::new();
+    let mut bases = Vec::new();
+    for k in class.get_children() {
+        match k.get_kind() {
+            EntityKind::Method | EntityKind::FunctionTemplate | EntityKind::ConversionFunction
+                if k.get_name().as_deref() == Some(name) =>
+            {
+                named.push(k)
+            }
+            EntityKind::BaseSpecifier => bases.push(k),
+            _ => {}
+        }
+    }
+    if !named.is_empty() {
+        return named.into_iter().filter(|k| takes(k, nargs)).collect();
+    }
+    let mut out = Vec::new();
+    for b in bases {
+        if let Some(d) = b.get_type().and_then(class_of) {
+            out.extend(members(d, name, nargs, depth + 1));
+        }
+    }
+    out
+}
+
+/// The constructors written in `class` (constructor templates too).
+fn constructors(class: Entity) -> Vec<Entity> {
+    class
+        .get_children()
+        .into_iter()
+        .filter(|k| {
+            k.get_kind() == EntityKind::Constructor
+                || (k.get_kind() == EntityKind::FunctionTemplate
+                    && k.get_template_kind() == Some(EntityKind::Constructor))
+        })
+        .collect()
+}
+
+/// Whether function `f` can take `n` arguments: between its parameters without and with
+/// defaults, or any number for `...` and parameter packs.
+fn takes(f: &Entity, n: usize) -> bool {
+    let params: Vec<Entity> = f
+        .get_children()
+        .into_iter()
+        .filter(|k| k.get_kind() == EntityKind::ParmDecl)
+        .collect();
+    if f.is_variadic()
+        || params.iter().any(|p| {
+            p.get_range()
+                .is_some_and(|r| r.tokenize().iter().any(|t| t.get_spelling() == "..."))
+        })
+    {
+        return true;
+    }
+    // a parameter with a default value has the value's expression under it
+    let required = params
+        .iter()
+        .filter(|p| !p.get_children().iter().any(|k| k.is_expression()))
+        .count();
+    (required..=params.len()).contains(&n)
+}
+
+fn is_builtin_type_word(w: &str) -> bool {
+    matches!(
+        w,
+        "char"
+            | "wchar_t"
+            | "char8_t"
+            | "char16_t"
+            | "char32_t"
+            | "bool"
+            | "short"
+            | "int"
+            | "long"
+            | "signed"
+            | "unsigned"
+            | "float"
+            | "double"
+    )
+}
+
+/// A virtual call on an object that is not a pointer or reference (`Circle c; c.area()`,
+/// a member `env_.f()` of class type): the object's own type is known, so it is not dynamic.
+/// `clang_Cursor_isDynamicCall` says true for these too.
+fn on_value_object(c: &Entity) -> bool {
+    let Some(callee) = c.get_children().into_iter().next() else {
+        return false;
+    };
+    if callee.get_kind() != EntityKind::MemberRefExpr {
+        return false;
+    }
+    let Some(mut base) = callee.get_children().into_iter().next() else {
+        return false;
+    };
+    // `UnexposedExpr` wraps implicit casts
+    for _ in 0..4 {
+        if base.get_kind() != EntityKind::UnexposedExpr {
+            break;
+        }
+        match base.get_children().into_iter().next() {
+            Some(b) => base = b,
+            None => return false,
+        }
+    }
+    if !matches!(
+        base.get_kind(),
+        EntityKind::DeclRefExpr | EntityKind::MemberRefExpr
+    ) {
+        return false;
+    }
+    let Some(d) = base.get_reference() else {
+        return false;
+    };
+    if !matches!(
+        d.get_kind(),
+        EntityKind::VarDecl | EntityKind::ParmDecl | EntityKind::FieldDecl
+    ) {
+        return false;
+    }
+    d.get_type()
+        .map(|t| t.get_canonical_type())
+        .is_some_and(|t| t.get_kind() == clang::TypeKind::Record)
 }
 
 /// The declarations an unresolved name in a template can mean: the `OverloadedDeclRef` under the

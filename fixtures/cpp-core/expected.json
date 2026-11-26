@@ -1,5 +1,5 @@
 {
-  "_": "fixtures/cpp-core의 정답 (C1-1). crates/atlas-cpp/tests/core.rs가 compile_commands와 CMake File API 두 길로 만든 데이터를 이것과 대조한다",
+  "_": "fixtures/cpp-core의 정답 (C1-1). crates/atlas-cpp/tests/core.rs가 compile_commands와 CMake File API 두 길로 만든 데이터를 이것과 대조한다. C3-2: describe 안의 name() 가상 호출은 Square가 override하므로 Shape::name 자신으로 가는 엣지도 dyn",
   "crates": ["app","shapes","tool"],
   "functions": [
     ["app::helper","helper (app/main.cpp)","app/main.cpp",5],
@@ -40,7 +40,7 @@
     ["app::main","shapes::geo::twice","call"],
     ["app::main","shapes::geo::Square::area","call"],
     ["app::main","shapes::geo::Box::get","call"],
-    ["shapes::geo::Shape::describe","shapes::geo::Shape::name","call"],
+    ["shapes::geo::Shape::describe","shapes::geo::Shape::name","dyn","inferred"],
     ["shapes::geo::Shape::describe","shapes::geo::Square::name","dyn","inferred"],
     ["shapes::geo::Shape::describe","shapes::geo::Circle::area","dyn","inferred"],
     ["shapes::geo::Shape::describe","shapes::geo::Square::area","dyn","inferred"],

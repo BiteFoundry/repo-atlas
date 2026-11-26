@@ -264,6 +264,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `fixtures/cpp-indirect/` | C/C++ 간접 엣지 고정 사례(C2-1): 함수 포인터와 그 표, 콜백, `std::function`, 스레드(`spawn`), 큐와 조건 변수(`chan`), 주기 스레드. 손으로 쓴 정답 `expected.json` |
 | `fixtures/cpp-tests/` | C/C++ 시험과 공개 API 고정 사례(C2-2): gtest, Catch2, doctest 흉내 헤더, CTest, `extern "C"` API, 신호 처리기. 손으로 쓴 정답 |
 | `fixtures/cpp-cli/` | C/C++ CLI 고정 사례(C2-3): getopt, argv 분기, 커맨드 표, CLI11과 cxxopts 흉내 헤더. 손으로 쓴 정답 |
+| `fixtures/cpp-precise/` | C/C++ 정확도 고정 사례(C3-2): 멤버 포인터를 거친 가상 호출, 값 객체, 클래스 안 `friend` 연산자, 템플릿 안의 의존 호출, 매크로 본문의 호출, 소멸자. 손으로 쓴 정답 |
 | `fixtures/cpp-http/` | C/C++ HTTP와 gRPC 고정 사례(C2-4): cpp-httplib, Crow, Drogon, Boost.Beast, gRPC 흉내 헤더. 손으로 쓴 정답 |
 | `fixtures/cpp-history/` | C/C++ 히스토리 고정 사례(C3-1): `make-repo.sh`가 `steps/`의 파일로 커밋 다섯의 git 저장소를 만듦(본문 변경, 헤더 변경, 문서만, 새 파일과 `CMakeLists.txt` 변경). 커밋마다 손으로 쓴 정답(configure 여부, 다시 파싱할 번역 단위 수, 바뀐 함수, 영향, 시험, 판정, ctest 명령) `expected.json` |
 | `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
