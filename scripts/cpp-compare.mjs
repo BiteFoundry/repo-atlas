@@ -227,7 +227,9 @@ function cliCheck(exp, data, idToKey, inStage, res) {
     return g === want || g.endsWith('/' + want);
   };
   const r = { expected: 0, pathFound: 0, pathDiff: [], groupDiff: [], regDiff: [], descDiff: [], forbidden: [] };
-  for (const e of (exp.commands || []).filter((c) => c.group && c.root && inStage(c))) {
+  // HTTP API and gRPC commands share roots and paths across verbs; compareRoutes checks them
+  const route = (c) => c.group === 'HTTP API' || c.group === 'gRPC';
+  for (const e of (exp.commands || []).filter((c) => c.group && !route(c) && c.root && inStage(c))) {
     const same = cmds.filter((c) => idToKey.get(c.root) === e.root);
     if (!same.length) continue; // missing: counted by the commands block
     r.expected++;
