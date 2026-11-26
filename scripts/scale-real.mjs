@@ -2,7 +2,7 @@
 // Large real repository run: clones a public Rust repository at a pinned commit outside this repo,
 // then times every step (dependency fetch, build, validate, pack, history and append, terminal app,
 // web page in headless Chromium, desktop app) with its peak memory, and prints one table.
-// Node built-ins only. Results: <work>/out/<name>/scale-report.{json,md}. See docs/result-10/10-3.md.
+// Node built-ins only. Results: <work>/out/<name>/scale-report.{json,md}. See docs/RESULT-rust-10.md (10-3).
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
