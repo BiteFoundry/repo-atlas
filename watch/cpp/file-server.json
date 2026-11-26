@@ -1,0 +1,353 @@
+{
+ "schema": "repo-atlas-cpp-expected/1",
+ "about": "file-server(C++17, CMake, cpp-httplib 서버)의 HTTP 라우트 정답(C2-4). 라우트 등록은 모두 src/server.cpp의 FileServer::register_routes 안. 형식은 watch/cpp/README.md, 규칙은 docs/result-cpp2/C2-4-design.md",
+ "target": "file-server",
+ "url": "https://github.com/lvv123/file-server",
+ "branch": "main",
+ "commit": "3e1795fbc762a3960f343bb9337a33ac33390d1f",
+ "commitDate": "2026-11-04T22:21:41+08:00",
+ "lang": "cpp",
+ "license": "MIT(LICENSE). 읽기만 하고 커밋하지 않음. third_party/의 httplib.h(MIT), json.hpp(MIT), sqlite3(공개 도메인)도 커밋하지 않음",
+ "pinned": "기본 가지 main의 끝 커밋이고 커미터 날짜가 2026-11-11 이전(git log -1 --before=2026-11-11T23:59:59Z가 같은 커밋). 받은 날(2026-11-26) 기본 가지의 끝도 이 커밋",
+ "why": "cpp-httplib를 직접 쓰는 작은 응용 프로그램(소스 약 6,300줄, src/ 50개 파일). 라우트 18개가 한 함수 안에 있고, 저장소 함수 하나를 부르는 람다(15개), 매개변수 셋인 ContentReader 람다, 저장소 함수 여럿을 부르는 람다, 정규식 경로, 같은 동사와 경로의 두 번 등록, set_error_handler, set_exception_handler가 모두 있음. 바깥 라이브러리를 받지 않고 configure됨(httplib.h, json.hpp, sqlite3을 third_party/에 넣어 둠). 다른 후보 yhirose/cpp-httplib의 example/은 라우트 핸들러가 모두 저장소 함수를 부르지 않는 람다라 루트 규칙을 볼 수 없었고, Crow와 Drogon의 예제는 asio, jsoncpp, trantor가 없어 이 VM에서 configure되지 않음",
+ "build": {
+  "tool": "CMake",
+  "steps": [
+   "git -c http.userAgent=\"repo-atlas-build (generic client)\" clone https://github.com/lvv123/file-server && git checkout 3e1795fbc762a3960f343bb9337a33ac33390d1f",
+   "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+   "ninja -C build -k 0"
+  ],
+  "compileCommands": "build/compile_commands.json",
+  "entries": 34,
+  "files": 34,
+  "outputs": [],
+  "seconds": {
+   "configure": 0.44,
+   "build": 94.85,
+   "loadAverage1m": "5.41에서 7.63"
+  },
+  "note": "Windows에서 개발한 저장소라 gcc 13(Linux)에서는 src/fsops.cpp 하나가 컴파일 오류(kErrDiskFull 등 _WIN32 안의 상수를 Linux 경로에서도 씀). 그래서 file-server와 fs_unit_tests는 링크되지 않고, 나머지 33개 번역 단위는 컴파일됨. compile_commands.json은 configure만으로 34항목이 모두 생김. libclang 18도 fsops.cpp에서 오류 5개를 내고 나머지 33개는 오류 0. 라우트가 있는 src/server.cpp와 핸들러 파일은 모두 오류 없이 읽힘. third_party/sqlite/sqlite3.c가 빌드 시간의 대부분"
+ },
+ "found": "읽은 방법: src/server.cpp의 register_routes(62~200줄)를 손으로 읽어 svr_->Get, Post, Put, Delete와 set_error_handler, set_exception_handler를 모두 적음. 핸들러의 정의 줄은 grep으로 찾고, watch/cpp/tools/cxxscan(libclang 18)으로 저장소를 스캔해 람다 안 호출의 대상(62~200줄의 CallExpr)과 정의 위치가 손으로 읽은 것과 모두 같음을 확인함. 저장소 전체에서 httplib::Server를 쓰는 곳은 src/server.cpp 하나(tests/unit은 서버를 만들지 않음)",
+ "complete": false,
+ "routesComplete": true,
+ "functions": [
+  {
+   "key": "fsrv::handle_list(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_files.cpp",
+   "line": 29,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_search(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_files.cpp",
+   "line": 57,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_download(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_files.cpp",
+   "line": 244,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_resync(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_files.cpp",
+   "line": 251,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_mkdir(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_files.cpp",
+   "line": 107,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_rename(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_files.cpp",
+   "line": 146,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_delete(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_files.cpp",
+   "line": 198,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_upload_init(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_upload.cpp",
+   "line": 41,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_upload_session(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_upload.cpp",
+   "line": 109,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_upload_complete(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_upload.cpp",
+   "line": 122,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_admin_status(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_admin.cpp",
+   "line": 30,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_admin_audit(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_admin.cpp",
+   "line": 65,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_admin_delete(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "file": "src/handler_admin.cpp",
+   "line": 134,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::handle_upload_chunk(const AppContext &, const httplib::Request &, httplib::Response &, const httplib::ContentReader &)",
+   "file": "src/handler_upload.cpp",
+   "line": 55,
+   "target": "fs_core",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::serve_asset(const std::string &, httplib::Response &) @src/server.cpp",
+   "file": "src/server.cpp",
+   "line": 25,
+   "target": "fs_core",
+   "internal": true,
+   "note": "이름 없는 namespace 안",
+   "stage": "C2"
+  },
+  {
+   "key": "fsrv::FileServer::register_routes()",
+   "file": "src/server.cpp",
+   "line": 62,
+   "target": "fs_core",
+   "note": "라우트를 등록하는 함수. 등록 위치는 모두 이 안",
+   "stage": "C2"
+  },
+  {
+   "key": "main(int, char **) @src/main.cpp",
+   "file": "src/main.cpp",
+   "line": 78,
+   "target": "file-server",
+   "stage": "C1"
+  },
+  {
+   "key": "main(int, char **) @tests/unit/test_main.cpp",
+   "file": "tests/unit/test_main.cpp",
+   "line": 7,
+   "target": "fs_unit_tests",
+   "stage": "C1"
+  }
+ ],
+ "commands": [
+  {
+   "path": "file-server",
+   "root": "main(int, char **) @src/main.cpp",
+   "target": "file-server",
+   "stage": "C1",
+   "note": "실행 파일 file-server의 main"
+  },
+  {
+   "path": "fs_unit_tests",
+   "root": "main(int, char **) @tests/unit/test_main.cpp",
+   "target": "fs_unit_tests",
+   "stage": "C1",
+   "note": "시험 실행 파일의 main(add_test)"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/files",
+   "root": "fsrv::handle_list(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:65",
+   "stage": "C2",
+   "note": "람다가 [&ctx]를 잡고 저장소 함수 하나를 부름"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/search",
+   "root": "fsrv::handle_search(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:69",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/download",
+   "root": "fsrv::handle_download(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:73",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/resync",
+   "root": "fsrv::handle_resync(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:77",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "POST",
+   "path": "/api/mkdir",
+   "root": "fsrv::handle_mkdir(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:81",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "POST",
+   "path": "/api/rename",
+   "root": "fsrv::handle_rename(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:85",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "DELETE",
+   "path": "/api/files",
+   "root": "fsrv::handle_delete(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:89",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "POST",
+   "path": "/api/upload/init",
+   "root": "fsrv::handle_upload_init(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:94",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "PUT",
+   "path": "/api/upload/chunk",
+   "root": "fsrv::handle_upload_chunk(const AppContext &, const httplib::Request &, httplib::Response &, const httplib::ContentReader &)",
+   "reg": "src/server.cpp:98",
+   "stage": "C2",
+   "note": "매개변수 셋(ContentReader)인 람다. 같은 동사와 경로의 106줄 등록과 함께 있음"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "PUT",
+   "path": "/api/upload/chunk",
+   "inline": "PUT /api/upload/chunk src/server.cpp:106",
+   "reg": "src/server.cpp:106",
+   "stage": "C2",
+   "note": "람다가 handle(...)과 그 안의 람다에서 RequestScope::audit, AuditGuard::skip_success, length_required를 부름. 저장소 함수가 둘 이상이라 인라인"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/upload/session",
+   "root": "fsrv::handle_upload_session(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:114",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "POST",
+   "path": "/api/upload/complete",
+   "root": "fsrv::handle_upload_complete(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:118",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/admin/status",
+   "root": "fsrv::handle_admin_status(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:123",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/admin/audit",
+   "root": "fsrv::handle_admin_audit(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:127",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "DELETE",
+   "path": "/admin/files",
+   "root": "fsrv::handle_admin_delete(const AppContext &, const httplib::Request &, httplib::Response &)",
+   "reg": "src/server.cpp:131",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/",
+   "root": "fsrv::serve_asset(const std::string &, httplib::Response &) @src/server.cpp",
+   "reg": "src/server.cpp:137",
+   "stage": "C2",
+   "note": "람다가 이름 없는 namespace의 serve_asset 하나를 부름"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/(.*)",
+   "inline": "GET /(.*) src/server.cpp:140",
+   "reg": "src/server.cpp:140",
+   "stage": "C2",
+   "note": "정규식 경로. 람다가 error_envelope와 serve_asset 둘을 부름"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "FALLBACK",
+   "path": "",
+   "inline": "FALLBACK src/server.cpp:153",
+   "reg": "src/server.cpp:153",
+   "stage": "C2",
+   "note": "set_error_handler"
+  }
+ ],
+ "outOfScope": [
+  {
+   "what": "set_exception_handler",
+   "at": "src/server.cpp:185",
+   "why": "처리 중 예외를 받는 곳. 경로나 대체 응답이 아니라 커맨드도 인라인 보고도 하지 않음(설계 문서 2.1)"
+  },
+  {
+   "what": "new_task_queue, set_payload_max_length 등 서버 설정",
+   "at": "src/server.cpp:43",
+   "why": "라우트가 아님"
+  },
+  {
+   "what": "src/cli.cpp의 --dir, --config 같은 옵션",
+   "at": "src/cli.cpp:68",
+   "why": "CLI 옵션. C2-3의 몫이고 이 목록에서 세지 않음"
+  },
+  {
+   "what": "third_party/httplib.h, json.hpp, sqlite/",
+   "at": "third_party/",
+   "why": "넣어 둔 남의 코드. 추출기는 atlas.toml exclude = [\"third_party/\"]로 빼고 대조할 것(ninja의 src/third_party/와 같은 처리)"
+  }
+ ]
+}

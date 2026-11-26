@@ -1,0 +1,25 @@
+// The services that shim/gen/shop.pb.h and shim/gen/shop.grpc.pb.h stand for. The fixture does
+// not run protoc: those headers are written by hand in the shape grpc_cpp_plugin gives.
+syntax = "proto3";
+
+package shop.v1;
+
+message StockRequest { string sku = 1; }
+message StockReply { string sku = 1; int32 count = 2; }
+message Delivery { string sku = 1; int32 count = 2; }
+message RestockReply { int32 total = 1; }
+message ChargeRequest { string order = 1; int32 cents = 2; }
+message ChargeReply { bool ok = 1; }
+
+service Inventory {
+  rpc GetStock(StockRequest) returns (StockReply);
+  rpc WatchStock(StockRequest) returns (stream StockReply);
+  rpc Restock(stream Delivery) returns (RestockReply);
+  rpc Track(stream StockRequest) returns (stream StockReply);
+}
+
+service Billing {
+  rpc Charge(ChargeRequest) returns (ChargeReply);
+  rpc Refund(ChargeRequest) returns (ChargeReply);
+  rpc History(ChargeRequest) returns (stream ChargeReply);
+}

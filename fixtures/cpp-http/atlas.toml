@@ -1,0 +1,2 @@
+# repo-atlas build가 읽는 설정. shim/은 바깥 라이브러리의 흉내라 지도에서 뺀다
+exclude = ["shim/"]

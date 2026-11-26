@@ -218,6 +218,7 @@ const bad =
   res.functions.missing.length + res.functions.forbidden.length + res.edges.missing.length + res.edges.kindDiff.length + res.edges.forbidden.length +
   res.commands.missing.length + res.commands.inlineMissing.length + (res.tests?.missing.length ?? 0) + (res.api?.missing.length ?? 0);
 res.ok = bad === 0;
+res.routes = compareRoutes(exp, data, idToKey, inStage, res);
 if (opt.json) writeFileSync(opt.json, JSON.stringify(res, null, 1) + '\n');
 
 const out = [];
@@ -260,3 +261,38 @@ if (!opt.quiet) {
 }
 console.log(out.join('\n'));
 process.exit(res.ok ? 0 : 1);
+
+// C2-4: HTTP API and gRPC commands must also have the answer's verb, label (path or Service.Method)
+// and registration line. Data routes that match no answer are listed, and fail when the answer
+// lists every route (complete or routesComplete). Prints its own table before the main one.
+function compareRoutes(exp, data, idToKey, inStage, res) {
+  const isRoute = (c) => c.group === 'HTTP API' || c.group === 'gRPC';
+  const want = (exp.commands || []).filter((e) => inStage(e) && isRoute(e) && e.inline === undefined);
+  if (!want.length) return undefined;
+  const sig = (verb, label, root) => verb + ' ' + label + ' -> ' + root;
+  const have = new Map();
+  for (const c of (data.base.commands || []).filter(isRoute)) have.set(sig(c.verb, c.label, idToKey.get(c.root) ?? c.root), c);
+  const r = { expected: want.length, found: 0, missing: [], regDiff: [], extra: [] };
+  const wanted = new Set();
+  for (const e of want) {
+    const k = sig(e.verb, e.path, e.root);
+    wanted.add(k);
+    const c = have.get(k);
+    if (!c) r.missing.push(k);
+    else {
+      r.found++;
+      if (e.reg && !norm(c.reg).endsWith(e.reg)) r.regDiff.push(k + ': 정답 ' + e.reg + ', 지금 ' + c.reg);
+    }
+  }
+  for (const k of have.keys()) if (!wanted.has(k)) r.extra.push(k);
+  const strict = exp.complete || exp.routesComplete;
+  if (r.missing.length || r.regDiff.length || (strict && r.extra.length)) res.ok = false;
+  const lines = ['| HTTP와 gRPC 라우트(동사, 경로, 루트) | ' + r.expected + ' | ' + r.found + ' | 놓침 ' + r.missing.length + ', 등록 줄 다름 ' + r.regDiff.length + ', 정답에 없는 라우트 ' + r.extra.length + ' |'];
+  if (!opt.quiet) {
+    for (const [t, xs] of [['놓친 라우트', r.missing], ['등록 줄이 다른 라우트', r.regDiff], ['정답에 없는 라우트', r.extra]]) {
+      if (xs.length) lines.push('', t + ' (' + xs.length + ')', ...xs.map((x) => '- ' + x));
+    }
+  }
+  console.log(['| 항목 | 정답 | 찾음 | 그 밖 |', '|---|---|---|---|', ...lines, ''].join('\n'));
+  return r;
+}

@@ -1,0 +1,2266 @@
+{
+ "schema": "repo-atlas-cpp-expected/1",
+ "about": "fixtures/cpp-http의 손으로 쓴 정답(C2-4 HTTP와 gRPC). cpp-httplib, Crow, Drogon, Boost.Beast, gRPC C++를 흉내 낸 shim/(직접 쓴 것, 라이브러리 코드 아님)과 그것을 쓰는 가게 서버 다섯. 함수, 엣지, main 커맨드는 C1, 라우트와 gRPC 커맨드, net 엣지는 C2. 형식은 watch/cpp/README.md, 설계는 docs/result-cpp2/C2-4-design.md",
+ "target": "cpp-http",
+ "complete": true,
+ "routesComplete": true,
+ "stages": {
+  "C1": "함수, 직접 호출(call), 가상 함수 호출(dyn), 실행 파일마다 main 커맨드. shim/은 atlas.toml exclude로 지도에서 빠짐",
+  "C2": "HTTP API 커맨드(동사와 경로), 저장소 함수가 없는 라우트의 인라인 보고(adapters.inlineHandlers), gRPC 커맨드(서비스.메서드), 클라이언트 요청에서 핸들러로 가는 net 엣지(inferred)"
+ },
+ "build": {
+  "configure": "cmake -S fixtures/cpp-http -B <build> -G Ninja",
+  "build": "ninja -C <build>",
+  "compileCommands": "<build>/compile_commands.json (CMakeLists.txt가 CMAKE_EXPORT_COMPILE_COMMANDS를 켬, 항목 7)",
+  "check": "gcc 13과 clang 18에서 -Wall -Wextra 경고 0. <build>/shop_httplib, shop_crow, shop_drogon, shop_beast, shop_grpc, shop_route_test가 모두 \"0 bad\"를 찍고 종료 코드 0",
+  "shim": "shim/은 SYSTEM include(-isystem)이고 atlas.toml의 exclude = [\"shim/\"]로 지도에서 뺌. 그래서 shim/ 안의 함수는 정답에 없고, 데이터에 나오면 \"정답에 없는 함수\""
+ },
+ "targets": [
+  {
+   "name": "shop_core",
+   "type": "STATIC_LIBRARY",
+   "sources": [
+    "src/store.cpp"
+   ]
+  },
+  {
+   "name": "shop_httplib",
+   "type": "EXECUTABLE",
+   "sources": [
+    "src/httplib_main.cpp"
+   ]
+  },
+  {
+   "name": "shop_crow",
+   "type": "EXECUTABLE",
+   "sources": [
+    "src/crow_main.cpp"
+   ]
+  },
+  {
+   "name": "shop_drogon",
+   "type": "EXECUTABLE",
+   "sources": [
+    "src/drogon_main.cpp"
+   ]
+  },
+  {
+   "name": "shop_beast",
+   "type": "EXECUTABLE",
+   "sources": [
+    "src/beast_main.cpp"
+   ]
+  },
+  {
+   "name": "shop_grpc",
+   "type": "EXECUTABLE",
+   "sources": [
+    "src/grpc_main.cpp"
+   ]
+  },
+  {
+   "name": "shop_route_test",
+   "type": "EXECUTABLE",
+   "sources": [
+    "tests/route_test.cpp"
+   ],
+   "note": "add_test로 등록한 시험 실행 파일"
+  }
+ ],
+ "functions": [
+  {
+   "key": "shop::Store::stock(const std::string &) const",
+   "file": "src/store.cpp",
+   "line": 5,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::Store::reserve(const std::string &, int)",
+   "file": "src/store.cpp",
+   "line": 10,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::Store::restock(const std::string &, int)",
+   "file": "src/store.cpp",
+   "line": 16,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::Store::place(const std::string &, int)",
+   "file": "src/store.cpp",
+   "line": 18,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::Store::find(int) const",
+   "file": "src/store.cpp",
+   "line": 24,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::Store::clear()",
+   "file": "src/store.cpp",
+   "line": 30,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::to_json(const Order &)",
+   "file": "src/store.cpp",
+   "line": 32,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::to_json(const std::vector<Order> &)",
+   "file": "src/store.cpp",
+   "line": 36,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::demo_store()",
+   "file": "src/store.cpp",
+   "line": 42,
+   "target": "shop_core",
+   "stage": "C1"
+  },
+  {
+   "key": "shop::Store::orders() const",
+   "file": "src/store.hpp",
+   "line": 23,
+   "header": true,
+   "note": "헤더 안 inline 메서드. 여러 타깃에서 보여도 하나",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::list_orders(const Request &, Response &)",
+   "file": "src/httplib_main.cpp",
+   "line": 16,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::show_order(const Request &, Response &)",
+   "file": "src/httplib_main.cpp",
+   "line": 20,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::stock_of(const std::string &, Response &)",
+   "file": "src/httplib_main.cpp",
+   "line": 29,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::restock_one(const std::string &, Response &)",
+   "file": "src/httplib_main.cpp",
+   "line": 33,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::cors_preflight(const Request &, Response &)",
+   "file": "src/httplib_main.cpp",
+   "line": 38,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::audit(const Request &)",
+   "file": "src/httplib_main.cpp",
+   "line": 40,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::OrderApi::create(const Request &, Response &)",
+   "file": "src/httplib_main.cpp",
+   "line": 48,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::OrderApi::clear(const Request &, Response &)",
+   "file": "src/httplib_main.cpp",
+   "line": 54,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::Cache::Get(const std::string &) const",
+   "file": "src/httplib_main.cpp",
+   "line": 62,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::Cache::Put(const std::string &, const std::string &)",
+   "file": "src/httplib_main.cpp",
+   "line": 63,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "file": "src/httplib_main.cpp",
+   "line": 73,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::probe(const std::string &)",
+   "file": "src/httplib_main.cpp",
+   "line": 93,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_httplib::self_check(const httplib::Server &)",
+   "file": "src/httplib_main.cpp",
+   "line": 98,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "main() @src/httplib_main.cpp",
+   "file": "src/httplib_main.cpp",
+   "line": 116,
+   "target": "shop_httplib",
+   "stage": "C1"
+  },
+  {
+   "key": "front_crow::list_orders()",
+   "file": "src/crow_main.cpp",
+   "line": 11,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "front_crow::show_order(int)",
+   "file": "src/crow_main.cpp",
+   "line": 13,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "front_crow::place_order(const crow::request &)",
+   "file": "src/crow_main.cpp",
+   "line": 18,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "front_crow::stock_report()",
+   "file": "src/crow_main.cpp",
+   "line": 23,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "front_crow::clear_orders()",
+   "file": "src/crow_main.cpp",
+   "line": 25,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "front_crow::install_routes(crow::SimpleApp &)",
+   "file": "src/crow_main.cpp",
+   "line": 33,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "front_crow::unused_blueprint()",
+   "file": "src/crow_main.cpp",
+   "line": 46,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "front_crow::self_check(const crow::SimpleApp &)",
+   "file": "src/crow_main.cpp",
+   "line": 51,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "main() @src/crow_main.cpp",
+   "file": "src/crow_main.cpp",
+   "line": 66,
+   "target": "shop_crow",
+   "stage": "C1"
+  },
+  {
+   "key": "api::v1::Orders::initPathRouting()",
+   "file": "src/drogon_main.cpp",
+   "line": 18,
+   "target": "shop_drogon",
+   "macro": "METHOD_LIST_BEGIN",
+   "note": "매크로가 만든 static 메서드. 줄은 매크로를 쓴 줄",
+   "stage": "C1"
+  },
+  {
+   "key": "api::v1::Orders::list(const HttpRequestPtr &, Callback &&)",
+   "file": "src/drogon_main.cpp",
+   "line": 33,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "api::v1::Orders::create(const HttpRequestPtr &, Callback &&)",
+   "file": "src/drogon_main.cpp",
+   "line": 39,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "api::v1::Orders::show(const HttpRequestPtr &, Callback &&, const std::string &)",
+   "file": "src/drogon_main.cpp",
+   "line": 45,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "api::v1::Orders::stats(const HttpRequestPtr &, Callback &&)",
+   "file": "src/drogon_main.cpp",
+   "line": 52,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "api::v1::Orders::archive(const HttpRequestPtr &, Callback &&)",
+   "file": "src/drogon_main.cpp",
+   "line": 58,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "front_drogon::metrics(const HttpRequestPtr &, Callback &&)",
+   "file": "src/drogon_main.cpp",
+   "line": 68,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "front_drogon::echo(const HttpRequestPtr &, Callback &&)",
+   "file": "src/drogon_main.cpp",
+   "line": 74,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "front_drogon::Hooks::registerHandler(const std::string &, int)",
+   "file": "src/drogon_main.cpp",
+   "line": 83,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "front_drogon::Hooks::priority() const",
+   "file": "src/drogon_main.cpp",
+   "line": 87,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "front_drogon::install_handlers(Hooks &)",
+   "file": "src/drogon_main.cpp",
+   "line": 94,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "front_drogon::self_check()",
+   "file": "src/drogon_main.cpp",
+   "line": 105,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "main() @src/drogon_main.cpp",
+   "file": "src/drogon_main.cpp",
+   "line": 119,
+   "target": "shop_drogon",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::text(const Request &, http::status, const std::string &)",
+   "file": "src/beast_main.cpp",
+   "line": 16,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::status_page(const Request &)",
+   "file": "src/beast_main.cpp",
+   "line": 22,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::list_orders(const Request &)",
+   "file": "src/beast_main.cpp",
+   "line": 24,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::create_order(const Request &)",
+   "file": "src/beast_main.cpp",
+   "line": 26,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::clear_orders(const Request &)",
+   "file": "src/beast_main.cpp",
+   "line": 31,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::metrics(const Request &)",
+   "file": "src/beast_main.cpp",
+   "line": 36,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::version(const Request &)",
+   "file": "src/beast_main.cpp",
+   "line": 38,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::serve_file(const Request &, const std::string &)",
+   "file": "src/beast_main.cpp",
+   "line": 40,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::not_found(const Request &)",
+   "file": "src/beast_main.cpp",
+   "line": 42,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::is_root(const std::string &)",
+   "file": "src/beast_main.cpp",
+   "line": 45,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::handle_request(const Request &)",
+   "file": "src/beast_main.cpp",
+   "line": 47,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_beast::self_check()",
+   "file": "src/beast_main.cpp",
+   "line": 72,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "main() @src/beast_main.cpp",
+   "file": "src/beast_main.cpp",
+   "line": 90,
+   "target": "shop_beast",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::InventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "file": "src/grpc_main.cpp",
+   "line": 22,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::InventoryImpl::lookup(const std::string &) const",
+   "file": "src/grpc_main.cpp",
+   "line": 34,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::InventoryImpl::WatchStock(::grpc::ServerContext *, const StockRequest *, ::grpc::ServerWriter<StockReply> *)",
+   "file": "src/grpc_main.cpp",
+   "line": 37,
+   "target": "shop_grpc",
+   "note": "클래스 밖 정의",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::InventoryImpl::Restock(::grpc::ServerContext *, ::grpc::ServerReader<Delivery> *, RestockReply *)",
+   "file": "src/grpc_main.cpp",
+   "line": 46,
+   "target": "shop_grpc",
+   "note": "클래스 밖 정의",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::BillingImpl::Charge(::grpc::CallbackServerContext *, const ChargeRequest *, ChargeReply *)",
+   "file": "src/grpc_main.cpp",
+   "line": 60,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::HistoryWriter::HistoryWriter(const std::string &)",
+   "file": "src/grpc_main.cpp",
+   "line": 74,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::BillingImpl::History(::grpc::CallbackServerContext *, const ChargeRequest *)",
+   "file": "src/grpc_main.cpp",
+   "line": 84,
+   "target": "shop_grpc",
+   "note": "클래스 밖 정의",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::FakeInventoryStub::GetStock(::grpc::ClientContext *, const StockRequest &, StockReply *)",
+   "file": "src/grpc_main.cpp",
+   "line": 92,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::LegacyInventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "file": "src/grpc_main.cpp",
+   "line": 108,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::remote_stock(shop::v1::Inventory::StubInterface &, const std::string &)",
+   "file": "src/grpc_main.cpp",
+   "line": 115,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "front_grpc::self_check()",
+   "file": "src/grpc_main.cpp",
+   "line": 123,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "main() @src/grpc_main.cpp",
+   "file": "src/grpc_main.cpp",
+   "line": 150,
+   "target": "shop_grpc",
+   "stage": "C1"
+  },
+  {
+   "key": "echo_body(const httplib::Request &, httplib::Response &) @tests/route_test.cpp",
+   "file": "tests/route_test.cpp",
+   "line": 10,
+   "target": "shop_route_test",
+   "internal": true,
+   "stage": "C1"
+  },
+  {
+   "key": "main() @tests/route_test.cpp",
+   "file": "tests/route_test.cpp",
+   "line": 14,
+   "target": "shop_route_test",
+   "stage": "C1"
+  }
+ ],
+ "edges": [
+  {
+   "from": "shop::Store::reserve(const std::string &, int)",
+   "to": "shop::Store::stock(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/store.cpp:11"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "shop::Store::place(const std::string &, int)",
+   "to": "shop::Store::reserve(const std::string &, int)",
+   "kind": "call",
+   "at": [
+    "src/store.cpp:19"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "shop::to_json(const std::vector<Order> &)",
+   "to": "shop::to_json(const Order &)",
+   "kind": "call",
+   "at": [
+    "src/store.cpp:38"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::list_orders(const Request &, Response &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:17"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::list_orders(const Request &, Response &)",
+   "to": "shop::Store::orders() const",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:17"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::list_orders(const Request &, Response &)",
+   "to": "shop::to_json(const std::vector<Order> &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:17"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::show_order(const Request &, Response &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:21"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::show_order(const Request &, Response &)",
+   "to": "shop::Store::find(int) const",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:21"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::show_order(const Request &, Response &)",
+   "to": "shop::to_json(const Order &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:26"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::stock_of(const std::string &, Response &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:30"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::stock_of(const std::string &, Response &)",
+   "to": "shop::Store::stock(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:30"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::restock_one(const std::string &, Response &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:34"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::restock_one(const std::string &, Response &)",
+   "to": "shop::Store::restock(const std::string &, int)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:34"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::OrderApi::create(const Request &, Response &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:49"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::OrderApi::create(const Request &, Response &)",
+   "to": "shop::Store::place(const std::string &, int)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:49"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::OrderApi::clear(const Request &, Response &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:55"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::OrderApi::clear(const Request &, Response &)",
+   "to": "shop::Store::clear()",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:55"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::OrderApi::create(const Request &, Response &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:75"
+   ],
+   "stage": "C1",
+   "note": "라우트에 넘긴 람다 안의 호출. 람다는 감싼 함수의 것(PLAN-cpp)"
+  },
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::stock_of(const std::string &, Response &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:78"
+   ],
+   "stage": "C1",
+   "note": "라우트에 넘긴 람다 안의 호출. 람다는 감싼 함수의 것(PLAN-cpp)"
+  },
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::restock_one(const std::string &, Response &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:79"
+   ],
+   "stage": "C1",
+   "note": "변수에 담은 람다 안의 호출"
+  },
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::audit(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:83"
+   ],
+   "stage": "C1",
+   "note": "라우트에 넘긴 람다 안의 호출. 람다는 감싼 함수의 것(PLAN-cpp)"
+  },
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::show_order(const Request &, Response &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:84"
+   ],
+   "stage": "C1",
+   "note": "람다 안의 호출. 74줄의 show_order 등록은 호출이 아니므로 이 엣지는 84줄 하나"
+  },
+  {
+   "from": "front_httplib::self_check(const httplib::Server &)",
+   "to": "front_httplib::Cache::Put(const std::string &, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:100"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::self_check(const httplib::Server &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:103"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::self_check(const httplib::Server &)",
+   "to": "shop::Store::orders() const",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:103"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::self_check(const httplib::Server &)",
+   "to": "shop::to_json(const std::vector<Order> &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:103"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::self_check(const httplib::Server &)",
+   "to": "front_httplib::Cache::Get(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:108"
+   ],
+   "stage": "C1",
+   "note": "이름이 Get이지만 httplib::Server가 아닌 저장소 클래스의 메서드 호출"
+  },
+  {
+   "from": "front_httplib::self_check(const httplib::Server &)",
+   "to": "front_httplib::probe(const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:109"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @src/httplib_main.cpp",
+   "to": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:119"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @src/httplib_main.cpp",
+   "to": "front_httplib::self_check(const httplib::Server &)",
+   "kind": "call",
+   "at": [
+    "src/httplib_main.cpp:120"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_httplib::probe(const std::string &)",
+   "to": "front_httplib::list_orders(const Request &, Response &)",
+   "kind": "net",
+   "at": [
+    "src/httplib_main.cpp:95"
+   ],
+   "stage": "C2",
+   "conf": "inferred",
+   "via": "GET /api/orders ⇢",
+   "note": "httplib::Client의 요청 경로가 같은 저장소의 라우트 GET /api/orders와 맞음. Rust의 HTTP 클라이언트 net 엣지(inferred)와 같은 규칙"
+  },
+  {
+   "from": "front_crow::list_orders()",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:11"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::list_orders()",
+   "to": "shop::Store::orders() const",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:11"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::list_orders()",
+   "to": "shop::to_json(const std::vector<Order> &)",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:11"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::show_order(int)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:14"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::show_order(int)",
+   "to": "shop::Store::find(int) const",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:14"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::show_order(int)",
+   "to": "shop::to_json(const Order &)",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:15"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::place_order(const crow::request &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:19"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::place_order(const crow::request &)",
+   "to": "shop::Store::place(const std::string &, int)",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:19"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::stock_report()",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:23"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::stock_report()",
+   "to": "shop::Store::stock(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:23"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::clear_orders()",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:26"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::clear_orders()",
+   "to": "shop::Store::clear()",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:26"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_crow::install_routes(crow::SimpleApp &)",
+   "to": "front_crow::place_order(const crow::request &)",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:36"
+   ],
+   "stage": "C1",
+   "note": "라우트에 넘긴 람다 안의 호출. 람다는 감싼 함수의 것(PLAN-cpp)"
+  },
+  {
+   "from": "front_crow::install_routes(crow::SimpleApp &)",
+   "to": "front_crow::show_order(int)",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:37"
+   ],
+   "stage": "C1",
+   "note": "라우트에 넘긴 람다 안의 호출. 람다는 감싼 함수의 것(PLAN-cpp)"
+  },
+  {
+   "from": "main() @src/crow_main.cpp",
+   "to": "front_crow::install_routes(crow::SimpleApp &)",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:68"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @src/crow_main.cpp",
+   "to": "front_crow::unused_blueprint()",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:69"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @src/crow_main.cpp",
+   "to": "front_crow::self_check(const crow::SimpleApp &)",
+   "kind": "call",
+   "at": [
+    "src/crow_main.cpp:71"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::list(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:35"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::list(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::Store::orders() const",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:35"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::list(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::to_json(const std::vector<Order> &)",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:35"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::create(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:41"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::create(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::Store::place(const std::string &, int)",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:41"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::show(const HttpRequestPtr &, Callback &&, const std::string &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:46"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::show(const HttpRequestPtr &, Callback &&, const std::string &)",
+   "to": "shop::Store::find(int) const",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:46"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::show(const HttpRequestPtr &, Callback &&, const std::string &)",
+   "to": "shop::to_json(const Order &)",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:48"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::stats(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:54"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::stats(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::Store::orders() const",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:54"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::archive(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:59"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "api::v1::Orders::archive(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::Store::clear()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:59"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_drogon::metrics(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:70"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_drogon::metrics(const HttpRequestPtr &, Callback &&)",
+   "to": "shop::Store::stock(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:70"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_drogon::install_handlers(Hooks &)",
+   "to": "front_drogon::echo(const HttpRequestPtr &, Callback &&)",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:101"
+   ],
+   "stage": "C1",
+   "note": "라우트에 넘긴 람다 안의 호출. 람다는 감싼 함수의 것(PLAN-cpp)"
+  },
+  {
+   "from": "front_drogon::install_handlers(Hooks &)",
+   "to": "front_drogon::Hooks::registerHandler(const std::string &, int)",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:102"
+   ],
+   "stage": "C1",
+   "note": "Drogon이 아닌 저장소 클래스의 registerHandler 호출"
+  },
+  {
+   "from": "front_drogon::self_check()",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:108"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_drogon::self_check()",
+   "to": "shop::Store::find(int) const",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:108"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_drogon::self_check()",
+   "to": "shop::to_json(const Order &)",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:108"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @src/drogon_main.cpp",
+   "to": "front_drogon::install_handlers(Hooks &)",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:121"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @src/drogon_main.cpp",
+   "to": "front_drogon::self_check()",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:123"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @src/drogon_main.cpp",
+   "to": "front_drogon::Hooks::priority() const",
+   "kind": "call",
+   "at": [
+    "src/drogon_main.cpp:123"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::status_page(const Request &)",
+   "to": "front_beast::text(const Request &, http::status, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:22"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::list_orders(const Request &)",
+   "to": "front_beast::text(const Request &, http::status, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:24"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::create_order(const Request &)",
+   "to": "front_beast::text(const Request &, http::status, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:28"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::clear_orders(const Request &)",
+   "to": "front_beast::text(const Request &, http::status, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:33"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::metrics(const Request &)",
+   "to": "front_beast::text(const Request &, http::status, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:36"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::version(const Request &)",
+   "to": "front_beast::text(const Request &, http::status, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:38"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::serve_file(const Request &, const std::string &)",
+   "to": "front_beast::text(const Request &, http::status, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:40"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::not_found(const Request &)",
+   "to": "front_beast::text(const Request &, http::status, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:42"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::list_orders(const Request &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:24"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::list_orders(const Request &)",
+   "to": "shop::Store::orders() const",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:24"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::list_orders(const Request &)",
+   "to": "shop::to_json(const std::vector<Order> &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:24"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::create_order(const Request &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:27"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::create_order(const Request &)",
+   "to": "shop::Store::place(const std::string &, int)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:27"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::clear_orders(const Request &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:32"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::clear_orders(const Request &)",
+   "to": "shop::Store::clear()",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:32"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::metrics(const Request &)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:36"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::metrics(const Request &)",
+   "to": "shop::Store::stock(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:36"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::handle_request(const Request &)",
+   "to": "front_beast::status_page(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:48"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::handle_request(const Request &)",
+   "to": "front_beast::create_order(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:49"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::handle_request(const Request &)",
+   "to": "front_beast::metrics(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:50"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::handle_request(const Request &)",
+   "to": "front_beast::list_orders(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:53"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::handle_request(const Request &)",
+   "to": "front_beast::clear_orders(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:56"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::handle_request(const Request &)",
+   "to": "front_beast::version(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:62"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::handle_request(const Request &)",
+   "to": "front_beast::serve_file(const Request &, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:63"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::handle_request(const Request &)",
+   "to": "front_beast::not_found(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:69"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::self_check()",
+   "to": "front_beast::handle_request(const Request &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:74",
+    "src/beast_main.cpp:75",
+    "src/beast_main.cpp:76",
+    "src/beast_main.cpp:77",
+    "src/beast_main.cpp:78",
+    "src/beast_main.cpp:79",
+    "src/beast_main.cpp:80",
+    "src/beast_main.cpp:81",
+    "src/beast_main.cpp:82"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_beast::self_check()",
+   "to": "front_beast::is_root(const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:83"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @src/beast_main.cpp",
+   "to": "front_beast::self_check()",
+   "kind": "call",
+   "at": [
+    "src/beast_main.cpp:90"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_grpc::InventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "to": "front_grpc::InventoryImpl::lookup(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:24"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_grpc::InventoryImpl::lookup(const std::string &) const",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:34"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_grpc::InventoryImpl::lookup(const std::string &) const",
+   "to": "shop::Store::stock(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:34"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_grpc::InventoryImpl::WatchStock(::grpc::ServerContext *, const StockRequest *, ::grpc::ServerWriter<StockReply> *)",
+   "to": "front_grpc::InventoryImpl::lookup(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:41"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_grpc::InventoryImpl::Restock(::grpc::ServerContext *, ::grpc::ServerReader<Delivery> *, RestockReply *)",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:51"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_grpc::InventoryImpl::Restock(::grpc::ServerContext *, ::grpc::ServerReader<Delivery> *, RestockReply *)",
+   "to": "shop::Store::restock(const std::string &, int)",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:51"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_grpc::BillingImpl::History(::grpc::CallbackServerContext *, const ChargeRequest *)",
+   "to": "front_grpc::HistoryWriter::HistoryWriter(const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:86"
+   ],
+   "stage": "C1",
+   "note": "new로 부르는 생성자"
+  },
+  {
+   "from": "front_grpc::remote_stock(shop::v1::Inventory::StubInterface &, const std::string &)",
+   "to": "front_grpc::FakeInventoryStub::GetStock(::grpc::ClientContext *, const StockRequest &, StockReply *)",
+   "kind": "dyn",
+   "at": [
+    "src/grpc_main.cpp:120"
+   ],
+   "stage": "C1",
+   "note": "StubInterface 참조로 부르는 가상 함수. 저장소 안 override는 FakeInventoryStub 하나(Stub은 shim/gen의 생성 코드)"
+  },
+  {
+   "from": "front_grpc::remote_stock(shop::v1::Inventory::StubInterface &, const std::string &)",
+   "to": "front_grpc::InventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "kind": "net",
+   "at": [
+    "src/grpc_main.cpp:120"
+   ],
+   "stage": "C2",
+   "conf": "inferred",
+   "via": "gRPC Inventory.GetStock ⇢",
+   "note": "생성된 Inventory 클라이언트(StubInterface)의 메서드 호출이 같은 저장소의 서비스 메서드로 감. Rust tonic의 gRPC 클라이언트 net 엣지(inferred)와 같은 규칙"
+  },
+  {
+   "from": "front_grpc::self_check()",
+   "to": "front_grpc::InventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:131"
+   ],
+   "stage": "C1",
+   "note": "값 객체에 부르는 가상 함수라 정적으로 정해짐(C1-2와 같은 규칙). clang_Cursor_isDynamicCall은 참"
+  },
+  {
+   "from": "front_grpc::self_check()",
+   "to": "front_grpc::BillingImpl::Charge(::grpc::CallbackServerContext *, const ChargeRequest *, ChargeReply *)",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:136"
+   ],
+   "stage": "C1",
+   "note": "값 객체에 부르는 가상 함수라 정적으로 정해짐(C1-2와 같은 규칙). clang_Cursor_isDynamicCall은 참"
+  },
+  {
+   "from": "front_grpc::self_check()",
+   "to": "front_grpc::remote_stock(shop::v1::Inventory::StubInterface &, const std::string &)",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:139",
+    "src/grpc_main.cpp:141"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "front_grpc::self_check()",
+   "to": "front_grpc::LegacyInventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:143"
+   ],
+   "stage": "C1",
+   "note": "값 객체에 부르는 가상 함수라 정적으로 정해짐(C1-2와 같은 규칙). clang_Cursor_isDynamicCall은 참"
+  },
+  {
+   "from": "main() @src/grpc_main.cpp",
+   "to": "front_grpc::self_check()",
+   "kind": "call",
+   "at": [
+    "src/grpc_main.cpp:160"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @tests/route_test.cpp",
+   "to": "shop::demo_store()",
+   "kind": "call",
+   "at": [
+    "tests/route_test.cpp:18"
+   ],
+   "stage": "C1"
+  },
+  {
+   "from": "main() @tests/route_test.cpp",
+   "to": "shop::Store::stock(const std::string &) const",
+   "kind": "call",
+   "at": [
+    "tests/route_test.cpp:18"
+   ],
+   "stage": "C1"
+  }
+ ],
+ "commands": [
+  {
+   "path": "shop_httplib",
+   "root": "main() @src/httplib_main.cpp",
+   "target": "shop_httplib",
+   "stage": "C1",
+   "note": "실행 파일 shop_httplib의 main"
+  },
+  {
+   "path": "shop_crow",
+   "root": "main() @src/crow_main.cpp",
+   "target": "shop_crow",
+   "stage": "C1",
+   "note": "실행 파일 shop_crow의 main"
+  },
+  {
+   "path": "shop_drogon",
+   "root": "main() @src/drogon_main.cpp",
+   "target": "shop_drogon",
+   "stage": "C1",
+   "note": "실행 파일 shop_drogon의 main"
+  },
+  {
+   "path": "shop_beast",
+   "root": "main() @src/beast_main.cpp",
+   "target": "shop_beast",
+   "stage": "C1",
+   "note": "실행 파일 shop_beast의 main"
+  },
+  {
+   "path": "shop_grpc",
+   "root": "main() @src/grpc_main.cpp",
+   "target": "shop_grpc",
+   "stage": "C1",
+   "note": "실행 파일 shop_grpc의 main"
+  },
+  {
+   "path": "shop_route_test",
+   "root": "main() @tests/route_test.cpp",
+   "target": "shop_route_test",
+   "stage": "C1",
+   "note": "실행 파일 shop_route_test의 main"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/orders",
+   "root": "front_httplib::list_orders(const Request &, Response &)",
+   "reg": "src/httplib_main.cpp:74",
+   "stage": "C2",
+   "note": "httplib::Server::Get에 함수를 넘김. 사슬의 첫 호출"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/orders/(\\d+)",
+   "root": "front_httplib::show_order(const Request &, Response &)",
+   "reg": "src/httplib_main.cpp:74",
+   "stage": "C2",
+   "note": "사슬의 두 번째 Get. 정규식 경로는 쓴 그대로"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "POST",
+   "path": "/api/orders",
+   "root": "front_httplib::OrderApi::create(const Request &, Response &)",
+   "reg": "src/httplib_main.cpp:75",
+   "stage": "C2",
+   "note": "저장소 함수 하나만 부르는 람다는 그 함수가 루트"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "DELETE",
+   "path": "/api/orders",
+   "root": "front_httplib::OrderApi::clear(const Request &, Response &)",
+   "reg": "src/httplib_main.cpp:76",
+   "stage": "C2",
+   "note": "std::bind 인자 안의 저장소 함수"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "OPTIONS",
+   "path": "/api/orders",
+   "root": "front_httplib::cors_preflight(const Request &, Response &)",
+   "reg": "src/httplib_main.cpp:77",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/stock/:sku",
+   "root": "front_httplib::stock_of(const std::string &, Response &)",
+   "reg": "src/httplib_main.cpp:78",
+   "stage": "C2",
+   "note": "람다 하나에 저장소 함수 하나. 경로 매개변수 :sku는 쓴 그대로"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "PUT",
+   "path": "/api/stock/:sku",
+   "root": "front_httplib::restock_one(const std::string &, Response &)",
+   "reg": "src/httplib_main.cpp:80",
+   "stage": "C2",
+   "note": "같은 함수 안에서 const auto 변수에 담은 람다(한 단계만 따라감)"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/health",
+   "inline": "GET /health src/httplib_main.cpp:81",
+   "reg": "src/httplib_main.cpp:81",
+   "stage": "C2",
+   "note": "저장소 함수를 부르지 않는 람다"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "PATCH",
+   "path": "/api/orders/:id",
+   "inline": "PATCH /api/orders/:id src/httplib_main.cpp:82",
+   "reg": "src/httplib_main.cpp:82",
+   "stage": "C2",
+   "note": "저장소 함수 둘(audit, show_order)을 부르는 람다. Rust MCP의 클로저 규칙처럼 그 자리에서 일을 한다고 봄"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "FALLBACK",
+   "path": "",
+   "inline": "FALLBACK src/httplib_main.cpp:86",
+   "reg": "src/httplib_main.cpp:86",
+   "stage": "C2",
+   "note": "set_error_handler. axum fallback처럼 경로가 없는 보고"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "SERVICE",
+   "path": "/static",
+   "inline": "SERVICE /static src/httplib_main.cpp:87",
+   "reg": "src/httplib_main.cpp:87",
+   "stage": "C2",
+   "note": "set_mount_point. axum nest_service(ServeDir)처럼 저장소 함수가 없는 정적 파일 서비스"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/",
+   "inline": "GET / src/crow_main.cpp:34",
+   "reg": "src/crow_main.cpp:34",
+   "stage": "C2",
+   "note": "CROW_ROUTE에 저장소 함수를 부르지 않는 람다"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/orders",
+   "root": "front_crow::list_orders()",
+   "reg": "src/crow_main.cpp:35",
+   "stage": "C2",
+   "note": ".methods가 없으면 Crow는 GET만 받음"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "POST",
+   "path": "/orders",
+   "root": "front_crow::place_order(const crow::request &)",
+   "reg": "src/crow_main.cpp:36",
+   "stage": "C2",
+   "note": "\"POST\"_method"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "PUT",
+   "path": "/orders",
+   "root": "front_crow::place_order(const crow::request &)",
+   "reg": "src/crow_main.cpp:36",
+   "stage": "C2",
+   "note": "한 .methods에 동사 둘이면 커맨드 둘"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/orders/<int>",
+   "root": "front_crow::show_order(int)",
+   "reg": "src/crow_main.cpp:37",
+   "stage": "C2",
+   "note": "crow::HTTPMethod::Get. <int>는 쓴 그대로"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "DELETE",
+   "path": "/admin/orders",
+   "root": "front_crow::clear_orders()",
+   "reg": "src/crow_main.cpp:38",
+   "stage": "C2",
+   "note": "CROW_BP_ROUTE. 블루프린트 admin을 app.register_blueprint로 붙임. 접두어는 이름공간 변수 admin의 생성자 글자"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/admin/reports/stock",
+   "root": "front_crow::stock_report()",
+   "reg": "src/crow_main.cpp:39",
+   "stage": "C2",
+   "note": "블루프린트 reports를 admin.register_blueprint로 admin 아래에 붙임"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "FALLBACK",
+   "path": "",
+   "inline": "FALLBACK src/crow_main.cpp:42",
+   "reg": "src/crow_main.cpp:42",
+   "stage": "C2",
+   "note": "CROW_CATCHALL_ROUTE"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/orders",
+   "root": "api::v1::Orders::list(const HttpRequestPtr &, Callback &&)",
+   "reg": "src/drogon_main.cpp:19",
+   "stage": "C2",
+   "note": "ADD_METHOD_TO(메서드, 경로, 동사). 경로는 그대로"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "POST",
+   "path": "/orders",
+   "root": "api::v1::Orders::create(const HttpRequestPtr &, Callback &&)",
+   "reg": "src/drogon_main.cpp:20",
+   "stage": "C2",
+   "note": "\"AuthFilter\"는 필터 이름이라 동사가 아님"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/orders/{id}",
+   "root": "api::v1::Orders::show(const HttpRequestPtr &, Callback &&, const std::string &)",
+   "reg": "src/drogon_main.cpp:21",
+   "stage": "C2",
+   "note": "동사 둘이면 커맨드 둘"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "HEAD",
+   "path": "/orders/{id}",
+   "root": "api::v1::Orders::show(const HttpRequestPtr &, Callback &&, const std::string &)",
+   "reg": "src/drogon_main.cpp:21",
+   "stage": "C2"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/api/v1/Orders/stats",
+   "root": "api::v1::Orders::stats(const HttpRequestPtr &, Callback &&)",
+   "reg": "src/drogon_main.cpp:22",
+   "stage": "C2",
+   "note": "METHOD_ADD는 경로 앞에 이름공간과 클래스 이름(api::v1::Orders -> /api/v1/Orders)을 붙임"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/health",
+   "inline": "GET /health src/drogon_main.cpp:95",
+   "reg": "src/drogon_main.cpp:95",
+   "stage": "C2",
+   "note": "registerHandler에 저장소 함수를 부르지 않는 람다"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/metrics",
+   "root": "front_drogon::metrics(const HttpRequestPtr &, Callback &&)",
+   "reg": "src/drogon_main.cpp:100",
+   "stage": "C2",
+   "note": "registerHandler에 함수 주소. \"LocalOnly\"는 필터"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "ANY",
+   "path": "/echo",
+   "root": "front_drogon::echo(const HttpRequestPtr &, Callback &&)",
+   "reg": "src/drogon_main.cpp:101",
+   "stage": "C2",
+   "note": "동사 제약이 없으면 모든 동사를 받음. actix-web의 동사 없는 route처럼 ANY"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/status",
+   "root": "front_beast::status_page(const Request &)",
+   "reg": "src/beast_main.cpp:48",
+   "stage": "C2",
+   "note": "if 조건에 req.method() == verb::get과 req.target() == \"글자\"가 함께 있음. then 쪽이 저장소 함수 하나를 부름"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "POST",
+   "path": "/orders",
+   "root": "front_beast::create_order(const Request &)",
+   "reg": "src/beast_main.cpp:49",
+   "stage": "C2",
+   "note": "두 비교의 차례가 바뀌어도 같음"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "ANY",
+   "path": "/metrics",
+   "root": "front_beast::metrics(const Request &)",
+   "reg": "src/beast_main.cpp:50",
+   "stage": "C2",
+   "note": "동사를 보지 않는 비교는 ANY"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "GET",
+   "path": "/orders",
+   "root": "front_beast::list_orders(const Request &)",
+   "reg": "src/beast_main.cpp:53",
+   "stage": "C2",
+   "note": "switch (req.method())의 case verb::get 안"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "DELETE",
+   "path": "/orders",
+   "root": "front_beast::clear_orders(const Request &)",
+   "reg": "src/beast_main.cpp:56",
+   "stage": "C2",
+   "note": "case verb::delete_ 안"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "ANY",
+   "path": "/version",
+   "root": "front_beast::version(const Request &)",
+   "reg": "src/beast_main.cpp:62",
+   "stage": "C2",
+   "note": "같은 함수 안에서 req.target()으로 초기화한 지역 변수와의 비교(한 단계만 따라감)"
+  },
+  {
+   "group": "HTTP API",
+   "verb": "ANY",
+   "path": "/teapot",
+   "inline": "ANY /teapot src/beast_main.cpp:64",
+   "reg": "src/beast_main.cpp:64",
+   "stage": "C2",
+   "note": "저장소 함수를 부르지 않고 그 자리에서 응답을 만듦"
+  },
+  {
+   "group": "gRPC",
+   "verb": "gRPC",
+   "path": "Inventory.GetStock",
+   "root": "front_grpc::InventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "reg": "src/grpc_main.cpp:22",
+   "stage": "C2",
+   "note": "생성된 Inventory::Service(grpc::Service를 상속)의 가상 메서드를 override. 동기 API, 단항"
+  },
+  {
+   "group": "gRPC",
+   "verb": "gRPC",
+   "path": "Inventory.WatchStock",
+   "root": "front_grpc::InventoryImpl::WatchStock(::grpc::ServerContext *, const StockRequest *, ::grpc::ServerWriter<StockReply> *)",
+   "reg": "src/grpc_main.cpp:37",
+   "stage": "C2",
+   "note": "서버 스트림. 등록 위치는 클래스 밖 정의의 줄"
+  },
+  {
+   "group": "gRPC",
+   "verb": "gRPC",
+   "path": "Inventory.Restock",
+   "root": "front_grpc::InventoryImpl::Restock(::grpc::ServerContext *, ::grpc::ServerReader<Delivery> *, RestockReply *)",
+   "reg": "src/grpc_main.cpp:46",
+   "stage": "C2",
+   "note": "클라이언트 스트림"
+  },
+  {
+   "group": "gRPC",
+   "verb": "gRPC",
+   "path": "Billing.Charge",
+   "root": "front_grpc::BillingImpl::Charge(::grpc::CallbackServerContext *, const ChargeRequest *, ChargeReply *)",
+   "reg": "src/grpc_main.cpp:60",
+   "stage": "C2",
+   "note": "콜백 API. CallbackService typedef가 가리키는 WithCallbackMethod_Charge의 가상 메서드를 override"
+  },
+  {
+   "group": "gRPC",
+   "verb": "gRPC",
+   "path": "Billing.History",
+   "root": "front_grpc::BillingImpl::History(::grpc::CallbackServerContext *, const ChargeRequest *)",
+   "reg": "src/grpc_main.cpp:84",
+   "stage": "C2",
+   "note": "콜백 API 서버 스트림"
+  }
+ ],
+ "notFunctions": [
+  {
+   "what": "httplib 라우트에 넘긴 람다 여섯",
+   "at": "src/httplib_main.cpp:75, src/httplib_main.cpp:78, src/httplib_main.cpp:79, src/httplib_main.cpp:81, src/httplib_main.cpp:82, src/httplib_main.cpp:86",
+   "why": "람다는 함수가 아님. 본문의 호출은 감싼 install_routes의 엣지"
+  },
+  {
+   "what": "Crow 라우트에 넘긴 람다 넷",
+   "at": "src/crow_main.cpp:34, src/crow_main.cpp:36, src/crow_main.cpp:37, src/crow_main.cpp:42",
+   "why": "람다는 함수가 아님"
+  },
+  {
+   "what": "Drogon registerHandler에 넘긴 람다 둘",
+   "at": "src/drogon_main.cpp:95, src/drogon_main.cpp:101",
+   "why": "람다는 함수가 아님"
+  },
+  {
+   "what": "api::v1::Orders::drogonRouting_의 초기화",
+   "at": "src/drogon_main.cpp:23",
+   "why": "shim의 METHOD_LIST_END가 만든 static 데이터 멤버(실제 Drogon에는 없음). 함수가 아니고, 그 안의 호출(app().addRouting)은 어느 함수의 엣지도 아님"
+  },
+  {
+   "what": "front_grpc::LegacyInventory::~LegacyInventory()",
+   "at": "src/grpc_main.cpp:102",
+   "why": "= default. 본문이 없음"
+  },
+  {
+   "what": "front_grpc::LegacyInventory::GetStock(...)",
+   "at": "src/grpc_main.cpp:103",
+   "why": "순수 가상 함수 선언"
+  }
+ ],
+ "notEdges": [
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::list_orders(const Request &, Response &)",
+   "kind": "call",
+   "at": "src/httplib_main.cpp:74",
+   "why": "라우트에 함수를 넘기는 것은 등록이지 호출이 아님(Rust의 Found.skip). 엣지 종류와 상관없이 이 쌍이 나오면 \"정답에 없는 엣지\"이고, show_order는 84줄 람다 안의 호출로만 엣지가 있음"
+  },
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::OrderApi::clear(const Request &, Response &)",
+   "kind": "call",
+   "at": "src/httplib_main.cpp:76",
+   "why": "라우트에 함수를 넘기는 것은 등록이지 호출이 아님(Rust의 Found.skip). 엣지 종류와 상관없이 이 쌍이 나오면 \"정답에 없는 엣지\"이고, show_order는 84줄 람다 안의 호출로만 엣지가 있음"
+  },
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::cors_preflight(const Request &, Response &)",
+   "kind": "call",
+   "at": "src/httplib_main.cpp:77",
+   "why": "라우트에 함수를 넘기는 것은 등록이지 호출이 아님(Rust의 Found.skip). 엣지 종류와 상관없이 이 쌍이 나오면 \"정답에 없는 엣지\"이고, show_order는 84줄 람다 안의 호출로만 엣지가 있음"
+  },
+  {
+   "from": "front_httplib::install_routes(httplib::Server &, OrderApi &)",
+   "to": "front_httplib::list_orders(const Request &, Response &)",
+   "kind": "call",
+   "at": "src/httplib_main.cpp:89",
+   "why": "라우트에 함수를 넘기는 것은 등록이지 호출이 아님(Rust의 Found.skip). 엣지 종류와 상관없이 이 쌍이 나오면 \"정답에 없는 엣지\"이고, show_order는 84줄 람다 안의 호출로만 엣지가 있음"
+  },
+  {
+   "from": "front_crow::install_routes(crow::SimpleApp &)",
+   "to": "front_crow::list_orders()",
+   "kind": "call",
+   "at": "src/crow_main.cpp:35",
+   "why": "등록이지 호출이 아님"
+  },
+  {
+   "from": "front_crow::install_routes(crow::SimpleApp &)",
+   "to": "front_crow::clear_orders()",
+   "kind": "call",
+   "at": "src/crow_main.cpp:38",
+   "why": "등록이지 호출이 아님"
+  },
+  {
+   "from": "front_crow::install_routes(crow::SimpleApp &)",
+   "to": "front_crow::stock_report()",
+   "kind": "call",
+   "at": "src/crow_main.cpp:39",
+   "why": "등록이지 호출이 아님"
+  },
+  {
+   "from": "front_crow::unused_blueprint()",
+   "to": "front_crow::list_orders()",
+   "kind": "call",
+   "at": "src/crow_main.cpp:48",
+   "why": "등록이지 호출이 아님"
+  },
+  {
+   "from": "api::v1::Orders::initPathRouting()",
+   "to": "api::v1::Orders::list(const HttpRequestPtr &, Callback &&)",
+   "kind": "call",
+   "at": "src/drogon_main.cpp:19",
+   "why": "ADD_METHOD_TO, METHOD_ADD의 &메서드는 등록이지 호출이 아님"
+  },
+  {
+   "from": "api::v1::Orders::initPathRouting()",
+   "to": "api::v1::Orders::create(const HttpRequestPtr &, Callback &&)",
+   "kind": "call",
+   "at": "src/drogon_main.cpp:20",
+   "why": "ADD_METHOD_TO, METHOD_ADD의 &메서드는 등록이지 호출이 아님"
+  },
+  {
+   "from": "api::v1::Orders::initPathRouting()",
+   "to": "api::v1::Orders::show(const HttpRequestPtr &, Callback &&, const std::string &)",
+   "kind": "call",
+   "at": "src/drogon_main.cpp:21",
+   "why": "ADD_METHOD_TO, METHOD_ADD의 &메서드는 등록이지 호출이 아님"
+  },
+  {
+   "from": "api::v1::Orders::initPathRouting()",
+   "to": "api::v1::Orders::stats(const HttpRequestPtr &, Callback &&)",
+   "kind": "call",
+   "at": "src/drogon_main.cpp:22",
+   "why": "ADD_METHOD_TO, METHOD_ADD의 &메서드는 등록이지 호출이 아님"
+  },
+  {
+   "from": "front_drogon::install_handlers(Hooks &)",
+   "to": "front_drogon::metrics(const HttpRequestPtr &, Callback &&)",
+   "kind": "call",
+   "at": "src/drogon_main.cpp:100",
+   "why": "등록이지 호출이 아님"
+  },
+  {
+   "from": "main() @tests/route_test.cpp",
+   "to": "echo_body(const httplib::Request &, httplib::Response &) @tests/route_test.cpp",
+   "kind": "call",
+   "at": "tests/route_test.cpp:16",
+   "why": "등록이지 호출이 아님"
+  },
+  {
+   "from": "front_grpc::self_check()",
+   "to": "front_grpc::InventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "kind": "dyn",
+   "at": "src/grpc_main.cpp:131",
+   "why": "값 객체의 가상 함수 호출은 call"
+  },
+  {
+   "from": "front_grpc::remote_stock(shop::v1::Inventory::StubInterface &, const std::string &)",
+   "to": "front_grpc::InventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "kind": "dyn",
+   "at": "src/grpc_main.cpp:120",
+   "why": "StubInterface::GetStock의 override가 아님. 서비스 메서드로는 net(inferred)만"
+  },
+  {
+   "from": "main() @src/grpc_main.cpp",
+   "to": "front_grpc::InventoryImpl::GetStock(::grpc::ServerContext *, const StockRequest *, StockReply *)",
+   "kind": "call",
+   "at": "src/grpc_main.cpp:155",
+   "why": "builder.RegisterService(&inventory)는 등록. 서비스 메서드를 부르지 않음"
+  }
+ ],
+ "notCommands": [
+  {
+   "what": "GET /api/v2/orders",
+   "at": "src/httplib_main.cpp:89",
+   "why": "경로가 글자 그대로가 아님(v2 + \"/orders\"). Rust axum도 글자가 아닌 경로는 건너뜀"
+  },
+  {
+   "what": "httplib::Client::Get(\"/api/orders\")",
+   "at": "src/httplib_main.cpp:95",
+   "why": "클라이언트 요청. 라우트가 아니고 net 엣지만"
+  },
+  {
+   "what": "Cache::Get, Cache::Put",
+   "at": "src/httplib_main.cpp:100, src/httplib_main.cpp:108",
+   "why": "httplib::Server가 아닌 저장소 클래스의 같은 이름 메서드"
+  },
+  {
+   "what": "GET /draft/orders",
+   "at": "src/crow_main.cpp:48",
+   "why": "블루프린트 draft를 어디에도 register_blueprint하지 않아 서비스되지 않음"
+  },
+  {
+   "what": "api::v1::Orders::archive",
+   "at": "src/drogon_main.cpp:58",
+   "why": "메서드 목록(METHOD_LIST_BEGIN과 METHOD_LIST_END 사이)에 없음"
+  },
+  {
+   "what": "Hooks::registerHandler(\"/reset\", 1)",
+   "at": "src/drogon_main.cpp:102",
+   "why": "drogon::HttpAppFramework가 아닌 저장소 클래스의 같은 이름 메서드"
+  },
+  {
+   "what": "req.target()의 접두어 비교 /files/",
+   "at": "src/beast_main.cpp:63",
+   "why": "정해진 경로가 아님(rfind(..., 0) == 0). 접두어 라우트는 믿고 읽을 수 없어 커맨드도 인라인 보고도 하지 않음"
+  },
+  {
+   "what": "handle_request 끝의 return not_found(req)",
+   "at": "src/beast_main.cpp:69",
+   "why": "조건 없는 마지막 반환. 대체 처리인지 판단할 근거가 없어 FALLBACK으로도 보고하지 않음"
+  },
+  {
+   "what": "is_root의 dir == \"/\"",
+   "at": "src/beast_main.cpp:45",
+   "why": "요청의 target()에서 온 값이 아님"
+  },
+  {
+   "what": "Inventory.Track, Billing.Refund",
+   "at": "shim/gen/shop.grpc.pb.h",
+   "why": "저장소 클래스가 override하지 않음. 생성 코드의 기본 구현(UNIMPLEMENTED)만 있음"
+  },
+  {
+   "what": "FakeInventoryStub::GetStock",
+   "at": "src/grpc_main.cpp:92",
+   "why": "클라이언트 StubInterface의 override(시험용 가짜). grpc::Service의 자손이 아님"
+  },
+  {
+   "what": "LegacyInventoryImpl::GetStock",
+   "at": "src/grpc_main.cpp:108",
+   "why": "이름과 매개변수는 서비스 메서드와 같지만 기반 LegacyInventory가 생성된 서비스가 아님"
+  },
+  {
+   "what": "InventoryImpl::lookup",
+   "at": "src/grpc_main.cpp:34",
+   "why": "서비스 클래스의 메서드지만 생성된 가상 메서드의 override가 아님"
+  },
+  {
+   "what": "POST /test/echo",
+   "at": "tests/route_test.cpp:16",
+   "why": "시험 실행 파일(add_test)이 만든 서버. Rust처럼 시험 코드의 라우터는 진입점이 아님"
+  }
+ ]
+}
