@@ -1,7 +1,7 @@
 // A header-only stand-in for CLI11 kept inside the repository, the way projects vendor CLI11.hpp.
 // Written for this fixture: it copies only the names of the CLI11 calls the extractor reads (App,
 // add_subcommand, callback, parse, operator bool, help, get_name, CLI11_PARSE). It is not CLI11
-// code. Its functions are defined here, so they are functions of the repository.
+// code. Its bodies are written here, and the extractor tells it by these names and leaves it out.
 #pragma once
 
 #include <functional>
