@@ -164,6 +164,30 @@ pub struct Tu {
 
 const ERRORS_KEPT: usize = 5;
 
+/// Whether libclang reads `file` as C with `args`: the last `-x` language, else the file name
+/// ending, as clang decides (the compiler itself is not among the arguments libclang gets). Not a
+/// declaration's language: libclang reports C for every C-like declaration (`int main()`) of a C++
+/// unit too.
+pub fn is_c(file: &Path, args: &[String]) -> bool {
+    let mut lang: Option<&str> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "-x" {
+            lang = it.next().map(String::as_str);
+        } else if let Some(l) = a.strip_prefix("-x")
+            && !l.is_empty()
+        {
+            lang = Some(l);
+        }
+    }
+    match lang {
+        Some(l) => matches!(l, "c" | "c-header" | "cpp-output"),
+        None => file
+            .extension()
+            .is_some_and(|e| e == "c" || e == "h" || e == "i"),
+    }
+}
+
 /// The arguments libclang gets for `unit`: the command without the compiler, the source file,
 /// the output and the dependency-file options; warnings off and every comment kept for summaries.
 pub fn clang_args(unit: &Unit) -> Vec<String> {
@@ -301,16 +325,7 @@ impl Parser {
         w.walk_decls(root);
         tu.http = crate::http::collect(root, scope);
         tu.indirect = crate::indirect::collect(root, scope, &mut tu.defs);
-        tu.c = root
-            .get_children()
-            .iter()
-            .find_map(|e| (e.is_in_main_file()).then(|| e.get_language()))
-            .flatten()
-            .is_some_and(|l| l == clang::Language::C)
-            || unit
-                .file
-                .extension()
-                .is_some_and(|e| e == "c" && !args.iter().any(|a| a == "c++" || a == "-xc++"));
+        tu.c = is_c(&unit.file, &args);
         tu.tests_api = crate::tests_api::scan(root, scope, tu.c);
         tu
     }

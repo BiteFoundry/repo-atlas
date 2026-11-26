@@ -1782,7 +1782,10 @@
       "header": "include/ind/cpool.h",
       "decl": "include/ind/cpool.h:9",
       "stage": "C2",
-      "note": "C2-2의 extern \"C\" API. 이 묶음은 보지 않음"
+      "note": "C2-2의 extern \"C\" API(FFI 그룹). include/ind/cpool.h의 extern \"C\" 블록 안 선언, 정의는 C 파일 src/cpool.c",
+      "verb": "C",
+      "label": "cpool_demo",
+      "reg": "include/ind/cpool.h:9"
     }
   ],
   "notFunctions": [
@@ -2046,5 +2049,43 @@
         "why": "람다 본문에 저장소 함수 호출이 없음. 람다 안의 반복이 sleep을 기다리므로 Rust처럼 보고서에만 적음"
       }
     ]
-  }
+  },
+  "notApi": [
+    {
+      "key": "ind::fp::run_fnptr()",
+      "at": "include/ind/demos.hpp:6",
+      "stage": "C2",
+      "why": "include/ind/demos.hpp의 C++ 선언. extern \"C\"가 아니고(C++ 번역 단위), visibility나 내보내기 표시도 없고 클래스 멤버도 아니라 C2-2 규칙의 어느 것에도 들지 않음. main.cpp의 첫 선언 int main()을 libclang이 C 선언으로 알려 번역 단위 전체를 C로 보던 버그로 C API가 되었던 것"
+    },
+    {
+      "key": "ind::tab::run_tables()",
+      "at": "include/ind/demos.hpp:9",
+      "stage": "C2",
+      "why": "include/ind/demos.hpp의 C++ 선언. extern \"C\"가 아니고(C++ 번역 단위), visibility나 내보내기 표시도 없고 클래스 멤버도 아니라 C2-2 규칙의 어느 것에도 들지 않음. main.cpp의 첫 선언 int main()을 libclang이 C 선언으로 알려 번역 단위 전체를 C로 보던 버그로 C API가 되었던 것"
+    },
+    {
+      "key": "ind::cb::run_callbacks()",
+      "at": "include/ind/demos.hpp:12",
+      "stage": "C2",
+      "why": "include/ind/demos.hpp의 C++ 선언. extern \"C\"가 아니고(C++ 번역 단위), visibility나 내보내기 표시도 없고 클래스 멤버도 아니라 C2-2 규칙의 어느 것에도 들지 않음. main.cpp의 첫 선언 int main()을 libclang이 C 선언으로 알려 번역 단위 전체를 C로 보던 버그로 C API가 되었던 것"
+    },
+    {
+      "key": "ind::sp::run_spawn()",
+      "at": "include/ind/demos.hpp:15",
+      "stage": "C2",
+      "why": "include/ind/demos.hpp의 C++ 선언. extern \"C\"가 아니고(C++ 번역 단위), visibility나 내보내기 표시도 없고 클래스 멤버도 아니라 C2-2 규칙의 어느 것에도 들지 않음. main.cpp의 첫 선언 int main()을 libclang이 C 선언으로 알려 번역 단위 전체를 C로 보던 버그로 C API가 되었던 것"
+    },
+    {
+      "key": "ind::ch::run_chan()",
+      "at": "include/ind/demos.hpp:18",
+      "stage": "C2",
+      "why": "include/ind/demos.hpp의 C++ 선언. extern \"C\"가 아니고(C++ 번역 단위), visibility나 내보내기 표시도 없고 클래스 멤버도 아니라 C2-2 규칙의 어느 것에도 들지 않음. main.cpp의 첫 선언 int main()을 libclang이 C 선언으로 알려 번역 단위 전체를 C로 보던 버그로 C API가 되었던 것"
+    },
+    {
+      "key": "ind::timer::run_timers()",
+      "at": "include/ind/demos.hpp:21",
+      "stage": "C2",
+      "why": "include/ind/demos.hpp의 C++ 선언. extern \"C\"가 아니고(C++ 번역 단위), visibility나 내보내기 표시도 없고 클래스 멤버도 아니라 C2-2 규칙의 어느 것에도 들지 않음. main.cpp의 첫 선언 int main()을 libclang이 C 선언으로 알려 번역 단위 전체를 C로 보던 버그로 C API가 되었던 것"
+    }
+  ]
 }

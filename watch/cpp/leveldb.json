@@ -4001,6 +4001,7 @@
         "leveldb::Env::Default()",
         "leveldb::EnvWrapper::Schedule(void (*)(void *), void *)",
         "leveldb::Hash(const char *, size_t, uint32_t)",
+        "leveldb::PosixEnv::BackgroundThreadMain() @util/env_posix.cc",
         "leveldb::PosixEnv::Schedule(void (*)(void *), void *) @util/env_posix.cc",
         "leveldb::Random::Next()",
         "leveldb::Random::Random(uint32_t)",
@@ -4010,7 +4011,7 @@
         "leveldb::port::Mutex::Lock()",
         "leveldb::port::Mutex::Unlock()"
       ],
-      "note": "표본(씨앗 20261111): entry를 손으로 읽어 확인함"
+      "note": "표본(씨앗 20261111): entry를 손으로 읽어 확인함. BackgroundThreadMain은 C2-1의 chan 엣지(RunConcurrent가 부르는 Env::Schedule의 작업 큐를 BackgroundThreadMain이 꺼내 돌림)로 시험 전용 RunConcurrent에서 처음 닿는 그래프 함수"
     },
     {
       "name": "SkipTest.Concurrent5",

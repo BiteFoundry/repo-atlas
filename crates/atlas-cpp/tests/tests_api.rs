@@ -33,10 +33,10 @@ fn skip() -> bool {
     false
 }
 
-/// Builds the fixture with its atlas.toml, configured into a fresh build folder.
+/// Builds the fixture with its atlas.toml (if any), configured into a fresh build folder.
 fn build(name: &str, build_dir: &Path) -> atlas_cpp::Built {
     let dir = fixture(name);
-    let text = std::fs::read_to_string(dir.join("atlas.toml")).expect("atlas.toml");
+    let text = std::fs::read_to_string(dir.join("atlas.toml")).unwrap_or_default();
     let mut config = Config::from_toml(&text).expect("config");
     config.cpp.get_or_insert_with(Default::default).build_dir =
         Some(build_dir.display().to_string());
@@ -315,4 +315,52 @@ fn cpp_mini_test_macros() {
         assert!(!test_code.contains(&keys.key(&s(f, "id"))), "{f}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cpp_indirect_api_is_the_extern_c_function_only() {
+    if skip() {
+        return;
+    }
+    let dir = temp("indirect");
+    let b = build("cpp-indirect", &dir.join("build"));
+    let data = validate(&b);
+    let exp = expected("cpp-indirect");
+    let keys = Keys::new(&exp, &data);
+    // cpool_demo (extern "C" in include/ind/cpool.h) and not the six C++ declarations of
+    // include/ind/demos.hpp, which main.cpp (first declaration `int main()`) once made C API
+    assert_eq!(commands_in(&data, &keys, "FFI"), api_of(&exp));
+    assert_eq!(api_of(&exp).len(), 1);
+    let not: BTreeSet<String> = exp["notApi"]
+        .as_array()
+        .expect("notApi")
+        .iter()
+        .map(|n| s(n, "key"))
+        .collect();
+    assert_eq!(not.len(), 6);
+    for c in data["base"]["commands"].as_array().unwrap() {
+        assert!(!not.contains(&keys.key(&s(c, "root"))), "{c}");
+    }
+    assert_eq!(b.report.lang, "cpp");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A unit's language is the one libclang parses it as: the last `-x`, else the file name ending.
+#[test]
+fn unit_language_from_the_command_not_from_a_declaration() {
+    let c = |f: &str, a: &[&str]| {
+        atlas_cpp::parse::is_c(
+            Path::new(f),
+            &a.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+        )
+    };
+    assert!(c("src/a.c", &["-std=c11"]));
+    assert!(c("include/a.h", &[]));
+    assert!(!c("src/main.cpp", &[]));
+    assert!(!c("src/a.cc", &["-std=c++17"]));
+    assert!(!c("src/a.C", &[]));
+    assert!(!c("src/a.c", &["-x", "c++"]));
+    assert!(!c("include/a.h", &["-xc++-header"]));
+    assert!(c("src/a.cc", &["-x", "c"]));
+    assert!(!c("src/a.c", &["-x", "c++", "-I/x"]));
 }
