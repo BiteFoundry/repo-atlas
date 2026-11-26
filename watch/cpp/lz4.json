@@ -1081,6 +1081,242 @@
       "internal": true,
       "stage": "C2",
       "note": "C2-2 신호 처리기"
+    },
+    {
+      "key": "LZ4IO_compressChunk(void *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 792,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_compressBlockLegacy_fast(const void *, void *, size_t, const void *, size_t) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 919,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_compressBlockLegacy_HC(const void *, void *, size_t, const void *, size_t) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 936,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "TPool_thread(void *) @programs/threadpool.c",
+      "file": "programs/threadpool.c",
+      "line": 414,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_checkWriteOrder(void *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 730,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_compressAndFreeChunk(void *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 819,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_writeDecodedChunk(void *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 1958,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_decompressBlockLegacy(void *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 1985,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_writeDecodedLZ4FChunk(void *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 2349,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_decompressLZ4FChunk(void *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 2381,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_makeBlock(void *, size_t, const void *, size_t, compressFunc_t, void *, int, const LZ4F_CDict *, LZ4F_blockChecksum_t) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1172,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_doNotCompressBlock(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1286,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_compressBlock(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1251,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_compressBlock_continue(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1263,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_compressBlockHC(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1271,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_compressBlockHC_continue(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1280,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_mt_runJob(void *, unsigned int) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1876,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4MID_compress(LZ4HC_CCtx_internal *const, const char *const, char *const, int *, const int, const limitedOutput_directive, const dictCtx_directive) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 711,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4MID_searchExtDict(const BYTE *, U32, const BYTE *const, const LZ4HC_CCtx_internal *, U32) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 550,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4MID_searchHCDict(const BYTE *, U32, const BYTE *const, const LZ4HC_CCtx_internal *, U32) @lib/lz4hc.c",
+      "file": "lib/lz4hc.c",
+      "line": 540,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "TPool_startThread(TPool *) @programs/threadpool.c",
+      "file": "programs/threadpool.c",
+      "line": 357,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_pool_startThreads(LZ4F_pool_t *, unsigned int) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1600,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_compressLegacy_internal(unsigned long long *, const char *, const char *, int, const LZ4IO_prefs_t *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 1057,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_decodeLegacyStream(FILE *, FILE *, const LZ4IO_prefs_t *) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 2019,
+      "start": 2018,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4IO_decompressLZ4F(dRess_t, FILE *const, FILE *const, const LZ4IO_prefs_t *const) @programs/lz4io.c",
+      "file": "programs/lz4io.c",
+      "line": 2432,
+      "start": 2431,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "LZ4F_mt_submit_internal(LZ4F_mtCtx_t *, int) @lib/lz4frame.c",
+      "file": "lib/lz4frame.c",
+      "line": 1948,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
     }
   ],
   "commands": [
@@ -1404,8 +1640,516 @@
       "kind": "call",
       "at": "lib/xxhash.c:574",
       "stage": "C1"
+    },
+    {
+      "isite": "i1",
+      "from": "LZ4IO_compressChunk(void *) @programs/lz4io.c",
+      "to": "LZ4IO_compressBlockLegacy_fast(const void *, void *, size_t, const void *, size_t) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/lz4io.c:801",
+      "stage": "C2",
+      "via": "CompressJobDesc::compress 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i1",
+      "from": "LZ4IO_compressChunk(void *) @programs/lz4io.c",
+      "to": "LZ4IO_compressBlockLegacy_HC(const void *, void *, size_t, const void *, size_t) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/lz4io.c:801",
+      "stage": "C2",
+      "via": "CompressJobDesc::compress 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "TPool_thread(void *) @programs/threadpool.c",
+      "to": "LZ4IO_checkWriteOrder(void *) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/threadpool.c:437",
+      "stage": "C2",
+      "via": "TPool_s::queue 콜백",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "TPool_thread(void *) @programs/threadpool.c",
+      "to": "LZ4IO_compressAndFreeChunk(void *) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/threadpool.c:437",
+      "stage": "C2",
+      "via": "TPool_s::queue 콜백",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "TPool_thread(void *) @programs/threadpool.c",
+      "to": "LZ4IO_readAndProcess(void *) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/threadpool.c:437",
+      "stage": "C2",
+      "via": "TPool_s::queue 콜백",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "TPool_thread(void *) @programs/threadpool.c",
+      "to": "LZ4IO_writeDecodedChunk(void *) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/threadpool.c:437",
+      "stage": "C2",
+      "via": "TPool_s::queue 콜백",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "TPool_thread(void *) @programs/threadpool.c",
+      "to": "LZ4IO_decompressBlockLegacy(void *) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/threadpool.c:437",
+      "stage": "C2",
+      "via": "TPool_s::queue 콜백",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "TPool_thread(void *) @programs/threadpool.c",
+      "to": "LZ4IO_writeDecodedLZ4FChunk(void *) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/threadpool.c:437",
+      "stage": "C2",
+      "via": "TPool_s::queue 콜백",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "TPool_thread(void *) @programs/threadpool.c",
+      "to": "LZ4IO_decompressLZ4FChunk(void *) @programs/lz4io.c",
+      "kind": "dyn",
+      "at": "programs/threadpool.c:437",
+      "stage": "C2",
+      "via": "TPool_s::queue 콜백",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "LZ4F_makeBlock(void *, size_t, const void *, size_t, compressFunc_t, void *, int, const LZ4F_CDict *, LZ4F_blockChecksum_t) @lib/lz4frame.c",
+      "to": "LZ4F_doNotCompressBlock(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "kind": "dyn",
+      "at": "lib/lz4frame.c:1187",
+      "stage": "C2",
+      "via": "compress 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "LZ4F_makeBlock(void *, size_t, const void *, size_t, compressFunc_t, void *, int, const LZ4F_CDict *, LZ4F_blockChecksum_t) @lib/lz4frame.c",
+      "to": "LZ4F_compressBlock(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "kind": "dyn",
+      "at": "lib/lz4frame.c:1187",
+      "stage": "C2",
+      "via": "compress 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "LZ4F_makeBlock(void *, size_t, const void *, size_t, compressFunc_t, void *, int, const LZ4F_CDict *, LZ4F_blockChecksum_t) @lib/lz4frame.c",
+      "to": "LZ4F_compressBlock_continue(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "kind": "dyn",
+      "at": "lib/lz4frame.c:1187",
+      "stage": "C2",
+      "via": "compress 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "LZ4F_makeBlock(void *, size_t, const void *, size_t, compressFunc_t, void *, int, const LZ4F_CDict *, LZ4F_blockChecksum_t) @lib/lz4frame.c",
+      "to": "LZ4F_compressBlockHC(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "kind": "dyn",
+      "at": "lib/lz4frame.c:1187",
+      "stage": "C2",
+      "via": "compress 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "LZ4F_makeBlock(void *, size_t, const void *, size_t, compressFunc_t, void *, int, const LZ4F_CDict *, LZ4F_blockChecksum_t) @lib/lz4frame.c",
+      "to": "LZ4F_compressBlockHC_continue(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+      "kind": "dyn",
+      "at": "lib/lz4frame.c:1187",
+      "stage": "C2",
+      "via": "compress 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i4",
+      "from": "LZ4F_pool_work(LZ4F_poolWorker_t *) @lib/lz4frame.c",
+      "to": "LZ4F_mt_runJob(void *, unsigned int) @lib/lz4frame.c",
+      "kind": "dyn",
+      "at": "lib/lz4frame.c:1580",
+      "stage": "C2",
+      "via": "LZ4F_poolJob_t::fn 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i5",
+      "from": "LZ4MID_compress(LZ4HC_CCtx_internal *const, const char *const, char *const, int *, const int, const limitedOutput_directive, const dictCtx_directive) @lib/lz4hc.c",
+      "to": "LZ4MID_searchExtDict(const BYTE *, U32, const BYTE *const, const LZ4HC_CCtx_internal *, U32) @lib/lz4hc.c",
+      "kind": "dyn",
+      "at": "lib/lz4hc.c:800",
+      "stage": "C2",
+      "via": "searchIntoDict 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i5",
+      "from": "LZ4MID_compress(LZ4HC_CCtx_internal *const, const char *const, char *const, int *, const int, const limitedOutput_directive, const dictCtx_directive) @lib/lz4hc.c",
+      "to": "LZ4MID_searchHCDict(const BYTE *, U32, const BYTE *const, const LZ4HC_CCtx_internal *, U32) @lib/lz4hc.c",
+      "kind": "dyn",
+      "at": "lib/lz4hc.c:800",
+      "stage": "C2",
+      "via": "searchIntoDict 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i12",
+      "from": "TPool_startThread(TPool *) @programs/threadpool.c",
+      "to": "TPool_thread(void *) @programs/threadpool.c",
+      "kind": "spawn",
+      "at": "programs/threadpool.c:359",
+      "stage": "C2"
+    },
+    {
+      "isite": "i13",
+      "from": "LZ4F_pool_startThreads(LZ4F_pool_t *, unsigned int) @lib/lz4frame.c",
+      "to": "LZ4F_pool_thread(void *) @lib/lz4frame.c",
+      "kind": "spawn",
+      "at": "lib/lz4frame.c:1630",
+      "stage": "C2"
+    },
+    {
+      "isite": "i14",
+      "from": "LZ4IO_compressChunk(void *) @programs/lz4io.c",
+      "to": "TPool_thread(void *) @programs/threadpool.c",
+      "kind": "chan",
+      "at": [
+        "programs/lz4io.c:815"
+      ],
+      "stage": "C2",
+      "via": "TPool_job 채널 ⇢",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i14",
+      "from": "LZ4IO_readAndProcess(void *) @programs/lz4io.c",
+      "to": "TPool_thread(void *) @programs/threadpool.c",
+      "kind": "chan",
+      "at": [
+        "programs/lz4io.c:880",
+        "programs/lz4io.c:884"
+      ],
+      "stage": "C2",
+      "via": "TPool_job 채널 ⇢",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i14",
+      "from": "LZ4IO_compressLegacy_internal(unsigned long long *, const char *, const char *, int, const LZ4IO_prefs_t *) @programs/lz4io.c",
+      "to": "TPool_thread(void *) @programs/threadpool.c",
+      "kind": "chan",
+      "at": [
+        "programs/lz4io.c:1122"
+      ],
+      "stage": "C2",
+      "via": "TPool_job 채널 ⇢",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i14",
+      "from": "LZ4IO_decompressBlockLegacy(void *) @programs/lz4io.c",
+      "to": "TPool_thread(void *) @programs/threadpool.c",
+      "kind": "chan",
+      "at": [
+        "programs/lz4io.c:2011"
+      ],
+      "stage": "C2",
+      "via": "TPool_job 채널 ⇢",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i14",
+      "from": "LZ4IO_decodeLegacyStream(FILE *, FILE *, const LZ4IO_prefs_t *) @programs/lz4io.c",
+      "to": "TPool_thread(void *) @programs/threadpool.c",
+      "kind": "chan",
+      "at": [
+        "programs/lz4io.c:2084"
+      ],
+      "stage": "C2",
+      "via": "TPool_job 채널 ⇢",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i14",
+      "from": "LZ4IO_decompressLZ4FChunk(void *) @programs/lz4io.c",
+      "to": "TPool_thread(void *) @programs/threadpool.c",
+      "kind": "chan",
+      "at": [
+        "programs/lz4io.c:2423"
+      ],
+      "stage": "C2",
+      "via": "TPool_job 채널 ⇢",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i14",
+      "from": "LZ4IO_decompressLZ4F(dRess_t, FILE *const, FILE *const, const LZ4IO_prefs_t *const) @programs/lz4io.c",
+      "to": "TPool_thread(void *) @programs/threadpool.c",
+      "kind": "chan",
+      "at": [
+        "programs/lz4io.c:2507"
+      ],
+      "stage": "C2",
+      "via": "TPool_job 채널 ⇢",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i15",
+      "from": "LZ4F_mt_submit_internal(LZ4F_mtCtx_t *, int) @lib/lz4frame.c",
+      "to": "LZ4F_pool_work(LZ4F_poolWorker_t *) @lib/lz4frame.c",
+      "kind": "chan",
+      "at": "lib/lz4frame.c:1958",
+      "stage": "C2",
+      "via": "LZ4F_poolJob_t 채널 ⇢",
+      "conf": "inferred"
     }
   ],
+  "indirect": {
+    "by": "C2-1",
+    "about": "C2-1 간접 엣지 정답. 빌드한 번역 단위의 간접 호출 곳을 모두 적음(30곳 이하라 뽑지 않음). isite는 edges의 isite와 같음. targets가 빈 곳은 엣지가 없어야 하는 곳. 형식과 규칙은 docs/result-cpp2/C2-1-design.md",
+    "frame": "compile_commands.json의 22개 항목(파일 12개). lib/lz4frame.c는 LZ4F_MULTITHREAD=1인 두 항목과 없는 한 항목",
+    "found": "cxxscan 출력에서 대상이 변수, 필드, 매개변수이거나 비어 있는 CallExpr과, 호출 자리가 아닌 저장소 함수 DeclRefExpr을 뽑고, grep으로 std::thread, pthread_create, std::async, condition_variable, pthread_cond, CondVar, std::function을 찾은 뒤 모두 손으로 읽음. 대상은 소스에서 값이 흘러가는 길을 따라 손으로 찾음",
+    "excluded": [
+      "함수 포인터 typedef와 매크로로 고르는 압축 함수(LZ4_compress_generic의 인라인 분기): 함수 포인터 값이 아님"
+    ],
+    "sites": [
+      {
+        "id": "i1",
+        "at": "programs/lz4io.c:801",
+        "from": "LZ4IO_compressChunk(void *) @programs/lz4io.c",
+        "how": "cjd->compress(...)",
+        "kind": "dyn",
+        "targets": [
+          "LZ4IO_compressBlockLegacy_fast(const void *, void *, size_t, const void *, size_t) @programs/lz4io.c",
+          "LZ4IO_compressBlockLegacy_HC(const void *, void *, size_t, const void *, size_t) @programs/lz4io.c"
+        ],
+        "via": "CompressJobDesc::compress 함수 포인터",
+        "conf": "inferred",
+        "note": "compressionFunction(lz4io.c:1064, 삼항으로 둘 중 하나) -> rjd.compress(1116) -> cjd->compress = rjd->compress(875)"
+      },
+      {
+        "id": "i2",
+        "at": "programs/threadpool.c:437",
+        "from": "TPool_thread(void *) @programs/threadpool.c",
+        "how": "job.job_function(job.arg)",
+        "kind": "dyn",
+        "targets": [
+          "LZ4IO_checkWriteOrder(void *) @programs/lz4io.c",
+          "LZ4IO_compressAndFreeChunk(void *) @programs/lz4io.c",
+          "LZ4IO_readAndProcess(void *) @programs/lz4io.c",
+          "LZ4IO_writeDecodedChunk(void *) @programs/lz4io.c",
+          "LZ4IO_decompressBlockLegacy(void *) @programs/lz4io.c",
+          "LZ4IO_writeDecodedLZ4FChunk(void *) @programs/lz4io.c",
+          "LZ4IO_decompressLZ4FChunk(void *) @programs/lz4io.c"
+        ],
+        "via": "TPool_s::queue 콜백",
+        "conf": "inferred",
+        "note": "TPool_submitJob(ctx, fn, arg)의 fn -> TPool_submitJob_internal -> job.job_function -> ctx->queue[tail] -> ctx->queue[head]를 담은 지역 변수 job. 넘기는 곳은 lz4io.c의 815, 880, 884, 1122, 2011, 2084, 2423, 2507"
+      },
+      {
+        "id": "i3",
+        "at": "lib/lz4frame.c:1187",
+        "from": "LZ4F_makeBlock(void *, size_t, const void *, size_t, compressFunc_t, void *, int, const LZ4F_CDict *, LZ4F_blockChecksum_t) @lib/lz4frame.c",
+        "how": "compress(lz4ctx, ...)",
+        "kind": "dyn",
+        "targets": [
+          "LZ4F_doNotCompressBlock(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+          "LZ4F_compressBlock(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+          "LZ4F_compressBlock_continue(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+          "LZ4F_compressBlockHC(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c",
+          "LZ4F_compressBlockHC_continue(void *, const char *, char *, int, int, int, const LZ4F_CDict *) @lib/lz4frame.c"
+        ],
+        "via": "compress 함수 포인터",
+        "conf": "inferred",
+        "note": "매개변수 compress. LZ4F_selectCompression의 반환(다섯 함수, lz4frame.c:1292)을 담은 지역 변수(1372, 2400)와 LZ4F_compressBlocks_internal의 매개변수(1229)가 넘김. LZ4F_compressJob이 LZ4F_doNotCompressBlock(1447)이나 LZ4F_selectCompression(...)(1460)을 LZ4F_compressBlocks_internal에 넘김"
+      },
+      {
+        "id": "i4",
+        "at": "lib/lz4frame.c:1580",
+        "from": "LZ4F_pool_work(LZ4F_poolWorker_t *) @lib/lz4frame.c",
+        "how": "job.fn(job.arg, worker->workerID)",
+        "kind": "dyn",
+        "targets": [
+          "LZ4F_mt_runJob(void *, unsigned int) @lib/lz4frame.c"
+        ],
+        "via": "LZ4F_poolJob_t::fn 함수 포인터",
+        "conf": "inferred",
+        "note": "LZ4F_pool_submit(pool, LZ4F_mt_runJob, job)(lz4frame.c:1958) -> job->fn = fn(1738) -> LZ4F_pool_pop의 반환을 담은 지역 변수 job. LZ4F_MULTITHREAD=1로 컴파일한 두 번역 단위의 정의. LZ4F_MULTITHREAD 없는 셋째 번역 단위에서는 LZ4F_pool_submit이 1820줄의 다른 정의로 fn(arg, 0)을 바로 부름"
+      },
+      {
+        "id": "i5",
+        "at": "lib/lz4hc.c:800",
+        "from": "LZ4MID_compress(LZ4HC_CCtx_internal *const, const char *const, char *const, int *, const int, const limitedOutput_directive, const dictCtx_directive) @lib/lz4hc.c",
+        "how": "searchIntoDict(ip, ipIndex, ...)",
+        "kind": "dyn",
+        "targets": [
+          "LZ4MID_searchExtDict(const BYTE *, U32, const BYTE *const, const LZ4HC_CCtx_internal *, U32) @lib/lz4hc.c",
+          "LZ4MID_searchHCDict(const BYTE *, U32, const BYTE *const, const LZ4HC_CCtx_internal *, U32) @lib/lz4hc.c"
+        ],
+        "via": "searchIntoDict 함수 포인터",
+        "conf": "inferred",
+        "note": "지역 상수 searchIntoDict = select_searchDict_function(...)(lz4hc.c:739)의 반환(둘과 NULL)"
+      },
+      {
+        "id": "i6",
+        "at": "lib/lz4frame.c:132",
+        "from": "LZ4F_calloc(size_t, LZ4F_CustomMem) @lib/lz4frame.c",
+        "how": "cmem.customCalloc(...)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "LZ4F_CustomMem은 API 사용자가 넘김(LZ4F_createCompressionContext_advanced 등). 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i7",
+        "at": "lib/lz4frame.c:139",
+        "from": "LZ4F_calloc(size_t, LZ4F_CustomMem) @lib/lz4frame.c",
+        "how": "cmem.customAlloc(...)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "LZ4F_CustomMem은 API 사용자가 넘김(LZ4F_createCompressionContext_advanced 등). 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i8",
+        "at": "lib/lz4frame.c:148",
+        "from": "LZ4F_malloc(size_t, LZ4F_CustomMem) @lib/lz4frame.c",
+        "how": "cmem.customAlloc(...)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "LZ4F_CustomMem은 API 사용자가 넘김(LZ4F_createCompressionContext_advanced 등). 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i9",
+        "at": "lib/lz4frame.c:159",
+        "from": "LZ4F_free(void *, LZ4F_CustomMem) @lib/lz4frame.c",
+        "how": "cmem.customFree(...)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "LZ4F_CustomMem은 API 사용자가 넘김(LZ4F_createCompressionContext_advanced 등). 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i10",
+        "at": "lib/lz4file.c:56",
+        "from": "fileMalloc(size_t, LZ4F_CustomMem) @lib/lz4file.c",
+        "how": "cmem.customAlloc(...)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "LZ4F_CustomMem은 API 사용자가 넘김(LZ4F_createCompressionContext_advanced 등). 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i11",
+        "at": "lib/lz4file.c:63",
+        "from": "fileFree(void *, LZ4F_CustomMem) @lib/lz4file.c",
+        "how": "cmem.customFree(...)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "LZ4F_CustomMem은 API 사용자가 넘김(LZ4F_createCompressionContext_advanced 등). 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i12",
+        "at": "programs/threadpool.c:359",
+        "from": "TPool_startThread(TPool *) @programs/threadpool.c",
+        "how": "pthread_create(..., &TPool_thread, ctx)",
+        "kind": "spawn",
+        "targets": [
+          "TPool_thread(void *) @programs/threadpool.c"
+        ]
+      },
+      {
+        "id": "i13",
+        "at": "lib/lz4frame.c:1630",
+        "from": "LZ4F_pool_startThreads(LZ4F_pool_t *, unsigned int) @lib/lz4frame.c",
+        "how": "pthread_create(..., LZ4F_pool_thread, ...)",
+        "kind": "spawn",
+        "targets": [
+          "LZ4F_pool_thread(void *) @lib/lz4frame.c"
+        ]
+      },
+      {
+        "id": "i14",
+        "at": "programs/threadpool.c:495",
+        "from": [
+          "LZ4IO_compressChunk(void *) @programs/lz4io.c",
+          "LZ4IO_compressLegacy_internal(unsigned long long *, const char *, const char *, int, const LZ4IO_prefs_t *) @programs/lz4io.c",
+          "LZ4IO_decodeLegacyStream(FILE *, FILE *, const LZ4IO_prefs_t *) @programs/lz4io.c",
+          "LZ4IO_decompressBlockLegacy(void *) @programs/lz4io.c",
+          "LZ4IO_decompressLZ4F(dRess_t, FILE *const, FILE *const, const LZ4IO_prefs_t *const) @programs/lz4io.c",
+          "LZ4IO_decompressLZ4FChunk(void *) @programs/lz4io.c",
+          "LZ4IO_readAndProcess(void *) @programs/lz4io.c"
+        ],
+        "how": "큐에 넣고 조건 변수로 깨움",
+        "kind": "chan",
+        "targets": [
+          "TPool_thread(void *) @programs/threadpool.c"
+        ],
+        "via": "TPool_job 채널 ⇢",
+        "conf": "inferred",
+        "note": "TPool_submitJob_internal이 ctx->queue[tail]에 넣고 pthread_cond_signal(&queuePopCond). TPool_thread가 pthread_cond_wait(&queuePopCond)하고 ctx->queue[head]를 꺼냄. TPool_submitJob_internal과 TPool_submitJob은 매개변수를 넣거나 넘기기만 하므로 TPool_submitJob을 부르는 lz4io.c의 일곱 함수로 올림"
+      },
+      {
+        "id": "i15",
+        "at": "lib/lz4frame.c:1738",
+        "from": [
+          "LZ4F_mt_submit_internal(LZ4F_mtCtx_t *, int) @lib/lz4frame.c"
+        ],
+        "how": "큐에 넣고 조건 변수로 깨움",
+        "kind": "chan",
+        "targets": [
+          "LZ4F_pool_work(LZ4F_poolWorker_t *) @lib/lz4frame.c"
+        ],
+        "via": "LZ4F_poolJob_t 채널 ⇢",
+        "conf": "inferred",
+        "note": "LZ4F_pool_submit이 pool->queue에 쓰고 LZ4F_cond_signal(&jobQueued)(매크로, pthread_cond_signal). LZ4F_pool_work가 LZ4F_cond_wait(&jobQueued)하고 원소를 돌려주기만 하는 LZ4F_pool_pop으로 꺼냄. LZ4F_pool_submit은 매개변수를 넣기만 하므로 LZ4F_mt_submit_internal로 올림"
+      },
+      {
+        "id": "i16",
+        "at": "programs/lz4io.c:1523",
+        "from": "LZ4IO_mapInput",
+        "how": "busAction.sa_handler = LZ4IO_mmapFaultHandler",
+        "kind": "call",
+        "targets": [],
+        "note": "신호 처리기(C2-2 몫). 저장소 밖 구조체 필드에 담기만 하므로 C2-1 엣지 없음"
+      },
+      {
+        "id": "i17",
+        "at": "programs/threadpool.c:474",
+        "from": "TPool_jobsCompleted(TPool *)",
+        "how": "pthread_cond_wait(&ctx->queuePushCond)",
+        "kind": "chan",
+        "targets": [],
+        "note": "queuePushCond는 TPool_thread가 신호하지만 큐에 넣지 않고 TPool_jobsCompleted도 꺼내지 않음. chan 엣지 없음"
+      }
+    ],
+    "counts": {
+      "sites": 17,
+      "sitesWithEdges": 9,
+      "edges": 27,
+      "byKind": {
+        "dyn": 17,
+        "spawn": 2,
+        "chan": 8
+      },
+      "addedFunctions": 26
+    }
+  },
   "api": [
     {
       "key": "LZ4_compress(const char *, char *, int)",

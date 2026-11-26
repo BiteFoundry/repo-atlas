@@ -464,6 +464,49 @@
       "line": 233,
       "stage": "C2",
       "note": "C2-2 신호 처리기"
+    },
+    {
+      "key": "real_main(int, char **) @src/ninja.cc",
+      "file": "src/ninja.cc",
+      "line": 1953,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "CLParser::IsSystemInclude(string)",
+      "file": "src/clparser.cc",
+      "line": 61,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "ToLowerASCII(char)",
+      "file": "src/string_piece_util.h",
+      "line": 27,
+      "header": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "Plan::CleanNode(DependencyScan *, Node *, string *)",
+      "file": "src/build.cc",
+      "line": 269,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "Node::dirty() const",
+      "file": "src/graph.h",
+      "line": 95,
+      "header": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
     }
   ],
   "commands": [
@@ -1005,8 +1048,328 @@
       "kind": "call",
       "at": "src/graph.cc:728",
       "stage": "C1"
+    },
+    {
+      "isite": "i1",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolRestat(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:1996",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i1",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolUrtle(const Options *, int, char **) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:1996",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolBrowse(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolClean(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolCommands(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolInputs(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolMultiInputs(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolGraph(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolTargets(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolCompilationDatabase(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolCompilationDatabaseForTargets(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolRecompact(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i2",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolRules(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2016",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolDeps(const Options *, int, char **) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2025",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolMissingDeps(const Options *, int, char **) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2025",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolQuery(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2025",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i3",
+      "from": "real_main(int, char **) @src/ninja.cc",
+      "to": "NinjaMain::ToolCleanDead(const Options *, int, char *[]) @src/ninja.cc",
+      "kind": "dyn",
+      "at": "src/ninja.cc:2025",
+      "stage": "C2",
+      "via": "kTools 표",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i4",
+      "from": "CLParser::IsSystemInclude(string)",
+      "to": "ToLowerASCII(char)",
+      "kind": "call",
+      "at": "src/clparser.cc:62",
+      "stage": "C2"
+    },
+    {
+      "isite": "i5",
+      "from": "CLParser::FilterInputFilename(string)",
+      "to": "ToLowerASCII(char)",
+      "kind": "call",
+      "at": "src/clparser.cc:70",
+      "stage": "C2"
+    },
+    {
+      "isite": "i6",
+      "from": "Plan::CleanNode(DependencyScan *, Node *, string *)",
+      "to": "Node::dirty() const",
+      "kind": "call",
+      "at": "src/build.cc:288",
+      "stage": "C2"
     }
   ],
+  "indirect": {
+    "by": "C2-1",
+    "about": "C2-1 간접 엣지 정답. 빌드한 번역 단위의 간접 호출 곳을 모두 적음(30곳 이하라 뽑지 않음). isite는 edges의 isite와 같음. targets가 빈 곳은 엣지가 없어야 하는 곳. 형식과 규칙은 docs/result-cpp2/C2-1-design.md",
+    "frame": "compile_commands.json의 35개 번역 단위. src/third_party/는 뺌. 빌드한 코드에 스레드와 조건 변수가 없음(하위 프로세스는 posix_spawn이고 Rust처럼 spawn 엣지가 아님)",
+    "found": "cxxscan 출력에서 대상이 변수, 필드, 매개변수이거나 비어 있는 CallExpr과, 호출 자리가 아닌 저장소 함수 DeclRefExpr을 뽑고, grep으로 std::thread, pthread_create, std::async, condition_variable, pthread_cond, CondVar, std::function을 찾은 뒤 모두 손으로 읽음. 대상은 소스에서 값이 흘러가는 길을 따라 손으로 찾음",
+    "excluded": [
+      "src/util.cc:718 등 std::find_if에 넘긴 람다: 람다 본문의 호출은 C1(감싼 함수의 엣지)",
+      "subprocess-posix.cc:133 posix_spawn: 프로세스 시작. 함수를 시작하지 않음"
+    ],
+    "sites": [
+      {
+        "id": "i1",
+        "at": "src/ninja.cc:1996",
+        "from": "real_main(int, char **) @src/ninja.cc",
+        "how": "(ninja.*options.tool->func)(&options, argc, argv)",
+        "kind": "dyn",
+        "targets": [
+          "NinjaMain::ToolRestat(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolUrtle(const Options *, int, char **) @src/ninja.cc"
+        ],
+        "via": "kTools 표",
+        "conf": "inferred",
+        "note": "ChooseTool의 정적 지역 표 kTools(src/ninja.cc:1387)의 멤버 함수 포인터 Tool::func. 손으로 읽은 대상은 when이 RUN_AFTER_FLAGS인 도구. 필드 단위로 모으면 세 곳 모두 17개가 대상이지만 엣지는 (real_main, 도구) 쌍이라 같음"
+      },
+      {
+        "id": "i2",
+        "at": "src/ninja.cc:2016",
+        "from": "real_main(int, char **) @src/ninja.cc",
+        "how": "(ninja.*options.tool->func)(&options, argc, argv)",
+        "kind": "dyn",
+        "targets": [
+          "NinjaMain::ToolBrowse(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolClean(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolCommands(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolInputs(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolMultiInputs(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolGraph(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolTargets(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolCompilationDatabase(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolCompilationDatabaseForTargets(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolRecompact(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolRules(const Options *, int, char *[]) @src/ninja.cc"
+        ],
+        "via": "kTools 표",
+        "conf": "inferred",
+        "note": "ChooseTool의 정적 지역 표 kTools(src/ninja.cc:1387)의 멤버 함수 포인터 Tool::func. 손으로 읽은 대상은 when이 RUN_AFTER_LOAD인 도구. 필드 단위로 모으면 세 곳 모두 17개가 대상이지만 엣지는 (real_main, 도구) 쌍이라 같음"
+      },
+      {
+        "id": "i3",
+        "at": "src/ninja.cc:2025",
+        "from": "real_main(int, char **) @src/ninja.cc",
+        "how": "(ninja.*options.tool->func)(&options, argc, argv)",
+        "kind": "dyn",
+        "targets": [
+          "NinjaMain::ToolDeps(const Options *, int, char **) @src/ninja.cc",
+          "NinjaMain::ToolMissingDeps(const Options *, int, char **) @src/ninja.cc",
+          "NinjaMain::ToolQuery(const Options *, int, char *[]) @src/ninja.cc",
+          "NinjaMain::ToolCleanDead(const Options *, int, char *[]) @src/ninja.cc"
+        ],
+        "via": "kTools 표",
+        "conf": "inferred",
+        "note": "ChooseTool의 정적 지역 표 kTools(src/ninja.cc:1387)의 멤버 함수 포인터 Tool::func. 손으로 읽은 대상은 when이 RUN_AFTER_LOGS인 도구. 필드 단위로 모으면 세 곳 모두 17개가 대상이지만 엣지는 (real_main, 도구) 쌍이라 같음"
+      },
+      {
+        "id": "i4",
+        "at": "src/clparser.cc:62",
+        "from": "CLParser::IsSystemInclude(string)",
+        "how": "transform(..., ToLowerASCII)",
+        "kind": "call",
+        "targets": [
+          "ToLowerASCII(char)"
+        ],
+        "note": "저장소 밖 함수(std::transform)에 넘긴 함수"
+      },
+      {
+        "id": "i5",
+        "at": "src/clparser.cc:70",
+        "from": "CLParser::FilterInputFilename(string)",
+        "how": "transform(..., ToLowerASCII)",
+        "kind": "call",
+        "targets": [
+          "ToLowerASCII(char)"
+        ],
+        "note": "저장소 밖 함수(std::transform)에 넘긴 함수"
+      },
+      {
+        "id": "i6",
+        "at": "src/build.cc:288",
+        "from": "Plan::CleanNode(DependencyScan *, Node *, string *)",
+        "how": "find_if(begin, end, mem_fn(&Node::dirty))",
+        "kind": "call",
+        "targets": [
+          "Node::dirty() const"
+        ],
+        "note": "std::mem_fn으로 감싸 저장소 밖 함수(std::find_if)에 넘긴 멤버 함수"
+      },
+      {
+        "id": "i7",
+        "at": "src/subprocess-posix.cc:266",
+        "from": "SubprocessSet::SubprocessSet()",
+        "how": "act.sa_handler = SetInterruptedFlag",
+        "kind": "call",
+        "targets": [],
+        "note": "신호 처리기(C2-2 몫). 저장소 밖 구조체 필드에 담기만 하므로 C2-1 엣지 없음"
+      },
+      {
+        "id": "i8",
+        "at": "src/subprocess-posix.cc:285",
+        "from": "SubprocessSet::SubprocessSet()",
+        "how": "act.sa_sigaction = SigChldHandler",
+        "kind": "call",
+        "targets": [],
+        "note": "신호 처리기(C2-2 몫)"
+      }
+    ],
+    "counts": {
+      "sites": 8,
+      "sitesWithEdges": 6,
+      "edges": 20,
+      "byKind": {
+        "dyn": 17,
+        "call": 3
+      },
+      "addedFunctions": 5
+    }
+  },
   "notSignals": [
     {
       "at": "src/subprocess-posix.cc:269",

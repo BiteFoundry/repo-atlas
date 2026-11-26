@@ -403,6 +403,55 @@ if (!opt.quiet) {
   if (res.api) list('맞지 않는 FFI API', res.api.missing);
   if (res.api && exp.complete) list('정답에 없는 FFI', res.api.extra);
 }
+// C2-1 indirect edges: `via` and `conf` of the expected edges that have them, and indirect call sites
+// (`isite`) found whole, in part or not at all. A different via or conf fails the run.
+function compareIndirect(exp, data, idToKey, inStage, res, out, opt) {
+  const want = (exp.edges || []).filter((e) => inStage(e) && (e.isite !== undefined || e.via !== undefined || e.conf !== undefined));
+  if (!want.length) return;
+  const got = new Map(); // "from\tto\tkind" -> data edge
+  for (const d of data.base.edges) {
+    const k = idToKey.get(d.from) + '\t' + idToKey.get(d.to) + '\t' + d.kind;
+    if (!got.has(k)) got.set(k, d);
+  }
+  const r = { expected: want.length, found: 0, viaDiff: [], confDiff: [], sites: { expected: 0, found: 0, partial: 0, none: 0 } };
+  const sites = new Map();
+  for (const e of want) {
+    const d = got.get(e.from + '\t' + e.to + '\t' + e.kind);
+    const label = e.from + ' -> ' + e.to + ' [' + e.kind + ']';
+    if (d) {
+      r.found++;
+      if (e.via !== undefined && (d.via ?? '') !== e.via) r.viaDiff.push(label + ': 정답 ' + e.via + ', 지금 ' + (d.via ?? '(없음)'));
+      if ((e.conf ?? '') !== (d.conf ?? '')) r.confDiff.push(label + ': 정답 ' + (e.conf ?? '(없음)') + ', 지금 ' + (d.conf ?? '(없음)'));
+    }
+    if (e.isite !== undefined) {
+      const s = sites.get(e.isite) ?? { all: 0, ok: 0 };
+      s.all++;
+      if (d) s.ok++;
+      sites.set(e.isite, s);
+    }
+  }
+  for (const s of sites.values()) {
+    r.sites.expected++;
+    if (s.ok === s.all) r.sites.found++;
+    else if (s.ok > 0) r.sites.partial++;
+    else r.sites.none++;
+  }
+  res.indirect = r;
+  if (r.viaDiff.length + r.confDiff.length) res.ok = false;
+  if (opt.json) writeFileSync(opt.json, JSON.stringify(res, null, 1) + '\n');
+  out.push('', '## 간접 엣지 (C2-1)', '', '| 항목 | 정답 | 찾음 | 그 밖 |', '|---|---|---|---|');
+  out.push('| via, conf가 있는 엣지 | ' + r.expected + ' | ' + r.found + ' | via 다름 ' + r.viaDiff.length + ', conf 다름 ' + r.confDiff.length + ' |');
+  out.push('| 간접 호출 곳 | ' + r.sites.expected + ' | ' + r.sites.found + ' | 일부만 ' + r.sites.partial + ', 없음 ' + r.sites.none + ' |');
+  if (!opt.quiet) {
+    for (const [title, xs] of [['via가 다른 엣지', r.viaDiff], ['conf가 다른 엣지', r.confDiff]]) {
+      if (!xs.length) continue;
+      out.push('', title + ' (' + xs.length + ')');
+      for (const x of xs.slice(0, 40)) out.push('- ' + x);
+    }
+  }
+}
+compareIndirect(exp, data, idToKey, inStage, res, out, opt);
+
 console.log(out.join('\n'));
 process.exit(res.ok ? 0 : 1);
 

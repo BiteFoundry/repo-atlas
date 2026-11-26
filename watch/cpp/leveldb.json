@@ -892,7 +892,7 @@
       "file": "util/env_posix.cc",
       "line": 814,
       "stage": "C2",
-      "note": "C2-2 시험 entry 대조용",
+      "note": "C2-2 시험 entry 대조용. C2-1 간접 엣지 정답(백그라운드 큐)에도 씀",
       "internal": true
     },
     {
@@ -1978,6 +1978,226 @@
       "line": 38,
       "stage": "C2",
       "note": "C2-2 API 대조용(LEVELDB_EXPORT 클래스)"
+    },
+    {
+      "key": "leveldb::Iterator::CleanupNode::Run()",
+      "file": "include/leveldb/iterator.h",
+      "line": 90,
+      "header": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::CleanupIteratorState(void *, void *) @db/db_impl.cc",
+      "file": "db/db_impl.cc",
+      "line": 1071,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::UnrefEntry(void *, void *) @db/table_cache.cc",
+      "file": "db/table_cache.cc",
+      "line": 26,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::DeleteBlock(void *, void *) @table/table.cc",
+      "file": "table/table.cc",
+      "line": 136,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::ReleaseBlock(void *, void *) @table/table.cc",
+      "file": "table/table.cc",
+      "line": 145,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb_filterpolicy_t::~leveldb_filterpolicy_t()",
+      "file": "db/c.cc",
+      "line": 110,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb_filterpolicy_create_bloom(int)::Wrapper::DoNothing(void *) @db/c.cc",
+      "file": "db/c.cc",
+      "line": 474,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::WriteBatchPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc",
+      "file": "db/dumpfile.cc",
+      "line": 97,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::VersionEditPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc",
+      "file": "db/dumpfile.cc",
+      "line": 128,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
+      "file": "db/version_set.cc",
+      "line": 281,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::Version::Get(const ReadOptions &, const LookupKey &, std::string *, GetStats *)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
+      "file": "db/version_set.cc",
+      "line": 341,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::Version::RecordReadSample(Slice)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
+      "file": "db/version_set.cc",
+      "line": 425,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::Table::InternalGet(const ReadOptions &, const Slice &, void *, void (*)(void *, const Slice &, const Slice &))",
+      "file": "table/table.cc",
+      "line": 214,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::SaveValue(void *, const Slice &, const Slice &) @db/version_set.cc",
+      "file": "db/version_set.cc",
+      "line": 262,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::TwoLevelIterator::InitDataBlock() @table/two_level_iterator.cc",
+      "file": "table/two_level_iterator.cc",
+      "line": 146,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::Table::BlockReader(void *, const ReadOptions &, const Slice &)",
+      "file": "table/table.cc",
+      "line": 153,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::GetFileIterator(void *, const ReadOptions &, const Slice &) @db/version_set.cc",
+      "file": "db/version_set.cc",
+      "line": 210,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::LRUCache::Unref(LRUHandle *) @util/cache.cc",
+      "file": "util/cache.cc",
+      "line": 227,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::DeleteEntry(const Slice &, void *) @db/table_cache.cc",
+      "file": "db/table_cache.cc",
+      "line": 19,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::DeleteCachedBlock(const Slice &, void *) @table/table.cc",
+      "file": "table/table.cc",
+      "line": 140,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::PosixEnv::BackgroundThreadMain() @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 835,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::DBImpl::BGWork(void *)",
+      "file": "db/db_impl.cc",
+      "line": 685,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::PosixEnv::StartThread(void (*)(void *), void *) @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 694,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::PosixEnv::BackgroundThreadEntryPoint(PosixEnv *) @util/env_posix.cc",
+      "file": "util/env_posix.cc",
+      "line": 750,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
+    },
+    {
+      "key": "leveldb::NewestFirst(FileMetaData *, FileMetaData *) @db/version_set.cc",
+      "file": "db/version_set.cc",
+      "line": 277,
+      "internal": true,
+      "stage": "C2",
+      "by": "C2-1",
+      "note": "C2-1 간접 엣지 정답에 쓰는 함수"
     }
   ],
   "commands": [
@@ -2425,8 +2645,475 @@
       "kind": "call",
       "at": "util/env_posix.cc:646",
       "stage": "C1"
+    },
+    {
+      "isite": "i1",
+      "from": "leveldb::Iterator::CleanupNode::Run()",
+      "to": "leveldb::CleanupIteratorState(void *, void *) @db/db_impl.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/iterator.h:92",
+      "stage": "C2",
+      "via": "CleanupNode::function 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i1",
+      "from": "leveldb::Iterator::CleanupNode::Run()",
+      "to": "leveldb::UnrefEntry(void *, void *) @db/table_cache.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/iterator.h:92",
+      "stage": "C2",
+      "via": "CleanupNode::function 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i1",
+      "from": "leveldb::Iterator::CleanupNode::Run()",
+      "to": "leveldb::DeleteBlock(void *, void *) @table/table.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/iterator.h:92",
+      "stage": "C2",
+      "via": "CleanupNode::function 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i1",
+      "from": "leveldb::Iterator::CleanupNode::Run()",
+      "to": "leveldb::ReleaseBlock(void *, void *) @table/table.cc",
+      "kind": "dyn",
+      "at": "include/leveldb/iterator.h:92",
+      "stage": "C2",
+      "via": "CleanupNode::function 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i5",
+      "from": "leveldb_filterpolicy_t::~leveldb_filterpolicy_t()",
+      "to": "leveldb_filterpolicy_create_bloom(int)::Wrapper::DoNothing(void *) @db/c.cc",
+      "kind": "dyn",
+      "at": "db/c.cc:110",
+      "stage": "C2",
+      "via": "leveldb_filterpolicy_t::destructor_ 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i11",
+      "from": "leveldb::PrintLogContents(Env *, const std::string &, void (*)(uint64_t, Slice, WritableFile *), WritableFile *) @db/dumpfile.cc",
+      "to": "leveldb::WriteBatchPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc",
+      "kind": "dyn",
+      "at": "db/dumpfile.cc:68",
+      "stage": "C2",
+      "via": "func 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i11",
+      "from": "leveldb::PrintLogContents(Env *, const std::string &, void (*)(uint64_t, Slice, WritableFile *), WritableFile *) @db/dumpfile.cc",
+      "to": "leveldb::VersionEditPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc",
+      "kind": "dyn",
+      "at": "db/dumpfile.cc:68",
+      "stage": "C2",
+      "via": "func 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i12",
+      "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
+      "to": "leveldb::Version::Get(const ReadOptions &, const LookupKey &, std::string *, GetStats *)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
+      "kind": "dyn",
+      "at": [
+        "db/version_set.cc:298",
+        "db/version_set.cc:316"
+      ],
+      "stage": "C2",
+      "via": "func 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i12",
+      "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
+      "to": "leveldb::Version::RecordReadSample(Slice)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
+      "kind": "dyn",
+      "at": [
+        "db/version_set.cc:298",
+        "db/version_set.cc:316"
+      ],
+      "stage": "C2",
+      "via": "func 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i14",
+      "from": "leveldb::Table::InternalGet(const ReadOptions &, const Slice &, void *, void (*)(void *, const Slice &, const Slice &))",
+      "to": "leveldb::SaveValue(void *, const Slice &, const Slice &) @db/version_set.cc",
+      "kind": "dyn",
+      "at": "table/table.cc:231",
+      "stage": "C2",
+      "via": "handle_result 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i15",
+      "from": "leveldb::TwoLevelIterator::InitDataBlock() @table/two_level_iterator.cc",
+      "to": "leveldb::Table::BlockReader(void *, const ReadOptions &, const Slice &)",
+      "kind": "dyn",
+      "at": "table/two_level_iterator.cc:156",
+      "stage": "C2",
+      "via": "TwoLevelIterator::block_function_ 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i15",
+      "from": "leveldb::TwoLevelIterator::InitDataBlock() @table/two_level_iterator.cc",
+      "to": "leveldb::GetFileIterator(void *, const ReadOptions &, const Slice &) @db/version_set.cc",
+      "kind": "dyn",
+      "at": "table/two_level_iterator.cc:156",
+      "stage": "C2",
+      "via": "TwoLevelIterator::block_function_ 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i16",
+      "from": "leveldb::LRUCache::Unref(LRUHandle *) @util/cache.cc",
+      "to": "leveldb::DeleteEntry(const Slice &, void *) @db/table_cache.cc",
+      "kind": "dyn",
+      "at": "util/cache.cc:232",
+      "stage": "C2",
+      "via": "LRUHandle::deleter 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i16",
+      "from": "leveldb::LRUCache::Unref(LRUHandle *) @util/cache.cc",
+      "to": "leveldb::DeleteCachedBlock(const Slice &, void *) @table/table.cc",
+      "kind": "dyn",
+      "at": "util/cache.cc:232",
+      "stage": "C2",
+      "via": "LRUHandle::deleter 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i17",
+      "from": "leveldb::PosixEnv::BackgroundThreadMain() @util/env_posix.cc",
+      "to": "leveldb::DBImpl::BGWork(void *)",
+      "kind": "dyn",
+      "at": "util/env_posix.cc:850",
+      "stage": "C2",
+      "via": "PosixEnv::background_work_queue_ 콜백",
+      "conf": "inferred"
+    },
+    {
+      "isite": "i19",
+      "from": "leveldb::PosixEnv::Schedule(void (*)(void *), void *) @util/env_posix.cc",
+      "to": "leveldb::PosixEnv::BackgroundThreadEntryPoint(PosixEnv *) @util/env_posix.cc",
+      "kind": "spawn",
+      "at": "util/env_posix.cc:822",
+      "stage": "C2"
+    },
+    {
+      "isite": "i20",
+      "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
+      "to": "leveldb::NewestFirst(FileMetaData *, FileMetaData *) @db/version_set.cc",
+      "kind": "call",
+      "at": "db/version_set.cc:296",
+      "stage": "C2"
+    },
+    {
+      "isite": "i21",
+      "from": "leveldb::DBImpl::MaybeScheduleCompaction()",
+      "to": "leveldb::PosixEnv::BackgroundThreadMain() @util/env_posix.cc",
+      "kind": "chan",
+      "at": "db/db_impl.cc:681",
+      "stage": "C2",
+      "via": "BackgroundWorkItem 채널 ⇢",
+      "conf": "inferred"
     }
   ],
+  "indirect": {
+    "by": "C2-1",
+    "about": "C2-1 간접 엣지 정답. 빌드한 번역 단위의 간접 호출 곳을 모두 적음(30곳 이하라 뽑지 않음). isite는 edges의 isite와 같음. targets가 빈 곳은 엣지가 없어야 하는 곳. 형식과 규칙은 docs/result-cpp2/C2-1-design.md",
+    "frame": "compile_commands.json의 39개 번역 단위. third_party, *_test.cc, 벤치마크는 빌드하지 않아 없음",
+    "found": "cxxscan 출력에서 대상이 변수, 필드, 매개변수이거나 비어 있는 CallExpr과, 호출 자리가 아닌 저장소 함수 DeclRefExpr을 뽑고, grep으로 std::thread, pthread_create, std::async, condition_variable, pthread_cond, CondVar, std::function을 찾은 뒤 모두 손으로 읽음. 대상은 소스에서 값이 흘러가는 길을 따라 손으로 찾음",
+    "excluded": [
+      "db/skiplist.h의 compare_(a, b): 템플릿 인자 Comparator(MemTable::KeyComparator)의 operator() 호출. 함수 포인터가 아니라 인스턴스에서 정해지는 직접 호출(C1)",
+      "util/no_destructor.h:32의 placement new: 생성자 호출이라 간접 호출이 아님",
+      "db/c.cc의 leveldb_* C API가 사용자 함수 포인터를 받아 담는 곳: 저장소 안에서 넣는 함수가 없어 위 i2~i10에 호출 곳만 적음"
+    ],
+    "sites": [
+      {
+        "id": "i1",
+        "at": "include/leveldb/iterator.h:92",
+        "from": "leveldb::Iterator::CleanupNode::Run()",
+        "how": "(*function)(arg1, arg2)",
+        "kind": "dyn",
+        "targets": [
+          "leveldb::CleanupIteratorState(void *, void *) @db/db_impl.cc",
+          "leveldb::UnrefEntry(void *, void *) @db/table_cache.cc",
+          "leveldb::DeleteBlock(void *, void *) @table/table.cc",
+          "leveldb::ReleaseBlock(void *, void *) @table/table.cc"
+        ],
+        "via": "CleanupNode::function 함수 포인터",
+        "conf": "inferred",
+        "note": "Iterator::RegisterCleanup(func)의 매개변수를 node->function에 담음. 넘기는 곳은 db_impl.cc:1103, table_cache.cc:93, table.cc:198, table.cc:200"
+      },
+      {
+        "id": "i2",
+        "at": "db/c.cc:90",
+        "from": "leveldb_comparator_t(db/c.cc:89)",
+        "how": "~leveldb_comparator_t의 (*destructor_)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "leveldb_comparator_create의 매개변수로 C API 사용자가 넣음. 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i3",
+        "at": "db/c.cc:93",
+        "from": "leveldb_comparator_t(db/c.cc:89)",
+        "how": "Compare의 (*compare_)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "leveldb_comparator_create의 매개변수로 C API 사용자가 넣음. 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i4",
+        "at": "db/c.cc:96",
+        "from": "leveldb_comparator_t(db/c.cc:89)",
+        "how": "Name의 (*name_)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "leveldb_comparator_create의 매개변수로 C API 사용자가 넣음. 저장소 안에서 넣는 함수가 없어 엣지 없음"
+      },
+      {
+        "id": "i5",
+        "at": "db/c.cc:110",
+        "from": "leveldb_filterpolicy_t::~leveldb_filterpolicy_t()",
+        "how": "(*destructor_)(state_)",
+        "kind": "dyn",
+        "targets": [
+          "leveldb_filterpolicy_create_bloom(int)::Wrapper::DoNothing(void *) @db/c.cc"
+        ],
+        "via": "leveldb_filterpolicy_t::destructor_ 함수 포인터",
+        "conf": "inferred",
+        "note": "leveldb_filterpolicy_create_bloom이 &Wrapper::DoNothing을 넣음(c.cc:490). leveldb_filterpolicy_create의 매개변수(C API)도 넣지만 저장소 안 함수가 아님"
+      },
+      {
+        "id": "i6",
+        "at": "db/c.cc:112",
+        "from": "leveldb_filterpolicy_t(db/c.cc:109)",
+        "how": "Name의 (*name_)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "leveldb_filterpolicy_create의 매개변수(C API 사용자). 엣지 없음"
+      },
+      {
+        "id": "i7",
+        "at": "db/c.cc:122",
+        "from": "leveldb_filterpolicy_t(db/c.cc:109)",
+        "how": "CreateFilter의 (*create_)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "leveldb_filterpolicy_create의 매개변수(C API 사용자). 엣지 없음"
+      },
+      {
+        "id": "i8",
+        "at": "db/c.cc:128",
+        "from": "leveldb_filterpolicy_t(db/c.cc:109)",
+        "how": "KeyMayMatch의 (*key_match_)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "leveldb_filterpolicy_create의 매개변수(C API 사용자). 엣지 없음"
+      },
+      {
+        "id": "i9",
+        "at": "db/c.cc:353",
+        "from": "leveldb_writebatch_iterate(...)::H(db/c.cc:347)",
+        "how": "H::Put의 (*put_)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "leveldb_writebatch_iterate의 매개변수(C API 사용자). 엣지 없음"
+      },
+      {
+        "id": "i10",
+        "at": "db/c.cc:356",
+        "from": "leveldb_writebatch_iterate(...)::H(db/c.cc:347)",
+        "how": "H::Delete의 (*deleted_)",
+        "kind": "dyn",
+        "targets": [],
+        "note": "leveldb_writebatch_iterate의 매개변수(C API 사용자). 엣지 없음"
+      },
+      {
+        "id": "i11",
+        "at": "db/dumpfile.cc:68",
+        "from": "leveldb::PrintLogContents(Env *, const std::string &, void (*)(uint64_t, Slice, WritableFile *), WritableFile *) @db/dumpfile.cc",
+        "how": "(*func)(...)",
+        "kind": "dyn",
+        "targets": [
+          "leveldb::WriteBatchPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc",
+          "leveldb::VersionEditPrinter(uint64_t, Slice, WritableFile *) @db/dumpfile.cc"
+        ],
+        "via": "func 함수 포인터",
+        "conf": "inferred",
+        "note": "DumpLog(dumpfile.cc:123)와 DumpDescriptor(144)가 넘김"
+      },
+      {
+        "id": "i12",
+        "at": "db/version_set.cc:298",
+        "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
+        "how": "(*func)(arg, 0, tmp[i])",
+        "kind": "dyn",
+        "targets": [
+          "leveldb::Version::Get(const ReadOptions &, const LookupKey &, std::string *, GetStats *)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
+          "leveldb::Version::RecordReadSample(Slice)::State::Match(void *, int, FileMetaData *) @db/version_set.cc"
+        ],
+        "via": "func 함수 포인터",
+        "conf": "inferred",
+        "note": "두 함수 안의 지역 구조체 State의 정적 메서드 Match를 넘김(version_set.cc:397, 440). 두 곳(298, 316)이 같은 쌍"
+      },
+      {
+        "id": "i13",
+        "at": "db/version_set.cc:316",
+        "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
+        "how": "(*func)(arg, level, f)",
+        "kind": "dyn",
+        "targets": [
+          "leveldb::Version::Get(const ReadOptions &, const LookupKey &, std::string *, GetStats *)::State::Match(void *, int, FileMetaData *) @db/version_set.cc",
+          "leveldb::Version::RecordReadSample(Slice)::State::Match(void *, int, FileMetaData *) @db/version_set.cc"
+        ],
+        "via": "func 함수 포인터",
+        "conf": "inferred",
+        "note": "i12와 같은 엣지"
+      },
+      {
+        "id": "i14",
+        "at": "table/table.cc:231",
+        "from": "leveldb::Table::InternalGet(const ReadOptions &, const Slice &, void *, void (*)(void *, const Slice &, const Slice &))",
+        "how": "(*handle_result)(arg, ...)",
+        "kind": "dyn",
+        "targets": [
+          "leveldb::SaveValue(void *, const Slice &, const Slice &) @db/version_set.cc"
+        ],
+        "via": "handle_result 함수 포인터",
+        "conf": "inferred",
+        "note": "Version::Get의 State::Match가 TableCache::Get(..., SaveValue)로 넘기고(version_set.cc:356) TableCache::Get이 Table::InternalGet에 그대로 넘김(table_cache.cc:108)"
+      },
+      {
+        "id": "i15",
+        "at": "table/two_level_iterator.cc:156",
+        "from": "leveldb::TwoLevelIterator::InitDataBlock() @table/two_level_iterator.cc",
+        "how": "(*block_function_)(arg_, options_, handle)",
+        "kind": "dyn",
+        "targets": [
+          "leveldb::Table::BlockReader(void *, const ReadOptions &, const Slice &)",
+          "leveldb::GetFileIterator(void *, const ReadOptions &, const Slice &) @db/version_set.cc"
+        ],
+        "via": "TwoLevelIterator::block_function_ 함수 포인터",
+        "conf": "inferred",
+        "note": "NewTwoLevelIterator(block_function)의 매개변수 -> 생성자 매개변수 -> 멤버 초기화. 넘기는 곳은 table.cc:211, version_set.cc:225, 1242"
+      },
+      {
+        "id": "i16",
+        "at": "util/cache.cc:232",
+        "from": "leveldb::LRUCache::Unref(LRUHandle *) @util/cache.cc",
+        "how": "(*e->deleter)(e->key(), e->value)",
+        "kind": "dyn",
+        "targets": [
+          "leveldb::DeleteEntry(const Slice &, void *) @db/table_cache.cc",
+          "leveldb::DeleteCachedBlock(const Slice &, void *) @table/table.cc"
+        ],
+        "via": "LRUHandle::deleter 함수 포인터",
+        "conf": "inferred",
+        "note": "cache_->Insert(..., &DeleteEntry)(table_cache.cc:72)와 block_cache->Insert(..., &DeleteCachedBlock)(table.cc:182)가 가상 함수 Cache::Insert -> ShardedLRUCache::Insert -> LRUCache::Insert를 거쳐 e->deleter에 담김"
+      },
+      {
+        "id": "i17",
+        "at": "util/env_posix.cc:850",
+        "from": "leveldb::PosixEnv::BackgroundThreadMain() @util/env_posix.cc",
+        "how": "background_work_function(background_work_arg)",
+        "kind": "dyn",
+        "targets": [
+          "leveldb::DBImpl::BGWork(void *)"
+        ],
+        "via": "PosixEnv::background_work_queue_ 콜백",
+        "conf": "inferred",
+        "note": "env_->Schedule(&DBImpl::BGWork, this)(db_impl.cc:681) -> PosixEnv::Schedule 매개변수 -> background_work_queue_.emplace -> BackgroundWorkItem 생성자 -> front().function을 담은 지역 변수"
+      },
+      {
+        "id": "i18",
+        "at": "util/env_posix.cc:696",
+        "from": "leveldb::PosixEnv::StartThread(void (*)(void *), void *) @util/env_posix.cc",
+        "how": "std::thread new_thread(thread_main, thread_main_arg)",
+        "kind": "spawn",
+        "targets": [],
+        "note": "StartThread를 부르는 곳이 빌드한 번역 단위에 없음(시험과 벤치마크만 부름). 엣지 없음"
+      },
+      {
+        "id": "i19",
+        "at": "util/env_posix.cc:822",
+        "from": "leveldb::PosixEnv::Schedule(void (*)(void *), void *) @util/env_posix.cc",
+        "how": "std::thread background_thread(PosixEnv::BackgroundThreadEntryPoint, this)",
+        "kind": "spawn",
+        "targets": [
+          "leveldb::PosixEnv::BackgroundThreadEntryPoint(PosixEnv *) @util/env_posix.cc"
+        ]
+      },
+      {
+        "id": "i20",
+        "at": "db/version_set.cc:296",
+        "from": "leveldb::Version::ForEachOverlapping(Slice, Slice, void *, bool (*)(void *, int, FileMetaData *))",
+        "how": "std::sort(tmp.begin(), tmp.end(), NewestFirst)",
+        "kind": "call",
+        "targets": [
+          "leveldb::NewestFirst(FileMetaData *, FileMetaData *) @db/version_set.cc"
+        ],
+        "note": "저장소 밖 함수(std::sort)에 넘긴 함수"
+      },
+      {
+        "id": "i21",
+        "at": "util/env_posix.cc:831",
+        "from": [
+          "leveldb::DBImpl::MaybeScheduleCompaction()"
+        ],
+        "how": "큐에 넣고 조건 변수로 깨움",
+        "kind": "chan",
+        "targets": [
+          "leveldb::PosixEnv::BackgroundThreadMain() @util/env_posix.cc"
+        ],
+        "via": "BackgroundWorkItem 채널 ⇢",
+        "conf": "inferred",
+        "note": "PosixEnv::Schedule이 background_work_queue_에 넣고 background_work_cv_.Signal()(port::CondVar가 감싼 std::condition_variable)로 깨움. BackgroundThreadMain이 Wait()하고 front()와 pop()으로 꺼냄. Schedule과 EnvWrapper::Schedule은 매개변수를 넣거나 넘기기만 하므로 부르는 쪽 MaybeScheduleCompaction으로 올림. BackgroundThreadMain은 꺼낸 함수를 스스로 부르므로 받는 함수 그대로"
+      },
+      {
+        "id": "i22",
+        "at": "db/db_impl.cc:1213",
+        "from": "leveldb::DBImpl::Write(const WriteOptions &, WriteBatch *)",
+        "how": "writers_.push_back, w.cv.Wait, writers_.pop_front, ready->cv.Signal",
+        "kind": "chan",
+        "targets": [],
+        "note": "넣는 함수와 꺼내는 함수가 같은 DBImpl::Write라 chan 엣지 없음"
+      },
+      {
+        "id": "i23",
+        "at": "db/db_impl.cc:157",
+        "from": "leveldb::DBImpl 여러 메서드",
+        "how": "background_work_finished_signal_.Wait()와 SignalAll()",
+        "kind": "chan",
+        "targets": [],
+        "note": "조건 변수만 있고 넣고 꺼내는 큐가 없음. chan 엣지 없음"
+      }
+    ],
+    "counts": {
+      "sites": 23,
+      "sitesWithEdges": 11,
+      "edges": 18,
+      "byKind": {
+        "dyn": 15,
+        "spawn": 1,
+        "chan": 1,
+        "call": 1
+      },
+      "addedFunctions": 26
+    }
+  },
   "buildTests": {
     "tool": "CMake",
     "steps": [

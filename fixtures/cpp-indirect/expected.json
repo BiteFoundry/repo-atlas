@@ -1,0 +1,1957 @@
+{
+  "schema": "repo-atlas-cpp-expected/1",
+  "about": "fixtures/cpp-indirect의 손으로 쓴 정답(C2-1 간접 엣지). 함수는 key와 정의 위치. C1 항목(함수, 직접 호출, main)은 C2-1이 C1 결과를 깨지 않는지 보려고 적음. C2 항목이 이 묶음의 기준. 설계는 docs/result-cpp2/C2-1-design.md, 형식은 watch/cpp/README.md",
+  "target": "cpp-indirect",
+  "complete": true,
+  "stages": {
+    "C1": "함수, 직접 호출(call, 람다 본문 포함), main의 실행 파일 커맨드",
+    "C2": "함수 포인터와 표와 콜백 호출(dyn, inferred), 스레드 시작(spawn), 큐와 조건 변수(chan, inferred), 저장소 밖 함수에 넘긴 함수(call). extern \"C\" API는 C2-2"
+  },
+  "build": {
+    "configure": "cmake -S fixtures/cpp-indirect -B <build> -G Ninja",
+    "build": "ninja -C <build>",
+    "compileCommands": "<build>/compile_commands.json (CMakeLists.txt가 CMAKE_EXPORT_COMPILE_COMMANDS를 켬)",
+    "check": "gcc 13과 clang 18에서 -Wall -Wextra 경고 0. <build>/indirect가 5520을 찍고 0으로 끝남",
+    "standard": "C11, C++20(std::jthread)"
+  },
+  "targets": [
+    {
+      "name": "ind_cpool",
+      "type": "STATIC_LIBRARY",
+      "lang": "c",
+      "sources": [
+        "src/cpool.c"
+      ]
+    },
+    {
+      "name": "ind_core",
+      "type": "STATIC_LIBRARY",
+      "sources": [
+        "src/fnptr.cpp",
+        "src/tables.cpp",
+        "src/callbacks.cpp",
+        "src/spawn.cpp",
+        "src/chan.cpp"
+      ]
+    },
+    {
+      "name": "indirect",
+      "type": "EXECUTABLE",
+      "sources": [
+        "src/main.cpp"
+      ]
+    }
+  ],
+  "functions": [
+    {
+      "key": "ind::fp::twice(int)",
+      "file": "src/fnptr.cpp",
+      "line": 10,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::triple(int)",
+      "file": "src/fnptr.cpp",
+      "line": 12,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::negate(int)",
+      "file": "src/fnptr.cpp",
+      "line": 14,
+      "target": "ind_core",
+      "stage": "C1",
+      "note": "is_negate가 견주기만 함. 불리지 않음"
+    },
+    {
+      "key": "ind::fp::count_event(int) @src/fnptr.cpp",
+      "file": "src/fnptr.cpp",
+      "line": 31,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::ignore_event(int) @src/fnptr.cpp",
+      "file": "src/fnptr.cpp",
+      "line": 33,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::ring_alarm(int) @src/fnptr.cpp",
+      "file": "src/fnptr.cpp",
+      "line": 35,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::default_logger(const char *) @src/fnptr.cpp",
+      "file": "src/fnptr.cpp",
+      "line": 37,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::quiet_logger(const char *) @src/fnptr.cpp",
+      "file": "src/fnptr.cpp",
+      "line": 39,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::less_abs(int, int) @src/fnptr.cpp",
+      "file": "src/fnptr.cpp",
+      "line": 47,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::pick_local(bool, int)",
+      "file": "src/fnptr.cpp",
+      "line": 52,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::fire_handler(int)",
+      "file": "src/fnptr.cpp",
+      "line": 57,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::ring(int)",
+      "file": "src/fnptr.cpp",
+      "line": 68,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::set_logger(void (*)(const char *))",
+      "file": "src/fnptr.cpp",
+      "line": 74,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::log_msg(const char *)",
+      "file": "src/fnptr.cpp",
+      "line": 76,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::apply(int (*)(int), int)",
+      "file": "src/fnptr.cpp",
+      "line": 79,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::is_negate(int (*)(int))",
+      "file": "src/fnptr.cpp",
+      "line": 82,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::fp::run_fnptr()",
+      "file": "src/fnptr.cpp",
+      "line": 84,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::add(int, int) @src/tables.cpp",
+      "file": "src/tables.cpp",
+      "line": 10,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::sub(int, int) @src/tables.cpp",
+      "file": "src/tables.cpp",
+      "line": 12,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::mul(int, int) @src/tables.cpp",
+      "file": "src/tables.cpp",
+      "line": 14,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::op_help(int, int) @src/tables.cpp",
+      "file": "src/tables.cpp",
+      "line": 16,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::find_op(const char *) @src/tables.cpp",
+      "file": "src/tables.cpp",
+      "line": 38,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::apply_index(int, int, int)",
+      "file": "src/tables.cpp",
+      "line": 49,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::apply_named(const char *, int, int)",
+      "file": "src/tables.cpp",
+      "line": 51,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::count_named()",
+      "file": "src/tables.cpp",
+      "line": 57,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::Machine::on_start()",
+      "file": "src/tables.cpp",
+      "line": 93,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::Machine::on_stop()",
+      "file": "src/tables.cpp",
+      "line": 95,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::Machine::on_reset()",
+      "file": "src/tables.cpp",
+      "line": 97,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::Machine::fire(const char *)",
+      "file": "src/tables.cpp",
+      "line": 99,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::Machine::reset()",
+      "file": "src/tables.cpp",
+      "line": 109,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::tab::run_tables()",
+      "file": "src/tables.cpp",
+      "line": 117,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::add_total(int) @src/callbacks.cpp",
+      "file": "src/callbacks.cpp",
+      "line": 15,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::audit(int) @src/callbacks.cpp",
+      "file": "src/callbacks.cpp",
+      "line": 17,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::watched(int) @src/callbacks.cpp",
+      "file": "src/callbacks.cpp",
+      "line": 19,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1",
+      "note": "watch로 담기만 하고 부르지 않음"
+    },
+    {
+      "key": "ind::cb::note(int) @src/callbacks.cpp",
+      "file": "src/callbacks.cpp",
+      "line": 21,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::scale(int, int) @src/callbacks.cpp",
+      "file": "src/callbacks.cpp",
+      "line": 23,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::base_factor() @src/callbacks.cpp",
+      "file": "src/callbacks.cpp",
+      "line": 25,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::EventBus::subscribe(Listener)",
+      "file": "src/callbacks.cpp",
+      "line": 29,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::EventBus::watch(Listener)",
+      "file": "src/callbacks.cpp",
+      "line": 32,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::EventBus::publish(int)",
+      "file": "src/callbacks.cpp",
+      "line": 34,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::Job::on_done(std::function<void (int)>)",
+      "file": "src/callbacks.cpp",
+      "line": 41,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::Job::finish(int)",
+      "file": "src/callbacks.cpp",
+      "line": 43,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::Job::cancel()",
+      "file": "src/callbacks.cpp",
+      "line": 49,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::apply_fn(const std::function<int (int)> &, int)",
+      "file": "src/callbacks.cpp",
+      "line": 52,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::cb::run_callbacks()",
+      "file": "src/callbacks.cpp",
+      "line": 54,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::work(int) @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 16,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::make_id() @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 18,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::compute(int) @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 20,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::compute_later(int) @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 22,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::heavy(int) @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 24,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::tick() @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 26,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::tock() @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 28,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::Worker::run(int) @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 31,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::launch(std::function<void ()>) @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 36,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::sp::spawn(int) @src/spawn.cpp",
+      "file": "src/spawn.cpp",
+      "line": 42,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1",
+      "note": "이름이 spawn일 뿐인 저장소 함수. 직접 호출"
+    },
+    {
+      "key": "ind::sp::run_spawn()",
+      "file": "src/spawn.cpp",
+      "line": 46,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::handle(const Job &) @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 25,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::producer(BlockingQueue<Job> &, int) @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 27,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::consumer(BlockingQueue<Job> &) @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 34,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::send_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 44,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::read_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 49,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::Logger::start() @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 64,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::Logger::log(std::string) @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 66,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::Logger::stop() @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 74,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::Logger::run() @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 85,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::Logger::write_line(const std::string &) @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 100,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::History::record(int) @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 113,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::History::sum() @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 118,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::Gate::open() @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 135,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::Gate::wait() @src/chan.cpp",
+      "file": "src/chan.cpp",
+      "line": 143,
+      "target": "ind_core",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::run_chan()",
+      "file": "src/chan.cpp",
+      "line": 156,
+      "target": "ind_core",
+      "stage": "C1"
+    },
+    {
+      "key": "ind::ch::BlockingQueue<T>::push(T)",
+      "file": "include/ind/queue.hpp",
+      "line": 14,
+      "header": true,
+      "stage": "C1",
+      "note": "클래스 템플릿의 정의 하나. BlockingQueue<Job>과 BlockingQueue<std::string>이 같음"
+    },
+    {
+      "key": "ind::ch::BlockingQueue<T>::pop()",
+      "file": "include/ind/queue.hpp",
+      "line": 22,
+      "header": true,
+      "stage": "C1"
+    },
+    {
+      "key": "task_add(void *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 26,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "task_double(void *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 28,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cpool_main(void *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 39,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cpool_start(struct cpool *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 58,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cpool_submit(struct cpool *, task_fn, void *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 68,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cpool_stop(struct cpool *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 79,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "find_task(const char *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 89,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cpool_run_named(struct cpool *, const char *, int *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 100,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "run_local(const char *, int *) @src/cpool.c",
+      "file": "src/cpool.c",
+      "line": 108,
+      "target": "ind_cpool",
+      "lang": "c",
+      "internal": true,
+      "stage": "C1"
+    },
+    {
+      "key": "cpool_demo()",
+      "file": "src/cpool.c",
+      "line": 117,
+      "target": "ind_cpool",
+      "lang": "c",
+      "stage": "C1",
+      "note": "include/ind/cpool.h의 extern \"C\" API(C2-2)"
+    },
+    {
+      "key": "main()",
+      "file": "src/main.cpp",
+      "line": 6,
+      "target": "indirect",
+      "stage": "C1"
+    }
+  ],
+  "edges": [
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::EventBus::subscribe(Listener)",
+      "kind": "call",
+      "at": [
+        "src/callbacks.cpp:56",
+        "src/callbacks.cpp:57"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::note(int) @src/callbacks.cpp",
+      "kind": "call",
+      "at": [
+        "src/callbacks.cpp:57"
+      ],
+      "stage": "C1",
+      "note": "람다 본문 안의 호출. 감싼 함수의 엣지(PLAN-cpp)"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::EventBus::watch(Listener)",
+      "kind": "call",
+      "at": [
+        "src/callbacks.cpp:58"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::EventBus::publish(int)",
+      "kind": "call",
+      "at": [
+        "src/callbacks.cpp:59"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::Job::on_done(std::function<void (int)>)",
+      "kind": "call",
+      "at": [
+        "src/callbacks.cpp:62"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::Job::finish(int)",
+      "kind": "call",
+      "at": [
+        "src/callbacks.cpp:63"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::base_factor() @src/callbacks.cpp",
+      "kind": "call",
+      "at": [
+        "src/callbacks.cpp:66"
+      ],
+      "stage": "C1",
+      "note": "std::bind의 인자. 이 줄에서 바로 부름"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::apply_fn(const std::function<int (int)> &, int)",
+      "kind": "call",
+      "at": [
+        "src/callbacks.cpp:67",
+        "src/callbacks.cpp:68"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::producer(BlockingQueue<Job> &, int) @src/chan.cpp",
+      "to": "ind::ch::BlockingQueue<T>::push(T)",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:29",
+        "src/chan.cpp:31"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::consumer(BlockingQueue<Job> &) @src/chan.cpp",
+      "to": "ind::ch::BlockingQueue<T>::pop()",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:36"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::consumer(BlockingQueue<Job> &) @src/chan.cpp",
+      "to": "ind::ch::handle(const Job &) @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:40"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::send_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "to": "ind::ch::BlockingQueue<T>::push(T)",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:45",
+        "src/chan.cpp:46"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::read_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "to": "ind::ch::BlockingQueue<T>::pop()",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:52"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::Logger::run() @src/chan.cpp",
+      "to": "ind::ch::Logger::write_line(const std::string &) @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:95"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::producer(BlockingQueue<Job> &, int) @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:159"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::send_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:165"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::Logger::start() @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:169"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::Logger::log(std::string) @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:170",
+        "src/chan.cpp:171"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::Logger::stop() @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:172"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::History::record(int) @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:175",
+        "src/chan.cpp:176"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::Gate::open() @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:178"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::Gate::wait() @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:179"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::History::sum() @src/chan.cpp",
+      "kind": "call",
+      "at": [
+        "src/chan.cpp:180"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpool_run_named(struct cpool *, const char *, int *) @src/cpool.c",
+      "to": "find_task(const char *) @src/cpool.c",
+      "kind": "call",
+      "at": [
+        "src/cpool.c:101"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpool_run_named(struct cpool *, const char *, int *) @src/cpool.c",
+      "to": "cpool_submit(struct cpool *, task_fn, void *) @src/cpool.c",
+      "kind": "call",
+      "at": [
+        "src/cpool.c:103"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpool_demo()",
+      "to": "cpool_start(struct cpool *) @src/cpool.c",
+      "kind": "call",
+      "at": [
+        "src/cpool.c:121"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpool_demo()",
+      "to": "cpool_run_named(struct cpool *, const char *, int *) @src/cpool.c",
+      "kind": "call",
+      "at": [
+        "src/cpool.c:122",
+        "src/cpool.c:123"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpool_demo()",
+      "to": "cpool_stop(struct cpool *) @src/cpool.c",
+      "kind": "call",
+      "at": [
+        "src/cpool.c:124"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "cpool_demo()",
+      "to": "run_local(const char *, int *) @src/cpool.c",
+      "kind": "call",
+      "at": [
+        "src/cpool.c:125"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::pick_local(bool, int)",
+      "kind": "call",
+      "at": [
+        "src/fnptr.cpp:85"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::fire_handler(int)",
+      "kind": "call",
+      "at": [
+        "src/fnptr.cpp:86"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::ring(int)",
+      "kind": "call",
+      "at": [
+        "src/fnptr.cpp:86"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::log_msg(const char *)",
+      "kind": "call",
+      "at": [
+        "src/fnptr.cpp:87",
+        "src/fnptr.cpp:89"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::set_logger(void (*)(const char *))",
+      "kind": "call",
+      "at": [
+        "src/fnptr.cpp:88"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::apply(int (*)(int), int)",
+      "kind": "call",
+      "at": [
+        "src/fnptr.cpp:90"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::is_negate(int (*)(int))",
+      "kind": "call",
+      "at": [
+        "src/fnptr.cpp:93"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main()",
+      "to": "ind::fp::run_fnptr()",
+      "kind": "call",
+      "at": [
+        "src/main.cpp:7"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main()",
+      "to": "ind::tab::run_tables()",
+      "kind": "call",
+      "at": [
+        "src/main.cpp:7"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main()",
+      "to": "ind::cb::run_callbacks()",
+      "kind": "call",
+      "at": [
+        "src/main.cpp:7"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main()",
+      "to": "ind::sp::run_spawn()",
+      "kind": "call",
+      "at": [
+        "src/main.cpp:7"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main()",
+      "to": "ind::ch::run_chan()",
+      "kind": "call",
+      "at": [
+        "src/main.cpp:8"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "main()",
+      "to": "cpool_demo()",
+      "kind": "call",
+      "at": [
+        "src/main.cpp:8"
+      ],
+      "stage": "C1",
+      "note": "C++에서 extern \"C\" 함수를 부름"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::make_id() @src/spawn.cpp",
+      "kind": "call",
+      "at": [
+        "src/spawn.cpp:48"
+      ],
+      "stage": "C1",
+      "note": "std::thread의 둘째 인자. 새 스레드가 아니라 이 줄에서 부름"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::launch(std::function<void ()>) @src/spawn.cpp",
+      "kind": "call",
+      "at": [
+        "src/spawn.cpp:59"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::spawn(int) @src/spawn.cpp",
+      "kind": "call",
+      "at": [
+        "src/spawn.cpp:67"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::tab::apply_named(const char *, int, int)",
+      "to": "ind::tab::find_op(const char *) @src/tables.cpp",
+      "kind": "call",
+      "at": [
+        "src/tables.cpp:52"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::tab::run_tables()",
+      "to": "ind::tab::Machine::fire(const char *)",
+      "kind": "call",
+      "at": [
+        "src/tables.cpp:119"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::tab::run_tables()",
+      "to": "ind::tab::Machine::reset()",
+      "kind": "call",
+      "at": [
+        "src/tables.cpp:120"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::tab::run_tables()",
+      "to": "ind::tab::apply_index(int, int, int)",
+      "kind": "call",
+      "at": [
+        "src/tables.cpp:121"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::tab::run_tables()",
+      "to": "ind::tab::apply_named(const char *, int, int)",
+      "kind": "call",
+      "at": [
+        "src/tables.cpp:121"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::tab::run_tables()",
+      "to": "ind::tab::count_named()",
+      "kind": "call",
+      "at": [
+        "src/tables.cpp:121"
+      ],
+      "stage": "C1"
+    },
+    {
+      "from": "ind::fp::pick_local(bool, int)",
+      "to": "ind::fp::triple(int)",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:54"
+      ],
+      "stage": "C2",
+      "isite": "p1",
+      "via": "fp 함수 포인터",
+      "conf": "inferred",
+      "note": "지역 함수 포인터. 대입 후보 둘"
+    },
+    {
+      "from": "ind::fp::pick_local(bool, int)",
+      "to": "ind::fp::twice(int)",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:54"
+      ],
+      "stage": "C2",
+      "isite": "p1",
+      "via": "fp 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::fp::fire_handler(int)",
+      "to": "ind::fp::count_event(int) @src/fnptr.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:59",
+        "src/fnptr.cpp:61"
+      ],
+      "stage": "C2",
+      "isite": "p2",
+      "via": "Handler::on_event 함수 포인터",
+      "conf": "inferred",
+      "note": "구조체 필드. 필드 단위로 모으므로 두 곳 모두 대상 둘"
+    },
+    {
+      "from": "ind::fp::fire_handler(int)",
+      "to": "ind::fp::ignore_event(int) @src/fnptr.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:59",
+        "src/fnptr.cpp:61"
+      ],
+      "stage": "C2",
+      "isite": "p2",
+      "via": "Handler::on_event 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::fp::ring(int)",
+      "to": "ind::fp::ring_alarm(int) @src/fnptr.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:70"
+      ],
+      "stage": "C2",
+      "isite": "p4",
+      "via": "Alarm::on_event 함수 포인터",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::fp::log_msg(const char *)",
+      "to": "ind::fp::default_logger(const char *) @src/fnptr.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:76"
+      ],
+      "stage": "C2",
+      "isite": "p5",
+      "via": "g_logger 함수 포인터",
+      "conf": "inferred",
+      "note": "전역 함수 포인터. 초기값과 set_logger의 대입"
+    },
+    {
+      "from": "ind::fp::log_msg(const char *)",
+      "to": "ind::fp::quiet_logger(const char *) @src/fnptr.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:76"
+      ],
+      "stage": "C2",
+      "isite": "p5",
+      "via": "g_logger 함수 포인터",
+      "conf": "inferred",
+      "note": "run_fnptr -> set_logger 매개변수 -> g_logger"
+    },
+    {
+      "from": "ind::fp::apply(int (*)(int), int)",
+      "to": "ind::fp::twice(int)",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:79"
+      ],
+      "stage": "C2",
+      "isite": "p6",
+      "via": "op 함수 포인터",
+      "conf": "inferred",
+      "note": "매개변수. 부르는 곳에서 넘긴 함수"
+    },
+    {
+      "from": "ind::fp::apply(int (*)(int), int)",
+      "to": "ind::fp::triple(int)",
+      "kind": "dyn",
+      "at": [
+        "src/fnptr.cpp:79"
+      ],
+      "stage": "C2",
+      "isite": "p6",
+      "via": "op 함수 포인터",
+      "conf": "inferred",
+      "note": "&triple로 넘김"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::less_abs(int, int) @src/fnptr.cpp",
+      "kind": "call",
+      "at": [
+        "src/fnptr.cpp:92"
+      ],
+      "stage": "C2",
+      "isite": "p7",
+      "note": "저장소 밖 함수(std::sort)에 넘긴 함수. 그 호출 안에서 불림"
+    },
+    {
+      "from": "ind::tab::apply_index(int, int, int)",
+      "to": "ind::tab::add(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:49"
+      ],
+      "stage": "C2",
+      "isite": "t1",
+      "via": "kOps 표",
+      "conf": "inferred",
+      "note": "함수 포인터 배열"
+    },
+    {
+      "from": "ind::tab::apply_index(int, int, int)",
+      "to": "ind::tab::sub(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:49"
+      ],
+      "stage": "C2",
+      "isite": "t1",
+      "via": "kOps 표",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::tab::apply_index(int, int, int)",
+      "to": "ind::tab::mul(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:49"
+      ],
+      "stage": "C2",
+      "isite": "t1",
+      "via": "kOps 표",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::tab::apply_named(const char *, int, int)",
+      "to": "ind::tab::add(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:53"
+      ],
+      "stage": "C2",
+      "isite": "t2",
+      "via": "kNamed 표",
+      "conf": "inferred",
+      "note": "{이름, 함수} 표. find_op의 반환값을 거침"
+    },
+    {
+      "from": "ind::tab::apply_named(const char *, int, int)",
+      "to": "ind::tab::mul(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:53"
+      ],
+      "stage": "C2",
+      "isite": "t2",
+      "via": "kNamed 표",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::tab::apply_named(const char *, int, int)",
+      "to": "ind::tab::op_help(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:53"
+      ],
+      "stage": "C2",
+      "isite": "t2",
+      "via": "kNamed 표",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::tab::Machine::fire(const char *)",
+      "to": "ind::tab::Machine::on_start()",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:102"
+      ],
+      "stage": "C2",
+      "isite": "t3",
+      "via": "kTransitions 표",
+      "conf": "inferred",
+      "note": "멤버 함수 포인터 표. (this->*t.handler)()"
+    },
+    {
+      "from": "ind::tab::Machine::fire(const char *)",
+      "to": "ind::tab::Machine::on_stop()",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:102"
+      ],
+      "stage": "C2",
+      "isite": "t3",
+      "via": "kTransitions 표",
+      "conf": "inferred"
+    },
+    {
+      "from": "ind::tab::Machine::reset()",
+      "to": "ind::tab::Machine::on_reset()",
+      "kind": "dyn",
+      "at": [
+        "src/tables.cpp:111"
+      ],
+      "stage": "C2",
+      "isite": "t4",
+      "via": "h 함수 포인터",
+      "conf": "inferred",
+      "note": "멤버 함수 포인터 지역 변수"
+    },
+    {
+      "from": "ind::cb::EventBus::publish(int)",
+      "to": "ind::cb::add_total(int) @src/callbacks.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/callbacks.cpp:36"
+      ],
+      "stage": "C2",
+      "isite": "c1",
+      "via": "EventBus::listeners_ 콜백",
+      "conf": "inferred",
+      "note": "subscribe(add_total) -> 매개변수 l -> listeners_ -> for의 l(v)"
+    },
+    {
+      "from": "ind::cb::Job::finish(int)",
+      "to": "ind::cb::audit(int) @src/callbacks.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/callbacks.cpp:45"
+      ],
+      "stage": "C2",
+      "isite": "c2",
+      "via": "Job::done_ 콜백",
+      "conf": "inferred",
+      "note": "std::function 필드"
+    },
+    {
+      "from": "ind::cb::apply_fn(const std::function<int (int)> &, int)",
+      "to": "ind::cb::scale(int, int) @src/callbacks.cpp",
+      "kind": "dyn",
+      "at": [
+        "src/callbacks.cpp:52"
+      ],
+      "stage": "C2",
+      "isite": "c3",
+      "via": "f 콜백",
+      "conf": "inferred",
+      "note": "std::bind(scale, ...)를 std::function 매개변수로 넘김"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::Job::cancel()",
+      "kind": "dyn",
+      "at": [
+        "src/callbacks.cpp:72"
+      ],
+      "stage": "C2",
+      "isite": "c4",
+      "via": "later 콜백",
+      "conf": "inferred",
+      "note": "std::bind(&Job::cancel, &job)를 담은 지역 변수를 부름"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::work(int) @src/spawn.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/spawn.cpp:48"
+      ],
+      "stage": "C2",
+      "isite": "s1",
+      "note": "std::thread의 첫 인자"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::heavy(int) @src/spawn.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/spawn.cpp:49"
+      ],
+      "stage": "C2",
+      "isite": "s2",
+      "note": "std::jthread에 넘긴 람다의 본문. C1 추출기는 람다 본문의 호출이라 call로 냄"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::compute(int) @src/spawn.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/spawn.cpp:50"
+      ],
+      "stage": "C2",
+      "isite": "s3",
+      "note": "std::async(std::launch::async, ...)"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::compute_later(int) @src/spawn.cpp",
+      "kind": "call",
+      "at": [
+        "src/spawn.cpp:52"
+      ],
+      "stage": "C2",
+      "isite": "s4",
+      "note": "std::launch::deferred만 준 std::async는 get()에서 이 스레드가 부름. 저장소 밖 함수에 넘긴 함수와 같이 call"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::Worker::run(int) @src/spawn.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/spawn.cpp:54"
+      ],
+      "stage": "C2",
+      "isite": "s5",
+      "note": "멤버 함수 포인터 &Worker::run"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::tick() @src/spawn.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/spawn.cpp:57"
+      ],
+      "stage": "C2",
+      "isite": "s6",
+      "note": "std::vector<std::thread>::emplace_back(tick)"
+    },
+    {
+      "from": "ind::sp::launch(std::function<void ()>) @src/spawn.cpp",
+      "to": "ind::sp::tock() @src/spawn.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/spawn.cpp:37"
+      ],
+      "stage": "C2",
+      "isite": "s7",
+      "conf": "inferred",
+      "note": "std::thread t(job). job은 std::function 매개변수, run_spawn이 tock을 넘김"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::consumer(BlockingQueue<Job> &) @src/chan.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/chan.cpp:158"
+      ],
+      "stage": "C2",
+      "isite": "s8"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::read_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/chan.cpp:164"
+      ],
+      "stage": "C2",
+      "isite": "s9",
+      "note": "std::thread에 넘긴 람다의 본문. C1 추출기는 call로 냄"
+    },
+    {
+      "from": "ind::ch::Logger::start() @src/chan.cpp",
+      "to": "ind::ch::Logger::run() @src/chan.cpp",
+      "kind": "spawn",
+      "at": [
+        "src/chan.cpp:64"
+      ],
+      "stage": "C2",
+      "isite": "s10",
+      "note": "worker_ = std::thread(&Logger::run, this)"
+    },
+    {
+      "from": "cpool_start(struct cpool *) @src/cpool.c",
+      "to": "cpool_main(void *) @src/cpool.c",
+      "kind": "spawn",
+      "at": [
+        "src/cpool.c:64"
+      ],
+      "stage": "C2",
+      "isite": "s11",
+      "note": "pthread_create의 셋째 인자"
+    },
+    {
+      "from": "ind::ch::producer(BlockingQueue<Job> &, int) @src/chan.cpp",
+      "to": "ind::ch::consumer(BlockingQueue<Job> &) @src/chan.cpp",
+      "kind": "chan",
+      "at": [
+        "src/chan.cpp:29",
+        "src/chan.cpp:31"
+      ],
+      "stage": "C2",
+      "isite": "q1",
+      "via": "Job 채널 ⇢",
+      "conf": "inferred",
+      "note": "BlockingQueue<Job>. push와 pop은 원소를 그대로 넘기고 돌려주는 함수라 부르는 쪽으로 올림"
+    },
+    {
+      "from": "ind::ch::send_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "to": "ind::ch::read_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "kind": "chan",
+      "at": [
+        "src/chan.cpp:45",
+        "src/chan.cpp:46"
+      ],
+      "stage": "C2",
+      "isite": "q2",
+      "via": "string 채널 ⇢",
+      "conf": "inferred",
+      "note": "BlockingQueue<std::string>"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::Logger::run() @src/chan.cpp",
+      "kind": "chan",
+      "at": [
+        "src/chan.cpp:170",
+        "src/chan.cpp:171"
+      ],
+      "stage": "C2",
+      "isite": "q3",
+      "via": "string 채널 ⇢",
+      "conf": "inferred",
+      "note": "Logger::log는 매개변수를 넣기만 하므로 부르는 쪽으로 올림. Logger::run은 꺼낸 줄을 스스로 처리하므로 받는 함수 그대로"
+    },
+    {
+      "from": "cpool_run_named(struct cpool *, const char *, int *) @src/cpool.c",
+      "to": "cpool_main(void *) @src/cpool.c",
+      "kind": "chan",
+      "at": [
+        "src/cpool.c:103"
+      ],
+      "stage": "C2",
+      "isite": "q4",
+      "via": "task_t 채널 ⇢",
+      "conf": "inferred",
+      "note": "C의 고리 버퍼와 pthread_cond. cpool_submit은 매개변수를 넣기만 하므로 부르는 쪽으로 올림"
+    },
+    {
+      "from": "cpool_main(void *) @src/cpool.c",
+      "to": "task_add(void *) @src/cpool.c",
+      "kind": "dyn",
+      "at": [
+        "src/cpool.c:54"
+      ],
+      "stage": "C2",
+      "isite": "p8",
+      "via": "kTasks 표",
+      "conf": "inferred",
+      "note": "kTasks -> find_task 반환 -> cpool_submit 매개변수 -> ring -> t.fn"
+    },
+    {
+      "from": "cpool_main(void *) @src/cpool.c",
+      "to": "task_double(void *) @src/cpool.c",
+      "kind": "dyn",
+      "at": [
+        "src/cpool.c:54"
+      ],
+      "stage": "C2",
+      "isite": "p8",
+      "via": "kTasks 표",
+      "conf": "inferred"
+    },
+    {
+      "from": "run_local(const char *, int *) @src/cpool.c",
+      "to": "task_add(void *) @src/cpool.c",
+      "kind": "dyn",
+      "at": [
+        "src/cpool.c:112"
+      ],
+      "stage": "C2",
+      "isite": "t5",
+      "via": "kTasks 표",
+      "conf": "inferred",
+      "note": "C의 {이름, 함수} 표를 이 스레드에서 부름"
+    },
+    {
+      "from": "run_local(const char *, int *) @src/cpool.c",
+      "to": "task_double(void *) @src/cpool.c",
+      "kind": "dyn",
+      "at": [
+        "src/cpool.c:112"
+      ],
+      "stage": "C2",
+      "isite": "t5",
+      "via": "kTasks 표",
+      "conf": "inferred"
+    }
+  ],
+  "commands": [
+    {
+      "path": "indirect",
+      "root": "main()",
+      "target": "indirect",
+      "stage": "C1",
+      "note": "실행 파일 indirect의 main"
+    }
+  ],
+  "api": [
+    {
+      "key": "cpool_demo()",
+      "header": "include/ind/cpool.h",
+      "decl": "include/ind/cpool.h:9",
+      "stage": "C2",
+      "note": "C2-2의 extern \"C\" API. 이 묶음은 보지 않음"
+    }
+  ],
+  "notFunctions": [
+    {
+      "what": "run_callbacks의 람다 [](int v) { note(v); }",
+      "at": "src/callbacks.cpp:57",
+      "why": "람다는 함수가 아님. 본문의 호출은 감싼 함수의 엣지"
+    },
+    {
+      "what": "run_callbacks의 람다 [](int v) { return v + 1; }",
+      "at": "src/callbacks.cpp:68",
+      "why": "람다"
+    },
+    {
+      "what": "run_spawn의 람다 [] { heavy(2); }",
+      "at": "src/spawn.cpp:49",
+      "why": "람다. 본문의 호출은 spawn 엣지"
+    },
+    {
+      "what": "run_chan의 람다 [&names, &n] { ... }",
+      "at": "src/chan.cpp:164",
+      "why": "람다. 본문의 호출은 spawn 엣지"
+    },
+    {
+      "what": "BlockingQueue::pop, Logger::run, Gate::wait의 wait 조건 람다",
+      "at": "include/ind/queue.hpp:24, src/chan.cpp:88, src/chan.cpp:145",
+      "why": "람다"
+    }
+  ],
+  "notEdges": [
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::twice(int)",
+      "kind": "call",
+      "why": "저장소 안 함수 apply의 매개변수로 넘김. 부르는 것은 apply"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::quiet_logger(const char *) @src/fnptr.cpp",
+      "kind": "call",
+      "why": "set_logger에 넘겨 g_logger에 담음. 부르는 것은 log_msg"
+    },
+    {
+      "from": "ind::fp::run_fnptr()",
+      "to": "ind::fp::negate(int)",
+      "kind": "call",
+      "why": "is_negate에 넘겨 견주기만 함"
+    },
+    {
+      "from": "ind::fp::is_negate(int (*)(int))",
+      "to": "ind::fp::negate(int)",
+      "kind": "dyn",
+      "why": "함수 포인터를 견주기만 하고 부르지 않음"
+    },
+    {
+      "from": "ind::fp::fire_handler(int)",
+      "to": "ind::fp::ring_alarm(int) @src/fnptr.cpp",
+      "kind": "dyn",
+      "why": "다른 구조체(Alarm)의 같은 이름 필드 on_event"
+    },
+    {
+      "from": "ind::fp::ring(int)",
+      "to": "ind::fp::count_event(int) @src/fnptr.cpp",
+      "kind": "dyn",
+      "why": "다른 구조체(Handler)의 같은 이름 필드 on_event"
+    },
+    {
+      "from": "ind::tab::find_op(const char *) @src/tables.cpp",
+      "to": "ind::tab::add(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "why": "표의 함수를 돌려주기만 함. 부르는 것은 apply_named"
+    },
+    {
+      "from": "ind::tab::count_named()",
+      "to": "ind::tab::add(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "why": "op.fn을 nullptr와 견주기만 함"
+    },
+    {
+      "from": "ind::tab::apply_index(int, int, int)",
+      "to": "ind::tab::op_help(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "why": "op_help는 kOps에 없고 kNamed에만 있음"
+    },
+    {
+      "from": "ind::tab::apply_named(const char *, int, int)",
+      "to": "ind::tab::sub(int, int) @src/tables.cpp",
+      "kind": "dyn",
+      "why": "sub는 kNamed에 없음"
+    },
+    {
+      "from": "ind::cb::EventBus::publish(int)",
+      "to": "ind::cb::note(int) @src/callbacks.cpp",
+      "kind": "dyn",
+      "why": "람다는 함수가 아님. 람다 본문의 호출은 run_callbacks의 엣지"
+    },
+    {
+      "from": "ind::cb::EventBus::publish(int)",
+      "to": "ind::cb::watched(int) @src/callbacks.cpp",
+      "kind": "dyn",
+      "why": "watched는 watchers_에만 담기고 watchers_의 원소는 불리지 않음"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::scale(int, int) @src/callbacks.cpp",
+      "kind": "call",
+      "why": "std::bind에 넘긴 함수는 값. 부르는 것은 apply_fn"
+    },
+    {
+      "from": "ind::cb::run_callbacks()",
+      "to": "ind::cb::audit(int) @src/callbacks.cpp",
+      "kind": "dyn",
+      "why": "spare는 bool로 시험만 하고 부르지 않음. on_done에 넘긴 audit은 Job::finish가 부름"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::make_id() @src/spawn.cpp",
+      "kind": "spawn",
+      "why": "스레드 함수의 인자는 이 스레드에서 미리 계산함"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::tock() @src/spawn.cpp",
+      "kind": "spawn",
+      "why": "launch의 매개변수로 넘김. 스레드를 만드는 것은 launch"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::spawn(int) @src/spawn.cpp",
+      "kind": "spawn",
+      "why": "이름만 spawn인 저장소 함수. std::thread가 아님"
+    },
+    {
+      "from": "ind::sp::run_spawn()",
+      "to": "ind::sp::compute_later(int) @src/spawn.cpp",
+      "kind": "spawn",
+      "why": "std::launch::deferred는 새 스레드를 만들지 않음"
+    },
+    {
+      "from": "ind::ch::BlockingQueue<T>::push(T)",
+      "to": "ind::ch::BlockingQueue<T>::pop()",
+      "kind": "chan",
+      "why": "원소를 넘기기만 하는 push와 돌려주기만 하는 pop은 부르는 쪽으로 올림"
+    },
+    {
+      "from": "ind::ch::producer(BlockingQueue<Job> &, int) @src/chan.cpp",
+      "to": "ind::ch::read_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "kind": "chan",
+      "why": "원소 타입이 다름(Job과 std::string)"
+    },
+    {
+      "from": "ind::ch::send_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "to": "ind::ch::consumer(BlockingQueue<Job> &) @src/chan.cpp",
+      "kind": "chan",
+      "why": "원소 타입이 다름(std::string과 Job)"
+    },
+    {
+      "from": "ind::ch::send_names(BlockingQueue<std::string> &) @src/chan.cpp",
+      "to": "ind::ch::Logger::run() @src/chan.cpp",
+      "kind": "chan",
+      "why": "원소 타입은 같지만 다른 큐(BlockingQueue::items_와 Logger::lines_)"
+    },
+    {
+      "from": "ind::ch::Logger::stop() @src/chan.cpp",
+      "to": "ind::ch::Logger::run() @src/chan.cpp",
+      "kind": "chan",
+      "why": "notify_all만 하고 큐에 넣지 않음"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::History::sum() @src/chan.cpp",
+      "kind": "chan",
+      "why": "History에는 조건 변수가 없음. 잠근 벡터일 뿐"
+    },
+    {
+      "from": "ind::ch::run_chan()",
+      "to": "ind::ch::Gate::wait() @src/chan.cpp",
+      "kind": "chan",
+      "why": "Gate의 조건 변수는 bool 깃발을 기다림. 큐가 없음"
+    },
+    {
+      "from": "cpool_submit(struct cpool *, task_fn, void *) @src/cpool.c",
+      "to": "cpool_main(void *) @src/cpool.c",
+      "kind": "chan",
+      "why": "매개변수를 넣기만 하므로 부르는 쪽(cpool_run_named)으로 올림"
+    },
+    {
+      "from": "cpool_stop(struct cpool *) @src/cpool.c",
+      "to": "cpool_main(void *) @src/cpool.c",
+      "kind": "chan",
+      "why": "pthread_cond_broadcast만 하고 고리 버퍼에 넣지 않음"
+    },
+    {
+      "from": "cpool_demo()",
+      "to": "cpool_main(void *) @src/cpool.c",
+      "kind": "chan",
+      "why": "cpool_run_named가 넣는 값(find_task의 반환)은 cpool_demo의 매개변수가 아니므로 더 올리지 않음"
+    },
+    {
+      "from": "find_task(const char *) @src/cpool.c",
+      "to": "task_add(void *) @src/cpool.c",
+      "kind": "dyn",
+      "why": "표의 함수를 돌려주기만 함"
+    }
+  ],
+  "indirect": {
+    "by": "C2-1",
+    "about": "간접 호출 곳의 목록. isite는 edges의 isite와 같음. targets가 빈 곳은 엣지가 없어야 하는 곳",
+    "sites": [
+      {
+        "id": "p3",
+        "at": "src/fnptr.cpp:63",
+        "from": "ind::fp::fire_handler(int)",
+        "how": "전역 함수 포인터 g_hook 호출",
+        "targets": [],
+        "why": "g_hook에는 nullptr만 들어감. 엣지 없음, 보고서의 대상 없는 간접 호출로 셈"
+      },
+      {
+        "id": "n1",
+        "at": "src/tables.cpp:113",
+        "from": "ind::tab::Machine::reset()",
+        "how": "데이터 멤버 포인터 this->*slot",
+        "targets": [],
+        "why": "함수가 아님"
+      },
+      {
+        "id": "n2",
+        "at": "src/spawn.cpp:60",
+        "from": "ind::sp::run_spawn()",
+        "how": "std::thread::hardware_concurrency()",
+        "targets": [],
+        "why": "std::thread의 정적 함수 호출. 스레드를 만들지 않음"
+      },
+      {
+        "id": "n3",
+        "at": "src/spawn.cpp:61",
+        "from": "ind::sp::run_spawn()",
+        "how": "std::thread idle;",
+        "targets": [],
+        "why": "인자 없는 기본 생성. 시작하는 함수가 없음"
+      },
+      {
+        "id": "n4",
+        "at": "src/callbacks.cpp:68",
+        "from": "ind::cb::run_callbacks()",
+        "how": "apply_fn에 람다를 넘김",
+        "targets": [],
+        "why": "람다 본문에 저장소 함수 호출이 없음. apply_fn -> 람다는 엣지가 아님"
+      }
+    ]
+  }
+}
