@@ -18,6 +18,118 @@ pub struct Call {
     pub args: Vec<Range>,
     /// the type the first argument names: `T { .. }`, `T::new(..)`, `T::Variant`
     pub arg_type: Option<String>,
+    /// `x.m(..)` rather than `p::m(..)`
+    pub method: bool,
+    /// a method call's receiver
+    pub recv: Option<Shape>,
+    /// per argument, what it is (for its type)
+    pub shapes: Vec<Shape>,
+    /// a path call's segment before the name: `T` in `T::m(..)`, `Self`, a trait or a type
+    pub qual: Option<Qual>,
+    /// generic arguments written on the called name: `f::<A, B>(..)`
+    pub turbofish: Vec<TyRaw>,
+}
+
+/// The segment before the called name in a path call.
+#[derive(Debug, Clone)]
+pub struct Qual {
+    pub name: String,
+    pub at: Pos,
+    /// generic arguments on that segment: `IdData::<Task>::new()`
+    pub args: Vec<TyRaw>,
+    /// `<X as Trait>::m`: X
+    pub qself: Option<TyRaw>,
+}
+
+/// A type as written, names not resolved yet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TyRaw {
+    /// a path: its first and last segment, how many segments, the last segment's type arguments
+    /// and where the last segment is written; `qself` for `<X as Tr>::Y`
+    Path {
+        first: String,
+        name: String,
+        segs: usize,
+        args: Vec<TyRaw>,
+        at: Pos,
+        qself: bool,
+    },
+    Ref(Box<TyRaw>),
+    Tuple(Vec<TyRaw>),
+    Slice(Box<TyRaw>),
+    /// `dyn Trait`
+    Dyn,
+    /// `impl Trait` and where `impl` is written
+    Impl(Pos),
+    /// anything else (function pointers, `!`, macros)
+    Other,
+}
+
+/// What an expression is, as far as its type can be told without type inference.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    /// a single-segment path: a local, a parameter (also `self`), a constant or a unit struct
+    Local(Pos),
+    /// `base.field` and where the field's name (or index) is written
+    Field(Box<Shape>, Pos),
+    /// `&x`, `&mut x`
+    Ref(Box<Shape>),
+    /// a longer path or a struct literal: where its last segment is written
+    Named(Pos),
+    /// `f(..)`, `T::new(..)`: where the function's name is written, and the first argument
+    CallPath(Pos, Option<Box<Shape>>),
+    /// `x as T`
+    Cast(TyRaw),
+    Other,
+}
+
+/// An item with type parameters: a function, an `impl` block, a type, a trait.
+#[derive(Debug, Clone)]
+pub struct GenericOwner {
+    pub range: Range,
+    /// type parameters, in order, with where their names are written
+    pub params: Vec<(String, Pos)>,
+}
+
+/// An `impl` block's self type and trait.
+#[derive(Debug, Clone)]
+pub struct ImplInfo {
+    pub range: Range,
+    pub self_ty: TyRaw,
+    /// the trait's last path segment and where it is written
+    pub trait_: Option<(String, Pos)>,
+    /// the trait's type arguments: `From<E0>` → [E0]
+    pub trait_args: Vec<TyRaw>,
+}
+
+/// A `?` and the call it is applied to (`f(x)?`, `x.m()?`, `f(x).await?`).
+#[derive(Debug, Clone)]
+pub struct Try {
+    /// where the `?` is written
+    pub at: Pos,
+    /// where the called function's name is written
+    pub call_at: Pos,
+    /// inside a closure or an `async` block, whose own result the `?` returns from
+    pub nested: bool,
+}
+
+/// A function's parameters and return type.
+#[derive(Debug, Clone)]
+pub struct FnSig {
+    /// where the name is written
+    pub at: Pos,
+    pub inputs: Vec<FnInput>,
+    pub output: Option<TyRaw>,
+    /// the function's own type parameters, in order (also in [`Syntax::generics`])
+    pub generics: Vec<(String, Pos)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FnInput {
+    /// where the parameter's name (or `self`) is written, when it is one name
+    pub at: Option<Pos>,
+    pub ty: TyRaw,
+    pub is_self: bool,
 }
 
 /// Code that runs only under a condition: an `if` branch or a `match` arm.
@@ -125,6 +237,16 @@ pub struct Syntax {
     /// names a `use` brings in, with the path they stand for: `use uv::main as uv_main;` →
     /// `("uv_main", ["uv", "main"])`
     pub uses: Vec<(String, Vec<String>)>,
+    /// every `use` item
+    pub use_ranges: Vec<Range>,
+    /// every item with type parameters (functions, `impl` blocks, types, traits), sorted by start
+    pub generics: Vec<GenericOwner>,
+    /// every `impl` block with its self type
+    pub impls: Vec<ImplInfo>,
+    /// every function's signature (also trait methods without a body)
+    pub fn_sigs: Vec<FnSig>,
+    /// every `?` on a call
+    pub tries: Vec<Try>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -210,6 +332,8 @@ struct Walker<'a> {
     self_types: Vec<String>,
     /// how many inline `mod x { … }` blocks are around the code being walked
     inline_mods: usize,
+    /// how many closures and `async` blocks are around the code being walked, in this function
+    closures: usize,
 }
 
 fn one_line(s: &str) -> String {
@@ -418,6 +542,58 @@ fn doc_of(attrs: &[syn::Attribute]) -> Option<String> {
     crate::source::first_sentence(&lines.join("\n"))
 }
 
+/// A type as written; `pos` turns a span into a position.
+fn ty_raw(t: &syn::Type, pos: &dyn Fn(Span) -> Pos) -> TyRaw {
+    match t {
+        syn::Type::Path(p) => {
+            let segs = &p.path.segments;
+            let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
+                return TyRaw::Other;
+            };
+            TyRaw::Path {
+                first: first.ident.to_string(),
+                name: last.ident.to_string(),
+                segs: segs.len(),
+                args: type_args(&last.arguments, pos),
+                at: pos(last.ident.span()),
+                qself: p.qself.is_some(),
+            }
+        }
+        syn::Type::Reference(r) => TyRaw::Ref(Box::new(ty_raw(&r.elem, pos))),
+        syn::Type::Ptr(r) => TyRaw::Ref(Box::new(ty_raw(&r.elem, pos))),
+        syn::Type::Paren(p) => ty_raw(&p.elem, pos),
+        syn::Type::Group(g) => ty_raw(&g.elem, pos),
+        syn::Type::Tuple(t) => TyRaw::Tuple(t.elems.iter().map(|e| ty_raw(e, pos)).collect()),
+        syn::Type::Slice(s) => TyRaw::Slice(Box::new(ty_raw(&s.elem, pos))),
+        syn::Type::Array(a) => TyRaw::Slice(Box::new(ty_raw(&a.elem, pos))),
+        syn::Type::TraitObject(_) => TyRaw::Dyn,
+        syn::Type::ImplTrait(i) => TyRaw::Impl(pos(i.impl_token.span)),
+        _ => TyRaw::Other,
+    }
+}
+
+/// The type arguments in `<…>` (lifetimes, constants and `Item = T` bindings left out).
+fn type_args(a: &syn::PathArguments, pos: &dyn Fn(Span) -> Pos) -> Vec<TyRaw> {
+    match a {
+        syn::PathArguments::AngleBracketed(a) => a
+            .args
+            .iter()
+            .filter_map(|g| match g {
+                syn::GenericArgument::Type(t) => Some(ty_raw(t, pos)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A type in the text rust-analyzer writes in a signature (`IdData<Arc<TaskStats, Global>>`).
+/// Positions in it mean nothing.
+pub fn parse_type(text: &str) -> Option<TyRaw> {
+    let t = syn::parse_str::<syn::Type>(text).ok()?;
+    Some(ty_raw(&t, &|_| Pos { line: 0, col: 0 }))
+}
+
 impl Walker<'_> {
     fn pat_path(&self, p: &syn::Path) -> PatPath {
         let mut segs = path_segments(p);
@@ -541,8 +717,9 @@ impl Walker<'_> {
         }
     }
 
-    fn call(&mut self, name: &syn::Ident, whole: Span, args: Vec<&syn::Expr>) {
+    fn call(&mut self, name: &syn::Ident, whole: Span, args: Vec<&syn::Expr>) -> &mut Call {
         let arg_type = args.first().and_then(|e| named_type(e));
+        let shapes = args.iter().map(|a| self.shape(a)).collect();
         let args = args.iter().map(|a| self.range(a.span())).collect();
         self.out.calls.push(Call {
             name: name.to_string(),
@@ -550,6 +727,107 @@ impl Walker<'_> {
             range: self.range(whole),
             args,
             arg_type,
+            method: false,
+            recv: None,
+            shapes,
+            qual: None,
+            turbofish: Vec::new(),
+        });
+        self.out.calls.last_mut().expect("just pushed")
+    }
+
+    /// A type as written (see [`TyRaw`]).
+    fn ty(&self, t: &syn::Type) -> TyRaw {
+        ty_raw(t, &|s| self.pos(s.start()))
+    }
+
+    fn type_args(&self, a: &syn::PathArguments) -> Vec<TyRaw> {
+        type_args(a, &|s| self.pos(s.start()))
+    }
+
+    fn shape(&self, e: &syn::Expr) -> Shape {
+        match e {
+            syn::Expr::Path(p) if p.qself.is_none() => {
+                let last = p.path.segments.last();
+                match (p.path.segments.len(), last) {
+                    (1, Some(s)) if s.arguments.is_none() => {
+                        Shape::Local(self.pos(s.ident.span().start()))
+                    }
+                    (_, Some(s)) => Shape::Named(self.pos(s.ident.span().start())),
+                    _ => Shape::Other,
+                }
+            }
+            syn::Expr::Field(f) => {
+                let at = match &f.member {
+                    syn::Member::Named(i) => self.pos(i.span().start()),
+                    syn::Member::Unnamed(i) => self.pos(i.span.start()),
+                };
+                Shape::Field(Box::new(self.shape(&f.base)), at)
+            }
+            syn::Expr::Reference(r) => Shape::Ref(Box::new(self.shape(&r.expr))),
+            syn::Expr::Paren(p) => self.shape(&p.expr),
+            syn::Expr::Group(g) => self.shape(&g.expr),
+            syn::Expr::Struct(s) if s.qself.is_none() => {
+                s.path.segments.last().map_or(Shape::Other, |l| {
+                    Shape::Named(self.pos(l.ident.span().start()))
+                })
+            }
+            syn::Expr::Call(c) => match &*c.func {
+                syn::Expr::Path(p) => p.path.segments.last().map_or(Shape::Other, |l| {
+                    Shape::CallPath(
+                        self.pos(l.ident.span().start()),
+                        c.args.first().map(|a| Box::new(self.shape(a))),
+                    )
+                }),
+                _ => Shape::Other,
+            },
+            syn::Expr::Cast(c) => Shape::Cast(self.ty(&c.ty)),
+            _ => Shape::Other,
+        }
+    }
+
+    fn type_params(&self, g: &syn::Generics) -> Vec<(String, Pos)> {
+        g.type_params()
+            .map(|p| (p.ident.to_string(), self.pos(p.ident.span().start())))
+            .collect()
+    }
+
+    fn generic_owner(&mut self, whole: Span, g: &syn::Generics) {
+        let range = self.range(whole);
+        let params = self.type_params(g);
+        self.out.generics.push(GenericOwner { range, params });
+    }
+
+    fn fn_sig(&mut self, sig: &syn::Signature) {
+        let inputs = sig
+            .inputs
+            .iter()
+            .map(|a| match a {
+                syn::FnArg::Receiver(r) => FnInput {
+                    at: Some(self.pos(r.self_token.span.start())),
+                    ty: self.ty(&r.ty),
+                    is_self: true,
+                },
+                syn::FnArg::Typed(t) => FnInput {
+                    at: match &*t.pat {
+                        syn::Pat::Ident(i) => Some(self.pos(i.ident.span().start())),
+                        _ => None,
+                    },
+                    ty: self.ty(&t.ty),
+                    is_self: false,
+                },
+            })
+            .collect();
+        let output = match &sig.output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, t) => Some(self.ty(t)),
+        };
+        let generics = self.type_params(&sig.generics);
+        self.out.fn_sigs.push(FnSig {
+            at: self.pos(sig.ident.span().start()),
+            inputs,
+            output,
+            generics,
         });
     }
 
@@ -632,7 +910,20 @@ impl Walker<'_> {
 
 impl<'ast> Visit<'ast> for Walker<'_> {
     fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
-        self.call(&e.method, e.span(), e.args.iter().collect());
+        let recv = self.shape(&e.receiver);
+        let turbofish: Vec<TyRaw> = e
+            .turbofish
+            .iter()
+            .flat_map(|t| t.args.iter())
+            .filter_map(|g| match g {
+                syn::GenericArgument::Type(t) => Some(self.ty(t)),
+                _ => None,
+            })
+            .collect();
+        let c = self.call(&e.method, e.span(), e.args.iter().collect());
+        c.method = true;
+        c.recv = Some(recv);
+        c.turbofish = turbofish;
         if e.method == "about"
             && let Some(syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(about),
@@ -669,9 +960,62 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             && let Some(last) = p.path.segments.last()
         {
             let ident = last.ident.clone();
-            self.call(&ident, e.span(), e.args.iter().collect());
+            let n = p.path.segments.len();
+            let qual = (n >= 2).then(|| {
+                let q = &p.path.segments[n - 2];
+                Qual {
+                    name: q.ident.to_string(),
+                    at: self.pos(q.ident.span().start()),
+                    args: self.type_args(&q.arguments),
+                    qself: p.qself.as_ref().map(|q| self.ty(&q.ty)),
+                }
+            });
+            let turbofish = self.type_args(&last.arguments);
+            let c = self.call(&ident, e.span(), e.args.iter().collect());
+            c.qual = qual;
+            c.turbofish = turbofish;
         }
         visit::visit_expr_call(self, e);
+    }
+
+    fn visit_expr_try(&mut self, e: &'ast syn::ExprTry) {
+        let mut inner = &*e.expr;
+        loop {
+            match inner {
+                syn::Expr::Await(a) => inner = &a.base,
+                syn::Expr::Paren(p) => inner = &p.expr,
+                _ => break,
+            }
+        }
+        let call_at = match inner {
+            syn::Expr::Call(c) => match &*c.func {
+                syn::Expr::Path(p) => p.path.segments.last().map(|s| s.ident.span().start()),
+                _ => None,
+            },
+            syn::Expr::MethodCall(m) => Some(m.method.span().start()),
+            _ => None,
+        };
+        if let Some(lc) = call_at {
+            let t = Try {
+                at: self.pos(e.question_token.span.start()),
+                call_at: self.pos(lc),
+                nested: self.closures > 0,
+            };
+            self.out.tries.push(t);
+        }
+        visit::visit_expr_try(self, e);
+    }
+
+    fn visit_expr_closure(&mut self, e: &'ast syn::ExprClosure) {
+        self.closures += 1;
+        visit::visit_expr_closure(self, e);
+        self.closures -= 1;
+    }
+
+    fn visit_expr_async(&mut self, e: &'ast syn::ExprAsync) {
+        self.closures += 1;
+        visit::visit_expr_async(self, e);
+        self.closures -= 1;
     }
 
     fn visit_expr_loop(&mut self, e: &'ast syn::ExprLoop) {
@@ -809,6 +1153,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
+        self.generic_owner(e.span(), &e.generics);
         let sub = e
             .attrs
             .iter()
@@ -844,16 +1189,22 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+        let r = self.range(u.span());
+        self.out.use_ranges.push(r);
         use_names(&u.tree, &mut Vec::new(), &mut self.out.uses);
         visit::visit_item_use(self, u);
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        self.generic_owner(f.span(), &f.sig.generics);
+        self.fn_sig(&f.sig);
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
         self.exports(&f.attrs, &f.sig.ident, None);
         self.attr_route(&f.attrs, &f.sig.ident);
+        let closures = std::mem::take(&mut self.closures);
         visit::visit_item_fn(self, f);
+        self.closures = closures;
     }
 
     fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
@@ -871,6 +1222,25 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         }
         let range = self.range(i.span());
         self.out.impl_blocks.push(range);
+        self.generic_owner(i.span(), &i.generics);
+        let trait_ = i.trait_.as_ref().and_then(|(_, path, _)| {
+            path.segments
+                .last()
+                .map(|l| (l.ident.to_string(), self.pos(l.ident.span().start())))
+        });
+        let self_ty = self.ty(&i.self_ty);
+        let trait_args = i
+            .trait_
+            .as_ref()
+            .and_then(|(_, path, _)| path.segments.last())
+            .map(|l| self.type_args(&l.arguments))
+            .unwrap_or_default();
+        self.out.impls.push(ImplInfo {
+            range,
+            self_ty,
+            trait_,
+            trait_args,
+        });
         let self_type = match &*i.self_ty {
             syn::Type::Path(tp) => tp
                 .path
@@ -907,14 +1277,42 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        self.generic_owner(f.span(), &f.sig.generics);
+        self.fn_sig(&f.sig);
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
+        let closures = std::mem::take(&mut self.closures);
         visit::visit_impl_item_fn(self, f);
+        self.closures = closures;
     }
 
     fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+        self.generic_owner(f.span(), &f.sig.generics);
+        self.fn_sig(&f.sig);
         self.signature(&f.sig.ident, &f.sig);
+        let closures = std::mem::take(&mut self.closures);
         visit::visit_trait_item_fn(self, f);
+        self.closures = closures;
+    }
+
+    fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
+        self.generic_owner(s.span(), &s.generics);
+        visit::visit_item_struct(self, s);
+    }
+
+    fn visit_item_union(&mut self, s: &'ast syn::ItemUnion) {
+        self.generic_owner(s.span(), &s.generics);
+        visit::visit_item_union(self, s);
+    }
+
+    fn visit_item_trait(&mut self, t: &'ast syn::ItemTrait) {
+        self.generic_owner(t.span(), &t.generics);
+        visit::visit_item_trait(self, t);
+    }
+
+    fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+        self.generic_owner(t.span(), &t.generics);
+        visit::visit_item_type(self, t);
     }
 }
 
@@ -936,11 +1334,13 @@ pub fn parse(text: &str) -> Option<Syntax> {
         out: Syntax::default(),
         self_types: Vec::new(),
         inline_mods: 0,
+        closures: 0,
     };
     w.visit_file(&file);
     let mut out = w.out;
     out.calls.sort_by_key(|c| c.at);
     out.strings.sort_by_key(|s| s.0);
+    out.generics.sort_by_key(|g| g.range.start);
     Some(out)
 }
 

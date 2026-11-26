@@ -1,0 +1,18 @@
+{
+  "packages": [
+    {
+      "name": "gen-demo",
+      "dir": "crates/gen-demo",
+      "targets": [
+        {
+          "name": "gen-demo",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/gen-demo/src/main.rs"
+        }
+      ],
+      "deps": []
+    }
+  ]
+}

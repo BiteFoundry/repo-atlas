@@ -66,6 +66,11 @@ pub enum Kind {
     TraitMethod,
     Trait,
     Module,
+    Field,
+    /// a struct, enum, union or type alias
+    Type,
+    /// an enum variant
+    Variant,
     Other,
 }
 
@@ -97,6 +102,25 @@ pub struct Ref {
 pub struct Info {
     pub kind: Kind,
     pub doc: Option<String>,
+    /// the signature rust-analyzer shows (`tasks: IdData<Task>`, `fn new() -> Self`)
+    pub sig: Option<String>,
+}
+
+/// What a local symbol is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKind {
+    TypeParam,
+    SelfParam,
+    Param,
+    Variable,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalInfo {
+    pub kind: LocalKind,
+    /// `let x: Foo`, `d: &mut T`, `self: &IdData<T>`
+    pub sig: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -106,6 +130,10 @@ pub struct Document {
     pub refs: Vec<Ref>,
     /// where a local symbol (a variable, a closure, a parameter) is written, sorted
     pub locals: Vec<Pos>,
+    /// the same places with the local symbol and whether it is defined there, sorted
+    pub local_occ: Vec<(Pos, String, bool)>,
+    /// local symbols of this document (`local 12`)
+    pub local_info: HashMap<String, LocalInfo>,
 }
 
 #[derive(Debug, Default)]
@@ -133,8 +161,27 @@ impl Index {
                 defs: Vec::new(),
                 refs: Vec::new(),
                 locals: Vec::new(),
+                local_occ: Vec::new(),
+                local_info: HashMap::new(),
             };
             for s in &d.symbols {
+                let sig = s
+                    .signature_documentation
+                    .as_ref()
+                    .map(|t| t.text.trim().to_string())
+                    .filter(|t| !t.is_empty());
+                if s.symbol.starts_with("local ") {
+                    let kind = match s.kind.enum_value() {
+                        Ok(ScipKind::TypeParameter) => LocalKind::TypeParam,
+                        Ok(ScipKind::SelfParameter) => LocalKind::SelfParam,
+                        Ok(ScipKind::Parameter) => LocalKind::Param,
+                        Ok(ScipKind::Variable) => LocalKind::Variable,
+                        _ => LocalKind::Other,
+                    };
+                    doc.local_info
+                        .insert(s.symbol.clone(), LocalInfo { kind, sig });
+                    continue;
+                }
                 let kind = match s.kind.enum_value() {
                     Ok(ScipKind::Function) => Kind::Function,
                     Ok(ScipKind::Method) => Kind::Method,
@@ -142,6 +189,11 @@ impl Index {
                     Ok(ScipKind::TraitMethod) => Kind::TraitMethod,
                     Ok(ScipKind::Trait) => Kind::Trait,
                     Ok(ScipKind::Module) => Kind::Module,
+                    Ok(ScipKind::Field) => Kind::Field,
+                    Ok(
+                        ScipKind::Struct | ScipKind::Enum | ScipKind::Union | ScipKind::TypeAlias,
+                    ) => Kind::Type,
+                    Ok(ScipKind::EnumMember) => Kind::Variant,
                     _ => Kind::Other,
                 };
                 let doc = s
@@ -149,12 +201,16 @@ impl Index {
                     .first()
                     .map(|t| t.trim().to_string())
                     .filter(|t| !t.is_empty());
-                out.symbols.insert(s.symbol.clone(), Info { kind, doc });
+                out.symbols
+                    .insert(s.symbol.clone(), Info { kind, doc, sig });
             }
             for o in &d.occurrences {
                 if o.symbol.starts_with("local ") {
                     if let Some(r) = Range::from_scip(&o.range) {
                         doc.locals.push(r.start);
+                        let is_def =
+                            o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0;
+                        doc.local_occ.push((r.start, o.symbol.clone(), is_def));
                     }
                     continue;
                 }
@@ -181,6 +237,7 @@ impl Index {
             doc.defs.sort_by_key(|d| (d.range.start, d.at));
             doc.refs.sort_by_key(|r| r.at);
             doc.locals.sort_unstable();
+            doc.local_occ.sort();
             out.documents.push(doc);
         }
         out.documents.sort_by(|a, b| a.path.cmp(&b.path));

@@ -225,18 +225,24 @@ fn input() -> (Index, Workspace) {
             defs: Vec::new(),
             refs: Vec::new(),
             locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
         },
         Document {
             path: "app/src/bin/app.rs".into(),
             defs: defs(BIN, &["main", "helper", "parse"]),
             refs: bin_refs,
             locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
         },
         Document {
             path: "app/src/lib.rs".into(),
             defs: defs(LIB, &lib_fns),
             refs: lib_refs,
             locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
         },
     ];
     let mut symbols = HashMap::new();
@@ -246,6 +252,7 @@ fn input() -> (Index, Workspace) {
             Info {
                 kind: Kind::Function,
                 doc: None,
+                sig: None,
             },
         );
     }

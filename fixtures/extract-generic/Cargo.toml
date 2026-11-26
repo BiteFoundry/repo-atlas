@@ -1,0 +1,11 @@
+# A std-only workspace for the generic narrowing and the `?` to From rule (BUILD-GUIDE 2.1,
+# crates/atlas-extract/tests/generic.rs). Not built by the repo-atlas workspace. Rebuild the index
+# with: cargo run -p atlas-extract --example generic-index
+[workspace]
+resolver = "3"
+members = ["crates/gen-demo"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false

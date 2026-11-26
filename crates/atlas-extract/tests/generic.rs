@@ -1,0 +1,83 @@
+//! fixtures/extract-generic: dyn edges follow the type arguments the program gives, and `?`
+//! reaches a workspace `From` impl (BUILD-GUIDE 2.1).
+use pretty_assertions::assert_eq;
+
+mod generic_input;
+
+fn edges() -> Vec<String> {
+    let (index, ws) = generic_input::load();
+    let (atlas, _) = generic_input::build(&index, &ws);
+    let name = |id: &str| id.trim_start_matches("gen_demo::").replace("shapes::", "");
+    atlas
+        .base
+        .edges
+        .iter()
+        .map(|e| {
+            let conf = if e.conf.is_some() { "?" } else { "" };
+            format!(
+                "{} -> {} {}{conf}",
+                name(&e.from),
+                name(&e.to),
+                e.kind.as_str()
+            )
+        })
+        .collect()
+}
+
+fn from(edges: &[String], f: &str) -> Vec<String> {
+    let p = format!("{f} -> ");
+    let mut v: Vec<String> = edges
+        .iter()
+        .filter(|e| e.starts_with(&p))
+        .cloned()
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_generic_call_reaches_the_types_its_callers_give() {
+    let e = edges();
+    // `S` is Square from main and Circle through `twice(&impl Shape)`
+    assert_eq!(
+        from(&e, "total"),
+        [
+            "total -> <Circle as Shape>::area dyn?",
+            "total -> <Square as Shape>::area dyn?",
+        ]
+    );
+    // the field's type comes from `Holder<Square>`
+    assert_eq!(
+        from(&e, "Holder<T>::run"),
+        ["Holder<T>::run -> <Square as Shape>::area dyn?"]
+    );
+}
+
+#[test]
+fn a_trait_object_and_an_unknown_type_argument_keep_every_impl() {
+    let e = edges();
+    assert_eq!(from(&e, "dynamic").len(), 4, "{:?}", from(&e, "dynamic"));
+    // nothing tells what `T` of `impl Shape for &T` is: every impl but itself
+    assert_eq!(
+        from(&e, "<&T as Shape>::area"),
+        [
+            "<&T as Shape>::area -> <Circle as Shape>::area dyn?",
+            "<&T as Shape>::area -> <Square as Shape>::area dyn?",
+            "<&T as Shape>::area -> <Unused as Shape>::area dyn?",
+        ]
+    );
+}
+
+#[test]
+fn question_mark_reaches_the_from_impl_of_the_two_error_types() {
+    let e = edges();
+    assert_eq!(
+        from(&e, "load"),
+        [
+            "load -> <AppError as From<ParseError>>::from call?",
+            "load -> parse call",
+        ]
+    );
+    // the `?` is in a closure that returns Result<_, ParseError>: no conversion
+    assert_eq!(from(&e, "load_later"), ["load_later -> parse call"]);
+}

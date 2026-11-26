@@ -126,6 +126,7 @@ node scripts/scale-real.mjs --work ~/scale   # 큰 실제 저장소(uv, Rust 59�
 | `fixtures/synth-small/` | 합성 데이터와 정답 파일 (`synth` example로 만듦: `-- fixtures/synth-small/atlas-data.json 120 8`) |
 | `fixtures/extract-mini/` | 추출 고정 사례: 작은 workspace(axum, clap, tokio), `atlas.toml` 예시, 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example mini-index`로 다시 만듦 |
 | `fixtures/extract-svc/` | 어댑터 고정 사례: tonic gRPC 서버(단항과 스트리밍 메서드, 주기 작업)와 actix-web 앞단(생성 코드를 커밋해 protoc 없이 빌드), 정규화한 색인, 정답 데이터와 정답 파일. `cargo run -p atlas-extract --example svc-index`로 다시 만듦 |
+| `fixtures/extract-generic/` | 엣지 규칙 고정 사례: 표준 라이브러리만 쓰는 workspace. 일반화 함수의 dyn 엣지 좁히기와 `?`에서 `From` 구현으로 가는 엣지를 `tests/generic.rs`가 확인. 정규화한 색인. `cargo run -p atlas-extract --example generic-index`로 다시 만듦 |
 | `fixtures/statechart-strata/` | 상태 차트 고정 사례: strata 기준 스냅샷 사본, 손으로 쓴 statechart 산출물과 `trace.json`(`statechart/`), 정답(`expected.json`)과 정답 파일 |
 | `fixtures/hash/`, `fixtures/validate/` | 해시 정규화 사례, 검사 코드별 사례 |
 | `scripts/lib/hash.mjs` | 함수 본문 해시의 JS 구현 (검사 사례 생성용) |

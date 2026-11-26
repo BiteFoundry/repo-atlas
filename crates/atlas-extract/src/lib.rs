@@ -17,6 +17,8 @@
 
 mod adapters;
 pub mod config;
+mod convert;
+mod generic;
 pub mod git;
 pub mod history;
 pub mod index;
@@ -368,6 +370,36 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     let found = adapters::find(&ctx);
     count_calls(&ctx, &skip_doc, &members, &mut report);
 
+    // trait calls in generic code: which implementations the type arguments allow
+    let mut dyn_sites: Vec<generic::DynSite> = Vec::new();
+    for (di, d) in ix.documents.iter().enumerate() {
+        if skip_doc[di] {
+            continue;
+        }
+        for r in &d.refs {
+            if ix.kind(&r.symbol) == Kind::TraitMethod
+                && let Some(sym) = Symbol::parse(&r.symbol)
+                && members.contains(sym.package.as_str())
+                && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
+                && let Some(list) = impls.get(&(trait_name(tr), m))
+            {
+                let trait_sym = r.symbol.rfind('#').map_or("", |i| &r.symbol[..=i]);
+                dyn_sites.push(generic::DynSite {
+                    doc: di,
+                    at: r.at,
+                    trait_: trait_name(tr).to_string(),
+                    trait_sym: trait_sym.to_string(),
+                    impls: list.clone(),
+                });
+            }
+        }
+    }
+    let narrowed: HashMap<(usize, Pos), HashSet<usize>> = dyn_sites
+        .iter()
+        .zip(generic::narrow(&ctx, &members, &dyn_sites))
+        .filter_map(|(s, a)| a.map(|a| ((s.doc, s.at), a)))
+        .collect();
+
     let linkable = ws.linkable();
     let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
     let mut sites: Vec<u64> = vec![0; defs.len()];
@@ -412,7 +444,11 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
                 && let Some(list) = impls.get(&(trait_name(tr), m))
             {
+                let allowed = narrowed.get(&(di, r.at));
                 for &to in list {
+                    if allowed.is_some_and(|a| !a.contains(&to)) {
+                        continue;
+                    }
                     // an implementation in a crate no program links with the caller's crate
                     // cannot be what the call reaches
                     let together = linkable.as_ref().is_none_or(|l| {
@@ -430,6 +466,18 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                     }
                 }
             }
+        }
+    }
+    // `f(x)?` reaches `From::from` of the error types the two functions declare
+    for (from, to, di, at) in convert::try_edges(&ctx, &skip_doc) {
+        if to != from {
+            out[from].push(Site {
+                to,
+                kind: EdgeKind::Call,
+                cond: ctx.cond_at(di, at, from),
+                via: None,
+                inferred: true,
+            });
         }
     }
     for (from, site) in found.extra {

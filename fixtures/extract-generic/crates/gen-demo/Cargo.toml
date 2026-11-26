@@ -1,0 +1,9 @@
+[package]
+name = "gen-demo"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gen-demo"
+path = "src/main.rs"
