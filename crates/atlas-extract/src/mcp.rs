@@ -12,7 +12,7 @@
 //! `"description": "…"` literal after it at the same depth of the same object, or a call `f("x", "…", …)` whose first
 //! two arguments are literals.
 use crate::Ctx;
-use crate::adapters::{Found, arm_handler};
+use crate::adapters::{Found, arm_handler_shared};
 use crate::index::{Pos, Range};
 use crate::syntax::Arm;
 use atlas_model::schema::Command;
@@ -313,10 +313,32 @@ fn hand_written(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
         else {
             continue;
         };
+        // the steps several arms take, counted over every match on the tool names the request
+        // reaches: reading an argument (`args.optional_i64("sprint_id")`) is checked in one match
+        // and read again in the dispatch, so it is never the handler
+        let mut calls_in: HashMap<usize, usize> = HashMap::new();
+        for &(md, mp, _) in matches.iter().filter(|&&(md, mp, _)| score(md, mp) > 0) {
+            let Some(s) = &ctx.syntax[md] else { continue };
+            for a in s.arms.iter().filter(|a| a.match_at == mp) {
+                let fns: HashSet<usize> = ctx
+                    .functions_in(md, a.body)
+                    .into_iter()
+                    .map(|(_, i)| i)
+                    .collect();
+                for i in fns {
+                    *calls_in.entry(i).or_default() += 1;
+                }
+            }
+        }
+        let shared: HashSet<usize> = calls_in
+            .into_iter()
+            .filter(|&(_, n)| n > 1)
+            .map(|(i, _)| i)
+            .collect();
         let Some(syn) = &ctx.syntax[d] else { continue };
         let file = &ctx.ix.documents[d].path;
         for a in syn.arms.iter().filter(|a| a.match_at == m) {
-            let handler = arm_handler(ctx, d, a);
+            let handler = arm_handler_shared(ctx, d, a, &shared);
             for name in pattern_strings(syn, a) {
                 if !seen.insert(name.clone()) {
                     continue;

@@ -730,9 +730,17 @@ fn block_handler(
 /// The function a `match` arm hands the work to (the rule of [`block_handler`] for a block of
 /// several statements). `None`: the arm's code is written in place. The clap and MCP adapters both
 /// pick handlers this way.
-pub(crate) fn arm_handler(ctx: &Ctx, doc: usize, a: &crate::syntax::Arm) -> Option<usize> {
+/// The shared steps are given: the clap adapter takes [`shared_calls`] of the arm's own match, the
+/// MCP adapter also counts the arms of the other matches on the same tool names (the argument
+/// checks run before the dispatch).
+pub(crate) fn arm_handler_shared(
+    ctx: &Ctx,
+    doc: usize,
+    a: &crate::syntax::Arm,
+    shared: &HashSet<usize>,
+) -> Option<usize> {
     if !a.stmts.is_empty() {
-        block_handler(ctx, doc, a, &shared_calls(ctx, doc, a.match_at))
+        block_handler(ctx, doc, a, shared)
     } else if a.inline {
         None
     } else {
