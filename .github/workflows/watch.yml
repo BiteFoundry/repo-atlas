@@ -1,11 +1,9 @@
-# 실제 저장소 감시 (docs/BUILD-GUIDE.md 7장). 주 1회 돌고, Actions 탭에서 손으로도 돌릴 수 있음.
+# 실제 저장소 감시 (docs/BUILD-GUIDE.md 7장). Actions 탭에서 손으로 돌릴 때만 돎(정기 실행 없음).
 # watch/targets.json의 저장소를 고정한 커밋에서 repo-atlas build로 돌리고 watch/baseline.json과 비교한다.
 # 수치가 허용 범위를 넘으면 실패(종료 1), 받기나 빌드가 안 되면 실패(종료 2). 표는 작업 요약과 올린 파일에 있음.
 name: watch
 
 on:
-  schedule:
-    - cron: "23 4 * * 1" # 월요일 04:23 UTC
   workflow_dispatch:
     inputs:
       only:

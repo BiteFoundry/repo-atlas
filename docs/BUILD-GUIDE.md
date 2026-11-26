@@ -264,7 +264,7 @@ JSON 객체 하나. 최상위 키는 `actions`, `variables`, `invariants`만 쓰
 | `watch/targets.json` | 대상 목록(이름, 저장소 주소, 40자리 커밋, cargo workspace 폴더, 보는 어댑터)과 허용 범위 |
 | `watch/baseline.json` | 대상마다 기준 커밋, 기준을 만든 도구(repo-atlas 커밋, 툴체인, rust-analyzer), 수치, 커맨드 id 목록 |
 | `scripts/watch.mjs` | 받기, 색인, 비교. Node만 씀(npm 패키지 없음) |
-| `.github/workflows/watch.yml` | 월요일 04:23 UTC와 손으로 돌리는 CI 작업 |
+| `.github/workflows/watch.yml` | 손으로 돌리는 CI 작업(Actions 탭의 Run workflow). 정기 실행은 없음 |
 
 ### 7.1 대상
 
@@ -338,7 +338,7 @@ node scripts/watch.mjs --reuse --edge-sample  # 엣지 확인용 표본을 <out>
 
 ### 7.6 큰 저장소 측정
 
-주간 감시와 따로, 색인에 10분 안팎이 드는 큰 저장소에서 단계마다 시간과 최대 메모리를 잰다. 결과는 `docs/RESULT-rust-10.md`(10-3, uv)와 `docs/RESULT-rust-11.md`(11-3, qdrant).
+감시(7장 앞부분)와 따로, 색인에 10분 안팎이 드는 큰 저장소에서 단계마다 시간과 최대 메모리를 잰다. 결과는 `docs/RESULT-rust-10.md`(10-3, uv)와 `docs/RESULT-rust-11.md`(11-3, qdrant).
 
 | 파일 | 내용 |
 |---|---|
