@@ -140,7 +140,7 @@ pub fn diffs(engine: &Engine<'_>) -> Value {
 /// Search on the last snapshot: the data's `ui.samples`, then `extra`.
 pub fn search(engine: &Engine<'_>, extra: &[String]) -> Value {
     let h = engine.history();
-    let last = h.snapshot(h.len() - 1);
+    let view = View::new(h.snapshot(h.len() - 1));
     let samples = engine
         .atlas()
         .ui
@@ -152,7 +152,8 @@ pub fn search(engine: &Engine<'_>, extra: &[String]) -> Value {
             .iter()
             .chain(extra)
             .map(|q| {
-                let hits: Vec<Value> = crate::search::search(&last, q)
+                let hits: Vec<Value> = view
+                    .search(q)
                     .iter()
                     .map(|hit| json!([hit.function.id, hit.score]))
                     .collect();

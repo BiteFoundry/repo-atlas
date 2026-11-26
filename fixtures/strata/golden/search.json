@@ -4,36 +4,38 @@
   "tokens": [
    "객체",
    "삭제",
-   "디스크",
+   "디스",
+   "스크",
    "실제",
-   "지워지",
+   "지워",
+   "워지",
    "곳이",
    "어디"
   ],
   "results": [
    [
     "purge",
-    15
-   ],
-   [
-    "delete_object",
-    5
+    1774
    ],
    [
     "engine_delete",
-    5
+    948
+   ],
+   [
+    "delete_object",
+    858
    ],
    [
     "wal_fsync",
-    4
+    722
    ],
    [
     "group_commit",
-    4
+    721
    ],
    [
-    "put_object",
-    1
+    "cache_load",
+    548
    ]
   ]
  },
@@ -42,71 +44,75 @@
   "tokens": [
    "쓰기",
    "요청",
-   "디스크",
-   "확실히",
+   "디스",
+   "스크",
+   "확실",
+   "실히",
    "남는",
    "지점"
   ],
   "results": [
    [
     "wal_fsync",
-    15
-   ],
-   [
-    "engine_put",
-    4
-   ],
-   [
-    "lsm_write",
-    4
-   ],
-   [
-    "purge",
-    4
+    3071
    ],
    [
     "group_commit",
-    4
+    1191
    ],
    [
     "flush_notify",
-    3
+    860
+   ],
+   [
+    "engine_delete",
+    798
+   ],
+   [
+    "bloom",
+    677
+   ],
+   [
+    "cache_load",
+    610
    ]
   ]
  },
  {
   "q": "팔로워 노드로 복제는 어디서 보내?",
   "tokens": [
-   "팔로워",
+   "팔로",
+   "로워",
    "노드",
    "복제",
-   "어디서",
+   "어디",
+   "디서",
    "보내"
   ],
   "results": [
    [
     "peer_append",
-    16
-   ],
-   [
-    "engine_apply",
-    8
-   ],
-   [
-    "repl_loop",
-    8
+    2406
    ],
    [
     "grpc_append",
-    8
+    1561
+   ],
+   [
+    "repl_loop",
+    1452
+   ],
+   [
+    "engine_apply",
+    1347
    ],
    [
     "repl_enqueue",
-    4
+    605
    ],
    [
     "engine_put",
-    1
+    342
    ]
   ]
  },
@@ -117,33 +123,34 @@
    "인증",
    "실패",
    "응답",
-   "어떻게",
+   "어떻",
+   "떻게",
    "나가"
   ],
   "results": [
    [
     "require_token",
-    12
+    1297
    ],
    [
     "api_error",
-    8
+    1025
    ],
    [
     "verify_token",
-    8
+    971
    ],
    [
     "token_cache",
-    4
+    559
    ],
    [
-    "health",
-    1
+    "grpc_compact",
+    378
    ],
    [
-    "grpc_append",
-    1
+    "admin_client",
+    315
    ]
   ]
  },
@@ -151,25 +158,31 @@
   "q": "삭제하면 어디서 처리돼?",
   "tokens": [
    "삭제",
-   "어디서",
-   "처리돼"
+   "어디",
+   "디서",
+   "처리",
+   "리돼"
   ],
   "results": [
    [
     "delete_object",
-    4
+    518
    ],
    [
     "engine_delete",
-    4
+    499
    ],
    [
     "purge",
-    4
+    346
    ],
    [
     "repl_enqueue",
-    1
+    337
+   ],
+   [
+    "flush_notify",
+    329
    ]
   ]
  },
@@ -180,28 +193,28 @@
   ],
   "results": [
    [
-    "engine_put",
-    4
-   ],
-   [
     "wal_append",
-    4
+    401
    ],
    [
     "wal_replay",
-    4
+    374
    ],
    [
-    "health",
-    1
+    "wal_fsync",
+    364
    ],
    [
-    "engine_get",
-    1
+    "wal_writable",
+    364
+   ],
+   [
+    "engine_put",
+    357
    ],
    [
     "engine_health",
-    1
+    278
    ]
   ]
  },
@@ -214,27 +227,27 @@
   "results": [
    [
     "wal_append",
-    5
+    900
+   ],
+   [
+    "peer_append",
+    573
+   ],
+   [
+    "grpc_append",
+    539
    ],
    [
     "engine_put",
-    4
+    457
+   ],
+   [
+    "wal_fsync",
+    414
    ],
    [
     "wal_replay",
-    4
-   ],
-   [
-    "health",
-    1
-   ],
-   [
-    "engine_get",
-    1
-   ],
-   [
-    "engine_health",
-    1
+    374
    ]
   ]
  },
@@ -247,27 +260,27 @@
   "results": [
    [
     "put_object",
-    4
-   ],
-   [
-    "read_input",
-    2
-   ],
-   [
-    "require_token",
-    1
-   ],
-   [
-    "engine_put",
-    1
-   ],
-   [
-    "cli_put",
-    1
+    571
    ],
    [
     "client_put",
-    1
+    553
+   ],
+   [
+    "engine_put",
+    551
+   ],
+   [
+    "cli_put",
+    543
+   ],
+   [
+    "read_input",
+    453
+   ],
+   [
+    "require_token",
+    422
    ]
   ]
  },
@@ -285,12 +298,24 @@
   ],
   "results": [
    [
-    "compactor",
-    3
+    "compact_timer",
+    638
    ],
    [
-    "compact_timer",
-    1
+    "compactor",
+    308
+   ],
+   [
+    "grpc_compact",
+    257
+   ],
+   [
+    "cli_compact",
+    249
+   ],
+   [
+    "admin_client",
+    245
    ]
   ]
  },
@@ -314,23 +339,19 @@
   "results": [
    [
     "put_object",
-    4
-   ],
-   [
-    "engine_put",
-    1
-   ],
-   [
-    "cli_put",
-    1
-   ],
-   [
-    "read_input",
-    1
+    571
    ],
    [
     "client_put",
-    1
+    553
+   ],
+   [
+    "engine_put",
+    551
+   ],
+   [
+    "cli_put",
+    543
    ]
   ]
  },
@@ -342,23 +363,19 @@
   "results": [
    [
     "put_object",
-    4
-   ],
-   [
-    "engine_put",
-    1
-   ],
-   [
-    "cli_put",
-    1
-   ],
-   [
-    "read_input",
-    1
+    571
    ],
    [
     "client_put",
-    1
+    553
+   ],
+   [
+    "engine_put",
+    551
+   ],
+   [
+    "cli_put",
+    543
    ]
   ]
  },
@@ -370,23 +387,23 @@
   "results": [
    [
     "admin_client",
-    4
-   ],
-   [
-    "peer_append",
-    1
-   ],
-   [
-    "grpc_append",
-    1
+    423
    ],
    [
     "grpc_compact",
-    1
+    401
+   ],
+   [
+    "grpc_append",
+    379
    ],
    [
     "cli_compact",
-    1
+    338
+   ],
+   [
+    "peer_append",
+    325
    ]
   ]
  },
@@ -398,35 +415,38 @@
   ],
   "results": [
    [
-    "create_bucket",
-    1
-   ],
-   [
-    "require_token",
-    1
-   ],
-   [
     "verify_token",
-    1
+    592
    ],
    [
     "token_cache",
-    1
+    567
    ],
    [
-    "bucket_lookup",
-    1
+    "require_token",
+    566
+   ],
+   [
+    "create_bucket",
+    482
+   ],
+   [
+    "list_buckets",
+    482
    ],
    [
     "bucket_create",
-    1
+    458
    ]
   ]
  },
  {
   "q": "레이트리밋은 어디야",
   "tokens": [
-   "레이트리밋",
+   "레이",
+   "이트",
+   "트리",
+   "리밋",
    "어디"
   ],
   "results": []
@@ -434,12 +454,12 @@
  {
   "q": "metrics",
   "tokens": [
-   "metrics"
+   "metric"
   ],
   "results": [
    [
     "metrics",
-    1
+    663
    ]
   ]
  },
@@ -451,11 +471,7 @@
   "results": [
    [
     "lsm_get",
-    1
-   ],
-   [
-    "wal_replay",
-    1
+    409
    ]
   ]
  },

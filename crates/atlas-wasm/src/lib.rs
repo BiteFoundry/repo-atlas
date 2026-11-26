@@ -3,7 +3,7 @@
 //! one at a time:
 //!
 //! - a function is `[id, symbol, crate, name, file, line, summary, keywords, code, hash, hub,
-//!   note, mark, prevCode]`
+//!   note, mark, prevCode, doc]`
 //! - an edge is `[to, kind, cond, via, conf, mark]`
 //! - a command is `[id, group, verb, label, root, desc, reg, mark]`
 //! - an edge of a view is `[from, n]`: the n-th edge in the view's list for function `from`
@@ -250,6 +250,7 @@ impl Session {
             f.note,
             mark,
             previous.and_then(|p| self.code(p)),
+            f.doc,
         ])
     }
 
@@ -639,6 +640,13 @@ impl Session {
         Ok(json!(view.reach_all(start)).to_string())
     }
 
+    /// Builds the search index of view `key` a little (up to `n` more functions); true when it
+    /// is complete. The page calls this while idle so that the first search does not wait.
+    pub fn prepare_search(&mut self, key: &str, n: usize) -> Result<bool, String> {
+        self.current(key)?;
+        Ok(self.cur().view().prepare_search(n))
+    }
+
     /// `[[id, score]]`, best first.
     pub fn search(&mut self, key: &str, query: &str) -> Result<String, String> {
         self.current(key)?;
@@ -821,6 +829,13 @@ impl JsSession {
     #[wasm_bindgen(js_name = reachAll)]
     pub fn reach_all(&mut self, key: &str, start: &str) -> Result<String, JsError> {
         self.0.reach_all(key, start).map_err(|e| JsError::new(&e))
+    }
+
+    #[wasm_bindgen(js_name = prepareSearch)]
+    pub fn prepare_search(&mut self, key: &str, n: u32) -> Result<bool, JsError> {
+        self.0
+            .prepare_search(key, n as usize)
+            .map_err(|e| JsError::new(&e))
     }
 
     pub fn search(&mut self, key: &str, query: &str) -> Result<String, JsError> {

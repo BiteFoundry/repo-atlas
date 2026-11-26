@@ -103,6 +103,40 @@ pub fn cut(lines: &[&str], range: Range) -> Option<Item> {
     })
 }
 
+/// The `//!` lines at the top of a function's body (inner doc comments; rust-analyzer's SCIP
+/// documentation leaves them out), without the marker.
+pub fn inner_doc(code: &str) -> Option<String> {
+    let mut lines = code.lines().skip_while(|l| !l.trim_end().ends_with('{'));
+    lines.next()?;
+    let doc: Vec<&str> = lines
+        .map(str::trim)
+        .take_while(|l| l.starts_with("//!"))
+        .map(|l| {
+            l["//!".len()..]
+                .strip_prefix(' ')
+                .unwrap_or(&l["//!".len()..])
+        })
+        .collect();
+    let doc = doc.join("\n");
+    (!doc.trim().is_empty()).then_some(doc)
+}
+
+/// The first paragraph of a doc comment, on one line, when it says more than its first sentence
+/// (what [`first_sentence`] gives for the summary). Markdown is left as written.
+pub fn first_paragraph(doc: &str) -> Option<String> {
+    let para = doc
+        .trim()
+        .split("\n\n")
+        .next()?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if para.is_empty() || para.starts_with("```") || Some(&para) == first_sentence(doc).as_ref() {
+        return None;
+    }
+    Some(para)
+}
+
 /// The first sentence of a doc comment, on one line. Markdown is left as written.
 pub fn first_sentence(doc: &str) -> Option<String> {
     let para = doc
@@ -156,5 +190,27 @@ mod tests {
             Some("Uses v1.2 rules for all.".into())
         );
         assert_eq!(first_sentence("```\ncode\n```"), None);
+    }
+
+    #[test]
+    fn inner_doc_comments_at_the_top_of_a_body() {
+        assert_eq!(
+            inner_doc(
+                "fn f()\nwhere\n    T: X,\n{\n    //! Inner doc.\n    //!\n    //! More.\n    g();\n}"
+            ),
+            Some("Inner doc.\n\nMore.".into())
+        );
+        assert_eq!(inner_doc("fn f() {\n    // plain\n    //! late\n}"), None);
+        assert_eq!(inner_doc("fn f();"), None);
+    }
+
+    #[test]
+    fn first_paragraphs_only_when_longer_than_the_sentence() {
+        assert_eq!(
+            first_paragraph("Checks an item. Names must\nnot be empty.\n\nMore."),
+            Some("Checks an item. Names must not be empty.".into())
+        );
+        assert_eq!(first_paragraph("Uses v1.2 rules\nfor all.\n\nMore"), None);
+        assert_eq!(first_paragraph("```\ncode\n```"), None);
     }
 }

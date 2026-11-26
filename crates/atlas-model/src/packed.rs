@@ -17,7 +17,9 @@
 use crate::fx::FxIndexMap;
 use crate::schema::{Atlas, Command, Confidence, Edge, EdgeKind, Function, Hub};
 
-const MAGIC: &[u8; 8] = b"RATLAS\x01\x00";
+/// The second byte after the name counts format changes (2: functions got `doc`). A page holds
+/// its own engine, so it never reads another version.
+const MAGIC: &[u8; 8] = b"RATLAS\x02\x00";
 const KINDS: [EdgeKind; 6] = [
     EdgeKind::Call,
     EdgeKind::Mw,
@@ -137,6 +139,9 @@ impl<'a> Writer<'a> {
         }
         for f in list {
             self.opt(f.note.as_deref());
+        }
+        for f in list {
+            self.opt(f.doc.as_deref());
         }
     }
     fn edges(&mut self, list: &'a [Edge]) {
@@ -371,6 +376,7 @@ impl<'b> Reader<'b> {
             Ok(r.num()?.checked_sub(1).map(|callers| Hub { callers }))
         })?;
         let notes = self.column(n, Self::opt)?;
+        let docs = self.column(n, Self::opt)?;
         let mut out = Vec::with_capacity(n);
         let mut cols = (
             ids.into_iter(),
@@ -384,6 +390,7 @@ impl<'b> Reader<'b> {
             hashes.into_iter(),
             hubs.into_iter(),
             notes.into_iter(),
+            docs.into_iter(),
         );
         for _ in 0..n {
             let next = || PackError::Bad("column");
@@ -396,6 +403,7 @@ impl<'b> Reader<'b> {
                 line: cols.5.next().ok_or_else(next)?,
                 summary: cols.6.next().ok_or_else(next)?,
                 keywords: cols.7.next().ok_or_else(next)?,
+                doc: cols.11.next().ok_or_else(next)?,
                 code: String::new(),
                 hash: cols.8.next().ok_or_else(next)?,
                 hub: cols.9.next().ok_or_else(next)?,

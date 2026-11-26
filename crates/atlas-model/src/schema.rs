@@ -114,6 +114,9 @@ record!(Function {
     pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keywords: Option<Vec<String>>,
+    /// the first paragraph of the doc comment, when it says more than `summary`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc: Option<String>,
     pub code: String,
     pub hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

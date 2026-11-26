@@ -10,7 +10,7 @@ export const INDIRECT = new Set(['chan', 'spawn', 'net']);
 
 export interface Fn {
   id: string; symbol?: string; cr: string; name: string; file: string; line: number; sum: string; kw: string[];
-  code: string; hash: string; hub: string; note: string; d?: string; prevCode?: string;
+  code: string; hash: string; hub: string; note: string; d?: string; prevCode?: string; doc: string;
 }
 export interface EdgeV { to: string; k: S.EdgeKind; cond: string; via: string; conf: string; d?: string }
 export interface Cmd { id: string; g: string; verb: string; label: string; root: string; desc: string; reg: string; d?: string }
@@ -48,7 +48,7 @@ export interface Atlas {
 }
 
 // rows as crates/atlas-wasm gives them
-type FRow = [string, string | null, string, string, string, number, string | null, string[] | null, string | null, string, number | null, string | null, Mark, string | null];
+type FRow = [string, string | null, string, string, string, number, string | null, string[] | null, string | null, string, number | null, string | null, Mark, string | null, string | null];
 type ERow = [string, S.EdgeKind, string | null, string | null, string | null, Mark];
 type CRow = [string, string, string, string, string, string | null, string | null, Mark];
 type Mark = 'add' | 'mod' | 'del' | '' | null;
@@ -65,7 +65,7 @@ const toC = (r: CRow): Cmd => {
 };
 /** A function record. Without its code in the row, `code` (and `prevCode`) are read on first use. */
 function toF(r: FRow, bodies: () => [string, string | null]): Fn {
-  const f = { id: r[0], symbol: r[1] ?? undefined, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || '', kw: r[7] || [] } as Fn;
+  const f = { id: r[0], symbol: r[1] ?? undefined, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || '', kw: r[7] || [], doc: r[14] || '' } as Fn;
   const mod = r[12] === 'mod';
   if (r[8] !== null) {
     f.code = r[8];
@@ -210,6 +210,8 @@ export function callersOf(snap: Snap, id: string): { id: string; e: EdgeV }[] {
 }
 export function nearestCmd(snap: Snap, id: string): Kin | null { const k = kinship(snap, id); return k.length ? k[0] : null; }
 export function tokens(q: string): string[] { return JSON.parse(wasmTokens(q)); }
+/** Builds the snapshot's search index a little (up to n more functions); true when complete. */
+export function prepareSearch(snap: Snap, n: number): boolean { const { session, key } = viewOf(snap); return session.prepareSearch(key, n); }
 export function search(snap: Snap, q: string): { f: Fn; s: number }[] {
   const { session, key } = viewOf(snap), rows: [string, number][] = JSON.parse(session.search(key, q));
   return rows.map(([id, s]) => ({ f: snap.F[id], s }));

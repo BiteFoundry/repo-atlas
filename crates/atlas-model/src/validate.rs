@@ -137,6 +137,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("line", U32, Checked),
             ("summary", STR, Optional),
             ("keywords", Ty::Arr(&STR), Optional),
+            ("doc", STR, Optional),
             ("code", STR, Checked),
             ("hash", STR, Checked),
             ("hub", Ty::Obj("hub"), Optional),

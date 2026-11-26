@@ -480,11 +480,15 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     let mut functions = Vec::with_capacity(graph.len());
     for (k, &i) in graph.iter().enumerate() {
         let d = &defs[i];
-        let summary = ix
+        // the doc comment rust-analyzer gives (`///`, `/** */`, `#[doc]`), else the body's `//!`
+        let inner = source::inner_doc(&d.item.code);
+        let comment = ix
             .symbols
             .get(&d.symbol)
             .and_then(|s| s.doc.as_deref())
-            .and_then(source::first_sentence);
+            .or(inner.as_deref());
+        let summary = comment.and_then(source::first_sentence);
+        let doc = comment.and_then(source::first_paragraph);
         if summary.is_none() {
             report.summary_missing += 1;
         }
@@ -501,6 +505,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             line: d.item.line,
             summary,
             keywords: None,
+            doc,
             hash: atlas_model::hash::body_hash(&d.item.code),
             code: d.item.code.clone(),
             hub,

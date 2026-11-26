@@ -104,3 +104,41 @@ fn verdicts_match_diffs() {
         }
     }
 }
+
+/// An index built a few functions at a time (as the viewer does while idle) answers like one
+/// built at once.
+#[test]
+fn search_index_built_in_steps_answers_the_same() {
+    for name in fixtures() {
+        let atlas = Atlas::from_json(&read(&format!("{name}/atlas-data.json"))).expect("atlas");
+        let e = engine_for(&atlas);
+        let h = e.history();
+        let (whole, steps) = (
+            atlas_engine::View::new(h.snapshot(h.len() - 1)),
+            atlas_engine::View::new(h.snapshot(h.len() - 1)),
+        );
+        let mut calls = 1;
+        while !steps.prepare_search(5) {
+            calls += 1;
+        }
+        assert!(calls > 2, "{name}: {calls}");
+        let samples = atlas
+            .ui
+            .as_ref()
+            .and_then(|u| u.samples.clone())
+            .unwrap_or_default();
+        for q in samples
+            .iter()
+            .map(String::as_str)
+            .chain(["wal append", "Put 경로", "put"])
+        {
+            let ids = |v: &atlas_engine::View<'_>| {
+                v.search(q)
+                    .iter()
+                    .map(|h| (h.function.id.clone(), h.score))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(&steps), ids(&whole), "{name}: {q}");
+        }
+    }
+}

@@ -101,7 +101,7 @@ export function Inspector(): JSX.Element {
     const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP);
     const link = (x: string, e: EdgeV | null) => <button data-inspect={x} onClick={() => inspectLink(x)}><EkTag e={e} /><span>{F[x].name}</span></button>;
     return <>
-      <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div><p>{f.sum}</p>{f.note ? <p class="note">{f.note}</p> : null}</section>
+      <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div><p>{f.sum}</p>{docRest(f) ? <p class="explain">{docRest(f)}</p> : null}{f.note ? <p class="note">{f.note}</p> : null}</section>
       <DiffSection f={f} />
       <ChartSection id={id} />
       <section><span class="label">커맨드와의 촌수</span>
@@ -124,6 +124,9 @@ export function Inspector(): JSX.Element {
   })()}</>;
 }
 
+/** The doc comment's first paragraph after the sentence the summary already shows. */
+const docRest = (f: Fn): string => f.doc.startsWith(f.sum) ? f.doc.slice(f.sum.length).trim() : f.doc;
+
 export function Results(): JSX.Element {
   return <>{(() => {
     const r = results();
@@ -131,10 +134,10 @@ export function Results(): JSX.Element {
     const top = r.rows.length ? r.rows[0].s : 1;
     return <>
       <header><span>"{r.q}" 결과 {r.rows.length}개</span><button id="rclose" onClick={() => setResultsOpen(false)}>닫기</button></header>
-      {r.rows.length ? r.rows.map(({ f, s, n }) => <button class="res" data-hit={f.id} onClick={() => revealFromSearch(f.id)}><span class="n">{f.name}</span><span class="bar" title="관련도"><i style={'width:' + Math.round(s / top * 100) + '%'}></i></span><span class="s">{f.sum}</span>
+      {r.rows.length ? r.rows.map(({ f, s, n }) => <button class="res" data-hit={f.id} onClick={() => revealFromSearch(f.id)}><span class="n">{f.name}</span><span class="bar" title="관련도"><i style={'width:' + Math.round(s / top * 100) + '%'}></i></span><span class="s">{f.sum || f.doc}</span>
         <span class="w">{n ? '가장 가까운 커맨드 ' + n.c.verb + ' ' + n.c.label + ' · ' + n.d + '촌' + (n.ind ? ' · 간접' : '') : '외부 커맨드와 연결 없음'}</span></button>)
         : <p class="empty">맞는 코드를 찾지 못했습니다. 다른 말로 물어보세요.</p>}
-      <p class="explain" style="padding:8px 6px 2px">목업은 키워드 일치로 순위를 매깁니다. 실제 제품은 함수 요약과 예상 질문의 임베딩 검색 뒤에 리랭킹합니다.</p>
+      <p class="explain" style="padding:8px 6px 2px">함수 이름, 모듈과 파일 경로(snake_case와 CamelCase 경계로 나눔), 요약, 문서 주석, 키워드를 BM25로 점수 매깁니다. 한국어는 조사를 하나 떼고 두 글자씩 끊어 맞춥니다. 어느 커맨드에서도 닿지 않는 함수는 낮추고, 상위 후보끼리 호출로 가까우면 올립니다.</p>
     </>;
   })()}</>;
 }

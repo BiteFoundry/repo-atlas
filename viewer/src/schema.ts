@@ -1,7 +1,7 @@
 // The atlas data format (docs/DATA-SCHEMA.md, repo-atlas/1) as read by the viewer.
 export type EdgeKind = 'call' | 'mw' | 'dyn' | 'chan' | 'spawn' | 'net';
 export interface Function {
-  id: string; symbol?: string; crate: string; name: string; file: string; line: number; summary?: string; keywords?: string[];
+  id: string; symbol?: string; crate: string; name: string; file: string; line: number; summary?: string; keywords?: string[]; doc?: string;
   code: string; hash: string; hub?: { callers: number }; note?: string;
 }
 export interface Edge { from: string; to: string; kind: EdgeKind; cond?: string; via?: string; conf?: 'inferred' }

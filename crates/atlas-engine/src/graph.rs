@@ -617,6 +617,38 @@ impl<'s> Graph<'s> {
         seen
     }
 
+    /// Every node some start reaches (the starts included) over the edges searches follow.
+    pub fn reached_from(&self, starts: &[Node]) -> Vec<bool> {
+        let mut seen = vec![false; self.ids.len()];
+        let mut stack: Vec<Node> = Vec::new();
+        for &s in starts {
+            if !std::mem::replace(&mut seen[s as usize], true) {
+                stack.push(s);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            for a in self.arcs(u) {
+                let v = self.to[a];
+                if self.follow[a] && !std::mem::replace(&mut seen[v as usize], true) {
+                    stack.push(v);
+                }
+            }
+        }
+        seen
+    }
+
+    /// The nodes one followed edge away from `n`, either direction: callees in arc order, then
+    /// callers in arc order. A node can appear twice.
+    pub fn adjacent(&self, n: Node) -> impl Iterator<Item = Node> + '_ {
+        let out = self.arcs(n).filter(|&a| self.follow[a]).map(|a| self.to[a]);
+        let into = self
+            .incoming(n)
+            .iter()
+            .filter(|&&a| self.follow[a as usize])
+            .map(|&a| self.from[a as usize]);
+        out.chain(into)
+    }
+
     fn incoming(&self, n: Node) -> &[u32] {
         &self.rarc[self.rstart[n as usize] as usize..self.rstart[n as usize + 1] as usize]
     }

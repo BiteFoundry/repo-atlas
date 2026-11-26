@@ -285,6 +285,7 @@
     "file": "crates/shop-core/src/lib.rs",
     "line": 86,
     "summary": "Checks an item before it is stored.",
+    "doc": "Checks an item before it is stored. Names must not be empty.",
     "code": "pub fn validate(item: &Item) -> Result<(), String> {\n    if item.name.trim().is_empty() {\n        log::event(\"validate.empty\");\n        return Err(\"empty name\".into());\n    }\n    Ok(())\n}",
     "hash": "b9bbbcc29f827960"
    },

@@ -4,13 +4,13 @@ use crate::graph::{Graph, Ids, Reach};
 use crate::search::{SearchHit, SearchIndex};
 use atlas_model::Snapshot;
 use atlas_model::schema::{Command, Edge};
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 
 pub struct View<'a> {
     pub snapshot: Snapshot<'a>,
     pub graph: Graph<'a>,
     shortest: Vec<OnceCell<Reach<'a>>>,
-    index: OnceCell<SearchIndex<'a>>,
+    index: RefCell<Option<SearchIndex<'a>>>,
 }
 
 /// One command's distance to a function: steps (the handler is 1촌), indirect crossings, and the
@@ -40,7 +40,7 @@ impl<'a> View<'a> {
             snapshot,
             graph,
             shortest,
-            index: OnceCell::new(),
+            index: RefCell::new(None),
         }
     }
 
@@ -53,7 +53,7 @@ impl<'a> View<'a> {
             snapshot,
             graph,
             shortest,
-            index: OnceCell::new(),
+            index: RefCell::new(None),
         }
     }
 
@@ -174,10 +174,21 @@ impl<'a> View<'a> {
         seen
     }
 
-    /// The first search of a view builds its index; later ones reuse it.
+    /// The first search of a view finishes its index; later ones reuse it.
     pub fn search(&self, query: &str) -> Vec<SearchHit<'a>> {
-        self.index
-            .get_or_init(|| SearchIndex::new(&self.snapshot))
-            .search(query)
+        while !self.prepare_search(usize::MAX) {}
+        let ix = self.index.borrow();
+        ix.as_ref()
+            .map(|ix| ix.search(query, &self.graph))
+            .unwrap_or_default()
+    }
+
+    /// Builds the search index a little: up to `n` more functions (see
+    /// [`SearchIndex::build_some`]). True when it is complete. The viewer calls this while the page
+    /// is idle, so that the first search does not wait for the whole index.
+    pub fn prepare_search(&self, n: usize) -> bool {
+        let mut ix = self.index.borrow_mut();
+        let ix = ix.get_or_insert_with(|| SearchIndex::empty(&self.snapshot));
+        ix.build_some(n, &self.snapshot, &self.graph)
     }
 }

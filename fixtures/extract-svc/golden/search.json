@@ -10,7 +10,8 @@
  {
   "q": "관리자 경로",
   "tokens": [
-   "관리자",
+   "관리",
+   "리자",
    "경로"
   ],
   "results": []
@@ -18,7 +19,8 @@
  {
   "q": "재고 수",
   "tokens": [
-   "재고"
+   "재고",
+   "수"
   ],
   "results": []
  },
@@ -31,27 +33,27 @@
   "results": [
    [
     "svc_grpc::<InventoryService as Inventory>::reserve",
-    2
+    521
+   ],
+   [
+    "svc_web::reserve",
+    493
    ],
    [
     "svc_web::create_order",
-    2
-   ],
-   [
-    "svc_core::Stock::units",
-    1
+    395
    ],
    [
     "svc_core::Stock::take",
-    1
-   ],
-   [
-    "svc_core::Stock::add",
-    1
+    260
    ],
    [
     "svc_core::Stock::total",
-    1
+    205
+   ],
+   [
+    "svc_core::Stock::units",
+    204
    ]
   ]
  },
@@ -63,7 +65,7 @@
   "results": [
    [
     "svc_web::admin::require_staff",
-    1
+    528
    ]
   ]
  },
@@ -74,28 +76,28 @@
   ],
   "results": [
    [
-    "svc_grpc::<InventoryService as Inventory>::get_stock",
-    1
+    "svc_web::inventory",
+    296
    ],
    [
     "svc_grpc::<InventoryService as Inventory>::reserve",
-    1
-   ],
-   [
-    "svc_grpc::<InventoryService as Inventory>::watch_stock",
-    1
+    273
    ],
    [
     "svc_grpc::<InventoryService as Inventory>::restock",
-    1
+    273
    ],
    [
     "svc_grpc::<InventoryService as Inventory>::track",
-    1
+    273
    ],
    [
-    "svc_web::inventory",
-    1
+    "svc_grpc::<InventoryService as Inventory>::get_stock",
+    259
+   ],
+   [
+    "svc_grpc::<InventoryService as Inventory>::watch_stock",
+    259
    ]
   ]
  }

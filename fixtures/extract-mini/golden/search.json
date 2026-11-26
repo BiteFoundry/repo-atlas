@@ -27,33 +27,32 @@
   "q": "store an item",
   "tokens": [
    "store",
-   "an",
    "item"
   ],
   "results": [
    [
-    "shop_api::add_item",
-    3
-   ],
-   [
-    "shop_core::<MemStore as Store>::get",
-    3
-   ],
-   [
     "shop_core::<MemStore as Store>::put",
-    3
-   ],
-   [
-    "shop_core::<FileStore as Store>::get",
-    3
+    289
    ],
    [
     "shop_core::<FileStore as Store>::put",
-    3
+    289
    ],
    [
-    "shop_core::validate",
-    3
+    "shop_core::<FileStore as Store>::get",
+    288
+   ],
+   [
+    "shop_core::<FileStore as Store>::list",
+    288
+   ],
+   [
+    "shop_core::<MemStore as Store>::get",
+    279
+   ],
+   [
+    "shop_core::<MemStore as Store>::list",
+    279
    ]
   ]
  },
@@ -65,16 +64,20 @@
   ],
   "results": [
    [
-    "shop_api::add_item",
-    2
-   ],
-   [
     "shop_api::audit_loop",
-    1
+    415
    ],
    [
     "shop_api::write_audit",
-    1
+    406
+   ],
+   [
+    "shop_core::log::event",
+    315
+   ],
+   [
+    "shop_api::add_item",
+    239
    ]
   ]
  },
@@ -82,49 +85,50 @@
   "q": "price with tax",
   "tokens": [
    "price",
-   "with",
    "tax"
   ],
   "results": [
    [
     "shop_core::price_with_tax",
-    3
-   ],
-   [
-    "shop_api::require_key",
-    1
+    980
    ],
    [
     "shop_cli::price",
-    1
-   ],
-   [
-    "shop_core::<MemStore as Store>::get",
-    1
-   ],
-   [
-    "shop_core::<FileStore as Store>::get",
-    1
+    606
    ]
   ]
  },
  {
   "q": "MemStore",
   "tokens": [
+   "mem",
+   "store",
    "memstore"
   ],
   "results": [
    [
     "shop_core::<MemStore as Store>::get",
-    1
+    858
    ],
    [
     "shop_core::<MemStore as Store>::put",
-    1
+    858
    ],
    [
     "shop_core::<MemStore as Store>::list",
-    1
+    858
+   ],
+   [
+    "shop_core::<FileStore as Store>::get",
+    277
+   ],
+   [
+    "shop_core::<FileStore as Store>::put",
+    277
+   ],
+   [
+    "shop_core::<FileStore as Store>::list",
+    277
    ]
   ]
  }

@@ -4,36 +4,38 @@
   "tokens": [
    "객체",
    "삭제",
-   "디스크",
+   "디스",
+   "스크",
    "실제",
-   "지워지",
+   "지워",
+   "워지",
    "곳이",
    "어디"
   ],
   "results": [
    [
     "purge",
-    15
-   ],
-   [
-    "delete_object",
-    5
+    1785
    ],
    [
     "engine_delete",
-    5
+    957
+   ],
+   [
+    "delete_object",
+    849
    ],
    [
     "wal_fsync",
-    4
+    710
    ],
    [
-    "put_object",
-    1
+    "cache_load",
+    571
    ],
    [
-    "get_object",
-    1
+    "flush_notify",
+    481
    ]
   ]
  },
@@ -42,71 +44,75 @@
   "tokens": [
    "쓰기",
    "요청",
-   "디스크",
-   "확실히",
+   "디스",
+   "스크",
+   "확실",
+   "실히",
    "남는",
    "지점"
   ],
   "results": [
    [
     "wal_fsync",
-    15
-   ],
-   [
-    "engine_put",
-    4
-   ],
-   [
-    "lsm_write",
-    4
-   ],
-   [
-    "purge",
-    4
-   ],
-   [
-    "flush_notify",
-    3
+    3019
    ],
    [
     "engine_delete",
-    2
+    1023
+   ],
+   [
+    "flush_notify",
+    870
+   ],
+   [
+    "bloom",
+    672
+   ],
+   [
+    "cache_load",
+    632
+   ],
+   [
+    "engine_put",
+    630
    ]
   ]
  },
  {
   "q": "팔로워 노드로 복제는 어디서 보내?",
   "tokens": [
-   "팔로워",
+   "팔로",
+   "로워",
    "노드",
    "복제",
-   "어디서",
+   "어디",
+   "디서",
    "보내"
   ],
   "results": [
    [
     "peer_append",
-    16
-   ],
-   [
-    "engine_apply",
-    8
-   ],
-   [
-    "repl_loop",
-    8
+    2302
    ],
    [
     "grpc_append",
-    8
+    1464
    ],
    [
-    "repl_enqueue",
-    4
+    "repl_loop",
+    1363
+   ],
+   [
+    "engine_apply",
+    1252
    ],
    [
     "repair_range",
-    4
+    695
+   ],
+   [
+    "repl_enqueue",
+    589
    ]
   ]
  },
@@ -117,33 +123,34 @@
    "인증",
    "실패",
    "응답",
-   "어떻게",
+   "어떻",
+   "떻게",
    "나가"
   ],
   "results": [
    [
     "require_token",
-    12
+    1283
    ],
    [
     "api_error",
-    8
+    1018
    ],
    [
     "verify_token",
-    8
+    957
    ],
    [
     "token_cache",
-    4
+    549
    ],
    [
-    "health",
-    1
+    "grpc_compact",
+    372
    ],
    [
-    "grpc_append",
-    1
+    "admin_client",
+    310
    ]
   ]
  }

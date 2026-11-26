@@ -55,6 +55,19 @@ function showLoadError(err: unknown): void {
   console.error(err);
 }
 
+/** The shown snapshot's search index, built a thousand functions at a time while the page is idle
+ * (after the first frame), until it is complete or another snapshot is shown. A search before that
+ * finishes it at once. */
+function indexWhileIdle(s: Snap): void {
+  const idle = (f: (d?: IdleDeadline) => void) => { if (typeof requestIdleCallback === 'function') requestIdleCallback(f); else setTimeout(f, 100); };
+  const step = (d?: IdleDeadline) => {
+    if (snap() !== s) return;
+    do { if (ENG.prepareSearch(s, 1000)) return; } while (d && d.timeRemaining() > 15);
+    idle(step);
+  };
+  requestAnimationFrame(() => idle(step));
+}
+
 async function startApp(src: Source, help: Helper | null): Promise<void> {
   // the helper reads the data beside this page's engine, in case the first screen is a comparison
   if (help) await help.started(100);
@@ -108,6 +121,7 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
     });
     createEffect(() => { $('#dlegend').hidden = !diff(); });
     createEffect(() => { $('#results').hidden = !resultsOpen(); });
+    createEffect(() => indexWhileIdle(snap()));
   });
 
   bindTree(inspect);

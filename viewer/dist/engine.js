@@ -25,6 +25,7 @@
     packedEngine: () => packedEngine,
     pageHelper: () => pageHelper,
     pathTo: () => pathTo,
+    prepareSearch: () => prepareSearch,
     reachAll: () => reachAll,
     reaching: () => reaching,
     repoScene: () => repoScene,
@@ -468,6 +469,21 @@
       } finally {
         wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
       }
+    }
+    /**
+     * @param {string} key
+     * @param {number} n
+     * @returns {boolean}
+     */
+    prepareSearch(key, n) {
+      const val2 = +n;
+      const ptr0 = passStringToWasm0(key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+      const len0 = WASM_VECTOR_LEN;
+      const ret = wasm.session_prepareSearch(this.__wbg_ptr, ptr0, len0, val2);
+      if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+      }
+      return ret[0] !== 0;
     }
     /**
      * @param {string} key
@@ -1088,7 +1104,7 @@
     return c;
   };
   function toF(r, bodies) {
-    const f = { id: r[0], symbol: r[1] ?? void 0, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || "", kw: r[7] || [] };
+    const f = { id: r[0], symbol: r[1] ?? void 0, cr: r[2], name: r[3], file: r[4], line: r[5], sum: r[6] || "", kw: r[7] || [], doc: r[14] || "" };
     const mod = r[12] === "mod";
     if (r[8] !== null) {
       f.code = r[8];
@@ -1226,6 +1242,10 @@
   }
   function tokens2(q) {
     return JSON.parse(tokens(q));
+  }
+  function prepareSearch(snap, n) {
+    const { session, key } = viewOf(snap);
+    return session.prepareSearch(key, n);
   }
   function search(snap, q) {
     const { session, key } = viewOf(snap), rows = JSON.parse(session.search(key, q));

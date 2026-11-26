@@ -978,7 +978,7 @@ fn results(f: &mut Frame, area: Rect, app: &mut App) {
     }
     rows.push(blank());
     rows.push(wrapped(
-        "키워드 일치로 순위를 매깁니다(웹 화면의 검색과 같은 규칙).",
+        "이름, 경로, 요약, 문서 주석의 BM25에 호출 그래프 보정을 더해 순위를 매깁니다(웹 화면과 같은 규칙).",
         w,
         dim(),
     ));
