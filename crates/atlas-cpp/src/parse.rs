@@ -134,8 +134,9 @@ pub struct Sites {
     pub unresolved: usize,
     /// copy and move constructor calls, mostly implicit, left out
     pub copies: usize,
-    /// a conversion written as a call in a template, naming no function: to a builtin type
-    /// (`char(c)`), to a template parameter (`T(x)`), an aggregate's `{…}` (C3-2)
+    /// a conversion or an operator written as a call in a template, naming no function: to a
+    /// builtin type (`char(c)`), to a template parameter (`T(x)`), an aggregate's `{…}`, an
+    /// operator on pointers or numbers (`node_ != nullptr`) (C3-2)
     #[serde(default)]
     pub conversions: usize,
     /// the unresolved ones that are a member call on an object of a template parameter's type
@@ -773,7 +774,8 @@ impl Walker<'_> {
 enum Dependent<'tu> {
     /// the class's methods (or constructors) of that name and number of arguments
     Candidates(Vec<Entity<'tu>>),
-    /// a conversion that names no function: to a builtin type, a template parameter, an aggregate
+    /// names no function: a conversion to a builtin type, a template parameter, an aggregate, or
+    /// an operator on builtin types
     Conversion,
     /// a member of a class outside the repository
     Outside,
@@ -804,6 +806,38 @@ impl<'tu> Walker<'_> {
             },
             |a| a.len(),
         );
+        // an operator on operands of builtin types (`node_ != nullptr` with a `Node*`): no
+        // function. On a class or a parameter's type it stays unknown: which `operator==`
+        // runs depends on the instantiation
+        let kids = c.get_children();
+        if let Some(op) = kids.iter().position(|k| {
+            k.get_reference().is_some_and(|r| {
+                r.get_kind() == EntityKind::OverloadedDeclRef
+                    && r.get_name().is_some_and(|n| n.starts_with("operator"))
+            })
+        }) && op > 0
+        {
+            let operands: Vec<&Entity> = kids
+                .iter()
+                .enumerate()
+                .filter(|(i, k)| *i != op && k.is_expression())
+                .map(|(_, k)| k)
+                .collect();
+            if !operands.is_empty()
+                && operands
+                    .iter()
+                    .all(|k| k.get_type().is_some_and(is_builtin_operand))
+            {
+                return Dependent::Conversion;
+            }
+            if operands
+                .iter()
+                .any(|k| k.get_type().is_some_and(is_type_param))
+            {
+                return Dependent::TypeParam;
+            }
+            return Dependent::Unknown;
+        }
         // a member call: `x.f(…)`, `p->f(…)`, `f(…)` on this
         if let Some(callee) = callee.filter(|k| k.get_kind() == EntityKind::MemberRefExpr) {
             if let Some(list) = callee
@@ -1051,6 +1085,37 @@ fn takes(f: &Entity, n: usize) -> bool {
         .filter(|p| !p.get_children().iter().any(|k| k.is_expression()))
         .count();
     (required..=params.len()).contains(&n)
+}
+
+/// An operand a builtin operator takes: a pointer, `nullptr`, an enum or an arithmetic type.
+fn is_builtin_operand(t: clang::Type) -> bool {
+    use clang::TypeKind as K;
+    matches!(
+        t.get_canonical_type().get_kind(),
+        K::Pointer
+            | K::MemberPointer
+            | K::Nullptr
+            | K::Enum
+            | K::Bool
+            | K::CharS
+            | K::CharU
+            | K::SChar
+            | K::UChar
+            | K::WChar
+            | K::Char16
+            | K::Char32
+            | K::Short
+            | K::UShort
+            | K::Int
+            | K::UInt
+            | K::Long
+            | K::ULong
+            | K::LongLong
+            | K::ULongLong
+            | K::Float
+            | K::Double
+            | K::LongDouble
+    )
 }
 
 fn is_builtin_type_word(w: &str) -> bool {

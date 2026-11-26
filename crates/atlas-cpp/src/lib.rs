@@ -168,7 +168,8 @@ pub struct CallSites {
     pub dependent: usize,
     pub unresolved: usize,
     pub copies: usize,
-    /// conversions written as calls in templates (`char(c)`, `T(x)`), no function (C3-2)
+    /// conversions and builtin operators written as calls in templates (`char(c)`, `T(x)`,
+    /// `p != nullptr`), no function (C3-2)
     pub conversions: usize,
     /// of `unresolved`: member calls on an object of a template parameter's type (C3-2)
     pub unresolved_type_param: usize,
@@ -1496,13 +1497,16 @@ pub fn text(b: &Built) -> String {
         r.skipped_units,
         r.jobs,
         r.targets,
-        if r.targets_from == "cmake" {
-            "CMake File API"
-        } else {
-            "맨 위 폴더"
+        match r.targets_from.as_str() {
+            "cmake" => "CMake File API",
+            "cmake-configure" => "CMake File API, 임시 폴더 configure",
+            _ => "맨 위 폴더",
         },
         r.compile_commands
     );
+    if let Some(note) = &r.targets_note {
+        s.push_str(&format!("타깃: {note}\n"));
+    }
     s.push_str(&format!(
         "파일 {}, 함수 {} (템플릿 {}), 엣지 {} (추론 {}), 커맨드 {}\n",
         r.files,
