@@ -38,7 +38,7 @@ export function Catalog(): JSX.Element {
     if (!list.length) return <p class="empty">맞는 커맨드가 없습니다.</p>;
     // in the order drawn; a long list draws its top first
     const order = list.flatMap(([, cs]) => cs), place = new Map(order.map((c, i) => [c, i]));
-    const shown = progressive(order.length, CATALOG_FIRST, CATALOG_STEP), drawn = (c: Cmd) => (place.get(c) as number) < shown();
+    const shown = progressive(order.length, CATALOG_FIRST, CATALOG_STEP, true), drawn = (c: Cmd) => (place.get(c) as number) < shown();
     const stats = createMemo(() => ENG.cmdStats(S, order.slice(0, shown()).map(c => c.id)));
     return <For each={list.filter(([, cs]) => drawn(cs[0]))}>{([g, cs]) => <div class="grp"><div class="label"><span>{g}</span><span>{cs.length}</span></div>
       <For each={cs.filter(drawn)}>{c => {
@@ -87,6 +87,9 @@ function DiffSection(p: { f: Fn }): JSX.Element {
   </section>;
 }
 
+/** Command rows the detail panel draws at once (more than its height shows), then after each frame. */
+const KIN_FIRST = 40, KIN_STEP = 100;
+
 export function Inspector(): JSX.Element {
   return <>{(() => {
     const id = inspected();
@@ -94,15 +97,17 @@ export function Inspector(): JSX.Element {
     const S = snap(), F = S.F, f = F[id], kin = kinship(id), reach = new Set(kin.map(k => k.c.id));
     const un = S.CMDS.filter(c => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
     const callers = callersOf(id), callees = S.E[id] || [];
+    // a function many commands reach lists them all; the rows past the panel's height come a frame later
+    const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP);
     const link = (x: string, e: EdgeV | null) => <button data-inspect={x} onClick={() => inspectLink(x)}><EkTag e={e} /><span>{F[x].name}</span></button>;
     return <>
       <section><span class="label">선택한 함수</span><h2>{f.name}</h2><span class="loc">{f.file}:{f.line}</span><div><CrateChip cr={f.cr} /></div><p>{f.sum}</p>{f.note ? <p class="note">{f.note}</p> : null}</section>
       <DiffSection f={f} />
       <ChartSection id={id} />
       <section><span class="label">커맨드와의 촌수</span>
-        {kin.length ? <div class="kin">{kin.map(k => <button data-reveal={k.c.id} onClick={() => { reveal(k.c.id, id, true); focusIfGraph(); }}><span class="c"><span class={'verb ' + k.c.verb}>{k.c.verb}</span><span>{k.c.label}</span></span>
+        {kin.length ? <div class="kin"><For each={kin.slice(0, kinShown())}>{k => <button data-reveal={k.c.id} onClick={() => { reveal(k.c.id, id, true); focusIfGraph(); }}><span class="c"><span class={'verb ' + k.c.verb}>{k.c.verb}</span><span>{k.c.label}</span></span>
           <span class="chon">{k.d}<small>촌</small></span>
-          {k.ind ? <span class="dir i">간접 · {k.via.join(', ')}</span> : <span class="dir d">직접</span>}</button>)}</div> : <p class="empty">어느 외부 커맨드에서도 호출 경로가 없습니다.</p>}
+          {k.ind ? <span class="dir i">간접 · {k.via.join(', ')}</span> : <span class="dir d">직접</span>}</button>}</For></div> : <p class="empty">어느 외부 커맨드에서도 호출 경로가 없습니다.</p>}
         <p class="explain">촌수는 커맨드 핸들러를 1촌으로 두고 가장 짧은 호출 경로의 단계 수입니다. 간접은 채널, 별도 태스크, 네트워크를 한 번 이상 건넌다는 뜻입니다.</p>
         {un.length ? <details class="unreach"><summary>호출 경로가 없는 커맨드 {un.length}개</summary><p>{un.map(c => c.verb + ' ' + c.label).join(', ')}</p></details> : null}
       </section>
@@ -171,7 +176,7 @@ export function ImpactView(): JSX.Element {
     const fnN = D.n.add + D.n.mod + D.n.del;
     const vd = VERDICT[D.verdict], hit = D.rules.filter(r => r.hit && r.level !== 'info');
     const ch = Object.keys(D.st) as string[];
-    const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1]);
+    const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1], true);
     return <>
       <div class="ihead"><span class="label">{one ? '커밋 1개' : '커밋 ' + (D.hi - D.bi) + '개'}</span><h2>{one ? hc.title : bc.sha + ' 이후 ' + (D.hi - D.bi) + '개 커밋'}</h2>
         <span class="range">{bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + ' 머지 · 파일 ' + D.files.length + '개'}</span></div>
@@ -193,7 +198,7 @@ export function ImpactView(): JSX.Element {
       </section>
       {shownI() < D.impact.length ? null : (() => {
         // below the impact list: drawn when the list is whole
-        const shownT = progressive(D.tests.length, IMPACT_STEP.tests[0], IMPACT_STEP.tests[1]);
+        const shownT = progressive(D.tests.length, IMPACT_STEP.tests[0], IMPACT_STEP.tests[1], true);
         return <>
         <section class="isec"><span class="label">다시 돌릴 테스트 {D.verdict === 'full' ? '(전체 실행. 아래는 그래프로 고른 결과로, 참고용)' : D.tests.length + '개'}</span>
           {D.tests.length ? <div class="twrap"><table class="ttable"><thead><tr><th>테스트</th><th>종류</th><th>고른 이유</th></tr></thead><tbody>

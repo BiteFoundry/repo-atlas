@@ -1197,10 +1197,21 @@
   }
 
   // src/app/later.ts
-  function afterPaint(f) {
+  var lastInput = -Infinity;
+  for (const ev of ["pointerdown", "click", "keydown"]) addEventListener(ev, () => {
+    lastInput = performance.now();
+  }, { capture: true, passive: true });
+  var QUIET = 1e3;
+  function afterPaint(f, background = false) {
     let done = false, t = 0;
     const run = () => {
       if (done) return;
+      const wait = background ? lastInput + QUIET - performance.now() : 0;
+      if (wait > 0) {
+        clearTimeout(t);
+        t = setTimeout(run, wait);
+        return;
+      }
       done = true;
       clearTimeout(t);
       clearTimeout(fallback);
@@ -1216,14 +1227,14 @@
       clearTimeout(fallback);
     };
   }
-  function progressive(total, first, step) {
+  function progressive(total, first, step, background = false) {
     if (total <= first) return () => total;
     const [n, setN] = createSignal(first);
     let stop = afterPaint(function more() {
       const next = Math.min(total, n() + step);
       setN(next);
-      if (next < total) stop = afterPaint(more);
-    });
+      if (next < total) stop = afterPaint(more, background);
+    }, background);
     onCleanup(() => stop());
     return n;
   }
@@ -1352,7 +1363,6 @@
     for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k];
   };
   var $ = (s) => document.querySelector(s);
-  var KINDS = ["call", "entry", "mw", "dyn", "chan", "net", "up", "down", "dadd", "ddel"];
   var MONO = '500 12px "JetBrains Mono", ui-monospace, monospace';
   var MONO_S = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
   var mctx = document.createElement("canvas").getContext("2d");
@@ -1436,15 +1446,69 @@
     return '<g class="dm d-' + d + '" transform="translate(' + fx(w - pw + 8) + ',-8)"><rect width="' + pw + '" height="15" rx="4"/><text x="' + pw / 2 + '" y="11" text-anchor="middle">' + dlabel(d) + "</text></g>";
   }
   var FADE_LIMIT = 150;
+  var E_NONE = 0;
+  var E_UP = 1;
+  var E_DOWN = 2;
+  var E_DIM = 3;
+  function strokeW(h, st) {
+    return h.dd === "add" ? 2.2 : h.dd === "del" ? 1.6 : st === E_UP ? 2.4 : st === E_DOWN ? 1.8 : h.k === "chan" || h.k === "net" ? 1.6 : 1.3;
+  }
+  var f2 = (v) => v.toFixed(2);
+  function headD(h, sw) {
+    const bx = h.x - 6.3 * sw * h.ux, by = h.y - 6.3 * sw * h.uy, nx = -2.8 * sw * h.uy, ny = 2.8 * sw * h.ux;
+    return "M" + f2(bx + nx) + "," + f2(by + ny) + "L" + f2(h.x) + "," + f2(h.y) + "L" + f2(bx - nx) + "," + f2(by - ny) + "Z";
+  }
+  function headOf(p, k, dd) {
+    const r = (v) => +fx(v), x = r(p[p.length - 1].x), y = r(p[p.length - 1].y);
+    let dx = 0, dy = 0;
+    for (let i = p.length - 2; i >= 0 && !dx && !dy; i--) {
+      dx = x - r(p[i].x);
+      dy = y - r(p[i].y);
+    }
+    const l = Math.hypot(dx, dy), cls = "ge k-" + k + (dd ? " d-" + dd : "");
+    return l ? { x, y, ux: dx / l, uy: dy / l, k, dd, cls, sz: {} } : { x, y, ux: 1, uy: 0, k, dd, cls, sz: {} };
+  }
+  var arrow = (h, sw) => h.sz[sw] || (h.sz[sw] = headD(h, sw));
+  function arrowLayers(hd) {
+    const half = 3.15 * 2.4, cell = 2 * Math.hypot(half, 2.8 * 2.4), grid = /* @__PURE__ */ new Map(), out = [];
+    const cx = hd.map((h) => h.x - h.ux * half), cy = hd.map((h) => h.y - h.uy * half);
+    hd.forEach((_, i) => {
+      const gx = Math.floor(cx[i] / cell), gy = Math.floor(cy[i] / cell), used = /* @__PURE__ */ new Set();
+      for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (const j of grid.get(gx + a + "," + (gy + b)) || []) if (Math.hypot(cx[i] - cx[j], cy[i] - cy[j]) < cell) used.add(out[j]);
+      let l = 0;
+      while (used.has(l)) l++;
+      out.push(l);
+      const key = gx + "," + gy, cellList = grid.get(key);
+      if (cellList) cellList.push(i);
+      else grid.set(key, [i]);
+    });
+    return out;
+  }
+  var E_CLASS = ["", " up", " down", " dim"];
+  var headColor = (h, st) => st === E_UP ? "up" : st === E_DOWN ? "down" : h.dd ? "d" + h.dd : h.k;
+  var E_ORDER = [1, 3, 2, 0];
+  var DR = null;
+  var N_SEL = 1;
+  var N_UP = 2;
+  var N_DOWN = 4;
+  var N_DIM = 8;
+  var N_CUR = 16;
+  var NFLAGS = [[N_SEL, "sel"], [N_UP, "up"], [N_DOWN, "down"], [N_DIM, "dim"], [N_CUR, "cur"]];
   function renderGraph(keepVP) {
     const svg = $("#gsvg");
     const S = snap(), F = S.F, CRI = ctx().CRI;
     const L = GL = buildLayout(gScope() === "all" ? "all" : cur()), sp = gScope() === "cmd" ? shortest(cur()) : null;
-    let s = "<defs>" + KINDS.map((k) => '<marker id="ar-' + k + '" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" class="mk-' + k + '"/></marker>').join("") + '</defs><g id="vp">';
+    let s = '<g id="vp">';
     for (const c of L.clusters) {
       s += '<g class="gcl' + (c.id === "cl:cmd" ? " gcl-cmd" : "") + '">' + c.rects.map(([rx, ry, rw, rh]) => '<rect class="area" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '" rx="' + (rh > 20 ? 10 : 0) + '"/>').join("") + c.titles.map(([x, y]) => (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 12) + '" width="8" height="8" rx="2" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : "") + '<text x="' + fx(x + (c.cr ? 26 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + "</text>").join("") + "</g>";
     }
-    for (const e of L.edges) s += '<path class="ge k-' + e.k + (e.dd ? " d-" + e.dd : "") + '" data-k="' + e.k + '" data-dd="' + e.dd + '" data-v="' + e.v + '" data-w="' + e.w + '" d="' + pathD(e.pts) + '" marker-end="url(#ar-' + (e.dd ? "d" + e.dd : e.k) + ')"><title>' + esc(nodeName(e.v) + " → " + nodeName(e.w) + (e.cond ? " " + e.cond : "") + (e.n > 1 ? " · 호출 " + e.n.toLocaleString() + "개" : "")) + "</title></path>";
+    const hd = [], many = Object.keys(L.pos).length > FADE_LIMIT;
+    for (const e of L.edges) {
+      const h = headOf(e.pts, e.k, e.dd);
+      hd.push(h);
+      s += '<path class="' + h.cls + '" d="' + pathD(e.pts) + '"/>' + (many ? "" : '<path class="ah mk-' + headColor(h, E_NONE) + '" d="' + arrow(h, strokeW(h, E_NONE)) + '"/>');
+    }
+    if (many) s += '<g class="ahs"></g>';
     for (const n of L.nodes) {
       const x = n.x - n.w / 2, y = n.y - n.h / 2, ty = n.h / 2 + 4;
       if (n.kind === "cmd" && n.c) {
@@ -1459,20 +1523,57 @@
       }
     }
     svg.innerHTML = s + "</g>";
-    svg.classList.toggle("many", Object.keys(L.pos).length > FADE_LIMIT);
+    svg.classList.toggle("many", many);
     renderMini();
+    const nodes = [...svg.querySelectorAll(".gn")], badges = [];
+    nodes.forEach((g, i) => {
+      const b = g.querySelector(".badge");
+      if (b) badges.push([i, b]);
+    });
+    DR = {
+      nodes,
+      edges: [...svg.querySelectorAll(".ge")],
+      hd,
+      mini: [...$("#gmini").querySelectorAll(".mini-n")],
+      badges,
+      ns: nodes.map(() => 0),
+      es: hd.map(() => E_NONE),
+      ms: nodes.map(() => "mini-n"),
+      heads: [...svg.querySelectorAll(".ge + .ah")],
+      ahs: svg.querySelector(".ahs"),
+      lay: many ? arrowLayers(hd) : [],
+      looks: "",
+      ad: []
+    };
     if (keepVP) setVP();
     else initialView();
     applyHighlight();
   }
   var mapHooks = [];
-  function applyHighlight() {
-    if (!GL || view() !== "graph") return;
-    const svg = $("#gsvg"), S = inspected(), has = !!(S && GL.pos[S]), on = gEmph() && has, fwd = {}, rev = {};
-    for (const e of GL.edges) {
-      (fwd[e.v] = fwd[e.v] || []).push(e.w);
-      (rev[e.w] = rev[e.w] || []).push(e.v);
+  function edgeTitle(p) {
+    if (!GL || !DR || p.firstChild || !p.classList.contains("ge")) return;
+    const i = DR.edges.indexOf(p), e = GL.edges[i];
+    if (!e) return;
+    const t = document.createElementNS("http://www.w3.org/2000/svg", "title");
+    t.textContent = nodeName(e.v) + " → " + nodeName(e.w) + (e.cond ? " " + e.cond : "") + (e.n > 1 ? " · 호출 " + e.n.toLocaleString() + "개" : "");
+    p.appendChild(t);
+  }
+  var ADJ = /* @__PURE__ */ new WeakMap();
+  function adjacency(L) {
+    let a = ADJ.get(L);
+    if (!a) {
+      const fwd = {}, rev = {};
+      for (const e of L.edges) {
+        (fwd[e.v] = fwd[e.v] || []).push(e.w);
+        (rev[e.w] = rev[e.w] || []).push(e.v);
+      }
+      ADJ.set(L, a = { fwd, rev });
     }
+    return a;
+  }
+  function applyHighlight() {
+    if (!GL || !DR || view() !== "graph") return;
+    const L = GL, R = DR, S = inspected(), has = !!(S && L.pos[S]), on = gEmph() && has, { fwd, rev } = adjacency(L);
     const walk = (st, adj) => {
       const seen = /* @__PURE__ */ new Set(), q = [st];
       while (q.length) {
@@ -1490,25 +1591,27 @@
     const set = (el, k, v) => {
       if (el.getAttribute(k) !== v) el.setAttribute(k, v);
     };
-    svg.querySelectorAll(".gn").forEach((g) => {
-      const id = g.dataset.id, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
-      g.classList.toggle("sel", id === S);
-      g.classList.toggle("up", isUp);
-      g.classList.toggle("down", isDown);
-      g.classList.toggle("dim", on && id !== S && !isUp && !isDown);
-      g.classList.toggle("cur", id === "cmd:" + cur());
-      const b = g.querySelector(".badge");
-      if (!b) return;
-      const k = kin.get(id.slice(4));
+    const cmdCur = "cmd:" + cur();
+    L.nodes.forEach((n, i) => {
+      const id = n.id, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
+      const fl = (id === S ? N_SEL : 0) | (isUp ? N_UP : 0) | (isDown ? N_DOWN : 0) | (on && id !== S && !isUp && !isDown ? N_DIM : 0) | (id === cmdCur ? N_CUR : 0);
+      const was = R.ns[i];
+      if (fl === was) return;
+      const g = R.nodes[i];
+      for (const [bit, c] of NFLAGS) if ((fl ^ was) & bit) g.classList.toggle(c, !!(fl & bit));
+      R.ns[i] = fl;
+    });
+    for (const [i, b] of R.badges) {
+      const g = R.nodes[i], k = kin.get(L.nodes[i].id.slice(4));
       if (!k) {
         if (b.style.display !== "none") b.style.display = "none";
-        return;
+        continue;
       }
       const label = k.d + "촌" + (k.ind ? " · 간접" : "");
       b.classList.toggle("ind", !!k.ind);
       if (b.style.display) b.style.display = "";
       const t = b.querySelector("text");
-      if (t.textContent === label) return;
+      if (t.textContent === label) continue;
       const w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
       const bx = +g.querySelector(".box").getAttribute("width") - w + 8, r = b.querySelector("rect");
       set(r, "x", fx(bx));
@@ -1519,19 +1622,47 @@
       set(t, "x", fx(bx + w / 2));
       set(t, "y", "2");
       t.textContent = label;
+    }
+    let changed = false;
+    L.edges.forEach((e, i) => {
+      const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
+      const st = isUp ? E_UP : isDown ? E_DOWN : on ? E_DIM : E_NONE, was = R.es[i];
+      if (st === was) return;
+      const h = R.hd[i], sw = strokeW(h, st);
+      R.edges[i].setAttribute("class", h.cls + E_CLASS[st]);
+      if (!R.ahs && sw !== strokeW(h, was)) R.heads[i].setAttribute("d", arrow(h, sw));
+      R.es[i] = st;
+      changed = true;
     });
-    svg.querySelectorAll(".ge").forEach((p) => {
-      const v = p.dataset.v, w = p.dataset.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
-      p.classList.toggle("up", isUp);
-      p.classList.toggle("down", isDown);
-      p.classList.toggle("dim", on && !isUp && !isDown);
-      set(p, "marker-end", "url(#ar-" + (isUp ? "up" : isDown ? "down" : p.dataset.dd ? "d" + p.dataset.dd : p.dataset.k) + ")");
-    });
-    $("#gmini").querySelectorAll(".mini-n").forEach((n) => {
-      const id = n.dataset.id;
-      set(n, "class", "mini-n" + (id === S ? " sel" : on && up.has(id) ? " up" : on && down.has(id) ? " down" : ""));
+    if (R.ahs && (changed || !R.looks)) drawHeads(R);
+    L.nodes.forEach((n, i) => {
+      const id = n.id, c = "mini-n" + (id === S ? " sel" : on && up.has(id) ? " up" : on && down.has(id) ? " down" : "");
+      if (c !== R.ms[i]) {
+        R.mini[i].setAttribute("class", c);
+        R.ms[i] = c;
+      }
     });
     for (const h of mapHooks) h();
+  }
+  function drawHeads(R) {
+    const parts = /* @__PURE__ */ new Map(), cls = /* @__PURE__ */ new Map();
+    R.hd.forEach((h, i) => {
+      const st = R.es[i], c = headColor(h, st), key = E_ORDER[st] + c + "." + R.lay[i];
+      const p = parts.get(key);
+      if (p) p.push(arrow(h, strokeW(h, st)));
+      else {
+        parts.set(key, [arrow(h, strokeW(h, st))]);
+        cls.set(key, "ah mk-" + c + (st === E_DIM ? " dim" : ""));
+      }
+    });
+    const keys = [...parts.keys()].sort(), looks = keys.join(" ") || " ", ds = keys.map((k) => parts.get(k).join(""));
+    const g = R.ahs;
+    if (looks !== R.looks) g.innerHTML = keys.map((k, j) => '<path class="' + cls.get(k) + '" d="' + ds[j] + '"/>').join("");
+    else ds.forEach((d, j) => {
+      if (d !== R.ad[j]) g.children[j].setAttribute("d", d);
+    });
+    R.looks = looks;
+    R.ad = ds;
   }
   function renderMini() {
     const m = $("#gmini");
@@ -1652,6 +1783,11 @@
       drag = false;
     });
     const svg = $("#gsvg");
+    new ResizeObserver(([en]) => {
+      const { width, height } = en.contentRect, px = (v) => width && height ? v + "px" : "";
+      if (svg.style.width !== px(width)) svg.style.width = px(width);
+      if (svg.style.height !== px(height)) svg.style.height = px(height);
+    }).observe(svg.parentElement);
     let dn = null;
     svg.addEventListener("pointerdown", (e) => {
       if (e.button !== 0) return;
@@ -1683,6 +1819,7 @@
       svg.classList.remove("dragging");
       dn = null;
     });
+    svg.addEventListener("pointerover", (e) => edgeTitle(e.target));
     svg.addEventListener("wheel", (e) => {
       e.preventDefault();
       const r = svg.getBoundingClientRect();
@@ -2623,7 +2760,7 @@
       const S = snap(), list = catalogGroups(S, filter());
       if (!list.length) return _tmpl$210();
       const order = list.flatMap(([, cs]) => cs), place = new Map(order.map((c, i) => [c, i]));
-      const shown = progressive(order.length, CATALOG_FIRST, CATALOG_STEP), drawn = (c) => place.get(c) < shown();
+      const shown = progressive(order.length, CATALOG_FIRST, CATALOG_STEP, true), drawn = (c) => place.get(c) < shown();
       const stats = createMemo(() => ENG.cmdStats(S, order.slice(0, shown()).map((c) => c.id)));
       return createComponent(For, {
         get each() {
@@ -2766,6 +2903,8 @@
       return _el$39;
     })();
   }
+  var KIN_FIRST = 40;
+  var KIN_STEP = 100;
   function Inspector() {
     return memo(() => {
       const id = inspected();
@@ -2773,6 +2912,7 @@
       const S = snap(), F = S.F, f = F[id], kin = kinship(id), reach = new Set(kin.map((k) => k.c.id));
       const un = S.CMDS.filter((c) => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
       const callers = callersOf(id), callees = S.E[id] || [];
+      const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP);
       const link = (x, e) => (() => {
         var _el$53 = _tmpl$132(), _el$54 = _el$53.firstChild;
         _el$53.$$click = () => inspectLink(x);
@@ -2813,34 +2953,39 @@
           var _c$7 = memo(() => !!kin.length);
           return () => _c$7() ? (() => {
             var _el$78 = _tmpl$202();
-            insert(_el$78, () => kin.map((k) => (() => {
-              var _el$79 = _tmpl$212(), _el$80 = _el$79.firstChild, _el$81 = _el$80.firstChild, _el$82 = _el$81.nextSibling, _el$83 = _el$80.nextSibling, _el$84 = _el$83.firstChild;
-              _el$79.$$click = () => {
-                reveal(k.c.id, id, true);
-                focusIfGraph();
-              };
-              insert(_el$81, () => k.c.verb);
-              insert(_el$82, () => k.c.label);
-              insert(_el$83, () => k.d, _el$84);
-              insert(_el$79, (() => {
-                var _c$1 = memo(() => !!k.ind);
-                return () => _c$1() ? (() => {
-                  var _el$85 = _tmpl$223(), _el$86 = _el$85.firstChild;
-                  insert(_el$85, () => k.via.join(", "), null);
-                  return _el$85;
-                })() : _tmpl$232();
-              })(), null);
-              createRenderEffect((_p$) => {
-                var _v$4 = k.c.id, _v$5 = "verb " + k.c.verb;
-                _v$4 !== _p$.e && setAttribute(_el$79, "data-reveal", _p$.e = _v$4);
-                _v$5 !== _p$.t && className(_el$81, _p$.t = _v$5);
-                return _p$;
-              }, {
-                e: void 0,
-                t: void 0
-              });
-              return _el$79;
-            })()));
+            insert(_el$78, createComponent(For, {
+              get each() {
+                return kin.slice(0, kinShown());
+              },
+              children: (k) => (() => {
+                var _el$79 = _tmpl$212(), _el$80 = _el$79.firstChild, _el$81 = _el$80.firstChild, _el$82 = _el$81.nextSibling, _el$83 = _el$80.nextSibling, _el$84 = _el$83.firstChild;
+                _el$79.$$click = () => {
+                  reveal(k.c.id, id, true);
+                  focusIfGraph();
+                };
+                insert(_el$81, () => k.c.verb);
+                insert(_el$82, () => k.c.label);
+                insert(_el$83, () => k.d, _el$84);
+                insert(_el$79, (() => {
+                  var _c$1 = memo(() => !!k.ind);
+                  return () => _c$1() ? (() => {
+                    var _el$85 = _tmpl$223(), _el$86 = _el$85.firstChild;
+                    insert(_el$85, () => k.via.join(", "), null);
+                    return _el$85;
+                  })() : _tmpl$232();
+                })(), null);
+                createRenderEffect((_p$) => {
+                  var _v$4 = k.c.id, _v$5 = "verb " + k.c.verb;
+                  _v$4 !== _p$.e && setAttribute(_el$79, "data-reveal", _p$.e = _v$4);
+                  _v$5 !== _p$.t && className(_el$81, _p$.t = _v$5);
+                  return _p$;
+                }, {
+                  e: void 0,
+                  t: void 0
+                });
+                return _el$79;
+              })()
+            }));
             return _el$78;
           })() : _tmpl$242();
         })(), _el$64);
@@ -3005,7 +3150,7 @@
       const fnN = D.n.add + D.n.mod + D.n.del;
       const vd = VERDICT[D.verdict], hit = D.rules.filter((r) => r.hit && r.level !== "info");
       const ch = Object.keys(D.st);
-      const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1]);
+      const shownI = progressive(D.impact.length, IMPACT_STEP.rows[0], IMPACT_STEP.rows[1], true);
       return [(() => {
         var _el$128 = _tmpl$39(), _el$129 = _el$128.firstChild, _el$130 = _el$129.nextSibling, _el$131 = _el$130.nextSibling;
         insert(_el$129, () => one ? "커밋 1개" : "커밋 " + (D.hi - D.bi) + "개");
@@ -3094,7 +3239,7 @@
         }), null);
         return _el$161;
       })(), memo(() => memo(() => shownI() < D.impact.length)() ? null : (() => {
-        const shownT = progressive(D.tests.length, IMPACT_STEP.tests[0], IMPACT_STEP.tests[1]);
+        const shownT = progressive(D.tests.length, IMPACT_STEP.tests[0], IMPACT_STEP.tests[1], true);
         return [(() => {
           var _el$178 = _tmpl$44(), _el$179 = _el$178.firstChild, _el$180 = _el$179.firstChild, _el$181 = _el$179.nextSibling, _el$182 = _el$181.firstChild, _el$183 = _el$182.nextSibling;
           insert(_el$179, (() => {

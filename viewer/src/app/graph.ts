@@ -27,7 +27,6 @@ export function expandMap(): void {
 export const clearCachedLayouts = (): void => { for (const k of Object.keys(LAYOUTS)) delete LAYOUTS[k]; };
 
 const $ = <T extends Element = HTMLElement>(s: string): T => document.querySelector(s) as T;
-const KINDS = ['call', 'entry', 'mw', 'dyn', 'chan', 'net', 'up', 'down', 'dadd', 'ddel'];
 const MONO = '500 12px "JetBrains Mono", ui-monospace, monospace', MONO_S = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
 const mctx = document.createElement('canvas').getContext('2d');
 function tw(s: string, font?: string): number { if (!mctx) return s.length * 7.3; mctx.font = font || MONO; return mctx.measureText(s).width || s.length * 7.3; }
@@ -88,18 +87,84 @@ function dmark(d: string | undefined, w: number): string {
 /** Maps with more nodes than this change highlight without the fade. */
 const FADE_LIMIT = 150;
 
+// Arrowheads are paths of their own rather than SVG markers: the browser paints a path with a
+// marker again at about twice the cost, and a click restyles most edges of a large map at once.
+// The shape and size are the marker's (viewBox 0 0 10 10, tip at 9,5, 7 units at stroke width 1:
+// a tip 6.3 stroke widths long and 5.6 wide), turned along the end of the drawn (rounded) path.
+// A small map gives each edge its arrowhead, which fades with it; a large one (no fades) draws them
+// as a few paths, one per look, so that a click restyles only the edges (arrowLayers).
+interface Head { x: number; y: number; ux: number; uy: number; k: string; dd: string; cls: string; sz: Record<string, string> }
+/** Edge highlight states, and the stroke widths the template gives each (.ge rules). */
+const E_NONE = 0, E_UP = 1, E_DOWN = 2, E_DIM = 3;
+function strokeW(h: Head, st: number): number {
+  return h.dd === 'add' ? 2.2 : h.dd === 'del' ? 1.6 : st === E_UP ? 2.4 : st === E_DOWN ? 1.8 : h.k === 'chan' || h.k === 'net' ? 1.6 : 1.3;
+}
+const f2 = (v: number): string => v.toFixed(2);
+function headD(h: Head, sw: number): string {
+  const bx = h.x - 6.3 * sw * h.ux, by = h.y - 6.3 * sw * h.uy, nx = -2.8 * sw * h.uy, ny = 2.8 * sw * h.ux;
+  return 'M' + f2(bx + nx) + ',' + f2(by + ny) + 'L' + f2(h.x) + ',' + f2(h.y) + 'L' + f2(bx - nx) + ',' + f2(by - ny) + 'Z';
+}
+function headOf(p: { x: number; y: number }[], k: string, dd: string): Head {
+  // the marker's direction: the last segment's control point (or start) to its end, as drawn
+  const r = (v: number) => +fx(v), x = r(p[p.length - 1].x), y = r(p[p.length - 1].y);
+  let dx = 0, dy = 0;
+  for (let i = p.length - 2; i >= 0 && !dx && !dy; i--) { dx = x - r(p[i].x); dy = y - r(p[i].y); }
+  const l = Math.hypot(dx, dy), cls = 'ge k-' + k + (dd ? ' d-' + dd : '');
+  return l ? { x, y, ux: dx / l, uy: dy / l, k, dd, cls, sz: {} } : { x, y, ux: 1, uy: 0, k, dd, cls, sz: {} };
+}
+const arrow = (h: Head, sw: number): string => h.sz[sw] || (h.sz[sw] = headD(h, sw));
+/** For a large map: a layer number for each arrowhead such that no two of one layer can overlap
+ * (a circle around the largest arrowhead, at stroke width 2.4). Each look's arrowheads are drawn
+ * as one path per layer, so faded arrowheads that overlap still darken each other as before. */
+function arrowLayers(hd: Head[]): number[] {
+  const half = 3.15 * 2.4, cell = 2 * Math.hypot(half, 2.8 * 2.4), grid = new Map<string, number[]>(), out: number[] = [];
+  const cx = hd.map(h => h.x - h.ux * half), cy = hd.map(h => h.y - h.uy * half);
+  hd.forEach((_, i) => {
+    const gx = Math.floor(cx[i] / cell), gy = Math.floor(cy[i] / cell), used = new Set<number>();
+    for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) for (const j of grid.get((gx + a) + ',' + (gy + b)) || []) if (Math.hypot(cx[i] - cx[j], cy[i] - cy[j]) < cell) used.add(out[j]);
+    let l = 0; while (used.has(l)) l++;
+    out.push(l);
+    const key = gx + ',' + gy, cellList = grid.get(key); if (cellList) cellList.push(i); else grid.set(key, [i]);
+  });
+  return out;
+}
+/** An edge's classes in each state; its own arrowhead follows them in the template (.ge.up + .ah). */
+const E_CLASS = ['', ' up', ' down', ' dim'];
+/** An arrowhead's colour in each state (.mk-*), and the order the looks are drawn in: faded first,
+ * the highlighted paths last. */
+const headColor = (h: Head, st: number): string => (st === E_UP ? 'up' : st === E_DOWN ? 'down' : h.dd ? 'd' + h.dd : h.k);
+const E_ORDER = [1, 3, 2, 0];
+
+/** The drawn map's elements in layout order, and the highlight each was last given: a click
+ * writes only what changed. */
+interface Drawn {
+  nodes: SVGGElement[]; edges: SVGPathElement[]; hd: Head[]; mini: SVGElement[]; badges: [number, SVGGElement][]; ns: number[]; es: number[]; ms: string[];
+  /** a small map's arrowhead for each edge */
+  heads: SVGPathElement[];
+  /** a large map's arrowhead paths: their group, each edge's layer, and the looks and paths drawn */
+  ahs: SVGGElement | null; lay: number[]; looks: string; ad: string[];
+}
+let DR: Drawn | null = null;
+const N_SEL = 1, N_UP = 2, N_DOWN = 4, N_DIM = 8, N_CUR = 16, NFLAGS: [number, string][] = [[N_SEL, 'sel'], [N_UP, 'up'], [N_DOWN, 'down'], [N_DIM, 'dim'], [N_CUR, 'cur']];
+
 export function renderGraph(keepVP: boolean): void {
   const svg = $('#gsvg');
   const S = snap(), F = S.F, CRI = ctx().CRI;
   const L = GL = buildLayout(gScope() === 'all' ? 'all' : cur()), sp = gScope() === 'cmd' ? shortest(cur()) : null;
-  let s = '<defs>' + KINDS.map(k => '<marker id="ar-' + k + '" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" class="mk-' + k + '"/></marker>').join('') + '</defs><g id="vp">';
+  let s = '<g id="vp">';
   // a region is a band per layer, joined where consecutive bands overlap; each separate piece has a title
   for (const c of L.clusters) {
     s += '<g class="gcl' + (c.id === 'cl:cmd' ? ' gcl-cmd' : '') + '">' + c.rects.map(([rx, ry, rw, rh]) => '<rect class="area" x="' + fx(rx) + '" y="' + fx(ry) + '" width="' + fx(rw) + '" height="' + fx(rh) + '" rx="' + (rh > 20 ? 10 : 0) + '"/>').join('') +
       c.titles.map(([x, y]) => (c.cr ? '<rect x="' + fx(x + 12) + '" y="' + fx(y + 12) + '" width="8" height="8" rx="2" style="fill:var(--cr' + CRI[c.cr] + ')"/>' : '') +
         '<text x="' + fx(x + (c.cr ? 26 : 12)) + '" y="' + fx(y + 20) + '">' + esc(c.title) + '</text>').join('') + '</g>';
   }
-  for (const e of L.edges) s += '<path class="ge k-' + e.k + (e.dd ? ' d-' + e.dd : '') + '" data-k="' + e.k + '" data-dd="' + e.dd + '" data-v="' + e.v + '" data-w="' + e.w + '" d="' + pathD(e.pts) + '" marker-end="url(#ar-' + (e.dd ? 'd' + e.dd : e.k) + ')"><title>' + esc(nodeName(e.v) + ' → ' + nodeName(e.w) + (e.cond ? ' ' + e.cond : '') + (e.n > 1 ? ' · 호출 ' + e.n.toLocaleString() + '개' : '')) + '</title></path>';
+  const hd: Head[] = [], many = Object.keys(L.pos).length > FADE_LIMIT;
+  for (const e of L.edges) {
+    const h = headOf(e.pts, e.k, e.dd); hd.push(h);
+    // the edge's tooltip is made when the pointer first comes over it (edgeTitle)
+    s += '<path class="' + h.cls + '" d="' + pathD(e.pts) + '"/>' + (many ? '' : '<path class="ah mk-' + headColor(h, E_NONE) + '" d="' + arrow(h, strokeW(h, E_NONE)) + '"/>');
+  }
+  if (many) s += '<g class="ahs"></g>';
   for (const n of L.nodes) {
     const x = n.x - n.w / 2, y = n.y - n.h / 2, ty = n.h / 2 + 4;
     if (n.kind === 'cmd' && n.c) { const c = n.c;
@@ -119,8 +184,15 @@ export function renderGraph(keepVP: boolean): void {
   }
   svg.innerHTML = s + '</g>';
   // fading hundreds of nodes at once keeps the browser redrawing the map for the whole fade
-  svg.classList.toggle('many', Object.keys(L.pos).length > FADE_LIMIT);
+  svg.classList.toggle('many', many);
   renderMini();
+  const nodes = [...svg.querySelectorAll<SVGGElement>('.gn')], badges: [number, SVGGElement][] = [];
+  nodes.forEach((g, i) => { const b = g.querySelector<SVGGElement>('.badge'); if (b) badges.push([i, b]); });
+  DR = {
+    nodes, edges: [...svg.querySelectorAll<SVGPathElement>('.ge')], hd, mini: [...$('#gmini').querySelectorAll<SVGElement>('.mini-n')], badges,
+    ns: nodes.map(() => 0), es: hd.map(() => E_NONE), ms: nodes.map(() => 'mini-n'),
+    heads: [...svg.querySelectorAll<SVGPathElement>('.ge + .ah')], ahs: svg.querySelector<SVGGElement>('.ahs'), lay: many ? arrowLayers(hd) : [], looks: '', ad: [],
+  };
   if (keepVP) setVP(); else initialView();
   applyHighlight();
 }
@@ -128,40 +200,81 @@ export function renderGraph(keepVP: boolean): void {
 /** Called after every highlight pass over the drawn map (the state chart marks its functions). */
 export const mapHooks: (() => void)[] = [];
 
+/** Gives an edge its tooltip the first time the pointer comes over it: thousands of <title>
+ * elements in the map would be restyled with their edges on every click. */
+function edgeTitle(p: Element): void {
+  if (!GL || !DR || p.firstChild || !p.classList.contains('ge')) return;
+  const i = DR.edges.indexOf(p as SVGPathElement), e = GL.edges[i]; if (!e) return;
+  const t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+  t.textContent = nodeName(e.v) + ' → ' + nodeName(e.w) + (e.cond ? ' ' + e.cond : '') + (e.n > 1 ? ' · 호출 ' + e.n.toLocaleString() + '개' : '');
+  p.appendChild(t);
+}
+
+/** Each layout's edges as adjacency lists, made once. */
+const ADJ = new WeakMap<Layout, { fwd: Record<string, string[]>; rev: Record<string, string[]> }>();
+function adjacency(L: Layout) {
+  let a = ADJ.get(L);
+  if (!a) { const fwd: Record<string, string[]> = {}, rev: Record<string, string[]> = {}; for (const e of L.edges) { (fwd[e.v] = fwd[e.v] || []).push(e.w); (rev[e.w] = rev[e.w] || []).push(e.v); } ADJ.set(L, a = { fwd, rev }); }
+  return a;
+}
+
 /** Marks the selected function, what leads to it (up) and what it calls on (down). */
 export function applyHighlight(): void {
-  if (!GL || view() !== 'graph') return;
-  const svg = $('#gsvg'), S = inspected(), has = !!(S && GL.pos[S]), on = gEmph() && has, fwd: Record<string, string[]> = {}, rev: Record<string, string[]> = {};
-  for (const e of GL.edges) { (fwd[e.v] = fwd[e.v] || []).push(e.w); (rev[e.w] = rev[e.w] || []).push(e.v); }
+  if (!GL || !DR || view() !== 'graph') return;
+  const L = GL, R = DR, S = inspected(), has = !!(S && L.pos[S]), on = gEmph() && has, { fwd, rev } = adjacency(L);
   const walk = (st: string, adj: Record<string, string[]>) => { const seen = new Set<string>(), q = [st]; while (q.length) { const u = q.pop() as string; for (const v of adj[u] || []) if (!seen.has(v)) { seen.add(v); q.push(v); } } seen.delete(st); return seen; };
   const up = has && S ? walk(S, rev) : new Set<string>(), down = has && S ? walk(S, fwd) : new Set<string>();
   // each command's distance to the selected function, from one backward search
   const kin = new Map(has && S ? kinship(S).map(k => [k.c.id, k]) : []);
   // only what changed is written: a rewritten attribute makes the browser redo the whole map
   const set = (el: Element, k: string, v: string) => { if (el.getAttribute(k) !== v) el.setAttribute(k, v); };
-  svg.querySelectorAll<SVGGElement>('.gn').forEach(g => {
-    const id = g.dataset.id as string, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
-    g.classList.toggle('sel', id === S); g.classList.toggle('up', isUp); g.classList.toggle('down', isDown);
-    g.classList.toggle('dim', on && id !== S && !isUp && !isDown); g.classList.toggle('cur', id === 'cmd:' + cur());
-    const b = g.querySelector<SVGGElement>('.badge'); if (!b) return;
-    const k = kin.get(id.slice(4));
-    if (!k) { if (b.style.display !== 'none') b.style.display = 'none'; return; }
+  const cmdCur = 'cmd:' + cur();
+  L.nodes.forEach((n, i) => {
+    const id = n.id, isUp = on && up.has(id), isDown = on && !isUp && down.has(id);
+    const fl = (id === S ? N_SEL : 0) | (isUp ? N_UP : 0) | (isDown ? N_DOWN : 0) | (on && id !== S && !isUp && !isDown ? N_DIM : 0) | (id === cmdCur ? N_CUR : 0);
+    const was = R.ns[i]; if (fl === was) return;
+    const g = R.nodes[i]; for (const [bit, c] of NFLAGS) if ((fl ^ was) & bit) g.classList.toggle(c, !!(fl & bit));
+    R.ns[i] = fl;
+  });
+  for (const [i, b] of R.badges) {
+    const g = R.nodes[i], k = kin.get(L.nodes[i].id.slice(4));
+    if (!k) { if (b.style.display !== 'none') b.style.display = 'none'; continue; }
     const label = k.d + '촌' + (k.ind ? ' · 간접' : '');
     b.classList.toggle('ind', !!k.ind); if (b.style.display) b.style.display = '';
     const t = b.querySelector('text') as SVGTextElement;
-    if (t.textContent === label) return;
+    if (t.textContent === label) continue;
     const w = tw(label, '600 11px "IBM Plex Sans KR", sans-serif') + 16;
     const bx = +((g.querySelector('.box') as SVGElement).getAttribute('width') as string) - w + 8, r = b.querySelector('rect') as SVGRectElement;
     set(r, 'x', fx(bx)); set(r, 'y', '-12'); set(r, 'width', fx(w)); set(r, 'height', '20'); set(r, 'rx', '10');
     set(t, 'x', fx(bx + w / 2)); set(t, 'y', '2'); t.textContent = label;
+  }
+  let changed = false;
+  L.edges.forEach((e, i) => {
+    const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
+    const st = isUp ? E_UP : isDown ? E_DOWN : on ? E_DIM : E_NONE, was = R.es[i];
+    if (st === was) return;
+    const h = R.hd[i], sw = strokeW(h, st);
+    R.edges[i].setAttribute('class', h.cls + E_CLASS[st]);
+    if (!R.ahs && sw !== strokeW(h, was)) R.heads[i].setAttribute('d', arrow(h, sw));
+    R.es[i] = st; changed = true;
   });
-  svg.querySelectorAll<SVGPathElement>('.ge').forEach(p => {
-    const v = p.dataset.v as string, w = p.dataset.w as string, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
-    p.classList.toggle('up', isUp); p.classList.toggle('down', isDown); p.classList.toggle('dim', on && !isUp && !isDown);
-    set(p, 'marker-end', 'url(#ar-' + (isUp ? 'up' : isDown ? 'down' : p.dataset.dd ? 'd' + p.dataset.dd : p.dataset.k) + ')');
-  });
-  $('#gmini').querySelectorAll('.mini-n').forEach(n => { const id = (n as SVGElement).dataset.id as string; set(n, 'class', 'mini-n' + (id === S ? ' sel' : on && up.has(id) ? ' up' : on && down.has(id) ? ' down' : '')); });
+  if (R.ahs && (changed || !R.looks)) drawHeads(R);
+  L.nodes.forEach((n, i) => { const id = n.id, c = 'mini-n' + (id === S ? ' sel' : on && up.has(id) ? ' up' : on && down.has(id) ? ' down' : ''); if (c !== R.ms[i]) { R.mini[i].setAttribute('class', c); R.ms[i] = c; } });
   for (const h of mapHooks) h();
+}
+/** A large map's arrowheads: one path for each look (colour, faded or not) and layer. Paths whose
+ * arrowheads did not change are left as they are. */
+function drawHeads(R: Drawn): void {
+  const parts = new Map<string, string[]>(), cls = new Map<string, string>();
+  R.hd.forEach((h, i) => {
+    const st = R.es[i], c = headColor(h, st), key = E_ORDER[st] + c + '.' + R.lay[i];
+    const p = parts.get(key); if (p) p.push(arrow(h, strokeW(h, st))); else { parts.set(key, [arrow(h, strokeW(h, st))]); cls.set(key, 'ah mk-' + c + (st === E_DIM ? ' dim' : '')); }
+  });
+  const keys = [...parts.keys()].sort(), looks = keys.join(' ') || ' ', ds = keys.map(k => (parts.get(k) as string[]).join(''));
+  const g = R.ahs as SVGGElement;
+  if (looks !== R.looks) g.innerHTML = keys.map((k, j) => '<path class="' + cls.get(k) + '" d="' + ds[j] + '"/>').join('');
+  else ds.forEach((d, j) => { if (d !== R.ad[j]) (g.children[j] as SVGPathElement).setAttribute('d', d); });
+  R.looks = looks; R.ad = ds;
 }
 function renderMini(): void {
   const m = $('#gmini'); if (!GL) { m.innerHTML = ''; return; }
@@ -212,6 +325,14 @@ export function bindGraph(pick: (id: string) => void): void {
   m.addEventListener('pointercancel', () => { drag = false; });
 
   const svg = $<SVGSVGElement>('#gsvg');
+  // The map is given its size in pixels. Sized by percent, Chromium lays out every text in it again
+  // in each layout of the whole page that follows a layout of the map (as when a click redraws the
+  // detail panel and restyles the map): 40-70ms on a 400-function map. Hidden, it goes back to 100%.
+  new ResizeObserver(([en]) => {
+    const { width, height } = en.contentRect, px = (v: number) => (width && height ? v + 'px' : '');
+    if (svg.style.width !== px(width)) svg.style.width = px(width);
+    if (svg.style.height !== px(height)) svg.style.height = px(height);
+  }).observe(svg.parentElement as HTMLElement);
   let dn: { x: number; y: number; vx: number; vy: number; node: SVGElement | null; moved: boolean; pid: number } | null = null;
   svg.addEventListener('pointerdown', e => { if (e.button !== 0) return; dn = { x: e.clientX, y: e.clientY, vx: vp.x, vy: vp.y, node: (e.target as Element).closest('.gn'), moved: false, pid: e.pointerId }; });
   svg.addEventListener('pointermove', e => {
@@ -221,6 +342,7 @@ export function bindGraph(pick: (id: string) => void): void {
   });
   svg.addEventListener('pointerup', () => { if (dn && !dn.moved && dn.node) pick(dn.node.dataset.id as string); svg.classList.remove('dragging'); dn = null; });
   svg.addEventListener('pointercancel', () => { svg.classList.remove('dragging'); dn = null; });
+  svg.addEventListener('pointerover', e => edgeTitle(e.target as Element));
   svg.addEventListener('wheel', e => { e.preventDefault(); const r = svg.getBoundingClientRect(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
   svg.addEventListener('keydown', e => { const n = (e.target as Element).closest && (e.target as Element).closest<SVGElement>('.gn'); if (n && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); pick(n.dataset.id as string); } });
 }

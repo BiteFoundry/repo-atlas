@@ -204,7 +204,7 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
   #graphview { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
   .gwrap { flex: 1 1 auto; height: auto; min-height: 440px; }
 }
-#gsvg { width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; user-select: none; }
+#gsvg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; user-select: none; }
 #gsvg.dragging { cursor: grabbing; }
 .ghint { position: absolute; left: 10px; bottom: 8px; font-size: 11.5px; color: var(--faint); background: var(--panel); padding: 2px 8px; border-radius: 6px; pointer-events: none; }
 .gcl .area { fill: var(--sunk); stroke: none; }
@@ -230,7 +230,7 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
 .badge rect { fill: var(--accent); }
 .badge text { fill: var(--panel); font: 600 11px var(--f-ui); text-anchor: middle; }
 .badge.ind rect { fill: var(--k-chan); }
-.ge { fill: none; stroke: var(--edge); stroke-width: 1.3; transition: opacity .2s; }
+.ge { fill: none; stroke: var(--edge); stroke-width: 1.3; transition: stroke-opacity .2s; }
 .ge.k-entry { stroke: var(--accent); }
 .ge.k-mw { stroke: var(--k-mw); stroke-dasharray: 2 3; }
 .ge.k-dyn { stroke: var(--k-dyn); stroke-dasharray: 5 3; }
@@ -238,13 +238,17 @@ pre.code .ln::before { content: attr(data-n); display: inline-block; width: 44px
 .ge.k-net { stroke: var(--k-net); stroke-dasharray: 9 4; stroke-width: 1.6; }
 .ge.up { stroke: var(--accent); stroke-width: 2.4; }
 .ge.down { stroke: var(--cr4); stroke-width: 1.8; }
-.dim { opacity: .18; }
-.mk-call { fill: var(--edge); } .mk-entry, .mk-up { fill: var(--accent); } .mk-down { fill: var(--cr4); }
+/* edges fade by stroke and fill alone: an opacity on each of thousands of paths makes as many layers to paint */
+.gn.dim { opacity: .18; } .ge.dim { stroke-opacity: .18; }
+/* arrowheads are drawn by graph.ts in the marker's shape; a path's stroke widths set their size there */
+.ah { stroke: none; pointer-events: none; transition: fill-opacity .2s; }
+.ge.up + .ah, .ah.mk-up { fill: var(--accent); } .ge.down + .ah, .ah.mk-down { fill: var(--cr4); } .ge.dim + .ah, .ah.dim { fill-opacity: .18; }
+.mk-call, .mk-spawn { fill: var(--edge); } .mk-entry { fill: var(--accent); }
 .mk-mw { fill: var(--k-mw); } .mk-dyn { fill: var(--k-dyn); } .mk-chan { fill: var(--k-chan); } .mk-net { fill: var(--k-net); }
 .lg { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; white-space: nowrap; }
 .lg i { width: 18px; height: 3px; border-radius: 2px; display: inline-block; }
-@media (prefers-reduced-motion: reduce) { .gn, .ge { transition: none; } }
-#gsvg.many .gn, #gsvg.many .ge { transition: none; }
+@media (prefers-reduced-motion: reduce) { .gn, .ge, .ah { transition: none; } }
+#gsvg.many .gn, #gsvg.many .ge, #gsvg.many .ah { transition: none; }
 #gmini { position: absolute; right: 10px; bottom: 10px; width: 220px; height: 150px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px rgba(10,20,40,.14); cursor: crosshair; touch-action: none; }
 @media (max-width: 760px) { #gmini { width: 130px; height: 96px; } .ghint { display: none; } }
 .mini-cl { fill: var(--sunk); stroke: var(--line); }
