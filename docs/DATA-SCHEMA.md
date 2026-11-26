@@ -47,7 +47,7 @@
 | `note` | 선택 | 함수 상세에 보일 메모 |
 
 - 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
-- `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임
+- `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임. 그래도 한 파일 안에서 겹치면(두 함수 안에 따로 둔 `struct Visitor`의 같은 trait 구현 등) 둘째부터 적힌 차례대로 `#2`, `#3`을 붙임
 - `name`은 `Type::method`나 함수 이름. 같은 이름이 여럿이면 trait 메서드는 뒤에 trait을, 나머지는 앞에 모듈을 붙임(`build::execute`)
 - 예시 데이터의 `symbol`은 SCIP 형식을 흉내 낸 값이다. 실제 rust-analyzer 출력과 다를 수 있음
 

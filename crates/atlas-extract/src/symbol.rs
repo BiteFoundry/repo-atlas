@@ -217,8 +217,13 @@ impl Symbol {
     pub fn display(&self) -> String {
         let m = match self.descriptors.last() {
             Some(Desc::Method(m, _)) => m.clone(),
-            // a function an attribute macro turned into a type
-            Some(Desc::Type(t)) if self.descriptors.len() == self.modules().len() + 1 => t.clone(),
+            // a function an attribute macro turned into a type, or a proc-macro function
+            // (`#[proc_macro_derive(Name)]` is written as `Name:`)
+            Some(Desc::Type(t) | Desc::Meta(t) | Desc::Macro(t))
+                if self.descriptors.len() == self.modules().len() + 1 =>
+            {
+                t.clone()
+            }
             _ => String::new(),
         };
         if let Some((ty, _)) = self.impl_of() {
@@ -296,5 +301,13 @@ mod tests {
             (h.path(), h.display()),
             ("svc_web::admin::restock".into(), "restock".into())
         );
+        // #[proc_macro_derive(DebugNoInline)] and #[proc_macro_attribute] functions
+        let d = p("rust-analyzer cargo uv-macros 0.0.99 DebugNoInline:");
+        assert_eq!(
+            (d.path(), d.display()),
+            ("uv_macros::DebugNoInline".into(), "DebugNoInline".into())
+        );
+        let a = p("rust-analyzer cargo uv-macros 0.0.99 attr_hidden:");
+        assert_eq!(a.display(), "attr_hidden");
     }
 }

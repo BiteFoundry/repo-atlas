@@ -325,7 +325,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     for d in defs.iter().filter(|d| d.role == Role::Graph) {
         *by_path.entry(d.sym.path()).or_default() += 1;
     }
-    let ids: Vec<String> = defs
+    let mut ids: Vec<String> = defs
         .iter()
         .map(|d| {
             let p = d.sym.path();
@@ -336,6 +336,19 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             }
         })
         .collect();
+    // still the same in one file (a local `struct Visitor` in two functions, two impls rust-analyzer
+    // writes with the same symbol): the second and later get `#2`, `#3` in the order they are written
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (i, d) in defs.iter().enumerate() {
+        if d.role != Role::Graph {
+            continue;
+        }
+        let n = seen.entry(ids[i].clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            ids[i] = format!("{}#{n}", ids[i]);
+        }
+    }
     let mut by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
         by_symbol.entry(d.symbol.as_str()).or_default().push(i);
