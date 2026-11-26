@@ -16,6 +16,7 @@
 //! | spawn | `tokio::spawn`, `std::thread::spawn` 등의 인자 안 호출 | `spawn` 엣지 |
 //! | 채널 | `Sender::send(T…)`와 `Receiver<T>`를 `recv`하는 함수 | `chan` 엣지 (inferred) |
 //! | HTTP 클라이언트 | reqwest 요청과 같은 함수 안의 URL 문자열 | 라우트 핸들러로 `net` 엣지 (inferred) |
+//! | MCP (`mcp.rs`) | `"tools/call"` 분기에서 닿는 도구 이름 `match`, rmcp `#[tool]` | MCP 커맨드 |
 //!
 //! Routers that test code builds are skipped. A middleware is a function handed over as a value in
 //! the `layer` or `wrap` argument; a function called there (`Limiter::new(n)`) stays a call.
@@ -46,6 +47,13 @@ pub struct AdapterReport {
     /// arm is. All are kept (`name #2`, …)
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command_collisions: Vec<String>,
+    /// MCP tools (`mcp.rs`)
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mcp_tools: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 pub(crate) struct Found {
@@ -717,6 +725,19 @@ fn block_handler(
         })
         .collect();
     pick(ks)
+}
+
+/// The function a `match` arm hands the work to (the rule of [`block_handler`] for a block of
+/// several statements). `None`: the arm's code is written in place. The clap and MCP adapters both
+/// pick handlers this way.
+pub(crate) fn arm_handler(ctx: &Ctx, doc: usize, a: &crate::syntax::Arm) -> Option<usize> {
+    if !a.stmts.is_empty() {
+        block_handler(ctx, doc, a, &shared_calls(ctx, doc, a.match_at))
+    } else if a.inline {
+        None
+    } else {
+        ctx.functions_in(doc, a.body).first().map(|&(_, i)| i)
+    }
 }
 
 pub(crate) fn find(ctx: &Ctx) -> Found {
@@ -1819,6 +1840,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             ));
         }
     }
+    crate::mcp::find(ctx, &mut f);
     f
 }
 

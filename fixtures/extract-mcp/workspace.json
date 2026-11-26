@@ -1,0 +1,34 @@
+{
+  "packages": [
+    {
+      "name": "mcp-demo",
+      "dir": "crates/mcp-demo",
+      "targets": [
+        {
+          "name": "mcp-demo",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/mcp-demo/src/main.rs"
+        }
+      ],
+      "deps": [
+        "mcp-macros"
+      ]
+    },
+    {
+      "name": "mcp-macros",
+      "dir": "crates/mcp-macros",
+      "targets": [
+        {
+          "name": "mcp_macros",
+          "kind": [
+            "proc-macro"
+          ],
+          "src_path": "crates/mcp-macros/src/lib.rs"
+        }
+      ],
+      "deps": []
+    }
+  ]
+}

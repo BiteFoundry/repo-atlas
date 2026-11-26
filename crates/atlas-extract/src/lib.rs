@@ -22,6 +22,7 @@ mod generic;
 pub mod git;
 pub mod history;
 pub mod index;
+mod mcp;
 pub mod source;
 pub mod statechart;
 pub mod symbol;

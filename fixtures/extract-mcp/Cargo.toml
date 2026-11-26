@@ -1,0 +1,12 @@
+# A std-only workspace for the MCP adapter (BUILD-GUIDE 2.2, crates/atlas-extract/tests/mcp.rs): a
+# JSON-RPC server written by hand and a tool router in the rmcp style, whose attribute macros are a
+# local proc-macro crate that changes nothing. Not built by the repo-atlas workspace. Rebuild the
+# index with: cargo run -p atlas-extract --example mcp-index
+[workspace]
+resolver = "3"
+members = ["crates/mcp-demo", "crates/mcp-macros"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false

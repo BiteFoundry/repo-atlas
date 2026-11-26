@@ -54,6 +54,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 | 프로세스 시작 | `fn main`, `#[tokio::main]`, Cargo.toml의 [[bin]] |
 | 내부 트리거 | `tokio::spawn` 안의 interval 루프 같은 주기 작업 |
 | FFI | `extern "C"`, `#[no_mangle]`, wasm_bindgen |
+| MCP 서버 | 직접 만든 JSON-RPC 서버의 `"tools/call"` 분기에서 도구 이름으로 나누는 `match`, rmcp의 `#[tool_router]` impl 안 `#[tool]` 메서드 |
 
 - 어댑터가 못 찾은 핸들러 후보(pub async fn인데 호출자가 없는 함수)를 목록으로 뽑아 사람이 확인
 - 커맨드마다 등록 위치(파일:줄)를 남김
@@ -85,6 +86,13 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 미들웨어는 `layer`, `wrap` 인자 안에 값으로 넘긴 함수(`from_fn(require_key)`, `with_extractor(extract_tokens)`)만. 인자 안에서 부르는 함수(`Extension(config.github_token())`, `Limiter::new(n)`)는 라우터를 만들 때 한 번 부르는 것이라 그 함수의 call 엣지로 둠
 - 분기 본문이 함수 하나를 부르지 않고 코드를 직접 쓴 경우(위 규칙으로 고를 함수가 없는 블록. `if`의 갈래 안에서만 부르는 블록도 여기에 듦. 그 자리에서 부르는 클로저)는 핸들러 함수가 없으므로 커맨드를 만들지 않고 보고서의 `inlineHandlers`에 `동사 경로 파일:줄`이나 `커맨드 파일:줄`로 남김. 함수로 빼면 잡힘
 - 저장소 함수 없이 등록한 axum `fallback`, `fallback_service`, `nest_service`, `route_service`(tower-http `ServeDir` 같은 서비스)도 핸들러 함수가 없는 진입점이라 `inlineHandlers`에 `FALLBACK 파일:줄`, `SERVICE 경로 파일:줄`로 남김. `fallback(handler)`처럼 저장소 함수를 넘기면 아직 커맨드로 만들지 않고 call 엣지로 둠
+- MCP 도구(`crates/atlas-extract/src/mcp.rs`): 도구마다 커맨드 하나. 그룹과 동사는 `MCP`, 라벨은 도구 이름, id는 `MCP 도구이름`
+  - 직접 만든 서버: 패턴이 메서드 문자열 `"tools/call"`인 분기(시험 코드 밖)에서 시작. 분기 본문과, 거기서 부르는 저장소 함수의 본문을 3단계까지 코드가 도는 차례(본문 먼저, 부르는 함수는 소스 순서로 깊이 우선)로 따라가며 문자열 패턴이 있는 `match`를 모음. 그중 도구 목록에 있는 이름을 가장 많이 고르는 `match`(목록을 못 찾으면 이름이 가장 많은 것)가 도구를 나누는 곳. 같으면 나중에 도는 것(인자 검사가 먼저 돌고 실행이 뒤). `"tools/call"` 분기에서 닿지 않는 문자열 `match`는 도구 이름과 같은 문자열이 있어도 보지 않음
+  - 그 `match`의 분기마다 패턴의 문자열이 도구 이름(`"a" | "b" =>`는 둘). 등록 위치는 그 분기, 핸들러는 clap 분기와 같은 규칙(`adapters.rs`의 `arm_handler`). 핸들러가 없으면 커맨드를 만들지 않고 `inlineHandlers`에 `MCP 도구이름 파일:줄`
+  - 설명은 `"tools/list"` 분기에서 같은 방법으로 닿는 코드의 글자 그대로인 문자열에서 읽고 첫 문장만 씀. `"name": "x"`(또는 `name: "x"`) 뒤에서 같은 객체의 같은 깊이에 처음 오는 `"description": "…"`, 또는 첫 두 인자가 문자열인 호출 `f("x", "…", …)`(`vec![…]` 같은 매크로 안도 봄). `format!(…)`처럼 글자 그대로가 아니면 핸들러의 문서 주석 첫 문장
+  - rmcp: `#[tool_router]`가 붙은 impl 안의 `#[tool]`이나 `#[tool(…)]` 메서드(속성 경로의 마지막 이름으로 봄). 이름은 `name = "…"`, 없으면 메서드 이름. 설명은 `description = "…"`, 없으면 문서 주석(rmcp 3.9.0이 하는 대로). 핸들러는 그 메서드, 등록 위치는 `#[tool]` 줄. `ToolRouter::new().with_route(…)`처럼 손으로 만든 라우터는 아직 보지 않음
+  - 같은 도구 이름이 둘 나오면 먼저 찾은 것만 씀. 보고서 `adapters.mcpTools`는 만든 커맨드 수(0이면 쓰지 않음)
+  - 메서드를 `#[serde(tag = "method")]` enum으로 나누는 서버, 도구 이름을 `HashMap`에 넣어 찾는 서버는 아직 못 찾음
 - 실제 저장소 넷의 진입점 정답 목록을 `watch/expected/`에 손으로 써 두고 감시에서 맞춤(7.5)
 
 ### 2.3 경계 연결
