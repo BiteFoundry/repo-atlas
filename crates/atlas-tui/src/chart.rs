@@ -7,7 +7,7 @@
 use crate::app::{App, Focus, Middle, Mode, Scroll};
 use crate::draw::{Row, blank, clear, dim, label, overlay, pane, wrapped};
 use crate::text::width;
-use atlas_engine::{Reached, chart_report};
+use atlas_engine::{ChartReport, Reached, View, chart_report};
 use atlas_model::schema::Statechart;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -203,21 +203,40 @@ impl<'a> App<'a> {
     }
 }
 
+/// Whether library code calls a function no command reaches (`libTrait`, or under one of them).
+fn library_calls(v: &View<'_>, id: &str) -> bool {
+    matches!(
+        v.reached(id),
+        Some(Reached::Library | Reached::UnderLibrary)
+    )
+}
+
 /// The chart's rows at `w` columns, and what each selectable one leads to.
 pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>) {
     let (mut rows, mut picks) = (Vec::new(), Vec::new());
     let Some(sc) = app.chart() else {
         return (rows, picks);
     };
-    let v = app.view();
-    let report = chart_report(v, sc);
+    let report = chart_report(app.view(), sc);
     let steps = bug_steps(sc);
-    // action names padded to one width, so the states line up
-    let pad = (sc.transitions.iter())
-        .map(|t| width(&t.action))
-        .max()
-        .unwrap_or(0);
-    let step_of = |i: usize| steps.iter().position(|&s| s == Some(i));
+    rows.push(wrapped(
+        "Enter: 전이나 함수를 호출 트리에서 봅니다(구현 함수를 가장 많이 품은 커맨드). 전이를 고르면 트리에서 그 구현 함수에 [action] 표시가 붙습니다.",
+        w,
+        dim(),
+    ));
+    rows.push(blank());
+    state_rows(sc, &mut rows);
+    transition_rows(app, sc, &report, &steps, &mut rows, &mut picks);
+    action_rows(app, sc, &report, w, &mut rows);
+    bug_rows(sc, &steps, &mut rows, &mut picks);
+    invariant_rows(app, sc, w, &mut rows);
+    variable_rows(sc, w, &mut rows);
+    (rows, picks)
+}
+
+/// The states, the start marked, those on the bug path in its color and its last with the broken
+/// rule.
+fn state_rows(sc: &Statechart, rows: &mut Vec<Row>) {
     let bug_states: Vec<&str> = sc
         .bug
         .iter()
@@ -228,23 +247,6 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
         .as_ref()
         .and_then(|b| b.states.last())
         .map(String::as_str);
-    // the functions no command reaches: library code calls some (libTrait, or under one of them)
-    let by_library = |id: &str| {
-        matches!(
-            v.reached(id),
-            Some(Reached::Library | Reached::UnderLibrary)
-        )
-    };
-    let (lib, off): (Vec<&str>, Vec<&str>) = (report.off_path.iter())
-        .flat_map(|o| o.functions.iter().map(String::as_str))
-        .partition(|id| by_library(id));
-    rows.push(wrapped(
-        "Enter: 전이나 함수를 호출 트리에서 봅니다(구현 함수를 가장 많이 품은 커맨드). 전이를 고르면 트리에서 그 구현 함수에 [action] 표시가 붙습니다.",
-        w,
-        dim(),
-    ));
-    rows.push(blank());
-
     rows.push(Row::text(vec![label(format!("상태 {}", sc.states.len()))]));
     for s in &sc.states {
         let init = s.init == Some(true);
@@ -271,7 +273,29 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
         rows.push(Row::text(vec![Line::from(spans)]));
     }
     rows.push(blank());
+}
 
+/// Each transition with the functions of its action (`steps`: the bug path's transitions), the
+/// transition and the functions selectable.
+fn transition_rows<'a>(
+    app: &App<'a>,
+    sc: &'a Statechart,
+    report: &ChartReport,
+    steps: &[Option<usize>],
+    rows: &mut Vec<Row>,
+    picks: &mut Vec<ChartPick<'a>>,
+) {
+    // action names padded to one width, so the states line up
+    let pad = (sc.transitions.iter())
+        .map(|t| width(&t.action))
+        .max()
+        .unwrap_or(0);
+    let step_of = |i: usize| steps.iter().position(|&s| s == Some(i));
+    // the functions no command reaches: library code calls some (libTrait, or under one of them)
+    let by_library = |id: &str| library_calls(app.view(), id);
+    let (lib, off): (Vec<&str>, Vec<&str>) = (report.off_path.iter())
+        .flat_map(|o| o.functions.iter().map(String::as_str))
+        .partition(|id| by_library(id));
     rows.push(Row::text(vec![label(format!(
         "전이와 구현 함수 {}",
         sc.transitions.len()
@@ -326,7 +350,18 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
             }
         }
     }
+}
 
+/// What the chart's actions lack (functions, transitions, a path from a command), the functions
+/// library code calls, and the actions' notes, when there is any of it.
+fn action_rows(
+    app: &App<'_>,
+    sc: &Statechart,
+    report: &ChartReport,
+    w: usize,
+    rows: &mut Vec<Row>,
+) {
+    let by_library = |id: &str| library_calls(app.view(), id);
     let mut warns = Vec::new();
     if !report.unmapped.is_empty() {
         warns.push(format!(
@@ -402,7 +437,15 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
             ));
         }
     }
+}
 
+/// The bug path's steps: those the chart has a transition for are selectable.
+fn bug_rows(
+    sc: &Statechart,
+    steps: &[Option<usize>],
+    rows: &mut Vec<Row>,
+    picks: &mut Vec<ChartPick<'_>>,
+) {
     if let Some(b) = &sc.bug {
         rows.push(blank());
         rows.push(Row::text(vec![label(match &b.invariant {
@@ -428,7 +471,10 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
             }
         }
     }
+}
 
+/// The rules (INVARIANT) with the functions and tests that check them.
+fn invariant_rows(app: &App<'_>, sc: &Statechart, w: usize, rows: &mut Vec<Row>) {
     let invariants = sc.invariants.as_deref().unwrap_or_default();
     if !invariants.is_empty() {
         rows.push(blank());
@@ -458,7 +504,10 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
             ));
         }
     }
+}
 
+/// The state variables with what they map to in the code.
+fn variable_rows(sc: &Statechart, w: usize, rows: &mut Vec<Row>) {
     let vars = sc.variables.as_deref().unwrap_or_default();
     if !vars.is_empty() {
         rows.push(blank());
@@ -473,7 +522,6 @@ pub(crate) fn rows<'a>(app: &App<'a>, w: usize) -> (Vec<Row>, Vec<ChartPick<'a>>
             rows.push(wrapped(&format!("{}  {m}", var.name), w, dim()));
         }
     }
-    (rows, picks)
 }
 
 /// The chart over the panes.

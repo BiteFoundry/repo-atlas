@@ -190,13 +190,23 @@ fn some(names: &[&str]) -> String {
     s
 }
 
+/// The impact pane's rows for the comparison `d` at `w` columns.
 fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
-    let s = &app.view().snapshot;
+    let mut rows = Vec::new();
+    header_rows(app, d, w, &mut rows);
+    verdict_rows(app, d, w, &mut rows);
+    command_rows(app, d, w, &mut rows);
+    test_rows(app, d, w, &mut rows);
+    rule_rows(app, d, w, &mut rows);
+    change_rows(app, d, w, &mut rows);
+    rows
+}
+
+/// The compared commits: how many, the title, the range with the PR, the merge date and the files.
+fn header_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
     let (bi, hi) = (app.base, app.head);
     let one = hi == bi + 1;
     let h = app.engine.history();
-    let total = d.tests.len() + d.skipped.len();
-    let mut rows = Vec::new();
     let title = if one {
         commit_title(app, hi).unwrap_or_default()
     } else {
@@ -220,7 +230,12 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
     range.push_str(&format!(" · {when} 머지 · 파일 {}개", d.files.len()));
     rows.push(wrapped(&range, w, dim()));
     rows.push(blank());
+}
 
+/// The PR-stage verdict, the rules that decided it and the numbers of the comparison.
+fn verdict_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
+    let s = &app.view().snapshot;
+    let total = d.tests.len() + d.skipped.len();
     let (vname, vdesc, vc) = verdict_text(d.verdict);
     let hit: Vec<&str> = d
         .rules
@@ -265,7 +280,11 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         dim(),
     ));
     rows.push(blank());
+}
 
+/// The affected commands, each selectable, with the path to the changed function and why.
+fn command_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
+    let s = &app.view().snapshot;
     rows.push(Row::text(vec![label(format!(
         "영향받는 외부 커맨드 {}",
         d.impact.len()
@@ -340,7 +359,11 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         rows.push(Row::pick(lines));
     }
     rows.push(blank());
+}
 
+/// The tests to run again with why each is chosen, the ones skipped, and the command that runs them.
+fn test_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
+    let total = d.tests.len() + d.skipped.len();
     let tests = app.atlas.tests.as_deref().unwrap_or_default();
     rows.push(Row::text(vec![label(if d.verdict == Verdict::Full {
         "다시 돌릴 테스트 (전체 실행. 아래는 그래프로 고른 결과로, 참고용)".to_string()
@@ -390,7 +413,10 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
     ));
     rows.push(Row::text(vec![Line::styled("  y 키로 복사", dim())]));
     rows.push(blank());
+}
 
+/// Each verdict rule, whether it applies and what it found.
+fn rule_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
     rows.push(Row::text(vec![label("판정 규칙")]));
     for r in &d.rules {
         let st = match (r.hit, r.level) {
@@ -414,7 +440,11 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         rows.push(Row::text(lines));
     }
     rows.push(blank());
+}
 
+/// The changed files, the changed functions (selectable), and the note on the CI after the merge.
+fn change_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
+    let one = app.head == app.base + 1;
     rows.push(Row::text(vec![label("바뀐 파일과 함수")]));
     for f in &d.files {
         let mut spans = vec![
@@ -458,7 +488,6 @@ fn rows_for(app: &App, d: &Diff, w: usize) -> Vec<Row> {
         w,
         dim(),
     ));
-    rows
 }
 
 pub fn impact(f: &mut Frame, area: Rect, app: &mut App) {
