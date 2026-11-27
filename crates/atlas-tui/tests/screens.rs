@@ -434,6 +434,57 @@ fn idle_work_keeps_screens() {
     }
 }
 
+/// With helpers (`atlas_tui::helpers`) the search index of each snapshot put on screen and the
+/// history's verdicts are made on other threads: the screens are the same, whether a search, the
+/// history or another snapshot comes before they are in or after.
+#[test]
+fn helpers_keep_screens() {
+    for fixture in ["synth-small", "strata", "cpp-synth"] {
+        let atlas = load(fixture);
+        let sample = (atlas.ui.as_ref())
+            .and_then(|u| u.samples.as_ref())
+            .and_then(|s| s.first())
+            .cloned()
+            .unwrap_or_else(|| "handler".into());
+        let keys = [
+            "/ $sample enter",
+            "down",
+            "esc r",
+            "esc [ / $sample enter",
+            "esc [ [ ] / $sample enter",
+            "esc r",
+        ];
+        let shown = |helpers: bool, idle: bool| {
+            std::thread::scope(|s| {
+                let mut app = if helpers {
+                    App::with_helpers(&atlas, |e| atlas_tui::helpers(s, e))
+                } else {
+                    App::new(&atlas)
+                }
+                .expect("app");
+                let mut out = screen(&mut app, 140, 40);
+                if idle {
+                    while !app.idle() {}
+                }
+                for k in keys {
+                    press(&mut app, k, &sample);
+                    out.push_str(&screen(&mut app, 140, 40));
+                }
+                // the helpers end with their senders, and the scope waits for them
+                app.helpers = None;
+                out
+            })
+        };
+        let none = shown(false, false);
+        assert_eq!(shown(true, false), none, "{fixture}: helpers, keys at once");
+        assert_eq!(
+            shown(true, true),
+            none,
+            "{fixture}: helpers, idle work first"
+        );
+    }
+}
+
 /// A comparison asked for after another one stops that one between its steps.
 #[test]
 fn newer_request_stops_older() {

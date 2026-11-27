@@ -14,7 +14,8 @@ mod impact;
 mod text;
 
 pub use app::{
-    Action, App, Cur, Focus, Job, Link, Middle, Ready, Request, compute, compute_until, line_diff,
+    Action, App, Cur, Focus, Helpers, Job, Link, Middle, Ready, Request, compute, compute_until,
+    line_diff,
 };
 pub use chart::ChartPick;
 
@@ -25,8 +26,8 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::Scope;
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
@@ -75,22 +76,83 @@ pub fn worker<'scope, 'a: 'scope>(
     (job_tx, done_rx)
 }
 
+/// Functions the index thread of [`helpers`] adds at a time before it looks for a newer snapshot.
+const INDEX_STEP: usize = 1024;
+
+/// Threads in `scope` for what the app leaves for later (see [`App::with_helpers`]): one makes
+/// the search index of each snapshot put on screen, leaving it for a newer one asked for meanwhile,
+/// and one the history's verdicts, started when the first index is sent (a search comes sooner
+/// than the history, and threads of one program share its time when the machine is busy). They end
+/// when the helpers are dropped (the index thread at its next step, the verdicts when made).
+pub fn helpers<'scope, 'a: 'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    engine: &Arc<Engine<'a>>,
+) -> Helpers<'a> {
+    let (index, jobs) = mpsc::channel::<(u64, atlas_engine::SearchIndex<'a>)>();
+    let (done, indexed) = mpsc::channel();
+    let (tx, verdicts) = mpsc::channel();
+    let verdicts_started = Arc::new(AtomicBool::new(false));
+    let (engine, started) = (engine.clone(), verdicts_started.clone());
+    let mut verdicts_next = Some(move || {
+        // unless the app asked for them first and makes them itself
+        if !started.swap(true, Ordering::SeqCst) {
+            let _ = tx.send(engine.verdicts());
+        }
+    });
+    scope.spawn(move || {
+        let mut next = jobs.recv().ok();
+        while let Some((n, mut ix)) = next.take() {
+            loop {
+                let full = ix.add_functions(INDEX_STEP);
+                match jobs.try_recv() {
+                    // a newer snapshot is on screen: this index is not wanted (it is freed here)
+                    Ok(newer) => {
+                        next = Some(newer);
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => return,
+                    Err(TryRecvError::Empty) if full => {
+                        let _ = done.send((n, ix));
+                        if let Some(v) = verdicts_next.take() {
+                            scope.spawn(v);
+                        }
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            if next.is_none() {
+                next = jobs.recv().ok();
+            }
+        }
+    });
+    Helpers {
+        index,
+        indexed,
+        verdicts,
+        verdicts_started,
+    }
+}
+
 /// Runs the app in the terminal until the user quits. `open` shows the web viewer at a state (the
 /// address part after `#`, see [`App::web_hash`]) and returns a line for the key line.
 pub fn run(atlas: &Atlas, open: &mut dyn FnMut(&str) -> Result<String, String>) -> io::Result<()> {
-    let mut app = App::new(atlas).map_err(io::Error::other)?;
     std::thread::scope(|s| {
+        // the search index and the verdicts are made while the app and the first screen are
+        let mut app = App::with_helpers(atlas, |e| helpers(s, e)).map_err(io::Error::other)?;
         let (tx, done) = worker(s, app.engine.clone());
         app.worker = Some(tx);
         let mut terminal = ratatui::try_init()?;
-        // a panic must drop the worker's sender too: the scope waits for the worker, which ends
-        // with its sender, so a panic with the sender still in the app would hang instead of ending
+        // a panic must drop the worker's sender (and the helpers) too: the scope waits for the
+        // worker, which ends with its sender, so a panic with the sender still in the app would hang
+        // instead of ending
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             event_loop(&mut terminal, &mut app, &done, open)
         }));
         ratatui::restore();
         // the worker ends with its sender; the scope waits for a comparison it is still making
         app.worker = None;
+        app.helpers = None;
         result.unwrap_or_else(|p| std::panic::resume_unwind(p))
     })
 }
@@ -120,8 +182,13 @@ fn event_loop<'a>(
         if applied {
             continue;
         }
-        // until a key comes: the search index and the rest that can wait (see `App::idle`)
-        while !event::poll(Duration::ZERO)? && !app.idle() {}
+        // until a key comes: the search index and the rest that can wait (see `App::idle`), and
+        // while helpers make them, a look every few milliseconds for what they have sent
+        while !event::poll(Duration::ZERO)? && !app.idle() {
+            if app.waiting() && event::poll(Duration::from_millis(5))? {
+                break;
+            }
+        }
         let Event::Key(k) = event::read()? else {
             continue;
         };

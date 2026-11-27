@@ -1,6 +1,8 @@
 //! Times the terminal app on a large atlas: loading, the first screen, the work left for while no
 //! key waits ([`App::idle`]: the search index, the history's verdicts), and each key with its
-//! redraw (drawn to memory, as a terminal of the given size would show it).
+//! redraw (drawn to memory, as a terminal of the given size would show it). The helpers start
+//! with the app as in `repo-atlas tui`; with FIRST_SEARCH set, `/handler` and Enter
+//! come right after it.
 //!
 //! Keys that change the comparison are sent to a worker thread as `repo-atlas tui` does: for them
 //! "key" is the key and the redraw that shows "계산 중", "shown" the time from the key until the
@@ -14,7 +16,7 @@
 //! and `d` (which makes it again) stands in for `[` when the cursors are moved.
 //! usage: cargo run --release -p atlas-tui --example timing -- <atlas-data.json> [width height]
 use atlas_model::Atlas;
-use atlas_tui::{App, Focus, Ready, Request, compute_until, screen, worker};
+use atlas_tui::{App, Focus, Ready, Request, compute_until, helpers, screen, worker};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -103,24 +105,6 @@ fn main() {
     let text = std::fs::read_to_string(&path).expect("read");
     let atlas = Atlas::from_json(&text).expect("atlas");
     let load = ms(t0);
-    let t = Instant::now();
-    let mut app = App::new(&atlas).expect("app");
-    let new = ms(t);
-    let t = Instant::now();
-    screen(&mut app, w, h);
-    let first = ms(t);
-    println!(
-        "read+parse {load:.0} ms, app {new:.0} ms, first draw {first:.0} ms, total {:.0} ms",
-        ms(t0)
-    );
-    // as `repo-atlas tui` does until the first key comes
-    let t = Instant::now();
-    while !app.idle() {}
-    println!(
-        "idle after the first draw (search index, verdicts) {:.0} ms",
-        ms(t)
-    );
-
     let script: Vec<(&str, Vec<KeyCode>)> = vec![
         ("commands: down", vec![KeyCode::Down; 20]),
         ("commands: enter (new command)", vec![KeyCode::Enter]),
@@ -206,19 +190,67 @@ fn main() {
         ),
     ];
     std::thread::scope(|s| {
-        let (tx, done) = worker(s, app.engine.clone());
-        app.worker = Some(tx);
-        // the worker ends when its sender is dropped and the scope waits for it, so a panic here
-        // with the sender still in the app would leave the program waiting for ever
+        // the worker and the helpers end when their senders are dropped and the scope waits for
+        // them, so a panic here with the senders still in the app would leave the program waiting
+        // for ever
+        // as `repo-atlas tui` does: the helpers start with the app
+        let t = Instant::now();
+        let mut app = App::with_helpers(&atlas, |e| helpers(s, e)).expect("app");
+        let new = ms(t);
         let run = catch_unwind(AssertUnwindSafe(|| {
+            let t = Instant::now();
+            screen(&mut app, w, h);
+            let first = ms(t);
+            println!(
+                "read+parse {load:.0} ms, app {new:.0} ms, first draw {first:.0} ms, total {:.0} ms",
+                ms(t0)
+            );
+            if std::env::var_os("FIRST_SEARCH").is_some() {
+                first_search(&mut app, (w, h));
+            }
+            // as `repo-atlas tui` does until the first key comes
+            let t = Instant::now();
+            while !app.idle() {
+                if app.waiting() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            println!(
+                "idle after the first draw (search index, verdicts) {:.0} ms",
+                ms(t)
+            );
+            let (tx, done) = worker(s, app.engine.clone());
+            app.worker = Some(tx);
             measure(&mut app, &done, script, (w, h))
         }));
         app.worker = None;
+        app.helpers = None;
         if let Err(p) = run {
             resume_unwind(p);
         }
+        println!("tree rows {}", app.rows.len());
     });
-    println!("tree rows {}", app.rows.len());
+}
+
+/// With FIRST_SEARCH set: `/handler` and Enter as soon as the first screen is drawn, each key
+/// drawn, while the helpers may still be making the search index; then Esc.
+fn first_search(app: &mut App<'_>, (w, h): (u16, u16)) {
+    let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
+    let t = Instant::now();
+    for c in "/handler".chars() {
+        app.key(k(KeyCode::Char(c)));
+        screen(app, w, h);
+    }
+    let typed = ms(t);
+    let t = Instant::now();
+    app.key(k(KeyCode::Enter));
+    screen(app, w, h);
+    println!(
+        "search right after the first draw: /handler {typed:.1} ms, enter {:.1} ms",
+        ms(t)
+    );
+    app.key(k(KeyCode::Esc));
+    screen(app, w, h);
 }
 
 /// The key list, then the rounds, the steps of one comparison and the cursors, with the worker.

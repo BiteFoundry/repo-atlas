@@ -1,13 +1,14 @@
 //! The app's state and what each key does. Nothing here touches the terminal.
 
-use atlas_engine::{Change, Diff, Engine, Kin, Merged, Verdict, View};
+use atlas_engine::{Change, Diff, Engine, Kin, Merged, SearchIndex, Verdict, View};
 use atlas_model::schema::{Command, Edge, Function};
 use atlas_model::{Atlas, Lang};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 /// Rows past this many are not drawn; the tree says so at its end.
 pub const MAX_ROWS: usize = 5000;
@@ -92,6 +93,18 @@ pub struct Ready<'a> {
     stats: Vec<(u32, u32)>,
     node_crate: Vec<u32>,
     crate_count: usize,
+}
+
+/// The threads that make what can wait (see [`crate::helpers`]): the search index of each
+/// snapshot put on screen, sent there as (the view's number, [`SearchIndex::empty`]) and sent back
+/// with its functions in ([`SearchIndex::add_functions`]), and the history's verdicts.
+pub struct Helpers<'a> {
+    pub index: Sender<(u64, SearchIndex<'a>)>,
+    pub indexed: Receiver<(u64, SearchIndex<'a>)>,
+    pub verdicts: Receiver<Vec<Option<Verdict>>>,
+    /// Set by whoever starts making the verdicts, the helpers or the app (which makes them itself
+    /// when the history is asked for before the helpers have started)
+    pub verdicts_started: Arc<AtomicBool>,
 }
 
 /// Work for the worker thread (see [`crate::worker`]).
@@ -244,6 +257,13 @@ pub struct App<'a> {
     /// With a worker, a new comparison is sent there and the screen keeps the old one until
     /// [`App::apply`] gets the result; without one it is made at once
     pub worker: Option<Sender<Job<'a>>>,
+    /// With helpers, the search index of each snapshot put on screen and the history's verdicts
+    /// are made there (see [`App::with_helpers`]); like `worker`, they end when this is dropped
+    pub helpers: Option<Helpers<'a>>,
+    /// Views put on screen before the one on screen: its number for the helpers
+    views: u64,
+    /// The helpers are making the search index of the view on screen
+    indexing: Cell<bool>,
     /// The comparison asked for and not shown yet
     pub pending: Option<Request<'a>>,
     requests: u64,
@@ -391,7 +411,26 @@ fn down(c: KeyCode) -> bool {
 
 impl<'a> App<'a> {
     pub fn new(atlas: &'a Atlas) -> Result<Self, String> {
-        let engine = Engine::new(atlas).map_err(|e| format!("policy 정규식: {e}"))?;
+        Self::start(atlas, None::<fn(&Arc<Engine<'a>>) -> Helpers<'a>>)
+    }
+
+    /// As [`App::new`], with helpers (see [`crate::helpers`]) made from the engine as soon as it
+    /// is: the history's verdicts are made there from then on, and the first snapshot's search index
+    /// as soon as that snapshot is, while the rest of the app and the first screen are made here. A
+    /// search or the history that comes before them waits for them.
+    pub fn with_helpers(
+        atlas: &'a Atlas,
+        helpers: impl FnOnce(&Arc<Engine<'a>>) -> Helpers<'a>,
+    ) -> Result<Self, String> {
+        Self::start(atlas, Some(helpers))
+    }
+
+    fn start(
+        atlas: &'a Atlas,
+        helpers: Option<impl FnOnce(&Arc<Engine<'a>>) -> Helpers<'a>>,
+    ) -> Result<Self, String> {
+        let engine = Arc::new(Engine::new(atlas).map_err(|e| format!("policy 정규식: {e}"))?);
+        let helpers = helpers.map(|make| make(&engine));
         let head = engine.history().len() - 1;
         // as the web viewer opens: the latest commit compared with the one before it
         let (diff_on, base) = (head > 0, head.saturating_sub(1));
@@ -404,7 +443,13 @@ impl<'a> App<'a> {
             return Err("커맨드가 없는 데이터".into());
         }
         // the search index (hundreds of milliseconds on a large atlas) and the history's verdicts
-        // are made after the first screen, while no key waits (see `App::idle`)
+        // are made by the helpers from here, or else after the first screen while no key waits
+        // (see `App::idle`)
+        let indexing = (helpers.as_ref()).is_some_and(|h| {
+            h.index
+                .send((0, SearchIndex::empty(&view.snapshot)))
+                .is_ok()
+        });
         let stats = view.reach_counts();
         let crate_names = atlas
             .crates
@@ -416,8 +461,11 @@ impl<'a> App<'a> {
             node_crate,
             crate_count,
             atlas,
-            engine: Arc::new(engine),
+            engine,
             worker: None,
+            helpers,
+            views: 0,
+            indexing: Cell::new(indexing),
             pending: None,
             requests: 0,
             marks: None,
@@ -473,21 +521,80 @@ impl<'a> App<'a> {
         Ok(app)
     }
 
-    /// Each commit's verdict against the one before it (`None` for the first).
+    /// Each commit's verdict against the one before it (`None` for the first). With helpers that
+    /// are still making them, this waits for them.
     pub fn verdicts(&self) -> &[Option<Verdict>] {
-        self.verdicts.get_or_init(|| self.engine.verdicts())
+        self.verdicts.get_or_init(|| {
+            (self.helpers.as_ref())
+                .filter(|h| h.verdicts_started.swap(true, Ordering::SeqCst))
+                .and_then(|h| h.verdicts.recv().ok())
+                .unwrap_or_else(|| self.engine.verdicts())
+        })
+    }
+
+    /// The view on screen's search index, to be made by the helpers.
+    fn send_index(&self) {
+        let Some(h) = &self.helpers else {
+            return;
+        };
+        let empty = SearchIndex::empty(&self.view().snapshot);
+        self.indexing.set(h.index.send((self.views, empty)).is_ok());
+    }
+
+    /// Puts in the search index the helpers made for the view on screen once it has come; with
+    /// `wait`, waits for it. When they are gone, the index is made here instead.
+    fn index_in(&self, wait: bool) {
+        let Some(h) = self.helpers.as_ref().filter(|_| self.indexing.get()) else {
+            return;
+        };
+        loop {
+            let got = if wait {
+                h.indexed.recv().map_err(|_| TryRecvError::Disconnected)
+            } else {
+                h.indexed.try_recv()
+            };
+            match got {
+                Ok((n, index)) if n == self.views => {
+                    self.view().set_search_index(index);
+                    break;
+                }
+                // made for a view no longer on screen
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        self.indexing.set(false);
     }
 
     /// Work done while no key waits, a little at a time: the search index of the snapshot on
     /// screen (as the web viewer builds it while the page is idle), then the history's verdicts.
-    /// True when there is none left. A search or the history before that makes what it needs at
-    /// once; the results are the same however the work is cut.
+    /// With helpers, they make these and this puts them in as they come (see [`App::waiting`]).
+    /// True when there is none left. A search or the history before that makes (or waits for)
+    /// what it needs at once; the results are the same however and wherever the work is done.
     pub fn idle(&self) -> bool {
-        if !self.view().prepare_search(IDLE_STEP) {
+        self.index_in(false);
+        if !self.indexing.get() && !self.view().prepare_search(IDLE_STEP) {
             return false;
         }
-        self.verdicts();
-        true
+        if self.verdicts.get().is_none() {
+            match self.helpers.as_ref().map(|h| h.verdicts.try_recv()) {
+                Some(Ok(v)) => {
+                    let _ = self.verdicts.set(v);
+                }
+                Some(Err(TryRecvError::Empty)) => return false,
+                _ => {
+                    self.verdicts();
+                }
+            }
+        }
+        !self.indexing.get()
+    }
+
+    /// Whether what [`App::idle`] waits for is being made by the helpers, so that calling it again
+    /// at once would only look for it.
+    pub fn waiting(&self) -> bool {
+        self.indexing.get() || (self.helpers.is_some() && self.verdicts.get().is_none())
     }
 
     pub fn view(&self) -> &View<'a> {
@@ -635,6 +742,8 @@ impl<'a> App<'a> {
         self.base = base;
         self.head = head;
         let old = std::mem::replace(&mut self.cur, ready.cur);
+        self.views += 1;
+        self.send_index();
         if let Some(w) = &self.worker {
             // sending gives it back when the worker has ended; then it is freed here
             let _ = w.send(Job::Free(old));
@@ -1118,6 +1227,7 @@ impl<'a> App<'a> {
             Mode::Search(mut q) => match k.code {
                 KeyCode::Esc => {}
                 KeyCode::Enter if !q.trim().is_empty() => {
+                    self.index_in(true);
                     let hits = self
                         .view()
                         .search(&q)
