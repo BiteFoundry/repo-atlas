@@ -69,6 +69,41 @@ fn a_trait_object_and_an_unknown_type_argument_keep_every_impl() {
 }
 
 #[test]
+fn defaulted_trait_method_reaches_default_by_call_and_overrides_by_dyn() {
+    let e = edges();
+    // `&dyn Shape`: default impl (`call`) plus both overrides (`dyn?`); `Unused` has no override
+    assert_eq!(
+        from(&e, "dynamic_label"),
+        [
+            "dynamic_label -> <Circle as Shape>::label dyn?",
+            "dynamic_label -> <Square as Shape>::label dyn?",
+            "dynamic_label -> Shape::label call",
+        ]
+    );
+    // generic `S` is only `Square`: default impl (`call`) plus Square's override (`dyn?`), not Circle
+    assert_eq!(
+        from(&e, "generic_label"),
+        [
+            "generic_label -> <Square as Shape>::label dyn?",
+            "generic_label -> Shape::label call",
+        ]
+    );
+    // generic `S` is only `Unused` (no override): only the default impl (`call`), no `dyn` edges
+    assert_eq!(
+        from(&e, "default_only_label"),
+        ["default_only_label -> Shape::label call"]
+    );
+    // defaulted associated function (no `self`): narrowed to Square's override
+    assert_eq!(
+        from(&e, "scaled"),
+        [
+            "scaled -> <Square as Scale>::factor dyn?",
+            "scaled -> Scale::factor call",
+        ]
+    );
+}
+
+#[test]
 fn question_mark_reaches_the_from_impl_of_the_two_error_types() {
     let e = edges();
     assert_eq!(

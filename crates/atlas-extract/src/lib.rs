@@ -397,7 +397,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             continue;
         }
         for r in &d.refs {
-            if ix.kind(&r.symbol) == Kind::TraitMethod
+            if ix.is_trait_method(&r.symbol)
                 && let Some(sym) = Symbol::parse(&r.symbol)
                 && members.contains(sym.package.as_str())
                 && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
@@ -454,11 +454,11 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                         sites[to] += 1;
                     }
                 }
-                if ix.kind(&r.symbol) != Kind::TraitMethod {
+                if !ix.is_trait_method(&r.symbol) {
                     continue;
                 }
             }
-            if ix.kind(&r.symbol) == Kind::TraitMethod
+            if ix.is_trait_method(&r.symbol)
                 && let Some(sym) = Symbol::parse(&r.symbol)
                 && members.contains(sym.package.as_str())
                 && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
