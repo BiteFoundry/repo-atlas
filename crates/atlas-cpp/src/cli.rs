@@ -1735,19 +1735,38 @@ const PATH_WORDS: usize = 8;
 const PATHS_MAX: usize = 64;
 const ROUNDS: usize = 16;
 
-/// The CLI commands of the units' facts.
-pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
-    let n = g.keys.len();
-    let mut by_key: HashMap<&FnRef, usize> = HashMap::new();
-    let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, k) in g.keys.iter().enumerate() {
-        by_key.insert(k, i);
-        by_usr.entry(k.usr.as_str()).or_default().push(i);
+/// A branch's chain: the function, the block, and the word compared.
+type ChainKey = (usize, At, Word);
+/// A branch with no handler function that ends in place: (path, file, line, guarded).
+type Inline = (Vec<String>, String, u32, bool);
+
+/// The graph's functions by key and by USR.
+struct Index<'a> {
+    g: &'a Graph<'a>,
+    by_key: HashMap<&'a FnRef, usize>,
+    by_usr: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Index<'a> {
+    fn new(g: &'a Graph<'a>) -> Self {
+        let mut by_key: HashMap<&FnRef, usize> = HashMap::new();
+        let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, k) in g.keys.iter().enumerate() {
+            by_key.insert(k, i);
+            by_usr.entry(k.usr.as_str()).or_default().push(i);
+        }
+        Self { g, by_key, by_usr }
     }
-    let function = |f: &FnRef| by_key.get(f).copied().filter(|&i| g.graph[i]);
-    // the definition of a USR nearest a function: in its target, else its file, else the first
-    let resolve = |usr: &str, near: Option<usize>| -> Option<usize> {
-        let list = by_usr.get(usr)?;
+
+    /// The function with this key, if it is in the graph.
+    fn function(&self, f: &FnRef) -> Option<usize> {
+        self.by_key.get(f).copied().filter(|&i| self.g.graph[i])
+    }
+
+    /// The definition of a USR nearest a function: in its target, else its file, else the first.
+    fn resolve(&self, usr: &str, near: Option<usize>) -> Option<usize> {
+        let g = self.g;
+        let list = self.by_usr.get(usr)?;
         if list.len() == 1 || near.is_none() {
             return list.first().copied();
         }
@@ -1757,8 +1776,12 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
             .or_else(|| list.iter().find(|&&i| g.keys[i].file == g.keys[near].file))
             .or(list.first())
             .copied()
-    };
-    let bin_of = |f: usize| -> Option<String> {
+    }
+
+    /// The executable's name for function `f`: its own `main`'s, the only one in its target or
+    /// its file, or the only one there is.
+    fn bin_of(&self, f: usize) -> Option<String> {
+        let g = self.g;
         if let Some((_, l)) = g.bins.iter().find(|(m, _)| *m == f) {
             return Some(l.clone());
         }
@@ -1781,15 +1804,35 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
             [one] => Some(one.1.clone()),
             _ => None,
         }
-    };
+    }
 
-    // facts once each: a function in a header is seen by every unit that includes it
-    let mut branches: Vec<(&Branch, usize)> = Vec::new();
-    let mut calls: Vec<(&WordCall, usize)> = Vec::new();
-    let mut lookups: Vec<(&Lookup, usize)> = Vec::new();
-    let mut cli11: Vec<(&Cli11, usize)> = Vec::new();
-    let mut fn_calls: HashMap<usize, &FnCalls> = HashMap::new();
-    {
+    /// The handler of a body, by the graph's functions.
+    fn handler_of(&self, body: &[Stmt], near: usize) -> Option<usize> {
+        let fns: Vec<Option<usize>> = body
+            .iter()
+            .map(|s| s.calls.iter().find_map(|u| self.resolve(u, Some(near))))
+            .collect();
+        pick_handler(body, &fns)
+    }
+}
+
+/// The units' CLI facts once each (a function in a header is seen by every unit that includes
+/// it), with the graph function each is in.
+struct Seen<'a> {
+    branches: Vec<(&'a Branch, usize)>,
+    calls: Vec<(&'a WordCall, usize)>,
+    lookups: Vec<(&'a Lookup, usize)>,
+    cli11: Vec<(&'a Cli11, usize)>,
+    fn_calls: HashMap<usize, &'a FnCalls>,
+}
+
+impl<'a> Seen<'a> {
+    fn gather(tus: &'a [Tu], ix: &Index) -> Self {
+        let mut branches: Vec<(&Branch, usize)> = Vec::new();
+        let mut calls: Vec<(&WordCall, usize)> = Vec::new();
+        let mut lookups: Vec<(&Lookup, usize)> = Vec::new();
+        let mut cli11: Vec<(&Cli11, usize)> = Vec::new();
+        let mut fn_calls: HashMap<usize, &FnCalls> = HashMap::new();
         let mut seen_b = HashSet::new();
         let mut seen_c = HashSet::new();
         let mut seen_l = HashSet::new();
@@ -1797,230 +1840,153 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
         for tu in tus {
             let f = &tu.cli;
             for b in &f.branches {
-                if let Some(i) = function(&b.func)
+                if let Some(i) = ix.function(&b.func)
                     && seen_b.insert((i, b.at))
                 {
                     branches.push((b, i));
                 }
             }
             for c in &f.calls {
-                if let Some(i) = function(&c.func)
+                if let Some(i) = ix.function(&c.func)
                     && seen_c.insert((i, c.callee.as_str(), c.arg, &c.word, c.branch))
                 {
                     calls.push((c, i));
                 }
             }
             for l in &f.lookups {
-                if let Some(i) = function(&l.func)
+                if let Some(i) = ix.function(&l.func)
                     && seen_l.insert((i, l.table.clone(), l.at))
                 {
                     lookups.push((l, i));
                 }
             }
             for x in &f.cli11 {
-                if let Some(i) = function(&x.func)
+                if let Some(i) = ix.function(&x.func)
                     && seen_x.insert((i, x.at, x.path.clone()))
                 {
                     cli11.push((x, i));
                 }
             }
             for fc in &f.fn_calls {
-                if let Some(i) = function(&fc.func) {
+                if let Some(i) = ix.function(&fc.func) {
                     fn_calls.entry(i).or_insert(fc);
                 }
             }
         }
-    }
-    let tables = tables::resolve(tus, &function, &resolve);
-    let table_of = |usr: &str| tables.iter().find(|t| t.usr == usr);
-    let apps = AppPaths::new(tus, &function, &resolve, &bin_of);
-
-    // chains: the branches of one function comparing one word in one block
-    type ChainKey = (usize, At, Word);
-    let mut chains: HashMap<ChainKey, (BTreeSet<String>, At)> = HashMap::new();
-    for (b, i) in &branches {
-        let c = chains
-            .entry((*i, b.block, b.word.clone()))
-            .or_insert_with(|| (BTreeSet::new(), b.top_end));
-        c.0.extend(b.literals.iter().filter(|l| !is_option(l)).cloned());
-        if b.top_end > c.1 {
-            c.1 = b.top_end;
+        Self {
+            branches,
+            calls,
+            lookups,
+            cli11,
+            fn_calls,
         }
     }
-    // the handler of a body, by the graph's functions
-    let handler_of = |body: &[Stmt], near: usize| -> Option<usize> {
-        let fns: Vec<Option<usize>> = body
-            .iter()
-            .map(|s| s.calls.iter().find_map(|u| resolve(u, Some(near))))
-            .collect();
-        pick_handler(body, &fns)
-    };
-    let after_calls = |i: usize, end: At| -> bool {
-        fn_calls.get(&i).is_some_and(|fc| {
+
+    /// Whether function `i` calls a repository function after `end`.
+    fn after_calls(&self, ix: &Index, i: usize, end: At) -> bool {
+        self.fn_calls.get(&i).is_some_and(|fc| {
             fc.calls
                 .iter()
-                .any(|(at, u)| *at > end && resolve(u, Some(i)).is_some())
+                .any(|(at, u)| *at > end && ix.resolve(u, Some(i)).is_some())
         })
-    };
+    }
 
-    let mut handler_paths: HashMap<usize, BTreeSet<Path>> = HashMap::new();
-    let mut param_paths: HashMap<(usize, u32), BTreeSet<Path>> = HashMap::new();
-    let word_paths = |f: usize,
-                      w: &Word,
-                      handler_paths: &HashMap<usize, BTreeSet<Path>>,
-                      param_paths: &HashMap<(usize, u32), BTreeSet<Path>>|
-     -> Vec<Path> {
+    /// Chains: the branches of one function comparing one word in one block, with their words
+    /// and the end of the chain's last statement.
+    fn chains(&self) -> HashMap<ChainKey, (BTreeSet<String>, At)> {
+        let mut chains: HashMap<ChainKey, (BTreeSet<String>, At)> = HashMap::new();
+        for (b, i) in &self.branches {
+            let c = chains
+                .entry((*i, b.block, b.word.clone()))
+                .or_insert_with(|| (BTreeSet::new(), b.top_end));
+            c.0.extend(b.literals.iter().filter(|l| !is_option(l)).cloned());
+            if b.top_end > c.1 {
+                c.1 = b.top_end;
+            }
+        }
+        chains
+    }
+}
+
+/// The paths found so far: of each handler, and of each function parameter given a word.
+#[derive(Default)]
+struct Known {
+    handler: HashMap<usize, BTreeSet<Path>>,
+    param: HashMap<(usize, u32), BTreeSet<Path>>,
+}
+
+impl Known {
+    /// The paths that lead to word `w` in function `f`.
+    fn word_paths(&self, ix: &Index, f: usize, w: &Word) -> Vec<Path> {
         let top = |words: Vec<String>, option: bool| Path {
             words,
             option,
             direct: true,
         };
         match w {
-            Word::Argv => bin_of(f).map(|b| top(vec![b], false)).into_iter().collect(),
+            Word::Argv => ix
+                .bin_of(f)
+                .map(|b| top(vec![b], false))
+                .into_iter()
+                .collect(),
             // its path comes with the branch (the words before it)
             Word::ArgvAt(_) => Vec::new(),
             Word::Argv0 => vec![top(Vec::new(), false)],
             Word::Positional(p) => p
                 .clone()
-                .or_else(|| bin_of(f))
+                .or_else(|| ix.bin_of(f))
                 .map(|b| top(vec![b], false))
                 .into_iter()
                 .collect(),
-            Word::Optarg(o) => bin_of(f)
+            Word::Optarg(o) => ix
+                .bin_of(f)
                 .map(|b| top(vec![b, o.clone()], true))
                 .into_iter()
                 .collect(),
             Word::Param(k) => {
                 let mut out: BTreeSet<Path> = BTreeSet::new();
-                for p in param_paths.get(&(f, *k)).into_iter().flatten() {
+                for p in self.param.get(&(f, *k)).into_iter().flatten() {
                     out.insert(Path {
                         direct: false,
                         ..p.clone()
                     });
                 }
-                for p in handler_paths.get(&f).into_iter().flatten() {
+                for p in self.handler.get(&f).into_iter().flatten() {
                     out.insert(p.clone());
                 }
                 out.into_iter().collect()
             }
         }
-    };
+    }
 
-    let mut cands: Vec<Cand> = Vec::new();
-    let mut inline: Vec<(Vec<String>, String, u32, bool)> = Vec::new();
-    for _ in 0..ROUNDS {
-        cands.clear();
-        inline.clear();
+    /// Words passed down: a call gives its callee's parameter the paths of the word it passes.
+    /// Returns whether a parameter got a new path.
+    fn pass_words(&mut self, ix: &Index, seen: &Seen) -> bool {
         let mut grew = false;
-        // words passed down
-        for (c, f) in &calls {
+        for (c, f) in &seen.calls {
             if c.branch.is_some() {
                 continue;
             }
-            let Some(to) = resolve(&c.callee, Some(*f)) else {
+            let Some(to) = ix.resolve(&c.callee, Some(*f)) else {
                 continue;
             };
-            for p in word_paths(*f, &c.word, &handler_paths, &param_paths) {
-                let set = param_paths.entry((to, c.arg)).or_default();
+            for p in self.word_paths(ix, *f, &c.word) {
+                let set = self.param.entry((to, c.arg)).or_default();
                 if set.len() < PATHS_MAX && set.insert(p) {
                     grew = true;
                 }
             }
         }
-        // branches
-        for (b, f) in &branches {
-            let (lits, end) = &chains[&(*f, b.block, b.word.clone())];
-            let h = handler_of(&b.body, *f);
-            let falls = !b.ends && after_calls(*f, *end);
-            let paths = match b.word {
-                Word::ArgvAt(n) if b.prefix.len() + 1 == n as usize => bin_of(*f)
-                    .map(|bin| Path {
-                        words: std::iter::once(bin)
-                            .chain(b.prefix.iter().cloned())
-                            .collect(),
-                        option: false,
-                        direct: true,
-                    })
-                    .into_iter()
-                    .collect(),
-                Word::ArgvAt(_) => Vec::new(),
-                _ => word_paths(*f, &b.word, &handler_paths, &param_paths),
-            };
-            for p in paths {
-                if p.option || (!p.direct && lits.len() < 2) || p.words.len() >= PATH_WORDS {
-                    continue;
-                }
-                for l in b.literals.iter().filter(|l| !is_option(l)) {
-                    let mut words = p.words.clone();
-                    words.push(l.clone());
-                    match h {
-                        Some(h) if !falls => cands.push(Cand {
-                            words,
-                            root: Some(h),
-                            file: b.func.file.clone(),
-                            line: b.at.line,
-                            desc: None,
-                            guarded: b.guarded,
-                        }),
-                        None if b.ends => {
-                            inline.push((words, b.func.file.clone(), b.at.line, b.guarded))
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        // tables
-        for (l, f) in &lookups {
-            let Some(t) = table_of(&l.table) else {
-                continue;
-            };
-            for p in word_paths(*f, &l.word, &handler_paths, &param_paths) {
-                if p.words.len() >= PATH_WORDS {
-                    continue;
-                }
-                for e in &t.entries {
-                    let mut words = p.words.clone();
-                    words.push(e.name.clone());
-                    cands.push(Cand {
-                        words,
-                        root: Some(e.func),
-                        file: e.file.clone(),
-                        line: e.line,
-                        desc: e.desc.clone(),
-                        guarded: l.guarded,
-                    });
-                }
-            }
-        }
-        // CLI11
-        for (x, f) in &cli11 {
-            let h = x
-                .handler
-                .as_deref()
-                .and_then(|u| resolve(u, Some(*f)))
-                .or_else(|| handler_of(&x.body, *f));
-            for words in apps.expand(*f, &x.root, &x.path, &resolve, &bin_of) {
-                if words.len() > PATH_WORDS {
-                    continue;
-                }
-                match h {
-                    Some(h) => cands.push(Cand {
-                        words,
-                        root: Some(h),
-                        file: x.func.file.clone(),
-                        line: x.at.line,
-                        desc: x.desc.clone(),
-                        guarded: false,
-                    }),
-                    None if x.ends => inline.push((words, x.func.file.clone(), x.at.line, false)),
-                    None => {}
-                }
-            }
-        }
-        for c in &cands {
+        grew
+    }
+
+    /// The candidates' paths become their handlers' paths. Returns whether a handler got a
+    /// new path.
+    fn add_handlers(&mut self, cands: &[Cand]) -> bool {
+        let mut grew = false;
+        for c in cands {
             if let Some(r) = c.root {
-                let set = handler_paths.entry(r).or_default();
+                let set = self.handler.entry(r).or_default();
                 let p = Path {
                     words: c.words.clone(),
                     option: false,
@@ -2031,13 +1997,166 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
                 }
             }
         }
+        grew
+    }
+}
+
+/// Commands of the branches comparing a word with string literals.
+fn branch_cands(
+    ix: &Index,
+    seen: &Seen,
+    chains: &HashMap<ChainKey, (BTreeSet<String>, At)>,
+    known: &Known,
+    cands: &mut Vec<Cand>,
+    inline: &mut Vec<Inline>,
+) {
+    for (b, f) in &seen.branches {
+        let (lits, end) = &chains[&(*f, b.block, b.word.clone())];
+        let h = ix.handler_of(&b.body, *f);
+        let falls = !b.ends && seen.after_calls(ix, *f, *end);
+        let paths = match b.word {
+            Word::ArgvAt(n) if b.prefix.len() + 1 == n as usize => ix
+                .bin_of(*f)
+                .map(|bin| Path {
+                    words: std::iter::once(bin)
+                        .chain(b.prefix.iter().cloned())
+                        .collect(),
+                    option: false,
+                    direct: true,
+                })
+                .into_iter()
+                .collect(),
+            Word::ArgvAt(_) => Vec::new(),
+            _ => known.word_paths(ix, *f, &b.word),
+        };
+        for p in paths {
+            if p.option || (!p.direct && lits.len() < 2) || p.words.len() >= PATH_WORDS {
+                continue;
+            }
+            for l in b.literals.iter().filter(|l| !is_option(l)) {
+                let mut words = p.words.clone();
+                words.push(l.clone());
+                match h {
+                    Some(h) if !falls => cands.push(Cand {
+                        words,
+                        root: Some(h),
+                        file: b.func.file.clone(),
+                        line: b.at.line,
+                        desc: None,
+                        guarded: b.guarded,
+                    }),
+                    None if b.ends => {
+                        inline.push((words, b.func.file.clone(), b.at.line, b.guarded))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Commands of the tables a word is looked up in: one per entry.
+fn table_cands(
+    ix: &Index,
+    seen: &Seen,
+    tables: &[tables::TableInfo],
+    known: &Known,
+    cands: &mut Vec<Cand>,
+) {
+    for (l, f) in &seen.lookups {
+        let Some(t) = tables.iter().find(|t| t.usr == l.table) else {
+            continue;
+        };
+        for p in known.word_paths(ix, *f, &l.word) {
+            if p.words.len() >= PATH_WORDS {
+                continue;
+            }
+            for e in &t.entries {
+                let mut words = p.words.clone();
+                words.push(e.name.clone());
+                cands.push(Cand {
+                    words,
+                    root: Some(e.func),
+                    file: e.file.clone(),
+                    line: e.line,
+                    desc: e.desc.clone(),
+                    guarded: l.guarded,
+                });
+            }
+        }
+    }
+}
+
+/// Commands of CLI11's subcommands.
+fn cli11_cands(
+    ix: &Index,
+    seen: &Seen,
+    apps: &AppPaths,
+    cands: &mut Vec<Cand>,
+    inline: &mut Vec<Inline>,
+) {
+    let resolve = |usr: &str, near: Option<usize>| ix.resolve(usr, near);
+    let bin_of = |f: usize| ix.bin_of(f);
+    for (x, f) in &seen.cli11 {
+        let h = x
+            .handler
+            .as_deref()
+            .and_then(|u| ix.resolve(u, Some(*f)))
+            .or_else(|| ix.handler_of(&x.body, *f));
+        for words in apps.expand(*f, &x.root, &x.path, &resolve, &bin_of) {
+            if words.len() > PATH_WORDS {
+                continue;
+            }
+            match h {
+                Some(h) => cands.push(Cand {
+                    words,
+                    root: Some(h),
+                    file: x.func.file.clone(),
+                    line: x.at.line,
+                    desc: x.desc.clone(),
+                    guarded: false,
+                }),
+                None if x.ends => inline.push((words, x.func.file.clone(), x.at.line, false)),
+                None => {}
+            }
+        }
+    }
+}
+
+/// The candidate commands and inline handlers of the last round: each round passes words down
+/// and adds the paths of the commands found to their handlers, until no path is new.
+fn find_cands(
+    ix: &Index,
+    seen: &Seen,
+    tables: &[tables::TableInfo],
+    apps: &AppPaths,
+) -> (Vec<Cand>, Vec<Inline>) {
+    let chains = seen.chains();
+    let mut known = Known::default();
+    let mut cands: Vec<Cand> = Vec::new();
+    let mut inline: Vec<Inline> = Vec::new();
+    for _ in 0..ROUNDS {
+        cands.clear();
+        inline.clear();
+        let mut grew = known.pass_words(ix, seen);
+        branch_cands(ix, seen, &chains, &known, &mut cands, &mut inline);
+        table_cands(ix, seen, tables, &known, &mut cands);
+        cli11_cands(ix, seen, apps, &mut cands, &mut inline);
+        if known.add_handlers(&cands) {
+            grew = true;
+        }
         if !grew {
             break;
         }
     }
+    (cands, inline)
+}
 
-    // a command with commands below it is a group, unless the words below are looked at only
-    // when there are some (the function does its own work without one)
+/// The commands and the report of the candidates: a command with commands below it is a group,
+/// unless the words below are looked at only when there are some (the function does its own
+/// work without one).
+fn emit(g: &Graph, cands: &[Cand], inline: &[Inline]) -> Out {
+    let n = g.keys.len();
     let below = |words: &Vec<String>| {
         cands
             .iter()
@@ -2108,6 +2227,19 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
     report.inline_handlers = inl;
     report.subcommands = commands.len();
     Out { commands, report }
+}
+
+/// The CLI commands of the units' facts.
+pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
+    let ix = Index::new(g);
+    let function = |f: &FnRef| ix.function(f);
+    let resolve = |usr: &str, near: Option<usize>| ix.resolve(usr, near);
+    let bin_of = |f: usize| ix.bin_of(f);
+    let seen = Seen::gather(tus, &ix);
+    let tables = tables::resolve(tus, &function, &resolve);
+    let apps = AppPaths::new(tus, &function, &resolve, &bin_of);
+    let (cands, inline) = find_cands(&ix, &seen, &tables, &apps);
+    emit(g, &cands, &inline)
 }
 
 /// CLI11 paths across functions (C3-5): the paths each app parameter gets from its callers and
