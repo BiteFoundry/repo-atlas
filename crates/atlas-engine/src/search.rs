@@ -279,13 +279,11 @@ struct Graphed {
     reached: Vec<bool>,
 }
 
-/// The terms of every function of one snapshot, and what the rank correction needs from the graph.
-/// Built once (at once with [`SearchIndex::new`], or a few functions at a time with
-/// [`SearchIndex::build_some`]), it serves any number of queries.
-pub struct SearchIndex<'s> {
-    functions: Vec<&'s Function>,
-    /// functions indexed so far, in snapshot order
-    done: usize,
+/// The terms of the functions added so far and their postings, numbered in the order they are
+/// first seen, function by function.
+#[derive(Default)]
+#[cfg_attr(test, derive(PartialEq))]
+struct Terms {
     ids: FxHashMap<Box<str>, u32>,
     /// term of each number
     terms: Vec<Box<str>>,
@@ -294,17 +292,47 @@ pub struct SearchIndex<'s> {
     postings: Vec<Vec<Posting>>,
     lens: Vec<[u16; FIELDS]>,
     total: [f64; FIELDS],
-    /// term numbers of each file seen so far (many functions share a file)
-    files: FxHashMap<&'s str, Vec<u32>>,
-    /// term numbers of each id prefix seen so far, up to the id's last `::` (the functions of a
-    /// module or a type share it)
-    prefixes: FxHashMap<&'s str, Vec<u32>>,
-    /// term numbers of each run ([`runs`]) seen so far, as a range of `run_terms`: a word comes
-    /// back many times over the functions, and its terms are the same each time
+}
+
+/// What [`Seen::add`] makes of functions: numbers of terms, their counts, the fields' lengths.
+trait Book {
+    /// The number of a term, given on first sight.
+    fn number(&mut self, t: &str) -> u32;
+    /// One more count of term `id` in `field` of function `d`; functions come in order.
+    fn count(&mut self, id: u32, d: u32, field: usize);
+    /// The field lengths of the function counted last.
+    fn lengths(&mut self, len: [u16; FIELDS]);
+}
+
+/// The term numbers of texts seen so far while functions are added, as ranges of `terms`.
+#[derive(Default)]
+struct Seen<'s> {
+    /// of each file (many functions share a file)
+    files: FxHashMap<&'s str, (u32, u32)>,
+    /// of each id prefix, up to the id's last `::` (the functions of a module or a type share it)
+    prefixes: FxHashMap<&'s str, (u32, u32)>,
+    /// of each run ([`runs`]): a word comes back many times over the functions, and its terms are
+    /// the same each time
     words: FxHashMap<&'s str, (u32, u32)>,
-    run_terms: Vec<u32>,
+    terms: Vec<u32>,
+}
+
+/// The terms of every function of one snapshot, and what the rank correction needs from the graph.
+/// Built once (at once with [`SearchIndex::new`], or a few functions at a time with
+/// [`SearchIndex::build_some`]), it serves any number of queries.
+pub struct SearchIndex<'s> {
+    functions: Vec<&'s Function>,
+    /// functions indexed so far, in snapshot order
+    done: usize,
+    t: Terms,
+    seen: Seen<'s>,
     graphed: Option<Graphed>,
 }
+
+/// Where there are threads (not WebAssembly), the least functions one of them adds when
+/// [`SearchIndex::add_functions`] shares them out.
+#[cfg(not(target_arch = "wasm32"))]
+const PART_MIN: usize = 1024;
 
 impl<'s> SearchIndex<'s> {
     pub fn new(snapshot: &Snapshot<'s>, graph: &Graph<'_>) -> Self {
@@ -318,16 +346,8 @@ impl<'s> SearchIndex<'s> {
         Self {
             functions: snapshot.functions.values().copied().collect(),
             done: 0,
-            ids: FxHashMap::default(),
-            terms: Vec::new(),
-            prefix: FxHashMap::default(),
-            postings: Vec::new(),
-            lens: Vec::new(),
-            total: [0.0; FIELDS],
-            files: FxHashMap::default(),
-            prefixes: FxHashMap::default(),
-            words: FxHashMap::default(),
-            run_terms: Vec::new(),
+            t: Terms::default(),
+            seen: Seen::default(),
             graphed: None,
         }
     }
@@ -354,111 +374,59 @@ impl<'s> SearchIndex<'s> {
     /// (the index holds the snapshot's records, not the snapshot). True when all are in; the next
     /// [`Self::build_some`] (or [`View::prepare_search`](crate::View::prepare_search) of a view
     /// given it with `set_search_index`) then reads the graph. The result is the same however the
-    /// work is cut and wherever it is done.
+    /// work is cut and wherever it is done. Where there are threads, from twice [`PART_MIN`]
+    /// functions on they are shared out among the machine's threads.
     pub fn add_functions(&mut self, n: usize) -> bool {
         if self.graphed.is_some() || self.done == self.functions.len() {
             return true;
         }
         let end = self.done.saturating_add(n).min(self.functions.len());
-        let mut buf = String::new();
-        let mut terms: Vec<u32> = Vec::new();
-        for d in self.done..end {
-            let f = self.functions[d];
-            let mut len = [0u16; FIELDS];
-            for (field, l) in len.iter_mut().enumerate() {
-                terms.clear();
-                match field {
-                    0 => self.text_terms(&f.name, &mut buf, &mut terms),
-                    1 => {
-                        for k in f.keywords.as_deref().unwrap_or_default() {
-                            self.text_terms(k, &mut buf, &mut terms);
-                        }
-                    }
-                    2 => self.text_terms(f.summary.as_deref().unwrap_or(""), &mut buf, &mut terms),
-                    3 => self.text_terms(f.doc.as_deref().unwrap_or(""), &mut buf, &mut terms),
-                    _ => {
-                        // a `:` separates terms, so the id's terms are those of the part before its
-                        // last `::` and then those of the rest
-                        let cut = f.id.rfind("::").unwrap_or(0);
-                        let (head, tail) = f.id.split_at(cut);
-                        if let Some(p) = self.prefixes.get(head) {
-                            terms.extend_from_slice(p);
-                        } else {
-                            let at = terms.len();
-                            self.text_terms(head, &mut buf, &mut terms);
-                            self.prefixes.insert(head, terms[at..].to_vec());
-                        }
-                        self.text_terms(tail, &mut buf, &mut terms);
-                        if let Some(file) = self.files.get(f.file.as_str()) {
-                            terms.extend_from_slice(file);
-                        } else {
-                            let at = terms.len();
-                            self.text_terms(&f.file, &mut buf, &mut terms);
-                            self.files.insert(&f.file, terms[at..].to_vec());
-                        }
-                    }
-                }
-                *l = u16::try_from(terms.len()).unwrap_or(u16::MAX);
-                self.total[field] += f64::from(*l);
-                for &id in &terms {
-                    let list = &mut self.postings[id as usize];
-                    if list.last().is_none_or(|(at, _)| *at as usize != d) {
-                        list.push((d as u32, [0; FIELDS]));
-                    }
-                    if let Some((_, c)) = list.last_mut() {
-                        c[field] = c[field].saturating_add(1);
-                    }
-                }
-            }
-            self.lens.push(len);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+            self.add_parts(end, threads.min((end - self.done) / PART_MIN));
         }
+        #[cfg(target_arch = "wasm32")]
+        (self.seen).add(&mut self.t, &self.functions, self.done, end);
         self.done = end;
         if end < self.functions.len() {
             return false;
         }
         // only needed while functions are added: freed here, on the thread that adds them
-        self.files = FxHashMap::default();
-        self.prefixes = FxHashMap::default();
-        self.words = FxHashMap::default();
-        self.run_terms = Vec::new();
+        self.seen = Seen::default();
         true
     }
 
-    /// The term numbers of `text` ([`analyze`]) onto `out`, each run's (but a lowercase word's)
-    /// found again when it was seen before. A run seen for the first time numbers its new terms in order, as [`analyze`] with
-    /// [`Self::number`] would.
-    fn text_terms(&mut self, text: &'s str, buf: &mut String, out: &mut Vec<u32>) {
-        runs(text, &mut |run, korean| {
-            // a lowercase word is one term (or none): remembering it saves nothing
-            if !korean
-                && run
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            {
-                ascii_terms(run, buf, &mut |t| out.push(self.number(t)));
-                return;
+    /// Adds the functions up to `end` in `parts` ranges of about the same size, the first on this
+    /// thread and each other on a thread of its own ([`Part`]), put in after it in order.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_parts(&mut self, end: usize, parts: usize) {
+        let (from, functions) = (self.done, &self.functions);
+        let (t, seen) = (&mut self.t, &mut self.seen);
+        if parts <= 1 {
+            seen.add(t, functions, from, end);
+            return;
+        }
+        let cut = |i: usize| from + (end - from) * i / parts;
+        std::thread::scope(|s| {
+            let others: Vec<_> = (1..parts)
+                .map(|i| {
+                    s.spawn(move || {
+                        let mut part = Part::default();
+                        Seen::default().add(&mut part, functions, cut(i), cut(i + 1));
+                        part.sorted()
+                    })
+                })
+                .collect();
+            seen.add(t, functions, from, cut(1));
+            for part in others {
+                t.append(&part.join().expect("a search index thread"));
             }
-            if let Some(&(at, n)) = self.words.get(run) {
-                out.extend_from_slice(&self.run_terms[at as usize..(at + n) as usize]);
-                return;
-            }
-            let at = self.run_terms.len();
-            let mut emit = |t: &str| {
-                let id = self.number(t);
-                self.run_terms.push(id);
-                out.push(id);
-            };
-            if korean {
-                hangul_terms(run, &mut emit);
-            } else {
-                ascii_terms(run, buf, &mut emit);
-            }
-            let n = self.run_terms.len() - at;
-            self.words.insert(run, (at as u32, n as u32));
         });
     }
+}
 
-    /// The number of a term, given on first sight.
+impl Book for Terms {
     fn number(&mut self, t: &str) -> u32 {
         if let Some(&id) = self.ids.get(t) {
             return id;
@@ -475,6 +443,274 @@ impl<'s> SearchIndex<'s> {
         id
     }
 
+    fn count(&mut self, id: u32, d: u32, field: usize) {
+        let list = &mut self.postings[id as usize];
+        if list.last().is_none_or(|(at, _)| *at != d) {
+            list.push((d, [0; FIELDS]));
+        }
+        if let Some((_, c)) = list.last_mut() {
+            c[field] = c[field].saturating_add(1);
+        }
+    }
+
+    fn lengths(&mut self, len: [u16; FIELDS]) {
+        for (t, l) in self.total.iter_mut().zip(len) {
+            *t += f64::from(l);
+        }
+        self.lens.push(len);
+    }
+}
+
+impl<'s> Seen<'s> {
+    /// Adds functions `from..to` of `functions` (the snapshot's, numbered in its order) to `book`.
+    fn add(&mut self, book: &mut impl Book, functions: &[&'s Function], from: usize, to: usize) {
+        let mut buf = String::new();
+        let mut terms: Vec<u32> = Vec::new();
+        for (d, &f) in functions.iter().enumerate().take(to).skip(from) {
+            let mut len = [0u16; FIELDS];
+            for (field, l) in len.iter_mut().enumerate() {
+                terms.clear();
+                match field {
+                    0 => self.text_terms(book, &f.name, &mut buf, &mut terms),
+                    1 => {
+                        for k in f.keywords.as_deref().unwrap_or_default() {
+                            self.text_terms(book, k, &mut buf, &mut terms);
+                        }
+                    }
+                    2 => {
+                        let summary = f.summary.as_deref().unwrap_or("");
+                        self.text_terms(book, summary, &mut buf, &mut terms);
+                    }
+                    3 => {
+                        self.text_terms(book, f.doc.as_deref().unwrap_or(""), &mut buf, &mut terms)
+                    }
+                    _ => {
+                        // a `:` separates terms, so the id's terms are those of the part before its
+                        // last `::` and then those of the rest
+                        let cut = f.id.rfind("::").unwrap_or(0);
+                        let (head, tail) = f.id.split_at(cut);
+                        self.text_terms_kept(book, Kept::Prefix, head, &mut buf, &mut terms);
+                        self.text_terms(book, tail, &mut buf, &mut terms);
+                        self.text_terms_kept(book, Kept::File, &f.file, &mut buf, &mut terms);
+                    }
+                }
+                *l = u16::try_from(terms.len()).unwrap_or(u16::MAX);
+                for &id in &terms {
+                    book.count(id, d as u32, field);
+                }
+            }
+            book.lengths(len);
+        }
+    }
+
+    /// [`Self::text_terms`] of an id prefix or a file, found again when it was seen before.
+    fn text_terms_kept(
+        &mut self,
+        book: &mut impl Book,
+        kept: Kept,
+        text: &'s str,
+        buf: &mut String,
+        out: &mut Vec<u32>,
+    ) {
+        let map = match kept {
+            Kept::Prefix => &self.prefixes,
+            Kept::File => &self.files,
+        };
+        if let Some(&(at, n)) = map.get(text) {
+            out.extend_from_slice(&self.terms[at as usize..(at + n) as usize]);
+            return;
+        }
+        let from = out.len();
+        self.text_terms(book, text, buf, out);
+        let at = self.terms.len() as u32;
+        self.terms.extend_from_slice(&out[from..]);
+        let range = (at, (out.len() - from) as u32);
+        match kept {
+            Kept::Prefix => self.prefixes.insert(text, range),
+            Kept::File => self.files.insert(text, range),
+        };
+    }
+
+    /// The term numbers of `text` ([`analyze`]) onto `out`, each run's (but a lowercase word's)
+    /// found again when it was seen before. A run seen for the first time numbers its new terms in
+    /// order, as [`analyze`] with [`Book::number`] would.
+    fn text_terms(
+        &mut self,
+        book: &mut impl Book,
+        text: &'s str,
+        buf: &mut String,
+        out: &mut Vec<u32>,
+    ) {
+        runs(text, &mut |run, korean| {
+            // a lowercase word is one term (or none): remembering it saves nothing
+            if !korean
+                && run
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                ascii_terms(run, buf, &mut |t| out.push(book.number(t)));
+                return;
+            }
+            if let Some(&(at, n)) = self.words.get(run) {
+                out.extend_from_slice(&self.terms[at as usize..(at + n) as usize]);
+                return;
+            }
+            let at = self.terms.len();
+            let mut emit = |t: &str| {
+                let id = book.number(t);
+                self.terms.push(id);
+                out.push(id);
+            };
+            if korean {
+                hangul_terms(run, &mut emit);
+            } else {
+                ascii_terms(run, buf, &mut emit);
+            }
+            let n = self.terms.len() - at;
+            self.words.insert(run, (at as u32, n as u32));
+        });
+    }
+}
+
+/// The texts [`Seen::text_terms_kept`] keeps the terms of.
+#[derive(Clone, Copy)]
+enum Kept {
+    Prefix,
+    File,
+}
+
+/// The terms of a range of functions added on a thread of its own, numbered in the order they are
+/// first seen, in a few large buffers rather than an allocation per term and per posting list: the
+/// thread that puts it in after the others copies each term's postings in one piece, and frees a
+/// few buffers rather than one per term.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Part {
+    /// a term's hash → its number, for the first term with that hash
+    by_hash: FxHashMap<u64, u32>,
+    /// the terms whose hash a term before them has
+    clash: FxHashMap<Box<str>, u32>,
+    /// the terms one after another, and where each ends
+    text: String,
+    ends: Vec<u32>,
+    /// (term, its counts in a function), in function order
+    counts: Vec<(u32, Posting)>,
+    /// where in `counts` each term's last is (`u32::MAX` before the first)
+    last: Vec<u32>,
+    lens: Vec<[u16; FIELDS]>,
+    total: [f64; FIELDS],
+}
+
+/// A [`Part`] with its counts in term order: term `k`'s postings are
+/// `postings[starts[k]..starts[k + 1]]`.
+#[cfg(not(target_arch = "wasm32"))]
+struct Sorted {
+    text: String,
+    ends: Vec<u32>,
+    starts: Vec<u32>,
+    postings: Vec<Posting>,
+    lens: Vec<[u16; FIELDS]>,
+    total: [f64; FIELDS],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Part {
+    fn term(&self, k: u32) -> &str {
+        let k = k as usize;
+        let start = if k == 0 { 0 } else { self.ends[k - 1] as usize };
+        &self.text[start..self.ends[k] as usize]
+    }
+
+    /// The counts by term, each term's in function order.
+    fn sorted(self) -> Sorted {
+        let mut starts = vec![0u32; self.ends.len() + 1];
+        for (k, _) in &self.counts {
+            starts[*k as usize + 1] += 1;
+        }
+        for k in 1..starts.len() {
+            starts[k] += starts[k - 1];
+        }
+        let mut at = starts.clone();
+        let mut postings = vec![(0, [0; FIELDS]); self.counts.len()];
+        for &(k, p) in &self.counts {
+            let i = &mut at[k as usize];
+            postings[*i as usize] = p;
+            *i += 1;
+        }
+        Sorted {
+            text: self.text,
+            ends: self.ends,
+            starts,
+            postings,
+            lens: self.lens,
+            total: self.total,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Book for Part {
+    fn number(&mut self, t: &str) -> u32 {
+        use std::hash::BuildHasher;
+        let h = atlas_model::fx::FxBuild::default().hash_one(t);
+        let next = self.ends.len() as u32;
+        if let Some(&k) = self.by_hash.get(&h) {
+            if self.term(k) == t {
+                return k;
+            }
+            if let Some(&k) = self.clash.get(t) {
+                return k;
+            }
+            self.clash.insert(t.into(), next);
+        } else {
+            self.by_hash.insert(h, next);
+        }
+        self.text.push_str(t);
+        self.ends.push(self.text.len() as u32);
+        self.last.push(u32::MAX);
+        next
+    }
+
+    fn count(&mut self, k: u32, d: u32, field: usize) {
+        let last = &mut self.last[k as usize];
+        if *last == u32::MAX || self.counts[*last as usize].1.0 != d {
+            *last = self.counts.len() as u32;
+            self.counts.push((k, (d, [0; FIELDS])));
+        }
+        let c = &mut self.counts[*last as usize].1.1[field];
+        *c = c.saturating_add(1);
+    }
+
+    fn lengths(&mut self, len: [u16; FIELDS]) {
+        for (t, l) in self.total.iter_mut().zip(len) {
+            *t += f64::from(l);
+        }
+        self.lens.push(len);
+    }
+}
+
+impl Terms {
+    /// Puts `part`, the terms of the functions right after this one's, after them. Its terms are
+    /// taken in its order, so those new here are numbered in the order they are first seen over
+    /// both; a term's postings are this one's and then the part's, in function order. The lengths
+    /// are whole numbers, so their totals are exact in any order.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append(&mut self, part: &Sorted) {
+        let mut start = 0;
+        for (k, &end) in part.ends.iter().enumerate() {
+            let id = self.number(&part.text[start..end as usize]);
+            start = end as usize;
+            let (a, b) = (part.starts[k] as usize, part.starts[k + 1] as usize);
+            self.postings[id as usize].extend_from_slice(&part.postings[a..b]);
+        }
+        self.lens.extend_from_slice(&part.lens);
+        for (a, b) in self.total.iter_mut().zip(part.total) {
+            *a += b;
+        }
+    }
+}
+
+impl<'s> SearchIndex<'s> {
     fn read_graph(functions: &[&Function], snapshot: &Snapshot<'_>, graph: &Graph<'_>) -> Graphed {
         let nodes: Vec<Option<Node>> = functions.iter().map(|f| graph.node(&f.id)).collect();
         let mut of_node = vec![None; graph.len()];
@@ -511,7 +747,7 @@ impl<'s> SearchIndex<'s> {
     /// letters or more that begin it, and (from three letters) up to [`PREFIX_MAX`] longer terms it
     /// begins, in sorted order; a word ending in `ed` or `ing` also finds the terms its root begins.
     fn expand(&self, t: &str) -> Vec<(u32, f64)> {
-        let mut out: Vec<(u32, f64)> = self.ids.get(t).map(|&id| (id, 1.0)).into_iter().collect();
+        let mut out: Vec<(u32, f64)> = self.t.ids.get(t).map(|&id| (id, 1.0)).into_iter().collect();
         if !t.bytes().all(|b| b.is_ascii_lowercase()) {
             return out;
         }
@@ -523,7 +759,7 @@ impl<'s> SearchIndex<'s> {
         }
         // shorter index terms that begin the word (`compaction` finds `compact`)
         for k in (PREFIX_MIN + 1..t.len()).rev() {
-            if let Some(&id) = self.ids.get(&t[..k])
+            if let Some(&id) = self.t.ids.get(&t[..k])
                 && !out.iter().any(|(o, _)| *o == id)
             {
                 out.push((id, PREFIX));
@@ -533,17 +769,17 @@ impl<'s> SearchIndex<'s> {
             let Some(&[a, b, c]) = root.as_bytes().get(..PREFIX_MIN) else {
                 continue;
             };
-            let Some(bucket) = self.prefix.get(&[a, b, c]) else {
+            let Some(bucket) = self.t.prefix.get(&[a, b, c]) else {
                 continue;
             };
             let mut found: Vec<&str> = bucket
                 .iter()
-                .map(|&id| &*self.terms[id as usize])
+                .map(|&id| &*self.t.terms[id as usize])
                 .filter(|v| v.len() > root.len() && v.starts_with(root))
                 .collect();
             found.sort_unstable();
             for v in found.into_iter().take(PREFIX_MAX) {
-                let id = self.ids[v];
+                let id = self.t.ids[v];
                 if !out.iter().any(|(o, _)| *o == id) {
                     out.push((id, PREFIX));
                 }
@@ -558,7 +794,7 @@ impl<'s> SearchIndex<'s> {
     /// and the functions with one, in function order.
     fn bm25(&self, query: &str) -> (Vec<f64>, Vec<u32>) {
         let n = self.functions.len();
-        let avg = self.total.map(|t| t / n.max(1) as f64);
+        let avg = self.t.total.map(|t| t / n.max(1) as f64);
         let mut score = vec![0f64; n];
         let mut best = vec![0f64; n];
         let mut word = vec![0f64; n];
@@ -570,11 +806,11 @@ impl<'s> SearchIndex<'s> {
             let need = if korean { terms.len().div_ceil(2) } else { 1 };
             for t in &terms {
                 for (id, w) in self.expand(t) {
-                    let list = &self.postings[id as usize];
+                    let list = &self.t.postings[id as usize];
                     let df = list.len() as f64;
                     let idf = ln(1.0 + (n as f64 - df + 0.5) / (df + 0.5));
                     for (d, tf) in list {
-                        let len = &self.lens[*d as usize];
+                        let len = &self.t.lens[*d as usize];
                         let mut x = 0.0;
                         for f in 0..FIELDS {
                             if tf[f] > 0 {
@@ -742,6 +978,57 @@ mod tests {
     #[test]
     fn stop_words_are_sorted_for_binary_search() {
         assert!(STOP.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    /// The terms and postings of the functions added from the snapshot `path`'s last snapshot in
+    /// `parts` ranges at a time, `step` functions at a time.
+    fn terms_in_parts(path: &str, cases: &[(usize, usize)]) {
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let atlas = atlas_model::Atlas::from_json(&text).expect("atlas");
+        let engine = crate::Engine::new(&atlas).expect("engine");
+        let h = engine.history();
+        let snapshot = h.snapshot(h.len() - 1);
+        let n = snapshot.functions.len();
+        let mut one = SearchIndex::empty(&snapshot);
+        (one.seen).add(&mut one.t, &one.functions, 0, n);
+        for &(parts, step) in cases {
+            let mut ix = SearchIndex::empty(&snapshot);
+            while ix.done < n {
+                let end = (ix.done + step).min(n);
+                ix.add_parts(end, parts);
+                ix.done = end;
+            }
+            assert!(ix.t == one.t, "{path}: {parts} parts, {step} at a time");
+        }
+    }
+
+    /// Functions shared out among threads, in any number of parts and steps, are numbered and
+    /// posted as when one thread adds them one after another.
+    #[test]
+    fn functions_added_in_parts_index_the_same() {
+        for name in [
+            "strata",
+            "synth-small",
+            "extract-svc",
+            "cpp-synth",
+            "statechart-strata",
+        ] {
+            let path = format!(
+                "{}/../../fixtures/{name}/atlas-data.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            terms_in_parts(
+                &path,
+                &[
+                    (2, usize::MAX),
+                    (3, usize::MAX),
+                    (7, usize::MAX),
+                    (2, 5),
+                    (4, 7),
+                    (9, 3),
+                ],
+            );
+        }
     }
 
     #[test]
