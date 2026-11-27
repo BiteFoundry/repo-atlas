@@ -1328,36 +1328,105 @@ pub(crate) fn arm_handler_shared(
     }
 }
 
-pub(crate) fn find(ctx: &Ctx) -> Found {
-    let docs = ctx.ix.documents.len();
-    let mut f = Found {
-        skip: HashSet::new(),
-        spawn: vec![Vec::new(); docs],
-        extra: Vec::new(),
-        commands: Vec::new(),
-        report: AdapterReport::default(),
-    };
-    let mut routes: Vec<Route> = Vec::new();
-    let mut wraps: Vec<Wrap> = Vec::new();
-    let mut layers: Vec<Layer> = Vec::new();
-    let mut sends: Vec<ChanSend> = Vec::new();
-    let mut recv_typed: Vec<ChanRecv> = Vec::new();
-    let mut receivers: Vec<usize> = Vec::new();
-    let mut requests: Vec<(usize, usize, Pos, String)> = Vec::new();
+/// A method of an impl of a generated server trait: (module, service, method, label, handler,
+/// doc, where the method name is written).
+type TonicImpl = (String, String, String, String, usize, usize, Pos);
+
+/// A served gRPC method: (module, service, method, label, handler).
+type Rpc = (String, String, String, String, usize);
+
+/// What the scan of every call collects, for the stages after it.
+struct Scan {
+    f: Found,
+    routes: Vec<Route>,
+    wraps: Vec<Wrap>,
+    layers: Vec<Layer>,
+    sends: Vec<ChanSend>,
+    recv_typed: Vec<ChanRecv>,
+    receivers: Vec<usize>,
+    requests: Vec<(usize, usize, Pos, String)>,
     // actix-web: (doc, range, path) of `route(path, …)` arguments and `resource(path)` chains
-    let mut leaves: Vec<(usize, Range, String)> = Vec::new();
-    let mut actix: Vec<ActixReg> = Vec::new();
+    leaves: Vec<(usize, Range, String)>,
+    actix: Vec<ActixReg>,
     // gRPC client calls: (doc, from, at, module, service, method)
-    let mut rpc_calls: Vec<(usize, usize, Pos, String, String, String)> = Vec::new();
+    rpc_calls: Vec<(usize, usize, Pos, String, String, String)>,
     // spawn calls: (doc, where the name is written, arguments)
-    let mut spawns: Vec<(usize, Pos, Vec<Range>)> = Vec::new();
+    spawns: Vec<(usize, Pos, Vec<Range>)>,
     // generated servers and the type each is built over: (module, service) → types
     // (`PointsServer::new(PointsTelemetryWrapper::new(s))` → PointsTelemetryWrapper)
-    let mut servers: HashMap<(String, String), HashSet<String>> = HashMap::new();
-
+    servers: HashMap<(String, String), HashSet<String>>,
     // actix-web route attributes: handler → (verb, path, attribute position)
+    attr_routes: HashMap<usize, AttrRoutes>,
+    registered: HashSet<usize>,
+}
+
+/// A call under the scan: where it is, what it resolves to, and whether tests contain it.
+struct CallCtx<'a> {
+    doc: usize,
+    syn: &'a crate::syntax::Syntax,
+    c: &'a crate::syntax::Call,
+    raw: &'a str,
+    sym: &'a Symbol,
+    name: &'a str,
+    pkg: &'a str,
+    /// routers that tests build are not the program's entry points
+    in_tests: bool,
+}
+
+impl CallCtx<'_> {
+    /// The string literal written inside `r`, if any.
+    fn string_in(&self, r: Range) -> Option<String> {
+        self.syn
+            .strings
+            .iter()
+            .find(|(at, _)| r.contains(*at))
+            .map(|(_, s)| s.clone())
+    }
+}
+
+pub(crate) fn find(ctx: &Ctx) -> Found {
+    let docs = ctx.ix.documents.len();
+    let mut scan = Scan {
+        f: Found {
+            skip: HashSet::new(),
+            spawn: vec![Vec::new(); docs],
+            extra: Vec::new(),
+            commands: Vec::new(),
+            report: AdapterReport::default(),
+        },
+        routes: Vec::new(),
+        wraps: Vec::new(),
+        layers: Vec::new(),
+        sends: Vec::new(),
+        recv_typed: Vec::new(),
+        receivers: Vec::new(),
+        requests: Vec::new(),
+        leaves: Vec::new(),
+        actix: Vec::new(),
+        rpc_calls: Vec::new(),
+        spawns: Vec::new(),
+        servers: HashMap::new(),
+        attr_routes: attr_route_table(ctx),
+        registered: HashSet::new(),
+    };
+    scan_calls(ctx, &mut scan);
+    actix_routes(ctx, &mut scan);
+    let route_list = http_commands(ctx, &mut scan);
+    let rpcs = tonic_commands(ctx, &mut scan);
+    rpc_edges(ctx, &mut scan, &rpcs);
+    clap_commands(ctx, &mut scan.f);
+    export_commands(ctx, &mut scan.f);
+    timer_commands(ctx, &mut scan);
+    channel_edges(ctx, &mut scan);
+    client_edges(ctx, &mut scan, &route_list);
+    crate::mcp::find(ctx, &mut scan.f);
+    scan.f
+}
+
+/// Stage 1: the route attributes of actix-web handlers, by handler.
+fn attr_route_table(ctx: &Ctx) -> HashMap<usize, AttrRoutes> {
     let mut attr_routes: HashMap<usize, AttrRoutes> = HashMap::new();
-    for doc in 0..docs {
+    for doc in 0..ctx.ix.documents.len() {
         let Some(syn) = &ctx.syntax[doc] else {
             continue;
         };
@@ -1379,17 +1448,15 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             }
         }
     }
-    let mut registered: HashSet<usize> = HashSet::new();
+    attr_routes
+}
 
-    for doc in 0..docs {
+/// Stage 2: walks every call of every document and files it under the adapter that reads it
+/// (axum, actix-web, tonic, spawns, channels, HTTP clients).
+fn scan_calls(ctx: &Ctx, s: &mut Scan) {
+    for doc in 0..ctx.ix.documents.len() {
         let Some(syn) = &ctx.syntax[doc] else {
             continue;
-        };
-        let string_in = |r: Range| {
-            syn.strings
-                .iter()
-                .find(|(at, _)| r.contains(*at))
-                .map(|(_, s)| s.clone())
         };
         for c in &syn.calls {
             let Some(raw) = ctx.symbol_at(doc, c.at) else {
@@ -1398,310 +1465,389 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             let Some(sym) = Symbol::parse(raw) else {
                 continue;
             };
-            let name = sym.method().unwrap_or_default();
-            let pkg = sym.package.as_str();
-            // routers that tests build are not the program's entry points
-            let in_tests = ctx.enclosing(doc, c.at).is_some_and(|i| !ctx.is_graph(i));
-            if pkg == "axum" {
-                if in_tests {
-                    continue;
-                }
-                match (name, c.args.as_slice()) {
-                    ("route", [path, router]) => {
-                        let Some(path) = string_in(*path) else {
-                            continue;
-                        };
-                        let mut verbs = 0;
-                        for m in syn.calls.iter().filter(|m| router.contains(m.at)) {
-                            let Some(mraw) = ctx.symbol_at(doc, m.at) else {
-                                continue;
-                            };
-                            let verb = m.name.as_str();
-                            if !mraw.contains("method_routing") || !VERBS.contains(&verb) {
-                                continue;
-                            }
-                            verbs += 1;
-                            let Some(arg) = m.args.first() else { continue };
-                            let handler = ctx.functions_in(doc, *arg).first().copied();
-                            if let Some((at, _)) = handler {
-                                f.skip.insert((doc, at));
-                            }
-                            routes.push(Route {
-                                doc,
-                                verb: verb.to_uppercase(),
-                                path: path.clone(),
-                                at: handler.map_or(m.at, |h| h.0),
-                                handler: handler.map(|h| h.1),
-                                reg: c.at,
-                            });
-                        }
-                        if verbs > 0 {
-                            continue;
-                        }
-                        // `route("/x", get_or_post(handler))`: a workspace function that builds the
-                        // method router gives the verbs, the route's own argument the handler
-                        for m in syn.calls.iter().filter(|m| router.contains(m.at)) {
-                            let Some(helper) = ctx
-                                .symbol_at(doc, m.at)
-                                .and_then(|raw| ctx.resolve(raw, doc, m.at))
-                                .filter(|&h| ctx.is_graph(h))
-                            else {
-                                continue;
-                            };
-                            let hv = helper_verbs(ctx, helper);
-                            if hv.is_empty() {
-                                continue;
-                            }
-                            let handler = m
-                                .args
-                                .iter()
-                                .find_map(|a| ctx.functions_in(doc, *a).first().copied());
-                            if let Some((at, _)) = handler {
-                                f.skip.insert((doc, at));
-                            }
-                            for verb in hv {
-                                routes.push(Route {
-                                    doc,
-                                    verb,
-                                    path: path.clone(),
-                                    at: handler.map_or(m.at, |h| h.0),
-                                    handler: handler.map(|h| h.1),
-                                    reg: c.at,
-                                });
-                            }
-                            break;
-                        }
-                    }
-                    // a fallback or a mounted service (`ServeDir`) without a workspace function
-                    // behind it: reported, not a command
-                    ("fallback" | "fallback_service", [arg])
-                        if ctx.functions_in(doc, *arg).is_empty() =>
-                    {
-                        routes.push(Route {
-                            doc,
-                            verb: "FALLBACK".into(),
-                            path: String::new(),
-                            at: c.at,
-                            handler: None,
-                            reg: c.at,
-                        });
-                    }
-                    ("nest_service" | "route_service", [path, arg])
-                        if ctx.functions_in(doc, *arg).is_empty() =>
-                    {
-                        if let Some(path) = string_in(*path) {
-                            routes.push(Route {
-                                doc,
-                                verb: "SERVICE".into(),
-                                path,
-                                at: c.at,
-                                handler: None,
-                                reg: c.at,
-                            });
-                        }
-                    }
-                    ("nest", [path, router]) => {
-                        if let Some(prefix) = string_in(*path) {
-                            wraps.push(Wrap {
-                                doc,
-                                prefix,
-                                arg: *router,
-                            });
-                        }
-                    }
-                    ("merge", [router]) => wraps.push(Wrap {
-                        doc,
-                        prefix: String::new(),
-                        arg: *router,
-                    }),
-                    ("layer" | "route_layer", [arg]) => {
-                        let middleware: Vec<usize> = passed_functions(ctx, doc, syn, *arg)
-                            .into_iter()
-                            .map(|(at, i)| {
-                                f.skip.insert((doc, at));
-                                i
-                            })
-                            .collect();
-                        if !middleware.is_empty() {
-                            layers.push(Layer {
-                                doc,
-                                receiver: Range {
-                                    start: c.range.start,
-                                    end: c.at,
-                                },
-                                middleware,
-                            });
-                        }
-                    }
-                    _ => {}
+            let cs = CallCtx {
+                doc,
+                syn,
+                c,
+                raw,
+                sym: &sym,
+                name: sym.method().unwrap_or_default(),
+                pkg: sym.package.as_str(),
+                in_tests: ctx.enclosing(doc, c.at).is_some_and(|i| !ctx.is_graph(i)),
+            };
+            if cs.pkg == "axum" {
+                if !cs.in_tests {
+                    axum_call(ctx, s, &cs);
                 }
                 continue;
             }
-            if pkg == "actix-web" {
-                if in_tests {
-                    continue;
-                }
-                match (name, c.args.as_slice()) {
-                    ("scope", [path]) => {
-                        if let Some(prefix) = string_in(*path) {
-                            wraps.push(Wrap {
-                                doc,
-                                prefix,
-                                arg: chain_extent(&syn.calls, c),
-                            });
-                        }
-                    }
-                    ("resource", [path]) => {
-                        if let Some(p) = string_in(*path) {
-                            leaves.push((doc, chain_extent(&syn.calls, c), p));
-                        }
-                    }
-                    ("route", [path, route]) => {
-                        if let Some(p) = string_in(*path) {
-                            leaves.push((doc, *route, p));
-                        }
-                    }
-                    ("configure" | "service", [arg]) => {
-                        wraps.push(Wrap {
-                            doc,
-                            prefix: String::new(),
-                            arg: *arg,
-                        });
-                        if name == "service" {
-                            for (at, h) in ctx.functions_in(doc, *arg) {
-                                // the argument itself, not a service() further down in it
-                                let nested = syn
-                                    .calls
-                                    .iter()
-                                    .any(|o| arg.contains(o.range.start) && o.range.contains(at));
-                                if attr_routes.contains_key(&h) && !nested {
-                                    f.skip.insert((doc, at));
-                                    registered.insert(h);
-                                    actix.push(ActixReg::Attr {
-                                        doc,
-                                        at,
-                                        handler: h,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    ("wrap", [arg]) => {
-                        let middleware: Vec<usize> = passed_functions(ctx, doc, syn, *arg)
-                            .into_iter()
-                            .map(|(at, i)| {
-                                f.skip.insert((doc, at));
-                                i
-                            })
-                            .collect();
-                        if !middleware.is_empty() {
-                            // a wrap covers everything registered on the scope or app, before or after it
-                            layers.push(Layer {
-                                doc,
-                                receiver: chain_extent(&syn.calls, c),
-                                middleware,
-                            });
-                        }
-                    }
-                    ("to", [arg]) => actix.push(ActixReg::To {
-                        doc,
-                        at: c.at,
-                        root: c.range.start,
-                        arg: *arg,
-                    }),
-                    _ => {}
+            if cs.pkg == "actix-web" {
+                if !cs.in_tests {
+                    actix_call(ctx, s, &cs);
                 }
                 continue;
             }
-            if let Some(module) = tonic_module(&sym, "_server")
-                && let Some((ty, _)) = sym.impl_of()
-                && let Some(service) = crate::symbol::short_type(ty).strip_suffix("Server")
-                && TONIC_SERVER_NEW.contains(&name)
+            if tonic_server_new(s, &cs)
+                || tonic_client_call(ctx, s, &cs)
+                || spawn_call(s, &cs)
+                || channel_send(ctx, s, &cs)
+                || channel_recv(ctx, s, &cs)
             {
-                if !in_tests && let Some(t) = &c.arg_type {
-                    servers
-                        .entry((module.to_string(), service.to_string()))
-                        .or_default()
-                        .insert(t.clone());
-                }
                 continue;
             }
-            // the service methods are inherent methods of the generated client; `clone()` and
-            // other trait methods on it are not calls to the server
-            if let Some(module) = tonic_module(&sym, "_client")
-                && let Some((ty, None)) = sym.impl_of()
-                && let Some(service) = crate::symbol::short_type(ty).strip_suffix("Client")
-                && !TONIC_CLIENT_SETUP.contains(&name)
-                && let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i))
-            {
-                rpc_calls.push((
-                    doc,
-                    from,
-                    c.at,
-                    module.to_string(),
-                    service.to_string(),
-                    name.to_string(),
-                ));
-                continue;
-            }
-            if SPAWN_CRATES.contains(&pkg)
-                && SPAWN_NAMES.contains(&name)
-                && !raw.contains("process/")
-            {
-                f.spawn[doc].extend(c.args.iter().copied());
-                spawns.push((doc, c.at, c.args.clone()));
-                continue;
-            }
-            if is_channel(raw, &sym) && SEND_NAMES.contains(&name) {
-                if let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
-                    match send_msg_type(ctx, doc, c) {
-                        Some(MsgType::Named {
-                            name,
-                            symbol,
-                            field_sym,
-                        }) => sends.push(ChanSend {
-                            doc,
-                            from,
-                            at: c.at,
-                            name,
-                            exact: symbol,
-                            field_sym,
-                        }),
-                        Some(MsgType::Signal) => f.report.signal_channels += 1,
-                        None => f.report.unknown_messages += 1,
-                    }
-                }
-                continue;
-            }
-            if is_channel_recv(raw, &sym, name) {
-                if let Some(g) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
-                    match recv_msg_type(ctx, doc, c) {
-                        RecvType::Named { name, field_sym } => {
-                            recv_typed.push(ChanRecv {
-                                doc,
-                                func: g,
-                                name,
-                                field_sym,
-                            });
-                        }
-                        RecvType::Ignored => {}
-                        RecvType::Unknown => receivers.push(g),
-                    }
-                }
-                continue;
-            }
-            if CLIENT_CRATES.contains(&pkg)
-                && VERBS[..6].contains(&name)
-                && let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i))
-            {
-                requests.push((doc, from, c.at, name.to_uppercase()));
-            }
+            client_request(ctx, s, &cs);
         }
     }
+}
 
+/// An axum call: a route, a fallback or mounted service, a nest or merge, or a layer.
+fn axum_call(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) {
+    let (doc, c) = (cs.doc, cs.c);
+    match (cs.name, c.args.as_slice()) {
+        ("route", [path, router]) => axum_route(ctx, s, cs, *path, *router),
+        // a fallback or a mounted service (`ServeDir`) without a workspace function
+        // behind it: reported, not a command
+        ("fallback" | "fallback_service", [arg]) if ctx.functions_in(doc, *arg).is_empty() => {
+            s.routes.push(Route {
+                doc,
+                verb: "FALLBACK".into(),
+                path: String::new(),
+                at: c.at,
+                handler: None,
+                reg: c.at,
+            });
+        }
+        ("nest_service" | "route_service", [path, arg])
+            if ctx.functions_in(doc, *arg).is_empty() =>
+        {
+            if let Some(path) = cs.string_in(*path) {
+                s.routes.push(Route {
+                    doc,
+                    verb: "SERVICE".into(),
+                    path,
+                    at: c.at,
+                    handler: None,
+                    reg: c.at,
+                });
+            }
+        }
+        ("nest", [path, router]) => {
+            if let Some(prefix) = cs.string_in(*path) {
+                s.wraps.push(Wrap {
+                    doc,
+                    prefix,
+                    arg: *router,
+                });
+            }
+        }
+        ("merge", [router]) => s.wraps.push(Wrap {
+            doc,
+            prefix: String::new(),
+            arg: *router,
+        }),
+        ("layer" | "route_layer", [arg]) => {
+            let middleware: Vec<usize> = passed_functions(ctx, doc, cs.syn, *arg)
+                .into_iter()
+                .map(|(at, i)| {
+                    s.f.skip.insert((doc, at));
+                    i
+                })
+                .collect();
+            if !middleware.is_empty() {
+                s.layers.push(Layer {
+                    doc,
+                    receiver: Range {
+                        start: c.range.start,
+                        end: c.at,
+                    },
+                    middleware,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// An axum `route(path, router)`: one route per verb of the method router written in it.
+fn axum_route(ctx: &Ctx, s: &mut Scan, cs: &CallCtx, path: Range, router: Range) {
+    let (doc, c, syn) = (cs.doc, cs.c, cs.syn);
+    let Some(path) = cs.string_in(path) else {
+        return;
+    };
+    let mut verbs = 0;
+    for m in syn.calls.iter().filter(|m| router.contains(m.at)) {
+        let Some(mraw) = ctx.symbol_at(doc, m.at) else {
+            continue;
+        };
+        let verb = m.name.as_str();
+        if !mraw.contains("method_routing") || !VERBS.contains(&verb) {
+            continue;
+        }
+        verbs += 1;
+        let Some(arg) = m.args.first() else { continue };
+        let handler = ctx.functions_in(doc, *arg).first().copied();
+        if let Some((at, _)) = handler {
+            s.f.skip.insert((doc, at));
+        }
+        s.routes.push(Route {
+            doc,
+            verb: verb.to_uppercase(),
+            path: path.clone(),
+            at: handler.map_or(m.at, |h| h.0),
+            handler: handler.map(|h| h.1),
+            reg: c.at,
+        });
+    }
+    if verbs > 0 {
+        return;
+    }
+    axum_helper_route(ctx, s, cs, &path, router);
+}
+
+// `route("/x", get_or_post(handler))`: a workspace function that builds the
+// method router gives the verbs, the route's own argument the handler
+fn axum_helper_route(ctx: &Ctx, s: &mut Scan, cs: &CallCtx, path: &str, router: Range) {
+    let (doc, c, syn) = (cs.doc, cs.c, cs.syn);
+    for m in syn.calls.iter().filter(|m| router.contains(m.at)) {
+        let Some(helper) = ctx
+            .symbol_at(doc, m.at)
+            .and_then(|raw| ctx.resolve(raw, doc, m.at))
+            .filter(|&h| ctx.is_graph(h))
+        else {
+            continue;
+        };
+        let hv = helper_verbs(ctx, helper);
+        if hv.is_empty() {
+            continue;
+        }
+        let handler = m
+            .args
+            .iter()
+            .find_map(|a| ctx.functions_in(doc, *a).first().copied());
+        if let Some((at, _)) = handler {
+            s.f.skip.insert((doc, at));
+        }
+        for verb in hv {
+            s.routes.push(Route {
+                doc,
+                verb,
+                path: path.to_owned(),
+                at: handler.map_or(m.at, |h| h.0),
+                handler: handler.map(|h| h.1),
+                reg: c.at,
+            });
+        }
+        break;
+    }
+}
+
+/// An actix-web call: a scope, a resource or route, a configure or service, a wrap, or a `to`.
+fn actix_call(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) {
+    let (doc, c, name) = (cs.doc, cs.c, cs.name);
+    match (name, c.args.as_slice()) {
+        ("scope", [path]) => {
+            if let Some(prefix) = cs.string_in(*path) {
+                s.wraps.push(Wrap {
+                    doc,
+                    prefix,
+                    arg: chain_extent(&cs.syn.calls, c),
+                });
+            }
+        }
+        ("resource", [path]) => {
+            if let Some(p) = cs.string_in(*path) {
+                s.leaves.push((doc, chain_extent(&cs.syn.calls, c), p));
+            }
+        }
+        ("route", [path, route]) => {
+            if let Some(p) = cs.string_in(*path) {
+                s.leaves.push((doc, *route, p));
+            }
+        }
+        ("configure" | "service", [arg]) => {
+            s.wraps.push(Wrap {
+                doc,
+                prefix: String::new(),
+                arg: *arg,
+            });
+            if name == "service" {
+                for (at, h) in ctx.functions_in(doc, *arg) {
+                    // the argument itself, not a service() further down in it
+                    let nested = cs
+                        .syn
+                        .calls
+                        .iter()
+                        .any(|o| arg.contains(o.range.start) && o.range.contains(at));
+                    if s.attr_routes.contains_key(&h) && !nested {
+                        s.f.skip.insert((doc, at));
+                        s.registered.insert(h);
+                        s.actix.push(ActixReg::Attr {
+                            doc,
+                            at,
+                            handler: h,
+                        });
+                    }
+                }
+            }
+        }
+        ("wrap", [arg]) => {
+            let middleware: Vec<usize> = passed_functions(ctx, doc, cs.syn, *arg)
+                .into_iter()
+                .map(|(at, i)| {
+                    s.f.skip.insert((doc, at));
+                    i
+                })
+                .collect();
+            if !middleware.is_empty() {
+                // a wrap covers everything registered on the scope or app, before or after it
+                s.layers.push(Layer {
+                    doc,
+                    receiver: chain_extent(&cs.syn.calls, c),
+                    middleware,
+                });
+            }
+        }
+        ("to", [arg]) => s.actix.push(ActixReg::To {
+            doc,
+            at: c.at,
+            root: c.range.start,
+            arg: *arg,
+        }),
+        _ => {}
+    }
+}
+
+/// A generated tonic server's constructor: records the type the server is built over.
+fn tonic_server_new(s: &mut Scan, cs: &CallCtx) -> bool {
+    if let Some(module) = tonic_module(cs.sym, "_server")
+        && let Some((ty, _)) = cs.sym.impl_of()
+        && let Some(service) = crate::symbol::short_type(ty).strip_suffix("Server")
+        && TONIC_SERVER_NEW.contains(&cs.name)
+    {
+        if !cs.in_tests
+            && let Some(t) = &cs.c.arg_type
+        {
+            s.servers
+                .entry((module.to_string(), service.to_string()))
+                .or_default()
+                .insert(t.clone());
+        }
+        return true;
+    }
+    false
+}
+
+// the service methods are inherent methods of the generated client; `clone()` and
+// other trait methods on it are not calls to the server
+fn tonic_client_call(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
+    if let Some(module) = tonic_module(cs.sym, "_client")
+        && let Some((ty, None)) = cs.sym.impl_of()
+        && let Some(service) = crate::symbol::short_type(ty).strip_suffix("Client")
+        && !TONIC_CLIENT_SETUP.contains(&cs.name)
+        && let Some(from) = ctx.enclosing(cs.doc, cs.c.at).filter(|&i| ctx.is_graph(i))
+    {
+        s.rpc_calls.push((
+            cs.doc,
+            from,
+            cs.c.at,
+            module.to_string(),
+            service.to_string(),
+            cs.name.to_string(),
+        ));
+        return true;
+    }
+    false
+}
+
+/// A spawn call: its arguments are registered, not called, where it is written.
+fn spawn_call(s: &mut Scan, cs: &CallCtx) -> bool {
+    if SPAWN_CRATES.contains(&cs.pkg)
+        && SPAWN_NAMES.contains(&cs.name)
+        && !cs.raw.contains("process/")
+    {
+        s.f.spawn[cs.doc].extend(cs.c.args.iter().copied());
+        s.spawns.push((cs.doc, cs.c.at, cs.c.args.clone()));
+        return true;
+    }
+    false
+}
+
+/// A channel send: noted with the type of the message it sends.
+fn channel_send(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
+    let (doc, c, name) = (cs.doc, cs.c, cs.name);
+    if is_channel(cs.raw, cs.sym) && SEND_NAMES.contains(&name) {
+        if let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
+            match send_msg_type(ctx, doc, c) {
+                Some(MsgType::Named {
+                    name,
+                    symbol,
+                    field_sym,
+                }) => s.sends.push(ChanSend {
+                    doc,
+                    from,
+                    at: c.at,
+                    name,
+                    exact: symbol,
+                    field_sym,
+                }),
+                Some(MsgType::Signal) => s.f.report.signal_channels += 1,
+                None => s.f.report.unknown_messages += 1,
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// A channel receive: noted with the type of the message it receives, or as an untyped receiver.
+fn channel_recv(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
+    let (doc, c) = (cs.doc, cs.c);
+    if is_channel_recv(cs.raw, cs.sym, cs.name) {
+        if let Some(g) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
+            match recv_msg_type(ctx, doc, c) {
+                RecvType::Named { name, field_sym } => {
+                    s.recv_typed.push(ChanRecv {
+                        doc,
+                        func: g,
+                        name,
+                        field_sym,
+                    });
+                }
+                RecvType::Ignored => {}
+                RecvType::Unknown => s.receivers.push(g),
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// An HTTP client call: noted with the function that makes the request.
+fn client_request(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) {
+    if CLIENT_CRATES.contains(&cs.pkg)
+        && VERBS[..6].contains(&cs.name)
+        && let Some(from) = ctx.enclosing(cs.doc, cs.c.at).filter(|&i| ctx.is_graph(i))
+    {
+        s.requests
+            .push((cs.doc, from, cs.c.at, cs.name.to_uppercase()));
+    }
+}
+
+/// Stage 3: gives each actix-web `.to(handler)` its path and verb, and keeps the routes of
+/// attribute handlers that no `service()` registers.
+fn actix_routes(ctx: &Ctx, s: &mut Scan) {
+    let Scan {
+        f,
+        routes,
+        leaves,
+        actix,
+        attr_routes,
+        registered,
+        ..
+    } = s;
     // actix-web: each `.to(handler)` takes its path from the `route` or `resource` around it and
     // its verb from the `web::get()` its chain starts with
-    for reg in actix {
+    for reg in std::mem::take(actix) {
         match reg {
             ActixReg::To {
                 doc,
@@ -1775,34 +1921,45 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             });
         }
     }
+}
 
-    // routes: prefixes and middleware from the nests and layers around them, through the functions
-    // that build nested routers
-    let chain = |doc: usize, at: Pos| -> Vec<(usize, Pos)> {
-        let mut out = vec![(doc, at)];
-        let (mut d, mut p) = (doc, at);
-        for _ in 0..8 {
-            let Some(func) = ctx.enclosing(d, p) else {
-                break;
-            };
-            let parent = wraps.iter().find_map(|w| {
-                ctx.functions_in(w.doc, w.arg)
-                    .into_iter()
-                    .find(|&(_, i)| i == func)
-                    .map(|(pos, _)| (w.doc, pos))
-            });
-            let Some((d2, p2)) = parent else { break };
-            if out.contains(&(d2, p2)) {
-                break;
-            }
-            out.push((d2, p2));
-            (d, p) = (d2, p2);
+/// The functions that build the nested routers around a router written at `at`, innermost first.
+fn wrap_chain(ctx: &Ctx, wraps: &[Wrap], doc: usize, at: Pos) -> Vec<(usize, Pos)> {
+    let mut out = vec![(doc, at)];
+    let (mut d, mut p) = (doc, at);
+    for _ in 0..8 {
+        let Some(func) = ctx.enclosing(d, p) else {
+            break;
+        };
+        let parent = wraps.iter().find_map(|w| {
+            ctx.functions_in(w.doc, w.arg)
+                .into_iter()
+                .find(|&(_, i)| i == func)
+                .map(|(pos, _)| (w.doc, pos))
+        });
+        let Some((d2, p2)) = parent else { break };
+        if out.contains(&(d2, p2)) {
+            break;
         }
-        out
-    };
+        out.push((d2, p2));
+        (d, p) = (d2, p2);
+    }
+    out
+}
+
+/// Stage 4: turns each route into an HTTP command with the prefixes of the nests around it, and
+/// adds the edges of the middleware layered over it. Returns (verb, label, handler) per command.
+fn http_commands(ctx: &Ctx, s: &mut Scan) -> Vec<(String, String, usize)> {
+    let Scan {
+        f,
+        routes,
+        wraps,
+        layers,
+        ..
+    } = s;
     let mut route_list: Vec<(String, String, usize)> = Vec::new();
-    for r in &routes {
-        let ch = chain(r.doc, r.at);
+    for r in routes.iter() {
+        let ch = wrap_chain(ctx, wraps, r.doc, r.at);
         let mut prefix = String::new();
         for &(d, p) in ch.iter().rev() {
             let mut ws: Vec<&Wrap> = wraps
@@ -1866,13 +2023,13 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         route_list.push((r.verb.clone(), label, handler));
         f.report.routes += 1;
     }
+    route_list
+}
 
-    // tonic: the methods of an impl of a generated server trait that take a tonic::Request
-    // (module, service, method) → (label, handler)
-    let mut rpcs: Vec<(String, String, String, String, usize)> = Vec::new();
-    // (module, service, method, label, handler, doc, where the method name is written)
-    let mut impls: Vec<(String, String, String, String, usize, usize, Pos)> = Vec::new();
-    for doc in 0..docs {
+/// The methods of impls of a generated server trait that take a tonic::Request.
+fn tonic_impls(ctx: &Ctx) -> Vec<TonicImpl> {
+    let mut impls: Vec<TonicImpl> = Vec::new();
+    for doc in 0..ctx.ix.documents.len() {
         let Some(syn) = &ctx.syntax[doc] else {
             continue;
         };
@@ -1915,6 +2072,15 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             }
         }
     }
+    impls
+}
+
+/// Stage 5: a command per gRPC method served, keeping the impl the server is built over when a
+/// service has several. Returns the served methods.
+fn tonic_commands(ctx: &Ctx, s: &mut Scan) -> Vec<Rpc> {
+    let impls = tonic_impls(ctx);
+    let Scan { f, servers, .. } = s;
+    let mut rpcs: Vec<Rpc> = Vec::new();
     // A service with several impls (a wrapper that adds telemetry around the real one): the one
     // the server is built over is what tonic calls. Without such a constructor, all are kept and
     // the first one in file order wins as before
@@ -1953,8 +2119,14 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         ));
         f.report.rpcs += 1;
     }
-    for (doc, from, at, module, service, method) in rpc_calls {
-        let hits: Vec<&(String, String, String, String, usize)> = rpcs
+    rpcs
+}
+
+/// Stage 6: an edge from each gRPC client call to the method it calls.
+fn rpc_edges(ctx: &Ctx, s: &mut Scan, rpcs: &[Rpc]) {
+    let Scan { f, rpc_calls, .. } = s;
+    for (doc, from, at, module, service, method) in std::mem::take(rpc_calls) {
+        let hits: Vec<&Rpc> = rpcs
             .iter()
             .filter(|(m, s, n, _, _)| *m == module && *s == service && *n == method)
             .collect();
@@ -1982,12 +2154,54 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             ));
         }
     }
+}
 
-    // clap: subcommand matches (builder) and Subcommand enum variants (derive)
+/// Subcommand variants, clap types and about texts of every package, keyed by (package, name).
+struct ClapTables<'s> {
+    variants: HashMap<(String, String), Vec<&'s crate::syntax::Variant>>,
+    types: HashMap<(String, String), &'s crate::syntax::ClapType>,
+    abouts: HashMap<(String, String), String>,
+}
+
+/// What an arm of a `match` picks: (doc, arm, words after the binary, description, the variant
+/// it picks) for each alternative of an arm that picks a subcommand.
+struct Pick<'s> {
+    doc: usize,
+    arm: &'s crate::syntax::Arm,
+    words: Vec<String>,
+    desc: Option<String>,
+    last: Option<*const crate::syntax::Variant>,
+    /// the builder command it names (crate::clap_builder)
+    node: Option<usize>,
+}
+
+/// // per arm that picks a subcommand: its alternatives; a flattened variant
+/// // (`#[command(flatten)]`) adds no name
+struct Alt<'v> {
+    names: Vec<String>,
+    desc: Option<String>,
+    picked: Vec<&'v crate::syntax::Variant>,
+}
+
+/// An arm that picks subcommands, with its alternatives.
+type NamedArm<'s> = (&'s crate::syntax::Arm, Vec<Alt<'s>>);
+
+/// What one document's arms are read against.
+struct ArmEnv<'s, 'e> {
+    ctx: &'s Ctx<'s>,
+    tree: &'e ClapTree,
+    /// (document, arm start) of every builder dispatch, which the derive adapter leaves alone
+    builder_arms: &'e HashSet<(usize, Pos)>,
+    doc: usize,
+    bin: String,
+}
+
+/// Stage 7a: the clap types, variants and about texts of every document.
+fn clap_tables<'s>(ctx: &'s Ctx<'s>) -> ClapTables<'s> {
     let mut variants: HashMap<(String, String), Vec<&crate::syntax::Variant>> = HashMap::new();
     let mut clap_types: HashMap<(String, String), &crate::syntax::ClapType> = HashMap::new();
     let mut abouts: HashMap<(String, String), String> = HashMap::new();
-    for doc in 0..docs {
+    for doc in 0..ctx.ix.documents.len() {
         let Some(syn) = &ctx.syntax[doc] else {
             continue;
         };
@@ -2011,36 +2225,256 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 .or_insert_with(|| a.clone());
         }
     }
-    let tree = clap_tree(&variants, &clap_types);
-    let builder = crate::clap_builder::find(ctx, &abouts);
-    // (doc, arm, words after the binary, description, the variant it picks) for each alternative of
-    // an arm that picks a subcommand
-    struct Pick<'s> {
-        doc: usize,
-        arm: &'s crate::syntax::Arm,
-        words: Vec<String>,
-        desc: Option<String>,
-        last: Option<*const crate::syntax::Variant>,
-        /// the builder command it names (crate::clap_builder)
-        node: Option<usize>,
+    ClapTables {
+        variants,
+        types: clap_types,
+        abouts,
     }
-    let lookup = |doc: usize, pkg: &str, p: &crate::syntax::PatPath| {
-        let [.., e, v] = p.segs.as_slice() else {
-            return None;
-        };
-        // the enum may be in another package (`uv-cli` for `uv`): the index says which
-        let owner = ctx
-            .symbol_at(doc, p.at)
-            .and_then(Symbol::parse)
-            .map(|s| s.package);
-        let list = owner
-            .as_deref()
-            .and_then(|o| variants.get(&(o.to_string(), e.clone())))
-            .or_else(|| variants.get(&(pkg.to_string(), e.clone())))?;
-        list.iter().find(|x| &x.ident == v).copied()
+}
+
+/// The variant a pattern path names, looked up in the package that owns its enum.
+fn variant_lookup<'s>(
+    ctx: &Ctx,
+    variants: &HashMap<(String, String), Vec<&'s crate::syntax::Variant>>,
+    doc: usize,
+    pkg: &str,
+    p: &crate::syntax::PatPath,
+) -> Option<&'s crate::syntax::Variant> {
+    let [.., e, v] = p.segs.as_slice() else {
+        return None;
     };
+    // the enum may be in another package (`uv-cli` for `uv`): the index says which
+    let owner = ctx
+        .symbol_at(doc, p.at)
+        .and_then(Symbol::parse)
+        .map(|s| s.package);
+    let list = owner
+        .as_deref()
+        .and_then(|o| variants.get(&(o.to_string(), e.clone())))
+        .or_else(|| variants.get(&(pkg.to_string(), e.clone())))?;
+    list.iter().find(|x| &x.ident == v).copied()
+}
+
+/// Stage 7b: the arms of one document that pick subcommands (not builder dispatches, not tests),
+/// without those that only match again on what an outer arm picked.
+fn named_arms<'s>(
+    env: &ArmEnv<'s, '_>,
+    variants: &HashMap<(String, String), Vec<&'s crate::syntax::Variant>>,
+    syn: &'s crate::syntax::Syntax,
+    pkg: &str,
+) -> Vec<NamedArm<'s>> {
+    let (ctx, doc, builder_arms) = (env.ctx, env.doc, env.builder_arms);
+    let mut named: Vec<NamedArm> = Vec::new();
+    for a in &syn.arms {
+        // matches in test code check what the parser gives; they run nothing
+        if ctx
+            .enclosing(doc, a.range.start)
+            .is_some_and(|i| !ctx.is_graph(i))
+        {
+            continue;
+        }
+        // a builder dispatch: crate::clap_builder names it
+        if builder_arms.contains(&(doc, a.range.start)) {
+            continue;
+        }
+        let alts: Vec<Alt> = a
+            .alts
+            .iter()
+            .filter_map(|alt| {
+                let picked: Vec<&crate::syntax::Variant> = alt
+                    .iter()
+                    .filter_map(|p| variant_lookup(ctx, variants, doc, pkg, p))
+                    .collect();
+                let desc = picked.last()?.doc.clone();
+                let names = picked
+                    .iter()
+                    .filter(|v| !v.flatten)
+                    .map(|v| v.name.clone())
+                    .collect();
+                Some(Alt {
+                    names,
+                    desc,
+                    picked,
+                })
+            })
+            .collect();
+        if !alts.is_empty() {
+            named.push((a, alts));
+        }
+    }
+    // an arm inside another that matches again on what the outer one picked
+    // (`v @ (Cmd::A(_) | Cmd::B(_)) => match v { Cmd::A(x) => … }`) picks nothing new
+    let again: Vec<bool> = named
+        .iter()
+        .map(|(a, alts)| {
+            let Some(first) = alts.iter().find_map(|x| x.picked.first()) else {
+                return false;
+            };
+            named.iter().any(|(o, oalts)| {
+                o.body.contains(a.range.start)
+                    && o.range.start != a.range.start
+                    && oalts
+                        .iter()
+                        .flat_map(|x| &x.picked)
+                        .any(|v| std::ptr::eq(*v, *first))
+            })
+        })
+        .collect();
+    let mut again = again.into_iter();
+    named.retain(|_| !again.next().unwrap_or(false));
+    named
+}
+
+/// Stage 7c: the commands the arms pick, one per path from the top of the command line.
+fn derive_picks<'s>(env: &ArmEnv<'s, '_>, named: &[NamedArm<'s>], picks: &mut Vec<Pick<'s>>) {
+    let (tree, doc, bin) = (env.tree, env.doc, &env.bin);
+    for (a, alts) in named {
+        // the arm that holds further subcommands is not a command of its own
+        if named
+            .iter()
+            .any(|(o, _)| a.body.contains(o.range.start) && o.range.start != a.range.start)
+        {
+            continue;
+        }
+        let mut parents: Vec<&(&crate::syntax::Arm, _)> = named
+            .iter()
+            .filter(|(o, _)| o.body.contains(a.range.start) && o.range.start != a.range.start)
+            .collect();
+        parents.sort_by_key(|(o, _)| o.range.start);
+        // the names the enclosing arms pick, and the first variant they pick: where the path
+        // from the top of the command line starts (none when an enclosing arm is a builder's)
+        let mut outer: Vec<String> = Vec::new();
+        let mut head: Option<Option<&crate::syntax::Variant>> = None;
+        for (_, oalts) in parents {
+            outer.extend(oalts[0].names.iter().cloned());
+            head.get_or_insert(oalts[0].picked.first().copied());
+        }
+        for Alt {
+            names,
+            desc,
+            picked,
+        } in alts
+        {
+            if names.is_empty() {
+                // only a flattened variant: its subcommands are matched elsewhere
+                continue;
+            }
+            // a subcommand that holds subcommands of its own (`daemon` in `daemon run`) is a
+            // group: the arm hands its subcommand on
+            if picked
+                .last()
+                .is_some_and(|v| tree.groups.contains(&std::ptr::from_ref(*v)))
+            {
+                continue;
+            }
+            let mut tail = outer.clone();
+            tail.extend(names.iter().cloned());
+            // every path from a `Parser` down to the enum (one per parent when an enum is
+            // used under several); without one, the binary and the names the arms give
+            let tops = head
+                .unwrap_or_else(|| picked.first().copied())
+                .and_then(|v| tree.tops(v))
+                .filter(|p| !p.is_empty());
+            let lists: Vec<Vec<String>> = match tops {
+                Some(tops) => {
+                    let mut lists: Vec<Vec<String>> = Vec::new();
+                    for (top, path) in tops {
+                        let mut words = vec![top.clone().unwrap_or_else(|| bin.clone())];
+                        words.extend(path.iter().cloned());
+                        words.extend(tail.iter().cloned());
+                        if !lists.contains(&words) {
+                            lists.push(words);
+                        }
+                    }
+                    lists
+                }
+                None => {
+                    let mut words = vec![bin.clone()];
+                    words.extend(tail);
+                    vec![words]
+                }
+            };
+            for words in lists {
+                picks.push(Pick {
+                    doc,
+                    arm: a,
+                    words,
+                    desc: desc.clone(),
+                    last: picked.last().map(|v| std::ptr::from_ref(*v)),
+                    node: None,
+                });
+            }
+        }
+    }
+}
+
+/// // `None => …` in a match whose sibling `Some(…)` arms pick a top-level `Subcommand` enum:
+/// // running the CLI without a subcommand (E1). Skip empty/no-op `None` arms with no calls to
+/// // workspace functions (`None => {}`, `None => Ok(())`).
+fn none_picks<'s>(
+    env: &ArmEnv<'s, '_>,
+    syn: &'s crate::syntax::Syntax,
+    named: &[NamedArm<'s>],
+    picks: &mut Vec<Pick<'s>>,
+) {
+    let (ctx, tree, doc, bin) = (env.ctx, env.tree, env.doc, &env.bin);
+    let builder_arms = env.builder_arms;
+    for a in &syn.arms {
+        if !a.pat_none
+            || ctx
+                .enclosing(doc, a.range.start)
+                .is_some_and(|i| !ctx.is_graph(i))
+            || builder_arms.contains(&(doc, a.range.start))
+            || named
+                .iter()
+                .any(|(o, _)| o.body.contains(a.range.start) && o.range.start != a.range.start)
+        {
+            continue;
+        }
+        let mut parsers: Vec<(Option<String>, Option<String>)> = Vec::new();
+        for (o, oalts) in named {
+            if o.match_at != a.match_at || !o.pat_some {
+                continue;
+            }
+            for alt in oalts {
+                let Some(first) = alt.picked.first() else {
+                    continue;
+                };
+                let Some(enum_key) = tree.enum_of.get(&std::ptr::from_ref(*first)) else {
+                    continue;
+                };
+                for entry in tree.top_parsers.get(enum_key).into_iter().flatten() {
+                    if !parsers.contains(entry) {
+                        parsers.push(entry.clone());
+                    }
+                }
+            }
+        }
+        if parsers.is_empty() || ctx.functions_in(doc, a.body).is_empty() {
+            continue;
+        }
+        for (top, about) in parsers {
+            picks.push(Pick {
+                doc,
+                arm: a,
+                words: vec![top.unwrap_or_else(|| bin.clone())],
+                desc: about,
+                last: None,
+                node: None,
+            });
+        }
+    }
+}
+
+/// Stage 7d: every pick of the derive adapter, document by document.
+fn clap_picks<'s>(
+    ctx: &'s Ctx<'s>,
+    variants: &HashMap<(String, String), Vec<&'s crate::syntax::Variant>>,
+    tree: &ClapTree,
+    builder_arms: &HashSet<(usize, Pos)>,
+) -> Vec<Pick<'s>> {
     let mut picks: Vec<Pick> = Vec::new();
-    for doc in 0..docs {
+    for doc in 0..ctx.ix.documents.len() {
         let Some(syn) = &ctx.syntax[doc] else {
             continue;
         };
@@ -2050,216 +2484,32 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             .package_of(file)
             .map(|p| p.name.clone())
             .unwrap_or_default();
-        // per arm that picks a subcommand: its alternatives; a flattened variant
-        // (`#[command(flatten)]`) adds no name
-        struct Alt<'v> {
-            names: Vec<String>,
-            desc: Option<String>,
-            picked: Vec<&'v crate::syntax::Variant>,
-        }
-        let mut named: Vec<(&crate::syntax::Arm, Vec<Alt>)> = Vec::new();
-        for a in &syn.arms {
-            // matches in test code check what the parser gives; they run nothing
-            if ctx
-                .enclosing(doc, a.range.start)
-                .is_some_and(|i| !ctx.is_graph(i))
-            {
-                continue;
-            }
-            // a builder dispatch: crate::clap_builder names it
-            if builder.arms.contains(&(doc, a.range.start)) {
-                continue;
-            }
-            let alts: Vec<Alt> = a
-                .alts
-                .iter()
-                .filter_map(|alt| {
-                    let picked: Vec<&crate::syntax::Variant> =
-                        alt.iter().filter_map(|p| lookup(doc, &pkg, p)).collect();
-                    let desc = picked.last()?.doc.clone();
-                    let names = picked
-                        .iter()
-                        .filter(|v| !v.flatten)
-                        .map(|v| v.name.clone())
-                        .collect();
-                    Some(Alt {
-                        names,
-                        desc,
-                        picked,
-                    })
-                })
-                .collect();
-            if !alts.is_empty() {
-                named.push((a, alts));
-            }
-        }
-        // an arm inside another that matches again on what the outer one picked
-        // (`v @ (Cmd::A(_) | Cmd::B(_)) => match v { Cmd::A(x) => … }`) picks nothing new
-        let again: Vec<bool> = named
-            .iter()
-            .map(|(a, alts)| {
-                let Some(first) = alts.iter().find_map(|x| x.picked.first()) else {
-                    return false;
-                };
-                named.iter().any(|(o, oalts)| {
-                    o.body.contains(a.range.start)
-                        && o.range.start != a.range.start
-                        && oalts
-                            .iter()
-                            .flat_map(|x| &x.picked)
-                            .any(|v| std::ptr::eq(*v, *first))
-                })
-            })
-            .collect();
-        let mut again = again.into_iter();
-        named.retain(|_| !again.next().unwrap_or(false));
-        let bin = bin_of(ctx, file);
-        for (a, alts) in &named {
-            // the arm that holds further subcommands is not a command of its own
-            if named
-                .iter()
-                .any(|(o, _)| a.body.contains(o.range.start) && o.range.start != a.range.start)
-            {
-                continue;
-            }
-            let mut parents: Vec<&(&crate::syntax::Arm, _)> = named
-                .iter()
-                .filter(|(o, _)| o.body.contains(a.range.start) && o.range.start != a.range.start)
-                .collect();
-            parents.sort_by_key(|(o, _)| o.range.start);
-            // the names the enclosing arms pick, and the first variant they pick: where the path
-            // from the top of the command line starts (none when an enclosing arm is a builder's)
-            let mut outer: Vec<String> = Vec::new();
-            let mut head: Option<Option<&crate::syntax::Variant>> = None;
-            for (_, oalts) in parents {
-                outer.extend(oalts[0].names.iter().cloned());
-                head.get_or_insert(oalts[0].picked.first().copied());
-            }
-            for Alt {
-                names,
-                desc,
-                picked,
-            } in alts
-            {
-                if names.is_empty() {
-                    // only a flattened variant: its subcommands are matched elsewhere
-                    continue;
-                }
-                // a subcommand that holds subcommands of its own (`daemon` in `daemon run`) is a
-                // group: the arm hands its subcommand on
-                if picked
-                    .last()
-                    .is_some_and(|v| tree.groups.contains(&std::ptr::from_ref(*v)))
-                {
-                    continue;
-                }
-                let mut tail = outer.clone();
-                tail.extend(names.iter().cloned());
-                // every path from a `Parser` down to the enum (one per parent when an enum is
-                // used under several); without one, the binary and the names the arms give
-                let tops = head
-                    .unwrap_or_else(|| picked.first().copied())
-                    .and_then(|v| tree.tops(v))
-                    .filter(|p| !p.is_empty());
-                let lists: Vec<Vec<String>> = match tops {
-                    Some(tops) => {
-                        let mut lists: Vec<Vec<String>> = Vec::new();
-                        for (top, path) in tops {
-                            let mut words = vec![top.clone().unwrap_or_else(|| bin.clone())];
-                            words.extend(path.iter().cloned());
-                            words.extend(tail.iter().cloned());
-                            if !lists.contains(&words) {
-                                lists.push(words);
-                            }
-                        }
-                        lists
-                    }
-                    None => {
-                        let mut words = vec![bin.clone()];
-                        words.extend(tail);
-                        vec![words]
-                    }
-                };
-                for words in lists {
-                    picks.push(Pick {
-                        doc,
-                        arm: a,
-                        words,
-                        desc: desc.clone(),
-                        last: picked.last().map(|v| std::ptr::from_ref(*v)),
-                        node: None,
-                    });
-                }
-            }
-        }
-        // `None => …` in a match whose sibling `Some(…)` arms pick a top-level `Subcommand` enum:
-        // running the CLI without a subcommand (E1). Skip empty/no-op `None` arms with no calls to
-        // workspace functions (`None => {}`, `None => Ok(())`).
-        for a in &syn.arms {
-            if !a.pat_none
-                || ctx
-                    .enclosing(doc, a.range.start)
-                    .is_some_and(|i| !ctx.is_graph(i))
-                || builder.arms.contains(&(doc, a.range.start))
-                || named
-                    .iter()
-                    .any(|(o, _)| o.body.contains(a.range.start) && o.range.start != a.range.start)
-            {
-                continue;
-            }
-            let mut parsers: Vec<(Option<String>, Option<String>)> = Vec::new();
-            for (o, oalts) in &named {
-                if o.match_at != a.match_at || !o.pat_some {
-                    continue;
-                }
-                for alt in oalts {
-                    let Some(first) = alt.picked.first() else {
-                        continue;
-                    };
-                    let Some(enum_key) = tree.enum_of.get(&std::ptr::from_ref(*first)) else {
-                        continue;
-                    };
-                    for entry in tree.top_parsers.get(enum_key).into_iter().flatten() {
-                        if !parsers.contains(entry) {
-                            parsers.push(entry.clone());
-                        }
-                    }
-                }
-            }
-            if parsers.is_empty() || ctx.functions_in(doc, a.body).is_empty() {
-                continue;
-            }
-            for (top, about) in parsers {
-                picks.push(Pick {
-                    doc,
-                    arm: a,
-                    words: vec![top.unwrap_or_else(|| bin.clone())],
-                    desc: about,
-                    last: None,
-                    node: None,
-                });
-            }
-        }
+        let env = ArmEnv {
+            ctx,
+            tree,
+            builder_arms,
+            doc,
+            bin: bin_of(ctx, file),
+        };
+        let named = named_arms(&env, variants, syn, &pkg);
+        derive_picks(&env, &named, &mut picks);
+        none_picks(&env, syn, &named, &mut picks);
     }
-    picks.extend(builder.picks.into_iter().map(|p| Pick {
-        doc: p.doc,
-        arm: p.arm,
-        words: p.words,
-        desc: p.desc,
-        last: None,
-        node: p.node,
-    }));
-    // a subcommand that has subcommands of its own (`uv pip` for `uv pip install`) is not a
-    // command: an arm that picks only it reads its arguments. Length 1 is a top-level `None` arm
-    // (the binary itself without a subcommand), not a subcommand group.
+    picks
+}
+
+/// // a subcommand that has subcommands of its own (`uv pip` for `uv pip install`) is not a
+/// // command: an arm that picks only it reads its arguments. Length 1 is a top-level `None` arm
+/// // (the binary itself without a subcommand), not a subcommand group.
+/// The same subcommand picked in several matches (one that reads an option, one that runs it)
+/// keeps the match that picks the most subcommands.
+fn best_picks(picks: &[Pick]) -> Vec<usize> {
     let groups: HashSet<&[String]> = picks
         .iter()
         .flat_map(|p| (2..p.words.len()).map(|n| &p.words[..n]))
         .collect();
-    // the same subcommand picked in several matches (one that reads an option, one that runs it):
-    // the match that picks the most subcommands is the one that runs them
     let mut per_match: HashMap<(usize, Pos), usize> = HashMap::new();
-    for p in &picks {
+    for p in picks {
         *per_match.entry((p.doc, p.arm.match_at)).or_default() += 1;
     }
     type Key<'k> = (
@@ -2282,13 +2532,17 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             })
             .or_insert(k);
     }
-    // two subcommands that get the same name are both kept: the later ones get ` #2`, ` #3` and
-    // the report lists them
     let mut kept: Vec<usize> = best.into_values().collect();
     kept.sort_unstable();
+    kept
+}
+
+/// Stage 7f: a name for each kept pick. Two subcommands that get the same name are both kept: the
+/// later ones get ` #2`, ` #3` and the report lists them.
+fn name_picks(ctx: &Ctx, f: &mut Found, picks: &[Pick], kept: &[usize]) -> HashMap<usize, String> {
     let mut ids: HashMap<usize, String> = HashMap::new();
     let mut same: Vec<(&[String], Vec<usize>)> = Vec::new();
-    for &k in &kept {
+    for &k in kept {
         let words = picks[k].words.as_slice();
         let n = match same.iter_mut().find(|(w, _)| *w == words) {
             Some((_, ks)) => {
@@ -2328,6 +2582,11 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 .push(format!("{} {}", words.join(" "), at.join(" ")));
         }
     }
+    ids
+}
+
+/// Stage 7g: a CLI command per named pick, rooted at the function its arm hands the work to.
+fn cli_commands(ctx: &Ctx, f: &mut Found, picks: &[Pick], ids: &HashMap<usize, String>) {
     let mut shared: HashMap<(usize, Pos), HashSet<usize>> = HashMap::new();
     for (k, p) in picks.iter().enumerate() {
         let Some(id) = ids.get(&k) else {
@@ -2364,9 +2623,30 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         });
         f.report.subcommands += 1;
     }
+}
 
-    // exports
-    for doc in 0..docs {
+/// Stage 7: clap subcommand matches (builder) and Subcommand enum variants (derive).
+fn clap_commands(ctx: &Ctx, f: &mut Found) {
+    let tables = clap_tables(ctx);
+    let tree = clap_tree(&tables.variants, &tables.types);
+    let builder = crate::clap_builder::find(ctx, &tables.abouts);
+    let mut picks = clap_picks(ctx, &tables.variants, &tree, &builder.arms);
+    picks.extend(builder.picks.into_iter().map(|p| Pick {
+        doc: p.doc,
+        arm: p.arm,
+        words: p.words,
+        desc: p.desc,
+        last: None,
+        node: p.node,
+    }));
+    let kept = best_picks(&picks);
+    let ids = name_picks(ctx, f, &picks, &kept);
+    cli_commands(ctx, f, &picks, &ids);
+}
+
+/// Stage 8: FFI exports.
+fn export_commands(ctx: &Ctx, f: &mut Found) {
+    for doc in 0..ctx.ix.documents.len() {
         let Some(syn) = &ctx.syntax[doc] else {
             continue;
         };
@@ -2387,10 +2667,14 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             f.report.exports += 1;
         }
     }
+}
 
-    // periodic jobs: a spawned function whose own loop waits on an interval's tick or a sleep
+/// Stage 9: periodic jobs: a spawned function whose own loop waits on an interval's tick or a
+/// sleep.
+fn timer_commands(ctx: &Ctx, s: &mut Scan) {
+    let Scan { f, spawns, .. } = s;
     let mut timers: HashSet<usize> = HashSet::new();
-    for (doc, at, args) in &spawns {
+    for (doc, at, args) in spawns.iter() {
         if !ctx.enclosing(*doc, *at).is_some_and(|i| ctx.is_graph(i)) {
             continue;
         }
@@ -2431,74 +2715,104 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             }
         }
     }
+}
 
-    // channels: a send of T reaches the functions that receive a channel of T. Receiver message
-    // types come from SCIP signatures first; the text regex is only a fallback when SCIP had none.
-    // Types are matched by SCIP type symbol when resolved so unrelated private types with the same
-    // short name (`Item`, `Command`, `Job`) do not collide across modules.
-    if !sends.is_empty() {
-        let chan_types = ChanTypes::new(ctx);
-        let re = regex::Regex::new(r"(?:Receiver|Sender|channel)\s*(?:::)?<\s*(?:[\w]+::)*(\w+)")
-            .expect("pattern");
-        let mut by_type: HashMap<String, Vec<usize>> = HashMap::new();
-        for r in recv_typed {
-            let key = chan_types.key(
+/// Stage 10: a send of T reaches the functions that receive a channel of T. Returns the
+/// receivers by message type.
+fn receivers_by_type(
+    ctx: &Ctx,
+    chan_types: &ChanTypes,
+    recv_typed: Vec<ChanRecv>,
+    mut receivers: Vec<usize>,
+) -> HashMap<String, Vec<usize>> {
+    let re = regex::Regex::new(r"(?:Receiver|Sender|channel)\s*(?:::)?<\s*(?:[\w]+::)*(\w+)")
+        .expect("pattern");
+    let mut by_type: HashMap<String, Vec<usize>> = HashMap::new();
+    for r in recv_typed {
+        let key = chan_types.key(
+            ctx,
+            &r.name,
+            r.doc,
+            Some(ctx.range(r.func)),
+            r.field_sym.as_deref(),
+        );
+        by_type.entry(key).or_default().push(r.func);
+    }
+    receivers.sort_unstable();
+    receivers.dedup();
+    for g in receivers {
+        let doc = ctx.doc_of(g);
+        let types: HashSet<String> = re
+            .captures_iter(ctx.code(g))
+            .map(|c| c[1].to_string())
+            .filter(|t| is_matchable_msg_name(t))
+            .collect();
+        for t in types {
+            let key = chan_types.key(ctx, &t, doc, Some(ctx.range(g)), None);
+            by_type.entry(key).or_default().push(g);
+        }
+    }
+    for v in by_type.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    by_type
+}
+
+/// // channels: a send of T reaches the functions that receive a channel of T. Receiver message
+/// // types come from SCIP signatures first; the text regex is only a fallback when SCIP had none.
+/// // Types are matched by SCIP type symbol when resolved so unrelated private types with the same
+/// // short name (`Item`, `Command`, `Job`) do not collide across modules.
+fn channel_edges(ctx: &Ctx, scan: &mut Scan) {
+    let Scan {
+        f,
+        sends,
+        recv_typed,
+        receivers,
+        ..
+    } = scan;
+    if sends.is_empty() {
+        return;
+    }
+    let chan_types = ChanTypes::new(ctx);
+    let by_type = receivers_by_type(
+        ctx,
+        &chan_types,
+        std::mem::take(recv_typed),
+        std::mem::take(receivers),
+    );
+    for s in std::mem::take(sends) {
+        let key = s.exact.unwrap_or_else(|| {
+            chan_types.key(
                 ctx,
-                &r.name,
-                r.doc,
-                Some(ctx.range(r.func)),
-                r.field_sym.as_deref(),
-            );
-            by_type.entry(key).or_default().push(r.func);
-        }
-        receivers.sort_unstable();
-        receivers.dedup();
-        for g in receivers {
-            let doc = ctx.doc_of(g);
-            let types: HashSet<String> = re
-                .captures_iter(ctx.code(g))
-                .map(|c| c[1].to_string())
-                .filter(|t| is_matchable_msg_name(t))
-                .collect();
-            for t in types {
-                let key = chan_types.key(ctx, &t, doc, Some(ctx.range(g)), None);
-                by_type.entry(key).or_default().push(g);
-            }
-        }
-        for v in by_type.values_mut() {
-            v.sort_unstable();
-            v.dedup();
-        }
-        for s in sends {
-            let key = s.exact.unwrap_or_else(|| {
-                chan_types.key(
-                    ctx,
-                    &s.name,
-                    s.doc,
-                    Some(ctx.range(s.from)),
-                    s.field_sym.as_deref(),
-                )
-            });
-            for &g in by_type.get(&key).into_iter().flatten() {
-                if g != s.from {
-                    let cond = ctx.cond_at(s.doc, s.at, s.from);
-                    f.extra.push((
-                        s.from,
-                        Site {
-                            to: g,
-                            kind: EdgeKind::Chan,
-                            cond,
-                            via: Some(format!("{} 채널 ⇢", s.name)),
-                            inferred: true,
-                        },
-                    ));
-                }
+                &s.name,
+                s.doc,
+                Some(ctx.range(s.from)),
+                s.field_sym.as_deref(),
+            )
+        });
+        for &g in by_type.get(&key).into_iter().flatten() {
+            if g != s.from {
+                let cond = ctx.cond_at(s.doc, s.at, s.from);
+                f.extra.push((
+                    s.from,
+                    Site {
+                        to: g,
+                        kind: EdgeKind::Chan,
+                        cond,
+                        via: Some(format!("{} 채널 ⇢", s.name)),
+                        inferred: true,
+                    },
+                ));
             }
         }
     }
+}
 
-    // HTTP clients: URL strings in the requesting function matched against the routes
-    for (doc, from, at, verb) in requests {
+/// Stage 11: HTTP clients: URL strings in the requesting function matched against the routes.
+fn client_edges(ctx: &Ctx, scan: &mut Scan, route_list: &[(String, String, usize)]) {
+    let Scan { f, requests, .. } = scan;
+    for (doc, from, at, verb) in std::mem::take(requests) {
         let r = ctx.range(from);
         let mut urls: Vec<String> = Vec::new();
         let mut external: Vec<String> = Vec::new();
@@ -2548,8 +2862,6 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             ));
         }
     }
-    crate::mcp::find(ctx, &mut f);
-    f
 }
 
 #[cfg(test)]
