@@ -236,8 +236,7 @@ impl Session<'_> {
                 .iter()
                 .all(|(p, h)| self.hash(&self.concrete(p)).as_deref() == Some(h.as_str()))
         })?;
-        let mut tu: Tu = serde_json::from_str(&self.json_concrete(&found.tu)).ok()?;
-        tu.shrink();
+        let tu: Tu = serde_json::from_str(&self.json_concrete(&found.tu)).ok()?;
         self.stats.hits += 1;
         Some(tu)
     }
@@ -294,50 +293,91 @@ impl Session<'_> {
 
 /// What a parse hands each result to as soon as it has it, on the thread that called it: the
 /// unit's place among the units it was given, and the result.
-pub type Done<'a> = &'a mut dyn FnMut(usize, &mut Tu);
+pub type Done<'a> = &'a mut dyn FnMut(usize, Tu);
 
-/// The results of `units` in their order: what `session` has, and the rest from `parse` (given
-/// the units the cache lacks, in order). `parse` hands each result to its [`Done`] as soon as
-/// the unit is parsed, and the result is stored then, while the other units are parsed (C3-3).
+/// Hands results that come in any order on to `take` in the units' order (17-12): one that
+/// comes before those ahead of it waits, [`Tu::shrink`]ed.
+pub struct InOrder<'a> {
+    /// the place of the unit handed on next
+    next: usize,
+    early: HashMap<usize, Tu>,
+    take: Done<'a>,
+}
+
+impl<'a> InOrder<'a> {
+    /// Hands the results on to `take`, from the first unit.
+    pub fn new(take: Done<'a>) -> Self {
+        Self {
+            next: 0,
+            early: HashMap::new(),
+            take,
+        }
+    }
+
+    /// The result of the unit at place `i`.
+    pub fn put(&mut self, i: usize, mut tu: Tu) {
+        if i != self.next {
+            tu.shrink();
+            self.early.insert(i, tu);
+            return;
+        }
+        (self.take)(i, tu);
+        self.next += 1;
+        while let Some(tu) = self.early.remove(&self.next) {
+            (self.take)(self.next, tu);
+            self.next += 1;
+        }
+    }
+
+    /// How many units were handed on.
+    pub fn taken(&self) -> usize {
+        self.next
+    }
+}
+
+/// The results of `units`, handed to `take` one at a time in their order (17-12): what
+/// `session` has, as it is read, and the rest from `parse` (given the units the cache lacks, in
+/// order). `parse` hands each result to its [`Done`] as soon as the unit is parsed, and the result
+/// is stored then, while the other units are parsed (C3-3).
 pub fn parse(
     session: &mut Session,
     units: &[Unit],
-    parse: impl FnOnce(&[Unit], Done) -> anyhow::Result<Vec<Tu>>,
-) -> anyhow::Result<Vec<Tu>> {
-    let mut out: Vec<Option<Tu>> = Vec::with_capacity(units.len());
+    take: Done,
+    parse: impl FnOnce(&[Unit], Done) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut order = InOrder::new(take);
     let mut keys: Vec<Option<Key>> = Vec::with_capacity(units.len());
     let mut misses: Vec<Unit> = Vec::new();
     // the place in `units` of each miss
     let mut missed: Vec<usize> = Vec::new();
     for (i, u) in units.iter().enumerate() {
         let key = session.key(u);
-        let hit = key.as_ref().and_then(|k| session.get(k));
-        if hit.is_none() {
-            misses.push(u.clone());
-            missed.push(i);
+        match key.as_ref().and_then(|k| session.get(k)) {
+            Some(tu) => order.put(i, tu),
+            None => {
+                misses.push(u.clone());
+                missed.push(i);
+            }
         }
-        out.push(hit);
         keys.push(key);
     }
-    let mut parsed = if misses.is_empty() {
-        Vec::new()
-    } else {
-        parse(&misses, &mut |j, tu| {
+    if !misses.is_empty() {
+        parse(&misses, &mut |j, mut tu| {
             let i = missed[j];
             match &keys[i] {
-                Some(k) => session.put(k, &units[i], tu),
+                Some(k) => session.put(k, &units[i], &mut tu),
                 None => {
                     session.stats.parsed += 1;
                     session.stats.not_stored += 1;
                 }
             }
-        })?
+            order.put(i, tu);
+        })?;
     }
-    .into_iter();
-    for slot in out.iter_mut().filter(|s| s.is_none()) {
-        *slot = Some(parsed.next().context("파싱 결과가 모자람")?);
+    if order.taken() < units.len() {
+        anyhow::bail!("파싱 결과가 모자람");
     }
-    Ok(out.into_iter().map(|t| t.expect("every unit")).collect())
+    Ok(())
 }
 
 fn write_entry(path: &Path, entry: &Entry) -> std::io::Result<()> {
