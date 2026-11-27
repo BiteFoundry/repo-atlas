@@ -753,109 +753,123 @@ pub(crate) fn narrow(
     }
 
     // call sites of functions with type parameters
-    let mut contribs: Vec<Contrib> = Vec::new();
-    let mut tops: Vec<usize> = Vec::new();
-    for (di, d) in ix.documents.iter().enumerate() {
-        let syn = ctx.syntax[di].as_ref();
-        let lines: Vec<&str> = ctx.texts[di]
-            .as_deref()
-            .map(|t| t.lines().collect())
-            .unwrap_or_default();
-        for r in &d.refs {
-            let Some(targets) = ctx.by_symbol.get(r.symbol.as_str()) else {
-                continue;
-            };
-            let targets: Vec<usize> = targets
-                .iter()
-                .copied()
-                .filter(|&f| an.fns[f].as_ref().is_some_and(|fi| !fi.ctx.is_empty()))
-                .collect();
-            if targets.is_empty() {
-                continue;
-            }
-            // `use` items and doc comments name functions without calling them
-            if syn.is_some_and(|s| s.use_ranges.iter().any(|u| u.contains(r.at)))
-                || lines
-                    .get(r.at.line as usize)
-                    .is_some_and(|l| l.trim_start().starts_with("//"))
-            {
-                continue;
-            }
-            let call = syn.and_then(|s| {
-                let i = s.calls.partition_point(|c| c.at < r.at);
-                s.calls.get(i).filter(|c| c.at == r.at)
-            });
-            let Some(call) = call else {
-                tops.extend(&targets);
-                continue;
-            };
-            let g = ctx.enclosing(di, r.at);
-            for f in targets {
-                let fi = an.fns[f].as_ref().expect("filtered");
-                let mut eqs: Vec<(Ty, Ty, bool)> = Vec::new();
-                let has_self = fi.inputs.first().is_some_and(|(_, _, s)| *s);
-                let mut shapes: Vec<&Shape> = call.shapes.iter().collect();
-                if call.method {
-                    if let (true, Some(recv)) = (has_self, &call.recv) {
-                        eqs.push((fi.inputs[0].1.clone(), an.type_of(di, g, recv, r.at), true));
-                    }
-                } else if has_self && !shapes.is_empty() {
-                    let s0 = shapes.remove(0);
-                    eqs.push((fi.inputs[0].1.clone(), an.type_of(di, g, s0, r.at), true));
+    // each document's calls on their own, on several threads; put together in document order
+    let per_doc = crate::par::map(
+        ix.documents.len(),
+        |di| ix.documents[di].refs.len(),
+        |di| {
+            let an = &an;
+            let d = &ix.documents[di];
+            let mut contribs: Vec<Contrib> = Vec::new();
+            let mut tops: Vec<usize> = Vec::new();
+            let syn = ctx.syntax[di].as_ref();
+            let lines: Vec<&str> = ctx.texts[di]
+                .as_deref()
+                .map(|t| t.lines().collect())
+                .unwrap_or_default();
+            for r in &d.refs {
+                let Some(targets) = ctx.by_symbol.get(r.symbol.as_str()) else {
+                    continue;
+                };
+                let targets: Vec<usize> = targets
+                    .iter()
+                    .copied()
+                    .filter(|&f| an.fns[f].as_ref().is_some_and(|fi| !fi.ctx.is_empty()))
+                    .collect();
+                if targets.is_empty() {
+                    continue;
                 }
-                let rest = fi.inputs.iter().filter(|(_, _, s)| !*s);
-                for ((_, pt, _), s) in rest.zip(shapes) {
-                    eqs.push((pt.clone(), an.type_of(di, g, s, r.at), false));
-                }
-                let self_ty = g
-                    .and_then(|g| an.fns[g].as_ref())
-                    .and_then(|x| x.self_ty.clone());
-                let none = HashMap::new();
-                if let (Some(q), Some(st)) = (&call.qual, &fi.self_ty)
-                    && !q.args.is_empty()
+                // `use` items and doc comments name functions without calling them
+                if syn.is_some_and(|s| s.use_ranges.iter().any(|u| u.contains(r.at)))
+                    || lines
+                        .get(r.at.line as usize)
+                        .is_some_and(|l| l.trim_start().starts_with("//"))
                 {
-                    let args = q
-                        .args
-                        .iter()
-                        .map(|a| an.resolve(a, di, r.at, self_ty.as_ref(), &none, 0))
-                        .collect();
-                    eqs.push((st.clone(), Ty::Named(q.name.clone(), args), false));
+                    continue;
                 }
-                for (k, t) in call.turbofish.iter().enumerate() {
-                    if let Some(&p) = fi.own.get(k) {
-                        let t = an.resolve(t, di, r.at, self_ty.as_ref(), &none, 0);
-                        eqs.push((Ty::Param(p), t, false));
+                let call = syn.and_then(|s| {
+                    let i = s.calls.partition_point(|c| c.at < r.at);
+                    s.calls.get(i).filter(|c| c.at == r.at)
+                });
+                let Some(call) = call else {
+                    tops.extend(&targets);
+                    continue;
+                };
+                let g = ctx.enclosing(di, r.at);
+                for f in targets {
+                    let fi = an.fns[f].as_ref().expect("filtered");
+                    let mut eqs: Vec<(Ty, Ty, bool)> = Vec::new();
+                    let has_self = fi.inputs.first().is_some_and(|(_, _, s)| *s);
+                    let mut shapes: Vec<&Shape> = call.shapes.iter().collect();
+                    if call.method {
+                        if let (true, Some(recv)) = (has_self, &call.recv) {
+                            eqs.push((fi.inputs[0].1.clone(), an.type_of(di, g, recv, r.at), true));
+                        }
+                    } else if has_self && !shapes.is_empty() {
+                        let s0 = shapes.remove(0);
+                        eqs.push((fi.inputs[0].1.clone(), an.type_of(di, g, s0, r.at), true));
                     }
-                }
-                let mut bound = Vec::new();
-                for (p, _, _) in &eqs {
-                    p.params(&mut bound);
-                }
-                if fi.ctx.iter().any(|p| !bound.contains(p)) {
-                    // a parameter this call does not show (only in the return type, say)
-                    for &p in &fi.ctx {
-                        if !bound.contains(&p) {
-                            contribs.push(Contrib {
-                                f,
-                                g: None,
-                                pat: Ty::Param(p),
-                                act: Ty::Top,
-                                recv: false,
-                            });
+                    let rest = fi.inputs.iter().filter(|(_, _, s)| !*s);
+                    for ((_, pt, _), s) in rest.zip(shapes) {
+                        eqs.push((pt.clone(), an.type_of(di, g, s, r.at), false));
+                    }
+                    let self_ty = g
+                        .and_then(|g| an.fns[g].as_ref())
+                        .and_then(|x| x.self_ty.clone());
+                    let none = HashMap::new();
+                    if let (Some(q), Some(st)) = (&call.qual, &fi.self_ty)
+                        && !q.args.is_empty()
+                    {
+                        let args = q
+                            .args
+                            .iter()
+                            .map(|a| an.resolve(a, di, r.at, self_ty.as_ref(), &none, 0))
+                            .collect();
+                        eqs.push((st.clone(), Ty::Named(q.name.clone(), args), false));
+                    }
+                    for (k, t) in call.turbofish.iter().enumerate() {
+                        if let Some(&p) = fi.own.get(k) {
+                            let t = an.resolve(t, di, r.at, self_ty.as_ref(), &none, 0);
+                            eqs.push((Ty::Param(p), t, false));
                         }
                     }
-                }
-                for (pat, act, recv) in eqs {
-                    contribs.push(Contrib {
-                        f,
-                        g,
-                        pat,
-                        act,
-                        recv,
-                    });
+                    let mut bound = Vec::new();
+                    for (p, _, _) in &eqs {
+                        p.params(&mut bound);
+                    }
+                    if fi.ctx.iter().any(|p| !bound.contains(p)) {
+                        // a parameter this call does not show (only in the return type, say)
+                        for &p in &fi.ctx {
+                            if !bound.contains(&p) {
+                                contribs.push(Contrib {
+                                    f,
+                                    g: None,
+                                    pat: Ty::Param(p),
+                                    act: Ty::Top,
+                                    recv: false,
+                                });
+                            }
+                        }
+                    }
+                    for (pat, act, recv) in eqs {
+                        contribs.push(Contrib {
+                            f,
+                            g,
+                            pat,
+                            act,
+                            recv,
+                        });
+                    }
                 }
             }
-        }
+            (contribs, tops)
+        },
+    );
+    let mut contribs: Vec<Contrib> = Vec::new();
+    let mut tops: Vec<usize> = Vec::new();
+    for (c, t) in per_doc {
+        contribs.extend(c);
+        tops.extend(t);
     }
     for f in 0..ctx.defs.len() {
         if an.fns[f].as_ref().is_some_and(|fi| fi.foreign_trait) {

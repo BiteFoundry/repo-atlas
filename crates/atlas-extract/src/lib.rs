@@ -917,126 +917,152 @@ fn reference_sites(
     let linkable = ctx.ws.linkable();
     let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
     let mut sites: Vec<u64> = vec![0; defs.len()];
-    for (di, d) in ix.documents.iter().enumerate() {
-        if skip_doc[di] {
-            continue;
-        }
-        for r in &d.refs {
-            let Some(from) = ctx.enclosing(di, r.at) else {
-                continue;
-            };
-            if found.skip.contains(&(di, r.at)) {
-                continue;
+    // each document on its own, on several threads; put together in document order
+    let per_doc = par::map(
+        ix.documents.len(),
+        |di| ix.documents[di].refs.len(),
+        |di| {
+            let d = &ix.documents[di];
+            // the sites by the function they are in, and the functions a graph function calls
+            let mut got: Vec<(usize, Site)> = Vec::new();
+            let mut counted: Vec<usize> = Vec::new();
+            if skip_doc[di] {
+                return (got, counted);
             }
-            let cond = ctx.cond_at(di, r.at, from);
-            if let Some(to) = ctx.resolve(&r.symbol, di, r.at) {
-                if to != from && defs[to].role != Role::Test {
-                    let spawned = found.spawn[di].iter().any(|s| s.contains(r.at));
-                    let kind = if spawned {
-                        EdgeKind::Spawn
-                    } else {
-                        EdgeKind::Call
-                    };
-                    out[from].push(Site {
-                        to,
-                        kind,
-                        cond: cond.clone(),
-                        via: None,
-                        inferred: false,
-                    });
-                    if defs[from].role == Role::Graph && kind == EdgeKind::Call {
-                        sites[to] += 1;
-                    }
-                }
-                if !ix.is_trait_method(&r.symbol) {
+            for r in &d.refs {
+                let Some(from) = ctx.enclosing(di, r.at) else {
+                    continue;
+                };
+                if found.skip.contains(&(di, r.at)) {
                     continue;
                 }
-            }
-            if ix.is_trait_method(&r.symbol)
-                && let Some(sym) = Symbol::parse(&r.symbol)
-                && members.contains(sym.package.as_str())
-                && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
-                && let Some(list) = impls.get(&(trait_name(tr), m))
-            {
-                // Inside a trait's default method `m1`, `self.m2()` on the same trait cannot run
-                // for a type that overrides `m1` directly.
-                let self_default_m1 = if ix.is_trait_method(&defs[from].symbol)
-                    && defs[from]
-                        .symbol
-                        .rfind('#')
-                        .map(|i| &defs[from].symbol[..=i])
-                        == r.symbol.rfind('#').map(|i| &r.symbol[..=i])
-                    && is_self_call(ctx, di, r.at)
-                {
-                    defs[from]
-                        .symbol
-                        .rfind('#')
-                        .map(|i| &defs[from].symbol[i + 1..])
-                } else {
-                    None
-                };
-                let allowed = narrowed.get(&(di, r.at));
-                for &to in list {
-                    if allowed.is_some_and(|a| !a.contains(&to)) {
-                        continue;
-                    }
-                    if let Some(m1) = self_default_m1
-                        && let Some(i) = defs[to].symbol.rfind(']')
-                    {
-                        let mut over = String::with_capacity(i + 1 + m1.len());
-                        over.push_str(&defs[to].symbol[..=i]);
-                        over.push_str(m1);
-                        if ctx.by_symbol.contains_key(over.as_str()) {
-                            continue;
+                let cond = ctx.cond_at(di, r.at, from);
+                if let Some(to) = ctx.resolve(&r.symbol, di, r.at) {
+                    if to != from && defs[to].role != Role::Test {
+                        let spawned = found.spawn[di].iter().any(|s| s.contains(r.at));
+                        let kind = if spawned {
+                            EdgeKind::Spawn
+                        } else {
+                            EdgeKind::Call
+                        };
+                        got.push((
+                            from,
+                            Site {
+                                to,
+                                kind,
+                                cond: cond.clone(),
+                                via: None,
+                                inferred: false,
+                            },
+                        ));
+                        if defs[from].role == Role::Graph && kind == EdgeKind::Call {
+                            counted.push(to);
                         }
                     }
-                    // an implementation in a crate no program links with the caller's crate
-                    // cannot be what the call reaches
-                    let together = linkable.as_ref().is_none_or(|l| {
-                        l.get(defs[from].sym.package.as_str())
-                            .is_some_and(|s| s.contains(defs[to].sym.package.as_str()))
-                    });
-                    if to != from && together {
-                        out[from].push(Site {
-                            to,
-                            kind: EdgeKind::Dyn,
-                            cond: cond.clone(),
-                            via: None,
-                            inferred: true,
+                    if !ix.is_trait_method(&r.symbol) {
+                        continue;
+                    }
+                }
+                if ix.is_trait_method(&r.symbol)
+                    && let Some(sym) = Symbol::parse(&r.symbol)
+                    && members.contains(sym.package.as_str())
+                    && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
+                    && let Some(list) = impls.get(&(trait_name(tr), m))
+                {
+                    // Inside a trait's default method `m1`, `self.m2()` on the same trait cannot run
+                    // for a type that overrides `m1` directly.
+                    let self_default_m1 = if ix.is_trait_method(&defs[from].symbol)
+                        && defs[from]
+                            .symbol
+                            .rfind('#')
+                            .map(|i| &defs[from].symbol[..=i])
+                            == r.symbol.rfind('#').map(|i| &r.symbol[..=i])
+                        && is_self_call(ctx, di, r.at)
+                    {
+                        defs[from]
+                            .symbol
+                            .rfind('#')
+                            .map(|i| &defs[from].symbol[i + 1..])
+                    } else {
+                        None
+                    };
+                    let allowed = narrowed.get(&(di, r.at));
+                    for &to in list {
+                        if allowed.is_some_and(|a| !a.contains(&to)) {
+                            continue;
+                        }
+                        if let Some(m1) = self_default_m1
+                            && let Some(i) = defs[to].symbol.rfind(']')
+                        {
+                            let mut over = String::with_capacity(i + 1 + m1.len());
+                            over.push_str(&defs[to].symbol[..=i]);
+                            over.push_str(m1);
+                            if ctx.by_symbol.contains_key(over.as_str()) {
+                                continue;
+                            }
+                        }
+                        // an implementation in a crate no program links with the caller's crate
+                        // cannot be what the call reaches
+                        let together = linkable.as_ref().is_none_or(|l| {
+                            l.get(defs[from].sym.package.as_str())
+                                .is_some_and(|s| s.contains(defs[to].sym.package.as_str()))
                         });
+                        if to != from && together {
+                            got.push((
+                                from,
+                                Site {
+                                    to,
+                                    kind: EdgeKind::Dyn,
+                                    cond: cond.clone(),
+                                    via: None,
+                                    inferred: true,
+                                },
+                            ));
+                        }
                     }
                 }
             }
+            (got, counted)
+        },
+    );
+    for (got, counted) in per_doc {
+        for (from, site) in got {
+            out[from].push(site);
+        }
+        for to in counted {
+            sites[to] += 1;
         }
     }
     (out, sites)
 }
 
-/// Adds the sites that do not come from a plain reference: `?` conversions, callbacks and what the
-/// adapters found.
+/// The sites that do not come from a plain reference: `?` conversions and callbacks, by the
+/// function they are in, in the order they go after the reference sites.
 fn extra_sites(
     ctx: &Ctx,
     defs: &[Def],
     members: &HashSet<&str>,
     skip_doc: &[bool],
     found: &adapters::Found,
-    out: &mut [Vec<Site>],
-) {
+) -> Vec<(usize, Site)> {
+    let mut out = Vec::new();
     // `f(x)?` reaches `From::from` of the error types the two functions declare
     for (from, to, di, at) in convert::try_edges(ctx, skip_doc) {
         if to != from {
-            out[from].push(Site {
-                to,
-                kind: EdgeKind::Call,
-                cond: ctx.cond_at(di, at, from),
-                via: None,
-                inferred: true,
-            });
+            out.push((
+                from,
+                Site {
+                    to,
+                    kind: EdgeKind::Call,
+                    cond: ctx.cond_at(di, at, from),
+                    via: None,
+                    inferred: true,
+                },
+            ));
         }
     }
-    for (from, site) in callback::edges(ctx, defs, members, skip_doc, &found.skip) {
-        out[from].push(site);
-    }
+    out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
+    out
 }
 
 /// The number of call sites at which a function counts as a hub.
@@ -1399,9 +1425,14 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             found
         },
     );
-    let (mut out, sites) =
-        reference_sites(&ctx, &defs, &skip_doc, &members, &impls, &narrowed, &found);
-    extra_sites(&ctx, &defs, &members, &skip_doc, &found, &mut out);
+    // `?` conversions and callbacks beside the references; the sites go in in the same order
+    let (extra, (mut out, sites)) = par::both(
+        || extra_sites(&ctx, &defs, &members, &skip_doc, &found),
+        || reference_sites(&ctx, &defs, &skip_doc, &members, &impls, &narrowed, &found),
+    );
+    for (from, site) in extra {
+        out[from].push(site);
+    }
     for (from, site) in found.extra {
         out[from].push(site);
     }
