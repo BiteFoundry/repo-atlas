@@ -10,6 +10,14 @@ pub struct Target {
     pub kind: Vec<String>,
     /// relative to the workspace root
     pub src_path: String,
+    /// `true` when the target requires a cargo feature that the package's `default` feature set
+    /// does not turn on (`cargo build` / `cargo install` with default features skips it).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional_feature: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -47,6 +55,8 @@ struct RawTarget {
     name: String,
     kind: Vec<String>,
     src_path: PathBuf,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +74,31 @@ struct RawPackage {
     targets: Vec<RawTarget>,
     #[serde(default)]
     dependencies: Vec<RawDep>,
+    #[serde(default)]
+    features: std::collections::HashMap<String, Vec<String>>,
+}
+
+/// Package features turned on by `default`, expanded transitively within the package.
+fn default_features(
+    features: &std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashSet<String> {
+    let mut on = std::collections::HashSet::new();
+    let mut stack = Vec::new();
+    if features.contains_key("default") {
+        on.insert("default".to_string());
+        stack.push("default");
+    }
+    while let Some(name) = stack.pop() {
+        for entry in features.get(name).into_iter().flatten() {
+            if entry.contains('/') || entry.starts_with("dep:") {
+                continue;
+            }
+            if on.insert(entry.clone()) {
+                stack.push(entry.as_str());
+            }
+        }
+    }
+    on
 }
 
 #[derive(Deserialize)]
@@ -109,33 +144,38 @@ impl Workspace {
         let mut packages: Vec<Package> = m
             .packages
             .into_iter()
-            .map(|p| Package {
-                name: p.name,
-                dir: rel(root, p.manifest_path.parent().unwrap_or(root)),
-                description: p
-                    .description
-                    .map(|d| d.trim().to_string())
-                    .filter(|d| !d.is_empty()),
-                targets: p
-                    .targets
-                    .into_iter()
-                    .map(|t| Target {
-                        name: t.name,
-                        kind: t.kind,
-                        src_path: rel(root, &t.src_path),
-                    })
-                    .collect(),
-                deps: Some({
-                    let mut d: Vec<String> = p
-                        .dependencies
+            .map(|p| {
+                let defaults = default_features(&p.features);
+                Package {
+                    name: p.name,
+                    dir: rel(root, p.manifest_path.parent().unwrap_or(root)),
+                    description: p
+                        .description
+                        .map(|d| d.trim().to_string())
+                        .filter(|d| !d.is_empty()),
+                    targets: p
+                        .targets
                         .into_iter()
-                        .filter(|d| d.kind.is_none() && members.contains(&d.name))
-                        .map(|d| d.name)
-                        .collect();
-                    d.sort();
-                    d.dedup();
-                    d
-                }),
+                        .map(|t| Target {
+                            name: t.name,
+                            kind: t.kind,
+                            src_path: rel(root, &t.src_path),
+                            optional_feature: !t.required_features.is_empty()
+                                && t.required_features.iter().any(|f| !defaults.contains(f)),
+                        })
+                        .collect(),
+                    deps: Some({
+                        let mut d: Vec<String> = p
+                            .dependencies
+                            .into_iter()
+                            .filter(|d| d.kind.is_none() && members.contains(&d.name))
+                            .map(|d| d.name)
+                            .collect();
+                        d.sort();
+                        d.dedup();
+                        d
+                    }),
+                }
             })
             .collect();
         packages.sort_by(|a, b| a.name.cmp(&b.name));
@@ -229,5 +269,52 @@ mod tests {
         let mut old = ws.clone();
         old.packages[0].deps = None;
         assert!(old.linkable().is_none());
+    }
+
+    #[test]
+    fn optional_feature_targets() {
+        let json = r#"{
+            "workspace_root": "/w",
+            "packages": [{
+                "name": "app",
+                "manifest_path": "/w/app/Cargo.toml",
+                "description": null,
+                "features": {
+                    "default": ["a", "dep:serde", "other/x"],
+                    "a": ["b"],
+                    "b": ["a"],
+                    "fixture": []
+                },
+                "targets": [
+                    {"name": "plain", "kind": ["bin"], "src_path": "/w/app/src/main.rs"},
+                    {"name": "on-by-default", "kind": ["bin"], "src_path": "/w/app/src/bin/on.rs", "required-features": ["b"]},
+                    {"name": "test-fixture", "kind": ["bin"], "src_path": "/w/app/src/bin/fix.rs", "required-features": ["fixture"]},
+                    {"name": "mixed", "kind": ["bin"], "src_path": "/w/app/src/bin/mix.rs", "required-features": ["b", "fixture"]}
+                ],
+                "dependencies": []
+            }]
+        }"#;
+        let ws = Workspace::from_metadata(json).expect("metadata");
+        let flags: Vec<(&str, bool)> = ws.packages[0]
+            .targets
+            .iter()
+            .map(|t| (t.name.as_str(), t.optional_feature))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("plain", false),
+                ("on-by-default", false),
+                ("test-fixture", true),
+                ("mixed", true),
+            ]
+        );
+        // default-false targets omit `optional_feature` when serialized, and old JSON still loads
+        let plain_json = serde_json::to_string(&ws.packages[0].targets[0]).expect("ser");
+        assert!(!plain_json.contains("optional_feature"));
+        let old: Target =
+            serde_json::from_str(r#"{"name":"x","kind":["bin"],"src_path":"src/main.rs"}"#)
+                .expect("old target");
+        assert!(!old.optional_feature);
     }
 }

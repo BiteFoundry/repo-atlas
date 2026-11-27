@@ -239,6 +239,29 @@ fn run_daemon(action: DaemonCommand) -> Result<(), String> {
     }
 }
 
+#[derive(Parser)]
+#[command(name = "tool-tui")]
+pub struct InteractiveCli {
+    #[command(subcommand)]
+    pub command: Option<InteractiveCommand>,
+}
+
+#[derive(Subcommand)]
+pub enum InteractiveCommand {
+    /// Checks interactive setup.
+    Check,
+}
+
+pub fn dispatch_interactive(command: Option<InteractiveCommand>) -> Result<(), String> {
+    match command {
+        None => {
+            let site = ops::resolve_site();
+            ops::interactive_mode(site)
+        }
+        Some(InteractiveCommand::Check) => ops::status(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

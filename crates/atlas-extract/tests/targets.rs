@@ -260,6 +260,7 @@ fn input() -> (Index, Workspace) {
         name: name.into(),
         kind: vec![kind.into()],
         src_path: src.into(),
+        optional_feature: false,
     };
     let ws = Workspace {
         packages: vec![

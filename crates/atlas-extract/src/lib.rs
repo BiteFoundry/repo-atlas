@@ -649,7 +649,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     }
 
     let mut commands = found.commands;
-    commands.extend(bin_commands(ws, &functions));
+    commands.extend(bin_commands(&ctx, &functions, &test_dirs));
     let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
     for c in input.config.commands() {
         if fn_ids.contains(c.root.as_str()) {
@@ -1137,10 +1137,37 @@ pub fn to_text(atlas: &Atlas) -> String {
     s
 }
 
-/// One command per binary target: its `main`.
-fn bin_commands(ws: &Workspace, functions: &[Function]) -> Vec<Command> {
+/// Binary names invoked via `CARGO_BIN_EXE_<name>` in test code.
+fn test_bin_exes(ctx: &Ctx, test_dirs: &[String]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for (di, d) in ctx.ix.documents.iter().enumerate() {
+        let Some(syn) = &ctx.syntax[di] else {
+            continue;
+        };
+        let in_test_doc = ctx.ws.in_package(&d.path).starts_with("tests/")
+            || test_dirs.iter().any(|t| {
+                d.path
+                    .strip_prefix(t.as_str())
+                    .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+            });
+        for (pos, s) in &syn.strings {
+            let Some(bin) = s.strip_prefix("CARGO_BIN_EXE_") else {
+                continue;
+            };
+            if in_test_doc || ctx.enclosing(di, *pos).is_some_and(|i| !ctx.is_graph(i)) {
+                names.insert(bin.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// One command per binary target: its `main`. A binary that requires a non-default cargo feature
+/// and is invoked via `CARGO_BIN_EXE_<name>` in test code goes into the `시험 도구` group.
+fn bin_commands(ctx: &Ctx, functions: &[Function], test_dirs: &[String]) -> Vec<Command> {
+    let test_bins = test_bin_exes(ctx, test_dirs);
     let mut out = Vec::new();
-    for p in &ws.packages {
+    for p in &ctx.ws.packages {
         for t in p
             .targets
             .iter()
@@ -1151,9 +1178,14 @@ fn bin_commands(ws: &Workspace, functions: &[Function]) -> Vec<Command> {
             }) else {
                 continue;
             };
+            let group = if t.optional_feature && test_bins.contains(&t.name) {
+                "시험 도구"
+            } else {
+                "실행 파일"
+            };
             out.push(Command {
                 id: format!("bin:{}", t.name),
-                group: "실행 파일".into(),
+                group: group.into(),
                 verb: "BIN".into(),
                 label: t.name.clone(),
                 root: main.id.clone(),
@@ -1196,6 +1228,7 @@ mod tests {
             name: name.into(),
             kind: vec![kind.into()],
             src_path: src.into(),
+            optional_feature: false,
         };
         let p = workspace::Package {
             name: "uv".into(),

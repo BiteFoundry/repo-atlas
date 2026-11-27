@@ -160,6 +160,10 @@ pub struct Arm {
     pub binds: Vec<String>,
     /// in a block of several statements: its statements, in order (empty otherwise)
     pub stmts: Vec<ArmStmt>,
+    /// the arm's pattern matches `None` (or `Option::None`)
+    pub pat_none: bool,
+    /// the arm's pattern wraps a value in `Some(…)` (or `Option::Some(…)`)
+    pub pat_some: bool,
 }
 
 /// A statement of an arm's block (see [`Arm::stmts`]).
@@ -252,6 +256,8 @@ pub struct ClapType {
     pub is_enum: bool,
     /// `#[command(name = "…")]`
     pub cmd_name: Option<String>,
+    /// `#[command(about = "…")]`
+    pub about: Option<String>,
     /// the types of its `#[command(subcommand)]` fields
     pub subs: Vec<String>,
     /// the types of its `#[command(flatten)]` fields
@@ -717,6 +723,39 @@ fn pat_names(p: &syn::Pat) -> Vec<String> {
     v.0
 }
 
+/// Whether a pattern matches `None` (or `Option::None`).
+fn is_none_pat(p: &syn::Pat) -> bool {
+    match p {
+        syn::Pat::Ident(i) => i.subpat.is_none() && i.ident == "None",
+        syn::Pat::Path(p) => {
+            let segs = path_segments(&p.path);
+            matches!(segs.as_slice(), [n] if n == "None")
+                || matches!(segs.as_slice(), [.., o, n] if o == "Option" && n == "None")
+        }
+        syn::Pat::Reference(r) => is_none_pat(&r.pat),
+        syn::Pat::Paren(p) => is_none_pat(&p.pat),
+        syn::Pat::Or(o) => o.cases.iter().any(is_none_pat),
+        _ => false,
+    }
+}
+
+/// Whether a pattern wraps a value in `Some(…)` (or `Option::Some(…)`).
+fn is_some_pat(p: &syn::Pat) -> bool {
+    match p {
+        syn::Pat::TupleStruct(t) => {
+            let segs = path_segments(&t.path);
+            t.elems.len() == 1
+                && (matches!(segs.as_slice(), [w] if w == "Some")
+                    || matches!(segs.as_slice(), [.., o, s] if o == "Option" && s == "Some"))
+        }
+        syn::Pat::Reference(r) => is_some_pat(&r.pat),
+        syn::Pat::Paren(p) => is_some_pat(&p.pat),
+        syn::Pat::Ident(i) => i.subpat.as_ref().is_some_and(|(_, sub)| is_some_pat(sub)),
+        syn::Pat::Or(o) => o.cases.iter().any(is_some_pat),
+        _ => false,
+    }
+}
+
 /// Every identifier in some code, with the names a format string reads (`format!("{n} {key:?}")`).
 fn idents(ts: TokenStream, out: &mut Vec<String>) {
     fn add(out: &mut Vec<String>, s: String) {
@@ -1087,6 +1126,8 @@ impl Walker<'_> {
                     } else {
                         Vec::new()
                     },
+                    pat_none: false,
+                    pat_some: false,
                 });
             }
             let Some((_, other)) = &cur.else_branch else {
@@ -1697,6 +1738,8 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 match_at,
                 binds: pat_names(&arm.pat),
                 stmts,
+                pat_none: is_none_pat(&arm.pat),
+                pat_some: is_some_pat(&arm.pat),
             });
         }
         visit::visit_expr_match(self, e);
@@ -1770,6 +1813,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                         .iter()
                         .filter(|a| clap_attr(a))
                         .find_map(|a| attr_value(a, "name")),
+                    about: e
+                        .attrs
+                        .iter()
+                        .filter(|a| clap_attr(a))
+                        .find_map(|a| attr_value(a, "about"))
+                        .map(|a| one_line(&a)),
                     subs: Vec::new(),
                     flats: Vec::new(),
                 });
@@ -1958,6 +2007,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                     .iter()
                     .filter(|a| clap_attr(a))
                     .find_map(|a| attr_value(a, "name")),
+                about: s
+                    .attrs
+                    .iter()
+                    .filter(|a| clap_attr(a))
+                    .find_map(|a| attr_value(a, "about"))
+                    .map(|a| one_line(&a)),
                 subs: marked("subcommand"),
                 flats: marked("flatten"),
             });
@@ -2209,7 +2264,7 @@ fn f() {
 
     #[test]
     fn clap_holders() {
-        let src = "#[derive(Parser)]\n#[command(name = \"app\", version)]\nstruct Cli {\n    #[command(subcommand)]\n    command: Option<Box<Cmd>>,\n    #[command(flatten)]\n    global: Globals,\n}\n#[derive(clap::Subcommand)]\n#[command(rename_all = \"snake_case\")]\nenum Cmd {\n    #[command(visible_alias = \"s\")]\n    SetUp { #[command(subcommand)] action: Box<SetCmd>, x: u8 },\n    Pip(PipNs),\n    #[command(flatten)]\n    More(MoreCmd),\n}\n#[derive(Args)]\nstruct PipNs {\n    #[command(subcommand)]\n    command: PipCmd,\n}\n";
+        let src = "#[derive(Parser)]\n#[command(name = \"app\", about = \"Runs the app\", version)]\nstruct Cli {\n    #[command(subcommand)]\n    command: Option<Box<Cmd>>,\n    #[command(flatten)]\n    global: Globals,\n}\n#[derive(clap::Subcommand)]\n#[command(rename_all = \"snake_case\")]\nenum Cmd {\n    #[command(visible_alias = \"s\")]\n    SetUp { #[command(subcommand)] action: Box<SetCmd>, x: u8 },\n    Pip(PipNs),\n    #[command(flatten)]\n    More(MoreCmd),\n}\n#[derive(Args)]\nstruct PipNs {\n    #[command(subcommand)]\n    command: PipCmd,\n}\n";
         let s = parse(src).expect("parse");
         let v: Vec<(&str, bool, Vec<&str>)> = s
             .variants
@@ -2235,16 +2290,16 @@ fn f() {
             .iter()
             .map(|t| {
                 format!(
-                    "{} {} {:?} {:?} {:?}",
-                    t.name, t.parser, t.cmd_name, t.subs, t.flats
+                    "{} {} {:?} {:?} {:?} {:?}",
+                    t.name, t.parser, t.cmd_name, t.about, t.subs, t.flats
                 )
             })
             .collect();
         assert_eq!(
             t,
             [
-                r#"Cli true Some("app") ["Cmd"] ["Globals"]"#,
-                r#"PipNs false None ["PipCmd"] []"#,
+                r#"Cli true Some("app") Some("Runs the app") ["Cmd"] ["Globals"]"#,
+                r#"PipNs false None None ["PipCmd"] []"#,
             ]
         );
     }
@@ -2334,7 +2389,7 @@ fn f() {
         assert_eq!(renamed("PutItem", Some("lower")), "putitem");
         assert_eq!(renamed("PutItem", Some("verbatim")), "PutItem");
         assert_eq!(renamed("PutItem", None), "put-item");
-        let arms = "impl Cmd {\n    fn run(&self) {\n        match self {\n            Self::ListAll => a(),\n            _ => {}\n        }\n        match o {\n            Some(cli::Cmd::Remove { x }) => b(x),\n            Ok(&Cmd::ListAll) => {}\n            Some(x) => c(x),\n        }\n    }\n}\n";
+        let arms = "impl Cmd {\n    fn run(&self) {\n        match self {\n            Self::ListAll => a(),\n            _ => {}\n        }\n        match o {\n            Some(cli::Cmd::Remove { x }) => b(x),\n            Ok(&Cmd::ListAll) => {}\n            Some(x) => c(x),\n            Option::None => d(),\n            None => e(),\n        }\n    }\n}\n";
         let mods = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = \"t/x.rs\"]\nmod x;\n#[cfg(not(test))]\nmod y;\nmod z { #[cfg(test)] mod w; }\n#[cfg(test)]\nmod inline {}\n";
         let m = parse(mods).expect("parse");
         assert_eq!(
@@ -2363,7 +2418,23 @@ fn f() {
                 vec![],
                 vec!["cli", "Cmd", "Remove"],
                 vec!["Cmd", "ListAll"],
+                vec![],
+                vec!["Option", "None"],
                 vec![]
+            ]
+        );
+        let opt_flags: Vec<(bool, bool)> =
+            p.arms.iter().map(|a| (a.pat_none, a.pat_some)).collect();
+        assert_eq!(
+            opt_flags,
+            [
+                (false, false),
+                (false, false),
+                (false, true),
+                (false, false),
+                (false, true),
+                (true, false),
+                (true, false),
             ]
         );
         assert_eq!(p.arms[2].alts[0][0].at, Pos { line: 7, col: 27 });
