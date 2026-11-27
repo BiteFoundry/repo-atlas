@@ -36,7 +36,7 @@ use atlas_model::schema::{
     Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub, Policy,
     Repo,
 };
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use parse::{Call, Def, FnKind, Scope, Sites, Tu, Unit};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -276,14 +276,19 @@ impl Laps {
 /// JSON, in the job's order.
 pub fn worker(input: &str) -> anyhow::Result<String> {
     let job: Job = serde_json::from_str(input).context("작업 형식")?;
-    let tus = parse_here(&job.scope, &job.units)?;
+    let mut tus = Vec::with_capacity(job.units.len());
+    parse_here(&job.scope, &job.units, &mut |_, tu| tus.push(tu))?;
     Ok(serde_json::to_string(&tus)?)
 }
 
-fn parse_here(scope: &Scope, units: &[Unit]) -> anyhow::Result<Vec<Tu>> {
+/// Parses `units` in this process and hands each result to `done` in their order.
+fn parse_here(scope: &Scope, units: &[Unit], done: cache::Done) -> anyhow::Result<()> {
     let _guard = lock();
     let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
-    Ok(units.iter().map(|u| parser.parse(u, scope)).collect())
+    for (i, u) in units.iter().enumerate() {
+        done(i, parser.parse(u, scope));
+    }
+    Ok(())
 }
 
 /// The work of one parsing process, a unit at a time (C3-3): the first line of `input` is the
@@ -295,6 +300,8 @@ pub fn worker_lines(
 ) -> anyhow::Result<()> {
     let _guard = lock();
     let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    // a result is written whole with one write, not in the pieces the JSON writer makes
+    let mut buf: Vec<u8> = Vec::new();
     let mut lines = input.lines();
     let scope: Scope = match lines.next() {
         Some(l) => serde_json::from_str(&l.context("작업 읽기")?).context("작업 형식")?,
@@ -307,37 +314,46 @@ pub fn worker_lines(
         }
         let unit: Unit = serde_json::from_str(&line).context("작업 형식")?;
         let tu = parser.parse(&unit, &scope);
-        serde_json::to_writer(&mut output, &tu)?;
-        output.write_all(b"\n")?;
+        buf.clear();
+        serde_json::to_writer(&mut buf, &tu)?;
+        drop(tu);
+        buf.push(b'\n');
+        output.write_all(&buf)?;
         output.flush().context("결과 쓰기")?;
     }
     Ok(())
 }
 
-/// Parses `units` in `jobs` worker processes and gives the results in the units' order. The
-/// processes take the units from one queue, the largest source files first, so that one slow
-/// process does not hold up the end (C3-3); a result is read as soon as its unit is parsed. Which
-/// process parses a unit does not change its result.
+/// Parses `units` in `jobs` worker processes. The processes take the units from one queue, the
+/// largest source files first, so that one slow process does not hold up the end (C3-3); a result
+/// is read as soon as its unit is parsed and handed to `done` (by the unit's index, in the order
+/// the results come) on this thread while the processes go on. Which process parses a unit does
+/// not change its result.
 fn parse_all(
     scope: &Scope,
     units: &[Unit],
     jobs: usize,
     worker: Option<&WorkerCommand>,
-) -> anyhow::Result<Vec<Tu>> {
-    use std::sync::Mutex;
+    done: cache::Done,
+) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
-        return parse_here(scope, units);
+        return parse_here(scope, units, done);
     };
     let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
     let mut order: Vec<usize> = (0..units.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(size(&units[i])), i));
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let slots: Mutex<Vec<Option<Tu>>> = Mutex::new((0..units.len()).map(|_| None).collect());
+    // results handed on: each unit's comes once
+    let mut got = 0;
     let scope_line = serde_json::to_string(scope)?;
-    let (next, stop, slots, order) = (&next, &stop, &slots, &order);
+    let (next, stop, order) = (&next, &stop, &order);
+    // the threads that talk to the processes decode the results and send them here: `done`
+    // (the parse cache's store) runs on this thread, one result at a time, as in a build
+    // without processes
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Tu)>();
     let results: Vec<anyhow::Result<()>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..jobs)
             .map(|_| {
@@ -347,8 +363,10 @@ fn parse_all(
                     }
                     order.get(next.fetch_add(1, Ordering::Relaxed)).copied()
                 };
-                let put = |i: usize, tu: Tu| {
-                    slots.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(tu);
+                let tx = tx.clone();
+                let put = move |i: usize, tu: Tu| {
+                    // the receiver lives until every thread has ended
+                    let _ = tx.send((i, tu));
                 };
                 let (start, scope_line) = (start, &scope_line);
                 s.spawn(move || {
@@ -360,6 +378,11 @@ fn parse_all(
                 })
             })
             .collect();
+        drop(tx);
+        for (i, tu) in rx {
+            done(i, tu);
+            got += 1;
+        }
         handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|_| bail!("파싱 스레드가 멈춤")))
@@ -368,11 +391,10 @@ fn parse_all(
     for r in results {
         r?;
     }
-    let slots = std::mem::take(&mut *slots.lock().unwrap_or_else(|e| e.into_inner()));
-    slots
-        .into_iter()
-        .map(|t| t.context("파싱 프로세스의 결과가 모자람"))
-        .collect()
+    if got < units.len() {
+        bail!("파싱 프로세스의 결과가 모자람");
+    }
+    Ok(())
 }
 
 /// One worker process: gives it units from `take` one at a time and hands each result to `put`.
@@ -407,10 +429,14 @@ fn run_worker(
     let mut stdout = std::io::BufReader::new(child.stdout.take().context("stdout")?);
     let mut work = || -> anyhow::Result<()> {
         writeln!(stdin, "{scope_line}").context("작업 쓰기")?;
-        let mut line = String::new();
-        while let Some(i) = take() {
+        let send = |stdin: &mut std::process::ChildStdin, i: usize| -> anyhow::Result<()> {
             writeln!(stdin, "{}", serde_json::to_string(&units[i])?).context("작업 쓰기")?;
-            stdin.flush().context("작업 쓰기")?;
+            stdin.flush().context("작업 쓰기")
+        };
+        let Some(mut i) = take() else { return Ok(()) };
+        send(&mut stdin, i)?;
+        let mut line = String::new();
+        loop {
             line.clear();
             if stdout.read_line(&mut line).context("파싱 프로세스 출력")? == 0 {
                 bail!(
@@ -418,12 +444,23 @@ fn run_worker(
                     units[i].file.display()
                 );
             }
+            // the next unit goes to the process before this result is decoded and kept (and
+            // stored in the cache), so that the process parses meanwhile; a failure to send it
+            // counts after this result's (C3-3)
+            let next = take();
+            let sent = next.map(|n| send(&mut stdin, n));
             put(
                 i,
                 serde_json::from_str(&line).context("파싱 프로세스 출력 형식")?,
             );
+            match (next, sent) {
+                (Some(n), Some(r)) => {
+                    r?;
+                    i = n;
+                }
+                _ => return Ok(()),
+            }
         }
-        Ok(())
     };
     let worked = work();
     drop(stdin);
@@ -774,21 +811,36 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let t = Instant::now();
     let jobs = o.jobs.max(1).min(units.len());
     let plain: Vec<Unit> = units.iter().map(|(_, u)| u.clone()).collect();
-    let (tus, cache_stats) = match extra.cache {
+    // 17-12: each result is gathered (its definitions merged) as soon as the ones before it are,
+    // not after every unit is held
+    let unit_targets: Vec<Option<usize>> = units
+        .iter()
+        .map(|(r, _)| unit_target(&targets, r, &o.repo.name))
+        .collect();
+    let mut gathered = Gather::new(unit_targets);
+    let mut gather = |_: usize, tu: Tu| gathered.add(tu);
+    let cache_stats = match extra.cache {
         Some(c) => {
             let mut session = c.session(&scope, cmake_build.as_deref());
-            let tus = cache::parse(&mut session, &plain, |misses| {
-                parse_all(&scope, misses, jobs, o.worker)
+            cache::parse(&mut session, &plain, &mut gather, |misses, done| {
+                parse_all(&scope, misses, jobs, o.worker, done)
             })?;
-            (tus, Some(session.stats))
+            Some(session.stats)
         }
-        None => (parse_all(&scope, &plain, jobs, o.worker)?, None),
+        None => {
+            let mut order = cache::InOrder::new(&mut gather);
+            parse_all(&scope, &plain, jobs, o.worker, &mut |i, tu| {
+                order.put(i, tu)
+            })?;
+            None
+        }
     };
+    drop(plain);
     times.push(("파싱", t.elapsed().as_secs_f64()));
 
     let t = Instant::now();
     let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
-    let (atlas, mut report) = assemble(o, &scope, &targets, &project, &units, tus, &read);
+    let (atlas, mut report) = assemble(o, &scope, &targets, &project, &units, gathered, &read);
     report.compile_commands = cc.display().to_string();
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
     report.skipped_units = skipped;
@@ -812,31 +864,169 @@ fn unit_target(targets: &Targets, rel: &str, top: &str) -> Option<usize> {
         .or_else(|| targets.index_of(&top_folder(rel, top)))
 }
 
-/// The data from the parsed units. `read` gives a repository file by its relative path.
-fn assemble(
-    o: &Options,
-    scope: &Scope,
-    targets: &Targets,
-    project: &tests_api::Project,
-    units: &[(String, Unit)],
-    mut tus: Vec<Tu>,
-    read: &dyn Fn(&str) -> Option<String>,
-) -> (Atlas, BuildReport) {
-    let _ = scope;
-    let mut laps = Laps::new("assemble");
-    let top = o.repo.name.clone();
-    let mut report = BuildReport {
-        translation_units: units.len(),
-        targets_from: targets.from.into(),
-        ..BuildReport::default()
+/// The units' results as they come, one at a time in the units' order (17-12): what the report
+/// counts of each, its definitions merged into the functions so far, and the rest of the result,
+/// kept for the steps that read every unit's facts (tests, CLI, HTTP, indirect edges). The units
+/// are not all held whole at once: a header function read by hundreds of units is kept once as
+/// soon as each unit comes, and the copies are let go with their unit.
+#[derive(Default)]
+struct Gather {
+    /// the failed units and the error lines of the report
+    report: BuildReport,
+    /// the call sites' counts (their places are in `unresolved_at`)
+    sites: Sites,
+    /// the unresolved calls' places, each once, in the order first seen (C3-3)
+    unresolved_at: IndexSet<String>,
+    /// definitions merged by (USR, file, line): one function seen by several units is one, and
+    /// two programs' functions of the same name (each `main`) stay two
+    merged: Vec<Merged>,
+    /// USR → (file, start line, merged index): looked up with the definition's own strings
+    by_key: HashMap<String, Vec<(String, u32, usize)>>,
+    /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`). A
+    /// header function read by hundreds of units brings its calls from each; looking them up in
+    /// the kept list was quadratic in a large C++ repository
+    kept_calls: HashMap<(usize, parse::At), Vec<usize>>,
+    /// virtual method → the methods it overrides directly
+    bases: HashMap<String, Vec<String>>,
+    /// each unit's result without its definitions, virtual methods, error lines, unresolved
+    /// places and what only parsing and the cache read, and without the facts that repeat
+    /// earlier ones (`Gather::add`)
+    tus: Vec<Tu>,
+    /// unit → target
+    unit_targets: Vec<Option<usize>>,
+    /// the facts kept so far that `Gather::add` drops repeats of
+    seen_word_calls: Seen,
+    seen_call_facts: Seen,
+    seen_classes: Seen,
+}
+
+/// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
+type Seen = HashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
+
+/// A hash of `x` that finds the facts it may equal (the same in every run).
+fn hash_of(x: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
+/// `list`, unit `ui`'s facts, without those equal to one kept before (from an earlier unit, or
+/// earlier in `list`) in the same `group`; `kept` gives an earlier unit's kept list. The hash
+/// only finds the candidates: a fact is dropped only when it is equal to one.
+fn keep_new<'a, T: PartialEq + 'a>(
+    list: Vec<T>,
+    ui: usize,
+    group: Option<usize>,
+    seen: &mut Seen,
+    hash: impl Fn(&T) -> u64,
+    kept: impl Fn(usize) -> &'a [T],
+) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for x in list {
+        let places = seen.entry((group, hash(&x))).or_default();
+        let repeat = places.iter().any(|&(u, p)| {
+            if u == ui {
+                out[p] == x
+            } else {
+                kept(u)[p] == x
+            }
+        });
+        if !repeat {
+            places.push((ui, out.len()));
+            out.push(x);
+        }
+    }
+    out.shrink_to_fit();
+    out
+}
+
+/// Adds `overrides` to the methods `usr` overrides directly, each once.
+fn add_bases(bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[String]) {
+    let add = |e: &mut Vec<String>| {
+        for b in overrides {
+            if !e.contains(b) {
+                e.push(b.clone());
+            }
+        }
     };
-    let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
-    report.lang = lang.into();
-    let mut sites = Sites::default();
-    // C3-3: a set beside the list, so that a large repository's tens of thousands of unresolved
-    // calls are not compared with each other (the list keeps its first-seen order)
-    let mut unresolved_seen: HashSet<&str> = HashSet::new();
-    for tu in &tus {
+    match bases.get_mut(usr) {
+        Some(e) => add(e),
+        None => {
+            let mut e = Vec::new();
+            add(&mut e);
+            bases.insert(usr.to_string(), e);
+        }
+    }
+}
+
+impl Gather {
+    /// Gathers the units whose targets are `unit_targets`.
+    fn new(unit_targets: Vec<Option<usize>>) -> Self {
+        Self {
+            unit_targets,
+            ..Self::default()
+        }
+    }
+
+    /// Takes the next unit's result.
+    fn add(&mut self, mut tu: Tu) {
+        let ui = self.tus.len();
+        self.count(&mut tu);
+        for v in std::mem::take(&mut tu.virtuals) {
+            add_bases(&mut self.bases, &v.usr, &v.overrides);
+        }
+        for d in std::mem::take(&mut tu.defs) {
+            self.merge(ui, d);
+        }
+        tu.includes = Vec::new();
+        tu.vendored = Vec::new();
+        self.drop_repeats(ui, &mut tu);
+        self.tus.push(tu);
+    }
+
+    /// Drops the facts of `tu` that repeat one kept from an earlier unit, where the step that
+    /// reads them uses only the first of equal ones (17-12): a header's facts come again from
+    /// every unit that includes it, and were most of what the units' results kept.
+    /// - CLI calls: `cli::commands` takes a call once per (function, callee, argument, word,
+    ///   branch)
+    /// - call facts of the indirect edges: `indirect`'s channels take a fact once per unit
+    ///   target, so only one from a unit of the same target is dropped
+    /// - classes: `tests_api::Found::new` adds a class's public members to the first of its USR;
+    ///   an equal one adds none
+    fn drop_repeats(&mut self, ui: usize, tu: &mut Tu) {
+        let tus = &self.tus;
+        tu.cli.calls = keep_new(
+            std::mem::take(&mut tu.cli.calls),
+            ui,
+            None,
+            &mut self.seen_word_calls,
+            |c| hash_of(&(&c.func, &c.callee, c.arg, &c.word, c.branch)),
+            |u| &tus[u].cli.calls,
+        );
+        let target = self.unit_targets.get(ui).copied().flatten();
+        tu.indirect.calls = keep_new(
+            std::mem::take(&mut tu.indirect.calls),
+            ui,
+            target,
+            &mut self.seen_call_facts,
+            |c| hash_of(&(&c.owner, &c.usr, c.dynamic, c.fwd, &c.obj, &c.obj_t)),
+            |u| &tus[u].indirect.calls,
+        );
+        tu.tests_api.classes = keep_new(
+            std::mem::take(&mut tu.tests_api.classes),
+            ui,
+            None,
+            &mut self.seen_classes,
+            |c| hash_of(&(&c.usr, c.line, &c.public)),
+            |u| &tus[u].tests_api.classes,
+        );
+    }
+
+    /// The unit's failure, error lines and call sites in the report's counts; its error lines
+    /// and unresolved places are taken.
+    fn count(&mut self, tu: &mut Tu) {
+        let report = &mut self.report;
         if let Some(f) = &tu.failed {
             report.failed_units.push(format!("{}: {f}", tu.file));
         }
@@ -848,7 +1038,8 @@ fn assemble(
                 }
             }
         }
-        let s = &tu.sites;
+        tu.errors = Vec::new();
+        let (s, sites) = (&mut tu.sites, &mut self.sites);
         sites.total += s.total;
         sites.repo += s.repo;
         sites.external += s.external;
@@ -858,12 +1049,57 @@ fn assemble(
         sites.copies += s.copies;
         sites.conversions += s.conversions;
         sites.type_param += s.type_param;
-        for u in &s.unresolved_at {
-            if unresolved_seen.insert(u.as_str()) {
-                sites.unresolved_at.push(u.clone());
+        // C3-3: a set that keeps the order, so that a large repository's tens of thousands of
+        // unresolved calls are not compared with each other
+        for u in std::mem::take(&mut s.unresolved_at) {
+            self.unresolved_at.insert(u);
+        }
+    }
+
+    /// Merges a definition of unit `ui`. 17-2: it is moved here, not copied, and one seen
+    /// again is dropped with its unit's copy.
+    fn merge(&mut self, ui: usize, mut d: Def) {
+        add_bases(&mut self.bases, &d.usr, &d.overrides);
+        let found = self.by_key.get(d.usr.as_str()).and_then(|l| {
+            l.iter()
+                .find(|(f, line, _)| *f == d.file && *line == d.start.line)
+                .map(|x| x.2)
+        });
+        let calls = std::mem::take(&mut d.calls);
+        match found {
+            Some(i) => {
+                let m = &mut self.merged[i];
+                m.units.push(ui);
+                for c in calls {
+                    let kept = self.kept_calls.entry((i, c.at)).or_default();
+                    if !kept.iter().any(|&k| m.calls[k].0.usr == c.usr) {
+                        kept.push(m.calls.len());
+                        m.calls.push((c, ui));
+                    }
+                }
+            }
+            None => {
+                let i = self.merged.len();
+                for (k, c) in calls.iter().enumerate() {
+                    self.kept_calls.entry((i, c.at)).or_default().push(k);
+                }
+                self.by_key.entry(d.usr.clone()).or_default().push((
+                    d.file.clone(),
+                    d.start.line,
+                    i,
+                ));
+                self.merged.push(Merged {
+                    def: d,
+                    units: vec![ui],
+                    calls: calls.into_iter().map(|c| (c, ui)).collect(),
+                });
             }
         }
     }
+}
+
+/// The call-site counts and the first unresolved places in the report.
+fn report_sites(report: &mut BuildReport, sites: &Sites, unresolved_at: IndexSet<String>) {
     report.call_sites = CallSites {
         total: sites.total,
         repo: sites.repo,
@@ -876,96 +1112,17 @@ fn assemble(
         unresolved_type_param: sites.type_param,
     };
     report.unresolved_call_ratio = ratio(sites.unresolved, sites.total);
-    report.unresolved_call_sites = sites
-        .unresolved_at
-        .into_iter()
-        .take(UNRESOLVED_KEPT)
-        .collect();
+    report.unresolved_call_sites = unresolved_at.into_iter().take(UNRESOLVED_KEPT).collect();
+}
 
-    laps.lap("sites");
-    // 1. definitions merged by (USR, file, line): one function seen by several units is one, and
-    // two programs' functions of the same name (each `main`) stay two
-    // 17-2: the units' definitions are moved here, not copied, and one seen again is dropped
-    // with its unit's copy, so a header function read by hundreds of units is held once
-    let mut merged: Vec<Merged> = Vec::new();
-    // USR → (file, start line, merged index): looked up with the definition's own strings
-    let mut by_key: HashMap<String, Vec<(String, u32, usize)>> = HashMap::new();
-    // C3-3: (merged index, position) → the kept calls there (indices into its `calls`). A header
-    // function read by hundreds of units brings its calls from each; looking them up in the kept
-    // list was quadratic in a large C++ repository
-    let mut kept_calls: HashMap<(usize, parse::At), Vec<usize>> = HashMap::new();
-    // virtual method → the methods it overrides directly
-    let mut bases: HashMap<String, Vec<String>> = HashMap::new();
-    let add_bases = |bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[String]| {
-        let add = |e: &mut Vec<String>| {
-            for b in overrides {
-                if !e.contains(b) {
-                    e.push(b.clone());
-                }
-            }
-        };
-        match bases.get_mut(usr) {
-            Some(e) => add(e),
-            None => {
-                let mut e = Vec::new();
-                add(&mut e);
-                bases.insert(usr.to_string(), e);
-            }
-        }
-    };
-    for (ui, tu) in tus.iter_mut().enumerate() {
-        for v in std::mem::take(&mut tu.virtuals) {
-            add_bases(&mut bases, &v.usr, &v.overrides);
-        }
-        for mut d in std::mem::take(&mut tu.defs) {
-            add_bases(&mut bases, &d.usr, &d.overrides);
-            let found = by_key.get(d.usr.as_str()).and_then(|l| {
-                l.iter()
-                    .find(|(f, line, _)| *f == d.file && *line == d.start.line)
-                    .map(|x| x.2)
-            });
-            let calls = std::mem::take(&mut d.calls);
-            match found {
-                Some(i) => {
-                    let m = &mut merged[i];
-                    m.units.push(ui);
-                    for c in calls {
-                        let kept = kept_calls.entry((i, c.at)).or_default();
-                        if !kept.iter().any(|&k| m.calls[k].0.usr == c.usr) {
-                            kept.push(m.calls.len());
-                            m.calls.push((c, ui));
-                        }
-                    }
-                }
-                None => {
-                    let i = merged.len();
-                    for (k, c) in calls.iter().enumerate() {
-                        kept_calls.entry((i, c.at)).or_default().push(k);
-                    }
-                    by_key.entry(d.usr.clone()).or_default().push((
-                        d.file.clone(),
-                        d.start.line,
-                        i,
-                    ));
-                    merged.push(Merged {
-                        def: d,
-                        units: vec![ui],
-                        calls: calls.into_iter().map(|c| (c, ui)).collect(),
-                    });
-                }
-            }
-        }
-    }
-    drop(by_key);
-    drop(kept_calls);
-    laps.lap("merge");
-    // file order, then where they start
+/// Sorts the merged functions by file and start and gives each its code; functions whose text
+/// cannot be cut are left out. The functions of a file are next to each other then, so each file
+/// is read and split into lines once (17-2: splitting it again for each of its functions was
+/// most of this step).
+fn cut_code(merged: &mut Vec<Merged>, read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     merged.sort_by(|a, b| {
         (a.def.file.as_str(), a.def.start).cmp(&(b.def.file.as_str(), b.def.start))
     });
-    // code: functions whose text cannot be cut are left out. The functions of a file are next to
-    // each other now, so each file is read and split into lines once (17-2: splitting it again for
-    // each of its functions was most of this step)
     let mut codes: Vec<String> = Vec::with_capacity(merged.len());
     let mut keep = vec![false; merged.len()];
     let mut first = 0;
@@ -992,14 +1149,19 @@ fn assemble(
         k += 1;
         keep[k - 1]
     });
+    codes
+}
 
-    laps.lap("code");
-    // 2. targets: the CMake target listing the file; a header goes to the target, among those
-    // of the units that include it, whose sources share the most folders with it
-    let unit_targets: Vec<Option<usize>> = units
-        .iter()
-        .map(|(r, _)| unit_target(targets, r, &top))
-        .collect();
+/// Each merged function's target: the CMake target listing its file; a header goes to the
+/// target, among those of the units that include it, whose sources share the most folders with
+/// it.
+fn function_targets(
+    targets: &Targets,
+    scope: &Scope,
+    merged: &[Merged],
+    unit_targets: &[Option<usize>],
+    top: &str,
+) -> Vec<usize> {
     // C3-3: each target's sources made relative once, and the nearness of a target to a file
     // worked out once (a header's functions are many, and each was read by many units)
     let rel_sources: Vec<Vec<String>> = if targets.from_cmake {
@@ -1012,7 +1174,7 @@ fn assemble(
         Vec::new()
     };
     let mut nearness: HashMap<(usize, &str), usize> = HashMap::new();
-    let target_of: Vec<usize> = merged
+    merged
         .iter()
         .map(|m| {
             let f = &m.def.file;
@@ -1020,7 +1182,7 @@ fn assemble(
                 return t;
             }
             if !targets.from_cmake {
-                return targets.index_of(&top_folder(f, &top)).unwrap_or(0);
+                return targets.index_of(&top_folder(f, top)).unwrap_or(0);
             }
             let mut best: Option<(usize, usize)> = None;
             for &u in &m.units {
@@ -1038,25 +1200,15 @@ fn assemble(
             }
             best.map_or(0, |(t, _)| t)
         })
-        .collect();
-    laps.lap("targets");
-    // tests and the code only tests use leave the graph (C2-2)
-    let mut c2 = tests_api::Found::new(&tests_api::Input {
-        config: o.config,
-        project,
-        targets,
-        unit_targets: &unit_targets,
-        tus: &tus,
-        merged: &merged,
-        target_of: &target_of,
-    });
+        .collect()
+}
 
-    laps.lap("tests_api");
-    // 3. ids: target::namespace::class::name; overloads get their parameter types, then a
-    // repeated id the file, then #2, #3
+/// The functions' ids: target::namespace::class::name; overloads get their parameter types,
+/// then a repeated id the file, then #2, #3.
+fn function_ids(merged: &[Merged], target_of: &[usize], targets: &Targets) -> Vec<String> {
     let base_ids: Vec<String> = merged
         .iter()
-        .zip(&target_of)
+        .zip(target_of)
         .map(|(m, &t)| {
             let mut parts = vec![targets.list[t].name.clone()];
             parts.extend(m.def.scope.iter().cloned());
@@ -1097,16 +1249,43 @@ fn assemble(
             *id = format!("{id}#{n}");
         }
     }
+    ids
+}
 
-    laps.lap("ids");
-    // 4. edges
+/// The merged functions and where they belong, which the steps after the ids look up.
+struct Placed<'a> {
+    merged: &'a [Merged],
+    /// merged function → target
+    target_of: &'a [usize],
+    /// unit → target
+    unit_targets: &'a [Option<usize>],
+    ids: &'a [String],
+    targets: &'a Targets,
+}
+
+/// One edge out of a function before the edge list: where it goes and how.
+struct Site {
+    to: usize,
+    kind: EdgeKind,
+    inferred: bool,
+    via: Option<String>,
+}
+
+/// The edges each function's calls make, and how many graph functions call each with a plain
+/// `call` (what hubs count, as Rust's do).
+fn direct_sites(
+    p: &Placed,
+    bases: &HashMap<String, Vec<String>>,
+    c2: &tests_api::Found,
+) -> (Vec<Vec<Site>>, Vec<u64>) {
+    let merged = p.merged;
     let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, m) in merged.iter().enumerate() {
         by_usr.entry(m.def.usr.as_str()).or_default().push(i);
     }
     // base method → methods overriding it, directly or through others
     let mut overriders: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (m, list) in &bases {
+    for (m, list) in bases {
         for b in list {
             overriders.entry(b.as_str()).or_default().push(m.as_str());
         }
@@ -1137,9 +1316,9 @@ fn assemble(
         if list.len() == 1 {
             return Some(list[0]);
         }
-        let t = unit_targets[unit];
+        let t = p.unit_targets[unit];
         list.iter()
-            .find(|&&i| Some(target_of[i]) == t)
+            .find(|&&i| Some(p.target_of[i]) == t)
             .or_else(|| {
                 list.iter()
                     .find(|&&i| merged[i].def.file == merged[from].def.file)
@@ -1147,12 +1326,6 @@ fn assemble(
             .or(list.first())
             .copied()
     };
-    struct Site {
-        to: usize,
-        kind: EdgeKind,
-        inferred: bool,
-        via: Option<String>,
-    }
     let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
     let mut call_sites = vec![0u64; merged.len()];
     for (from, m) in merged.iter().enumerate() {
@@ -1199,29 +1372,17 @@ fn assemble(
             }
         }
     }
-    laps.lap("edges");
-    // indirect edges after the direct ones: a pair keeps its first kind
-    let ind = indirect::resolve(
-        &tus,
-        &indirect::Graph {
-            defs: merged
-                .iter()
-                .zip(&target_of)
-                .map(|(m, &t)| (m.def.usr.as_str(), m.def.file.as_str(), m.def.start.line, t))
-                .collect(),
-            unit_targets: &unit_targets,
-            bases: &bases,
-        },
-    );
-    laps.lap("indirect");
-    for e in &ind.edges {
-        out[e.from].push(Site {
-            to: e.to,
-            kind: e.kind,
-            inferred: e.inferred,
-            via: e.via.clone(),
-        });
-    }
+    (out, call_sites)
+}
+
+/// The edges between graph functions, each pair once with its first kind; counted in the
+/// report.
+fn edge_list(
+    out: &[Vec<Site>],
+    ids: &[String],
+    c2: &tests_api::Found,
+    report: &mut BuildReport,
+) -> Vec<Edge> {
     let mut edges = Vec::new();
     for (from, list) in out.iter().enumerate() {
         if !c2.graph(from) {
@@ -1252,43 +1413,44 @@ fn assemble(
             });
         }
     }
+    edges
+}
 
-    let adj: Vec<Vec<usize>> = out
-        .iter()
-        .map(|l| l.iter().map(|s| s.to).collect())
-        .collect();
-    let tests = c2.tests(&adj, &ids, targets);
-    laps.lap("edge_list_tests");
-
-    // 5. hubs and names
+/// The fewest plain callers that make a function a hub: the top [`HUB_SHARE`] of the called
+/// functions, at least [`HUB_MIN`].
+fn hub_threshold(call_sites: &[u64]) -> u64 {
     let mut called: Vec<u64> = call_sites.iter().copied().filter(|&n| n > 0).collect();
     called.sort_unstable_by(|a, b| b.cmp(a));
     let top_n = (((called.len() as f64) * HUB_SHARE) as usize).max(1);
-    let threshold = called
+    called
         .get(top_n - 1)
         .or(called.last())
         .copied()
         .unwrap_or(0)
-        .max(HUB_MIN);
-    report.hub_threshold = threshold;
-    // `Class::method` or `function`; a name several functions show gets, as far as each step tells
-    // them apart, its namespaces and its parameter types, and then its target or its file
+        .max(HUB_MIN)
+}
+
+/// The functions' names: `Class::method` or `function`; a name several functions show gets, as
+/// far as each step tells them apart, its namespaces and its parameter types, and then its
+/// target or its file.
+fn display_names(p: &Placed) -> Vec<String> {
+    let merged = p.merged;
     let short = |m: &Merged| {
-        let mut p: Vec<&str> = m.def.scope[m.def.namespaces.min(m.def.scope.len())..]
+        let mut parts: Vec<&str> = m.def.scope[m.def.namespaces.min(m.def.scope.len())..]
             .iter()
             .map(String::as_str)
             .collect();
-        p.push(&m.def.name);
-        p.join("::")
+        parts.push(&m.def.name);
+        parts.join("::")
     };
     let mut names: Vec<String> = merged.iter().map(short).collect();
     type Step<'a> = &'a dyn Fn(usize, &str) -> String;
     let steps: [Step; 2] = [
         &|i, _| {
             let d = &merged[i].def;
-            let mut p = d.scope.clone();
-            p.push(d.name.clone());
-            p.join("::")
+            let mut parts = d.scope.clone();
+            parts.push(d.name.clone());
+            parts.join("::")
         },
         &|i, n| format!("{n}{}", merged[i].def.params),
     ];
@@ -1312,25 +1474,35 @@ fn assemble(
         groups.entry(n.clone()).or_default().push(i);
     }
     for list in groups.into_values().filter(|l| l.len() > 1) {
-        let mut t: Vec<usize> = list.iter().map(|&i| target_of[i]).collect();
+        let mut t: Vec<usize> = list.iter().map(|&i| p.target_of[i]).collect();
         t.sort_unstable();
         t.dedup();
         let by_target = t.len() == list.len();
         for &i in &list {
             let tail = if by_target {
-                targets.list[target_of[i]].name.as_str()
+                p.targets.list[p.target_of[i]].name.as_str()
             } else {
                 merged[i].def.file.as_str()
             };
             names[i] = format!("{} ({tail})", names[i]);
         }
     }
+    names
+}
 
-    laps.lap("names");
-    // 6. records
-    let mut functions = Vec::with_capacity(merged.len());
+/// The graph functions' records, with their code moved in; summaries, templates, hubs and files
+/// counted in the report.
+fn function_records(
+    p: &Placed,
+    codes: Vec<String>,
+    names: &[String],
+    call_sites: &[u64],
+    c2: &tests_api::Found,
+    report: &mut BuildReport,
+) -> Vec<Function> {
+    let mut functions = Vec::with_capacity(p.merged.len());
     let mut files = HashSet::new();
-    for (i, m) in merged.iter().enumerate() {
+    for (i, (m, code)) in p.merged.iter().zip(codes).enumerate() {
         if !c2.graph(i) {
             continue;
         }
@@ -1345,35 +1517,38 @@ fn assemble(
             .and_then(atlas_extract::source::first_paragraph);
         report.summary_missing += usize::from(summary.is_none());
         report.template_functions += usize::from(d.template);
-        let hub = (call_sites[i] >= threshold).then_some(Hub {
+        let hub = (call_sites[i] >= report.hub_threshold).then_some(Hub {
             callers: call_sites[i],
         });
         if hub.is_some() {
-            report.hubs.push(ids[i].clone());
+            report.hubs.push(p.ids[i].clone());
         }
         functions.push(Function {
-            id: ids[i].clone(),
+            id: p.ids[i].clone(),
             symbol: Some(d.usr.clone()),
-            krate: targets.list[target_of[i]].name.clone(),
+            krate: p.targets.list[p.target_of[i]].name.clone(),
             name: names[i].clone(),
             file: d.file.clone(),
             line: d.start.line,
             summary,
             keywords: None,
             doc,
-            hash: atlas_model::hash::body_hash(&codes[i]),
-            code: codes[i].clone(),
+            hash: atlas_model::hash::body_hash(&code),
+            code,
             hub,
             note: None,
             lib_trait: None,
         });
     }
     report.files = files.len();
+    functions
+}
 
-    laps.lap("records");
-    // 7. commands: one per `main`, named after its executable target, else its top folder when that
-    // has one `main`, else its file
-    let mains: Vec<usize> = merged
+/// One command per graph `main`, named after its executable target, else its top folder when
+/// that has one `main`, else its file; and (main, program name) for the CLI commands.
+fn program_commands(p: &Placed, c2: &tests_api::Found) -> (Vec<Command>, Vec<(usize, String)>) {
+    let mains: Vec<usize> = p
+        .merged
         .iter()
         .enumerate()
         .filter(|(i, m)| {
@@ -1386,13 +1561,13 @@ fn assemble(
         .collect();
     let mut per_target: HashMap<usize, usize> = HashMap::new();
     for &i in &mains {
-        *per_target.entry(target_of[i]).or_default() += 1;
+        *per_target.entry(p.target_of[i]).or_default() += 1;
     }
     let mut commands: Vec<Command> = Vec::new();
     let mut bins: Vec<(usize, String)> = Vec::new();
     for &i in &mains {
-        let d = &merged[i].def;
-        let t = &targets.list[target_of[i]];
+        let d = &p.merged[i].def;
+        let t = &p.targets.list[p.target_of[i]];
         // the program's name: its executable target's, else its file's (`src/ninja.cc` → ninja),
         // or the folder's for a `main.c` (`app/main.cpp` → app). The label and the CLI paths
         // (C2-3) both start with it (C3-2)
@@ -1404,7 +1579,7 @@ fn assemble(
             Some(dir) if stem == "main" => dir.to_string_lossy().into_owned(),
             _ => stem,
         };
-        let one = per_target[&target_of[i]] == 1;
+        let one = per_target[&p.target_of[i]] == 1;
         let label = if t.executable && one {
             t.name.clone()
         } else {
@@ -1421,11 +1596,35 @@ fn assemble(
             group: "실행 파일".into(),
             verb: "BIN".into(),
             label,
-            root: ids[i].clone(),
+            root: p.ids[i].clone(),
             desc: None,
             reg: Some(format!("{}:{}", d.file, d.start.line)),
         });
     }
+    (commands, bins)
+}
+
+/// What the commands step reads besides [`Placed`].
+struct CommandInput<'a> {
+    config: &'a Config,
+    tus: &'a [Tu],
+    names: &'a [String],
+    functions: &'a [Function],
+    c2: &'a tests_api::Found,
+    ind: indirect::Resolved,
+}
+
+/// The commands: programs, tests and API (C2-2), routes and gRPC services (C2-4, whose edges join
+/// `edges`), CLI commands (C2-3), timers (C2-1) and atlas.toml's, each id once; their reports
+/// in `report`.
+fn build_commands(
+    p: &Placed,
+    i: CommandInput,
+    edges: &mut Vec<Edge>,
+    report: &mut BuildReport,
+) -> Vec<Command> {
+    let (merged, ids, c2) = (p.merged, p.ids, i.c2);
+    let (mut commands, bins) = program_commands(p, c2);
     let summary_of = |k: usize| {
         merged[k]
             .def
@@ -1434,20 +1633,21 @@ fn assemble(
             .and_then(doc_comment)
             .and_then(|c| atlas_extract::source::first_sentence(&c))
     };
-    commands.extend(c2.commands(&ids, &merged, &summary_of));
+    commands.extend(c2.commands(ids, merged, &summary_of));
     report.tests_api = c2.report.clone();
     // routes and gRPC services (C2-4); routes in test programs (C2-2) are not entry points
     let test_targets: HashSet<String> = c2.report.test_targets.iter().cloned().collect();
     let found = {
-        let names: Vec<Option<String>> = unit_targets
+        let names: Vec<Option<String>> = p
+            .unit_targets
             .iter()
-            .map(|t| t.map(|t| targets.list[t].name.clone()))
+            .map(|t| t.map(|t| p.targets.list[t].name.clone()))
             .collect();
-        let per_unit: Vec<&http::TuHttp> = tus.iter().map(|t| &t.http).collect();
+        let per_unit: Vec<&http::TuHttp> = i.tus.iter().map(|t| &t.http).collect();
         http::finish(
             &per_unit,
             &http::Context {
-                functions: &functions,
+                functions: i.functions,
                 unit_targets: &names,
                 test_targets: &test_targets,
             },
@@ -1462,27 +1662,27 @@ fn assemble(
     report.adapters.add_http(found.report);
     let cli = cli::commands(
         &cli::Graph {
-            ids: &ids,
+            ids,
             keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
-            target_of: &target_of,
+            target_of: p.target_of,
             bins: &bins,
             summaries: (0..merged.len()).map(summary_of).collect(),
             graph: (0..merged.len()).map(|k| c2.graph(k)).collect(),
         },
-        &tus,
+        i.tus,
     );
     commands.extend(cli.commands);
     report.adapters.add_cli(cli.report);
     commands.extend(indirect::commands(
-        &ind.timers,
-        &ids,
-        &names,
+        &i.ind.timers,
+        ids,
+        i.names,
         &summary_of,
         &|k| c2.graph(k),
     ));
-    report.indirect = ind.report;
-    let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
-    for c in o.config.commands() {
+    report.indirect = i.ind.report;
+    let fn_ids: HashSet<&str> = i.functions.iter().map(|f| f.id.as_str()).collect();
+    for c in i.config.commands() {
         if fn_ids.contains(c.root.as_str()) {
             commands.push(c);
         } else {
@@ -1493,7 +1693,119 @@ fn assemble(
     }
     let mut seen_cmd = HashSet::new();
     commands.retain(|c| seen_cmd.insert(c.id.clone()));
+    commands
+}
 
+/// The data from the gathered units. `read` gives a repository file by its relative path.
+fn assemble(
+    o: &Options,
+    scope: &Scope,
+    targets: &Targets,
+    project: &tests_api::Project,
+    units: &[(String, Unit)],
+    gathered: Gather,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> (Atlas, BuildReport) {
+    let mut laps = Laps::new("assemble");
+    let top = o.repo.name.clone();
+    // 1. definitions: merged as the units came (`Gather`)
+    let Gather {
+        report,
+        sites,
+        unresolved_at,
+        mut merged,
+        bases,
+        tus,
+        unit_targets,
+        ..
+    } = gathered;
+    let mut report = BuildReport {
+        translation_units: units.len(),
+        targets_from: targets.from.into(),
+        ..report
+    };
+    let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
+    report.lang = lang.into();
+    report_sites(&mut report, &sites, unresolved_at);
+    let codes = cut_code(&mut merged, read);
+    laps.lap("code");
+    // 2. targets
+    let target_of = function_targets(targets, scope, &merged, &unit_targets, &top);
+    laps.lap("targets");
+    // tests and the code only tests use leave the graph (C2-2)
+    let mut c2 = tests_api::Found::new(&tests_api::Input {
+        config: o.config,
+        project,
+        targets,
+        unit_targets: &unit_targets,
+        tus: &tus,
+        merged: &merged,
+        target_of: &target_of,
+    });
+    laps.lap("tests_api");
+    // 3. ids
+    let ids = function_ids(&merged, &target_of, targets);
+    let placed = Placed {
+        merged: &merged,
+        target_of: &target_of,
+        unit_targets: &unit_targets,
+        ids: &ids,
+        targets,
+    };
+    laps.lap("ids");
+    // 4. edges; indirect edges after the direct ones: a pair keeps its first kind
+    let (mut out, call_sites) = direct_sites(&placed, &bases, &c2);
+    laps.lap("edges");
+    let ind = indirect::resolve(
+        &tus,
+        &indirect::Graph {
+            defs: merged
+                .iter()
+                .zip(&target_of)
+                .map(|(m, &t)| (m.def.usr.as_str(), m.def.file.as_str(), m.def.start.line, t))
+                .collect(),
+            unit_targets: &unit_targets,
+            bases: &bases,
+        },
+    );
+    laps.lap("indirect");
+    for e in &ind.edges {
+        out[e.from].push(Site {
+            to: e.to,
+            kind: e.kind,
+            inferred: e.inferred,
+            via: e.via.clone(),
+        });
+    }
+    let mut edges = edge_list(&out, &ids, &c2, &mut report);
+    let adj: Vec<Vec<usize>> = out
+        .iter()
+        .map(|l| l.iter().map(|s| s.to).collect())
+        .collect();
+    drop(out);
+    let tests = c2.tests(&adj, &ids, targets);
+    laps.lap("edge_list_tests");
+    // 5. hubs and names
+    report.hub_threshold = hub_threshold(&call_sites);
+    let names = display_names(&placed);
+    laps.lap("names");
+    // 6. records
+    let functions = function_records(&placed, codes, &names, &call_sites, &c2, &mut report);
+    laps.lap("records");
+    // 7. commands
+    let commands = build_commands(
+        &placed,
+        CommandInput {
+            config: o.config,
+            tus: &tus,
+            names: &names,
+            functions: &functions,
+            c2: &c2,
+            ind,
+        },
+        &mut edges,
+        &mut report,
+    );
     let used: HashSet<&str> = functions.iter().map(|f| f.krate.as_str()).collect();
     let crates: Vec<Crate> = targets
         .list
