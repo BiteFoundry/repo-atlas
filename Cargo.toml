@@ -38,6 +38,12 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# The tests run the debug build. Its dependencies, built once, are optimized: packing's gzip, the
+# terminal screens and reading JSON take a third of the time. The workspace's own crates are not,
+# so a change to them compiles as fast as before.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
