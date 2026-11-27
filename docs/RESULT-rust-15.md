@@ -511,8 +511,14 @@ StackBite(12.1초): `chan` 26 → 70. 새 엣지 48개를 모두 소스로 판�
 
 ### main에 옮기기
 
-- `s15`(바탕 `91fa842`부터 `817e791`과 이 문서까지)는 main에 아직 없음. main의 작업 폴더에는 `crates/atlas-pack/src/lib.rs`의 커밋하지 않은 수정이 있고, 같은 CRLF 처리가 바탕 커밋에도 들어 있어 옮길 때 겹침. C3 쪽과 때를 맞춤
-- `.gitattributes`(`635f5ef`)는 C3-4(Windows와 macOS)와 넣는 때를 맞춤
+- 개발 VM에서 C3가 들어간 main(`7546bba`)에 `s15`(`f26fce0`까지)를 합침. 합침 커밋 `88ff2e1`, 충돌 없음. `watch/baseline.json`은 양쪽이 고쳤고 Rust 넷은 s15, C/C++ 다섯은 main의 값이 그대로 들어감
+- `.gitattributes`(`635f5ef`): C3-4는 이 파일을 건드리지 않음. C3가 더하거나 바꾼 파일 120개에 CR이 없고, 바이너리는 `viewer/dist/atlas.wasm`뿐. 합친 트리에서 `git add --renormalize .` 뒤 바뀌는 파일 0
+- 합친 결과에서 확인
+  - `scripts/check.sh` PASS(시험 219 통과, 0 실패), `scripts/check-desktop.sh` PASS, `scripts/smoke.sh` PASS
+  - uv, qdrant, mdBook의 데이터와 보고서가 s15 실행 파일의 것과 바이트 단위로 같음
+  - C/C++ 고정 사례 일곱(`cpp-mini`, `cpp-core`, `cpp-indirect`, `cpp-tests`, `cpp-cli`, `cpp-http`, `cpp-precise`, `--no-cache`)과 감시 다섯(lz4, leveldb, ninja, curl, rocksdb)의 데이터와 보고서가 main 실행 파일의 것과 바이트 단위로 같음
+- Windows PC의 main 작업 폴더에 남은 `crates/atlas-pack/src/lib.rs`의 커밋하지 않은 수정은 그 PC에서 정리할 몫. 같은 CRLF 처리가 바탕 커밋 `91fa842`에 들어 있음
+- C3 쪽에 남은 것: `watch.mjs`의 C/C++ 다섯은 main 실행 파일로도 기준과 다름(종료 1). 기준을 C3-3(`53e9f17`) 때 썼고 그 뒤 C3-1, C3-2, C3-5가 합쳐짐. 프로그램 이름, 가상 호출, 미해결 호출 수가 바뀌었고, rocksdb 정답 엣지는 75/75에서 71/75(`call` 넷이 다른 종류로)가 됨. atlas-cpp 범위라 이 단계에서는 기준을 고치지 않음
 
 ### 재지 못한 것
 
