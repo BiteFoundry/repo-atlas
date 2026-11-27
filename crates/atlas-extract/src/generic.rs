@@ -912,15 +912,21 @@ pub(crate) fn narrow(
         })
         .collect();
 
-    // the fixed point: types only grow
+    // the fixed point: types only grow. What `tops` and an argument type without type parameters
+    // bind is the same every round, so after the first round they change nothing.
+    let fixed: Vec<bool> = contribs.iter().map(|c| !c.act.has_params()).collect();
     let mut converged = false;
-    for _ in 0..200 {
+    for round in 0..200 {
         let mut changed = false;
-        for &f in &tops {
-            changed |= an.top_all(f);
+        if round == 0 {
+            for &f in &tops {
+                changed |= an.top_all(f);
+            }
         }
-        for c in &contribs {
-            changed |= an.bind(c.f, &c.pat, &c.act, c.g, c.recv);
+        for (c, &fixed) in contribs.iter().zip(&fixed) {
+            if round == 0 || !fixed {
+                changed |= an.bind(c.f, &c.pat, &c.act, c.g, c.recv);
+            }
         }
         for (s, pre) in sites.iter().zip(&pres) {
             let sel = match pre {
