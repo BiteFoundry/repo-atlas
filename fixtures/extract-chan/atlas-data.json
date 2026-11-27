@@ -1,0 +1,444 @@
+{
+ "schema": "repo-atlas/1",
+ "repo": {
+  "name": "extract-chan",
+  "badge": "채널 고정 사례",
+  "example": true
+ },
+ "crates": [
+  {
+   "id": "chan-demo",
+   "name": "chan-demo"
+  }
+ ],
+ "base": {
+  "commit": {
+   "sha": "0000000",
+   "title": "채널 고정 사례"
+  },
+  "functions": [
+   {
+    "id": "chan_demo::alpha::send_ping",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 alpha/send_ping().",
+    "crate": "chan-demo",
+    "name": "alpha::send_ping",
+    "file": "crates/chan-demo/src/alpha.rs",
+    "line": 7,
+    "summary": "Sends `alpha::Ping` over an mpsc channel.",
+    "code": "fn send_ping(tx: &mpsc::UnboundedSender<Ping>) {\n    let _ = tx.send(Ping);\n}",
+    "hash": "d6441f6e505e57d4"
+   },
+   {
+    "id": "chan_demo::alpha::recv_ping",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 alpha/recv_ping().",
+    "crate": "chan-demo",
+    "name": "alpha::recv_ping",
+    "file": "crates/chan-demo/src/alpha.rs",
+    "line": 12,
+    "summary": "Receives `alpha::Ping` from an mpsc channel.",
+    "code": "async fn recv_ping(mut rx: mpsc::UnboundedReceiver<Ping>) -> bool {\n    rx.recv().await.is_some()\n}",
+    "hash": "145f9f854015e4c6"
+   },
+   {
+    "id": "chan_demo::alpha::run",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 alpha/run().",
+    "crate": "chan-demo",
+    "name": "alpha::run",
+    "file": "crates/chan-demo/src/alpha.rs",
+    "line": 17,
+    "summary": "Wires and runs the alpha ping channel.",
+    "code": "pub async fn run() -> bool {\n    let (tx, rx) = mpsc::unbounded_channel();\n    send_ping(&tx);\n    recv_ping(rx).await\n}",
+    "hash": "147fc7ddbb8d3d6c"
+   },
+   {
+    "id": "chan_demo::beta::send_ping",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 beta/send_ping().",
+    "crate": "chan-demo",
+    "name": "beta::send_ping",
+    "file": "crates/chan-demo/src/beta.rs",
+    "line": 7,
+    "summary": "Sends `beta::Ping` over an mpsc channel.",
+    "code": "fn send_ping(tx: &mpsc::UnboundedSender<Ping>) {\n    let _ = tx.send(Ping);\n}",
+    "hash": "d6441f6e505e57d4"
+   },
+   {
+    "id": "chan_demo::beta::recv_ping",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 beta/recv_ping().",
+    "crate": "chan-demo",
+    "name": "beta::recv_ping",
+    "file": "crates/chan-demo/src/beta.rs",
+    "line": 12,
+    "summary": "Receives `beta::Ping` from an mpsc channel.",
+    "code": "async fn recv_ping(mut rx: mpsc::UnboundedReceiver<Ping>) -> bool {\n    rx.recv().await.is_some()\n}",
+    "hash": "145f9f854015e4c6"
+   },
+   {
+    "id": "chan_demo::beta::run",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 beta/run().",
+    "crate": "chan-demo",
+    "name": "beta::run",
+    "file": "crates/chan-demo/src/beta.rs",
+    "line": 17,
+    "summary": "Wires and runs the beta ping channel.",
+    "code": "pub async fn run() -> bool {\n    let (tx, rx) = mpsc::unbounded_channel();\n    send_ping(&tx);\n    recv_ping(rx).await\n}",
+    "hash": "147fc7ddbb8d3d6c"
+   },
+   {
+    "id": "chan_demo::FocusController::set_focus",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 impl#[FocusController]set_focus().",
+    "crate": "chan-demo",
+    "name": "FocusController::set_focus",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 34,
+    "summary": "Sends a local variable through a watch channel and reads the sender's current value.",
+    "code": "fn set_focus(&self, target: FocusTarget) {\n    let _ = self.focus_tx.send(target);\n    let _cur = self.focus_tx.borrow();\n}",
+    "hash": "25e81c6e08df95d6"
+   },
+   {
+    "id": "chan_demo::EventReader::start",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 impl#[EventReader]start().",
+    "crate": "chan-demo",
+    "name": "EventReader::start",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 48,
+    "summary": "Spawns a named OS thread that forwards reader messages.",
+    "code": "fn start() -> Self {\n    let (tx, rx) = mpsc::unbounded_channel();\n    let thread_tx = tx.clone();\n    let _ = std::thread::Builder::new()\n        .name(\"chan-demo-reader\".to_string())\n        .spawn(move || {\n            let code = read_one_event();\n            if thread_tx.send(ReaderMsg::Event(code)).is_err() {\n                let _ = thread_tx.send(ReaderMsg::Eof);\n            }\n        });\n    Self { rx, tx }\n}",
+    "hash": "8a81853fb9d1239e"
+   },
+   {
+    "id": "chan_demo::EventReader::recv",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 impl#[EventReader]recv().",
+    "crate": "chan-demo",
+    "name": "EventReader::recv",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 63,
+    "summary": "Awaits the next message from the receiver field.",
+    "code": "async fn recv(&mut self) -> Option<u8> {\n    match self.rx.recv().await {\n        Some(ReaderMsg::Event(code)) => Some(code),\n        Some(ReaderMsg::Eof) | None => None,\n    }\n}",
+    "hash": "cb432f43409051c4"
+   },
+   {
+    "id": "chan_demo::EventReader::try_recv",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 impl#[EventReader]try_recv().",
+    "crate": "chan-demo",
+    "name": "EventReader::try_recv",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 71,
+    "summary": "Polls the receiver field without blocking.",
+    "code": "fn try_recv(&mut self) -> Option<u8> {\n    let _keep = &self.tx;\n    match self.rx.try_recv() {\n        Ok(ReaderMsg::Event(code)) => Some(code),\n        _ => None,\n    }\n}",
+    "hash": "538733f357ec48bf"
+   },
+   {
+    "id": "chan_demo::read_one_event",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 read_one_event().",
+    "crate": "chan-demo",
+    "name": "read_one_event",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 81,
+    "summary": "Produces one input byte on the reader thread.",
+    "code": "fn read_one_event() -> u8 {\n    1\n}",
+    "hash": "2fd68b77b53da61d"
+   },
+   {
+    "id": "chan_demo::emit_core_event",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 emit_core_event().",
+    "crate": "chan-demo",
+    "name": "emit_core_event",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 86,
+    "summary": "Emits a struct-variant CoreEvent over an mpsc channel.",
+    "code": "fn emit_core_event(events_tx: &mpsc::UnboundedSender<CoreEvent>, count: usize) {\n    let _ = events_tx.send(CoreEvent::Updated { count });\n}",
+    "hash": "aa065b14635e66f1"
+   },
+   {
+    "id": "chan_demo::request_shutdown",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 request_shutdown().",
+    "crate": "chan-demo",
+    "name": "request_shutdown",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 91,
+    "summary": "Broadcasts a unit shutdown signal.",
+    "code": "fn request_shutdown(shutdown_tx: &broadcast::Sender<()>) {\n    let _ = shutdown_tx.send(());\n}",
+    "hash": "98fd688f29a9ed67"
+   },
+   {
+    "id": "chan_demo::watch_focus",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 watch_focus().",
+    "crate": "chan-demo",
+    "name": "watch_focus",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 96,
+    "summary": "Watches focus changes via `changed` and `borrow_and_update`.",
+    "code": "async fn watch_focus(mut rx: watch::Receiver<FocusTarget>) -> String {\n    let _ = rx.changed().await;\n    rx.borrow_and_update().note.clone()\n}",
+    "hash": "308fae2ef9721201"
+   },
+   {
+    "id": "chan_demo::peek_focus",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 peek_focus().",
+    "crate": "chan-demo",
+    "name": "peek_focus",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 102,
+    "summary": "Reads the current focus target via `watch::Receiver::borrow`.",
+    "code": "fn peek_focus(rx: &watch::Receiver<FocusTarget>) -> String {\n    rx.borrow().note.clone()\n}",
+    "hash": "adedba6540d7e3aa"
+   },
+   {
+    "id": "chan_demo::on_tick",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 on_tick().",
+    "crate": "chan-demo",
+    "name": "on_tick",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 107,
+    "summary": "Handles one animation tick.",
+    "code": "fn on_tick(step: usize) -> usize {\n    step + 1\n}",
+    "hash": "278e66d531401777"
+   },
+   {
+    "id": "chan_demo::handle_core_event",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 handle_core_event().",
+    "crate": "chan-demo",
+    "name": "handle_core_event",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 112,
+    "summary": "Applies a CoreEvent received in the select loop.",
+    "code": "fn handle_core_event(ev: CoreEvent) -> usize {\n    match ev {\n        CoreEvent::Updated { count } => count,\n    }\n}",
+    "hash": "d055e9d3133632be"
+   },
+   {
+    "id": "chan_demo::handle_reader_event",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 handle_reader_event().",
+    "crate": "chan-demo",
+    "name": "handle_reader_event",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 119,
+    "summary": "Processes a reader event byte.",
+    "code": "fn handle_reader_event(code: u8) -> usize {\n    usize::from(code)\n}",
+    "hash": "fbaf8dc7d5b2cc98"
+   },
+   {
+    "id": "chan_demo::on_idle",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 on_idle().",
+    "crate": "chan-demo",
+    "name": "on_idle",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 124,
+    "summary": "Runs when all guarded select branches are disabled.",
+    "code": "fn on_idle() -> usize {\n    0\n}",
+    "hash": "e06712ea6aebc008"
+   },
+   {
+    "id": "chan_demo::run_loop",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 run_loop().",
+    "crate": "chan-demo",
+    "name": "run_loop",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 129,
+    "summary": "Main event loop using `tokio::select!` with `biased;`, guards, and `else =>`.",
+    "code": "async fn run_loop(\n    mut events_rx: mpsc::UnboundedReceiver<CoreEvent>,\n    mut shutdown_rx: broadcast::Receiver<()>,\n    reader: &mut EventReader,\n    animating: bool,\n) -> usize {\n    let mut tick = tokio::time::interval(Duration::from_millis(50));\n    let mut total = 0;\n    loop {\n        let delta = tokio::select! {\n            biased;\n            _ = shutdown_rx.recv() => break,\n            _ = tick.tick(), if animating => {\n                on_tick(total)\n            }\n            Some(ev) = events_rx.recv() => {\n                handle_core_event(ev)\n            }\n            Some(code) = reader.recv() => {\n                let extra = reader.try_recv().map(usize::from).unwrap_or(0);\n                handle_reader_event(code) + extra\n            }\n            else => on_idle(),\n        };\n        total += delta;\n        break;\n    }\n    total\n}",
+    "hash": "7028b52ad46d4317"
+   },
+   {
+    "id": "chan_demo::main",
+    "symbol": "rust-analyzer cargo chan-demo 0.1.0 main().",
+    "crate": "chan-demo",
+    "name": "main",
+    "file": "crates/chan-demo/src/main.rs",
+    "line": 160,
+    "summary": "Starts the channel demo.",
+    "code": "#[tokio::main]\nasync fn main() {\n    let (events_tx, events_rx) = mpsc::unbounded_channel::<CoreEvent>();\n    let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);\n    let (focus_tx, focus_rx) = watch::channel(FocusTarget::default());\n    let ctrl = FocusController { focus_tx };\n    let mut reader = EventReader::start();\n\n    emit_core_event(&events_tx, 3);\n    ctrl.set_focus(FocusTarget {\n        note: \"inbox\".into(),\n    });\n    let _ = peek_focus(&focus_rx);\n    tokio::spawn(watch_focus(focus_rx));\n    request_shutdown(&shutdown_tx);\n    let _ = alpha::run().await;\n    let _ = beta::run().await;\n    let _ = run_loop(events_rx, shutdown_rx, &mut reader, true).await;\n}",
+    "hash": "c23b5fb53ae627ab"
+   }
+  ],
+  "edges": [
+   {
+    "from": "chan_demo::alpha::send_ping",
+    "to": "chan_demo::alpha::recv_ping",
+    "kind": "chan",
+    "via": "Ping 채널 ⇢",
+    "conf": "inferred"
+   },
+   {
+    "from": "chan_demo::alpha::run",
+    "to": "chan_demo::alpha::send_ping",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::alpha::run",
+    "to": "chan_demo::alpha::recv_ping",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::beta::send_ping",
+    "to": "chan_demo::beta::recv_ping",
+    "kind": "chan",
+    "via": "Ping 채널 ⇢",
+    "conf": "inferred"
+   },
+   {
+    "from": "chan_demo::beta::run",
+    "to": "chan_demo::beta::send_ping",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::beta::run",
+    "to": "chan_demo::beta::recv_ping",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::FocusController::set_focus",
+    "to": "chan_demo::watch_focus",
+    "kind": "chan",
+    "via": "FocusTarget 채널 ⇢",
+    "conf": "inferred"
+   },
+   {
+    "from": "chan_demo::FocusController::set_focus",
+    "to": "chan_demo::peek_focus",
+    "kind": "chan",
+    "via": "FocusTarget 채널 ⇢",
+    "conf": "inferred"
+   },
+   {
+    "from": "chan_demo::EventReader::start",
+    "to": "chan_demo::read_one_event",
+    "kind": "spawn"
+   },
+   {
+    "from": "chan_demo::EventReader::start",
+    "to": "chan_demo::EventReader::recv",
+    "kind": "chan",
+    "via": "ReaderMsg 채널 ⇢",
+    "conf": "inferred"
+   },
+   {
+    "from": "chan_demo::EventReader::start",
+    "to": "chan_demo::EventReader::try_recv",
+    "kind": "chan",
+    "via": "ReaderMsg 채널 ⇢",
+    "conf": "inferred"
+   },
+   {
+    "from": "chan_demo::emit_core_event",
+    "to": "chan_demo::run_loop",
+    "kind": "chan",
+    "via": "CoreEvent 채널 ⇢",
+    "conf": "inferred"
+   },
+   {
+    "from": "chan_demo::run_loop",
+    "to": "chan_demo::on_tick",
+    "kind": "call",
+    "cond": "[select: tick.tick() if animating]"
+   },
+   {
+    "from": "chan_demo::run_loop",
+    "to": "chan_demo::handle_core_event",
+    "kind": "call",
+    "cond": "[select: events_rx.recv()]"
+   },
+   {
+    "from": "chan_demo::run_loop",
+    "to": "chan_demo::EventReader::recv",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::run_loop",
+    "to": "chan_demo::EventReader::try_recv",
+    "kind": "call",
+    "cond": "[select: reader.recv()]"
+   },
+   {
+    "from": "chan_demo::run_loop",
+    "to": "chan_demo::handle_reader_event",
+    "kind": "call",
+    "cond": "[select: reader.recv()]"
+   },
+   {
+    "from": "chan_demo::run_loop",
+    "to": "chan_demo::on_idle",
+    "kind": "call",
+    "cond": "[select: else]"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::EventReader::start",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::emit_core_event",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::FocusController::set_focus",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::peek_focus",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::watch_focus",
+    "kind": "spawn"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::request_shutdown",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::alpha::run",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::beta::run",
+    "kind": "call"
+   },
+   {
+    "from": "chan_demo::main",
+    "to": "chan_demo::run_loop",
+    "kind": "call"
+   }
+  ],
+  "commands": [
+   {
+    "id": "bin:chan-demo",
+    "group": "실행 파일",
+    "verb": "BIN",
+    "label": "chan-demo",
+    "root": "chan_demo::main",
+    "reg": "crates/chan-demo/src/main.rs:160"
+   }
+  ]
+ },
+ "tests": [
+  {
+   "name": "tests::tick_increments",
+   "crate": "chan-demo",
+   "kind": "단위",
+   "entry": [
+    "chan_demo::on_tick"
+   ]
+  }
+ ],
+ "policy": {
+  "fullRunPaths": [
+   "(^|/)(Cargo\\.lock|Cargo\\.toml|build\\.rs)$",
+   "\\.proto$",
+   "(^|/)migrations/"
+  ],
+  "fullRunLabel": "Cargo.lock, Cargo.toml, build.rs, .proto, migrations"
+ },
+ "ui": {
+  "samples": [
+   "select 루프",
+   "포커스 감시",
+   "리더 스레드"
+  ]
+ }
+}

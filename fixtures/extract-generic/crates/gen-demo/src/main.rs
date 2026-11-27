@@ -1,7 +1,7 @@
 //! Fixed case for the generic narrowing and the `?` to From rule.
 mod shapes;
 
-use shapes::{Circle, Holder, Shape, Square, Unused};
+use shapes::{Circle, Holder, Scale, Shape, Square, Unused};
 
 #[derive(Debug)]
 pub struct ParseError;
@@ -32,6 +32,26 @@ fn dynamic(s: &dyn Shape) -> u32 {
     s.area()
 }
 
+/// defaulted trait method on a generic parameter: only Square is passed
+fn generic_label<S: Shape>(s: &S) -> &'static str {
+    s.label()
+}
+
+/// defaulted trait method on a generic parameter whose type does not override it
+fn default_only_label<S: Shape>(s: &S) -> &'static str {
+    s.label()
+}
+
+/// defaulted trait method on a trait object: default `call` plus both overrides as `dyn`
+fn dynamic_label(s: &dyn Shape) -> &'static str {
+    s.label()
+}
+
+/// defaulted associated function (no `self`): only Square is passed
+fn scaled<S: Scale>() -> u32 {
+    S::factor()
+}
+
 fn parse(text: &str) -> Result<u32, ParseError> {
     text.trim().parse().map_err(|_| ParseError)
 }
@@ -58,5 +78,9 @@ fn main() {
     let holder = Holder { item: Square(1) };
     let d = holder.run();
     let e = load("4").unwrap_or(0) + load_later("5").unwrap_or(0);
-    println!("{}", a + b + c + d + e);
+    let f = generic_label(&Square(2)).len()
+        + default_only_label(&Unused).len()
+        + dynamic_label(&Unused).len()
+        + scaled::<Square>() as usize;
+    println!("{}", a + b + c + d + e + f as u32);
 }

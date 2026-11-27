@@ -203,8 +203,10 @@ fn input() -> (Index, Workspace) {
             name: name.replace('-', "_"),
             kind: vec!["lib".into()],
             src_path: format!("{name}/src/lib.rs"),
+            optional_feature: false,
         }],
         deps: Some(Vec::new()),
+        dev_deps: None,
     };
     let ws = Workspace {
         packages: vec![package("svc"), package("svc-proto")],

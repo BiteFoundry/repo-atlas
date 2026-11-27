@@ -274,10 +274,10 @@ pub fn pack_atlas(
 /// The page with `tag` (the data script elements) in the data's place and `wasm` (the engine,
 /// gzip'd) in the engine's.
 fn page(viewer: &Viewer, tag: &str, wasm: &[u8]) -> anyhow::Result<String> {
-    let mut src = viewer
-        .template
+    let normalized = viewer.template.replace("\r\n", "\n");
+    let mut src = normalized
         .strip_prefix("<meta charset=\"utf-8\">\n")
-        .unwrap_or(&viewer.template)
+        .unwrap_or(&normalized)
         .to_string();
     let preconnect = Regex::new(r#"<link rel="preconnect"[^>]*>\n"#).expect("static pattern");
     src = preconnect.replace_all(&src, "").into_owned();
@@ -347,4 +347,35 @@ fn page(viewer: &Viewer, tag: &str, wasm: &[u8]) -> anyhow::Result<String> {
         "<!doctype html>\n<html lang=\"ko\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<style>body{{margin:0}}[hidden]{{display:none!important}}</style>\n{body}\n</body>\n</html>\n"
     );
     Ok(html)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crlf_template_packs_the_same_bytes_as_lf() {
+        let data: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/strata/atlas-data.json"),
+            )
+            .expect("strata fixture"),
+        )
+        .expect("json");
+        let lf_tpl = assets::TEMPLATE.replace("\r\n", "\n");
+        let crlf_tpl = lf_tpl.replace('\n', "\r\n");
+        let make = |tpl: String| Viewer {
+            template: Cow::Owned(tpl),
+            engine: Cow::Borrowed(assets::ENGINE),
+            app: Cow::Borrowed(assets::APP),
+            wasm: Cow::Borrowed(assets::WASM),
+        };
+        let lf_viewer = make(lf_tpl);
+        let crlf_viewer = make(crlf_tpl);
+        for enc in [Encoding::Packed, Encoding::Json] {
+            let a = pack(&lf_viewer, &data, enc).expect("lf pack");
+            let b = pack(&crlf_viewer, &data, enc).expect("crlf pack");
+            assert_eq!(a.html.as_bytes(), b.html.as_bytes(), "{}", enc.as_str());
+        }
+    }
 }

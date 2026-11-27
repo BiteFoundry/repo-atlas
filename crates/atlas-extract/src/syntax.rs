@@ -160,6 +160,10 @@ pub struct Arm {
     pub binds: Vec<String>,
     /// in a block of several statements: its statements, in order (empty otherwise)
     pub stmts: Vec<ArmStmt>,
+    /// the arm's pattern matches `None` (or `Option::None`)
+    pub pat_none: bool,
+    /// the arm's pattern wraps a value in `Some(…)` (or `Option::Some(…)`)
+    pub pat_some: bool,
 }
 
 /// A statement of an arm's block (see [`Arm::stmts`]).
@@ -252,6 +256,8 @@ pub struct ClapType {
     pub is_enum: bool,
     /// `#[command(name = "…")]`
     pub cmd_name: Option<String>,
+    /// `#[command(about = "…")]`
+    pub about: Option<String>,
     /// the types of its `#[command(subcommand)]` fields
     pub subs: Vec<String>,
     /// the types of its `#[command(flatten)]` fields
@@ -717,6 +723,39 @@ fn pat_names(p: &syn::Pat) -> Vec<String> {
     v.0
 }
 
+/// Whether a pattern matches `None` (or `Option::None`).
+fn is_none_pat(p: &syn::Pat) -> bool {
+    match p {
+        syn::Pat::Ident(i) => i.subpat.is_none() && i.ident == "None",
+        syn::Pat::Path(p) => {
+            let segs = path_segments(&p.path);
+            matches!(segs.as_slice(), [n] if n == "None")
+                || matches!(segs.as_slice(), [.., o, n] if o == "Option" && n == "None")
+        }
+        syn::Pat::Reference(r) => is_none_pat(&r.pat),
+        syn::Pat::Paren(p) => is_none_pat(&p.pat),
+        syn::Pat::Or(o) => o.cases.iter().any(is_none_pat),
+        _ => false,
+    }
+}
+
+/// Whether a pattern wraps a value in `Some(…)` (or `Option::Some(…)`).
+fn is_some_pat(p: &syn::Pat) -> bool {
+    match p {
+        syn::Pat::TupleStruct(t) => {
+            let segs = path_segments(&t.path);
+            t.elems.len() == 1
+                && (matches!(segs.as_slice(), [w] if w == "Some")
+                    || matches!(segs.as_slice(), [.., o, s] if o == "Option" && s == "Some"))
+        }
+        syn::Pat::Reference(r) => is_some_pat(&r.pat),
+        syn::Pat::Paren(p) => is_some_pat(&p.pat),
+        syn::Pat::Ident(i) => i.subpat.as_ref().is_some_and(|(_, sub)| is_some_pat(sub)),
+        syn::Pat::Or(o) => o.cases.iter().any(is_some_pat),
+        _ => false,
+    }
+}
+
 /// Every identifier in some code, with the names a format string reads (`format!("{n} {key:?}")`).
 fn idents(ts: TokenStream, out: &mut Vec<String>) {
     fn add(out: &mut Vec<String>, s: String) {
@@ -784,7 +823,14 @@ fn product(parts: Vec<Vec<Vec<PatPath>>>) -> Vec<Vec<PatPath>> {
 fn named_type(e: &syn::Expr) -> Option<String> {
     let upper = |s: &String| s.chars().next().is_some_and(char::is_uppercase);
     match e {
-        syn::Expr::Struct(s) => path_segments(&s.path).last().cloned(),
+        syn::Expr::Struct(s) => {
+            let segs = path_segments(&s.path);
+            if segs.len() >= 2 && upper(&segs[segs.len() - 2]) && segs[segs.len() - 2] != "Self" {
+                Some(segs[segs.len() - 2].clone())
+            } else {
+                segs.last().cloned()
+            }
+        }
         syn::Expr::Call(c) => match &*c.func {
             syn::Expr::Path(p) => {
                 let segs = path_segments(&p.path);
@@ -1087,6 +1133,8 @@ impl Walker<'_> {
                     } else {
                         Vec::new()
                     },
+                    pat_none: false,
+                    pat_some: false,
                 });
             }
             let Some((_, other)) = &cur.else_branch else {
@@ -1470,6 +1518,163 @@ impl Walker<'_> {
             });
         }
     }
+    /// Parses `tokio::select!` / `futures::select!` branches (`biased;`, `else =>`, `complete =>`,
+    /// `default =>`, `pat = future [, if guard] => body`) and visits their futures, guards and
+    /// bodies so calls and conditions inside `select!` are extracted.
+    fn visit_select(&mut self, m: &syn::Macro) -> bool {
+        let Ok(arms) = parse_select_arms(m.tokens.clone()) else {
+            return false;
+        };
+        for arm in arms {
+            self.strings_in(arm.pat_tokens);
+            let label = match (&arm.future, &arm.guard, &arm.fallback_kw) {
+                (Some(fut), Some(guard), _) => format!(
+                    "[select: {} if {}]",
+                    one_line(&self.text(fut.span())),
+                    one_line(&self.text(guard.span()))
+                ),
+                (Some(fut), None, _) => format!("[select: {}]", one_line(&self.text(fut.span()))),
+                (None, _, Some(kw)) => format!("[select: {kw}]"),
+                _ => "[select]".to_string(),
+            };
+            let body_range = self.range(arm.body.span());
+            self.out.conds.push(Cond {
+                range: body_range,
+                label: clip(label),
+            });
+            if let Some(fut) = &arm.future {
+                self.visit_expr(fut);
+            }
+            if let Some(guard) = &arm.guard {
+                self.visit_expr(guard);
+            }
+            self.visit_expr(&arm.body);
+        }
+        true
+    }
+}
+
+struct SelectArm {
+    pat_tokens: TokenStream,
+    future: Option<syn::Expr>,
+    guard: Option<syn::Expr>,
+    fallback_kw: Option<String>,
+    body: syn::Expr,
+}
+
+fn is_select_macro(m: &syn::Macro) -> bool {
+    let segs = path_segments(&m.path);
+    let Some(last) = segs.last() else {
+        return false;
+    };
+    if !matches!(last.as_str(), "select" | "select_biased") {
+        return false;
+    }
+    segs.len() == 1
+        || segs
+            .first()
+            .is_some_and(|f| matches!(f.as_str(), "tokio" | "futures" | "futures_util"))
+}
+
+fn parse_select_body(input: syn::parse::ParseStream) -> syn::Result<syn::Expr> {
+    let expr = if input.peek(syn::token::Brace) {
+        syn::Expr::Block(input.parse()?)
+    } else if input.peek(syn::Token![if]) {
+        syn::Expr::If(input.parse()?)
+    } else if input.peek(syn::Token![match]) {
+        syn::Expr::Match(input.parse()?)
+    } else if input.peek(syn::Token![loop]) {
+        syn::Expr::Loop(input.parse()?)
+    } else if input.peek(syn::Token![while]) {
+        syn::Expr::While(input.parse()?)
+    } else if input.peek(syn::Token![for]) {
+        syn::Expr::ForLoop(input.parse()?)
+    } else if input.peek(syn::Token![unsafe]) && input.peek2(syn::token::Brace) {
+        syn::Expr::Unsafe(input.parse()?)
+    } else if input.peek(syn::Token![async])
+        && (input.peek2(syn::token::Brace) || input.peek2(syn::Token![move]))
+    {
+        syn::Expr::Async(input.parse()?)
+    } else {
+        input.parse()?
+    };
+    if input.peek(syn::Token![,]) {
+        let _: syn::Token![,] = input.parse()?;
+    }
+    Ok(expr)
+}
+
+fn parse_select_arms(tokens: TokenStream) -> syn::Result<Vec<SelectArm>> {
+    use syn::parse::Parser;
+    let parser = |input: syn::parse::ParseStream| -> syn::Result<Vec<SelectArm>> {
+        if input.peek(syn::Ident) && input.peek2(syn::Token![;]) {
+            let kw: syn::Ident = input.parse()?;
+            if kw != "biased" {
+                return Err(syn::Error::new(kw.span(), "expected `biased;`"));
+            }
+            let _: syn::Token![;] = input.parse()?;
+        }
+        let mut arms = Vec::new();
+        while !input.is_empty() {
+            let _ = input.call(syn::Attribute::parse_outer)?;
+            if input.peek(syn::Token![else]) && input.peek2(syn::Token![=>]) {
+                let _: syn::Token![else] = input.parse()?;
+                let _: syn::Token![=>] = input.parse()?;
+                let body = parse_select_body(input)?;
+                arms.push(SelectArm {
+                    pat_tokens: TokenStream::new(),
+                    future: None,
+                    guard: None,
+                    fallback_kw: Some("else".into()),
+                    body,
+                });
+                continue;
+            }
+            if input.peek(syn::Ident) && input.peek2(syn::Token![=>]) {
+                let kw: syn::Ident = input.parse()?;
+                if kw != "complete" && kw != "default" {
+                    return Err(syn::Error::new(kw.span(), "unexpected select branch"));
+                }
+                let _: syn::Token![=>] = input.parse()?;
+                let body = parse_select_body(input)?;
+                arms.push(SelectArm {
+                    pat_tokens: TokenStream::new(),
+                    future: None,
+                    guard: None,
+                    fallback_kw: Some(kw.to_string()),
+                    body,
+                });
+                continue;
+            }
+            let pat = syn::Pat::parse_multi_with_leading_vert(input)?;
+            let _: syn::Token![=] = input.parse()?;
+            let future: syn::Expr = input.parse()?;
+            let guard = if input.peek(syn::Token![,]) && input.peek2(syn::Token![if]) {
+                let _: syn::Token![,] = input.parse()?;
+                let _: syn::Token![if] = input.parse()?;
+                Some(input.parse::<syn::Expr>()?)
+            } else if input.peek(syn::Token![if]) {
+                let _: syn::Token![if] = input.parse()?;
+                Some(input.parse::<syn::Expr>()?)
+            } else {
+                if input.peek(syn::Token![,]) && input.peek2(syn::Token![=>]) {
+                    let _: syn::Token![,] = input.parse()?;
+                }
+                None
+            };
+            let _: syn::Token![=>] = input.parse()?;
+            let body = parse_select_body(input)?;
+            arms.push(SelectArm {
+                pat_tokens: pat.to_token_stream(),
+                future: Some(future),
+                guard,
+                fallback_kw: None,
+                body,
+            });
+        }
+        Ok(arms)
+    };
+    parser.parse2(tokens)
 }
 
 impl<'ast> Visit<'ast> for Walker<'_> {
@@ -1697,6 +1902,8 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 match_at,
                 binds: pat_names(&arm.pat),
                 stmts,
+                pat_none: is_none_pat(&arm.pat),
+                pat_some: is_some_pat(&arm.pat),
             });
         }
         visit::visit_expr_match(self, e);
@@ -1708,6 +1915,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        if is_select_macro(m) && self.visit_select(m) {
+            return;
+        }
         self.strings_in(m.tokens.clone());
         visit::visit_macro(self, m);
     }
@@ -1770,6 +1980,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                         .iter()
                         .filter(|a| clap_attr(a))
                         .find_map(|a| attr_value(a, "name")),
+                    about: e
+                        .attrs
+                        .iter()
+                        .filter(|a| clap_attr(a))
+                        .find_map(|a| attr_value(a, "about"))
+                        .map(|a| one_line(&a)),
                     subs: Vec::new(),
                     flats: Vec::new(),
                 });
@@ -1958,6 +2174,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                     .iter()
                     .filter(|a| clap_attr(a))
                     .find_map(|a| attr_value(a, "name")),
+                about: s
+                    .attrs
+                    .iter()
+                    .filter(|a| clap_attr(a))
+                    .find_map(|a| attr_value(a, "about"))
+                    .map(|a| one_line(&a)),
                 subs: marked("subcommand"),
                 flats: marked("flatten"),
             });
@@ -2209,7 +2431,7 @@ fn f() {
 
     #[test]
     fn clap_holders() {
-        let src = "#[derive(Parser)]\n#[command(name = \"app\", version)]\nstruct Cli {\n    #[command(subcommand)]\n    command: Option<Box<Cmd>>,\n    #[command(flatten)]\n    global: Globals,\n}\n#[derive(clap::Subcommand)]\n#[command(rename_all = \"snake_case\")]\nenum Cmd {\n    #[command(visible_alias = \"s\")]\n    SetUp { #[command(subcommand)] action: Box<SetCmd>, x: u8 },\n    Pip(PipNs),\n    #[command(flatten)]\n    More(MoreCmd),\n}\n#[derive(Args)]\nstruct PipNs {\n    #[command(subcommand)]\n    command: PipCmd,\n}\n";
+        let src = "#[derive(Parser)]\n#[command(name = \"app\", about = \"Runs the app\", version)]\nstruct Cli {\n    #[command(subcommand)]\n    command: Option<Box<Cmd>>,\n    #[command(flatten)]\n    global: Globals,\n}\n#[derive(clap::Subcommand)]\n#[command(rename_all = \"snake_case\")]\nenum Cmd {\n    #[command(visible_alias = \"s\")]\n    SetUp { #[command(subcommand)] action: Box<SetCmd>, x: u8 },\n    Pip(PipNs),\n    #[command(flatten)]\n    More(MoreCmd),\n}\n#[derive(Args)]\nstruct PipNs {\n    #[command(subcommand)]\n    command: PipCmd,\n}\n";
         let s = parse(src).expect("parse");
         let v: Vec<(&str, bool, Vec<&str>)> = s
             .variants
@@ -2235,16 +2457,16 @@ fn f() {
             .iter()
             .map(|t| {
                 format!(
-                    "{} {} {:?} {:?} {:?}",
-                    t.name, t.parser, t.cmd_name, t.subs, t.flats
+                    "{} {} {:?} {:?} {:?} {:?}",
+                    t.name, t.parser, t.cmd_name, t.about, t.subs, t.flats
                 )
             })
             .collect();
         assert_eq!(
             t,
             [
-                r#"Cli true Some("app") ["Cmd"] ["Globals"]"#,
-                r#"PipNs false None ["PipCmd"] []"#,
+                r#"Cli true Some("app") Some("Runs the app") ["Cmd"] ["Globals"]"#,
+                r#"PipNs false None None ["PipCmd"] []"#,
             ]
         );
     }
@@ -2334,7 +2556,7 @@ fn f() {
         assert_eq!(renamed("PutItem", Some("lower")), "putitem");
         assert_eq!(renamed("PutItem", Some("verbatim")), "PutItem");
         assert_eq!(renamed("PutItem", None), "put-item");
-        let arms = "impl Cmd {\n    fn run(&self) {\n        match self {\n            Self::ListAll => a(),\n            _ => {}\n        }\n        match o {\n            Some(cli::Cmd::Remove { x }) => b(x),\n            Ok(&Cmd::ListAll) => {}\n            Some(x) => c(x),\n        }\n    }\n}\n";
+        let arms = "impl Cmd {\n    fn run(&self) {\n        match self {\n            Self::ListAll => a(),\n            _ => {}\n        }\n        match o {\n            Some(cli::Cmd::Remove { x }) => b(x),\n            Ok(&Cmd::ListAll) => {}\n            Some(x) => c(x),\n            Option::None => d(),\n            None => e(),\n        }\n    }\n}\n";
         let mods = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = \"t/x.rs\"]\nmod x;\n#[cfg(not(test))]\nmod y;\nmod z { #[cfg(test)] mod w; }\n#[cfg(test)]\nmod inline {}\n";
         let m = parse(mods).expect("parse");
         assert_eq!(
@@ -2363,7 +2585,23 @@ fn f() {
                 vec![],
                 vec!["cli", "Cmd", "Remove"],
                 vec!["Cmd", "ListAll"],
+                vec![],
+                vec!["Option", "None"],
                 vec![]
+            ]
+        );
+        let opt_flags: Vec<(bool, bool)> =
+            p.arms.iter().map(|a| (a.pat_none, a.pat_some)).collect();
+        assert_eq!(
+            opt_flags,
+            [
+                (false, false),
+                (false, false),
+                (false, true),
+                (false, false),
+                (false, true),
+                (true, false),
+                (true, false),
             ]
         );
         assert_eq!(p.arms[2].alts[0][0].at, Pos { line: 7, col: 27 });
@@ -2373,5 +2611,62 @@ fn f() {
             .map(|e| (e.label.as_str(), e.verb))
             .collect();
         assert_eq!(e, [("new S", "WASM"), ("S.reachAll", "WASM"), ("ffi", "C")]);
+    }
+
+    #[test]
+    fn select_macros_extract_calls_and_conditions() {
+        let src = r#"async fn run() {
+    let x = tokio::select! {
+        biased;
+        _ = physics_tick.tick(), if graph_animating => {
+            app.dispatch(Action::Tick);
+            true
+        }
+        () = cancelled(&mut cancel) => {}
+        Some(ev) = events_rx.recv() => handle(ev),
+        else => fallback(),
+    };
+    futures::select! {
+        msg = rx.next() => on_msg(msg),
+        complete => on_done(),
+        default => on_idle(),
+    }
+    let _ = tx.send(CoreEvent::VaultIndexed { stats });
+}
+"#;
+        let s = parse(src).expect("parse");
+        let names: Vec<&str> = s.calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "tick",
+                "dispatch",
+                "cancelled",
+                "recv",
+                "handle",
+                "fallback",
+                "next",
+                "on_msg",
+                "on_done",
+                "on_idle",
+                "send",
+            ]
+        );
+        let labels: Vec<&str> = s.conds.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "[select: physics_tick.tick() if graph_animating]",
+                "[select: cancelled(&mut cancel)]",
+                "[select: events_rx.recv()]",
+                "[select: else]",
+                "[select: rx.next()]",
+                "[select: complete]",
+                "[select: default]",
+            ]
+        );
+        // CoreEvent::VaultIndexed { stats } names the enum `CoreEvent`, not the variant
+        let send = s.calls.iter().find(|c| c.name == "send").expect("send");
+        assert_eq!(send.arg_type.as_deref(), Some("CoreEvent"));
     }
 }

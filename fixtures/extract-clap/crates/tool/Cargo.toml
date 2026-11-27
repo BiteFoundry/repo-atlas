@@ -4,5 +4,17 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+test-fixture = []
+
+[[bin]]
+name = "tool"
+path = "src/main.rs"
+
+[[bin]]
+name = "tool-fixture"
+path = "src/bin/tool-fixture.rs"
+required-features = ["test-fixture"]
+
 [dependencies]
 clap-shim = { path = "../clap-shim" }

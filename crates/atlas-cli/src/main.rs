@@ -53,9 +53,9 @@ enum Command {
         /// 수치 보고서를 JSON으로 함께 쓸 파일
         #[arg(long)]
         report: Option<PathBuf>,
-        /// rust-analyzer 명령. 인자를 붙여도 됨: "rustup run 1.99.1 rust-analyzer"
-        #[arg(long, default_value = "rust-analyzer")]
-        rust_analyzer: String,
+        /// rust-analyzer 명령. 인자를 붙여도 됨: "rustup run 1.99.1 rust-analyzer" (기본: rust-analyzer, 툴체인에 없으면 rustup에서 찾음)
+        #[arg(long)]
+        rust_analyzer: Option<String>,
         /// 설정 파일. 기본은 폴더 안의 atlas.toml (있으면)
         #[arg(long)]
         config: Option<PathBuf>,
@@ -602,7 +602,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                         ("--features", !features.is_empty()),
                         ("--all-features", all_features),
                         ("--no-default-features", no_default_features),
-                        ("--rust-analyzer", rust_analyzer != "rust-analyzer"),
+                        ("--rust-analyzer", rust_analyzer.is_some()),
                     ]
                     .into_iter()
                     .filter_map(|(n, g)| g.then_some(n))
@@ -699,10 +699,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let text = json_value_pretty(&data) + "\n";
             std::fs::write(&out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
             if let Some(path) = report {
-                let r = match (&chart_report, &built.atlas.index) {
-                    (None, None) => serde_json::to_string_pretty(&built.report),
-                    (chart, index) => {
+                let r = match (&chart_report, &built.atlas.index, &built.rust_analyzer) {
+                    (None, None, None) => serde_json::to_string_pretty(&built.report),
+                    (chart, index, ra) => {
                         let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
+                        if let Some(r) = ra {
+                            v["rustAnalyzer"] = serde_json::to_value(r).context("보고서 직렬화")?;
+                        }
                         if let Some(i) = index {
                             v["index"] = serde_json::to_value(i).context("보고서 직렬화")?;
                         }

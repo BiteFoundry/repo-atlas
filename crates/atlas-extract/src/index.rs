@@ -157,7 +157,7 @@ impl Index {
         let mut out = Index::default();
         for d in &idx.documents {
             let mut doc = Document {
-                path: d.relative_path.clone(),
+                path: d.relative_path.replace('\\', "/"),
                 defs: Vec::new(),
                 refs: Vec::new(),
                 locals: Vec::new(),
@@ -215,7 +215,7 @@ impl Index {
                     continue;
                 }
                 let bad = || IndexError::Range {
-                    path: d.relative_path.clone(),
+                    path: d.relative_path.replace('\\', "/"),
                     range: o.range.clone(),
                 };
                 let at = Range::from_scip(&o.range).ok_or_else(bad)?.start;
@@ -246,5 +246,77 @@ impl Index {
 
     pub fn kind(&self, symbol: &str) -> Kind {
         self.symbols.get(symbol).map_or(Kind::Other, |i| i.kind)
+    }
+
+    /// Whether `symbol` is a method or associated function declared on a trait (with or without a
+    /// default body). rust-analyzer marks defaulted trait methods `Kind::Method` instead of
+    /// `Kind::TraitMethod`, so we check the owning `…/Trait#` symbol's kind.
+    pub fn is_trait_method(&self, symbol: &str) -> bool {
+        if !self.kind(symbol).is_function() {
+            return false;
+        }
+        let Some(i) = symbol.rfind('#') else {
+            return false;
+        };
+        let rest = &symbol[i + 1..];
+        if !rest.ends_with(").") || rest[..rest.len() - 2].contains(").") {
+            return false;
+        }
+        self.kind(&symbol[..=i]) == Kind::Trait
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(kind: Kind) -> Info {
+        Info {
+            kind,
+            doc: None,
+            sig: None,
+        }
+    }
+
+    #[test]
+    fn is_trait_method_checks_trait_owner() {
+        let mut ix = Index::default();
+        let tr = "rust-analyzer cargo pkg 0.1.0 m/Host#";
+        let req = "rust-analyzer cargo pkg 0.1.0 m/Host#req().";
+        let def = "rust-analyzer cargo pkg 0.1.0 m/Host#def().";
+        let assoc = "rust-analyzer cargo pkg 0.1.0 m/Host#assoc().";
+        let nested = "rust-analyzer cargo pkg 0.1.0 m/Host#def().helper().";
+        let assoc_const = "rust-analyzer cargo pkg 0.1.0 m/Host#MAX.";
+        let assoc_type = "rust-analyzer cargo pkg 0.1.0 m/Host#Item#";
+        let ov = "rust-analyzer cargo pkg 0.1.0 m/impl#[Foo][Host]def().";
+        let inh = "rust-analyzer cargo pkg 0.1.0 m/impl#[Foo]bar().";
+        let ty = "rust-analyzer cargo pkg 0.1.0 m/Foo#";
+        let ty_m = "rust-analyzer cargo pkg 0.1.0 m/Foo#bar().";
+        for (s, k) in [
+            (tr, Kind::Trait),
+            (req, Kind::TraitMethod),
+            (def, Kind::Method),
+            (assoc, Kind::StaticMethod),
+            (nested, Kind::Function),
+            (assoc_const, Kind::Other),
+            (assoc_type, Kind::Type),
+            (ov, Kind::Method),
+            (inh, Kind::Method),
+            (ty, Kind::Type),
+            (ty_m, Kind::Method),
+        ] {
+            ix.symbols.insert(s.to_string(), info(k));
+        }
+
+        assert!(ix.is_trait_method(req));
+        assert!(ix.is_trait_method(def));
+        assert!(ix.is_trait_method(assoc));
+        assert!(!ix.is_trait_method(tr));
+        assert!(!ix.is_trait_method(nested));
+        assert!(!ix.is_trait_method(assoc_const));
+        assert!(!ix.is_trait_method(assoc_type));
+        assert!(!ix.is_trait_method(ov));
+        assert!(!ix.is_trait_method(inh));
+        assert!(!ix.is_trait_method(ty_m));
     }
 }

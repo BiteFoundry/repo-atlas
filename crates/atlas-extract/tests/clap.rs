@@ -6,7 +6,11 @@ use pretty_assertions::assert_eq;
 
 mod clap_input;
 
-fn built() -> (Vec<String>, atlas_extract::BuildReport) {
+fn built() -> (
+    Vec<String>,
+    atlas_extract::BuildReport,
+    atlas_model::schema::Atlas,
+) {
     let (index, ws) = clap_input::load();
     let (atlas, report) = clap_input::build(&index, &ws);
     let mut cli: Vec<String> = atlas
@@ -27,15 +31,17 @@ fn built() -> (Vec<String>, atlas_extract::BuildReport) {
         })
         .collect();
     cli.sort();
-    (cli, report)
+    (cli, report, atlas)
 }
 
 #[test]
 fn every_subcommand_is_named_by_its_whole_path() {
-    let (cli, _) = built();
+    let (cli, _, atlas) = built();
     assert_eq!(
         cli,
         [
+            // `Option<Command>` None arm: uses the Parser's name and `about`
+            "tool -> ops::status @cli.rs:191",
             // flattened (`#[command(flatten)] Extra(ExtraCommand)`): no name of its own
             "tool daemon run -> ops::daemon_run @cli.rs:238",
             "tool daemon start -> ops::daemon_start @cli.rs:237",
@@ -62,6 +68,9 @@ fn every_subcommand_is_named_by_its_whole_path() {
             "tool sync -> plugin::plugin_sync @plugin.rs:22",
             // `visible_aliases` do not change the name
             "tool view -> ops::view_item @cli.rs:192",
+            // multi-statement `None` arm whose Parser has no `about`: falls back to handler doc
+            "tool-tui -> ops::interactive_mode @cli.rs:257",
+            "tool-tui check -> ops::status @cli.rs:261",
             "toolx log-work -> ops::log_work @cli.rs:231",
             "toolx move -> ops::move_item @cli.rs:230",
             "toolx sites add -> sites::add @sites.rs:16",
@@ -69,11 +78,23 @@ fn every_subcommand_is_named_by_its_whole_path() {
             "toolx view -> ops::view_page @cli.rs:215",
         ]
     );
+    let desc = |id: &str| {
+        atlas
+            .base
+            .commands
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.desc.as_deref())
+    };
+    assert_eq!(desc("tool"), Some("Works on items"));
+    assert_eq!(desc("tool-tui"), Some("Runs the interactive mode."));
+    // `toolx` has `None => Ok(())` with no workspace calls: skipped, not a command
+    assert!(!cli.iter().any(|c| c.starts_with("toolx ->")));
 }
 
 #[test]
 fn groups_are_not_commands_and_a_collision_is_reported() {
-    let (cli, report) = built();
+    let (cli, report, atlas) = built();
     // `sites`, `page`, `store`, `remote`, `daemon` hold subcommands; the test module's match runs
     // nothing
     for group in ["sites", "page", "store", "remote", "daemon"] {
@@ -93,5 +114,43 @@ fn groups_are_not_commands_and_a_collision_is_reported() {
         report.adapters.command_collisions,
         ["tool status crates/tool/src/cli.rs:207 crates/tool/src/plugin.rs:21"]
     );
-    assert_eq!(report.adapters.subcommands, 23);
+    assert_eq!(report.adapters.subcommands, 26);
+    let valid = atlas_model::validate(&serde_json::to_value(&atlas).expect("json"));
+    assert!(valid.ok(), "{:?}", valid.errors);
+}
+
+#[test]
+fn optional_test_fixture_binary_is_grouped_as_test_tool() {
+    let (_, _, atlas) = built();
+    let mut bins: Vec<(&str, &str, &str)> = atlas
+        .base
+        .commands
+        .iter()
+        .filter(|c| c.verb == "BIN")
+        .map(|c| (c.id.as_str(), c.group.as_str(), c.root.as_str()))
+        .collect();
+    bins.sort();
+    assert_eq!(
+        bins,
+        [
+            (
+                "bin:tool",
+                "실행 파일",
+                "tool::main@crates/tool/src/main.rs"
+            ),
+            (
+                "bin:tool-fixture",
+                "시험 도구",
+                "tool::main@crates/tool/src/bin/tool-fixture.rs",
+            ),
+        ]
+    );
+    // the fixture binary's functions remain in the graph
+    assert!(
+        atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.id == "tool::main@crates/tool/src/bin/tool-fixture.rs")
+    );
 }
