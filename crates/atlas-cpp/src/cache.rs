@@ -158,11 +158,11 @@ impl Session<'_> {
             let q = serde_json::to_string(&*p.to_string_lossy()).unwrap_or_default();
             q[1..q.len().saturating_sub(1)].to_string()
         };
-        let mut s = text.to_string();
-        if let Some(b) = &self.build {
-            s = s.replace(&esc(b), "\\u0001B");
+        let root = esc(&self.scope.root);
+        match &self.build {
+            Some(b) => text.replace(&esc(b), "\\u0001B").replace(&root, "\\u0001R"),
+            None => text.replace(&root, "\\u0001R"),
         }
-        s.replace(&esc(&self.scope.root), "\\u0001R")
     }
 
     fn json_concrete(&self, text: &str) -> String {
@@ -236,7 +236,8 @@ impl Session<'_> {
                 .iter()
                 .all(|(p, h)| self.hash(&self.concrete(p)).as_deref() == Some(h.as_str()))
         })?;
-        let tu: Tu = serde_json::from_str(&self.json_concrete(&found.tu)).ok()?;
+        let mut tu: Tu = serde_json::from_str(&self.json_concrete(&found.tu)).ok()?;
+        tu.shrink();
         self.stats.hits += 1;
         Some(tu)
     }
@@ -244,7 +245,7 @@ impl Session<'_> {
     /// Stores a parsed result under `key` (newest first, [`VARIANTS`] at most). Writing goes
     /// through a temporary file and a rename, so a reader never sees half an entry; a failed
     /// write only loses the entry.
-    pub fn put(&mut self, key: &Key, unit: &Unit, tu: &Tu) {
+    pub fn put(&mut self, key: &Key, unit: &Unit, tu: &mut Tu) {
         self.stats.parsed += 1;
         if tu.missing_include || tu.failed.is_some() {
             self.stats.not_stored += 1;
@@ -263,9 +264,11 @@ impl Session<'_> {
         }
         deps.sort();
         deps.dedup();
-        let mut stored = tu.clone();
-        stored.includes.clear();
-        let Ok(text) = serde_json::to_string(&stored) else {
+        // the result without `includes` (not written when empty), without copying it
+        let includes = std::mem::take(&mut tu.includes);
+        let text = serde_json::to_string(&*tu);
+        tu.includes = includes;
+        let Ok(text) = text else {
             self.stats.not_stored += 1;
             return;
         };
@@ -289,21 +292,29 @@ impl Session<'_> {
     }
 }
 
+/// What a parse hands each result to as soon as it has it, on the thread that called it: the
+/// unit's place among the units it was given, and the result.
+pub type Done<'a> = &'a mut dyn FnMut(usize, &mut Tu);
+
 /// The results of `units` in their order: what `session` has, and the rest from `parse` (given
-/// the units the cache lacks, in order), stored after.
+/// the units the cache lacks, in order). `parse` hands each result to its [`Done`] as soon as
+/// the unit is parsed, and the result is stored then, while the other units are parsed (C3-3).
 pub fn parse(
     session: &mut Session,
     units: &[Unit],
-    parse: impl FnOnce(&[Unit]) -> anyhow::Result<Vec<Tu>>,
+    parse: impl FnOnce(&[Unit], Done) -> anyhow::Result<Vec<Tu>>,
 ) -> anyhow::Result<Vec<Tu>> {
     let mut out: Vec<Option<Tu>> = Vec::with_capacity(units.len());
     let mut keys: Vec<Option<Key>> = Vec::with_capacity(units.len());
     let mut misses: Vec<Unit> = Vec::new();
-    for u in units {
+    // the place in `units` of each miss
+    let mut missed: Vec<usize> = Vec::new();
+    for (i, u) in units.iter().enumerate() {
         let key = session.key(u);
         let hit = key.as_ref().and_then(|k| session.get(k));
         if hit.is_none() {
             misses.push(u.clone());
+            missed.push(i);
         }
         out.push(hit);
         keys.push(key);
@@ -311,22 +322,20 @@ pub fn parse(
     let mut parsed = if misses.is_empty() {
         Vec::new()
     } else {
-        parse(&misses)?
+        parse(&misses, &mut |j, tu| {
+            let i = missed[j];
+            match &keys[i] {
+                Some(k) => session.put(k, &units[i], tu),
+                None => {
+                    session.stats.parsed += 1;
+                    session.stats.not_stored += 1;
+                }
+            }
+        })?
     }
     .into_iter();
-    for (i, slot) in out.iter_mut().enumerate() {
-        if slot.is_some() {
-            continue;
-        }
-        let tu = parsed.next().context("파싱 결과가 모자람")?;
-        match &keys[i] {
-            Some(k) => session.put(k, &units[i], &tu),
-            None => {
-                session.stats.parsed += 1;
-                session.stats.not_stored += 1;
-            }
-        }
-        *slot = Some(tu);
+    for slot in out.iter_mut().filter(|s| s.is_none()) {
+        *slot = Some(parsed.next().context("파싱 결과가 모자람")?);
     }
     Ok(out.into_iter().map(|t| t.expect("every unit")).collect())
 }
