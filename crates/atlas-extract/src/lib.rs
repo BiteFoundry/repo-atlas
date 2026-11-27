@@ -525,14 +525,18 @@ pub fn try_extract(input: &Input) -> Result<(Atlas, BuildReport), ExtractError> 
     Ok(extract(input))
 }
 
-pub fn extract(input: &Input) -> (Atlas, BuildReport) {
+/// What the SCIP documents' source files gave: their text (none for files the graph leaves out)
+/// and which documents those are.
+struct Sources {
+    texts: Vec<Option<String>>,
+    skip_doc: Vec<bool>,
+}
+
+/// Reads every document's source, except files outside the workspace, benches, examples,
+/// `build.rs` and excluded paths; fills the file counts of the report.
+fn read_sources(input: &Input, report: &mut BuildReport) -> Sources {
     let ix = input.index;
     let ws = input.workspace;
-    let members: HashSet<&str> = ws.packages.iter().map(|p| p.name.as_str()).collect();
-    let mut report = BuildReport::default();
-
-    // 1. definitions in workspace files
-    let mut test_modules: Vec<String> = Vec::new();
     let mut texts: Vec<Option<String>> = Vec::with_capacity(ix.documents.len());
     let mut skip_doc = vec![false; ix.documents.len()];
     let mut matched = 0;
@@ -552,6 +556,12 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     report.index_documents = ix.documents.len();
     report.matched_documents = matched;
     report.files = skip_doc.iter().filter(|s| !**s).count();
+    Sources { texts, skip_doc }
+}
+
+/// The module symbols marked `#[cfg(test)]`, which everything under them follows into test code.
+fn cfg_test_modules(ix: &Index, texts: &[Option<String>]) -> Vec<String> {
+    let mut test_modules: Vec<String> = Vec::new();
     for (di, d) in ix.documents.iter().enumerate() {
         let Some(text) = &texts[di] else { continue };
         let lines: Vec<&str> = text.lines().collect();
@@ -565,6 +575,15 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             }
         }
     }
+    test_modules
+}
+
+/// Parses each readable source; files that do not parse are listed in the report.
+fn parse_sources(
+    ix: &Index,
+    texts: &[Option<String>],
+    report: &mut BuildReport,
+) -> Vec<Option<syntax::Syntax>> {
     let mut syntax = Vec::with_capacity(ix.documents.len());
     for (di, t) in texts.iter().enumerate() {
         let s = t.as_deref().and_then(syntax::parse);
@@ -573,25 +592,55 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         }
         syntax.push(s);
     }
-    // files of out-of-line test modules (`#[cfg(test)] mod tests;`) and the modules under them
+    syntax
+}
+
+// files of out-of-line test modules (`#[cfg(test)] mod tests;`) and the modules under them
+fn test_module_dirs(ix: &Index, syntax: &[Option<syntax::Syntax>]) -> Vec<String> {
     let test_dirs: Vec<String> = ix
         .documents
         .iter()
-        .zip(&syntax)
+        .zip(syntax)
         .flat_map(|(d, s)| {
             s.iter()
                 .flat_map(|s| s.test_mods.iter())
                 .map(|(name, path)| test_module_dir(&d.path, name, path.as_deref()))
         })
         .collect();
-    let in_test_file = |path: &str| {
-        test_dirs.iter().any(|t| {
-            path.strip_prefix(t.as_str())
-                .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
-        })
-    };
+    test_dirs
+}
+
+/// Whether `path` is a file of an out-of-line test module, or under one.
+fn in_test_dir(test_dirs: &[String], path: &str) -> bool {
+    test_dirs.iter().any(|t| {
+        path.strip_prefix(t.as_str())
+            .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+    })
+}
+
+/// What the definitions pass found besides the functions themselves.
+struct Collected<'a> {
+    defs: Vec<Def>,
+    /// non-test const, static and type symbols, which tests may reach instead of a function
+    prod_non_fn_symbols: HashSet<&'a str>,
+    /// standard traits derived on workspace types
+    derived_types: HashMap<TypeKey, HashSet<String>>,
+}
+
+/// Collects the functions of the workspace packages with their role (graph, test or test-only),
+/// plus the derives and non-function symbols the later steps look at.
+fn collect_defs<'a>(
+    input: &Input<'a>,
+    members: &HashSet<&str>,
+    texts: &[Option<String>],
+    syntax: &[Option<syntax::Syntax>],
+    test_modules: &[String],
+    test_dirs: &[String],
+    report: &mut BuildReport,
+) -> Collected<'a> {
+    let ix = input.index;
+    let ws = input.workspace;
     let dev_only = ws.dev_only_crates();
-    let outside_ws = ws.outside_workspace_crates();
     let mut prod_non_fn_symbols: HashSet<&str> = HashSet::new();
     let mut derived_types: HashMap<TypeKey, HashSet<String>> = HashMap::new();
     let mut defs: Vec<Def> = Vec::new();
@@ -599,7 +648,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         let Some(text) = &texts[di] else { continue };
         let lines: Vec<&str> = text.lines().collect();
         let integration = ws.in_package(&d.path).starts_with("tests/");
-        let test_file = in_test_file(&d.path);
+        let test_file = in_test_dir(test_dirs, &d.path);
         let dev_only_pkg = ws
             .package_of(&d.path)
             .is_some_and(|p| dev_only.contains(p.name.as_str()));
@@ -706,8 +755,16 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             });
         }
     }
+    Collected {
+        defs,
+        prod_non_fn_symbols,
+        derived_types,
+    }
+}
 
-    // 2. ids: the symbol's path; a path several files define in the graph gets the file appended
+/// Gives each function its id: the symbol's path; a path several files define in the graph gets the
+/// file appended.
+fn assign_ids(ix: &Index, defs: &[Def]) -> Vec<String> {
     let mut by_path: HashMap<String, usize> = HashMap::new();
     for d in defs.iter().filter(|d| d.role == Role::Graph) {
         *by_path.entry(d.sym.path()).or_default() += 1;
@@ -736,11 +793,20 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             ids[i] = format!("{}#{n}", ids[i]);
         }
     }
+    ids
+}
+
+/// Definition indexes by symbol.
+fn index_by_symbol(defs: &[Def]) -> HashMap<&str, Vec<usize>> {
     let mut by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
         by_symbol.entry(d.symbol.as_str()).or_default().push(i);
     }
-    // trait (name, method) → implementations in the graph
+    by_symbol
+}
+
+// trait (name, method) → implementations in the graph
+fn trait_impls(defs: &[Def]) -> HashMap<(&str, &str), Vec<usize>> {
     let mut impls: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
         if d.role == Role::Graph
@@ -749,13 +815,18 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             impls.entry((trait_name(tr), m)).or_default().push(i);
         }
     }
+    impls
+}
 
-    // 3. adapters, then references → calls by the innermost function around them
-    let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
-    let found = adapters::find(&ctx);
-    count_calls(&ctx, &skip_doc, &members, &derived_types, &mut report);
-
-    // trait calls in generic code: which implementations the type arguments allow
+/// For each trait call in generic code, the implementations its type arguments allow (`None`
+/// when they say nothing).
+fn narrowed_impls(
+    ctx: &Ctx,
+    members: &HashSet<&str>,
+    skip_doc: &[bool],
+    impls: &HashMap<(&str, &str), Vec<usize>>,
+) -> HashMap<(usize, Pos), HashSet<usize>> {
+    let ix = ctx.ix;
     let mut dyn_sites: Vec<generic::DynSite> = Vec::new();
     for (di, d) in ix.documents.iter().enumerate() {
         if skip_doc[di] {
@@ -781,11 +852,27 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     }
     let narrowed: HashMap<(usize, Pos), HashSet<usize>> = dyn_sites
         .iter()
-        .zip(generic::narrow(&ctx, &members, &dyn_sites))
+        .zip(generic::narrow(ctx, members, &dyn_sites))
         .filter_map(|(s, a)| a.map(|a| ((s.doc, s.at), a)))
         .collect();
+    narrowed
+}
 
-    let linkable = ws.linkable();
+/// Turns each reference inside a function into a call site of the innermost function around it:
+/// `call` or `spawn` edges to the function referred to, and `dyn` edges to the implementations
+/// when it is a workspace trait method. Returns the sites per function and how many call sites
+/// each function has from graph functions.
+fn reference_sites(
+    ctx: &Ctx,
+    defs: &[Def],
+    skip_doc: &[bool],
+    members: &HashSet<&str>,
+    impls: &HashMap<(&str, &str), Vec<usize>>,
+    narrowed: &HashMap<(usize, Pos), HashSet<usize>>,
+    found: &adapters::Found,
+) -> (Vec<Vec<Site>>, Vec<u64>) {
+    let ix = ctx.ix;
+    let linkable = ctx.ws.linkable();
     let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
     let mut sites: Vec<u64> = vec![0; defs.len()];
     for (di, d) in ix.documents.iter().enumerate() {
@@ -837,7 +924,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                         .rfind('#')
                         .map(|i| &defs[from].symbol[..=i])
                         == r.symbol.rfind('#').map(|i| &r.symbol[..=i])
-                    && is_self_call(&ctx, di, r.at)
+                    && is_self_call(ctx, di, r.at)
                 {
                     defs[from]
                         .symbol
@@ -857,7 +944,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                         let mut over = String::with_capacity(i + 1 + m1.len());
                         over.push_str(&defs[to].symbol[..=i]);
                         over.push_str(m1);
-                        if by_symbol.contains_key(over.as_str()) {
+                        if ctx.by_symbol.contains_key(over.as_str()) {
                             continue;
                         }
                     }
@@ -880,8 +967,21 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             }
         }
     }
+    (out, sites)
+}
+
+/// Adds the sites that do not come from a plain reference: `?` conversions, callbacks and what the
+/// adapters found.
+fn extra_sites(
+    ctx: &Ctx,
+    defs: &[Def],
+    members: &HashSet<&str>,
+    skip_doc: &[bool],
+    found: &adapters::Found,
+    out: &mut [Vec<Site>],
+) {
     // `f(x)?` reaches `From::from` of the error types the two functions declare
-    for (from, to, di, at) in convert::try_edges(&ctx, &skip_doc) {
+    for (from, to, di, at) in convert::try_edges(ctx, skip_doc) {
         if to != from {
             out[from].push(Site {
                 to,
@@ -892,31 +992,27 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             });
         }
     }
-    for (from, site) in callback::edges(&ctx, &defs, &members, &skip_doc, &found.skip) {
+    for (from, site) in callback::edges(ctx, defs, members, skip_doc, &found.skip) {
         out[from].push(site);
     }
-    for (from, site) in found.extra {
-        out[from].push(site);
-    }
-    report.adapters = found.report;
+}
 
-    // 4. records
-    let graph: Vec<usize> = (0..defs.len())
-        .filter(|&i| defs[i].role == Role::Graph)
-        .collect();
+/// The number of call sites at which a function counts as a hub.
+fn hub_threshold(graph: &[usize], sites: &[u64]) -> u64 {
     let mut called: Vec<u64> = graph.iter().map(|&i| sites[i]).filter(|&n| n > 0).collect();
     called.sort_unstable_by(|a, b| b.cmp(a));
     let top = (((called.len() as f64) * HUB_SHARE) as usize).max(1);
-    let threshold = called
+    called
         .get(top - 1)
         .or(called.last())
         .copied()
         .unwrap_or(0)
-        .max(HUB_MIN);
-    report.hub_threshold = threshold;
+        .max(HUB_MIN)
+}
 
-    // names: `Type::method` or `function`; when several functions show the same name, the trait
-    // goes after a trait method and the module in front of anything else (`build::execute`)
+// names: `Type::method` or `function`; when several functions show the same name, the trait
+// goes after a trait method and the module in front of anything else (`build::execute`)
+fn display_names(defs: &[Def], graph: &[usize]) -> Vec<String> {
     let mut names: Vec<String> = graph.iter().map(|&i| defs[i].sym.display()).collect();
     let mut seen_names: HashMap<&str, usize> = HashMap::new();
     for n in &names {
@@ -939,7 +1035,20 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             names[k] = format!("{m}::{}", names[k]);
         }
     }
+    names
+}
 
+/// Builds the function records of the graph functions: summary, doc, hub mark and body hash.
+fn build_functions(
+    ctx: &Ctx,
+    graph: &[usize],
+    names: &[String],
+    sites: &[u64],
+    threshold: u64,
+    members: &HashSet<&str>,
+    report: &mut BuildReport,
+) -> Vec<Function> {
+    let (ix, defs, ids) = (ctx.ix, ctx.defs, ctx.ids);
     let mut functions = Vec::with_capacity(graph.len());
     for (k, &i) in graph.iter().enumerate() {
         let d = &defs[i];
@@ -973,14 +1082,24 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             code: d.item.code.clone(),
             hub,
             note: None,
-            lib_trait: ctx.lib_trait(i, &members),
+            lib_trait: ctx.lib_trait(i, members),
         });
     }
+    functions
+}
 
-    // one edge per (from, to): the first site's kind; a condition only when every site has one
+/// Folds the call sites into one edge per (from, to) between graph functions. Returns the edges and
+/// how many edges come into each definition.
+fn build_edges(
+    defs: &[Def],
+    ids: &[String],
+    graph: &[usize],
+    out: &[Vec<Site>],
+    report: &mut BuildReport,
+) -> (Vec<Edge>, Vec<usize>) {
     let mut edges = Vec::new();
     let mut incoming = vec![0usize; defs.len()];
-    for &i in &graph {
+    for &i in graph {
         let mut order: Vec<usize> = Vec::new();
         let mut first: HashMap<usize, (&Site, bool)> = HashMap::new();
         for s in &out[i] {
@@ -1011,7 +1130,17 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             });
         }
     }
+    (edges, incoming)
+}
 
+/// Builds the test records: what each test reaches through test-only helpers is its entry.
+fn build_tests(
+    ctx: &Ctx,
+    out: &[Vec<Site>],
+    prod_non_fn_symbols: &HashSet<&str>,
+    report: &mut BuildReport,
+) -> Vec<Test> {
+    let (ix, defs, ids) = (ctx.ix, ctx.defs, ctx.ids);
     let mut tests = Vec::new();
     for (i, d) in defs.iter().enumerate() {
         if d.role != Role::Test {
@@ -1057,11 +1186,23 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             since: None,
         });
     }
+    tests
+}
 
-    let mut commands = found.commands;
-    commands.extend(bin_commands(&ctx, &functions, &test_dirs));
+/// Joins the commands the adapters found, the binaries' `main` functions and the configured ones,
+/// dropping repeated ids.
+fn build_commands(
+    ctx: &Ctx,
+    found_commands: Vec<Command>,
+    functions: &[Function],
+    test_dirs: &[String],
+    config: &config::Config,
+    report: &mut BuildReport,
+) -> Vec<Command> {
+    let mut commands = found_commands;
+    commands.extend(bin_commands(ctx, functions, test_dirs));
     let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
-    for c in input.config.commands() {
+    for c in config.commands() {
         if fn_ids.contains(c.root.as_str()) {
             commands.push(c);
         } else {
@@ -1072,6 +1213,20 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     }
     let mut seen_cmd = HashSet::new();
     commands.retain(|c| seen_cmd.insert(c.id.clone()));
+    commands
+}
+
+/// Lists public async functions nothing calls and no command starts from: likely handlers an
+/// adapter missed.
+fn mark_handler_candidates(
+    ctx: &Ctx,
+    graph: &[usize],
+    functions: &[Function],
+    incoming: &[usize],
+    commands: &[Command],
+    report: &mut BuildReport,
+) {
+    let (defs, ids) = (ctx.defs, ctx.ids);
     let roots: HashSet<&str> = commands.iter().map(|c| c.root.as_str()).collect();
     for (k, &i) in graph.iter().enumerate() {
         let signature = defs[i]
@@ -1087,54 +1242,42 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             report.handler_candidates.push(functions[k].id.clone());
         }
     }
+}
 
+/// The crates that have a function in the graph.
+fn used_crates(ws: &Workspace, functions: &[Function]) -> Vec<Crate> {
     let used: HashSet<&str> = functions.iter().map(|f| f.krate.as_str()).collect();
-    let crates = ws
-        .packages
+    ws.packages
         .iter()
         .filter(|p| used.contains(p.name.as_str()))
         .map(|p| Crate {
             id: p.name.clone(),
             name: p.name.clone(),
         })
-        .collect();
+        .collect()
+}
 
-    report.functions = functions.len();
-    report.inferred_edge_ratio = ratio(report.inferred_edges, edges.len());
-    report.commands = commands.len();
-    report.tests = tests.len();
+/// The repo record: the input's, with name, badge and version from the config where it sets them.
+fn repo_of(input: &Input) -> Repo {
     let cfg = input.config;
     let mut repo = input.repo.clone();
     if let Some(n) = &cfg.repo.name {
         repo.name = n.clone();
     }
     repo.badge = cfg.repo.badge.clone().or(repo.badge);
-    repo.version = cfg.repo.version.clone().or(repo.version);
-    let atlas = Atlas {
-        schema: atlas_model::SCHEMA.into(),
-        repo,
-        index: None,
-        crates,
-        base: Base {
-            commit: input.commit.clone(),
-            functions,
-            edges,
-            commands,
-        },
-        commits: None,
-        tests: (!tests.is_empty()).then_some(tests),
-        couplings: cfg.couplings(),
-        policy: Some(cfg.policy().unwrap_or_else(default_policy)),
-        ui: cfg.ui(),
-        statechart: None,
-    };
+    repo
+}
+
+/// Fills the report's lib-trait, unreached and reached numbers from the finished atlas.
+fn measure_reach(atlas: &Atlas, ws: &Workspace, report: &mut BuildReport) {
+    let outside_ws = ws.outside_workspace_crates();
     report.lib_trait_functions = atlas
         .base
         .functions
         .iter()
         .filter(|f| f.lib_trait.is_some())
         .count();
-    let history = atlas_model::History::new(&atlas);
+    let history = atlas_model::History::new(atlas);
     let u = atlas_engine::View::new(history.snapshot(0)).unreached();
     let fn_crate: HashMap<&str, &str> = atlas
         .base
@@ -1171,6 +1314,104 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     };
     report.reached = atlas.base.functions.len().saturating_sub(unreached_total);
     report.reached_ratio = ratio(report.reached, atlas.base.functions.len());
+}
+
+pub fn extract(input: &Input) -> (Atlas, BuildReport) {
+    let ix = input.index;
+    let ws = input.workspace;
+    let members: HashSet<&str> = ws.packages.iter().map(|p| p.name.as_str()).collect();
+    let mut report = BuildReport::default();
+
+    // 1. definitions in workspace files
+    let Sources { texts, skip_doc } = read_sources(input, &mut report);
+    let test_modules = cfg_test_modules(ix, &texts);
+    let syntax = parse_sources(ix, &texts, &mut report);
+    let test_dirs = test_module_dirs(ix, &syntax);
+    let Collected {
+        defs,
+        prod_non_fn_symbols,
+        derived_types,
+    } = collect_defs(
+        input,
+        &members,
+        &texts,
+        &syntax,
+        &test_modules,
+        &test_dirs,
+        &mut report,
+    );
+
+    // 2. ids: the symbol's path; a path several files define in the graph gets the file appended
+    let ids = assign_ids(ix, &defs);
+    let by_symbol = index_by_symbol(&defs);
+    let impls = trait_impls(&defs);
+
+    // 3. adapters, then references → calls by the innermost function around them
+    let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
+    let found = adapters::find(&ctx);
+    count_calls(&ctx, &skip_doc, &members, &derived_types, &mut report);
+    let narrowed = narrowed_impls(&ctx, &members, &skip_doc, &impls);
+    let (mut out, sites) =
+        reference_sites(&ctx, &defs, &skip_doc, &members, &impls, &narrowed, &found);
+    extra_sites(&ctx, &defs, &members, &skip_doc, &found, &mut out);
+    for (from, site) in found.extra {
+        out[from].push(site);
+    }
+    report.adapters = found.report;
+
+    // 4. records
+    let graph: Vec<usize> = (0..defs.len())
+        .filter(|&i| defs[i].role == Role::Graph)
+        .collect();
+    let threshold = hub_threshold(&graph, &sites);
+    report.hub_threshold = threshold;
+    let names = display_names(&defs, &graph);
+    let functions = build_functions(
+        &ctx,
+        &graph,
+        &names,
+        &sites,
+        threshold,
+        &members,
+        &mut report,
+    );
+    let (edges, incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
+    let tests = build_tests(&ctx, &out, &prod_non_fn_symbols, &mut report);
+    let commands = build_commands(
+        &ctx,
+        found.commands,
+        &functions,
+        &test_dirs,
+        input.config,
+        &mut report,
+    );
+    mark_handler_candidates(&ctx, &graph, &functions, &incoming, &commands, &mut report);
+    let crates = used_crates(ws, &functions);
+
+    report.functions = functions.len();
+    report.inferred_edge_ratio = ratio(report.inferred_edges, edges.len());
+    report.commands = commands.len();
+    report.tests = tests.len();
+    let cfg = input.config;
+    let atlas = Atlas {
+        schema: atlas_model::SCHEMA.into(),
+        repo: repo_of(input),
+        index: None,
+        crates,
+        base: Base {
+            commit: input.commit.clone(),
+            functions,
+            edges,
+            commands,
+        },
+        commits: None,
+        tests: (!tests.is_empty()).then_some(tests),
+        couplings: cfg.couplings(),
+        policy: Some(cfg.policy().unwrap_or_else(default_policy)),
+        ui: cfg.ui(),
+        statechart: None,
+    };
+    measure_reach(&atlas, ws, &mut report);
     (atlas, report)
 }
 
