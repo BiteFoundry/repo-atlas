@@ -1,5 +1,6 @@
 //! Fixed case for the generic narrowing and the `?` to From rule.
 mod shapes;
+mod walk;
 
 use shapes::{Circle, Holder, Scale, Shape, Square, Unused};
 
@@ -82,5 +83,7 @@ fn main() {
         + default_only_label(&Unused).len()
         + dynamic_label(&Unused).len()
         + scaled::<Square>() as usize;
+    let g = walk::countdown_total(3) + walk::shout("hi").len() as u32 + walk::unknown_total(2);
+    println!("{g}");
     println!("{}", a + b + c + d + e + f as u32);
 }

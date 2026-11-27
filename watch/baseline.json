@@ -145,7 +145,7 @@
       "commit": "b59758e5a6effe3a9df3ec84a2f28d319d178234",
       "date": "2026-08-07T21:36:07-04:00",
       "tool": {
-        "repoAtlas": "8519af51ea10",
+        "repoAtlas": "ca163f2fc4fb",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -167,7 +167,7 @@
         "configMissingRoots": 0,
         "edges.call": 684,
         "edges.chan": 7,
-        "edges.dyn": 55,
+        "edges.dyn": 61,
         "edges.net": 2,
         "edges.spawn": 3,
         "entrypoints.extra": 0,
@@ -178,8 +178,8 @@
         "handlerCandidates": 0,
         "hubThreshold": 16,
         "hubs": 8,
-        "inferredEdgePct": 8.52,
-        "inferredEdges": 64,
+        "inferredEdgePct": 9.25,
+        "inferredEdges": 70,
         "summaryMissing": 359,
         "testKinds.단위": 6,
         "testKinds.통합": 19,

@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod adapters;
+mod callback;
 mod clap_builder;
 pub mod config;
 mod convert;
@@ -801,6 +802,9 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 inferred: true,
             });
         }
+    }
+    for (from, site) in callback::edges(&ctx, &defs, &members, &skip_doc, &found.skip) {
+        out[from].push(site);
     }
     for (from, site) in found.extra {
         out[from].push(site);

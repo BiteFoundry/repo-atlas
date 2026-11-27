@@ -12,7 +12,8 @@
           "src_path": "crates/gen-demo/src/main.rs"
         }
       ],
-      "deps": []
+      "deps": [],
+      "dev_deps": []
     }
   ]
 }

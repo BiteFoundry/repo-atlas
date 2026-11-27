@@ -146,15 +146,47 @@ fn a_method_of_a_trait_from_outside_the_workspace_names_the_trait() {
         .iter()
         .filter_map(|f| Some((f.id.replace("gen_demo::", ""), f.lib_trait.as_deref()?)))
         .collect();
-    // `impl From<ParseError> for AppError` is std's trait; the `Shape` impls are the workspace's
+    // `impl From<ParseError> for AppError`, `Iterator` and `fmt::Write` are std's traits; the
+    // `Shape` impls are the workspace's
     assert_eq!(
         marked,
-        [(
-            "<AppError as From<ParseError>>::from".to_string(),
-            "core::convert::From"
-        )]
+        [
+            (
+                "<AppError as From<ParseError>>::from".to_string(),
+                "core::convert::From"
+            ),
+            (
+                "walk::<Countdown as Iterator>::next".to_string(),
+                "core::iter::traits::iterator::Iterator"
+            ),
+            (
+                "walk::<Upper as Write>::write_str".to_string(),
+                "core::fmt::Write"
+            ),
+        ]
     );
-    assert_eq!(report.lib_trait_functions, 1);
-    // `load` reaches it through `?`, so it is not among the unreached
+    assert_eq!(report.lib_trait_functions, 3);
+    // `load` reaches `from` through `?`, the std callers reach `next` and `write_str`: none of
+    // them is among the unreached
     assert_eq!(report.unreached.library, 0);
+}
+
+#[test]
+fn a_std_trait_calls_back_into_the_implementation_of_the_value_it_gets() {
+    let e = edges();
+    // `c.sum()` resolves to `Iterator::sum` in core; `c: Countdown` implements `Iterator`
+    assert_eq!(
+        from(&e, "walk::countdown_total"),
+        ["walk::countdown_total -> walk::<Countdown as Iterator>::next dyn?"]
+    );
+    // `fmt::write(&mut out, ..)` is a free function of the module that declares `fmt::Write`
+    assert_eq!(
+        from(&e, "walk::shout"),
+        ["walk::shout -> walk::<Upper as Write>::write_str dyn?"]
+    );
+    // the value is a call's result: its type is not written, so no edge
+    assert_eq!(
+        from(&e, "walk::unknown_total"),
+        ["walk::unknown_total -> walk::make call"]
+    );
 }

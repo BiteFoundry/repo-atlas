@@ -1,4 +1,5 @@
-# A std-only workspace for the generic narrowing and the `?` to From rule (BUILD-GUIDE 2.1,
+# A std-only workspace for the generic narrowing, the `?` to From rule and calls a std trait makes
+# back into the workspace (BUILD-GUIDE 2.1,
 # crates/atlas-extract/tests/generic.rs). Not built by the repo-atlas workspace. Rebuild the index
 # with: cargo run -p atlas-extract --example generic-index
 [workspace]
