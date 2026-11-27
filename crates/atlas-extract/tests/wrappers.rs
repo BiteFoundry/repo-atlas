@@ -203,6 +203,7 @@ fn input() -> (Index, Workspace) {
             name: name.replace('-', "_"),
             kind: vec!["lib".into()],
             src_path: format!("{name}/src/lib.rs"),
+            optional_feature: false,
         }],
         deps: Some(Vec::new()),
     };

@@ -431,12 +431,18 @@ pub(crate) fn bin_of(ctx: &Ctx, file: &str) -> String {
 /// subcommand names on the way)
 type ClapPaths = Vec<(Option<String>, Vec<String>)>;
 
+/// Top-level `#[derive(Parser)]` entries holding an enum: `(top name when one pkg has several
+/// named Parsers, Parser about)`.
+type TopParsers = Vec<(Option<String>, Option<String>)>;
+
 /// The clap derive subcommand tree: which enums hang under which variant, and every path from the
 /// top of a command line (a `#[derive(Parser)]` type) down to each enum.
 struct ClapTree {
     enum_of: HashMap<*const crate::syntax::Variant, (String, String)>,
     /// enum → every path down to it. A flattened variant adds no name
     paths: HashMap<(String, String), ClapPaths>,
+    /// top-level subcommand enum → the `#[derive(Parser)]` types directly holding it
+    top_parsers: HashMap<(String, String), TopParsers>,
     /// variants that hold subcommands of their own
     groups: HashSet<*const crate::syntax::Variant>,
 }
@@ -523,6 +529,7 @@ fn clap_tree(
         }
     }
     let mut paths: HashMap<Key, ClapPaths> = HashMap::new();
+    let mut top_parsers: HashMap<Key, TopParsers> = HashMap::new();
     fn walk(
         children: &HashMap<Key, Vec<(Option<String>, Key)>>,
         paths: &mut HashMap<Key, ClapPaths>,
@@ -566,6 +573,11 @@ fn clap_tree(
                 .collect::<Vec<_>>()
         };
         for s in starts {
+            let entry = (top.clone(), t.about.clone());
+            let list = top_parsers.entry(s.clone()).or_default();
+            if !list.contains(&entry) {
+                list.push(entry);
+            }
             walk(
                 &children,
                 &mut paths,
@@ -579,6 +591,7 @@ fn clap_tree(
     ClapTree {
         enum_of,
         paths,
+        top_parsers,
         groups,
     }
 }
@@ -1680,6 +1693,54 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
                 }
             }
         }
+        // `None => …` in a match whose sibling `Some(…)` arms pick a top-level `Subcommand` enum:
+        // running the CLI without a subcommand (E1). Skip empty/no-op `None` arms with no calls to
+        // workspace functions (`None => {}`, `None => Ok(())`).
+        for a in &syn.arms {
+            if !a.pat_none
+                || ctx
+                    .enclosing(doc, a.range.start)
+                    .is_some_and(|i| !ctx.is_graph(i))
+                || builder.arms.contains(&(doc, a.range.start))
+                || named
+                    .iter()
+                    .any(|(o, _)| o.body.contains(a.range.start) && o.range.start != a.range.start)
+            {
+                continue;
+            }
+            let mut parsers: Vec<(Option<String>, Option<String>)> = Vec::new();
+            for (o, oalts) in &named {
+                if o.match_at != a.match_at || !o.pat_some {
+                    continue;
+                }
+                for alt in oalts {
+                    let Some(first) = alt.picked.first() else {
+                        continue;
+                    };
+                    let Some(enum_key) = tree.enum_of.get(&std::ptr::from_ref(*first)) else {
+                        continue;
+                    };
+                    for entry in tree.top_parsers.get(enum_key).into_iter().flatten() {
+                        if !parsers.contains(entry) {
+                            parsers.push(entry.clone());
+                        }
+                    }
+                }
+            }
+            if parsers.is_empty() || ctx.functions_in(doc, a.body).is_empty() {
+                continue;
+            }
+            for (top, about) in parsers {
+                picks.push(Pick {
+                    doc,
+                    arm: a,
+                    words: vec![top.unwrap_or_else(|| bin.clone())],
+                    desc: about,
+                    last: None,
+                    node: None,
+                });
+            }
+        }
     }
     picks.extend(builder.picks.into_iter().map(|p| Pick {
         doc: p.doc,
@@ -1690,10 +1751,11 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         node: p.node,
     }));
     // a subcommand that has subcommands of its own (`uv pip` for `uv pip install`) is not a
-    // command: an arm that picks only it reads its arguments
+    // command: an arm that picks only it reads its arguments. Length 1 is a top-level `None` arm
+    // (the binary itself without a subcommand), not a subcommand group.
     let groups: HashSet<&[String]> = picks
         .iter()
-        .flat_map(|p| (1..p.words.len()).map(|n| &p.words[..n]))
+        .flat_map(|p| (2..p.words.len()).map(|n| &p.words[..n]))
         .collect();
     // the same subcommand picked in several matches (one that reads an option, one that runs it):
     // the match that picks the most subcommands is the one that runs them

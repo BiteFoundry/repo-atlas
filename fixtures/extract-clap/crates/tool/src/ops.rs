@@ -53,3 +53,13 @@ pub fn daemon_start() -> Result<(), String> {
 pub fn daemon_run() -> Result<(), String> {
     Ok(())
 }
+
+pub fn resolve_site() -> &'static str {
+    "default"
+}
+
+/// Runs the interactive mode. Extra details follow.
+pub fn interactive_mode(site: &str) -> Result<(), String> {
+    println!("interactive {site}");
+    Ok(())
+}

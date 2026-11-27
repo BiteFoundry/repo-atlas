@@ -31,6 +31,21 @@
             "bin"
           ],
           "src_path": "crates/tool/src/main.rs"
+        },
+        {
+          "name": "tool-fixture",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/tool/src/bin/tool-fixture.rs",
+          "optional_feature": true
+        },
+        {
+          "name": "cli_bins",
+          "kind": [
+            "test"
+          ],
+          "src_path": "crates/tool/tests/cli_bins.rs"
         }
       ],
       "deps": [
