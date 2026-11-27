@@ -71,9 +71,13 @@ git_repo add -A
 git_repo commit -q -m "add scale helper"
 
 # Third commit: call the helper from main.rs
-sed 's/println!("{}", a + b + c + d + e);/println!("{}", shapes::scale(a + b + c + d + e));/' \
+sed 's/println!("{}", a + b + c + d + e + f as u32);/println!("{}", shapes::scale(a + b + c + d + e + f as u32));/' \
   "$REPO/crates/gen-demo/src/main.rs" > "$REPO/crates/gen-demo/src/main.rs.tmp"
 mv "$REPO/crates/gen-demo/src/main.rs.tmp" "$REPO/crates/gen-demo/src/main.rs"
+if ! grep -q 'shapes::scale(' "$REPO/crates/gen-demo/src/main.rs"; then
+  echo "smoke: fixtures/extract-generic의 main.rs에서 바꿀 println! 줄을 못 찾음" >&2
+  exit 1
+fi
 git_repo add -A
 git_repo commit -q -m "use scale in main"
 
