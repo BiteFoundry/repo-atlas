@@ -276,14 +276,22 @@ impl Laps {
 /// JSON, in the job's order.
 pub fn worker(input: &str) -> anyhow::Result<String> {
     let job: Job = serde_json::from_str(input).context("작업 형식")?;
-    let tus = parse_here(&job.scope, &job.units)?;
+    let tus = parse_here(&job.scope, &job.units, &mut |_, _| {})?;
     Ok(serde_json::to_string(&tus)?)
 }
 
-fn parse_here(scope: &Scope, units: &[Unit]) -> anyhow::Result<Vec<Tu>> {
+fn parse_here(scope: &Scope, units: &[Unit], done: cache::Done) -> anyhow::Result<Vec<Tu>> {
     let _guard = lock();
     let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
-    Ok(units.iter().map(|u| parser.parse(u, scope)).collect())
+    Ok(units
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let mut tu = parser.parse(u, scope);
+            done(i, &mut tu);
+            tu
+        })
+        .collect())
 }
 
 /// The work of one parsing process, a unit at a time (C3-3): the first line of `input` is the
@@ -295,6 +303,8 @@ pub fn worker_lines(
 ) -> anyhow::Result<()> {
     let _guard = lock();
     let parser = parse::Parser::new().map_err(|e| anyhow::anyhow!("libclang: {e}"))?;
+    // a result is written whole with one write, not in the pieces the JSON writer makes
+    let mut buf: Vec<u8> = Vec::new();
     let mut lines = input.lines();
     let scope: Scope = match lines.next() {
         Some(l) => serde_json::from_str(&l.context("작업 읽기")?).context("작업 형식")?,
@@ -307,8 +317,11 @@ pub fn worker_lines(
         }
         let unit: Unit = serde_json::from_str(&line).context("작업 형식")?;
         let tu = parser.parse(&unit, &scope);
-        serde_json::to_writer(&mut output, &tu)?;
-        output.write_all(b"\n")?;
+        buf.clear();
+        serde_json::to_writer(&mut buf, &tu)?;
+        drop(tu);
+        buf.push(b'\n');
+        output.write_all(&buf)?;
         output.flush().context("결과 쓰기")?;
     }
     Ok(())
@@ -316,28 +329,36 @@ pub fn worker_lines(
 
 /// Parses `units` in `jobs` worker processes and gives the results in the units' order. The
 /// processes take the units from one queue, the largest source files first, so that one slow
-/// process does not hold up the end (C3-3); a result is read as soon as its unit is parsed. Which
-/// process parses a unit does not change its result.
+/// process does not hold up the end (C3-3); a result is read as soon as its unit is parsed, handed
+/// to `done` (by the unit's index) on this thread while the processes go on, and then
+/// [`Tu::shrink`]ed. Which process parses a unit does not change its result.
 fn parse_all(
     scope: &Scope,
     units: &[Unit],
     jobs: usize,
     worker: Option<&WorkerCommand>,
+    done: cache::Done,
 ) -> anyhow::Result<Vec<Tu>> {
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
-        return parse_here(scope, units);
+        return parse_here(scope, units, &mut |i, tu| {
+            done(i, tu);
+            tu.shrink();
+        });
     };
     let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
     let mut order: Vec<usize> = (0..units.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(size(&units[i])), i));
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
-    let slots: Mutex<Vec<Option<Tu>>> = Mutex::new((0..units.len()).map(|_| None).collect());
+    let mut slots: Vec<Option<Tu>> = (0..units.len()).map(|_| None).collect();
     let scope_line = serde_json::to_string(scope)?;
-    let (next, stop, slots, order) = (&next, &stop, &slots, &order);
+    let (next, stop, order) = (&next, &stop, &order);
+    // the threads that talk to the processes decode the results and send them here: `done`
+    // (the parse cache's store) runs on this thread, one result at a time, as in a build
+    // without processes
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Tu)>();
     let results: Vec<anyhow::Result<()>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..jobs)
             .map(|_| {
@@ -347,8 +368,10 @@ fn parse_all(
                     }
                     order.get(next.fetch_add(1, Ordering::Relaxed)).copied()
                 };
-                let put = |i: usize, tu: Tu| {
-                    slots.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(tu);
+                let tx = tx.clone();
+                let put = move |i: usize, tu: Tu| {
+                    // the receiver lives until every thread has ended
+                    let _ = tx.send((i, tu));
                 };
                 let (start, scope_line) = (start, &scope_line);
                 s.spawn(move || {
@@ -360,6 +383,12 @@ fn parse_all(
                 })
             })
             .collect();
+        drop(tx);
+        for (i, mut tu) in rx {
+            done(i, &mut tu);
+            tu.shrink();
+            slots[i] = Some(tu);
+        }
         handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|_| bail!("파싱 스레드가 멈춤")))
@@ -368,7 +397,6 @@ fn parse_all(
     for r in results {
         r?;
     }
-    let slots = std::mem::take(&mut *slots.lock().unwrap_or_else(|e| e.into_inner()));
     slots
         .into_iter()
         .map(|t| t.context("파싱 프로세스의 결과가 모자람"))
@@ -407,10 +435,14 @@ fn run_worker(
     let mut stdout = std::io::BufReader::new(child.stdout.take().context("stdout")?);
     let mut work = || -> anyhow::Result<()> {
         writeln!(stdin, "{scope_line}").context("작업 쓰기")?;
-        let mut line = String::new();
-        while let Some(i) = take() {
+        let send = |stdin: &mut std::process::ChildStdin, i: usize| -> anyhow::Result<()> {
             writeln!(stdin, "{}", serde_json::to_string(&units[i])?).context("작업 쓰기")?;
-            stdin.flush().context("작업 쓰기")?;
+            stdin.flush().context("작업 쓰기")
+        };
+        let Some(mut i) = take() else { return Ok(()) };
+        send(&mut stdin, i)?;
+        let mut line = String::new();
+        loop {
             line.clear();
             if stdout.read_line(&mut line).context("파싱 프로세스 출력")? == 0 {
                 bail!(
@@ -418,12 +450,23 @@ fn run_worker(
                     units[i].file.display()
                 );
             }
+            // the next unit goes to the process before this result is decoded and kept (and
+            // stored in the cache), so that the process parses meanwhile; a failure to send it
+            // counts after this result's (C3-3)
+            let next = take();
+            let sent = next.map(|n| send(&mut stdin, n));
             put(
                 i,
                 serde_json::from_str(&line).context("파싱 프로세스 출력 형식")?,
             );
+            match (next, sent) {
+                (Some(n), Some(r)) => {
+                    r?;
+                    i = n;
+                }
+                _ => return Ok(()),
+            }
         }
-        Ok(())
     };
     let worked = work();
     drop(stdin);
@@ -777,12 +820,15 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let (tus, cache_stats) = match extra.cache {
         Some(c) => {
             let mut session = c.session(&scope, cmake_build.as_deref());
-            let tus = cache::parse(&mut session, &plain, |misses| {
-                parse_all(&scope, misses, jobs, o.worker)
+            let tus = cache::parse(&mut session, &plain, |misses, done| {
+                parse_all(&scope, misses, jobs, o.worker, done)
             })?;
             (tus, Some(session.stats))
         }
-        None => (parse_all(&scope, &plain, jobs, o.worker)?, None),
+        None => (
+            parse_all(&scope, &plain, jobs, o.worker, &mut |_, _| {})?,
+            None,
+        ),
     };
     times.push(("파싱", t.elapsed().as_secs_f64()));
 

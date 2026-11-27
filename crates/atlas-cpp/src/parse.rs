@@ -200,6 +200,29 @@ pub struct Tu {
     pub vendored: Vec<String>,
 }
 
+impl Tu {
+    /// Lets go of what this module's lists hold beyond their items (a list read from JSON grows
+    /// by doubling, one made here by pushing) and of [`Tu::includes`], which only the parse
+    /// cache reads (a result from the cache has none). The main process keeps every unit's
+    /// result until they are put together, a large repository's hundreds of them (C3-3).
+    pub fn shrink(&mut self) {
+        self.includes = Vec::new();
+        self.errors.shrink_to_fit();
+        self.defs.shrink_to_fit();
+        for d in &mut self.defs {
+            d.scope.shrink_to_fit();
+            d.overrides.shrink_to_fit();
+            d.calls.shrink_to_fit();
+        }
+        self.virtuals.shrink_to_fit();
+        for v in &mut self.virtuals {
+            v.overrides.shrink_to_fit();
+        }
+        self.sites.unresolved_at.shrink_to_fit();
+        self.vendored.shrink_to_fit();
+    }
+}
+
 const ERRORS_KEPT: usize = 5;
 
 /// Whether libclang reads `file` as C with `args`: the last `-x` language, else the file name
