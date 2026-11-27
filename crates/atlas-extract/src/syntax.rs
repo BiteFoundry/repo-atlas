@@ -1036,8 +1036,20 @@ fn type_args(a: &syn::PathArguments, pos: &dyn Fn(Span) -> Pos) -> Vec<TyRaw> {
 /// A type in the text rust-analyzer writes in a signature (`IdData<Arc<TaskStats, Global>>`).
 /// Positions in it mean nothing.
 pub fn parse_type(text: &str) -> Option<TyRaw> {
-    let t = syn::parse_str::<syn::Type>(text).ok()?;
-    Some(ty_raw(&t, &|_| Pos { line: 0, col: 0 }))
+    thread_local! {
+        // the same few signature types come back again and again; the answer depends on the text
+        // alone (and each parse would keep a copy of the text in proc-macro2's span table)
+        static SEEN: std::cell::RefCell<HashMap<String, Option<TyRaw>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(t) = SEEN.with(|s| s.borrow().get(text).cloned()) {
+        return t;
+    }
+    let t = syn::parse_str::<syn::Type>(text)
+        .ok()
+        .map(|t| ty_raw(&t, &|_| Pos { line: 0, col: 0 }));
+    SEEN.with(|s| s.borrow_mut().insert(text.to_string(), t.clone()));
+    t
 }
 
 impl Walker<'_> {

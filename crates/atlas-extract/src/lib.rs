@@ -25,6 +25,7 @@ pub mod git;
 pub mod history;
 pub mod index;
 mod mcp;
+mod par;
 pub mod source;
 pub mod statechart;
 pub mod symbol;
@@ -584,13 +585,21 @@ fn parse_sources(
     texts: &[Option<String>],
     report: &mut BuildReport,
 ) -> Vec<Option<syntax::Syntax>> {
-    let mut syntax = Vec::with_capacity(ix.documents.len());
-    for (di, t) in texts.iter().enumerate() {
-        let s = t.as_deref().and_then(syntax::parse);
+    // on several threads; each file's spans die with its tree, so proc-macro2's copy of the text
+    // (kept per thread for span locations) is let go after each file
+    let syntax = par::map(
+        texts.len(),
+        |di| texts[di].as_ref().map_or(0, String::len),
+        |di| {
+            let s = texts[di].as_deref().and_then(syntax::parse);
+            proc_macro2::extra::invalidate_current_thread_spans();
+            s
+        },
+    );
+    for (di, (t, s)) in texts.iter().zip(&syntax).enumerate() {
         if t.is_some() && s.is_none() {
             report.unparsed.push(ix.documents[di].path.clone());
         }
-        syntax.push(s);
     }
     syntax
 }
@@ -627,6 +636,17 @@ struct Collected<'a> {
     derived_types: HashMap<TypeKey, HashSet<String>>,
 }
 
+/// What one document gives [`collect_defs`].
+#[derive(Default)]
+struct DocDefs<'a> {
+    defs: Vec<Def>,
+    prod_non_fn_symbols: Vec<&'a str>,
+    /// standard traits derived on a workspace type
+    derived: Vec<(TypeKey, Vec<String>)>,
+    unreadable: Vec<String>,
+    trait_declarations: usize,
+}
+
 /// Collects the functions of the workspace packages with their role (graph, test or test-only),
 /// plus the derives and non-function symbols the later steps look at.
 fn collect_defs<'a>(
@@ -644,116 +664,138 @@ fn collect_defs<'a>(
     let mut prod_non_fn_symbols: HashSet<&str> = HashSet::new();
     let mut derived_types: HashMap<TypeKey, HashSet<String>> = HashMap::new();
     let mut defs: Vec<Def> = Vec::new();
-    for (di, d) in ix.documents.iter().enumerate() {
-        let Some(text) = &texts[di] else { continue };
-        let lines: Vec<&str> = text.lines().collect();
-        let integration = ws.in_package(&d.path).starts_with("tests/");
-        let test_file = in_test_dir(test_dirs, &d.path);
-        let dev_only_pkg = ws
-            .package_of(&d.path)
-            .is_some_and(|p| dev_only.contains(p.name.as_str()));
-        let syn = syntax[di].as_ref();
-        for def in &d.defs {
-            let kind = ix.kind(&def.symbol);
-            // record derived standard traits on workspace types (N5) and non-test const/static/type
-            // symbols (N4) before filtering to functions
-            if kind == Kind::Type
-                && let Some(sym) = Symbol::parse(&def.symbol)
-                && members.contains(sym.package.as_str())
-                && let Some((symbol::Desc::Type(ty_name), prefix)) = sym.descriptors.split_last()
-                && let Some(it) = source::cut(&lines, def.range)
-            {
-                let std_derives: Vec<String> = derived_traits(&it.code)
-                    .into_iter()
-                    .filter(|t| STD_DERIVE_TRAITS.contains(&t.as_str()))
-                    .collect();
-                if !std_derives.is_empty() {
-                    derived_types
-                        .entry((
-                            sym.package.clone(),
-                            desc_prefix_key(prefix),
-                            ty_name.clone(),
-                        ))
-                        .or_default()
-                        .extend(std_derives);
-                }
-            }
-            if !integration
-                && !test_file
-                && !dev_only_pkg
-                && !test_modules
-                    .iter()
-                    .any(|m| def.symbol.starts_with(m.as_str()))
-                && Symbol::parse(&def.symbol).is_some_and(|s| members.contains(s.package.as_str()))
-            {
-                let is_const_or_type = matches!(kind, Kind::Type | Kind::Variant)
-                    || (kind != Kind::Field
-                        && !kind.is_function()
-                        && def.symbol.ends_with('.')
-                        && !def.symbol.ends_with(").")
-                        && (ix
-                            .symbols
-                            .get(&def.symbol)
-                            .and_then(|info| info.sig.as_deref())
-                            .is_some_and(is_const_or_static_sig)
-                            || lines
-                                .get(def.at.line as usize)
-                                .is_some_and(|l| is_const_or_static_sig(l))));
-                if is_const_or_type
-                    && source::cut(&lines, def.range).is_none_or(|it| !is_cfg_test(&it.attrs))
+    // each document on its own, on several threads; put together in document order
+    let per_doc = par::map(
+        ix.documents.len(),
+        |di| texts[di].as_ref().map_or(0, String::len),
+        |di| {
+            let d = &ix.documents[di];
+            let mut out = DocDefs::default();
+            let Some(text) = &texts[di] else {
+                return out;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            let integration = ws.in_package(&d.path).starts_with("tests/");
+            let test_file = in_test_dir(test_dirs, &d.path);
+            let dev_only_pkg = ws
+                .package_of(&d.path)
+                .is_some_and(|p| dev_only.contains(p.name.as_str()));
+            let syn = syntax[di].as_ref();
+            for def in &d.defs {
+                let kind = ix.kind(&def.symbol);
+                // record derived standard traits on workspace types (N5) and non-test const/static/type
+                // symbols (N4) before filtering to functions
+                if kind == Kind::Type
+                    && let Some(sym) = Symbol::parse(&def.symbol)
+                    && members.contains(sym.package.as_str())
+                    && let Some((symbol::Desc::Type(ty_name), prefix)) =
+                        sym.descriptors.split_last()
+                    && let Some(it) = source::cut(&lines, def.range)
                 {
-                    prod_non_fn_symbols.insert(def.symbol.as_str());
+                    let std_derives: Vec<String> = derived_traits(&it.code)
+                        .into_iter()
+                        .filter(|t| STD_DERIVE_TRAITS.contains(&t.as_str()))
+                        .collect();
+                    if !std_derives.is_empty() {
+                        out.derived.push((
+                            (
+                                sym.package.clone(),
+                                desc_prefix_key(prefix),
+                                ty_name.clone(),
+                            ),
+                            std_derives,
+                        ));
+                    }
                 }
+                if !integration
+                    && !test_file
+                    && !dev_only_pkg
+                    && !test_modules
+                        .iter()
+                        .any(|m| def.symbol.starts_with(m.as_str()))
+                    && Symbol::parse(&def.symbol)
+                        .is_some_and(|s| members.contains(s.package.as_str()))
+                {
+                    let is_const_or_type = matches!(kind, Kind::Type | Kind::Variant)
+                        || (kind != Kind::Field
+                            && !kind.is_function()
+                            && def.symbol.ends_with('.')
+                            && !def.symbol.ends_with(").")
+                            && (ix
+                                .symbols
+                                .get(&def.symbol)
+                                .and_then(|info| info.sig.as_deref())
+                                .is_some_and(is_const_or_static_sig)
+                                || lines
+                                    .get(def.at.line as usize)
+                                    .is_some_and(|l| is_const_or_static_sig(l))));
+                    if is_const_or_type
+                        && source::cut(&lines, def.range).is_none_or(|it| !is_cfg_test(&it.attrs))
+                    {
+                        out.prod_non_fn_symbols.push(def.symbol.as_str());
+                    }
+                }
+                // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
+                let written_as_fn = || syn.is_some_and(|s| s.is_fn_at(def.at));
+                if !kind.is_function() && !written_as_fn() {
+                    continue;
+                }
+                let Some(sym) = Symbol::parse(&def.symbol) else {
+                    continue;
+                };
+                if !members.contains(sym.package.as_str()) {
+                    continue;
+                }
+                let range = syn
+                    .and_then(|s| s.narrow(def.at, def.range))
+                    .unwrap_or(def.range);
+                let Some(item) = source::cut(&lines, range) else {
+                    out.unreadable
+                        .push(format!("{}:{}", d.path, def.at.line + 1));
+                    continue;
+                };
+                if !item.code.trim_end().ends_with('}') {
+                    out.trait_declarations += 1;
+                    continue;
+                }
+                let role = if is_test_attr(&item.attrs) {
+                    Role::Test
+                } else if integration
+                    || test_file
+                    || dev_only_pkg
+                    || test_modules
+                        .iter()
+                        .any(|m| def.symbol.starts_with(m.as_str()))
+                    || is_cfg_test(&item.attrs)
+                {
+                    Role::TestOnly
+                } else {
+                    Role::Graph
+                };
+                out.defs.push(Def {
+                    symbol: def.symbol.clone(),
+                    sym,
+                    doc: di,
+                    at: def.at,
+                    range,
+                    item,
+                    role,
+                    integration,
+                });
             }
-            // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
-            let written_as_fn = || syn.is_some_and(|s| s.is_fn_at(def.at));
-            if !kind.is_function() && !written_as_fn() {
-                continue;
-            }
-            let Some(sym) = Symbol::parse(&def.symbol) else {
-                continue;
-            };
-            if !members.contains(sym.package.as_str()) {
-                continue;
-            }
-            let range = syn
-                .and_then(|s| s.narrow(def.at, def.range))
-                .unwrap_or(def.range);
-            let Some(item) = source::cut(&lines, range) else {
-                report
-                    .unreadable
-                    .push(format!("{}:{}", d.path, def.at.line + 1));
-                continue;
-            };
-            if !item.code.trim_end().ends_with('}') {
-                report.trait_declarations += 1;
-                continue;
-            }
-            let role = if is_test_attr(&item.attrs) {
-                Role::Test
-            } else if integration
-                || test_file
-                || dev_only_pkg
-                || test_modules
-                    .iter()
-                    .any(|m| def.symbol.starts_with(m.as_str()))
-                || is_cfg_test(&item.attrs)
-            {
-                Role::TestOnly
-            } else {
-                Role::Graph
-            };
-            defs.push(Def {
-                symbol: def.symbol.clone(),
-                sym,
-                doc: di,
-                at: def.at,
-                range,
-                item,
-                role,
-                integration,
-            });
+            // the derives were read with syn: let proc-macro2 drop its copies of the items
+            proc_macro2::extra::invalidate_current_thread_spans();
+            out
+        },
+    );
+    for o in per_doc {
+        defs.extend(o.defs);
+        prod_non_fn_symbols.extend(o.prod_non_fn_symbols);
+        for (k, v) in o.derived {
+            derived_types.entry(k).or_default().extend(v);
         }
+        report.unreadable.extend(o.unreadable);
+        report.trait_declarations += o.trait_declarations;
     }
     Collected {
         defs,
@@ -875,126 +917,152 @@ fn reference_sites(
     let linkable = ctx.ws.linkable();
     let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
     let mut sites: Vec<u64> = vec![0; defs.len()];
-    for (di, d) in ix.documents.iter().enumerate() {
-        if skip_doc[di] {
-            continue;
-        }
-        for r in &d.refs {
-            let Some(from) = ctx.enclosing(di, r.at) else {
-                continue;
-            };
-            if found.skip.contains(&(di, r.at)) {
-                continue;
+    // each document on its own, on several threads; put together in document order
+    let per_doc = par::map(
+        ix.documents.len(),
+        |di| ix.documents[di].refs.len(),
+        |di| {
+            let d = &ix.documents[di];
+            // the sites by the function they are in, and the functions a graph function calls
+            let mut got: Vec<(usize, Site)> = Vec::new();
+            let mut counted: Vec<usize> = Vec::new();
+            if skip_doc[di] {
+                return (got, counted);
             }
-            let cond = ctx.cond_at(di, r.at, from);
-            if let Some(to) = ctx.resolve(&r.symbol, di, r.at) {
-                if to != from && defs[to].role != Role::Test {
-                    let spawned = found.spawn[di].iter().any(|s| s.contains(r.at));
-                    let kind = if spawned {
-                        EdgeKind::Spawn
-                    } else {
-                        EdgeKind::Call
-                    };
-                    out[from].push(Site {
-                        to,
-                        kind,
-                        cond: cond.clone(),
-                        via: None,
-                        inferred: false,
-                    });
-                    if defs[from].role == Role::Graph && kind == EdgeKind::Call {
-                        sites[to] += 1;
-                    }
-                }
-                if !ix.is_trait_method(&r.symbol) {
+            for r in &d.refs {
+                let Some(from) = ctx.enclosing(di, r.at) else {
+                    continue;
+                };
+                if found.skip.contains(&(di, r.at)) {
                     continue;
                 }
-            }
-            if ix.is_trait_method(&r.symbol)
-                && let Some(sym) = Symbol::parse(&r.symbol)
-                && members.contains(sym.package.as_str())
-                && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
-                && let Some(list) = impls.get(&(trait_name(tr), m))
-            {
-                // Inside a trait's default method `m1`, `self.m2()` on the same trait cannot run
-                // for a type that overrides `m1` directly.
-                let self_default_m1 = if ix.is_trait_method(&defs[from].symbol)
-                    && defs[from]
-                        .symbol
-                        .rfind('#')
-                        .map(|i| &defs[from].symbol[..=i])
-                        == r.symbol.rfind('#').map(|i| &r.symbol[..=i])
-                    && is_self_call(ctx, di, r.at)
-                {
-                    defs[from]
-                        .symbol
-                        .rfind('#')
-                        .map(|i| &defs[from].symbol[i + 1..])
-                } else {
-                    None
-                };
-                let allowed = narrowed.get(&(di, r.at));
-                for &to in list {
-                    if allowed.is_some_and(|a| !a.contains(&to)) {
-                        continue;
-                    }
-                    if let Some(m1) = self_default_m1
-                        && let Some(i) = defs[to].symbol.rfind(']')
-                    {
-                        let mut over = String::with_capacity(i + 1 + m1.len());
-                        over.push_str(&defs[to].symbol[..=i]);
-                        over.push_str(m1);
-                        if ctx.by_symbol.contains_key(over.as_str()) {
-                            continue;
+                let cond = ctx.cond_at(di, r.at, from);
+                if let Some(to) = ctx.resolve(&r.symbol, di, r.at) {
+                    if to != from && defs[to].role != Role::Test {
+                        let spawned = found.spawn[di].iter().any(|s| s.contains(r.at));
+                        let kind = if spawned {
+                            EdgeKind::Spawn
+                        } else {
+                            EdgeKind::Call
+                        };
+                        got.push((
+                            from,
+                            Site {
+                                to,
+                                kind,
+                                cond: cond.clone(),
+                                via: None,
+                                inferred: false,
+                            },
+                        ));
+                        if defs[from].role == Role::Graph && kind == EdgeKind::Call {
+                            counted.push(to);
                         }
                     }
-                    // an implementation in a crate no program links with the caller's crate
-                    // cannot be what the call reaches
-                    let together = linkable.as_ref().is_none_or(|l| {
-                        l.get(defs[from].sym.package.as_str())
-                            .is_some_and(|s| s.contains(defs[to].sym.package.as_str()))
-                    });
-                    if to != from && together {
-                        out[from].push(Site {
-                            to,
-                            kind: EdgeKind::Dyn,
-                            cond: cond.clone(),
-                            via: None,
-                            inferred: true,
+                    if !ix.is_trait_method(&r.symbol) {
+                        continue;
+                    }
+                }
+                if ix.is_trait_method(&r.symbol)
+                    && let Some(sym) = Symbol::parse(&r.symbol)
+                    && members.contains(sym.package.as_str())
+                    && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
+                    && let Some(list) = impls.get(&(trait_name(tr), m))
+                {
+                    // Inside a trait's default method `m1`, `self.m2()` on the same trait cannot run
+                    // for a type that overrides `m1` directly.
+                    let self_default_m1 = if ix.is_trait_method(&defs[from].symbol)
+                        && defs[from]
+                            .symbol
+                            .rfind('#')
+                            .map(|i| &defs[from].symbol[..=i])
+                            == r.symbol.rfind('#').map(|i| &r.symbol[..=i])
+                        && is_self_call(ctx, di, r.at)
+                    {
+                        defs[from]
+                            .symbol
+                            .rfind('#')
+                            .map(|i| &defs[from].symbol[i + 1..])
+                    } else {
+                        None
+                    };
+                    let allowed = narrowed.get(&(di, r.at));
+                    for &to in list {
+                        if allowed.is_some_and(|a| !a.contains(&to)) {
+                            continue;
+                        }
+                        if let Some(m1) = self_default_m1
+                            && let Some(i) = defs[to].symbol.rfind(']')
+                        {
+                            let mut over = String::with_capacity(i + 1 + m1.len());
+                            over.push_str(&defs[to].symbol[..=i]);
+                            over.push_str(m1);
+                            if ctx.by_symbol.contains_key(over.as_str()) {
+                                continue;
+                            }
+                        }
+                        // an implementation in a crate no program links with the caller's crate
+                        // cannot be what the call reaches
+                        let together = linkable.as_ref().is_none_or(|l| {
+                            l.get(defs[from].sym.package.as_str())
+                                .is_some_and(|s| s.contains(defs[to].sym.package.as_str()))
                         });
+                        if to != from && together {
+                            got.push((
+                                from,
+                                Site {
+                                    to,
+                                    kind: EdgeKind::Dyn,
+                                    cond: cond.clone(),
+                                    via: None,
+                                    inferred: true,
+                                },
+                            ));
+                        }
                     }
                 }
             }
+            (got, counted)
+        },
+    );
+    for (got, counted) in per_doc {
+        for (from, site) in got {
+            out[from].push(site);
+        }
+        for to in counted {
+            sites[to] += 1;
         }
     }
     (out, sites)
 }
 
-/// Adds the sites that do not come from a plain reference: `?` conversions, callbacks and what the
-/// adapters found.
+/// The sites that do not come from a plain reference: `?` conversions and callbacks, by the
+/// function they are in, in the order they go after the reference sites.
 fn extra_sites(
     ctx: &Ctx,
     defs: &[Def],
     members: &HashSet<&str>,
     skip_doc: &[bool],
     found: &adapters::Found,
-    out: &mut [Vec<Site>],
-) {
+) -> Vec<(usize, Site)> {
+    let mut out = Vec::new();
     // `f(x)?` reaches `From::from` of the error types the two functions declare
     for (from, to, di, at) in convert::try_edges(ctx, skip_doc) {
         if to != from {
-            out[from].push(Site {
-                to,
-                kind: EdgeKind::Call,
-                cond: ctx.cond_at(di, at, from),
-                via: None,
-                inferred: true,
-            });
+            out.push((
+                from,
+                Site {
+                    to,
+                    kind: EdgeKind::Call,
+                    cond: ctx.cond_at(di, at, from),
+                    via: None,
+                    inferred: true,
+                },
+            ));
         }
     }
-    for (from, site) in callback::edges(ctx, defs, members, skip_doc, &found.skip) {
-        out[from].push(site);
-    }
+    out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
+    out
 }
 
 /// The number of call sites at which a function counts as a hub.
@@ -1348,12 +1416,23 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
 
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
-    let found = adapters::find(&ctx);
-    count_calls(&ctx, &skip_doc, &members, &derived_types, &mut report);
-    let narrowed = narrowed_impls(&ctx, &members, &skip_doc, &impls);
-    let (mut out, sites) =
-        reference_sites(&ctx, &defs, &skip_doc, &members, &impls, &narrowed, &found);
-    extra_sites(&ctx, &defs, &members, &skip_doc, &found, &mut out);
+    // narrowing the trait calls takes longest and needs neither of the other two
+    let (narrowed, found) = par::both(
+        || narrowed_impls(&ctx, &members, &skip_doc, &impls),
+        || {
+            let found = adapters::find(&ctx);
+            count_calls(&ctx, &skip_doc, &members, &derived_types, &mut report);
+            found
+        },
+    );
+    // `?` conversions and callbacks beside the references; the sites go in in the same order
+    let (extra, (mut out, sites)) = par::both(
+        || extra_sites(&ctx, &defs, &members, &skip_doc, &found),
+        || reference_sites(&ctx, &defs, &skip_doc, &members, &impls, &narrowed, &found),
+    );
+    for (from, site) in extra {
+        out[from].push(site);
+    }
     for (from, site) in found.extra {
         out[from].push(site);
     }
