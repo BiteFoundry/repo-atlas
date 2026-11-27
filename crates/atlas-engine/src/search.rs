@@ -407,11 +407,20 @@ impl<'s> SearchIndex<'s> {
         false
     }
 
-    /// The term numbers of `text` ([`analyze`]) onto `out`, each run's found again when it was seen
-    /// before. A run seen for the first time numbers its new terms in order, as [`analyze`] with
+    /// The term numbers of `text` ([`analyze`]) onto `out`, each run's (but a lowercase word's)
+    /// found again when it was seen before. A run seen for the first time numbers its new terms in order, as [`analyze`] with
     /// [`Self::number`] would.
     fn text_terms(&mut self, text: &'s str, buf: &mut String, out: &mut Vec<u32>) {
         runs(text, &mut |run, korean| {
+            // a lowercase word is one term (or none): remembering it saves nothing
+            if !korean
+                && run
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            {
+                ascii_terms(run, buf, &mut |t| out.push(self.number(t)));
+                return;
+            }
             if let Some(&(at, n)) = self.words.get(run) {
                 out.extend_from_slice(&self.run_terms[at as usize..(at + n) as usize]);
                 return;
@@ -419,17 +428,16 @@ impl<'s> SearchIndex<'s> {
             let at = self.run_terms.len();
             let mut emit = |t: &str| {
                 let id = self.number(t);
+                self.run_terms.push(id);
                 out.push(id);
-                id
             };
-            let mut found = Vec::new();
             if korean {
-                hangul_terms(run, &mut |t| found.push(emit(t)));
+                hangul_terms(run, &mut emit);
             } else {
-                ascii_terms(run, buf, &mut |t| found.push(emit(t)));
+                ascii_terms(run, buf, &mut emit);
             }
-            self.run_terms.extend_from_slice(&found);
-            self.words.insert(run, (at as u32, found.len() as u32));
+            let n = self.run_terms.len() - at;
+            self.words.insert(run, (at as u32, n as u32));
         });
     }
 
