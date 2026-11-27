@@ -724,6 +724,28 @@ fn ok(o: &Output) -> String {
     text(&o.stdout)
 }
 
+/// A temporary folder of its own for one of the builds that run side by side on one repository.
+/// `repo-atlas build` puts its history worktrees at a path made from the temporary folder, the
+/// repository and the job, so two builds of one repository at once must not share that folder.
+fn own_tmp(role: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("atlas-cli-test-{}-{role}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// `build_in` with `tmp` as the temporary folder.
+fn build_in_tmp(dir: &Path, extra: &[&str], tmp: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .arg("build")
+        .arg(dir)
+        .args(extra)
+        .env("TMPDIR", tmp)
+        .env("TMP", tmp)
+        .env("TEMP", tmp)
+        .output()
+        .unwrap()
+}
+
 /// What a thread of `std::thread::scope` gave; its panic goes on as it was, message and all.
 fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
     h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -790,19 +812,20 @@ fn append_gives_the_same_bytes_as_one_full_build() {
     let grown = path("grown");
     let charted = path("charted");
     let sc_dir = tmp("append-chart");
-    // builds that do not read each other's data run side by side, each its own process in its own
-    // worktrees of the repository: one after another they were 16 rust-analyzer runs, side by
-    // side the longest chain is the full build's 5
+    // builds that do not read each other's data run side by side, each its own process with its
+    // own temporary folder (own_tmp) for its worktrees: one after another they were 16
+    // rust-analyzer runs, side by side the longest chain is the full build's 5
     let (part, grown_chart) = std::thread::scope(|scope| {
         let full_build = scope.spawn(|| {
-            ok(&build_in(
+            ok(&build_in_tmp(
                 &dir,
                 &["--commits", &format!("{a}..HEAD"), "--out", &s_(&full)],
+                &own_tmp("append-full"),
             ))
         });
         // five snapshots in three jobs (2, 2, 1), each in its own worktree: the same bytes
         let parallel_build = scope.spawn(|| {
-            ok(&build_in(
+            ok(&build_in_tmp(
                 &dir,
                 &[
                     "--commits",
@@ -812,6 +835,7 @@ fn append_gives_the_same_bytes_as_one_full_build() {
                     "--out",
                     &s_(&parallel),
                 ],
+                &own_tmp("append-parallel"),
             ))
         });
         ok(&build_in(
@@ -838,7 +862,11 @@ fn append_gives_the_same_bytes_as_one_full_build() {
             let chart = serde_json::from_slice::<Value>(&std::fs::read(&charted).unwrap()).unwrap()
                 ["statechart"]
                 .clone();
-            let out = ok(&build_in(&dir, &["--append", &s_(&charted)]));
+            let out = ok(&build_in_tmp(
+                &dir,
+                &["--append", &s_(&charted)],
+                &own_tmp("append-chart"),
+            ));
             (chart, out)
         });
         // to C, then in place up to HEAD
@@ -865,6 +893,9 @@ fn append_gives_the_same_bytes_as_one_full_build() {
         assert_eq!(grown_chart["statechart"], chart);
         (part, grown_chart)
     });
+    for role in ["append-full", "append-parallel", "append-chart"] {
+        let _ = std::fs::remove_dir_all(own_tmp(role));
+    }
     let want = std::fs::read(&full).unwrap();
     assert!(
         std::fs::read(&grown).unwrap() == want,
@@ -1325,12 +1356,12 @@ fn history_and_append_keep_the_feature_options() {
     };
     let range = format!("{a}..HEAD");
     let (full, plain, part) = (path("full"), path("plain"), path("part"));
-    // builds that do not read each other's data run side by side, each its own process in its own
-    // worktrees of the repository: one after another they were 9 rust-analyzer runs, side by side
-    // the longest chain is 3
+    // builds that do not read each other's data run side by side, each its own process with its
+    // own temporary folder (own_tmp) for its worktrees: one after another they were 9
+    // rust-analyzer runs, side by side the longest chain is 3
     let (full_out, out) = std::thread::scope(|scope| {
         let full_build = scope.spawn(|| {
-            ok(&build_in(
+            ok(&build_in_tmp(
                 &dir,
                 &[
                     "--commits",
@@ -1340,12 +1371,14 @@ fn history_and_append_keep_the_feature_options() {
                     "--out",
                     &s_(&full),
                 ],
+                &own_tmp("features-full"),
             ))
         });
         let plain_build = scope.spawn(|| {
-            ok(&build_in(
+            ok(&build_in_tmp(
                 &dir,
                 &["--commits", &range, "--out", &s_(&plain)],
+                &own_tmp("features-plain"),
             ))
         });
         ok(&build_in(
@@ -1384,6 +1417,9 @@ fn history_and_append_keep_the_feature_options() {
         joined(plain_build);
         (joined(full_build), out)
     });
+    for role in ["features-full", "features-plain"] {
+        let _ = std::fs::remove_dir_all(own_tmp(role));
+    }
     assert!(
         full_out.contains("색인한 cargo feature: --features extra\n"),
         "{full_out}"
