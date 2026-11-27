@@ -92,6 +92,17 @@ pub struct GenericOwner {
     pub params: Vec<(String, Pos)>,
 }
 
+/// A function a `#[serde(...)]` attribute names as a string: the code `#[derive(Serialize)]` or
+/// `#[derive(Deserialize)]` writes calls it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerdeFn {
+    /// the path as written: `is_zero`, `Note::is_blank`, `stamp::serialize` (from `with = "stamp"`)
+    pub path: String,
+    /// the derived `Serialize` calls it (`skip_serializing_if`, `serialize_with`); else
+    /// `Deserialize` (`default`, `deserialize_with`)
+    pub ser: bool,
+}
+
 /// An `impl` block's self type and trait.
 #[derive(Debug, Clone)]
 pub struct ImplInfo {
@@ -301,6 +312,8 @@ pub struct Syntax {
     pub variants: Vec<Variant>,
     /// clap `Parser` and `Args` types
     pub clap_types: Vec<ClapType>,
+    /// functions `#[serde(...)]` attributes name as strings
+    pub serde_fns: Vec<SerdeFn>,
     pub exports: Vec<Export>,
     pub strings: Vec<(Pos, String)>,
     /// `Command::new("name").about("text")`
@@ -851,6 +864,55 @@ fn named_type(e: &syn::Expr) -> Option<String> {
         syn::Expr::Reference(r) => named_type(&r.expr),
         syn::Expr::Paren(p) => named_type(&p.expr),
         _ => None,
+    }
+}
+
+/// The functions the `#[serde(...)]` attributes among `attrs` name: `skip_serializing_if`,
+/// `serialize_with`, `deserialize_with`, `default = "…"`, and the `serialize` and `deserialize`
+/// of `with = "module"`. Other keys, and values that are not strings, are passed over.
+fn serde_fns(attrs: &[syn::Attribute], out: &mut Vec<SerdeFn>) {
+    for a in attrs.iter().filter(|a| a.path().is_ident("serde")) {
+        // a malformed attribute only ends the reading of that attribute
+        let _ = a.parse_nested_meta(|meta| {
+            if meta.input.peek(syn::Token![=]) {
+                let value: syn::Expr = meta.value()?.parse()?;
+                let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) = value
+                else {
+                    return Ok(());
+                };
+                let path = s.value().split_whitespace().collect::<String>();
+                let key = meta.path.get_ident().map(ToString::to_string);
+                match key.as_deref() {
+                    Some("skip_serializing_if" | "serialize_with") => {
+                        out.push(SerdeFn { path, ser: true })
+                    }
+                    Some("deserialize_with" | "default") => out.push(SerdeFn { path, ser: false }),
+                    Some("with") => {
+                        out.push(SerdeFn {
+                            path: format!("{path}::serialize"),
+                            ser: true,
+                        });
+                        out.push(SerdeFn {
+                            path: format!("{path}::deserialize"),
+                            ser: false,
+                        });
+                    }
+                    _ => {}
+                }
+            } else if meta.input.peek(syn::token::Paren) {
+                // `rename(serialize = "a")`, `bound(…)`
+                meta.parse_nested_meta(|inner| {
+                    if inner.input.peek(syn::Token![=]) {
+                        let _: syn::Expr = inner.value()?.parse()?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        });
     }
 }
 
@@ -1957,6 +2019,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
         self.generic_owner(e.span(), &e.generics);
+        serde_fns(&e.attrs, &mut self.out.serde_fns);
+        for v in &e.variants {
+            serde_fns(&v.attrs, &mut self.out.serde_fns);
+            for f in &v.fields {
+                serde_fns(&f.attrs, &mut self.out.serde_fns);
+            }
+        }
         let sub = e
             .attrs
             .iter()
@@ -2151,6 +2220,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
         self.generic_owner(s.span(), &s.generics);
+        serde_fns(&s.attrs, &mut self.out.serde_fns);
+        for f in &s.fields {
+            serde_fns(&f.attrs, &mut self.out.serde_fns);
+        }
         let derives = |flag: &str| {
             s.attrs
                 .iter()

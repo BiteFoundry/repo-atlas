@@ -1,0 +1,11 @@
+# A workspace for functions `#[serde(...)]` attributes name (BUILD-GUIDE 2.1,
+# crates/atlas-extract/tests/serde.rs). Not built by the repo-atlas workspace. Rebuild the index
+# with: cargo run -p atlas-extract --example serde-index
+[workspace]
+resolver = "3"
+members = ["crates/serde-demo"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false

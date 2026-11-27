@@ -58,7 +58,7 @@
 | `hash` | 필수 | `code`의 본문 해시 (5장) |
 | `hub` | 선택 | 공통 유틸이면 `{callers: 호출 지점 수}` |
 | `note` | 선택 | 함수 상세에 보일 메모 |
-| `libTrait` | 선택 | 저장소 밖에 정의된 trait의 구현 메서드이면 그 trait의 경로(`core::fmt::Display`). 라이브러리 코드가 부르는 함수라 그래프 엣지가 닿지 않아도 됨 |
+| `libTrait` | 선택 | 저장소 밖에 정의된 trait의 구현 메서드이면 그 trait의 경로(`core::fmt::Display`). `#[serde(...)]` 속성이 이름으로 적은 함수이면 `serde::Serialize`나 `serde::Deserialize`. 라이브러리 코드가 부르는 함수라 그래프 엣지가 닿지 않아도 됨 |
 
 - 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
 - `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임. 그래도 한 파일 안에서 겹치면(두 함수 안에 따로 둔 `struct Visitor`의 같은 trait 구현 등) 둘째부터 적힌 차례대로 `#2`, `#3`을 붙임
@@ -67,6 +67,7 @@
 - `repo-atlas build`의 `summary`와 `doc`은 함수의 문서 주석에서 만든다. rust-analyzer가 주는 것(`///`, `/** */`, `#[doc = …]`)을 쓰고, 그것이 없으면 함수 본문 첫머리의 `//!`를 읽음(rust-analyzer의 SCIP에는 빠져 있음). `summary`는 첫 문장, `doc`은 첫 문단. 파일 맨 위의 `//!`(모듈 문서)는 넣지 않음. 그 파일의 모든 함수에 같은 글이 반복되기 때문
 - `doc`이 없는 데이터는 전과 똑같이 읽히고 검사됨
 - `repo-atlas build`의 `libTrait`: 함수 심볼이 `impl#[타입][Trait]메서드().` 꼴이고, syn이 본 그 함수의 `impl Trait for 타입` 블록에서 trait 이름 자리의 SCIP 심볼이 workspace 밖 패키지의 것일 때 넣음. 값은 그 심볼의 정의 경로라서 쓴 이름이 아니라 정의된 곳을 가리킴(`fmt::Display`, `std::fmt::Display`는 모두 `core::fmt::Display`, `serde::Serialize`는 `serde_core::ser::Serialize`, `FromStr`은 `core::str::traits::FromStr`). 커맨드에서 닿는 함수에도 넣음
+- `repo-atlas build`의 serde 속성 함수: 구조체, enum, 필드, variant의 `#[serde(...)]`에 문자열로 적은 함수. `skip_serializing_if`, `serialize_with`, `with = "모듈"`의 `serialize`는 `serde::Serialize`, `default = "…"`, `deserialize_with`, `with`의 `deserialize`는 `serde::Deserialize`. derive가 만든 구현이 부르는데 그 구현에는 SCIP 심볼이 없어서, 정의 경로가 아니라 이 두 이름을 씀. 경로의 마지막 마디가 함수 이름이고 그 앞 마디가 그 함수가 든 타입이나 모듈. 마디가 하나면 속성이 있는 파일의 자유 함수이거나 그 파일이 `use`로 들인 함수. 후보가 여럿이면 속성이 있는 파일의 것, 없으면 그 파일이 이름을 적은 것을 고르고, 그래도 여럿이거나 없으면(표준 라이브러리의 `Vec::is_empty`, 다른 crate의 모듈) 적지 않음
 - `libTrait`이 닿지 않는 것: derive가 만든 구현(`#[derive(Debug)]`의 `fmt`)은 SCIP에 정의가 없어 그래프 함수가 아님. `macro_rules!`로 만든 구현은 syn이 impl 블록을 보지 못해 표시하지 않음(uv와 qdrant에서 0건). 저장소 안 trait의 구현은 그래프의 dyn 엣지로 닿으므로 표시하지 않음
 - `libTrait`이 없는 데이터는 전과 똑같이 읽히고 검사되며 화면도 같음
 

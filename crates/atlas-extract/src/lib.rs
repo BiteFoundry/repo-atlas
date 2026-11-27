@@ -350,6 +350,95 @@ fn test_module_dir(file: &str, name: &str, path: Option<&str>) -> String {
     }
 }
 
+/// The graph functions `#[serde(...)]` strings name (`skip_serializing_if = "is_zero"`), with
+/// whether the derived `Serialize` (true) or `Deserialize` calls them. A path's last segment is
+/// the function's name and the one before it the type or module it is in; a bare name is a free
+/// function of the attribute's file or one that file brings in with `use`. Several candidates
+/// keep the ones in the attribute's file, else the ones it names; still several, or none (std's
+/// `Vec::is_empty`, another crate's module), gives nothing.
+fn serde_called(
+    ix: &Index,
+    defs: &[Def],
+    syntax: &[Option<syntax::Syntax>],
+) -> HashMap<usize, bool> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in defs.iter().enumerate() {
+        if d.role == Role::Graph
+            && let Some(m) = d.sym.method()
+        {
+            by_name.entry(m).or_default().push(i);
+        }
+    }
+    // the type an inherent or trait method is in (`History<'a>` → `History`), else the module
+    let owner = |i: usize| -> Option<String> {
+        let s = &defs[i].sym;
+        if let Some((ty, _)) = s.impl_of() {
+            let t = symbol::short_type(ty);
+            return Some(t.split('<').next().unwrap_or(t).to_string());
+        }
+        match s.descriptors.iter().rev().nth(1) {
+            Some(symbol::Desc::Namespace(m) | symbol::Desc::Type(m)) => Some(m.clone()),
+            _ => None,
+        }
+    };
+    let mut out = HashMap::new();
+    for (di, s) in syntax.iter().enumerate() {
+        let Some(s) = s else { continue };
+        for f in &s.serde_fns {
+            let segs: Vec<&str> = f.path.split("::").collect();
+            let Some((&name, quals)) = segs.split_last() else {
+                continue;
+            };
+            let Some(cands) = by_name.get(name) else {
+                continue;
+            };
+            let named = |i: usize| {
+                ix.documents[di]
+                    .refs
+                    .iter()
+                    .any(|r| r.symbol == defs[i].symbol)
+            };
+            let fits: Vec<usize> = cands
+                .iter()
+                .copied()
+                .filter(|&i| match quals.last() {
+                    None => {
+                        // a free function: no type or impl before its name
+                        defs[i].sym.impl_of().is_none()
+                            && !matches!(
+                                defs[i].sym.descriptors.iter().rev().nth(1),
+                                Some(symbol::Desc::Type(_))
+                            )
+                            && (defs[i].doc == di || named(i))
+                    }
+                    Some(q) => owner(i).as_deref() == Some(*q),
+                })
+                .collect();
+            let pick = match fits.as_slice() {
+                [one] => Some(*one),
+                [] => None,
+                many => {
+                    let here: Vec<usize> = many
+                        .iter()
+                        .copied()
+                        .filter(|&i| defs[i].doc == di)
+                        .collect();
+                    let near = if here.is_empty() {
+                        many.iter().copied().filter(|&i| named(i)).collect()
+                    } else {
+                        here
+                    };
+                    (near.len() == 1).then(|| near[0])
+                }
+            };
+            if let Some(i) = pick {
+                out.entry(i).or_insert(f.ser);
+            }
+        }
+    }
+    out
+}
+
 /// Whether the call at `(doc, at)` is a method call whose receiver is `self` (`self.m(…)`).
 fn is_self_call(ctx: &Ctx, doc: usize, at: Pos) -> bool {
     let Some(call) = ctx.syntax[doc].as_ref().and_then(|s| {
@@ -1212,6 +1301,9 @@ pub(crate) struct Ctx<'a> {
     texts: &'a [Option<String>],
     /// per document: the cargo target its code is compiled in, as (package, target) indexes
     targets: Vec<Option<(usize, usize)>>,
+    /// functions `#[serde(...)]` strings name: true for the derived `Serialize`, false for
+    /// `Deserialize`
+    serde_called: HashMap<usize, bool>,
 }
 
 /// Where the modules of a target's root file live: `src/lib.rs` → `src/`, `src/bin/uv.rs` →
@@ -1308,6 +1400,7 @@ impl<'a> Ctx<'a> {
             .iter()
             .map(|d| d.refs.iter().map(|r| (r.at, r.symbol.as_str())).collect())
             .collect();
+        let serde_called = serde_called(ix, defs, &syntax);
         Self {
             ix,
             ws,
@@ -1320,6 +1413,7 @@ impl<'a> Ctx<'a> {
             def_at,
             texts,
             targets,
+            serde_called,
         }
     }
 
@@ -1422,8 +1516,23 @@ impl<'a> Ctx<'a> {
     /// trait's path from its SCIP symbol (`core::fmt::Display`, `serde_core::de::Visitor`). The
     /// impl block is the innermost one syn finds around the method's name, and the trait is the
     /// symbol where its name is written there. None for a method of a workspace trait, an inherent
-    /// method, and an impl syn does not see (one a `macro_rules!` or a derive writes).
+    /// method, and an impl syn does not see (one a `macro_rules!` or a derive writes). A function a
+    /// `#[serde(...)]` attribute names gets `serde::Serialize` or `serde::Deserialize`: the impl
+    /// the derive writes calls it, and that impl has no symbol to take the path from.
     pub fn lib_trait(&self, i: usize, members: &HashSet<&str>) -> Option<String> {
+        self.impl_lib_trait(i, members).or_else(|| {
+            self.serde_called.get(&i).map(|&ser| {
+                if ser {
+                    "serde::Serialize"
+                } else {
+                    "serde::Deserialize"
+                }
+                .to_string()
+            })
+        })
+    }
+
+    fn impl_lib_trait(&self, i: usize, members: &HashSet<&str>) -> Option<String> {
         let d = &self.defs[i];
         let (_, Some(written)) = d.sym.impl_of()? else {
             return None;

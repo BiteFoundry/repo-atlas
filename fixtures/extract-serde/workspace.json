@@ -1,0 +1,19 @@
+{
+  "packages": [
+    {
+      "name": "serde-demo",
+      "dir": "crates/serde-demo",
+      "targets": [
+        {
+          "name": "serde-demo",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/serde-demo/src/main.rs"
+        }
+      ],
+      "deps": [],
+      "dev_deps": []
+    }
+  ]
+}
