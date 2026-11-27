@@ -1,0 +1,4 @@
+# repo-atlas build가 읽는 설정 (crates/atlas-extract/src/config.rs)
+
+[ui]
+samples = ["select 루프", "포커스 감시", "리더 스레드"]

@@ -39,6 +39,9 @@ pub struct AdapterReport {
     pub timers: usize,
     /// channel sends whose message type could not be read from the argument
     pub unknown_messages: usize,
+    /// channel sends of `()` (signal channels, counted separately rather than matched by type)
+    #[serde(skip_serializing_if = "is_zero")]
+    pub signal_channels: usize,
     /// HTTP requests whose URL matched no route, gRPC calls that matched no service method
     pub unmatched_requests: Vec<String>,
     /// routes and subcommands handled by inline code (a closure) rather than a function
@@ -104,6 +107,12 @@ const RECV_NAMES: [&str; 5] = [
     "blocking_recv",
     "recv_async",
     "recv_timeout",
+];
+/// Methods on `tokio::sync::watch::Receiver` that receive or read channel values.
+const WATCH_RECV_NAMES: [&str; 4] = ["changed", "wait_for", "borrow", "borrow_and_update"];
+/// Generic std/common types that are not distinctive enough to match channels across a workspace.
+const GENERIC_MSG_TYPES: [&str; 9] = [
+    "String", "Vec", "Option", "Result", "Value", "Bytes", "Error", "IoError", "Any",
 ];
 const CLIENT_CRATES: [&str; 4] = ["reqwest", "ureq", "surf", "isahc"];
 /// Methods tonic generates on every client that are not service methods.
@@ -185,7 +194,9 @@ fn loop_wait(ctx: &Ctx, doc: usize, range: Range) -> Option<Wait> {
             continue;
         };
         let name = sym.method().unwrap_or_default();
-        if is_channel(&r.symbol, &sym) && RECV_NAMES.contains(&name) {
+        if (is_channel(&r.symbol, &sym) && RECV_NAMES.contains(&name))
+            || (is_watch_receiver(&r.symbol, &sym) && matches!(name, "changed" | "wait_for"))
+        {
             return None;
         }
         if wait.is_some() {
@@ -368,6 +379,411 @@ fn tonic_module<'a>(sym: &'a Symbol, suffix: &str) -> Option<&'a str> {
 
 fn is_channel(raw: &str, sym: &Symbol) -> bool {
     CHAN_CRATES.contains(&sym.package.as_str()) && CHAN_PATHS.iter().any(|p| raw.contains(p))
+}
+
+/// Whether the SCIP symbol is a method on `tokio::sync::watch::Receiver`.
+fn is_watch_receiver(raw: &str, sym: &Symbol) -> bool {
+    sym.package == "tokio"
+        && raw.contains("watch/")
+        && sym
+            .impl_of()
+            .is_some_and(|(ty, _)| crate::symbol::short_type(ty) == "Receiver")
+}
+
+fn is_channel_recv(raw: &str, sym: &Symbol, name: &str) -> bool {
+    (is_channel(raw, sym) && RECV_NAMES.contains(&name))
+        || (is_watch_receiver(raw, sym) && WATCH_RECV_NAMES.contains(&name))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MsgType {
+    /// `()` unit signal channel
+    Signal,
+    /// Named message type (e.g. `CoreEvent`, `FocusTarget`), with its SCIP type symbol if known
+    Named {
+        name: String,
+        symbol: Option<String>,
+        field_sym: Option<String>,
+    },
+}
+
+struct ChanSend {
+    doc: usize,
+    from: usize,
+    at: Pos,
+    name: String,
+    exact: Option<String>,
+    field_sym: Option<String>,
+}
+
+struct ChanRecv {
+    doc: usize,
+    func: usize,
+    name: String,
+    field_sym: Option<String>,
+}
+
+/// Outcome of reading a channel receiver's message type from SCIP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecvType {
+    Named {
+        name: String,
+        field_sym: Option<String>,
+    },
+    /// SCIP resolved the type, and it is `()` or a primitive/generic container not matched by name
+    Ignored,
+    /// SCIP had no signature for the receiver expression (fall back to text regex)
+    Unknown,
+}
+
+/// For a `Kind::Type` or `Kind::Variant` SCIP symbol, returns `(type_symbol, short_name)`.
+/// An enum variant (`…/CoreEvent#VaultIndexed#`) maps to its parent enum (`…/CoreEvent#`).
+fn type_sym_and_name(ctx: &Ctx, raw: &str) -> Option<(String, String)> {
+    use crate::index::Kind;
+    let kind = ctx.ix.kind(raw);
+    match kind {
+        Kind::Type => {
+            let s = Symbol::parse(raw)?;
+            let name = s.descriptors.iter().rev().find_map(|d| match d {
+                Desc::Type(t) => Some(t.as_str()),
+                _ => None,
+            })?;
+            Some((raw.to_string(), name.to_string()))
+        }
+        Kind::Variant => {
+            let without_last = raw.strip_suffix('#').or_else(|| raw.strip_suffix('.'))?;
+            let cut = without_last.rfind('#')?;
+            let parent = &without_last[..=cut];
+            let ps = Symbol::parse(parent)?;
+            let name = ps.descriptors.iter().rev().find_map(|d| match d {
+                Desc::Type(t) => Some(t.as_str()),
+                _ => None,
+            })?;
+            Some((parent.to_string(), name.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// Resolves a short message type name (from a SCIP signature or regex) to its SCIP type symbol so
+/// unrelated private types sharing a short name (`Item`, `Command`, `Job`) in different modules do
+/// not collide.
+struct ChanTypes<'a> {
+    field_def: HashMap<&'a str, (usize, Range)>,
+    ws_types: HashMap<String, Vec<&'a str>>,
+}
+
+impl<'a> ChanTypes<'a> {
+    fn new(ctx: &Ctx<'a>) -> Self {
+        let mut field_def = HashMap::new();
+        for (di, d) in ctx.ix.documents.iter().enumerate() {
+            for def in &d.defs {
+                if ctx.ix.kind(&def.symbol) == crate::index::Kind::Field {
+                    field_def.insert(def.symbol.as_str(), (di, def.range));
+                }
+            }
+        }
+        let mut ws_types: HashMap<String, Vec<&'a str>> = HashMap::new();
+        for (raw, info) in &ctx.ix.symbols {
+            if info.kind == crate::index::Kind::Type
+                && let Some(s) = Symbol::parse(raw)
+                && let Some(name) = s.descriptors.iter().rev().find_map(|d| match d {
+                    Desc::Type(t) => Some(t.as_str()),
+                    _ => None,
+                })
+            {
+                ws_types
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(raw.as_str());
+            }
+        }
+        Self {
+            field_def,
+            ws_types,
+        }
+    }
+
+    fn in_doc(&self, ctx: &Ctx<'a>, doc: usize, range: Option<Range>, short: &str) -> Vec<String> {
+        let d = &ctx.ix.documents[doc];
+        let mut found: Vec<String> = Vec::new();
+        let mut push = |sym: String| {
+            if !found.contains(&sym) {
+                found.push(sym);
+            }
+        };
+        for def in &d.defs {
+            if range.is_none_or(|r| r.contains(def.at))
+                && let Some((tsym, name)) = type_sym_and_name(ctx, &def.symbol)
+                && name == short
+            {
+                push(tsym);
+            }
+        }
+        for r in &d.refs {
+            if range.is_none_or(|rg| rg.contains(r.at))
+                && let Some((tsym, name)) = type_sym_and_name(ctx, &r.symbol)
+                && name == short
+            {
+                push(tsym);
+            }
+        }
+        found
+    }
+
+    fn key(
+        &self,
+        ctx: &Ctx<'a>,
+        short: &str,
+        doc: usize,
+        fn_range: Option<Range>,
+        field_sym: Option<&str>,
+    ) -> String {
+        if let Some(fsym) = field_sym
+            && let Some(&(fdoc, frange)) = self.field_def.get(fsym)
+        {
+            let hit = self.in_doc(ctx, fdoc, Some(frange), short);
+            if hit.len() == 1 {
+                return hit[0].clone();
+            }
+            let hit = self.in_doc(ctx, fdoc, None, short);
+            if hit.len() == 1 {
+                return hit[0].clone();
+            }
+        }
+        if let Some(r) = fn_range {
+            let hit = self.in_doc(ctx, doc, Some(r), short);
+            if hit.len() == 1 {
+                return hit[0].clone();
+            }
+        }
+        let hit = self.in_doc(ctx, doc, None, short);
+        if hit.len() == 1 {
+            return hit[0].clone();
+        }
+        if let Some(all) = self.ws_types.get(short) {
+            if all.len() == 1 {
+                return all[0].to_string();
+            }
+            if let Some(pkg) = ctx.ws.package_of(&ctx.ix.documents[doc].path) {
+                let same_pkg: Vec<&str> = all
+                    .iter()
+                    .copied()
+                    .filter(|s| Symbol::parse(s).is_some_and(|sym| sym.package == pkg.name))
+                    .collect();
+                if same_pkg.len() == 1 {
+                    return same_pkg[0].to_string();
+                }
+            }
+        }
+        format!("name:{short}")
+    }
+}
+
+fn shape_field_sym<'a>(ctx: &Ctx<'a>, doc: usize, shape: &crate::syntax::Shape) -> Option<&'a str> {
+    use crate::syntax::Shape;
+    match shape {
+        Shape::Ref(inner) => shape_field_sym(ctx, doc, inner),
+        Shape::Field(_, at) => ctx.symbol_at(doc, *at),
+        _ => None,
+    }
+}
+
+/// Parses the type after `: ` in a SCIP signature (`let mut rx: Receiver<T>`, `rx: Receiver<T>`).
+fn parse_sig_type(sig: &str) -> Option<crate::syntax::TyRaw> {
+    let s = sig.trim();
+    let s = s.strip_prefix("let ").unwrap_or(s);
+    let s = s.strip_prefix("mut ").unwrap_or(s);
+    let (_, text) = s.split_once(": ")?;
+    crate::syntax::parse_type(text.trim())
+}
+
+/// The raw type of a local variable or struct field from SCIP signature documentation.
+fn scip_shape_type(
+    ctx: &Ctx,
+    doc: usize,
+    shape: &crate::syntax::Shape,
+) -> Option<crate::syntax::TyRaw> {
+    use crate::syntax::Shape;
+    match shape {
+        Shape::Ref(inner) => scip_shape_type(ctx, doc, inner),
+        Shape::Local(at) => {
+            let d = &ctx.ix.documents[doc];
+            let i = d.local_occ.partition_point(|(q, _, _)| q < at);
+            let (_, sym, _) = d.local_occ.get(i).filter(|(q, _, _)| q == at)?;
+            let info = d.local_info.get(sym)?;
+            if info.kind == crate::index::LocalKind::TypeParam {
+                return None;
+            }
+            parse_sig_type(info.sig.as_deref()?)
+        }
+        Shape::Field(_, at) => {
+            let sym = ctx.symbol_at(doc, *at)?;
+            parse_sig_type(ctx.ix.symbols.get(sym)?.sig.as_deref()?)
+        }
+        _ => None,
+    }
+}
+
+/// Extracts the message type argument `T` from a channel Sender/Receiver type (`&mut Receiver<T>`,
+/// `Arc<Sender<T>>`, `mpsc::UnboundedReceiver<T>`).
+fn chan_arg_from_ty(mut ty: &crate::syntax::TyRaw) -> Option<&crate::syntax::TyRaw> {
+    use crate::syntax::TyRaw;
+    loop {
+        match ty {
+            TyRaw::Ref(inner) => ty = inner,
+            TyRaw::Path { name, args, .. }
+                if matches!(
+                    name.as_str(),
+                    "Box"
+                        | "Arc"
+                        | "Rc"
+                        | "Option"
+                        | "Mutex"
+                        | "RwLock"
+                        | "MutexGuard"
+                        | "RwLockReadGuard"
+                        | "RwLockWriteGuard"
+                        | "Pin"
+                ) =>
+            {
+                ty = args.first()?;
+            }
+            TyRaw::Path { args, .. } => return args.first(),
+            _ => return None,
+        }
+    }
+}
+
+fn is_matchable_msg_name(name: &str) -> bool {
+    name.len() > 1
+        && name.chars().next().is_some_and(char::is_uppercase)
+        && !GENERIC_MSG_TYPES.contains(&name)
+}
+
+fn msg_type_from_ty(mut ty: &crate::syntax::TyRaw) -> Option<MsgType> {
+    use crate::syntax::TyRaw;
+    loop {
+        match ty {
+            TyRaw::Tuple(elems) if elems.is_empty() => return Some(MsgType::Signal),
+            TyRaw::Ref(inner) => ty = inner,
+            TyRaw::Path { name, args, .. }
+                if matches!(name.as_str(), "Box" | "Arc" | "Rc" | "Pin") =>
+            {
+                ty = args.first()?;
+            }
+            TyRaw::Path { name, .. } => {
+                return is_matchable_msg_name(name).then(|| MsgType::Named {
+                    name: name.clone(),
+                    symbol: None,
+                    field_sym: None,
+                });
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The message type an expression names as a struct or enum variant via its SCIP symbol.
+fn scip_named_msg_type(ctx: &Ctx, doc: usize, shape: &crate::syntax::Shape) -> Option<MsgType> {
+    use crate::syntax::Shape;
+    let at = match shape {
+        Shape::Ref(inner) => return scip_named_msg_type(ctx, doc, inner),
+        Shape::Named(p) | Shape::CallPath(p, _) | Shape::Local(p) => *p,
+        _ => return None,
+    };
+    let raw = ctx.symbol_at(doc, at)?;
+    let (tsym, name) = type_sym_and_name(ctx, raw)?;
+    is_matchable_msg_name(&name).then_some(MsgType::Named {
+        name,
+        symbol: Some(tsym),
+        field_sym: None,
+    })
+}
+
+fn is_unit_arg(ctx: &Ctx, doc: usize, arg: Range) -> bool {
+    if arg.start.line != arg.end.line {
+        return false;
+    }
+    ctx.text(doc)
+        .and_then(|t| t.lines().nth(arg.start.line as usize))
+        .and_then(|l| l.get(arg.start.col as usize..arg.end.col as usize))
+        .is_some_and(|s| s.trim() == "()")
+}
+
+/// Message type of a channel send call from SCIP (argument local/field/symbol, then sender
+/// receiver generic argument), falling back to the syntax-guessed `arg_type`.
+fn send_msg_type(ctx: &Ctx, doc: usize, c: &crate::syntax::Call) -> Option<MsgType> {
+    if c.args.first().is_some_and(|&r| is_unit_arg(ctx, doc, r)) {
+        return Some(MsgType::Signal);
+    }
+    let recv_field = c
+        .recv
+        .as_ref()
+        .and_then(|r| shape_field_sym(ctx, doc, r))
+        .map(str::to_string);
+    if let Some(arg) = c.shapes.first() {
+        if let Some(ty) = scip_shape_type(ctx, doc, arg)
+            && let Some(msg) = msg_type_from_ty(&ty)
+        {
+            return Some(match msg {
+                MsgType::Named { name, symbol, .. } => MsgType::Named {
+                    name,
+                    symbol,
+                    field_sym: shape_field_sym(ctx, doc, arg)
+                        .map(str::to_string)
+                        .or(recv_field),
+                },
+                MsgType::Signal => MsgType::Signal,
+            });
+        }
+        if let Some(msg) = scip_named_msg_type(ctx, doc, arg) {
+            return Some(msg);
+        }
+    }
+    if let Some(recv) = c.recv.as_ref()
+        && let Some(ty) = scip_shape_type(ctx, doc, recv)
+        && let Some(inner) = chan_arg_from_ty(&ty)
+        && let Some(msg) = msg_type_from_ty(inner)
+    {
+        return Some(match msg {
+            MsgType::Named { name, symbol, .. } => MsgType::Named {
+                name,
+                symbol,
+                field_sym: recv_field,
+            },
+            MsgType::Signal => MsgType::Signal,
+        });
+    }
+    c.arg_type
+        .as_deref()
+        .filter(|n| is_matchable_msg_name(n))
+        .map(|n| MsgType::Named {
+            name: n.to_string(),
+            symbol: None,
+            field_sym: recv_field,
+        })
+}
+
+/// Message type of a channel receive call from SCIP on its receiver expression (`self.rx`,
+/// `events_rx`).
+fn recv_msg_type(ctx: &Ctx, doc: usize, c: &crate::syntax::Call) -> RecvType {
+    let Some(recv) = c.recv.as_ref() else {
+        return RecvType::Unknown;
+    };
+    let Some(ty) = scip_shape_type(ctx, doc, recv) else {
+        return RecvType::Unknown;
+    };
+    let Some(inner) = chan_arg_from_ty(&ty) else {
+        return RecvType::Unknown;
+    };
+    match msg_type_from_ty(inner) {
+        Some(MsgType::Named { name, .. }) => RecvType::Named {
+            name,
+            field_sym: shape_field_sym(ctx, doc, recv).map(str::to_string),
+        },
+        Some(MsgType::Signal) | None => RecvType::Ignored,
+    }
 }
 
 /// The path part of a URL as written in code: `{server}/v1/items` → `/v1/items`.
@@ -852,7 +1268,8 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     let mut routes: Vec<Route> = Vec::new();
     let mut wraps: Vec<Wrap> = Vec::new();
     let mut layers: Vec<Layer> = Vec::new();
-    let mut sends: Vec<(usize, usize, Pos, String)> = Vec::new();
+    let mut sends: Vec<ChanSend> = Vec::new();
+    let mut recv_typed: Vec<ChanRecv> = Vec::new();
     let mut receivers: Vec<usize> = Vec::new();
     let mut requests: Vec<(usize, usize, Pos, String)> = Vec::new();
     // actix-web: (doc, range, path) of `route(path, …)` arguments and `resource(path)` chains
@@ -1165,16 +1582,39 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             }
             if is_channel(raw, &sym) && SEND_NAMES.contains(&name) {
                 if let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
-                    match &c.arg_type {
-                        Some(t) => sends.push((doc, from, c.at, t.clone())),
+                    match send_msg_type(ctx, doc, c) {
+                        Some(MsgType::Named {
+                            name,
+                            symbol,
+                            field_sym,
+                        }) => sends.push(ChanSend {
+                            doc,
+                            from,
+                            at: c.at,
+                            name,
+                            exact: symbol,
+                            field_sym,
+                        }),
+                        Some(MsgType::Signal) => f.report.signal_channels += 1,
                         None => f.report.unknown_messages += 1,
                     }
                 }
                 continue;
             }
-            if is_channel(raw, &sym) && RECV_NAMES.contains(&name) {
+            if is_channel_recv(raw, &sym, name) {
                 if let Some(g) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
-                    receivers.push(g);
+                    match recv_msg_type(ctx, doc, c) {
+                        RecvType::Named { name, field_sym } => {
+                            recv_typed.push(ChanRecv {
+                                doc,
+                                func: g,
+                                name,
+                                field_sym,
+                            });
+                        }
+                        RecvType::Ignored => {}
+                        RecvType::Unknown => receivers.push(g),
+                    }
                 }
                 continue;
             }
@@ -1871,35 +2311,67 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
         }
     }
 
-    // channels: a send of T reaches the functions that receive a channel of T
-    let re = regex::Regex::new(r"(?:Receiver|Sender|channel)\s*(?:::)?<\s*(?:[\w]+::)*(\w+)")
-        .expect("pattern");
-    let mut by_type: HashMap<String, Vec<usize>> = HashMap::new();
-    receivers.sort_unstable();
-    receivers.dedup();
-    for g in receivers {
-        let types: HashSet<String> = re
-            .captures_iter(ctx.code(g))
-            .map(|c| c[1].to_string())
-            .collect();
-        for t in types {
-            by_type.entry(t).or_default().push(g);
+    // channels: a send of T reaches the functions that receive a channel of T. Receiver message
+    // types come from SCIP signatures first; the text regex is only a fallback when SCIP had none.
+    // Types are matched by SCIP type symbol when resolved so unrelated private types with the same
+    // short name (`Item`, `Command`, `Job`) do not collide across modules.
+    if !sends.is_empty() {
+        let chan_types = ChanTypes::new(ctx);
+        let re = regex::Regex::new(r"(?:Receiver|Sender|channel)\s*(?:::)?<\s*(?:[\w]+::)*(\w+)")
+            .expect("pattern");
+        let mut by_type: HashMap<String, Vec<usize>> = HashMap::new();
+        for r in recv_typed {
+            let key = chan_types.key(
+                ctx,
+                &r.name,
+                r.doc,
+                Some(ctx.range(r.func)),
+                r.field_sym.as_deref(),
+            );
+            by_type.entry(key).or_default().push(r.func);
         }
-    }
-    for (doc, from, at, t) in sends {
-        for &g in by_type.get(&t).into_iter().flatten() {
-            if g != from {
-                let cond = ctx.cond_at(doc, at, from);
-                f.extra.push((
-                    from,
-                    Site {
-                        to: g,
-                        kind: EdgeKind::Chan,
-                        cond,
-                        via: Some(format!("{t} 채널 ⇢")),
-                        inferred: true,
-                    },
-                ));
+        receivers.sort_unstable();
+        receivers.dedup();
+        for g in receivers {
+            let doc = ctx.doc_of(g);
+            let types: HashSet<String> = re
+                .captures_iter(ctx.code(g))
+                .map(|c| c[1].to_string())
+                .filter(|t| is_matchable_msg_name(t))
+                .collect();
+            for t in types {
+                let key = chan_types.key(ctx, &t, doc, Some(ctx.range(g)), None);
+                by_type.entry(key).or_default().push(g);
+            }
+        }
+        for v in by_type.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        for s in sends {
+            let key = s.exact.unwrap_or_else(|| {
+                chan_types.key(
+                    ctx,
+                    &s.name,
+                    s.doc,
+                    Some(ctx.range(s.from)),
+                    s.field_sym.as_deref(),
+                )
+            });
+            for &g in by_type.get(&key).into_iter().flatten() {
+                if g != s.from {
+                    let cond = ctx.cond_at(s.doc, s.at, s.from);
+                    f.extra.push((
+                        s.from,
+                        Site {
+                            to: g,
+                            kind: EdgeKind::Chan,
+                            cond,
+                            via: Some(format!("{} 채널 ⇢", s.name)),
+                            inferred: true,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -1988,5 +2460,60 @@ mod tests {
         .expect("symbol");
         assert_eq!(tonic_module(&s, "_client"), Some("inventory"));
         assert_eq!(tonic_module(&s, "_server"), None);
+    }
+
+    #[test]
+    fn channel_signatures_and_watch_receiver() {
+        let rx_sym = "rust-analyzer cargo tokio 1.53.3 sync/watch/impl#[`Receiver<T>`]changed().";
+        let rx_parsed = Symbol::parse(rx_sym).expect("rx sym");
+        assert!(is_watch_receiver(rx_sym, &rx_parsed));
+        assert!(is_channel_recv(rx_sym, &rx_parsed, "changed"));
+        assert!(is_channel_recv(rx_sym, &rx_parsed, "wait_for"));
+        assert!(is_channel_recv(rx_sym, &rx_parsed, "borrow"));
+        assert!(is_channel_recv(rx_sym, &rx_parsed, "borrow_and_update"));
+
+        let tx_sym = "rust-analyzer cargo tokio 1.53.3 sync/watch/impl#[`Sender<T>`]borrow().";
+        let tx_parsed = Symbol::parse(tx_sym).expect("tx sym");
+        assert!(!is_watch_receiver(tx_sym, &tx_parsed));
+        assert!(!is_channel_recv(tx_sym, &tx_parsed, "borrow"));
+
+        let cell_sym = "rust-analyzer cargo core 1.99.1 cell/impl#[`RefCell<T>`]borrow().";
+        let cell_parsed = Symbol::parse(cell_sym).expect("cell sym");
+        assert!(!is_channel_recv(cell_sym, &cell_parsed, "borrow"));
+
+        let ty = parse_sig_type("let mut events_rx: UnboundedReceiver<CoreEvent>").expect("sig");
+        assert_eq!(
+            chan_arg_from_ty(&ty).and_then(msg_type_from_ty),
+            Some(MsgType::Named {
+                name: "CoreEvent".into(),
+                symbol: None,
+                field_sym: None,
+            })
+        );
+        let field = parse_sig_type("rx: mpsc::UnboundedReceiver<ReaderMsg>").expect("field");
+        assert_eq!(
+            chan_arg_from_ty(&field).and_then(msg_type_from_ty),
+            Some(MsgType::Named {
+                name: "ReaderMsg".into(),
+                symbol: None,
+                field_sym: None,
+            })
+        );
+        let unit = parse_sig_type("shutdown_rx: broadcast::Receiver<()>").expect("unit");
+        assert_eq!(
+            chan_arg_from_ty(&unit).and_then(msg_type_from_ty),
+            Some(MsgType::Signal)
+        );
+        let prim = parse_sig_type("cancel: &mut watch::Receiver<bool>").expect("prim");
+        assert_eq!(chan_arg_from_ty(&prim).and_then(msg_type_from_ty), None);
+        let local = parse_sig_type("target: FocusTarget").expect("local");
+        assert_eq!(
+            msg_type_from_ty(&local),
+            Some(MsgType::Named {
+                name: "FocusTarget".into(),
+                symbol: None,
+                field_sym: None,
+            })
+        );
     }
 }

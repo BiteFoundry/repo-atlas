@@ -1,0 +1,13 @@
+# A small workspace for channel, select!, watch and thread::Builder extraction (crates/atlas-extract/tests/chan.rs).
+# Not built by the repo-atlas workspace. Rebuild the index with: cargo run -p atlas-extract --example chan-index
+[workspace]
+resolver = "3"
+members = ["crates/chan-demo"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "sync", "time"] }

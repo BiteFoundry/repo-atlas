@@ -117,7 +117,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 채널: `Sender<T>::send`를 부르는 함수와 같은 T의 `Receiver<T>::recv` 루프를 가진 함수를 chan 엣지로 연결
 - spawn: `tokio::spawn(f(...))`의 대상 async fn으로 spawn 엣지
 - 네트워크: 같은 저장소 안의 클라이언트 코드(reqwest URL 패턴, tonic 생성 클라이언트 메서드)를 서버 라우트나 서비스 메서드와 맞춰 net 엣지
-- `repo-atlas build`에서는 어떤 호출인지를 호출 이름 위치의 SCIP 심볼로 판단함(`tokio … task/spawn/spawn().`, `tokio … sync/mpsc/…[Sender<T>]send().`, `reqwest … blocking/get().`). 채널의 T는 `send` 인자의 타입 이름(`AuditEvent { … }`, `Message::text(…)`)과 받는 함수의 `Receiver<T>`, `Sender<T>`, `channel::<T>`를 맞춤. URL은 요청하는 함수 안의 문자열에서 경로 부분(`{server}/v1/items` → `/v1/items`)을 라우트와 맞춤. chan과 net은 `conf: "inferred"`
+- `repo-atlas build`에서는 어떤 호출인지를 호출 이름 위치의 SCIP 심볼로 판단함(`tokio … task/spawn/spawn().`, `tokio … sync/mpsc/…[Sender<T>]send().`, `tokio … sync/watch/…[Receiver<T>]changed().`/`wait_for`/`borrow`/`borrow_and_update`, `reqwest … blocking/get().`). `tokio::select!`, `futures::select!`의 분기(`biased;`, `else =>` 포함)는 `future`, 가드, 본문을 `syn::Expr`로 파싱해 호출과 조건 라벨(`[select: events_rx.recv()]`, `[select: tick.tick() if animating]`)을 추출함. 채널의 메시지 타입 T는 SCIP 시그니처(보내는 쪽 인자의 지역·필드·심볼 시그니처와 송신자 제네릭 인자, 받는 쪽 receiver 식의 지역·필드 시그니처 제네릭 인자)에서 먼저 읽고, 같은 짧은 이름의 서로 다른 비공개 타입이 섞이지 않도록 SCIP 타입 심볼로 맞춤. 시그니처를 얻지 못할 때만 본문 글자 정규식(`Receiver<T>`, `Sender<T>`, `channel::<T>`)과 인자 구문을 씀. `()`를 보내는 채널은 엣지를 잇지 않고 보고서 `adapters.signalChannels`로 따로 셈. URL은 요청하는 함수 안의 문자열에서 경로 부분(`{server}/v1/items` → `/v1/items`)을 라우트와 맞춤. chan과 net은 `conf: "inferred"`
 - 공통 유틸(hub): 호출자 수 상위 함수를 hub로 표시. 기준값은 보고서에 남김
 
 ### 2.4 의미 보강 (LLM)

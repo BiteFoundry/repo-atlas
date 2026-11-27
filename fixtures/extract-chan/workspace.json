@@ -1,0 +1,18 @@
+{
+  "packages": [
+    {
+      "name": "chan-demo",
+      "dir": "crates/chan-demo",
+      "targets": [
+        {
+          "name": "chan-demo",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "crates/chan-demo/src/main.rs"
+        }
+      ],
+      "deps": []
+    }
+  ]
+}

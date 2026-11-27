@@ -1,0 +1,41 @@
+[
+ {
+  "q": "select 루프",
+  "tokens": [
+   "select",
+   "루프"
+  ],
+  "results": [
+   [
+    "chan_demo::on_idle",
+    215
+   ],
+   [
+    "chan_demo::handle_core_event",
+    203
+   ],
+   [
+    "chan_demo::run_loop",
+    190
+   ]
+  ]
+ },
+ {
+  "q": "포커스 감시",
+  "tokens": [
+   "포커",
+   "커스",
+   "감시"
+  ],
+  "results": []
+ },
+ {
+  "q": "리더 스레드",
+  "tokens": [
+   "리더",
+   "스레",
+   "레드"
+  ],
+  "results": []
+ }
+]
