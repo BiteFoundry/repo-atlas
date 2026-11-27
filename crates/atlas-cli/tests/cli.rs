@@ -932,6 +932,90 @@ fn append_gives_the_same_bytes_as_one_full_build() {
     assert_eq!(o.status.code(), Some(2));
 }
 
+/// A workspace in a subfolder of its repository (a monorepo): the history worktrees index that
+/// subfolder and the changed files are the workspace's only, by paths from its folder. The data is
+/// the one the same commits give with the workspace at the repository's root, but for the shas.
+#[test]
+fn history_of_a_workspace_in_a_subfolder() {
+    let ra = Command::new("rust-analyzer").arg("--version").output();
+    if !ra.is_ok_and(|o| o.status.success()) {
+        eprintln!("rust-analyzer가 없어 건너뜀");
+        return;
+    }
+    let first = [
+        ("Cargo.toml", WS_A),
+        (".gitignore", "/target\n"),
+        ("atlas.toml", ATLAS_TOML),
+        ("crates/calc/Cargo.toml", CALC_TOML),
+        ("crates/calc/src/lib.rs", CALC_A),
+        ("crates/app/Cargo.toml", APP_TOML_A),
+        ("crates/app/src/main.rs", MAIN_A),
+    ];
+    let second = [("crates/calc/src/lib.rs", CALC_B)];
+    let fresh = |name: &str| {
+        let dir = tmp(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        git_in(&dir, &["init", "--quiet"]);
+        dir
+    };
+    let root = fresh("sub-root");
+    let a = commit_files(&root, "A first", &first);
+    let b = commit_files(&root, "B discount (#2)", &second);
+    // the same commits under apps/ws, next to a file of the repository that changes too
+    let mono = fresh("sub-mono");
+    let ws = mono.join("apps/ws");
+    let commit_mono = |title: &str, files: &[(&str, &str)], readme: &str| {
+        std::fs::write(mono.join("README.md"), readme).unwrap();
+        for (path, content) in files {
+            let p = ws.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, content).unwrap();
+        }
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let o = Command::new(cargo)
+            .args(["generate-lockfile", "--offline", "--quiet"])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        git_in(&mono, &["add", "-A"]);
+        git_in(&mono, &["commit", "--quiet", "-m", title]);
+        git_in(&mono, &["rev-parse", "HEAD"])
+    };
+    let ma = commit_mono("A first", &first, "monorepo\n");
+    let mb = commit_mono("B discount (#2)", &second, "monorepo B\n");
+    let s_ = |p: &PathBuf| p.to_string_lossy().into_owned();
+    let (want, got) = (tmp("sub-root.json"), tmp("sub-mono.json"));
+    let range = format!("{a}..{b}");
+    ok(&build_in(
+        &root,
+        &["--commits", &range, "--name", "ws", "--out", &s_(&want)],
+    ));
+    let range = format!("{ma}..{mb}");
+    ok(&build_in(
+        &ws,
+        &["--commits", &range, "--name", "ws", "--out", &s_(&got)],
+    ));
+    let read = |p: &PathBuf| serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap();
+    let (want, got) = (read(&want), read(&got));
+    let files: Vec<&str> = got["commits"][0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["crates/calc/src/lib.rs"]);
+    // every sha the root data cites, as long as it is written there, becomes the monorepo's
+    let mut want = serde_json::to_string(&want).unwrap();
+    for (r, m) in [(&a, &ma), (&b, &mb)] {
+        for n in (7..=r.len()).rev() {
+            want = want.replace(&format!("\"{}\"", &r[..n]), &format!("\"{}\"", &m[..n]));
+        }
+    }
+    assert_eq!(serde_json::to_string(&got).unwrap(), want);
+}
+
 /// A stand-in for rust-analyzer: writes the settings it was given (or "no config") to
 /// ra-calls.txt in the folder it runs in and copies that folder's index.scip to --output. With
 /// FAKE_RA_WARN set it also logs rust-analyzer's warning that cargo metadata failed.

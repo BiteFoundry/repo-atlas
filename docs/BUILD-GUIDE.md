@@ -156,6 +156,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
 - 함수 레코드는 통째로 비교함. 본문은 그대로이고 줄 번호만 바뀐 함수도 `modified`에 들어가고, 화면과 `diff`는 해시가 바뀐 것만 변경으로 셈
 - 커밋마다 색인하므로 시간은 커밋 수에 비례함. CI에서는 처음 한 번 `--commits`나 `--last`로 만들고, 그 뒤로는 `--append`로 새 커밋만 붙임
 - 히스토리 worktree를 만들고 지우는 git 명령은 대상 저장소의 git hook을 돌리지 않음(`core.hooksPath=/dev/null`). 대상의 빌드 스크립트가 hook을 깔 수 있음(qdrant의 dev-dependency rusty-hook은 `cargo check` 때 `post-checkout` hook을 깔고, 그 hook은 `cargo install rusty-hook`을 돌린 뒤 `PATH`에서 그 도구를 찾지 못하면 실패함. `git worktree add`는 post-checkout hook의 종료 코드를 돌려줌)
+- workspace가 저장소의 하위 폴더에 있으면(monorepo) 임시 worktree에도 저장소 전체를 꺼내고 같은 하위 폴더를 색인함. 바뀐 파일은 `git diff --numstat --relative`로 그 폴더 안의 것만 그 폴더에서 본 경로로 씀. 결과는 같은 커밋을 workspace가 저장소 루트에 있게 만든 것과 sha 말고는 같음(`crates/atlas-cli/tests/cli.rs`의 `history_of_a_workspace_in_a_subfolder`)
 - `repo-atlas build <폴더> --append atlas-data.json [--to <커밋>] [--out <파일>]`: 데이터의 마지막 커밋 뒤부터 `--to`(기본 HEAD)까지 first-parent 커밋만 색인해 커밋으로 더함. 앞 스냅샷은 데이터의 변경분을 다시 적용해 얻으므로 마지막 커밋을 다시 색인하지 않음. `--out`이 없으면 그 파일을 고쳐 씀(다 만든 뒤 한 번에 씀)
   - 결과는 같은 범위를 `--commits`로 한 번에 만든 것과 바이트 단위로 같음(`crates/atlas-cli/tests/cli.rs`의 `append_gives_the_same_bytes_as_one_full_build`)
   - 거부(종료 코드 2, 파일은 그대로): 데이터의 feature 설정(`index`)과 이번 설정이 다름(아래), 데이터에 커밋 히스토리가 없음, 데이터 검사 오류, 마지막 커밋을 저장소에서 못 찾음, 마지막 커밋이 끝 커밋의 조상이 아님(rebase, force push, 다른 브랜치), 조상이지만 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). 검사 오류가 아니면 처음부터 `--commits`로 다시 만들면 됨

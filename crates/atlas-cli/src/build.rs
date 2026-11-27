@@ -671,7 +671,14 @@ fn walk_chunk(
     target_dir: Option<&Path>,
 ) -> anyhow::Result<Chunk> {
     let start = shas.first().context("색인할 커밋이 없음")?;
+    // a workspace in a subfolder of its repository (a monorepo): the worktree holds the whole
+    // repository and the workspace is at the same place in it
+    let prefix = git(&o.dir, &["rev-parse", "--show-prefix"])?;
     let wt = Worktree::add(&o.dir, job, start)?;
+    let dir = match prefix.trim() {
+        "" => wt.path.clone(),
+        p => wt.path.join(p),
+    };
     let mut out = Vec::with_capacity(shas.len());
     let mut report = BuildReport::default();
     let mut used_ra: Option<String> = None;
@@ -683,7 +690,7 @@ fn walk_chunk(
         }
         let commit = atlas_extract::git::commit(&o.dir, sha)?;
         let (atlas, r, ra) = snapshot(
-            &wt.path,
+            &dir,
             None,
             o,
             used_ra.as_deref(),
@@ -767,10 +774,19 @@ fn walk(
             } else {
                 prev
             };
+            // --relative: only the workspace's files, by paths from its folder (the same as
+            // without it when the workspace is the repository's root)
             let files = match before {
                 Some(p) => Some(history::numstat(&git(
                     &o.dir,
-                    &["diff", "--numstat", "--no-renames", p, &shas[i]],
+                    &[
+                        "diff",
+                        "--numstat",
+                        "--no-renames",
+                        "--relative",
+                        p,
+                        &shas[i],
+                    ],
                 )?)),
                 None => None,
             };
