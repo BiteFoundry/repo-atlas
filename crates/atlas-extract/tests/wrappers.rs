@@ -83,7 +83,7 @@ fn def(name: &str, n: usize, indent: &str, symbol: &str) -> Def {
     let end = from + SRC[from..].find(&close).expect("end") + close.len() - 1;
     let end_line = SRC[..end].matches('\n').count() as u32;
     Def {
-        symbol: sym("svc", symbol),
+        symbol: sym("svc", symbol).into(),
         at: name_at,
         range: Range {
             start: Pos {
@@ -100,7 +100,7 @@ fn def(name: &str, n: usize, indent: &str, symbol: &str) -> Def {
 
 fn reference(symbol: String, needle: &str, n: usize, skip: u32) -> Ref {
     Ref {
-        symbol,
+        symbol: symbol.into(),
         at: at(needle, n, skip),
     }
 }

@@ -26,7 +26,7 @@ pub struct Call {
     /// per argument, what it is (for its type)
     pub shapes: Vec<Shape>,
     /// a path call's segment before the name: `T` in `T::m(..)`, `Self`, a trait or a type
-    pub qual: Option<Qual>,
+    pub qual: Option<Box<Qual>>,
     /// generic arguments written on the called name: `f::<A, B>(..)`
     pub turbofish: Vec<TyRaw>,
 }
@@ -79,8 +79,8 @@ pub enum Shape {
     Named(Pos),
     /// `f(..)`, `T::new(..)`: where the function's name is written, and the first argument
     CallPath(Pos, Option<Box<Shape>>),
-    /// `x as T`
-    Cast(TyRaw),
+    /// `x as T` (boxed: casts are few, and the other variants are small)
+    Cast(Box<TyRaw>),
     Other,
 }
 
@@ -377,6 +377,63 @@ impl Syntax {
     /// Whether a function item is named at `at` (an attribute macro may have turned it into a type).
     pub fn is_fn_at(&self, at: Pos) -> bool {
         self.fn_items.iter().any(|(p, _)| *p == at)
+    }
+
+    /// Lets go of the room the lists grew into past their length: every parsed file is kept
+    /// until the extraction ends.
+    fn shrink(&mut self) {
+        let Syntax {
+            calls,
+            conds,
+            arms,
+            variants,
+            clap_types,
+            serde_fns,
+            exports,
+            strings,
+            abouts,
+            builders,
+            sub_ifs,
+            signatures,
+            fn_items,
+            attr_routes,
+            trait_impls,
+            impl_blocks,
+            loops,
+            durations,
+            test_mods,
+            uses,
+            use_ranges,
+            generics,
+            impls,
+            fn_sigs,
+            tries,
+        } = self;
+        calls.shrink_to_fit();
+        conds.shrink_to_fit();
+        arms.shrink_to_fit();
+        variants.shrink_to_fit();
+        clap_types.shrink_to_fit();
+        serde_fns.shrink_to_fit();
+        exports.shrink_to_fit();
+        strings.shrink_to_fit();
+        abouts.shrink_to_fit();
+        builders.shrink_to_fit();
+        sub_ifs.shrink_to_fit();
+        signatures.shrink_to_fit();
+        fn_items.shrink_to_fit();
+        attr_routes.shrink_to_fit();
+        trait_impls.shrink_to_fit();
+        impl_blocks.shrink_to_fit();
+        loops.shrink_to_fit();
+        durations.shrink_to_fit();
+        test_mods.shrink_to_fit();
+        uses.shrink_to_fit();
+        use_ranges.shrink_to_fit();
+        generics.shrink_to_fit();
+        impls.shrink_to_fit();
+        fn_sigs.shrink_to_fit();
+        tries.shrink_to_fit();
     }
 }
 
@@ -1467,7 +1524,7 @@ impl Walker<'_> {
                 }),
                 _ => Shape::Other,
             },
-            syn::Expr::Cast(c) => Shape::Cast(self.ty(&c.ty)),
+            syn::Expr::Cast(c) => Shape::Cast(Box::new(self.ty(&c.ty))),
             _ => Shape::Other,
         }
     }
@@ -1807,12 +1864,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             let n = p.path.segments.len();
             let qual = (n >= 2).then(|| {
                 let q = &p.path.segments[n - 2];
-                Qual {
+                Box::new(Qual {
                     name: q.ident.to_string(),
                     at: self.pos(q.ident.span().start()),
                     args: self.type_args(&q.arguments),
                     qself: p.qself.as_ref().map(|q| self.ty(&q.ty)),
-                }
+                })
             });
             let turbofish = self.type_args(&last.arguments);
             let c = self.call(&ident, e.span(), e.args.iter().collect());
@@ -2316,6 +2373,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.calls.sort_by_key(|c| c.at);
     out.strings.sort_by_key(|s| s.0);
     out.generics.sort_by_key(|g| g.range.start);
+    out.shrink();
     Some(out)
 }
 

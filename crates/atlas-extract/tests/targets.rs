@@ -144,7 +144,7 @@ fn def(src: &str, name: &str) -> Def {
     let close = from + src[from..].find("\n}\n").expect("end") + 1;
     let end_line = src[..close].matches('\n').count() as u32;
     Def {
-        symbol: sym("app", &format!("{name}().")),
+        symbol: sym("app", &format!("{name}().")).into(),
         at: Pos {
             line: start.line,
             col: start.col + 3,
@@ -164,7 +164,7 @@ fn def(src: &str, name: &str) -> Def {
 
 fn call(src: &str, needle: &str, n: usize, name: &str) -> Ref {
     Ref {
-        symbol: sym("app", &format!("{name}().")),
+        symbol: sym("app", &format!("{name}().")).into(),
         at: at(src, needle, n, 0),
     }
 }
@@ -173,7 +173,7 @@ fn call(src: &str, needle: &str, n: usize, name: &str) -> Ref {
 fn variant(src: &str, e: &str, v: &str, n: usize) -> Ref {
     let path = format!("{e}::{v}");
     Ref {
-        symbol: sym("app-cli", &format!("{e}#{v}.")),
+        symbol: sym("app-cli", &format!("{e}#{v}.")).into(),
         at: at(src, &path, n, e.len() as u32 + 2),
     }
 }
@@ -248,7 +248,7 @@ fn input() -> (Index, Workspace) {
     let mut symbols = HashMap::new();
     for n in lib_fns.iter().chain(&["parse"]) {
         symbols.insert(
-            sym("app", &format!("{n}().")),
+            sym("app", &format!("{n}().")).into(),
             Info {
                 kind: Kind::Function,
                 doc: None,

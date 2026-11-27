@@ -36,7 +36,7 @@ use atlas_model::schema::{
     Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub, Policy,
     Repo, Test,
 };
-use index::{Index, Kind, Pos, Range};
+use index::{Index, Kind, Pos, Range, Sym};
 use indexmap::IndexMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -174,7 +174,7 @@ enum Role {
 
 #[derive(Debug)]
 struct Def {
-    symbol: String,
+    symbol: Sym,
     sym: Symbol,
     doc: usize,
     /// where the name is written
@@ -572,7 +572,7 @@ fn cfg_test_modules(ix: &Index, texts: &[Option<String>]) -> Vec<String> {
                 && let Some(it) = source::cut(&lines, def.range)
                 && is_cfg_test(&it.attrs)
             {
-                test_modules.push(def.symbol.clone());
+                test_modules.push(def.symbol.to_string());
             }
         }
     }
@@ -732,7 +732,7 @@ fn collect_defs<'a>(
                     if is_const_or_type
                         && source::cut(&lines, def.range).is_none_or(|it| !is_cfg_test(&it.attrs))
                     {
-                        out.prod_non_fn_symbols.push(def.symbol.as_str());
+                        out.prod_non_fn_symbols.push(&def.symbol);
                     }
                 }
                 // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
@@ -842,7 +842,7 @@ fn assign_ids(ix: &Index, defs: &[Def]) -> Vec<String> {
 fn index_by_symbol(defs: &[Def]) -> HashMap<&str, Vec<usize>> {
     let mut by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
-        by_symbol.entry(d.symbol.as_str()).or_default().push(i);
+        by_symbol.entry(&*d.symbol).or_default().push(i);
     }
     by_symbol
 }
@@ -1138,7 +1138,7 @@ fn build_functions(
         }
         functions.push(Function {
             id: ids[i].clone(),
-            symbol: Some(d.symbol.clone()),
+            symbol: Some(d.symbol.to_string()),
             krate: d.sym.package.clone(),
             name: names[k].clone(),
             file: ix.documents[d.doc].path.clone(),
@@ -1239,7 +1239,7 @@ fn build_tests(
                 refs[start..]
                     .iter()
                     .take_while(|r| range.contains(r.at))
-                    .any(|r| prod_non_fn_symbols.contains(r.symbol.as_str()))
+                    .any(|r| prod_non_fn_symbols.contains(&*r.symbol))
             });
             if refs_const_or_type {
                 report.tests_const_only += 1;
@@ -1538,7 +1538,7 @@ fn count_calls(
         .ix
         .documents
         .iter()
-        .flat_map(|d| d.defs.iter().map(|x| x.symbol.as_str()))
+        .flat_map(|d| d.defs.iter().map(|x| &*x.symbol))
         .collect();
     let mut c = CallSites::default();
     for (di, d) in ctx.ix.documents.iter().enumerate() {
@@ -1718,7 +1718,7 @@ impl<'a> Ctx<'a> {
         let refs_at = ix
             .documents
             .iter()
-            .map(|d| d.refs.iter().map(|r| (r.at, r.symbol.as_str())).collect())
+            .map(|d| d.refs.iter().map(|r| (r.at, &*r.symbol)).collect())
             .collect();
         let serde_called = serde_called(ix, defs, &syntax);
         Self {

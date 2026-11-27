@@ -330,7 +330,10 @@ fn tagged_methods(ctx: &Ctx) -> Vec<MethodVariant> {
         syn::visit::Visit::visit_file(&mut v, &file);
         let defs = &ctx.ix.documents[doc].defs;
         for (at, enum_name, name, method) in v.out {
-            let symbol = defs.iter().find(|d| d.at == at).map(|d| d.symbol.clone());
+            let symbol = defs
+                .iter()
+                .find(|d| d.at == at)
+                .map(|d| d.symbol.to_string());
             out.push(MethodVariant {
                 symbol,
                 enum_name,
