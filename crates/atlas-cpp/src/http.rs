@@ -1692,20 +1692,29 @@ pub struct Found {
     pub report: AdapterReport,
 }
 
-/// Commands, edges and the report from every unit's findings, in unit order (deterministic).
-pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
-    let mut report = AdapterReport::default();
-    let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, f) in ctx.functions.iter().enumerate() {
-        if let Some(s) = &f.symbol {
-            by_usr.entry(s.as_str()).or_default().push(i);
+/// The function a reference means: by USR and definition file, then the unit's target.
+struct Refs<'a> {
+    ctx: &'a Context<'a>,
+    by_usr: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> Refs<'a> {
+    fn new(ctx: &'a Context<'a>) -> Self {
+        let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, f) in ctx.functions.iter().enumerate() {
+            if let Some(s) = &f.symbol {
+                by_usr.entry(s.as_str()).or_default().push(i);
+            }
         }
+        Self { ctx, by_usr }
     }
-    // the function a reference means: by USR and definition file, then the unit's target. A
-    // definition file with no graph function of that USR is code left out of the graph (test
-    // code, C2-2), not another program's function of the same USR (`main`)
-    let lookup = |r: &FnRef, unit: usize| -> Option<usize> {
-        let list = by_usr.get(r.usr.as_str())?;
+
+    /// The function `r` means in unit `unit`. A definition file with no graph function of that
+    /// USR is code left out of the graph (test code, C2-2), not another program's function of
+    /// the same USR (`main`).
+    fn lookup(&self, r: &FnRef, unit: usize) -> Option<usize> {
+        let ctx = self.ctx;
+        let list = self.by_usr.get(r.usr.as_str())?;
         let mut c: Vec<usize> = list.clone();
         if let Some(file) = &r.file {
             c.retain(|&i| &ctx.functions[i].file == file);
@@ -1720,26 +1729,42 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
             return Some(i);
         }
         c.first().copied()
-    };
-    // Crow blueprints: variable → prefix, child → parent (None: an app)
-    let mut prefix_of: HashMap<&str, &str> = HashMap::new();
-    let mut parent_of: HashMap<&str, Option<&str>> = HashMap::new();
-    for t in tus {
-        for b in &t.blueprints {
-            prefix_of.entry(b.usr.as_str()).or_insert(b.prefix.as_str());
+    }
+}
+
+/// Crow blueprints: variable → prefix, child → parent (None: an app).
+struct Blueprints<'a> {
+    prefix_of: HashMap<&'a str, &'a str>,
+    parent_of: HashMap<&'a str, Option<&'a str>>,
+}
+
+impl<'a> Blueprints<'a> {
+    fn gather(tus: &[&'a TuHttp]) -> Self {
+        let mut prefix_of: HashMap<&str, &str> = HashMap::new();
+        let mut parent_of: HashMap<&str, Option<&str>> = HashMap::new();
+        for t in tus {
+            for b in &t.blueprints {
+                prefix_of.entry(b.usr.as_str()).or_insert(b.prefix.as_str());
+            }
+            for m in &t.mounts {
+                parent_of
+                    .entry(m.child.as_str())
+                    .or_insert(m.parent.as_deref());
+            }
         }
-        for m in &t.mounts {
-            parent_of
-                .entry(m.child.as_str())
-                .or_insert(m.parent.as_deref());
+        Self {
+            prefix_of,
+            parent_of,
         }
     }
-    let full_prefix = |bp: &str| -> Option<String> {
+
+    /// A blueprint's whole prefix, from the app down; None when no app serves it.
+    fn full_prefix(&self, bp: &str) -> Option<String> {
         let mut parts: Vec<&str> = Vec::new();
         let mut cur = bp;
         for _ in 0..16 {
-            parts.push(prefix_of.get(cur)?);
-            match parent_of.get(cur)? {
+            parts.push(self.prefix_of.get(cur)?);
+            match self.parent_of.get(cur)? {
                 None => {
                     parts.reverse();
                     return Some(parts.iter().map(|p| format!("/{p}")).collect());
@@ -1748,24 +1773,35 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
             }
         }
         None
-    };
-
-    // routes: (verb, label, handler, reg) in unit order, each once (a header seen by several units)
-    struct Cmd {
-        id: String,
-        verb: String,
-        label: String,
-        group: &'static str,
-        handler: usize,
-        reg: String,
     }
-    let mut cmds: Vec<Cmd> = Vec::new();
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+}
+
+/// A command before its id is made unique.
+struct Cmd {
+    id: String,
+    verb: String,
+    label: String,
+    group: &'static str,
+    handler: usize,
+    reg: String,
+}
+
+/// Routes: commands in unit order, each once (a header seen by several units); a route with no
+/// handler function goes to the report. Returns (verb, path, handler) of the routes.
+fn routes(
+    tus: &[&TuHttp],
+    refs: &Refs,
+    cmds: &mut Vec<Cmd>,
+    seen: &mut HashSet<(String, String, String)>,
+    report: &mut AdapterReport,
+) -> Vec<(String, String, usize)> {
+    let ctx = refs.ctx;
+    let bps = Blueprints::gather(tus);
     let mut route_list: Vec<(String, String, usize)> = Vec::new();
     for (unit, t) in tus.iter().enumerate() {
         for r in &t.routes {
             let reg = format!("{}:{}", r.reg.file, r.reg.line);
-            let from = r.from.as_ref().and_then(|f| lookup(f, unit));
+            let from = r.from.as_ref().and_then(|f| refs.lookup(f, unit));
             let in_test = from.is_some_and(|i| ctx.test_targets.contains(&ctx.functions[i].krate))
                 || (from.is_none()
                     && ctx
@@ -1778,14 +1814,14 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
                 continue;
             }
             let path = match &r.blueprint {
-                Some(bp) => match full_prefix(bp) {
+                Some(bp) => match bps.full_prefix(bp) {
                     Some(p) => join_path(&p, &r.path),
                     // a blueprint no app serves
                     None => continue,
                 },
                 None => r.path.clone(),
             };
-            let handler = r.handler.as_ref().and_then(|h| lookup(h, unit));
+            let handler = r.handler.as_ref().and_then(|h| refs.lookup(h, unit));
             for verb in &r.verbs {
                 if !seen.insert((verb.clone(), path.clone(), reg.clone())) {
                     continue;
@@ -1823,12 +1859,21 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
             }
         }
     }
-    report.routes = cmds.len();
-    // gRPC service methods
+    route_list
+}
+
+/// gRPC service methods: commands in unit order, each once. Returns (label, handler) of each.
+fn rpcs(
+    tus: &[&TuHttp],
+    refs: &Refs,
+    cmds: &mut Vec<Cmd>,
+    seen: &mut HashSet<(String, String, String)>,
+    report: &mut AdapterReport,
+) -> Vec<(String, usize)> {
     let mut rpc_list: Vec<(String, usize)> = Vec::new();
     for (unit, t) in tus.iter().enumerate() {
         for r in &t.rpcs {
-            let Some(h) = lookup(&r.method, unit) else {
+            let Some(h) = refs.lookup(&r.method, unit) else {
                 continue;
             };
             let label = format!("{}.{}", r.service, r.name);
@@ -1848,7 +1893,12 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
             report.rpcs += 1;
         }
     }
-    // ids that collide: the target when the colliding ones are in different targets, else #2
+    rpc_list
+}
+
+/// Ids that collide get the target when the colliding ones are in different targets, else #2;
+/// each collision goes to the report.
+fn rename_collisions(cmds: &mut [Cmd], ctx: &Context, report: &mut AdapterReport) {
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, c) in cmds.iter().enumerate() {
         groups.entry(c.id.clone()).or_default().push(i);
@@ -1885,28 +1935,23 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
     for (i, id) in renamed {
         cmds[i].id = id;
     }
-    let commands = cmds
-        .iter()
-        .map(|c| {
-            let f = &ctx.functions[c.handler];
-            Command {
-                id: c.id.clone(),
-                group: c.group.into(),
-                verb: c.verb.clone(),
-                label: c.label.clone(),
-                root: f.id.clone(),
-                desc: f.summary.clone(),
-                reg: Some(c.reg.clone()),
-            }
-        })
-        .collect();
+}
 
-    // client requests → net edges
+/// Client requests → net edges to the routes and gRPC methods they reach; a request that
+/// reaches none of a known kind goes to the report.
+fn net_edges(
+    tus: &[&TuHttp],
+    refs: &Refs,
+    route_list: &[(String, String, usize)],
+    rpc_list: &[(String, usize)],
+    report: &mut AdapterReport,
+) -> Vec<Edge> {
+    let ctx = refs.ctx;
     let mut edges = Vec::new();
     let mut done: HashSet<(usize, usize)> = HashSet::new();
     for (unit, t) in tus.iter().enumerate() {
         for q in &t.requests {
-            let Some(from) = lookup(&q.from, unit) else {
+            let Some(from) = refs.lookup(&q.from, unit) else {
                 continue;
             };
             let hits: Vec<(String, usize)> = if q.verb == "gRPC" {
@@ -1950,6 +1995,35 @@ pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
             }
         }
     }
+    edges
+}
+
+/// Commands, edges and the report from every unit's findings, in unit order (deterministic).
+pub fn finish(tus: &[&TuHttp], ctx: &Context) -> Found {
+    let mut report = AdapterReport::default();
+    let refs = Refs::new(ctx);
+    let mut cmds: Vec<Cmd> = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let route_list = routes(tus, &refs, &mut cmds, &mut seen, &mut report);
+    report.routes = cmds.len();
+    let rpc_list = rpcs(tus, &refs, &mut cmds, &mut seen, &mut report);
+    rename_collisions(&mut cmds, ctx, &mut report);
+    let commands = cmds
+        .iter()
+        .map(|c| {
+            let f = &ctx.functions[c.handler];
+            Command {
+                id: c.id.clone(),
+                group: c.group.into(),
+                verb: c.verb.clone(),
+                label: c.label.clone(),
+                root: f.id.clone(),
+                desc: f.summary.clone(),
+                reg: Some(c.reg.clone()),
+            }
+        })
+        .collect();
+    let edges = net_edges(tus, &refs, &route_list, &rpc_list, &mut report);
     Found {
         commands,
         edges,
