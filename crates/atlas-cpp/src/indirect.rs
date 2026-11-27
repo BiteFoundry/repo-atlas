@@ -736,6 +736,19 @@ fn dependent_member<'tu>(c: &Entity<'tu>) -> Option<(String, Entity<'tu>, Vec<En
     Some((name, obj, kids[1..].to_vec()))
 }
 
+/// A call to a named function, taken apart once for the steps of `Collect::call`.
+struct NamedCall<'tu> {
+    c: Entity<'tu>,
+    /// the called function, and the declaration it comes from (a template's)
+    r: Entity<'tu>,
+    o: Entity<'tu>,
+    kind: EntityKind,
+    name: String,
+    obj: Option<Entity<'tu>>,
+    args: Vec<Entity<'tu>>,
+    at: At,
+}
+
 impl Collect<'_> {
     fn file_of(&mut self, e: &Entity) -> Option<String> {
         let loc = e.get_location()?;
@@ -1620,40 +1633,64 @@ impl Collect<'_> {
             }
             return;
         }
+        let k = NamedCall {
+            c,
+            r,
+            o,
+            kind,
+            name,
+            obj,
+            args,
+            at,
+        };
         if inside {
-            if kind == EntityKind::Method
-                && name == "operator()"
-                && r.get_semantic_parent()
-                    .is_some_and(|p| p.get_name().is_none())
-            {
-                return;
-            }
-            let usr = o.get_usr().map(|u| u.0).unwrap_or_default();
-            let dynamic = c.is_dynamic_call();
-            for (i, a) in args.iter().enumerate() {
-                let from = self.eval(*a);
-                self.flow(
-                    format!("p:{usr}#{i}"),
-                    from,
-                    None,
-                    dynamic.then(|| (usr.clone(), i)),
-                );
-            }
-            let Some(owner) = owner else { return };
-            let fwd = self.all_params(&args);
-            let objp = obj.and_then(|x| self.place(x)).map(|p| p.0);
-            let obj_t = obj.and_then(|x| x.get_type()).and_then(object_arg);
-            self.out.calls.push(CallFact {
-                owner,
-                usr,
-                dynamic,
-                fwd,
-                obj: objp,
-                obj_t,
-            });
+            self.repo_call(&k, owner);
+        } else {
+            self.outside_call(&k, owner);
+        }
+    }
+
+    /// A call to a repository function: its arguments flow into the parameters; in a function,
+    /// a call fact.
+    fn repo_call(&mut self, k: &NamedCall, owner: Option<Owner>) {
+        let (c, r) = (&k.c, &k.r);
+        if k.kind == EntityKind::Method
+            && k.name == "operator()"
+            && r.get_semantic_parent()
+                .is_some_and(|p| p.get_name().is_none())
+        {
             return;
         }
-        // outside the repository
+        let usr = k.o.get_usr().map(|u| u.0).unwrap_or_default();
+        let dynamic = c.is_dynamic_call();
+        for (i, a) in k.args.iter().enumerate() {
+            let from = self.eval(*a);
+            self.flow(
+                format!("p:{usr}#{i}"),
+                from,
+                None,
+                dynamic.then(|| (usr.clone(), i)),
+            );
+        }
+        let Some(owner) = owner else { return };
+        let fwd = self.all_params(&k.args);
+        let objp = k.obj.and_then(|x| self.place(x)).map(|p| p.0);
+        let obj_t = k.obj.and_then(|x| x.get_type()).and_then(object_arg);
+        self.out.calls.push(CallFact {
+            owner,
+            usr,
+            dynamic,
+            fwd,
+            obj: objp,
+            obj_t,
+        });
+    }
+
+    /// A call to a function outside the repository: a thread's constructor, a standard
+    /// object's method (assignment, condition variable, container), or a free function.
+    fn outside_call(&mut self, k: &NamedCall, owner: Option<Owner>) {
+        let (c, r, at, name) = (&k.c, &k.r, k.at, k.name.as_str());
+        let kind = k.kind;
         let class = r.get_semantic_parent().map(origin);
         let std_class_name = class.as_ref().and_then(std_name);
         if kind == EntityKind::Constructor {
@@ -1661,31 +1698,31 @@ impl Collect<'_> {
             if matches!(std_class_name.as_deref(), Some("thread" | "jthread"))
                 && !r.is_copy_constructor()
                 && !r.is_move_constructor()
-                && let Some(a) = args.first()
+                && let Some(a) = k.args.first()
             {
-                self.spawn(owner, at, *a, SiteKind::Spawn, &c);
+                self.spawn(owner, at, *a, SiteKind::Spawn, c);
             }
             return;
         }
-        if kind == EntityKind::Method || kind == EntityKind::FunctionTemplate && obj.is_some() {
+        if kind == EntityKind::Method || kind == EntityKind::FunctionTemplate && k.obj.is_some() {
             if name == "operator=" {
-                if let (Some(l), Some(v)) = (obj, args.first()) {
+                if let (Some(l), Some(v)) = (k.obj, k.args.first()) {
                     self.assign(l, *v);
                 }
                 return;
             }
-            let Some(obj) = obj else { return };
+            let Some(obj) = k.obj else { return };
             let ot = obj.get_type();
             let oclass = ot.and_then(std_class);
             if matches!(
                 oclass.as_deref(),
                 Some("condition_variable" | "condition_variable_any")
             ) {
-                self.cv_op(&name, obj);
+                self.cv_op(name, obj);
                 return;
             }
             if oclass.as_deref().is_some_and(|n| CONTAINERS.contains(&n)) {
-                self.container_op(owner, at, &name, obj, &args, &c);
+                self.container_op(owner, at, name, obj, &k.args, c);
             }
             // a function handed to an outside library's object (CLI11 `callback(f)`, httplib
             // `Get(path, f)`) is kept there: no edge, and not counted, since the CLI and HTTP
@@ -1693,8 +1730,14 @@ impl Collect<'_> {
             return;
         }
         let Some(owner) = owner else { return };
-        // free functions outside
-        match name.as_str() {
+        self.outside_free_call(k, owner);
+    }
+
+    /// A free function outside the repository called in a function: pthread and C11 condition
+    /// variables and threads, `std::async`, and functions handed to an outside function.
+    fn outside_free_call(&mut self, k: &NamedCall, owner: Owner) {
+        let (c, at, name, args) = (&k.c, k.at, k.name.as_str(), &k.args);
+        match name {
             "pthread_cond_signal" | "pthread_cond_broadcast" | "cnd_signal" | "cnd_broadcast" => {
                 if let Some(a) = args.first()
                     && let Some((key, own)) = self.place(*a)
@@ -1715,13 +1758,13 @@ impl Collect<'_> {
             }
             "pthread_create" | "thrd_create" => {
                 if let Some(a) = args.get(if name == "pthread_create" { 2 } else { 1 }) {
-                    self.spawn(owner, at, *a, SiteKind::Spawn, &c);
+                    self.spawn(owner, at, *a, SiteKind::Spawn, c);
                 }
                 return;
             }
             _ => {}
         }
-        if std_name(&o).as_deref() == Some("async") {
+        if std_name(&k.o).as_deref() == Some("async") {
             // `std::async(policy, f, …)`: only `deferred` runs on this thread, at `get()`
             let mut rest = args.as_slice();
             let mut deferred = false;
@@ -1740,18 +1783,18 @@ impl Collect<'_> {
                 } else {
                     SiteKind::Spawn
                 };
-                self.spawn(owner, at, *a, kind, &c);
+                self.spawn(owner, at, *a, kind, c);
             }
             return;
         }
-        if std_name(&o).is_some_and(|n| PASS.contains(&n.as_str()))
-            || NOT_CALLBACK.contains(&name.as_str())
+        if std_name(&k.o).is_some_and(|n| PASS.contains(&n.as_str()))
+            || NOT_CALLBACK.contains(&name)
         {
             return;
         }
         // a function handed to a function outside: called there, before it returns
         let mut fns = Vec::new();
-        for a in &args {
+        for a in args {
             for v in self.eval(*a) {
                 if matches!(v, Val::Fn { .. }) {
                     fns.push(v);
@@ -1761,8 +1804,8 @@ impl Collect<'_> {
         if fns.is_empty() {
             return;
         }
-        if KEEP_OUTSIDE.contains(&name.as_str()) {
-            let line = format!("{}:{} {}", owner.file, at.line, written(&c));
+        if KEEP_OUTSIDE.contains(&name) {
+            let line = format!("{}:{} {}", owner.file, at.line, written(c));
             self.out.outside.push(line);
             return;
         }
@@ -1777,7 +1820,7 @@ impl Collect<'_> {
             elem: None,
             name: None,
             callback: false,
-            what: written(&c),
+            what: written(c),
         });
     }
 
@@ -2344,12 +2387,15 @@ impl<'a> Index<'a> {
 
 type Held = BTreeSet<(usize, Option<String>)>;
 
-pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
-    let mut laps = crate::Laps::new("indirect");
-    let ix = Index::new(g);
-    let mut report = Report::default();
+/// What a value reaches: (function, table, called directly).
+type Reach = (usize, Option<String>, bool);
 
-    // 1. slots: functions go in, slots flow into slots, to a fixed point
+/// Slots' flows: the functions put in each slot (with their table) and the slots each slot
+/// flows into.
+fn flows(
+    tus: &[crate::parse::Tu],
+    ix: &Index,
+) -> (HashMap<String, Held>, HashMap<String, Vec<String>>) {
     let mut held: HashMap<String, Held> = HashMap::new();
     let mut next: HashMap<String, Vec<String>> = HashMap::new();
     // 17-2: a header's flows come again from every unit that reads it. What a slot or a return
@@ -2418,7 +2464,11 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
         v.sort();
         v.dedup();
     }
-    laps.lap("flows");
+    (held, next)
+}
+
+/// Slots flow into slots, to a fixed point.
+fn fixpoint(held: &mut HashMap<String, Held>, next: &HashMap<String, Vec<String>>) {
     let mut work: Vec<String> = held.keys().cloned().collect();
     work.sort();
     while let Some(k) = work.pop() {
@@ -2434,34 +2484,49 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
             }
         }
     }
-    let held_of = |v: &Val, from: usize, unit: usize| -> Vec<(usize, Option<String>, bool)> {
-        match v {
-            Val::Fn { usr, def } => ix
-                .function(usr, def, Some(from), unit)
-                .map(|i| (i, None, true))
-                .into_iter()
-                .collect(),
-            Val::Slot(k) => held
-                .get(k)
-                .into_iter()
-                .flatten()
-                .map(|(i, t)| (*i, t.clone(), false))
-                .collect(),
-            Val::Ret { usr, dynamic } => {
-                let mut ks = vec![format!("r:{usr}")];
-                if *dynamic {
-                    ks.extend(ix.overrides(usr).into_iter().map(|o| format!("r:{o}")));
-                }
-                ks.iter()
-                    .flat_map(|k| held.get(k).into_iter().flatten())
-                    .map(|(i, t)| (*i, t.clone(), false))
-                    .collect()
-            }
-        }
-    };
+}
 
-    laps.lap("fixpoint");
-    // 2. sites, each once, in function and source order
+/// The functions value `v` holds, in function `from` of unit `unit`.
+fn held_of(
+    ix: &Index,
+    held: &HashMap<String, Held>,
+    v: &Val,
+    from: usize,
+    unit: usize,
+) -> Vec<Reach> {
+    match v {
+        Val::Fn { usr, def } => ix
+            .function(usr, def, Some(from), unit)
+            .map(|i| (i, None, true))
+            .into_iter()
+            .collect(),
+        Val::Slot(k) => held
+            .get(k)
+            .into_iter()
+            .flatten()
+            .map(|(i, t)| (*i, t.clone(), false))
+            .collect(),
+        Val::Ret { usr, dynamic } => {
+            let mut ks = vec![format!("r:{usr}")];
+            if *dynamic {
+                ks.extend(ix.overrides(usr).into_iter().map(|o| format!("r:{o}")));
+            }
+            ks.iter()
+                .flat_map(|k| held.get(k).into_iter().flatten())
+                .map(|(i, t)| (*i, t.clone(), false))
+                .collect()
+        }
+    }
+}
+
+/// The edges and timers of the sites, each once, in function and source order; the sites that
+/// reach nothing are counted and listed.
+fn site_edges(
+    tus: &[crate::parse::Tu],
+    ix: &Index,
+    held: &HashMap<String, Held>,
+    report: &mut Report,
+) -> (Vec<Found>, Vec<Timer>, Vec<String>) {
     let mut sites: Vec<(usize, usize, &Site)> = Vec::new();
     let mut seen = HashSet::new();
     for (unit, tu) in tus.iter().enumerate() {
@@ -2487,9 +2552,9 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
     let mut timers: Vec<Timer> = Vec::new();
     let mut unresolved_at = Vec::new();
     for (from, unit, s) in &sites {
-        let mut reach: Vec<(usize, Option<String>, bool)> = Vec::new();
+        let mut reach: Vec<Reach> = Vec::new();
         for v in &s.from {
-            reach.extend(held_of(v, *from, *unit));
+            reach.extend(held_of(ix, held, v, *from, *unit));
         }
         for c in &s.moved {
             for t in ix.targets(&c.usr, c.dynamic, Some(*from), *unit) {
@@ -2551,6 +2616,22 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
             }
         }
     }
+    (edges, timers, unresolved_at)
+}
+
+pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
+    let mut laps = crate::Laps::new("indirect");
+    let ix = Index::new(g);
+    let mut report = Report::default();
+
+    // 1. slots: functions go in, slots flow into slots, to a fixed point
+    let (mut held, next) = flows(tus, &ix);
+    laps.lap("flows");
+    fixpoint(&mut held, &next);
+
+    laps.lap("fixpoint");
+    // 2. sites, each once, in function and source order
+    let (mut edges, timers, mut unresolved_at) = site_edges(tus, &ix, &held, &mut report);
     // 17-2: a set beside the list, which keeps its order
     let mut listed: HashSet<String> = unresolved_at.iter().cloned().collect();
     for tu in tus {
@@ -2599,9 +2680,8 @@ fn via(s: &Site, reach: &[(usize, Option<String>, bool)]) -> Option<String> {
     })
 }
 
-/// Sender → receiver edges of queues a condition variable guards, and how many queues have both.
-fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
-    // per function: its queue uses, merged over units
+/// Per function: its queue uses, merged over units.
+fn queue_uses(tus: &[crate::parse::Tu], ix: &Index) -> HashMap<usize, Queues> {
     let mut q: HashMap<usize, Queues> = HashMap::new();
     for tu in tus {
         for (o, u) in &tu.indirect.queues {
@@ -2620,8 +2700,15 @@ fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
         dedup(&mut u.notify);
         dedup(&mut u.wait);
     }
-    // callers: (caller, call fact) per callee
-    let mut callers: HashMap<usize, Vec<(usize, &CallFact)>> = HashMap::new();
+    q
+}
+
+/// The callers of a function and their call facts.
+type Callers<'t> = HashMap<usize, Vec<(usize, &'t CallFact)>>;
+
+/// Callers: (caller, call fact) per callee, each sorted by caller and object type.
+fn callers<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Callers<'t> {
+    let mut callers: Callers = HashMap::new();
     // 17-2: (callee, caller, fwd, obj_t) already there; looking each up in the callee's list was
     // quadratic for a function called from many places
     let mut kept: HashSet<(usize, usize, bool, Option<&str>)> = HashSet::new();
@@ -2659,6 +2746,103 @@ fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
     for v in callers.values_mut() {
         v.sort_by(|a, b| (a.0, &a.1.obj_t).cmp(&(b.0, &b.1.obj_t)));
     }
+    callers
+}
+
+/// The functions a queue use in `start` is lifted to: up through callers that pass the element
+/// on (`more`), at most `levels` calls up, each with the element type known there.
+fn lift(
+    callers: &Callers,
+    start: usize,
+    t: Option<String>,
+    more: bool,
+    levels: usize,
+) -> Vec<(usize, Option<String>)> {
+    let mut out = Vec::new();
+    let mut frontier = vec![(start, t, more)];
+    // a function that forwards to itself through an override (`EnvWrapper::Schedule`) is
+    // lifted once
+    let mut seen: HashSet<usize> = HashSet::from([start]);
+    for _ in 0..levels {
+        let mut nextf = Vec::new();
+        for (f, t, more) in frontier {
+            let up: Vec<&(usize, &CallFact)> = callers
+                .get(&f)
+                .filter(|_| more)
+                .into_iter()
+                .flatten()
+                .filter(|(c, _)| *c != f)
+                .collect();
+            if up.is_empty() {
+                out.push((f, t));
+                continue;
+            }
+            for (c, fact) in up {
+                if !seen.insert(*c) && fact.fwd {
+                    continue;
+                }
+                let t2 = t.clone().or_else(|| fact.obj_t.clone());
+                nextf.push((*c, t2, fact.fwd));
+            }
+        }
+        frontier = nextf;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    out.extend(frontier.into_iter().map(|(f, t, _)| (f, t)));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The condition variables each function wakes and waits on, its own and through methods that
+/// only wake or wait on their object's own one.
+fn wakes_and_waits(
+    q: &HashMap<usize, Queues>,
+    callers: &Callers,
+) -> [HashMap<usize, BTreeSet<String>>; 2] {
+    // condition variable wrappers: methods that only wake or wait on their own one
+    let wrapper = |i: usize, wait: bool| -> bool {
+        q.get(&i).is_some_and(|u| {
+            let ops = if wait { &u.wait } else { &u.notify };
+            !ops.is_empty() && ops.iter().all(|c| c.own) && u.push.is_empty() && u.pop.is_empty()
+        })
+    };
+    let mut wakes: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut waits: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    for (i, u) in q {
+        wakes
+            .entry(*i)
+            .or_default()
+            .extend(u.notify.iter().map(|c| c.key.clone()));
+        waits
+            .entry(*i)
+            .or_default()
+            .extend(u.wait.iter().map(|c| c.key.clone()));
+    }
+    for (callee, list) in callers {
+        let (n, w) = (wrapper(*callee, false), wrapper(*callee, true));
+        if !n && !w {
+            continue;
+        }
+        for (from, c) in list {
+            let Some(obj) = &c.obj else { continue };
+            if n {
+                wakes.entry(*from).or_default().insert(obj.clone());
+            }
+            if w {
+                waits.entry(*from).or_default().insert(obj.clone());
+            }
+        }
+    }
+    [wakes, waits]
+}
+
+/// Sender → receiver edges of queues a condition variable guards, and how many queues have both.
+fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
+    let mut q = queue_uses(tus, ix);
+    let callers = callers(tus, ix);
     // pop wrappers: functions that take an element and return it, without waiting
     let mut takes: HashMap<usize, Vec<QueueUse>> = HashMap::new();
     for (callee, list) in &callers {
@@ -2678,82 +2862,7 @@ fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
         e.pop.extend(pops);
         dedup(&mut e.pop);
     }
-    // condition variable wrappers: methods that only wake or wait on their own one
-    let wrapper = |i: usize, wait: bool| -> bool {
-        q.get(&i).is_some_and(|u| {
-            let ops = if wait { &u.wait } else { &u.notify };
-            !ops.is_empty() && ops.iter().all(|c| c.own) && u.push.is_empty() && u.pop.is_empty()
-        })
-    };
-    let mut wakes: HashMap<usize, BTreeSet<String>> = HashMap::new();
-    let mut waits: HashMap<usize, BTreeSet<String>> = HashMap::new();
-    for (i, u) in &q {
-        wakes
-            .entry(*i)
-            .or_default()
-            .extend(u.notify.iter().map(|c| c.key.clone()));
-        waits
-            .entry(*i)
-            .or_default()
-            .extend(u.wait.iter().map(|c| c.key.clone()));
-    }
-    for (callee, list) in &callers {
-        let (n, w) = (wrapper(*callee, false), wrapper(*callee, true));
-        if !n && !w {
-            continue;
-        }
-        for (from, c) in list {
-            let Some(obj) = &c.obj else { continue };
-            if n {
-                wakes.entry(*from).or_default().insert(obj.clone());
-            }
-            if w {
-                waits.entry(*from).or_default().insert(obj.clone());
-            }
-        }
-    }
-    let lift = |start: usize,
-                t: Option<String>,
-                more: bool,
-                levels: usize|
-     -> Vec<(usize, Option<String>)> {
-        let mut out = Vec::new();
-        let mut frontier = vec![(start, t, more)];
-        // a function that forwards to itself through an override (`EnvWrapper::Schedule`) is
-        // lifted once
-        let mut seen: HashSet<usize> = HashSet::from([start]);
-        for _ in 0..levels {
-            let mut nextf = Vec::new();
-            for (f, t, more) in frontier {
-                let up: Vec<&(usize, &CallFact)> = callers
-                    .get(&f)
-                    .filter(|_| more)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(c, _)| *c != f)
-                    .collect();
-                if up.is_empty() {
-                    out.push((f, t));
-                    continue;
-                }
-                for (c, fact) in up {
-                    if !seen.insert(*c) && fact.fwd {
-                        continue;
-                    }
-                    let t2 = t.clone().or_else(|| fact.obj_t.clone());
-                    nextf.push((*c, t2, fact.fwd));
-                }
-            }
-            frontier = nextf;
-            if frontier.is_empty() {
-                break;
-            }
-        }
-        out.extend(frontier.into_iter().map(|(f, t, _)| (f, t)));
-        out.sort();
-        out.dedup();
-        out
-    };
+    let [wakes, waits] = wakes_and_waits(&q, &callers);
     // senders and receivers by (queue, condition variable)
     type Key = (String, String);
     let mut send: HashMap<Key, Vec<(usize, Option<String>)>> = HashMap::new();
@@ -2764,14 +2873,14 @@ fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
         let u = &q[&i];
         for p in &u.push {
             for c in wakes.get(&i).into_iter().flatten() {
-                for s in lift(i, p.t.clone(), p.params, 3) {
+                for s in lift(&callers, i, p.t.clone(), p.params, 3) {
                     send.entry((p.q.clone(), c.clone())).or_default().push(s);
                 }
             }
         }
         for p in &u.pop {
             for c in waits.get(&i).into_iter().flatten() {
-                for r in lift(i, p.t.clone(), u.returns, 1) {
+                for r in lift(&callers, i, p.t.clone(), u.returns, 1) {
                     recv.entry((p.q.clone(), c.clone())).or_default().push(r);
                 }
             }
