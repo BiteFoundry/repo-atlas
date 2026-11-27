@@ -1,6 +1,5 @@
 //! A SCIP index (`rust-analyzer scip`) reduced to what extraction uses: per file, the
 //! definitions with their item ranges, the references, and the symbols' kinds and docs.
-use protobuf::Message;
 use scip::types::symbol_information::Kind as ScipKind;
 use std::collections::HashMap;
 
@@ -152,96 +151,136 @@ pub enum IndexError {
 }
 
 impl Index {
+    /// Reads a SCIP index one document at a time: each is converted and dropped as soon as it is
+    /// read, so the whole decoded protobuf never sits in memory next to the result. The fields
+    /// and checks are those of `scip::types::Index::parse_from_bytes` (metadata, documents, the
+    /// external symbols and unknown fields are all decoded), so the same input gives the same
+    /// index or the same error: a decoding error anywhere comes before a position error.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IndexError> {
-        let idx = scip::types::Index::parse_from_bytes(bytes)?;
+        let mut is = protobuf::CodedInputStream::from_bytes(bytes);
         let mut out = Index::default();
-        for d in &idx.documents {
-            let mut doc = Document {
-                path: d.relative_path.replace('\\', "/"),
-                defs: Vec::new(),
-                refs: Vec::new(),
-                locals: Vec::new(),
-                local_occ: Vec::new(),
-                local_info: HashMap::new(),
-            };
-            for s in &d.symbols {
-                let sig = s
-                    .signature_documentation
-                    .as_ref()
-                    .map(|t| t.text.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                if s.symbol.starts_with("local ") {
-                    let kind = match s.kind.enum_value() {
-                        Ok(ScipKind::TypeParameter) => LocalKind::TypeParam,
-                        Ok(ScipKind::SelfParameter) => LocalKind::SelfParam,
-                        Ok(ScipKind::Parameter) => LocalKind::Param,
-                        Ok(ScipKind::Variable) => LocalKind::Variable,
-                        _ => LocalKind::Other,
-                    };
-                    doc.local_info
-                        .insert(s.symbol.clone(), LocalInfo { kind, sig });
-                    continue;
+        let mut bad: Option<IndexError> = None;
+        let mut unknown = protobuf::UnknownFields::new();
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            match tag {
+                10 => {
+                    let mut metadata = protobuf::MessageField::<scip::types::Metadata>::none();
+                    protobuf::rt::read_singular_message_into_field(&mut is, &mut metadata)?;
                 }
-                let kind = match s.kind.enum_value() {
-                    Ok(ScipKind::Function) => Kind::Function,
-                    Ok(ScipKind::Method) => Kind::Method,
-                    Ok(ScipKind::StaticMethod) => Kind::StaticMethod,
-                    Ok(ScipKind::TraitMethod) => Kind::TraitMethod,
-                    Ok(ScipKind::Trait) => Kind::Trait,
-                    Ok(ScipKind::Module) => Kind::Module,
-                    Ok(ScipKind::Field) => Kind::Field,
-                    Ok(
-                        ScipKind::Struct | ScipKind::Enum | ScipKind::Union | ScipKind::TypeAlias,
-                    ) => Kind::Type,
-                    Ok(ScipKind::EnumMember) => Kind::Variant,
-                    _ => Kind::Other,
-                };
-                let doc = s
-                    .documentation
-                    .first()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                out.symbols
-                    .insert(s.symbol.clone(), Info { kind, doc, sig });
-            }
-            for o in &d.occurrences {
-                if o.symbol.starts_with("local ") {
-                    if let Some(r) = Range::from_scip(&o.range) {
-                        doc.locals.push(r.start);
-                        let is_def =
-                            o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0;
-                        doc.local_occ.push((r.start, o.symbol.clone(), is_def));
+                18 => {
+                    let d: scip::types::Document = is.read_message()?;
+                    if bad.is_none()
+                        && let Err(e) = out.add(d)
+                    {
+                        bad = Some(e);
                     }
-                    continue;
                 }
-                let bad = || IndexError::Range {
-                    path: d.relative_path.replace('\\', "/"),
-                    range: o.range.clone(),
-                };
-                let at = Range::from_scip(&o.range).ok_or_else(bad)?.start;
-                if o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0 {
-                    let range = Range::from_scip(&o.enclosing_range)
-                        .unwrap_or(Range { start: at, end: at });
-                    doc.defs.push(Def {
-                        symbol: o.symbol.clone(),
-                        at,
-                        range,
-                    });
-                } else {
-                    doc.refs.push(Ref {
-                        symbol: o.symbol.clone(),
-                        at,
-                    });
+                26 => {
+                    is.read_message::<scip::types::SymbolInformation>()?;
+                }
+                tag => {
+                    protobuf::rt::read_unknown_or_skip_group(tag, &mut is, &mut unknown)?;
+                    unknown.clear();
                 }
             }
-            doc.defs.sort_by_key(|d| (d.range.start, d.at));
-            doc.refs.sort_by_key(|r| r.at);
-            doc.locals.sort_unstable();
-            doc.local_occ.sort();
-            out.documents.push(doc);
+        }
+        is.check_eof()?;
+        if let Some(e) = bad {
+            return Err(e);
         }
         out.documents.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
+    }
+
+    /// Adds one SCIP document. Its strings are copied, not taken: the copies of one document sit
+    /// together in memory, and extraction, which looks them up many times, runs measurably faster
+    /// than on the decoder's strings, which lie between its freed buffers.
+    fn add(&mut self, d: scip::types::Document) -> Result<(), IndexError> {
+        let path = d.relative_path.replace('\\', "/");
+        let mut doc = Document {
+            path,
+            defs: Vec::new(),
+            refs: Vec::new(),
+            locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
+        };
+        for s in d.symbols {
+            let sig = s
+                .signature_documentation
+                .as_ref()
+                .map(|t| t.text.trim().to_string())
+                .filter(|t| !t.is_empty());
+            if s.symbol.starts_with("local ") {
+                let kind = match s.kind.enum_value() {
+                    Ok(ScipKind::TypeParameter) => LocalKind::TypeParam,
+                    Ok(ScipKind::SelfParameter) => LocalKind::SelfParam,
+                    Ok(ScipKind::Parameter) => LocalKind::Param,
+                    Ok(ScipKind::Variable) => LocalKind::Variable,
+                    _ => LocalKind::Other,
+                };
+                doc.local_info
+                    .insert(s.symbol.clone(), LocalInfo { kind, sig });
+                continue;
+            }
+            let kind = match s.kind.enum_value() {
+                Ok(ScipKind::Function) => Kind::Function,
+                Ok(ScipKind::Method) => Kind::Method,
+                Ok(ScipKind::StaticMethod) => Kind::StaticMethod,
+                Ok(ScipKind::TraitMethod) => Kind::TraitMethod,
+                Ok(ScipKind::Trait) => Kind::Trait,
+                Ok(ScipKind::Module) => Kind::Module,
+                Ok(ScipKind::Field) => Kind::Field,
+                Ok(ScipKind::Struct | ScipKind::Enum | ScipKind::Union | ScipKind::TypeAlias) => {
+                    Kind::Type
+                }
+                Ok(ScipKind::EnumMember) => Kind::Variant,
+                _ => Kind::Other,
+            };
+            let doc = s
+                .documentation
+                .first()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            self.symbols
+                .insert(s.symbol.clone(), Info { kind, doc, sig });
+        }
+        for o in d.occurrences {
+            let is_def = o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0;
+            if o.symbol.starts_with("local ") {
+                if let Some(r) = Range::from_scip(&o.range) {
+                    doc.locals.push(r.start);
+                    doc.local_occ.push((r.start, o.symbol.clone(), is_def));
+                }
+                continue;
+            }
+            let Some(at) = Range::from_scip(&o.range).map(|r| r.start) else {
+                return Err(IndexError::Range {
+                    path: doc.path,
+                    range: o.range,
+                });
+            };
+            if is_def {
+                let range =
+                    Range::from_scip(&o.enclosing_range).unwrap_or(Range { start: at, end: at });
+                doc.defs.push(Def {
+                    symbol: o.symbol.clone(),
+                    at,
+                    range,
+                });
+            } else {
+                doc.refs.push(Ref {
+                    symbol: o.symbol.clone(),
+                    at,
+                });
+            }
+        }
+        doc.defs.sort_by_key(|d| (d.range.start, d.at));
+        doc.refs.sort_by_key(|r| r.at);
+        doc.locals.sort_unstable();
+        doc.local_occ.sort();
+        self.documents.push(doc);
+        Ok(())
     }
 
     pub fn kind(&self, symbol: &str) -> Kind {
@@ -276,6 +315,98 @@ mod tests {
             doc: None,
             sig: None,
         }
+    }
+
+    /// An index with metadata, two documents (symbols, a local, a definition, a reference) and
+    /// an external symbol, as rust-analyzer writes them.
+    fn sample() -> scip::types::Index {
+        use scip::types::{Document, Occurrence, SymbolInformation};
+        let mut idx = scip::types::Index::new();
+        idx.metadata.mut_or_insert_default().project_root = "file:///x".into();
+        for (path, name) in [("src/b.rs", "b"), ("src\\a.rs", "a")] {
+            let mut d = Document::new();
+            d.relative_path = path.into();
+            let mut s = SymbolInformation::new();
+            s.symbol = format!("rust-analyzer cargo pkg 0.1.0 {name}().");
+            s.kind = ScipKind::Function.into();
+            s.documentation = vec!["  doc  ".into()];
+            d.symbols.push(s);
+            let mut l = SymbolInformation::new();
+            l.symbol = "local 1".into();
+            l.kind = ScipKind::Variable.into();
+            d.symbols.push(l);
+            let mut def = Occurrence::new();
+            def.symbol = format!("rust-analyzer cargo pkg 0.1.0 {name}().");
+            def.symbol_roles = scip::types::SymbolRole::Definition as i32;
+            def.range = vec![3, 3, 4];
+            def.enclosing_range = vec![2, 0, 5, 1];
+            let mut r = Occurrence::new();
+            r.symbol = "rust-analyzer cargo std 1.0.0 x().".into();
+            r.range = vec![1, 2, 3];
+            let mut loc = Occurrence::new();
+            loc.symbol = "local 1".into();
+            loc.range = vec![4, 8, 9];
+            d.occurrences = vec![r, def, loc];
+            idx.documents.push(d);
+        }
+        let mut ext = SymbolInformation::new();
+        ext.symbol = "rust-analyzer cargo std 1.0.0 x().".into();
+        idx.external_symbols.push(ext);
+        idx
+    }
+
+    #[test]
+    fn documents_are_read_one_by_one() {
+        use protobuf::Message;
+        let ix = Index::from_bytes(&sample().write_to_bytes().unwrap()).unwrap();
+        let paths: Vec<&str> = ix.documents.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(paths, ["src/a.rs", "src/b.rs"]);
+        let a = &ix.documents[0];
+        assert_eq!(a.defs.len(), 1);
+        assert_eq!(a.defs[0].range.end, Pos { line: 5, col: 1 });
+        assert_eq!(a.refs[0].symbol, "rust-analyzer cargo std 1.0.0 x().");
+        assert_eq!(a.locals, [Pos { line: 4, col: 8 }]);
+        assert_eq!(a.local_info["local 1"].kind, LocalKind::Variable);
+        let info = &ix.symbols["rust-analyzer cargo pkg 0.1.0 a()."];
+        assert_eq!(
+            (info.kind, info.doc.as_deref()),
+            (Kind::Function, Some("doc"))
+        );
+        assert!(!ix.symbols.contains_key("local 1"));
+    }
+
+    #[test]
+    fn errors_are_those_of_the_whole_parse() {
+        use protobuf::Message;
+        let mut bad = sample();
+        bad.documents[0].occurrences[0].range = vec![1];
+        let bytes = bad.write_to_bytes().unwrap();
+        let whole = |b: &[u8]| {
+            scip::types::Index::parse_from_bytes(b)
+                .map(|_| ())
+                .map_err(|e| IndexError::from(e).to_string())
+        };
+        let streamed = |b: &[u8]| Index::from_bytes(b).map(|_| ()).map_err(|e| e.to_string());
+        // a position error, unless the input does not decode
+        assert_eq!(
+            streamed(&bytes).unwrap_err(),
+            "SCIP 위치 형식이 아님: src/b.rs [1]"
+        );
+        let mut decode_errors = 0;
+        for cut in 0..bytes.len() {
+            let b = &bytes[..cut];
+            match whole(b) {
+                Err(e) => {
+                    decode_errors += 1;
+                    assert_eq!(streamed(b), Err(e), "cut at {cut}");
+                }
+                Ok(()) => assert!(streamed(b).is_ok() || streamed(b).unwrap_err().contains("위치")),
+            }
+        }
+        assert!(decode_errors > 0);
+        let mut garbage = bytes.clone();
+        garbage.extend_from_slice(&[0xff, 0xff]);
+        assert_eq!(streamed(&garbage), whole(&garbage));
     }
 
     #[test]

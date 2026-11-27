@@ -536,6 +536,7 @@ fn snapshot(
     };
     let t = Instant::now();
     let index = Index::from_bytes(&bytes)?;
+    drop(bytes);
     let root = dir.to_path_buf();
     let read = move |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
     let input = Input {
