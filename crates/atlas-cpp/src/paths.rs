@@ -181,6 +181,7 @@ mod tests {
             root: PathBuf::from(r"C:\Users\Me\My Repo"),
             exclude: vec!["third_party/".into()],
             generated: vec![".pb.cc".into()],
+            public: Vec::new(),
         };
         for p in [
             r"C:\Users\Me\My Repo\src\net\conn.cpp",
@@ -212,6 +213,7 @@ mod tests {
             root: PathBuf::from(r"\\fileserver\src\repo"),
             exclude: Vec::new(),
             generated: Vec::new(),
+            public: Vec::new(),
         };
         assert_eq!(
             unc.relative(Path::new(r"\\?\UNC\FileServer\src\repo\lib\a.c"))

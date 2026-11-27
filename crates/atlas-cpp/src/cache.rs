@@ -205,6 +205,8 @@ impl Session<'_> {
         put(&self.cache.salt);
         put(&self.scope.exclude.join("\n"));
         put(&self.scope.generated.join("\n"));
+        // the public paths decide which header-only copies count as vendored (C3-5, vendored.rs)
+        put(&self.scope.public.join("\n"));
         put(&self.generic(&unit.file.to_string_lossy()));
         put(&self.generic(&unit.dir.to_string_lossy()));
         for a in &unit.args {
@@ -354,6 +356,7 @@ mod tests {
             root: PathBuf::from(root),
             exclude: Vec::new(),
             generated: Vec::new(),
+            public: Vec::new(),
         }
     }
 
@@ -380,5 +383,35 @@ mod tests {
             r#"{"file":"/tmp/wt-b/x.h","b":"/tmp/bb/y.h"}"#
         );
         assert_eq!(t.concrete("\u{1}R/a.h"), PathBuf::from("/tmp/wt-b/a.h"));
+    }
+
+    #[test]
+    fn the_public_paths_are_part_of_the_key() {
+        let dir = std::env::temp_dir().join(format!("atlas-cache-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("a.cpp");
+        std::fs::write(&file, "int f() { return 1; }\n").expect("write");
+        let c = Cache {
+            dir: dir.join("cache"),
+            salt: String::new(),
+            outside: Mutex::new(HashMap::new()),
+        };
+        let unit = Unit {
+            file: file.clone(),
+            dir: dir.clone(),
+            args: vec!["-std=c++17".into()],
+        };
+        let a = Scope {
+            root: dir.clone(),
+            ..scope("/unused")
+        };
+        let b = Scope {
+            public: vec!["include/".into()],
+            ..a.clone()
+        };
+        let ka = c.session(&a, None).key(&unit).expect("key").path;
+        let kb = c.session(&b, None).key(&unit).expect("key").path;
+        assert_ne!(ka, kb);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
