@@ -227,8 +227,8 @@ pub(crate) fn edges(
             let names = in_doc.get_or_insert_with(|| {
                 d.refs
                     .iter()
-                    .map(|r| r.symbol.as_str())
-                    .chain(d.defs.iter().map(|x| x.symbol.as_str()))
+                    .map(|r| &*r.symbol)
+                    .chain(d.defs.iter().map(|x| &*x.symbol))
                     .collect()
             });
             let cond = ctx.cond_at(di, r.at, from);

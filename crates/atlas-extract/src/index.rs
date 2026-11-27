@@ -2,7 +2,12 @@
 //! definitions with their item ranges, the references, and the symbols' kinds and docs.
 use protobuf::Message;
 use scip::types::symbol_information::Kind as ScipKind;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A SCIP symbol string, stored once however many places name it: the definitions, the
+/// references, the local occurrences and the tables of an [`Index`] share it.
+pub type Sym = Arc<str>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
@@ -85,7 +90,7 @@ impl Kind {
 
 #[derive(Debug, Clone)]
 pub struct Def {
-    pub symbol: String,
+    pub symbol: Sym,
     /// where the name is written
     pub at: Pos,
     /// the whole item, doc comments and attributes included
@@ -94,7 +99,7 @@ pub struct Def {
 
 #[derive(Debug, Clone)]
 pub struct Ref {
-    pub symbol: String,
+    pub symbol: Sym,
     pub at: Pos,
 }
 
@@ -131,16 +136,16 @@ pub struct Document {
     /// where a local symbol (a variable, a closure, a parameter) is written, sorted
     pub locals: Vec<Pos>,
     /// the same places with the local symbol and whether it is defined there, sorted
-    pub local_occ: Vec<(Pos, String, bool)>,
+    pub local_occ: Vec<(Pos, Sym, bool)>,
     /// local symbols of this document (`local 12`)
-    pub local_info: HashMap<String, LocalInfo>,
+    pub local_info: HashMap<Sym, LocalInfo>,
 }
 
 #[derive(Debug, Default)]
 pub struct Index {
     /// sorted by path
     pub documents: Vec<Document>,
-    pub symbols: HashMap<String, Info>,
+    pub symbols: HashMap<Sym, Info>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -164,9 +169,10 @@ impl Index {
     /// from.
     fn from_whole(bytes: &[u8]) -> Result<Self, IndexError> {
         let idx = scip::types::Index::parse_from_bytes(bytes)?;
+        let strings = Interner::new();
         let mut out = Index::default();
         for d in idx.documents {
-            let (doc, symbols) = convert_document(d)?;
+            let (doc, symbols) = convert_document(d, &strings)?;
             out.symbols.extend(symbols);
             out.documents.push(doc);
         }
@@ -182,6 +188,7 @@ impl Index {
         let (docs, rest) = split_documents(bytes)?;
         // the fields besides the documents, checked as the whole would read them
         scip::types::Index::parse_from_bytes(&rest).ok()?;
+        let strings = Interner::new();
         let converted = crate::par::map(
             docs.len(),
             |i| docs[i].len(),
@@ -191,7 +198,7 @@ impl Index {
                 is.set_recursion_limit(RECURSION_LIMIT - 1);
                 let d = scip::types::Document::parse_from(&mut is).ok()?;
                 is.check_eof().ok()?;
-                convert_document(d).ok()
+                convert_document(d, &strings).ok()
             },
         );
         let mut out = Index::default();
@@ -285,11 +292,47 @@ fn split_documents(bytes: &[u8]) -> Option<(Vec<&[u8]>, Vec<u8>)> {
     Some((docs, rest))
 }
 
+/// The symbol strings read so far, each as the one [`Sym`] every place that names it gets. Split
+/// in shards by a cheap hash so that the threads converting documents seldom wait on each other.
+struct Interner {
+    shards: Vec<Mutex<HashSet<Sym>>>,
+}
+
+impl Interner {
+    const SHARDS: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            shards: (0..Self::SHARDS).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    fn get(&self, s: &str) -> Sym {
+        // symbols of a package share a long prefix: the shard is told by the end
+        let b = s.as_bytes();
+        let h = b[b.len().saturating_sub(8)..]
+            .iter()
+            .fold(b.len(), |h, &c| {
+                h.wrapping_mul(31).wrapping_add(usize::from(c))
+            });
+        let mut set = self.shards[h % Self::SHARDS]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(sym) = set.get(s) {
+            return sym.clone();
+        }
+        let sym: Sym = Arc::from(s);
+        set.insert(sym.clone());
+        sym
+    }
+}
+
 /// One SCIP document in our terms, with the symbols it describes (to go into
 /// [`Index::symbols`] in document order).
 fn convert_document(
     d: scip::types::Document,
-) -> Result<(Document, Vec<(String, Info)>), IndexError> {
+    strings: &Interner,
+) -> Result<(Document, Vec<(Sym, Info)>), IndexError> {
     let path = d.relative_path.replace('\\', "/");
     let mut doc = Document {
         path,
@@ -314,7 +357,8 @@ fn convert_document(
                 Ok(ScipKind::Variable) => LocalKind::Variable,
                 _ => LocalKind::Other,
             };
-            doc.local_info.insert(s.symbol, LocalInfo { kind, sig });
+            doc.local_info
+                .insert(strings.get(&s.symbol), LocalInfo { kind, sig });
             continue;
         }
         let kind = match s.kind.enum_value() {
@@ -337,7 +381,7 @@ fn convert_document(
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
         symbols.push((
-            s.symbol,
+            strings.get(&s.symbol),
             Info {
                 kind,
                 doc: docs,
@@ -350,7 +394,8 @@ fn convert_document(
             if let Some(r) = Range::from_scip(&o.range) {
                 doc.locals.push(r.start);
                 let is_def = o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0;
-                doc.local_occ.push((r.start, o.symbol, is_def));
+                doc.local_occ
+                    .push((r.start, strings.get(&o.symbol), is_def));
             }
             continue;
         }
@@ -364,13 +409,13 @@ fn convert_document(
             let range =
                 Range::from_scip(&o.enclosing_range).unwrap_or(Range { start: at, end: at });
             doc.defs.push(Def {
-                symbol: o.symbol,
+                symbol: strings.get(&o.symbol),
                 at,
                 range,
             });
         } else {
             doc.refs.push(Ref {
-                symbol: o.symbol,
+                symbol: strings.get(&o.symbol),
                 at,
             });
         }
@@ -568,7 +613,7 @@ mod tests {
             (ty, Kind::Type),
             (ty_m, Kind::Method),
         ] {
-            ix.symbols.insert(s.to_string(), info(k));
+            ix.symbols.insert(s.into(), info(k));
         }
 
         assert!(ix.is_trait_method(req));

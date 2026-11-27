@@ -538,7 +538,7 @@ impl<'a> ChanTypes<'a> {
         for (di, d) in ctx.ix.documents.iter().enumerate() {
             for def in &d.defs {
                 if ctx.ix.kind(&def.symbol) == crate::index::Kind::Field {
-                    field_def.insert(def.symbol.as_str(), (di, def.range));
+                    field_def.insert(&*def.symbol, (di, def.range));
                 }
             }
         }
@@ -551,10 +551,7 @@ impl<'a> ChanTypes<'a> {
                     _ => None,
                 })
             {
-                ws_types
-                    .entry(name.to_string())
-                    .or_default()
-                    .push(raw.as_str());
+                ws_types.entry(name.to_string()).or_default().push(&**raw);
             }
         }
         Self {

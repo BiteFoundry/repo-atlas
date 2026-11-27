@@ -1,6 +1,6 @@
 //! End-to-end tests for 15-4 report fields and dev-only / outside-workspace crate handling
 //! (N1, N3~N5, reached/reachedRatio). The SCIP index is written here by hand.
-use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref};
+use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
 use atlas_extract::workspace::{Package, Target, Workspace};
 use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Repo};
@@ -106,8 +106,8 @@ fn at(src: &str, needle: &str, n: usize, skip: u32) -> Pos {
     Pos { line, col }
 }
 
-fn sym(pkg: &str, desc: &str) -> String {
-    format!("rust-analyzer cargo {pkg} 0.1.0 {desc}")
+fn sym(pkg: &str, desc: &str) -> Sym {
+    format!("rust-analyzer cargo {pkg} 0.1.0 {desc}").into()
 }
 
 fn fn_def(src: &str, pkg: &str, prefix: &str, name: &str, with_attr: Option<&str>) -> Def {
@@ -207,7 +207,7 @@ fn mod_def(src: &str, pkg: &str, name: &str) -> Def {
 
 fn make_input(with_dev_deps: bool) -> (Index, Workspace) {
     let mut symbols = HashMap::new();
-    let mut add_sym = |s: String, kind: Kind, sig: Option<&str>| {
+    let mut add_sym = |s: Sym, kind: Kind, sig: Option<&str>| {
         symbols.insert(
             s,
             Info {
@@ -263,7 +263,7 @@ fn make_input(with_dev_deps: bool) -> (Index, Workspace) {
     add_sym(sym("ext-lib", "exported_helper()."), Kind::Function, None);
     add_sym(sym("ext-lib", "internal_helper()."), Kind::Function, None);
 
-    let reqwest_get = "rust-analyzer cargo reqwest 0.12.0 blocking/get().".to_string();
+    let reqwest_get: Sym = "rust-analyzer cargo reqwest 0.12.0 blocking/get().".into();
     add_sym(reqwest_get.clone(), Kind::Function, None);
 
     let cfg_default = sym("core-lib", "impl#[Cfg][Default]default().");

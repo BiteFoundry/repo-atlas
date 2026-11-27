@@ -723,13 +723,11 @@ impl<'c, 'a> An<'c, 'a> {
                 d.local_occ
                     .iter()
                     .filter(|(_, _, def)| *def)
-                    .map(|(p, s, _)| (s.as_str(), *p))
+                    .map(|(p, s, _)| (&**s, *p))
                     .collect(),
             );
             for def in &d.defs {
-                an.def_loc
-                    .entry(def.symbol.as_str())
-                    .or_insert((di, def.at));
+                an.def_loc.entry(&*def.symbol).or_insert((di, def.at));
             }
         }
         an.fns = (0..ctx.defs.len()).map(|i| an.fn_info(i)).collect();
@@ -765,7 +763,7 @@ impl<'c, 'a> An<'c, 'a> {
             .map(|t| t.lines().collect())
             .unwrap_or_default();
         for r in &d.refs {
-            let Some(targets) = ctx.by_symbol.get(r.symbol.as_str()) else {
+            let Some(targets) = ctx.by_symbol.get(&*r.symbol) else {
                 continue;
             };
             let targets: Vec<usize> = targets
