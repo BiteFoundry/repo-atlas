@@ -813,7 +813,11 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let plain: Vec<Unit> = units.iter().map(|(_, u)| u.clone()).collect();
     // 17-12: each result is gathered (its definitions merged) as soon as the ones before it are,
     // not after every unit is held
-    let mut gathered = Gather::default();
+    let unit_targets: Vec<Option<usize>> = units
+        .iter()
+        .map(|(r, _)| unit_target(&targets, r, &o.repo.name))
+        .collect();
+    let mut gathered = Gather::new(unit_targets);
     let mut gather = |_: usize, tu: Tu| gathered.add(tu);
     let cache_stats = match extra.cache {
         Some(c) => {
@@ -885,8 +889,56 @@ struct Gather {
     /// virtual method → the methods it overrides directly
     bases: HashMap<String, Vec<String>>,
     /// each unit's result without its definitions, virtual methods, error lines, unresolved
-    /// places and what only parsing and the cache read
+    /// places and what only parsing and the cache read, and without the facts that repeat
+    /// earlier ones (`Gather::add`)
     tus: Vec<Tu>,
+    /// unit → target
+    unit_targets: Vec<Option<usize>>,
+    /// the facts kept so far that `Gather::add` drops repeats of
+    seen_word_calls: Seen,
+    seen_call_facts: Seen,
+    seen_classes: Seen,
+}
+
+/// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
+type Seen = HashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
+
+/// A hash of `x` that finds the facts it may equal (the same in every run).
+fn hash_of(x: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
+}
+
+/// `list`, unit `ui`'s facts, without those equal to one kept before (from an earlier unit, or
+/// earlier in `list`) in the same `group`; `kept` gives an earlier unit's kept list. The hash
+/// only finds the candidates: a fact is dropped only when it is equal to one.
+fn keep_new<'a, T: PartialEq + 'a>(
+    list: Vec<T>,
+    ui: usize,
+    group: Option<usize>,
+    seen: &mut Seen,
+    hash: impl Fn(&T) -> u64,
+    kept: impl Fn(usize) -> &'a [T],
+) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    for x in list {
+        let places = seen.entry((group, hash(&x))).or_default();
+        let repeat = places.iter().any(|&(u, p)| {
+            if u == ui {
+                out[p] == x
+            } else {
+                kept(u)[p] == x
+            }
+        });
+        if !repeat {
+            places.push((ui, out.len()));
+            out.push(x);
+        }
+    }
+    out.shrink_to_fit();
+    out
 }
 
 /// Adds `overrides` to the methods `usr` overrides directly, each once.
@@ -909,6 +961,14 @@ fn add_bases(bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[S
 }
 
 impl Gather {
+    /// Gathers the units whose targets are `unit_targets`.
+    fn new(unit_targets: Vec<Option<usize>>) -> Self {
+        Self {
+            unit_targets,
+            ..Self::default()
+        }
+    }
+
     /// Takes the next unit's result.
     fn add(&mut self, mut tu: Tu) {
         let ui = self.tus.len();
@@ -921,7 +981,46 @@ impl Gather {
         }
         tu.includes = Vec::new();
         tu.vendored = Vec::new();
+        self.drop_repeats(ui, &mut tu);
         self.tus.push(tu);
+    }
+
+    /// Drops the facts of `tu` that repeat one kept from an earlier unit, where the step that
+    /// reads them uses only the first of equal ones (17-12): a header's facts come again from
+    /// every unit that includes it, and were most of what the units' results kept.
+    /// - CLI calls: `cli::commands` takes a call once per (function, callee, argument, word,
+    ///   branch)
+    /// - call facts of the indirect edges: `indirect`'s channels take a fact once per unit
+    ///   target, so only one from a unit of the same target is dropped
+    /// - classes: `tests_api::Found::new` adds a class's public members to the first of its USR;
+    ///   an equal one adds none
+    fn drop_repeats(&mut self, ui: usize, tu: &mut Tu) {
+        let tus = &self.tus;
+        tu.cli.calls = keep_new(
+            std::mem::take(&mut tu.cli.calls),
+            ui,
+            None,
+            &mut self.seen_word_calls,
+            |c| hash_of(&(&c.func, &c.callee, c.arg, &c.word, c.branch)),
+            |u| &tus[u].cli.calls,
+        );
+        let target = self.unit_targets.get(ui).copied().flatten();
+        tu.indirect.calls = keep_new(
+            std::mem::take(&mut tu.indirect.calls),
+            ui,
+            target,
+            &mut self.seen_call_facts,
+            |c| hash_of(&(&c.owner, &c.usr, c.dynamic, c.fwd, &c.obj, &c.obj_t)),
+            |u| &tus[u].indirect.calls,
+        );
+        tu.tests_api.classes = keep_new(
+            std::mem::take(&mut tu.tests_api.classes),
+            ui,
+            None,
+            &mut self.seen_classes,
+            |c| hash_of(&(&c.usr, c.line, &c.public)),
+            |u| &tus[u].tests_api.classes,
+        );
     }
 
     /// The unit's failure, error lines and call sites in the report's counts; its error lines
@@ -1617,6 +1716,7 @@ fn assemble(
         mut merged,
         bases,
         tus,
+        unit_targets,
         ..
     } = gathered;
     let mut report = BuildReport {
@@ -1630,10 +1730,6 @@ fn assemble(
     let codes = cut_code(&mut merged, read);
     laps.lap("code");
     // 2. targets
-    let unit_targets: Vec<Option<usize>> = units
-        .iter()
-        .map(|(r, _)| unit_target(targets, r, &top))
-        .collect();
     let target_of = function_targets(targets, scope, &merged, &unit_targets, &top);
     laps.lap("targets");
     // tests and the code only tests use leave the graph (C2-2)
