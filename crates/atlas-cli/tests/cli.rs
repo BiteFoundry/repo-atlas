@@ -935,6 +935,7 @@ fn append_gives_the_same_bytes_as_one_full_build() {
 /// A stand-in for rust-analyzer: writes the settings it was given (or "no config") to
 /// ra-calls.txt in the folder it runs in and copies that folder's index.scip to --output. With
 /// FAKE_RA_WARN set it also logs rust-analyzer's warning that cargo metadata failed.
+#[cfg(not(windows))]
 const FAKE_RA: &str = r#"#!/bin/sh
 out=""
 cfg=""
@@ -951,6 +952,24 @@ if [ -n "$FAKE_RA_WARN" ]; then
   echo 'WARN `cargo metadata` failed and returning succeeded result with `--no-deps` error=none of the selected packages contains this feature' >&2
 fi
 cp index.scip "$out"
+"#;
+
+#[cfg(windows)]
+const FAKE_RA: &str = r#"@echo off
+setlocal
+set "out="
+set "cfg="
+:loop
+if "%~1"=="" goto done
+if "%~1"=="--output" (set "out=%~2" & shift & shift & goto loop)
+if "%~1"=="--config-path" (set "cfg=%~2" & shift & shift & goto loop)
+shift
+goto loop
+:done
+if defined cfg (type "%cfg%" >> ra-calls.txt) else (<nul set /p "=no config" >> ra-calls.txt)
+echo.>> ra-calls.txt
+if defined FAKE_RA_WARN (echo WARN `cargo metadata` failed and returning succeeded result with `--no-deps` error=none of the selected packages contains this feature >&2)
+copy /y index.scip "%out%" >nul
 "#;
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -977,10 +996,18 @@ fn feature_options_go_to_rust_analyzer_and_into_the_data() {
     let core = dir.join("crates/shop-core/Cargo.toml");
     let toml = std::fs::read_to_string(&core).unwrap() + "\n[features]\nfast = []\n";
     std::fs::write(&core, toml).unwrap();
-    let fake = dir.join("fake-ra.sh");
+    let fake = dir.join(if cfg!(windows) {
+        "fake-ra.cmd"
+    } else {
+        "fake-ra.sh"
+    });
     std::fs::write(&fake, FAKE_RA).unwrap();
     let calls = dir.join("ra-calls.txt");
-    let ra = format!("sh {}", fake.display());
+    let ra = if cfg!(windows) {
+        format!("cmd /C {}", fake.display())
+    } else {
+        format!("sh {}", fake.display())
+    };
     let (out, report) = (tmp("features.json"), tmp("features-report.json"));
     let want: Value = serde_json::from_str(
         &std::fs::read_to_string(fixture("extract-mini/atlas-data.json")).unwrap(),
@@ -1000,7 +1027,10 @@ fn feature_options_go_to_rust_analyzer_and_into_the_data() {
             c.env(k, v);
         }
         let o = c.output().unwrap();
-        (o, std::fs::read_to_string(&calls).unwrap_or_default())
+        let recorded = std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .replace("\r\n", "\n");
+        (o, recorded)
     };
     let read =
         |p: &Path| -> Value { serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap() };
@@ -1022,7 +1052,16 @@ fn feature_options_go_to_rust_analyzer_and_into_the_data() {
     let stdout = ok(&o);
     assert_eq!(c, "no config\n");
     assert_eq!(data(), want);
-    assert!(read(&report).get("index").is_none());
+    let rep = read(&report);
+    assert!(rep.get("index").is_none());
+    assert_eq!(rep["rustAnalyzer"], ra);
+    assert!(rep["indexDocuments"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(rep["indexDocuments"], rep["matchedDocuments"]);
+    assert!(stdout.contains("색인 문서 "), "{stdout}");
+    assert!(
+        stdout.contains(&format!("rust-analyzer: {ra}\n")),
+        "{stdout}"
+    );
     assert!(!stdout.contains("cargo feature"), "{stdout}");
     // rust-analyzer's no-deps warning is only looked at with feature options
     ok(&build(&[], &[("FAKE_RA_WARN", "1")]).0);
@@ -1318,4 +1357,26 @@ fn cpp_build_is_the_same_with_more_processes() {
         "{}",
         text(&o.stderr)
     );
+}
+
+#[test]
+fn build_fails_early_when_no_scip_document_matches_workspace() {
+    let out = tmp("unmatched.json");
+    let _ = std::fs::remove_file(&out);
+    let o = run(&[
+        OsString::from("build"),
+        fixture("extract-mini").into(),
+        "--scip".into(),
+        fixture("extract-generic/index.scip").into(),
+        "--out".into(),
+        out.clone().into(),
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o.stdout));
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("workspace 패키지 폴더에 드는 것이 0개임"),
+        "{err}"
+    );
+    assert!(err.contains("crates/gen-demo/src/main.rs"), "{err}");
+    assert!(!out.exists());
 }

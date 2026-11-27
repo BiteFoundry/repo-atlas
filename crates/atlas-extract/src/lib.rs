@@ -92,6 +92,10 @@ pub struct BuildReport {
     pub lib_trait_functions: usize,
     /// functions no command reaches, split by whether library code calls them (BUILD-GUIDE 6장)
     pub unreached: Unreached,
+    /// documents in the SCIP index
+    pub index_documents: usize,
+    /// SCIP documents whose path falls in a workspace package folder
+    pub matched_documents: usize,
 }
 
 /// Functions no command reaches (`atlas_engine::Unreached`): `library` implement a trait from
@@ -224,6 +228,57 @@ fn shared_dirs(a: &str, b: &str) -> usize {
         .count()
 }
 
+/// Why extraction stopped before reading any source files.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExtractError {
+    #[error(
+        "색인 문서 {documents}개 가운데 workspace 패키지 폴더에 드는 것이 0개임 (예: {samples}). SCIP 색인이 이 workspace의 것이 맞는지, 경로 구분자를 확인할 것"
+    )]
+    NoWorkspaceDocuments { documents: usize, samples: String },
+    #[error(
+        "색인 문서가 0개임 (workspace 패키지 폴더에 드는 문서 0개). rust-analyzer scip 출력을 확인할 것"
+    )]
+    EmptyIndex,
+}
+
+/// Counts the SCIP documents (`N`) and how many fall in a workspace package folder (`M`).
+/// Fails when `M == 0`, showing up to three unmatched document paths.
+pub fn check_workspace_match(
+    index: &Index,
+    workspace: &Workspace,
+) -> Result<(usize, usize), ExtractError> {
+    let total = index.documents.len();
+    if total == 0 {
+        return Err(ExtractError::EmptyIndex);
+    }
+    let matched = index
+        .documents
+        .iter()
+        .filter(|d| workspace.package_of(&d.path).is_some())
+        .count();
+    if matched == 0 {
+        let samples = index
+            .documents
+            .iter()
+            .take(3)
+            .map(|d| d.path.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(ExtractError::NoWorkspaceDocuments {
+            documents: total,
+            samples,
+        });
+    }
+    Ok((total, matched))
+}
+
+/// Like [`extract`], but stops before reading sources when no SCIP document falls in a
+/// workspace package folder.
+pub fn try_extract(input: &Input) -> Result<(Atlas, BuildReport), ExtractError> {
+    check_workspace_match(input.index, input.workspace)?;
+    Ok(extract(input))
+}
+
 pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     let ix = input.index;
     let ws = input.workspace;
@@ -234,9 +289,12 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     let mut test_modules: Vec<String> = Vec::new();
     let mut texts: Vec<Option<String>> = Vec::with_capacity(ix.documents.len());
     let mut skip_doc = vec![false; ix.documents.len()];
+    let mut matched = 0;
     for (di, d) in ix.documents.iter().enumerate() {
+        let in_ws = ws.package_of(&d.path).is_some();
+        matched += usize::from(in_ws);
         let inner = ws.in_package(&d.path);
-        let outside = ws.package_of(&d.path).is_none()
+        let outside = !in_ws
             || ["benches/", "examples/"]
                 .iter()
                 .any(|p| inner.starts_with(p))
@@ -245,6 +303,8 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         skip_doc[di] = outside;
         texts.push(if outside { None } else { (input.read)(&d.path) });
     }
+    report.index_documents = ix.documents.len();
+    report.matched_documents = matched;
     report.files = skip_doc.iter().filter(|s| !**s).count();
     for (di, d) in ix.documents.iter().enumerate() {
         let Some(text) = &texts[di] else { continue };

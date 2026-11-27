@@ -348,3 +348,34 @@ fn page(viewer: &Viewer, tag: &str, wasm: &[u8]) -> anyhow::Result<String> {
     );
     Ok(html)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crlf_template_packs_the_same_bytes_as_lf() {
+        let data: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/strata/atlas-data.json"),
+            )
+            .expect("strata fixture"),
+        )
+        .expect("json");
+        let lf_tpl = assets::TEMPLATE.replace("\r\n", "\n");
+        let crlf_tpl = lf_tpl.replace('\n', "\r\n");
+        let make = |tpl: String| Viewer {
+            template: Cow::Owned(tpl),
+            engine: Cow::Borrowed(assets::ENGINE),
+            app: Cow::Borrowed(assets::APP),
+            wasm: Cow::Borrowed(assets::WASM),
+        };
+        let lf_viewer = make(lf_tpl);
+        let crlf_viewer = make(crlf_tpl);
+        for enc in [Encoding::Packed, Encoding::Json] {
+            let a = pack(&lf_viewer, &data, enc).expect("lf pack");
+            let b = pack(&crlf_viewer, &data, enc).expect("crlf pack");
+            assert_eq!(a.html.as_bytes(), b.html.as_bytes(), "{}", enc.as_str());
+        }
+    }
+}

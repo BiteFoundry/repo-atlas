@@ -12,7 +12,7 @@ pub struct Options {
     pub dir: PathBuf,
     pub scip: Option<PathBuf>,
     pub name: Option<String>,
-    pub rust_analyzer: String,
+    pub rust_analyzer: Option<String>,
     /// atlas.toml; by default the one in `dir` if there is one
     pub config: Option<PathBuf>,
     /// `A..B`: snapshot A, then each first-parent commit up to B
@@ -237,6 +237,8 @@ pub struct Built {
     pub atlas: Atlas,
     /// the last snapshot's report
     pub report: BuildReport,
+    /// the rust-analyzer command used to index (`None` when `--scip` was given)
+    pub rust_analyzer: Option<String>,
     /// snapshots extracted (1 without history)
     pub snapshots: usize,
     /// with `--append`: the data's commits after it (snapshots is the commits added)
@@ -245,24 +247,114 @@ pub struct Built {
     pub times: Vec<(&'static str, f64)>,
 }
 
-/// `ra` is a program and its leading arguments, split on spaces (`rustup run 1.99.1 rust-analyzer`).
-/// `target_dir`: where cargo builds the build scripts and proc macros rust-analyzer needs (the
-/// checkout's own `target/` when `None`).
-/// `features` other than the default go to rust-analyzer as settings (`--config-path`).
-fn index_with_rust_analyzer(
+const DEFAULT_RA: &str = "rust-analyzer";
+const PINNED_TOOLCHAIN: &str = "1.99.1";
+const RA_HINT: &str = "대상 저장소의 툴체인에 rust-analyzer가 없으면 rustup component add rust-analyzer, 또는 --rust-analyzer \"rustup run <툴체인> rust-analyzer\"";
+
+fn tail_lines(log: &str, n: usize) -> String {
+    let mut tail: Vec<&str> = log.lines().rev().take(n).collect();
+    tail.reverse();
+    tail.join("\n")
+}
+
+/// True when rustup's proxy failed because `rust-analyzer` is missing from the active toolchain
+/// (Windows writes `'rust-analyzer.exe'`, Linux writes `'rust-analyzer'`).
+fn is_rustup_missing_ra(stderr: &str) -> bool {
+    stderr.contains("Unknown binary 'rust-analyzer")
+        || (stderr.contains("rust-analyzer")
+            && (stderr.contains("not installed for the toolchain")
+                || stderr.contains("is not applicable")))
+}
+
+fn parse_toolchain_list(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn has_ra_component(out: &str) -> bool {
+    out.lines()
+        .map(str::trim)
+        .any(|line| line == "rust-analyzer" || line.starts_with("rust-analyzer-"))
+}
+
+fn is_pinned_toolchain(tc: &str) -> bool {
+    tc == PINNED_TOOLCHAIN
+        || tc
+            .strip_prefix(PINNED_TOOLCHAIN)
+            .is_some_and(|rest| rest.starts_with('-'))
+}
+
+/// Orders fallback commands: the pinned toolchain (`1.99.1`) first when installed with
+/// rust-analyzer, then the other installed toolchains that have the rust-analyzer component.
+fn order_fallback_toolchains(
+    toolchains: &[String],
+    mut has_ra: impl FnMut(&str) -> bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pinned_added = false;
+    for tc in toolchains {
+        if is_pinned_toolchain(tc) && !pinned_added && has_ra(tc) {
+            out.push(format!("rustup run {PINNED_TOOLCHAIN} rust-analyzer"));
+            pinned_added = true;
+        }
+    }
+    for tc in toolchains {
+        if is_pinned_toolchain(tc) {
+            continue;
+        }
+        if has_ra(tc) {
+            out.push(format!("rustup run {tc} rust-analyzer"));
+        }
+    }
+    out
+}
+
+fn fallback_candidates() -> Vec<String> {
+    let Ok(out) = std::process::Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let toolchains = parse_toolchain_list(&String::from_utf8_lossy(&out.stdout));
+    order_fallback_toolchains(&toolchains, |tc| {
+        std::process::Command::new("rustup")
+            .args(["component", "list", "--toolchain", tc, "--installed"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && has_ra_component(&String::from_utf8_lossy(&o.stdout))
+            })
+    })
+}
+
+enum RaAttempt {
+    Ok(Vec<u8>),
+    MissingBinary(String),
+    Failed(anyhow::Error),
+}
+
+/// Runs one `ra` command (`rust-analyzer` or `rustup run <toolchain> rust-analyzer`).
+fn run_rust_analyzer_once(
     dir: &Path,
     ra: &str,
     target_dir: Option<&Path>,
     features: &Features,
-) -> anyhow::Result<Vec<u8>> {
+) -> RaAttempt {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir();
     let out_file = tmp.join(format!("repo-atlas-{}-{run}.scip", std::process::id()));
     let config_file = tmp.join(format!("repo-atlas-{}-{run}.json", std::process::id()));
     let mut words = ra.split_whitespace();
-    let program = words.next().context("--rust-analyzer가 비어 있음")?;
-    let hint = "대상 저장소의 툴체인에 rust-analyzer가 없으면 rustup component add rust-analyzer, 또는 --rust-analyzer \"rustup run <툴체인> rust-analyzer\"";
+    let Some(program) = words.next() else {
+        return RaAttempt::Failed(anyhow::anyhow!("--rust-analyzer가 비어 있음"));
+    };
     let mut command = std::process::Command::new(program);
     if let Some(t) = target_dir {
         command.env("CARGO_TARGET_DIR", t);
@@ -273,8 +365,11 @@ fn index_with_rust_analyzer(
         .arg("--output")
         .arg(&out_file);
     if !features.is_default() {
-        std::fs::write(&config_file, features.ra_config().to_string())
-            .with_context(|| format!("{} 쓰기 실패", config_file.display()))?;
+        if let Err(e) = std::fs::write(&config_file, features.ra_config().to_string())
+            .with_context(|| format!("{} 쓰기 실패", config_file.display()))
+        {
+            return RaAttempt::Failed(e);
+        }
         command.arg("--config-path").arg(&config_file);
     }
     let status = command
@@ -284,30 +379,82 @@ fn index_with_rust_analyzer(
     if !features.is_default() {
         let _ = std::fs::remove_file(&config_file);
     }
-    let status = status.with_context(|| format!("{ra} 실행 실패. {hint}"))?;
+    let status = match status {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return RaAttempt::MissingBinary(format!("{ra} 실행 실패: {e}"));
+        }
+        Err(e) => {
+            return RaAttempt::Failed(
+                anyhow::Error::from(e).context(format!("{ra} 실행 실패. {RA_HINT}")),
+            );
+        }
+    };
     if !status.status.success() {
         // rust-analyzer logs a lot; the end says what went wrong
         let log = String::from_utf8_lossy(&status.stderr);
-        let tail: Vec<&str> = log.lines().rev().take(20).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
-        bail!(
-            "{ra} scip 실패 ({}). {hint}\n{}",
+        if is_rustup_missing_ra(&log) {
+            return RaAttempt::MissingBinary(log.into_owned());
+        }
+        return RaAttempt::Failed(anyhow::anyhow!(
+            "{ra} scip 실패 ({}). {RA_HINT}\n{}",
             status.status,
-            tail.join("\n")
-        );
+            tail_lines(&log, 20)
+        ));
     }
-    let bytes =
-        std::fs::read(&out_file).with_context(|| format!("{} 읽기 실패", out_file.display()))?;
+    let bytes = match std::fs::read(&out_file)
+        .with_context(|| format!("{} 읽기 실패", out_file.display()))
+    {
+        Ok(b) => b,
+        Err(e) => return RaAttempt::Failed(e),
+    };
     let _ = std::fs::remove_file(&out_file);
     if !features.is_default()
         && let Some(warning) = metadata_fallback(&String::from_utf8_lossy(&status.stderr))
     {
-        bail!(
+        return RaAttempt::Failed(anyhow::anyhow!(
             "{ra} scip이 {}로 cargo metadata를 읽지 못하고 의존성 없이 색인함. feature 이름과 의존성을 확인할 것\n{warning}",
             features.args()
-        );
+        ));
     }
-    Ok(bytes)
+    RaAttempt::Ok(bytes)
+}
+
+/// `explicit_ra` is `--rust-analyzer` when given; only that command runs. When omitted, tries
+/// `rust-analyzer` and, on a rustup missing-binary error, falls back to `1.99.1` and then any
+/// installed toolchain with the `rust-analyzer` component. Returns `(scip_bytes, used_command)`.
+fn index_with_rust_analyzer(
+    dir: &Path,
+    explicit_ra: Option<&str>,
+    target_dir: Option<&Path>,
+    features: &Features,
+) -> anyhow::Result<(Vec<u8>, String)> {
+    if let Some(ra) = explicit_ra {
+        return match run_rust_analyzer_once(dir, ra, target_dir, features) {
+            RaAttempt::Ok(bytes) => Ok((bytes, ra.to_string())),
+            RaAttempt::MissingBinary(log) => {
+                bail!("{ra} scip 실패. {RA_HINT}\n{}", tail_lines(&log, 20))
+            }
+            RaAttempt::Failed(e) => Err(e),
+        };
+    }
+    match run_rust_analyzer_once(dir, DEFAULT_RA, target_dir, features) {
+        RaAttempt::Ok(bytes) => Ok((bytes, DEFAULT_RA.to_string())),
+        RaAttempt::Failed(e) => Err(e),
+        RaAttempt::MissingBinary(first_log) => {
+            for cand in fallback_candidates() {
+                match run_rust_analyzer_once(dir, &cand, target_dir, features) {
+                    RaAttempt::Ok(bytes) => return Ok((bytes, cand)),
+                    RaAttempt::Failed(e) => return Err(e),
+                    RaAttempt::MissingBinary(_) => continue,
+                }
+            }
+            bail!(
+                "rust-analyzer를 찾지 못함(기본 툴체인과 설치된 다른 툴체인 모두에 없음). rustup component add rust-analyzer 로 설치하거나 --rust-analyzer \"rustup run <툴체인> rust-analyzer\" 로 지정할 것\n{}",
+                tail_lines(&first_log, 20)
+            )
+        }
+    }
 }
 
 /// Runs git in `dir` without the repository's hooks: a build script there may have installed some
@@ -358,26 +505,33 @@ fn repo_name(o: &Options) -> anyhow::Result<String> {
 }
 
 /// One snapshot of the checkout at `dir`.
+#[allow(clippy::too_many_arguments)]
 fn snapshot(
     dir: &Path,
     scip: Option<Vec<u8>>,
     o: &Options,
+    ra_override: Option<&str>,
     config: &Config,
     commit: BaseCommit,
     times: &mut Vec<(&'static str, f64)>,
     target_dir: Option<&Path>,
-) -> anyhow::Result<(Atlas, BuildReport)> {
+) -> anyhow::Result<(Atlas, BuildReport, Option<String>)> {
     let t = Instant::now();
     let workspace =
         Workspace::load(dir).with_context(|| format!("{} 의 cargo workspace", dir.display()))?;
     let features = Features::of(config);
     check_features(dir, &features)?;
-    let bytes = match scip {
-        Some(b) => b,
+    let (bytes, used_ra) = match scip {
+        Some(b) => (b, None),
         None => {
-            let b = index_with_rust_analyzer(dir, &o.rust_analyzer, target_dir, &features)?;
+            let (b, used) = index_with_rust_analyzer(
+                dir,
+                ra_override.or(o.rust_analyzer.as_deref()),
+                target_dir,
+                &features,
+            )?;
             times.push(("색인", t.elapsed().as_secs_f64()));
-            b
+            (b, Some(used))
         }
     };
     let t = Instant::now();
@@ -398,9 +552,9 @@ fn snapshot(
         commit,
         config,
     };
-    let out = atlas_extract::extract(&input);
+    let (atlas, report) = atlas_extract::try_extract(&input)?;
     times.push(("추출", t.elapsed().as_secs_f64()));
-    Ok(out)
+    Ok((atlas, report, used_ra))
 }
 
 /// Removes the worktree when dropped, also on errors.
@@ -498,11 +652,12 @@ struct Extracted {
     atlas: Atlas,
 }
 
-/// What one history job extracted: the snapshots of its commits in order, the last one's report
-/// and the step times.
+/// What one history job extracted: the snapshots of its commits in order, the last one's report,
+/// the rust-analyzer command used, and the step times.
 type Chunk = (
     Vec<(BaseCommit, Atlas)>,
     BuildReport,
+    Option<String>,
     Vec<(&'static str, f64)>,
 );
 
@@ -519,6 +674,7 @@ fn walk_chunk(
     let wt = Worktree::add(&o.dir, job, start)?;
     let mut out = Vec::with_capacity(shas.len());
     let mut report = BuildReport::default();
+    let mut used_ra: Option<String> = None;
     let mut times = Vec::new();
     for (i, sha) in shas.iter().enumerate() {
         let t = Instant::now();
@@ -526,16 +682,20 @@ fn walk_chunk(
             git(&wt.path, &["checkout", "--quiet", "--detach", sha])?;
         }
         let commit = atlas_extract::git::commit(&o.dir, sha)?;
-        let (atlas, r) = snapshot(
+        let (atlas, r, ra) = snapshot(
             &wt.path,
             None,
             o,
+            used_ra.as_deref(),
             config,
             commit.clone(),
             &mut times,
             target_dir,
         )
         .with_context(|| format!("커밋 {sha}"))?;
+        if ra.is_some() {
+            used_ra = ra;
+        }
         eprintln!(
             "[{}/{total}] {} {:.1}초  {}",
             first + i + 1,
@@ -546,7 +706,7 @@ fn walk_chunk(
         report = r;
         out.push((commit, atlas));
     }
-    Ok((out, report, times))
+    Ok((out, report, used_ra, times))
 }
 
 /// Checks out each of `shas` in a temporary worktree and extracts it. `prev` is the commit before
@@ -559,7 +719,7 @@ fn walk(
     prev: Option<&str>,
     shas: &[String],
     times: &mut Vec<(&'static str, f64)>,
-) -> anyhow::Result<(Vec<Extracted>, BuildReport)> {
+) -> anyhow::Result<(Vec<Extracted>, BuildReport, Option<String>)> {
     if shas.is_empty() {
         bail!("색인할 커밋이 없음");
     }
@@ -592,10 +752,14 @@ fn walk(
     });
     let mut out = Vec::with_capacity(total);
     let mut report = BuildReport::default();
+    let mut used_ra = None;
     for chunk in chunks {
-        let (list, r, t) = chunk?;
+        let (list, r, ra, t) = chunk?;
         times.extend(t);
         report = r;
+        if ra.is_some() {
+            used_ra = ra;
+        }
         for (commit, atlas) in list {
             let i = out.len();
             let before = if i > 0 {
@@ -617,7 +781,7 @@ fn walk(
             });
         }
     }
-    Ok((out, report))
+    Ok((out, report, used_ra))
 }
 
 fn steps(list: impl IntoIterator<Item = Extracted>) -> Vec<Step> {
@@ -683,11 +847,13 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
             pr: None,
             merged_at: None,
         });
-        let (mut atlas, report) = snapshot(&o.dir, scip, o, &config, commit, &mut times, None)?;
+        let (mut atlas, report, rust_analyzer) =
+            snapshot(&o.dir, scip, o, None, &config, commit, &mut times, None)?;
         atlas.index = features.settings();
         return Ok(Outcome::Built(Box::new(Built {
             atlas,
             report,
+            rust_analyzer,
             snapshots: 1,
             commits_total: None,
             times,
@@ -714,7 +880,7 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
     .collect();
     let mut shas = vec![base];
     shas.extend(list);
-    let (mut list, report) = walk(o, &config, None, &shas, &mut times)?;
+    let (mut list, report, rust_analyzer) = walk(o, &config, None, &shas, &mut times)?;
     let rest = list.split_off(1);
     let first = list.pop().expect("base snapshot");
     let mut atlas = history::assemble(first.atlas, steps(rest));
@@ -722,6 +888,7 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
     Ok(Outcome::Built(Box::new(Built {
         atlas,
         report,
+        rust_analyzer,
         snapshots: shas.len(),
         commits_total: None,
         times: summed(times),
@@ -815,13 +982,14 @@ fn append(o: &Options, config: &Config, path: &Path) -> anyhow::Result<Outcome> 
     drop(value);
     let prev = history::last_snapshot(&data);
     times.push(("기존 데이터 읽기", t.elapsed().as_secs_f64()));
-    let (list, report) = walk(o, config, Some(&last_full), &list, &mut times)?;
+    let (list, report, rust_analyzer) = walk(o, config, Some(&last_full), &list, &mut times)?;
     let added = list.len();
     let atlas = history::extend(data, prev, steps(list));
     Ok(Outcome::Built(Box::new(Built {
         commits_total: Some(atlas.commits().len()),
         atlas,
         report,
+        rust_analyzer,
         snapshots: added,
         times: summed(times),
     })))
@@ -853,6 +1021,13 @@ pub fn text(b: &Built) -> String {
         r.trait_declarations,
         r.unreadable.len()
     ));
+    s.push_str(&format!(
+        "색인 문서 {} 중 workspace {}\n",
+        r.index_documents, r.matched_documents
+    ));
+    if let Some(ra) = &b.rust_analyzer {
+        s.push_str(&format!("rust-analyzer: {ra}\n"));
+    }
     if b.atlas.index.is_some() {
         s.push_str(&format!(
             "색인한 cargo feature: {}\n",
@@ -957,5 +1132,51 @@ mod tests {
         assert!(w.starts_with("2026-11-26T08:19:12Z  WARN"), "{w}");
         assert!(w.ends_with("selected packages: a, b"), "{w}");
         assert_eq!(metadata_fallback("Generating SCIP finished\n"), None);
+    }
+
+    #[test]
+    fn rustup_proxy_error_and_toolchain_ordering() {
+        assert!(is_rustup_missing_ra(
+            "error: Unknown binary 'rust-analyzer.exe' in official toolchain 'stable-x86_64-pc-windows-msvc'."
+        ));
+        assert!(is_rustup_missing_ra(
+            "error: Unknown binary 'rust-analyzer' in official toolchain 'stable-x86_64-unknown-linux-gnu'."
+        ));
+        assert!(is_rustup_missing_ra(
+            "error: 'rust-analyzer' is not installed for the toolchain 'stable'."
+        ));
+        assert!(!is_rustup_missing_ra(
+            "error: failed to load workspace: cargo metadata exited with error"
+        ));
+
+        let list = parse_toolchain_list(
+            "stable-x86_64-pc-windows-msvc (default)\n1.98.1-x86_64-pc-windows-msvc\n1.99.1-x86_64-pc-windows-msvc (active)\n",
+        );
+        assert_eq!(
+            list,
+            [
+                "stable-x86_64-pc-windows-msvc",
+                "1.98.1-x86_64-pc-windows-msvc",
+                "1.99.1-x86_64-pc-windows-msvc",
+            ]
+        );
+        assert!(has_ra_component(
+            "cargo-x86_64-pc-windows-msvc\nrust-analyzer-x86_64-pc-windows-msvc\n"
+        ));
+        assert!(!has_ra_component("cargo-x86_64-pc-windows-msvc\nrustc\n"));
+
+        let ordered = order_fallback_toolchains(&list, |tc| !tc.starts_with("stable"));
+        assert_eq!(
+            ordered,
+            [
+                "rustup run 1.99.1 rust-analyzer",
+                "rustup run 1.98.1-x86_64-pc-windows-msvc rust-analyzer",
+            ]
+        );
+        let tc_file = include_str!("../../../rust-toolchain.toml");
+        assert!(
+            tc_file.contains(&format!("channel = \"{PINNED_TOOLCHAIN}\"")),
+            "PINNED_TOOLCHAIN({PINNED_TOOLCHAIN}) must match rust-toolchain.toml"
+        );
     }
 }
