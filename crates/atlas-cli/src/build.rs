@@ -653,23 +653,9 @@ impl<'a> Worktree<'a> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         std::path::absolute(repo)?.hash(&mut h);
         let tmp = std::env::temp_dir();
-        let stable = tmp.join(format!("repo-atlas-wt-{:016x}-{job}", h.finish()));
-        let mine = tmp.join(format!("repo-atlas-wt-{}-{job}", std::process::id()));
-        let mut last = None;
-        for path in [stable, mine] {
-            if path.exists() {
-                continue;
-            }
-            let p = path.to_string_lossy().into_owned();
-            match git(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]) {
-                Ok(_) => return Ok(Self { repo, path }),
-                Err(e) => last = Some(e),
-            }
-        }
-        match last {
-            Some(e) => bail!("임시 worktree를 만들지 못함 ({}): {e}", tmp.display()),
-            None => bail!("임시 worktree를 만들지 못함 ({})", tmp.display()),
-        }
+        let stable = format!("repo-atlas-wt-{:016x}-{job}", h.finish());
+        let mine = format!("repo-atlas-wt-{}-{job}", std::process::id());
+        add_worktree(repo, &tmp, &stable, &mine, rev).map(|path| Self { repo, path })
     }
 }
 
@@ -677,6 +663,53 @@ impl Drop for Worktree<'_> {
     fn drop(&mut self) {
         let p = self.path.to_string_lossy().into_owned();
         let _ = git(self.repo, &["worktree", "remove", "--force", &p]);
+    }
+}
+
+/// Makes a detached worktree of `repo` at `rev` in `tmp`: at `stable`, else at `mine`, else at
+/// `mine` with a number. A path is taken by creating its folder (`create_dir`, which fails when
+/// the folder is there), not by looking whether it is there: of two runs that want the same path
+/// at the same moment only one gets it, and the other goes on to the next, so neither checks out
+/// into or removes the other's worktree. A second failing `git worktree add` gives up, as before.
+fn add_worktree(
+    repo: &Path,
+    tmp: &Path,
+    stable: &str,
+    mine: &str,
+    rev: &str,
+) -> anyhow::Result<PathBuf> {
+    let names = std::iter::once(stable.to_string())
+        .chain(std::iter::once(mine.to_string()))
+        .chain((2..100).map(|n| format!("{mine}-{n}")));
+    let mut last = None;
+    let mut failed = 0;
+    for name in names {
+        let path = tmp.join(name);
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                last = Some(anyhow::Error::new(e));
+                break;
+            }
+        }
+        // git takes an empty folder that is already there
+        let p = path.to_string_lossy().into_owned();
+        match git(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]) {
+            Ok(_) => return Ok(path),
+            Err(e) => {
+                let _ = std::fs::remove_dir(&path);
+                last = Some(e);
+                failed += 1;
+                if failed == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    match last {
+        Some(e) => bail!("임시 worktree를 만들지 못함 ({}): {e}", tmp.display()),
+        None => bail!("임시 worktree를 만들지 못함 ({})", tmp.display()),
     }
 }
 
