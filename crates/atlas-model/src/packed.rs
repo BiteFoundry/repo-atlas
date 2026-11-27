@@ -15,7 +15,10 @@
 //! Numbers are unsigned LEB128. An optional string is 0 for none or its number + 1.
 
 use crate::fx::FxIndexMap;
-use crate::schema::{Atlas, Command, Confidence, Edge, EdgeKind, Function, Hub};
+use crate::schema::{
+    Atlas, Base, Command, CommandDelta, Commit, Confidence, Delta, Edge, EdgeDelta, EdgeKind,
+    Function, FunctionDelta, Hub,
+};
 
 /// The second byte after the name counts format changes (2: functions got `doc`, 3: `libTrait`).
 /// A page holds its own engine, so it never reads another version.
@@ -218,31 +221,100 @@ pub fn code(atlas: &Atlas) -> Vec<u8> {
 /// The JSON part of the structure: the atlas without the lists the columns hold. Made apart so
 /// that a caller can make it beside the columns ([`structure_with`]).
 pub fn rest(atlas: &Atlas) -> Vec<u8> {
-    // the atlas with those lists emptied (their presence is in the columns)
-    let mut rest = atlas.clone();
-    rest.base.functions.clear();
-    rest.base.edges.clear();
-    rest.base.commands.clear();
-    for c in rest.commits.iter_mut().flatten() {
-        if let Some(d) = &mut c.delta {
-            if let Some(fx) = &mut d.functions {
-                fx.added = None;
-                fx.modified = None;
-            }
-            if let Some(ex) = &mut d.edges {
-                ex.added = None;
-            }
-            if let Some(cx) = &mut d.commands {
-                cx.added = None;
-            }
+    serde_json::to_vec(&without_columns(atlas)).expect("an atlas serializes")
+}
+
+/// A copy of the atlas with the lists the columns hold emptied (their presence is in the
+/// columns). The lists are left out of the copy rather than copied and cleared: they are most of
+/// a large atlas, code bodies and all.
+fn without_columns(atlas: &Atlas) -> Atlas {
+    let Atlas {
+        schema,
+        repo,
+        index,
+        crates,
+        base,
+        commits,
+        tests,
+        couplings,
+        policy,
+        ui,
+        statechart,
+    } = atlas;
+    let commit = |c: &Commit| {
+        let Commit {
+            sha,
+            title,
+            pr,
+            merged_at,
+            files,
+            delta,
+        } = c;
+        Commit {
+            sha: sha.clone(),
+            title: title.clone(),
+            pr: *pr,
+            merged_at: merged_at.clone(),
+            files: files.clone(),
+            delta: delta.as_ref().map(|d| {
+                let Delta {
+                    functions,
+                    edges,
+                    commands,
+                } = d;
+                Delta {
+                    functions: functions.as_ref().map(|fx| FunctionDelta {
+                        added: None,
+                        modified: None,
+                        removed: fx.removed.clone(),
+                    }),
+                    edges: edges.as_ref().map(|ex| EdgeDelta {
+                        added: None,
+                        removed: ex.removed.clone(),
+                    }),
+                    commands: commands.as_ref().map(|cx| CommandDelta {
+                        added: None,
+                        removed: cx.removed.clone(),
+                    }),
+                }
+            }),
         }
+    };
+    Atlas {
+        schema: schema.clone(),
+        repo: repo.clone(),
+        index: index.clone(),
+        crates: crates.clone(),
+        base: Base {
+            commit: base.commit.clone(),
+            functions: Vec::new(),
+            edges: Vec::new(),
+            commands: Vec::new(),
+        },
+        commits: commits.as_ref().map(|cs| cs.iter().map(commit).collect()),
+        tests: tests.clone(),
+        couplings: couplings.clone(),
+        policy: policy.clone(),
+        ui: ui.clone(),
+        statechart: statechart.clone(),
     }
-    serde_json::to_vec(&rest).expect("an atlas serializes")
 }
 
 /// The structure, with its JSON part ([`rest`] of the same atlas) given by `json`, which is
 /// called once the columns are made: a caller can make that part on another thread meanwhile.
 pub fn structure_with(atlas: &Atlas, json: impl FnOnce() -> Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    structure_into(atlas, json, &mut out).expect("writing to memory");
+    out
+}
+
+/// [`structure_with`] written to `out`: the string table goes out before `json` is called, so a
+/// compressor behind `out` works on it while a caller makes the JSON part on another thread.
+pub fn structure_into(
+    atlas: &Atlas,
+    json: impl FnOnce() -> Vec<u8>,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
     let mut w = Writer {
         out: Vec::new(),
         strings: FxIndexMap::default(),
@@ -267,21 +339,25 @@ pub fn structure_with(atlas: &Atlas, json: impl FnOnce() -> Vec<u8>) -> Vec<u8> 
         );
     }
     let columns = std::mem::take(&mut w.out);
-    let json = json();
 
-    let mut out = MAGIC.to_vec();
+    out.write_all(MAGIC)?;
     let strings: Vec<&str> = w.strings.keys().copied().collect();
-    w.out = Vec::new();
     w.num(strings.len() as u64);
     for s in &strings {
         w.num(s.len() as u64);
         w.out.extend_from_slice(s.as_bytes());
+        if w.out.len() >= 1 << 16 {
+            out.write_all(&w.out)?;
+            w.out.clear();
+        }
     }
+    out.write_all(&w.out)?;
+    w.out.clear();
+    let json = json();
     w.num(json.len() as u64);
-    w.out.extend_from_slice(&json);
-    out.extend_from_slice(&w.out);
-    out.extend_from_slice(&columns);
-    out
+    out.write_all(&w.out)?;
+    out.write_all(&json)?;
+    out.write_all(&columns)
 }
 
 struct Reader<'b> {

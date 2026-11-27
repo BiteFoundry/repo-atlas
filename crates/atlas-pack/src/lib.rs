@@ -127,16 +127,21 @@ pub enum Level {
 
 /// gzip with a fixed header (no file name, mtime 0) so the same data always packs to the same bytes.
 fn gzip(bytes: &[u8], level: Level) -> Vec<u8> {
+    let mut enc = gzip_writer(level);
+    enc.write_all(bytes).expect("writing to memory");
+    enc.finish().expect("writing to memory")
+}
+
+/// The encoder [`gzip`] writes into, for input that comes in parts.
+fn gzip_writer(level: Level) -> flate2::write::GzEncoder<Vec<u8>> {
     let level = match level {
         Level::Smallest => Compression::best(),
         Level::Quickest => Compression::fast(),
     };
-    let mut enc = GzBuilder::new()
+    GzBuilder::new()
         .mtime(0)
         .operating_system(3)
-        .write(Vec::new(), level);
-    enc.write_all(bytes).expect("writing to memory");
-    enc.finish().expect("writing to memory")
+        .write(Vec::new(), level)
 }
 
 fn swap(src: &mut String, from: &str, to: &str, what: &str) -> anyhow::Result<()> {
@@ -193,13 +198,20 @@ fn code_chunks_gz(atlas: &atlas_model::Atlas, level: Level) -> Vec<(usize, Strin
 
 /// The data in the packed form: the two script elements and how many bytes went into them. The
 /// code chunks and the JSON part of the structure are made on other threads beside the columns.
+/// The structure goes into gzip as it is written: its string table is compressed while the JSON
+/// part is still being made (gzip gives the same bytes however its input is cut).
 fn packed_tag(atlas: &atlas_model::Atlas, level: Level) -> anyhow::Result<(String, usize)> {
     let (s, chunks) = std::thread::scope(|sc| {
         let chunks = sc.spawn(|| code_chunks_gz(atlas, level));
         let rest = sc.spawn(|| atlas_model::packed::rest(atlas));
-        let structure =
-            atlas_model::packed::structure_with(atlas, || rest.join().expect("the JSON part"));
-        let s = gzip(&structure, level);
+        let mut enc = gzip_writer(level);
+        atlas_model::packed::structure_into(
+            atlas,
+            || rest.join().expect("the JSON part"),
+            &mut enc,
+        )
+        .expect("writing to memory");
+        let s = enc.finish().expect("writing to memory");
         (s, chunks.join().expect("the code chunks"))
     });
     let tag = format!(
@@ -223,11 +235,83 @@ fn packed_tag(atlas: &atlas_model::Atlas, level: Level) -> anyhow::Result<(Strin
 
 /// The page `repo-atlas pack` writes.
 pub fn pack(viewer: &Viewer, data: &Value, encoding: Encoding) -> anyhow::Result<Packed> {
-    let (wasm, made) = beside(viewer, Level::Smallest, || pack_data(data, encoding));
-    let (minified, tag, embedded) = made?;
+    pack_prepared(viewer, prepare(data, encoding)?)
+}
+
+/// The data read for [`pack_prepared`]: the records (packed) or the minified JSON (json), and the
+/// minified JSON's length. Made apart so that `repo-atlas pack` can read the data while it is
+/// being validated, and let the JSON go before packing.
+pub struct Prepared {
+    raw_len: usize,
+    data: PreparedData,
+}
+
+enum PreparedData {
+    Packed(Box<atlas_model::Atlas>),
+    Json(String),
+}
+
+/// Counts what is written.
+struct Count(usize);
+
+impl Write for Count {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`Prepared`] from the data. For the packed form the minified JSON is only counted, beside
+/// reading the records.
+pub fn prepare(data: &Value, encoding: Encoding) -> anyhow::Result<Prepared> {
+    match encoding {
+        Encoding::Packed => {
+            let (raw_len, atlas) = std::thread::scope(|s| {
+                let counted = s.spawn(|| {
+                    let mut n = Count(0);
+                    serde_json::to_writer(&mut n, data).map(|()| n.0)
+                });
+                let atlas = atlas_model::Atlas::deserialize(data);
+                (counted.join().expect("counting the JSON"), atlas)
+            });
+            let raw_len = raw_len.context("데이터 직렬화 실패")?;
+            let atlas = atlas.context("데이터 읽기 실패")?;
+            Ok(Prepared {
+                raw_len,
+                data: PreparedData::Packed(Box::new(atlas)),
+            })
+        }
+        Encoding::Json => {
+            let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;
+            Ok(Prepared {
+                raw_len: minified.len(),
+                data: PreparedData::Json(minified),
+            })
+        }
+    }
+}
+
+/// The page `repo-atlas pack` writes, from data read by [`prepare`].
+pub fn pack_prepared(viewer: &Viewer, prepared: Prepared) -> anyhow::Result<Packed> {
+    let Prepared { raw_len, data } = prepared;
+    let (wasm, made) = beside(viewer, Level::Smallest, || match &data {
+        PreparedData::Packed(atlas) => packed_tag(atlas, Level::Smallest),
+        PreparedData::Json(minified) => Ok((
+            format!(
+                r#"<script id="atlas-data" type="application/json">{}</script>"#,
+                minified.replace('<', LT_ESCAPE)
+            ),
+            minified.len(),
+        )),
+    });
+    let (tag, embedded) = made?;
+    drop(data);
     Ok(Packed {
         html: page(viewer, &tag, &wasm)?,
-        raw_len: minified,
+        raw_len,
         gzip_len: embedded,
     })
 }
@@ -239,25 +323,6 @@ fn beside<T: Send>(viewer: &Viewer, level: Level, f: impl FnOnce() -> T) -> (Vec
         let t = f();
         (wasm.join().expect("the engine gzip"), t)
     })
-}
-
-/// The data's script elements, the data's minified JSON length and how many bytes went in.
-fn pack_data(data: &Value, encoding: Encoding) -> anyhow::Result<(usize, String, usize)> {
-    let minified = serde_json::to_string(data).context("데이터 직렬화 실패")?;
-    let (tag, embedded) = match encoding {
-        Encoding::Packed => {
-            let atlas = atlas_model::Atlas::deserialize(data).context("데이터 읽기 실패")?;
-            packed_tag(&atlas, Level::Smallest)?
-        }
-        Encoding::Json => (
-            format!(
-                r#"<script id="atlas-data" type="application/json">{}</script>"#,
-                minified.replace('<', LT_ESCAPE)
-            ),
-            minified.len(),
-        ),
-    };
-    Ok((minified.len(), tag, embedded))
 }
 
 /// A page for data already read, in the packed form.

@@ -822,7 +822,14 @@ fn run_pack(
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let data = read_json(file)?;
-    let report = validate(&data);
+    // the records are read while the data is validated; only valid data is packed, and the JSON
+    // goes before packing
+    let (report, prepared) = std::thread::scope(|s| {
+        let prepared = s.spawn(|| pack::prepare(&data, encoding));
+        let report = validate(&data);
+        (report, prepared.join().expect("reading the data"))
+    });
+    drop(data);
     for w in &report.warnings {
         writeln!(stdout, "WARN  {}  {}", w.code, w.message).context("출력 실패")?;
     }
@@ -840,7 +847,7 @@ fn run_pack(
         Some(t) => pack::Viewer::from_file(t)?,
         None => pack::Viewer::embedded(),
     };
-    let built = pack::pack(&viewer, &data, encoding)?;
+    let built = pack::pack_prepared(&viewer, prepared?)?;
     std::fs::write(&out, &built.html).with_context(|| format!("{} 쓰기 실패", out.display()))?;
     let shown = std::path::absolute(&out).unwrap_or(out);
     writeln!(stdout, "{}  {}", shown.display(), built.summary(encoding)).context("출력 실패")?;
