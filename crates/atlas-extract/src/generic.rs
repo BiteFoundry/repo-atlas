@@ -24,7 +24,7 @@
 use crate::Ctx;
 use crate::index::{Kind, LocalKind, Pos, Range};
 use crate::symbol::{Desc, Symbol};
-use crate::syntax::{Shape, TyRaw};
+use crate::syntax::{Call, Shape, TyRaw};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 type Pid = u32;
@@ -688,6 +688,302 @@ impl<'c, 'a> An<'c, 'a> {
     }
 }
 
+impl<'c, 'a> An<'c, 'a> {
+    /// The state before any call is read: each document's type parameters and definitions, what
+    /// every function takes, and the self types of each trait's implementations.
+    fn new(ctx: &'c Ctx<'a>, members: &'c HashSet<&'c str>) -> Self {
+        let ix = ctx.ix;
+        let mut an = An {
+            ctx,
+            members,
+            pids: HashMap::new(),
+            owners: Vec::new(),
+            local_defs: Vec::new(),
+            def_loc: HashMap::new(),
+            fns: Vec::new(),
+            trait_pats: HashMap::new(),
+            trait_pats_unnamed: HashMap::new(),
+            inst: HashMap::new(),
+            empty_is_top: false,
+        };
+        for (di, d) in ix.documents.iter().enumerate() {
+            let mut v = Vec::new();
+            if let Some(s) = ctx.syntax[di].as_ref() {
+                for o in &s.generics {
+                    let ps = o
+                        .params
+                        .iter()
+                        .map(|(n, p)| (n.clone(), an.pid(di, *p)))
+                        .collect();
+                    v.push((o.range, ps));
+                }
+            }
+            an.owners.push(v);
+            an.local_defs.push(
+                d.local_occ
+                    .iter()
+                    .filter(|(_, _, def)| *def)
+                    .map(|(p, s, _)| (s.as_str(), *p))
+                    .collect(),
+            );
+            for def in &d.defs {
+                an.def_loc
+                    .entry(def.symbol.as_str())
+                    .or_insert((di, def.at));
+            }
+        }
+        an.fns = (0..ctx.defs.len()).map(|i| an.fn_info(i)).collect();
+        for (di, s) in ctx.syntax.iter().enumerate() {
+            let Some(s) = s else { continue };
+            for im in &s.impls {
+                if let Some((name, at)) = &im.trait_ {
+                    let t = an.resolve(&im.self_ty, di, im.range.start, None, &HashMap::new(), 0);
+                    match ctx.symbol_at(di, *at) {
+                        Some(sym) => an.trait_pats.entry(sym.to_string()).or_default().push(t),
+                        None => an
+                            .trait_pats_unnamed
+                            .entry(name.clone())
+                            .or_default()
+                            .push(t),
+                    }
+                }
+            }
+        }
+        an
+    }
+
+    /// One document's calls of functions with type parameters: what each argument binds, and
+    /// the functions named where this cannot see the call (their parameters become `Top`).
+    fn doc_contribs(&self, di: usize) -> (Vec<Contrib>, Vec<usize>) {
+        let ctx = self.ctx;
+        let d = &ctx.ix.documents[di];
+        let mut contribs: Vec<Contrib> = Vec::new();
+        let mut tops: Vec<usize> = Vec::new();
+        let syn = ctx.syntax[di].as_ref();
+        let lines: Vec<&str> = ctx.texts[di]
+            .as_deref()
+            .map(|t| t.lines().collect())
+            .unwrap_or_default();
+        for r in &d.refs {
+            let Some(targets) = ctx.by_symbol.get(r.symbol.as_str()) else {
+                continue;
+            };
+            let targets: Vec<usize> = targets
+                .iter()
+                .copied()
+                .filter(|&f| self.fns[f].as_ref().is_some_and(|fi| !fi.ctx.is_empty()))
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            // `use` items and doc comments name functions without calling them
+            if syn.is_some_and(|s| s.use_ranges.iter().any(|u| u.contains(r.at)))
+                || lines
+                    .get(r.at.line as usize)
+                    .is_some_and(|l| l.trim_start().starts_with("//"))
+            {
+                continue;
+            }
+            let call = syn.and_then(|s| {
+                let i = s.calls.partition_point(|c| c.at < r.at);
+                s.calls.get(i).filter(|c| c.at == r.at)
+            });
+            let Some(call) = call else {
+                tops.extend(&targets);
+                continue;
+            };
+            let g = ctx.enclosing(di, r.at);
+            for f in targets {
+                self.call_contribs(di, r.at, g, call, f, &mut contribs);
+            }
+        }
+        (contribs, tops)
+    }
+
+    /// What one call of `f` (written at `at`, inside `g`) binds: the receiver and arguments
+    /// against its parameters, `Q::<A>::f` and `f::<A>`, and `Top` for a parameter it does not show.
+    fn call_contribs(
+        &self,
+        di: usize,
+        at: Pos,
+        g: Option<usize>,
+        call: &Call,
+        f: usize,
+        contribs: &mut Vec<Contrib>,
+    ) {
+        let fi = self.fns[f].as_ref().expect("filtered");
+        let mut eqs: Vec<(Ty, Ty, bool)> = Vec::new();
+        let has_self = fi.inputs.first().is_some_and(|(_, _, s)| *s);
+        let mut shapes: Vec<&Shape> = call.shapes.iter().collect();
+        if call.method {
+            if let (true, Some(recv)) = (has_self, &call.recv) {
+                eqs.push((fi.inputs[0].1.clone(), self.type_of(di, g, recv, at), true));
+            }
+        } else if has_self && !shapes.is_empty() {
+            let s0 = shapes.remove(0);
+            eqs.push((fi.inputs[0].1.clone(), self.type_of(di, g, s0, at), true));
+        }
+        let rest = fi.inputs.iter().filter(|(_, _, s)| !*s);
+        for ((_, pt, _), s) in rest.zip(shapes) {
+            eqs.push((pt.clone(), self.type_of(di, g, s, at), false));
+        }
+        let self_ty = g
+            .and_then(|g| self.fns[g].as_ref())
+            .and_then(|x| x.self_ty.clone());
+        let none = HashMap::new();
+        if let (Some(q), Some(st)) = (&call.qual, &fi.self_ty)
+            && !q.args.is_empty()
+        {
+            let args = q
+                .args
+                .iter()
+                .map(|a| self.resolve(a, di, at, self_ty.as_ref(), &none, 0))
+                .collect();
+            eqs.push((st.clone(), Ty::Named(q.name.clone(), args), false));
+        }
+        for (k, t) in call.turbofish.iter().enumerate() {
+            if let Some(&p) = fi.own.get(k) {
+                let t = self.resolve(t, di, at, self_ty.as_ref(), &none, 0);
+                eqs.push((Ty::Param(p), t, false));
+            }
+        }
+        let mut bound = Vec::new();
+        for (p, _, _) in &eqs {
+            p.params(&mut bound);
+        }
+        if fi.ctx.iter().any(|p| !bound.contains(p)) {
+            // a parameter this call does not show (only in the return type, say)
+            for &p in &fi.ctx {
+                if !bound.contains(&p) {
+                    contribs.push(Contrib {
+                        f,
+                        g: None,
+                        pat: Ty::Param(p),
+                        act: Ty::Top,
+                        recv: false,
+                    });
+                }
+            }
+        }
+        for (pat, act, recv) in eqs {
+            contribs.push(Contrib {
+                f,
+                g,
+                pat,
+                act,
+                recv,
+            });
+        }
+    }
+
+    /// A trait call's receiver (or the type it names) and argument types, read once before the
+    /// fixed point; `None` when the call cannot be read.
+    fn dyn_pre(&self, s: &DynSite) -> Option<DynPre> {
+        let ctx = self.ctx;
+        let syn = ctx.syntax[s.doc].as_ref()?;
+        let i = syn.calls.partition_point(|c| c.at < s.at);
+        let call = syn.calls.get(i).filter(|c| c.at == s.at)?;
+        let g = ctx.enclosing(s.doc, s.at);
+        let ty = |sh: &Shape| self.type_of(s.doc, g, sh, s.at);
+        let self_ty = g
+            .and_then(|g| self.fns[g].as_ref())
+            .and_then(|x| x.self_ty.clone());
+        let (st, exact, args) = if call.method {
+            (
+                ty(call.recv.as_ref()?),
+                false,
+                call.shapes.iter().map(ty).collect(),
+            )
+        } else {
+            let q = call.qual.as_ref()?;
+            let rest: Vec<Ty> = call.shapes.iter().skip(1).map(ty).collect();
+            if let Some(t) = &q.qself {
+                (
+                    self.resolve(t, s.doc, s.at, self_ty.as_ref(), &HashMap::new(), 0),
+                    true,
+                    rest,
+                )
+            } else if q.name == "Self" {
+                (self_ty.clone().unwrap_or(Ty::Top), true, rest)
+            } else if let Some(p) = self.lookup(s.doc, q.at, &q.name) {
+                (Ty::Param(p), true, rest)
+            } else if ctx
+                .symbol_at(s.doc, q.at)
+                .is_some_and(|x| ctx.ix.kind(x) == Kind::Trait)
+            {
+                (ty(call.shapes.first()?), false, rest)
+            } else {
+                return None;
+            }
+        };
+        Some(DynPre {
+            g,
+            self_ty: st,
+            exact,
+            args,
+        })
+    }
+
+    /// One round of a trait call: the implementations it can reach bind their parameters, or,
+    /// when this cannot tell which, every implementation's parameters get `Top`.
+    fn bind_site(&mut self, s: &DynSite, pre: Option<&DynPre>) -> bool {
+        let mut changed = false;
+        let sel = match pre {
+            Some(pre) => self.select(s, pre),
+            None => Sel::All,
+        };
+        match sel {
+            Sel::All => {
+                for &f in &s.impls {
+                    changed |= self.top_all(f);
+                }
+            }
+            Sel::Some(v) => {
+                let pre = pre.expect("selected");
+                for (f, x) in v {
+                    changed |= self.bind_impl(f, x, pre);
+                }
+            }
+        }
+        changed
+    }
+
+    /// An implementation `f` a trait call reaches with self type `x`: its self type and
+    /// parameters against the call's, `Top` for the parameters the call does not show.
+    fn bind_impl(&mut self, f: usize, x: Ty, pre: &DynPre) -> bool {
+        let Some(fi) = self.fns[f].as_ref() else {
+            return false;
+        };
+        let mut eqs: Vec<(Ty, Ty, Option<usize>)> = Vec::new();
+        if let Some(st) = &fi.self_ty {
+            eqs.push((st.clone(), x, None));
+        }
+        // `args` leave out the receiver (the first argument of `T::m(x, …)`)
+        let ins = fi.inputs.iter().filter(|(_, _, s)| !*s);
+        for ((_, pt, _), at) in ins.zip(&pre.args) {
+            eqs.push((pt.clone(), at.clone(), pre.g));
+        }
+        let mut bound = Vec::new();
+        for (p, _, _) in &eqs {
+            p.params(&mut bound);
+        }
+        let unbound: Vec<Pid> = fi
+            .ctx
+            .iter()
+            .copied()
+            .filter(|p| !bound.contains(p))
+            .collect();
+        let mut changed = false;
+        for p in unbound {
+            changed |= self.join(f, p, Ty::Top);
+        }
+        for (pat, act, g) in eqs {
+            changed |= self.bind(f, &pat, &act, g, false);
+        }
+        changed
+    }
+}
+
 /// For each site, the implementations it can reach (`None`: all of `impls`).
 pub(crate) fn narrow(
     ctx: &Ctx,
@@ -695,175 +991,14 @@ pub(crate) fn narrow(
     sites: &[DynSite],
 ) -> Vec<Option<HashSet<usize>>> {
     let ix = ctx.ix;
-    let mut an = An {
-        ctx,
-        members,
-        pids: HashMap::new(),
-        owners: Vec::new(),
-        local_defs: Vec::new(),
-        def_loc: HashMap::new(),
-        fns: Vec::new(),
-        trait_pats: HashMap::new(),
-        trait_pats_unnamed: HashMap::new(),
-        inst: HashMap::new(),
-        empty_is_top: false,
-    };
-    for (di, d) in ix.documents.iter().enumerate() {
-        let mut v = Vec::new();
-        if let Some(s) = ctx.syntax[di].as_ref() {
-            for o in &s.generics {
-                let ps = o
-                    .params
-                    .iter()
-                    .map(|(n, p)| (n.clone(), an.pid(di, *p)))
-                    .collect();
-                v.push((o.range, ps));
-            }
-        }
-        an.owners.push(v);
-        an.local_defs.push(
-            d.local_occ
-                .iter()
-                .filter(|(_, _, def)| *def)
-                .map(|(p, s, _)| (s.as_str(), *p))
-                .collect(),
-        );
-        for def in &d.defs {
-            an.def_loc
-                .entry(def.symbol.as_str())
-                .or_insert((di, def.at));
-        }
-    }
-    an.fns = (0..ctx.defs.len()).map(|i| an.fn_info(i)).collect();
-    for (di, s) in ctx.syntax.iter().enumerate() {
-        let Some(s) = s else { continue };
-        for im in &s.impls {
-            if let Some((name, at)) = &im.trait_ {
-                let t = an.resolve(&im.self_ty, di, im.range.start, None, &HashMap::new(), 0);
-                match ctx.symbol_at(di, *at) {
-                    Some(sym) => an.trait_pats.entry(sym.to_string()).or_default().push(t),
-                    None => an
-                        .trait_pats_unnamed
-                        .entry(name.clone())
-                        .or_default()
-                        .push(t),
-                }
-            }
-        }
-    }
+    let mut an = An::new(ctx, members);
 
     // call sites of functions with type parameters
     // each document's calls on their own, on several threads; put together in document order
     let per_doc = crate::par::map(
         ix.documents.len(),
         |di| ix.documents[di].refs.len(),
-        |di| {
-            let an = &an;
-            let d = &ix.documents[di];
-            let mut contribs: Vec<Contrib> = Vec::new();
-            let mut tops: Vec<usize> = Vec::new();
-            let syn = ctx.syntax[di].as_ref();
-            let lines: Vec<&str> = ctx.texts[di]
-                .as_deref()
-                .map(|t| t.lines().collect())
-                .unwrap_or_default();
-            for r in &d.refs {
-                let Some(targets) = ctx.by_symbol.get(r.symbol.as_str()) else {
-                    continue;
-                };
-                let targets: Vec<usize> = targets
-                    .iter()
-                    .copied()
-                    .filter(|&f| an.fns[f].as_ref().is_some_and(|fi| !fi.ctx.is_empty()))
-                    .collect();
-                if targets.is_empty() {
-                    continue;
-                }
-                // `use` items and doc comments name functions without calling them
-                if syn.is_some_and(|s| s.use_ranges.iter().any(|u| u.contains(r.at)))
-                    || lines
-                        .get(r.at.line as usize)
-                        .is_some_and(|l| l.trim_start().starts_with("//"))
-                {
-                    continue;
-                }
-                let call = syn.and_then(|s| {
-                    let i = s.calls.partition_point(|c| c.at < r.at);
-                    s.calls.get(i).filter(|c| c.at == r.at)
-                });
-                let Some(call) = call else {
-                    tops.extend(&targets);
-                    continue;
-                };
-                let g = ctx.enclosing(di, r.at);
-                for f in targets {
-                    let fi = an.fns[f].as_ref().expect("filtered");
-                    let mut eqs: Vec<(Ty, Ty, bool)> = Vec::new();
-                    let has_self = fi.inputs.first().is_some_and(|(_, _, s)| *s);
-                    let mut shapes: Vec<&Shape> = call.shapes.iter().collect();
-                    if call.method {
-                        if let (true, Some(recv)) = (has_self, &call.recv) {
-                            eqs.push((fi.inputs[0].1.clone(), an.type_of(di, g, recv, r.at), true));
-                        }
-                    } else if has_self && !shapes.is_empty() {
-                        let s0 = shapes.remove(0);
-                        eqs.push((fi.inputs[0].1.clone(), an.type_of(di, g, s0, r.at), true));
-                    }
-                    let rest = fi.inputs.iter().filter(|(_, _, s)| !*s);
-                    for ((_, pt, _), s) in rest.zip(shapes) {
-                        eqs.push((pt.clone(), an.type_of(di, g, s, r.at), false));
-                    }
-                    let self_ty = g
-                        .and_then(|g| an.fns[g].as_ref())
-                        .and_then(|x| x.self_ty.clone());
-                    let none = HashMap::new();
-                    if let (Some(q), Some(st)) = (&call.qual, &fi.self_ty)
-                        && !q.args.is_empty()
-                    {
-                        let args = q
-                            .args
-                            .iter()
-                            .map(|a| an.resolve(a, di, r.at, self_ty.as_ref(), &none, 0))
-                            .collect();
-                        eqs.push((st.clone(), Ty::Named(q.name.clone(), args), false));
-                    }
-                    for (k, t) in call.turbofish.iter().enumerate() {
-                        if let Some(&p) = fi.own.get(k) {
-                            let t = an.resolve(t, di, r.at, self_ty.as_ref(), &none, 0);
-                            eqs.push((Ty::Param(p), t, false));
-                        }
-                    }
-                    let mut bound = Vec::new();
-                    for (p, _, _) in &eqs {
-                        p.params(&mut bound);
-                    }
-                    if fi.ctx.iter().any(|p| !bound.contains(p)) {
-                        // a parameter this call does not show (only in the return type, say)
-                        for &p in &fi.ctx {
-                            if !bound.contains(&p) {
-                                contribs.push(Contrib {
-                                    f,
-                                    g: None,
-                                    pat: Ty::Param(p),
-                                    act: Ty::Top,
-                                    recv: false,
-                                });
-                            }
-                        }
-                    }
-                    for (pat, act, recv) in eqs {
-                        contribs.push(Contrib {
-                            f,
-                            g,
-                            pat,
-                            act,
-                            recv,
-                        });
-                    }
-                }
-            }
-            (contribs, tops)
-        },
+        |di| an.doc_contribs(di),
     );
     let mut contribs: Vec<Contrib> = Vec::new();
     let mut tops: Vec<usize> = Vec::new();
@@ -878,53 +1013,7 @@ pub(crate) fn narrow(
     }
 
     // trait calls
-    let pres: Vec<Option<DynPre>> = sites
-        .iter()
-        .map(|s| {
-            let syn = ctx.syntax[s.doc].as_ref()?;
-            let i = syn.calls.partition_point(|c| c.at < s.at);
-            let call = syn.calls.get(i).filter(|c| c.at == s.at)?;
-            let g = ctx.enclosing(s.doc, s.at);
-            let ty = |sh: &Shape| an.type_of(s.doc, g, sh, s.at);
-            let self_ty = g
-                .and_then(|g| an.fns[g].as_ref())
-                .and_then(|x| x.self_ty.clone());
-            let (st, exact, args) = if call.method {
-                (
-                    ty(call.recv.as_ref()?),
-                    false,
-                    call.shapes.iter().map(ty).collect(),
-                )
-            } else {
-                let q = call.qual.as_ref()?;
-                let rest: Vec<Ty> = call.shapes.iter().skip(1).map(ty).collect();
-                if let Some(t) = &q.qself {
-                    (
-                        an.resolve(t, s.doc, s.at, self_ty.as_ref(), &HashMap::new(), 0),
-                        true,
-                        rest,
-                    )
-                } else if q.name == "Self" {
-                    (self_ty.clone().unwrap_or(Ty::Top), true, rest)
-                } else if let Some(p) = an.lookup(s.doc, q.at, &q.name) {
-                    (Ty::Param(p), true, rest)
-                } else if ctx
-                    .symbol_at(s.doc, q.at)
-                    .is_some_and(|x| ix.kind(x) == Kind::Trait)
-                {
-                    (ty(call.shapes.first()?), false, rest)
-                } else {
-                    return None;
-                }
-            };
-            Some(DynPre {
-                g,
-                self_ty: st,
-                exact,
-                args,
-            })
-        })
-        .collect();
+    let pres: Vec<Option<DynPre>> = sites.iter().map(|s| an.dyn_pre(s)).collect();
 
     // the fixed point: types only grow. What `tops` and an argument type without type parameters
     // bind is the same every round, so after the first round they change nothing.
@@ -943,50 +1032,7 @@ pub(crate) fn narrow(
             }
         }
         for (s, pre) in sites.iter().zip(&pres) {
-            let sel = match pre {
-                Some(pre) => an.select(s, pre),
-                None => Sel::All,
-            };
-            match sel {
-                Sel::All => {
-                    for &f in &s.impls {
-                        changed |= an.top_all(f);
-                    }
-                }
-                Sel::Some(v) => {
-                    let pre = pre.as_ref().expect("selected");
-                    for (f, x) in v {
-                        let Some(fi) = an.fns[f].as_ref() else {
-                            continue;
-                        };
-                        let mut eqs: Vec<(Ty, Ty, Option<usize>)> = Vec::new();
-                        if let Some(st) = &fi.self_ty {
-                            eqs.push((st.clone(), x, None));
-                        }
-                        // `args` leave out the receiver (the first argument of `T::m(x, …)`)
-                        let ins = fi.inputs.iter().filter(|(_, _, s)| !*s);
-                        for ((_, pt, _), at) in ins.zip(&pre.args) {
-                            eqs.push((pt.clone(), at.clone(), pre.g));
-                        }
-                        let mut bound = Vec::new();
-                        for (p, _, _) in &eqs {
-                            p.params(&mut bound);
-                        }
-                        let unbound: Vec<Pid> = fi
-                            .ctx
-                            .iter()
-                            .copied()
-                            .filter(|p| !bound.contains(p))
-                            .collect();
-                        for p in unbound {
-                            changed |= an.join(f, p, Ty::Top);
-                        }
-                        for (pat, act, g) in eqs {
-                            changed |= an.bind(f, &pat, &act, g, false);
-                        }
-                    }
-                }
-            }
+            changed |= an.bind_site(s, pre.as_ref());
         }
         if !changed {
             if an.empty_is_top {
