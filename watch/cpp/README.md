@@ -229,9 +229,10 @@ C3-2(정확도)가 더했다. 규칙과 까닭은 `docs/result-cpp3/C3-2.md`에 
 
 정답 수: 함수 35(C1 34, C3 1), 엣지 38(C1 call 17, C1 dyn 8, C3 call 11, C3 dyn 2), 커맨드 4(C1 main 1, C2 CLI 3), 있으면 안 되는 엣지 7. 의존 기반 클래스의 초기화(`Text`의 `View<Char>(p, n)`)는 libclang에서 호출 식이 아니라 `outOfScope`에 적음. `crates/atlas-cpp/tests/precise.rs`가 세 길(repo-atlas의 CMake configure, 밖에서 만든 `compile_commands.json`, `CMakeLists.txt`가 없는 사본)로 만들어 대조함.
 
-C3-2가 고친 정답은 둘이다.
+C3-2가 고친 정답은 둘이다. 같은 규칙으로 C3-3의 rocksdb 정답도 main에 옮긴 뒤 고쳤다(마지막 항목).
 
 - `watch/cpp/leveldb.json`: 표본 10, 15, 17, 25번에서 `EnvWrapper`의 메서드가 자기 자신으로 가는 `dyn` 4개를 빼고 `outOfScope`에 적음. Rust 추출기와 C/C++ 추출기 모두 자기 자신으로 가는 엣지(직접 재귀 포함)를 만들지 않기 때문. 엣지는 48개에서 44개
 - `fixtures/cpp-core/expected.json`: `Shape::describe`가 부르는 `name()`은 `Square`가 override하므로 `Shape::name`으로 가는 엣지가 `call`에서 `dyn`(`conf: inferred`)으로 바뀜. leveldb 19번, 25번(`Env::RemoveFile`, `Env::NewAppendableFile`)의 정답과 같은 규칙
+- `watch/cpp/rocksdb.json`(15단계를 main에 옮긴 뒤): 표본 11, 13, 21, 25번의 `FSWritableFile::PositionedAppend`, `Iterator::columns`, `TransactionBaseImpl::Put`, `DB::Put`은 override가 있는 메서드 자신의 정의라 `call`에서 `dyn`으로. 엣지 75개 그대로(call 25 → 21, dyn 50 → 54)
 
 `scripts/cpp-compare.mjs`의 "실행 파일 이름 (C3-2)" 표는 C1 커맨드의 `path`와 데이터 `BIN` 커맨드의 `label`, 두 낱말 이상인 CLI 경로의 첫 낱말이 `BIN` 커맨드 이름인지를 본다. 이름이 다른 것은 보고서(`--report`)의 `targetsFrom`이 `cmake`나 `cmake-configure`일 때만 실패로 센다. 맨 위 폴더 타깃(lz4의 Makefile 빌드)은 프로그램 이름을 알 수 없어서다.

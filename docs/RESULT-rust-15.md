@@ -518,7 +518,9 @@ StackBite(12.1초): `chan` 26 → 70. 새 엣지 48개를 모두 소스로 판�
   - uv, qdrant, mdBook의 데이터와 보고서가 s15 실행 파일의 것과 바이트 단위로 같음
   - C/C++ 고정 사례 일곱(`cpp-mini`, `cpp-core`, `cpp-indirect`, `cpp-tests`, `cpp-cli`, `cpp-http`, `cpp-precise`, `--no-cache`)과 감시 다섯(lz4, leveldb, ninja, curl, rocksdb)의 데이터와 보고서가 main 실행 파일의 것과 바이트 단위로 같음
 - Windows PC의 main 작업 폴더에 남은 `crates/atlas-pack/src/lib.rs`의 커밋하지 않은 수정은 그 PC에서 정리할 몫. 같은 CRLF 처리가 바탕 커밋 `91fa842`에 들어 있음
-- C3 쪽에 남은 것: `watch.mjs`의 C/C++ 다섯은 main 실행 파일로도 기준과 다름(종료 1). 기준을 C3-3(`53e9f17`) 때 썼고 그 뒤 C3-1, C3-2, C3-5가 합쳐짐. 프로그램 이름, 가상 호출, 미해결 호출 수가 바뀌었고, rocksdb 정답 엣지는 75/75에서 71/75(`call` 넷이 다른 종류로)가 됨. atlas-cpp 범위라 이 단계에서는 기준을 고치지 않음
+- C/C++ 감시 다섯은 main 실행 파일로도 기준과 달랐음(종료 1). 기준은 C3-3(`53e9f17`)이 `1aa2d8d` 위에서 썼고, 그 뒤 C3-1, C3-2, C3-5가 합쳐졌기 때문. 바뀐 항목은 정답 대조의 프로그램 이름(C3-2), 가상 호출의 `dyn`, 미해결 호출(leveldb 159 → 54, ninja 1,424 → 181, rocksdb 81,580 → 35,191)과 그에 따른 엣지 수
+- rocksdb 정답 엣지가 71/75였던 것은 정답 파일 쪽 문제였음. 표본 11, 13, 21, 25번에서 override가 있는 가상 메서드 자신의 정의로 가는 엣지를 `call`로 적었음. C3-2가 leveldb 19번, 25번과 `fixtures/cpp-core`에 쓴 규칙(`dyn`)을 나란히 진행한 C3-3이 받지 못한 것. `watch/cpp/rocksdb.json`에서 넷을 `dyn`으로 고쳐 75/75. 추출기 코드는 고치지 않음
+- 그 뒤 main 실행 파일(`a8573b0`)로 C/C++ 다섯의 기준을 고침(`--reuse --update`). 고친 뒤 감시 아홉 모두 기준 안(종료 0)
 
 ### 재지 못한 것
 

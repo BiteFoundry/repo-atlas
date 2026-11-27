@@ -9912,9 +9912,10 @@
       "site": 11,
       "from": "rocksdb::CompositeWritableFileWrapper::PositionedAppend(const Slice &, uint64_t) @env/composite_env.cc",
       "to": "rocksdb::FSWritableFile::PositionedAppend(const Slice &, uint64_t, const IOOptions &, IODebugContext *)",
-      "kind": "call",
+      "kind": "dyn",
       "at": "env/composite_env.cc:130",
-      "stage": "C1"
+      "stage": "C1",
+      "note": "가상 함수 호출. 부른 메서드 자신의 정의(override가 있음). leveldb 19번, 25번과 같은 규칙(C3-2)"
     },
     {
       "site": 11,
@@ -10019,9 +10020,10 @@
       "site": 13,
       "from": "rocksdb::AttributeGroupIteratorImpl::AddToAttributeGroups(const autovector<MultiCfIteratorInfo> &)",
       "to": "rocksdb::Iterator::columns() const",
-      "kind": "call",
+      "kind": "dyn",
       "at": "db/attribute_group_iterator_impl.cc:16",
-      "stage": "C1"
+      "stage": "C1",
+      "note": "가상 함수 호출. 부른 메서드 자신의 정의(override가 있음). leveldb 19번, 25번과 같은 규칙(C3-2)"
     },
     {
       "site": 13,
@@ -10127,9 +10129,10 @@
       "site": 21,
       "from": "rocksdb::TransactionBaseImpl::Put(const Slice &, const Slice &)",
       "to": "rocksdb::TransactionBaseImpl::Put(ColumnFamilyHandle *, const Slice &, const Slice &, const bool)",
-      "kind": "call",
+      "kind": "dyn",
       "at": "utilities/transactions/transaction_base.h:160",
-      "stage": "C1"
+      "stage": "C1",
+      "note": "가상 함수 호출. 부른 메서드 자신의 정의(override가 있음). leveldb 19번, 25번과 같은 규칙(C3-2)"
     },
     {
       "site": 21,
@@ -10176,9 +10179,10 @@
       "site": 25,
       "from": "rocksdb::DB::Put(const WriteOptions &, const Slice &, const Slice &, const Slice &)",
       "to": "rocksdb::DB::Put(const WriteOptions &, ColumnFamilyHandle *, const Slice &, const Slice &, const Slice &)",
-      "kind": "call",
+      "kind": "dyn",
       "at": "include/rocksdb/db.h:625",
-      "stage": "C1"
+      "stage": "C1",
+      "note": "가상 함수 호출. 부른 메서드 자신의 정의(override가 있음). leveldb 19번, 25번과 같은 규칙(C3-2)"
     },
     {
       "site": 25,
