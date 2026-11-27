@@ -947,6 +947,10 @@ impl Found {
             }
             for c in &f.classes {
                 let e = classes.entry(c.usr.as_str()).or_insert_with(|| c.clone());
+                // 17-2: the same class from another unit mostly has the same members
+                if e.public == c.public {
+                    continue;
+                }
                 for p in &c.public {
                     if !e.public.contains(p) {
                         e.public.push(p.clone());

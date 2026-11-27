@@ -1805,7 +1805,7 @@ pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
             }
             for c in &f.calls {
                 if let Some(i) = function(&c.func)
-                    && seen_c.insert((i, c.callee.clone(), c.arg, c.word.clone(), c.branch))
+                    && seen_c.insert((i, c.callee.as_str(), c.arg, &c.word, c.branch))
                 {
                     calls.push((c, i));
                 }
