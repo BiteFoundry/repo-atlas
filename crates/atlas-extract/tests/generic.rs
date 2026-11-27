@@ -101,6 +101,25 @@ fn defaulted_trait_method_reaches_default_by_call_and_overrides_by_dyn() {
             "scaled -> Scale::factor call",
         ]
     );
+    // inside `Shape::summary` (default impl), `self.label()` excludes `Square` (which overrides
+    // `summary`) and keeps `Circle` (which only overrides `label`)
+    assert_eq!(
+        from(&e, "Shape::summary"),
+        [
+            "Shape::summary -> <Circle as Shape>::label dyn?",
+            "Shape::summary -> Shape::label call",
+        ]
+    );
+    // when the receiver is not `self` (`other.label()`), even an impl overriding `peer_label`
+    // stays reachable as `other`
+    assert_eq!(
+        from(&e, "Shape::peer_label"),
+        [
+            "Shape::peer_label -> <Circle as Shape>::label dyn?",
+            "Shape::peer_label -> <Square as Shape>::label dyn?",
+            "Shape::peer_label -> Shape::label call",
+        ]
+    );
 }
 
 #[test]

@@ -4,6 +4,17 @@ pub trait Shape {
     fn label(&self) -> &'static str {
         "shape"
     }
+
+    /// default method calling another method on `self`: Square overrides `summary` so its `label`
+    /// override is excluded here, while Circle only overrides `label` and stays reachable
+    fn summary(&self) -> &'static str {
+        self.label()
+    }
+
+    /// default method calling `label` on a non-`self` receiver: every `label` override stays
+    fn peer_label(&self, other: &dyn Shape) -> &'static str {
+        other.label()
+    }
 }
 
 pub trait Scale {
@@ -24,6 +35,14 @@ impl Shape for Square {
 
     fn label(&self) -> &'static str {
         "square"
+    }
+
+    fn summary(&self) -> &'static str {
+        "sq"
+    }
+
+    fn peer_label(&self, other: &dyn Shape) -> &'static str {
+        other.label()
     }
 }
 
