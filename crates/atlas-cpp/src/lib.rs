@@ -499,6 +499,11 @@ pub fn doc_comment(raw: &str) -> Option<String> {
 /// exclusive) with the common indentation removed, like the Rust extractor's.
 pub fn cut(text: &str, start: parse::At, end: parse::At) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
+    cut_lines(&lines, start, end)
+}
+
+/// [`cut`] on the file's lines.
+fn cut_lines(lines: &[&str], start: parse::At, end: parse::At) -> Option<String> {
     let (first, last) = (
         start.line.checked_sub(1)? as usize,
         end.line.checked_sub(1)? as usize,
@@ -783,7 +788,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
 
     let t = Instant::now();
     let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
-    let (atlas, mut report) = assemble(o, &scope, &targets, &project, &units, &tus, &read);
+    let (atlas, mut report) = assemble(o, &scope, &targets, &project, &units, tus, &read);
     report.compile_commands = cc.display().to_string();
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
     report.skipped_units = skipped;
@@ -814,7 +819,7 @@ fn assemble(
     targets: &Targets,
     project: &tests_api::Project,
     units: &[(String, Unit)],
-    tus: &[Tu],
+    mut tus: Vec<Tu>,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> (Atlas, BuildReport) {
     let _ = scope;
@@ -831,7 +836,7 @@ fn assemble(
     // C3-3: a set beside the list, so that a large repository's tens of thousands of unresolved
     // calls are not compared with each other (the list keeps its first-seen order)
     let mut unresolved_seen: HashSet<&str> = HashSet::new();
-    for tu in tus {
+    for tu in &tus {
         if let Some(f) = &tu.failed {
             report.failed_units.push(format!("{}: {f}", tu.file));
         }
@@ -880,74 +885,112 @@ fn assemble(
     laps.lap("sites");
     // 1. definitions merged by (USR, file, line): one function seen by several units is one, and
     // two programs' functions of the same name (each `main`) stay two
+    // 17-2: the units' definitions are moved here, not copied, and one seen again is dropped
+    // with its unit's copy, so a header function read by hundreds of units is held once
     let mut merged: Vec<Merged> = Vec::new();
-    let mut by_key: HashMap<(String, String, u32), usize> = HashMap::new();
-    // C3-3: (merged index, callee, position) of the calls already kept. A header function read by
-    // hundreds of units brings its calls from each; looking them up in the kept list was
-    // quadratic in a large C++ repository
-    let mut kept_calls: HashSet<(usize, &str, parse::At)> = HashSet::new();
+    // USR → (file, start line, merged index): looked up with the definition's own strings
+    let mut by_key: HashMap<String, Vec<(String, u32, usize)>> = HashMap::new();
+    // C3-3: (merged index, position) → the kept calls there (indices into its `calls`). A header
+    // function read by hundreds of units brings its calls from each; looking them up in the kept
+    // list was quadratic in a large C++ repository
+    let mut kept_calls: HashMap<(usize, parse::At), Vec<usize>> = HashMap::new();
     // virtual method → the methods it overrides directly
     let mut bases: HashMap<String, Vec<String>> = HashMap::new();
-    for (ui, tu) in tus.iter().enumerate() {
-        for v in &tu.virtuals {
-            let e = bases.entry(v.usr.clone()).or_default();
-            for b in &v.overrides {
+    let add_bases = |bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[String]| {
+        let add = |e: &mut Vec<String>| {
+            for b in overrides {
                 if !e.contains(b) {
                     e.push(b.clone());
                 }
+            }
+        };
+        match bases.get_mut(usr) {
+            Some(e) => add(e),
+            None => {
+                let mut e = Vec::new();
+                add(&mut e);
+                bases.insert(usr.to_string(), e);
             }
         }
-        for d in &tu.defs {
-            let e = bases.entry(d.usr.clone()).or_default();
-            for b in &d.overrides {
-                if !e.contains(b) {
-                    e.push(b.clone());
-                }
-            }
-            let key = (d.usr.clone(), d.file.clone(), d.start.line);
-            match by_key.get(&key) {
-                Some(&i) => {
+    };
+    for (ui, tu) in tus.iter_mut().enumerate() {
+        for v in std::mem::take(&mut tu.virtuals) {
+            add_bases(&mut bases, &v.usr, &v.overrides);
+        }
+        for mut d in std::mem::take(&mut tu.defs) {
+            add_bases(&mut bases, &d.usr, &d.overrides);
+            let found = by_key.get(d.usr.as_str()).and_then(|l| {
+                l.iter()
+                    .find(|(f, line, _)| *f == d.file && *line == d.start.line)
+                    .map(|x| x.2)
+            });
+            let calls = std::mem::take(&mut d.calls);
+            match found {
+                Some(i) => {
                     let m = &mut merged[i];
                     m.units.push(ui);
-                    for c in &d.calls {
-                        if kept_calls.insert((i, c.usr.as_str(), c.at)) {
-                            m.calls.push((c.clone(), ui));
+                    for c in calls {
+                        let kept = kept_calls.entry((i, c.at)).or_default();
+                        if !kept.iter().any(|&k| m.calls[k].0.usr == c.usr) {
+                            kept.push(m.calls.len());
+                            m.calls.push((c, ui));
                         }
                     }
                 }
                 None => {
-                    for c in &d.calls {
-                        kept_calls.insert((merged.len(), c.usr.as_str(), c.at));
+                    let i = merged.len();
+                    for (k, c) in calls.iter().enumerate() {
+                        kept_calls.entry((i, c.at)).or_default().push(k);
                     }
-                    by_key.insert(key, merged.len());
+                    by_key.entry(d.usr.clone()).or_default().push((
+                        d.file.clone(),
+                        d.start.line,
+                        i,
+                    ));
                     merged.push(Merged {
-                        def: d.clone(),
+                        def: d,
                         units: vec![ui],
-                        calls: d.calls.iter().map(|c| (c.clone(), ui)).collect(),
+                        calls: calls.into_iter().map(|c| (c, ui)).collect(),
                     });
                 }
             }
         }
     }
+    drop(by_key);
+    drop(kept_calls);
     laps.lap("merge");
     // file order, then where they start
     merged.sort_by(|a, b| {
         (a.def.file.as_str(), a.def.start).cmp(&(b.def.file.as_str(), b.def.start))
     });
-    // code: functions whose text cannot be cut are left out
-    let mut texts: HashMap<String, Option<String>> = HashMap::new();
+    // code: functions whose text cannot be cut are left out. The functions of a file are next to
+    // each other now, so each file is read and split into lines once (17-2: splitting it again for
+    // each of its functions was most of this step)
     let mut codes: Vec<String> = Vec::with_capacity(merged.len());
-    merged.retain(|m| {
-        let text = texts
-            .entry(m.def.file.clone())
-            .or_insert_with(|| read(&m.def.file));
-        match text.as_deref().and_then(|t| cut(t, m.def.start, m.def.end)) {
-            Some(c) => {
-                codes.push(c);
-                true
+    let mut keep = vec![false; merged.len()];
+    let mut first = 0;
+    while first < merged.len() {
+        let file = &merged[first].def.file;
+        let end = first
+            + merged[first..]
+                .iter()
+                .take_while(|m| m.def.file == *file)
+                .count();
+        if let Some(text) = read(file) {
+            let lines: Vec<&str> = text.lines().collect();
+            for (k, m) in merged.iter().enumerate().take(end).skip(first) {
+                if let Some(c) = cut_lines(&lines, m.def.start, m.def.end) {
+                    codes.push(c);
+                    keep[k] = true;
+                }
             }
-            None => false,
         }
+        first = end;
+    }
+    let mut k = 0;
+    merged.retain(|_| {
+        k += 1;
+        keep[k - 1]
     });
 
     laps.lap("code");
@@ -1003,7 +1046,7 @@ fn assemble(
         project,
         targets,
         unit_targets: &unit_targets,
-        tus,
+        tus: &tus,
         merged: &merged,
         target_of: &target_of,
     });
@@ -1159,7 +1202,7 @@ fn assemble(
     laps.lap("edges");
     // indirect edges after the direct ones: a pair keeps its first kind
     let ind = indirect::resolve(
-        tus,
+        &tus,
         &indirect::Graph {
             defs: merged
                 .iter()
@@ -1426,7 +1469,7 @@ fn assemble(
             summaries: (0..merged.len()).map(summary_of).collect(),
             graph: (0..merged.len()).map(|k| c2.graph(k)).collect(),
         },
-        tus,
+        &tus,
     );
     commands.extend(cli.commands);
     report.adapters.add_cli(cli.report);
