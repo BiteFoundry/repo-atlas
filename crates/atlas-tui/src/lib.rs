@@ -120,6 +120,8 @@ fn event_loop<'a>(
         if applied {
             continue;
         }
+        // until a key comes: the search index and the rest that can wait (see `App::idle`)
+        while !event::poll(Duration::ZERO)? && !app.idle() {}
         let Event::Key(k) = event::read()? else {
             continue;
         };

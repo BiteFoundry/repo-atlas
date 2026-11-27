@@ -511,7 +511,7 @@ pub fn history(f: &mut Frame, area: Rect, app: &mut App) {
             ""
         };
         let inside = app.diff_on && i > app.base && i <= app.head;
-        let chip = match app.verdicts.get(i).copied().flatten() {
+        let chip = match app.verdicts().get(i).copied().flatten() {
             Some(v) if i > 0 => {
                 let (t, _, c) = verdict_text(v);
                 Span::styled(format!("[{t}]"), Style::new().fg(c))

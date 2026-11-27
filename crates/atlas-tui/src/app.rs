@@ -4,6 +4,7 @@ use atlas_engine::{Change, Diff, Engine, Kin, Merged, Verdict, View};
 use atlas_model::schema::{Command, Edge, Function};
 use atlas_model::{Atlas, Lang};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -12,6 +13,9 @@ use std::sync::mpsc::Sender;
 pub const MAX_ROWS: usize = 5000;
 /// Levels the tree opens by itself (the handler is level 1), as the web viewer's default.
 const AUTO_DEPTH: u32 = 3;
+/// Functions [`App::idle`] adds to the search index at a time: a few milliseconds on a large atlas,
+/// so a key pressed meanwhile waits no longer than that.
+const IDLE_STEP: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -253,8 +257,9 @@ pub struct App<'a> {
     pub base: usize,
     pub head: usize,
     pub cur: Cur<'a>,
-    /// Each commit's verdict against the one before it
-    pub verdicts: Vec<Option<Verdict>>,
+    /// Each commit's verdict against the one before it, made when first asked for (see
+    /// [`App::verdicts`])
+    verdicts: OnceCell<Vec<Option<Verdict>>>,
     pub middle: Middle,
     pub impact: Scroll,
     /// A message for the key line, until the next key
@@ -379,9 +384,9 @@ impl<'a> App<'a> {
         if view.snapshot.commands.is_empty() {
             return Err("커맨드가 없는 데이터".into());
         }
+        // the search index (hundreds of milliseconds on a large atlas) and the history's verdicts
+        // are made after the first screen, while no key waits (see `App::idle`)
         let stats = view.reach_counts();
-        view.search(""); // builds the search index now rather than on the first query
-        let verdicts = engine.verdicts();
         let crate_names = atlas
             .crates
             .iter()
@@ -403,7 +408,7 @@ impl<'a> App<'a> {
             base,
             head,
             cur,
-            verdicts,
+            verdicts: OnceCell::new(),
             middle: if diff_on {
                 Middle::Impact
             } else {
@@ -447,6 +452,23 @@ impl<'a> App<'a> {
             .unwrap_or(0);
         app.cmds.follow = true;
         Ok(app)
+    }
+
+    /// Each commit's verdict against the one before it (`None` for the first).
+    pub fn verdicts(&self) -> &[Option<Verdict>] {
+        self.verdicts.get_or_init(|| self.engine.verdicts())
+    }
+
+    /// Work done while no key waits, a little at a time: the search index of the snapshot on
+    /// screen (as the web viewer builds it while the page is idle), then the history's verdicts.
+    /// True when there is none left. A search or the history before that makes what it needs at
+    /// once; the results are the same however the work is cut.
+    pub fn idle(&self) -> bool {
+        if !self.view().prepare_search(IDLE_STEP) {
+            return false;
+        }
+        self.verdicts();
+        true
     }
 
     pub fn view(&self) -> &View<'a> {

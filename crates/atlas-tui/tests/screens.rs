@@ -400,6 +400,40 @@ fn moves_while_computing() {
     }
 }
 
+/// The work left for while no key waits (`App::idle`: the search index, the history's verdicts)
+/// changes no screen, done whole, cut short or not at all before the keys.
+#[test]
+fn idle_work_keeps_screens() {
+    for fixture in ["synth-small", "strata", "cpp-synth"] {
+        let atlas = load(fixture);
+        let sample = (atlas.ui.as_ref())
+            .and_then(|u| u.samples.as_ref())
+            .and_then(|s| s.first())
+            .cloned()
+            .unwrap_or_else(|| "handler".into());
+        let shown = |idle: Option<usize>| {
+            let mut app = App::new(&atlas).expect("app");
+            let mut out = screen(&mut app, 140, 40);
+            match idle {
+                Some(n) => {
+                    for _ in 0..n {
+                        app.idle();
+                    }
+                }
+                None => while !app.idle() {},
+            }
+            for keys in ["/ $sample enter", "down", "esc r", "esc [ / $sample enter"] {
+                press(&mut app, keys, &sample);
+                out.push_str(&screen(&mut app, 140, 40));
+            }
+            out
+        };
+        let none = shown(Some(0));
+        assert_eq!(shown(None), none, "{fixture}: all idle work first");
+        assert_eq!(shown(Some(1)), none, "{fixture}: one idle step first");
+    }
+}
+
 /// A comparison asked for after another one stops that one between its steps.
 #[test]
 fn newer_request_stops_older() {
