@@ -2310,14 +2310,17 @@ impl<'a> Index<'a> {
     }
 
     fn overrides(&self, usr: &str) -> Vec<&'a str> {
-        let mut out: Vec<&str> = Vec::new();
-        let mut stack = vec![usr.to_string()];
-        let mut seen: HashSet<String> = HashSet::from([usr.to_string()]);
+        let mut out: Vec<&'a str> = Vec::new();
+        if !self.overriders.contains_key(usr) {
+            return out;
+        }
+        let mut stack: Vec<&str> = vec![usr];
+        let mut seen: HashSet<&str> = HashSet::from([usr]);
         while let Some(u) = stack.pop() {
-            for &o in self.overriders.get(u.as_str()).into_iter().flatten() {
-                if seen.insert(o.to_string()) {
+            for &o in self.overriders.get(u).into_iter().flatten() {
+                if seen.insert(o) {
                     out.push(o);
-                    stack.push(o.to_string());
+                    stack.push(o);
                 }
             }
         }
@@ -2342,14 +2345,34 @@ impl<'a> Index<'a> {
 type Held = BTreeSet<(usize, Option<String>)>;
 
 pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
+    let mut laps = crate::Laps::new("indirect");
     let ix = Index::new(g);
     let mut report = Report::default();
 
     // 1. slots: functions go in, slots flow into slots, to a fixed point
     let mut held: HashMap<String, Held> = HashMap::new();
     let mut next: HashMap<String, Vec<String>> = HashMap::new();
+    // 17-2: a header's flows come again from every unit that reads it. What a slot or a return
+    // value adds to `next` does not depend on the unit, so a flow seen before adds it no more; a
+    // function still resolves in its own unit
+    type FlowKey<'t> = (
+        &'t str,
+        &'t [Val],
+        Option<&'t str>,
+        Option<(&'t str, usize)>,
+    );
+    let mut seen_flows: HashSet<FlowKey> = HashSet::new();
     for (unit, tu) in tus.iter().enumerate() {
         for f in &tu.indirect.flows {
+            let first = seen_flows.insert((
+                f.to.as_str(),
+                f.from.as_slice(),
+                f.table.as_deref(),
+                f.virt.as_ref().map(|(u, i)| (u.as_str(), *i)),
+            ));
+            if !first && !f.from.iter().any(|v| matches!(v, Val::Fn { .. })) {
+                continue;
+            }
             let mut to = vec![f.to.clone()];
             if let Some((u, i)) = &f.virt {
                 to.extend(ix.overrides(u).into_iter().map(|o| format!("p:{o}#{i}")));
@@ -2359,12 +2382,18 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
                     Val::Fn { usr, def } => {
                         if let Some(i) = ix.function(usr, def, None, unit) {
                             for t in &to {
-                                held.entry(t.clone())
-                                    .or_default()
-                                    .insert((i, f.table.clone()));
+                                match held.get_mut(t.as_str()) {
+                                    Some(h) => {
+                                        h.insert((i, f.table.clone()));
+                                    }
+                                    None => {
+                                        held.insert(t.clone(), Held::from([(i, f.table.clone())]));
+                                    }
+                                }
                             }
                         }
                     }
+                    Val::Slot(_) | Val::Ret { .. } if !first => {}
                     Val::Slot(k) => {
                         for t in &to {
                             next.entry(k.clone()).or_default().push(t.clone());
@@ -2389,6 +2418,7 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
         v.sort();
         v.dedup();
     }
+    laps.lap("flows");
     let mut work: Vec<String> = held.keys().cloned().collect();
     work.sort();
     while let Some(k) = work.pop() {
@@ -2430,6 +2460,7 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
         }
     };
 
+    laps.lap("fixpoint");
     // 2. sites, each once, in function and source order
     let mut sites: Vec<(usize, usize, &Site)> = Vec::new();
     let mut seen = HashSet::new();
@@ -2520,9 +2551,12 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
             }
         }
     }
+    // 17-2: a set beside the list, which keeps its order
+    let mut listed: HashSet<String> = unresolved_at.iter().cloned().collect();
     for tu in tus {
         for o in &tu.indirect.outside {
-            if !unresolved_at.contains(o) {
+            if !listed.contains(o) {
+                listed.insert(o.clone());
                 report.unresolved += 1;
                 unresolved_at.push(o.clone());
             }
@@ -2530,8 +2564,10 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
     }
     report.timers = timers.len();
 
+    laps.lap("sites");
     // 3. channels
     let (chan, channels) = channels(tus, &ix);
+    laps.lap("channels");
     report.channels = channels;
     edges.extend(chan);
     report.unresolved_at = unresolved_at.into_iter().take(KEPT).collect();
@@ -2586,18 +2622,36 @@ fn channels(tus: &[crate::parse::Tu], ix: &Index) -> (Vec<Found>, usize) {
     }
     // callers: (caller, call fact) per callee
     let mut callers: HashMap<usize, Vec<(usize, &CallFact)>> = HashMap::new();
+    // 17-2: (callee, caller, fwd, obj_t) already there; looking each up in the callee's list was
+    // quadratic for a function called from many places
+    let mut kept: HashSet<(usize, usize, bool, Option<&str>)> = HashSet::new();
+    // a call fact seen before in a unit of the same target reaches the same functions, all kept
+    type FactKey<'t> = (
+        &'t Owner,
+        &'t str,
+        [bool; 2],
+        [Option<&'t str>; 2],
+        Option<usize>,
+    );
+    let mut seen: HashSet<FactKey> = HashSet::new();
     for (unit, tu) in tus.iter().enumerate() {
+        let target = ix.g.unit_targets.get(unit).copied().flatten();
         for c in &tu.indirect.calls {
+            if !seen.insert((
+                &c.owner,
+                c.usr.as_str(),
+                [c.dynamic, c.fwd],
+                [c.obj.as_deref(), c.obj_t.as_deref()],
+                target,
+            )) {
+                continue;
+            }
             let Some(from) = ix.owner(&c.owner) else {
                 continue;
             };
             for t in ix.targets(&c.usr, c.dynamic, Some(from), unit) {
-                let e = callers.entry(t).or_default();
-                if !e
-                    .iter()
-                    .any(|(f, x)| *f == from && x.fwd == c.fwd && x.obj_t == c.obj_t)
-                {
-                    e.push((from, c));
+                if kept.insert((t, from, c.fwd, c.obj_t.as_deref())) {
+                    callers.entry(t).or_default().push((from, c));
                 }
             }
         }
