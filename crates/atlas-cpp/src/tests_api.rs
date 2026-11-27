@@ -921,11 +921,20 @@ pub(crate) struct Found {
     pub report: Report,
 }
 
-impl Found {
-    pub fn new(i: &Input) -> Self {
-        let m = i.merged;
-        let mut report = Report::default();
-        // facts of every unit, each once
+/// The facts of every unit, each once, sorted the way [`Found::new`] reads them.
+struct Gathered<'a> {
+    regs: Vec<&'a Reg>,
+    macro_vars: Vec<&'a MacroVar>,
+    classes: HashMap<&'a str, Class>,
+    decls: Vec<&'a Decl>,
+    sigs: Vec<&'a SigCall>,
+    assigns: Vec<&'a SigAssign>,
+}
+
+impl<'a> Gathered<'a> {
+    /// Gathers the facts of every unit, leaving out the ones an earlier unit showed; a class's
+    /// public members are those of all its units.
+    fn gather(tus: &'a [crate::parse::Tu]) -> Self {
         let mut regs: Vec<&Reg> = Vec::new();
         let mut macro_vars: Vec<&MacroVar> = Vec::new();
         let mut classes: HashMap<&str, Class> = HashMap::new();
@@ -933,7 +942,7 @@ impl Found {
         let mut sigs: Vec<&SigCall> = Vec::new();
         let mut assigns: Vec<&SigAssign> = Vec::new();
         let mut seen = HashSet::new();
-        for tu in i.tus {
+        for tu in tus {
             let f = &tu.tests_api;
             for r in &f.regs {
                 if seen.insert(("r", r.file.as_str(), r.line, r.name.as_str())) {
@@ -947,6 +956,10 @@ impl Found {
             }
             for c in &f.classes {
                 let e = classes.entry(c.usr.as_str()).or_insert_with(|| c.clone());
+                // 17-2: the same class from another unit mostly has the same members
+                if e.public == c.public {
+                    continue;
+                }
                 for p in &c.public {
                     if !e.public.contains(p) {
                         e.public.push(p.clone());
@@ -974,327 +987,515 @@ impl Found {
             |r: &Reg| usize::from(!matches!(r.name.as_str(), "AddTestPattern" | "AddTestName"));
         regs.sort_by(|a, b| (rank(a), &a.file, a.line).cmp(&(rank(b), &b.file, b.line)));
         sigs.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+        Self {
+            regs,
+            macro_vars,
+            classes,
+            decls,
+            sigs,
+            assigns,
+        }
+    }
+}
 
+/// Finds merged functions by USR, by the class they are members of, and test bodies.
+struct Lookup<'a> {
+    m: &'a [Merged],
+    by_usr: HashMap<&'a str, Vec<usize>>,
+    classes: &'a HashMap<&'a str, Class>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(m: &'a [Merged], classes: &'a HashMap<&'a str, Class>) -> Self {
         let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
         for (k, x) in m.iter().enumerate() {
             by_usr.entry(x.def.usr.as_str()).or_default().push(k);
         }
-        let def_of = |u: &str, file: &str| -> Option<usize> {
-            let list = by_usr.get(u)?;
-            list.iter()
-                .find(|&&k| m[k].def.file == file)
-                .or(list.first())
-                .copied()
+        Self { m, by_usr, classes }
+    }
+
+    /// The definition of USR `u`: the one in `file` if there is one, else the first.
+    fn def_of(&self, u: &str, file: &str) -> Option<usize> {
+        let list = self.by_usr.get(u)?;
+        list.iter()
+            .find(|&&k| self.m[k].def.file == file)
+            .or(list.first())
+            .copied()
+    }
+
+    /// The USR of the class function `k` is a member of.
+    fn class_of(&self, k: usize) -> Option<&'a str> {
+        let u = self.m[k].def.usr.as_str();
+        u.rfind("@F@").or_else(|| u.rfind("@FT@")).map(|p| &u[..p])
+    }
+
+    /// The `TestBody` member of `class`.
+    fn test_body_of(&self, class: &str) -> Option<usize> {
+        self.m.iter().position(|x| {
+            x.def.name == "TestBody"
+                && x.def.usr.starts_with(class)
+                && x.def.usr[class.len()..].starts_with("@F@TestBody")
+        })
+    }
+
+    /// The `TestBody` in `file` whose scope ends with `scope`.
+    fn body_named(&self, file: &str, scope: &[String]) -> Option<usize> {
+        self.m.iter().position(|x| {
+            x.def.name == "TestBody" && x.def.file == file && x.def.scope.ends_with(scope)
+        })
+    }
+
+    /// A fixture's set-up and tear-down: constructors, destructors, SetUp, TearDown of the
+    /// test's class and the repository classes it derives from.
+    fn fixture(&self, body: usize) -> Vec<usize> {
+        let Some(c) = self.class_of(body) else {
+            return Vec::new();
         };
-        let class_of = |k: usize| -> Option<&str> {
-            let u = m[k].def.usr.as_str();
-            u.rfind("@F@").or_else(|| u.rfind("@FT@")).map(|p| &u[..p])
-        };
-        let test_body_of = |class: &str| -> Option<usize> {
-            m.iter().position(|x| {
-                x.def.name == "TestBody"
-                    && x.def.usr.starts_with(class)
-                    && x.def.usr[class.len()..].starts_with("@F@TestBody")
-            })
-        };
-        let body_named = |file: &str, scope: &[String]| -> Option<usize> {
-            m.iter().position(|x| {
-                x.def.name == "TestBody" && x.def.file == file && x.def.scope.ends_with(scope)
-            })
-        };
-        // a fixture's set-up and tear-down: constructors, destructors, SetUp, TearDown of the
-        // test's class and the repository classes it derives from
-        let fixture = |body: usize| -> Vec<usize> {
-            let Some(c) = class_of(body) else {
-                return Vec::new();
-            };
-            let mut out = Vec::new();
-            let mut stack = vec![c.to_string()];
-            let mut done = HashSet::new();
-            while let Some(c) = stack.pop() {
-                if !done.insert(c.clone()) {
-                    continue;
-                }
-                for (k, x) in m.iter().enumerate() {
-                    let d = &x.def;
-                    let member = d.usr.starts_with(&c) && d.usr[c.len()..].starts_with("@F");
-                    let setup = matches!(d.kind, FnKind::Constructor | FnKind::Destructor)
-                        || ["SetUp", "TearDown", "SetUpTestSuite", "TearDownTestSuite"]
-                            .contains(&d.name.as_str());
-                    if member && setup && k != body {
-                        out.push(k);
-                    }
-                }
-                if let Some(cl) = classes.get(c.as_str()) {
-                    stack.extend(cl.bases.iter().cloned());
+        let mut out = Vec::new();
+        let mut stack = vec![c.to_string()];
+        let mut done = HashSet::new();
+        while let Some(c) = stack.pop() {
+            if !done.insert(c.clone()) {
+                continue;
+            }
+            for (k, x) in self.m.iter().enumerate() {
+                let d = &x.def;
+                let member = d.usr.starts_with(&c) && d.usr[c.len()..].starts_with("@F");
+                let setup = matches!(d.kind, FnKind::Constructor | FnKind::Destructor)
+                    || ["SetUp", "TearDown", "SetUpTestSuite", "TearDownTestSuite"]
+                        .contains(&d.name.as_str());
+                if member && setup && k != body {
+                    out.push(k);
                 }
             }
-            out
-        };
-
-        let mut cases: Vec<Case> = Vec::new();
-        let mut bodies: HashSet<usize> = HashSet::new();
-        let first = |v: &Vec<Vec<String>>, n: usize| v.get(n).and_then(|a| a.first()).cloned();
-        let flat = |r: &Reg| -> Vec<String> { r.args.iter().flatten().cloned().collect() };
-        // TEST_P patterns (class, suite, name) and TYPED_TEST_P names (suite, name, body)
-        let mut patterns: Vec<(String, String, String, usize)> = Vec::new();
-        let mut typed_p: Vec<(String, String, usize)> = Vec::new();
-        let unmatched = |what: String, report: &mut Report| report.unmatched.push(what);
-        for r in &regs {
-            let at = format!("{}:{}", r.file, r.line);
-            match (r.name.as_str(), r.class.as_str()) {
-                ("MakeAndRegisterTestInfo", _) => {
-                    let (Some(s), Some(n)) = (first(&r.args, 0), first(&r.args, 1)) else {
-                        continue;
-                    };
-                    match r.holder.as_deref().and_then(test_body_of) {
-                        Some(b) => {
-                            bodies.insert(b);
-                            let mut starts = vec![b];
-                            starts.extend(fixture(b));
-                            cases.push(Case {
-                                name: format!("{s}.{n}"),
-                                framework: "gtest".into(),
-                                starts,
-                                direct: None,
-                            });
-                        }
-                        None => unmatched(format!("gtest {s}.{n} {at}"), &mut report),
-                    }
-                }
-                ("AddTestPattern", _) => {
-                    let (Some(s), Some(n)) = (first(&r.args, 0), first(&r.args, 1)) else {
-                        continue;
-                    };
-                    match r.holder.as_deref().and_then(test_body_of) {
-                        Some(b) => {
-                            bodies.insert(b);
-                            let class = r.holder.clone().unwrap_or_default();
-                            patterns.push((class, s, n, b));
-                        }
-                        None => unmatched(format!("gtest TEST_P {s}.{n} {at}"), &mut report),
-                    }
-                }
-                ("AddTestSuiteInstantiation", _) => {
-                    let prefix = first(&r.args, 0).unwrap_or_default();
-                    let Some(suite) = r.targs.first() else {
-                        continue;
-                    };
-                    for (class, s, n, b) in &patterns {
-                        let derives = classes
-                            .get(class.as_str())
-                            .is_some_and(|c| c.bases.contains(suite));
-                        if derives {
-                            let mut starts = vec![*b];
-                            starts.extend(fixture(*b));
-                            let p = if prefix.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{prefix}/")
-                            };
-                            cases.push(Case {
-                                name: format!("{p}{s}.{n}/*"),
-                                framework: "gtest".into(),
-                                starts,
-                                direct: None,
-                            });
-                        }
-                    }
-                }
-                ("AddTestName", _) => {
-                    let f = flat(r);
-                    let [.., s, n] = f.as_slice() else { continue };
-                    let scope = [format!("gtest_suite_{s}_"), n.clone()];
-                    match body_named(&r.file, &scope) {
-                        Some(b) => {
-                            bodies.insert(b);
-                            typed_p.push((s.clone(), n.clone(), b));
-                        }
-                        None => unmatched(format!("gtest TYPED_TEST_P {s}.{n} {at}"), &mut report),
-                    }
-                }
-                ("Register", c) if c.starts_with("TypeParameterizedTestSuite") => {
-                    let f = flat(r);
-                    let (Some(prefix), Some(suite)) = (f.first(), f.get(1)) else {
-                        continue;
-                    };
-                    for (s, n, b) in &typed_p {
-                        if s == suite {
-                            let mut starts = vec![*b];
-                            starts.extend(fixture(*b));
-                            cases.push(Case {
-                                name: format!("{prefix}/{s}/*.{n}"),
-                                framework: "gtest".into(),
-                                starts,
-                                direct: None,
-                            });
-                        }
-                    }
-                }
-                ("Register", c) if c.starts_with("TypeParameterizedTest") => {
-                    let f = flat(r);
-                    let (Some(s), Some(n)) = (f.get(1), f.get(2)) else {
-                        continue;
-                    };
-                    match body_named(&r.file, &[format!("{s}_{n}_Test")]) {
-                        Some(b) => {
-                            bodies.insert(b);
-                            let mut starts = vec![b];
-                            starts.extend(fixture(b));
-                            cases.push(Case {
-                                name: format!("{s}/*.{n}"),
-                                framework: "gtest".into(),
-                                starts,
-                                direct: None,
-                            });
-                        }
-                        None => unmatched(format!("gtest TYPED_TEST {s}.{n} {at}"), &mut report),
-                    }
-                }
-                ("AutoReg", _) | ("regTest", _) => {
-                    let catch = r.name == "AutoReg";
-                    let name = if catch {
-                        r.args.last().and_then(|a| a.first()).cloned()
-                    } else {
-                        first(&r.args, 0)
-                    };
-                    let Some(name) = name else { continue };
-                    match r.refs.iter().find_map(|u| def_of(u, &r.file)) {
-                        Some(b) => {
-                            bodies.insert(b);
-                            let mut starts = vec![b];
-                            if catch {
-                                starts.extend(fixture(b));
-                            }
-                            cases.push(Case {
-                                name,
-                                framework: if catch { "Catch2" } else { "doctest" }.into(),
-                                starts,
-                                direct: None,
-                            });
-                        }
-                        None => unmatched(format!("{} {name} {at}", r.name), &mut report),
-                    }
-                }
-                _ => {}
+            if let Some(cl) = self.classes.get(c.as_str()) {
+                stack.extend(cl.bases.iter().cloned());
             }
         }
-        let own: Vec<String> = i
+        out
+    }
+
+    /// Where the walk of a test with this body starts: the body, then its fixture's.
+    fn starts(&self, body: usize) -> Vec<usize> {
+        let mut starts = vec![body];
+        starts.extend(self.fixture(body));
+        starts
+    }
+}
+
+/// The tests the frameworks' registrations name (gtest, Catch2, doctest) and their bodies; a
+/// registration whose function is not found goes to `report.unmatched`.
+fn registered(regs: &[&Reg], l: &Lookup, report: &mut Report) -> (Vec<Case>, HashSet<usize>) {
+    let mut cases: Vec<Case> = Vec::new();
+    let mut bodies: HashSet<usize> = HashSet::new();
+    let first = |v: &Vec<Vec<String>>, n: usize| v.get(n).and_then(|a| a.first()).cloned();
+    let flat = |r: &Reg| -> Vec<String> { r.args.iter().flatten().cloned().collect() };
+    // TEST_P patterns (class, suite, name) and TYPED_TEST_P names (suite, name, body)
+    let mut patterns: Vec<(String, String, String, usize)> = Vec::new();
+    let mut typed_p: Vec<(String, String, usize)> = Vec::new();
+    for r in regs {
+        let at = format!("{}:{}", r.file, r.line);
+        match (r.name.as_str(), r.class.as_str()) {
+            ("MakeAndRegisterTestInfo", _) => {
+                let (Some(s), Some(n)) = (first(&r.args, 0), first(&r.args, 1)) else {
+                    continue;
+                };
+                match r.holder.as_deref().and_then(|h| l.test_body_of(h)) {
+                    Some(b) => {
+                        bodies.insert(b);
+                        cases.push(Case {
+                            name: format!("{s}.{n}"),
+                            framework: "gtest".into(),
+                            starts: l.starts(b),
+                            direct: None,
+                        });
+                    }
+                    None => report.unmatched.push(format!("gtest {s}.{n} {at}")),
+                }
+            }
+            ("AddTestPattern", _) => {
+                let (Some(s), Some(n)) = (first(&r.args, 0), first(&r.args, 1)) else {
+                    continue;
+                };
+                match r.holder.as_deref().and_then(|h| l.test_body_of(h)) {
+                    Some(b) => {
+                        bodies.insert(b);
+                        let class = r.holder.clone().unwrap_or_default();
+                        patterns.push((class, s, n, b));
+                    }
+                    None => report.unmatched.push(format!("gtest TEST_P {s}.{n} {at}")),
+                }
+            }
+            ("AddTestSuiteInstantiation", _) => {
+                let prefix = first(&r.args, 0).unwrap_or_default();
+                let Some(suite) = r.targs.first() else {
+                    continue;
+                };
+                for (class, s, n, b) in &patterns {
+                    let derives = l
+                        .classes
+                        .get(class.as_str())
+                        .is_some_and(|c| c.bases.contains(suite));
+                    if derives {
+                        let starts = l.starts(*b);
+                        let p = if prefix.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{prefix}/")
+                        };
+                        cases.push(Case {
+                            name: format!("{p}{s}.{n}/*"),
+                            framework: "gtest".into(),
+                            starts,
+                            direct: None,
+                        });
+                    }
+                }
+            }
+            ("AddTestName", _) => {
+                let f = flat(r);
+                let [.., s, n] = f.as_slice() else { continue };
+                let scope = [format!("gtest_suite_{s}_"), n.clone()];
+                match l.body_named(&r.file, &scope) {
+                    Some(b) => {
+                        bodies.insert(b);
+                        typed_p.push((s.clone(), n.clone(), b));
+                    }
+                    None => report
+                        .unmatched
+                        .push(format!("gtest TYPED_TEST_P {s}.{n} {at}")),
+                }
+            }
+            ("Register", c) if c.starts_with("TypeParameterizedTestSuite") => {
+                let f = flat(r);
+                let (Some(prefix), Some(suite)) = (f.first(), f.get(1)) else {
+                    continue;
+                };
+                for (s, n, b) in &typed_p {
+                    if s == suite {
+                        cases.push(Case {
+                            name: format!("{prefix}/{s}/*.{n}"),
+                            framework: "gtest".into(),
+                            starts: l.starts(*b),
+                            direct: None,
+                        });
+                    }
+                }
+            }
+            ("Register", c) if c.starts_with("TypeParameterizedTest") => {
+                let f = flat(r);
+                let (Some(s), Some(n)) = (f.get(1), f.get(2)) else {
+                    continue;
+                };
+                match l.body_named(&r.file, &[format!("{s}_{n}_Test")]) {
+                    Some(b) => {
+                        bodies.insert(b);
+                        cases.push(Case {
+                            name: format!("{s}/*.{n}"),
+                            framework: "gtest".into(),
+                            starts: l.starts(b),
+                            direct: None,
+                        });
+                    }
+                    None => report
+                        .unmatched
+                        .push(format!("gtest TYPED_TEST {s}.{n} {at}")),
+                }
+            }
+            ("AutoReg", _) | ("regTest", _) => {
+                let catch = r.name == "AutoReg";
+                let name = if catch {
+                    r.args.last().and_then(|a| a.first()).cloned()
+                } else {
+                    first(&r.args, 0)
+                };
+                let Some(name) = name else { continue };
+                match r.refs.iter().find_map(|u| l.def_of(u, &r.file)) {
+                    Some(b) => {
+                        bodies.insert(b);
+                        let starts = if catch { l.starts(b) } else { vec![b] };
+                        cases.push(Case {
+                            name,
+                            framework: if catch { "Catch2" } else { "doctest" }.into(),
+                            starts,
+                            direct: None,
+                        });
+                    }
+                    None => report.unmatched.push(format!("{} {name} {at}", r.name)),
+                }
+            }
+            _ => {}
+        }
+    }
+    (cases, bodies)
+}
+
+/// The tests of the repository's own test macros (atlas.toml's `[cpp] test_macros`).
+fn macro_cases(
+    macro_vars: &[&MacroVar],
+    own: &[String],
+    l: &Lookup,
+    cases: &mut Vec<Case>,
+    bodies: &mut HashSet<usize>,
+) {
+    for v in macro_vars {
+        if !own.contains(&v.macro_name) {
+            continue;
+        }
+        let Some(b) = v.refs.iter().find_map(|u| l.def_of(u, &v.file)) else {
+            continue;
+        };
+        bodies.insert(b);
+        let name = v
+            .strings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| l.m[b].def.name.clone());
+        cases.push(Case {
+            name,
+            framework: v.macro_name.clone(),
+            starts: vec![b],
+            direct: None,
+        });
+    }
+}
+
+/// The CMake File API's target with the name of target `t`.
+fn project_target<'a>(i: &Input<'a>, t: usize) -> Option<&'a ProjectTarget> {
+    i.project
+        .targets
+        .iter()
+        .find(|p| p.name == i.targets.list[t].name)
+}
+
+/// Test programs (executables not installed that have tests or that ctest runs; without the
+/// File API, the units whose file holds a test body) and the role of each merged function.
+/// Returns the roles and, for each target, whether it has framework tests.
+fn find_roles(
+    i: &Input,
+    cases: &[Case],
+    bodies: &HashSet<usize>,
+    report: &mut Report,
+) -> (Vec<Role>, Vec<bool>) {
+    let m = i.merged;
+    let ntargets = i.targets.list.len();
+    let mut has_cases = vec![false; ntargets];
+    for c in cases {
+        has_cases[i.target_of[c.starts[0]]] = true;
+    }
+    let run_by_ctest = |t: usize| {
+        project_target(i, t).is_some_and(|p| {
+            i.project
+                .ctests
+                .iter()
+                .any(|c| p.artifacts.contains(&c.program))
+        })
+    };
+    let test_target: Vec<bool> = (0..ntargets)
+        .map(|t| {
+            i.project.file_api
+                && i.targets.list[t].executable
+                && !project_target(i, t).is_some_and(|p| p.installed)
+                && (has_cases[t] || run_by_ctest(t))
+        })
+        .collect();
+    let body_files: HashSet<&str> = bodies.iter().map(|&b| m[b].def.file.as_str()).collect();
+    let test_unit: Vec<bool> = i
+        .unit_targets
+        .iter()
+        .zip(i.tus)
+        .map(|(t, tu)| {
+            if i.project.file_api {
+                t.is_some_and(|t| test_target[t])
+            } else {
+                body_files.contains(tu.file.as_str())
+            }
+        })
+        .collect();
+    let roles: Vec<Role> = m
+        .iter()
+        .enumerate()
+        .map(|(k, x)| {
+            if bodies.contains(&k) {
+                Role::Test
+            } else if !x.units.is_empty() && x.units.iter().all(|&u| test_unit[u]) {
+                Role::TestOnly
+            } else {
+                Role::Graph
+            }
+        })
+        .collect();
+    report.test_targets = (0..ntargets)
+        .filter(|&t| test_target[t])
+        .map(|t| i.targets.list[t].name.clone())
+        .collect();
+    (roles, has_cases)
+}
+
+/// ctest: a test program without framework tests is one test, from its main; a program that
+/// is not a test (installed) run by ctest is one test whose entry is its main.
+fn ctest_cases(i: &Input, has_cases: &[bool], roles: &[Role], cases: &mut Vec<Case>) {
+    let m = i.merged;
+    let ntargets = i.targets.list.len();
+    let main_of = |t: usize| {
+        m.iter().enumerate().position(|(k, x)| {
+            x.def.name == "main"
+                && x.def.scope.is_empty()
+                && x.def.kind == FnKind::Function
+                && i.target_of[k] == t
+        })
+    };
+    for c in &i.project.ctests {
+        let Some(t) = (0..ntargets)
+            .find(|&t| project_target(i, t).is_some_and(|p| p.artifacts.contains(&c.program)))
+        else {
+            continue;
+        };
+        if has_cases[t] {
+            continue;
+        }
+        let Some(main) = main_of(t) else { continue };
+        cases.push(Case {
+            name: c.name.clone(),
+            framework: "ctest".into(),
+            starts: vec![main],
+            direct: (roles[main] == Role::Graph).then_some(main),
+        });
+    }
+}
+
+/// The public API: graph functions declared with C linkage in a public header, public members
+/// of exported classes in public headers, and functions marked visible or exported.
+fn find_api(i: &Input, facts: &Gathered, roles: &[Role]) -> Vec<Api> {
+    let mut decls_of: HashMap<&str, Vec<&Decl>> = HashMap::new();
+    for d in &facts.decls {
+        decls_of.entry(d.usr.as_str()).or_default().push(d);
+    }
+    // headers first: a definition repeats the attributes of its declaration
+    let source = |f: &str| {
+        let ext = f.rsplit('.').next().unwrap_or("");
+        ["c", "cc", "cpp", "cxx", "c++", "C"].contains(&ext)
+    };
+    for v in decls_of.values_mut() {
+        v.sort_by(|a, b| {
+            (source(&a.file), &a.file, a.line).cmp(&(source(&b.file), &b.file, b.line))
+        });
+    }
+    let mut members: HashMap<&str, (&str, u32)> = HashMap::new();
+    for c in facts.classes.values() {
+        if c.exported && i.project.public(&c.file) {
+            for (u, line) in &c.public {
+                members
+                    .entry(u.as_str())
+                    .or_insert((c.file.as_str(), *line));
+            }
+        }
+    }
+    let mut api = Vec::new();
+    for (k, x) in i.merged.iter().enumerate() {
+        let d = &x.def;
+        if roles[k] != Role::Graph || d.internal {
+            continue;
+        }
+        let list: &[&Decl] = decls_of.get(d.usr.as_str()).map_or(&[], Vec::as_slice);
+        if list.iter().any(|x| x.vis.as_deref() == Some("hidden")) {
+            continue;
+        }
+        let c = list.iter().any(|x| x.c);
+        let header = list
+            .iter()
+            .find(|x| x.c && d.kind == FnKind::Function && i.project.public(&x.file));
+        let marked = list
+            .iter()
+            .find(|x| matches!(x.vis.as_deref(), Some("default" | "dllexport")));
+        let member = members.get(d.usr.as_str());
+        let reg = if let Some(h) = header {
+            Some(format!("{}:{}", h.file, h.line))
+        } else if let Some((f, l)) = member {
+            Some(format!("{f}:{l}"))
+        } else {
+            marked.map(|x| format!("{}:{}", x.file, x.line))
+        };
+        let Some(reg) = reg else { continue };
+        let verb = if c { "C" } else { "C++" };
+        let label = if c {
+            d.name.clone()
+        } else {
+            let mut p = d.scope.clone();
+            p.push(d.name.clone());
+            p.join("::")
+        };
+        api.push(Api {
+            def: k,
+            verb,
+            label,
+            reg,
+        });
+    }
+    api
+}
+
+/// Signal handlers in the graph whose registration is in the graph: (handler, signals, first
+/// registration), in the order of the registrations.
+fn signal_handlers(
+    facts: &Gathered,
+    l: &Lookup,
+    roles: &[Role],
+) -> Vec<(usize, Vec<String>, String)> {
+    let mut handlers: Vec<(usize, Vec<String>, String)> = Vec::new();
+    for s in &facts.sigs {
+        let handler = match (&s.handler, &s.act) {
+            (Some(h), _) => Some(h.clone()),
+            (None, Some(v)) => facts
+                .assigns
+                .iter()
+                .filter(|a| {
+                    a.caller == s.caller && &a.var == v && a.file == s.file && a.line <= s.line
+                })
+                .max_by_key(|a| a.line)
+                .map(|a| a.handler.clone()),
+            _ => None,
+        };
+        let Some(h) = handler.and_then(|h| l.def_of(&h, &s.file)) else {
+            continue;
+        };
+        let caller_graph = l
+            .by_usr
+            .get(s.caller.as_str())
+            .is_none_or(|l| l.iter().any(|&k| roles[k] == Role::Graph));
+        if roles[h] != Role::Graph || !caller_graph {
+            continue;
+        }
+        let at = format!("{}:{}", s.file, s.line);
+        match handlers.iter_mut().find(|x| x.0 == h) {
+            Some(x) => {
+                if !x.1.contains(&s.signal) {
+                    x.1.push(s.signal.clone());
+                }
+            }
+            None => handlers.push((h, vec![s.signal.clone()], at)),
+        }
+    }
+    handlers
+}
+
+impl Found {
+    pub fn new(i: &Input) -> Self {
+        let mut report = Report::default();
+        let facts = Gathered::gather(i.tus);
+        let l = Lookup::new(i.merged, &facts.classes);
+        let (mut cases, mut bodies) = registered(&facts.regs, &l, &mut report);
+        let own: &[String] = i
             .config
             .cpp
             .as_ref()
-            .map(|c| c.test_macros.clone())
-            .unwrap_or_default();
-        for v in &macro_vars {
-            if !own.contains(&v.macro_name) {
-                continue;
-            }
-            let Some(b) = v.refs.iter().find_map(|u| def_of(u, &v.file)) else {
-                continue;
-            };
-            bodies.insert(b);
-            let name = v
-                .strings
-                .first()
-                .cloned()
-                .unwrap_or_else(|| m[b].def.name.clone());
-            cases.push(Case {
-                name,
-                framework: v.macro_name.clone(),
-                starts: vec![b],
-                direct: None,
-            });
-        }
+            .map_or(&[], |c| c.test_macros.as_slice());
+        macro_cases(&facts.macro_vars, own, &l, &mut cases, &mut bodies);
         let mut seen_case = HashSet::new();
         cases.retain(|c| seen_case.insert((c.name.clone(), c.starts[0])));
 
-        // test programs: executables not installed that have tests or that ctest runs; without
-        // the File API, the units whose file holds a test body
-        let ntargets = i.targets.list.len();
-        let mut has_cases = vec![false; ntargets];
-        for c in &cases {
-            has_cases[i.target_of[c.starts[0]]] = true;
-        }
-        let pt = |t: usize| {
-            i.project
-                .targets
-                .iter()
-                .find(|p| p.name == i.targets.list[t].name)
-        };
-        let run_by_ctest = |t: usize| {
-            pt(t).is_some_and(|p| {
-                i.project
-                    .ctests
-                    .iter()
-                    .any(|c| p.artifacts.contains(&c.program))
-            })
-        };
-        let test_target: Vec<bool> = (0..ntargets)
-            .map(|t| {
-                i.project.file_api
-                    && i.targets.list[t].executable
-                    && !pt(t).is_some_and(|p| p.installed)
-                    && (has_cases[t] || run_by_ctest(t))
-            })
-            .collect();
-        let body_files: HashSet<&str> = bodies.iter().map(|&b| m[b].def.file.as_str()).collect();
-        let test_unit: Vec<bool> = i
-            .unit_targets
-            .iter()
-            .zip(i.tus)
-            .map(|(t, tu)| {
-                if i.project.file_api {
-                    t.is_some_and(|t| test_target[t])
-                } else {
-                    body_files.contains(tu.file.as_str())
-                }
-            })
-            .collect();
-        let roles: Vec<Role> = m
-            .iter()
-            .enumerate()
-            .map(|(k, x)| {
-                if bodies.contains(&k) {
-                    Role::Test
-                } else if !x.units.is_empty() && x.units.iter().all(|&u| test_unit[u]) {
-                    Role::TestOnly
-                } else {
-                    Role::Graph
-                }
-            })
-            .collect();
-        report.test_targets = (0..ntargets)
-            .filter(|&t| test_target[t])
-            .map(|t| i.targets.list[t].name.clone())
-            .collect();
-
-        // ctest: a test program without framework tests is one test, from its main; a program
-        // that is not a test (installed) run by ctest is one test whose entry is its main
-        let main_of = |t: usize| {
-            m.iter().enumerate().position(|(k, x)| {
-                x.def.name == "main"
-                    && x.def.scope.is_empty()
-                    && x.def.kind == FnKind::Function
-                    && i.target_of[k] == t
-            })
-        };
-        for c in &i.project.ctests {
-            let Some(t) =
-                (0..ntargets).find(|&t| pt(t).is_some_and(|p| p.artifacts.contains(&c.program)))
-            else {
-                continue;
-            };
-            if has_cases[t] {
-                continue;
-            }
-            let Some(main) = main_of(t) else { continue };
-            cases.push(Case {
-                name: c.name.clone(),
-                framework: "ctest".into(),
-                starts: vec![main],
-                direct: (roles[main] == Role::Graph).then_some(main),
-            });
-        }
+        let (roles, has_cases) = find_roles(i, &cases, &bodies, &mut report);
+        ctest_cases(i, &has_cases, &roles, &mut cases);
         let crate_of_case = cases.iter().map(|c| i.target_of[c.starts[0]]).collect();
         for c in &cases {
             *report.tests.entry(c.framework.clone()).or_default() += 1;
@@ -1302,107 +1503,9 @@ impl Found {
         report.test_functions = roles.iter().filter(|r| **r == Role::Test).count();
         report.test_only_functions = roles.iter().filter(|r| **r == Role::TestOnly).count();
 
-        // API
-        let mut decls_of: HashMap<&str, Vec<&Decl>> = HashMap::new();
-        for d in &decls {
-            decls_of.entry(d.usr.as_str()).or_default().push(d);
-        }
-        // headers first: a definition repeats the attributes of its declaration
-        let source = |f: &str| {
-            let ext = f.rsplit('.').next().unwrap_or("");
-            ["c", "cc", "cpp", "cxx", "c++", "C"].contains(&ext)
-        };
-        for v in decls_of.values_mut() {
-            v.sort_by(|a, b| {
-                (source(&a.file), &a.file, a.line).cmp(&(source(&b.file), &b.file, b.line))
-            });
-        }
-        let mut members: HashMap<&str, (&str, u32)> = HashMap::new();
-        for c in classes.values() {
-            if c.exported && i.project.public(&c.file) {
-                for (u, line) in &c.public {
-                    members
-                        .entry(u.as_str())
-                        .or_insert((c.file.as_str(), *line));
-                }
-            }
-        }
-        let mut api = Vec::new();
-        for (k, x) in m.iter().enumerate() {
-            let d = &x.def;
-            if roles[k] != Role::Graph || d.internal {
-                continue;
-            }
-            let list = decls_of.get(d.usr.as_str()).cloned().unwrap_or_default();
-            if list.iter().any(|x| x.vis.as_deref() == Some("hidden")) {
-                continue;
-            }
-            let c = list.iter().any(|x| x.c);
-            let header = list
-                .iter()
-                .find(|x| x.c && d.kind == FnKind::Function && i.project.public(&x.file));
-            let marked = list
-                .iter()
-                .find(|x| matches!(x.vis.as_deref(), Some("default" | "dllexport")));
-            let member = members.get(d.usr.as_str());
-            let reg = if let Some(h) = header {
-                Some(format!("{}:{}", h.file, h.line))
-            } else if let Some((f, l)) = member {
-                Some(format!("{f}:{l}"))
-            } else {
-                marked.map(|x| format!("{}:{}", x.file, x.line))
-            };
-            let Some(reg) = reg else { continue };
-            let verb = if c { "C" } else { "C++" };
-            let label = if c {
-                d.name.clone()
-            } else {
-                let mut p = d.scope.clone();
-                p.push(d.name.clone());
-                p.join("::")
-            };
-            api.push(Api {
-                def: k,
-                verb,
-                label,
-                reg,
-            });
-        }
+        let api = find_api(i, &facts, &roles);
         report.api = api.len();
-
-        // signal handlers
-        let mut handlers: Vec<(usize, Vec<String>, String)> = Vec::new();
-        for s in &sigs {
-            let handler = match (&s.handler, &s.act) {
-                (Some(h), _) => Some(h.clone()),
-                (None, Some(v)) => assigns
-                    .iter()
-                    .filter(|a| {
-                        a.caller == s.caller && &a.var == v && a.file == s.file && a.line <= s.line
-                    })
-                    .max_by_key(|a| a.line)
-                    .map(|a| a.handler.clone()),
-                _ => None,
-            };
-            let Some(h) = handler.and_then(|h| def_of(&h, &s.file)) else {
-                continue;
-            };
-            let caller_graph = by_usr
-                .get(s.caller.as_str())
-                .is_none_or(|l| l.iter().any(|&k| roles[k] == Role::Graph));
-            if roles[h] != Role::Graph || !caller_graph {
-                continue;
-            }
-            let at = format!("{}:{}", s.file, s.line);
-            match handlers.iter_mut().find(|x| x.0 == h) {
-                Some(x) => {
-                    if !x.1.contains(&s.signal) {
-                        x.1.push(s.signal.clone());
-                    }
-                }
-                None => handlers.push((h, vec![s.signal.clone()], at)),
-            }
-        }
+        let handlers = signal_handlers(&facts, &l, &roles);
         report.signal_handlers = handlers.len();
         Self {
             roles,

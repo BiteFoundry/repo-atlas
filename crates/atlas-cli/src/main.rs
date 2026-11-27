@@ -309,6 +309,15 @@ fn json_value_pretty(v: &Value) -> String {
     atlas_engine::golden::to_text(v).trim_end().to_string()
 }
 
+/// [`json_value_pretty`] and a newline, as a data file has it, without copying the text again (a
+/// large C++ repository's data is tens of MB).
+fn json_value_file(v: &Value) -> String {
+    let mut text = atlas_engine::golden::to_text(v);
+    text.truncate(text.trim_end().len());
+    text.push('\n');
+    text
+}
+
 /// `build --data <파일> --statechart <폴더>`: the chart put into data made before, without indexing.
 /// The data must pass validation first; the result is checked again and written to `out` (the
 /// same file by default).
@@ -539,11 +548,14 @@ fn build_cpp(
     }
     let chart_report = chart::report(&built.atlas)?;
     let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
+    // 17-2: only the value is written from here, so the data goes before its text is made
+    let build_report = built.report;
+    drop(built.atlas);
     let checked = validate(&data);
-    std::fs::write(out, json_value_pretty(&data) + "\n")
+    std::fs::write(out, json_value_file(&data))
         .with_context(|| format!("{} 쓰기 실패", out.display()))?;
     if let Some(path) = report {
-        let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
+        let mut v = serde_json::to_value(&build_report).context("보고서 직렬화")?;
         if let Some(c) = &chart_report {
             v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
         }
