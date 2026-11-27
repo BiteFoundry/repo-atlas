@@ -724,6 +724,11 @@ fn ok(o: &Output) -> String {
     text(&o.stdout)
 }
 
+/// What a thread of `std::thread::scope` gave; its panic goes on as it was, message and all.
+fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
 /// `data` with its last commit renamed to `sha` (short), tests that cite it too.
 fn with_last_commit(data: &Value, sha: &str) -> Value {
     let mut d = data.clone();
@@ -781,41 +786,85 @@ fn append_gives_the_same_bytes_as_one_full_build() {
     let path = |n: &str| tmp(&format!("append-{n}.json"));
     let s_ = |p: &PathBuf| p.to_string_lossy().into_owned();
     let full = path("full");
-    ok(&build_in(
-        &dir,
-        &["--commits", &format!("{a}..HEAD"), "--out", &s_(&full)],
-    ));
-    // five snapshots in three jobs (2, 2, 1), each in its own worktree: the same bytes
     let parallel = path("parallel");
-    ok(&build_in(
-        &dir,
-        &[
-            "--commits",
-            &format!("{a}..HEAD"),
-            "--jobs",
-            "3",
-            "--out",
-            &s_(&parallel),
-        ],
-    ));
-    assert!(
-        std::fs::read(&parallel).unwrap() == std::fs::read(&full).unwrap(),
-        "--jobs 3과 차례로 만든 데이터가 다름: {} {}",
-        parallel.display(),
-        full.display()
-    );
     let grown = path("grown");
-    ok(&build_in(
-        &dir,
-        &["--commits", &format!("{a}..{b}"), "--out", &s_(&grown)],
-    ));
-    let part = std::fs::read(&grown).unwrap();
-    // to C, then in place up to HEAD
-    let out = ok(&build_in(&dir, &["--append", &s_(&grown), "--to", c]));
-    assert!(out.contains("이어 붙인 커밋 1 (데이터의 커밋 2)"), "{out}");
-    let out = ok(&build_in(&dir, &["--append", &s_(&grown)]));
-    assert!(out.contains("이어 붙인 커밋 2 (데이터의 커밋 4)"), "{out}");
-    assert!(out.contains("PASS"), "{out}");
+    let charted = path("charted");
+    let sc_dir = tmp("append-chart");
+    // builds that do not read each other's data run side by side, each its own process in its own
+    // worktrees of the repository: one after another they were 16 rust-analyzer runs, side by
+    // side the longest chain is the full build's 5
+    let (part, grown_chart) = std::thread::scope(|scope| {
+        let full_build = scope.spawn(|| {
+            ok(&build_in(
+                &dir,
+                &["--commits", &format!("{a}..HEAD"), "--out", &s_(&full)],
+            ))
+        });
+        // five snapshots in three jobs (2, 2, 1), each in its own worktree: the same bytes
+        let parallel_build = scope.spawn(|| {
+            ok(&build_in(
+                &dir,
+                &[
+                    "--commits",
+                    &format!("{a}..HEAD"),
+                    "--jobs",
+                    "3",
+                    "--out",
+                    &s_(&parallel),
+                ],
+            ))
+        });
+        ok(&build_in(
+            &dir,
+            &["--commits", &format!("{a}..{b}"), "--out", &s_(&grown)],
+        ));
+        let part = std::fs::read(&grown).unwrap();
+        // a chart put in with --data stays through --append, its report shown again
+        std::fs::write(&charted, &part).unwrap();
+        let first_fn =
+            serde_json::from_slice::<Value>(&part).unwrap()["base"]["functions"][0]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        write_tiny_chart(&sc_dir, &first_fn);
+        let chart_append = scope.spawn(|| {
+            ok(&run(&[
+                OsString::from("build"),
+                "--data".into(),
+                charted.clone().into(),
+                "--statechart".into(),
+                sc_dir.clone().into(),
+            ]));
+            let chart = serde_json::from_slice::<Value>(&std::fs::read(&charted).unwrap()).unwrap()
+                ["statechart"]
+                .clone();
+            let out = ok(&build_in(&dir, &["--append", &s_(&charted)]));
+            (chart, out)
+        });
+        // to C, then in place up to HEAD
+        let out = ok(&build_in(&dir, &["--append", &s_(&grown), "--to", c]));
+        assert!(out.contains("이어 붙인 커밋 1 (데이터의 커밋 2)"), "{out}");
+        let out = ok(&build_in(&dir, &["--append", &s_(&grown)]));
+        assert!(out.contains("이어 붙인 커밋 2 (데이터의 커밋 4)"), "{out}");
+        assert!(out.contains("PASS"), "{out}");
+        joined(full_build);
+        joined(parallel_build);
+        assert!(
+            std::fs::read(&parallel).unwrap() == std::fs::read(&full).unwrap(),
+            "--jobs 3과 차례로 만든 데이터가 다름: {} {}",
+            parallel.display(),
+            full.display()
+        );
+        let (chart, out) = joined(chart_append);
+        assert_eq!(chart["actions"][0]["functions"][0], first_fn.as_str());
+        assert!(
+            out.contains("상태 차트 Tiny: 상태 2, 전이 2, action 2, 규칙 0\n"),
+            "{out}"
+        );
+        let grown_chart: Value = serde_json::from_slice(&std::fs::read(&charted).unwrap()).unwrap();
+        assert_eq!(grown_chart["statechart"], chart);
+        (part, grown_chart)
+    });
     let want = std::fs::read(&full).unwrap();
     assert!(
         std::fs::read(&grown).unwrap() == want,
@@ -851,33 +900,7 @@ fn append_gives_the_same_bytes_as_one_full_build() {
     assert!(out.contains("새 커밋 없음"), "{out}");
     assert!(std::fs::read(&copy).unwrap() == want);
 
-    // a chart put in with --data stays through --append, its report shown again
-    let charted = path("charted");
-    std::fs::write(&charted, &part).unwrap();
-    let sc_dir = tmp("append-chart");
-    let first_fn = serde_json::from_slice::<Value>(&part).unwrap()["base"]["functions"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    write_tiny_chart(&sc_dir, &first_fn);
-    ok(&run(&[
-        OsString::from("build"),
-        "--data".into(),
-        charted.clone().into(),
-        "--statechart".into(),
-        sc_dir.clone().into(),
-    ]));
-    let chart =
-        serde_json::from_slice::<Value>(&std::fs::read(&charted).unwrap()).unwrap()["statechart"]
-            .clone();
-    assert_eq!(chart["actions"][0]["functions"][0], first_fn.as_str());
-    let out = ok(&build_in(&dir, &["--append", &s_(&charted)]));
-    assert!(
-        out.contains("상태 차트 Tiny: 상태 2, 전이 2, action 2, 규칙 0\n"),
-        "{out}"
-    );
-    let grown_chart: Value = serde_json::from_slice(&std::fs::read(&charted).unwrap()).unwrap();
-    assert_eq!(grown_chart["statechart"], chart);
+    // the chart's data grown by --append is the full build's with the chart
     let mut without = grown_chart.clone();
     without.as_object_mut().unwrap().remove("statechart");
     assert!(
@@ -959,44 +982,52 @@ fn history_of_a_workspace_in_a_subfolder() {
         git_in(&dir, &["init", "--quiet"]);
         dir
     };
-    let root = fresh("sub-root");
-    let a = commit_files(&root, "A first", &first);
-    let b = commit_files(&root, "B discount (#2)", &second);
-    // the same commits under apps/ws, next to a file of the repository that changes too
-    let mono = fresh("sub-mono");
-    let ws = mono.join("apps/ws");
-    let commit_mono = |title: &str, files: &[(&str, &str)], readme: &str| {
-        std::fs::write(mono.join("README.md"), readme).unwrap();
-        for (path, content) in files {
-            let p = ws.join(path);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, content).unwrap();
-        }
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let o = Command::new(cargo)
-            .args(["generate-lockfile", "--offline", "--quiet"])
-            .current_dir(&ws)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", text(&o.stderr));
-        git_in(&mono, &["add", "-A"]);
-        git_in(&mono, &["commit", "--quiet", "-m", title]);
-        git_in(&mono, &["rev-parse", "HEAD"])
-    };
-    let ma = commit_mono("A first", &first, "monorepo\n");
-    let mb = commit_mono("B discount (#2)", &second, "monorepo B\n");
     let s_ = |p: &PathBuf| p.to_string_lossy().into_owned();
     let (want, got) = (tmp("sub-root.json"), tmp("sub-mono.json"));
-    let range = format!("{a}..{b}");
-    ok(&build_in(
-        &root,
-        &["--commits", &range, "--name", "ws", "--out", &s_(&want)],
-    ));
-    let range = format!("{ma}..{mb}");
-    ok(&build_in(
-        &ws,
-        &["--commits", &range, "--name", "ws", "--out", &s_(&got)],
-    ));
+    // the build at the repository's root and the one in the monorepo run side by side
+    let (a, b, ma, mb) = std::thread::scope(|scope| {
+        let root_build = scope.spawn(|| {
+            let root = fresh("sub-root");
+            let a = commit_files(&root, "A first", &first);
+            let b = commit_files(&root, "B discount (#2)", &second);
+            let range = format!("{a}..{b}");
+            ok(&build_in(
+                &root,
+                &["--commits", &range, "--name", "ws", "--out", &s_(&want)],
+            ));
+            (a, b)
+        });
+        // the same commits under apps/ws, next to a file of the repository that changes too
+        let mono = fresh("sub-mono");
+        let ws = mono.join("apps/ws");
+        let commit_mono = |title: &str, files: &[(&str, &str)], readme: &str| {
+            std::fs::write(mono.join("README.md"), readme).unwrap();
+            for (path, content) in files {
+                let p = ws.join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, content).unwrap();
+            }
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let o = Command::new(cargo)
+                .args(["generate-lockfile", "--offline", "--quiet"])
+                .current_dir(&ws)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", text(&o.stderr));
+            git_in(&mono, &["add", "-A"]);
+            git_in(&mono, &["commit", "--quiet", "-m", title]);
+            git_in(&mono, &["rev-parse", "HEAD"])
+        };
+        let ma = commit_mono("A first", &first, "monorepo\n");
+        let mb = commit_mono("B discount (#2)", &second, "monorepo B\n");
+        let range = format!("{ma}..{mb}");
+        ok(&build_in(
+            &ws,
+            &["--commits", &range, "--name", "ws", "--out", &s_(&got)],
+        ));
+        let (a, b) = joined(root_build);
+        (a, b, ma, mb)
+    });
     let read = |p: &PathBuf| serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap();
     let (want, got) = (read(&want), read(&got));
     let files: Vec<&str> = got["commits"][0]["files"]
@@ -1293,31 +1324,75 @@ fn history_and_append_keep_the_feature_options() {
             .collect()
     };
     let range = format!("{a}..HEAD");
-    let (full, plain) = (path("full"), path("plain"));
-    let out = ok(&build_in(
-        &dir,
-        &[
-            "--commits",
-            &range,
-            "--features",
-            "extra",
-            "--out",
-            &s_(&full),
-        ],
-    ));
+    let (full, plain, part) = (path("full"), path("plain"), path("part"));
+    // builds that do not read each other's data run side by side, each its own process in its own
+    // worktrees of the repository: one after another they were 9 rust-analyzer runs, side by side
+    // the longest chain is 3
+    let (full_out, out) = std::thread::scope(|scope| {
+        let full_build = scope.spawn(|| {
+            ok(&build_in(
+                &dir,
+                &[
+                    "--commits",
+                    &range,
+                    "--features",
+                    "extra",
+                    "--out",
+                    &s_(&full),
+                ],
+            ))
+        });
+        let plain_build = scope.spawn(|| {
+            ok(&build_in(
+                &dir,
+                &["--commits", &range, "--out", &s_(&plain)],
+            ))
+        });
+        ok(&build_in(
+            &dir,
+            &[
+                "--commits",
+                &format!("{a}..{b}"),
+                "--features",
+                "extra",
+                "--out",
+                &s_(&part),
+            ],
+        ));
+        let before = std::fs::read(&part).unwrap();
+        for extra in [
+            &[][..],
+            &["--all-features"],
+            &["--features", "extra", "--no-default-features"],
+        ] {
+            let mut args: Vec<String> = vec!["--append".into(), s_(&part)];
+            args.extend(extra.iter().map(|s| s.to_string()));
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let o = build_in(&dir, &args);
+            assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", text(&o.stdout));
+            assert!(
+                text(&o.stderr).contains("기존 데이터는 --features extra로 색인했고 이번 설정은"),
+                "{}",
+                text(&o.stderr)
+            );
+            assert!(std::fs::read(&part).unwrap() == before);
+        }
+        let out = ok(&build_in(
+            &dir,
+            &["--append", &s_(&part), "--features", "extra"],
+        ));
+        joined(plain_build);
+        (joined(full_build), out)
+    });
     assert!(
-        out.contains("색인한 cargo feature: --features extra\n"),
-        "{out}"
+        full_out.contains("색인한 cargo feature: --features extra\n"),
+        "{full_out}"
     );
     let d = read(&full);
     assert_eq!(ids(&d), ["calc::one", "calc::two"]);
     assert_eq!(d["index"], serde_json::json!({"features": ["extra"]}));
     let added = &d["commits"][0]["delta"]["functions"]["added"];
     assert_eq!(added[0]["id"], "calc::three");
-    ok(&build_in(
-        &dir,
-        &["--commits", &range, "--out", &s_(&plain)],
-    ));
     let p = read(&plain);
     assert_eq!(ids(&p), ["calc::one"]);
     assert!(p.get("index").is_none());
@@ -1327,40 +1402,6 @@ fn history_and_append_keep_the_feature_options() {
         p["commits"][0]
     );
 
-    let part = path("part");
-    ok(&build_in(
-        &dir,
-        &[
-            "--commits",
-            &format!("{a}..{b}"),
-            "--features",
-            "extra",
-            "--out",
-            &s_(&part),
-        ],
-    ));
-    let before = std::fs::read(&part).unwrap();
-    for extra in [
-        &[][..],
-        &["--all-features"],
-        &["--features", "extra", "--no-default-features"],
-    ] {
-        let mut args: Vec<String> = vec!["--append".into(), s_(&part)];
-        args.extend(extra.iter().map(|s| s.to_string()));
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let o = build_in(&dir, &args);
-        assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", text(&o.stdout));
-        assert!(
-            text(&o.stderr).contains("기존 데이터는 --features extra로 색인했고 이번 설정은"),
-            "{}",
-            text(&o.stderr)
-        );
-        assert!(std::fs::read(&part).unwrap() == before);
-    }
-    let out = ok(&build_in(
-        &dir,
-        &["--append", &s_(&part), "--features", "extra"],
-    ));
     assert!(out.contains("이어 붙인 커밋 1 (데이터의 커밋 2)"), "{out}");
     assert!(
         std::fs::read(&part).unwrap() == std::fs::read(&full).unwrap(),
