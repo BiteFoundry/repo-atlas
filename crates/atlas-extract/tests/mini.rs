@@ -310,3 +310,81 @@ fn the_config_adds_couplings_commands_and_screen_text() {
     // the default policy stays when the config has none
     assert_eq!(a.policy.as_ref().map(|p| p.full_run_paths.len()), Some(3));
 }
+
+#[test]
+fn windows_backslash_scip_paths_give_the_same_data() {
+    use protobuf::Message;
+    let d = mini_input::dir();
+    let raw = std::fs::read(d.join("index.scip")).expect("index.scip");
+    let mut scip = scip::types::Index::parse_from_bytes(&raw).expect("parse scip");
+    assert!(!scip.documents.is_empty());
+    for doc in &mut scip.documents {
+        doc.relative_path = doc.relative_path.replace('/', "\\");
+    }
+    let win_bytes = scip.write_to_bytes().expect("write scip");
+    let index = atlas_extract::index::Index::from_bytes(&win_bytes).expect("Index::from_bytes");
+    let (_, ws) = mini_input::load();
+    let (atlas, report) = mini_input::build(&index, &ws);
+    let want = std::fs::read_to_string(d.join("atlas-data.json")).expect("atlas-data.json");
+    assert_eq!(atlas_extract::to_text(&atlas), want);
+    assert_eq!(report.index_documents, index.documents.len());
+    assert_eq!(report.matched_documents, index.documents.len());
+}
+
+#[test]
+fn examples_files_are_excluded_from_graph() {
+    let (index, ws) = mini_input::load();
+    assert!(
+        index
+            .documents
+            .iter()
+            .any(|d| d.path == "crates/shop-core/examples/demo.rs"),
+        "extract-mini index must contain the example file"
+    );
+    let (atlas, report) = mini_input::build(&index, &ws);
+    assert!(report.matched_documents > report.files);
+    assert!(
+        atlas
+            .base
+            .functions
+            .iter()
+            .all(|f| !f.file.contains("/examples/"))
+    );
+    assert!(atlas.base.commands.iter().all(|c| c.id != "bin:demo"));
+}
+
+#[test]
+fn unmatched_index_paths_fail_early_with_samples() {
+    let (mut index, ws) = mini_input::load();
+    for doc in &mut index.documents {
+        doc.path = format!("outside/{}", doc.path);
+    }
+    let root = mini_input::dir();
+    let config = atlas_extract::config::Config::default();
+    let read = move |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
+    let err = atlas_extract::try_extract(&atlas_extract::Input {
+        index: &index,
+        workspace: &ws,
+        read: &read,
+        repo: atlas_model::schema::Repo {
+            name: "extract-mini".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: atlas_model::schema::BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &config,
+    })
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("0개"), "{msg}");
+    assert!(msg.contains(&index.documents[0].path), "{msg}");
+    assert!(msg.contains(&index.documents[1].path), "{msg}");
+    assert!(msg.contains(&index.documents[2].path), "{msg}");
+}

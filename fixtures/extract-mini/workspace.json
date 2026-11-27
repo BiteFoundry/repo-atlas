@@ -11,6 +11,9 @@
           ],
           "src_path": "crates/shop-api/src/main.rs"
         }
+      ],
+      "deps": [
+        "shop-core"
       ]
     },
     {
@@ -24,6 +27,9 @@
           ],
           "src_path": "crates/shop-cli/src/main.rs"
         }
+      ],
+      "deps": [
+        "shop-core"
       ]
     },
     {
@@ -38,13 +44,21 @@
           "src_path": "crates/shop-core/src/lib.rs"
         },
         {
+          "name": "demo",
+          "kind": [
+            "example"
+          ],
+          "src_path": "crates/shop-core/examples/demo.rs"
+        },
+        {
           "name": "store",
           "kind": [
             "test"
           ],
           "src_path": "crates/shop-core/tests/store.rs"
         }
-      ]
+      ],
+      "deps": []
     }
   ]
 }

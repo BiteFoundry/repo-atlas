@@ -155,7 +155,15 @@ impl Config {
     }
 
     pub fn excluded(&self, path: &str) -> bool {
-        self.exclude.iter().any(|p| path.starts_with(p.as_str()))
+        fn norm(s: &str) -> std::borrow::Cow<'_, str> {
+            if s.contains('\\') {
+                std::borrow::Cow::Owned(s.replace('\\', "/"))
+            } else {
+                std::borrow::Cow::Borrowed(s)
+            }
+        }
+        let path = norm(path);
+        self.exclude.iter().any(|p| path.starts_with(&*norm(p)))
     }
 
     pub fn policy(&self) -> Option<Policy> {
@@ -246,5 +254,15 @@ mod tests {
             (1, 1, None)
         );
         assert!(Config::from_toml("[cpp]\ncmake_arg = []\n").is_err());
+    }
+
+    #[test]
+    fn excluded_accepts_windows_backslashes() {
+        let c =
+            Config::from_toml(r#"exclude = ["crates\\xtask\\", "examples\\"]"#).expect("config");
+        assert!(c.excluded("crates/xtask/src/main.rs"));
+        assert!(c.excluded(r"crates\xtask\src\main.rs"));
+        assert!(c.excluded("examples/demo.rs"));
+        assert!(!c.excluded("crates/app/src/main.rs"));
     }
 }

@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.scip binary
+*.wasm binary
+*.woff2 binary
+*.png binary
