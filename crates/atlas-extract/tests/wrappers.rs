@@ -205,6 +205,7 @@ fn input() -> (Index, Workspace) {
             src_path: format!("{name}/src/lib.rs"),
         }],
         deps: Some(Vec::new()),
+        dev_deps: None,
     };
     let ws = Workspace {
         packages: vec![package("svc"), package("svc-proto")],

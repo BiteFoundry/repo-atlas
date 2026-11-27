@@ -92,11 +92,18 @@ pub struct BuildReport {
     pub lib_trait_functions: usize,
     /// functions no command reaches, split by whether library code calls them (BUILD-GUIDE 6장)
     pub unreached: Unreached,
+    /// share of `tests_without_entry` that reference a workspace `const`, `static` or type
+    pub tests_const_only: usize,
+    /// graph functions reached from at least one command
+    pub reached: usize,
+    /// `reached` over `functions`, to 4 decimals
+    pub reached_ratio: f64,
 }
 
 /// Functions no command reaches (`atlas_engine::Unreached`): `library` implement a trait from
 /// outside the workspace (`libTrait`), `underLibrary` only such functions reach, `nowhere` the
-/// rest, which `repo-atlas validate` reports as `fn_unreachable`.
+/// rest, which `repo-atlas validate` reports as `fn_unreachable`. `outsideWorkspace` is the share
+/// of `nowhere` in workspace library crates that nothing in the workspace depends on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Unreached {
@@ -106,6 +113,12 @@ pub struct Unreached {
     pub nowhere: usize,
     /// the `library` functions by trait, most first
     pub library_traits: IndexMap<String, usize>,
+    /// share of `nowhere` in workspace library crates that nothing in the workspace depends on
+    /// (used outside the workspace)
+    pub outside_workspace: usize,
+    /// the workspace library crates counted in `outside_workspace`
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outside_workspace_crates: Vec<String>,
 }
 
 /// Call expressions (`f(…)`, `x.m(…)`, outside macro arguments) in the graph's functions. A
@@ -126,6 +139,9 @@ pub struct CallSites {
     /// unresolved: a workspace symbol nothing in the index defines (an impl a derive or another
     /// macro writes, code in a file the index leaves out)
     pub no_definition: usize,
+    /// share of `no_definition` calling a `#[derive]`-generated impl of a standard derivable trait
+    /// on a workspace type that carries that derive
+    pub no_definition_derived: usize,
 }
 
 /// `part / whole` to 4 decimals, 0 for an empty whole.
@@ -174,6 +190,119 @@ fn is_cfg_test(attrs: &str) -> bool {
         .split_whitespace()
         .collect::<String>()
         .contains("cfg(test)")
+}
+
+/// Built-in standard library traits that `#[derive(...)]` can generate impls for.
+const STD_DERIVE_TRAITS: [&str; 9] = [
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "Eq",
+    "Hash",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+];
+
+type TypeKey = (String, String, String);
+
+fn desc_prefix_key(descs: &[symbol::Desc]) -> String {
+    let mut out = String::new();
+    for d in descs {
+        match d {
+            symbol::Desc::Namespace(s) => {
+                out.push_str(s);
+                out.push('/');
+            }
+            symbol::Desc::Type(s) => {
+                out.push_str(s);
+                out.push('#');
+            }
+            symbol::Desc::Method(m, dis) => {
+                out.push_str(m);
+                out.push('(');
+                out.push_str(dis);
+                out.push_str(").");
+            }
+            symbol::Desc::Term(s) => {
+                out.push_str(s);
+                out.push('.');
+            }
+            symbol::Desc::Meta(s) => {
+                out.push_str(s);
+                out.push(':');
+            }
+            symbol::Desc::Macro(s) => {
+                out.push_str(s);
+                out.push('!');
+            }
+            symbol::Desc::TypeParam(s) => {
+                out.push('[');
+                out.push_str(s);
+                out.push(']');
+            }
+            symbol::Desc::Param(s) => {
+                out.push('(');
+                out.push_str(s);
+                out.push(')');
+            }
+        }
+    }
+    out
+}
+
+/// Collects the last path segment of every trait inside `#[derive(...)]` and
+/// `#[cfg_attr(..., derive(...))]` on a struct, enum or union item.
+fn derived_traits(code: &str) -> Vec<String> {
+    fn from_derive(attr: &syn::Attribute, out: &mut Vec<String>) {
+        let _ = attr.parse_nested_meta(|meta| {
+            if let Some(seg) = meta.path.segments.last() {
+                out.push(seg.ident.to_string());
+            }
+            Ok(())
+        });
+    }
+    let attrs = match syn::parse_str::<syn::Item>(code) {
+        Ok(syn::Item::Struct(s)) => s.attrs,
+        Ok(syn::Item::Enum(e)) => e.attrs,
+        Ok(syn::Item::Union(u)) => u.attrs,
+        _ => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for attr in &attrs {
+        if attr.path().is_ident("derive") {
+            from_derive(attr, &mut out);
+        } else if attr.path().is_ident("cfg_attr") {
+            let _ = attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("derive") {
+                    let _ = meta.parse_nested_meta(|inner| {
+                        if let Some(seg) = inner.path.segments.last() {
+                            out.push(seg.ident.to_string());
+                        }
+                        Ok(())
+                    });
+                } else if meta.input.peek(syn::token::Paren) {
+                    let content;
+                    let _ = syn::parenthesized!(content in meta.input);
+                    let _: proc_macro2::TokenStream = content.parse()?;
+                } else if meta.input.peek(syn::Token![=]) {
+                    let _ = meta.value()?.parse::<syn::Expr>();
+                }
+                Ok(())
+            });
+        }
+    }
+    out
+}
+
+/// Whether a signature or declaration head names a `const` or `static` item.
+fn is_const_or_static_sig(sig: &str) -> bool {
+    let before_eq = sig.split('=').next().unwrap_or(sig);
+    let no_path = before_eq.replace("::", " ");
+    let head = no_path.split(':').next().unwrap_or(&no_path);
+    head.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .any(|w| w == "const" || w == "static")
 }
 
 /// Last path segment, generics dropped: `crate::Store<T>` → `Store`.
@@ -284,17 +413,75 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
         })
     };
+    let dev_only = ws.dev_only_crates();
+    let outside_ws = ws.outside_workspace_crates();
+    let mut prod_non_fn_symbols: HashSet<&str> = HashSet::new();
+    let mut derived_types: HashMap<TypeKey, HashSet<String>> = HashMap::new();
     let mut defs: Vec<Def> = Vec::new();
     for (di, d) in ix.documents.iter().enumerate() {
         let Some(text) = &texts[di] else { continue };
         let lines: Vec<&str> = text.lines().collect();
         let integration = ws.in_package(&d.path).starts_with("tests/");
         let test_file = in_test_file(&d.path);
+        let dev_only_pkg = ws
+            .package_of(&d.path)
+            .is_some_and(|p| dev_only.contains(p.name.as_str()));
         let syn = syntax[di].as_ref();
         for def in &d.defs {
+            let kind = ix.kind(&def.symbol);
+            // record derived standard traits on workspace types (N5) and non-test const/static/type
+            // symbols (N4) before filtering to functions
+            if kind == Kind::Type
+                && let Some(sym) = Symbol::parse(&def.symbol)
+                && members.contains(sym.package.as_str())
+                && let Some((symbol::Desc::Type(ty_name), prefix)) = sym.descriptors.split_last()
+                && let Some(it) = source::cut(&lines, def.range)
+            {
+                let std_derives: Vec<String> = derived_traits(&it.code)
+                    .into_iter()
+                    .filter(|t| STD_DERIVE_TRAITS.contains(&t.as_str()))
+                    .collect();
+                if !std_derives.is_empty() {
+                    derived_types
+                        .entry((
+                            sym.package.clone(),
+                            desc_prefix_key(prefix),
+                            ty_name.clone(),
+                        ))
+                        .or_default()
+                        .extend(std_derives);
+                }
+            }
+            if !integration
+                && !test_file
+                && !dev_only_pkg
+                && !test_modules
+                    .iter()
+                    .any(|m| def.symbol.starts_with(m.as_str()))
+                && Symbol::parse(&def.symbol).is_some_and(|s| members.contains(s.package.as_str()))
+            {
+                let is_const_or_type = matches!(kind, Kind::Type | Kind::Variant)
+                    || (kind != Kind::Field
+                        && !kind.is_function()
+                        && def.symbol.ends_with('.')
+                        && !def.symbol.ends_with(").")
+                        && (ix
+                            .symbols
+                            .get(&def.symbol)
+                            .and_then(|info| info.sig.as_deref())
+                            .is_some_and(is_const_or_static_sig)
+                            || lines
+                                .get(def.at.line as usize)
+                                .is_some_and(|l| is_const_or_static_sig(l))));
+                if is_const_or_type
+                    && source::cut(&lines, def.range).is_none_or(|it| !is_cfg_test(&it.attrs))
+                {
+                    prod_non_fn_symbols.insert(def.symbol.as_str());
+                }
+            }
             // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
             let written_as_fn = || syn.is_some_and(|s| s.is_fn_at(def.at));
-            if !ix.kind(&def.symbol).is_function() && !written_as_fn() {
+            if !kind.is_function() && !written_as_fn() {
                 continue;
             }
             let Some(sym) = Symbol::parse(&def.symbol) else {
@@ -320,6 +507,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 Role::Test
             } else if integration
                 || test_file
+                || dev_only_pkg
                 || test_modules
                     .iter()
                     .any(|m| def.symbol.starts_with(m.as_str()))
@@ -388,7 +576,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
     let found = adapters::find(&ctx);
-    count_calls(&ctx, &skip_doc, &members, &mut report);
+    count_calls(&ctx, &skip_doc, &members, &derived_types, &mut report);
 
     // trait calls in generic code: which implementations the type arguments allow
     let mut dyn_sites: Vec<generic::DynSite> = Vec::new();
@@ -637,7 +825,22 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 }
             }
         }
-        report.tests_without_entry += usize::from(entry.is_empty());
+        if entry.is_empty() {
+            report.tests_without_entry += 1;
+            let refs_const_or_type = seen.iter().any(|&f| {
+                let doc = defs[f].doc;
+                let range = defs[f].range;
+                let refs = &ix.documents[doc].refs;
+                let start = refs.partition_point(|r| r.at < range.start);
+                refs[start..]
+                    .iter()
+                    .take_while(|r| range.contains(r.at))
+                    .any(|r| prod_non_fn_symbols.contains(r.symbol.as_str()))
+            });
+            if refs_const_or_type {
+                report.tests_const_only += 1;
+            }
+        }
         tests.push(Test {
             name: d.sym.crate_path(),
             krate: Some(d.sym.package.clone()),
@@ -726,8 +929,28 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         .count();
     let history = atlas_model::History::new(&atlas);
     let u = atlas_engine::View::new(history.snapshot(0)).unreached();
+    let fn_crate: HashMap<&str, &str> = atlas
+        .base
+        .functions
+        .iter()
+        .map(|f| (f.id.as_str(), f.krate.as_str()))
+        .collect();
+    let mut outside_workspace = 0usize;
+    let mut outside_seen: HashSet<&str> = HashSet::new();
+    for &id in &u.nowhere {
+        if let Some(&k) = fn_crate.get(id)
+            && outside_ws.contains(k)
+        {
+            outside_workspace += 1;
+            outside_seen.insert(k);
+        }
+    }
+    let mut outside_workspace_crates: Vec<String> =
+        outside_seen.into_iter().map(String::from).collect();
+    outside_workspace_crates.sort();
+    let unreached_total = u.library.len() + u.under_library.len() + u.nowhere.len();
     report.unreached = Unreached {
-        total: u.library.len() + u.under_library.len() + u.nowhere.len(),
+        total: unreached_total,
         library: u.library.len(),
         under_library: u.under_library.len(),
         nowhere: u.nowhere.len(),
@@ -736,12 +959,54 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             .iter()
             .map(|(t, n)| ((*t).to_string(), *n))
             .collect(),
+        outside_workspace,
+        outside_workspace_crates,
     };
+    report.reached = atlas.base.functions.len().saturating_sub(unreached_total);
+    report.reached_ratio = ratio(report.reached, atlas.base.functions.len());
     (atlas, report)
 }
 
+/// Whether `raw` is a call to a `#[derive]`-generated impl of a standard derivable trait on a
+/// workspace type that carries that derive.
+fn is_derived_std_call(raw: &str, derived_types: &HashMap<TypeKey, HashSet<String>>) -> bool {
+    let Some(sym) = Symbol::parse(raw) else {
+        return false;
+    };
+    let Some(impl_pos) = sym
+        .descriptors
+        .iter()
+        .position(|d| *d == symbol::Desc::Type("impl".into()))
+    else {
+        return false;
+    };
+    let Some((ty, Some(tr))) = sym.impl_of() else {
+        return false;
+    };
+    let tr_name = trait_name(tr);
+    if !STD_DERIVE_TRAITS.contains(&tr_name) {
+        return false;
+    }
+    let ty_short = symbol::short_type(ty);
+    let ty_name = ty_short.rsplit("::").next().unwrap_or(ty_short);
+    let key = (
+        sym.package.clone(),
+        desc_prefix_key(&sym.descriptors[..impl_pos]),
+        ty_name.to_string(),
+    );
+    derived_types
+        .get(&key)
+        .is_some_and(|traits| traits.contains(tr_name))
+}
+
 /// Sorts the call expressions in the graph's functions by what the index says they call.
-fn count_calls(ctx: &Ctx, skip_doc: &[bool], members: &HashSet<&str>, report: &mut BuildReport) {
+fn count_calls(
+    ctx: &Ctx,
+    skip_doc: &[bool],
+    members: &HashSet<&str>,
+    derived_types: &HashMap<TypeKey, HashSet<String>>,
+    report: &mut BuildReport,
+) {
     let defined: HashSet<&str> = ctx
         .ix
         .documents
@@ -771,6 +1036,9 @@ fn count_calls(ctx: &Ctx, skip_doc: &[bool], members: &HashSet<&str>, report: &m
                         None
                     } else {
                         c.no_definition += 1;
+                        if is_derived_std_call(raw, derived_types) {
+                            c.no_definition_derived += 1;
+                        }
                         Some("no definition")
                     }
                 }
@@ -1207,6 +1475,7 @@ mod tests {
                 t("uvx", "bin", "crates/uv/src/bin/uvx.rs"),
             ],
             deps: None,
+            dev_deps: None,
         };
         assert_eq!(target_of(&p, "crates/uv/src/bin/uv.rs"), Some(1));
         assert_eq!(target_of(&p, "crates/uv/src/bin/uvx/util.rs"), Some(2));

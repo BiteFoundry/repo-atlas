@@ -50,6 +50,10 @@ pub struct AdapterReport {
     /// MCP tools (`mcp.rs`)
     #[serde(skip_serializing_if = "is_zero")]
     pub mcp_tools: usize,
+    /// HTTP requests whose URL literal names an external host
+    pub external_requests: Vec<String>,
+    /// HTTP requests whose URL could not be read from string literals in the function
+    pub unknown_url_requests: Vec<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -368,6 +372,61 @@ fn tonic_module<'a>(sym: &'a Symbol, suffix: &str) -> Option<&'a str> {
 
 fn is_channel(raw: &str, sym: &Symbol) -> bool {
     CHAN_CRATES.contains(&sym.package.as_str()) && CHAN_PATHS.iter().any(|p| raw.contains(p))
+}
+
+/// What a URL string literal in an HTTP client function points to.
+#[derive(Debug, PartialEq, Eq)]
+enum UrlKind {
+    /// a path that may match a route in this workspace (`/v1/items`, `{server}/v1/items`,
+    /// `http://127.0.0.1:3000/v1/items`)
+    Local(String),
+    /// a URL with an explicit non-loopback host (`https://api.github.com/repos/a/b`)
+    External(String),
+}
+
+fn is_external_host(host: &str) -> bool {
+    if host.is_empty() || host.starts_with('{') || host.contains(char::is_whitespace) {
+        return false;
+    }
+    let h = host.to_ascii_lowercase();
+    !matches!(
+        h.as_str(),
+        "localhost" | "127.0.0.1" | "0.0.0.0" | "[::1]" | "::1" | "[::]"
+    ) && !h.ends_with(".localhost")
+        && !h.starts_with("127.")
+}
+
+fn classify_url(s: &str) -> Option<UrlKind> {
+    if let Some(i) = s.find("://") {
+        let scheme = &s[..i];
+        let http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+        let template_scheme = scheme.starts_with('{') && scheme.ends_with('}');
+        if !http && !template_scheme {
+            return None;
+        }
+        let after = &s[i + 3..];
+        let auth_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let authority = &after[..auth_end];
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if host_port.starts_with('[') {
+            host_port
+                .find(']')
+                .map_or(host_port, |end| &host_port[..=end])
+        } else {
+            host_port.split(':').next().unwrap_or(host_port)
+        };
+        if http && is_external_host(host) {
+            let clean = &s[..s.find(['?', '#']).unwrap_or(s.len())];
+            return (!clean.contains(char::is_whitespace))
+                .then(|| UrlKind::External(clean.to_string()));
+        }
+        let rest = &after[after.find('/')?..];
+        let end = rest.find(['?', '#']).unwrap_or(rest.len());
+        let p = &rest[..end];
+        return (p.len() > 1 && !p.contains(char::is_whitespace))
+            .then(|| UrlKind::Local(p.to_string()));
+    }
+    url_path(s).map(UrlKind::Local)
 }
 
 /// The path part of a URL as written in code: `{server}/v1/items` → `/v1/items`.
@@ -1907,16 +1966,17 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     // HTTP clients: URL strings in the requesting function matched against the routes
     for (doc, from, at, verb) in requests {
         let r = ctx.range(from);
-        let urls: Vec<String> = ctx.syntax[doc]
-            .as_ref()
-            .map(|s| {
-                s.strings
-                    .iter()
-                    .filter(|(p, _)| r.contains(*p))
-                    .filter_map(|(_, s)| url_path(s))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut urls: Vec<String> = Vec::new();
+        let mut external: Vec<String> = Vec::new();
+        if let Some(s) = &ctx.syntax[doc] {
+            for (_, raw) in s.strings.iter().filter(|(p, _)| r.contains(*p)) {
+                match classify_url(raw) {
+                    Some(UrlKind::Local(u)) => urls.push(u),
+                    Some(UrlKind::External(u)) => external.push(u),
+                    None => {}
+                }
+            }
+        }
         let hits: Vec<&(String, String, usize)> = route_list
             .iter()
             .filter(|(v, label, _)| {
@@ -1924,12 +1984,21 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
             })
             .collect();
         if hits.is_empty() {
-            f.report.unmatched_requests.push(format!(
-                "{verb} {} ({}:{})",
-                urls.join(" "),
-                ctx.ix.documents[doc].path,
-                at.line + 1
-            ));
+            let file = &ctx.ix.documents[doc].path;
+            let line = at.line + 1;
+            if !external.is_empty() {
+                f.report
+                    .external_requests
+                    .push(format!("{verb} {} ({file}:{line})", external.join(" ")));
+            } else if urls.is_empty() {
+                f.report
+                    .unknown_url_requests
+                    .push(format!("{verb} ({file}:{line})"));
+            } else {
+                f.report
+                    .unmatched_requests
+                    .push(format!("{verb} {} ({file}:{line})", urls.join(" ")));
+            }
         }
         for (v, label, handler) in hits {
             let cond = ctx.cond_at(doc, at, from);
@@ -1966,6 +2035,35 @@ mod tests {
         assert!(!route_matches("/v1/items", "/v1/items/{id}"));
         assert_eq!(join_path("/v1", "/items"), "/v1/items");
         assert_eq!(join_path("/v1", "/"), "/v1");
+        assert_eq!(
+            classify_url("https://api.github.com/repos/a/b?per_page=1"),
+            Some(UrlKind::External("https://api.github.com/repos/a/b".into()))
+        );
+        assert_eq!(
+            classify_url("https://api.github.com"),
+            Some(UrlKind::External("https://api.github.com".into()))
+        );
+        assert_eq!(
+            classify_url("http://127.0.0.1:3000/v1/items/{id}?x=1"),
+            Some(UrlKind::Local("/v1/items/{id}".into()))
+        );
+        assert_eq!(
+            classify_url("http://localhost:8080/api/health"),
+            Some(UrlKind::Local("/api/health".into()))
+        );
+        assert_eq!(
+            classify_url("http://[::1]:8080/api/health"),
+            Some(UrlKind::Local("/api/health".into()))
+        );
+        assert_eq!(
+            classify_url("http://{host}/v1/items"),
+            Some(UrlKind::Local("/v1/items".into()))
+        );
+        assert_eq!(
+            classify_url("{server}/v1/items"),
+            Some(UrlKind::Local("/v1/items".into()))
+        );
+        assert_eq!(classify_url("See https://api.github.com/docs"), None);
     }
 
     #[test]
