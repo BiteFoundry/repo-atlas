@@ -153,15 +153,23 @@ fn hangul_terms(run: &str, emit: &mut impl FnMut(&str)) {
 
 /// Every term of `text` in order, repeats kept. `buf` is scratch space for lowercase words.
 fn analyze(text: &str, buf: &mut String, emit: &mut impl FnMut(&str)) {
+    runs(text, &mut |run, korean| {
+        if korean {
+            hangul_terms(run, emit);
+        } else {
+            ascii_terms(run, buf, emit);
+        }
+    });
+}
+
+/// The runs of `text` that [`analyze`] makes terms of, in order: an ASCII word (letters, digits,
+/// `_`) or a Hangul run (`true`). A run's terms depend on the run alone.
+fn runs<'t>(text: &'t str, each: &mut impl FnMut(&'t str, bool)) {
     // the current run: its start, and whether it is Hangul
     let mut run: Option<(usize, bool)> = None;
-    let flush = |from: Option<(usize, bool)>, to: usize, buf: &mut String, emit: &mut _| {
+    let mut flush = |from: Option<(usize, bool)>, to: usize| {
         if let Some((s, korean)) = from {
-            if korean {
-                hangul_terms(&text[s..to], emit);
-            } else {
-                ascii_terms(&text[s..to], buf, emit);
-            }
+            each(&text[s..to], korean);
         }
     };
     for (i, ch) in text.char_indices() {
@@ -175,12 +183,12 @@ fn analyze(text: &str, buf: &mut String, emit: &mut impl FnMut(&str)) {
         match (run, k) {
             (Some((_, a)), Some(b)) if a == b => {}
             _ => {
-                flush(run, i, buf, emit);
+                flush(run, i);
                 run = k.map(|k| (i, k));
             }
         }
     }
-    flush(run, text.len(), buf, emit);
+    flush(run, text.len());
 }
 
 /// The query's words, each as its terms (each once in a word), and whether it is a Hangul word.
@@ -288,6 +296,13 @@ pub struct SearchIndex<'s> {
     total: [f64; FIELDS],
     /// term numbers of each file seen so far (many functions share a file)
     files: FxHashMap<&'s str, Vec<u32>>,
+    /// term numbers of each id prefix seen so far, up to the id's last `::` (the functions of a
+    /// module or a type share it)
+    prefixes: FxHashMap<&'s str, Vec<u32>>,
+    /// term numbers of each run ([`runs`]) seen so far, as a range of `run_terms`: a word comes
+    /// back many times over the functions, and its terms are the same each time
+    words: FxHashMap<&'s str, (u32, u32)>,
+    run_terms: Vec<u32>,
     graphed: Option<Graphed>,
 }
 
@@ -310,6 +325,9 @@ impl<'s> SearchIndex<'s> {
             lens: Vec::new(),
             total: [0.0; FIELDS],
             files: FxHashMap::default(),
+            prefixes: FxHashMap::default(),
+            words: FxHashMap::default(),
+            run_terms: Vec::new(),
             graphed: None,
         }
     }
@@ -327,6 +345,9 @@ impl<'s> SearchIndex<'s> {
         if self.done == self.functions.len() {
             self.graphed = Some(Self::read_graph(&self.functions, snapshot, graph));
             self.files = FxHashMap::default();
+            self.prefixes = FxHashMap::default();
+            self.words = FxHashMap::default();
+            self.run_terms = Vec::new();
             return true;
         }
         let end = self.done.saturating_add(n).min(self.functions.len());
@@ -337,25 +358,34 @@ impl<'s> SearchIndex<'s> {
             let mut len = [0u16; FIELDS];
             for (field, l) in len.iter_mut().enumerate() {
                 terms.clear();
-                let mut add = |t: &str| terms.push(self.number(t));
                 match field {
-                    0 => analyze(&f.name, &mut buf, &mut add),
+                    0 => self.text_terms(&f.name, &mut buf, &mut terms),
                     1 => {
                         for k in f.keywords.as_deref().unwrap_or_default() {
-                            analyze(k, &mut buf, &mut add);
+                            self.text_terms(k, &mut buf, &mut terms);
                         }
                     }
-                    2 => analyze(f.summary.as_deref().unwrap_or(""), &mut buf, &mut add),
-                    3 => analyze(f.doc.as_deref().unwrap_or(""), &mut buf, &mut add),
+                    2 => self.text_terms(f.summary.as_deref().unwrap_or(""), &mut buf, &mut terms),
+                    3 => self.text_terms(f.doc.as_deref().unwrap_or(""), &mut buf, &mut terms),
                     _ => {
-                        analyze(&f.id, &mut buf, &mut add);
+                        // a `:` separates terms, so the id's terms are those of the part before its
+                        // last `::` and then those of the rest
+                        let cut = f.id.rfind("::").unwrap_or(0);
+                        let (head, tail) = f.id.split_at(cut);
+                        if let Some(p) = self.prefixes.get(head) {
+                            terms.extend_from_slice(p);
+                        } else {
+                            let at = terms.len();
+                            self.text_terms(head, &mut buf, &mut terms);
+                            self.prefixes.insert(head, terms[at..].to_vec());
+                        }
+                        self.text_terms(tail, &mut buf, &mut terms);
                         if let Some(file) = self.files.get(f.file.as_str()) {
                             terms.extend_from_slice(file);
                         } else {
-                            let mut v = Vec::new();
-                            analyze(&f.file, &mut buf, &mut |t| v.push(self.number(t)));
-                            terms.extend_from_slice(&v);
-                            self.files.insert(&f.file, v);
+                            let at = terms.len();
+                            self.text_terms(&f.file, &mut buf, &mut terms);
+                            self.files.insert(&f.file, terms[at..].to_vec());
                         }
                     }
                 }
@@ -375,6 +405,32 @@ impl<'s> SearchIndex<'s> {
         }
         self.done = end;
         false
+    }
+
+    /// The term numbers of `text` ([`analyze`]) onto `out`, each run's found again when it was seen
+    /// before. A run seen for the first time numbers its new terms in order, as [`analyze`] with
+    /// [`Self::number`] would.
+    fn text_terms(&mut self, text: &'s str, buf: &mut String, out: &mut Vec<u32>) {
+        runs(text, &mut |run, korean| {
+            if let Some(&(at, n)) = self.words.get(run) {
+                out.extend_from_slice(&self.run_terms[at as usize..(at + n) as usize]);
+                return;
+            }
+            let at = self.run_terms.len();
+            let mut emit = |t: &str| {
+                let id = self.number(t);
+                out.push(id);
+                id
+            };
+            let mut found = Vec::new();
+            if korean {
+                hangul_terms(run, &mut |t| found.push(emit(t)));
+            } else {
+                ascii_terms(run, buf, &mut |t| found.push(emit(t)));
+            }
+            self.run_terms.extend_from_slice(&found);
+            self.words.insert(run, (at as u32, found.len() as u32));
+        });
     }
 
     /// The number of a term, given on first sight.
