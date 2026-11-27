@@ -220,6 +220,33 @@ fn test_module_dir(file: &str, name: &str, path: Option<&str>) -> String {
     }
 }
 
+/// Whether the call at `(doc, at)` is a method call whose receiver is `self` (`self.m(…)`).
+fn is_self_call(ctx: &Ctx, doc: usize, at: Pos) -> bool {
+    let Some(call) = ctx.syntax[doc].as_ref().and_then(|s| {
+        let i = s.calls.partition_point(|c| c.at < at);
+        s.calls.get(i).filter(|c| c.at == at)
+    }) else {
+        return false;
+    };
+    if !call.method {
+        return false;
+    }
+    let mut recv = call.recv.as_ref();
+    while let Some(syntax::Shape::Ref(inner)) = recv {
+        recv = Some(inner);
+    }
+    let Some(syntax::Shape::Local(pos)) = recv else {
+        return false;
+    };
+    let d = &ctx.ix.documents[doc];
+    let i = d.local_occ.partition_point(|(q, _, _)| q < pos);
+    d.local_occ
+        .get(i)
+        .filter(|(q, _, _)| q == pos)
+        .and_then(|(_, sym, _)| d.local_info.get(sym))
+        .is_some_and(|info| info.kind == index::LocalKind::SelfParam)
+}
+
 /// The directory part two paths share, in segments.
 fn shared_dirs(a: &str, b: &str) -> usize {
     a.split('/')
@@ -457,7 +484,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
             continue;
         }
         for r in &d.refs {
-            if ix.kind(&r.symbol) == Kind::TraitMethod
+            if ix.is_trait_method(&r.symbol)
                 && let Some(sym) = Symbol::parse(&r.symbol)
                 && members.contains(sym.package.as_str())
                 && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
@@ -514,20 +541,47 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                         sites[to] += 1;
                     }
                 }
-                if ix.kind(&r.symbol) != Kind::TraitMethod {
+                if !ix.is_trait_method(&r.symbol) {
                     continue;
                 }
             }
-            if ix.kind(&r.symbol) == Kind::TraitMethod
+            if ix.is_trait_method(&r.symbol)
                 && let Some(sym) = Symbol::parse(&r.symbol)
                 && members.contains(sym.package.as_str())
                 && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
                 && let Some(list) = impls.get(&(trait_name(tr), m))
             {
+                // Inside a trait's default method `m1`, `self.m2()` on the same trait cannot run
+                // for a type that overrides `m1` directly.
+                let self_default_m1 = if ix.is_trait_method(&defs[from].symbol)
+                    && defs[from]
+                        .symbol
+                        .rfind('#')
+                        .map(|i| &defs[from].symbol[..=i])
+                        == r.symbol.rfind('#').map(|i| &r.symbol[..=i])
+                    && is_self_call(&ctx, di, r.at)
+                {
+                    defs[from]
+                        .symbol
+                        .rfind('#')
+                        .map(|i| &defs[from].symbol[i + 1..])
+                } else {
+                    None
+                };
                 let allowed = narrowed.get(&(di, r.at));
                 for &to in list {
                     if allowed.is_some_and(|a| !a.contains(&to)) {
                         continue;
+                    }
+                    if let Some(m1) = self_default_m1
+                        && let Some(i) = defs[to].symbol.rfind(']')
+                    {
+                        let mut over = String::with_capacity(i + 1 + m1.len());
+                        over.push_str(&defs[to].symbol[..=i]);
+                        over.push_str(m1);
+                        if by_symbol.contains_key(over.as_str()) {
+                            continue;
+                        }
                     }
                     // an implementation in a crate no program links with the caller's crate
                     // cannot be what the call reaches
