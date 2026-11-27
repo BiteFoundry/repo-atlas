@@ -1,4 +1,5 @@
-//! Times the terminal app on a large atlas: loading, the first screen, and each key with its
+//! Times the terminal app on a large atlas: loading, the first screen, the work left for while no
+//! key waits ([`App::idle`]: the search index, the history's verdicts), and each key with its
 //! redraw (drawn to memory, as a terminal of the given size would show it).
 //!
 //! Keys that change the comparison are sent to a worker thread as `repo-atlas tui` does: for them
@@ -111,6 +112,13 @@ fn main() {
     println!(
         "read+parse {load:.0} ms, app {new:.0} ms, first draw {first:.0} ms, total {:.0} ms",
         ms(t0)
+    );
+    // as `repo-atlas tui` does until the first key comes
+    let t = Instant::now();
+    while !app.idle() {}
+    println!(
+        "idle after the first draw (search index, verdicts) {:.0} ms",
+        ms(t)
     );
 
     let script: Vec<(&str, Vec<KeyCode>)> = vec![

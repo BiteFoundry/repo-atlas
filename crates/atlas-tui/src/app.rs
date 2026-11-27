@@ -4,6 +4,7 @@ use atlas_engine::{Change, Diff, Engine, Kin, Merged, Verdict, View};
 use atlas_model::schema::{Command, Edge, Function};
 use atlas_model::{Atlas, Lang};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -12,6 +13,9 @@ use std::sync::mpsc::Sender;
 pub const MAX_ROWS: usize = 5000;
 /// Levels the tree opens by itself (the handler is level 1), as the web viewer's default.
 const AUTO_DEPTH: u32 = 3;
+/// Functions [`App::idle`] adds to the search index at a time: a few milliseconds on a large atlas,
+/// so a key pressed meanwhile waits no longer than that.
+const IDLE_STEP: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -253,8 +257,9 @@ pub struct App<'a> {
     pub base: usize,
     pub head: usize,
     pub cur: Cur<'a>,
-    /// Each commit's verdict against the one before it
-    pub verdicts: Vec<Option<Verdict>>,
+    /// Each commit's verdict against the one before it, made when first asked for (see
+    /// [`App::verdicts`])
+    verdicts: OnceCell<Vec<Option<Verdict>>>,
     pub middle: Middle,
     pub impact: Scroll,
     /// A message for the key line, until the next key
@@ -286,13 +291,32 @@ pub struct App<'a> {
 
 /// Each graph node's crate as a number, so a pass over many nodes needs no string lookups.
 fn node_crates(view: &View<'_>) -> (Vec<u32>, usize) {
-    let mut out = vec![u32::MAX; view.graph.len()];
+    let g = &view.graph;
+    let mut out = vec![u32::MAX; g.len()];
     let mut numbers: HashMap<&str, u32> = HashMap::new();
-    for (&id, f) in &view.snapshot.functions {
-        if let Some(n) = view.graph.node(id) {
-            let next = numbers.len() as u32;
-            out[n as usize] = *numbers.entry(f.krate.as_str()).or_insert(next);
-        }
+    // functions of one crate mostly come one after another: the last crate's number is reused
+    // without hashing its name
+    let mut last: Option<(&str, u32)> = None;
+    for (i, (&id, f)) in view.snapshot.functions.iter().enumerate() {
+        // the graph numbers the snapshot's functions first, in snapshot order
+        let at = i as u32;
+        let n = if g.is_function(at) && g.id(at) == id {
+            Some(at)
+        } else {
+            g.node(id)
+        };
+        let Some(n) = n else { continue };
+        let k = f.krate.as_str();
+        let c = match last {
+            Some((lk, c)) if lk == k => c,
+            _ => {
+                let next = numbers.len() as u32;
+                let c = *numbers.entry(k).or_insert(next);
+                last = Some((k, c));
+                c
+            }
+        };
+        out[n as usize] = c;
     }
     (out, numbers.len())
 }
@@ -379,9 +403,9 @@ impl<'a> App<'a> {
         if view.snapshot.commands.is_empty() {
             return Err("커맨드가 없는 데이터".into());
         }
+        // the search index (hundreds of milliseconds on a large atlas) and the history's verdicts
+        // are made after the first screen, while no key waits (see `App::idle`)
         let stats = view.reach_counts();
-        view.search(""); // builds the search index now rather than on the first query
-        let verdicts = engine.verdicts();
         let crate_names = atlas
             .crates
             .iter()
@@ -403,7 +427,7 @@ impl<'a> App<'a> {
             base,
             head,
             cur,
-            verdicts,
+            verdicts: OnceCell::new(),
             middle: if diff_on {
                 Middle::Impact
             } else {
@@ -447,6 +471,23 @@ impl<'a> App<'a> {
             .unwrap_or(0);
         app.cmds.follow = true;
         Ok(app)
+    }
+
+    /// Each commit's verdict against the one before it (`None` for the first).
+    pub fn verdicts(&self) -> &[Option<Verdict>] {
+        self.verdicts.get_or_init(|| self.engine.verdicts())
+    }
+
+    /// Work done while no key waits, a little at a time: the search index of the snapshot on
+    /// screen (as the web viewer builds it while the page is idle), then the history's verdicts.
+    /// True when there is none left. A search or the history before that makes what it needs at
+    /// once; the results are the same however the work is cut.
+    pub fn idle(&self) -> bool {
+        if !self.view().prepare_search(IDLE_STEP) {
+            return false;
+        }
+        self.verdicts();
+        true
     }
 
     pub fn view(&self) -> &View<'a> {
@@ -879,9 +920,11 @@ impl<'a> App<'a> {
         let f = self.filter.trim().to_lowercase();
         let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
         for (i, c) in self.view().snapshot.commands.iter().enumerate() {
-            let text = format!("{} {} {}", c.verb, c.label, c.desc.as_deref().unwrap_or(""));
-            if !f.is_empty() && !text.to_lowercase().contains(&f) {
-                continue;
+            if !f.is_empty() {
+                let text = format!("{} {} {}", c.verb, c.label, c.desc.as_deref().unwrap_or(""));
+                if !text.to_lowercase().contains(&f) {
+                    continue;
+                }
             }
             match groups.iter_mut().find(|(g, _)| *g == c.group) {
                 Some((_, v)) => v.push(i),
