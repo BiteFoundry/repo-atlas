@@ -5,7 +5,7 @@
       "commit": "cca0f83415e7cb485f49329a55d28927468c623d",
       "date": "2026-11-10T23:37:26+00:00",
       "tool": {
-        "repoAtlas": "8519af51ea10",
+        "repoAtlas": "70110d237e93",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -71,7 +71,7 @@
       "commit": "6e39b1942410a962c41ec2e1cfdc09792a5a7b45",
       "date": "2026-10-28T10:26:04-04:00",
       "tool": {
-        "repoAtlas": "8519af51ea10",
+        "repoAtlas": "70110d237e93",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -115,7 +115,6 @@
         "unresolvedCalls": 11,
         "validate.errors": 0,
         "validate.warnings.fn_summary_missing": 123,
-        "validate.warnings.fn_unreachable": 1,
         "validate.warnings.test_entry_empty": 1
       },
       "commandIds": [
@@ -145,7 +144,7 @@
       "commit": "b59758e5a6effe3a9df3ec84a2f28d319d178234",
       "date": "2026-08-07T21:36:07-04:00",
       "tool": {
-        "repoAtlas": "ca163f2fc4fb",
+        "repoAtlas": "70110d237e93",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
@@ -213,7 +212,7 @@
       "commit": "f7e20aac23d46e1eeef8b95036a7c7d34f657193",
       "date": "2026-11-09T12:56:41+00:00",
       "tool": {
-        "repoAtlas": "8519af51ea10",
+        "repoAtlas": "70110d237e93",
         "toolchain": "1.99.1",
         "rustAnalyzer": "rust-analyzer 1.99.1 (58cf8f9 2026-10-13)"
       },
