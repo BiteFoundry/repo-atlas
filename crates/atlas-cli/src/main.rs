@@ -5,6 +5,7 @@
 mod build;
 mod chart;
 mod diff;
+mod scip_cache;
 
 use anyhow::Context;
 use atlas_model::{Report, validate};
