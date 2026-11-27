@@ -222,7 +222,9 @@ impl<'a> View<'a> {
 
     /// Puts in a search index made elsewhere, for example on another thread with
     /// [`SearchIndex::new`] from this view's `snapshot` and `graph` (a view cannot be shared
-    /// between threads, its fields can). Searches use it from then on.
+    /// between threads, its fields can), or with [`SearchIndex::add_functions`] from
+    /// [`SearchIndex::empty`] of this view's `snapshot` (then the first search or
+    /// [`View::prepare_search`] reads the graph). Searches use it from then on.
     pub fn set_search_index(&self, index: SearchIndex<'a>) {
         *self.index.borrow_mut() = Some(index);
     }

@@ -344,10 +344,19 @@ impl<'s> SearchIndex<'s> {
         }
         if self.done == self.functions.len() {
             self.graphed = Some(Self::read_graph(&self.functions, snapshot, graph));
-            self.files = FxHashMap::default();
-            self.prefixes = FxHashMap::default();
-            self.words = FxHashMap::default();
-            self.run_terms = Vec::new();
+            return true;
+        }
+        self.add_functions(n);
+        false
+    }
+
+    /// Indexes up to `n` more functions without reading the graph, so another thread can do it
+    /// (the index holds the snapshot's records, not the snapshot). True when all are in; the next
+    /// [`Self::build_some`] (or [`View::prepare_search`](crate::View::prepare_search) of a view
+    /// given it with `set_search_index`) then reads the graph. The result is the same however the
+    /// work is cut and wherever it is done.
+    pub fn add_functions(&mut self, n: usize) -> bool {
+        if self.graphed.is_some() || self.done == self.functions.len() {
             return true;
         }
         let end = self.done.saturating_add(n).min(self.functions.len());
@@ -404,7 +413,15 @@ impl<'s> SearchIndex<'s> {
             self.lens.push(len);
         }
         self.done = end;
-        false
+        if end < self.functions.len() {
+            return false;
+        }
+        // only needed while functions are added: freed here, on the thread that adds them
+        self.files = FxHashMap::default();
+        self.prefixes = FxHashMap::default();
+        self.words = FxHashMap::default();
+        self.run_terms = Vec::new();
+        true
     }
 
     /// The term numbers of `text` ([`analyze`]) onto `out`, each run's (but a lowercase word's)
