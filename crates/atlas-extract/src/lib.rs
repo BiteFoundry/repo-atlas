@@ -25,6 +25,7 @@ pub mod git;
 pub mod history;
 pub mod index;
 mod mcp;
+mod par;
 pub mod source;
 pub mod statechart;
 pub mod symbol;
@@ -584,13 +585,21 @@ fn parse_sources(
     texts: &[Option<String>],
     report: &mut BuildReport,
 ) -> Vec<Option<syntax::Syntax>> {
-    let mut syntax = Vec::with_capacity(ix.documents.len());
-    for (di, t) in texts.iter().enumerate() {
-        let s = t.as_deref().and_then(syntax::parse);
+    // on several threads; each file's spans die with its tree, so proc-macro2's copy of the text
+    // (kept per thread for span locations) is let go after each file
+    let syntax = par::map(
+        texts.len(),
+        |di| texts[di].as_ref().map_or(0, String::len),
+        |di| {
+            let s = texts[di].as_deref().and_then(syntax::parse);
+            proc_macro2::extra::invalidate_current_thread_spans();
+            s
+        },
+    );
+    for (di, (t, s)) in texts.iter().zip(&syntax).enumerate() {
         if t.is_some() && s.is_none() {
             report.unparsed.push(ix.documents[di].path.clone());
         }
-        syntax.push(s);
     }
     syntax
 }
