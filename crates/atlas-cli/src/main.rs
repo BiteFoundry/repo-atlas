@@ -31,71 +31,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Rust workspace나 C/C++ 저장소에서 atlas-data를 만든다. Rust는 rust-analyzer scip, C/C++는 libclang으로 색인하고 결과를 검사한다
-    Build {
-        /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)나 C/C++ 저장소 폴더. --data를 쓰면 없음
-        #[arg(required_unless_present = "data")]
-        dir: Option<PathBuf>,
-        /// 언어. 기본은 폴더를 보고 고름: Cargo.toml이 있으면 rust, 없고 compile_commands.json(폴더나 build/)이나 CMakeLists.txt가 있으면 cpp
-        #[arg(long, value_enum)]
-        lang: Option<Lang>,
-        /// C/C++: 컴파일 명령 파일 (JSON compilation database). 없으면 폴더의 compile_commands.json, build/compile_commands.json을 찾고, 그것도 없으면 CMakeLists.txt를 cmake로 configure만 함
-        #[arg(long)]
-        compile_commands: Option<PathBuf>,
-        /// 출력 파일. 기본은 atlas-data.json, --append일 때는 그 파일
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// 이미 만든 SCIP 색인. 없으면 rust-analyzer scip을 돌린다
-        #[arg(long)]
-        scip: Option<PathBuf>,
-        /// 화면에 보일 저장소 이름. 기본은 폴더 이름
-        #[arg(long)]
-        name: Option<String>,
-        /// 수치 보고서를 JSON으로 함께 쓸 파일
-        #[arg(long)]
-        report: Option<PathBuf>,
-        /// rust-analyzer 명령. 인자를 붙여도 됨: "rustup run 1.99.1 rust-analyzer" (기본: rust-analyzer, 툴체인에 없으면 rustup에서 찾음)
-        #[arg(long)]
-        rust_analyzer: Option<String>,
-        /// 설정 파일. 기본은 폴더 안의 atlas.toml (있으면)
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// 커밋 범위 A..B: A를 기준 스냅샷으로, B까지 first-parent 커밋마다 다시 색인해 변경분을 만든다
-        #[arg(long, conflicts_with = "last")]
-        commits: Option<String>,
-        /// 마지막 N개 커밋 (HEAD~N..HEAD)
-        #[arg(long)]
-        last: Option<usize>,
-        /// 히스토리가 있는 기존 데이터. 마지막 커밋 뒤 first-parent 커밋만 색인해 이어 붙인다 (CI용)
-        #[arg(long, conflicts_with_all = ["commits", "last", "scip"])]
-        append: Option<PathBuf>,
-        /// --append로 붙일 마지막 커밋. 기본은 HEAD
-        #[arg(long, requires = "append")]
-        to: Option<String>,
-        /// statechart 산출물 폴더 (SPEC.tla, graph.dot, trace.json, report.md). 데이터의 statechart를 이것으로 바꾼다
-        #[arg(long)]
-        statechart: Option<PathBuf>,
-        /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
-        #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache"])]
-        data: Option<PathBuf>,
-        /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 8까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        jobs: Option<u16>,
-        /// 색인할 cargo feature. 쉼표로 나누고 패키지/feature도 됨: --features self-update,uv-dev/render. rust-analyzer와 그것이 빌드 스크립트에 돌리는 cargo check에 넘기고 데이터의 index에 적음. 셋 중 하나라도 주면 atlas.toml의 [index]는 보지 않음
-        #[arg(long, value_delimiter = ',')]
-        features: Vec<String>,
-        /// 모든 feature를 켜고 색인 (cargo --all-features)
-        #[arg(long, conflicts_with_all = ["features", "no_default_features"])]
-        all_features: bool,
-        /// 기본 feature를 끄고 색인 (cargo --no-default-features)
-        #[arg(long)]
-        no_default_features: bool,
-        /// C/C++: 파싱 결과 캐시 폴더. 기본은 임시 폴더의 repo-atlas-cpp-cache. 컴파일 명령과 읽은 파일이 같은 번역 단위는 다시 파싱하지 않는다
-        #[arg(long, conflicts_with = "no_cache")]
-        cache_dir: Option<PathBuf>,
-        /// C/C++: 파싱 결과 캐시를 쓰지 않음
-        #[arg(long)]
-        no_cache: bool,
-    },
+    Build(BuildArgs),
     /// atlas-data 파일을 검사한다. 오류가 있으면 종료 코드 1
     Validate {
         /// atlas-data JSON 파일
@@ -140,6 +76,74 @@ enum Command {
         #[arg(long)]
         template: Option<PathBuf>,
     },
+}
+
+/// `repo-atlas build`'s options.
+#[derive(clap::Args)]
+struct BuildArgs {
+    /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)나 C/C++ 저장소 폴더. --data를 쓰면 없음
+    #[arg(required_unless_present = "data")]
+    dir: Option<PathBuf>,
+    /// 언어. 기본은 폴더를 보고 고름: Cargo.toml이 있으면 rust, 없고 compile_commands.json(폴더나 build/)이나 CMakeLists.txt가 있으면 cpp
+    #[arg(long, value_enum)]
+    lang: Option<Lang>,
+    /// C/C++: 컴파일 명령 파일 (JSON compilation database). 없으면 폴더의 compile_commands.json, build/compile_commands.json을 찾고, 그것도 없으면 CMakeLists.txt를 cmake로 configure만 함
+    #[arg(long)]
+    compile_commands: Option<PathBuf>,
+    /// 출력 파일. 기본은 atlas-data.json, --append일 때는 그 파일
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// 이미 만든 SCIP 색인. 없으면 rust-analyzer scip을 돌린다
+    #[arg(long)]
+    scip: Option<PathBuf>,
+    /// 화면에 보일 저장소 이름. 기본은 폴더 이름
+    #[arg(long)]
+    name: Option<String>,
+    /// 수치 보고서를 JSON으로 함께 쓸 파일
+    #[arg(long)]
+    report: Option<PathBuf>,
+    /// rust-analyzer 명령. 인자를 붙여도 됨: "rustup run 1.99.1 rust-analyzer" (기본: rust-analyzer, 툴체인에 없으면 rustup에서 찾음)
+    #[arg(long)]
+    rust_analyzer: Option<String>,
+    /// 설정 파일. 기본은 폴더 안의 atlas.toml (있으면)
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// 커밋 범위 A..B: A를 기준 스냅샷으로, B까지 first-parent 커밋마다 다시 색인해 변경분을 만든다
+    #[arg(long, conflicts_with = "last")]
+    commits: Option<String>,
+    /// 마지막 N개 커밋 (HEAD~N..HEAD)
+    #[arg(long)]
+    last: Option<usize>,
+    /// 히스토리가 있는 기존 데이터. 마지막 커밋 뒤 first-parent 커밋만 색인해 이어 붙인다 (CI용)
+    #[arg(long, conflicts_with_all = ["commits", "last", "scip"])]
+    append: Option<PathBuf>,
+    /// --append로 붙일 마지막 커밋. 기본은 HEAD
+    #[arg(long, requires = "append")]
+    to: Option<String>,
+    /// statechart 산출물 폴더 (SPEC.tla, graph.dot, trace.json, report.md). 데이터의 statechart를 이것으로 바꾼다
+    #[arg(long)]
+    statechart: Option<PathBuf>,
+    /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
+    #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache"])]
+    data: Option<PathBuf>,
+    /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 8까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+    jobs: Option<u16>,
+    /// 색인할 cargo feature. 쉼표로 나누고 패키지/feature도 됨: --features self-update,uv-dev/render. rust-analyzer와 그것이 빌드 스크립트에 돌리는 cargo check에 넘기고 데이터의 index에 적음. 셋 중 하나라도 주면 atlas.toml의 [index]는 보지 않음
+    #[arg(long, value_delimiter = ',')]
+    features: Vec<String>,
+    /// 모든 feature를 켜고 색인 (cargo --all-features)
+    #[arg(long, conflicts_with_all = ["features", "no_default_features"])]
+    all_features: bool,
+    /// 기본 feature를 끄고 색인 (cargo --no-default-features)
+    #[arg(long)]
+    no_default_features: bool,
+    /// C/C++: 파싱 결과 캐시 폴더. 기본은 임시 폴더의 repo-atlas-cpp-cache. 컴파일 명령과 읽은 파일이 같은 번역 단위는 다시 파싱하지 않는다
+    #[arg(long, conflicts_with = "no_cache")]
+    cache_dir: Option<PathBuf>,
+    /// C/C++: 파싱 결과 캐시를 쓰지 않음
+    #[arg(long)]
+    no_cache: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -566,256 +570,281 @@ fn run(cli: Cli) -> Result<(), Failure> {
             atlas_cpp::worker_lines(std::io::stdin().lock(), &mut stdout)?;
             Ok(())
         }
-        Command::Build {
-            dir,
-            lang,
-            compile_commands,
-            out,
-            scip,
-            name,
-            report,
-            rust_analyzer,
-            config,
-            commits,
-            last,
-            append,
-            to,
-            statechart,
-            data,
-            jobs,
-            features,
-            all_features,
-            no_default_features,
-            cache_dir,
-            no_cache,
-        } => {
-            if let Some(data) = data {
-                let sc = statechart.context("--statechart")?;
-                return chart_onto(&data, &sc, out.as_deref(), report.as_deref(), &mut stdout);
-            }
-            let dir = dir.context("cargo workspace 폴더")?;
-            let lang = lang.unwrap_or_else(|| detect_lang(&dir, compile_commands.is_some()));
-            if lang == Lang::Cpp {
-                let not = NotForCpp {
-                    given: [
-                        ("--scip", scip.is_some()),
-                        ("--features", !features.is_empty()),
-                        ("--all-features", all_features),
-                        ("--no-default-features", no_default_features),
-                        ("--rust-analyzer", rust_analyzer.is_some()),
-                    ]
-                    .into_iter()
-                    .filter_map(|(n, g)| g.then_some(n))
-                    .collect(),
-                };
-                if !not.given.is_empty() {
-                    return Err(Failure::Other(anyhow::anyhow!(
-                        "C/C++ 빌드는 {}를 받지 않음",
-                        not.given.join(", ")
-                    )));
-                }
-                let out = out
-                    .or_else(|| append.clone())
-                    .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
-                return build_cpp(
-                    &dir,
-                    &out,
-                    name,
-                    report.as_deref(),
-                    config.as_deref(),
-                    compile_commands,
-                    jobs,
-                    statechart.as_deref(),
-                    CppMore {
-                        commits,
-                        last,
-                        append,
-                        to,
-                        cache_dir,
-                        no_cache,
-                    },
-                    &mut stdout,
-                );
-            }
-            if compile_commands.is_some() {
-                return Err(Failure::Other(anyhow::anyhow!(
-                    "--compile-commands는 C/C++ 빌드(--lang cpp)에만 씀"
-                )));
-            }
-            if cache_dir.is_some() || no_cache {
-                return Err(Failure::Other(anyhow::anyhow!(
-                    "--cache-dir, --no-cache는 C/C++ 빌드(--lang cpp)에만 씀"
-                )));
-            }
-            let out = out
-                .or_else(|| append.clone())
-                .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
-            let outcome = build::run(&build::Options {
-                dir,
-                scip,
-                name,
-                rust_analyzer,
-                config,
-                commits,
-                last,
-                append: append.clone(),
-                to: to.clone(),
-                jobs: usize::from(jobs.unwrap_or(1)),
-                features: (!features.is_empty() || all_features || no_default_features)
-                    .then(|| build::Features::new(&features, all_features, no_default_features)),
-            })?;
-            let mut built = match outcome {
-                build::Outcome::Built(b) => b,
-                build::Outcome::UpToDate { last } if statechart.is_none() => {
-                    let from = append.context("--append")?;
-                    let mut s = format!(
-                        "{}: 새 커밋 없음. 마지막 커밋 {last}이 {}와 같아 데이터를 그대로 둠\n",
-                        from.display(),
-                        to.as_deref().unwrap_or("HEAD")
-                    );
-                    if std::path::absolute(&out).context("출력 경로")?
-                        != std::path::absolute(&from).context("기존 데이터 경로")?
-                    {
-                        std::fs::copy(&from, &out)
-                            .with_context(|| format!("{} 쓰기 실패", out.display()))?;
-                        s.push_str(&format!("{}에 그대로 복사함\n", out.display()));
-                    }
-                    stdout.write_all(s.as_bytes()).context("출력 실패")?;
-                    return Ok(());
-                }
-                build::Outcome::UpToDate { .. } => {
-                    // nothing new to add, but a new chart for the data as it is
-                    let from = append.context("--append")?;
-                    let sc = statechart.as_deref().context("--statechart")?;
-                    return chart_onto(&from, sc, Some(&out), report.as_deref(), &mut stdout);
-                }
-            };
-            if let Some(dir) = &statechart {
-                chart::attach(&mut built.atlas, dir)?;
-            }
-            let chart_report = chart::report(&built.atlas)?;
-            let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
-            let checked = validate(&data);
-            let text = json_value_pretty(&data) + "\n";
-            std::fs::write(&out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
-            if let Some(path) = report {
-                let r = match (&chart_report, &built.atlas.index, &built.rust_analyzer) {
-                    (None, None, None) => serde_json::to_string_pretty(&built.report),
-                    (chart, index, ra) => {
-                        let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
-                        if let Some(r) = ra {
-                            v["rustAnalyzer"] = serde_json::to_value(r).context("보고서 직렬화")?;
-                        }
-                        if let Some(i) = index {
-                            v["index"] = serde_json::to_value(i).context("보고서 직렬화")?;
-                        }
-                        if let Some(c) = chart {
-                            v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
-                        }
-                        serde_json::to_string_pretty(&v)
-                    }
-                }
-                .context("보고서 직렬화")?;
-                std::fs::write(&path, r + "\n")
-                    .with_context(|| format!("{} 쓰기 실패", path.display()))?;
-            }
-            let shown = std::path::absolute(&out).unwrap_or(out);
-            let mut s = format!("{}\n{}", shown.display(), build::text(&built));
-            if let Some(c) = &chart_report {
-                s.push_str(&chart::text(c));
-            }
-            s.push_str(&text_report(&checked));
-            stdout.write_all(s.as_bytes()).context("출력 실패")?;
-            if checked.ok() {
-                Ok(())
-            } else {
-                Err(Failure::Data)
-            }
-        }
-        Command::Validate { file, format } => {
-            let data = read_json(&file)?;
-            let report = validate(&data);
-            let text = match format {
-                Format::Text => text_report(&report),
-                Format::Json => json_pretty(&report) + "\n",
-            };
-            stdout.write_all(text.as_bytes()).context("출력 실패")?;
-            if report.ok() {
-                Ok(())
-            } else {
-                Err(Failure::Data)
-            }
-        }
+        Command::Build(args) => run_build(args, &mut stdout),
+        Command::Validate { file, format } => run_validate(&file, format, &mut stdout),
         Command::Diff {
             file,
             base,
             head,
             format,
-        } => {
-            let atlas = read_checked(&file)?;
-            let engine = atlas_engine::Engine::new(&atlas).context("policy 정규식")?;
-            let (d, b, h) = diff::run(&engine, base.as_deref(), head.as_deref())?;
-            let text = match format {
-                Format::Text => diff::text(&engine, &d, &b, &h),
-                Format::Json => json_value_pretty(&diff::json(&d, atlas.repo.lang())) + "\n",
-            };
-            stdout.write_all(text.as_bytes()).context("출력 실패")?;
-            Ok(())
-        }
-        Command::Tui { file } => {
-            let atlas = read_checked(&file)?;
-            let mut page: Option<PathBuf> = None;
-            let mut opened = 0;
-            let mut open = |hash: &str| -> Result<String, String> {
-                let p = match &page {
-                    Some(p) => p.clone(),
-                    None => {
-                        let p = pack_for_browser(&file).map_err(|e| format!("{e:#}"))?;
-                        page = Some(p.clone());
-                        p
-                    }
-                };
-                opened += 1;
-                let link = open_page(&p, hash, opened).map_err(|e| format!("{e:#}"))?;
-                Ok(format!("브라우저로 엶: {}", link.display()))
-            };
-            atlas_tui::run(&atlas, &mut open).context("터미널")?;
-            Ok(())
-        }
+        } => run_diff(&file, base.as_deref(), head.as_deref(), format, &mut stdout),
+        Command::Tui { file } => run_tui(&file),
         Command::Pack {
             file,
             out,
             encoding,
             template,
-        } => {
-            let data = read_json(&file)?;
-            let report = validate(&data);
-            for w in &report.warnings {
-                writeln!(stdout, "WARN  {}  {}", w.code, w.message).context("출력 실패")?;
-            }
-            if !report.ok() {
-                for e in &report.errors {
-                    eprintln!("ERROR {}  {}", e.code, e.message);
-                }
-                eprintln!(
-                    "데이터 오류 {}건. repo-atlas validate로 확인하세요.",
-                    report.errors.len()
-                );
-                return Err(Failure::Data);
-            }
-            let viewer = match &template {
-                Some(t) => pack::Viewer::from_file(t)?,
-                None => pack::Viewer::embedded(),
-            };
-            let built = pack::pack(&viewer, &data, encoding)?;
-            std::fs::write(&out, &built.html)
-                .with_context(|| format!("{} 쓰기 실패", out.display()))?;
-            let shown = std::path::absolute(&out).unwrap_or(out);
-            writeln!(stdout, "{}  {}", shown.display(), built.summary(encoding))
-                .context("출력 실패")?;
-            Ok(())
-        }
+        } => run_pack(&file, out, encoding, template.as_deref(), &mut stdout),
     }
+}
+
+/// `repo-atlas build`: index the repository, write the data and the report, check the data.
+fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
+    let BuildArgs {
+        dir,
+        lang,
+        compile_commands,
+        out,
+        scip,
+        name,
+        report,
+        rust_analyzer,
+        config,
+        commits,
+        last,
+        append,
+        to,
+        statechart,
+        data,
+        jobs,
+        features,
+        all_features,
+        no_default_features,
+        cache_dir,
+        no_cache,
+    } = args;
+    if let Some(data) = data {
+        let sc = statechart.context("--statechart")?;
+        return chart_onto(&data, &sc, out.as_deref(), report.as_deref(), stdout);
+    }
+    let dir = dir.context("cargo workspace 폴더")?;
+    let lang = lang.unwrap_or_else(|| detect_lang(&dir, compile_commands.is_some()));
+    if lang == Lang::Cpp {
+        let not = NotForCpp {
+            given: [
+                ("--scip", scip.is_some()),
+                ("--features", !features.is_empty()),
+                ("--all-features", all_features),
+                ("--no-default-features", no_default_features),
+                ("--rust-analyzer", rust_analyzer.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(n, g)| g.then_some(n))
+            .collect(),
+        };
+        if !not.given.is_empty() {
+            return Err(Failure::Other(anyhow::anyhow!(
+                "C/C++ 빌드는 {}를 받지 않음",
+                not.given.join(", ")
+            )));
+        }
+        let out = out
+            .or_else(|| append.clone())
+            .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
+        return build_cpp(
+            &dir,
+            &out,
+            name,
+            report.as_deref(),
+            config.as_deref(),
+            compile_commands,
+            jobs,
+            statechart.as_deref(),
+            CppMore {
+                commits,
+                last,
+                append,
+                to,
+                cache_dir,
+                no_cache,
+            },
+            stdout,
+        );
+    }
+    if compile_commands.is_some() {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--compile-commands는 C/C++ 빌드(--lang cpp)에만 씀"
+        )));
+    }
+    if cache_dir.is_some() || no_cache {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--cache-dir, --no-cache는 C/C++ 빌드(--lang cpp)에만 씀"
+        )));
+    }
+    let out = out
+        .or_else(|| append.clone())
+        .unwrap_or_else(|| PathBuf::from("atlas-data.json"));
+    let outcome = build::run(&build::Options {
+        dir,
+        scip,
+        name,
+        rust_analyzer,
+        config,
+        commits,
+        last,
+        append: append.clone(),
+        to: to.clone(),
+        jobs: usize::from(jobs.unwrap_or(1)),
+        features: (!features.is_empty() || all_features || no_default_features)
+            .then(|| build::Features::new(&features, all_features, no_default_features)),
+    })?;
+    let mut built = match outcome {
+        build::Outcome::Built(b) => b,
+        build::Outcome::UpToDate { last } if statechart.is_none() => {
+            let from = append.context("--append")?;
+            let mut s = format!(
+                "{}: 새 커밋 없음. 마지막 커밋 {last}이 {}와 같아 데이터를 그대로 둠\n",
+                from.display(),
+                to.as_deref().unwrap_or("HEAD")
+            );
+            if std::path::absolute(&out).context("출력 경로")?
+                != std::path::absolute(&from).context("기존 데이터 경로")?
+            {
+                std::fs::copy(&from, &out)
+                    .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+                s.push_str(&format!("{}에 그대로 복사함\n", out.display()));
+            }
+            stdout.write_all(s.as_bytes()).context("출력 실패")?;
+            return Ok(());
+        }
+        build::Outcome::UpToDate { .. } => {
+            // nothing new to add, but a new chart for the data as it is
+            let from = append.context("--append")?;
+            let sc = statechart.as_deref().context("--statechart")?;
+            return chart_onto(&from, sc, Some(&out), report.as_deref(), stdout);
+        }
+    };
+    if let Some(dir) = &statechart {
+        chart::attach(&mut built.atlas, dir)?;
+    }
+    let chart_report = chart::report(&built.atlas)?;
+    let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
+    let checked = validate(&data);
+    let text = json_value_pretty(&data) + "\n";
+    std::fs::write(&out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    if let Some(path) = report {
+        let r = match (&chart_report, &built.atlas.index, &built.rust_analyzer) {
+            (None, None, None) => serde_json::to_string_pretty(&built.report),
+            (chart, index, ra) => {
+                let mut v = serde_json::to_value(&built.report).context("보고서 직렬화")?;
+                if let Some(r) = ra {
+                    v["rustAnalyzer"] = serde_json::to_value(r).context("보고서 직렬화")?;
+                }
+                if let Some(i) = index {
+                    v["index"] = serde_json::to_value(i).context("보고서 직렬화")?;
+                }
+                if let Some(c) = chart {
+                    v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
+                }
+                serde_json::to_string_pretty(&v)
+            }
+        }
+        .context("보고서 직렬화")?;
+        std::fs::write(&path, r + "\n").with_context(|| format!("{} 쓰기 실패", path.display()))?;
+    }
+    let shown = std::path::absolute(&out).unwrap_or(out);
+    let mut s = format!("{}\n{}", shown.display(), build::text(&built));
+    if let Some(c) = &chart_report {
+        s.push_str(&chart::text(c));
+    }
+    s.push_str(&text_report(&checked));
+    stdout.write_all(s.as_bytes()).context("출력 실패")?;
+    if checked.ok() {
+        Ok(())
+    } else {
+        Err(Failure::Data)
+    }
+}
+
+/// `repo-atlas validate`: check a data file; exit 1 when it has errors.
+fn run_validate(file: &Path, format: Format, stdout: &mut impl Write) -> Result<(), Failure> {
+    let data = read_json(file)?;
+    let report = validate(&data);
+    let text = match format {
+        Format::Text => text_report(&report),
+        Format::Json => json_pretty(&report) + "\n",
+    };
+    stdout.write_all(text.as_bytes()).context("출력 실패")?;
+    if report.ok() {
+        Ok(())
+    } else {
+        Err(Failure::Data)
+    }
+}
+
+/// `repo-atlas diff`: what changed between two commits of the data.
+fn run_diff(
+    file: &Path,
+    base: Option<&str>,
+    head: Option<&str>,
+    format: Format,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let atlas = read_checked(file)?;
+    let engine = atlas_engine::Engine::new(&atlas).context("policy 정규식")?;
+    let (d, b, h) = diff::run(&engine, base, head)?;
+    let text = match format {
+        Format::Text => diff::text(&engine, &d, &b, &h),
+        Format::Json => json_value_pretty(&diff::json(&d, atlas.repo.lang())) + "\n",
+    };
+    stdout.write_all(text.as_bytes()).context("출력 실패")?;
+    Ok(())
+}
+
+/// `repo-atlas tui`: the terminal viewer; links open the packed page in the browser.
+fn run_tui(file: &Path) -> Result<(), Failure> {
+    let atlas = read_checked(file)?;
+    let mut page: Option<PathBuf> = None;
+    let mut opened = 0;
+    let mut open = |hash: &str| -> Result<String, String> {
+        let p = match &page {
+            Some(p) => p.clone(),
+            None => {
+                let p = pack_for_browser(file).map_err(|e| format!("{e:#}"))?;
+                page = Some(p.clone());
+                p
+            }
+        };
+        opened += 1;
+        let link = open_page(&p, hash, opened).map_err(|e| format!("{e:#}"))?;
+        Ok(format!("브라우저로 엶: {}", link.display()))
+    };
+    atlas_tui::run(&atlas, &mut open).context("터미널")?;
+    Ok(())
+}
+
+/// `repo-atlas pack`: the checked data with the viewer in one HTML file.
+fn run_pack(
+    file: &Path,
+    out: PathBuf,
+    encoding: pack::Encoding,
+    template: Option<&Path>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let data = read_json(file)?;
+    let report = validate(&data);
+    for w in &report.warnings {
+        writeln!(stdout, "WARN  {}  {}", w.code, w.message).context("출력 실패")?;
+    }
+    if !report.ok() {
+        for e in &report.errors {
+            eprintln!("ERROR {}  {}", e.code, e.message);
+        }
+        eprintln!(
+            "데이터 오류 {}건. repo-atlas validate로 확인하세요.",
+            report.errors.len()
+        );
+        return Err(Failure::Data);
+    }
+    let viewer = match template {
+        Some(t) => pack::Viewer::from_file(t)?,
+        None => pack::Viewer::embedded(),
+    };
+    let built = pack::pack(&viewer, &data, encoding)?;
+    std::fs::write(&out, &built.html).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    let shown = std::path::absolute(&out).unwrap_or(out);
+    writeln!(stdout, "{}  {}", shown.display(), built.summary(encoding)).context("출력 실패")?;
+    Ok(())
 }
 
 fn main() -> ExitCode {
