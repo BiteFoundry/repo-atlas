@@ -76,8 +76,11 @@ pub fn worker<'scope, 'a: 'scope>(
     (job_tx, done_rx)
 }
 
-/// Functions the index thread of [`helpers`] adds at a time before it looks for a newer snapshot.
-const INDEX_STEP: usize = 1024;
+/// Functions the index thread of [`helpers`] adds at a time before it looks for a newer snapshot:
+/// enough that [`SearchIndex::add_functions`](atlas_engine::SearchIndex::add_functions) shares
+/// them out among four threads (it gives each at least 1024). The memory a thread used stays with
+/// it for the next, so more at a time would keep more.
+const INDEX_STEP: usize = 4096;
 
 /// Threads in `scope` for what the app leaves for later (see [`App::with_helpers`]): one makes
 /// the search index of each snapshot put on screen, leaving it for a newer one asked for meanwhile,
