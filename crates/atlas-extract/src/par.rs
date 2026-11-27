@@ -52,6 +52,21 @@ pub(crate) fn map<T: Send>(
         .collect()
 }
 
+/// `a` on another thread while `b` runs on this one. A panic in either goes on in this thread.
+pub(crate) fn both<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+    std::thread::scope(|scope| {
+        let other = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn_scoped(scope, a)
+            .expect("작업 스레드를 만들지 못함");
+        let b = b();
+        match other.join() {
+            Ok(a) => (a, b),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

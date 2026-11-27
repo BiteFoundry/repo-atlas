@@ -636,6 +636,17 @@ struct Collected<'a> {
     derived_types: HashMap<TypeKey, HashSet<String>>,
 }
 
+/// What one document gives [`collect_defs`].
+#[derive(Default)]
+struct DocDefs<'a> {
+    defs: Vec<Def>,
+    prod_non_fn_symbols: Vec<&'a str>,
+    /// standard traits derived on a workspace type
+    derived: Vec<(TypeKey, Vec<String>)>,
+    unreadable: Vec<String>,
+    trait_declarations: usize,
+}
+
 /// Collects the functions of the workspace packages with their role (graph, test or test-only),
 /// plus the derives and non-function symbols the later steps look at.
 fn collect_defs<'a>(
@@ -653,116 +664,138 @@ fn collect_defs<'a>(
     let mut prod_non_fn_symbols: HashSet<&str> = HashSet::new();
     let mut derived_types: HashMap<TypeKey, HashSet<String>> = HashMap::new();
     let mut defs: Vec<Def> = Vec::new();
-    for (di, d) in ix.documents.iter().enumerate() {
-        let Some(text) = &texts[di] else { continue };
-        let lines: Vec<&str> = text.lines().collect();
-        let integration = ws.in_package(&d.path).starts_with("tests/");
-        let test_file = in_test_dir(test_dirs, &d.path);
-        let dev_only_pkg = ws
-            .package_of(&d.path)
-            .is_some_and(|p| dev_only.contains(p.name.as_str()));
-        let syn = syntax[di].as_ref();
-        for def in &d.defs {
-            let kind = ix.kind(&def.symbol);
-            // record derived standard traits on workspace types (N5) and non-test const/static/type
-            // symbols (N4) before filtering to functions
-            if kind == Kind::Type
-                && let Some(sym) = Symbol::parse(&def.symbol)
-                && members.contains(sym.package.as_str())
-                && let Some((symbol::Desc::Type(ty_name), prefix)) = sym.descriptors.split_last()
-                && let Some(it) = source::cut(&lines, def.range)
-            {
-                let std_derives: Vec<String> = derived_traits(&it.code)
-                    .into_iter()
-                    .filter(|t| STD_DERIVE_TRAITS.contains(&t.as_str()))
-                    .collect();
-                if !std_derives.is_empty() {
-                    derived_types
-                        .entry((
-                            sym.package.clone(),
-                            desc_prefix_key(prefix),
-                            ty_name.clone(),
-                        ))
-                        .or_default()
-                        .extend(std_derives);
-                }
-            }
-            if !integration
-                && !test_file
-                && !dev_only_pkg
-                && !test_modules
-                    .iter()
-                    .any(|m| def.symbol.starts_with(m.as_str()))
-                && Symbol::parse(&def.symbol).is_some_and(|s| members.contains(s.package.as_str()))
-            {
-                let is_const_or_type = matches!(kind, Kind::Type | Kind::Variant)
-                    || (kind != Kind::Field
-                        && !kind.is_function()
-                        && def.symbol.ends_with('.')
-                        && !def.symbol.ends_with(").")
-                        && (ix
-                            .symbols
-                            .get(&def.symbol)
-                            .and_then(|info| info.sig.as_deref())
-                            .is_some_and(is_const_or_static_sig)
-                            || lines
-                                .get(def.at.line as usize)
-                                .is_some_and(|l| is_const_or_static_sig(l))));
-                if is_const_or_type
-                    && source::cut(&lines, def.range).is_none_or(|it| !is_cfg_test(&it.attrs))
+    // each document on its own, on several threads; put together in document order
+    let per_doc = par::map(
+        ix.documents.len(),
+        |di| texts[di].as_ref().map_or(0, String::len),
+        |di| {
+            let d = &ix.documents[di];
+            let mut out = DocDefs::default();
+            let Some(text) = &texts[di] else {
+                return out;
+            };
+            let lines: Vec<&str> = text.lines().collect();
+            let integration = ws.in_package(&d.path).starts_with("tests/");
+            let test_file = in_test_dir(test_dirs, &d.path);
+            let dev_only_pkg = ws
+                .package_of(&d.path)
+                .is_some_and(|p| dev_only.contains(p.name.as_str()));
+            let syn = syntax[di].as_ref();
+            for def in &d.defs {
+                let kind = ix.kind(&def.symbol);
+                // record derived standard traits on workspace types (N5) and non-test const/static/type
+                // symbols (N4) before filtering to functions
+                if kind == Kind::Type
+                    && let Some(sym) = Symbol::parse(&def.symbol)
+                    && members.contains(sym.package.as_str())
+                    && let Some((symbol::Desc::Type(ty_name), prefix)) =
+                        sym.descriptors.split_last()
+                    && let Some(it) = source::cut(&lines, def.range)
                 {
-                    prod_non_fn_symbols.insert(def.symbol.as_str());
+                    let std_derives: Vec<String> = derived_traits(&it.code)
+                        .into_iter()
+                        .filter(|t| STD_DERIVE_TRAITS.contains(&t.as_str()))
+                        .collect();
+                    if !std_derives.is_empty() {
+                        out.derived.push((
+                            (
+                                sym.package.clone(),
+                                desc_prefix_key(prefix),
+                                ty_name.clone(),
+                            ),
+                            std_derives,
+                        ));
+                    }
                 }
+                if !integration
+                    && !test_file
+                    && !dev_only_pkg
+                    && !test_modules
+                        .iter()
+                        .any(|m| def.symbol.starts_with(m.as_str()))
+                    && Symbol::parse(&def.symbol)
+                        .is_some_and(|s| members.contains(s.package.as_str()))
+                {
+                    let is_const_or_type = matches!(kind, Kind::Type | Kind::Variant)
+                        || (kind != Kind::Field
+                            && !kind.is_function()
+                            && def.symbol.ends_with('.')
+                            && !def.symbol.ends_with(").")
+                            && (ix
+                                .symbols
+                                .get(&def.symbol)
+                                .and_then(|info| info.sig.as_deref())
+                                .is_some_and(is_const_or_static_sig)
+                                || lines
+                                    .get(def.at.line as usize)
+                                    .is_some_and(|l| is_const_or_static_sig(l))));
+                    if is_const_or_type
+                        && source::cut(&lines, def.range).is_none_or(|it| !is_cfg_test(&it.attrs))
+                    {
+                        out.prod_non_fn_symbols.push(def.symbol.as_str());
+                    }
+                }
+                // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
+                let written_as_fn = || syn.is_some_and(|s| s.is_fn_at(def.at));
+                if !kind.is_function() && !written_as_fn() {
+                    continue;
+                }
+                let Some(sym) = Symbol::parse(&def.symbol) else {
+                    continue;
+                };
+                if !members.contains(sym.package.as_str()) {
+                    continue;
+                }
+                let range = syn
+                    .and_then(|s| s.narrow(def.at, def.range))
+                    .unwrap_or(def.range);
+                let Some(item) = source::cut(&lines, range) else {
+                    out.unreadable
+                        .push(format!("{}:{}", d.path, def.at.line + 1));
+                    continue;
+                };
+                if !item.code.trim_end().ends_with('}') {
+                    out.trait_declarations += 1;
+                    continue;
+                }
+                let role = if is_test_attr(&item.attrs) {
+                    Role::Test
+                } else if integration
+                    || test_file
+                    || dev_only_pkg
+                    || test_modules
+                        .iter()
+                        .any(|m| def.symbol.starts_with(m.as_str()))
+                    || is_cfg_test(&item.attrs)
+                {
+                    Role::TestOnly
+                } else {
+                    Role::Graph
+                };
+                out.defs.push(Def {
+                    symbol: def.symbol.clone(),
+                    sym,
+                    doc: di,
+                    at: def.at,
+                    range,
+                    item,
+                    role,
+                    integration,
+                });
             }
-            // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
-            let written_as_fn = || syn.is_some_and(|s| s.is_fn_at(def.at));
-            if !kind.is_function() && !written_as_fn() {
-                continue;
-            }
-            let Some(sym) = Symbol::parse(&def.symbol) else {
-                continue;
-            };
-            if !members.contains(sym.package.as_str()) {
-                continue;
-            }
-            let range = syn
-                .and_then(|s| s.narrow(def.at, def.range))
-                .unwrap_or(def.range);
-            let Some(item) = source::cut(&lines, range) else {
-                report
-                    .unreadable
-                    .push(format!("{}:{}", d.path, def.at.line + 1));
-                continue;
-            };
-            if !item.code.trim_end().ends_with('}') {
-                report.trait_declarations += 1;
-                continue;
-            }
-            let role = if is_test_attr(&item.attrs) {
-                Role::Test
-            } else if integration
-                || test_file
-                || dev_only_pkg
-                || test_modules
-                    .iter()
-                    .any(|m| def.symbol.starts_with(m.as_str()))
-                || is_cfg_test(&item.attrs)
-            {
-                Role::TestOnly
-            } else {
-                Role::Graph
-            };
-            defs.push(Def {
-                symbol: def.symbol.clone(),
-                sym,
-                doc: di,
-                at: def.at,
-                range,
-                item,
-                role,
-                integration,
-            });
+            // the derives were read with syn: let proc-macro2 drop its copies of the items
+            proc_macro2::extra::invalidate_current_thread_spans();
+            out
+        },
+    );
+    for o in per_doc {
+        defs.extend(o.defs);
+        prod_non_fn_symbols.extend(o.prod_non_fn_symbols);
+        for (k, v) in o.derived {
+            derived_types.entry(k).or_default().extend(v);
         }
+        report.unreadable.extend(o.unreadable);
+        report.trait_declarations += o.trait_declarations;
     }
     Collected {
         defs,
@@ -1357,9 +1390,15 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
 
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
-    let found = adapters::find(&ctx);
-    count_calls(&ctx, &skip_doc, &members, &derived_types, &mut report);
-    let narrowed = narrowed_impls(&ctx, &members, &skip_doc, &impls);
+    // narrowing the trait calls takes longest and needs neither of the other two
+    let (narrowed, found) = par::both(
+        || narrowed_impls(&ctx, &members, &skip_doc, &impls),
+        || {
+            let found = adapters::find(&ctx);
+            count_calls(&ctx, &skip_doc, &members, &derived_types, &mut report);
+            found
+        },
+    );
     let (mut out, sites) =
         reference_sites(&ctx, &defs, &skip_doc, &members, &impls, &narrowed, &found);
     extra_sites(&ctx, &defs, &members, &skip_doc, &found, &mut out);
