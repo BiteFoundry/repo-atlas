@@ -30,7 +30,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 
 "들어가는 곳"의 글자:
 
-- R: repo-atlas, 119개
+- R: repo-atlas, 123개
 - D: repo-atlas-desktop, 355개
 - W: pack HTML의 WebAssembly 엔진 (viewer/dist/atlas.wasm, engine.js), 33개
 
@@ -45,10 +45,11 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | Zlib OR Apache-2.0 OR MIT | 17 |
 | MIT/Apache-2.0 | 10 |
 | Unlicense OR MIT | 7 |
+| Apache-2.0 | 6 |
 | MPL-2.0 | 6 |
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 5 |
-| Apache-2.0 | 4 |
 | Apache-2.0/MIT | 2 |
+| ISC | 2 |
 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | 2 |
 | MIT OR Zlib OR Apache-2.0 | 2 |
 | Unlicense/MIT | 2 |
@@ -60,7 +61,6 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | Apache-2.0 OR BSL-1.0 | 1 |
 | BSD-3-Clause OR MIT OR Apache-2.0 | 1 |
 | CC0-1.0 OR MIT-0 OR Apache-2.0 | 1 |
-| ISC | 1 |
 | MIT OR Apache-2.0 OR Zlib | 1 |
 
 | crate | 판 | 라이선스 | 들어가는 곳 | 저장소 |
@@ -103,6 +103,8 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | cfb | 0.14.0 | MIT | D | https://github.com/mdsteele/rust-cfb |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | R D W | https://github.com/rust-lang/cfg-if |
 | chrono | 0.4.45 | MIT OR Apache-2.0 | D | https://github.com/chronotope/chrono |
+| clang | 2.1.0 | Apache-2.0 | R | https://github.com/KyleMayes/clang-rs |
+| clang-sys | 1.9.1 | Apache-2.0 | R | https://github.com/KyleMayes/clang-sys |
 | clap | 4.6.7 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
 | clap_builder | 4.6.7 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
 | clap_lex | 1.1.1 | MIT OR Apache-2.0 | R | https://github.com/clap-rs/clap |
@@ -179,7 +181,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | glib | 0.18.5 | MIT | D | https://github.com/gtk-rs/gtk-rs-core |
 | glib-macros | 0.18.5 | MIT | D | https://github.com/gtk-rs/gtk-rs-core |
 | glib-sys | 0.18.1 | MIT | D | https://github.com/gtk-rs/gtk-rs-core |
-| glob | 0.3.4 | MIT OR Apache-2.0 | D | https://github.com/rust-lang/glob |
+| glob | 0.3.4 | MIT OR Apache-2.0 | R D | https://github.com/rust-lang/glob |
 | gobject-sys | 0.18.0 | MIT | D | https://github.com/gtk-rs/gtk-rs-core |
 | gtk | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
 | gtk-sys | 0.18.2 | MIT | D | https://github.com/gtk-rs/gtk3-rs |
@@ -235,6 +237,7 @@ pack HTML과 데스크톱 화면에 들어간다(라틴 글자만 남긴 WOFF2).
 | libappindicator-sys | 0.9.0 | Apache-2.0 OR MIT | D |  |
 | libc | 0.2.191 | MIT OR Apache-2.0 | R D | https://github.com/rust-lang/libc |
 | libloading | 0.7.4 | ISC | D | https://github.com/nagisa/rust_libloading/ |
+| libloading | 0.8.9 | ISC | R | https://github.com/nagisa/rust_libloading/ |
 | libm | 0.2.16 | MIT | R | https://github.com/rust-lang/compiler-builtins |
 | libredox | 0.1.25 | MIT | D | https://gitlab.redox-os.org/redox-os/libredox.git |
 | line-clipping | 0.3.8 | MIT OR Apache-2.0 | R | https://github.com/ratatui/line-clipping |
