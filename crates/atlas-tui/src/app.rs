@@ -291,13 +291,32 @@ pub struct App<'a> {
 
 /// Each graph node's crate as a number, so a pass over many nodes needs no string lookups.
 fn node_crates(view: &View<'_>) -> (Vec<u32>, usize) {
-    let mut out = vec![u32::MAX; view.graph.len()];
+    let g = &view.graph;
+    let mut out = vec![u32::MAX; g.len()];
     let mut numbers: HashMap<&str, u32> = HashMap::new();
-    for (&id, f) in &view.snapshot.functions {
-        if let Some(n) = view.graph.node(id) {
-            let next = numbers.len() as u32;
-            out[n as usize] = *numbers.entry(f.krate.as_str()).or_insert(next);
-        }
+    // functions of one crate mostly come one after another: the last crate's number is reused
+    // without hashing its name
+    let mut last: Option<(&str, u32)> = None;
+    for (i, (&id, f)) in view.snapshot.functions.iter().enumerate() {
+        // the graph numbers the snapshot's functions first, in snapshot order
+        let at = i as u32;
+        let n = if g.is_function(at) && g.id(at) == id {
+            Some(at)
+        } else {
+            g.node(id)
+        };
+        let Some(n) = n else { continue };
+        let k = f.krate.as_str();
+        let c = match last {
+            Some((lk, c)) if lk == k => c,
+            _ => {
+                let next = numbers.len() as u32;
+                let c = *numbers.entry(k).or_insert(next);
+                last = Some((k, c));
+                c
+            }
+        };
+        out[n as usize] = c;
     }
     (out, numbers.len())
 }
@@ -901,9 +920,11 @@ impl<'a> App<'a> {
         let f = self.filter.trim().to_lowercase();
         let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
         for (i, c) in self.view().snapshot.commands.iter().enumerate() {
-            let text = format!("{} {} {}", c.verb, c.label, c.desc.as_deref().unwrap_or(""));
-            if !f.is_empty() && !text.to_lowercase().contains(&f) {
-                continue;
+            if !f.is_empty() {
+                let text = format!("{} {} {}", c.verb, c.label, c.desc.as_deref().unwrap_or(""));
+                if !text.to_lowercase().contains(&f) {
+                    continue;
+                }
             }
             match groups.iter_mut().find(|(g, _)| *g == c.group) {
                 Some((_, v)) => v.push(i),
