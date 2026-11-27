@@ -422,7 +422,7 @@ rust-analyzer 1.99.1이 적는 kind
   - 정의 없는 호출 1,803 중 derive 1,531(84.9%). 남은 272 중 약 159는 `macro_rules!`가 만든 newtype의 `clone`, `default`(소스 항목이 매크로 호출이라 세지 않음)
   - 못 맞춘 요청 1 → 0. `crates/stackbite-launcher-kit/src/update_artifact/http.rs:229`가 URL 모름으로
 - obsidian: 데이터는 바이트 단위로 같음
-  - 못 맞춘 요청 4 → 1. 남은 하나는 `src/updater.rs:100` `GET /repos/{repo}/releases/latest`. URL이 `{api_base}` 템플릿이고 `"https://api.github.com"`은 두 단계 위 호출자(`src/updater.rs:62`)에 있어 외부로 가려내지 못함. 경로가 빈 셋(`:274`, `:294`, `:318`)은 URL 모름
+  - 못 맞춘 요청 4 → 1. 남은 하나는 `src/updater.rs:100` `GET /repos/{repo}/releases/latest`. URL이 `{api_base}` 템플릿이고 `"https://api.github.com"`은 두 단계 위 호출자(`src/updater.rs:62`)에 있으므로 외부로 가려내지 못함. 경로가 빈 셋(`:274`, `:294`, `:318`)은 URL 모름
   - 상수·타입만 쓰는 시험 1(`tui::tests::test_windows_mouse_capture_mode_bits`). 나머지 15개는 `tests/vault_e2e.rs`에서 CLI 프로세스를 띄우는 시험
   - 정의 없는 호출 77 중 derive 75. 남은 둘은 `<Self as clap::CommandFactory>::command()`
 
@@ -478,6 +478,35 @@ StackBite(12.1초): `chan` 26 → 70. 새 엣지 48개를 모두 소스로 판�
 - `cargo test --workspace` 197 통과, 1 실패(`cpp_build_is_the_same_with_more_processes`. 15-1 때부터 Windows에서 실패하던 C/C++ 시험, 15-1 절과 C3-4). 15-1의 새 clone에서는 184 통과였고, 늘어난 13은 묶음들이 더한 시험
 - 15-6의 다시 재기에서 SCIP 없이 끝에서 끝까지 만든 StackBite와 obsidian 데이터가 `--scip`으로 만든 것과 바이트 단위로 같음
 
+### 개발 VM에서 (2026-11-27)
+
+`8519af5`(s15)를 이 저장소의 개발 VM(8코어, 31GB)에서 확인함. 시각은 UTC. Rust 1.99.1, `rust-analyzer 1.99.1 (58cf8f9 2026-10-13)`, `wasm-bindgen 0.2.130`. `viewer/node_modules`는 main 작업 폴더의 것을 복사함(`viewer/package-lock.json`이 같음).
+
+- `scripts/check.sh` PASS(04:30~04:35, 끝날 때 부하 평균 3.3). fmt, clippy, `cargo test --workspace` 198 통과 0 실패, `build-viewer.sh`로 다시 만든 `viewer/dist`가 그대로, golden. Windows에서 실패하던 `cpp_build_is_the_same_with_more_processes`도 통과
+- `scripts/smoke.sh`는 처음에 실패함(종료 1). 출력 전체는 아래 두 줄
+  ```
+  On branch main
+  nothing to commit, working tree clean
+  ```
+  smoke.sh(15-1)는 `fixtures/extract-generic`의 `main.rs`에서 `println!("{}", a + b + c + d + e);`를 sed로 바꿔 세 번째 커밋을 만듦. 15-2가 이 줄을 `a + b + c + d + e + f as u32`로 바꿔 sed가 아무것도 바꾸지 못하고 `git commit`이 실패함. 15-1의 새 clone은 15-2를 합치기 전이라 통과했음. sed 패턴을 지금 줄에 맞추고, 바꾸지 못하면 그렇다고 알리고 멈추게 함. 고친 뒤 통과
+- uv, qdrant, mdBook: 14단계와 같은 SCIP(`w10-5/uv.scip`, `w11-3/qdrant.scip`, `mdbook.scip`). 전은 main `7546bba`의 실행 파일로 만든 데이터(Rust 쪽은 14단계 끝 main과 바이트 단위로 같음). 셋 모두 데이터가 바뀜(아래 표). 커맨드는 셋 모두 그대로이고 진입점은 uv 90/90, qdrant 224/224, 놓침 0, 핸들러 다름 0, 더 찾음 0
+- 감시 넷(`node scripts/watch.mjs --edge-sample`, 저장소를 새로 받음): 넷 모두 바뀐 수치가 있어 종료 1. 진입점은 14/14, 22/22, 11/11, 9/9이고 놓침 0. 색인은 mdbook 25.8초, rust-playground 49.1초, tokio-console 24.6초, rustypaste 26.7초
+- 새 엣지 판정: 감시 넷의 새 엣지 15개(`chan` 10, `dyn` 4, `spawn` 1)를 모두 소스로 봄. 모두 맞음. uv의 `chan` 3개와 qdrant의 `chan` 23개(메시지 타입 일곱)도 보내는 곳과 받는 곳을 소스에서 확인함. 엣지 표본(`--edge-sample`, 1,541개 중 무작위 50개와 층화 70개)은 작업 폴더에만 두고 따로 판정하지 않음
+- 까닭을 확인한 뒤 `watch/baseline.json`을 이번 결과로 고침(`--reuse --update`). 고친 뒤 넷 모두 기준 안(종료 0). 정답 목록(`watch/expected`, `watch/large`)은 고치지 않음
+
+| 대상 | 바뀐 것 | 까닭 |
+|---|---|---|
+| uv | `dyn` 1,102 → 1,224(새로 137, 빠짐 15), `chan` 0 → 3, 호출 지점 +36, 모르는 메시지 11 → 5, 닿지 않는 함수 1,889 → 1,715, 진입 함수가 늘어난 시험 1, 못 맞춘 요청 1 → 0 | 15-2: 새 `dyn` 중 114개는 기본 구현이 있는 trait 메서드의 override로, 23개는 기본 구현도 `self`도 없는 trait 함수 8개(`Cacheable::from_aligned_bytes`, `OptionsMetadata::record`, `Pep508Url::parse_url` 등)의 구현으로 감. 뒤의 것은 rust-analyzer가 `StaticMethod`로 적어 전에는 trait 메서드로 보지 않았음(`is_trait_method`가 소유자 kind로 판정). 빠진 15개는 기본 구현 `DistributionMetadata::version_id`가 `self.version_or_url()`로 `version_id`를 override한 타입에 잇던 것(15-2 후속). 15-5: `chan` 셋(`PathBuf` 둘, `ManagedPythonInstallation` 하나)과 `select!` 안 호출. 15-4 N3: `generate_sysconfig_mappings.rs:114`가 URL 모름으로 |
+| qdrant | 함수 16,192 → 16,188, crate 31 → 30, `call` 26,000 → 25,992, `dyn` 7,932 → 9,182(새로 1,328, 빠짐 78), `chan` 4 → 27, `net` 46 → 47, 모르는 메시지 20 → 8, 신호 채널 6, 진입 함수 없는 시험 170 → 156, 닿지 않는 함수 4,359 → 3,767, 못 맞춘 요청 5 → 0 | 15-4 N1: dev 의존 전용 crate `dataset`(함수 4, `call` 3)이 빠짐. 새 칸 `outsideWorkspace`는 6(`trififo`). 15-2: 새 `dyn` 중 360개는 기본 구현 override, 968개는 `self` 없는 trait 함수(`Metric::preprocess` 108, `UniversalRead::kind` 97, `ReadPipeline::new` 90 등)의 구현. 기본 구현이 있는 메서드의 override로 가던 `call` 5개가 `dyn`이 됨. 빠진 `dyn` 78개는 15-2 후속. 진입 함수가 바뀐 시험 68개는 모두 이 `dyn`과 `dataset`에서 나옴. 15-5: `chan` 23, `select!` 안의 gRPC `health_check`가 `net`으로, 조건 라벨이 바뀐 엣지 3. 15-4 N3: 못 맞춘 요청 넷이 URL 모름으로, 하나는 `dataset`과 함께 빠짐 |
+| mdBook | `dyn` 32 → 33 | 15-2: `preprocessor_should_run` → `<CmdPreprocessor as Preprocessor>::supports_renderer`(기본 구현의 override). 감시의 mdbook도 같은 엣지 하나이고 조건 엣지 +1, 추론 엣지 비율 6.17 → 6.34 |
+| rust-playground | `chan` 0 → 3, 호출 지점 764 → 781, 모르는 메시지 6 → 5, 추론 엣지 비율 13.64 → 15.29 | 15-5: `Handle::start_request`, `end_request` → `Database::task`(`Message`의 구조체 변형), `CacheTx::get` → `cache_task`(`oneshot::Sender`를 보내는 채널, `select!` 안에서 받음) |
+| tokio-console | `chan` 0 → 7, `spawn` 2 → 3, `call` 685 → 684, `dyn` 52 → 55, 조건 엣지 183 → 203, 호출 지점 2,841 → 2,882, 모르는 메시지 3 → 0, 닿지 않는 함수 365 → 250 | 15-5: `<Server as Instrument>`의 메서드 다섯 → `Aggregator::run`(`Command`), `Recorder::record` → `record_io`(`Event`), `watch_details_stream` → `main`(`TaskDetails`). `main`의 `select!` 안 `tokio::spawn(watch_details_stream(..))`이 `call`에서 `spawn`으로, 조건 라벨 18개가 새로 붙음. 15-2: `TableList::render`(`self` 없음)의 구현 셋. 15-4 N1: `console-subscriber`(35)를 workspace 밖 crate로 셈 |
+| rustypaste | 모르는 메시지 1 → 0 | 15-5: `mpsc::channel::<Config>()`의 타입을 읽음. 보내는 곳(`src/main.rs:105`)과 받는 곳(`:160`, `:162`)이 모두 `main` 안이라 엣지는 없음 |
+
+- 15-3: tokio-console의 `match args.subcmd`에서 `None` 분기는 `None => {}`라 저장소 함수 호출이 없어 커맨드가 생기지 않음(15-3 절의 추정과 다름). uv와 qdrant도 커맨드가 그대로
+- M1 `88e9b4968`을 Linux에서 다시 재는 일은 하지 않음. WorkBite가 이 VM에 없음
+
+
 ## 남은 것
 
 ### main에 옮기기
@@ -487,9 +516,11 @@ StackBite(12.1초): `chan` 26 → 70. 새 엣지 48개를 모두 소스로 판�
 
 ### 재지 못한 것
 
-- Linux 개발 VM: `scripts/check.sh`, `scripts/smoke.sh`, mdBook, uv(90), qdrant(224), 감시 넷(`node scripts/watch.mjs --edge-sample`). 묶음마다 기준이 바뀔 수 있는 곳을 적어 둠. 15-2의 `dyn`, 15-3의 tokio-console `None` 분기, 15-4의 dev 의존 전용 crate와 요청 분류, 15-5의 `select!`와 `chan`. 바뀌면 까닭을 적고 기준을 바꿈
-- Windows에서 `check.sh`의 웹 화면 빌드(`wasm-bindgen 0.2.130`, `viewer/node_modules`가 없음)
-- Windows에서 `cpp_build_is_the_same_with_more_processes` 실패(C3-4)
+- Linux 개발 VM에서 잴 것은 모두 잼("합친 뒤 확인"의 개발 VM 절). 남은 것은 아래
+- Windows에서 `check.sh`의 웹 화면 빌드(`wasm-bindgen 0.2.130`, `viewer/node_modules`가 없음). 개발 VM에서는 통과
+- Windows에서 `cpp_build_is_the_same_with_more_processes` 실패(C3-4). 개발 VM에서는 통과
+- M1 `88e9b4968`의 Linux 지도(A3 자료). WorkBite가 개발 VM에 없어 재지 않음
+- 감시 엣지 표본 120개(무작위 50, 층화 70) 판정
 
 ### 16단계로 넘기는 것
 
