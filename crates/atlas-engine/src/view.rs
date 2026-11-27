@@ -1,6 +1,6 @@
 //! Questions about one snapshot: shortest paths from each command, kinship, callers, search.
 
-use crate::graph::{Graph, Ids, Node, Reach};
+use crate::graph::{Graph, Ids, Node, Reach, Toward};
 use crate::search::{SearchHit, SearchIndex};
 use atlas_model::Snapshot;
 use atlas_model::schema::{Command, Edge, EdgeKind};
@@ -120,6 +120,36 @@ impl<'a> View<'a> {
         Some((nodes.into_iter().map(|n| self.graph.id(n)).collect(), edges))
     }
 
+    /// Command `c`, whose handler is node `root`, as a [`Kin`] of the target of `t`.
+    fn kin(&self, c: &'a Command, root: Node, t: &Toward) -> Kin<'a> {
+        let (d, ind) = (t.hops[root as usize] + 1, t.ind[root as usize]);
+        let edges = if ind > 0 {
+            self.graph.walk(root, t).map(|(_, e)| e).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut via: Vec<String> = Vec::new();
+        for e in edges.iter().filter(|e| e.kind.is_indirect()) {
+            // an edge without its own name (a `tokio::spawn` has none) takes its kind's, as the
+            // help text names them
+            let name = match (e.via.as_deref(), e.kind) {
+                (Some(v), _) => v.replacen(" ⇢", "", 1),
+                (None, EdgeKind::Chan) => "채널".into(),
+                (None, EdgeKind::Spawn) => "별도 태스크".into(),
+                (None, _) => "네트워크".into(),
+            };
+            if !via.contains(&name) {
+                via.push(name);
+            }
+        }
+        Kin {
+            command: c,
+            d,
+            ind,
+            via,
+        }
+    }
+
     /// Every command that reaches `id`, nearest first (steps, indirect crossings, command order).
     /// One search backwards from `id`; the path, needed only for the names of indirect boundaries,
     /// is walked forward from each handler and equals the one `shortest` gives.
@@ -136,35 +166,7 @@ impl<'a> View<'a> {
             if t.hops[root as usize] == u32::MAX {
                 continue;
             }
-            let (d, ind) = (t.hops[root as usize] + 1, t.ind[root as usize]);
-            let edges = if ind > 0 {
-                self.graph
-                    .walk(root, &t)
-                    .map(|(_, e)| e)
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let mut via: Vec<String> = Vec::new();
-            for e in edges.iter().filter(|e| e.kind.is_indirect()) {
-                // an edge without its own name (a `tokio::spawn` has none) takes its kind's, as the
-                // help text names them
-                let name = match (e.via.as_deref(), e.kind) {
-                    (Some(v), _) => v.replacen(" ⇢", "", 1),
-                    (None, EdgeKind::Chan) => "채널".into(),
-                    (None, EdgeKind::Spawn) => "별도 태스크".into(),
-                    (None, _) => "네트워크".into(),
-                };
-                if !via.contains(&name) {
-                    via.push(name);
-                }
-            }
-            out.push(Kin {
-                command: c,
-                d,
-                ind,
-                via,
-            });
+            out.push(self.kin(c, root, &t));
         }
         out.sort_by(|a, b| a.d.cmp(&b.d).then(a.ind.cmp(&b.ind)));
         out
@@ -182,8 +184,47 @@ impl<'a> View<'a> {
         self.graph.reach_counts(&starts)
     }
 
+    /// The first of [`View::kinship`]: the backward search stops at the first layer that holds a
+    /// command's handler (the layers after it hold only farther ones), and only that command's
+    /// path is walked.
     pub fn nearest_command(&self, id: &str) -> Option<Kin<'a>> {
-        self.kinship(id).into_iter().next()
+        let n = self.graph.node(id)?;
+        let roots: Vec<Option<Node>> = self
+            .snapshot
+            .commands
+            .iter()
+            .map(|c| self.graph.node(&c.root))
+            .collect();
+        let mut is_root = vec![false; self.graph.len()];
+        for &r in roots.iter().flatten() {
+            is_root[r as usize] = true;
+        }
+        let t = self
+            .graph
+            .toward_until(&[n], |layer| layer.iter().any(|&v| is_root[v as usize]));
+        // the least (steps, indirect crossings), the first in command order among equals: what
+        // the stable sort of `kinship` puts first
+        let mut best: Option<(u32, u32, usize, Node)> = None;
+        for (i, r) in roots.iter().enumerate() {
+            let Some(r) = *r else { continue };
+            let h = t.hops[r as usize];
+            if h == u32::MAX {
+                continue;
+            }
+            let key = (h, t.ind[r as usize]);
+            if best.is_none_or(|(bh, bi, _, _)| key < (bh, bi)) {
+                best = Some((key.0, key.1, i, r));
+            }
+        }
+        let (_, _, i, r) = best?;
+        Some(self.kin(self.snapshot.commands[i], r, &t))
+    }
+
+    /// Puts in a search index made elsewhere, for example on another thread with
+    /// [`SearchIndex::new`] from this view's `snapshot` and `graph` (a view cannot be shared
+    /// between threads, its fields can). Searches use it from then on.
+    pub fn set_search_index(&self, index: SearchIndex<'a>) {
+        *self.index.borrow_mut() = Some(index);
     }
 
     /// Callers of `id` with the edge and its position in the caller's list, in snapshot edge order.

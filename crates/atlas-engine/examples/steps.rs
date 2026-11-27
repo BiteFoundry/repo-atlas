@@ -113,6 +113,29 @@ fn main() {
         }
         return;
     }
+    if on("nearest") {
+        // nearest_command against the first of kinship, for every function; and their times
+        let v = engine.view(last);
+        let ids: Vec<&str> = v.snapshot.functions.keys().copied().collect();
+        let differ = ids
+            .iter()
+            .filter(|id| v.nearest_command(id) != v.kinship(id).into_iter().next())
+            .count();
+        println!(
+            "nearest_command = kinship[0]: {} of {} differ",
+            differ,
+            ids.len()
+        );
+        let some: Vec<&str> = ids.iter().copied().step_by(ids.len() / 200 + 1).collect();
+        step("kinship x200", runs, || {
+            some.iter().map(|id| v.kinship(id).len()).sum::<usize>()
+        });
+        step("nearest_command x200", runs, || {
+            some.iter()
+                .filter(|id| v.nearest_command(id).is_some())
+                .count()
+        });
+    }
     if on("decode") {
         let structure = atlas_model::packed::structure(&atlas);
         step("packed::decode", runs, || {
