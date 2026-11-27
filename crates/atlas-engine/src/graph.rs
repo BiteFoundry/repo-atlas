@@ -18,54 +18,96 @@ pub struct Ids<'a> {
     names: Vec<&'a str>,
     index: FxHashMap<&'a str, u32>,
     /// function record address → number of its id
-    function: FxHashMap<usize, u32>,
+    function: ByAddress,
     /// edge record address → number of its target id
-    target: FxHashMap<usize, u32>,
+    target: ByAddress,
+}
+
+/// Numbers of records by the record's address. The records sit in a few lists of the atlas (the
+/// base's and each commit's), so a record is found by the list it is in (a binary search over the
+/// lists' starts, which stay in cache) and its place there, instead of hashing into a table as
+/// large as the records.
+struct ByAddress {
+    /// first address, end address and first number of each list, by first address
+    lists: Vec<(usize, usize, usize)>,
+    numbers: Vec<u32>,
+    size: usize,
+}
+
+impl ByAddress {
+    fn new<T>() -> Self {
+        Self {
+            lists: Vec::new(),
+            numbers: Vec::new(),
+            size: std::mem::size_of::<T>().max(1),
+        }
+    }
+
+    /// Numbers the records of `list` in order.
+    fn add<'a, T>(&mut self, list: &'a [T], number: impl FnMut(&'a T) -> u32) {
+        if list.is_empty() {
+            return;
+        }
+        let first = list.as_ptr() as usize;
+        let at = self.numbers.len();
+        self.numbers.extend(list.iter().map(number));
+        self.lists.push((first, first + list.len() * self.size, at));
+    }
+
+    fn finish(&mut self) {
+        self.lists.sort_unstable_by_key(|&(first, _, _)| first);
+    }
+
+    /// The number of the record `x`, which must be in one of the lists.
+    fn get<T>(&self, x: &T) -> u32 {
+        let a = std::ptr::from_ref(x) as usize;
+        let i = self.lists.partition_point(|&(first, _, _)| first <= a);
+        let (first, end, at) = self.lists[i.checked_sub(1).expect("a record of the atlas")];
+        assert!(a < end, "a record of the atlas");
+        self.numbers[at + (a - first) / self.size]
+    }
 }
 
 impl<'a> Ids<'a> {
     pub fn new(atlas: &'a atlas_model::Atlas) -> Self {
-        let mut ids = Ids {
-            names: Vec::new(),
-            index: FxHashMap::default(),
-            function: FxHashMap::default(),
-            target: FxHashMap::default(),
-        };
-        let mut functions: Vec<&'a atlas_model::schema::Function> =
-            atlas.base.functions.iter().collect();
-        let mut edges: Vec<&'a Edge> = atlas.base.edges.iter().collect();
+        let mut names = Vec::new();
+        let mut index = FxHashMap::default();
+        let mut function = ByAddress::new::<atlas_model::schema::Function>();
+        let mut target = ByAddress::new::<Edge>();
+        let mut functions: Vec<&'a [atlas_model::schema::Function]> = vec![&atlas.base.functions];
+        let mut edges: Vec<&'a [Edge]> = vec![&atlas.base.edges];
         for c in atlas.commits() {
             let Some(d) = &c.delta else { continue };
             if let Some(fx) = &d.functions {
-                functions.extend(
-                    fx.added
-                        .iter()
-                        .flatten()
-                        .chain(fx.modified.iter().flatten()),
-                );
+                functions.extend(fx.added.as_deref());
+                functions.extend(fx.modified.as_deref());
             }
             if let Some(ex) = &d.edges {
-                edges.extend(ex.added.iter().flatten());
+                edges.extend(ex.added.as_deref());
             }
         }
-        for f in functions {
-            let n = ids.intern(&f.id);
-            ids.function.insert(std::ptr::from_ref(f) as usize, n);
+        for list in functions {
+            function.add(list, |f| intern(&mut names, &mut index, &f.id));
         }
-        for e in edges {
-            let n = ids.intern(&e.to);
-            ids.target.insert(std::ptr::from_ref(e) as usize, n);
+        for list in edges {
+            target.add(list, |e| intern(&mut names, &mut index, &e.to));
         }
-        ids
+        function.finish();
+        target.finish();
+        Ids {
+            names,
+            index,
+            function,
+            target,
+        }
     }
+}
 
-    fn intern(&mut self, id: &'a str) -> u32 {
-        let names = &mut self.names;
-        *self.index.entry(id).or_insert_with(|| {
-            names.push(id);
-            (names.len() - 1) as u32
-        })
-    }
+fn intern<'a>(names: &mut Vec<&'a str>, index: &mut FxHashMap<&'a str, u32>, id: &'a str) -> u32 {
+    *index.entry(id).or_insert_with(|| {
+        names.push(id);
+        (names.len() - 1) as u32
+    })
 }
 
 /// What a node is looked up for while a graph is built.
@@ -233,13 +275,13 @@ impl<'s> Graph<'s> {
             *slot
         };
         for f in s.functions.values() {
-            let n = shared.function[&(std::ptr::from_ref(*f) as usize)];
+            let n = shared.function.get(*f);
             number(n, &mut ids);
         }
         let functions = ids.len();
         let lists = Self::lists(s, &mut ids, |k, ids| match k {
             Key::Source(id) => number(shared.index[id], ids),
-            Key::Target(e) => number(shared.target[&(std::ptr::from_ref(e) as usize)], ids),
+            Key::Target(e) => number(shared.target.get(e), ids),
         });
         Self::assemble(
             ids,
@@ -438,6 +480,17 @@ impl<'s> Graph<'s> {
     /// fewest steps to any target, then the fewest indirect crossings, then the earliest target in
     /// list order. Edges that searches skip are skipped here too.
     pub fn toward(&self, targets: &[Node]) -> Toward {
+        self.toward_until(targets, |_| false)
+    }
+
+    /// [`Graph::toward`] that stops before going past a layer for which `enough` is true. Each
+    /// layer (the targets first, then the nodes one step further each time) is handed to
+    /// `enough` once its labels are final; the nodes beyond it stay unreached (`u32::MAX`).
+    pub fn toward_until(
+        &self,
+        targets: &[Node],
+        mut enough: impl FnMut(&[Node]) -> bool,
+    ) -> Toward {
         let n = self.ids.len();
         let mut t = Toward {
             hops: vec![u32::MAX; n],
@@ -455,6 +508,9 @@ impl<'s> Graph<'s> {
         let mut next = Vec::new();
         let mut h = 0;
         while !layer.is_empty() {
+            if enough(&layer) {
+                break;
+            }
             next.clear();
             for &v in &layer {
                 let (iv, fv) = (t.ind[v as usize], t.first[v as usize]);
