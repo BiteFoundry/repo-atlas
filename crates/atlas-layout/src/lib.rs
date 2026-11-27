@@ -122,6 +122,26 @@ enum Route {
     Loop,
 }
 
+/// The layered graph: a vertex per node plus dummies, the segments between adjacent layers as
+/// (upper, lower, weight), and how each input edge is routed.
+struct Layered {
+    vx: Vec<Vertex>,
+    segs: Vec<(usize, usize, f64)>,
+    routes: Vec<Route>,
+    layers: usize,
+}
+
+/// Where the vertices ended up: x by vertex, y and height by line, and the canvas size.
+struct Placed {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    heights: Vec<f64>,
+    line_of: Vec<usize>,
+    width: f64,
+    height: f64,
+    crossings: usize,
+}
+
 pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Options) -> Layout {
     let n = nodes.len();
     if n == 0 {
@@ -142,7 +162,32 @@ pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Optio
             .unwrap_or(0),
     );
 
-    // layers: the given ranks with the empty ones taken out
+    let mut lay = route_edges(nodes, edges);
+    add_placeholders(&mut lay.vx, clusters, opt);
+    let (up, down) = adjacency(lay.vx.len(), &lay.segs);
+    let placed = place(&lay, &up, &down, clusters, opt);
+    let at = |i: usize| Point {
+        x: placed.xs[i] + opt.margin_x,
+        y: placed.ys[placed.line_of[i]],
+    };
+    let node_pts: Vec<Point> = (0..n).map(at).collect();
+    let cluster_rects = region_rects(&lay.vx, &placed, clusters, opt);
+    let ports = spread_ports(&lay, &placed.xs);
+    let edge_pts = edge_points(&lay, edges, &node_pts, &placed, (&ports.0, &ports.1), opt);
+
+    Layout {
+        nodes: node_pts,
+        clusters: cluster_rects,
+        edges: edge_pts,
+        width: placed.width,
+        height: placed.height,
+        crossings: placed.crossings,
+    }
+}
+
+/// Gives each node a vertex on its layer (the given ranks with the empty ones taken out) and
+/// each edge a route, with dummy vertices and segments for an edge that skips layers.
+fn route_edges(nodes: &[Node], edges: &[(u32, u32)]) -> Layered {
     let mut used: Vec<u32> = nodes.iter().map(|v| v.rank).collect();
     used.sort_unstable();
     used.dedup();
@@ -209,12 +254,21 @@ pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Optio
             reversed,
         }));
     }
-    // a placeholder wherever a region skips a layer between its first and its last, so that its
-    // bands stay in the region order
+    Layered {
+        vx,
+        segs,
+        routes,
+        layers,
+    }
+}
+
+/// A placeholder wherever a region skips a layer between its first and its last, so that its
+/// bands stay in the region order.
+fn add_placeholders(vx: &mut Vec<Vertex>, clusters: usize, opt: &Options) {
     let mut lo = vec![usize::MAX; clusters];
     let mut hi = vec![0usize; clusters];
     let mut present = std::collections::HashSet::new();
-    for v in &vx {
+    for v in vx.iter() {
         lo[v.cluster] = lo[v.cluster].min(v.rank);
         hi[v.cluster] = hi[v.cluster].max(v.rank);
         present.insert((v.cluster, v.rank));
@@ -235,24 +289,42 @@ pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Optio
             }
         }
     }
-    let nv = vx.len();
-    let mut up: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nv];
-    let mut down: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nv];
-    for &(u, l, w) in &segs {
+}
+
+/// The segments of each vertex going up and going down, as (neighbor, weight).
+type Adjacency = Vec<Vec<(usize, f64)>>;
+
+/// The upper and lower neighbors of each of `nv` vertices.
+fn adjacency(nv: usize, segs: &[(usize, usize, f64)]) -> (Adjacency, Adjacency) {
+    let mut up: Adjacency = vec![Vec::new(); nv];
+    let mut down: Adjacency = vec![Vec::new(); nv];
+    for &(u, l, w) in segs {
         down[u].push((l, w));
         up[l].push((u, w));
     }
+    (up, down)
+}
 
-    let (rows, crossings) = order(&vx, &up, &down, layers, clusters, opt.sweeps);
+/// Orders the layers, wraps the wide ones onto several lines, and places x by vertex and y by
+/// line.
+fn place(
+    lay: &Layered,
+    up: &Adjacency,
+    down: &Adjacency,
+    clusters: usize,
+    opt: &Options,
+) -> Placed {
+    let (vx, nv) = (&lay.vx, lay.vx.len());
+    let (rows, crossings) = order(vx, up, down, lay.layers, clusters, opt.sweeps);
     // a layer wider than wrap_width goes on several lines
-    let lines = wrap(&vx, &rows, opt);
+    let lines = wrap(vx, &rows, opt);
     let mut line_of = vec![0usize; nv];
     for (k, line) in lines.iter().enumerate() {
         for &v in line {
             line_of[v] = k;
         }
     }
-    let xs = place_x(&vx, &lines, &up, &down, opt);
+    let xs = place_x(vx, &lines, up, down, opt);
 
     // y by line
     let nl = lines.len();
@@ -274,14 +346,26 @@ pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Optio
         width = width.max(xs[i] + v.w / 2.0);
     }
     let width = width + 2.0 * opt.margin_x;
-    let at = |i: usize| Point {
-        x: xs[i] + opt.margin_x,
-        y: ys[line_of[i]],
-    };
+    Placed {
+        xs,
+        ys,
+        heights,
+        line_of,
+        width,
+        height,
+        crossings,
+    }
+}
 
-    let node_pts: Vec<Point> = (0..n).map(at).collect();
-
-    // region bands, one per line, joined where consecutive bands overlap
+/// Each region's area: a band per line, joined where consecutive bands overlap.
+fn region_rects(vx: &[Vertex], placed: &Placed, clusters: usize, opt: &Options) -> Vec<Region> {
+    let Placed {
+        xs,
+        ys,
+        heights,
+        line_of,
+        ..
+    } = placed;
     let mut extent: std::collections::HashMap<(usize, usize), (f64, f64)> =
         std::collections::HashMap::new();
     let mut real_at = std::collections::HashSet::new();
@@ -300,7 +384,7 @@ pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Optio
             real_at.insert((v.cluster, k));
         }
     }
-    let cluster_rects = (0..clusters)
+    (0..clusters)
         .map(|c| {
             let mut region = Region::default();
             if lo[c] == usize::MAX {
@@ -357,10 +441,14 @@ pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Optio
             }
             region
         })
-        .collect();
+        .collect()
+}
 
-    // ports: the edges leaving a node's bottom (or entering its top) spread along it, in the
-    // order of the points they go to
+/// The ports: the edges leaving a node's bottom (or entering its top) spread along it, in the
+/// order of the points they go to. Returns the offset of each segment at its upper end and at
+/// its lower end.
+fn spread_ports(lay: &Layered, xs: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let (vx, segs, nv) = (&lay.vx, &lay.segs, lay.vx.len());
     let pos_x = |i: usize| xs[i];
     let mut out_port = vec![0.0; segs.len()];
     let mut in_port = vec![0.0; segs.len()];
@@ -401,8 +489,25 @@ pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Optio
             );
         }
     }
+    (out_port, in_port)
+}
+
+/// The points of each edge, from its source to its target.
+fn edge_points(
+    lay: &Layered,
+    edges: &[(u32, u32)],
+    node_pts: &[Point],
+    placed: &Placed,
+    (out_port, in_port): (&[f64], &[f64]),
+    opt: &Options,
+) -> Vec<Vec<Point>> {
+    let (vx, routes) = (&lay.vx, &lay.routes);
+    let at = |i: usize| Point {
+        x: placed.xs[i] + opt.margin_x,
+        y: placed.ys[placed.line_of[i]],
+    };
     let half = opt.rank_sep / 2.0;
-    let edge_pts = routes
+    routes
         .iter()
         .zip(edges)
         .map(|(r, &(a, b))| {
@@ -469,16 +574,7 @@ pub fn layout(nodes: &[Node], edges: &[(u32, u32)], clusters: usize, opt: &Optio
                 }
             }
         })
-        .collect();
-
-    Layout {
-        nodes: node_pts,
-        clusters: cluster_rects,
-        edges: edge_pts,
-        width,
-        height,
-        crossings,
-    }
+        .collect()
 }
 
 /// The order of each layer, grouped by region: \`(rows, region order, crossings)\`.

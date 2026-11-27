@@ -895,14 +895,43 @@ fn check_statechart(ck: &mut Checker, sc: &Value, ids: &Ids<'_>, tests: &[Value]
     }
 }
 
-/// Checks one atlas document. Never panics on malformed input.
-pub fn validate(d: &Value) -> Report {
-    let mut ck = Checker {
-        errors: Vec::new(),
-        warnings: Vec::new(),
-        infos: Vec::new(),
-    };
+/// The live state while the commits are replayed.
+struct Replay<'a> {
+    ids: Ids<'a>,
+    edges: Vec<(u32, u32)>,
+    stale: bool,
+    cmds: Cmds<'a>,
+}
 
+/// The live commands by key. A JS Map: re-setting a key keeps its place, deleting and setting
+/// again moves it to the end.
+struct Cmds<'a> {
+    map: IndexMap<String, &'a Value>,
+    seq: usize,
+}
+
+impl Cmds<'_> {
+    /// The map key of a command id; an id with no key of its own (an object) gets a fresh one.
+    fn key(&mut self, v: Option<&Value>) -> String {
+        map_key(v).unwrap_or_else(|| {
+            self.seq += 1;
+            format!("\u{0}obj{}", self.seq)
+        })
+    }
+}
+
+/// Starts a report from the checker's findings.
+fn finish(ck: Checker, stats: Map<String, Value>) -> Report {
+    Report {
+        errors: ck.errors,
+        warnings: ck.warnings,
+        infos: ck.infos,
+        stats,
+    }
+}
+
+/// The root fields: `schema`, `repo.name` and `repo.lang`.
+fn check_root_fields(ck: &mut Checker, d: &Value) {
     let schema = get(d, "schema");
     if schema.and_then(Value::as_str) != Some(SCHEMA) {
         ck.err(
@@ -932,6 +961,10 @@ pub fn validate(d: &Value) -> Report {
             format!("repo.lang이 {}가 아님: {lang}", LANGS.join(", ")),
         );
     }
+}
+
+/// The `crates` list: duplicate and nameless crates. Returns the set of crate ids.
+fn check_crates(ck: &mut Checker, d: &Value) -> JsSet {
     let mut crates = JsSet::default();
     for c in items(d, "crates") {
         let cid = get(c, "id");
@@ -953,6 +986,11 @@ pub fn validate(d: &Value) -> Report {
             );
         }
     }
+    crates
+}
+
+/// Finds `base` and its commit sha. Reports `base_commit_missing` and gives `None` without them.
+fn base_commit<'a>(ck: &mut Checker, d: &'a Value) -> Option<(&'a Value, &'a str)> {
     let base = get(d, "base").filter(|b| truthy(Some(b)));
     let commit = base
         .and_then(|b| get(b, "commit"))
@@ -965,14 +1003,17 @@ pub fn validate(d: &Value) -> Report {
             Value::Null,
             "base.commit.sha 없음".into(),
         );
-        return Report {
-            errors: ck.errors,
-            warnings: ck.warnings,
-            infos: ck.infos,
-            stats: Map::new(),
-        };
+        return None;
     };
+    Some((base, base_sha))
+}
 
+/// The base functions. Returns their ids and the key of each function, in order.
+fn check_base_functions<'a>(
+    ck: &mut Checker,
+    base: &'a Value,
+    crates: &JsSet,
+) -> (Ids<'a>, Vec<u32>) {
     let mut ids = Ids::default();
     // the key of each base function, for the reachability check at the end
     let mut base_fns: Vec<u32> = Vec::new();
@@ -989,8 +1030,17 @@ pub fn validate(d: &Value) -> Report {
         }
         ids.add(k);
         base_fns.push(k);
-        ck.check_fn(f, "base", &crates);
+        ck.check_fn(f, "base", crates);
     }
+    (ids, base_fns)
+}
+
+/// The base edges as (from, to) keys, and whether some edge names a function that is not live.
+fn check_base_edges<'a>(
+    ck: &mut Checker,
+    base: &'a Value,
+    ids: &mut Ids<'a>,
+) -> (Vec<(u32, u32)>, bool) {
     // the live edge list as (from, to), each end as its `===` key so that the filters below
     // compare integers instead of reading 200k scattered values. `stale` means some edge may name
     // a function that is not in `fns`; only then does the per-commit filter below have anything to
@@ -1005,20 +1055,19 @@ pub fn validate(d: &Value) -> Report {
         stale |= !(from_ok && to_ok);
         edges.push((kf, kt));
     }
-    let base_edges = edges.clone();
-    // JS Map: re-setting a key keeps its place, deleting and setting again moves it to the end
-    let mut cmds: IndexMap<String, &Value> = IndexMap::new();
-    let mut cmd_key_seq = 0usize;
-    let mut cmd_key = |v: Option<&Value>| {
-        map_key(v).unwrap_or_else(|| {
-            cmd_key_seq += 1;
-            format!("\u{0}obj{cmd_key_seq}")
-        })
+    (edges, stale)
+}
+
+/// The external commands of the base snapshot: duplicates, bad handlers, and none at all.
+fn check_base_commands<'a>(ck: &mut Checker, base: &'a Value, ids: &Ids<'_>) -> Cmds<'a> {
+    let mut cmds = Cmds {
+        map: IndexMap::new(),
+        seq: 0,
     };
     for c in items(base, "commands") {
         let cid = get(c, "id");
-        let k = cmd_key(cid);
-        if cmds.contains_key(&k) {
+        let k = cmds.key(cid);
+        if cmds.map.contains_key(&k) {
             ck.err(
                 "cmd_duplicate",
                 "base",
@@ -1026,10 +1075,10 @@ pub fn validate(d: &Value) -> Report {
                 format!("커맨드 id 중복 {}", string(cid)),
             );
         }
-        cmds.insert(k, c);
-        ck.check_cmd(c, &ids, "base");
+        cmds.map.insert(k, c);
+        ck.check_cmd(c, ids, "base");
     }
-    if cmds.is_empty() {
+    if cmds.map.is_empty() {
         ck.err(
             "cmd_none",
             "base",
@@ -1037,8 +1086,24 @@ pub fn validate(d: &Value) -> Report {
             "외부 커맨드가 하나도 없음".into(),
         );
     }
+    cmds
+}
 
-    // replay commits in order, the same way the engine does
+/// Replays the commits in order, the same way the engine does, checking each delta against the
+/// state so far. Returns the set of commit shas.
+fn replay_commits<'a>(
+    ck: &mut Checker,
+    d: &'a Value,
+    base_sha: &str,
+    crates: &JsSet,
+    state: &mut Replay<'a>,
+) -> JsSet {
+    let Replay {
+        ids,
+        edges,
+        stale,
+        cmds,
+    } = state;
     let mut shas = JsSet::default();
     shas.add(Some(&Value::String(base_sha.into())));
     for c in items(d, "commits") {
@@ -1089,7 +1154,7 @@ pub fn validate(d: &Value) -> Report {
                 );
             }
             ids.add(k);
-            ck.check_fn(f, &w, &crates);
+            ck.check_fn(f, &w, crates);
         }
         for f in delta("functions", "modified") {
             let fid = get(f, "id");
@@ -1101,7 +1166,7 @@ pub fn validate(d: &Value) -> Report {
                     format!("없는 함수를 modified로 넣음 {}", string(fid)),
                 );
             }
-            ck.check_fn(f, &w, &crates);
+            ck.check_fn(f, &w, crates);
         }
         for id in delta("functions", "removed") {
             if !ids.has(Some(id)) {
@@ -1116,9 +1181,9 @@ pub fn validate(d: &Value) -> Report {
         }
         // Edges whose ends are no longer functions drop out. When every listed edge had both ends
         // before this commit (`stale` is false) and no function went, none can.
-        if stale || !delta("functions", "removed").is_empty() {
+        if *stale || !delta("functions", "removed").is_empty() {
             edges.retain(|&(from, to)| ids.live(from) && ids.live(to));
-            stale = false;
+            *stale = false;
         }
         for e in delta("edges", "removed") {
             let n = edges.len();
@@ -1142,11 +1207,12 @@ pub fn validate(d: &Value) -> Report {
             let (kf, kt) = (ids.key(from), ids.key(to));
             let (from_ok, to_ok) = (ids.live(kf), ids.live(kt));
             ck.check_edge(e, (from, from_ok), (to, to_ok), &w);
-            stale |= !(from_ok && to_ok);
+            *stale |= !(from_ok && to_ok);
             edges.push((kf, kt));
         }
         for id in delta("commands", "removed") {
-            if cmds.shift_remove(&cmd_key(Some(id))).is_none() {
+            let k = cmds.key(Some(id));
+            if cmds.map.shift_remove(&k).is_none() {
                 ck.err(
                     "delta_cmd_del_unknown",
                     &w,
@@ -1157,8 +1223,8 @@ pub fn validate(d: &Value) -> Report {
         }
         for cm in delta("commands", "added") {
             let cid = get(cm, "id");
-            let k = cmd_key(cid);
-            if cmds.contains_key(&k) {
+            let k = cmds.key(cid);
+            if cmds.map.contains_key(&k) {
                 ck.err(
                     "delta_cmd_add_exists",
                     &w,
@@ -1166,10 +1232,10 @@ pub fn validate(d: &Value) -> Report {
                     format!("이미 있는 커맨드를 added로 넣음 {}", string(cid)),
                 );
             }
-            cmds.insert(k, cm);
-            ck.check_cmd(cm, &ids, &w);
+            cmds.map.insert(k, cm);
+            ck.check_cmd(cm, ids, &w);
         }
-        for cm in cmds.values() {
+        for cm in cmds.map.values() {
             let root = get(cm, "root");
             if non_empty_str(root).is_some() && ids.ever(root) && !ids.has(root) {
                 let cid = get(cm, "id");
@@ -1182,7 +1248,11 @@ pub fn validate(d: &Value) -> Report {
             }
         }
     }
+    shas
+}
 
+/// The tests: names, `since` commits and entry functions.
+fn check_tests(ck: &mut Checker, d: &Value, ids: &Ids<'_>, shas: &JsSet) {
     for t in items(d, "tests") {
         let name = get(t, "name");
         if non_empty_str(name).is_none() {
@@ -1222,6 +1292,10 @@ pub fn validate(d: &Value) -> Report {
             );
         }
     }
+}
+
+/// The data couplings: every function they list must exist at some point.
+fn check_couplings(ck: &mut Checker, d: &Value, ids: &Ids<'_>) {
     for g in items(d, "couplings") {
         for id in items(g, "functions") {
             if !ids.ever(Some(id)) {
@@ -1239,6 +1313,10 @@ pub fn validate(d: &Value) -> Report {
             }
         }
     }
+}
+
+/// The `policy.fullRunPaths` patterns.
+fn check_policy(ck: &mut Checker, d: &Value) {
     let policy = get(d, "policy").filter(|p| truthy(Some(p)));
     for s in policy.map(|p| items(p, "fullRunPaths")).unwrap_or(&[]) {
         if !policy_regex_ok(s) {
@@ -1253,6 +1331,10 @@ pub fn validate(d: &Value) -> Report {
             );
         }
     }
+}
+
+/// The `ui.start` command and function must be in the base snapshot.
+fn check_ui_start(ck: &mut Checker, d: &Value, base: &Value) {
     let start = get(d, "ui")
         .filter(|u| truthy(Some(u)))
         .and_then(|u| get(u, "start"))
@@ -1285,18 +1367,31 @@ pub fn validate(d: &Value) -> Report {
             );
         }
     }
+}
 
-    if let Some(sc) = get(d, "statechart").filter(|s| s.is_object()) {
-        check_statechart(&mut ck, sc, &ids, items(d, "tests"));
-    }
+/// A method of a trait from outside the workspace (`libTrait`), if `f` has one.
+fn lib_trait(f: &Value) -> Option<&str> {
+    get(f, "libTrait")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
 
-    ck.walk(d, "root", &Path::Root, "root");
+/// What the reachability walk found among the base functions that no command reaches.
+struct Unreached<'a> {
+    orphan: Vec<Option<&'a Value>>,
+    library: usize,
+    under: usize,
+    traits: IndexMap<&'a str, usize>,
+}
 
-    // functions that no command reaches in the base snapshot. The reference walks a JS object of
-    // adjacency lists, so a node is an id as text (`String(id)`: 1 and "1" are one node), and an
-    // edge without `to` points at "null". Every edge end and base function id already has a `===`
-    // key, and a key almost always has one text, so the walk numbers the texts of the keys once
-    // and then uses integers. Otherwise (numbers such as `0` and `-0.0`) it reads each text.
+/// Walks the base call graph from the command roots, then from the library-called
+/// implementations, and sorts the functions no command reaches.
+fn find_unreached<'a>(
+    base: &'a Value,
+    ids: &Ids<'_>,
+    base_edges: &[(u32, u32)],
+    base_fns: &[u32],
+) -> Unreached<'a> {
     let mut nodes: FxHashMap<Cow<str>, u32> = FxHashMap::default();
     let node_of: Vec<u32> = ids
         .keys
@@ -1370,11 +1465,6 @@ pub fn validate(d: &Value) -> Report {
     }
     // a method of a trait from outside the workspace (`libTrait`) is called by library code: no
     // command needs to reach it, nor what it alone reaches (DATA-SCHEMA 3장)
-    fn lib_trait(f: &Value) -> Option<&str> {
-        get(f, "libTrait")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    }
     let lib_roots: Vec<u32> = items(base, "functions")
         .iter()
         .zip(&fn_nodes)
@@ -1407,6 +1497,23 @@ pub fn validate(d: &Value) -> Report {
             (None, false) => orphan.push(get(f, "id")),
         }
     }
+    Unreached {
+        orphan,
+        library,
+        under,
+        traits,
+    }
+}
+
+/// Reports the unreachable functions (`fn_unreachable`) and the library-called ones
+/// (`fn_library_called`).
+fn report_unreached(ck: &mut Checker, u: Unreached<'_>) {
+    let Unreached {
+        orphan,
+        library,
+        under,
+        traits,
+    } = u;
     if !orphan.is_empty() {
         let shown: Vec<String> = orphan.iter().take(8).map(|v| join_item(*v)).collect();
         ck.warn(
@@ -1446,7 +1553,10 @@ pub fn validate(d: &Value) -> Report {
             ),
         );
     }
+}
 
+/// Record counts in the base snapshot.
+fn base_stats(d: &Value, base: &Value) -> Map<String, Value> {
     let mut stats = Map::new();
     let count = |v: &Value, k: &str| Value::from(items(v, k).len());
     stats.insert("functions".into(), count(base, "functions"));
@@ -1455,10 +1565,55 @@ pub fn validate(d: &Value) -> Report {
     stats.insert("commits".into(), count(d, "commits"));
     stats.insert("tests".into(), count(d, "tests"));
     stats.insert("couplings".into(), count(d, "couplings"));
-    Report {
-        errors: ck.errors,
-        warnings: ck.warnings,
-        infos: ck.infos,
-        stats,
+    stats
+}
+
+/// Checks one atlas document. Never panics on malformed input.
+pub fn validate(d: &Value) -> Report {
+    let mut ck = Checker {
+        errors: Vec::new(),
+        warnings: Vec::new(),
+        infos: Vec::new(),
+    };
+
+    check_root_fields(&mut ck, d);
+    let crates = check_crates(&mut ck, d);
+    let Some((base, base_sha)) = base_commit(&mut ck, d) else {
+        return finish(ck, Map::new());
+    };
+
+    let (mut ids, base_fns) = check_base_functions(&mut ck, base, &crates);
+    // the live edge list as (from, to), each end as its `===` key so that the filters in the
+    // replay compare integers instead of reading 200k scattered values. `stale` means some edge
+    // may name a function that is not in `fns`; only then does the per-commit filter have
+    // anything to remove.
+    let (edges, stale) = check_base_edges(&mut ck, base, &mut ids);
+    let base_edges = edges.clone();
+    let cmds = check_base_commands(&mut ck, base, &ids);
+
+    let mut state = Replay {
+        ids,
+        edges,
+        stale,
+        cmds,
+    };
+    let shas = replay_commits(&mut ck, d, base_sha, &crates, &mut state);
+    let ids = state.ids;
+
+    check_tests(&mut ck, d, &ids, &shas);
+    check_couplings(&mut ck, d, &ids);
+    check_policy(&mut ck, d);
+    check_ui_start(&mut ck, d, base);
+
+    if let Some(sc) = get(d, "statechart").filter(|s| s.is_object()) {
+        check_statechart(&mut ck, sc, &ids, items(d, "tests"));
     }
+
+    ck.walk(d, "root", &Path::Root, "root");
+
+    // functions that no command reaches in the base snapshot
+    let unreached = find_unreached(base, &ids, &base_edges, &base_fns);
+    report_unreached(&mut ck, unreached);
+
+    finish(ck, base_stats(d, base))
 }

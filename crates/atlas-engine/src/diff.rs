@@ -483,7 +483,6 @@ impl<'a> Engine<'a> {
     }
 
     fn compare(&self, bi: usize, hi: usize, b: &Snapshot<'a>, h: &Snapshot<'a>) -> Diff<'a> {
-        let gh = Graph::with_ids(h, &self.ids, |_| false);
         let status = changes(b, h);
         let ids_with = |s: Change| {
             status
@@ -504,21 +503,7 @@ impl<'a> Engine<'a> {
             .map(|(k, _)| *k)
             .collect();
 
-        let edges_added: Vec<String> = edges_missing_from(h, b)
-            .into_iter()
-            .map(|(a, e)| edge_key(a, &e.to, e.kind))
-            .collect();
-        // removed edges are listed where the viewer appends them: under their source in head order
-        let mut removed_by_source: FxIndexMap<&str, Vec<String>> =
-            h.edges.keys().map(|&k| (k, Vec::new())).collect();
-        for (a, e) in edges_missing_from(b, h) {
-            removed_by_source
-                .entry(a)
-                .or_default()
-                .push(edge_key(a, &e.to, e.kind));
-        }
-        let edges_removed: Vec<String> = removed_by_source.into_values().flatten().collect();
-
+        let (edges_added, edges_removed) = edge_changes(b, h);
         let base_cmds: HashSet<&str> = b.commands.iter().map(|c| c.id.as_str()).collect();
         let commands_added: Vec<String> = h
             .commands
@@ -526,6 +511,47 @@ impl<'a> Engine<'a> {
             .filter(|c| !base_cmds.contains(c.id.as_str()))
             .map(|c| c.id.clone())
             .collect();
+        let files = self.changed_files(bi, hi);
+        let groups = self.coupling_groups(&status);
+        let cmp = Compared {
+            bi,
+            hi,
+            b,
+            h,
+            gh: Graph::with_ids(h, &self.ids, |_| false),
+            status,
+            changed,
+            gone,
+            groups,
+            base_cmds,
+            commands_added,
+        };
+        let impact = self.impact(&cmp);
+        let (tests, skipped) = self.select_tests(&cmp);
+        let (rules, verdict, hub_crates) = self.rules_and_verdict(&cmp, &files, &impact);
+        Diff {
+            base: bi,
+            head: hi,
+            base_sha: self.history.sha(bi).to_string(),
+            head_sha: self.history.sha(hi).to_string(),
+            added,
+            modified,
+            removed,
+            edges_added,
+            edges_removed,
+            commands_added: cmp.commands_added,
+            files,
+            impact,
+            tests,
+            skipped,
+            rules,
+            verdict,
+            hub_crates,
+        }
+    }
+
+    /// The files of the commits after `bi` up to `hi`, in commit order.
+    fn changed_files(&self, bi: usize, hi: usize) -> Vec<ChangedFile> {
         let mut files = Vec::new();
         for k in bi + 1..=hi {
             let commit = &self.atlas.commits()[k - 1];
@@ -538,19 +564,29 @@ impl<'a> Engine<'a> {
                 });
             }
         }
-        let groups: Vec<&Coupling> = self
-            .couplings()
+        files
+    }
+
+    /// The coupling groups that list at least one changed function.
+    fn coupling_groups(&self, status: &FxIndexMap<&str, Change>) -> Vec<&'a Coupling> {
+        self.couplings()
             .iter()
             .filter(|g| {
                 g.functions
                     .iter()
                     .any(|id| status.contains_key(id.as_str()))
             })
-            .collect();
+            .collect()
+    }
 
-        // impact: the nearest changed function each command reaches. One search backwards from the
-        // changed functions (earlier in change order wins at equal distance), one from the removed
-        // ones in the base snapshot; each command's path is then walked forward from its handler.
+    /// The nearest changed function each command reaches, as one `Impact` per affected command.
+    fn impact(&self, cmp: &Compared<'_, 'a>) -> Vec<Impact<'a>> {
+        let (b, h, gh) = (cmp.b, cmp.h, &cmp.gh);
+        let (changed, gone, groups) = (&cmp.changed[..], &cmp.gone[..], &cmp.groups[..]);
+        let (base_cmds, commands_added) = (&cmp.base_cmds, &cmp.commands_added);
+        // One search backwards from the changed functions (earlier in change order wins at equal
+        // distance), one from the removed ones in the base snapshot; each command's path is then
+        // walked forward from its handler.
         let towards = |g: &Graph<'a>, ids: &[&str]| -> (Vec<&'a str>, Option<Toward>) {
             let found: Vec<(Node, &'a str)> = ids
                 .iter()
@@ -562,11 +598,11 @@ impl<'a> Engine<'a> {
             let t = g.toward(&found.iter().map(|&(n, _)| n).collect::<Vec<_>>());
             (found.into_iter().map(|(_, id)| id).collect(), Some(t))
         };
-        let (h_targets, h_toward) = towards(&gh, &changed);
+        let (h_targets, h_toward) = towards(gh, changed);
         // the base graph matters only for removed functions
         let gb = (!gone.is_empty()).then(|| Graph::with_ids(b, &self.ids, |_| false));
         let (b_targets, b_toward) = match &gb {
-            Some(g) => towards(g, &gone),
+            Some(g) => towards(g, gone),
             None => (Vec::new(), None),
         };
         // a coupled function's own search, made when a command first needs it
@@ -587,8 +623,8 @@ impl<'a> Engine<'a> {
             };
             let mut best = h_toward
                 .as_ref()
-                .and_then(|t| found(&gh, t, &h_targets))
-                .map(|x| (x, &gh));
+                .and_then(|t| found(gh, t, &h_targets))
+                .map(|x| (x, gh));
             if base_cmds.contains(c.id.as_str())
                 && let Some(gb) = &gb
                 && let Some(t) = &b_toward
@@ -617,7 +653,7 @@ impl<'a> Engine<'a> {
             if best.is_none()
                 && let Some(root) = gh.node(&c.root)
             {
-                'groups: for g in &groups {
+                'groups: for g in groups {
                     for id in &g.functions {
                         let Some(n) = gh.node(id) else { continue };
                         let t = coupled
@@ -626,7 +662,7 @@ impl<'a> Engine<'a> {
                         if let Some(t) = t.as_ref()
                             && t.hops[root as usize] != u32::MAX
                         {
-                            best = found(&gh, t, &[gh.id(n)]).map(|x| (x, &gh));
+                            best = found(gh, t, &[gh.id(n)]).map(|x| (x, gh));
                             kind = Some(ImpactKind::Data);
                             group = Some(g.id.clone());
                             break 'groups;
@@ -652,7 +688,13 @@ impl<'a> Engine<'a> {
             }
         }
         impact.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.d.cmp(&b.d)));
+        impact
+    }
 
+    /// The tests whose entry functions reach the change, with the reason, and the skipped rest.
+    fn select_tests(&self, cmp: &Compared<'_, 'a>) -> (Vec<SelectedTest>, Vec<SkippedTest>) {
+        let (bi, hi, h, gh) = (cmp.bi, cmp.hi, cmp.h, &cmp.gh);
+        let (status, changed, groups) = (&cmp.status, &cmp.changed[..], &cmp.groups[..]);
         // tests whose entry functions reach the change. One search against the edges from every
         // changed function gives each entry its nearest change (first in change order on ties),
         // the same answer as a search from each entry.
@@ -671,7 +713,7 @@ impl<'a> Engine<'a> {
         let near = gh.nearest(&changed_nodes.iter().map(|&(n, _)| n).collect::<Vec<_>>());
         // unchanged coupled functions, with every node that reaches each
         let mut reaching: HashMap<&str, Vec<bool>> = HashMap::new();
-        for g in &groups {
+        for g in groups {
             for id in &g.functions {
                 if !status.contains_key(id.as_str())
                     && !reaching.contains_key(id.as_str())
@@ -727,8 +769,17 @@ impl<'a> Engine<'a> {
                 }),
             }
         }
+        (tests, skipped)
+    }
 
-        // rules and verdict
+    /// The rules that hit, the verdict they give, and the crates of the changed hubs.
+    fn rules_and_verdict(
+        &self,
+        cmp: &Compared<'_, 'a>,
+        files: &[ChangedFile],
+        impact: &[Impact<'a>],
+    ) -> (Vec<Rule>, Verdict, Vec<String>) {
+        let (b, h, status, groups) = (cmp.b, cmp.h, &cmp.status, &cmp.groups[..]);
         let deps: Vec<String> = files
             .iter()
             .filter(|f| self.full_run.iter().any(|r| r.is_match(&f.path)))
@@ -795,26 +846,42 @@ impl<'a> Engine<'a> {
         } else {
             Verdict::Select
         };
-        Diff {
-            base: bi,
-            head: hi,
-            base_sha: self.history.sha(bi).to_string(),
-            head_sha: self.history.sha(hi).to_string(),
-            added,
-            modified,
-            removed,
-            edges_added,
-            edges_removed,
-            commands_added,
-            files,
-            impact,
-            tests,
-            skipped,
-            rules,
-            verdict,
-            hub_crates,
-        }
+        (rules, verdict, hub_crates)
     }
+}
+
+/// What the stages of `compare` share: the two snapshots, the head graph, and the changes found.
+struct Compared<'c, 'a> {
+    bi: usize,
+    hi: usize,
+    b: &'c Snapshot<'a>,
+    h: &'c Snapshot<'a>,
+    gh: Graph<'a>,
+    status: FxIndexMap<&'a str, Change>,
+    changed: Vec<&'a str>,
+    gone: Vec<&'a str>,
+    groups: Vec<&'a Coupling>,
+    base_cmds: HashSet<&'c str>,
+    commands_added: Vec<String>,
+}
+
+/// The edges head added and removed against base, as `edge_key`s. Removed edges are listed
+/// where the viewer appends them: under their source in head order.
+fn edge_changes(b: &Snapshot<'_>, h: &Snapshot<'_>) -> (Vec<String>, Vec<String>) {
+    let edges_added: Vec<String> = edges_missing_from(h, b)
+        .into_iter()
+        .map(|(a, e)| edge_key(a, &e.to, e.kind))
+        .collect();
+    let mut removed_by_source: FxIndexMap<&str, Vec<String>> =
+        h.edges.keys().map(|&k| (k, Vec::new())).collect();
+    for (a, e) in edges_missing_from(b, h) {
+        removed_by_source
+            .entry(a)
+            .or_default()
+            .push(edge_key(a, &e.to, e.kind));
+    }
+    let edges_removed: Vec<String> = removed_by_source.into_values().flatten().collect();
+    (edges_added, edges_removed)
 }
 
 impl Diff<'_> {
