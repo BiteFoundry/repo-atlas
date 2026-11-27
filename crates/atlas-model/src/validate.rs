@@ -302,10 +302,15 @@ fn items<'a>(v: &'a Value, k: &str) -> &'a [Value] {
     array(get(v, k))
 }
 
+#[derive(Default)]
 struct Checker {
     errors: Vec<Issue>,
     warnings: Vec<Issue>,
     infos: Vec<Issue>,
+    /// whether a function record's `hash` matches its `code`, made beforehand on the machine's
+    /// threads ([`hash_checks`]); by the record's address. A record not in it is hashed when
+    /// checked.
+    hashes: FxHashMap<usize, bool>,
 }
 
 impl Checker {
@@ -377,7 +382,11 @@ impl Checker {
         }
         match get(f, "code") {
             Some(Value::String(code)) => {
-                if get(f, "hash").and_then(Value::as_str) != Some(body_hash(code).as_str()) {
+                let ok = match self.hashes.get(&addr(f)) {
+                    Some(&ok) => ok,
+                    None => hash_matches(f, code),
+                };
+                if !ok {
                     self.err(
                         "fn_hash_mismatch",
                         w,
@@ -603,6 +612,82 @@ impl Checker {
             }
         }
     }
+}
+
+fn addr(v: &Value) -> usize {
+    std::ptr::from_ref(v) as usize
+}
+
+/// Whether function record `f`'s `hash` is the body hash of its `code`.
+fn hash_matches(f: &Value, code: &str) -> bool {
+    get(f, "hash").and_then(Value::as_str) == Some(body_hash(code).as_str())
+}
+
+/// The threads to use: one where the platform has none to give (WebAssembly).
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// `f` of each item, in order, on the machine's threads: they take chunks of `chunk` items as
+/// they become free.
+fn par_map<T: Sync, R: Send>(items: &[T], chunk: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let chunks: Vec<&[T]> = items.chunks(chunk.max(1)).collect();
+    let n = threads().min(chunks.len());
+    if n <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut done: Vec<(usize, Vec<R>)> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..n)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(c) = chunks.get(k) else { break mine };
+                        mine.push((k, c.iter().map(&f).collect()));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("a validate thread"))
+            .collect()
+    });
+    done.sort_unstable_by_key(|(k, _)| *k);
+    done.into_iter().flat_map(|(_, r)| r).collect()
+}
+
+/// `a` on another thread while `b` runs on this one; one after the other without threads.
+fn beside<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+    if threads() <= 1 {
+        let b = b();
+        return (a(), b);
+    }
+    std::thread::scope(|s| {
+        let a = s.spawn(a);
+        let b = b();
+        (a.join().expect("a validate thread"), b)
+    })
+}
+
+/// Whether each function record's hash matches its code, for the base functions and the commits'
+/// added and modified ones: the body hash is most of [`Checker::check_fn`]'s time on large data,
+/// and each record's is its own, so they are made at once on the machine's threads.
+fn hash_checks(d: &Value, base: &Value) -> FxHashMap<usize, bool> {
+    let mut records: Vec<&Value> = items(base, "functions").iter().collect();
+    for c in items(d, "commits") {
+        for list in ["added", "modified"] {
+            let fx = get(c, "delta").and_then(|x| x.get("functions"));
+            records.extend(array(fx.and_then(|x| x.get(list))));
+        }
+    }
+    let ok = par_map(&records, 64, |f| match get(f, "code") {
+        Some(Value::String(code)) => hash_matches(f, code),
+        _ => true,
+    });
+    records.iter().map(|f| addr(f)).zip(ok).collect()
 }
 
 /// Function ids by their `===` key: which are in the snapshot now (`fns`) and which were in any
@@ -1570,11 +1655,7 @@ fn base_stats(d: &Value, base: &Value) -> Map<String, Value> {
 
 /// Checks one atlas document. Never panics on malformed input.
 pub fn validate(d: &Value) -> Report {
-    let mut ck = Checker {
-        errors: Vec::new(),
-        warnings: Vec::new(),
-        infos: Vec::new(),
-    };
+    let mut ck = Checker::default();
 
     check_root_fields(&mut ck, d);
     let crates = check_crates(&mut ck, d);
@@ -1582,14 +1663,42 @@ pub fn validate(d: &Value) -> Report {
         return finish(ck, Map::new());
     };
 
-    let (mut ids, base_fns) = check_base_functions(&mut ck, base, &crates);
+    // the field walk reads the document alone: it runs beside the other checks, and its issues
+    // go where it stands in the order (after the state chart's, before the unreached functions')
+    let (walked, unreached) = beside(
+        || {
+            let mut w = Checker::default();
+            w.walk(d, "root", &Path::Root, "root");
+            w
+        },
+        || checks(&mut ck, d, base, base_sha, &crates),
+    );
+    ck.errors.extend(walked.errors);
+    ck.warnings.extend(walked.warnings);
+    ck.infos.extend(walked.infos);
+    report_unreached(&mut ck, unreached);
+
+    finish(ck, base_stats(d, base))
+}
+
+/// The checks of [`validate`] from the base functions to the state chart, and the functions no
+/// command reaches in the base snapshot (found beside the checks after the replay).
+fn checks<'a>(
+    ck: &mut Checker,
+    d: &'a Value,
+    base: &'a Value,
+    base_sha: &str,
+    crates: &JsSet,
+) -> Unreached<'a> {
+    ck.hashes = hash_checks(d, base);
+    let (mut ids, base_fns) = check_base_functions(ck, base, crates);
     // the live edge list as (from, to), each end as its `===` key so that the filters in the
     // replay compare integers instead of reading 200k scattered values. `stale` means some edge
     // may name a function that is not in `fns`; only then does the per-commit filter have
     // anything to remove.
-    let (edges, stale) = check_base_edges(&mut ck, base, &mut ids);
+    let (edges, stale) = check_base_edges(ck, base, &mut ids);
     let base_edges = edges.clone();
-    let cmds = check_base_commands(&mut ck, base, &ids);
+    let cmds = check_base_commands(ck, base, &ids);
 
     let mut state = Replay {
         ids,
@@ -1597,23 +1706,23 @@ pub fn validate(d: &Value) -> Report {
         stale,
         cmds,
     };
-    let shas = replay_commits(&mut ck, d, base_sha, &crates, &mut state);
+    let shas = replay_commits(ck, d, base_sha, crates, &mut state);
     let ids = state.ids;
 
-    check_tests(&mut ck, d, &ids, &shas);
-    check_couplings(&mut ck, d, &ids);
-    check_policy(&mut ck, d);
-    check_ui_start(&mut ck, d, base);
-
-    if let Some(sc) = get(d, "statechart").filter(|s| s.is_object()) {
-        check_statechart(&mut ck, sc, &ids, items(d, "tests"));
-    }
-
-    ck.walk(d, "root", &Path::Root, "root");
-
     // functions that no command reaches in the base snapshot
-    let unreached = find_unreached(base, &ids, &base_edges, &base_fns);
-    report_unreached(&mut ck, unreached);
+    let (unreached, ()) = beside(
+        || find_unreached(base, &ids, &base_edges, &base_fns),
+        || {
+            check_tests(ck, d, &ids, &shas);
+            check_couplings(ck, d, &ids);
+            check_policy(ck, d);
+            check_ui_start(ck, d, base);
 
-    finish(ck, base_stats(d, base))
+            if let Some(sc) = get(d, "statechart").filter(|s| s.is_object()) {
+                check_statechart(ck, sc, &ids, items(d, "tests"));
+            }
+        },
+    );
+    ck.hashes = FxHashMap::default();
+    unreached
 }
