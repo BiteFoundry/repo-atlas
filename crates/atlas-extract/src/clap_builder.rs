@@ -6,7 +6,7 @@
 use crate::Ctx;
 use crate::adapters::bin_of;
 use crate::index::Pos;
-use crate::syntax::{Arm, BuilderSub};
+use crate::syntax::{Arm, BuilderSub, Syntax};
 use std::collections::{HashMap, HashSet};
 
 /// A subcommand a builder dispatch picks, with its whole name.
@@ -62,11 +62,11 @@ struct Disp<'s> {
     name: &'s str,
 }
 
-pub(crate) fn find<'s>(ctx: &'s Ctx, abouts: &HashMap<(String, String), String>) -> Found<'s> {
+/// The defined commands, each with the commands it adds (`.subcommand(…)`, written there or
+/// returned by a function it calls) and the ones that add it.
+fn commands<'s>(ctx: &'s Ctx) -> Vec<Node<'s>> {
     let docs = ctx.ix.documents.len();
     let syntax = |doc: usize| ctx.syntax[doc].as_ref();
-
-    // the defined commands and which adds which
     let mut nodes: Vec<Node> = Vec::new();
     let mut key: HashMap<(usize, Pos), usize> = HashMap::new();
     let mut added_here: HashSet<(usize, Pos)> = HashSet::new();
@@ -126,74 +126,76 @@ pub(crate) fn find<'s>(ctx: &'s Ctx, abouts: &HashMap<(String, String), String>)
             nodes[c].parents.push(p);
         }
     }
-    // every name from the top of a command line down to a command
-    fn def_paths(ctx: &Ctx, nodes: &[Node], n: usize, depth: usize) -> Vec<Vec<String>> {
-        let node = &nodes[n];
-        if node.parents.is_empty() {
-            let top = node.name.map_or_else(
-                || bin_of(ctx, &ctx.ix.documents[node.doc].path),
-                str::to_string,
-            );
-            return vec![vec![top]];
-        }
-        let Some(name) = node.name.filter(|_| depth < DEPTH_MAX) else {
-            return Vec::new();
-        };
-        let mut out: Vec<Vec<String>> = Vec::new();
-        for &p in &node.parents {
-            for mut path in def_paths(ctx, nodes, p, depth + 1) {
-                path.push(name.to_string());
-                if out.len() < PATHS_MAX && !out.contains(&path) {
-                    out.push(path);
-                }
-            }
-        }
-        out
-    }
-    let mut by_child: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (p, n) in nodes.iter().enumerate() {
-        for &c in &n.children {
-            if let Some(name) = nodes[c].name {
-                by_child.entry(name).or_default().push(p);
-            }
-        }
-    }
+    nodes
+}
 
-    // the dispatch arms
+/// Every name from the top of a command line down to the defined command `n`.
+fn def_paths(ctx: &Ctx, nodes: &[Node], n: usize, depth: usize) -> Vec<Vec<String>> {
+    let node = &nodes[n];
+    if node.parents.is_empty() {
+        let top = node.name.map_or_else(
+            || bin_of(ctx, &ctx.ix.documents[node.doc].path),
+            str::to_string,
+        );
+        return vec![vec![top]];
+    }
+    let Some(name) = node.name.filter(|_| depth < DEPTH_MAX) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for &p in &node.parents {
+        for mut path in def_paths(ctx, nodes, p, depth + 1) {
+            path.push(name.to_string());
+            if out.len() < PATHS_MAX && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Which of a document's `match`es are on a subcommand: one on `m.subcommand()`, or on what its
+/// `Some(s)` arm bound (`Some(s) => match s { ("show", c) => … }`), per arm.
+fn dispatch_arms(syn: &Syntax) -> Vec<bool> {
+    let mut on: Vec<bool> = syn
+        .arms
+        .iter()
+        .map(|a| dispatch_scrutinee(&a.scrutinee))
+        .collect();
+    loop {
+        let mut more = false;
+        for (k, a) in syn.arms.iter().enumerate() {
+            let s = a.scrutinee.trim().trim_start_matches(['&', '*']);
+            if on[k] || s.is_empty() || !s.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            if syn.arms.iter().enumerate().any(|(j, o)| {
+                on[j]
+                    && o.pat_str.is_none()
+                    && o.body.contains(a.match_at)
+                    && o.binds.iter().any(|b| b == s)
+            }) {
+                on[k] = true;
+                more = true;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    on
+}
+
+/// The arms of every builder dispatch (for the derive adapter to leave alone), and those that
+/// pick a subcommand by name outside test code.
+fn dispatches<'s>(ctx: &'s Ctx) -> (HashSet<(usize, Pos)>, Vec<Disp<'s>>) {
     let mut arms: HashSet<(usize, Pos)> = HashSet::new();
     let mut disp: Vec<Disp> = Vec::new();
-    for doc in 0..docs {
-        let Some(syn) = syntax(doc) else {
+    for doc in 0..ctx.ix.documents.len() {
+        let Some(syn) = ctx.syntax[doc].as_ref() else {
             continue;
         };
-        // a `match` on `m.subcommand()`, or on what its `Some(s)` arm bound (`Some(s) => match s {
-        // ("show", c) => … }`)
-        let mut on: Vec<bool> = syn
-            .arms
-            .iter()
-            .map(|a| dispatch_scrutinee(&a.scrutinee))
-            .collect();
-        loop {
-            let mut more = false;
-            for (k, a) in syn.arms.iter().enumerate() {
-                let s = a.scrutinee.trim().trim_start_matches(['&', '*']);
-                if on[k] || s.is_empty() || !s.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                    continue;
-                }
-                if syn.arms.iter().enumerate().any(|(j, o)| {
-                    on[j]
-                        && o.pat_str.is_none()
-                        && o.body.contains(a.match_at)
-                        && o.binds.iter().any(|b| b == s)
-                }) {
-                    on[k] = true;
-                    more = true;
-                }
-            }
-            if !more {
-                break;
-            }
-        }
+        let on = dispatch_arms(syn);
         // matches in test code check what the parser gives; they run nothing
         let test = |a: &Arm| {
             ctx.enclosing(doc, a.range.start)
@@ -215,9 +217,12 @@ pub(crate) fn find<'s>(ctx: &'s Ctx, abouts: &HashMap<(String, String), String>)
             }
         }
     }
+    (arms, disp)
+}
 
-    // which arm a dispatch hangs under: the arm around it, or else an arm that calls the function
-    // it is in (`Some(("db", m)) => db::run(m)`)
+/// Which arms each dispatch arm hangs under: the arm around it, or else the arms that call the
+/// function it is in (`Some(("db", m)) => db::run(m)`).
+fn hang(ctx: &Ctx, disp: &[Disp]) -> Vec<Vec<usize>> {
     let n = disp.len();
     let mut parents: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (k, d) in disp.iter().enumerate() {
@@ -261,34 +266,89 @@ pub(crate) fn find<'s>(ctx: &'s Ctx, abouts: &HashMap<(String, String), String>)
             })
             .collect();
     }
-    // an arm that hands its subcommand on is a group, not a command
-    let group: Vec<bool> = (0..n)
-        .map(|j| parents.iter().any(|p| p.contains(&j)))
-        .collect();
-    // (the arm at the top of the dispatch, the names from there)
-    fn disp_paths<'a>(
-        disp: &[Disp<'a>],
-        parents: &[Vec<usize>],
-        k: usize,
-        depth: usize,
-    ) -> Vec<(usize, Vec<&'a str>)> {
-        if parents[k].is_empty() {
-            return vec![(k, vec![disp[k].name])];
-        }
-        if depth >= DEPTH_MAX {
-            return Vec::new();
-        }
-        let mut out: Vec<(usize, Vec<&str>)> = Vec::new();
-        for &p in &parents[k] {
-            for (top, mut path) in disp_paths(disp, parents, p, depth + 1) {
-                path.push(disp[k].name);
-                if out.len() < PATHS_MAX && !out.contains(&(top, path.clone())) {
-                    out.push((top, path));
-                }
+    parents
+}
+
+/// (the arm at the top of the dispatch, the names from there) for dispatch arm `k`.
+fn disp_paths<'a>(
+    disp: &[Disp<'a>],
+    parents: &[Vec<usize>],
+    k: usize,
+    depth: usize,
+) -> Vec<(usize, Vec<&'a str>)> {
+    if parents[k].is_empty() {
+        return vec![(k, vec![disp[k].name])];
+    }
+    if depth >= DEPTH_MAX {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, Vec<&str>)> = Vec::new();
+    for &p in &parents[k] {
+        for (top, mut path) in disp_paths(disp, parents, p, depth + 1) {
+            path.push(disp[k].name);
+            if out.len() < PATHS_MAX && !out.contains(&(top, path.clone())) {
+                out.push((top, path));
             }
         }
-        out
     }
+    out
+}
+
+/// The defined commands the top arm's `match` is on: those with a subcommand named `first` and,
+/// among them, the most of the names the `match` picks; a tie goes to the top arm's file.
+fn matched_on(
+    nodes: &[Node],
+    by_child: &HashMap<&str, Vec<usize>>,
+    disp: &[Disp],
+    top: usize,
+    first: &str,
+) -> Vec<usize> {
+    let t = &disp[top];
+    let names: HashSet<&str> = disp
+        .iter()
+        .filter(|o| o.doc == t.doc && o.arm.match_at == t.arm.match_at)
+        .map(|o| o.name)
+        .collect();
+    let mut on: Vec<usize> = Vec::new();
+    let mut best = 0;
+    for &p in by_child.get(first).into_iter().flatten() {
+        let score = nodes[p]
+            .children
+            .iter()
+            .filter(|&&c| nodes[c].name.is_some_and(|x| names.contains(x)))
+            .count();
+        if score > best {
+            (best, on) = (score, vec![p]);
+        } else if score == best && !on.contains(&p) {
+            on.push(p);
+        }
+    }
+    // a tie: the ones defined in the file of the top arm, when there are any
+    if on.len() > 1 && on.iter().any(|&p| nodes[p].doc == t.doc) {
+        on.retain(|&p| nodes[p].doc == t.doc);
+    }
+    on
+}
+
+pub(crate) fn find<'s>(ctx: &'s Ctx, abouts: &HashMap<(String, String), String>) -> Found<'s> {
+    // the defined commands and which adds which
+    let nodes = commands(ctx);
+    let mut by_child: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (p, n) in nodes.iter().enumerate() {
+        for &c in &n.children {
+            if let Some(name) = nodes[c].name {
+                by_child.entry(name).or_default().push(p);
+            }
+        }
+    }
+
+    // the dispatch arms, and which hangs under which
+    let (arms, disp) = dispatches(ctx);
+    let parents = hang(ctx, &disp);
+    // an arm that hands its subcommand on is a group, not a command
+    let group: Vec<bool> = (0..disp.len())
+        .map(|j| parents.iter().any(|p| p.contains(&j)))
+        .collect();
 
     let mut picks: Vec<Pick> = Vec::new();
     for (k, d) in disp.iter().enumerate() {
@@ -297,32 +357,7 @@ pub(crate) fn find<'s>(ctx: &'s Ctx, abouts: &HashMap<(String, String), String>)
         }
         let file = &ctx.ix.documents[d.doc].path;
         for (top, words) in disp_paths(&disp, &parents, k, 0) {
-            // the defined command the top arm's `match` is on: one with a subcommand of that name
-            // and, among those, the most of the names the `match` picks
-            let t = &disp[top];
-            let names: HashSet<&str> = disp
-                .iter()
-                .filter(|o| o.doc == t.doc && o.arm.match_at == t.arm.match_at)
-                .map(|o| o.name)
-                .collect();
-            let mut on: Vec<usize> = Vec::new();
-            let mut best = 0;
-            for &p in by_child.get(words[0]).into_iter().flatten() {
-                let score = nodes[p]
-                    .children
-                    .iter()
-                    .filter(|&&c| nodes[c].name.is_some_and(|x| names.contains(x)))
-                    .count();
-                if score > best {
-                    (best, on) = (score, vec![p]);
-                } else if score == best && !on.contains(&p) {
-                    on.push(p);
-                }
-            }
-            // a tie: the ones defined in the file of the top arm, when there are any
-            if on.len() > 1 && on.iter().any(|&p| nodes[p].doc == t.doc) {
-                on.retain(|&p| nodes[p].doc == t.doc);
-            }
+            let on = matched_on(&nodes, &by_child, &disp, top, words[0]);
             let mut found = false;
             for p in on {
                 let mut cur = vec![p];
