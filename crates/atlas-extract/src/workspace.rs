@@ -32,6 +32,9 @@ pub struct Package {
     /// not known (a workspace file written before this was recorded)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps: Option<Vec<String>>,
+    /// the workspace packages it depends on as dev-dependencies; `None` when not known
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_deps: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +110,14 @@ struct RawMetadata {
     workspace_root: PathBuf,
 }
 
+fn has_root_target(p: &Package) -> bool {
+    p.targets.iter().any(|t| {
+        t.kind
+            .iter()
+            .any(|k| matches!(k.as_str(), "bin" | "cdylib" | "staticlib"))
+    })
+}
+
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
@@ -146,6 +157,22 @@ impl Workspace {
             .into_iter()
             .map(|p| {
                 let defaults = default_features(&p.features);
+                let mut deps = Vec::new();
+                let mut dev_deps = Vec::new();
+                for d in p.dependencies {
+                    if !members.contains(&d.name) {
+                        continue;
+                    }
+                    match d.kind.as_deref() {
+                        None => deps.push(d.name),
+                        Some("dev") => dev_deps.push(d.name),
+                        _ => {}
+                    }
+                }
+                deps.sort();
+                deps.dedup();
+                dev_deps.sort();
+                dev_deps.dedup();
                 Package {
                     name: p.name,
                     dir: rel(root, p.manifest_path.parent().unwrap_or(root)),
@@ -164,22 +191,110 @@ impl Workspace {
                                 && t.required_features.iter().any(|f| !defaults.contains(f)),
                         })
                         .collect(),
-                    deps: Some({
-                        let mut d: Vec<String> = p
-                            .dependencies
-                            .into_iter()
-                            .filter(|d| d.kind.is_none() && members.contains(&d.name))
-                            .map(|d| d.name)
-                            .collect();
-                        d.sort();
-                        d.dedup();
-                        d
-                    }),
+                    deps: Some(deps),
+                    dev_deps: Some(dev_deps),
                 }
             })
             .collect();
         packages.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Self { packages })
+    }
+
+    /// Packages with a `bin`, `cdylib` or `staticlib` target, and every workspace package they
+    /// reach through normal dependencies. `None` when dependencies are not known.
+    fn linked_from_roots(&self) -> Option<std::collections::HashSet<&str>> {
+        use std::collections::{HashMap, HashSet};
+        let deps: HashMap<&str, &Vec<String>> = self
+            .packages
+            .iter()
+            .map(|p| Some((p.name.as_str(), p.deps.as_ref()?)))
+            .collect::<Option<_>>()?;
+        let mut seen: HashSet<&str> = self
+            .packages
+            .iter()
+            .filter(|p| has_root_target(p))
+            .map(|p| p.name.as_str())
+            .collect();
+        let mut stack: Vec<&str> = seen.iter().copied().collect();
+        while let Some(n) = stack.pop() {
+            for d in deps.get(n).into_iter().flat_map(|v| v.iter()) {
+                if seen.insert(d.as_str()) {
+                    stack.push(d.as_str());
+                }
+            }
+        }
+        Some(seen)
+    }
+
+    /// Workspace library crates (no `bin`, `cdylib` or `staticlib` target) that are only used
+    /// through dev-dependencies inside the workspace (including helper crates depended on only by
+    /// other dev-only crates). Empty when `deps` or `dev_deps` are not known.
+    pub fn dev_only_crates(&self) -> std::collections::HashSet<&str> {
+        use std::collections::{HashMap, HashSet};
+        let Some(linked) = self.linked_from_roots() else {
+            return HashSet::new();
+        };
+        if self.packages.iter().any(|p| p.dev_deps.is_none()) {
+            return HashSet::new();
+        }
+        let mut norm_rdeps: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut dev_rdeps: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut dev_of: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for p in &self.packages {
+            let from = p.name.as_str();
+            for d in p.deps.iter().flatten() {
+                norm_rdeps.entry(d.as_str()).or_default().push(from);
+            }
+            for d in p.dev_deps.iter().flatten() {
+                dev_rdeps.entry(d.as_str()).or_default().push(from);
+                dev_of.entry(from).or_default().insert(d.as_str());
+            }
+        }
+        let mut dev_only: HashSet<&str> = HashSet::new();
+        loop {
+            let mut added = false;
+            for p in &self.packages {
+                let name = p.name.as_str();
+                if dev_only.contains(name) || has_root_target(p) || linked.contains(name) {
+                    continue;
+                }
+                let nr = norm_rdeps.get(name).map_or(&[][..], Vec::as_slice);
+                if !nr.iter().all(|q| dev_only.contains(q)) {
+                    continue;
+                }
+                let has_dev = dev_rdeps.get(name).is_some_and(|v| !v.is_empty());
+                let only_dev_helper = !nr.is_empty()
+                    && !dev_of
+                        .get(name)
+                        .is_some_and(|ds| nr.iter().any(|q| ds.contains(q)));
+                if has_dev || only_dev_helper {
+                    dev_only.insert(name);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        dev_only
+    }
+
+    /// Workspace library crates (no `bin`, `cdylib` or `staticlib` target) that are neither linked
+    /// into any root target nor dev-only: libraries meant to be used outside the workspace.
+    /// Empty when `deps` or `dev_deps` are not known.
+    pub fn outside_workspace_crates(&self) -> std::collections::HashSet<&str> {
+        let Some(linked) = self.linked_from_roots() else {
+            return std::collections::HashSet::new();
+        };
+        if self.packages.iter().any(|p| p.dev_deps.is_none()) {
+            return std::collections::HashSet::new();
+        }
+        let dev_only = self.dev_only_crates();
+        self.packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .filter(|n| !linked.contains(n) && !dev_only.contains(n))
+            .collect()
     }
 
     /// For each package, the packages one program can hold together with it: some workspace
@@ -269,6 +384,90 @@ mod tests {
         let mut old = ws.clone();
         old.packages[0].deps = None;
         assert!(old.linkable().is_none());
+        assert!(old.dev_only_crates().is_empty());
+        assert!(old.outside_workspace_crates().is_empty());
+    }
+
+    #[test]
+    fn dev_only_and_outside_workspace_crates() {
+        let pkg = |name: &str, kinds: &[&str], deps: &str| {
+            let targets = kinds
+                .iter()
+                .map(|k| {
+                    format!(
+                        r#"{{"name":"{name}","kind":["{k}"],"src_path":"/w/{name}/src/lib.rs"}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"name":"{name}","manifest_path":"/w/{name}/Cargo.toml","description":null,"targets":[{targets}],"dependencies":[{deps}]}}"#
+            )
+        };
+        let dep = |name: &str, kind: &str| format!(r#"{{"name":"{name}","kind":{kind}}}"#);
+        let json = format!(
+            r#"{{"workspace_root":"/w","packages":[{},{},{},{},{},{}]}}"#,
+            pkg("core", &["lib"], ""),
+            pkg(
+                "app",
+                &["bin"],
+                &[
+                    dep("core", "null"),
+                    dep("testkit", "\"dev\""),
+                    dep("daemon", "\"dev\""),
+                ]
+                .join(",")
+            ),
+            // daemon has a bin target so being a dev-dep of app does not make it dev-only
+            pkg("daemon", &["lib", "bin"], &dep("core", "null")),
+            // testkit is only used as a dev-dep; test-base is a normal dep of testkit only
+            pkg(
+                "testkit",
+                &["lib"],
+                &[dep("core", "null"), dep("test-base", "null")].join(",")
+            ),
+            pkg("test-base", &["lib"], ""),
+            // outside-lib is not depended on by any workspace package and has no bin/cdylib/staticlib
+            pkg("outside-lib", &["lib"], &dep("core", "null")),
+        );
+        let ws = Workspace::from_metadata(&json).expect("metadata");
+        let app = ws.packages.iter().find(|p| p.name == "app").expect("app");
+        assert_eq!(app.deps.as_deref(), Some(&["core".to_string()][..]));
+        assert_eq!(
+            app.dev_deps.as_deref(),
+            Some(&["daemon".to_string(), "testkit".to_string()][..])
+        );
+        let dev_only: std::collections::BTreeSet<&str> = ws.dev_only_crates().into_iter().collect();
+        assert_eq!(dev_only, ["test-base", "testkit"].into());
+        let outside: std::collections::BTreeSet<&str> =
+            ws.outside_workspace_crates().into_iter().collect();
+        assert_eq!(outside, ["outside-lib"].into());
+
+        // a pure-library workspace whose testkit depends back on the library: only testkit is dev-only
+        let lib_ws = Workspace::from_metadata(&format!(
+            r#"{{"workspace_root":"/w","packages":[{},{}]}}"#,
+            pkg("mylib", &["lib"], &dep("mylib-testkit", "\"dev\"")),
+            pkg("mylib-testkit", &["lib"], &dep("mylib", "null")),
+        ))
+        .expect("lib ws");
+        assert_eq!(
+            lib_ws.dev_only_crates().into_iter().collect::<Vec<_>>(),
+            ["mylib-testkit"]
+        );
+        assert_eq!(
+            lib_ws
+                .outside_workspace_crates()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["mylib"]
+        );
+
+        // old workspace.json without dev_deps still deserializes and yields empty sets
+        let old_json = r#"{"packages":[{"name":"a","dir":"a","targets":[{"name":"a","kind":["lib"],"src_path":"a/src/lib.rs"}],"deps":[]}]}"#;
+        let old: Workspace = serde_json::from_str(old_json).expect("old json");
+        assert_eq!(old.packages[0].dev_deps, None);
+        assert!(old.dev_only_crates().is_empty());
+        assert!(old.outside_workspace_crates().is_empty());
     }
 
     #[test]

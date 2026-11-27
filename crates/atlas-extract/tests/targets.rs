@@ -273,6 +273,7 @@ fn input() -> (Index, Workspace) {
                     target("app", "bin", "app/src/bin/app.rs"),
                 ],
                 deps: Some(vec!["app-cli".into()]),
+                dev_deps: None,
             },
             Package {
                 name: "app-cli".into(),
@@ -280,6 +281,7 @@ fn input() -> (Index, Workspace) {
                 description: None,
                 targets: vec![target("app_cli", "lib", "app-cli/src/lib.rs")],
                 deps: Some(Vec::new()),
+                dev_deps: None,
             },
         ],
     };

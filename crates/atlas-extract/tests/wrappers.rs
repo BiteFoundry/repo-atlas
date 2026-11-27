@@ -206,6 +206,7 @@ fn input() -> (Index, Workspace) {
             optional_feature: false,
         }],
         deps: Some(Vec::new()),
+        dev_deps: None,
     };
     let ws = Workspace {
         packages: vec![package("svc"), package("svc-proto")],
