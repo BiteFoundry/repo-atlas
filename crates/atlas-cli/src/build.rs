@@ -457,6 +457,81 @@ fn index_with_rust_analyzer(
     }
 }
 
+/// `ra --version` in `dir`: the version, `Ok(None)` when the command is not there (rustup's
+/// missing-binary error, or no such program), `Err` on any other failure.
+fn ra_version(dir: &Path, ra: &str) -> Result<Option<String>, ()> {
+    let mut words = ra.split_whitespace();
+    let program = words.next().ok_or(())?;
+    match std::process::Command::new(program)
+        .args(words)
+        .arg("--version")
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(o) if o.status.success() => Ok(Some(String::from_utf8_lossy(&o.stdout).into_owned())),
+        Ok(o) if is_rustup_missing_ra(&String::from_utf8_lossy(&o.stderr)) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(()),
+    }
+}
+
+/// The command [`index_with_rust_analyzer`] would index `dir` with, found with `--version`
+/// instead of indexing, and its version. None when that cannot be told without indexing.
+fn resolve_ra(dir: &Path, explicit_ra: Option<&str>) -> Option<(String, String)> {
+    if let Some(ra) = explicit_ra {
+        return ra_version(dir, ra).ok()?.map(|v| (ra.to_string(), v));
+    }
+    if let Some(v) = ra_version(dir, DEFAULT_RA).ok()? {
+        return Some((DEFAULT_RA.to_string(), v));
+    }
+    for cand in fallback_candidates() {
+        if let Some(v) = ra_version(dir, &cand).ok()? {
+            return Some((cand, v));
+        }
+    }
+    None
+}
+
+/// [`index_with_rust_analyzer`] through the SCIP cache ([`crate::scip_cache`]) when it can be
+/// used for the checkout at `dir` (the workspace of `members`): the same SCIP and command, and on
+/// a miss the same run of rust-analyzer and the same errors.
+fn index_cached(
+    dir: &Path,
+    explicit_ra: Option<&str>,
+    target_dir: Option<&Path>,
+    features: &Features,
+    members: &[&str],
+) -> anyhow::Result<(Vec<u8>, String)> {
+    let cached = crate::scip_cache::Cache::from_env().and_then(|cache| {
+        let source = crate::scip_cache::Source::read(dir, members)?;
+        let (ra, version) = resolve_ra(dir, explicit_ra)?;
+        let settings = if features.is_default() {
+            String::new()
+        } else {
+            features.ra_config().to_string()
+        };
+        let key = source.key(&ra, &version, &settings)?;
+        Some((cache, ra, key))
+    });
+    let Some((cache, ra, key)) = cached else {
+        return index_with_rust_analyzer(dir, explicit_ra, target_dir, features);
+    };
+    if let Some(bytes) = cache.get(&key) {
+        return Ok((bytes, ra));
+    }
+    match run_rust_analyzer_once(dir, &ra, target_dir, features) {
+        RaAttempt::Ok(bytes) => {
+            cache.put(&key, &bytes);
+            Ok((bytes, ra))
+        }
+        RaAttempt::Failed(e) => Err(e),
+        RaAttempt::MissingBinary(_) => {
+            index_with_rust_analyzer(dir, explicit_ra, target_dir, features)
+        }
+    }
+}
+
 /// Runs git in `dir` without the repository's hooks: a build script there may have installed some
 /// (qdrant's dev-dependency rusty-hook writes a `post-checkout` hook that runs `cargo install` and
 /// then fails when the installed tool is not on `PATH`, which fails `git worktree add`), and the
@@ -524,11 +599,13 @@ fn snapshot(
     let (bytes, used_ra) = match scip {
         Some(b) => (b, None),
         None => {
-            let (b, used) = index_with_rust_analyzer(
+            let members: Vec<&str> = workspace.packages.iter().map(|p| p.name.as_str()).collect();
+            let (b, used) = index_cached(
                 dir,
                 ra_override.or(o.rust_analyzer.as_deref()),
                 target_dir,
                 &features,
+                &members,
             )?;
             times.push(("색인", t.elapsed().as_secs_f64()));
             (b, Some(used))
@@ -536,6 +613,7 @@ fn snapshot(
     };
     let t = Instant::now();
     let index = Index::from_bytes(&bytes)?;
+    drop(bytes);
     let root = dir.to_path_buf();
     let read = move |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
     let input = Input {

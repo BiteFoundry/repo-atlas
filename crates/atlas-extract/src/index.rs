@@ -153,95 +153,55 @@ pub enum IndexError {
 
 impl Index {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IndexError> {
+        match Self::from_documents(bytes) {
+            Some(out) => Ok(out),
+            None => Self::from_whole(bytes),
+        }
+    }
+
+    /// The index decoded in one piece, one document after another: what [`Index::from_bytes`] falls
+    /// back to when [`Index::from_documents`] does not take the bytes, and where its errors come
+    /// from.
+    fn from_whole(bytes: &[u8]) -> Result<Self, IndexError> {
         let idx = scip::types::Index::parse_from_bytes(bytes)?;
         let mut out = Index::default();
-        for d in &idx.documents {
-            let mut doc = Document {
-                path: d.relative_path.replace('\\', "/"),
-                defs: Vec::new(),
-                refs: Vec::new(),
-                locals: Vec::new(),
-                local_occ: Vec::new(),
-                local_info: HashMap::new(),
-            };
-            for s in &d.symbols {
-                let sig = s
-                    .signature_documentation
-                    .as_ref()
-                    .map(|t| t.text.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                if s.symbol.starts_with("local ") {
-                    let kind = match s.kind.enum_value() {
-                        Ok(ScipKind::TypeParameter) => LocalKind::TypeParam,
-                        Ok(ScipKind::SelfParameter) => LocalKind::SelfParam,
-                        Ok(ScipKind::Parameter) => LocalKind::Param,
-                        Ok(ScipKind::Variable) => LocalKind::Variable,
-                        _ => LocalKind::Other,
-                    };
-                    doc.local_info
-                        .insert(s.symbol.clone(), LocalInfo { kind, sig });
-                    continue;
-                }
-                let kind = match s.kind.enum_value() {
-                    Ok(ScipKind::Function) => Kind::Function,
-                    Ok(ScipKind::Method) => Kind::Method,
-                    Ok(ScipKind::StaticMethod) => Kind::StaticMethod,
-                    Ok(ScipKind::TraitMethod) => Kind::TraitMethod,
-                    Ok(ScipKind::Trait) => Kind::Trait,
-                    Ok(ScipKind::Module) => Kind::Module,
-                    Ok(ScipKind::Field) => Kind::Field,
-                    Ok(
-                        ScipKind::Struct | ScipKind::Enum | ScipKind::Union | ScipKind::TypeAlias,
-                    ) => Kind::Type,
-                    Ok(ScipKind::EnumMember) => Kind::Variant,
-                    _ => Kind::Other,
-                };
-                let doc = s
-                    .documentation
-                    .first()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                out.symbols
-                    .insert(s.symbol.clone(), Info { kind, doc, sig });
-            }
-            for o in &d.occurrences {
-                if o.symbol.starts_with("local ") {
-                    if let Some(r) = Range::from_scip(&o.range) {
-                        doc.locals.push(r.start);
-                        let is_def =
-                            o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0;
-                        doc.local_occ.push((r.start, o.symbol.clone(), is_def));
-                    }
-                    continue;
-                }
-                let bad = || IndexError::Range {
-                    path: d.relative_path.replace('\\', "/"),
-                    range: o.range.clone(),
-                };
-                let at = Range::from_scip(&o.range).ok_or_else(bad)?.start;
-                if o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0 {
-                    let range = Range::from_scip(&o.enclosing_range)
-                        .unwrap_or(Range { start: at, end: at });
-                    doc.defs.push(Def {
-                        symbol: o.symbol.clone(),
-                        at,
-                        range,
-                    });
-                } else {
-                    doc.refs.push(Ref {
-                        symbol: o.symbol.clone(),
-                        at,
-                    });
-                }
-            }
-            doc.defs.sort_by_key(|d| (d.range.start, d.at));
-            doc.refs.sort_by_key(|r| r.at);
-            doc.locals.sort_unstable();
-            doc.local_occ.sort();
+        for d in idx.documents {
+            let (doc, symbols) = convert_document(d)?;
+            out.symbols.extend(symbols);
             out.documents.push(doc);
         }
         out.documents.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(out)
+    }
+
+    /// The index with its documents decoded and converted on several threads, each document's
+    /// protobuf let go as soon as it is converted. The same as [`Index::from_whole`]; `None` when
+    /// the bytes have anything that one would fail on or that this does not split the same way, so
+    /// that the error is the one decoding the whole gives.
+    fn from_documents(bytes: &[u8]) -> Option<Self> {
+        let (docs, rest) = split_documents(bytes)?;
+        // the fields besides the documents, checked as the whole would read them
+        scip::types::Index::parse_from_bytes(&rest).ok()?;
+        let converted = crate::par::map(
+            docs.len(),
+            |i| docs[i].len(),
+            |i| {
+                let mut is = protobuf::CodedInputStream::from_bytes(docs[i]);
+                // inside the whole index a document is one message deeper
+                is.set_recursion_limit(RECURSION_LIMIT - 1);
+                let d = scip::types::Document::parse_from(&mut is).ok()?;
+                is.check_eof().ok()?;
+                convert_document(d).ok()
+            },
+        );
+        let mut out = Index::default();
+        for c in converted {
+            let (doc, symbols) = c?;
+            out.symbols.extend(symbols);
+            out.documents.push(doc);
+        }
+        out.documents.sort_by(|a, b| a.path.cmp(&b.path));
+        Some(out)
     }
 
     pub fn kind(&self, symbol: &str) -> Kind {
@@ -266,6 +226,162 @@ impl Index {
     }
 }
 
+/// protobuf's default limit of nested messages
+const RECURSION_LIMIT: u32 = 100;
+
+/// The bytes of each `documents` field (tag 18, as the generated decoder matches it) of an
+/// encoded `Index`, in order, and the other fields together. `None` on anything unusual: a
+/// truncated or overlong varint, a tag that is no field, a group.
+fn split_documents(bytes: &[u8]) -> Option<(Vec<&[u8]>, Vec<u8>)> {
+    // varints as protobuf reads them: at most `max` bytes, the last one at most `last`
+    fn read(b: &[u8], at: &mut usize, max: usize, last: u8) -> Option<u64> {
+        let mut v = 0u64;
+        for i in 0..max {
+            let byte = *b.get(*at)?;
+            *at += 1;
+            if i == max - 1 && byte > last {
+                return None;
+            }
+            v |= u64::from(byte & 0x7f) << (7 * i);
+            if byte < 0x80 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let varint = |b: &[u8], at: &mut usize| read(b, at, 10, 0x01);
+    fn skip(b: &[u8], at: &mut usize, n: u64) -> Option<()> {
+        let end = at.checked_add(usize::try_from(n).ok()?)?;
+        (end <= b.len()).then(|| *at = end)
+    }
+    let mut docs = Vec::new();
+    let mut rest = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        let tag = u32::try_from(read(bytes, &mut at, 5, 0x0f)?).ok()?;
+        if tag >> 3 == 0 {
+            return None;
+        }
+        match tag & 7 {
+            0 => {
+                varint(bytes, &mut at)?;
+            }
+            1 => skip(bytes, &mut at, 8)?,
+            2 => {
+                let len = varint(bytes, &mut at)?;
+                let body = at;
+                skip(bytes, &mut at, len)?;
+                if tag == 18 {
+                    docs.push(&bytes[body..at]);
+                    continue;
+                }
+            }
+            5 => skip(bytes, &mut at, 4)?,
+            _ => return None,
+        }
+        rest.extend_from_slice(&bytes[start..at]);
+    }
+    Some((docs, rest))
+}
+
+/// One SCIP document in our terms, with the symbols it describes (to go into
+/// [`Index::symbols`] in document order).
+fn convert_document(
+    d: scip::types::Document,
+) -> Result<(Document, Vec<(String, Info)>), IndexError> {
+    let path = d.relative_path.replace('\\', "/");
+    let mut doc = Document {
+        path,
+        defs: Vec::new(),
+        refs: Vec::new(),
+        locals: Vec::new(),
+        local_occ: Vec::new(),
+        local_info: HashMap::new(),
+    };
+    let mut symbols = Vec::new();
+    for s in d.symbols {
+        let sig = s
+            .signature_documentation
+            .as_ref()
+            .map(|t| t.text.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if s.symbol.starts_with("local ") {
+            let kind = match s.kind.enum_value() {
+                Ok(ScipKind::TypeParameter) => LocalKind::TypeParam,
+                Ok(ScipKind::SelfParameter) => LocalKind::SelfParam,
+                Ok(ScipKind::Parameter) => LocalKind::Param,
+                Ok(ScipKind::Variable) => LocalKind::Variable,
+                _ => LocalKind::Other,
+            };
+            doc.local_info.insert(s.symbol, LocalInfo { kind, sig });
+            continue;
+        }
+        let kind = match s.kind.enum_value() {
+            Ok(ScipKind::Function) => Kind::Function,
+            Ok(ScipKind::Method) => Kind::Method,
+            Ok(ScipKind::StaticMethod) => Kind::StaticMethod,
+            Ok(ScipKind::TraitMethod) => Kind::TraitMethod,
+            Ok(ScipKind::Trait) => Kind::Trait,
+            Ok(ScipKind::Module) => Kind::Module,
+            Ok(ScipKind::Field) => Kind::Field,
+            Ok(ScipKind::Struct | ScipKind::Enum | ScipKind::Union | ScipKind::TypeAlias) => {
+                Kind::Type
+            }
+            Ok(ScipKind::EnumMember) => Kind::Variant,
+            _ => Kind::Other,
+        };
+        let docs = s
+            .documentation
+            .first()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        symbols.push((
+            s.symbol,
+            Info {
+                kind,
+                doc: docs,
+                sig,
+            },
+        ));
+    }
+    for o in d.occurrences {
+        if o.symbol.starts_with("local ") {
+            if let Some(r) = Range::from_scip(&o.range) {
+                doc.locals.push(r.start);
+                let is_def = o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0;
+                doc.local_occ.push((r.start, o.symbol, is_def));
+            }
+            continue;
+        }
+        let Some(at) = Range::from_scip(&o.range).map(|r| r.start) else {
+            return Err(IndexError::Range {
+                path: d.relative_path.replace('\\', "/"),
+                range: o.range,
+            });
+        };
+        if o.symbol_roles & scip::types::SymbolRole::Definition as i32 != 0 {
+            let range =
+                Range::from_scip(&o.enclosing_range).unwrap_or(Range { start: at, end: at });
+            doc.defs.push(Def {
+                symbol: o.symbol,
+                at,
+                range,
+            });
+        } else {
+            doc.refs.push(Ref {
+                symbol: o.symbol,
+                at,
+            });
+        }
+    }
+    doc.defs.sort_by_key(|d| (d.range.start, d.at));
+    doc.refs.sort_by_key(|r| r.at);
+    doc.locals.sort_unstable();
+    doc.local_occ.sort();
+    Ok((doc, symbols))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +392,153 @@ mod tests {
             doc: None,
             sig: None,
         }
+    }
+
+    fn encoded(bad_range: bool) -> Vec<u8> {
+        use scip::types::{Document as ScipDoc, Metadata, Occurrence, SymbolInformation};
+        let mut idx = scip::types::Index::new();
+        idx.metadata = protobuf::MessageField::some(Metadata::new());
+        for (path, name) in [("src/b.rs", "b"), ("src/a.rs", "a"), ("src/a.rs", "a2")] {
+            let mut d = ScipDoc::new();
+            d.relative_path = path.into();
+            let sym = format!("rust-analyzer cargo pkg 0.1.0 m/{name}().");
+            let mut s = SymbolInformation::new();
+            s.symbol = sym.clone();
+            s.documentation = vec![format!(" {name} ")];
+            d.symbols.push(s);
+            let mut l = SymbolInformation::new();
+            l.symbol = "local 1".into();
+            d.symbols.push(l);
+            for (range, roles, symbol) in [
+                (vec![3, 4, 5], 1, sym.clone()),
+                (vec![1, 0, 2, 1], 0, sym.clone()),
+                (vec![2, 1, 3], 1, "local 1".to_string()),
+            ] {
+                let mut o = Occurrence::new();
+                o.range = if bad_range && roles == 0 {
+                    vec![1]
+                } else {
+                    range
+                };
+                o.symbol_roles = roles;
+                o.symbol = symbol;
+                d.occurrences.push(o);
+            }
+            idx.documents.push(d);
+        }
+        idx.write_to_bytes().expect("encode")
+    }
+
+    #[test]
+    fn documents_decoded_apart_are_the_whole() {
+        let bytes = encoded(false);
+        let (a, b) = (
+            Index::from_documents(&bytes).expect("split"),
+            Index::from_whole(&bytes).expect("whole"),
+        );
+        let docs = |ix: &Index| {
+            ix.documents
+                .iter()
+                .map(|d| {
+                    let mut info: Vec<String> =
+                        d.local_info.iter().map(|x| format!("{x:?}")).collect();
+                    info.sort();
+                    format!(
+                        "{} {:?} {:?} {:?} {:?} {info:?}",
+                        d.path, d.defs, d.refs, d.locals, d.local_occ
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let symbols = |ix: &Index| {
+            let mut v: Vec<String> = ix.symbols.iter().map(|x| format!("{x:?}")).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(docs(&a), docs(&b));
+        assert_eq!(symbols(&a), symbols(&b));
+        assert_eq!(a.documents[0].path, "src/a.rs");
+
+        // what the whole decode fails on is left to it, for its error
+        let bad = encoded(true);
+        assert!(Index::from_documents(&bad).is_none());
+        let err = Index::from_bytes(&bad).expect_err("bad range").to_string();
+        assert_eq!(
+            err,
+            Index::from_whole(&bad).expect_err("bad range").to_string()
+        );
+        assert!(Index::from_documents(&bytes[..bytes.len() - 1]).is_none());
+    }
+
+    /// An index with metadata, two documents (symbols, a local, a definition, a reference) and
+    /// an external symbol, as rust-analyzer writes them.
+    fn sample() -> scip::types::Index {
+        use scip::types::{Document, Occurrence, SymbolInformation};
+        let mut idx = scip::types::Index::new();
+        idx.metadata.mut_or_insert_default().project_root = "file:///x".into();
+        for (path, name) in [("src/b.rs", "b"), ("src\\a.rs", "a")] {
+            let mut d = Document::new();
+            d.relative_path = path.into();
+            let mut s = SymbolInformation::new();
+            s.symbol = format!("rust-analyzer cargo pkg 0.1.0 {name}().");
+            s.kind = ScipKind::Function.into();
+            s.documentation = vec!["  doc  ".into()];
+            d.symbols.push(s);
+            let mut l = SymbolInformation::new();
+            l.symbol = "local 1".into();
+            l.kind = ScipKind::Variable.into();
+            d.symbols.push(l);
+            let mut def = Occurrence::new();
+            def.symbol = format!("rust-analyzer cargo pkg 0.1.0 {name}().");
+            def.symbol_roles = scip::types::SymbolRole::Definition as i32;
+            def.range = vec![3, 3, 4];
+            def.enclosing_range = vec![2, 0, 5, 1];
+            let mut r = Occurrence::new();
+            r.symbol = "rust-analyzer cargo std 1.0.0 x().".into();
+            r.range = vec![1, 2, 3];
+            let mut loc = Occurrence::new();
+            loc.symbol = "local 1".into();
+            loc.range = vec![4, 8, 9];
+            d.occurrences = vec![r, def, loc];
+            idx.documents.push(d);
+        }
+        let mut ext = SymbolInformation::new();
+        ext.symbol = "rust-analyzer cargo std 1.0.0 x().".into();
+        idx.external_symbols.push(ext);
+        idx
+    }
+
+    #[test]
+    fn errors_are_those_of_the_whole_parse() {
+        let mut bad = sample();
+        bad.documents[0].occurrences[0].range = vec![1];
+        let bytes = bad.write_to_bytes().unwrap();
+        let whole = |b: &[u8]| {
+            scip::types::Index::parse_from_bytes(b)
+                .map(|_| ())
+                .map_err(|e| IndexError::from(e).to_string())
+        };
+        let streamed = |b: &[u8]| Index::from_bytes(b).map(|_| ()).map_err(|e| e.to_string());
+        // a position error, unless the input does not decode
+        assert_eq!(
+            streamed(&bytes).unwrap_err(),
+            "SCIP 위치 형식이 아님: src/b.rs [1]"
+        );
+        let mut decode_errors = 0;
+        for cut in 0..bytes.len() {
+            let b = &bytes[..cut];
+            match whole(b) {
+                Err(e) => {
+                    decode_errors += 1;
+                    assert_eq!(streamed(b), Err(e), "cut at {cut}");
+                }
+                Ok(()) => assert!(streamed(b).is_ok() || streamed(b).unwrap_err().contains("위치")),
+            }
+        }
+        assert!(decode_errors > 0);
+        let mut garbage = bytes.clone();
+        garbage.extend_from_slice(&[0xff, 0xff]);
+        assert_eq!(streamed(&garbage), whole(&garbage));
     }
 
     #[test]
