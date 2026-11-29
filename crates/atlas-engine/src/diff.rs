@@ -1035,7 +1035,37 @@ impl Diff<'_> {
         if self.verdict == Verdict::Widen {
             parts.extend(self.hub_crates.iter().map(|c| format!("rdeps({c})")));
         }
-        parts.extend(self.tests.iter().map(|t| format!("test(={})", t.name)));
+        let mut seen = HashSet::new();
+        let mut repeated = HashSet::new();
+        for name in self
+            .tests
+            .iter()
+            .map(|t| &t.name)
+            .chain(self.skipped.iter().map(|t| &t.name))
+        {
+            if !seen.insert(name) {
+                repeated.insert(name);
+            }
+        }
+        for t in &self.tests {
+            let by_name = format!("test(={})", t.name);
+            if repeated.contains(&t.name)
+                && let Some((package, rest)) = t.id.as_deref().and_then(|id| id.split_once("::"))
+                && let Some((target, _)) = rest.split_once("::")
+                && let Some((kind, binary)) = target.split_once(':')
+                && matches!(
+                    kind,
+                    "test" | "lib" | "bin" | "example" | "bench" | "proc-macro"
+                )
+            {
+                let kind = if kind == "proc-macro" { "lib" } else { kind };
+                parts.push(format!(
+                    "(package(={package}) & kind({kind}) & binary(={binary}) & {by_name})"
+                ));
+            } else {
+                parts.push(by_name);
+            }
+        }
         if parts.is_empty() {
             return "# 선택된 테스트 없음".into();
         }
