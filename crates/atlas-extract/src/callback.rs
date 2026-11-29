@@ -144,23 +144,31 @@ fn call_owner_or_module(raw: &str) -> (Option<&str>, Option<&str>) {
     }
 }
 
+// The registration and emission scans visit every reference. Only parse descriptors
+// for symbols whose SCIP package field identifies the log crate.
+fn log_symbol(raw: &str) -> Option<Symbol> {
+    if raw.split(' ').nth(2) == Some("log") {
+        Symbol::parse(raw)
+    } else {
+        None
+    }
+}
+
 fn is_log_trait(raw: &str) -> bool {
-    Symbol::parse(raw).is_some_and(|s| {
-        s.package == "log" && matches!(s.descriptors.as_slice(), [Desc::Type(t)] if t == "Log")
-    })
+    log_symbol(raw)
+        .is_some_and(|s| matches!(s.descriptors.as_slice(), [Desc::Type(t)] if t == "Log"))
 }
 
 fn is_log_registration(raw: &str) -> bool {
-    Symbol::parse(raw).is_some_and(|s| {
-        s.package == "log"
-            && matches!(
-                s.descriptors.as_slice(),
-                [Desc::Method(m, _)]
-                    if matches!(
-                        m.as_str(),
-                        "set_boxed_logger" | "set_logger" | "set_logger_racy"
-                    )
-            )
+    log_symbol(raw).is_some_and(|s| {
+        matches!(
+            s.descriptors.as_slice(),
+            [Desc::Method(m, _)]
+                if matches!(
+                    m.as_str(),
+                    "set_boxed_logger" | "set_logger" | "set_logger_racy"
+                )
+        )
     })
 }
 
@@ -465,10 +473,7 @@ struct BinProg {
 }
 
 fn log_emission_via(raw: &str) -> Option<(String, bool)> {
-    let sym = Symbol::parse(raw)?;
-    if sym.package != "log" {
-        return None;
-    }
+    let sym = log_symbol(raw)?;
     match sym.descriptors.as_slice() {
         [.., Desc::Macro(m)]
             if matches!(
@@ -668,7 +673,9 @@ pub(crate) fn logger_edges(
             if !is_log_registration(&r.symbol) || skip.contains(&(di, r.at)) {
                 continue;
             }
-            let Some(reg_fn) = ctx.enclosing(di, r.at).filter(|&i| defs[i].role == Role::Graph)
+            let Some(reg_fn) = ctx
+                .enclosing(di, r.at)
+                .filter(|&i| defs[i].role == Role::Graph)
             else {
                 continue;
             };
@@ -778,7 +785,9 @@ pub(crate) fn logger_edges(
             let Some((via, is_trait_call)) = log_emission_via(&r.symbol) else {
                 continue;
             };
-            let Some(emit_fn) = ctx.enclosing(di, r.at).filter(|&i| defs[i].role == Role::Graph)
+            let Some(emit_fn) = ctx
+                .enclosing(di, r.at)
+                .filter(|&i| defs[i].role == Role::Graph)
             else {
                 continue;
             };
