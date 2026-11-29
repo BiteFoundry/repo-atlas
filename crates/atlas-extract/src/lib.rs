@@ -19,7 +19,9 @@ mod adapters;
 mod callback;
 mod clap_builder;
 pub mod config;
+mod const_init;
 mod convert;
+mod derive_call;
 mod generic;
 pub mod git;
 pub mod history;
@@ -43,6 +45,8 @@ use std::collections::{HashMap, HashSet};
 use symbol::Symbol;
 use workspace::Workspace;
 
+pub use derive_call::DerivedCalls;
+
 /// What to build from. `read` returns a source file by its path relative to the workspace root.
 pub struct Input<'a> {
     pub index: &'a Index,
@@ -65,6 +69,8 @@ pub struct BuildReport {
     pub inferred_edge_ratio: f64,
     /// call expressions in the graph's functions, by what the index says they call
     pub call_sites: CallSites,
+    /// field-level resolution of `call_sites.no_definition_derived` calls (D6)
+    pub derived_calls: DerivedCalls,
     /// call expressions whose callee the index does not know (BUILD-GUIDE 6장): no symbol where
     /// the called name is written and no local there, or a workspace symbol nothing defines
     pub unresolved_calls: usize,
@@ -716,19 +722,21 @@ fn collect_defs<'a>(
                     && Symbol::parse(&def.symbol)
                         .is_some_and(|s| members.contains(s.package.as_str()))
                 {
-                    let is_const_or_type = matches!(kind, Kind::Type | Kind::Variant)
-                        || (kind != Kind::Field
-                            && !kind.is_function()
-                            && def.symbol.ends_with('.')
-                            && !def.symbol.ends_with(").")
-                            && (ix
-                                .symbols
-                                .get(&def.symbol)
-                                .and_then(|info| info.sig.as_deref())
-                                .is_some_and(is_const_or_static_sig)
-                                || lines
-                                    .get(def.at.line as usize)
-                                    .is_some_and(|l| is_const_or_static_sig(l))));
+                    let is_const_or_type = matches!(
+                        kind,
+                        Kind::Type | Kind::Variant | Kind::Constant | Kind::Static
+                    ) || (kind != Kind::Field
+                        && !kind.is_function()
+                        && def.symbol.ends_with('.')
+                        && !def.symbol.ends_with(").")
+                        && (ix
+                            .symbols
+                            .get(&def.symbol)
+                            .and_then(|info| info.sig.as_deref())
+                            .is_some_and(is_const_or_static_sig)
+                            || lines
+                                .get(def.at.line as usize)
+                                .is_some_and(|l| is_const_or_static_sig(l))));
                     if is_const_or_type
                         && source::cut(&lines, def.range).is_none_or(|it| !is_cfg_test(&it.attrs))
                     {
@@ -1036,14 +1044,16 @@ fn reference_sites(
     (out, sites)
 }
 
-/// The sites that do not come from a plain reference: `?` conversions and callbacks, by the
-/// function they are in, in the order they go after the reference sites.
+/// The sites that do not come from a plain reference: `?` conversions, library callbacks,
+/// `const`/`static` initializers and `#[derive]` field calls, by the function they are in,
+/// in the order they go after the reference sites.
 fn extra_sites(
     ctx: &Ctx,
     defs: &[Def],
     members: &HashSet<&str>,
     skip_doc: &[bool],
     found: &adapters::Found,
+    derive_resolver: &mut derive_call::Resolver,
 ) -> Vec<(usize, Site)> {
     let mut out = Vec::new();
     // `f(x)?` reaches `From::from` of the error types the two functions declare
@@ -1062,6 +1072,8 @@ fn extra_sites(
         }
     }
     out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
+    out.extend(const_init::edges(ctx, defs, members, skip_doc, &found.skip));
+    out.extend(derive_resolver.edges(defs, skip_doc, &found.skip));
     out
 }
 
@@ -1417,17 +1429,36 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
     // narrowing the trait calls takes longest and needs neither of the other two
-    let (narrowed, found) = par::both(
+    let (narrowed, (found, mut derive_resolver)) = par::both(
         || narrowed_impls(&ctx, &members, &skip_doc, &impls),
         || {
             let found = adapters::find(&ctx);
-            count_calls(&ctx, &skip_doc, &members, &derived_types, &mut report);
-            found
+            let mut derive_resolver =
+                derive_call::Resolver::new(&ctx, &defs, &members, &skip_doc, &derived_types);
+            count_calls(
+                &ctx,
+                &skip_doc,
+                &members,
+                &derived_types,
+                &mut derive_resolver,
+                &mut report,
+            );
+            (found, derive_resolver)
         },
     );
-    // `?` conversions and callbacks beside the references; the sites go in in the same order
+    // `?` conversions, callbacks, const/static initializers and derive field calls beside the
+    // references; the sites go in in the same order
     let (extra, (mut out, sites)) = par::both(
-        || extra_sites(&ctx, &defs, &members, &skip_doc, &found),
+        || {
+            extra_sites(
+                &ctx,
+                &defs,
+                &members,
+                &skip_doc,
+                &found,
+                &mut derive_resolver,
+            )
+        },
         || reference_sites(&ctx, &defs, &skip_doc, &members, &impls, &narrowed, &found),
     );
     for (from, site) in extra {
@@ -1532,6 +1563,7 @@ fn count_calls(
     skip_doc: &[bool],
     members: &HashSet<&str>,
     derived_types: &HashMap<TypeKey, HashSet<String>>,
+    derive_resolver: &mut derive_call::Resolver,
     report: &mut BuildReport,
 ) {
     let defined: HashSet<&str> = ctx
@@ -1541,6 +1573,7 @@ fn count_calls(
         .flat_map(|d| d.defs.iter().map(|x| &*x.symbol))
         .collect();
     let mut c = CallSites::default();
+    let mut dc = DerivedCalls::default();
     for (di, d) in ctx.ix.documents.iter().enumerate() {
         let Some(syn) = ctx.syntax[di].as_ref().filter(|_| !skip_doc[di]) else {
             continue;
@@ -1565,6 +1598,14 @@ fn count_calls(
                         c.no_definition += 1;
                         if is_derived_std_call(raw, derived_types) {
                             c.no_definition_derived += 1;
+                            derive_resolver.record_call(
+                                raw,
+                                di,
+                                &d.path,
+                                call.at.line + 1,
+                                &call.name,
+                                &mut dc,
+                            );
                         }
                         Some("no definition")
                     }
@@ -1589,9 +1630,11 @@ fn count_calls(
             }
         }
     }
+    derive_call::Resolver::finish_report(&mut dc);
     report.unresolved_calls = c.no_symbol + c.no_definition;
     report.unresolved_call_ratio = ratio(report.unresolved_calls, c.total);
     report.call_sites = c;
+    report.derived_calls = dc;
 }
 
 /// One place a function reaches another.
@@ -1826,6 +1869,10 @@ impl<'a> Ctx<'a> {
 
     pub fn is_graph(&self, i: usize) -> bool {
         self.defs[i].role == Role::Graph
+    }
+
+    pub fn target_of_doc(&self, doc: usize) -> Option<(usize, usize)> {
+        self.targets[doc]
     }
 
     pub fn symbol_at(&self, doc: usize, at: Pos) -> Option<&'a str> {

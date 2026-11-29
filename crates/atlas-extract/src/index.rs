@@ -76,6 +76,10 @@ pub enum Kind {
     Type,
     /// an enum variant
     Variant,
+    /// a `const` item or associated constant
+    Constant,
+    /// a `static` item
+    Static,
     Other,
 }
 
@@ -85,6 +89,10 @@ impl Kind {
             self,
             Self::Function | Self::Method | Self::StaticMethod | Self::TraitMethod
         )
+    }
+
+    pub fn is_const_or_static(self) -> bool {
+        matches!(self, Self::Constant | Self::Static)
     }
 }
 
@@ -373,6 +381,10 @@ fn convert_document(
                 Kind::Type
             }
             Ok(ScipKind::EnumMember) => Kind::Variant,
+            Ok(ScipKind::Constant) => Kind::Constant,
+            Ok(ScipKind::StaticVariable | ScipKind::StaticDataMember | ScipKind::StaticField) => {
+                Kind::Static
+            }
             _ => Kind::Other,
         };
         let docs = s
@@ -626,5 +638,36 @@ mod tests {
         assert!(!ix.is_trait_method(ov));
         assert!(!ix.is_trait_method(inh));
         assert!(!ix.is_trait_method(ty_m));
+    }
+
+    #[test]
+    fn decodes_constant_and_static_kinds() {
+        use scip::types::{Document as ScipDoc, SymbolInformation};
+        let mut idx = scip::types::Index::new();
+        let mut d = ScipDoc::new();
+        d.relative_path = "src/lib.rs".into();
+        for (sym, kind) in [
+            ("rust-analyzer cargo pkg 0.1.0 TABLE.", ScipKind::Constant),
+            (
+                "rust-analyzer cargo pkg 0.1.0 HOOKS.",
+                ScipKind::StaticVariable,
+            ),
+        ] {
+            let mut s = SymbolInformation::new();
+            s.symbol = sym.into();
+            s.kind = kind.into();
+            d.symbols.push(s);
+        }
+        idx.documents.push(d);
+        let bytes = idx.write_to_bytes().expect("encode");
+        let parsed = Index::from_bytes(&bytes).expect("decode");
+        assert_eq!(
+            parsed.kind("rust-analyzer cargo pkg 0.1.0 TABLE."),
+            Kind::Constant
+        );
+        assert_eq!(
+            parsed.kind("rust-analyzer cargo pkg 0.1.0 HOOKS."),
+            Kind::Static
+        );
     }
 }

@@ -152,7 +152,7 @@ impl Symbol {
 
     /// Path segments after the modules, as Rust would write them: `Type::method`,
     /// `<Type as Trait>::method`, `outer::inner`.
-    fn item_path(&self) -> String {
+    pub fn item_path(&self) -> String {
         let rest = &self.descriptors[self.modules().len()..];
         let mut segs: Vec<String> = Vec::new();
         let mut i = 0;

@@ -304,6 +304,41 @@ pub struct Export {
     pub verb: &'static str,
 }
 
+/// A `const` or `static` item with an initializer expression (including associated constants).
+#[derive(Debug, Clone)]
+pub struct ConstItem {
+    /// where the item's name is written
+    pub at: Pos,
+    /// the initializer expression (`= <expr>;`)
+    pub init: Range,
+    /// the whole item range (attributes included)
+    pub range: Range,
+    /// `static` rather than `const`
+    pub is_static: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeItemKind {
+    Struct,
+    Enum,
+    Union,
+    Alias,
+}
+
+/// A `struct`, `enum`, `union` or `type` alias, for resolving `#[derive(...)]` field calls.
+#[derive(Debug, Clone)]
+pub struct TypeItem {
+    /// where the type's name is written
+    pub at: Pos,
+    pub kind: TypeItemKind,
+    /// type parameter names (`T`, `U`; lifetimes and consts omitted)
+    pub type_params: Vec<String>,
+    /// field types (`struct` fields or every variant's fields in an `enum`)
+    pub fields: Vec<TyRaw>,
+    /// for an `enum`: whether a `#[default]` unit variant is present
+    pub default_unit_variant: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Syntax {
     pub calls: Vec<Call>,
@@ -352,6 +387,10 @@ pub struct Syntax {
     pub fn_sigs: Vec<FnSig>,
     /// every `?` on a call
     pub tries: Vec<Try>,
+    /// every `const` and `static` item with an initializer expression
+    pub consts: Vec<ConstItem>,
+    /// every `struct`, `enum`, `union` and `type` alias
+    pub type_items: Vec<TypeItem>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -408,6 +447,8 @@ impl Syntax {
             impls,
             fn_sigs,
             tries,
+            consts,
+            type_items,
         } = self;
         calls.shrink_to_fit();
         conds.shrink_to_fit();
@@ -434,6 +475,8 @@ impl Syntax {
         impls.shrink_to_fit();
         fn_sigs.shrink_to_fit();
         tries.shrink_to_fit();
+        consts.shrink_to_fit();
+        type_items.shrink_to_fit();
     }
 }
 
@@ -2088,6 +2131,27 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
         self.generic_owner(e.span(), &e.generics);
+        let type_params = e
+            .generics
+            .type_params()
+            .map(|p| p.ident.to_string())
+            .collect();
+        let fields = e
+            .variants
+            .iter()
+            .flat_map(|v| v.fields.iter())
+            .map(|f| self.ty(&f.ty))
+            .collect();
+        let default_unit_variant = e.variants.iter().any(|v| {
+            matches!(v.fields, syn::Fields::Unit) && v.attrs.iter().any(|a| attr_is(a, "default"))
+        });
+        self.out.type_items.push(TypeItem {
+            at: self.pos(e.ident.span().start()),
+            kind: TypeItemKind::Enum,
+            type_params,
+            fields,
+            default_unit_variant,
+        });
         serde_fns(&e.attrs, &mut self.out.serde_fns);
         for v in &e.variants {
             serde_fns(&v.attrs, &mut self.out.serde_fns);
@@ -2289,6 +2353,19 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
         self.generic_owner(s.span(), &s.generics);
+        let type_params = s
+            .generics
+            .type_params()
+            .map(|p| p.ident.to_string())
+            .collect();
+        let fields = s.fields.iter().map(|f| self.ty(&f.ty)).collect();
+        self.out.type_items.push(TypeItem {
+            at: self.pos(s.ident.span().start()),
+            kind: TypeItemKind::Struct,
+            type_params,
+            fields,
+            default_unit_variant: false,
+        });
         serde_fns(&s.attrs, &mut self.out.serde_fns);
         for f in &s.fields {
             serde_fns(&f.attrs, &mut self.out.serde_fns);
@@ -2331,6 +2408,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_union(&mut self, s: &'ast syn::ItemUnion) {
         self.generic_owner(s.span(), &s.generics);
+        let type_params = s
+            .generics
+            .type_params()
+            .map(|p| p.ident.to_string())
+            .collect();
+        self.out.type_items.push(TypeItem {
+            at: self.pos(s.ident.span().start()),
+            kind: TypeItemKind::Union,
+            type_params,
+            fields: Vec::new(),
+            default_unit_variant: false,
+        });
         visit::visit_item_union(self, s);
     }
 
@@ -2341,7 +2430,63 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
         self.generic_owner(t.span(), &t.generics);
+        let type_params = t
+            .generics
+            .type_params()
+            .map(|p| p.ident.to_string())
+            .collect();
+        self.out.type_items.push(TypeItem {
+            at: self.pos(t.ident.span().start()),
+            kind: TypeItemKind::Alias,
+            type_params,
+            fields: Vec::new(),
+            default_unit_variant: false,
+        });
         visit::visit_item_type(self, t);
+    }
+
+    fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
+        if c.ident != "_" {
+            self.out.consts.push(ConstItem {
+                at: self.pos(c.ident.span().start()),
+                init: self.range(c.expr.span()),
+                range: self.range(c.span()),
+                is_static: false,
+            });
+        }
+        visit::visit_item_const(self, c);
+    }
+
+    fn visit_item_static(&mut self, s: &'ast syn::ItemStatic) {
+        self.out.consts.push(ConstItem {
+            at: self.pos(s.ident.span().start()),
+            init: self.range(s.expr.span()),
+            range: self.range(s.span()),
+            is_static: true,
+        });
+        visit::visit_item_static(self, s);
+    }
+
+    fn visit_impl_item_const(&mut self, c: &'ast syn::ImplItemConst) {
+        self.out.consts.push(ConstItem {
+            at: self.pos(c.ident.span().start()),
+            init: self.range(c.expr.span()),
+            range: self.range(c.span()),
+            is_static: false,
+        });
+        visit::visit_impl_item_const(self, c);
+    }
+
+    fn visit_trait_item_const(&mut self, c: &'ast syn::TraitItemConst) {
+        if let Some((_, expr)) = &c.default {
+            self.out.consts.push(ConstItem {
+                at: self.pos(c.ident.span().start()),
+                init: self.range(expr.span()),
+                range: self.range(c.span()),
+                is_static: false,
+            });
+        }
+        visit::visit_trait_item_const(self, c);
     }
 }
 
