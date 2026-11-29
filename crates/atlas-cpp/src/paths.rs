@@ -2,18 +2,33 @@
 //! Unix way, so that the files and ids of the data are the same on every OS (C3-4): relative to the
 //! repository, with `/`. Plain string work, so the Windows forms are tested on any OS.
 //!
-//! On Linux and macOS nothing here changes a path: a canonical path there never looks like a
-//! Windows one, and [`relative`] and [`within`] only answer for Windows ones.
 use std::path::{Path, PathBuf};
 
 /// `std::fs::canonicalize`, without the `\\?\` prefix Windows puts on the result when the plain
 /// form means the same file (`\\?\C:\x` is `C:\x`, `\\?\UNC\srv\share\x` is `\\srv\share\x`).
-/// libclang and CMake write the plain form; the path stays as given when it does not exist.
+/// libclang and CMake write the plain form. Unbuilt files still need stable comparison keys.
 pub fn canonical(p: &Path) -> PathBuf {
     match std::fs::canonicalize(p) {
         Ok(c) => simplify(c),
-        Err(_) => p.to_path_buf(),
+        Err(_) => lexical(p),
     }
+}
+
+/// Collapse native path components when a generated file cannot be canonicalized.
+fn lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if out.file_name().is_some() => {
+                out.pop();
+            }
+            Component::ParentDir if out.has_root() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A canonical path without the verbatim prefix. Other paths are given back as they are.
@@ -111,20 +126,43 @@ pub fn relative(root: &str, path: &str) -> Option<String> {
     }
 }
 
-/// Whether `path` is `dir` or in it: `Path::starts_with`, and for Windows paths [`relative`].
+/// Compute the same relative spelling for scope filtering and for build-directory filtering.
+pub fn relative_to(root: &Path, path: &Path) -> Option<String> {
+    if let (Some(r), Some(p)) = (root.to_str(), path.to_str())
+        && is_windows(r)
+        && is_windows(p)
+    {
+        return relative(r, p);
+    }
+    let path = lexical(path);
+    let root = lexical(root);
+    path.strip_prefix(root)
+        .ok()
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+}
+
+/// Whether `path` is `dir` or in it after normalization.
 pub fn within(path: &Path, dir: &Path) -> bool {
-    if path.starts_with(dir) {
-        return true;
-    }
-    match (path.to_str(), dir.to_str()) {
-        (Some(p), Some(d)) => relative(d, p).is_some(),
-        _ => false,
-    }
+    relative_to(dir, path).is_some()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unbuilt_source_has_one_native_key_and_scope() {
+        let root = std::env::temp_dir();
+        let build = root.join("build");
+        let source = root.join("src/atlas_unbuilt.cpp");
+        let spelling = build.join("../src/./atlas_unbuilt.cpp");
+        assert!(!within(&spelling, &build));
+        assert_eq!(
+            relative_to(&root, &spelling).as_deref(),
+            Some("src/atlas_unbuilt.cpp")
+        );
+        assert_eq!(canonical(&spelling), canonical(&source));
+    }
 
     #[test]
     fn verbatim_prefixes_come_off() {

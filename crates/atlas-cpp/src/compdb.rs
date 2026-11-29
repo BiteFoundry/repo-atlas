@@ -82,11 +82,14 @@ pub enum Syntax {
     Windows,
 }
 
-/// The syntax of a `command`: Windows on Windows (as clang's JSON compilation database decides)
-/// and wherever the compiler is written the Windows way (`C:\…\cl.exe`, `clang-cl`, `….exe`),
-/// so a Windows file reads the same on every OS.
+/// Prefer the compiler's explicit path dialect. A bare, ambiguous compiler name
+/// uses the host convention, as in clang's JSON compilation database.
 pub fn command_syntax(command: &str) -> Syntax {
-    if cfg!(windows) || windows_word(first_word(command)) {
+    compiler_syntax(first_word(command))
+}
+
+fn compiler_syntax(compiler: &str) -> Syntax {
+    if windows_word(compiler) || (cfg!(windows) && !compiler.starts_with('/')) {
         Syntax::Windows
     } else {
         Syntax::Gnu
@@ -95,8 +98,8 @@ pub fn command_syntax(command: &str) -> Syntax {
 
 fn first_word(s: &str) -> &str {
     let s = s.trim_start();
-    if let Some(r) = s.strip_prefix('"') {
-        return r.split('"').next().unwrap_or("");
+    if let Some(quote @ ('"' | '\'')) = s.chars().next() {
+        return s[1..].split(quote).next().unwrap_or("");
     }
     s.split(char::is_whitespace).next().unwrap_or("")
 }
@@ -435,10 +438,7 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
         let file = crate::paths::canonical(&file);
         let (args, syntax) = match (e.arguments, e.command) {
             (Some(a), _) => {
-                let s = match a.first() {
-                    Some(c) if cfg!(windows) || windows_word(c) => Syntax::Windows,
-                    _ => Syntax::Gnu,
-                };
+                let s = a.first().map_or(Syntax::Gnu, |c| compiler_syntax(c));
                 (a, s)
             }
             (None, Some(c)) => {
@@ -905,6 +905,15 @@ mod tests {
             words(&["cl.exe", "/IC:\\my inc", "/DX=1", "-DY=2", "/c", "a.cpp"])
         );
         let g = expand_response_files(words(&["cc", "@gnu.rsp"]), &dir, Syntax::Gnu);
+        let database = dir.join("compile_commands.json");
+        let entry = serde_json::json!([{
+            "directory": dir,
+            "file": "a.cpp",
+            "arguments": ["/usr/bin/c++", "@gnu.rsp", "-c", "a.cpp"]
+        }]);
+        std::fs::write(&database, entry.to_string()).expect("compile commands");
+        let units = read(&database).expect("read GNU response on either host");
+        assert!(units[0].args.iter().any(|arg| arg == "-Ia b"));
         assert_eq!(g, words(&["cc", "-Ia b", "-DZ"]));
         let _ = std::fs::remove_dir_all(&dir);
     }

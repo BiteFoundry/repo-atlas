@@ -39,12 +39,7 @@ impl Scope {
     /// The path relative to the root of a file inside the repository and not excluded, with `/`.
     /// Windows paths also match in another case or form (`\\?\`, `/`): [`crate::paths::relative`].
     pub fn relative(&self, canonical: &Path) -> Option<String> {
-        let rel = match canonical.strip_prefix(&self.root) {
-            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-            Err(_) => {
-                crate::paths::relative(&self.root.to_string_lossy(), &canonical.to_string_lossy())?
-            }
-        };
+        let rel = crate::paths::relative_to(&self.root, canonical)?;
         if rel.is_empty() || self.exclude.iter().any(|p| rel.starts_with(p.as_str())) {
             return None;
         }
