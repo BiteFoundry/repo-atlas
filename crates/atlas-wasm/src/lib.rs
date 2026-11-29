@@ -704,7 +704,7 @@ impl Session {
         }
         let (d, b, h) = self.engine.diff_snapshots(base, head);
         let mut v = atlas_engine::golden::diff(&d);
-        v["testCommand"] = json!(d.test_command(self.atlas.lang()));
+        v["testCommand"] = json!(d.test_command(self.atlas.repo.lang()));
         v["changes"] = json!(
             atlas_engine::changes(&b, &h)
                 .iter()
