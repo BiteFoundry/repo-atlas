@@ -59,7 +59,8 @@ pub enum Reason {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct SelectedTest {
+pub struct SelectedTest<'a> {
+    pub record: &'a Test,
     /// Position in the atlas's `tests`
     pub index: usize,
     pub name: String,
@@ -68,7 +69,8 @@ pub struct SelectedTest {
 
 /// A test the comparison does not select.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SkippedTest {
+pub struct SkippedTest<'a> {
+    pub record: &'a Test,
     /// Position in the atlas's `tests`
     pub index: usize,
     pub name: String,
@@ -155,8 +157,8 @@ pub struct Diff<'a> {
     pub commands_added: Vec<String>,
     pub files: Vec<ChangedFile>,
     pub impact: Vec<Impact<'a>>,
-    pub tests: Vec<SelectedTest>,
-    pub skipped: Vec<SkippedTest>,
+    pub tests: Vec<SelectedTest<'a>>,
+    pub skipped: Vec<SkippedTest<'a>>,
     pub rules: Vec<Rule>,
     pub verdict: Verdict,
     /// Crates of changed hub functions, for `rdeps(...)` when the verdict widens
@@ -692,7 +694,10 @@ impl<'a> Engine<'a> {
     }
 
     /// The tests whose entry functions reach the change, with the reason, and the skipped rest.
-    fn select_tests(&self, cmp: &Compared<'_, 'a>) -> (Vec<SelectedTest>, Vec<SkippedTest>) {
+    fn select_tests(
+        &self,
+        cmp: &Compared<'_, 'a>,
+    ) -> (Vec<SelectedTest<'a>>, Vec<SkippedTest<'a>>) {
         let (bi, hi, h, gh) = (cmp.bi, cmp.hi, cmp.h, &cmp.gh);
         let (status, changed, groups) = (&cmp.status, &cmp.changed[..], &cmp.groups[..]);
         // tests whose entry functions reach the change. One search against the edges from every
@@ -759,11 +764,13 @@ impl<'a> Engine<'a> {
             };
             match reason {
                 Some(reason) => tests.push(SelectedTest {
+                    record: t.test,
                     index,
                     name: t.test.name.clone(),
                     reason,
                 }),
                 None => skipped.push(SkippedTest {
+                    record: t.test,
                     index,
                     name: t.test.name.clone(),
                 }),

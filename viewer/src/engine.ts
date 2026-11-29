@@ -418,7 +418,8 @@ export function load(src: Source): Atlas {
   const commits: Commit[] = [Object.assign({}, DATA.base.commit, { when: DATA.base.commit.mergedAt || '', base: true }) as Commit]
     .concat(commitsData.map((c): Commit => Object.assign({}, c, { when: c.mergedAt || '' })));
   const shaIdx: Record<string, number> = Object.fromEntries(commits.map((c, i) => [c.sha, i]));
-  const tests: Test[] = (DATA.tests || []).map(t => ({ name: t.name, cr: t.crate, kind: t.kind || '', entry: t.entry || [], since: t.since ? shaIdx[t.since] : 0 }));
+  const toTest = (t: NonNullable<S.Atlas['tests']>[number]): Test => ({ name: t.name, cr: t.crate, kind: t.kind || '', entry: t.entry || [], since: t.since ? shaIdx[t.since] : 0 });
+  const tests: Test[] = (DATA.tests || []).map(toTest);
   const couplings: Group[] = (DATA.couplings || []).map(g => ({ id: g.id, label: g.label, fns: g.functions, note: g.note || '' }));
   const policy = DATA.policy || { fullRunPaths: [] };
 
@@ -435,8 +436,8 @@ export function load(src: Source): Atlas {
     return {
       bi, hi, get U() { return U || (U = merged(bi, hi)); }, st, n,
       eAdd: r.edges.added.length, eDel: r.edges.removed.length, cmdNew: r.commandsAdded, files: r.files, impact,
-      tests: (r.testIndex as number[]).map((t, j) => Object.assign({}, tests[t], { reason: r.tests[j].reason as Reason })),
-      skipped: (r.skippedIndex as number[]).map(t => Object.assign({}, tests[t], { reason: null })),
+      tests: (r.testIndex as number[]).map((t, j) => Object.assign({}, r.testRows?.[j] ? toTest(r.testRows[j]) : tests[t], { reason: r.tests[j].reason as Reason })),
+      skipped: (r.skippedIndex as number[]).map((t, j) => Object.assign({}, r.skippedRows?.[j] ? toTest(r.skippedRows[j]) : tests[t], { reason: null })),
       rules: r.rules, verdict: r.verdict, hubCrates: r.hubCrates, testCommand: r.testCommand,
     };
   }

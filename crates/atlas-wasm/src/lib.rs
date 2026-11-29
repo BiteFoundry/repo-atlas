@@ -723,6 +723,45 @@ impl Session {
         );
         v["testIndex"] = json!(d.tests.iter().map(|t| t.index).collect::<Vec<_>>());
         v["skippedIndex"] = json!(d.skipped.iter().map(|t| t.index).collect::<Vec<_>>());
+        // Most positions still refer to identical display data in the latest test list. Send
+        // overrides for renamed, retargeted or removed tests in a historical comparison.
+        let latest = self.atlas.tests.as_deref().unwrap_or_default();
+        let override_row = |index: usize, t: &atlas_model::schema::Test| {
+            let same = latest.get(index).is_some_and(|s| {
+                s.name == t.name
+                    && s.krate == t.krate
+                    && s.kind == t.kind
+                    && s.entry == t.entry
+                    && s.since == t.since
+            });
+            (!same).then(|| json!({"name":t.name, "crate":t.krate, "kind":t.kind, "entry":t.entry, "since":t.since}))
+        };
+        for (key, overrides) in [
+            (
+                "testRows",
+                d.tests
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        override_row(t.index, t.record).map(|row| (i.to_string(), row))
+                    })
+                    .collect::<serde_json::Map<_, _>>(),
+            ),
+            (
+                "skippedRows",
+                d.skipped
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| {
+                        override_row(t.index, t.record).map(|row| (i.to_string(), row))
+                    })
+                    .collect(),
+            ),
+        ] {
+            if !overrides.is_empty() {
+                v[key] = Value::Object(overrides);
+            }
+        }
         v["impactEdges"] = json!(
             d.impact
                 .iter()

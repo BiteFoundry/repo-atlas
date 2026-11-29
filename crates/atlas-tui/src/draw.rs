@@ -710,19 +710,17 @@ fn diff_section(app: &App, func: &Function, w: usize, rows: &mut Vec<Row>) {
     }
     // selected tests whose entry functions reach this one
     let g = &app.view().graph;
-    let tests = app.atlas.tests.as_deref().unwrap_or_default();
     if let Some(n) = g.node(&func.id) {
         let seen = g.reaches(n);
         let hit: Vec<&str> = d
             .tests
             .iter()
             .filter(|t| {
-                tests.get(t.index).is_some_and(|t| {
-                    t.entry
-                        .iter()
-                        .flatten()
-                        .any(|en| g.node(en).is_some_and(|e| seen[e as usize]))
-                })
+                t.record
+                    .entry
+                    .iter()
+                    .flatten()
+                    .any(|en| g.node(en).is_some_and(|e| seen[e as usize]))
             })
             .map(|t| t.name.as_str())
             .collect();

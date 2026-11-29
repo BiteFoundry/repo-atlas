@@ -364,7 +364,6 @@ fn command_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
 /// The tests to run again with why each is chosen, the ones skipped, and the command that runs them.
 fn test_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
     let total = d.tests.len() + d.skipped.len();
-    let tests = app.atlas.tests.as_deref().unwrap_or_default();
     rows.push(Row::text(vec![label(if d.verdict == Verdict::Full {
         "다시 돌릴 테스트 (전체 실행. 아래는 그래프로 고른 결과로, 참고용)".to_string()
     } else {
@@ -374,10 +373,7 @@ fn test_rows(app: &App, d: &Diff, w: usize, rows: &mut Vec<Row>) {
         rows.push(wrapped("바뀐 함수에 닿는 테스트가 없습니다.", w, dim()));
     }
     for t in &d.tests {
-        let kind = tests
-            .get(t.index)
-            .and_then(|x| x.kind.as_deref())
-            .unwrap_or("");
+        let kind = t.record.kind.as_deref().unwrap_or("");
         rows.push(Row::text(vec![Line::from(vec![
             Span::raw(format!("  {}", t.name)),
             Span::styled(format!("  {kind}  "), dim()),
