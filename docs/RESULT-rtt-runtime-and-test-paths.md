@@ -38,7 +38,9 @@ RTT 소스에서 채널·trait의 공용 호출은 `crates/rtt-pipeline/src/runt
 
 ## 테스트와 처리 비용
 
-Windows에서 `cargo test --locked -p atlas-extract -p atlas-engine -p atlas-cli -p atlas-model`의 테스트 196개가 통과했다. Ubuntu WSL에서는 `bash scripts/check.sh`가 전체 workspace 테스트 266개, Clippy, 포맷 검사, 뷰어 재빌드와 golden 비교를 통과했다. Windows 전체 workspace는 이번 검증 범위에 포함되지 않았다. 실제 rust-analyzer 색인이 들어 있는 회귀 fixture에서 같은 함수로 들어온 제품·드라이버·외부 주입 호출을 각각 검사한다. [추출 회귀 테스트](../crates/atlas-extract/tests/context.rs) · [재귀·역방향 탐색·호환성 테스트](../crates/atlas-engine/tests/context.rs)
+Windows에서 `cargo test --locked -p atlas-extract -p atlas-engine -p atlas-cli -p atlas-model`의 테스트 196개가 통과했다. Ubuntu WSL에서는 `bash scripts/check.sh`가 전체 workspace 테스트 266개, Clippy, 포맷 검사, 뷰어 재빌드와 golden 비교를 통과했다. 실제 rust-analyzer 색인이 들어 있는 회귀 fixture에서 같은 함수로 들어온 제품·드라이버·외부 주입 호출을 각각 검사한다. [추출 회귀 테스트](../crates/atlas-extract/tests/context.rs) · [재귀·역방향 탐색·호환성 테스트](../crates/atlas-engine/tests/context.rs)
+
+별도로 실행한 Windows `atlas-cpp` 라이브러리 테스트에서는 20개가 통과하고 기존 경로 처리 테스트 2개가 실패했다. 이전 RTT 보고서와 동일한 `compdb::tests::windows_commands_keep_backslashes`, `paths::tests::scope_gives_one_relative_path_for_every_windows_form`이다. Windows 뷰어 빌드를 위해 로컬 Rust 1.99.1에 `wasm32-unknown-unknown` 타깃을 추가했다. [Windows C++ 테스트 로그](../../rtt-runtime-paths-evidence-2026-11-29/windows-cpp.log)
 
 | 같은 PC에서 측정한 값 | 수정 전 | 수정 후 |
 |---|---:|---:|
