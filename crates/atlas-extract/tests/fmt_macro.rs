@@ -686,6 +686,7 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         merged_at: None,
         files: None,
         delta: Some(Delta {
+            tests: None,
             functions: Some(FunctionDelta {
                 added: None,
                 modified: Some(vec![f]),
