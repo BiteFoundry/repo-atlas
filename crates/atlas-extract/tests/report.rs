@@ -1753,6 +1753,7 @@ fn main() {
                     targets: vec![target("app", "bin", "crates/app/src/main.rs", false)],
                     deps: Some(vec!["pkg".into()]),
                     dev_deps: Some(Vec::new()),
+                    ..Default::default()
                 },
                 Package {
                     name: "pkg".into(),
@@ -1764,6 +1765,7 @@ fn main() {
                     ],
                     deps: Some(Vec::new()),
                     dev_deps: Some(Vec::new()),
+                    ..Default::default()
                 },
             ],
         };
