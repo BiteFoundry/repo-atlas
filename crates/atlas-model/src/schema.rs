@@ -250,41 +250,33 @@ impl Edge {
         let Some(rules) = self.ctx.as_deref() else {
             return vec![None];
         };
-        let mut out: Vec<Option<&'a str>> = Vec::new();
-        match cur {
-            None => {
-                let mut any_wild = false;
-                for r in rules {
-                    if r.from.is_none() {
-                        any_wild = true;
-                        let target = r.to.as_deref();
-                        if !out.contains(&target) {
-                            out.push(target);
-                        }
-                    }
-                }
-                if !any_wild {
-                    out.push(None);
-                }
+        let mut out = Vec::new();
+        let pairs = rules.iter().map(|r| (r.from.as_deref(), r.to.as_deref()));
+        visit_edge_contexts(pairs, cur, |target| {
+            if !out.contains(&target) {
+                out.push(target);
             }
-            Some(c) => {
-                let has_specific = rules.iter().any(|r| r.from.is_some());
-                for r in rules {
-                    let matched = if has_specific {
-                        r.from.as_deref() == Some(c)
-                    } else {
-                        true
-                    };
-                    if matched {
-                        let target = r.to.as_deref();
-                        if !out.contains(&target) {
-                            out.push(target);
-                        }
-                    }
-                }
-            }
-        }
+        });
         out
+    }
+}
+
+/// Apply the same transition rules to typed edges and to raw JSON during validation.
+pub(crate) fn visit_edge_contexts<'a>(
+    rules: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)> + Clone,
+    incoming: Option<&str>,
+    mut visit: impl FnMut(Option<&'a str>),
+) {
+    let has_specific = rules.clone().any(|(from, _)| from.is_some());
+    let mut matched = false;
+    for (from, to) in rules {
+        if from == incoming || (incoming.is_some() && !has_specific) {
+            visit(to);
+            matched = true;
+        }
+    }
+    if incoming.is_none() && !matched {
+        visit(None);
     }
 }
 
