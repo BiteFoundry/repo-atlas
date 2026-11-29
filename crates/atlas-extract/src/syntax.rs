@@ -315,6 +315,8 @@ pub struct ConstItem {
     pub range: Range,
     /// `static` rather than `const`
     pub is_static: bool,
+    /// the enclosing block range when declared inside a block (e.g. a function body)
+    pub scope: Option<Range>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +548,8 @@ struct Walker<'a> {
     builder_vars: Vec<(String, Pos)>,
     /// the `if` expressions that are the `else if` of a chain already read
     else_ifs: HashSet<Pos>,
+    /// enclosing `{ ... }` blocks around the code being walked, innermost last
+    blocks: Vec<Range>,
 }
 
 /// `Command::new(…)`, `clap::Command::new(…)`, `App::new(…)`, `SubCommand::with_name(…)`; not
@@ -2445,15 +2449,20 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         visit::visit_item_type(self, t);
     }
 
+    fn visit_block(&mut self, b: &'ast syn::Block) {
+        self.blocks.push(self.range(b.span()));
+        visit::visit_block(self, b);
+        self.blocks.pop();
+    }
+
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
-        if c.ident != "_" {
-            self.out.consts.push(ConstItem {
-                at: self.pos(c.ident.span().start()),
-                init: self.range(c.expr.span()),
-                range: self.range(c.span()),
-                is_static: false,
-            });
-        }
+        self.out.consts.push(ConstItem {
+            at: self.pos(c.ident.span().start()),
+            init: self.range(c.expr.span()),
+            range: self.range(c.span()),
+            is_static: false,
+            scope: self.blocks.last().copied(),
+        });
         visit::visit_item_const(self, c);
     }
 
@@ -2463,6 +2472,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             init: self.range(s.expr.span()),
             range: self.range(s.span()),
             is_static: true,
+            scope: self.blocks.last().copied(),
         });
         visit::visit_item_static(self, s);
     }
@@ -2473,6 +2483,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             init: self.range(c.expr.span()),
             range: self.range(c.span()),
             is_static: false,
+            scope: None,
         });
         visit::visit_impl_item_const(self, c);
     }
@@ -2484,6 +2495,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 init: self.range(expr.span()),
                 range: self.range(c.span()),
                 is_static: false,
+                scope: None,
             });
         }
         visit::visit_trait_item_const(self, c);
@@ -2512,6 +2524,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
         builder_at: HashMap::new(),
         builder_vars: Vec::new(),
         else_ifs: HashSet::new(),
+        blocks: Vec::new(),
     };
     w.visit_file(&file);
     let mut out = w.out;

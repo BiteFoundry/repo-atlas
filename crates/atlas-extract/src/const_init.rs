@@ -3,7 +3,8 @@
 //! A function that reads a workspace `const` or `static` holding function pointers or calling
 //! helpers in its initializer reaches those functions indirectly (`call`, `conf: inferred`,
 //! `via: "const NAME"` or `"static NAME"`). Chained references between constants are traversed
-//! with a visited set so cycles terminate. Unused constants produce no edges.
+//! with a visited set so cycles terminate. Unused constants — including function-local `const`
+//! and `static` declarations and aliases — produce no edges.
 use crate::index::{Kind, Pos, Range};
 use crate::symbol::Symbol;
 use crate::{Ctx, Def, EdgeKind, Role, Site, is_const_or_static_sig, shared_dirs};
@@ -13,6 +14,8 @@ struct ConstDef<'a> {
     doc: usize,
     at: Pos,
     init: Range,
+    /// enclosing lexical block when declared inside a block (function body, sub-block, etc.)
+    scope: Option<Range>,
     label: String,
     _symbol: &'a str,
 }
@@ -25,22 +28,51 @@ fn is_static_sig(sig: &str) -> bool {
         .any(|w| w == "static")
 }
 
-/// Resolves a workspace `const`/`static` symbol from `doc`, preferring the same target/directory
-/// when multiple targets in a package share the same SCIP symbol.
+/// Resolves a workspace `const`/`static` symbol at `(doc, at)`, respecting block-local visibility
+/// and shadowing (rust-analyzer gives function-local constants the same SCIP symbol as a
+/// module-level constant of the same name) and preferring the same target/directory for
+/// module-level collisions.
 fn resolve_const(
     ctx: &Ctx,
     consts: &[ConstDef],
     by_symbol: &HashMap<&str, Vec<usize>>,
     symbol: &str,
     doc: usize,
+    at: Pos,
+    exclude: Option<usize>,
 ) -> Option<usize> {
     let all = by_symbol.get(symbol)?;
-    if all.len() == 1 {
-        return Some(all[0]);
+    let visible: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|&i| {
+            if Some(i) == exclude {
+                return false;
+            }
+            let c = &consts[i];
+            c.scope.is_none_or(|s| c.doc == doc && s.contains(at))
+        })
+        .collect();
+    if visible.is_empty() {
+        return None;
+    }
+    if visible.len() == 1 {
+        return Some(visible[0]);
+    }
+    // Block-local declarations shadow outer declarations; pick the innermost enclosing block.
+    let scoped: Vec<usize> = visible
+        .iter()
+        .copied()
+        .filter(|&i| consts[i].scope.is_some())
+        .collect();
+    if !scoped.is_empty() {
+        return scoped
+            .into_iter()
+            .min_by_key(|&i| (consts[i].scope.expect("checked").size(), i));
     }
     let here = &ctx.ix.documents[doc].path;
     let here_target = ctx.target_of_doc(doc);
-    all.iter().copied().max_by_key(|&i| {
+    visible.into_iter().max_by_key(|&i| {
         let c = &consts[i];
         (
             c.doc == doc,
@@ -87,9 +119,9 @@ pub(crate) fn edges(
             if !members.contains(sym.package.as_str()) {
                 continue;
             }
-            let (init, is_static) =
+            let (init, is_static, scope) =
                 if let Some(ci) = syn.and_then(|s| s.consts.iter().find(|c| c.at == def.at)) {
-                    (ci.init, ci.is_static)
+                    (ci.init, ci.is_static, ci.scope)
                 } else {
                     let sig = ix.symbols.get(&def.symbol).and_then(|i| i.sig.as_deref());
                     let line = lines
@@ -106,7 +138,8 @@ pub(crate) fn edges(
                     let is_static = kind == Kind::Static
                         || sig.is_some_and(is_static_sig)
                         || line.is_some_and(is_static_sig);
-                    (def.range, is_static)
+                    let scope = ctx.enclosing(di, def.at).map(|f| defs[f].range);
+                    (def.range, is_static, scope)
                 };
             let name = sym.crate_path();
             if name.is_empty() {
@@ -122,6 +155,7 @@ pub(crate) fn edges(
                 doc: di,
                 at: def.at,
                 init,
+                scope,
                 label,
                 _symbol: &def.symbol,
             });
@@ -145,8 +179,11 @@ pub(crate) fn edges(
             if r.at == c.at {
                 continue;
             }
-            // References inside a nested `fn` declared inside the initializer belong to that `fn`.
-            if ctx.enclosing(c.doc, r.at) != owner_fn {
+            // References inside a nested `fn` or nested `const`/`static` declared inside this
+            // initializer belong to that inner item, not to `c`.
+            if ctx.enclosing(c.doc, r.at) != owner_fn
+                || ctx.in_nested_const_init(c.doc, r.at, c.init)
+            {
                 continue;
             }
             if let Some(to) = ctx.resolve(&r.symbol, c.doc, r.at) {
@@ -154,8 +191,8 @@ pub(crate) fn edges(
                     fn_refs[ci].push(to);
                     any_fn_ref = true;
                 }
-            } else if let Some(other) = resolve_const(ctx, &consts, &by_symbol, &r.symbol, c.doc)
-                && other != ci
+            } else if let Some(other) =
+                resolve_const(ctx, &consts, &by_symbol, &r.symbol, c.doc, r.at, Some(ci))
                 && !const_refs[ci].contains(&other)
             {
                 const_refs[ci].push(other);
@@ -173,15 +210,17 @@ pub(crate) fn edges(
             continue;
         }
         for r in &d.refs {
-            let Some(start_const) = resolve_const(ctx, &consts, &by_symbol, &r.symbol, di) else {
-                continue;
-            };
             let Some(from) = ctx.enclosing(di, r.at) else {
                 continue;
             };
-            if skip.contains(&(di, r.at)) {
+            if ctx.in_local_const_init(di, r.at, from) || skip.contains(&(di, r.at)) {
                 continue;
             }
+            let Some(start_const) =
+                resolve_const(ctx, &consts, &by_symbol, &r.symbol, di, r.at, None)
+            else {
+                continue;
+            };
             let cond = ctx.cond_at(di, r.at, from);
             let mut visited: HashSet<usize> = HashSet::from([start_const]);
             let mut emitted: HashSet<usize> = HashSet::new();

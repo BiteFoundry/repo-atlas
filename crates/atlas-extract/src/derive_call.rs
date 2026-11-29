@@ -667,6 +667,9 @@ impl<'a> Resolver<'a> {
                 let Some(from) = self.ctx.enclosing(di, r.at) else {
                     continue;
                 };
+                if self.ctx.in_local_const_init(di, r.at, from) {
+                    continue;
+                }
                 let Some(res) = self.resolve_call(&r.symbol, di) else {
                     continue;
                 };

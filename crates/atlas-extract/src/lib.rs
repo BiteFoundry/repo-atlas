@@ -958,6 +958,9 @@ fn reference_sites(
                 let Some(from) = ctx.enclosing(di, r.at) else {
                     continue;
                 };
+                if ctx.in_local_const_init(di, r.at, from) {
+                    continue;
+                }
                 if found.skip.contains(&(di, r.at)) {
                     continue;
                 }
@@ -1718,6 +1721,8 @@ pub(crate) struct Ctx<'a> {
     /// functions `#[serde(...)]` strings name: true for the derived `Serialize`, false for
     /// `Deserialize`
     serde_called: HashMap<usize, bool>,
+    /// per document: `const`/`static` initializer ranges sorted by `(start, Reverse(end))`
+    const_inits: Vec<Vec<Range>>,
 }
 
 /// Where the modules of a target's root file live: `src/lib.rs` → `src/`, `src/bin/uv.rs` →
@@ -1815,6 +1820,50 @@ impl<'a> Ctx<'a> {
             .map(|d| d.refs.iter().map(|r| (r.at, &*r.symbol)).collect())
             .collect();
         let serde_called = serde_called(ix, defs, &syntax);
+        let const_inits = ix
+            .documents
+            .iter()
+            .enumerate()
+            .map(|(di, d)| {
+                let mut v: Vec<Range> = if let Some(s) = &syntax[di] {
+                    s.consts.iter().map(|c| c.init).collect()
+                } else {
+                    let lines: Option<Vec<&str>> =
+                        texts[di].as_deref().map(|t| t.lines().collect());
+                    d.defs
+                        .iter()
+                        .filter(|def| {
+                            let kind = ix.kind(&def.symbol);
+                            if kind.is_function()
+                                || matches!(
+                                    kind,
+                                    Kind::Field
+                                        | Kind::Type
+                                        | Kind::Trait
+                                        | Kind::Module
+                                        | Kind::Variant
+                                )
+                            {
+                                return false;
+                            }
+                            let sig = ix.symbols.get(&def.symbol).and_then(|i| i.sig.as_deref());
+                            let line = lines
+                                .as_ref()
+                                .and_then(|ls| ls.get(def.at.line as usize).copied());
+                            (kind.is_const_or_static()
+                                || (def.symbol.ends_with('.')
+                                    && !def.symbol.ends_with(").")
+                                    && (sig.is_some_and(is_const_or_static_sig)
+                                        || line.is_some_and(is_const_or_static_sig))))
+                                && def.range.start < def.range.end
+                        })
+                        .map(|def| def.range)
+                        .collect()
+                };
+                v.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+                v
+            })
+            .collect();
         Self {
             ix,
             ws,
@@ -1828,6 +1877,7 @@ impl<'a> Ctx<'a> {
             texts,
             targets,
             serde_called,
+            const_inits,
         }
     }
 
@@ -1840,6 +1890,30 @@ impl<'a> Ctx<'a> {
             .rev()
             .copied()
             .find(|&i| self.defs[i].range.contains(at))
+    }
+
+    /// Whether `at` in `doc` falls inside a `const` or `static` initializer declared inside
+    /// `func` (and not enclosing `func`, as when `func` is a nested `fn` inside a `const`/`static`).
+    pub fn in_local_const_init(&self, doc: usize, at: Pos, func: usize) -> bool {
+        let fn_range = self.defs[func].range;
+        let inits = &self.const_inits[doc];
+        let end = inits.partition_point(|r| r.start <= at);
+        inits[..end].iter().rev().any(|init| {
+            init.contains(at) && fn_range.start <= init.start && init.end <= fn_range.end
+        })
+    }
+
+    /// Whether `at` in `doc` falls inside a nested `const`/`static` initializer strictly inside
+    /// `outer_init`.
+    pub fn in_nested_const_init(&self, doc: usize, at: Pos, outer_init: Range) -> bool {
+        let inits = &self.const_inits[doc];
+        let end = inits.partition_point(|r| r.start <= at);
+        inits[..end].iter().rev().any(|init| {
+            init.contains(at)
+                && *init != outer_init
+                && outer_init.start <= init.start
+                && init.end <= outer_init.end
+        })
     }
 
     /// The function a symbol named at `at` in `doc` is; with several (one per binary), the one
