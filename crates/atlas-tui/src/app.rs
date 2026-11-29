@@ -1078,7 +1078,7 @@ impl<'a> App<'a> {
                 rows: &mut rows,
                 cut: &mut cut,
             };
-            walk.visit(root, 1, None, None);
+            walk.visit(root, 1, None, vec![None]);
         }
         self.rows = rows;
         self.rows_cut = cut;
@@ -1540,8 +1540,8 @@ impl<'a> App<'a> {
 
 struct Walk<'w, 'a> {
     app: &'w App<'a>,
-    seen: HashSet<(&'a str, Option<&'a str>)>,
-    anc: Vec<(&'a str, Option<&'a str>)>,
+    seen: HashSet<(&'a str, Vec<Option<&'a str>>)>,
+    anc: Vec<(&'a str, Vec<Option<&'a str>>)>,
     key: Vec<u32>,
     rows: &'w mut Vec<TreeRow<'a>>,
     cut: &'w mut bool,
@@ -1555,7 +1555,7 @@ impl<'a> Walk<'_, 'a> {
         id: &'a str,
         depth: u32,
         edge: Option<&'a Edge>,
-        ctx: Option<&'a str>,
+        contexts: Vec<Option<&'a str>>,
     ) {
         if self.rows.len() >= MAX_ROWS {
             *self.cut = true;
@@ -1563,24 +1563,21 @@ impl<'a> Walk<'_, 'a> {
         }
         let s = &self.app.view().snapshot;
         let kids: &[&'a Edge] = s.edges.get(id).map(Vec::as_slice).unwrap_or(&[]);
-        let active: Vec<(usize, &'a Edge, Option<&'a str>)> = kids
+        let active: Vec<_> = kids
             .iter()
             .enumerate()
             .filter_map(|(i, &e)| {
-                let nexts = e.step_ctx(ctx);
-                let next_ctx = if nexts.is_empty() {
-                    return None;
-                } else if nexts.len() == 1 {
-                    nexts[0]
-                } else {
-                    None
-                };
-                Some((i, e, next_ctx))
+                // A row has one key per edge. Carry all valid receiver contexts
+                // on it so opening the row cannot admit an unrelated receiver.
+                let mut next: Vec<_> = contexts.iter().flat_map(|&ctx| e.step_ctx(ctx)).collect();
+                next.sort_unstable();
+                next.dedup();
+                (!next.is_empty()).then_some((i, e, next))
             })
             .collect();
-        let state = (id, ctx);
+        let state = (id, contexts);
         let cyc = self.anc.contains(&state);
-        let dup = !self.seen.insert(state);
+        let dup = !self.seen.insert(state.clone());
         let can_open = !active.is_empty() && !cyc;
         let auto = can_open && !dup && depth < AUTO_DEPTH;
         let open = can_open && self.app.open.get(&self.key).copied().unwrap_or(auto);

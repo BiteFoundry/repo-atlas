@@ -12,6 +12,7 @@ use pretty_assertions::assert_eq;
 use std::collections::HashSet;
 
 fn func(id: &str) -> Function {
+    let code = format!("fn {}() {{}}", id.rsplit("::").next().unwrap_or(id));
     Function {
         id: id.into(),
         symbol: None,
@@ -22,8 +23,8 @@ fn func(id: &str) -> Function {
         summary: Some(format!("fn {id}")),
         keywords: None,
         doc: None,
-        code: format!("fn {}() {{}}", id.rsplit("::").next().unwrap_or(id)),
-        hash: format!("h_{id}"),
+        hash: atlas_model::hash::body_hash(&code),
+        code,
         hub: None,
         note: None,
         lib_trait: None,
@@ -189,11 +190,11 @@ fn shared_pipeline_atlas() -> Atlas {
         test_entry("test_open_flow", &["app::open_entry"]),
     ];
     let mut mod_inline = func("app::InlineImpl::run");
-    mod_inline.code = "fn run() { /* changed */ }".into();
-    mod_inline.hash = "h_inline_v2".into();
+    mod_inline.code = "fn run() { record(); }".into();
+    mod_inline.hash = atlas_model::hash::body_hash(&mod_inline.code);
     let mut mod_bg = func("app::BgImpl::run");
-    mod_bg.code = "fn run() { /* changed */ }".into();
-    mod_bg.hash = "h_bg_v2".into();
+    mod_bg.code = "fn run() { record(); }".into();
+    mod_bg.hash = atlas_model::hash::body_hash(&mod_bg.code);
     let commits = vec![
         Commit {
             sha: "0000002".into(),
@@ -533,7 +534,12 @@ fn direct_and_mutual_recursion_with_contexts_terminates_and_preserves_reach() {
 
     assert_eq!(
         view.path_to("bin:root", "app::leaf_ok").map(|(p, _)| p),
-        Some(vec!["app::root", "app::rec_a", "app::rec_b", "app::leaf_ok"])
+        Some(vec![
+            "app::root",
+            "app::rec_a",
+            "app::rec_b",
+            "app::leaf_ok"
+        ])
     );
     assert!(view.path_to("bin:root", "app::leaf_blocked").is_none());
     assert_eq!(view.unreached().nowhere, vec!["app::leaf_blocked"]);
@@ -558,9 +564,9 @@ fn persisted_json_packed_binary_validate_and_older_atlas_compat() {
         .find(|i| i.code == "fn_unreachable")
         .expect("fn_unreachable warning");
     assert!(
-        unreach_warn.msg.contains("5개"),
+        unreach_warn.message.contains("5개"),
         "expected 5 unreachable functions, got: {}",
-        unreach_warn.msg
+        unreach_warn.message
     );
 
     // Binary packed v4 round-trip preserves ctx rules and reachability
@@ -585,14 +591,18 @@ fn persisted_json_packed_binary_validate_and_older_atlas_compat() {
         "commit": { "sha": "abc1234" },
         "commands": [{ "id": "bin:a", "group": "bin", "verb": "RUN", "label": "a", "root": "m::a" }],
         "functions": [
-          { "id": "m::a", "crate": "m", "name": "a", "file": "src/main.rs", "line": 1, "code": "fn a() {}", "hash": "ha" },
-          { "id": "m::b", "crate": "m", "name": "b", "file": "src/main.rs", "line": 5, "code": "fn b() {}", "hash": "hb" }
+          { "id": "m::a", "crate": "m", "name": "a", "file": "src/main.rs", "line": 1, "code": "fn a() {}", "hash": "5915d7eb9e5621b9" },
+          { "id": "m::b", "crate": "m", "name": "b", "file": "src/main.rs", "line": 5, "code": "fn b() {}", "hash": "cf40b43d02eef8e2" }
         ],
         "edges": [{ "from": "m::a", "to": "m::b", "kind": "call" }]
       }
     }"#;
     let legacy_val: serde_json::Value = serde_json::from_str(legacy_json).expect("legacy val");
-    assert!(validate(&legacy_val).ok());
+    assert!(
+        validate(&legacy_val).ok(),
+        "{:?}",
+        validate(&legacy_val).errors
+    );
     let legacy = Atlas::from_json(legacy_json).expect("legacy json");
     assert!(legacy.base.edges[0].ctx.is_none());
     let l_eng = Engine::new(&legacy).expect("legacy engine");

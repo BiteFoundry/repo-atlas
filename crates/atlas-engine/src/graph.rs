@@ -1105,6 +1105,9 @@ impl<'s> Graph<'s> {
         while let Some(u) = q.pop_front() {
             let (hu, fu) = (hops[u as usize], first[u as usize]);
             for &a in cg.incoming(u) {
+                if !cg.follow[a as usize] {
+                    continue;
+                }
                 let p = cg.from[a as usize] as usize;
                 if hops[p] == u32::MAX {
                     hops[p] = hu + 1;
@@ -1328,6 +1331,10 @@ impl<'s> Graph<'s> {
     }
 
     fn callers_of(&self, n: Node) -> impl Iterator<Item = Node> + '_ {
-        self.incoming(n).iter().map(|&a| self.from[a as usize])
+        self.incoming(n)
+            .iter()
+            .copied()
+            .filter(|&a| self.follow[a as usize])
+            .map(|a| self.from[a as usize])
     }
 }

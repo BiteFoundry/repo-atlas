@@ -602,8 +602,9 @@ impl<'c, 'a> An<'c, 'a> {
                     }
                     match cur {
                         Ty::Named(n, a) if matches!(n.as_str(), "Mutex" | "RwLock") => {
-                            a.first()
-                                .map_or(Ty::Top, |t| Ty::Named("Result".to_string(), vec![t.clone()]))
+                            a.first().map_or(Ty::Top, |t| {
+                                Ty::Named("Result".to_string(), vec![t.clone()])
+                            })
                         }
                         _ => Ty::Top,
                     }
