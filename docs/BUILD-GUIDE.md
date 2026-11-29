@@ -168,7 +168,7 @@ Rust 저장소를 오프라인 단일 HTML 지도로 만드는 방법과 필요�
   - 거부(종료 코드 2, 파일은 그대로): 데이터의 feature 설정(`index`)과 이번 설정이 다름(아래), 데이터에 커밋 히스토리가 없음, 데이터 검사 오류, 마지막 커밋을 저장소에서 못 찾음, 마지막 커밋이 끝 커밋의 조상이 아님(rebase, force push, 다른 브랜치), 조상이지만 first-parent 줄기에 없음(머지된 옆 브랜치의 커밋). 검사 오류가 아니면 처음부터 `--commits`로 다시 만들면 됨
   - 새 커밋이 없으면(마지막 커밋이 끝 커밋과 같음) 오류가 아님. "새 커밋 없음"을 보이고 종료 코드 0. 데이터는 그대로 두고, `--out`이 다른 파일이면 그대로 복사함
   - `--commits`, `--last`, `--scip`과 함께 쓸 수 없음. 저장소 이름, `policy`, `couplings`, `ui`, 기준 스냅샷은 기존 데이터의 것을 그대로 둠. `atlas.toml`을 바꿨으면 `--commits`로 다시 만듦
-  - 짧은 sha의 길이는 git이 저장소 크기에 맞춰 정함. 저장소가 커져 길이가 바뀌면 붙인 커밋만 긴 sha가 됨(검사와 `diff`에는 문제없음)
+  - 새 커밋에는 전체 Git SHA를 저장한다. `diff`는 전체 SHA와 유일한 접두사를 받는다. 이전 자료에 축약 SHA만 남은 커밋은 저장된 SHA로 조회하거나 원본 저장소에서 다시 색인한다.
 - `repo-atlas build <폴더> --features a,b`(그리고 `--all-features`, `--no-default-features`): 이 cargo feature로 색인함
   - 이름은 쉼표나 빈칸으로 나누고 옵션을 여러 번 줘도 됨. cargo가 workspace 루트에서 받는 것과 같음: 그냥 이름은 그 feature가 있는 workspace 패키지마다 켬(uv의 `self-update`는 `uv`와 `uv-cli`), `패키지/feature`는 그 패키지에서만, 패키지 자리가 의존성 이름이면 그 의존성의 feature. `--all-features`는 다른 둘과 함께 쓸 수 없음
   - rust-analyzer에는 `scip --config-path`로 설정 `cargo.features`(이름 목록, `--all-features`면 `"all"`)와 `cargo.noDefaultFeatures`를 줌. rust-analyzer는 이 설정을 자기 `cargo metadata`와 빌드 스크립트, proc-macro를 빌드하는 `cargo check`에 넘기므로 OUT_DIR도 같은 feature로 채워짐(작은 workspace의 build.rs가 `CARGO_FEATURE_*`를 보고 만든 파일로 확인함)

@@ -904,6 +904,23 @@ fn append_gives_the_same_bytes_as_one_full_build() {
         full.display()
     );
     let data: Value = serde_json::from_slice(&want).unwrap();
+    assert_eq!(data["base"]["commit"]["sha"], a.as_str());
+    assert_eq!(data["commits"][0]["sha"], b.as_str());
+    let compare = |base: &str, head: &str| {
+        let result = run(&[
+            "diff",
+            &s_(&full),
+            "--base",
+            base,
+            "--head",
+            head,
+            "--format",
+            "json",
+        ]);
+        ok(&result);
+        result.stdout
+    };
+    assert_eq!(compare(a, b), compare(&a[..7], &b[..7]));
     // the merged branch's own commit is not a step of its own
     let titles: Vec<&str> = data["commits"]
         .as_array()

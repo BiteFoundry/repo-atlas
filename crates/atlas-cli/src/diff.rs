@@ -9,15 +9,17 @@ use std::fmt::Write as _;
 
 /// A commit by full sha or unique prefix.
 pub fn find(engine: &Engine<'_>, sha: &str) -> anyhow::Result<usize> {
-    if let Some(i) = engine.index_of(sha) {
-        return Ok(i);
-    }
     let h = engine.history();
     let hits: Vec<usize> = (0..h.len())
         .filter(|&i| h.sha(i).starts_with(sha))
         .collect();
     match hits.as_slice() {
         [i] => Ok(*i),
+        [] if (0..h.len()).any(|i| sha.starts_with(h.sha(i))) => {
+            bail!(
+                "커밋 {sha}의 전체 ID를 이 자료의 축약 SHA로 확인할 수 없음. 저장된 SHA로 조회하거나 저장소를 다시 색인하세요"
+            )
+        }
         [] => bail!("커밋 {sha}이(가) 데이터에 없음"),
         _ => bail!(
             "커밋 {sha}에 맞는 커밋이 {}개. 더 길게 적으세요",

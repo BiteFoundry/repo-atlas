@@ -12,10 +12,10 @@ pub fn pr_number(title: &str) -> Option<u64> {
     c.get(1).or_else(|| c.get(2))?.as_str().parse().ok()
 }
 
-/// The commit at `rev` in the repository at `dir`: short sha, title, PR number, commit date.
+/// The commit at `rev` in the repository at `dir`: full object ID, title, PR number, commit date.
 pub fn commit(dir: &Path, rev: &str) -> std::io::Result<BaseCommit> {
     let out = std::process::Command::new("git")
-        .args(["log", "-1", "--format=%h%x00%s%x00%cs", rev, "--"])
+        .args(["log", "-1", "--format=%H%x00%s%x00%cs", rev, "--"])
         .current_dir(dir)
         .output()?;
     if !out.status.success() {
