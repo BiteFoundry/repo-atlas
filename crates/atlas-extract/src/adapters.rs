@@ -1487,7 +1487,7 @@ fn scan_calls(ctx: &Ctx, s: &mut Scan) {
             }
             if tonic_server_new(s, &cs)
                 || tonic_client_call(ctx, s, &cs)
-                || spawn_call(s, &cs)
+                || spawn_call(ctx, s, &cs)
                 || channel_send(ctx, s, &cs)
                 || channel_recv(ctx, s, &cs)
             {
@@ -1758,13 +1758,22 @@ fn tonic_client_call(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
 }
 
 /// A spawn call: its arguments are registered, not called, where it is written.
-fn spawn_call(s: &mut Scan, cs: &CallCtx) -> bool {
+fn spawn_call(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
     if SPAWN_CRATES.contains(&cs.pkg)
         && SPAWN_NAMES.contains(&cs.name)
         && !cs.raw.contains("process/")
     {
-        s.f.spawn[cs.doc].extend(cs.c.args.iter().copied());
-        s.spawns.push((cs.doc, cs.c.at, cs.c.args.clone()));
+        // std threads take FnOnce. A factory or argument expression is evaluated
+        // on the submitting thread before its returned closure can run.
+        let deferred = if cs.pkg == "std" && cs.raw.contains("thread/") {
+            (0..cs.c.args.len())
+                .filter_map(|i| deferred_spawn_range(ctx, cs.doc, cs.syn, cs.c, i))
+                .collect()
+        } else {
+            cs.c.args.clone()
+        };
+        s.f.spawn[cs.doc].extend(deferred.iter().copied());
+        s.spawns.push((cs.doc, cs.c.at, deferred));
         return true;
     }
     false

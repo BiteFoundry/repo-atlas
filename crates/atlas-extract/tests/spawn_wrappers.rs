@@ -114,6 +114,8 @@ fn build_job(_n: u32) -> impl FnOnce() + Send + 'static {
 fn direct_worker() {
 }
 
+fn make_direct() -> impl FnOnce() { direct_worker }
+
 fn drive_stream() {
 }
 
@@ -146,6 +148,7 @@ fn method_worker() {
 }
 
 pub fn start_all() {
+    let _ = thread::spawn(make_direct());
     let _ = thread::Builder::new().name(pre_name()).spawn(move || {
         direct_worker();
     });
@@ -405,6 +408,7 @@ fn input() -> (Index, Workspace) {
         def(ENGINE_SRC, "prep_factory", "", "engine/prep_factory()."),
         def(ENGINE_SRC, "build_job", "", "engine/build_job()."),
         def(ENGINE_SRC, "direct_worker", "", "engine/direct_worker()."),
+        def(ENGINE_SRC, "make_direct", "", "engine/make_direct()."),
         def(ENGINE_SRC, "drive_stream", "", "engine/drive_stream()."),
         def(
             ENGINE_SRC,
@@ -440,6 +444,8 @@ fn input() -> (Index, Workspace) {
     engine_defs.sort_by_key(|d| (d.range.start, d.at));
 
     let mut engine_refs = vec![
+        reference(ENGINE_SRC, std_sym("thread/spawn()."), "thread::spawn(make_direct", 0, 8),
+        reference(ENGINE_SRC, sym("worker", "engine/make_direct()."), "make_direct()", 1, 0),
         reference(ENGINE_SRC, sym("worker", "engine/pre_name()."), "pre_name()", 1, 0),
         reference(ENGINE_SRC, builder_spawn, ".spawn(move || {", 0, 1),
         reference(
@@ -760,6 +766,7 @@ fn guarded_spawn_wrappers_apply_spawn_only_to_deferred_task_bodies() {
     // Negative: pre-call arguments evaluated on the caller thread must remain `call`.
     for target in [
         "worker::engine::pre_name",
+        "worker::engine::make_direct",
         "worker::engine::build_label",
         "worker::engine::make_sink",
         "worker::engine::prep_before_spawn",
