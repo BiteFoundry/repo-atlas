@@ -31,7 +31,7 @@ fn beta_work() -> u32 {
 }
 "#;
 
-const ALPHA_TESTS: &str = r#"use std::process::Command;
+const ALPHA_TESTS: &str = r#"use std::process::{Command, Command as ChildProcess};
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_tool");
 
@@ -59,7 +59,7 @@ fn exec_cmd_param(cmd: &mut Command) {
 
 #[test]
 fn inline_output() {
-    let _ = Command::new(env!("CARGO_BIN_EXE_tool"))
+    let _ = ChildProcess::new(env!("CARGO_BIN_EXE_tool"))
         .arg("--version")
         .output();
 }
@@ -242,6 +242,10 @@ fn build_fixture() -> (Index, Workspace) {
     beta_main_refs.sort_by_key(|r| r.at);
 
     let mut alpha_test_refs = vec![
+        Ref {
+            symbol: sym("std", "process/impl#[Command]new().").into(),
+            at: at(ALPHA_TESTS, "ChildProcess::new(", 0, 14),
+        },
         call_ref(ALPHA_TESTS, "help_msg()", 0, 0, "alpha", "help_msg"),
         call_ref(
             ALPHA_TESTS,

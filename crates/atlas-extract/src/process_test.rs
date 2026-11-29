@@ -14,6 +14,7 @@ use crate::symbol::Symbol;
 use crate::{Ctx, Def, EdgeKind, Role, Site};
 use proc_macro2::{LineColumn, Span};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use syn::visit::{self, Visit};
 
 /// A value that may carry a Cargo binary executable path inside a function.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -231,42 +232,27 @@ fn is_transparent_cmd_ctor(c: &syn::ExprCall) -> bool {
     }
 }
 
-fn is_process_command_new(
-    ctx: &Ctx,
-    members: &HashSet<&str>,
-    doc: usize,
-    c: &syn::ExprCall,
-    new_at: Pos,
-) -> bool {
-    if c.args.len() != 1 {
+fn is_process_command_new(ctx: &Ctx, doc: usize, call: &syn::ExprCall, at: Pos) -> bool {
+    if call.args.len() != 1 {
         return false;
     }
-    let syn::Expr::Path(p) = &*c.func else {
+    if let Some(raw) = ctx.symbol_at(doc, at) {
+        return Symbol::parse(raw).is_some_and(|s| {
+            s.package == "std" && s.impl_of() == Some(("Command", None))
+                && s.method() == Some("new")
+                && matches!(s.descriptors.first(), Some(crate::symbol::Desc::Namespace(n)) if n == "process")
+        });
+    }
+    let syn::Expr::Path(path) = &*call.func else {
         return false;
     };
-    let segs: Vec<String> = p
+    let segments: Vec<_> = path
         .path
         .segments
         .iter()
         .map(|s| s.ident.to_string())
         .collect();
-    let [.., ty, f] = segs.as_slice() else {
-        return false;
-    };
-    if ty != "Command" || f != "new" || segs.iter().any(|s| s == "clap") {
-        return false;
-    }
-    if let Some(sym) = ctx.symbol_at(doc, new_at) {
-        if let Some(parsed) = Symbol::parse(sym) {
-            if members.contains(parsed.package.as_str())
-                || parsed.package == "clap"
-                || parsed.package == "clap_builder"
-            {
-                return false;
-            }
-        }
-    }
-    true
+    segments == ["Command", "new"] || segments == ["std", "process", "Command", "new"]
 }
 
 fn is_external_method(ctx: &Ctx, members: &HashSet<&str>, doc: usize, method_at: Pos) -> bool {
@@ -281,7 +267,6 @@ struct FnAnalyzer<'a> {
     members: &'a HashSet<&'a str>,
     relevant_fns: &'a HashSet<usize>,
     const_bins_by_sym: &'a HashMap<&'a str, (String, String)>,
-    local_const_bins: &'a HashMap<String, (String, String)>,
     doc: usize,
     doc_pkg: Option<&'a str>,
     lines: &'a [&'a str],
@@ -419,15 +404,6 @@ impl<'a> FnAnalyzer<'a> {
                     if !bins.is_empty() || !cmds.is_empty() {
                         return (bins, cmds);
                     }
-                    if let Some((pkg, bin)) = self.local_const_bins.get(&name) {
-                        return (
-                            vec![BinVal::Env {
-                                pkg: pkg.clone(),
-                                bin: bin.clone(),
-                            }],
-                            Vec::new(),
-                        );
-                    }
                 }
                 if let Some(last) = p.path.segments.last() {
                     let at = self.pos(last.ident.span());
@@ -485,7 +461,7 @@ impl<'a> FnAnalyzer<'a> {
                     && let Some(last) = p.path.segments.last()
                 {
                     let call_at = self.pos(last.ident.span());
-                    if is_process_command_new(self.ctx, self.members, self.doc, c, call_at) {
+                    if is_process_command_new(self.ctx, self.doc, c, call_at) {
                         let cmds: Vec<CmdVal> = arg_bins
                             .into_iter()
                             .next()
@@ -764,252 +740,18 @@ fn const_init_bin(e: &syn::Expr) -> Option<String> {
     }
 }
 
-fn collect_const_bins_in_items<'a>(
-    items: &[syn::Item],
-    lines: &[&str],
-    pkg: &str,
-    doc_defs_at: &HashMap<Pos, &'a str>,
-    by_sym: &mut HashMap<&'a str, (String, String)>,
-    local: &mut HashMap<String, (String, String)>,
-) {
-    for item in items {
-        match item {
-            syn::Item::Const(c) => {
-                if let Some(bin) = const_init_bin(&c.expr) {
-                    let entry = (pkg.to_string(), bin);
-                    local.insert(c.ident.to_string(), entry.clone());
-                    let at = pos_of(lines, c.ident.span().start());
-                    if let Some(&sym) = doc_defs_at.get(&at) {
-                        by_sym.insert(sym, entry);
-                    }
-                }
-            }
-            syn::Item::Static(s) => {
-                if let Some(bin) = const_init_bin(&s.expr) {
-                    let entry = (pkg.to_string(), bin);
-                    local.insert(s.ident.to_string(), entry.clone());
-                    let at = pos_of(lines, s.ident.span().start());
-                    if let Some(&sym) = doc_defs_at.get(&at) {
-                        by_sym.insert(sym, entry);
-                    }
-                }
-            }
-            syn::Item::Mod(m) => {
-                if let Some((_, inner)) = &m.content {
-                    collect_const_bins_in_items(inner, lines, pkg, doc_defs_at, by_sym, local);
-                }
-            }
-            _ => {}
-        }
-    }
-}
+#[derive(Default)]
+struct FunctionBodies<'ast>(Vec<(&'ast syn::Signature, &'ast syn::Block)>);
 
-fn analyze_fn(
-    ctx: &Ctx,
-    members: &HashSet<&str>,
-    relevant_fns: &HashSet<usize>,
-    const_bins_by_sym: &HashMap<&str, (String, String)>,
-    local_const_bins: &HashMap<String, (String, String)>,
-    doc: usize,
-    doc_pkg: Option<&str>,
-    lines: &[&str],
-    sig: &syn::Signature,
-    block: &syn::Block,
-) -> FnRaw {
-    let mut bin_vars = HashMap::new();
-    let mut cmd_vars = HashMap::new();
-    for (idx, input) in sig.inputs.iter().enumerate() {
-        let name = match input {
-            syn::FnArg::Receiver(_) => Some("self".to_string()),
-            syn::FnArg::Typed(pt) => pat_ident(&pt.pat),
-        };
-        if let Some(name) = name {
-            bin_vars.insert(name.clone(), vec![BinVal::Param(idx)]);
-            cmd_vars.insert(name, vec![CmdVal::Param(idx)]);
-        }
+impl<'ast> Visit<'ast> for FunctionBodies<'ast> {
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        self.0.push((&item.sig, &item.block));
+        visit::visit_block(self, &item.block);
     }
-    let mut analyzer = FnAnalyzer {
-        ctx,
-        members,
-        relevant_fns,
-        const_bins_by_sym,
-        local_const_bins,
-        doc,
-        doc_pkg,
-        lines,
-        bin_vars,
-        cmd_vars,
-        raw: FnRaw::default(),
-    };
-    let (tail_bins, tail_cmds) = analyzer.eval_block(block);
-    extend_unique(&mut analyzer.raw.returns_bin, tail_bins);
-    extend_unique(&mut analyzer.raw.returns_cmd, tail_cmds);
-    analyzer.raw
-}
 
-#[allow(clippy::too_many_arguments)]
-fn collect_fns_in_item(
-    item: &syn::Item,
-    ctx: &Ctx,
-    members: &HashSet<&str>,
-    relevant_fns: &HashSet<usize>,
-    relevant_by_pos: &HashMap<(usize, Pos), usize>,
-    const_bins_by_sym: &HashMap<&str, (String, String)>,
-    local_const_bins: &HashMap<String, (String, String)>,
-    doc: usize,
-    doc_pkg: Option<&str>,
-    lines: &[&str],
-    out: &mut HashMap<usize, FnRaw>,
-) {
-    match item {
-        syn::Item::Fn(f) => {
-            let at = pos_of(lines, f.sig.ident.span().start());
-            if let Some(&def_idx) = relevant_by_pos.get(&(doc, at)) {
-                let raw = analyze_fn(
-                    ctx,
-                    members,
-                    relevant_fns,
-                    const_bins_by_sym,
-                    local_const_bins,
-                    doc,
-                    doc_pkg,
-                    lines,
-                    &f.sig,
-                    &f.block,
-                );
-                out.insert(def_idx, raw);
-            }
-            collect_fns_in_block(
-                &f.block,
-                ctx,
-                members,
-                relevant_fns,
-                relevant_by_pos,
-                const_bins_by_sym,
-                local_const_bins,
-                doc,
-                doc_pkg,
-                lines,
-                out,
-            );
-        }
-        syn::Item::Impl(im) => {
-            for it in &im.items {
-                if let syn::ImplItem::Fn(f) = it {
-                    let at = pos_of(lines, f.sig.ident.span().start());
-                    if let Some(&def_idx) = relevant_by_pos.get(&(doc, at)) {
-                        let raw = analyze_fn(
-                            ctx,
-                            members,
-                            relevant_fns,
-                            const_bins_by_sym,
-                            local_const_bins,
-                            doc,
-                            doc_pkg,
-                            lines,
-                            &f.sig,
-                            &f.block,
-                        );
-                        out.insert(def_idx, raw);
-                    }
-                    collect_fns_in_block(
-                        &f.block,
-                        ctx,
-                        members,
-                        relevant_fns,
-                        relevant_by_pos,
-                        const_bins_by_sym,
-                        local_const_bins,
-                        doc,
-                        doc_pkg,
-                        lines,
-                        out,
-                    );
-                }
-            }
-        }
-        syn::Item::Mod(m) => {
-            if let Some((_, inner)) = &m.content {
-                collect_fns_in_items(
-                    inner,
-                    ctx,
-                    members,
-                    relevant_fns,
-                    relevant_by_pos,
-                    const_bins_by_sym,
-                    local_const_bins,
-                    doc,
-                    doc_pkg,
-                    lines,
-                    out,
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_fns_in_items(
-    items: &[syn::Item],
-    ctx: &Ctx,
-    members: &HashSet<&str>,
-    relevant_fns: &HashSet<usize>,
-    relevant_by_pos: &HashMap<(usize, Pos), usize>,
-    const_bins_by_sym: &HashMap<&str, (String, String)>,
-    local_const_bins: &HashMap<String, (String, String)>,
-    doc: usize,
-    doc_pkg: Option<&str>,
-    lines: &[&str],
-    out: &mut HashMap<usize, FnRaw>,
-) {
-    for item in items {
-        collect_fns_in_item(
-            item,
-            ctx,
-            members,
-            relevant_fns,
-            relevant_by_pos,
-            const_bins_by_sym,
-            local_const_bins,
-            doc,
-            doc_pkg,
-            lines,
-            out,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_fns_in_block(
-    block: &syn::Block,
-    ctx: &Ctx,
-    members: &HashSet<&str>,
-    relevant_fns: &HashSet<usize>,
-    relevant_by_pos: &HashMap<(usize, Pos), usize>,
-    const_bins_by_sym: &HashMap<&str, (String, String)>,
-    local_const_bins: &HashMap<String, (String, String)>,
-    doc: usize,
-    doc_pkg: Option<&str>,
-    lines: &[&str],
-    out: &mut HashMap<usize, FnRaw>,
-) {
-    for stmt in &block.stmts {
-        if let syn::Stmt::Item(item) = stmt {
-            collect_fns_in_item(
-                item,
-                ctx,
-                members,
-                relevant_fns,
-                relevant_by_pos,
-                const_bins_by_sym,
-                local_const_bins,
-                doc,
-                doc_pkg,
-                lines,
-                out,
-            );
-        }
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        self.0.push((&item.sig, &item.block));
+        visit::visit_block(self, &item.block);
     }
 }
 
@@ -1130,12 +872,36 @@ pub(crate) fn edges(
     }
 
     // 2. Find the connected component of test/test-only functions that may carry `CARGO_BIN_EXE_`.
-    let const_syms: HashSet<&str> = bin_docs
-        .iter()
-        .flat_map(|&di| ctx.ix.documents[di].defs.iter())
-        .filter(|d| !ctx.ix.kind(&d.symbol).is_function())
-        .map(|d| &*d.symbol)
-        .collect();
+    let mut const_bins_by_sym = HashMap::new();
+    for &di in &bin_docs {
+        let document = &ctx.ix.documents[di];
+        let (Some(syntax), Some(text), Some(pkg)) = (
+            ctx.syntax[di].as_ref(),
+            ctx.text(di),
+            ctx.ws.package_of(&document.path),
+        ) else {
+            continue;
+        };
+        let lines: Vec<_> = text.lines().collect();
+        for c in &syntax.consts {
+            if !syntax
+                .strings
+                .iter()
+                .any(|(p, value)| c.init.contains(*p) && value.starts_with("CARGO_BIN_EXE_"))
+            {
+                continue;
+            }
+            let Some(def) = document.defs.iter().find(|d| d.at == c.at) else {
+                continue;
+            };
+            let bin = crate::source::cut(&lines, c.init)
+                .and_then(|item| syn::parse_str::<syn::Expr>(&item.code).ok())
+                .and_then(|expr| const_init_bin(&expr));
+            if let Some(bin) = bin {
+                const_bins_by_sym.insert(def.symbol.as_ref(), (pkg.name.clone(), bin));
+            }
+        }
+    }
 
     let mut rev_test_edges: HashMap<usize, Vec<usize>> = HashMap::new();
     for (from, sites) in out.iter().enumerate() {
@@ -1162,7 +928,7 @@ pub(crate) fn edges(
             refs[start..]
                 .iter()
                 .take_while(|r| d.range.contains(r.at))
-                .any(|r| const_syms.contains(&*r.symbol))
+                .any(|r| const_bins_by_sym.contains_key(r.symbol.as_ref()))
         };
         if (in_bin_doc || refs_bin_const) && relevant_fns.insert(i) {
             worklist.push(i);
@@ -1196,35 +962,7 @@ pub(crate) fn edges(
         .chain(relevant_fns.iter().map(|&i| defs[i].doc))
         .collect();
 
-    // 3. Parse only the relevant test documents to collect const bin paths and function summaries.
-    let mut const_bins_by_sym: HashMap<&str, (String, String)> = HashMap::new();
-    let mut local_consts_by_doc: HashMap<usize, HashMap<String, (String, String)>> = HashMap::new();
-    for &di in &bin_docs {
-        let Some(text) = ctx.text(di) else { continue };
-        let Some(pkg) = ctx.ws.package_of(&ctx.ix.documents[di].path) else {
-            continue;
-        };
-        if let Ok(file) = syn::parse_file(text) {
-            let lines: Vec<&str> = text.lines().collect();
-            let doc_defs_at: HashMap<Pos, &str> = ctx.ix.documents[di]
-                .defs
-                .iter()
-                .map(|d| (d.at, &*d.symbol))
-                .collect();
-            let local = local_consts_by_doc.entry(di).or_default();
-            collect_const_bins_in_items(
-                &file.items,
-                &lines,
-                &pkg.name,
-                &doc_defs_at,
-                &mut const_bins_by_sym,
-                local,
-            );
-        }
-        proc_macro2::extra::invalidate_current_thread_spans();
-    }
-
-    let empty_local = HashMap::new();
+    // Reparse just the test files participating in executable path flow.
     let mut raws: HashMap<usize, FnRaw> = HashMap::new();
     for &di in &relevant_docs {
         let Some(text) = ctx.text(di) else { continue };
@@ -1234,20 +972,43 @@ pub(crate) fn edges(
             .map(|p| p.name.as_str());
         if let Ok(file) = syn::parse_file(text) {
             let lines: Vec<&str> = text.lines().collect();
-            let local = local_consts_by_doc.get(&di).unwrap_or(&empty_local);
-            collect_fns_in_items(
-                &file.items,
-                ctx,
-                members,
-                &relevant_fns,
-                &relevant_by_pos,
-                &const_bins_by_sym,
-                local,
-                di,
-                doc_pkg,
-                &lines,
-                &mut raws,
-            );
+            let mut bodies = FunctionBodies::default();
+            bodies.visit_file(&file);
+            for (sig, block) in bodies.0 {
+                let pos = pos_of(&lines, sig.ident.span().start());
+                let Some(&index) = relevant_by_pos.get(&(di, pos)) else {
+                    continue;
+                };
+                let mut analyzer = FnAnalyzer {
+                    ctx,
+                    members,
+                    relevant_fns: &relevant_fns,
+                    const_bins_by_sym: &const_bins_by_sym,
+                    doc: di,
+                    doc_pkg,
+                    lines: &lines,
+                    bin_vars: HashMap::new(),
+                    cmd_vars: HashMap::new(),
+                    raw: FnRaw::default(),
+                };
+                for (index, input) in sig.inputs.iter().enumerate() {
+                    let name = match input {
+                        syn::FnArg::Receiver(_) => Some("self".to_owned()),
+                        syn::FnArg::Typed(pt) => pat_ident(&pt.pat),
+                    };
+                    if let Some(name) = name {
+                        analyzer.bind_var(
+                            name,
+                            vec![BinVal::Param(index)],
+                            vec![CmdVal::Param(index)],
+                        );
+                    }
+                }
+                let (bins, cmds) = analyzer.eval_block(block);
+                extend_unique(&mut analyzer.raw.returns_bin, bins);
+                extend_unique(&mut analyzer.raw.returns_cmd, cmds);
+                raws.insert(index, analyzer.raw);
+            }
         }
         proc_macro2::extra::invalidate_current_thread_spans();
     }
@@ -1260,7 +1021,7 @@ pub(crate) fn edges(
         .map(|&f| (f, FnSummary::default()))
         .collect();
 
-    for _ in 0..16 {
+    loop {
         let mut changed = false;
         for &f in &ordered_fns {
             let raw = &raws[&f];
