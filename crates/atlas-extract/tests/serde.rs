@@ -927,6 +927,7 @@ mod tests {
             }),
             edges: None,
             commands: None,
+            tests: None,
         }),
     }]);
     let engine = Engine::new(&modified_atlas).expect("engine");
