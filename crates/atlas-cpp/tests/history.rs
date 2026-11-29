@@ -45,7 +45,9 @@ fn temp(name: &str) -> PathBuf {
 
 /// The fixture's repository in a new folder.
 fn make_repo(dir: &Path) {
-    let out = std::process::Command::new("bash")
+    // Use Git's shell so native paths reach Git Bash on Windows.
+    let out = std::process::Command::new("git")
+        .args(["-c", "alias.atlas-fixture=!bash", "atlas-fixture"])
         .arg(fixture("cpp-history/make-repo.sh"))
         .arg(dir)
         .output()

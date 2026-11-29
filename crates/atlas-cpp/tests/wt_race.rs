@@ -71,7 +71,9 @@ fn two_history_builds_at_once_keep_their_own_worktrees() {
     }
     let repo = std::env::temp_dir().join(format!("atlas-cpp-wt-race-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&repo);
-    let out = std::process::Command::new("bash")
+    // Use Git's shell so native paths reach Git Bash on Windows.
+    let out = std::process::Command::new("git")
+        .args(["-c", "alias.atlas-fixture=!bash", "atlas-fixture"])
         .arg(fixture("cpp-history/make-repo.sh"))
         .arg(&repo)
         .output()

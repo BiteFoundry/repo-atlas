@@ -61,7 +61,9 @@ fn cpp_history_and_diff_with_ctest() {
         return;
     }
     let repo = tmp("repo");
-    let made = Command::new("bash")
+    // Use Git's shell so native paths reach Git Bash on Windows.
+    let made = Command::new("git")
+        .args(["-c", "alias.atlas-fixture=!bash", "atlas-fixture"])
         .arg(fixture("cpp-history/make-repo.sh"))
         .arg(&repo)
         .output()
