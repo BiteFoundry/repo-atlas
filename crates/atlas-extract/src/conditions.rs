@@ -5,8 +5,70 @@
 use crate::cfg::TargetCfg;
 use crate::config::Config;
 use crate::workspace::{FeatureRequest, ResolvedFeatures, Target, Workspace};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Parsed `[build].target` setting from a Cargo configuration file (`.cargo/config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CargoConfigTarget {
+    /// A single target triple (string or 1-element array).
+    Single(String),
+    /// Multiple target triples configured at once; no single target triple can be claimed.
+    Multiple(Vec<String>),
+    /// `[build].target` is not set (or empty).
+    Unset,
+}
+
+#[derive(Deserialize)]
+struct CargoConfigFile {
+    build: Option<CargoConfigBuild>,
+}
+
+#[derive(Deserialize)]
+struct CargoConfigBuild {
+    target: Option<CargoConfigTargetRaw>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CargoConfigTargetRaw {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+/// Parses `[build].target` from a Cargo config TOML document using the workspace-pinned `toml`
+/// parser (handles single-quoted, double-quoted, dotted-key, and array forms). Returns `None` if
+/// the file is not valid TOML.
+pub fn parse_cargo_config_target(text: &str) -> Option<CargoConfigTarget> {
+    let parsed: CargoConfigFile = toml::from_str(text).ok()?;
+    let Some(target) = parsed.build.and_then(|b| b.target) else {
+        return Some(CargoConfigTarget::Unset);
+    };
+    match target {
+        CargoConfigTargetRaw::Single(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(CargoConfigTarget::Unset)
+            } else {
+                Some(CargoConfigTarget::Single(trimmed.to_string()))
+            }
+        }
+        CargoConfigTargetRaw::Multiple(list) => {
+            let clean: Vec<String> = list
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            match clean.len() {
+                0 => Some(CargoConfigTarget::Unset),
+                1 => Some(CargoConfigTarget::Single(
+                    clean.into_iter().next().expect("one"),
+                )),
+                _ => Some(CargoConfigTarget::Multiple(clean)),
+            }
+        }
+    }
+}
 
 /// How the SCIP index used for extraction was obtained.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -48,6 +110,9 @@ pub struct BuildEnv {
     pub scip_cache_hit: Option<bool>,
     pub target_triple: Option<String>,
     pub target_source: Option<String>,
+    /// Populated when `.cargo/config.toml` sets multiple `[build].target` triples so we do not
+    /// mislabel the target as host.
+    pub target_multi: Option<Vec<String>>,
     pub target_cfg: Option<TargetCfg>,
     pub cfg_source: Option<String>,
 }
@@ -103,7 +168,9 @@ pub struct TargetReport {
     pub triple: Option<String>,
 }
 
-/// Observed compiler/target cfg flags and key-value pairs.
+/// Observed compiler/target cfg flags and key-value pairs (from `rustc --print=cfg` and any
+/// `--cfg` flags in `RUSTFLAGS`). Does not assert unprobed indexer defaults such as `cfg(test)`
+/// or dev-dependency unification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CfgReport {
@@ -113,12 +180,6 @@ pub struct CfgReport {
     pub flags: Option<BTreeSet<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<BTreeMap<String, BTreeSet<String>>>,
-    /// Whether the indexer sets `cfg(test)` on local crates during indexing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub indexer_sets_cfg_test: Option<bool>,
-    /// Whether the indexer unifies dev-dependencies during indexing (`cargo metadata` default).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub indexer_includes_dev_deps: Option<bool>,
 }
 
 /// Target scope classification for reporting per-target feature activation.
@@ -180,7 +241,15 @@ pub struct BuildConditions {
     pub rust_analyzer: RustAnalyzerReport,
     pub target: TargetReport,
     pub cfg: CfgReport,
+    /// Effective workspace features: `estimated` from `--no-deps` workspace resolution for normal
+    /// and direct runs, `unknown` for external `--scip` (where the actual index features cannot be
+    /// verified).
     pub workspace_features: WorkspaceFeaturesReport,
+    /// Present only for external `--scip` when workspace metadata is available: a separate
+    /// request-based estimate computed from `--no-deps` metadata and requested options, kept
+    /// distinct from the `unknown` actual external SCIP feature set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_feature_estimate: Option<WorkspaceFeaturesReport>,
     pub unknowns: Vec<String>,
 }
 
@@ -263,8 +332,8 @@ pub fn build_report(
         }
     };
 
-    let target = match (&env.index_source, &env.target_triple) {
-        (IndexSource::ExternalScip, _) => {
+    let target = match (&env.index_source, &env.target_triple, &env.target_multi) {
+        (IndexSource::ExternalScip, _, _) => {
             unknowns
                 .push("target: 외부 --scip 파일 생성 시 사용한 target triple을 알 수 없음".into());
             TargetReport {
@@ -273,7 +342,7 @@ pub fn build_report(
                 triple: None,
             }
         }
-        (_, Some(triple)) => TargetReport {
+        (_, Some(triple), _) => TargetReport {
             status: ConditionStatus::Observed,
             source: env
                 .target_source
@@ -281,7 +350,18 @@ pub fn build_report(
                 .unwrap_or_else(|| "rustc -vV".into()),
             triple: Some(triple.clone()),
         },
-        (IndexSource::RustAnalyzer, None) => {
+        (IndexSource::RustAnalyzer, None, Some(targets)) => {
+            let joined = targets.join(", ");
+            unknowns.push(format!(
+                "target: .cargo/config.toml에 복수 target이 설정되어 단일 target triple을 특정할 수 없음 ({joined})"
+            ));
+            TargetReport {
+                status: ConditionStatus::Unknown,
+                source: format!(".cargo/config.toml (multi-target: {joined})"),
+                triple: None,
+            }
+        }
+        (IndexSource::RustAnalyzer, None, None) => {
             unknowns.push(
                 "target: 실행한 rust-analyzer에 대응하는 rustc target triple을 확인하지 못함"
                     .into(),
@@ -292,7 +372,7 @@ pub fn build_report(
                 triple: None,
             }
         }
-        (IndexSource::Direct, None) => {
+        (IndexSource::Direct, None, _) => {
             unknowns.push("target: 직접 추출 호출이라 target triple을 알 수 없음".into());
             TargetReport {
                 status: ConditionStatus::Unknown,
@@ -302,19 +382,19 @@ pub fn build_report(
         }
     };
 
-    let cfg = match (&env.index_source, &env.target_cfg) {
-        (IndexSource::ExternalScip, _) => {
-            unknowns.push("cfg: 외부 --scip 파일 생성 시 활성 cfg(플랫폼·rustc 플래그·test 여부)를 알 수 없음".into());
+    let cfg = match (&env.index_source, &env.target_cfg, &env.target_multi) {
+        (IndexSource::ExternalScip, _, _) => {
+            unknowns.push(
+                "cfg: 외부 --scip 파일 생성 시 활성 cfg(플랫폼·rustc 플래그)를 알 수 없음".into(),
+            );
             CfgReport {
                 status: ConditionStatus::Unknown,
                 source: "external-scip".into(),
                 flags: None,
                 values: None,
-                indexer_sets_cfg_test: None,
-                indexer_includes_dev_deps: None,
             }
         }
-        (_, Some(tc)) => CfgReport {
+        (_, Some(tc), _) => CfgReport {
             status: ConditionStatus::Observed,
             source: env
                 .cfg_source
@@ -322,11 +402,20 @@ pub fn build_report(
                 .unwrap_or_else(|| "rustc --print=cfg".into()),
             flags: Some(tc.flags.clone()),
             values: Some(tc.values.clone()),
-            indexer_sets_cfg_test: (env.index_source == IndexSource::RustAnalyzer).then_some(true),
-            indexer_includes_dev_deps: (env.index_source == IndexSource::RustAnalyzer)
-                .then_some(true),
         },
-        (IndexSource::RustAnalyzer, None) => {
+        (IndexSource::RustAnalyzer, None, Some(_)) => {
+            unknowns.push(
+                "cfg: .cargo/config.toml에 복수 target이 설정되어 단일 target cfg를 특정할 수 없음"
+                    .into(),
+            );
+            CfgReport {
+                status: ConditionStatus::Unknown,
+                source: ".cargo/config.toml (multi-target)".into(),
+                flags: None,
+                values: None,
+            }
+        }
+        (IndexSource::RustAnalyzer, None, None) => {
             unknowns.push(
                 "cfg: 실행한 rust-analyzer에 대응하는 rustc --print=cfg를 확인하지 못함".into(),
             );
@@ -335,124 +424,132 @@ pub fn build_report(
                 source: "unprobed".into(),
                 flags: None,
                 values: None,
-                indexer_sets_cfg_test: Some(true),
-                indexer_includes_dev_deps: Some(true),
             }
         }
-        (IndexSource::Direct, None) => {
+        (IndexSource::Direct, None, _) => {
             unknowns.push("cfg: 직접 추출 호출이라 활성 target cfg를 알 수 없음".into());
             CfgReport {
                 status: ConditionStatus::Unknown,
                 source: "direct".into(),
                 flags: None,
                 values: None,
-                indexer_sets_cfg_test: None,
-                indexer_includes_dev_deps: None,
             }
         }
     };
 
-    let workspace_features = match resolved {
-        Some(res) => {
-            let dev_only_set = ws.dev_only_crates();
-            let packages = ws
-                .packages
-                .iter()
-                .map(|p| {
-                    let dev_only = dev_only_set.contains(p.name.as_str());
-                    let declared_features: Vec<String> = p
-                        .features
-                        .as_ref()
-                        .map(|m| m.keys().cloned().collect())
-                        .unwrap_or_default();
-                    let prod_set = res.product.get(&p.name);
-                    let dev_set = res.dev.get(&p.name);
-                    let product_features: Vec<String> = prod_set
-                        .map(|s| s.iter().cloned().collect())
-                        .unwrap_or_default();
-                    let dev_features: Vec<String> = dev_set
-                        .map(|s| s.iter().cloned().collect())
-                        .unwrap_or_default();
-                    let dev_only_features: Vec<String> = dev_set
-                        .map(|ds| {
-                            ds.iter()
-                                .filter(|f| !prod_set.is_some_and(|ps| ps.contains(*f)))
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let targets = p
-                        .targets
-                        .iter()
-                        .map(|t| {
-                            let scope = target_scope(t, dev_only);
-                            let req_in_prod = t
-                                .required_features
-                                .iter()
-                                .all(|f| prod_set.is_some_and(|ps| ps.contains(f)));
-                            let req_in_dev = t
-                                .required_features
-                                .iter()
-                                .all(|f| dev_set.is_some_and(|ds| ds.contains(f)));
-                            TargetFeatureReport {
-                                name: t.name.clone(),
-                                kind: t.kind.clone(),
-                                src_path: t.src_path.clone(),
-                                scope,
-                                required_features: t.required_features.clone(),
-                                product_features: if scope == TargetScope::Product {
-                                    product_features.clone()
-                                } else {
-                                    Vec::new()
-                                },
-                                dev_features: dev_features.clone(),
-                                active_in_product: scope == TargetScope::Product && req_in_prod,
-                                active_in_dev: req_in_dev,
-                            }
-                        })
-                        .collect();
-                    PackageFeatureReport {
-                        package: p.name.clone(),
-                        dev_only,
-                        declared_features,
-                        product_features,
-                        dev_features,
-                        dev_only_features,
-                        targets,
-                    }
-                })
-                .collect();
-            let (status, source) = match env.index_source {
-                IndexSource::RustAnalyzer => (
-                    ConditionStatus::Observed,
-                    "cargo metadata + requested options".into(),
-                ),
-                IndexSource::ExternalScip => {
-                    unknowns.push("workspaceFeatures: 외부 --scip 파일 생성 시 실제 적용된 cargo feature와 dev-dependency 범위를 확인할 수 없음".into());
-                    (
-                        ConditionStatus::Estimated,
-                        "cargo metadata + requested options (external --scip unverified)".into(),
-                    )
+    let build_packages = |res: &ResolvedFeatures| -> Vec<PackageFeatureReport> {
+        let dev_only_set = ws.dev_only_crates();
+        ws.packages
+            .iter()
+            .map(|p| {
+                let dev_only = dev_only_set.contains(p.name.as_str());
+                let declared_features: Vec<String> = p
+                    .features
+                    .as_ref()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                let prod_set = res.product.get(&p.name);
+                let dev_set = res.dev.get(&p.name);
+                let product_features: Vec<String> = prod_set
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                let dev_features: Vec<String> = dev_set
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                let dev_only_features: Vec<String> = dev_set
+                    .map(|ds| {
+                        ds.iter()
+                            .filter(|f| !prod_set.is_some_and(|ps| ps.contains(*f)))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let targets = p
+                    .targets
+                    .iter()
+                    .map(|t| {
+                        let scope = target_scope(t, dev_only);
+                        let req_in_prod = t
+                            .required_features
+                            .iter()
+                            .all(|f| prod_set.is_some_and(|ps| ps.contains(f)));
+                        let req_in_dev = t
+                            .required_features
+                            .iter()
+                            .all(|f| dev_set.is_some_and(|ds| ds.contains(f)));
+                        TargetFeatureReport {
+                            name: t.name.clone(),
+                            kind: t.kind.clone(),
+                            src_path: t.src_path.clone(),
+                            scope,
+                            required_features: t.required_features.clone(),
+                            product_features: if scope == TargetScope::Product {
+                                product_features.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            dev_features: dev_features.clone(),
+                            active_in_product: scope == TargetScope::Product && req_in_prod,
+                            active_in_dev: req_in_dev,
+                        }
+                    })
+                    .collect();
+                PackageFeatureReport {
+                    package: p.name.clone(),
+                    dev_only,
+                    declared_features,
+                    product_features,
+                    dev_features,
+                    dev_only_features,
+                    targets,
                 }
-                IndexSource::Direct => {
-                    (ConditionStatus::Observed, "cargo metadata + config".into())
-                }
+            })
+            .collect()
+    };
+
+    let (workspace_features, requested_feature_estimate) = match (env.index_source, resolved) {
+        (IndexSource::ExternalScip, res) => {
+            unknowns.push("workspaceFeatures: 외부 --scip 파일 생성 시 실제 적용된 cargo feature와 dev-dependency 범위를 확인할 수 없음".into());
+            let actual = WorkspaceFeaturesReport {
+                status: ConditionStatus::Unknown,
+                source: "external-scip".into(),
+                packages: Vec::new(),
             };
-            WorkspaceFeaturesReport {
-                status,
-                source,
-                packages,
-            }
+            let estimate = res.map(|r| WorkspaceFeaturesReport {
+                status: ConditionStatus::Estimated,
+                source: "workspace-resolver (cargo metadata --no-deps + requested options; external --scip unverified)".into(),
+                packages: build_packages(r),
+            });
+            (actual, estimate)
         }
-        None => {
+        (IndexSource::RustAnalyzer, Some(res)) => (
+            WorkspaceFeaturesReport {
+                status: ConditionStatus::Estimated,
+                source: "workspace-resolver (cargo metadata --no-deps + requested options)".into(),
+                packages: build_packages(res),
+            },
+            None,
+        ),
+        (IndexSource::Direct, Some(res)) => (
+            WorkspaceFeaturesReport {
+                status: ConditionStatus::Estimated,
+                source: "workspace-resolver (cargo metadata --no-deps + config)".into(),
+                packages: build_packages(res),
+            },
+            None,
+        ),
+        (_, None) => {
             unknowns.push(
                 "workspaceFeatures: workspace 메타데이터에 feature/의존성 정보가 없음".into(),
             );
-            WorkspaceFeaturesReport {
-                status: ConditionStatus::Unknown,
-                source: "missing-workspace-metadata".into(),
-                packages: Vec::new(),
-            }
+            (
+                WorkspaceFeaturesReport {
+                    status: ConditionStatus::Unknown,
+                    source: "missing-workspace-metadata".into(),
+                    packages: Vec::new(),
+                },
+                None,
+            )
         }
     };
 
@@ -463,6 +560,145 @@ pub fn build_report(
         target,
         cfg,
         workspace_features,
+        requested_feature_estimate,
         unknowns,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cargo_config_target_with_toml_parser() {
+        assert_eq!(
+            parse_cargo_config_target("[build]\ntarget = \"wasm32-unknown-unknown\"\n"),
+            Some(CargoConfigTarget::Single("wasm32-unknown-unknown".into()))
+        );
+        assert_eq!(
+            parse_cargo_config_target("[build]\ntarget = 'x86_64-unknown-linux-gnu'\n"),
+            Some(CargoConfigTarget::Single("x86_64-unknown-linux-gnu".into()))
+        );
+        assert_eq!(
+            parse_cargo_config_target("build.target = 'aarch64-apple-darwin'\n"),
+            Some(CargoConfigTarget::Single("aarch64-apple-darwin".into()))
+        );
+        assert_eq!(
+            parse_cargo_config_target("[build]\ntarget = ['x86_64-unknown-linux-gnu']\n"),
+            Some(CargoConfigTarget::Single("x86_64-unknown-linux-gnu".into()))
+        );
+        assert_eq!(
+            parse_cargo_config_target(
+                "[build]\ntarget = ['x86_64-unknown-linux-gnu', \"aarch64-unknown-linux-gnu\"]\n"
+            ),
+            Some(CargoConfigTarget::Multiple(vec![
+                "x86_64-unknown-linux-gnu".into(),
+                "aarch64-unknown-linux-gnu".into(),
+            ]))
+        );
+        assert_eq!(
+            parse_cargo_config_target("[build]\ntarget = []\n"),
+            Some(CargoConfigTarget::Unset)
+        );
+        assert_eq!(
+            parse_cargo_config_target("[net]\ngit-fetch-with-cli = true\n"),
+            Some(CargoConfigTarget::Unset)
+        );
+        assert_eq!(parse_cargo_config_target("not valid = [toml"), None);
+    }
+
+    #[test]
+    fn distinguishes_estimated_unknown_and_multi_target_provenance() {
+        let ws = Workspace::from_metadata(
+            r#"{
+                "workspace_root": "/w",
+                "packages": [{
+                    "name": "app",
+                    "manifest_path": "/w/Cargo.toml",
+                    "description": null,
+                    "features": {"sim": []},
+                    "targets": [{"name": "app", "kind": ["bin"], "src_path": "/w/src/main.rs"}],
+                    "dependencies": [{"name": "app", "kind": "dev", "features": ["sim"]}]
+                }]
+            }"#,
+        )
+        .expect("ws");
+        let req = FeatureRequest::default();
+        let resolved = ws.resolve_features(&req, None, None).expect("resolved");
+
+        // Normal rust-analyzer run: workspaceFeatures is `estimated` (not `observed`), no
+        // requestedFeatureEstimate, and cfg has no unprobed cfg(test)/dev-dep booleans.
+        let ra_env = BuildEnv {
+            index_source: IndexSource::RustAnalyzer,
+            requested_source: RequestSource::Default,
+            rust_analyzer_command: Some("rust-analyzer".into()),
+            rust_analyzer_version: Some("rust-analyzer 1.99.1".into()),
+            scip_cache_hit: Some(false),
+            target_triple: Some("x86_64-pc-windows-msvc".into()),
+            target_source: Some("rustc -vV".into()),
+            target_multi: None,
+            target_cfg: Some(TargetCfg::from_rustc_print_cfg("windows\n")),
+            cfg_source: Some("rustc --print=cfg".into()),
+        };
+        let ra_rep = build_report(&ra_env, &ws, &req, Some(&resolved));
+        assert_eq!(ra_rep.workspace_features.status, ConditionStatus::Estimated);
+        assert!(ra_rep.requested_feature_estimate.is_none());
+        let ra_json = serde_json::to_value(&ra_rep).unwrap();
+        assert!(ra_json["cfg"].get("indexerSetsCfgTest").is_none());
+        assert!(ra_json["cfg"].get("indexerIncludesDevDeps").is_none());
+
+        // Direct run: workspaceFeatures is also `estimated`.
+        let direct_rep = build_report(
+            &BuildEnv::direct(&Config::default()),
+            &ws,
+            &req,
+            Some(&resolved),
+        );
+        assert_eq!(
+            direct_rep.workspace_features.status,
+            ConditionStatus::Estimated
+        );
+        assert!(direct_rep.requested_feature_estimate.is_none());
+
+        // External --scip: actual workspaceFeatures is `unknown` (empty packages), and the
+        // request-based estimate is kept separate under `requestedFeatureEstimate`.
+        let scip_env = BuildEnv {
+            index_source: IndexSource::ExternalScip,
+            requested_source: RequestSource::Default,
+            ..BuildEnv::default()
+        };
+        let scip_rep = build_report(&scip_env, &ws, &req, Some(&resolved));
+        assert_eq!(scip_rep.workspace_features.status, ConditionStatus::Unknown);
+        assert!(scip_rep.workspace_features.packages.is_empty());
+        let est = scip_rep
+            .requested_feature_estimate
+            .as_ref()
+            .expect("separate request-based estimate");
+        assert_eq!(est.status, ConditionStatus::Estimated);
+        assert_eq!(est.packages.len(), 1);
+        assert_eq!(est.packages[0].dev_only_features, ["sim"]);
+
+        // Multi-target `.cargo/config.toml`: target and cfg stay `unknown` rather than host.
+        let multi_env = BuildEnv {
+            index_source: IndexSource::RustAnalyzer,
+            requested_source: RequestSource::Default,
+            rust_analyzer_command: Some("rust-analyzer".into()),
+            rust_analyzer_version: Some("rust-analyzer 1.99.1".into()),
+            scip_cache_hit: Some(false),
+            target_triple: None,
+            target_source: None,
+            target_multi: Some(vec![
+                "x86_64-unknown-linux-gnu".into(),
+                "aarch64-unknown-linux-gnu".into(),
+            ]),
+            target_cfg: None,
+            cfg_source: None,
+        };
+        let multi_rep = build_report(&multi_env, &ws, &req, Some(&resolved));
+        assert_eq!(multi_rep.target.status, ConditionStatus::Unknown);
+        assert_eq!(multi_rep.target.triple, None);
+        assert!(multi_rep.target.source.contains("multi-target"));
+        assert_eq!(multi_rep.cfg.status, ConditionStatus::Unknown);
+        assert!(multi_rep.unknowns.iter().any(|u| u.contains("복수 target")));
     }
 }

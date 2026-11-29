@@ -700,6 +700,7 @@ fn dev_only_feature_impls_are_excluded_by_default_and_re_enabled_explicitly() {
         scip_cache_hit: Some(false),
         target_triple: Some("x86_64-pc-windows-msvc".into()),
         target_source: Some("rustc -vV".into()),
+        target_multi: None,
         target_cfg: Some(win.clone()),
         cfg_source: Some("rustc --print=cfg".into()),
     };
@@ -758,6 +759,8 @@ fn dev_only_feature_impls_are_excluded_by_default_and_re_enabled_explicitly() {
     assert_eq!(cond.rust_analyzer.status, ConditionStatus::Observed);
     assert_eq!(cond.target.status, ConditionStatus::Observed);
     assert_eq!(cond.cfg.status, ConditionStatus::Observed);
+    assert_eq!(cond.workspace_features.status, ConditionStatus::Estimated);
+    assert!(cond.requested_feature_estimate.is_none());
     assert!(cond.unknowns.is_empty(), "{:?}", cond.unknowns);
     let core_rep = cond
         .workspace_features

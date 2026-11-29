@@ -332,9 +332,10 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
             .is_some_and(|t| t.contains('-'))
     );
     assert_eq!(bc["cfg"]["status"], "observed");
-    assert_eq!(bc["cfg"]["indexerSetsCfgTest"], true);
-    assert_eq!(bc["cfg"]["indexerIncludesDevDeps"], true);
-    assert_eq!(bc["workspaceFeatures"]["status"], "observed");
+    assert!(bc["cfg"].get("indexerSetsCfgTest").is_none());
+    assert!(bc["cfg"].get("indexerIncludesDevDeps").is_none());
+    assert_eq!(bc["workspaceFeatures"]["status"], "estimated");
+    assert!(bc.get("requestedFeatureEstimate").is_none());
     assert_eq!(bc["unknowns"], serde_json::json!([]));
     let core_pkg = bc["workspaceFeatures"]["packages"]
         .as_array()
@@ -469,7 +470,16 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
     assert!(sbc["target"].get("triple").is_none());
     assert_eq!(sbc["cfg"]["status"], "unknown");
     assert!(sbc["cfg"].get("flags").is_none());
-    assert_eq!(sbc["workspaceFeatures"]["status"], "estimated");
+    assert_eq!(sbc["workspaceFeatures"]["status"], "unknown");
+    assert!(sbc["workspaceFeatures"].get("packages").is_none());
+    assert_eq!(sbc["requestedFeatureEstimate"]["status"], "estimated");
+    let scip_core = sbc["requestedFeatureEstimate"]["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["package"] == "core-lib")
+        .expect("core-lib estimate");
+    assert_eq!(scip_core["devOnlyFeatures"], serde_json::json!(["sim"]));
     let unknowns: Vec<&str> = sbc["unknowns"]
         .as_array()
         .unwrap()

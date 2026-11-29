@@ -1,7 +1,9 @@
 //! `repo-atlas build`: a Rust workspace → atlas data, through `rust-analyzer scip`.
 use anyhow::{Context, bail};
 use atlas_extract::cfg::TargetCfg;
-use atlas_extract::conditions::{BuildEnv, IndexSource, RequestSource};
+use atlas_extract::conditions::{
+    BuildEnv, CargoConfigTarget, IndexSource, RequestSource, parse_cargo_config_target,
+};
 use atlas_extract::config::{Config, IndexConfig};
 use atlas_extract::history::{self, Step};
 use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
@@ -517,43 +519,20 @@ fn parse_rustc_host(vv: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn parse_cargo_config_target(text: &str) -> Option<String> {
-    let mut in_build = false;
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            in_build = line == "[build]";
-            continue;
-        }
-        if !in_build {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("target") {
-            let rest = rest.trim_start();
-            if let Some(val) = rest.strip_prefix('=') {
-                let val = val.trim();
-                if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
-                    return Some(val[1..val.len() - 1].to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn cargo_config_target(dir: &Path) -> Option<String> {
-    for path in crate::scip_cache::cargo_config_paths(dir)? {
+fn cargo_config_target(dir: &Path) -> CargoConfigTarget {
+    let Some(paths) = crate::scip_cache::cargo_config_paths(dir) else {
+        return CargoConfigTarget::Unset;
+    };
+    for path in paths {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(t) = parse_cargo_config_target(&text) {
-            return Some(t);
+        match parse_cargo_config_target(&text) {
+            Some(CargoConfigTarget::Unset) | None => continue,
+            Some(found) => return found,
         }
     }
-    None
+    CargoConfigTarget::Unset
 }
 
 fn rustflags_args() -> Vec<String> {
@@ -608,24 +587,31 @@ fn probe_build_env(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let (target_triple, target_source) = if let Some(t) = env_target {
-        (Some(t), Some("env:CARGO_BUILD_TARGET".to_string()))
-    } else if let Some(t) = cargo_config_target(dir) {
-        (Some(t), Some(".cargo/config.toml".to_string()))
-    } else if let Some(h) = host_triple.clone() {
-        (Some(h), Some("rustc -vV".to_string()))
+    let (target_triple, target_source, target_multi) = if let Some(t) = env_target {
+        (Some(t), Some("env:CARGO_BUILD_TARGET".to_string()), None)
     } else {
-        (None, None)
+        match cargo_config_target(dir) {
+            CargoConfigTarget::Single(t) => (Some(t), Some(".cargo/config.toml".to_string()), None),
+            CargoConfigTarget::Multiple(ts) => (None, None, Some(ts)),
+            CargoConfigTarget::Unset => match host_triple.clone() {
+                Some(h) => (Some(h), Some("rustc -vV".to_string()), None),
+                None => (None, None, None),
+            },
+        }
     };
 
-    let cfg_out = match (&target_triple, &host_triple) {
-        (Some(t), Some(h)) if t != h => {
-            crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg", "--target", t])
+    let cfg_out = if target_multi.is_some() {
+        None
+    } else {
+        match (&target_triple, &host_triple) {
+            (Some(t), Some(h)) if t != h => {
+                crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg", "--target", t])
+            }
+            (Some(t), None) => {
+                crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg", "--target", t])
+            }
+            _ => crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg"]),
         }
-        (Some(t), None) => {
-            crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg", "--target", t])
-        }
-        _ => crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg"]),
     };
     let (target_cfg, cfg_source) = match cfg_out {
         Some(out) => {
@@ -650,6 +636,7 @@ fn probe_build_env(
         scip_cache_hit: Some(idx.cache_hit),
         target_triple,
         target_source,
+        target_multi,
         target_cfg,
         cfg_source,
     }
@@ -1547,16 +1534,88 @@ mod tests {
             parse_rustc_host(vv).as_deref(),
             Some("x86_64-pc-windows-msvc")
         );
-        let cfg = "[net]\ngit-fetch-with-cli = true\n\n[build]\n# comment\ntarget = \"wasm32-unknown-unknown\"\n";
+        let cfg_double = "[net]\ngit-fetch-with-cli = true\n\n[build]\n# comment\ntarget = \"wasm32-unknown-unknown\"\n";
         assert_eq!(
-            parse_cargo_config_target(cfg).as_deref(),
-            Some("wasm32-unknown-unknown")
+            parse_cargo_config_target(cfg_double),
+            Some(CargoConfigTarget::Single("wasm32-unknown-unknown".into()))
+        );
+        let cfg_single = "[build]\ntarget = 'x86_64-unknown-linux-gnu'\n";
+        assert_eq!(
+            parse_cargo_config_target(cfg_single),
+            Some(CargoConfigTarget::Single("x86_64-unknown-linux-gnu".into()))
         );
         let multi =
-            "[build]\ntarget = [\"x86_64-unknown-linux-gnu\", \"aarch64-unknown-linux-gnu\"]\n";
-        assert_eq!(parse_cargo_config_target(multi), None);
+            "[build]\ntarget = ['x86_64-unknown-linux-gnu', \"aarch64-unknown-linux-gnu\"]\n";
+        assert_eq!(
+            parse_cargo_config_target(multi),
+            Some(CargoConfigTarget::Multiple(vec![
+                "x86_64-unknown-linux-gnu".into(),
+                "aarch64-unknown-linux-gnu".into(),
+            ]))
+        );
         assert!(is_standard_ra_cmd("rust-analyzer"));
         assert!(is_standard_ra_cmd("rustup run 1.99.1 rust-analyzer"));
         assert!(!is_standard_ra_cmd("cmd /C fake-ra.cmd"));
+
+        // End-to-end check of `probe_build_env`: a multi-target `.cargo/config.toml` must NOT
+        // fall back to host triple or host cfg.
+        let dir = std::env::temp_dir().join(format!(
+            "repo-atlas-multi-target-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[build]\ntarget = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']\n",
+        )
+        .unwrap();
+        let opts = Options {
+            dir: dir.clone(),
+            scip: None,
+            name: None,
+            rust_analyzer: None,
+            config: None,
+            commits: None,
+            last: None,
+            append: None,
+            to: None,
+            jobs: 1,
+            features: None,
+        };
+        let indexed = IndexedScip {
+            bytes: Vec::new(),
+            ra: "rust-analyzer".into(),
+            version: Some("rust-analyzer 1.99.1".into()),
+            cache_hit: false,
+        };
+        let env = probe_build_env(&dir, &opts, &Config::default(), Some(&indexed));
+        assert_eq!(env.target_triple, None);
+        assert_eq!(env.target_cfg, None);
+        assert_eq!(
+            env.target_multi,
+            Some(vec![
+                "x86_64-unknown-linux-gnu".into(),
+                "aarch64-unknown-linux-gnu".into(),
+            ])
+        );
+
+        // Single-quoted `.cargo/config.toml` target is parsed properly too.
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[build]\ntarget = 'wasm32-unknown-unknown'\n",
+        )
+        .unwrap();
+        let env_single = probe_build_env(&dir, &opts, &Config::default(), Some(&indexed));
+        assert_eq!(
+            env_single.target_triple.as_deref(),
+            Some("wasm32-unknown-unknown")
+        );
+        assert_eq!(
+            env_single.target_source.as_deref(),
+            Some(".cargo/config.toml")
+        );
+        assert_eq!(env_single.target_multi, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
