@@ -32,6 +32,7 @@ mod mcp;
 mod par;
 mod process_test;
 mod reach;
+mod serde_default;
 pub mod source;
 pub mod statechart;
 pub mod symbol;
@@ -370,25 +371,15 @@ fn test_module_dir(file: &str, name: &str, path: Option<&str>) -> String {
     }
 }
 
-/// The graph functions `#[serde(...)]` strings name (`skip_serializing_if = "is_zero"`), with
-/// whether the derived `Serialize` (true) or `Deserialize` calls them. A path's last segment is
-/// the function's name and the one before it the type or module it is in; a bare name is a free
-/// function of the attribute's file or one that file brings in with `use`. Several candidates
-/// keep the ones in the attribute's file, else the ones it names; still several, or none (std's
-/// `Vec::is_empty`, another crate's module), gives nothing.
-fn serde_called(
+/// Resolves a function path written in a `#[serde(...)]` attribute string in document `di` to a
+/// graph `Def` index.
+pub(crate) fn resolve_serde_fn(
     ix: &Index,
     defs: &[Def],
-    syntax: &[Option<syntax::Syntax>],
-) -> HashMap<usize, bool> {
-    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, d) in defs.iter().enumerate() {
-        if d.role == Role::Graph
-            && let Some(m) = d.sym.method()
-        {
-            by_name.entry(m).or_default().push(i);
-        }
-    }
+    by_name: &HashMap<&str, Vec<usize>>,
+    di: usize,
+    path: &str,
+) -> Option<usize> {
     // the type an inherent or trait method is in (`History<'a>` → `History`), else the module
     let owner = |i: usize| -> Option<String> {
         let s = &defs[i].sym;
@@ -401,58 +392,113 @@ fn serde_called(
             _ => None,
         }
     };
+    let segs: Vec<&str> = path.split("::").collect();
+    let (&name, quals) = segs.split_last()?;
+    let cands = by_name.get(name)?;
+    let named = |i: usize| {
+        ix.documents[di]
+            .refs
+            .iter()
+            .any(|r| r.symbol == defs[i].symbol)
+    };
+    let fits: Vec<usize> = cands
+        .iter()
+        .copied()
+        .filter(|&i| match quals.last() {
+            None => {
+                // a free function: no type or impl before its name
+                defs[i].sym.impl_of().is_none()
+                    && !matches!(
+                        defs[i].sym.descriptors.iter().rev().nth(1),
+                        Some(symbol::Desc::Type(_))
+                    )
+                    && (defs[i].doc == di || named(i))
+            }
+            Some(q) => owner(i).as_deref() == Some(*q),
+        })
+        .collect();
+    match fits.as_slice() {
+        [one] => Some(*one),
+        [] => None,
+        many => {
+            let here: Vec<usize> = many
+                .iter()
+                .copied()
+                .filter(|&i| defs[i].doc == di)
+                .collect();
+            let near = if here.is_empty() {
+                many.iter().copied().filter(|&i| named(i)).collect()
+            } else {
+                here
+            };
+            (near.len() == 1).then(|| near[0])
+        }
+    }
+}
+
+/// The graph functions `#[serde(...)]` strings name (`skip_serializing_if = "is_zero"`) plus
+/// `Default::default` impls requested by container-level `#[serde(default)]`, with whether the
+/// derived `Serialize` (true) or `Deserialize` calls them. A path's last segment is the function's
+/// name and the one before it the type or module it is in; a bare name is a free function of the
+/// attribute's file or one that file brings in with `use`. Several candidates keep the ones in the
+/// attribute's file, else the ones it names; still several, or none (std's `Vec::is_empty`,
+/// another crate's module), gives nothing.
+fn serde_called(
+    ix: &Index,
+    defs: &[Def],
+    syntax: &[Option<syntax::Syntax>],
+) -> HashMap<usize, bool> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut default_by_key: HashMap<TypeKey, Vec<usize>> = HashMap::new();
+    for (i, d) in defs.iter().enumerate() {
+        if d.role == Role::Graph
+            && let Some(m) = d.sym.method()
+        {
+            by_name.entry(m).or_default().push(i);
+            if m == "default"
+                && let Some((ty, Some(tr))) = d.sym.impl_of()
+                && trait_name(tr) == "Default"
+                && let Some(impl_pos) = d
+                    .sym
+                    .descriptors
+                    .iter()
+                    .position(|x| *x == symbol::Desc::Type("impl".into()))
+            {
+                let ty_short = symbol::short_type(ty);
+                let ty_name = ty_short.rsplit("::").next().unwrap_or(ty_short);
+                let key = (
+                    d.sym.package.clone(),
+                    desc_prefix_key(&d.sym.descriptors[..impl_pos]),
+                    ty_name.to_string(),
+                );
+                default_by_key.entry(key).or_default().push(i);
+            }
+        }
+    }
     let mut out = HashMap::new();
     for (di, s) in syntax.iter().enumerate() {
         let Some(s) = s else { continue };
         for f in &s.serde_fns {
-            let segs: Vec<&str> = f.path.split("::").collect();
-            let Some((&name, quals)) = segs.split_last() else {
-                continue;
-            };
-            let Some(cands) = by_name.get(name) else {
-                continue;
-            };
-            let named = |i: usize| {
-                ix.documents[di]
-                    .refs
-                    .iter()
-                    .any(|r| r.symbol == defs[i].symbol)
-            };
-            let fits: Vec<usize> = cands
-                .iter()
-                .copied()
-                .filter(|&i| match quals.last() {
-                    None => {
-                        // a free function: no type or impl before its name
-                        defs[i].sym.impl_of().is_none()
-                            && !matches!(
-                                defs[i].sym.descriptors.iter().rev().nth(1),
-                                Some(symbol::Desc::Type(_))
-                            )
-                            && (defs[i].doc == di || named(i))
-                    }
-                    Some(q) => owner(i).as_deref() == Some(*q),
-                })
-                .collect();
-            let pick = match fits.as_slice() {
-                [one] => Some(*one),
-                [] => None,
-                many => {
-                    let here: Vec<usize> = many
-                        .iter()
-                        .copied()
-                        .filter(|&i| defs[i].doc == di)
-                        .collect();
-                    let near = if here.is_empty() {
-                        many.iter().copied().filter(|&i| named(i)).collect()
-                    } else {
-                        here
-                    };
-                    (near.len() == 1).then(|| near[0])
-                }
-            };
-            if let Some(i) = pick {
+            if let Some(i) = resolve_serde_fn(ix, defs, &by_name, di, &f.path) {
                 out.entry(i).or_insert(f.ser);
+            }
+        }
+        for ti in &s.type_items {
+            if ti.kind == syntax::TypeItemKind::Struct
+                && ti.serde_default == Some(syntax::SerdeContainerDefault::Trait)
+                && let Some(def) = ix.documents[di]
+                    .defs
+                    .iter()
+                    .find(|d| d.at == ti.at && ix.kind(&d.symbol) == Kind::Type)
+                && let Some(sym) = Symbol::parse(&def.symbol)
+                && let Some((symbol::Desc::Type(ty_name), prefix)) = sym.descriptors.split_last()
+            {
+                let key = (sym.package, desc_prefix_key(prefix), ty_name.clone());
+                if let Some(list) = default_by_key.get(&key) {
+                    for &i in list {
+                        out.entry(i).or_insert(false);
+                    }
+                }
             }
         }
     }
@@ -1303,6 +1349,13 @@ fn extra_sites(
     out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
     out.extend(const_init::edges(ctx, defs, members, skip_doc, &found.skip));
     out.extend(derive_resolver.edges(defs, skip_doc, &found.skip));
+    out.extend(serde_default::edges(
+        ctx,
+        defs,
+        members,
+        skip_doc,
+        &found.skip,
+    ));
     out
 }
 

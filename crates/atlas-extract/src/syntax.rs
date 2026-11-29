@@ -104,6 +104,16 @@ pub struct SerdeFn {
     pub ser: bool,
 }
 
+/// Container-level `#[serde(default)]` or `#[serde(default = "path")]` on a
+/// `#[derive(Deserialize)]` struct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SerdeContainerDefault {
+    /// `#[serde(default)]` without a path string: calls `<Self as Default>::default()`.
+    Trait,
+    /// `#[serde(default = "path")]`: calls the named function instead of `Default::default()`.
+    Fn(String),
+}
+
 /// An `impl` block's self type and trait.
 #[derive(Debug, Clone)]
 pub struct ImplInfo {
@@ -340,6 +350,8 @@ pub struct TypeItem {
     pub fields: Vec<TyRaw>,
     /// for an `enum`: whether a `#[default]` unit variant is present
     pub default_unit_variant: bool,
+    /// container-level `#[serde(default)]` / `#[serde(default = "…")]` on a `#[derive(Deserialize)]` struct
+    pub serde_default: Option<SerdeContainerDefault>,
 }
 
 /// An out-of-line module declaration (`mod name;`) with its `#[path]` override, enclosing inline
@@ -419,6 +431,9 @@ pub struct Syntax {
     pub local_aliases: Vec<(Pos, Pos, Option<Pos>)>,
     /// positions of single-ident locals directly awaited (`fut.await`)
     pub local_awaits: Vec<Pos>,
+    /// expected result type of a call from an enclosing `let x: T = …` annotation or function
+    /// return type, sorted by call position
+    pub call_expected_types: Vec<(Pos, TyRaw)>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -495,6 +510,7 @@ impl Syntax {
             deferred_args,
             local_aliases,
             local_awaits,
+            call_expected_types,
         } = self;
         calls.shrink_to_fit();
         conds.shrink_to_fit();
@@ -529,6 +545,7 @@ impl Syntax {
         deferred_args.shrink_to_fit();
         local_aliases.shrink_to_fit();
         local_awaits.shrink_to_fit();
+        call_expected_types.shrink_to_fit();
     }
 }
 
@@ -604,6 +621,8 @@ struct Walker<'a> {
     else_ifs: HashSet<Pos>,
     /// enclosing `{ ... }` blocks around the code being walked, innermost last
     blocks: Vec<Range>,
+    /// return type of each enclosing function, innermost last
+    fn_outputs: Vec<Option<TyRaw>>,
 }
 
 /// `Command::new(…)`, `clap::Command::new(…)`, `App::new(…)`, `SubCommand::with_name(…)`; not
@@ -1074,6 +1093,189 @@ fn serde_fns(attrs: &[syn::Attribute], out: &mut Vec<SerdeFn>) {
     }
 }
 
+/// Whether `attrs` derives `serde::Deserialize` (directly or under `#[cfg_attr(..., derive(...))]`).
+fn has_derive_deserialize(attrs: &[syn::Attribute]) -> bool {
+    let mut found = false;
+    for attr in attrs {
+        if attr.path().is_ident("derive") {
+            let _ = attr.parse_nested_meta(|meta| {
+                if meta
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "Deserialize")
+                {
+                    found = true;
+                }
+                Ok(())
+            });
+        } else if attr.path().is_ident("cfg_attr") {
+            let _ = attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("derive") {
+                    let _ = meta.parse_nested_meta(|inner| {
+                        if inner
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|s| s.ident == "Deserialize")
+                        {
+                            found = true;
+                        }
+                        Ok(())
+                    });
+                } else if meta.input.peek(syn::token::Paren) {
+                    let content;
+                    let _ = syn::parenthesized!(content in meta.input);
+                    let _: TokenStream = content.parse()?;
+                } else if meta.input.peek(syn::Token![=]) {
+                    let _ = meta.value()?.parse::<syn::Expr>();
+                }
+                Ok(())
+            });
+        }
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+/// Container-level `#[serde(default)]` or `#[serde(default = "path")]` on a struct that derives
+/// `Deserialize` (including under `#[cfg_attr(..., serde(...))]`).
+fn serde_container_default(attrs: &[syn::Attribute]) -> Option<SerdeContainerDefault> {
+    if !has_derive_deserialize(attrs) {
+        return None;
+    }
+    fn parse_serde_meta(
+        meta: syn::meta::ParseNestedMeta<'_>,
+        out: &mut Option<SerdeContainerDefault>,
+    ) -> syn::Result<()> {
+        if meta.path.is_ident("default") {
+            if meta.input.peek(syn::Token![=]) {
+                let value: syn::Expr = meta.value()?.parse()?;
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) = value
+                {
+                    let path = s.value().split_whitespace().collect::<String>();
+                    if !path.is_empty() {
+                        *out = Some(SerdeContainerDefault::Fn(path));
+                    }
+                }
+            } else if out.is_none() {
+                *out = Some(SerdeContainerDefault::Trait);
+            }
+        } else if meta.input.peek(syn::Token![=]) {
+            let _: syn::Expr = meta.value()?.parse()?;
+        } else if meta.input.peek(syn::token::Paren) {
+            let content;
+            let _ = syn::parenthesized!(content in meta.input);
+            let _: TokenStream = content.parse()?;
+        }
+        Ok(())
+    }
+
+    let mut out = None;
+    for a in attrs {
+        if a.path().is_ident("serde") {
+            let _ = a.parse_nested_meta(|meta| parse_serde_meta(meta, &mut out));
+        } else if a.path().is_ident("cfg_attr") {
+            let _ = a.parse_nested_meta(|meta| {
+                if meta.path.is_ident("serde") {
+                    let _ = meta.parse_nested_meta(|inner| parse_serde_meta(inner, &mut out));
+                } else if meta.input.peek(syn::token::Paren) {
+                    let content;
+                    let _ = syn::parenthesized!(content in meta.input);
+                    let _: TokenStream = content.parse()?;
+                } else if meta.input.peek(syn::Token![=]) {
+                    let _ = meta.value()?.parse::<syn::Expr>();
+                }
+                Ok(())
+            });
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultShape {
+    Direct,
+    Result,
+    Option,
+}
+
+/// If `e` is a function call whose `Result<T, E>` return value reaches the outside through only
+/// type-preserving `Result`/`Option` operations, returns the called function name's span and how
+/// the outer type wraps `T`.
+fn call_result_shape(e: &syn::Expr) -> Option<(Span, ResultShape)> {
+    match e {
+        syn::Expr::Paren(p) => call_result_shape(&p.expr),
+        syn::Expr::Group(g) => call_result_shape(&g.expr),
+        syn::Expr::Await(a) => call_result_shape(&a.base),
+        syn::Expr::Try(t) => {
+            let (span, shape) = call_result_shape(&t.expr)?;
+            match shape {
+                ResultShape::Result | ResultShape::Option => Some((span, ResultShape::Direct)),
+                ResultShape::Direct => None,
+            }
+        }
+        syn::Expr::Call(c) => {
+            let syn::Expr::Path(p) = &*c.func else {
+                return None;
+            };
+            let last = p.path.segments.last()?;
+            let name = last.ident.to_string();
+            if c.args.len() == 1
+                && (name == "Ok" || name == "Some")
+                && let Some((inner_span, ResultShape::Direct)) = call_result_shape(&c.args[0])
+            {
+                return Some((
+                    inner_span,
+                    if name == "Ok" {
+                        ResultShape::Result
+                    } else {
+                        ResultShape::Option
+                    },
+                ));
+            }
+            Some((last.ident.span(), ResultShape::Result))
+        }
+        syn::Expr::MethodCall(m) => {
+            let method = m.method.to_string();
+            let (span, shape) = call_result_shape(&m.receiver)?;
+            match (method.as_str(), shape) {
+                (
+                    "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default",
+                    ResultShape::Result | ResultShape::Option,
+                ) => Some((span, ResultShape::Direct)),
+                (
+                    "map_err" | "inspect" | "inspect_err" | "context" | "with_context" | "or_else",
+                    ResultShape::Result,
+                ) => Some((span, ResultShape::Result)),
+                ("inspect" | "or_else", ResultShape::Option) => Some((span, ResultShape::Option)),
+                ("ok", ResultShape::Result) => Some((span, ResultShape::Option)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_expected_ty(ty: &TyRaw, shape: ResultShape) -> Option<TyRaw> {
+    match shape {
+        ResultShape::Direct => Some(ty.clone()),
+        ResultShape::Result => match ty {
+            TyRaw::Path { name, args, .. } if name == "Result" => args.first().cloned(),
+            _ => None,
+        },
+        ResultShape::Option => match ty {
+            TyRaw::Path { name, args, .. } if name == "Option" => args.first().cloned(),
+            _ => None,
+        },
+    }
+}
+
 fn attr_is(a: &syn::Attribute, name: &str) -> bool {
     a.path().segments.last().is_some_and(|s| s.ident == name)
 }
@@ -1497,6 +1699,33 @@ impl Walker<'_> {
             uses,
             shows,
             returns: returns_value(s),
+        }
+    }
+
+    fn record_expected_call(&mut self, expr: &syn::Expr, expected: &TyRaw) {
+        if let Some((span, shape)) = call_result_shape(expr)
+            && let Some(target) = unwrap_expected_ty(expected, shape)
+            && !matches!(target, TyRaw::Other)
+        {
+            let at = self.pos(span.start());
+            self.out.call_expected_types.push((at, target));
+        }
+    }
+
+    fn visit_local_expected(&mut self, l: &syn::Local) {
+        if let syn::Pat::Type(pt) = &l.pat
+            && let Some(init) = &l.init
+        {
+            let ty = self.ty(&pt.ty);
+            self.record_expected_call(&init.expr, &ty);
+        }
+    }
+
+    fn visit_fn_tail_expected(&mut self, block: &syn::Block, ret: &Option<TyRaw>) {
+        if let Some(ty) = ret
+            && let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last()
+        {
+            self.record_expected_call(expr, ty);
         }
     }
 
@@ -2065,6 +2294,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_local(&mut self, l: &'ast syn::Local) {
+        self.visit_local_expected(l);
         let ident = match &l.pat {
             syn::Pat::Ident(i) => Some(&i.ident),
             syn::Pat::Type(t) => match &*t.pat {
@@ -2089,6 +2319,16 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             }
         }
         visit::visit_local(self, l);
+    }
+
+    fn visit_expr_return(&mut self, r: &'ast syn::ExprReturn) {
+        if self.closures == 0
+            && let Some(expr) = &r.expr
+            && let Some(Some(ret)) = self.fn_outputs.last().cloned()
+        {
+            self.record_expected_call(expr, &ret);
+        }
+        visit::visit_expr_return(self, r);
     }
 
     fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
@@ -2276,6 +2516,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             type_params,
             fields,
             default_unit_variant,
+            serde_default: None,
         });
         serde_fns(&e.attrs, &mut self.out.serde_fns);
         for v in &e.variants {
@@ -2383,11 +2624,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_item(&f.sig.ident, f.span());
         self.exports(&f.attrs, &f.sig.ident, None);
         self.attr_route(&f.attrs, &f.sig.ident);
+        let ret = match &f.sig.output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, t) => Some(self.ty(t)),
+        };
+        self.visit_fn_tail_expected(&f.block, &ret);
+        self.fn_outputs.push(ret);
         let closures = std::mem::take(&mut self.closures);
         let vars = std::mem::take(&mut self.builder_vars);
         visit::visit_item_fn(self, f);
         self.closures = closures;
         self.builder_vars = vars;
+        self.fn_outputs.pop();
     }
 
     fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
@@ -2472,11 +2720,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_sig(&f.sig);
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
+        let ret = match &f.sig.output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, t) => Some(self.ty(t)),
+        };
+        self.visit_fn_tail_expected(&f.block, &ret);
+        self.fn_outputs.push(ret);
         let closures = std::mem::take(&mut self.closures);
         let vars = std::mem::take(&mut self.builder_vars);
         visit::visit_impl_item_fn(self, f);
         self.closures = closures;
         self.builder_vars = vars;
+        self.fn_outputs.pop();
     }
 
     fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
@@ -2504,12 +2759,14 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             .map(|p| p.ident.to_string())
             .collect();
         let fields = s.fields.iter().map(|f| self.ty(&f.ty)).collect();
+        let serde_default = serde_container_default(&s.attrs);
         self.out.type_items.push(TypeItem {
             at: self.pos(s.ident.span().start()),
             kind: TypeItemKind::Struct,
             type_params,
             fields,
             default_unit_variant: false,
+            serde_default,
         });
         serde_fns(&s.attrs, &mut self.out.serde_fns);
         for f in &s.fields {
@@ -2568,6 +2825,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             type_params,
             fields: Vec::new(),
             default_unit_variant: false,
+            serde_default: None,
         });
         visit::visit_item_union(self, s);
     }
@@ -2598,6 +2856,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             type_params,
             fields: Vec::new(),
             default_unit_variant: false,
+            serde_default: None,
         });
         visit::visit_item_type(self, t);
     }
@@ -2708,6 +2967,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
         builder_vars: Vec::new(),
         else_ifs: HashSet::new(),
         blocks: Vec::new(),
+        fn_outputs: Vec::new(),
     };
     w.visit_file(&file);
     let mut out = w.out;
@@ -2715,6 +2975,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.strings.sort_by_key(|s| s.0);
     out.generics.sort_by_key(|g| g.range.start);
     out.deferred_args.sort_by_key(|&(at, idx, _)| (at, idx));
+    out.call_expected_types.sort_by_key(|(at, _)| *at);
     out.shrink();
     Some(out)
 }
