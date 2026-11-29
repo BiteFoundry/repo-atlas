@@ -40,6 +40,7 @@ export function ruleDetail(r: Rule): string {
 export function reasonText(r: Reason): string {
   const F = snap().F;
   if (r.kind === 'new') return '이 비교에서 추가된 테스트';
+  if (r.kind === 'dep') return ({ const: '상수 변경', type: '타입 스키마 변경', helper: '테스트 헬퍼 변경' })[r.depKind] + ' · ' + r.id;
   if (r.kind === 'call') return '→ ' + F[r.fn].name + (r.d === 1 ? ' (직접 호출)' : ' (' + r.d + '단계)');
   return '데이터 결합: ' + groupOf(r.group).label + ' (' + F[r.fn].name + ')';
 }

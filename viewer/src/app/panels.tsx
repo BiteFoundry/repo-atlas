@@ -222,9 +222,9 @@ export function ImpactView(): JSX.Element {
   return <>{(() => {
     const D = diff();
     if (!D) return <p class="iempty">비교가 꺼져 있습니다. 위쪽 히스토리에서 커밋을 누르거나 비교를 켜면 바뀐 함수, 영향받는 커맨드, 다시 돌릴 테스트가 여기에 나옵니다.</p>;
-    const { COMMITS, TESTS } = ctx(), S = snap(), F = S.F;
+    const { COMMITS } = ctx(), S = snap(), F = S.F;
     const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
-    const total = TESTS.filter(t => (t.since || 0) <= D.hi).length;
+    const total = D.tests.length + D.skipped.length;
     const fnN = D.n.add + D.n.mod + D.n.del;
     const vd = VERDICT[D.verdict], hit = D.rules.filter(r => r.hit && r.level !== 'info');
     const ch = Object.keys(D.st) as string[];
