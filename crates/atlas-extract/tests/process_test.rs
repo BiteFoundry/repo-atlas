@@ -76,7 +76,10 @@ fn local_var_and_parent_call() {
 
 #[test]
 fn local_cmd_spawn() {
-    let bin = env!("CARGO_BIN_EXE_tool");
+    let mut bin = "alternate";
+    if std::env::var_os("USE_TOOL").is_some() {
+        bin = env!("CARGO_BIN_EXE_tool");
+    }
     let mut cmd = Command::new(bin);
     cmd.arg("run");
     let _ = cmd.spawn();
@@ -121,6 +124,9 @@ fn neg_env_only() {
 
 #[test]
 fn neg_command_constructed_not_executed() {
+    let mut replaced = Command::new(env!("CARGO_BIN_EXE_tool"));
+    replaced = Command::new("different");
+    let _ = replaced.status();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tool"));
     cmd.arg("--help");
     assert_eq!(cmd.get_program(), env!("CARGO_BIN_EXE_tool"));

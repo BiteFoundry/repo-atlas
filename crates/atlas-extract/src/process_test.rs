@@ -262,6 +262,25 @@ fn is_external_method(ctx: &Ctx, members: &HashSet<&str>, doc: usize, method_at:
     }
 }
 
+type Values = (Vec<BinVal>, Vec<CmdVal>);
+type Locals = HashMap<String, Values>;
+
+fn merge_locals(dest: &mut Locals, other: Locals) {
+    for (name, (bins, cmds)) in other {
+        let value = dest.entry(name).or_default();
+        extend_unique(&mut value.0, bins);
+        extend_unique(&mut value.1, cmds);
+    }
+}
+
+fn restore_local(locals: &mut Locals, scope: &Locals, name: String) {
+    if let Some(previous) = scope.get(&name) {
+        locals.insert(name, previous.clone());
+    } else {
+        locals.remove(&name);
+    }
+}
+
 struct FnAnalyzer<'a> {
     ctx: &'a Ctx<'a>,
     members: &'a HashSet<&'a str>,
@@ -270,8 +289,7 @@ struct FnAnalyzer<'a> {
     doc: usize,
     doc_pkg: Option<&'a str>,
     lines: &'a [&'a str],
-    bin_vars: HashMap<String, Vec<BinVal>>,
-    cmd_vars: HashMap<String, Vec<CmdVal>>,
+    locals: Locals,
     raw: FnRaw,
 }
 
@@ -281,21 +299,15 @@ impl<'a> FnAnalyzer<'a> {
     }
 
     fn bind_var(&mut self, name: String, bins: Vec<BinVal>, cmds: Vec<CmdVal>) {
-        if bins.is_empty() {
-            self.bin_vars.remove(&name);
+        if bins.is_empty() && cmds.is_empty() {
+            self.locals.remove(&name);
         } else {
-            self.bin_vars.insert(name.clone(), bins);
-        }
-        if cmds.is_empty() {
-            self.cmd_vars.remove(&name);
-        } else {
-            self.cmd_vars.insert(name, cmds);
+            self.locals.insert(name, (bins, cmds));
         }
     }
 
     fn eval_block(&mut self, b: &syn::Block) -> (Vec<BinVal>, Vec<CmdVal>) {
-        let saved_bins = self.bin_vars.clone();
-        let saved_cmds = self.cmd_vars.clone();
+        let saved = self.locals.clone();
         let mut declared: HashSet<String> = HashSet::new();
         let mut last = (Vec::new(), Vec::new());
         let n = b.stmts.len();
@@ -320,17 +332,13 @@ impl<'a> FnAnalyzer<'a> {
                     let (bins, _) = self.eval_expr(&c.expr);
                     let name = c.ident.to_string();
                     declared.insert(name.clone());
-                    if !bins.is_empty() {
-                        self.bin_vars.insert(name, bins);
-                    }
+                    self.bind_var(name, bins, Vec::new());
                 }
                 syn::Stmt::Item(syn::Item::Static(s)) => {
                     let (bins, _) = self.eval_expr(&s.expr);
                     let name = s.ident.to_string();
                     declared.insert(name.clone());
-                    if !bins.is_empty() {
-                        self.bin_vars.insert(name, bins);
-                    }
+                    self.bind_var(name, bins, Vec::new());
                 }
                 syn::Stmt::Item(_) => {}
                 syn::Stmt::Expr(e, semi) => {
@@ -346,22 +354,7 @@ impl<'a> FnAnalyzer<'a> {
         }
         // Restore variables shadowed/declared in this block; keep assignments to outer variables.
         for name in declared {
-            match saved_bins.get(&name) {
-                Some(prev) => {
-                    self.bin_vars.insert(name.clone(), prev.clone());
-                }
-                None => {
-                    self.bin_vars.remove(&name);
-                }
-            }
-            match saved_cmds.get(&name) {
-                Some(prev) => {
-                    self.cmd_vars.insert(name, prev.clone());
-                }
-                None => {
-                    self.cmd_vars.remove(&name);
-                }
-            }
+            restore_local(&mut self.locals, &saved, name);
         }
         last
     }
@@ -399,10 +392,8 @@ impl<'a> FnAnalyzer<'a> {
                     && let Some(ident) = p.path.get_ident()
                 {
                     let name = ident.to_string();
-                    let bins = self.bin_vars.get(&name).cloned().unwrap_or_default();
-                    let cmds = self.cmd_vars.get(&name).cloned().unwrap_or_default();
-                    if !bins.is_empty() || !cmds.is_empty() {
-                        return (bins, cmds);
+                    if let Some(values) = self.locals.get(&name) {
+                        return values.clone();
                     }
                 }
                 if let Some(last) = p.path.segments.last() {
@@ -557,28 +548,28 @@ impl<'a> FnAnalyzer<'a> {
                 (Vec::new(), Vec::new())
             }
             syn::Expr::If(i) => {
-                let saved_bins = self.bin_vars.clone();
-                let saved_cmds = self.cmd_vars.clone();
                 self.eval_expr(&i.cond);
+                let entry = self.locals.clone();
                 let (mut bins, mut cmds) = self.eval_block(&i.then_branch);
-                self.bin_vars = saved_bins;
-                self.cmd_vars = saved_cmds;
+                let taken = std::mem::replace(&mut self.locals, entry);
                 if let Some((_, other)) = &i.else_branch {
                     let (eb, ec) = self.eval_expr(other);
                     extend_unique(&mut bins, eb);
                     extend_unique(&mut cmds, ec);
                 }
+                merge_locals(&mut self.locals, taken);
                 (bins, cmds)
             }
             syn::Expr::Match(m) => {
-                let (scrut_bins, scrut_cmds) = self.eval_expr(&m.expr);
-                let mut bins = Vec::new();
-                let mut cmds = Vec::new();
+                let scrutinee = self.eval_expr(&m.expr);
+                let entry = self.locals.clone();
+                let mut exit = Locals::new();
+                let (mut bins, mut cmds) = Values::default();
                 for arm in &m.arms {
-                    let saved_bins = self.bin_vars.clone();
-                    let saved_cmds = self.cmd_vars.clone();
-                    if let Some(name) = pat_ident(&arm.pat) {
-                        self.bind_var(name, scrut_bins.clone(), scrut_cmds.clone());
+                    self.locals.clone_from(&entry);
+                    let bound = pat_ident(&arm.pat);
+                    if let Some(name) = &bound {
+                        self.locals.insert(name.clone(), scrutinee.clone());
                     }
                     if let Some((_, guard)) = &arm.guard {
                         self.eval_expr(guard);
@@ -586,32 +577,34 @@ impl<'a> FnAnalyzer<'a> {
                     let (ab, ac) = self.eval_expr(&arm.body);
                     extend_unique(&mut bins, ab);
                     extend_unique(&mut cmds, ac);
-                    self.bin_vars = saved_bins;
-                    self.cmd_vars = saved_cmds;
+                    if let Some(name) = bound {
+                        restore_local(&mut self.locals, &entry, name);
+                    }
+                    merge_locals(&mut exit, std::mem::take(&mut self.locals));
                 }
+                self.locals = exit;
                 (bins, cmds)
             }
             syn::Expr::ForLoop(f) => {
                 self.eval_expr(&f.expr);
-                let saved_bins = self.bin_vars.clone();
-                let saved_cmds = self.cmd_vars.clone();
-                if let Some(name) = pat_ident(&f.pat) {
-                    self.bin_vars.remove(&name);
-                    self.cmd_vars.remove(&name);
+                let entry = self.locals.clone();
+                let bound = pat_ident(&f.pat);
+                if let Some(name) = &bound {
+                    self.locals.remove(name);
                 }
                 self.eval_block(&f.body);
-                self.bin_vars = saved_bins;
-                self.cmd_vars = saved_cmds;
-                (Vec::new(), Vec::new())
+                if let Some(name) = bound {
+                    restore_local(&mut self.locals, &entry, name);
+                }
+                merge_locals(&mut self.locals, entry);
+                Values::default()
             }
             syn::Expr::While(w) => {
-                let saved_bins = self.bin_vars.clone();
-                let saved_cmds = self.cmd_vars.clone();
                 self.eval_expr(&w.cond);
+                let entry = self.locals.clone();
                 self.eval_block(&w.body);
-                self.bin_vars = saved_bins;
-                self.cmd_vars = saved_cmds;
-                (Vec::new(), Vec::new())
+                merge_locals(&mut self.locals, entry);
+                Values::default()
             }
             syn::Expr::Loop(l) => {
                 self.eval_block(&l.body);
@@ -627,28 +620,19 @@ impl<'a> FnAnalyzer<'a> {
                     && p.qself.is_none()
                     && let Some(ident) = p.path.get_ident()
                 {
-                    let name = ident.to_string();
-                    if !bins.is_empty() {
-                        extend_unique(self.bin_vars.entry(name.clone()).or_default(), bins);
-                    }
-                    if !cmds.is_empty() {
-                        extend_unique(self.cmd_vars.entry(name).or_default(), cmds);
-                    }
+                    self.bind_var(ident.to_string(), bins, cmds);
                 }
                 (Vec::new(), Vec::new())
             }
             syn::Expr::Closure(cl) => {
-                let saved_bins = self.bin_vars.clone();
-                let saved_cmds = self.cmd_vars.clone();
+                let saved = self.locals.clone();
                 for p in &cl.inputs {
                     if let Some(name) = pat_ident(p) {
-                        self.bin_vars.remove(&name);
-                        self.cmd_vars.remove(&name);
+                        self.locals.remove(&name);
                     }
                 }
                 self.eval_expr(&cl.body);
-                self.bin_vars = saved_bins;
-                self.cmd_vars = saved_cmds;
+                self.locals = saved;
                 (Vec::new(), Vec::new())
             }
             syn::Expr::Return(r) => {
@@ -987,8 +971,7 @@ pub(crate) fn edges(
                     doc: di,
                     doc_pkg,
                     lines: &lines,
-                    bin_vars: HashMap::new(),
-                    cmd_vars: HashMap::new(),
+                    locals: Locals::default(),
                     raw: FnRaw::default(),
                 };
                 for (index, input) in sig.inputs.iter().enumerate() {
