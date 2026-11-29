@@ -123,6 +123,21 @@ fn defaulted_trait_method_reaches_default_by_call_and_overrides_by_dyn() {
 }
 
 #[test]
+fn report_counts_inferred_edges_in_the_exported_snapshot() {
+    let (index, ws) = generic_input::load();
+    let (atlas, report) = generic_input::build(&index, &ws);
+    let data = serde_json::to_value(&atlas).expect("atlas JSON");
+    let edges = data["base"]["edges"].as_array().expect("base.edges");
+    let inferred = edges.iter().filter(|e| e["conf"] == "inferred").count();
+    assert_eq!(inferred, report.inferred_edges);
+    assert!(
+        edges
+            .iter()
+            .any(|e| e["kind"] == "call" && e["conf"] == "inferred")
+    );
+}
+
+#[test]
 fn question_mark_reaches_the_from_impl_of_the_two_error_types() {
     let e = edges();
     assert_eq!(

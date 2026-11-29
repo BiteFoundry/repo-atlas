@@ -80,6 +80,11 @@
 - `conf`: 타입으로 확정하지 못한 엣지면 `"inferred"`
 - 촌수의 간접 판정은 `chan`, `spawn`, `net`을 건널 때
 
+단일 스냅샷의 `report.inferredEdges`는 `atlas-data.json`에서
+`jq '[.base.edges[] | select(.conf == "inferred")] | length'`로 검산한다.
+직접 해석한 `spawn`은 이 수에서 빠지고, `?` 오류 변환으로 추론한 `call`은 포함된다.
+히스토리 빌드의 report는 마지막 스냅샷을 기준으로 하므로 해당 시점의 엣지로 계산한다.
+
 **커맨드 (command)**: `{id, group, verb, label, root, desc?, reg?}`
 - `group`: 왼쪽 목록의 묶음. 예: `HTTP API`, `gRPC`, `CLI`, `내부 트리거`
 - `verb`: `GET`, `PUT`, `POST`, `DELETE`, `gRPC`, `CLI`, `TIMER` 등
