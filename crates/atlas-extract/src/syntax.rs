@@ -412,6 +412,13 @@ pub struct Syntax {
     pub consts: Vec<ConstItem>,
     /// every `struct`, `enum`, `union` and `type` alias
     pub type_items: Vec<TypeItem>,
+    /// call arguments that are deferred closures or `async` blocks: `(call_at, arg_idx, body_range)`,
+    /// sorted by `(call_at, arg_idx)`
+    pub deferred_args: Vec<(Pos, usize, Range)>,
+    /// simple `let lhs = rhs` or `let lhs = Wrap(rhs)` local bindings: `(lhs_pos, rhs_pos, wrap_pos)`
+    pub local_aliases: Vec<(Pos, Pos, Option<Pos>)>,
+    /// positions of single-ident locals directly awaited (`fut.await`)
+    pub local_awaits: Vec<Pos>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -485,6 +492,9 @@ impl Syntax {
             tries,
             consts,
             type_items,
+            deferred_args,
+            local_aliases,
+            local_awaits,
         } = self;
         calls.shrink_to_fit();
         conds.shrink_to_fit();
@@ -516,6 +526,9 @@ impl Syntax {
         tries.shrink_to_fit();
         consts.shrink_to_fit();
         type_items.shrink_to_fit();
+        deferred_args.shrink_to_fit();
+        local_aliases.shrink_to_fit();
+        local_awaits.shrink_to_fit();
     }
 }
 
@@ -1549,12 +1562,18 @@ impl Walker<'_> {
     }
 
     fn call(&mut self, name: &syn::Ident, whole: Span, args: Vec<&syn::Expr>) -> &mut Call {
+        let at = self.pos(name.span().start());
+        for (idx, arg) in args.iter().enumerate() {
+            if let Some(body) = deferred_body(arg) {
+                self.out.deferred_args.push((at, idx, self.range(body)));
+            }
+        }
         let arg_type = args.first().and_then(|e| named_type(e));
         let shapes = args.iter().map(|a| self.shape(a)).collect();
         let args = args.iter().map(|a| self.range(a.span())).collect();
         self.out.calls.push(Call {
             name: name.to_string(),
-            at: self.pos(name.span().start()),
+            at,
             range: self.range(whole),
             args,
             arg_type,
@@ -1945,7 +1964,15 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             let r = self.range(e.span());
             self.out.durations.push((r, ms));
         }
-        if let syn::Expr::Path(p) = &*e.func
+        let mut func = &*e.func;
+        loop {
+            match func {
+                syn::Expr::Paren(p) => func = &p.expr,
+                syn::Expr::Group(g) => func = &g.expr,
+                _ => break,
+            }
+        }
+        if let syn::Expr::Path(p) = func
             && let Some(last) = p.path.segments.last()
         {
             let ident = last.ident.clone();
@@ -1965,6 +1992,24 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             c.turbofish = turbofish;
         }
         visit::visit_expr_call(self, e);
+    }
+
+    fn visit_expr_await(&mut self, e: &'ast syn::ExprAwait) {
+        let mut base = &*e.base;
+        loop {
+            match base {
+                syn::Expr::Paren(p) => base = &p.expr,
+                syn::Expr::Group(g) => base = &g.expr,
+                _ => break,
+            }
+        }
+        if let syn::Expr::Path(p) = base
+            && p.qself.is_none()
+            && let Some(ident) = p.path.get_ident()
+        {
+            self.out.local_awaits.push(self.pos(ident.span().start()));
+        }
+        visit::visit_expr_await(self, e);
     }
 
     fn visit_expr_try(&mut self, e: &'ast syn::ExprTry) {
@@ -2020,18 +2065,28 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_local(&mut self, l: &'ast syn::Local) {
-        let name = match &l.pat {
-            syn::Pat::Ident(i) => Some(i.ident.to_string()),
+        let ident = match &l.pat {
+            syn::Pat::Ident(i) => Some(&i.ident),
             syn::Pat::Type(t) => match &*t.pat {
-                syn::Pat::Ident(i) => Some(i.ident.to_string()),
+                syn::Pat::Ident(i) => Some(&i.ident),
                 _ => None,
             },
             _ => None,
         };
-        if let (Some(n), Some(init)) = (name, &l.init)
-            && let Some(at) = self.builder_of(&init.expr)
-        {
-            self.builder_vars.push((n, at));
+        if let (Some(ident), Some(init)) = (ident, &l.init) {
+            if let Some(at) = self.builder_of(&init.expr) {
+                self.builder_vars.push((ident.to_string(), at));
+            }
+            let lhs = self.pos(ident.span().start());
+            match self.shape(&init.expr) {
+                Shape::Local(rhs) => self.out.local_aliases.push((lhs, rhs, None)),
+                Shape::CallPath(wrap, Some(inner)) => {
+                    if let Shape::Local(rhs) = *inner {
+                        self.out.local_aliases.push((lhs, rhs, Some(wrap)));
+                    }
+                }
+                _ => {}
+            }
         }
         visit::visit_local(self, l);
     }
@@ -2608,6 +2663,22 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 }
 
+/// The body span of a deferred closure or `async` block expression, peeling parentheses, groups
+/// and a block whose tail expression is such a closure or `async` block.
+fn deferred_body(e: &syn::Expr) -> Option<Span> {
+    match e {
+        syn::Expr::Closure(c) => Some(c.body.span()),
+        syn::Expr::Async(a) => Some(a.block.span()),
+        syn::Expr::Paren(p) => deferred_body(&p.expr),
+        syn::Expr::Group(g) => deferred_body(&g.expr),
+        syn::Expr::Block(b) => match b.block.stmts.last() {
+            Some(syn::Stmt::Expr(tail, None)) => deferred_body(tail),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn first_str(t: &TokenTree) -> Option<String> {
     match t {
         TokenTree::Group(g) => g.stream().into_iter().find_map(|t| first_str(&t)),
@@ -2643,6 +2714,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.calls.sort_by_key(|c| c.at);
     out.strings.sort_by_key(|s| s.0);
     out.generics.sort_by_key(|g| g.range.start);
+    out.deferred_args.sort_by_key(|&(at, idx, _)| (at, idx));
     out.shrink();
     Some(out)
 }

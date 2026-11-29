@@ -2354,6 +2354,14 @@ impl<'a> Ctx<'a> {
         self.defs[i].range
     }
 
+    pub fn fn_at(&self, i: usize) -> Pos {
+        self.defs[i].at
+    }
+
+    pub fn def_count(&self) -> usize {
+        self.defs.len()
+    }
+
     pub fn summary(&self, i: usize) -> Option<String> {
         self.ix
             .symbols
