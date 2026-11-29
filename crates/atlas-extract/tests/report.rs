@@ -460,6 +460,7 @@ fn make_input(with_dev_deps: bool) -> (Index, Workspace) {
         kind: vec![kind.into()],
         src_path: src.into(),
         optional_feature: false,
+        ..Default::default()
     };
     let dd = |v: &[&str]| with_dev_deps.then(|| v.iter().map(|s| s.to_string()).collect());
     let ws = Workspace {
@@ -471,6 +472,7 @@ fn make_input(with_dev_deps: bool) -> (Index, Workspace) {
                 targets: vec![target("app", "bin", "crates/app/src/main.rs")],
                 deps: Some(vec!["core-lib".into()]),
                 dev_deps: dd(&["testkit"]),
+                ..Default::default()
             },
             Package {
                 name: "core-lib".into(),
@@ -479,6 +481,7 @@ fn make_input(with_dev_deps: bool) -> (Index, Workspace) {
                 targets: vec![target("core_lib", "lib", "crates/core-lib/src/lib.rs")],
                 deps: Some(Vec::new()),
                 dev_deps: dd(&[]),
+                ..Default::default()
             },
             Package {
                 name: "ext-lib".into(),
@@ -487,6 +490,7 @@ fn make_input(with_dev_deps: bool) -> (Index, Workspace) {
                 targets: vec![target("ext_lib", "lib", "crates/ext-lib/src/lib.rs")],
                 deps: Some(Vec::new()),
                 dev_deps: dd(&[]),
+                ..Default::default()
             },
             Package {
                 name: "test-base".into(),
@@ -495,6 +499,7 @@ fn make_input(with_dev_deps: bool) -> (Index, Workspace) {
                 targets: vec![target("test_base", "lib", "crates/test-base/src/lib.rs")],
                 deps: Some(Vec::new()),
                 dev_deps: dd(&[]),
+                ..Default::default()
             },
             Package {
                 name: "testkit".into(),
@@ -503,6 +508,7 @@ fn make_input(with_dev_deps: bool) -> (Index, Workspace) {
                 targets: vec![target("testkit", "lib", "crates/testkit/src/lib.rs")],
                 deps: Some(vec!["core-lib".into(), "test-base".into()]),
                 dev_deps: dd(&[]),
+                ..Default::default()
             },
         ],
     };
@@ -691,6 +697,7 @@ fn target(name: &str, kind: &str, src: &str, optional_feature: bool) -> Target {
         kind: vec![kind.into()],
         src_path: src.into(),
         optional_feature,
+        ..Default::default()
     }
 }
 
@@ -847,6 +854,7 @@ mod tests {
                 )],
                 deps: Some(vec!["prod".into()]),
                 dev_deps: Some(vec!["dev-kit".into()]),
+                ..Default::default()
             },
             Package {
                 name: "dev-kit".into(),
@@ -855,6 +863,7 @@ mod tests {
                 targets: vec![target("dev_kit", "lib", "crates/dev-kit/src/lib.rs", false)],
                 deps: Some(vec!["prod".into()]),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
             Package {
                 name: "not-indexed".into(),
@@ -868,6 +877,7 @@ mod tests {
                 )],
                 deps: Some(Vec::new()),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
             Package {
                 name: "only-tests".into(),
@@ -881,6 +891,7 @@ mod tests {
                 )],
                 deps: Some(Vec::new()),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
             Package {
                 name: "prod".into(),
@@ -889,6 +900,7 @@ mod tests {
                 targets: vec![target("prod", "lib", "crates/prod/src/lib.rs", false)],
                 deps: Some(Vec::new()),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
             Package {
                 name: "types-only".into(),
@@ -902,6 +914,7 @@ mod tests {
                 )],
                 deps: Some(Vec::new()),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
             Package {
                 name: "xtask".into(),
@@ -910,6 +923,7 @@ mod tests {
                 targets: vec![target("xtask", "bin", "crates/xtask/src/main.rs", false)],
                 deps: Some(Vec::new()),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
         ],
     };
@@ -1254,6 +1268,7 @@ fn main() {
                 )],
                 deps: Some(vec!["demo-lib".into()]),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
             Package {
                 name: "demo-lib".into(),
@@ -1276,6 +1291,7 @@ fn main() {
                 ],
                 deps: Some(Vec::new()),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
         ],
     };

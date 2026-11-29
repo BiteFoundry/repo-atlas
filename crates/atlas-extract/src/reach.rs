@@ -3,8 +3,8 @@
 use crate::index::{Pos, Range, Sym};
 use crate::symbol::Symbol;
 use crate::{
-    Ctx, Def, Input, LIB_KINDS, Role, Site, in_test_dir, is_cfg_test, is_test_attr, path_at,
-    shared_dirs, source, syntax, target_of, trait_name, workspace,
+    Ctx, Def, Input, LIB_KINDS, Role, Site, in_test_dir, is_test_attr, path_at, shared_dirs,
+    source, syntax, target_of, trait_name, workspace,
 };
 use atlas_engine::{NowhereReach, View};
 use atlas_model::schema::{Atlas, Crate, Test};
@@ -221,6 +221,16 @@ pub(crate) fn excluded_crates(
 pub(crate) struct ExampleDocs {
     pub is_example: Vec<bool>,
     pub texts: HashMap<usize, String>,
+}
+
+fn is_cfg_test(attrs: &str) -> bool {
+    let ctx = crate::cfg::CfgContext {
+        test: false,
+        features: None,
+        target: None,
+    };
+    crate::cfg::CfgExpr::all(crate::cfg::parse_attrs_str(attrs)).eval(&ctx)
+        == crate::cfg::Tri::False
 }
 
 fn is_example_target(t: &workspace::Target) -> bool {

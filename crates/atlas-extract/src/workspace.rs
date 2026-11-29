@@ -1,9 +1,12 @@
 //! The cargo workspace: member packages and their targets, from `cargo metadata`. Paths are kept
 //! relative to the workspace root so that the result does not depend on where the checkout is.
+use crate::cfg::{CfgContext, TargetCfg, Tri};
+use crate::config::IndexConfig;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Target {
     pub name: String,
     /// `lib`, `bin`, `test`, `example`, `bench`, `proc-macro`, …
@@ -14,13 +17,59 @@ pub struct Target {
     /// does not turn on (`cargo build` / `cargo install` with default features skips it).
     #[serde(default, skip_serializing_if = "is_false")]
     pub optional_feature: bool,
+    /// `required-features` from `cargo metadata` (empty when none).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Kind of a Cargo dependency edge inside the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DepKind {
+    Normal,
+    Dev,
+    Build,
+}
+
+/// One dependency edge from a workspace package to another workspace package.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DepEdge {
+    /// Target workspace package name.
+    pub package: String,
+    /// Dependency alias when renamed in `Cargo.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<String>,
+    pub kind: DepKind,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub uses_default_features: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl DepEdge {
+    /// The dependency name used in `Cargo.toml` feature syntax (`rename` if set, else `package`).
+    pub fn alias(&self) -> &str {
+        self.rename.as_deref().unwrap_or(self.package.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Package {
     pub name: String,
     /// directory relative to the workspace root ("" for the root package)
@@ -35,6 +84,14 @@ pub struct Package {
     /// the workspace packages it depends on as dev-dependencies; `None` when not known
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_deps: Option<Vec<String>>,
+    /// Feature table from `Cargo.toml` (`feature -> enabled entries`), sorted. `None` when not
+    /// known (a workspace file written before this was recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<BTreeMap<String, Vec<String>>>,
+    /// Detailed workspace dependency edges (normal, dev, build) with feature activation info.
+    /// `None` when not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_edges: Option<Vec<DepEdge>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -65,8 +122,18 @@ struct RawTarget {
 #[derive(Deserialize)]
 struct RawDep {
     name: String,
+    #[serde(default)]
+    rename: Option<String>,
     /// `null` for a normal dependency, `dev` or `build`
     kind: Option<String>,
+    #[serde(default)]
+    optional: bool,
+    #[serde(default = "default_true")]
+    uses_default_features: bool,
+    #[serde(default)]
+    features: Vec<String>,
+    #[serde(default)]
+    target: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -159,20 +226,51 @@ impl Workspace {
                 let defaults = default_features(&p.features);
                 let mut deps = Vec::new();
                 let mut dev_deps = Vec::new();
+                let mut dep_edges = Vec::new();
                 for d in p.dependencies {
                     if !members.contains(&d.name) {
                         continue;
                     }
-                    match d.kind.as_deref() {
-                        None => deps.push(d.name),
-                        Some("dev") => dev_deps.push(d.name),
-                        _ => {}
-                    }
+                    let kind = match d.kind.as_deref() {
+                        None => {
+                            deps.push(d.name.clone());
+                            DepKind::Normal
+                        }
+                        Some("dev") => {
+                            dev_deps.push(d.name.clone());
+                            DepKind::Dev
+                        }
+                        Some("build") => DepKind::Build,
+                        _ => continue,
+                    };
+                    let mut feats = d.features;
+                    feats.sort();
+                    feats.dedup();
+                    dep_edges.push(DepEdge {
+                        package: d.name,
+                        rename: d.rename,
+                        kind,
+                        optional: d.optional,
+                        uses_default_features: d.uses_default_features,
+                        features: feats,
+                        target: d.target,
+                    });
                 }
                 deps.sort();
                 deps.dedup();
                 dev_deps.sort();
                 dev_deps.dedup();
+                dep_edges.sort();
+                dep_edges.dedup();
+                let features: BTreeMap<String, Vec<String>> = p
+                    .features
+                    .into_iter()
+                    .map(|(k, mut v)| {
+                        v.sort();
+                        v.dedup();
+                        (k, v)
+                    })
+                    .collect();
                 Package {
                     name: p.name,
                     dir: rel(root, p.manifest_path.parent().unwrap_or(root)),
@@ -183,16 +281,25 @@ impl Workspace {
                     targets: p
                         .targets
                         .into_iter()
-                        .map(|t| Target {
-                            name: t.name,
-                            kind: t.kind,
-                            src_path: rel(root, &t.src_path),
-                            optional_feature: !t.required_features.is_empty()
-                                && t.required_features.iter().any(|f| !defaults.contains(f)),
+                        .map(|t| {
+                            let optional_feature = !t.required_features.is_empty()
+                                && t.required_features.iter().any(|f| !defaults.contains(f));
+                            let mut required_features = t.required_features;
+                            required_features.sort();
+                            required_features.dedup();
+                            Target {
+                                name: t.name,
+                                kind: t.kind,
+                                src_path: rel(root, &t.src_path),
+                                optional_feature,
+                                required_features,
+                            }
                         })
                         .collect(),
                     deps: Some(deps),
                     dev_deps: Some(dev_deps),
+                    features: Some(features),
+                    dep_edges: Some(dep_edges),
                 }
             })
             .collect();
@@ -343,6 +450,360 @@ impl Workspace {
             _ => file,
         }
     }
+
+    /// True when every package carries `features` and `dep_edges` from `cargo metadata`.
+    pub fn has_feature_metadata(&self) -> bool {
+        self.packages
+            .iter()
+            .all(|p| p.features.is_some() && p.dep_edges.is_some())
+    }
+
+    /// Resolves effective workspace features separately for product builds (normal + build
+    /// dependencies of non-dev-only packages) and dev/test builds (including dev-dependencies),
+    /// plus per-program product feature maps for each non-dev-only workspace package.
+    ///
+    /// Returns `None` when the workspace lacks feature/dependency metadata (older `workspace.json`).
+    pub fn resolve_features(
+        &self,
+        req: &FeatureRequest,
+        target_cfg: Option<&TargetCfg>,
+        target_triple: Option<&str>,
+    ) -> Option<ResolvedFeatures> {
+        if !self.has_feature_metadata() {
+            return None;
+        }
+        let dev_only = self.dev_only_crates();
+        let all_roots: Vec<&str> = self.packages.iter().map(|p| p.name.as_str()).collect();
+        let prod_roots: Vec<&str> = self
+            .packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .filter(|n| !dev_only.contains(n))
+            .collect();
+
+        let (product, _) =
+            self.resolve_for_roots(&prod_roots, req, target_cfg, target_triple, false, true);
+        let (dev, _) =
+            self.resolve_for_roots(&all_roots, req, target_cfg, target_triple, true, true);
+
+        let mut per_program = Vec::with_capacity(prod_roots.len());
+        for &root in &prod_roots {
+            let (features, linked) =
+                self.resolve_for_roots(&[root], req, target_cfg, target_triple, false, false);
+            per_program.push(ProgramFeatures {
+                root: root.to_string(),
+                linked,
+                features,
+            });
+        }
+
+        Some(ResolvedFeatures {
+            product,
+            dev,
+            per_program,
+        })
+    }
+
+    /// Fixed-point Cargo feature resolver over workspace packages starting from `roots`.
+    /// Returns `(features_by_package, active_normal_packages)`.
+    fn resolve_for_roots(
+        &self,
+        roots: &[&str],
+        req: &FeatureRequest,
+        target_cfg: Option<&TargetCfg>,
+        target_triple: Option<&str>,
+        include_dev: bool,
+        include_build: bool,
+    ) -> (BTreeMap<String, BTreeSet<String>>, HashSet<String>) {
+        let by_name: HashMap<&str, &Package> =
+            self.packages.iter().map(|p| (p.name.as_str(), p)).collect();
+        let root_set: HashSet<&str> = roots.iter().copied().collect();
+        let target_eval_ctx = CfgContext {
+            test: include_dev,
+            features: None,
+            target: target_cfg,
+        };
+
+        let mut active_pkgs: HashSet<&str> = roots.iter().copied().collect();
+        let mut linked_normal: HashSet<&str> = roots.iter().copied().collect();
+        let mut enabled: BTreeMap<&str, BTreeSet<String>> = self
+            .packages
+            .iter()
+            .map(|p| (p.name.as_str(), BTreeSet::new()))
+            .collect();
+        let mut enabled_opt: HashMap<&str, HashSet<usize>> = HashMap::new();
+        let mut initialized_req: HashSet<&str> = HashSet::new();
+
+        let edge_eligible = |pkg: &str, edge: &DepEdge| -> bool {
+            let kind_ok = match edge.kind {
+                DepKind::Normal => true,
+                DepKind::Build => include_build,
+                DepKind::Dev => include_dev && root_set.contains(pkg),
+            };
+            if !kind_ok {
+                return false;
+            }
+            edge.target.as_deref().is_none_or(|spec| {
+                target_eval_ctx.eval_target_spec(spec, target_triple) != Tri::False
+            })
+        };
+
+        loop {
+            let mut changed = false;
+            let current_active: Vec<&str> = active_pkgs.iter().copied().collect();
+            for pkg_name in current_active {
+                let Some(pkg) = by_name.get(pkg_name).copied() else {
+                    continue;
+                };
+                let Some(pkg_feats) = pkg.features.as_ref() else {
+                    continue;
+                };
+                let Some(pkg_edges) = pkg.dep_edges.as_ref() else {
+                    continue;
+                };
+
+                // Apply workspace-level requested features once per active package.
+                if initialized_req.insert(pkg_name) {
+                    if req.all_features {
+                        for k in pkg_feats.keys() {
+                            changed |= enabled.entry(pkg_name).or_default().insert(k.clone());
+                        }
+                    } else {
+                        if !req.no_default_features
+                            && root_set.contains(pkg_name)
+                            && pkg_feats.contains_key("default")
+                        {
+                            changed |= enabled
+                                .entry(pkg_name)
+                                .or_default()
+                                .insert("default".to_string());
+                        }
+                        for spec in &req.features {
+                            match spec.split_once('/') {
+                                None => {
+                                    if pkg_feats.contains_key(spec) {
+                                        changed |= enabled
+                                            .entry(pkg_name)
+                                            .or_default()
+                                            .insert(spec.clone());
+                                    }
+                                }
+                                Some((target_pkg, feat)) => {
+                                    if target_pkg == pkg_name && pkg_feats.contains_key(feat) {
+                                        changed |= enabled
+                                            .entry(pkg_name)
+                                            .or_default()
+                                            .insert(feat.to_string());
+                                    } else if !by_name.contains_key(target_pkg) {
+                                        // Dependency alias syntax `dep/feat` pointing to a workspace dep
+                                        for (idx, edge) in pkg_edges.iter().enumerate() {
+                                            if edge.alias() == target_pkg
+                                                && edge_eligible(pkg_name, edge)
+                                            {
+                                                if edge.optional {
+                                                    changed |= enabled_opt
+                                                        .entry(pkg_name)
+                                                        .or_default()
+                                                        .insert(idx);
+                                                }
+                                                if by_name
+                                                    .get(edge.package.as_str())
+                                                    .and_then(|p| p.features.as_ref())
+                                                    .is_some_and(|fs| fs.contains_key(feat))
+                                                {
+                                                    changed |= enabled
+                                                        .entry(edge.package.as_str())
+                                                        .or_default()
+                                                        .insert(feat.to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Expand enabled features of `pkg_name`.
+                let active_feats: Vec<String> = enabled
+                    .get(pkg_name)
+                    .map(|s| s.iter().cloned().collect())
+                    .unwrap_or_default();
+                for feat in active_feats {
+                    let Some(entries) = pkg_feats.get(&feat) else {
+                        continue;
+                    };
+                    for entry in entries {
+                        if let Some(alias) = entry.strip_prefix("dep:") {
+                            for (idx, edge) in pkg_edges.iter().enumerate() {
+                                if edge.alias() == alias
+                                    && edge.optional
+                                    && edge_eligible(pkg_name, edge)
+                                {
+                                    changed |= enabled_opt.entry(pkg_name).or_default().insert(idx);
+                                }
+                            }
+                        } else if let Some((alias, sub)) = entry.split_once("?/") {
+                            for (idx, edge) in pkg_edges.iter().enumerate() {
+                                let is_on = !edge.optional
+                                    || enabled_opt.get(pkg_name).is_some_and(|s| s.contains(&idx));
+                                if edge.alias() == alias
+                                    && is_on
+                                    && edge_eligible(pkg_name, edge)
+                                    && by_name
+                                        .get(edge.package.as_str())
+                                        .and_then(|p| p.features.as_ref())
+                                        .is_some_and(|fs| fs.contains_key(sub))
+                                {
+                                    changed |= enabled
+                                        .entry(edge.package.as_str())
+                                        .or_default()
+                                        .insert(sub.to_string());
+                                }
+                            }
+                        } else if let Some((alias, sub)) = entry.split_once('/') {
+                            for (idx, edge) in pkg_edges.iter().enumerate() {
+                                if edge.alias() == alias && edge_eligible(pkg_name, edge) {
+                                    if edge.optional {
+                                        changed |=
+                                            enabled_opt.entry(pkg_name).or_default().insert(idx);
+                                    }
+                                    if by_name
+                                        .get(edge.package.as_str())
+                                        .and_then(|p| p.features.as_ref())
+                                        .is_some_and(|fs| fs.contains_key(sub))
+                                    {
+                                        changed |= enabled
+                                            .entry(edge.package.as_str())
+                                            .or_default()
+                                            .insert(sub.to_string());
+                                    }
+                                }
+                            }
+                        } else {
+                            if pkg_feats.contains_key(entry) {
+                                changed |=
+                                    enabled.entry(pkg_name).or_default().insert(entry.clone());
+                            }
+                            for (idx, edge) in pkg_edges.iter().enumerate() {
+                                if edge.alias() == entry
+                                    && edge.optional
+                                    && edge_eligible(pkg_name, edge)
+                                {
+                                    changed |= enabled_opt.entry(pkg_name).or_default().insert(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Propagate along active dependency edges.
+                for (idx, edge) in pkg_edges.iter().enumerate() {
+                    if !edge_eligible(pkg_name, edge) {
+                        continue;
+                    }
+                    if edge.optional && !enabled_opt.get(pkg_name).is_some_and(|s| s.contains(&idx))
+                    {
+                        continue;
+                    }
+                    let dep_name = edge.package.as_str();
+                    if active_pkgs.insert(dep_name) {
+                        changed = true;
+                    }
+                    if edge.kind == DepKind::Normal
+                        && linked_normal.contains(pkg_name)
+                        && linked_normal.insert(dep_name)
+                    {
+                        changed = true;
+                    }
+                    let Some(dep_pkg) = by_name.get(dep_name).copied() else {
+                        continue;
+                    };
+                    let Some(dep_feats) = dep_pkg.features.as_ref() else {
+                        continue;
+                    };
+                    if edge.uses_default_features && dep_feats.contains_key("default") {
+                        changed |= enabled
+                            .entry(dep_name)
+                            .or_default()
+                            .insert("default".to_string());
+                    }
+                    for f in &edge.features {
+                        if dep_feats.contains_key(f) {
+                            changed |= enabled.entry(dep_name).or_default().insert(f.clone());
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let out_feats = enabled
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let out_linked = linked_normal.into_iter().map(String::from).collect();
+        (out_feats, out_linked)
+    }
+}
+
+/// Requested Cargo feature options (`--features`, `--all-features`, `--no-default-features`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeatureRequest {
+    pub features: Vec<String>,
+    pub all_features: bool,
+    pub no_default_features: bool,
+}
+
+impl FeatureRequest {
+    pub fn from_index_config(cfg: Option<&IndexConfig>) -> Self {
+        let Some(c) = cfg else {
+            return Self::default();
+        };
+        let mut features: Vec<String> = c
+            .features
+            .iter()
+            .flat_map(|s| s.split(|ch: char| ch == ',' || ch.is_whitespace()))
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        features.sort();
+        features.dedup();
+        Self {
+            features,
+            all_features: c.all_features,
+            no_default_features: c.no_default_features,
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.features.is_empty() && !self.all_features && !self.no_default_features
+    }
+}
+
+/// One non-dev-only package's product build: the crates linked together and the product features
+/// active on each crate in that build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramFeatures {
+    pub root: String,
+    pub linked: HashSet<String>,
+    pub features: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Workspace-wide product vs dev/test feature resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedFeatures {
+    /// Union of product features per package across all non-dev-only workspace packages.
+    pub product: BTreeMap<String, BTreeSet<String>>,
+    /// Features per package when dev-dependencies are unified (matching `cargo test` /
+    /// `rust-analyzer`).
+    pub dev: BTreeMap<String, BTreeSet<String>>,
+    /// Per-program product feature maps for checking whether two crates can be linked together
+    /// with specific `#[cfg(...)]` conditions active.
+    pub per_program: Vec<ProgramFeatures>,
 }
 
 #[cfg(test)]
@@ -515,5 +976,133 @@ mod tests {
             serde_json::from_str(r#"{"name":"x","kind":["bin"],"src_path":"src/main.rs"}"#)
                 .expect("old target");
         assert!(!old.optional_feature);
+        assert!(old.required_features.is_empty());
+    }
+
+    #[test]
+    fn resolves_product_vs_dev_and_per_program_features() {
+        let json = r#"{
+            "workspace_root": "/w",
+            "packages": [
+                {
+                    "name": "core",
+                    "manifest_path": "/w/core/Cargo.toml",
+                    "description": null,
+                    "features": {
+                        "default": ["base"],
+                        "base": [],
+                        "mock-support": [],
+                        "admin-only": [],
+                        "unix-extra": []
+                    },
+                    "targets": [{"name": "core", "kind": ["lib"], "src_path": "/w/core/src/lib.rs"}],
+                    "dependencies": [
+                        {"name": "core", "kind": "dev", "features": ["mock-support"], "uses_default_features": true}
+                    ]
+                },
+                {
+                    "name": "app",
+                    "manifest_path": "/w/app/Cargo.toml",
+                    "description": null,
+                    "features": {},
+                    "targets": [{"name": "app", "kind": ["bin"], "src_path": "/w/app/src/main.rs"}],
+                    "dependencies": [
+                        {"name": "core", "kind": null, "features": [], "uses_default_features": true},
+                        {"name": "core", "kind": "dev", "features": ["mock-support"], "uses_default_features": true},
+                        {"name": "testkit", "kind": "dev", "features": [], "uses_default_features": true},
+                        {"name": "core", "kind": null, "features": ["unix-extra"], "uses_default_features": true, "target": "cfg(unix)"}
+                    ]
+                },
+                {
+                    "name": "admin",
+                    "manifest_path": "/w/admin/Cargo.toml",
+                    "description": null,
+                    "features": {},
+                    "targets": [{"name": "admin", "kind": ["bin"], "src_path": "/w/admin/src/main.rs"}],
+                    "dependencies": [
+                        {"name": "core", "kind": null, "features": ["admin-only"], "uses_default_features": true}
+                    ]
+                },
+                {
+                    "name": "testkit",
+                    "manifest_path": "/w/testkit/Cargo.toml",
+                    "description": null,
+                    "features": {},
+                    "targets": [{"name": "testkit", "kind": ["lib"], "src_path": "/w/testkit/src/lib.rs"}],
+                    "dependencies": [
+                        {"name": "core", "kind": null, "features": ["mock-support"], "uses_default_features": true}
+                    ]
+                }
+            ]
+        }"#;
+        let ws = Workspace::from_metadata(json).expect("metadata");
+        let win = TargetCfg::from_rustc_print_cfg("windows\ntarget_os=\"windows\"\n");
+
+        let def = ws
+            .resolve_features(
+                &FeatureRequest::default(),
+                Some(&win),
+                Some("x86_64-pc-windows-msvc"),
+            )
+            .expect("resolved");
+        // In product builds on Windows: `base`, `default`, and `admin-only` (from normal dep of
+        // `admin`) are active on `core`; `mock-support` (dev dep and testkit's normal dep) and
+        // `unix-extra` (cfg(unix) dep) are NOT active.
+        assert_eq!(
+            def.product["core"],
+            ["admin-only", "base", "default"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        );
+        // In dev/test builds on Windows: `mock-support` IS active.
+        assert!(def.dev["core"].contains("mock-support"));
+        assert!(!def.dev["core"].contains("unix-extra"));
+
+        // Per-program: `app` does NOT have `admin-only` on `core`, whereas `admin` does.
+        let app_prog = def.per_program.iter().find(|p| p.root == "app").unwrap();
+        let admin_prog = def.per_program.iter().find(|p| p.root == "admin").unwrap();
+        assert!(!app_prog.features["core"].contains("admin-only"));
+        assert!(!app_prog.features["core"].contains("mock-support"));
+        assert!(admin_prog.features["core"].contains("admin-only"));
+
+        // Explicit `--features mock-support`: now active in product builds too.
+        let explicit = ws
+            .resolve_features(
+                &FeatureRequest {
+                    features: vec!["mock-support".into()],
+                    all_features: false,
+                    no_default_features: false,
+                },
+                Some(&win),
+                Some("x86_64-pc-windows-msvc"),
+            )
+            .expect("resolved");
+        assert!(explicit.product["core"].contains("mock-support"));
+        let app_explicit = explicit
+            .per_program
+            .iter()
+            .find(|p| p.root == "app")
+            .unwrap();
+        assert!(app_explicit.features["core"].contains("mock-support"));
+
+        // On Linux, `unix-extra` IS active in `app`'s product build.
+        let linux = TargetCfg::from_rustc_print_cfg("unix\ntarget_os=\"linux\"\n");
+        let on_linux = ws
+            .resolve_features(
+                &FeatureRequest::default(),
+                Some(&linux),
+                Some("x86_64-unknown-linux-gnu"),
+            )
+            .expect("resolved");
+        assert!(on_linux.product["core"].contains("unix-extra"));
+
+        // Old workspace.json without feature metadata yields None.
+        let old_json = r#"{"packages":[{"name":"a","dir":"a","targets":[{"name":"a","kind":["lib"],"src_path":"a/src/lib.rs"}],"deps":[]}]}"#;
+        let old: Workspace = serde_json::from_str(old_json).expect("old");
+        assert!(
+            old.resolve_features(&FeatureRequest::default(), None, None)
+                .is_none()
+        );
     }
 }

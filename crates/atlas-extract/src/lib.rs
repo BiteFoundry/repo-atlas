@@ -17,7 +17,9 @@
 
 mod adapters;
 mod callback;
+pub mod cfg;
 mod clap_builder;
+pub mod conditions;
 pub mod config;
 mod const_init;
 mod convert;
@@ -119,6 +121,9 @@ pub struct BuildReport {
     pub graph_crates: usize,
     /// workspace member crates absent from the public graph, with the observed reason
     pub excluded_crates: Vec<ExcludedCrate>,
+    /// requested feature options vs observed indexer/compiler build conditions and provenance (D5)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_conditions: Option<conditions::BuildConditions>,
 }
 
 /// Functions no command reaches (`atlas_engine::Unreached`): `library` implement a trait from
@@ -201,19 +206,14 @@ struct Def {
     item: source::Item,
     role: Role,
     integration: bool,
+    /// effective `#[cfg(...)]` gating this definition (from module chain, file, impl, and item)
+    cfg: cfg::CfgExpr,
 }
 
 fn is_test_attr(attrs: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| regex::Regex::new(r"#\[\s*(?:[A-Za-z_][\w]*::)*test\b").expect("pattern"))
         .is_match(attrs)
-}
-
-fn is_cfg_test(attrs: &str) -> bool {
-    attrs
-        .split_whitespace()
-        .collect::<String>()
-        .contains("cfg(test)")
 }
 
 /// Built-in standard library traits that `#[derive(...)]` can generate impls for.
@@ -540,8 +540,17 @@ pub fn check_workspace_match(
 /// Like [`extract`], but stops before reading sources when no SCIP document falls in a
 /// workspace package folder.
 pub fn try_extract(input: &Input) -> Result<(Atlas, BuildReport), ExtractError> {
+    try_extract_with_conditions(input, &conditions::BuildEnv::direct(input.config))
+}
+
+/// Like [`try_extract`], using observed build environment metadata for `#[cfg(...)]` evaluation
+/// and D5 report provenance.
+pub fn try_extract_with_conditions(
+    input: &Input,
+    env: &conditions::BuildEnv,
+) -> Result<(Atlas, BuildReport), ExtractError> {
     check_workspace_match(input.index, input.workspace)?;
-    Ok(extract(input))
+    Ok(extract_with_conditions(input, env))
 }
 
 /// What the SCIP documents' source files gave: their text (none for files the graph leaves out)
@@ -583,9 +592,9 @@ fn read_sources(
     Sources { texts, skip_doc }
 }
 
-/// The module symbols marked `#[cfg(test)]`, which everything under them follows into test code.
-fn cfg_test_modules(ix: &Index, texts: &[Option<String>]) -> Vec<String> {
-    let mut test_modules: Vec<String> = Vec::new();
+/// Module symbols carrying `#[cfg(...)]` attributes, which everything under them inherits.
+fn cfg_module_symbols(ix: &Index, texts: &[Option<String>]) -> Vec<(String, cfg::CfgExpr)> {
+    let mut out = Vec::new();
     for (di, d) in ix.documents.iter().enumerate() {
         let Some(text) = &texts[di] else { continue };
         let lines: Vec<&str> = text.lines().collect();
@@ -593,13 +602,158 @@ fn cfg_test_modules(ix: &Index, texts: &[Option<String>]) -> Vec<String> {
             if ix.kind(&def.symbol) == Kind::Module
                 && def.symbol.ends_with('/')
                 && let Some(it) = source::cut(&lines, def.range)
-                && is_cfg_test(&it.attrs)
             {
-                test_modules.push(def.symbol.to_string());
+                let cfgs = cfg::parse_attrs_str(&it.attrs);
+                if !cfgs.is_empty() {
+                    out.push((def.symbol.to_string(), cfg::CfgExpr::all(cfgs)));
+                }
             }
         }
     }
-    test_modules
+    out
+}
+
+fn normalize_rel_path(base: &str, rel: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for s in [base, rel] {
+        for seg in s.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+    }
+    parts.join("/")
+}
+
+/// Resolves an out-of-line `mod` declaration to its candidate target file paths and optional
+/// submodule directory prefix (without `.rs`).
+fn resolve_out_of_line_mod(
+    parent_file: &str,
+    m: &syntax::OutOfLineMod,
+    target_roots: &HashSet<&str>,
+) -> (Vec<String>, Option<String>) {
+    let (dir, base) = parent_file.rsplit_once('/').unwrap_or(("", parent_file));
+    let stem = base.strip_suffix(".rs").unwrap_or(base);
+    let mut cur_dir =
+        if ["mod", "lib", "main"].contains(&stem) || target_roots.contains(parent_file) {
+            dir.to_string()
+        } else {
+            normalize_rel_path(dir, stem)
+        };
+    for (inline_name, inline_path) in &m.inline_parents {
+        match inline_path {
+            Some(p) => cur_dir = normalize_rel_path(&cur_dir, p),
+            None => cur_dir = normalize_rel_path(&cur_dir, inline_name),
+        }
+    }
+    if let Some(p) = &m.path {
+        let resolved = normalize_rel_path(&cur_dir, p);
+        if let Some(prefix) = resolved.strip_suffix(".rs") {
+            return (vec![resolved.clone()], Some(prefix.to_string()));
+        }
+        return (
+            vec![format!("{resolved}.rs"), format!("{resolved}/mod.rs")],
+            Some(resolved),
+        );
+    }
+    let target = normalize_rel_path(&cur_dir, &m.name);
+    (
+        vec![format!("{target}.rs"), format!("{target}/mod.rs")],
+        Some(target),
+    )
+}
+
+/// Propagates `#[cfg(...)]` predicates from parent `mod name;` declarations and file-level
+/// `#![cfg(...)]` attributes across the workspace module tree.
+fn doc_cfgs(ix: &Index, ws: &Workspace, syntax: &[Option<syntax::Syntax>]) -> Vec<cfg::CfgExpr> {
+    let n = ix.documents.len();
+    let target_roots: HashSet<&str> = ws
+        .packages
+        .iter()
+        .flat_map(|p| p.targets.iter().map(|t| t.src_path.as_str()))
+        .collect();
+    let path_to_doc: HashMap<&str, usize> = ix
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(di, d)| (d.path.as_str(), di))
+        .collect();
+
+    let mut incoming: Vec<Vec<(usize, cfg::CfgExpr)>> = vec![Vec::new(); n];
+    let mut prefix_rules: Vec<(usize, String, cfg::CfgExpr)> = Vec::new();
+    for (di, syn) in syntax.iter().enumerate() {
+        let Some(syn) = syn else { continue };
+        let parent_path = ix.documents[di].path.as_str();
+        for m in &syn.out_of_line_mods {
+            let edge_cfg = cfg::CfgExpr::all(m.cfgs.iter().cloned());
+            let (candidates, prefix) = resolve_out_of_line_mod(parent_path, m, &target_roots);
+            for cand in candidates {
+                if let Some(&child_di) = path_to_doc.get(cand.as_str())
+                    && child_di != di
+                {
+                    incoming[child_di].push((di, edge_cfg.clone()));
+                }
+            }
+            if let Some(prefix) = prefix
+                && !edge_cfg.is_unconditional()
+            {
+                prefix_rules.push((di, prefix, edge_cfg));
+            }
+        }
+    }
+
+    // Fallback for files nested under a gated module directory whose intermediate `mod.rs` was not
+    // parsed or linked directly.
+    for (di, d) in ix.documents.iter().enumerate() {
+        if !incoming[di].is_empty() || target_roots.contains(d.path.as_str()) {
+            continue;
+        }
+        for (parent_di, prefix, edge_cfg) in &prefix_rules {
+            if *parent_di != di
+                && d.path
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+            {
+                incoming[di].push((*parent_di, edge_cfg.clone()));
+            }
+        }
+    }
+
+    let file_own: Vec<cfg::CfgExpr> = syntax
+        .iter()
+        .map(|s| {
+            s.as_ref()
+                .map(|s| cfg::CfgExpr::all(s.file_cfgs.iter().cloned()))
+                .unwrap_or(cfg::CfgExpr::True)
+        })
+        .collect();
+
+    let mut effective = file_own.clone();
+    let max_iters = n.clamp(1, 32);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for di in 0..n {
+            if incoming[di].is_empty() || target_roots.contains(ix.documents[di].path.as_str()) {
+                continue;
+            }
+            let inherited = cfg::CfgExpr::any(incoming[di].iter().map(|(parent_di, edge_cfg)| {
+                cfg::CfgExpr::all([effective[*parent_di].clone(), edge_cfg.clone()])
+            }));
+            let next = cfg::CfgExpr::all([inherited, file_own[di].clone()]);
+            if next != effective[di] {
+                effective[di] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    effective
 }
 
 /// Parses each readable source; files that do not parse are listed in the report.
@@ -672,13 +826,17 @@ struct DocDefs<'a> {
 
 /// Collects the functions of the workspace packages with their role (graph, test or test-only),
 /// plus the derives and non-function symbols the later steps look at.
+#[allow(clippy::too_many_arguments)]
 fn collect_defs<'a>(
     input: &Input<'a>,
     members: &HashSet<&str>,
     texts: &[Option<String>],
     syntax: &[Option<syntax::Syntax>],
-    test_modules: &[String],
+    cfg_modules: &[(String, cfg::CfgExpr)],
+    doc_cfgs: &[cfg::CfgExpr],
     test_dirs: &[String],
+    resolved: Option<&workspace::ResolvedFeatures>,
+    target_cfg: Option<&cfg::TargetCfg>,
     report: &mut BuildReport,
 ) -> Collected<'a> {
     let ix = input.index;
@@ -700,10 +858,33 @@ fn collect_defs<'a>(
             let lines: Vec<&str> = text.lines().collect();
             let integration = ws.in_package(&d.path).starts_with("tests/");
             let test_file = in_test_dir(test_dirs, &d.path);
-            let dev_only_pkg = ws
-                .package_of(&d.path)
-                .is_some_and(|p| dev_only.contains(p.name.as_str()));
+            let pkg_name = ws.package_of(&d.path).map(|p| p.name.as_str());
+            let dev_only_pkg = pkg_name.is_some_and(|n| dev_only.contains(n));
             let syn = syntax[di].as_ref();
+            let eval_prod = |pkg: &str, expr: &cfg::CfgExpr| -> bool {
+                let prod_ctx = cfg::CfgContext {
+                    test: false,
+                    features: resolved.and_then(|r| r.product.get(pkg)),
+                    target: target_cfg,
+                };
+                expr.eval(&prod_ctx) != cfg::Tri::False
+            };
+            let combine_cfg = |symbol: &str, at: Pos, attrs: &str| -> cfg::CfgExpr {
+                let mut parts = Vec::new();
+                if !doc_cfgs[di].is_unconditional() {
+                    parts.push(doc_cfgs[di].clone());
+                }
+                if let Some(s) = syn {
+                    parts.extend(s.cfgs_at(at));
+                }
+                parts.extend(cfg::parse_attrs_str(attrs));
+                for (mod_sym, mod_cfg) in cfg_modules {
+                    if symbol.starts_with(mod_sym.as_str()) {
+                        parts.push(mod_cfg.clone());
+                    }
+                }
+                cfg::CfgExpr::all(parts)
+            };
             for def in &d.defs {
                 let kind = ix.kind(&def.symbol);
                 // record derived standard traits on workspace types (N5) and non-test const/static/type
@@ -733,11 +914,8 @@ fn collect_defs<'a>(
                 if !integration
                     && !test_file
                     && !dev_only_pkg
-                    && !test_modules
-                        .iter()
-                        .any(|m| def.symbol.starts_with(m.as_str()))
-                    && Symbol::parse(&def.symbol)
-                        .is_some_and(|s| members.contains(s.package.as_str()))
+                    && let Some(sym) = Symbol::parse(&def.symbol)
+                    && members.contains(sym.package.as_str())
                 {
                     let is_const_or_type = matches!(
                         kind,
@@ -754,10 +932,15 @@ fn collect_defs<'a>(
                             || lines
                                 .get(def.at.line as usize)
                                 .is_some_and(|l| is_const_or_static_sig(l))));
-                    if is_const_or_type
-                        && source::cut(&lines, def.range).is_none_or(|it| !is_cfg_test(&it.attrs))
-                    {
-                        out.prod_non_fn_symbols.push(&def.symbol);
+                    if is_const_or_type {
+                        let attrs = source::cut(&lines, def.range)
+                            .map(|it| it.attrs)
+                            .unwrap_or_default();
+                        let item_cfg = combine_cfg(&def.symbol, def.at, &attrs);
+                        let pkg = pkg_name.unwrap_or(sym.package.as_str());
+                        if eval_prod(pkg, &item_cfg) {
+                            out.prod_non_fn_symbols.push(&def.symbol);
+                        }
                     }
                 }
                 // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
@@ -783,16 +966,12 @@ fn collect_defs<'a>(
                     out.trait_declarations += 1;
                     continue;
                 }
+                let def_cfg = combine_cfg(&def.symbol, def.at, &item.attrs);
+                let pkg = pkg_name.unwrap_or(sym.package.as_str());
+                let prod_active = eval_prod(pkg, &def_cfg);
                 let role = if is_test_attr(&item.attrs) {
                     Role::Test
-                } else if integration
-                    || test_file
-                    || dev_only_pkg
-                    || test_modules
-                        .iter()
-                        .any(|m| def.symbol.starts_with(m.as_str()))
-                    || is_cfg_test(&item.attrs)
-                {
+                } else if integration || test_file || dev_only_pkg || !prod_active {
                     Role::TestOnly
                 } else {
                     Role::Graph
@@ -806,6 +985,7 @@ fn collect_defs<'a>(
                     item,
                     role,
                     integration,
+                    cfg: def_cfg,
                 });
             }
             // the derives were read with syn: let proc-macro2 drop its copies of the items
@@ -929,6 +1109,7 @@ fn narrowed_impls(
 /// `call` or `spawn` edges to the function referred to, and `dyn` edges to the implementations
 /// when it is a workspace trait method. Returns the sites per function and how many call sites
 /// each function has from graph functions.
+#[allow(clippy::too_many_arguments)]
 fn reference_sites(
     ctx: &Ctx,
     defs: &[Def],
@@ -937,6 +1118,8 @@ fn reference_sites(
     impls: &HashMap<(&str, &str), Vec<usize>>,
     narrowed: &HashMap<(usize, Pos), HashSet<usize>>,
     found: &adapters::Found,
+    resolved: Option<&workspace::ResolvedFeatures>,
+    target_cfg: Option<&cfg::TargetCfg>,
 ) -> (Vec<Vec<Site>>, Vec<u64>) {
     let ix = ctx.ix;
     let linkable = ctx.ws.linkable();
@@ -1029,12 +1212,37 @@ fn reference_sites(
                                 continue;
                             }
                         }
-                        // an implementation in a crate no program links with the caller's crate
-                        // cannot be what the call reaches
-                        let together = linkable.as_ref().is_none_or(|l| {
-                            l.get(defs[from].sym.package.as_str())
-                                .is_some_and(|s| s.contains(defs[to].sym.package.as_str()))
-                        });
+                        // an implementation in a crate no product program links with the caller's
+                        // crate under compatible cfg/feature conditions cannot be reached
+                        let together = if defs[from].role == Role::Graph
+                            && let Some(res) = resolved
+                        {
+                            let from_pkg = defs[from].sym.package.as_str();
+                            let to_pkg = defs[to].sym.package.as_str();
+                            res.per_program.iter().any(|prog| {
+                                if !prog.linked.contains(from_pkg) || !prog.linked.contains(to_pkg)
+                                {
+                                    return false;
+                                }
+                                let from_ctx = cfg::CfgContext {
+                                    test: false,
+                                    features: prog.features.get(from_pkg),
+                                    target: target_cfg,
+                                };
+                                let to_ctx = cfg::CfgContext {
+                                    test: false,
+                                    features: prog.features.get(to_pkg),
+                                    target: target_cfg,
+                                };
+                                defs[from].cfg.eval(&from_ctx) != cfg::Tri::False
+                                    && defs[to].cfg.eval(&to_ctx) != cfg::Tri::False
+                            })
+                        } else {
+                            linkable.as_ref().is_none_or(|l| {
+                                l.get(defs[from].sym.package.as_str())
+                                    .is_some_and(|s| s.contains(defs[to].sym.package.as_str()))
+                            })
+                        };
                         if to != from && together {
                             got.push((
                                 from,
@@ -1296,11 +1504,12 @@ fn build_commands(
     found_commands: Vec<Command>,
     functions: &[Function],
     test_dirs: &[String],
+    doc_test_only: &[bool],
     config: &config::Config,
     report: &mut BuildReport,
 ) -> Vec<Command> {
     let mut commands = found_commands;
-    commands.extend(bin_commands(ctx, functions, test_dirs));
+    commands.extend(bin_commands(ctx, functions, test_dirs, doc_test_only));
     let fn_ids: HashSet<&str> = functions.iter().map(|f| f.id.as_str()).collect();
     for c in config.commands() {
         if fn_ids.contains(c.root.as_str()) {
@@ -1437,17 +1646,53 @@ fn measure_reach(
 }
 
 pub fn extract(input: &Input) -> (Atlas, BuildReport) {
+    extract_with_conditions(input, &conditions::BuildEnv::direct(input.config))
+}
+
+/// Like [`extract`], using observed build environment metadata (`target_triple`, `target_cfg`,
+/// rust-analyzer provenance) for D2 `#[cfg(...)]` filtering and D5 report provenance.
+pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (Atlas, BuildReport) {
     let ix = input.index;
     let ws = input.workspace;
     let members: HashSet<&str> = ws.packages.iter().map(|p| p.name.as_str()).collect();
     let mut report = BuildReport::default();
 
+    let feat_req = workspace::FeatureRequest::from_index_config(input.config.index.as_ref());
+    let target_cfg = env.target_cfg.as_ref();
+    let resolved = ws.resolve_features(&feat_req, target_cfg, env.target_triple.as_deref());
+    report.build_conditions = Some(conditions::build_report(
+        env,
+        ws,
+        &feat_req,
+        resolved.as_ref(),
+    ));
+
     // 1. definitions in workspace files
     let example_docs = reach::find_example_docs(input);
     let Sources { texts, skip_doc } = read_sources(input, &example_docs, &mut report);
-    let test_modules = cfg_test_modules(ix, &texts);
+    let cfg_modules = cfg_module_symbols(ix, &texts);
     let syntax = parse_sources(ix, &texts, &mut report);
     let test_dirs = test_module_dirs(ix, &syntax);
+    let doc_cfg_list = doc_cfgs(ix, ws, &syntax);
+    let doc_test_only: Vec<bool> = ix
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(di, d)| {
+            if in_test_dir(&test_dirs, &d.path) {
+                return true;
+            }
+            let Some(pkg) = ws.package_of(&d.path) else {
+                return false;
+            };
+            let prod_ctx = cfg::CfgContext {
+                test: false,
+                features: resolved.as_ref().and_then(|r| r.product.get(&pkg.name)),
+                target: target_cfg,
+            };
+            doc_cfg_list[di].eval(&prod_ctx) == cfg::Tri::False
+        })
+        .collect();
     let Collected {
         defs,
         prod_non_fn_symbols,
@@ -1457,8 +1702,11 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         &members,
         &texts,
         &syntax,
-        &test_modules,
+        &cfg_modules,
+        &doc_cfg_list,
         &test_dirs,
+        resolved.as_ref(),
+        target_cfg,
         &mut report,
     );
 
@@ -1500,7 +1748,19 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
                 &mut derive_resolver,
             )
         },
-        || reference_sites(&ctx, &defs, &skip_doc, &members, &impls, &narrowed, &found),
+        || {
+            reference_sites(
+                &ctx,
+                &defs,
+                &skip_doc,
+                &members,
+                &impls,
+                &narrowed,
+                &found,
+                resolved.as_ref(),
+                target_cfg,
+            )
+        },
     );
     for (from, site) in extra {
         out[from].push(site);
@@ -1533,6 +1793,7 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         found.commands,
         &functions,
         &test_dirs,
+        &doc_test_only,
         input.config,
         &mut report,
     );
@@ -2125,13 +2386,14 @@ pub fn to_text(atlas: &Atlas) -> String {
 }
 
 /// Binary names invoked via `CARGO_BIN_EXE_<name>` in test code.
-fn test_bin_exes(ctx: &Ctx, test_dirs: &[String]) -> HashSet<String> {
+fn test_bin_exes(ctx: &Ctx, test_dirs: &[String], doc_test_only: &[bool]) -> HashSet<String> {
     let mut names = HashSet::new();
     for (di, d) in ctx.ix.documents.iter().enumerate() {
         let Some(syn) = &ctx.syntax[di] else {
             continue;
         };
         let in_test_doc = ctx.ws.in_package(&d.path).starts_with("tests/")
+            || doc_test_only.get(di).copied().unwrap_or(false)
             || test_dirs.iter().any(|t| {
                 d.path
                     .strip_prefix(t.as_str())
@@ -2151,8 +2413,13 @@ fn test_bin_exes(ctx: &Ctx, test_dirs: &[String]) -> HashSet<String> {
 
 /// One command per binary target: its `main`. A binary that requires a non-default cargo feature
 /// and is invoked via `CARGO_BIN_EXE_<name>` in test code goes into the `시험 도구` group.
-fn bin_commands(ctx: &Ctx, functions: &[Function], test_dirs: &[String]) -> Vec<Command> {
-    let test_bins = test_bin_exes(ctx, test_dirs);
+fn bin_commands(
+    ctx: &Ctx,
+    functions: &[Function],
+    test_dirs: &[String],
+    doc_test_only: &[bool],
+) -> Vec<Command> {
+    let test_bins = test_bin_exes(ctx, test_dirs, doc_test_only);
     let mut out = Vec::new();
     for p in &ctx.ws.packages {
         for t in p
@@ -2216,6 +2483,7 @@ mod tests {
             kind: vec![kind.into()],
             src_path: src.into(),
             optional_feature: false,
+            required_features: Vec::new(),
         };
         let p = workspace::Package {
             name: "uv".into(),
@@ -2228,6 +2496,8 @@ mod tests {
             ],
             deps: None,
             dev_deps: None,
+            features: None,
+            dep_edges: None,
         };
         assert_eq!(target_of(&p, "crates/uv/src/bin/uv.rs"), Some(1));
         assert_eq!(target_of(&p, "crates/uv/src/bin/uvx/util.rs"), Some(2));

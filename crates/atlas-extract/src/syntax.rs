@@ -2,6 +2,7 @@
 //! ranges, the conditions around code, match arms, clap subcommand enums, exported functions,
 //! string literals and function signatures. Positions are in SCIP's terms (0-based line, UTF-8
 //! byte column) so that they line up with the index.
+use crate::cfg::{self, CfgExpr};
 use crate::index::{Pos, Range};
 use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -341,6 +342,18 @@ pub struct TypeItem {
     pub default_unit_variant: bool,
 }
 
+/// An out-of-line module declaration (`mod name;`) with its `#[path]` override, enclosing inline
+/// modules, and combined `#[cfg(...)]` predicates (from enclosing inline modules and this item).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutOfLineMod {
+    pub name: String,
+    pub path: Option<String>,
+    /// Enclosing inline `mod` declarations from outermost to innermost: `(name, #[path])`.
+    pub inline_parents: Vec<(String, Option<String>)>,
+    /// `#[cfg(...)]` predicates gating this declaration (conjoined with `all`).
+    pub cfgs: Vec<CfgExpr>,
+}
+
 #[derive(Debug, Default)]
 pub struct Syntax {
     pub calls: Vec<Call>,
@@ -376,6 +389,12 @@ pub struct Syntax {
     /// modules declared `#[cfg(test)] mod name;` at the top of the file, whose code is in another
     /// file: the name and the `#[path]` it gives
     pub test_mods: Vec<(String, Option<String>)>,
+    /// file-level inner `#![cfg(...)]` predicates
+    pub file_cfgs: Vec<CfgExpr>,
+    /// item/block ranges carrying `#[cfg(...)]` predicates (inline `mod`, `impl`, `trait`, `fn`, …)
+    pub cfg_scopes: Vec<(Range, CfgExpr)>,
+    /// every out-of-line `mod name;` declaration in the file
+    pub out_of_line_mods: Vec<OutOfLineMod>,
     /// names a `use` brings in, with the path they stand for: `use uv::main as uv_main;` →
     /// `("uv_main", ["uv", "main"])`
     pub uses: Vec<(String, Vec<String>)>,
@@ -420,6 +439,18 @@ impl Syntax {
         self.fn_items.iter().any(|(p, _)| *p == at)
     }
 
+    /// Conjunction of file-level `#![cfg(...)]` and every enclosing item/module/impl `#[cfg(...)]`
+    /// scope covering `at`.
+    pub fn cfgs_at(&self, at: Pos) -> Vec<CfgExpr> {
+        let mut out = self.file_cfgs.clone();
+        for (range, expr) in &self.cfg_scopes {
+            if range.contains(at) {
+                out.push(expr.clone());
+            }
+        }
+        out
+    }
+
     /// Lets go of the room the lists grew into past their length: every parsed file is kept
     /// until the extraction ends.
     fn shrink(&mut self) {
@@ -443,6 +474,9 @@ impl Syntax {
             loops,
             durations,
             test_mods,
+            file_cfgs,
+            cfg_scopes,
+            out_of_line_mods,
             uses,
             use_ranges,
             generics,
@@ -471,6 +505,9 @@ impl Syntax {
         loops.shrink_to_fit();
         durations.shrink_to_fit();
         test_mods.shrink_to_fit();
+        file_cfgs.shrink_to_fit();
+        cfg_scopes.shrink_to_fit();
+        out_of_line_mods.shrink_to_fit();
         uses.shrink_to_fit();
         use_ranges.shrink_to_fit();
         generics.shrink_to_fit();
@@ -539,6 +576,10 @@ struct Walker<'a> {
     self_types: Vec<String>,
     /// how many inline `mod x { … }` blocks are around the code being walked
     inline_mods: usize,
+    /// enclosing inline `mod` names and optional `#[path]` attributes, outermost first
+    inline_mod_stack: Vec<(String, Option<String>)>,
+    /// enclosing `#[cfg(...)]` predicates around the current inline module/item
+    inline_cfg_stack: Vec<CfgExpr>,
     /// how many closures and `async` blocks are around the code being walked, in this function
     closures: usize,
     /// [`Syntax::builders`] by where their `Command::new` is
@@ -2101,6 +2142,21 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        let mod_cfgs = cfg::from_syn_attrs(&m.attrs);
+        let path = m
+            .attrs
+            .iter()
+            .find(|a| attr_is(a, "path"))
+            .and_then(|a| match &a.meta {
+                syn::Meta::NameValue(nv) => match &nv.value {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }) => Some(s.value()),
+                    _ => None,
+                },
+                _ => None,
+            });
         let cfg_test = m.attrs.iter().any(|a| {
             attr_is(a, "cfg")
                 && a.meta
@@ -2110,30 +2166,40 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                     .collect::<String>()
                     == "cfg(test)"
         });
-        if m.content.is_none() && cfg_test && self.inline_mods == 0 {
-            let path = m
-                .attrs
-                .iter()
-                .find(|a| attr_is(a, "path"))
-                .and_then(|a| match &a.meta {
-                    syn::Meta::NameValue(nv) => match &nv.value {
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(s),
-                            ..
-                        }) => Some(s.value()),
-                        _ => None,
-                    },
-                    _ => None,
-                });
-            self.out.test_mods.push((m.ident.to_string(), path));
+        if m.content.is_none() {
+            if cfg_test && self.inline_mods == 0 {
+                self.out.test_mods.push((m.ident.to_string(), path.clone()));
+            }
+            let mut combined = self.inline_cfg_stack.clone();
+            combined.extend(mod_cfgs);
+            self.out.out_of_line_mods.push(OutOfLineMod {
+                name: m.ident.to_string(),
+                path,
+                inline_parents: self.inline_mod_stack.clone(),
+                cfgs: combined,
+            });
+            return;
         }
-        let inline = m.content.is_some();
-        self.inline_mods += usize::from(inline);
+        let range = self.range(m.span());
+        for expr in &mod_cfgs {
+            self.out.cfg_scopes.push((range, expr.clone()));
+        }
+        let added = mod_cfgs.len();
+        self.inline_cfg_stack.extend(mod_cfgs);
+        self.inline_mod_stack.push((m.ident.to_string(), path));
+        self.inline_mods += 1;
         visit::visit_item_mod(self, m);
-        self.inline_mods -= usize::from(inline);
+        self.inline_mods -= 1;
+        self.inline_mod_stack.pop();
+        self.inline_cfg_stack
+            .truncate(self.inline_cfg_stack.len() - added);
     }
 
     fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
+        let range = self.range(e.span());
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.generic_owner(e.span(), &e.generics);
         let type_params = e
             .generics
@@ -2252,6 +2318,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        let range = self.range(f.span());
+        for expr in cfg::from_syn_attrs(&f.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.generic_owner(f.span(), &f.sig.generics);
         self.fn_sig(&f.sig);
         self.signature(&f.sig.ident, &f.sig);
@@ -2266,6 +2336,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        let range = self.range(i.span());
+        for expr in cfg::from_syn_attrs(&i.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         if i.attrs.iter().any(|a| attr_is(a, "wasm_bindgen"))
             && let syn::Type::Path(tp) = &*i.self_ty
             && let Some(ty) = tp.path.segments.last().map(|s| s.ident.to_string())
@@ -2335,6 +2409,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        let range = self.range(f.span());
+        for expr in cfg::from_syn_attrs(&f.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.generic_owner(f.span(), &f.sig.generics);
         self.fn_sig(&f.sig);
         self.signature(&f.sig.ident, &f.sig);
@@ -2347,6 +2425,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
+        let range = self.range(f.span());
+        for expr in cfg::from_syn_attrs(&f.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.generic_owner(f.span(), &f.sig.generics);
         self.fn_sig(&f.sig);
         self.signature(&f.sig.ident, &f.sig);
@@ -2356,6 +2438,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
+        let range = self.range(s.span());
+        for expr in cfg::from_syn_attrs(&s.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.generic_owner(s.span(), &s.generics);
         let type_params = s
             .generics
@@ -2411,6 +2497,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_union(&mut self, s: &'ast syn::ItemUnion) {
+        let range = self.range(s.span());
+        for expr in cfg::from_syn_attrs(&s.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.generic_owner(s.span(), &s.generics);
         let type_params = s
             .generics
@@ -2428,11 +2518,19 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_trait(&mut self, t: &'ast syn::ItemTrait) {
+        let range = self.range(t.span());
+        for expr in cfg::from_syn_attrs(&t.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.generic_owner(t.span(), &t.generics);
         visit::visit_item_trait(self, t);
     }
 
     fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+        let range = self.range(t.span());
+        for expr in cfg::from_syn_attrs(&t.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.generic_owner(t.span(), &t.generics);
         let type_params = t
             .generics
@@ -2456,6 +2554,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
+        let range = self.range(c.span());
+        for expr in cfg::from_syn_attrs(&c.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.out.consts.push(ConstItem {
             at: self.pos(c.ident.span().start()),
             init: self.range(c.expr.span()),
@@ -2467,6 +2569,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_item_static(&mut self, s: &'ast syn::ItemStatic) {
+        let range = self.range(s.span());
+        for expr in cfg::from_syn_attrs(&s.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.out.consts.push(ConstItem {
             at: self.pos(s.ident.span().start()),
             init: self.range(s.expr.span()),
@@ -2515,11 +2621,17 @@ fn first_str(t: &TokenTree) -> Option<String> {
 /// `None` when the file does not parse (syn's grammar is older or newer than the code).
 pub fn parse(text: &str) -> Option<Syntax> {
     let file = syn::parse_file(text).ok()?;
+    let file_cfgs = cfg::from_syn_attrs(&file.attrs);
     let mut w = Walker {
         lines: text.lines().collect(),
-        out: Syntax::default(),
+        out: Syntax {
+            file_cfgs,
+            ..Syntax::default()
+        },
         self_types: Vec::new(),
         inline_mods: 0,
+        inline_mod_stack: Vec::new(),
+        inline_cfg_stack: Vec::new(),
         closures: 0,
         builder_at: HashMap::new(),
         builder_vars: Vec::new(),

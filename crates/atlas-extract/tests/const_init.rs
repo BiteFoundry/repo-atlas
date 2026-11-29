@@ -560,9 +560,11 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
                     kind: vec!["bin".into()],
                     src_path: "crates/runner/src/main.rs".into(),
                     optional_feature: false,
+                    ..Default::default()
                 }],
                 deps: Some(vec!["ui-common".into()]),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
             Package {
                 name: "ui-common".into(),
@@ -573,9 +575,11 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
                     kind: vec!["lib".into()],
                     src_path: "crates/ui-common/src/lib.rs".into(),
                     optional_feature: false,
+                    ..Default::default()
                 }],
                 deps: Some(Vec::new()),
                 dev_deps: Some(Vec::new()),
+                ..Default::default()
             },
         ],
     };
@@ -1271,9 +1275,11 @@ fn main() {
                 kind: vec!["bin".into()],
                 src_path: "crates/local-demo/src/main.rs".into(),
                 optional_feature: false,
+                ..Default::default()
             }],
             deps: Some(Vec::new()),
             dev_deps: Some(Vec::new()),
+            ..Default::default()
         }],
     };
     let read = |p: &str| (p == "crates/local-demo/src/main.rs").then(|| src.to_string());

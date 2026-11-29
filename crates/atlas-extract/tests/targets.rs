@@ -261,6 +261,7 @@ fn input() -> (Index, Workspace) {
         kind: vec![kind.into()],
         src_path: src.into(),
         optional_feature: false,
+        ..Default::default()
     };
     let ws = Workspace {
         packages: vec![
@@ -274,6 +275,7 @@ fn input() -> (Index, Workspace) {
                 ],
                 deps: Some(vec!["app-cli".into()]),
                 dev_deps: None,
+                ..Default::default()
             },
             Package {
                 name: "app-cli".into(),
@@ -282,6 +284,7 @@ fn input() -> (Index, Workspace) {
                 targets: vec![target("app_cli", "lib", "app-cli/src/lib.rs")],
                 deps: Some(Vec::new()),
                 dev_deps: None,
+                ..Default::default()
             },
         ],
     };

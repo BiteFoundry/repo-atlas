@@ -54,6 +54,54 @@ fn put(h: &mut Sha256, label: &str, value: &[u8]) {
     h.update(value);
 }
 
+/// Runs `rustc <args>` for the toolchain matching `ra` (`rust-analyzer` or
+/// `rustup run <toolchain> rust-analyzer`). Returns `None` when `ra` is a custom command or
+/// `rustc` fails.
+pub fn rustc_for_ra(dir: &Path, ra: &str, args: &[&str]) -> Option<String> {
+    let words: Vec<&str> = ra.split_whitespace().collect();
+    match words[..] {
+        ["rust-analyzer"] => output(dir, "rustc", args),
+        ["rustup", "run", tc, "rust-analyzer"] => {
+            let mut full = Vec::with_capacity(args.len() + 3);
+            full.extend_from_slice(&["run", tc, "rustc"]);
+            full.extend_from_slice(args);
+            output(dir, "rustup", &full)
+        }
+        _ => None,
+    }
+}
+
+/// Cargo configuration files that apply to `dir`: nearest ancestor `.cargo/config.toml` /
+/// `.cargo/config` first, then `CARGO_HOME`'s `config.toml` / `config`.
+pub fn cargo_config_paths(dir: &Path) -> Option<Vec<PathBuf>> {
+    let abs = std::path::absolute(dir).ok()?;
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".cargo")));
+    let mut configs: Vec<PathBuf> = Vec::new();
+    for a in abs.ancestors() {
+        for name in [".cargo/config.toml", ".cargo/config"] {
+            configs.push(a.join(name));
+        }
+    }
+    if let Some(home) = home {
+        for name in ["config.toml", "config"] {
+            configs.push(home.join(name));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for c in configs {
+        let Ok(real) = std::fs::canonicalize(&c) else {
+            continue;
+        };
+        if seen.insert(real.clone()) {
+            out.push(real);
+        }
+    }
+    Some(out)
+}
+
 /// stdout of `program args` run in `dir`, none unless it succeeds.
 fn output(dir: &Path, program: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(program)
@@ -139,28 +187,8 @@ impl Source {
         }
         put(&mut h, "lock", lock.as_bytes());
         // cargo's configuration: the folders above, nearest first, then CARGO_HOME's
-        let home = std::env::var_os("CARGO_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|h| h.join(".cargo")));
-        let mut configs: Vec<PathBuf> = Vec::new();
-        for a in abs.ancestors() {
-            for name in [".cargo/config.toml", ".cargo/config"] {
-                configs.push(a.join(name));
-            }
-        }
-        if let Some(home) = home {
-            for name in ["config.toml", "config"] {
-                configs.push(home.join(name));
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        for c in configs {
-            let Ok(real) = std::fs::canonicalize(&c) else {
-                continue;
-            };
-            if seen.insert(real.clone()) {
-                put(&mut h, "config", &std::fs::read(&real).ok()?);
-            }
+        for real in cargo_config_paths(dir)? {
+            put(&mut h, "config", &std::fs::read(&real).ok()?);
         }
         let mut env: Vec<(String, String)> = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
@@ -179,14 +207,7 @@ impl Source {
     /// The key of indexing with `ra` (whose `--version` printed `version`) and the
     /// rust-analyzer settings `settings` ("" for the default).
     pub fn key(&self, ra: &str, version: &str, settings: &str) -> Option<String> {
-        let words: Vec<&str> = ra.split_whitespace().collect();
-        let rustc = match words[..] {
-            ["rust-analyzer"] => output(&self.dir, "rustc", &["-vV"])?,
-            ["rustup", "run", tc, "rust-analyzer"] => {
-                output(&self.dir, "rustup", &["run", tc, "rustc", "-vV"])?
-            }
-            _ => return None,
-        };
+        let rustc = rustc_for_ra(&self.dir, ra, &["-vV"])?;
         let mut h = self.hash.clone();
         put(&mut h, "ra", ra.as_bytes());
         put(&mut h, "version", version.trim().as_bytes());

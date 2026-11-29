@@ -1,5 +1,7 @@
 //! `repo-atlas build`: a Rust workspace → atlas data, through `rust-analyzer scip`.
 use anyhow::{Context, bail};
+use atlas_extract::cfg::TargetCfg;
+use atlas_extract::conditions::{BuildEnv, IndexSource, RequestSource};
 use atlas_extract::config::{Config, IndexConfig};
 use atlas_extract::history::{self, Step};
 use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
@@ -493,6 +495,166 @@ fn resolve_ra(dir: &Path, explicit_ra: Option<&str>) -> Option<(String, String)>
     None
 }
 
+/// Output of indexing with rust-analyzer (or hitting the SCIP cache).
+struct IndexedScip {
+    bytes: Vec<u8>,
+    ra: String,
+    version: Option<String>,
+    cache_hit: bool,
+}
+
+fn is_standard_ra_cmd(ra: &str) -> bool {
+    let words: Vec<&str> = ra.split_whitespace().collect();
+    matches!(
+        words[..],
+        ["rust-analyzer"] | ["rustup", "run", _, "rust-analyzer"]
+    )
+}
+
+fn parse_rustc_host(vv: &str) -> Option<String> {
+    vv.lines()
+        .find_map(|l| l.strip_prefix("host:").map(|r| r.trim().to_string()))
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_cargo_config_target(text: &str) -> Option<String> {
+    let mut in_build = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_build = line == "[build]";
+            continue;
+        }
+        if !in_build {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("target") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let val = val.trim();
+                if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+                    return Some(val[1..val.len() - 1].to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cargo_config_target(dir: &Path) -> Option<String> {
+    for path in crate::scip_cache::cargo_config_paths(dir)? {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(t) = parse_cargo_config_target(&text) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn rustflags_args() -> Vec<String> {
+    if let Ok(encoded) = std::env::var("CARGO_ENCODED_RUSTFLAGS")
+        && !encoded.is_empty()
+    {
+        return encoded.split('\x1f').map(String::from).collect();
+    }
+    if let Ok(raw) = std::env::var("RUSTFLAGS")
+        && !raw.is_empty()
+    {
+        return raw.split_whitespace().map(String::from).collect();
+    }
+    Vec::new()
+}
+
+fn probe_build_env(
+    dir: &Path,
+    o: &Options,
+    config: &Config,
+    indexed: Option<&IndexedScip>,
+) -> BuildEnv {
+    let requested_source = if o.features.is_some() {
+        RequestSource::Cli
+    } else if !Features::of(config).is_default() {
+        RequestSource::AtlasToml
+    } else {
+        RequestSource::Default
+    };
+    let Some(idx) = indexed else {
+        return BuildEnv {
+            index_source: IndexSource::ExternalScip,
+            requested_source,
+            ..BuildEnv::default()
+        };
+    };
+
+    let ra_ver = idx.version.clone().or_else(|| {
+        is_standard_ra_cmd(&idx.ra)
+            .then(|| {
+                ra_version(dir, &idx.ra)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.trim().to_string())
+            })
+            .flatten()
+    });
+
+    let host_triple = crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["-vV"])
+        .and_then(|vv| parse_rustc_host(&vv));
+    let env_target = std::env::var("CARGO_BUILD_TARGET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (target_triple, target_source) = if let Some(t) = env_target {
+        (Some(t), Some("env:CARGO_BUILD_TARGET".to_string()))
+    } else if let Some(t) = cargo_config_target(dir) {
+        (Some(t), Some(".cargo/config.toml".to_string()))
+    } else if let Some(h) = host_triple.clone() {
+        (Some(h), Some("rustc -vV".to_string()))
+    } else {
+        (None, None)
+    };
+
+    let cfg_out = match (&target_triple, &host_triple) {
+        (Some(t), Some(h)) if t != h => {
+            crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg", "--target", t])
+        }
+        (Some(t), None) => {
+            crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg", "--target", t])
+        }
+        _ => crate::scip_cache::rustc_for_ra(dir, &idx.ra, &["--print=cfg"]),
+    };
+    let (target_cfg, cfg_source) = match cfg_out {
+        Some(out) => {
+            let mut tc = TargetCfg::from_rustc_print_cfg(&out);
+            let before = tc.clone();
+            tc.apply_rustflags(rustflags_args());
+            let src = if tc != before {
+                "rustc --print=cfg + RUSTFLAGS"
+            } else {
+                "rustc --print=cfg"
+            };
+            (Some(tc), Some(src.to_string()))
+        }
+        None => (None, None),
+    };
+
+    BuildEnv {
+        index_source: IndexSource::RustAnalyzer,
+        requested_source,
+        rust_analyzer_command: Some(idx.ra.clone()),
+        rust_analyzer_version: ra_ver,
+        scip_cache_hit: Some(idx.cache_hit),
+        target_triple,
+        target_source,
+        target_cfg,
+        cfg_source,
+    }
+}
+
 /// [`index_with_rust_analyzer`] through the SCIP cache ([`crate::scip_cache`]) when it can be
 /// used for the checkout at `dir` (the workspace of `members`): the same SCIP and command, and on
 /// a miss the same run of rust-analyzer and the same errors.
@@ -502,7 +664,7 @@ fn index_cached(
     target_dir: Option<&Path>,
     features: &Features,
     members: &[&str],
-) -> anyhow::Result<(Vec<u8>, String)> {
+) -> anyhow::Result<IndexedScip> {
     let cached = crate::scip_cache::Cache::from_env().and_then(|cache| {
         let source = crate::scip_cache::Source::read(dir, members)?;
         let (ra, version) = resolve_ra(dir, explicit_ra)?;
@@ -512,22 +674,44 @@ fn index_cached(
             features.ra_config().to_string()
         };
         let key = source.key(&ra, &version, &settings)?;
-        Some((cache, ra, key))
+        Some((cache, ra, version.trim().to_string(), key))
     });
-    let Some((cache, ra, key)) = cached else {
-        return index_with_rust_analyzer(dir, explicit_ra, target_dir, features);
+    let Some((cache, ra, version, key)) = cached else {
+        let (bytes, ra) = index_with_rust_analyzer(dir, explicit_ra, target_dir, features)?;
+        return Ok(IndexedScip {
+            bytes,
+            ra,
+            version: None,
+            cache_hit: false,
+        });
     };
     if let Some(bytes) = cache.get(&key) {
-        return Ok((bytes, ra));
+        return Ok(IndexedScip {
+            bytes,
+            ra,
+            version: Some(version),
+            cache_hit: true,
+        });
     }
     match run_rust_analyzer_once(dir, &ra, target_dir, features) {
         RaAttempt::Ok(bytes) => {
             cache.put(&key, &bytes);
-            Ok((bytes, ra))
+            Ok(IndexedScip {
+                bytes,
+                ra,
+                version: Some(version),
+                cache_hit: false,
+            })
         }
         RaAttempt::Failed(e) => Err(e),
         RaAttempt::MissingBinary(_) => {
-            index_with_rust_analyzer(dir, explicit_ra, target_dir, features)
+            let (bytes, ra) = index_with_rust_analyzer(dir, explicit_ra, target_dir, features)?;
+            Ok(IndexedScip {
+                bytes,
+                ra,
+                version: None,
+                cache_hit: false,
+            })
         }
     }
 }
@@ -596,11 +780,11 @@ fn snapshot(
         Workspace::load(dir).with_context(|| format!("{} 의 cargo workspace", dir.display()))?;
     let features = Features::of(config);
     check_features(dir, &features)?;
-    let (bytes, used_ra) = match scip {
+    let (bytes, indexed) = match scip {
         Some(b) => (b, None),
         None => {
             let members: Vec<&str> = workspace.packages.iter().map(|p| p.name.as_str()).collect();
-            let (b, used) = index_cached(
+            let mut idx = index_cached(
                 dir,
                 ra_override.or(o.rust_analyzer.as_deref()),
                 target_dir,
@@ -608,9 +792,12 @@ fn snapshot(
                 &members,
             )?;
             times.push(("색인", t.elapsed().as_secs_f64()));
-            (b, Some(used))
+            let b = std::mem::take(&mut idx.bytes);
+            (b, Some(idx))
         }
     };
+    let build_env = probe_build_env(dir, o, config, indexed.as_ref());
+    let used_ra = indexed.map(|i| i.ra);
     let t = Instant::now();
     let index = Index::from_bytes(&bytes)?;
     drop(bytes);
@@ -630,7 +817,7 @@ fn snapshot(
         commit,
         config,
     };
-    let (atlas, report) = atlas_extract::try_extract(&input)?;
+    let (atlas, report) = atlas_extract::try_extract_with_conditions(&input, &build_env)?;
     times.push(("추출", t.elapsed().as_secs_f64()));
     Ok((atlas, report, used_ra))
 }
@@ -1351,5 +1538,25 @@ mod tests {
             tc_file.contains(&format!("channel = \"{PINNED_TOOLCHAIN}\"")),
             "PINNED_TOOLCHAIN({PINNED_TOOLCHAIN}) must match rust-toolchain.toml"
         );
+    }
+
+    #[test]
+    fn probes_rustc_host_and_cargo_config_target() {
+        let vv = "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\nhost: x86_64-pc-windows-msvc\nrelease: 1.99.1\n";
+        assert_eq!(
+            parse_rustc_host(vv).as_deref(),
+            Some("x86_64-pc-windows-msvc")
+        );
+        let cfg = "[net]\ngit-fetch-with-cli = true\n\n[build]\n# comment\ntarget = \"wasm32-unknown-unknown\"\n";
+        assert_eq!(
+            parse_cargo_config_target(cfg).as_deref(),
+            Some("wasm32-unknown-unknown")
+        );
+        let multi =
+            "[build]\ntarget = [\"x86_64-unknown-linux-gnu\", \"aarch64-unknown-linux-gnu\"]\n";
+        assert_eq!(parse_cargo_config_target(multi), None);
+        assert!(is_standard_ra_cmd("rust-analyzer"));
+        assert!(is_standard_ra_cmd("rustup run 1.99.1 rust-analyzer"));
+        assert!(!is_standard_ra_cmd("cmd /C fake-ra.cmd"));
     }
 }

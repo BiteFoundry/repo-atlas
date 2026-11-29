@@ -204,9 +204,11 @@ fn input() -> (Index, Workspace) {
             kind: vec!["lib".into()],
             src_path: format!("{name}/src/lib.rs"),
             optional_feature: false,
+            ..Default::default()
         }],
         deps: Some(Vec::new()),
         dev_deps: None,
+        ..Default::default()
     };
     let ws = Workspace {
         packages: vec![package("svc"), package("svc-proto")],

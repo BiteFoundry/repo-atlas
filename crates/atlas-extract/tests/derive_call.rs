@@ -715,9 +715,11 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
                 kind: vec!["bin".into()],
                 src_path: "crates/app/src/main.rs".into(),
                 optional_feature: false,
+                ..Default::default()
             }],
             deps: Some(Vec::new()),
             dev_deps: Some(Vec::new()),
+            ..Default::default()
         }],
     };
 
@@ -1107,9 +1109,11 @@ fn main() {
                 kind: vec!["bin".into()],
                 src_path: "crates/app/src/main.rs".into(),
                 optional_feature: false,
+                ..Default::default()
             }],
             deps: Some(Vec::new()),
             dev_deps: Some(Vec::new()),
+            ..Default::default()
         }],
     };
     let read = |p: &str| (p == "crates/app/src/main.rs").then(|| src.to_string());
