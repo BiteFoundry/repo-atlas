@@ -292,6 +292,16 @@ pub fn clang_args(unit: &Unit) -> Vec<String> {
     }
     fixed.push("-w".into());
     fixed.push("-fparse-all-comments".into());
+    // On Windows MSVC targets Clang enables -fdelayed-template-parsing by default, leaving
+    // uninstantiated template bodies without a CompoundStmt in libclang's AST. Disable it for C++
+    // units unless the compile command explicitly chose a delayed-template-parsing mode.
+    if !is_c(&unit.file, &fixed)
+        && !fixed
+            .iter()
+            .any(|a| a == "-fdelayed-template-parsing" || a == "-fno-delayed-template-parsing")
+    {
+        fixed.push("-fno-delayed-template-parsing".into());
+    }
     fixed
 }
 
@@ -1330,4 +1340,125 @@ fn scope_of(e: &Entity) -> (Vec<String>, usize, bool, bool) {
     }
     parts.reverse();
     (parts, namespaces, anonymous, template)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(file: &str, args: &[&str]) -> Unit {
+        Unit {
+            file: PathBuf::from(file),
+            dir: PathBuf::from("."),
+            args: args.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn clang_args_disables_delayed_template_parsing_for_cpp_only() {
+        let cpp = clang_args(&unit(
+            "src/a.cpp",
+            &["clang++", "-std=c++17", "-c", "src/a.cpp"],
+        ));
+        assert!(cpp.iter().any(|a| a == "-fno-delayed-template-parsing"));
+
+        let c = clang_args(&unit("src/a.c", &["clang", "-std=c11", "-c", "src/a.c"]));
+        assert!(!c.iter().any(|a| a == "-fno-delayed-template-parsing"));
+
+        let forced_cpp = clang_args(&unit("src/a.c", &["clang++", "-x", "c++", "-c", "src/a.c"]));
+        assert!(
+            forced_cpp
+                .iter()
+                .any(|a| a == "-fno-delayed-template-parsing")
+        );
+
+        let explicit = clang_args(&unit(
+            "src/a.cpp",
+            &[
+                "clang++",
+                "-std=c++17",
+                "-fdelayed-template-parsing",
+                "-c",
+                "src/a.cpp",
+            ],
+        ));
+        assert!(explicit.iter().any(|a| a == "-fdelayed-template-parsing"));
+        assert!(
+            !explicit
+                .iter()
+                .any(|a| a == "-fno-delayed-template-parsing")
+        );
+    }
+
+    #[test]
+    fn uninstantiated_template_method_definition_is_parsed() {
+        if crate::libclang_available().is_err() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("atlas-cpp-delayed-tpl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let header = dir.join("box.hpp");
+        let source = dir.join("use.cpp");
+        std::fs::write(
+            &header,
+            "namespace demo {\n\
+             template <typename T>\n\
+             class Box {\n\
+              public:\n\
+               T used() const { return v_; }\n\
+               T unused(T fallback) const { return ok_ ? v_ : fallback; }\n\
+               T& unused_ref() { return v_; }\n\
+              private:\n\
+               T v_;\n\
+               bool ok_;\n\
+             };\n\
+             }\n",
+        )
+        .expect("write header");
+        std::fs::write(
+            &source,
+            "#include \"box.hpp\"\n\
+             int run() { demo::Box<int> b{}; return b.used(); }\n",
+        )
+        .expect("write source");
+
+        let root = std::fs::canonicalize(&dir).expect("canonical");
+        let scope = Scope {
+            root: root.clone(),
+            exclude: Vec::new(),
+            generated: Vec::new(),
+            public: Vec::new(),
+        };
+        let u = Unit {
+            file: std::fs::canonicalize(&source).expect("canonical source"),
+            dir: root.clone(),
+            args: vec![
+                "clang++".into(),
+                "-std=c++17".into(),
+                format!("-I{}", root.display()),
+                "-c".into(),
+                source.display().to_string(),
+            ],
+        };
+        let parser = Parser::new().expect("libclang");
+        let tu = parser.parse(&u, &scope);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+        let names: Vec<String> = tu
+            .defs
+            .iter()
+            .map(|d| format!("{}::{}{}", d.scope.join("::"), d.name, d.params))
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "demo::Box::unused(T) const"),
+            "missing uninstantiated Box::unused: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "demo::Box::unused_ref()"),
+            "missing uninstantiated Box::unused_ref: {names:?}"
+        );
+    }
 }
