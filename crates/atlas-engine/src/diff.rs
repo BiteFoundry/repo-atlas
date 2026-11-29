@@ -5,9 +5,10 @@
 use crate::graph::{Graph, Ids, Node, Toward};
 use crate::view::View;
 use atlas_model::fx::FxIndexMap;
-use atlas_model::schema::{Atlas, Coupling, Edge, EdgeKind, Function, Test};
+use atlas_model::schema::{Atlas, Coupling, Edge, EdgeKind, Function, Test, TestDepKind};
 use atlas_model::{History, Lang, Snapshot};
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -54,6 +55,8 @@ pub enum Reason {
     New,
     /// An entry function reaches a changed function in `d` steps
     Call { function: String, d: u32 },
+    /// A non-graph dependency (const/static, serde type, or test-only helper) changed
+    Dep { id: String, kind: TestDepKind },
     /// An entry function reaches an unchanged member of a coupling group that changed
     Data { group: String, function: String },
 }
@@ -61,8 +64,10 @@ pub enum Reason {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SelectedTest<'a> {
     pub record: &'a Test,
-    /// Position in the atlas's `tests`
+    /// Position in the latest list, or in the head snapshot for a historical test.
     pub index: usize,
+    /// Target-scoped test identifier when present on the test record
+    pub id: Option<String>,
     pub name: String,
     pub reason: Reason,
 }
@@ -71,8 +76,10 @@ pub struct SelectedTest<'a> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkippedTest<'a> {
     pub record: &'a Test,
-    /// Position in the atlas's `tests`
+    /// Position in the latest list, or in the head snapshot for a historical test.
     pub index: usize,
+    /// Target-scoped test identifier when present on the test record
+    pub id: Option<String>,
     pub name: String,
 }
 
@@ -321,6 +328,50 @@ pub struct Engine<'a> {
     crate_names: HashMap<&'a str, &'a str>,
     tests: Vec<TestDef<'a>>,
     full_run: Vec<Regex>,
+}
+
+fn dep_priority(kind: TestDepKind) -> u8 {
+    match kind {
+        TestDepKind::Helper => 0,
+        TestDepKind::Const => 1,
+        TestDepKind::Type => 2,
+    }
+}
+
+/// First non-graph dependency whose fingerprint changed between `bt` and `ht`, ordered by
+/// directness (`helper` → `const` → `type`) then id.
+fn changed_test_dep<'a>(
+    bt: &'a Test,
+    ht: &'a Test,
+    base_dep_hashes: &HashMap<(&'a str, TestDepKind), HashSet<&'a str>>,
+) -> Option<(&'a str, TestDepKind)> {
+    let h_deps = ht.deps.as_deref()?;
+    if h_deps.is_empty() {
+        return None;
+    }
+    let base_map: HashMap<(&str, TestDepKind), &str> = bt
+        .deps
+        .iter()
+        .flatten()
+        .map(|d| ((d.id.as_str(), d.kind), d.hash.as_str()))
+        .collect();
+    let mut best: Option<(&str, TestDepKind)> = None;
+    for hd in h_deps {
+        let changed = match base_map.get(&(hd.id.as_str(), hd.kind)) {
+            Some(&old_hash) => old_hash != hd.hash.as_str(),
+            None => base_dep_hashes
+                .get(&(hd.id.as_str(), hd.kind))
+                .is_some_and(|hashes| !hashes.contains(hd.hash.as_str())),
+        };
+        if changed
+            && best.is_none_or(|(bid, bkind)| {
+                (dep_priority(hd.kind), hd.id.as_str()) < (dep_priority(bkind), bid)
+            })
+        {
+            best = Some((hd.id.as_str(), hd.kind));
+        }
+    }
+    best
 }
 
 fn edge_key(from: &str, to: &str, kind: EdgeKind) -> String {
@@ -728,6 +779,87 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        if let (Some(b_tests), Some(h_tests)) = (&cmp.b.tests, &cmp.h.tests) {
+            let latest_index: HashMap<Cow<'_, str>, usize> = self
+                .atlas
+                .tests
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, t)| (t.identity_key(), i))
+                .collect();
+            let mut base_dep_hashes: HashMap<(&str, TestDepKind), HashSet<&str>> = HashMap::new();
+            for bt in b_tests.values() {
+                for d in bt.deps.iter().flatten() {
+                    base_dep_hashes
+                        .entry((d.id.as_str(), d.kind))
+                        .or_default()
+                        .insert(d.hash.as_str());
+                }
+            }
+            for (pos, (key, &ht)) in h_tests.iter().enumerate() {
+                let index = latest_index.get(key).copied().unwrap_or(pos);
+                let reason = match b_tests.get(key).copied() {
+                    None => Some(Reason::New),
+                    Some(bt) => {
+                        let mut best: Option<(&str, u32)> = None;
+                        for en in entries(ht) {
+                            let hops = near.hops[en as usize];
+                            if hops != u32::MAX && best.is_none_or(|(_, bd)| hops + 1 < bd) {
+                                best = Some((
+                                    changed_nodes[near.first[en as usize] as usize].1,
+                                    hops + 1,
+                                ));
+                            }
+                        }
+                        if let Some((id, d)) = best {
+                            Some(Reason::Call {
+                                function: id.to_string(),
+                                d,
+                            })
+                        } else if let Some((id, kind)) = changed_test_dep(bt, ht, &base_dep_hashes)
+                        {
+                            Some(Reason::Dep {
+                                id: id.to_string(),
+                                kind,
+                            })
+                        } else {
+                            groups.iter().find_map(|g| {
+                                entries(ht).find_map(|en| {
+                                    g.functions
+                                        .iter()
+                                        .find(|id| {
+                                            reaching
+                                                .get(id.as_str())
+                                                .is_some_and(|r| r[en as usize])
+                                        })
+                                        .map(|hit| Reason::Data {
+                                            group: g.id.clone(),
+                                            function: hit.clone(),
+                                        })
+                                })
+                            })
+                        }
+                    }
+                };
+                match reason {
+                    Some(reason) => tests.push(SelectedTest {
+                        index,
+                        record: ht,
+                        id: ht.id.clone(),
+                        name: ht.name.clone(),
+                        reason,
+                    }),
+                    None => skipped.push(SkippedTest {
+                        index,
+                        record: ht,
+                        id: ht.id.clone(),
+                        name: ht.name.clone(),
+                    }),
+                }
+            }
+            return (tests, skipped);
+        }
         for (index, t) in self.tests.iter().enumerate() {
             if t.since > hi {
                 continue;
@@ -766,12 +898,14 @@ impl<'a> Engine<'a> {
                 Some(reason) => tests.push(SelectedTest {
                     record: t.test,
                     index,
+                    id: t.test.id.clone(),
                     name: t.test.name.clone(),
                     reason,
                 }),
                 None => skipped.push(SkippedTest {
                     record: t.test,
                     index,
+                    id: t.test.id.clone(),
                     name: t.test.name.clone(),
                 }),
             }

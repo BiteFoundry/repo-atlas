@@ -2,7 +2,8 @@
 //! edges are grouped by source function in order of first appearance.
 
 use crate::fx::{FxHashSet, FxIndexMap};
-use crate::schema::{Atlas, Command, Commit, Edge, Function};
+use crate::schema::{Atlas, Command, Commit, Edge, Function, Test};
+use std::borrow::Cow;
 
 /// The repository at one commit. Records are borrowed from the atlas, so a snapshot is cheap to
 /// build and a record's address tells which entry of the data it came from.
@@ -12,6 +13,8 @@ pub struct Snapshot<'a> {
     /// Outgoing edges by source function id.
     pub edges: FxIndexMap<&'a str, Vec<&'a Edge>>,
     pub commands: Vec<&'a Command>,
+    /// Commit-scoped tests at this snapshot (`None` when the atlas has no `base.tests`).
+    pub tests: Option<FxIndexMap<Cow<'a, str>, &'a Test>>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -102,6 +105,21 @@ impl<'a> Snapshot<'a> {
             }
             self.commands.extend(cx.added.iter().flatten());
         }
+        if let Some(tx) = &delta.tests
+            && let Some(tests) = &mut self.tests
+        {
+            for t in tx
+                .added
+                .iter()
+                .flatten()
+                .chain(tx.modified.iter().flatten())
+            {
+                tests.insert(t.identity_key(), t);
+            }
+            for id in tx.removed.iter().flatten() {
+                tests.shift_remove(id.as_str());
+            }
+        }
     }
 }
 
@@ -122,10 +140,18 @@ impl<'a> History<'a> {
         for e in &atlas.base.edges {
             edges.entry(&e.from).or_default().push(e);
         }
+        let tests = atlas.base.tests.as_ref().map(|ts| {
+            let mut map = FxIndexMap::with_capacity_and_hasher(ts.len(), Default::default());
+            for t in ts {
+                map.insert(t.identity_key(), t);
+            }
+            map
+        });
         let base = Snapshot {
             functions,
             edges,
             commands: atlas.base.commands.iter().collect(),
+            tests,
         };
         Self { atlas, base }
     }

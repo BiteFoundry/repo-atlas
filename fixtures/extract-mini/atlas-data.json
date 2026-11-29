@@ -604,28 +604,52 @@
  },
  "tests": [
   {
+   "id": "shop-core::lib:shop_core::tests::validate_rejects_empty_name",
    "name": "tests::validate_rejects_empty_name",
    "crate": "shop-core",
    "kind": "단위",
    "entry": [
     "shop_core::validate"
+   ],
+   "deps": [
+    {
+     "id": "shop_core::Item",
+     "kind": "type",
+     "hash": "ab93860dcf91450b"
+    }
    ]
   },
   {
+   "id": "shop-core::lib:shop_core::tests::tax_is_added",
    "name": "tests::tax_is_added",
    "crate": "shop-core",
    "kind": "단위",
    "entry": [
     "shop_core::price_with_tax"
+   ],
+   "deps": [
+    {
+     "id": "shop_core::Item",
+     "kind": "type",
+     "hash": "ab93860dcf91450b"
+    }
    ]
   },
   {
+   "id": "shop-core::test:store::mem_store_round_trip",
    "name": "mem_store_round_trip",
    "crate": "shop-core",
    "kind": "통합",
    "entry": [
     "shop_core::<MemStore as Store>::put",
     "shop_core::<MemStore as Store>::get"
+   ],
+   "deps": [
+    {
+     "id": "shop_core::Item",
+     "kind": "type",
+     "hash": "ab93860dcf91450b"
+    }
    ]
   }
  ],

@@ -39,6 +39,7 @@ pub mod source;
 pub mod statechart;
 pub mod symbol;
 pub mod syntax;
+mod test_deps;
 pub mod workspace;
 
 pub use reach::{ExcludedCrate, ExcludedCrateReason, NowhereBreakdown, ReachScope};
@@ -1542,21 +1543,33 @@ fn build_edges(
     (edges, incoming)
 }
 
-/// Builds the test records: what each test reaches through test-only helpers is its entry.
+/// Builds the test records: what each test reaches through test-only helpers is its entry,
+/// alongside compact non-graph dependency fingerprints (`const`/`static`, serde types, helpers)
+/// and target-scoped stable test IDs.
 fn build_tests(
     ctx: &Ctx,
     out: &[Vec<Site>],
     prod_non_fn_symbols: &HashSet<&str>,
+    members: &HashSet<&str>,
+    skip_doc: &[bool],
     report: &mut BuildReport,
 ) -> Vec<Test> {
     let (ix, defs, ids) = (ctx.ix, ctx.defs, ctx.ids);
+    let dep_index = test_deps::TestDepIndex::build(ctx, defs, members, skip_doc);
     let mut tests = Vec::new();
+    let mut seen_test_ids: HashMap<String, usize> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
         if d.role != Role::Test {
             continue;
         }
         // what the test reaches through test-only helpers
-        let (mut entry, mut seen, mut stack) = (Vec::new(), HashSet::from([i]), vec![i]);
+        let (mut entry, mut entry_defs, mut helper_defs, mut seen, mut stack) = (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            HashSet::from([i]),
+            vec![i],
+        );
         while let Some(f) = stack.pop() {
             for s in &out[f] {
                 let to = s.to;
@@ -1564,8 +1577,14 @@ fn build_tests(
                     continue;
                 }
                 match defs[to].role {
-                    Role::Graph => entry.push(ids[to].clone()),
-                    Role::TestOnly => stack.push(to),
+                    Role::Graph => {
+                        entry.push(ids[to].clone());
+                        entry_defs.push(to);
+                    }
+                    Role::TestOnly => {
+                        helper_defs.push(to);
+                        stack.push(to);
+                    }
                     Role::Test => {}
                 }
             }
@@ -1586,12 +1605,21 @@ fn build_tests(
                 report.tests_const_only += 1;
             }
         }
+        let mut id = test_deps::test_id(ctx, d);
+        let n = seen_test_ids.entry(id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            id = format!("{id}#{n}");
+        }
+        let deps = dep_index.deps_for_test(ctx, defs, &helper_defs, &seen, &entry_defs);
         tests.push(Test {
+            id: Some(id),
             name: d.sym.crate_path(),
             krate: Some(d.sym.package.clone()),
             kind: Some(if d.integration { "통합" } else { "단위" }.into()),
             framework: None,
             entry: Some(entry),
+            deps: (!deps.is_empty()).then_some(deps),
             since: None,
         });
     }
@@ -1917,7 +1945,14 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
         &dyn_sites,
         &mut edges,
     );
-    let tests = build_tests(&ctx, &out, &prod_non_fn_symbols, &mut report);
+    let tests = build_tests(
+        &ctx,
+        &out,
+        &prod_non_fn_symbols,
+        &members,
+        &skip_doc,
+        &mut report,
+    );
     let commands = build_commands(
         &ctx,
         found.commands,
@@ -1950,6 +1985,7 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
             functions,
             edges,
             commands,
+            tests: None,
         },
         commits: None,
         tests: (!tests.is_empty()).then_some(tests),

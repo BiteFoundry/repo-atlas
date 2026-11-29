@@ -8,12 +8,49 @@
 use atlas_model::History;
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, Command, CommandDelta, Commit, Delta, Edge, EdgeDelta, EdgeRef,
-    FileChange, Function, FunctionDelta,
+    FileChange, Function, FunctionDelta, Test, TestDelta,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 fn none_if_empty<T>(v: Vec<T>) -> Option<Vec<T>> {
     (!v.is_empty()).then_some(v)
+}
+
+fn without_since(t: &Test) -> Test {
+    let mut out = t.clone();
+    out.since = None;
+    out
+}
+
+fn test_delta(old: &[Test], new: &[Test]) -> Option<TestDelta> {
+    let old_map: HashMap<Cow<'_, str>, Test> = old
+        .iter()
+        .map(|t| (t.identity_key(), without_since(t)))
+        .collect();
+    let new_keys: HashSet<Cow<'_, str>> = new.iter().map(Test::identity_key).collect();
+    let mut added = Vec::new();
+    let mut modified = Vec::new();
+    for t in new {
+        let norm = without_since(t);
+        match old_map.get(&t.identity_key()) {
+            None => added.push(norm),
+            Some(o) if *o != norm => modified.push(norm),
+            Some(_) => {}
+        }
+    }
+    let mut removed: Vec<String> = old
+        .iter()
+        .map(|t| t.identity_key().into_owned())
+        .filter(|k| !new_keys.contains(k.as_str()))
+        .collect();
+    removed.sort_unstable();
+    removed.dedup();
+    (!added.is_empty() || !modified.is_empty() || !removed.is_empty()).then(|| TestDelta {
+        added: none_if_empty(added),
+        modified: none_if_empty(modified),
+        removed: none_if_empty(removed),
+    })
 }
 
 /// What turns snapshot `old` into snapshot `new`.
@@ -95,10 +132,19 @@ pub fn delta(old: &Base, new: &Base) -> Delta {
         added: none_if_empty(cmds_added),
         removed: none_if_empty(cmds_removed),
     });
+    let tests = if old.tests.is_some() || new.tests.is_some() {
+        test_delta(
+            old.tests.as_deref().unwrap_or_default(),
+            new.tests.as_deref().unwrap_or_default(),
+        )
+    } else {
+        None
+    };
     Delta {
         functions,
         edges,
         commands,
+        tests,
     }
 }
 
@@ -110,26 +156,80 @@ pub struct Step {
 }
 
 /// The base snapshot with the later commits as deltas. Crates are every crate any snapshot uses,
-/// in order of first use; tests are the last snapshot's, with `since` set to the commit that
-/// added the test.
+/// in order of first use; `base.tests` and per-commit `delta.tests` preserve commit-scoped test
+/// records across history, while top-level `tests` holds the last snapshot's tests with `since`
+/// keyed by stable test identity.
 pub fn assemble(base: Atlas, steps: Vec<Step>) -> Atlas {
-    let prev = base.base.clone();
+    if steps.is_empty() {
+        return base;
+    }
+    let mut prev = base.base.clone();
+    if prev.tests.is_none() {
+        prev.tests = Some(base.tests.iter().flatten().map(without_since).collect());
+    }
     extend(base, prev, steps)
 }
 
 /// `data` with `steps` added after its last commit, whose snapshot is `prev` (see
-/// `last_snapshot`). Gives what `assemble` gives for all the steps at once: a test's `since` is
-/// the commit from which it is in every snapshot up to the last (`None` when that is the base), so
-/// it follows from the last snapshot's tests alone.
+/// `last_snapshot`). Gives what `assemble` gives for all the steps at once: `base.tests` and
+/// `delta.tests` record per-commit test additions, modifications and removals by stable test
+/// identity, and top-level `tests[].since` is the commit from which each test identity is in
+/// every snapshot up to the last (`None` when that is the base).
 pub fn extend(mut data: Atlas, mut prev: Base, steps: Vec<Step>) -> Atlas {
+    if steps.is_empty() {
+        return data;
+    }
     let mut test_since: HashMap<String, Option<String>> = data
         .tests
         .iter()
         .flatten()
-        .map(|t| (t.name.clone(), t.since.clone()))
+        .map(|t| (t.identity_key().into_owned(), t.since.clone()))
         .collect();
     let mut last_tests = data.tests.take();
     let mut commits = data.commits.take().unwrap_or_default();
+    if data.base.tests.is_none() {
+        if commits.is_empty() {
+            let base_tests: Vec<Test> = last_tests.iter().flatten().map(without_since).collect();
+            data.base.tests = Some(base_tests.clone());
+            if prev.tests.is_none() {
+                prev.tests = Some(base_tests);
+            }
+        } else {
+            // Legacy atlas without commit-scoped test history: preserve its recorded base/since
+            // split so newly appended commits carry accurate test deltas without changing prior
+            // commit ranges.
+            let mut base_tests = Vec::new();
+            let mut added_by_sha: HashMap<String, Vec<Test>> = HashMap::new();
+            for t in last_tests.iter().flatten() {
+                match &t.since {
+                    Some(sha) => added_by_sha
+                        .entry(sha.clone())
+                        .or_default()
+                        .push(without_since(t)),
+                    None => base_tests.push(without_since(t)),
+                }
+            }
+            data.base.tests = Some(base_tests);
+            for c in &mut commits {
+                if let Some(added) = added_by_sha.remove(&c.sha) {
+                    let d = c.delta.get_or_insert(Delta {
+                        functions: None,
+                        edges: None,
+                        commands: None,
+                        tests: None,
+                    });
+                    d.tests = Some(TestDelta {
+                        added: none_if_empty(added),
+                        modified: None,
+                        removed: None,
+                    });
+                }
+            }
+            if prev.tests.is_none() {
+                prev.tests = Some(last_tests.iter().flatten().map(without_since).collect());
+            }
+        }
+    }
     commits.reserve(steps.len());
     for s in steps {
         for c in &s.atlas.crates {
@@ -140,30 +240,32 @@ pub fn extend(mut data: Atlas, mut prev: Base, steps: Vec<Step>) -> Atlas {
         // a test missing from a snapshot is added again by the commit that brings it back
         let mut next: HashMap<String, Option<String>> = HashMap::new();
         for t in s.atlas.tests.iter().flatten() {
-            if !next.contains_key(&t.name) {
-                let since = match test_since.get(&t.name) {
+            let k = t.identity_key().into_owned();
+            next.entry(k)
+                .or_insert_with_key(|key| match test_since.get(key) {
                     Some(v) => v.clone(),
                     None => Some(s.commit.sha.clone()),
-                };
-                next.insert(t.name.clone(), since);
-            }
+                });
         }
         test_since = next;
+        let mut next_base = s.atlas.base;
+        next_base.tests = Some(s.atlas.tests.iter().flatten().map(without_since).collect());
         commits.push(Commit {
             sha: s.commit.sha.clone(),
             title: s.commit.title.clone(),
             pr: s.commit.pr,
             merged_at: s.commit.merged_at.clone(),
             files: Some(s.files),
-            delta: Some(delta(&prev, &s.atlas.base)),
+            delta: Some(delta(&prev, &next_base)),
         });
-        prev = s.atlas.base;
+        prev = next_base;
         last_tests = s.atlas.tests;
     }
     data.tests = last_tests.map(|ts| {
         ts.into_iter()
             .map(|mut t| {
-                t.since = test_since.get(&t.name).cloned().flatten();
+                let k = t.identity_key();
+                t.since = test_since.get(k.as_ref()).cloned().flatten();
                 t
             })
             .collect()
@@ -185,11 +287,20 @@ pub fn last_snapshot(data: &Atlas) -> Base {
         },
         None => data.base.commit.clone(),
     };
+    let tests = s
+        .tests
+        .map(|ts| ts.values().map(|t| without_since(t)).collect())
+        .or_else(|| {
+            data.tests
+                .as_ref()
+                .map(|ts| ts.iter().map(without_since).collect())
+        });
     Base {
         commit,
         functions: s.functions.values().map(|f| (*f).clone()).collect(),
         edges: s.edges.values().flatten().map(|e| (*e).clone()).collect(),
         commands: s.commands.iter().map(|c| (*c).clone()).collect(),
+        tests,
     }
 }
 

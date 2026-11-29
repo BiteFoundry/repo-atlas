@@ -68,6 +68,7 @@ pub fn reason(r: &Reason) -> Value {
     match r {
         Reason::New => json!({"kind": "new"}),
         Reason::Call { function, d } => json!({"kind": "call", "fn": function, "d": d}),
+        Reason::Dep { id, kind } => json!({"kind": "dep", "depKind": kind.as_str(), "id": id}),
         Reason::Data { group, function } => json!({"kind": "data", "group": group, "fn": function}),
     }
 }
@@ -119,7 +120,13 @@ pub fn diff(d: &Diff<'_>) -> Value {
         "commandsAdded": d.commands_added,
         "files": d.files.iter().map(|f| json!({"path": f.path, "add": f.add, "del": f.del, "sha": f.sha})).collect::<Vec<_>>(),
         "impact": impact,
-        "tests": d.tests.iter().map(|t| json!({"name": t.name, "reason": reason(&t.reason)})).collect::<Vec<_>>(),
+        "tests": d.tests.iter().map(|t| {
+            let mut v = json!({"name": t.name, "reason": reason(&t.reason)});
+            if let Some(id) = &t.id {
+                v["id"] = json!(id);
+            }
+            v
+        }).collect::<Vec<_>>(),
         "skipped": d.skipped.iter().map(|t| &t.name).collect::<Vec<_>>(),
         "rules": rules,
         "verdict": d.verdict.as_str(),

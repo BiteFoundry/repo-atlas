@@ -418,6 +418,7 @@
  },
  "tests": [
   {
+   "id": "chan-demo::bin:chan-demo::tests::tick_increments",
    "name": "tests::tick_increments",
    "crate": "chan-demo",
    "kind": "단위",

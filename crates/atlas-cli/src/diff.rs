@@ -4,6 +4,7 @@
 
 use anyhow::{Context, bail};
 use atlas_engine::{Diff, Engine, ImpactKind, Reason, RuleId, RuleLevel, Verdict, golden};
+use atlas_model::schema::TestDepKind;
 use atlas_model::{Lang, Snapshot};
 use std::fmt::Write as _;
 
@@ -176,6 +177,11 @@ pub fn text(engine: &Engine<'_>, d: &Diff<'_>, base: &Snapshot<'_>, head: &Snaps
                     }
                 )
             }
+            Reason::Dep { id, kind } => match kind {
+                TestDepKind::Const => format!("상수/정적 변경: {id}"),
+                TestDepKind::Type => format!("타입 스키마 변경: {id} (타입 단위)"),
+                TestDepKind::Helper => format!("테스트 헬퍼 변경: {id}"),
+            },
             Reason::Data { group, function } => {
                 format!("데이터 결합: {} ({})", group_label(group), name(function))
             }

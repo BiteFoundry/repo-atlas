@@ -275,6 +275,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
                     functions,
                     edges,
                     commands,
+                    tests,
                 } = d;
                 Delta {
                     functions: functions.as_ref().map(|fx| FunctionDelta {
@@ -290,6 +291,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
                         added: None,
                         removed: cx.removed.clone(),
                     }),
+                    tests: tests.clone(),
                 }
             }),
         }
@@ -304,6 +306,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
             functions: Vec::new(),
             edges: Vec::new(),
             commands: Vec::new(),
+            tests: base.tests.clone(),
         },
         commits: commits.as_ref().map(|cs| cs.iter().map(commit).collect()),
         tests: tests.clone(),

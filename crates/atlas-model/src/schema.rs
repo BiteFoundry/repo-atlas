@@ -6,6 +6,7 @@
 //! and writing a file gives back the same JSON.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -141,6 +142,10 @@ record!(Base {
     pub functions: Vec<Function>,
     pub edges: Vec<Edge>,
     pub commands: Vec<Command>,
+    /// Commit-0 tests when history records per-commit test deltas (absent for single snapshots
+    /// and legacy atlases without commit-scoped test history).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<Vec<Test>>,
 });
 
 record!(BaseCommit {
@@ -315,6 +320,8 @@ record!(Delta {
     pub edges: Option<EdgeDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<CommandDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestDelta>,
 });
 
 record!(FunctionDelta {
@@ -342,7 +349,44 @@ record!(CommandDelta {
     pub removed: Option<Vec<String>>,
 });
 
+record!(TestDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<Vec<Test>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<Vec<Test>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<Vec<String>>,
+});
+
+/// Kind of non-graph dependency tracked for test impact selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestDepKind {
+    Const,
+    Type,
+    Helper,
+}
+
+impl TestDepKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Const => "const",
+            Self::Type => "type",
+            Self::Helper => "helper",
+        }
+    }
+}
+
+record!(TestDep {
+    pub id: String,
+    pub kind: TestDepKind,
+    pub hash: String,
+});
+
 record!(Test {
+    /// Target-scoped stable identifier distinguishing same-name tests across crates/targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub name: String,
     #[serde(rename = "crate", default, skip_serializing_if = "Option::is_none")]
     pub krate: Option<String>,
@@ -354,9 +398,47 @@ record!(Test {
     pub framework: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<Vec<String>>,
+    /// Compact non-graph impact dependencies (constants/statics, serde types, test-only helpers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<Vec<TestDep>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
 });
+
+impl Test {
+    /// Stable identity key for matching the same test across commits and targets.
+    /// Prefers `id`; otherwise falls back to `(crate, kind, framework, name)` so legacy
+    /// records without `id` still separate same-name tests across crates or test kinds.
+    pub fn identity_key(&self) -> Cow<'_, str> {
+        if let Some(id) = self.id.as_deref().filter(|s| !s.is_empty()) {
+            return Cow::Borrowed(id);
+        }
+        match (
+            self.krate.as_deref().unwrap_or(""),
+            self.kind.as_deref().unwrap_or(""),
+            self.framework.as_deref().unwrap_or(""),
+        ) {
+            ("", "", "") => Cow::Borrowed(&self.name),
+            (k, kind, fw) => {
+                let mut out = String::new();
+                if !k.is_empty() {
+                    out.push_str(k);
+                    out.push_str("::");
+                }
+                if !kind.is_empty() {
+                    out.push_str(kind);
+                    out.push(':');
+                }
+                if !fw.is_empty() {
+                    out.push_str(fw);
+                    out.push(':');
+                }
+                out.push_str(&self.name);
+                Cow::Owned(out)
+            }
+        }
+    }
+}
 
 record!(Coupling {
     pub id: String,

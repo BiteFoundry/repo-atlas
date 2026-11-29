@@ -1551,11 +1551,13 @@ impl Found {
             }
             self.report.tests_without_entry += usize::from(entry.is_empty());
             out.push(Test {
+                id: None,
                 name: c.name.clone(),
                 krate: Some(targets.list[t].name.clone()),
                 kind: None,
                 framework: Some(c.framework.clone()),
                 entry: Some(entry),
+                deps: None,
                 since: None,
             });
         }

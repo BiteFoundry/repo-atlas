@@ -134,6 +134,7 @@ fn diff_summary(engine: &Engine<'_>, bi: usize, hi: usize) -> Value {
             let reason = match &t.reason {
                 atlas_engine::Reason::New => "new".to_string(),
                 atlas_engine::Reason::Call { d, .. } => format!("call {d}"),
+                atlas_engine::Reason::Dep { id, kind } => format!("dep {} {id}", kind.as_str()),
                 atlas_engine::Reason::Data { group, .. } => format!("data {group}"),
             };
             json!({"name": t.name, "reason": reason})

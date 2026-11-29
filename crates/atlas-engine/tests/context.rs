@@ -64,11 +64,13 @@ fn cmd(id: &str, root: &str) -> Command {
 
 fn test_entry(name: &str, entry: &[&str]) -> Test {
     Test {
+        id: None,
         name: name.into(),
         krate: Some("app".into()),
         kind: None,
         framework: None,
         entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
+        deps: None,
         since: None,
     }
 }
@@ -104,6 +106,7 @@ fn base_atlas(
             functions,
             edges,
             commands,
+            tests: None,
         },
         commits: (!commits.is_empty()).then_some(commits),
         tests: (!tests.is_empty()).then_some(tests),
@@ -210,6 +213,7 @@ fn shared_pipeline_atlas() -> Atlas {
                 }),
                 edges: None,
                 commands: None,
+                tests: None,
             }),
         },
         Commit {
@@ -226,6 +230,7 @@ fn shared_pipeline_atlas() -> Atlas {
                 }),
                 edges: None,
                 commands: None,
+                tests: None,
             }),
         },
     ];

@@ -29,3 +29,5 @@ pub const SCHEMA: &str = "repo-atlas/1";
 pub const EDGE_KINDS: [&str; 6] = ["call", "mw", "dyn", "chan", "spawn", "net"];
 /// Values of `repo.lang` in the order the validator lists them. Absent means `rust`.
 pub const LANGS: [&str; 3] = ["rust", "c", "cpp"];
+/// Non-graph test dependency kinds (`tests[].deps[].kind`).
+pub const TEST_DEP_KINDS: [&str; 3] = ["const", "type", "helper"];

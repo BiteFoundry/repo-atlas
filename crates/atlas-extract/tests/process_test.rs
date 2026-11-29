@@ -545,6 +545,7 @@ fn cargo_bin_exe_process_entries_positive_negative_and_diff() {
                 }),
                 edges: None,
                 commands: None,
+                tests: None,
             }),
         }]);
         let engine = Engine::new(&modified_atlas).expect("engine");

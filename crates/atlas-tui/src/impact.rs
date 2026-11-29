@@ -166,6 +166,11 @@ fn reason_text(app: &App, r: &Reason) -> String {
             };
             format!("→ {}{how}", name(app, function))
         }
+        Reason::Dep { id, kind } => match kind {
+            atlas_model::schema::TestDepKind::Const => format!("상수/정적 변경: {id}"),
+            atlas_model::schema::TestDepKind::Type => format!("타입 스키마 변경: {id} (타입 단위)"),
+            atlas_model::schema::TestDepKind::Helper => format!("테스트 헬퍼 변경: {id}"),
+        },
         Reason::Data { group, function } => {
             format!(
                 "데이터 결합: {} ({})",

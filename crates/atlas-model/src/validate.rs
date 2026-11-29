@@ -10,7 +10,7 @@ use crate::js::{
     JsSet, StrictKeys, array, id_of, join_item, map_key, non_empty_str, object_entries,
     or_question, strict_eq, string, truthy,
 };
-use crate::{EDGE_KINDS, LANGS, SCHEMA};
+use crate::{EDGE_KINDS, LANGS, SCHEMA, TEST_DEP_KINDS};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde::Serialize;
@@ -64,6 +64,7 @@ enum Ty {
     Any,
     Obj(&'static str),
     Arr(&'static Ty),
+    Enum(&'static [&'static str]),
 }
 
 /// Who reports a field's absence or wrong type.
@@ -91,6 +92,7 @@ const COMMIT: Ty = Ty::Obj("commit");
 const FILE: Ty = Ty::Obj("file");
 const EDGE_REF: Ty = Ty::Obj("edgeRef");
 const TEST: Ty = Ty::Obj("test");
+const TEST_DEP: Ty = Ty::Obj("testDep");
 const COUPLING: Ty = Ty::Obj("coupling");
 const SC_VARIABLE: Ty = Ty::Obj("scVariable");
 const SC_STATE: Ty = Ty::Obj("scState");
@@ -133,6 +135,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("functions", Ty::Arr(&FUNCTION), Required),
             ("edges", Ty::Arr(&EDGE), Required),
             ("commands", Ty::Arr(&COMMAND), Required),
+            ("tests", Ty::Arr(&TEST), Optional),
         ],
         "baseCommit" => &[
             ("sha", STR, Checked),
@@ -193,6 +196,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("functions", Ty::Obj("deltaFunctions"), Optional),
             ("edges", Ty::Obj("deltaEdges"), Optional),
             ("commands", Ty::Obj("deltaCommands"), Optional),
+            ("tests", Ty::Obj("deltaTests"), Optional),
         ],
         "deltaFunctions" => &[
             ("added", Ty::Arr(&FUNCTION), Optional),
@@ -208,13 +212,25 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("added", Ty::Arr(&COMMAND), Optional),
             ("removed", Ty::Arr(&STR), Optional),
         ],
+        "deltaTests" => &[
+            ("added", Ty::Arr(&TEST), Optional),
+            ("modified", Ty::Arr(&TEST), Optional),
+            ("removed", Ty::Arr(&STR), Optional),
+        ],
         "test" => &[
+            ("id", STR, Optional),
             ("name", STR, Checked),
             ("crate", STR, Optional),
             ("kind", STR, Optional),
             ("framework", STR, Optional),
             ("entry", Ty::Arr(&STR), Optional),
+            ("deps", Ty::Arr(&TEST_DEP), Optional),
             ("since", STR, Optional),
+        ],
+        "testDep" => &[
+            ("id", STR, Required),
+            ("kind", Ty::Enum(&TEST_DEP_KINDS), Required),
+            ("hash", STR, Required),
         ],
         "coupling" => &[
             ("id", STR, Required),
@@ -281,6 +297,7 @@ fn shape_ok(v: &Value, ty: Ty) -> bool {
         Ty::Any => true,
         Ty::Obj(_) => v.is_object(),
         Ty::Arr(_) => v.is_array(),
+        Ty::Enum(allowed) => v.as_str().is_some_and(|s| allowed.contains(&s)),
     }
 }
 
@@ -293,6 +310,7 @@ fn expected(ty: Ty) -> &'static str {
         Ty::Any => "값",
         Ty::Obj(_) => "객체",
         Ty::Arr(_) => "배열",
+        Ty::Enum(_) => "const, type, helper 중 하나",
     }
 }
 
@@ -1339,45 +1357,71 @@ fn replay_commits<'a>(
     shas
 }
 
-/// The tests: names, `since` commits and entry functions.
-fn check_tests(ck: &mut Checker, d: &Value, ids: &Ids<'_>, shas: &JsSet) {
+/// Checks one test record (`tests`, `base.tests`, or `commits[].delta.tests.{added,modified}`).
+fn check_test_record(
+    ck: &mut Checker,
+    t: &Value,
+    w: &str,
+    ids: &Ids<'_>,
+    shas: &JsSet,
+    warn_empty: bool,
+) {
+    let name = get(t, "name");
+    if non_empty_str(name).is_none() {
+        ck.err(
+            "test_name_missing",
+            w,
+            Value::Null,
+            "테스트 이름 없음".into(),
+        );
+    }
+    let since = get(t, "since");
+    if truthy(since) && !shas.has(since) {
+        ck.err(
+            "test_since_unknown",
+            w,
+            id_of(name),
+            format!("테스트 {}: 없는 커밋 {}", string(name), string(since)),
+        );
+    }
+    let entry = items(t, "entry");
+    for id in entry {
+        if !ids.ever(Some(id)) {
+            ck.err(
+                "test_entry_unknown",
+                w,
+                id_of(name),
+                format!("테스트 {}: 없는 함수 {}", string(name), string(Some(id))),
+            );
+        }
+    }
+    if warn_empty && entry.is_empty() && items(t, "deps").is_empty() {
+        ck.warn(
+            "test_entry_empty",
+            w,
+            id_of(name),
+            format!("테스트 {}: entry가 비어 있어 선택될 수 없음", string(name)),
+        );
+    }
+}
+
+/// The tests: names, `since` commits and entry functions, including commit-scoped test records.
+fn check_tests(ck: &mut Checker, d: &Value, base: &Value, ids: &Ids<'_>, shas: &JsSet) {
     for t in items(d, "tests") {
-        let name = get(t, "name");
-        if non_empty_str(name).is_none() {
-            ck.err(
-                "test_name_missing",
-                "tests",
-                Value::Null,
-                "테스트 이름 없음".into(),
-            );
-        }
-        let since = get(t, "since");
-        if truthy(since) && !shas.has(since) {
-            ck.err(
-                "test_since_unknown",
-                "tests",
-                id_of(name),
-                format!("테스트 {}: 없는 커밋 {}", string(name), string(since)),
-            );
-        }
-        let entry = items(t, "entry");
-        for id in entry {
-            if !ids.ever(Some(id)) {
-                ck.err(
-                    "test_entry_unknown",
-                    "tests",
-                    id_of(name),
-                    format!("테스트 {}: 없는 함수 {}", string(name), string(Some(id))),
-                );
+        check_test_record(ck, t, "tests", ids, shas, true);
+    }
+    for t in items(base, "tests") {
+        check_test_record(ck, t, "base", ids, shas, false);
+    }
+    for c in items(d, "commits") {
+        let Some(tx) = get(c, "delta").and_then(|x| x.get("tests")) else {
+            continue;
+        };
+        let w = format!("commit {}", or_question(get(c, "sha")));
+        for list in ["added", "modified"] {
+            for t in items(tx, list) {
+                check_test_record(ck, t, &w, ids, shas, false);
             }
-        }
-        if entry.is_empty() {
-            ck.warn(
-                "test_entry_empty",
-                "tests",
-                id_of(name),
-                format!("테스트 {}: entry가 비어 있어 선택될 수 없음", string(name)),
-            );
         }
     }
 }
@@ -1742,7 +1786,7 @@ fn checks<'a>(
     let (unreached, ()) = beside(
         || find_unreached(base, &ids, &base_edges, &base_fns),
         || {
-            check_tests(ck, d, &ids, &shas);
+            check_tests(ck, d, base, &ids, &shas);
             check_couplings(ck, d, &ids);
             check_policy(ck, d);
             check_ui_start(ck, d, base);

@@ -1851,6 +1851,7 @@ fn assemble(
             functions,
             edges,
             commands,
+            tests: None,
         },
         commits: None,
         tests: (!tests.is_empty()).then_some(tests),

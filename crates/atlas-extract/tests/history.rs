@@ -68,11 +68,13 @@ fn changed(a: &Atlas) -> Atlas {
         reg: None,
     });
     b.tests.get_or_insert_default().push(Test {
+        id: None,
         name: "tests::discount_halves".into(),
         krate: Some("shop-core".into()),
         kind: Some("단위".into()),
         framework: None,
         entry: Some(vec!["shop_core::discount".into()]),
+        deps: None,
         since: None,
     });
     b
