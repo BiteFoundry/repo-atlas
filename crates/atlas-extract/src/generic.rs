@@ -103,7 +103,7 @@ impl Ty {
         }
     }
 
-    fn strip_refs(&self) -> &Ty {
+    pub(crate) fn strip_refs(&self) -> &Ty {
         match self {
             Ty::Ref(t) => t.strip_refs(),
             t => t,
@@ -120,7 +120,7 @@ impl Ty {
     }
 
     /// One step of auto-deref: a reference's target, a `Box`, `Arc`, `Rc`, or lock guard's content.
-    fn peel(&self) -> Option<&Ty> {
+    pub(crate) fn peel(&self) -> Option<&Ty> {
         match self {
             Ty::Ref(t) => Some(t),
             Ty::Named(n, a)
@@ -1603,6 +1603,74 @@ impl<'c, 'a> Solver<'c, 'a> {
         })
     }
 
+    /// Evaluates concrete types of `sh` inside `caller` under `caller_ctx`.
+    pub(crate) fn eval_expr_types(
+        &self,
+        di: usize,
+        at: Pos,
+        caller: Option<usize>,
+        sh: &Shape,
+        caller_ctx: &HashMap<ParamSlot, BTreeSet<Ty>>,
+    ) -> Option<BTreeSet<Ty>> {
+        if !self.converged {
+            return None;
+        }
+        self.an
+            .eval_shape_with_ctx(di, caller, sh, at, caller_ctx, 0)
+    }
+
+    /// Binds `callee`'s generic type parameters by unifying its `impl` `self_ty` against concrete
+    /// owner struct types (used when propagating a generic struct's concrete type across an
+    /// internal channel back to one of its `self`-receiving methods).
+    pub(crate) fn bind_self_type(
+        &self,
+        callee: usize,
+        owners: &BTreeSet<Ty>,
+    ) -> HashMap<ParamSlot, BTreeSet<Ty>> {
+        let mut out: HashMap<ParamSlot, BTreeSet<Ty>> = HashMap::new();
+        if !self.converged || owners.is_empty() {
+            return out;
+        }
+        let Some(fi) = self.an.fns[callee].as_ref() else {
+            return out;
+        };
+        let Some(self_ty) = fi.self_ty.as_ref() else {
+            return out;
+        };
+        if !self_ty.has_params() {
+            return out;
+        }
+        let mut poisoned: HashSet<Pid> = HashSet::new();
+        for owner in owners {
+            let mut eqs = Vec::new();
+            if !unify(self_ty.strip_refs(), owner.strip_refs(), &mut eqs) {
+                let mut ps = Vec::new();
+                self_ty.params(&mut ps);
+                poisoned.extend(ps);
+                continue;
+            }
+            for (p, t) in eqs {
+                if !fi.ctx.contains(&p) {
+                    continue;
+                }
+                if t == Ty::Top || t.contains_dyn() || t.has_params() || t.depth() > DEPTH_MAX {
+                    poisoned.insert(p);
+                } else {
+                    let set = out.entry(ParamSlot::TypeParam(p)).or_default();
+                    if set.len() < SET_MAX || set.contains(&t) {
+                        set.insert(t);
+                    } else {
+                        poisoned.insert(p);
+                    }
+                }
+            }
+        }
+        for p in poisoned {
+            out.remove(&ParamSlot::TypeParam(p));
+        }
+        out
+    }
+
     /// Computes concrete receiver type bindings for `callee` at call site `(di, at)` inside `caller`,
     /// given `caller`'s active type bindings (`caller_ctx`).
     pub(crate) fn call_type_bindings(
@@ -1879,6 +1947,62 @@ impl<'c, 'a> Solver<'c, 'a> {
             }
         }
         Some((allowed, needs_default))
+    }
+
+    /// Evaluates the concrete receiver types at default-method `site` that actually inherit the
+    /// default implementation (i.e. do not match any override in `site.impls`), so context
+    /// specialization can forward `Self` (`DynParam(0)`) into the default method body.
+    pub(crate) fn default_receiver_types_for_site(
+        &self,
+        site: &DynSite,
+        param_ctx: &HashMap<ParamSlot, BTreeSet<Ty>>,
+    ) -> Option<BTreeSet<Ty>> {
+        if !self.converged {
+            return None;
+        }
+        let syn = self.an.ctx.syntax[site.doc].as_ref()?;
+        let i = syn.calls.partition_point(|c| c.at < site.at);
+        let call = syn.calls.get(i).filter(|c| c.at == site.at)?;
+        let g = self.an.ctx.enclosing(site.doc, site.at);
+        let recv = if call.method {
+            call.recv.as_ref()?
+        } else {
+            call.shapes.first()?
+        };
+        let concrete_tys = self
+            .an
+            .eval_shape_with_ctx(site.doc, g, recv, site.at, param_ctx, 0)?;
+        if concrete_tys.is_empty() {
+            return None;
+        }
+        let mut out = BTreeSet::new();
+        for raw_ty in concrete_tys {
+            let mut cur = raw_ty;
+            loop {
+                let c = match &cur {
+                    Ty::Ref(t) => (**t).clone(),
+                    t => t.clone(),
+                };
+                if matches!(c, Ty::Top | Ty::Dyn | Ty::Opaque) {
+                    return None;
+                }
+                if self.an.trait_has_impl_for(site, &c.tops()) {
+                    cur = c;
+                    break;
+                }
+                cur = c.peel()?.clone();
+            }
+            let overridden = site.impls.iter().any(|&f| {
+                self.an.fns[f]
+                    .as_ref()
+                    .and_then(|fi| fi.self_ty.as_ref())
+                    .is_none_or(|p| matches(p, &cur))
+            });
+            if !overridden {
+                out.insert(cur);
+            }
+        }
+        (!out.is_empty() && out.len() <= SET_MAX).then_some(out)
     }
 }
 

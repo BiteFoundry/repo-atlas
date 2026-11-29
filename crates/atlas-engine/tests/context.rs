@@ -5,7 +5,7 @@ use atlas_engine::{Engine, Graph, Item, Node, NowhereReach, View};
 use atlas_model::packed;
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, Command, Commit, Confidence, Crate, Delta, Edge, EdgeContext,
-    EdgeKind, Function, FunctionDelta, Repo, Test,
+    EdgeKind, Function, FunctionDelta, Repo, Test, TestEntryCtx,
 };
 use atlas_model::{History, SCHEMA, validate};
 use pretty_assertions::assert_eq;
@@ -71,6 +71,7 @@ fn test_entry(name: &str, entry: &[&str]) -> Test {
         framework: None,
         entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
         deps: None,
+        entry_ctx: None,
         since: None,
     }
 }
@@ -612,4 +613,210 @@ fn persisted_json_packed_binary_validate_and_older_atlas_compat() {
     assert!(legacy.base.edges[0].ctx.is_none());
     let l_eng = Engine::new(&legacy).expect("legacy engine");
     assert!(l_eng.view(0).path_to("bin:a", "m::b").is_some());
+}
+
+fn test_entry_with_ctx(name: &str, entry: &[&str], entry_ctx: &[(&str, &[&str])]) -> Test {
+    Test {
+        id: None,
+        deps: None,
+        name: name.into(),
+        krate: Some("app".into()),
+        kind: None,
+        framework: None,
+        entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
+        entry_ctx: Some(
+            entry_ctx
+                .iter()
+                .map(|(e, ctxs)| TestEntryCtx {
+                    entry: (*e).to_string(),
+                    ctx: ctxs.iter().map(|c| (*c).to_string()).collect(),
+                })
+                .collect(),
+        ),
+        since: None,
+    }
+}
+
+fn commit_modifying(sha: &str, fn_id: &str) -> Commit {
+    let mut f = func(fn_id);
+    f.code = format!("fn {}() {{ let _ = {}; }}", f.name, sha.len());
+    f.hash = atlas_model::hash::body_hash(&f.code);
+    Commit {
+        sha: sha.into(),
+        title: Some(format!("modify {fn_id}")),
+        pr: None,
+        merged_at: None,
+        files: None,
+        delta: Some(Delta {
+            tests: None,
+            functions: Some(FunctionDelta {
+                added: None,
+                modified: Some(vec![f]),
+                removed: None,
+            }),
+            edges: None,
+            commands: None,
+        }),
+    }
+}
+
+#[test]
+fn test_entry_ctx_separates_shared_entry_handles_unmaterialized_cli_guard_and_roundtrips() {
+    let functions = vec![
+        // Generic driver entry shared by multiple tests with distinct per-test contexts.
+        func("app::driver_step"),
+        func("app::dispatch"),
+        func("app::ImplA::run"),
+        func("app::ImplB::run"),
+        // CLI main entry with an early-exit `--version` context (`c_ver`, unmaterialized on
+        // outgoing guarded edges) and a fallthrough context (`c_run`).
+        func("app::cli_main"),
+        func("app::parse_flags"),
+        func("app::show_help"),
+        func("app::run_app"),
+    ];
+    let edges = vec![
+        edge(
+            "app::driver_step",
+            "app::dispatch",
+            EdgeKind::Call,
+            Some(vec![
+                rule(Some("c0"), Some("c0")),
+                rule(Some("c1"), Some("c1")),
+            ]),
+        ),
+        edge(
+            "app::dispatch",
+            "app::ImplA::run",
+            EdgeKind::Dyn,
+            Some(vec![rule(Some("c0"), None)]),
+        ),
+        edge(
+            "app::dispatch",
+            "app::ImplB::run",
+            EdgeKind::Dyn,
+            Some(vec![rule(Some("c1"), None)]),
+        ),
+        // Pre-guard unconditional call.
+        edge("app::cli_main", "app::parse_flags", EdgeKind::Call, None),
+        // Guarded help call (reachable from `c_help` and unconstrained `None`).
+        edge(
+            "app::cli_main",
+            "app::show_help",
+            EdgeKind::Call,
+            Some(vec![rule(Some("c_help"), None)]),
+        ),
+        // Post-guard app call (reachable from `c_run` and unconstrained `None`, NOT `c_ver` or `c_help`).
+        edge(
+            "app::cli_main",
+            "app::run_app",
+            EdgeKind::Call,
+            Some(vec![rule(Some("c_run"), None)]),
+        ),
+    ];
+    let commands = vec![cmd("bin:cli", "app::cli_main")];
+    let tests = vec![
+        test_entry_with_ctx(
+            "test_impl_a",
+            &["app::driver_step"],
+            &[("app::driver_step", &["c0"])],
+        ),
+        test_entry_with_ctx(
+            "test_impl_b",
+            &["app::driver_step"],
+            &[("app::driver_step", &["c1"])],
+        ),
+        test_entry_with_ctx(
+            "test_dual",
+            &["app::driver_step"],
+            &[("app::driver_step", &["c0", "c1"])],
+        ),
+        test_entry("test_unconstrained_driver", &["app::driver_step"]),
+        // `c_ver` never appears in any EdgeContext::from/to (blocked on every guarded edge).
+        test_entry_with_ctx(
+            "test_cli_version",
+            &["app::cli_main"],
+            &[("app::cli_main", &["c_ver"])],
+        ),
+        test_entry_with_ctx(
+            "test_cli_help",
+            &["app::cli_main"],
+            &[("app::cli_main", &["c_help"])],
+        ),
+        test_entry("test_cli_unknown_args", &["app::cli_main"]),
+    ];
+    let commits = vec![
+        commit_modifying("0000002", "app::ImplA::run"),
+        commit_modifying("0000003", "app::ImplB::run"),
+        commit_modifying("0000004", "app::dispatch"),
+        commit_modifying("0000005", "app::run_app"),
+        commit_modifying("0000006", "app::parse_flags"),
+        commit_modifying("0000007", "app::show_help"),
+        commit_modifying("0000008", "app::cli_main"),
+    ];
+    let atlas = base_atlas(functions, edges, commands, tests, commits);
+
+    // JSON persistence, validation, and packed v4 round-trip preserve `Test.entry_ctx`.
+    let json = serde_json::to_string(&atlas).expect("serialize");
+    let val: serde_json::Value = serde_json::from_str(&json).expect("value");
+    let rep = validate(&val);
+    assert!(rep.ok(), "validate errors: {:?}", rep.errors);
+    let reloaded = Atlas::from_json(&json).expect("reload");
+    let (blob, code) = packed::encode(&reloaded);
+    let decoded = packed::decode_with_code(&blob, &code).expect("decode");
+    assert_eq!(decoded.tests, reloaded.tests);
+
+    let engine = Engine::new(&decoded).expect("engine");
+    let selected = |from: usize, to: usize| -> Vec<String> {
+        let mut names: Vec<String> = engine
+            .diff(from, to)
+            .tests
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        names.sort();
+        names
+    };
+
+    // 0 -> 1: ImplA::run -> test_impl_a + test_dual + unconstrained (NOT test_impl_b).
+    assert_eq!(
+        selected(0, 1),
+        vec!["test_dual", "test_impl_a", "test_unconstrained_driver"]
+    );
+    // 1 -> 2: ImplB::run -> test_impl_b + test_dual + unconstrained (NOT test_impl_a).
+    assert_eq!(
+        selected(1, 2),
+        vec!["test_dual", "test_impl_b", "test_unconstrained_driver"]
+    );
+    // 2 -> 3: shared dispatch -> all 4 driver tests.
+    assert_eq!(
+        selected(2, 3),
+        vec![
+            "test_dual",
+            "test_impl_a",
+            "test_impl_b",
+            "test_unconstrained_driver"
+        ]
+    );
+    // 3 -> 4: post-guard run_app -> bin:cli impacted, ONLY unknown-args test selected;
+    //         version and help early-exit tests skipped.
+    let d_run = engine.diff(3, 4);
+    assert_eq!(d_run.impact.len(), 1);
+    assert_eq!(d_run.impact[0].command, "bin:cli");
+    assert_eq!(selected(3, 4), vec!["test_cli_unknown_args"]);
+    // 4 -> 5: pre-guard parse_flags -> all 3 CLI tests (including unmaterialized `c_ver`!).
+    assert_eq!(
+        selected(4, 5),
+        vec!["test_cli_help", "test_cli_unknown_args", "test_cli_version"]
+    );
+    // 5 -> 6: show_help -> help + unknown-args (NOT version).
+    assert_eq!(
+        selected(5, 6),
+        vec!["test_cli_help", "test_cli_unknown_args"]
+    );
+    // 6 -> 7: cli_main itself (0-hop) -> all 3 CLI tests (including unmaterialized `c_ver`!).
+    assert_eq!(
+        selected(6, 7),
+        vec!["test_cli_help", "test_cli_unknown_args", "test_cli_version"]
+    );
 }

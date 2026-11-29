@@ -755,31 +755,111 @@ impl<'a> Engine<'a> {
         // changed function gives each entry its nearest change (first in change order on ties),
         // the same answer as a search from each entry.
         let (mut tests, mut skipped) = (Vec::new(), Vec::new());
-        let entries = |t: &'a Test| {
-            t.entry
-                .iter()
-                .flatten()
-                .filter(|en| h.functions.contains_key(en.as_str()))
-                .filter_map(|en| gh.node(en))
+        let entries = |t: &'a Test| -> Vec<(Node, Option<&'a str>)> {
+            let mut out = Vec::new();
+            for en in t.entry.iter().flatten() {
+                if !h.functions.contains_key(en.as_str()) {
+                    continue;
+                }
+                let Some(node) = gh.node(en) else { continue };
+                let ctxs = t
+                    .entry_ctx
+                    .as_deref()
+                    .and_then(|list| list.iter().find(|ec| ec.entry == *en))
+                    .map(|ec| ec.ctx.as_slice())
+                    .filter(|c| !c.is_empty());
+                match ctxs {
+                    Some(list) => {
+                        for c in list {
+                            out.push((node, Some(c.as_str())));
+                        }
+                    }
+                    None => out.push((node, None)),
+                }
+            }
+            out
         };
         let changed_nodes: Vec<(Node, &str)> = changed
             .iter()
             .filter_map(|id| gh.node(id).map(|n| (n, *id)))
             .collect();
-        let near = gh.nearest(&changed_nodes.iter().map(|&(n, _)| n).collect::<Vec<_>>());
-        // unchanged coupled functions, with every node that reaches each
-        let mut reaching: HashMap<&str, Vec<bool>> = HashMap::new();
+        let near = gh.nearest_states(&changed_nodes.iter().map(|&(n, _)| n).collect::<Vec<_>>());
+        // unchanged coupled functions, with every node/state that reaches each
+        let mut reaching: HashMap<&str, crate::graph::ReachesStates> = HashMap::new();
         for g in groups {
             for id in &g.functions {
                 if !status.contains_key(id.as_str())
                     && !reaching.contains_key(id.as_str())
                     && let Some(n) = gh.node(id)
                 {
-                    reaching.insert(id.as_str(), gh.reaches(n));
+                    reaching.insert(id.as_str(), gh.reaches_states(n));
                 }
             }
         }
-        if let (Some(b_tests), Some(h_tests)) = (&cmp.b.tests, &cmp.h.tests) {
+        let mut base_dep_hashes = HashMap::new();
+        if let Some(base_tests) = &cmp.b.tests {
+            for test in base_tests.values() {
+                for dep in test.deps.iter().flatten() {
+                    base_dep_hashes
+                        .entry((dep.id.as_str(), dep.kind))
+                        .or_insert_with(HashSet::new)
+                        .insert(dep.hash.as_str());
+                }
+            }
+        }
+        let selection_reason = |test: &'a Test, before: Option<&'a Test>| {
+            let entries = entries(test);
+            let nearest = entries
+                .iter()
+                .filter_map(|&(node, context)| gh.query_nearest(&near, node, context))
+                .min_by_key(|&(hops, _)| hops);
+            if let Some((hops, first)) = nearest {
+                return Some(Reason::Call {
+                    function: changed_nodes[first as usize].1.to_string(),
+                    d: hops + 1,
+                });
+            }
+            if let Some((id, kind)) =
+                before.and_then(|base| changed_test_dep(base, test, &base_dep_hashes))
+            {
+                return Some(Reason::Dep {
+                    id: id.to_string(),
+                    kind,
+                });
+            }
+            groups.iter().find_map(|group| {
+                entries.iter().find_map(|&(node, context)| {
+                    group
+                        .functions
+                        .iter()
+                        .find(|id| {
+                            reaching
+                                .get(id.as_str())
+                                .is_some_and(|states| gh.query_reaches(states, node, context))
+                        })
+                        .map(|hit| Reason::Data {
+                            group: group.id.clone(),
+                            function: hit.clone(),
+                        })
+                })
+            })
+        };
+        let mut record = |index, test: &'a Test, reason| match reason {
+            Some(reason) => tests.push(SelectedTest {
+                index,
+                record: test,
+                id: test.id.clone(),
+                name: test.name.clone(),
+                reason,
+            }),
+            None => skipped.push(SkippedTest {
+                index,
+                record: test,
+                id: test.id.clone(),
+                name: test.name.clone(),
+            }),
+        };
+        if let (Some(base_tests), Some(head_tests)) = (&cmp.b.tests, &cmp.h.tests) {
             let latest_index: HashMap<Cow<'_, str>, usize> = self
                 .atlas
                 .tests
@@ -788,126 +868,25 @@ impl<'a> Engine<'a> {
                 .enumerate()
                 .map(|(i, t)| (t.identity_key(), i))
                 .collect();
-            let mut base_dep_hashes: HashMap<(&str, TestDepKind), HashSet<&str>> = HashMap::new();
-            for bt in b_tests.values() {
-                for d in bt.deps.iter().flatten() {
-                    base_dep_hashes
-                        .entry((d.id.as_str(), d.kind))
-                        .or_default()
-                        .insert(d.hash.as_str());
-                }
-            }
-            for (pos, (key, &ht)) in h_tests.iter().enumerate() {
-                let index = latest_index.get(key).copied().unwrap_or(pos);
-                let reason = match b_tests.get(key).copied() {
+            for (position, (key, &test)) in head_tests.iter().enumerate() {
+                let reason = match base_tests.get(key) {
                     None => Some(Reason::New),
-                    Some(bt) => {
-                        let mut best: Option<(&str, u32)> = None;
-                        for en in entries(ht) {
-                            let hops = near.hops[en as usize];
-                            if hops != u32::MAX && best.is_none_or(|(_, bd)| hops + 1 < bd) {
-                                best = Some((
-                                    changed_nodes[near.first[en as usize] as usize].1,
-                                    hops + 1,
-                                ));
-                            }
-                        }
-                        if let Some((id, d)) = best {
-                            Some(Reason::Call {
-                                function: id.to_string(),
-                                d,
-                            })
-                        } else if let Some((id, kind)) = changed_test_dep(bt, ht, &base_dep_hashes)
-                        {
-                            Some(Reason::Dep {
-                                id: id.to_string(),
-                                kind,
-                            })
-                        } else {
-                            groups.iter().find_map(|g| {
-                                entries(ht).find_map(|en| {
-                                    g.functions
-                                        .iter()
-                                        .find(|id| {
-                                            reaching
-                                                .get(id.as_str())
-                                                .is_some_and(|r| r[en as usize])
-                                        })
-                                        .map(|hit| Reason::Data {
-                                            group: g.id.clone(),
-                                            function: hit.clone(),
-                                        })
-                                })
-                            })
-                        }
-                    }
+                    Some(before) => selection_reason(test, Some(before)),
                 };
-                match reason {
-                    Some(reason) => tests.push(SelectedTest {
-                        index,
-                        record: ht,
-                        id: ht.id.clone(),
-                        name: ht.name.clone(),
-                        reason,
-                    }),
-                    None => skipped.push(SkippedTest {
-                        index,
-                        record: ht,
-                        id: ht.id.clone(),
-                        name: ht.name.clone(),
-                    }),
-                }
-            }
-            return (tests, skipped);
-        }
-        for (index, t) in self.tests.iter().enumerate() {
-            if t.since > hi {
-                continue;
-            }
-            let reason = if t.since > bi {
-                Some(Reason::New)
-            } else {
-                let mut best: Option<(&str, u32)> = None;
-                for en in entries(t.test) {
-                    let hops = near.hops[en as usize];
-                    if hops != u32::MAX && best.is_none_or(|(_, bd)| hops + 1 < bd) {
-                        best = Some((changed_nodes[near.first[en as usize] as usize].1, hops + 1));
-                    }
-                }
-                match best {
-                    Some((id, d)) => Some(Reason::Call {
-                        function: id.to_string(),
-                        d,
-                    }),
-                    None => groups.iter().find_map(|g| {
-                        entries(t.test).find_map(|en| {
-                            g.functions
-                                .iter()
-                                .find(|id| {
-                                    reaching.get(id.as_str()).is_some_and(|r| r[en as usize])
-                                })
-                                .map(|hit| Reason::Data {
-                                    group: g.id.clone(),
-                                    function: hit.clone(),
-                                })
-                        })
-                    }),
-                }
-            };
-            match reason {
-                Some(reason) => tests.push(SelectedTest {
-                    record: t.test,
-                    index,
-                    id: t.test.id.clone(),
-                    name: t.test.name.clone(),
+                record(
+                    latest_index.get(key).copied().unwrap_or(position),
+                    test,
                     reason,
-                }),
-                None => skipped.push(SkippedTest {
-                    record: t.test,
-                    index,
-                    id: t.test.id.clone(),
-                    name: t.test.name.clone(),
-                }),
+                );
+            }
+        } else {
+            for (index, t) in self.tests.iter().enumerate().filter(|(_, t)| t.since <= hi) {
+                let reason = if t.since > bi {
+                    Some(Reason::New)
+                } else {
+                    selection_reason(t.test, None)
+                };
+                record(index, t.test, reason);
             }
         }
         (tests, skipped)

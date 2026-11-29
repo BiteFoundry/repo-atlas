@@ -19,6 +19,7 @@ mod adapters;
 mod callback;
 pub mod cfg;
 mod clap_builder;
+mod cli_guard;
 pub mod conditions;
 pub mod config;
 mod const_init;
@@ -46,7 +47,7 @@ pub use reach::{ExcludedCrate, ExcludedCrateReason, NowhereBreakdown, ReachScope
 
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub, Policy,
-    Repo, Test,
+    Repo, Test, TestEntryCtx,
 };
 use index::{Index, Kind, Pos, Range, Sym};
 use indexmap::IndexMap;
@@ -1554,6 +1555,7 @@ fn build_tests(
     prod_non_fn_symbols: &HashSet<&str>,
     members: &HashSet<&str>,
     skip_doc: &[bool],
+    test_entry_ctxs: &HashMap<(usize, usize), Vec<String>>,
     report: &mut BuildReport,
 ) -> Vec<Test> {
     let (ix, defs, ids) = (ctx.ix, ctx.defs, ctx.ids);
@@ -1565,6 +1567,7 @@ fn build_tests(
             continue;
         }
         // what the test reaches through test-only helpers
+        let mut entry_ctx = Vec::new();
         let (mut entry, mut entry_defs, mut helper_defs, mut seen, mut stack) = (
             Vec::new(),
             Vec::new(),
@@ -1582,6 +1585,14 @@ fn build_tests(
                     Role::Graph => {
                         entry.push(ids[to].clone());
                         entry_defs.push(to);
+                        if let Some(ctxs) = test_entry_ctxs.get(&(i, to))
+                            && !ctxs.is_empty()
+                        {
+                            entry_ctx.push(TestEntryCtx {
+                                entry: ids[to].clone(),
+                                ctx: ctxs.clone(),
+                            });
+                        }
                     }
                     Role::TestOnly => {
                         helper_defs.push(to);
@@ -1622,6 +1633,7 @@ fn build_tests(
             framework: None,
             entry: Some(entry),
             deps: (!deps.is_empty()).then_some(deps),
+            entry_ctx: (!entry_ctx.is_empty()).then_some(entry_ctx),
             since: None,
         });
     }
@@ -1902,8 +1914,9 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
     for (from, site) in found.extra {
         out[from].push(site);
     }
-    for (from, site) in process_test::edges(&ctx, &defs, &members, &out) {
-        out[from].push(site);
+    let process_res = process_test::edges(&ctx, &defs, &members, &out);
+    for (from, site) in &process_res.sites {
+        out[*from].push(site.clone());
     }
     for (from, site) in callback::logger_edges(
         &ctx,
@@ -1936,11 +1949,14 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
         &mut report,
     );
     let (mut edges, incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
-    context::attach_edge_contexts(
+    let test_entry_ctxs = context::attach_edge_contexts(
         &ctx,
+        &defs,
         &ids,
         &graph,
         &skip_doc,
+        &out,
+        &process_res,
         &solver,
         &chan_origins,
         &found.chan_sites,
@@ -1953,6 +1969,7 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
         &prod_non_fn_symbols,
         &members,
         &skip_doc,
+        &test_entry_ctxs,
         &mut report,
     );
     let commands = build_commands(

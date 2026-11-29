@@ -1561,6 +1561,7 @@ impl Found {
                 framework: Some(c.framework.clone()),
                 entry: Some(entry),
                 deps: None,
+                entry_ctx: None,
                 since: None,
             });
         }

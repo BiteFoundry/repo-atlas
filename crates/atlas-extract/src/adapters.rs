@@ -3068,28 +3068,78 @@ fn timer_commands(ctx: &Ctx, s: &mut Scan) {
     }
 }
 
+/// Whether `sh` accesses a channel handle stored in a field of `self` (e.g. `self.rx.try_recv()`).
+fn shape_is_self_field(ctx: &Ctx, doc: usize, mut sh: &crate::syntax::Shape) -> bool {
+    loop {
+        match sh {
+            crate::syntax::Shape::Ref(inner)
+            | crate::syntax::Shape::Deref(inner)
+            | crate::syntax::Shape::Cast(inner, _) => sh = inner,
+            crate::syntax::Shape::MethodCall(recv, name, _)
+                if matches!(
+                    name.as_str(),
+                    "as_ref"
+                        | "as_mut"
+                        | "deref"
+                        | "deref_mut"
+                        | "lock"
+                        | "read"
+                        | "write"
+                        | "unwrap"
+                        | "expect"
+                        | "borrow"
+                        | "borrow_mut"
+                ) =>
+            {
+                sh = recv;
+            }
+            crate::syntax::Shape::Field(base, _) => {
+                let mut b: &crate::syntax::Shape = base;
+                while let crate::syntax::Shape::Ref(i) | crate::syntax::Shape::Deref(i) = b {
+                    b = i;
+                }
+                let crate::syntax::Shape::Local(pos) = b else {
+                    return false;
+                };
+                let d = &ctx.ix.documents[doc];
+                let i = d.local_occ.partition_point(|(q, _, _)| q < pos);
+                return d
+                    .local_occ
+                    .get(i)
+                    .filter(|(q, _, _)| q == pos)
+                    .and_then(|(_, sym, _)| d.local_info.get(sym))
+                    .is_some_and(|info| info.kind == crate::index::LocalKind::SelfParam);
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Stage 10: a send of T reaches the functions that receive a channel of T. Returns the
-/// receivers by message type together with each receiver's channel creation origin(s).
+/// receivers by message type together with each receiver's channel creation origin(s) and whether
+/// every matching receive site reads a field of `self`.
 fn receivers_by_type(
     ctx: &Ctx,
     chan_types: &ChanTypes,
     chan_origins: &crate::context::ChanOrigins,
     recv_typed: Vec<ChanRecv>,
     mut receivers: Vec<usize>,
-) -> HashMap<String, Vec<(usize, crate::context::OriginVal)>> {
+) -> HashMap<String, Vec<(usize, crate::context::OriginVal, bool)>> {
     use crate::context::OriginVal;
     let re = regex::Regex::new(r"(?:Receiver|Sender|channel)\s*(?:::)?<\s*(?:[\w]+::)*(\w+)")
         .expect("pattern");
-    let mut by_type: HashMap<String, HashMap<usize, OriginVal>> = HashMap::new();
-    let merge = |map: &mut HashMap<String, HashMap<usize, OriginVal>>,
+    let mut by_type: HashMap<String, HashMap<usize, (OriginVal, bool)>> = HashMap::new();
+    let merge = |map: &mut HashMap<String, HashMap<usize, (OriginVal, bool)>>,
                  key: String,
                  func: usize,
-                 orig: OriginVal| {
-        let entry = map
+                 orig: OriginVal,
+                 on_self: bool| {
+        let (entry, all_self) = map
             .entry(key)
             .or_default()
             .entry(func)
-            .or_insert(OriginVal::Empty);
+            .or_insert((OriginVal::Empty, true));
+        *all_self &= on_self;
         match (entry, orig) {
             (_, OriginVal::Empty) | (OriginVal::Top, _) => {}
             (e, OriginVal::Top) => *e = OriginVal::Top,
@@ -3105,10 +3155,14 @@ fn receivers_by_type(
             Some(ctx.range(r.func)),
             r.field_sym.as_deref(),
         );
+        let on_self = r
+            .recv_shape
+            .as_ref()
+            .is_some_and(|sh| shape_is_self_field(ctx, r.doc, sh));
         let orig = r.recv_shape.as_ref().map_or(OriginVal::Top, |sh| {
             chan_origins.eval_expr(ctx, r.doc, Some(r.func), sh)
         });
-        merge(&mut by_type, key, r.func, orig);
+        merge(&mut by_type, key, r.func, orig, on_self);
     }
     receivers.sort_unstable();
     receivers.dedup();
@@ -3121,14 +3175,17 @@ fn receivers_by_type(
             .collect();
         for t in types {
             let key = chan_types.key(ctx, &t, doc, Some(ctx.range(g)), None);
-            merge(&mut by_type, key, g, OriginVal::Top);
+            merge(&mut by_type, key, g, OriginVal::Top, false);
         }
     }
     by_type
         .into_iter()
         .map(|(k, map)| {
-            let mut v: Vec<(usize, OriginVal)> = map.into_iter().collect();
-            v.sort_unstable_by_key(|(g, _)| *g);
+            let mut v: Vec<(usize, OriginVal, bool)> = map
+                .into_iter()
+                .map(|(g, (orig, on_self))| (g, orig, on_self))
+                .collect();
+            v.sort_unstable_by_key(|(g, _, _)| *g);
             (k, v)
         })
         .collect()
@@ -3175,7 +3232,7 @@ fn channel_edges(ctx: &Ctx, scan: &mut Scan, chan_origins: &crate::context::Chan
             .map_or(crate::context::OriginVal::Top, |sh| {
                 chan_origins.eval_expr(ctx, s.doc, Some(s.from), sh)
             });
-        for (g, recv_orig) in by_type.get(&key).into_iter().flatten() {
+        for (g, recv_orig, recv_on_self) in by_type.get(&key).into_iter().flatten() {
             let g = *g;
             if g != s.from && send_orig.matches(recv_orig) {
                 let cond = ctx.cond_at(s.doc, s.at, s.from);
@@ -3185,6 +3242,7 @@ fn channel_edges(ctx: &Ctx, scan: &mut Scan, chan_origins: &crate::context::Chan
                     doc: s.doc,
                     at: s.at,
                     recv_origins: recv_orig.clone(),
+                    recv_on_self: *recv_on_self,
                 });
                 f.extra.push((
                     s.from,

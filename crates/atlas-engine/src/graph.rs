@@ -152,6 +152,8 @@ pub struct Graph<'s> {
 struct CtxGraph<'s> {
     /// Canonical node of each internal state (`state_node[st] == st` for `st < n`).
     state_node: Vec<Node>,
+    /// Lookup from `(canonical_node, context_label)` to its materialized internal state index.
+    state_map: FxHashMap<(Node, &'s str), u32>,
     /// All internal states belonging to canonical node `u`: `ns_list[ns_start[u]..ns_start[u+1]]`.
     ns_start: Vec<u32>,
     ns_list: Vec<u32>,
@@ -278,6 +280,7 @@ impl<'s> CtxGraph<'s> {
         }
         Some(CtxGraph {
             state_node,
+            state_map,
             ns_start,
             ns_list,
             start: s_start,
@@ -433,6 +436,18 @@ pub struct Nearest {
     pub hops: Vec<u32>,
     /// Position in the target list of the first target at that distance.
     pub first: Vec<u32>,
+}
+
+/// State-preserving variant of [`Nearest`] for querying `(node, ctx)` entries directly.
+pub struct NearestStates {
+    hops: Vec<u32>,
+    first: Vec<u32>,
+}
+
+/// State-preserving variant of [`Graph::reaches`] for querying `(node, ctx)` entries directly.
+pub struct ReachesStates {
+    target: Node,
+    seen: Vec<bool>,
 }
 
 impl<'s> Graph<'s> {
@@ -1063,6 +1078,19 @@ impl<'s> Graph<'s> {
     /// to any target, and the earliest target in list order among those that close. This equals
     /// running `bfs` from the node and taking the first target with the fewest steps.
     pub fn nearest(&self, targets: &[Node]) -> Nearest {
+        let mut st = self.nearest_states(targets);
+        let n = self.ids.len();
+        st.hops.truncate(n);
+        st.first.truncate(n);
+        Nearest {
+            hops: st.hops,
+            first: st.first,
+        }
+    }
+
+    /// Like [`Graph::nearest`], retaining specialized context states (`>= n`) for
+    /// [`Graph::query_nearest`].
+    pub fn nearest_states(&self, targets: &[Node]) -> NearestStates {
         let Some(cg) = &self.ctx else {
             let n = self.ids.len();
             let (mut hops, mut first) = (vec![u32::MAX; n], vec![u32::MAX; n]);
@@ -1087,9 +1115,8 @@ impl<'s> Graph<'s> {
                     }
                 }
             }
-            return Nearest { hops, first };
+            return NearestStates { hops, first };
         };
-        let n = self.ids.len();
         let s_len = cg.state_node.len();
         let (mut hops, mut first) = (vec![u32::MAX; s_len], vec![u32::MAX; s_len]);
         let mut q = VecDeque::new();
@@ -1118,13 +1145,65 @@ impl<'s> Graph<'s> {
                 }
             }
         }
-        hops.truncate(n);
-        first.truncate(n);
-        Nearest { hops, first }
+        NearestStates { hops, first }
+    }
+
+    /// Queries `(node, ctx)` in a [`NearestStates`] table. When `(node, c)` is not a materialized
+    /// state in `CtxGraph` (e.g. a context that is blocked on every guarded outgoing edge of
+    /// `node`), evaluates one forward step via `Edge::step_ctx(Some(c))` against `near`.
+    pub fn query_nearest(
+        &self,
+        near: &NearestStates,
+        node: Node,
+        ctx: Option<&str>,
+    ) -> Option<(u32, u32)> {
+        let base = |n: Node| {
+            let h = near.hops[n as usize];
+            (h != u32::MAX).then(|| (h, near.first[n as usize]))
+        };
+        let (Some(c), Some(cg)) = (ctx, &self.ctx) else {
+            return base(node);
+        };
+        if let Some(&st) = cg.state_map.get(&(node, c)) {
+            let h = near.hops[st as usize];
+            return (h != u32::MAX).then(|| (h, near.first[st as usize]));
+        }
+        if near.hops[node as usize] == 0 {
+            return Some((0, near.first[node as usize]));
+        }
+        let mut best: Option<(u32, u32)> = None;
+        for a in self.arcs(node) {
+            if !self.follow[a] {
+                continue;
+            }
+            let v = self.to[a];
+            for next in self.edges[a].step_ctx(Some(c)) {
+                let vst = match next {
+                    None => v,
+                    Some(ct) => cg.state_map.get(&(v, ct)).copied().unwrap_or(v),
+                };
+                let h = near.hops[vst as usize];
+                if h != u32::MAX {
+                    let cand = (h + 1, near.first[vst as usize]);
+                    if best.is_none_or(|b| cand < b) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+        best
     }
 
     /// Every node that reaches `target` (the target included) over the edges searches follow.
     pub fn reaches(&self, target: Node) -> Vec<bool> {
+        let mut st = self.reaches_states(target);
+        st.seen.truncate(self.ids.len());
+        st.seen
+    }
+
+    /// Like [`Graph::reaches`], retaining specialized context states (`>= n`) for
+    /// [`Graph::query_reaches`].
+    pub fn reaches_states(&self, target: Node) -> ReachesStates {
         let Some(cg) = &self.ctx else {
             let mut seen = vec![false; self.ids.len()];
             seen[target as usize] = true;
@@ -1137,9 +1216,8 @@ impl<'s> Graph<'s> {
                     }
                 }
             }
-            return seen;
+            return ReachesStates { target, seen };
         };
-        let n = self.ids.len();
         let mut seen = vec![false; cg.state_node.len()];
         let mut stack: Vec<u32> = Vec::new();
         for &st in cg.states_of(target) {
@@ -1155,8 +1233,36 @@ impl<'s> Graph<'s> {
                 }
             }
         }
-        seen.truncate(n);
-        seen
+        ReachesStates { target, seen }
+    }
+
+    /// Queries whether `(node, ctx)` reaches `r.target`.
+    pub fn query_reaches(&self, r: &ReachesStates, node: Node, ctx: Option<&str>) -> bool {
+        let (Some(c), Some(cg)) = (ctx, &self.ctx) else {
+            return r.seen[node as usize];
+        };
+        if let Some(&st) = cg.state_map.get(&(node, c)) {
+            return r.seen[st as usize];
+        }
+        if node == r.target {
+            return true;
+        }
+        for a in self.arcs(node) {
+            if !self.follow[a] {
+                continue;
+            }
+            let v = self.to[a];
+            for next in self.edges[a].step_ctx(Some(c)) {
+                let vst = match next {
+                    None => v,
+                    Some(ct) => cg.state_map.get(&(v, ct)).copied().unwrap_or(v),
+                };
+                if r.seen[vst as usize] {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Every node some start reaches (the starts included) over the edges searches follow.

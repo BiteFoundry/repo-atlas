@@ -383,6 +383,11 @@ record!(TestDep {
     pub hash: String,
 });
 
+record!(TestEntryCtx {
+    pub entry: String,
+    pub ctx: Vec<String>,
+});
+
 record!(Test {
     /// Target-scoped stable identifier distinguishing same-name tests across crates/targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -401,6 +406,9 @@ record!(Test {
     /// Compact non-graph impact dependencies (constants/statics, serde types, test-only helpers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deps: Option<Vec<TestDep>>,
+    /// Optional per-entry call contexts entered by this test (absent means unconstrained base state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_ctx: Option<Vec<TestEntryCtx>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
 });

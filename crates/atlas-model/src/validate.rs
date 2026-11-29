@@ -93,6 +93,7 @@ const FILE: Ty = Ty::Obj("file");
 const EDGE_REF: Ty = Ty::Obj("edgeRef");
 const TEST: Ty = Ty::Obj("test");
 const TEST_DEP: Ty = Ty::Obj("testDep");
+const TEST_ENTRY_CTX: Ty = Ty::Obj("testEntryCtx");
 const COUPLING: Ty = Ty::Obj("coupling");
 const SC_VARIABLE: Ty = Ty::Obj("scVariable");
 const SC_STATE: Ty = Ty::Obj("scState");
@@ -225,6 +226,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("framework", STR, Optional),
             ("entry", Ty::Arr(&STR), Optional),
             ("deps", Ty::Arr(&TEST_DEP), Optional),
+            ("entryCtx", Ty::Arr(&TEST_ENTRY_CTX), Optional),
             ("since", STR, Optional),
         ],
         "testDep" => &[
@@ -232,6 +234,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("kind", Ty::Enum(&TEST_DEP_KINDS), Required),
             ("hash", STR, Required),
         ],
+        "testEntryCtx" => &[("entry", STR, Required), ("ctx", Ty::Arr(&STR), Required)],
         "coupling" => &[
             ("id", STR, Required),
             ("label", STR, Required),

@@ -1308,6 +1308,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
             krate: krate.map(String::from),
             kind: Some(kind.into()),
             framework: None,
+            entry_ctx: None,
             entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
             deps: (!deps.is_empty()).then_some(deps),
             since: since.map(String::from),

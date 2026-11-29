@@ -51,6 +51,7 @@ fn test_rec(
         krate: Some(krate.into()),
         kind: Some("단위".into()),
         framework: None,
+        entry_ctx: None,
         entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
         deps: (!deps.is_empty()).then_some(deps),
         since: since.map(String::from),
