@@ -84,7 +84,11 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
   const H0 = (location.hash || '').slice(1), P = H0.includes('=') ? new URLSearchParams(H0) : null;
   setHh(COMMITS.length - 1); setHb(Math.max(0, COMMITS.length - 2)); setDiffOn(COMMITS.length > 1);
   if (P) {
-    const at = (sha: string | null) => sha === null ? -1 : COMMITS.findIndex(c => c.sha === sha);
+    const at = (sha: string | null) => {
+      if (!sha) return -1;
+      const first = COMMITS.findIndex(c => c.sha.startsWith(sha));
+      return first >= 0 && COMMITS.some((c, i) => i > first && c.sha.startsWith(sha)) ? -1 : first;
+    };
     const h = at(P.get('h')), b = at(P.get('b'));
     if (h >= 0 && b >= 0 && b < h) { setHb(b); setHh(h); setDiffOn(true); }
     else if (h >= 0 && P.get('b') === null) { setHh(h); setDiffOn(false); }
@@ -106,7 +110,7 @@ async function startApp(src: Source, help: Helper | null): Promise<void> {
     render(() => <For each={ctx().SAMPLES}>{(s, i) => <button data-sample={i()} onClick={() => runSearch(s)}>{s}</button>}</For>, $('#samples'));
     createEffect(() => {
       const C = ctx().COMMITS, on = diffOn(), B = hb(), Hd = hh();
-      const opt = (i: number, sel: boolean) => '<option value="' + i + '"' + (sel ? ' selected' : '') + '>' + C[i].sha + ' ' + esc(C[i].title) + '</option>';
+      const opt = (i: number, sel: boolean) => '<option value="' + i + '"' + (sel ? ' selected' : '') + '>' + esc(C[i].sha.slice(0, 12)) + ' ' + esc(C[i].title) + '</option>';
       const base = $<HTMLSelectElement>('#hbase'), head = $<HTMLSelectElement>('#hhead'), btn = $('#hdiff');
       base.innerHTML = C.map((_, i) => i < C.length - 1 ? opt(i, i === B) : '').join('');
       head.innerHTML = C.map((_, i) => i ? opt(i, i === Hd) : '').join('');

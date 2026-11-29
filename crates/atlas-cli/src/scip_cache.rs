@@ -175,7 +175,10 @@ impl Source {
             put(&mut h, "content", &std::fs::read(top.join(path)).ok()?);
         }
         // the lock file of the workspace: the nearest one at or above `dir` in the repository
-        let abs = std::path::absolute(dir).ok()?;
+        // Git reports the physical worktree. Resolve both paths before comparing their ancestors,
+        // including when a build or CI workspace is reached through a symlink.
+        let abs = std::fs::canonicalize(dir).ok()?;
+        let top = std::fs::canonicalize(top).ok()?;
         let lock = abs
             .ancestors()
             .take_while(|a| a.starts_with(&top))

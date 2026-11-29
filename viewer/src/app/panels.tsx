@@ -190,7 +190,7 @@ export function Timeline(): JSX.Element {
       const v = PER_COMMIT[i];
       const seg = on && i >= B && i < Hd;
       return <li class={seg ? 'inr' : ''}><button class={cls} data-commit={i} aria-pressed={i === Hd ? 'true' : 'false'} title={c.sha + (c.pr ? ' · PR #' + c.pr : '') + ' · ' + c.when + ' · ' + c.title} onClick={() => chooseCommit(i)}><span class="dot"></span>
-        <span class="tb"><span class="l1"><span class="sha">{c.sha}</span>{c.base || !v ? <span class="vchip v-base">릴리스</span> : <span class={'vchip v-' + v}>{VERDICT[v][0]}</span>}{role ? <span class="role">{role}</span> : null}</span><span class="t">{c.title}</span></span></button></li>;
+        <span class="tb"><span class="l1"><span class="sha">{c.sha.slice(0, 12)}</span>{c.base || !v ? <span class="vchip v-base">릴리스</span> : <span class={'vchip v-' + v}>{VERDICT[v][0]}</span>}{role ? <span class="role">{role}</span> : null}</span><span class="t">{c.title}</span></span></button></li>;
     });
   })()}</>;
 }
