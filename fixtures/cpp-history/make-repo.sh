@@ -3,6 +3,9 @@
 # steps/<n>, with the files of steps/<n>/files laid over the ones before and steps/<n>/MESSAGE as
 # its title. Names and dates are fixed, so the commits get the same shas every time.
 set -euo pipefail
+# A Git shell alias launched from a linked worktree exports GIT_DIR. Fixture commands must
+# discover the new repository at "$out", independent of that worktree and its index.
+unset $(git rev-parse --local-env-vars)
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 out="${1:?usage: make-repo.sh <new folder>}"
 if [ -e "$out" ]; then
