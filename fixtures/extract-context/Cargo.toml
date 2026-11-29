@@ -1,0 +1,3 @@
+[workspace]
+members=["chanctx","dynctx"]
+resolver="2"

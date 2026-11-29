@@ -1,0 +1,34 @@
+{
+  "packages": [
+    {
+      "name": "chanctx",
+      "dir": "chanctx",
+      "targets": [
+        {
+          "name": "chanctx",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "chanctx/src/main.rs"
+        }
+      ],
+      "deps": [],
+      "dev_deps": []
+    },
+    {
+      "name": "dynctx",
+      "dir": "dynctx",
+      "targets": [
+        {
+          "name": "dynctx",
+          "kind": [
+            "bin"
+          ],
+          "src_path": "dynctx/src/main.rs"
+        }
+      ],
+      "deps": [],
+      "dev_deps": []
+    }
+  ]
+}
