@@ -170,44 +170,205 @@ pub fn assemble(base: Atlas, steps: Vec<Step>) -> Atlas {
     extend(base, prev, steps)
 }
 
+/// Whether `data` was built before commit-scoped test history / target-scoped test IDs and
+/// therefore needs legacy test identity reconciliation (and old-tip re-indexing in `build --append`).
+pub fn needs_legacy_test_upgrade(data: &Atlas) -> bool {
+    let has_tests = data.tests.as_ref().is_some_and(|ts| !ts.is_empty());
+    has_tests && (data.base.tests.is_none() || data.tests.iter().flatten().any(|t| t.id.is_none()))
+}
+
+type LegacyTestKey<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a str);
+
+fn legacy_test_key(t: &Test) -> Option<LegacyTestKey<'_>> {
+    // Never match legacy tests by name alone: require an explicit crate name.
+    let krate = t.krate.as_deref().filter(|s| !s.is_empty())?;
+    Some((krate, t.kind.as_deref(), t.framework.as_deref(), &t.name))
+}
+
+fn sorted_entries(t: &Test) -> Vec<&str> {
+    let mut entries: Vec<&str> = t.entry.iter().flatten().map(String::as_str).collect();
+    entries.sort_unstable();
+    entries.dedup();
+    entries
+}
+
+/// Conservatively matches legacy (`id: None`) test records to target-scoped (`id: Some`)
+/// reference test records.
+///
+/// - Never matches by `name` alone (requires `crate` to be present on both sides).
+/// - Accepts unique 1-to-1 `(crate, kind, framework, name)` matches.
+/// - When `from_tip_reindex` is true (the reference came from re-indexing the exact legacy tip
+///   commit) and multiple legacy tests share `(crate, kind, framework, name)` with the same
+///   multiplicity on the reference side, refines by sorted `entry` and accepts only strict 1-to-1
+///   subgroups.
+/// - Leaves any ambiguous or unmatched test as `None`.
+fn match_legacy_tests<'a>(
+    legacy: &[Test],
+    reference: &'a [Test],
+    from_tip_reindex: bool,
+) -> Vec<Option<&'a Test>> {
+    let mut matched = vec![None; legacy.len()];
+    let mut leg_groups: HashMap<LegacyTestKey<'_>, Vec<usize>> = HashMap::new();
+    for (i, t) in legacy.iter().enumerate() {
+        if t.id.is_none()
+            && let Some(key) = legacy_test_key(t)
+        {
+            leg_groups.entry(key).or_default().push(i);
+        }
+    }
+    if leg_groups.is_empty() {
+        return matched;
+    }
+    let mut ref_groups: HashMap<LegacyTestKey<'_>, Vec<usize>> = HashMap::new();
+    for (j, t) in reference.iter().enumerate() {
+        if t.id.as_deref().is_some_and(|s| !s.is_empty())
+            && let Some(key) = legacy_test_key(t)
+        {
+            ref_groups.entry(key).or_default().push(j);
+        }
+    }
+    for (key, leg_idxs) in leg_groups {
+        let Some(ref_idxs) = ref_groups.get(&key) else {
+            continue;
+        };
+        if leg_idxs.len() == 1 && ref_idxs.len() == 1 {
+            matched[leg_idxs[0]] = Some(&reference[ref_idxs[0]]);
+        } else if from_tip_reindex && leg_idxs.len() == ref_idxs.len() {
+            let mut leg_by_entry: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
+            for &i in &leg_idxs {
+                leg_by_entry
+                    .entry(sorted_entries(&legacy[i]))
+                    .or_default()
+                    .push(i);
+            }
+            let mut ref_by_entry: HashMap<Vec<&str>, Vec<usize>> = HashMap::new();
+            for &j in ref_idxs {
+                ref_by_entry
+                    .entry(sorted_entries(&reference[j]))
+                    .or_default()
+                    .push(j);
+            }
+            for (entry_key, l_sub) in leg_by_entry {
+                if let Some(r_sub) = ref_by_entry.get(&entry_key)
+                    && l_sub.len() == 1
+                    && r_sub.len() == 1
+                {
+                    matched[l_sub[0]] = Some(&reference[r_sub[0]]);
+                }
+            }
+        }
+    }
+    matched
+}
+
 /// `data` with `steps` added after its last commit, whose snapshot is `prev` (see
 /// `last_snapshot`). Gives what `assemble` gives for all the steps at once: `base.tests` and
 /// `delta.tests` record per-commit test additions, modifications and removals by stable test
 /// identity, and top-level `tests[].since` is the commit from which each test identity is in
 /// every snapshot up to the last (`None` when that is the base).
-pub fn extend(mut data: Atlas, mut prev: Base, steps: Vec<Step>) -> Atlas {
+pub fn extend(data: Atlas, prev: Base, steps: Vec<Step>) -> Atlas {
+    extend_with_tip_tests(data, prev, None, steps)
+}
+
+/// Like [`extend`], with optional `tip_tests` freshly extracted at the existing atlas's last
+/// commit when upgrading a legacy atlas (built without `base.tests` or target-scoped `Test.id`).
+///
+/// Legacy tests that match unambiguously get their target-scoped `id` across the migrated test
+/// history without fabricating `deps` for earlier commits; observed `deps` from `tip_tests` are
+/// recorded only at the legacy tip commit itself. Ambiguous matches are left un-upgraded.
+pub fn extend_with_tip_tests(
+    mut data: Atlas,
+    mut prev: Base,
+    tip_tests: Option<&[Test]>,
+    steps: Vec<Step>,
+) -> Atlas {
     if steps.is_empty() {
         return data;
     }
-    let mut test_since: HashMap<String, Option<String>> = data
-        .tests
-        .iter()
-        .flatten()
-        .map(|t| (t.identity_key().into_owned(), t.since.clone()))
-        .collect();
     let mut last_tests = data.tests.take();
     let mut commits = data.commits.take().unwrap_or_default();
+    let (reference, from_tip_reindex) = match tip_tests {
+        Some(ts) => (Some(ts), true),
+        None => (steps.first().and_then(|s| s.atlas.tests.as_deref()), false),
+    };
+    let legacy_slice = last_tests.as_deref().unwrap_or_default();
+    let legacy_matches: Vec<Option<&Test>> = match reference {
+        Some(ref_ts) if legacy_slice.iter().any(|t| t.id.is_none()) => {
+            match_legacy_tests(legacy_slice, ref_ts, from_tip_reindex)
+        }
+        _ => vec![None; legacy_slice.len()],
+    };
+
+    let mut test_since: HashMap<String, Option<String>> = HashMap::new();
     if data.base.tests.is_none() {
         if commits.is_empty() {
-            let base_tests: Vec<Test> = last_tests.iter().flatten().map(without_since).collect();
+            let mut base_tests = Vec::with_capacity(legacy_slice.len());
+            for (i, t) in legacy_slice.iter().enumerate() {
+                let mut rec = without_since(t);
+                if let Some(ref_t) = legacy_matches[i] {
+                    rec.id = ref_t.id.clone();
+                    if from_tip_reindex && rec.deps.is_none() {
+                        rec.deps = ref_t.deps.clone();
+                    }
+                }
+                test_since.insert(rec.identity_key().into_owned(), t.since.clone());
+                base_tests.push(rec);
+            }
             data.base.tests = Some(base_tests.clone());
             if prev.tests.is_none() {
                 prev.tests = Some(base_tests);
             }
         } else {
-            // Legacy atlas without commit-scoped test history: preserve its recorded base/since
-            // split so newly appended commits carry accurate test deltas without changing prior
-            // commit ranges.
+            // Legacy multi-commit atlas without commit-scoped test history: preserve its recorded
+            // base/since split, upgrade unambiguously matched test IDs, and never fabricate `deps`
+            // onto older revisions (base or commits before the re-indexed tip).
+            let last_sha = commits.last().map(|c| c.sha.clone()).unwrap_or_default();
             let mut base_tests = Vec::new();
             let mut added_by_sha: HashMap<String, Vec<Test>> = HashMap::new();
-            for t in last_tests.iter().flatten() {
-                match &t.since {
-                    Some(sha) => added_by_sha
-                        .entry(sha.clone())
-                        .or_default()
-                        .push(without_since(t)),
-                    None => base_tests.push(without_since(t)),
+            let mut tip_modified: Vec<Test> = Vec::new();
+            let mut tip_state: Vec<Test> = Vec::with_capacity(legacy_slice.len());
+            for (i, t) in legacy_slice.iter().enumerate() {
+                let mut rec = without_since(t);
+                let matched = legacy_matches[i];
+                if let Some(ref_t) = matched {
+                    rec.id = ref_t.id.clone();
                 }
+                test_since.insert(rec.identity_key().into_owned(), t.since.clone());
+
+                let observed_tip_deps = if from_tip_reindex && rec.deps.is_none() {
+                    matched.and_then(|ref_t| ref_t.deps.clone())
+                } else {
+                    None
+                };
+
+                match &t.since {
+                    Some(sha) => {
+                        let mut added_rec = rec.clone();
+                        if *sha == last_sha && observed_tip_deps.is_some() {
+                            added_rec.deps = observed_tip_deps.clone();
+                        }
+                        added_by_sha.entry(sha.clone()).or_default().push(added_rec);
+                        if *sha != last_sha
+                            && let Some(deps) = observed_tip_deps.clone()
+                        {
+                            let mut mod_rec = rec.clone();
+                            mod_rec.deps = Some(deps);
+                            tip_modified.push(mod_rec);
+                        }
+                    }
+                    None => {
+                        base_tests.push(rec.clone());
+                        if let Some(deps) = observed_tip_deps.clone() {
+                            let mut mod_rec = rec.clone();
+                            mod_rec.deps = Some(deps);
+                            tip_modified.push(mod_rec);
+                        }
+                    }
+                }
+                if let Some(deps) = observed_tip_deps {
+                    rec.deps = Some(deps);
+                }
+                tip_state.push(rec);
             }
             data.base.tests = Some(base_tests);
             for c in &mut commits {
@@ -218,16 +379,35 @@ pub fn extend(mut data: Atlas, mut prev: Base, steps: Vec<Step>) -> Atlas {
                         commands: None,
                         tests: None,
                     });
-                    d.tests = Some(TestDelta {
-                        added: none_if_empty(added),
+                    let tx = d.tests.get_or_insert(TestDelta {
+                        added: None,
                         modified: None,
                         removed: None,
                     });
+                    tx.added = none_if_empty(added);
                 }
             }
-            if prev.tests.is_none() {
-                prev.tests = Some(last_tests.iter().flatten().map(without_since).collect());
+            if !tip_modified.is_empty()
+                && let Some(last_commit) = commits.last_mut()
+            {
+                let d = last_commit.delta.get_or_insert(Delta {
+                    functions: None,
+                    edges: None,
+                    commands: None,
+                    tests: None,
+                });
+                let tx = d.tests.get_or_insert(TestDelta {
+                    added: None,
+                    modified: None,
+                    removed: None,
+                });
+                tx.modified = none_if_empty(tip_modified);
             }
+            prev.tests = Some(tip_state);
+        }
+    } else {
+        for t in legacy_slice {
+            test_since.insert(t.identity_key().into_owned(), t.since.clone());
         }
     }
     commits.reserve(steps.len());

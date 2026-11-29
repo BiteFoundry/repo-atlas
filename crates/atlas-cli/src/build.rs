@@ -1283,9 +1283,23 @@ fn append(o: &Options, config: &Config, path: &Path) -> anyhow::Result<Outcome> 
     drop(value);
     let prev = history::last_snapshot(&data);
     times.push(("기존 데이터 읽기", t.elapsed().as_secs_f64()));
-    let (list, report, rust_analyzer) = walk(o, config, Some(&last_full), &list, &mut times)?;
-    let added = list.len();
-    let atlas = history::extend(data, prev, steps(list));
+    let (atlas, added, report, rust_analyzer) = if history::needs_legacy_test_upgrade(&data) {
+        let mut shas = Vec::with_capacity(list.len() + 1);
+        shas.push(last_full.clone());
+        shas.extend(list);
+        let (mut extracted, report, rust_analyzer) = walk(o, config, None, &shas, &mut times)?;
+        let rest = extracted.split_off(1);
+        let tip = extracted.pop().expect("legacy tip snapshot");
+        let added = rest.len();
+        let atlas =
+            history::extend_with_tip_tests(data, prev, tip.atlas.tests.as_deref(), steps(rest));
+        (atlas, added, report, rust_analyzer)
+    } else {
+        let (list, report, rust_analyzer) = walk(o, config, Some(&last_full), &list, &mut times)?;
+        let added = list.len();
+        let atlas = history::extend(data, prev, steps(list));
+        (atlas, added, report, rust_analyzer)
+    };
     Ok(Outcome::Built(Box::new(Built {
         commits_total: Some(atlas.commits().len()),
         atlas,
