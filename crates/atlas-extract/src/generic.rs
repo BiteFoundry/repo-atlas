@@ -1759,10 +1759,7 @@ impl<'c, 'a> Solver<'c, 'a> {
                         cur = c;
                         break;
                     }
-                    match c.peel() {
-                        Some(n) => cur = n.clone(),
-                        None => return None,
-                    }
+                    cur = c.peel()?.clone();
                 }
             } else if matches!(cur, Ty::Top | Ty::Dyn | Ty::Opaque)
                 || !self.an.trait_has_impl_for(site, &cur)

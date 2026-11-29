@@ -1147,20 +1147,18 @@ fn collect_dyn_sites(
     dyn_sites
 }
 
+type ImplsBySite = HashMap<(usize, Pos), HashSet<usize>>;
+
 /// Solves generic type narrowing and returns `(dyn_sites, solver, narrowed_by_site)`.
 fn narrowed_impls<'c, 'a>(
     ctx: &'c Ctx<'a>,
     members: &'c HashSet<&'c str>,
     skip_doc: &[bool],
     impls: &HashMap<(&str, &str), Vec<usize>>,
-) -> (
-    Vec<generic::DynSite>,
-    generic::Solver<'c, 'a>,
-    HashMap<(usize, Pos), HashSet<usize>>,
-) {
+) -> (Vec<generic::DynSite>, generic::Solver<'c, 'a>, ImplsBySite) {
     let dyn_sites = collect_dyn_sites(ctx, members, skip_doc, impls);
     let (solver, per_site) = generic::Solver::solve(ctx, members, &dyn_sites);
-    let narrowed: HashMap<(usize, Pos), HashSet<usize>> = dyn_sites
+    let narrowed: ImplsBySite = dyn_sites
         .iter()
         .zip(per_site)
         .filter_map(|(s, a)| a.map(|a| ((s.doc, s.at), a)))
@@ -1179,7 +1177,7 @@ fn reference_sites(
     skip_doc: &[bool],
     members: &HashSet<&str>,
     impls: &HashMap<(&str, &str), Vec<usize>>,
-    narrowed: &HashMap<(usize, Pos), HashSet<usize>>,
+    narrowed: &ImplsBySite,
     found: &adapters::Found,
     resolved: Option<&workspace::ResolvedFeatures>,
     target_cfg: Option<&cfg::TargetCfg>,

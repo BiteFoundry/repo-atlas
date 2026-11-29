@@ -124,6 +124,10 @@ pub(crate) struct ChanEdgeSite {
     pub recv_origins: OriginVal,
 }
 
+type LocalWrites<'a> = HashMap<&'a str, Vec<(Shape, Option<usize>)>>;
+/// Outgoing edge index, destination function, and possible destination contexts.
+type Transition = (usize, usize, Vec<Option<usize>>);
+
 /// Workspace-wide channel creation origin analysis.
 pub(crate) struct ChanOrigins<'a> {
     /// `(doc, call_pos)` of channel constructors → unique creation site ID.
@@ -131,7 +135,7 @@ pub(crate) struct ChanOrigins<'a> {
     /// Per document: local SCIP symbol → definition position.
     local_defs: Vec<HashMap<&'a str, Pos>>,
     /// Per document: local SCIP symbol → `(init_shape, tuple_element_index)` writes.
-    local_inits: Vec<HashMap<&'a str, Vec<(Shape, Option<usize>)>>>,
+    local_inits: Vec<LocalWrites<'a>>,
     /// Per function `Def`: parameter definition positions in order (`self` included if present).
     fn_params: Vec<Vec<Option<Pos>>>,
     /// Per function `Def`: whether the first input is `self`.
@@ -210,8 +214,7 @@ impl<'a> ChanOrigins<'a> {
     pub(crate) fn analyze(ctx: &Ctx<'a>, skip_doc: &[bool]) -> Self {
         let mut ctors: HashMap<(usize, Pos), u32> = HashMap::new();
         let mut local_defs: Vec<HashMap<&'a str, Pos>> = Vec::with_capacity(ctx.ix.documents.len());
-        let mut local_inits: Vec<HashMap<&'a str, Vec<(Shape, Option<usize>)>>> =
-            Vec::with_capacity(ctx.ix.documents.len());
+        let mut local_inits: Vec<LocalWrites<'a>> = Vec::with_capacity(ctx.ix.documents.len());
 
         for (di, d) in ctx.ix.documents.iter().enumerate() {
             local_defs.push(
@@ -920,10 +923,8 @@ pub(crate) fn attach_edge_contexts(
             continue;
         };
         for &(ei, v) in outs {
-            for target in eval_call_targets(u, v, ei, None) {
-                if let Some(fc) = target {
-                    register_ctx(v, fc, &mut fn_contexts, &mut collapsed, &mut queue);
-                }
+            for fc in eval_call_targets(u, v, ei, None).into_iter().flatten() {
+                register_ctx(v, fc, &mut fn_contexts, &mut collapsed, &mut queue);
             }
         }
     }
@@ -940,10 +941,8 @@ pub(crate) fn attach_edge_contexts(
             continue;
         };
         for &(ei, v) in outs {
-            for target in eval_call_targets(u, v, ei, Some(&fc)) {
-                if let Some(next_fc) = target {
-                    register_ctx(v, next_fc, &mut fn_contexts, &mut collapsed, &mut queue);
-                }
+            for next_fc in eval_call_targets(u, v, ei, Some(&fc)).into_iter().flatten() {
+                register_ctx(v, next_fc, &mut fn_contexts, &mut collapsed, &mut queue);
             }
         }
     }
@@ -1004,9 +1003,8 @@ pub(crate) fn attach_edge_contexts(
     // Map `(u, cidx)` → for each outgoing `(ei, v)`: `Option<Vec<Option<usize>>>`
     // (`None` = edge blocked in this context; `Some(targets)` = target context indices on `v`).
     let mut ctx_blocked: HashSet<(usize, usize)> = HashSet::new();
-    let mut ctx_trans: HashMap<(usize, usize), Vec<(usize, usize, Vec<Option<usize>>)>> =
-        HashMap::new();
-    let mut base_trans: HashMap<usize, Vec<(usize, usize, Vec<Option<usize>>)>> = HashMap::new();
+    let mut ctx_trans: HashMap<(usize, usize), Vec<Transition>> = HashMap::new();
+    let mut base_trans: HashMap<usize, Vec<Transition>> = HashMap::new();
 
     let lookup_ctx_idx = |v: usize, target: Option<FnContext>| -> Option<usize> {
         let fc = target?;

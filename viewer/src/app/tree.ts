@@ -7,7 +7,9 @@ interface TreeNode extends HTMLDivElement { _depth: number; _anc: string[]; _ctx
 
 let expandDepth = 3;
 /** the first row drawn for each function; later rows of the same function link to it */
-export let firstSeen = new Map<string, TreeNode>();
+const firstSeen = new Map<string, TreeNode>();
+const firstInContext = new Map<string, TreeNode>();
+const stateKey = (id: string, ctx: string | null): string => JSON.stringify([id, ctx]);
 const tree = (): HTMLElement => document.getElementById('tree') as HTMLElement;
 const isNode = (x: Element | null): x is TreeNode => !!x && x.classList.contains('node');
 
@@ -44,9 +46,10 @@ function kidsOf(id: string, ctx: string | null): { e: EdgeV; ctx: string | null 
 }
 
 function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[], ctx: string | null): TreeNode {
-  const S = snap(), f = S.F[id], kids = kidsOf(id, ctx), cyc = anc.includes(id), dup = firstSeen.has(id);
+  const S = snap(), f = S.F[id], kids = kidsOf(id, ctx), state = stateKey(id, ctx);
+  const cyc = anc.includes(state), dup = firstInContext.has(state);
   const node = document.createElement('div') as TreeNode;
-  node.className = 'node' + (f.hub ? ' hub' : ''); node.dataset.id = id; node._depth = depth; node._anc = anc.concat(id); node._ctx = ctx;
+  node.className = 'node' + (f.hub ? ' hub' : ''); node.dataset.id = id; node._depth = depth; node._anc = anc.concat(state); node._ctx = ctx;
   const canOpen = kids.length > 0 && !cyc;
   node.innerHTML = '<div class="row' + (e && e.d === 'del' ? ' edel' : '') + '">' +
     '<button class="caret' + (canOpen ? '' : ' none') + '" aria-expanded="false" aria-label="하위 호출 펼치기"' + (canOpen ? '' : ' tabindex="-1"') + '>▸</button>' +
@@ -59,7 +62,8 @@ function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[], ctx
     (dup && !cyc ? '<button class="jump">위에도 나옴 · 이동</button>' : '') +
     '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">코드</button></div>' +
     '<div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
-  if (!dup) firstSeen.set(id, node);
+  if (!dup) firstInContext.set(state, node);
+  if (!firstSeen.has(id)) firstSeen.set(id, node);
   node._auto = canOpen && !dup && depth < expandDepth;
   return node;
 }
@@ -79,7 +83,8 @@ export function expand(node: TreeNode, open: boolean): void {
 }
 
 export function renderTree(): void {
-  firstSeen = new Map();
+  firstSeen.clear();
+  firstInContext.clear();
   const t = tree(); t.innerHTML = '';
   const root = makeNode(snap().CMD[cur()].root, 1, null, [], null);
   t.appendChild(root); if (expandDepth > 1) expand(root, true);
@@ -104,12 +109,23 @@ function flash(node: HTMLElement): void {
 
 /** Opens the tree along `path` (function ids from the command's handler) and selects its end. */
 export function openPath(path: string[], doFlash: boolean): void {
-  let node = tree().querySelector(':scope > .node') as TreeNode;
+  const root = tree().querySelector(':scope > .node');
+  if (!isNode(root) || root.dataset.id !== path[0]) return;
+  let candidates = [root];
   for (let i = 1; i < path.length; i++) {
-    expand(node, true);
-    const next = [...(node.querySelector(':scope > .kids') as HTMLElement).children].find(c => (c as HTMLElement).dataset.id === path[i]);
-    if (!isNode(next || null)) break; node = next as TreeNode;
+    // Identical function IDs may represent different receivers. Keep every viable
+    // context until the rest of the requested path distinguishes them.
+    const next = new Map<string | null, TreeNode>();
+    for (const parent of candidates) {
+      expand(parent, true);
+      for (const child of (parent.querySelector(':scope > .kids') as HTMLElement).children) {
+        if (isNode(child) && child.dataset.id === path[i]) next.set(child._ctx, child);
+      }
+    }
+    if (!next.size) return;
+    candidates = [...next.values()];
   }
+  const node = candidates[0];
   clearSel();
   node.classList.add('sel');
   if (doFlash) flash(node);
@@ -124,7 +140,7 @@ export function bindTree(inspect: (id: string) => void): void {
     if (t.classList.contains('caret')) return expand(node, t.getAttribute('aria-expanded') !== 'true');
     if (t.classList.contains('fname')) { clearSel(); node.classList.add('sel'); return inspect(id); }
     if (t.classList.contains('jump')) {
-      const first = firstSeen.get(id); if (!first) return;
+      const first = firstInContext.get(stateKey(id, node._ctx)); if (!first) return;
       let a = first.parentElement && first.parentElement.closest('.node');
       while (isNode(a)) { expand(a, true); a = a.parentElement && a.parentElement.closest('.node'); }
       return flash(first);
