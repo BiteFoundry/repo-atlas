@@ -129,9 +129,10 @@
 
 ## 7. 테스트, 데이터 결합, 정책, 화면
 
-**테스트 레코드** `{id?, name, crate, kind?, framework?, entry, deps?, since?}`
+**테스트 레코드** `{id?, name, crate, kind?, framework?, entry, entryCtx?, deps?, since?}`
 - Rust 색인에서 `id`는 패키지, Cargo 타깃, 테스트 경로를 담는다. 다른 타깃의 동명 테스트는 서로 다른 레코드를 갖는다.
 - `deps`는 이 테스트가 의존하는 상수·정적 변수(`const`), Serde 타입(`type`), 테스트 전용 헬퍼(`helper`)의 `{id, kind, hash}` 목록이다. 비교 구간에서 지문이 바뀌면 선택 이유에 항목의 종류와 식별자가 나온다. Serde 타입 지문은 타입 전체에 적용된다.
+- `entryCtx`는 특정 진입점에서 이 테스트가 사용할 수 있는 호출 문맥을 `{entry, ctx}`로 기록한다. 하위 프로세스에 넘긴 인자나 구체적인 드라이버 타입을 확인할 수 있으면 해당 경로를 따라간다. 진입점의 문맥을 확인할 수 없으면 가능한 경로를 모두 고려한다.
 - 최상위 `tests`는 마지막 커밋의 테스트 목록이다. 새 히스토리에서는 `base.tests`와 커밋별 변경을 적용해 비교 시점의 진입점과 의존성을 복원한다. 구버전 자료를 그대로 열면 저장 당시의 테스트 목록과 `since`를 사용한다.
 - `framework`: C/C++ 시험의 시험 틀(`gtest`, `Catch2`, `doctest`, `ctest`, 또는 `atlas.toml`의 `[cpp] test_macros`에 적은 매크로 이름). Rust 데이터에는 없음
 - `entry`: 테스트가 직접 부르는 함수 `id` 목록. 여기서 바뀐 함수에 닿으면 선택됨
