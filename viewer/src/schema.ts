@@ -4,7 +4,8 @@ export interface Function {
   id: string; symbol?: string; crate: string; name: string; file: string; line: number; summary?: string; keywords?: string[]; doc?: string;
   code: string; hash: string; hub?: { callers: number }; note?: string;
 }
-export interface Edge { from: string; to: string; kind: EdgeKind; cond?: string; via?: string; conf?: 'inferred' }
+export interface EdgeContext { from?: string; to?: string }
+export interface Edge { from: string; to: string; kind: EdgeKind; cond?: string; via?: string; conf?: 'inferred'; ctx?: EdgeContext[] }
 export interface Command { id: string; group: string; verb: string; label: string; root: string; desc?: string; reg?: string }
 export interface Delta {
   functions?: { added?: Function[]; modified?: Function[]; removed?: string[] };

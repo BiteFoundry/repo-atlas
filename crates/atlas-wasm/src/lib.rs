@@ -256,14 +256,28 @@ impl Session {
     }
 
     fn edge_row(e: &Edge, mark: Option<&str>) -> Value {
-        json!([
-            e.to,
-            e.kind.as_str(),
-            e.cond,
-            e.via,
-            e.conf.map(|_| "inferred"),
-            mark
-        ])
+        match &e.ctx {
+            None => json!([
+                e.to,
+                e.kind.as_str(),
+                e.cond,
+                e.via,
+                e.conf.map(|_| "inferred"),
+                mark
+            ]),
+            Some(rules) => {
+                let ctx: Vec<Value> = rules.iter().map(|r| json!([r.from, r.to])).collect();
+                json!([
+                    e.to,
+                    e.kind.as_str(),
+                    e.cond,
+                    e.via,
+                    e.conf.map(|_| "inferred"),
+                    mark,
+                    ctx
+                ])
+            }
+        }
     }
 
     fn command_row(c: &Command, mark: Option<&str>) -> Value {
@@ -469,8 +483,8 @@ impl Session {
                 if let Some((_, f)) = view.snapshot.functions.get_index(n as usize) {
                     *crates.entry(f.krate.as_str()).or_default() += 1;
                 }
-                bounds += g.out(n).filter(|(_, e)| e.kind.is_indirect()).count();
             }
+            bounds = r.active_indirect_count(g);
         }
         Ok(json!({"crates": crates.into_iter().collect::<Vec<_>>(), "bounds": bounds}).to_string())
     }

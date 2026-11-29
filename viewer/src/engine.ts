@@ -14,7 +14,7 @@ export interface Fn {
   /** the trait from outside the workspace this method implements (libTrait), or '' */
   lt: string;
 }
-export interface EdgeV { to: string; k: S.EdgeKind; cond: string; via: string; conf: string; d?: string }
+export interface EdgeV { to: string; k: S.EdgeKind; cond: string; via: string; conf: string; d?: string; ctx?: [string | null, string | null][] }
 export interface Cmd { id: string; g: string; verb: string; label: string; root: string; desc: string; reg: string; d?: string }
 export interface Snap { F: Record<string, Fn>; E: Record<string, EdgeV[]>; CMDS: Cmd[]; CMD: Record<string, Cmd> }
 export interface Step { d: number; ind: number; prev: string | null; e: EdgeV | null }
@@ -51,13 +51,14 @@ export interface Atlas {
 
 // rows as crates/atlas-wasm gives them
 type FRow = [string, string | null, string, string, string, number, string | null, string[] | null, string | null, string, number | null, string | null, Mark, string | null, string | null, string | null];
-type ERow = [string, S.EdgeKind, string | null, string | null, string | null, Mark];
+type ERow = [string, S.EdgeKind, string | null, string | null, string | null, Mark, ([string | null, string | null][] | undefined)?];
 type CRow = [string, string, string, string, string, string | null, string | null, Mark];
 type Mark = 'add' | 'mod' | 'del' | '' | null;
 
 const toE = (r: ERow): EdgeV => {
   const e: EdgeV = { to: r[0], k: r[1], cond: r[2] || '', via: r[3] || '', conf: r[4] || '' };
   if (r[5]) e.d = r[5];
+  if (r[6] !== undefined) e.ctx = r[6];
   return e;
 };
 const toC = (r: CRow): Cmd => {

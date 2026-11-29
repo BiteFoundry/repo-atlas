@@ -261,23 +261,16 @@ impl<'a> View<'a> {
     }
 
     /// Every node reachable from `start` over all listed edges, removed ones included: the start
-    /// first, then depth first (a stack, each node marked when pushed).
+    /// first, then depth first (a stack, each node marked when pushed), respecting call contexts.
     pub fn reach_all(&self, start: &str) -> Vec<&'a str> {
         let Some(s) = self.graph.node(start) else {
             return Vec::new();
         };
-        let mut mark = vec![false; self.graph.len()];
-        mark[s as usize] = true;
-        let (mut seen, mut stack) = (vec![self.graph.id(s)], vec![s]);
-        while let Some(u) = stack.pop() {
-            for (v, _) in self.graph.out(u) {
-                if !std::mem::replace(&mut mark[v as usize], true) {
-                    seen.push(self.graph.id(v));
-                    stack.push(v);
-                }
-            }
-        }
-        seen
+        self.graph
+            .reach_all_nodes(s)
+            .into_iter()
+            .map(|n| self.graph.id(n))
+            .collect()
     }
 
     /// Each function node's [`Reached`], in snapshot order (computed once per view).

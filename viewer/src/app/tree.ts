@@ -3,7 +3,7 @@ import { snap, cur } from './store';
 import { codeBlockHTML, crateChipHTML, ekTagHTML, esc, dlabel, nameHTML } from './text';
 import type { EdgeV } from './store';
 
-interface TreeNode extends HTMLDivElement { _depth: number; _anc: string[]; _auto: boolean; _rendered?: boolean }
+interface TreeNode extends HTMLDivElement { _depth: number; _anc: string[]; _ctx: string | null; _auto: boolean; _rendered?: boolean }
 
 let expandDepth = 3;
 /** the first row drawn for each function; later rows of the same function link to it */
@@ -11,10 +11,42 @@ export let firstSeen = new Map<string, TreeNode>();
 const tree = (): HTMLElement => document.getElementById('tree') as HTMLElement;
 const isNode = (x: Element | null): x is TreeNode => !!x && x.classList.contains('node');
 
-function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[]): TreeNode {
-  const S = snap(), f = S.F[id], kids = S.E[id] || [], cyc = anc.includes(id), dup = firstSeen.has(id);
+function stepEdge(e: EdgeV, cur: string | null): (string | null)[] {
+  if (e.ctx === undefined) return [null];
+  const out: (string | null)[] = [];
+  if (cur === null) {
+    let anyWild = false;
+    for (const [from, to] of e.ctx) {
+      if (from === null) {
+        anyWild = true;
+        if (!out.includes(to)) out.push(to);
+      }
+    }
+    if (!anyWild) out.push(null);
+  } else {
+    const hasSpecific = e.ctx.some(([from]) => from !== null);
+    for (const [from, to] of e.ctx) {
+      if (hasSpecific ? from === cur : true) {
+        if (!out.includes(to)) out.push(to);
+      }
+    }
+  }
+  return out;
+}
+
+function kidsOf(id: string, ctx: string | null): { e: EdgeV; ctx: string | null }[] {
+  const raw = snap().E[id] || [];
+  const out: { e: EdgeV; ctx: string | null }[] = [];
+  for (const e of raw) {
+    for (const next of stepEdge(e, ctx)) out.push({ e, ctx: next });
+  }
+  return out;
+}
+
+function makeNode(id: string, depth: number, e: EdgeV | null, anc: string[], ctx: string | null): TreeNode {
+  const S = snap(), f = S.F[id], kids = kidsOf(id, ctx), cyc = anc.includes(id), dup = firstSeen.has(id);
   const node = document.createElement('div') as TreeNode;
-  node.className = 'node' + (f.hub ? ' hub' : ''); node.dataset.id = id; node._depth = depth; node._anc = anc.concat(id);
+  node.className = 'node' + (f.hub ? ' hub' : ''); node.dataset.id = id; node._depth = depth; node._anc = anc.concat(id); node._ctx = ctx;
   const canOpen = kids.length > 0 && !cyc;
   node.innerHTML = '<div class="row' + (e && e.d === 'del' ? ' edel' : '') + '">' +
     '<button class="caret' + (canOpen ? '' : ' none') + '" aria-expanded="false" aria-label="하위 호출 펼치기"' + (canOpen ? '' : ' tabindex="-1"') + '>▸</button>' +
@@ -37,8 +69,8 @@ export function expand(node: TreeNode, open: boolean): void {
   if (caret.classList.contains('none')) return;
   if (open && !node._rendered) {
     node._rendered = true;
-    for (const e of snap().E[node.dataset.id as string] || []) {
-      const child = makeNode(e.to, node._depth + 1, e, node._anc);
+    for (const { e, ctx } of kidsOf(node.dataset.id as string, node._ctx)) {
+      const child = makeNode(e.to, node._depth + 1, e, node._anc, ctx);
       kidsEl.appendChild(child);
       if (child._auto) expand(child, true);
     }
@@ -49,7 +81,7 @@ export function expand(node: TreeNode, open: boolean): void {
 export function renderTree(): void {
   firstSeen = new Map();
   const t = tree(); t.innerHTML = '';
-  const root = makeNode(snap().CMD[cur()].root, 1, null, []);
+  const root = makeNode(snap().CMD[cur()].root, 1, null, [], null);
   t.appendChild(root); if (expandDepth > 1) expand(root, true);
 }
 

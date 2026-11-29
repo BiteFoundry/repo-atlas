@@ -22,6 +22,7 @@ mod clap_builder;
 pub mod conditions;
 pub mod config;
 mod const_init;
+mod context;
 mod convert;
 mod derive_call;
 mod generic;
@@ -1112,14 +1113,13 @@ fn trait_impls(defs: &[Def]) -> HashMap<(&str, &str), Vec<usize>> {
     impls
 }
 
-/// For each trait call in generic code, the implementations its type arguments allow (`None`
-/// when they say nothing).
-fn narrowed_impls(
+/// Collects all workspace trait method call sites for generic narrowing and context specialization.
+fn collect_dyn_sites(
     ctx: &Ctx,
     members: &HashSet<&str>,
     skip_doc: &[bool],
     impls: &HashMap<(&str, &str), Vec<usize>>,
-) -> HashMap<(usize, Pos), HashSet<usize>> {
+) -> Vec<generic::DynSite> {
     let ix = ctx.ix;
     let mut dyn_sites: Vec<generic::DynSite> = Vec::new();
     for (di, d) in ix.documents.iter().enumerate() {
@@ -1144,12 +1144,28 @@ fn narrowed_impls(
             }
         }
     }
+    dyn_sites
+}
+
+/// Solves generic type narrowing and returns `(dyn_sites, solver, narrowed_by_site)`.
+fn narrowed_impls<'c, 'a>(
+    ctx: &'c Ctx<'a>,
+    members: &'c HashSet<&'c str>,
+    skip_doc: &[bool],
+    impls: &HashMap<(&str, &str), Vec<usize>>,
+) -> (
+    Vec<generic::DynSite>,
+    generic::Solver<'c, 'a>,
+    HashMap<(usize, Pos), HashSet<usize>>,
+) {
+    let dyn_sites = collect_dyn_sites(ctx, members, skip_doc, impls);
+    let (solver, per_site) = generic::Solver::solve(ctx, members, &dyn_sites);
     let narrowed: HashMap<(usize, Pos), HashSet<usize>> = dyn_sites
         .iter()
-        .zip(generic::narrow(ctx, members, &dyn_sites))
+        .zip(per_site)
         .filter_map(|(s, a)| a.map(|a| ((s.doc, s.at), a)))
         .collect();
-    narrowed
+    (dyn_sites, solver, narrowed)
 }
 
 /// Turns each reference inside a function into a call site of the innermost function around it:
@@ -1489,6 +1505,7 @@ fn build_edges(
                 cond: if all_cond { s.cond.clone() } else { None },
                 via: s.via.clone(),
                 conf,
+                ctx: None,
             });
         }
     }
@@ -1772,10 +1789,11 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
     // narrowing the trait calls takes longest and needs neither of the other two
-    let (narrowed, (found, mut derive_resolver)) = par::both(
+    let ((dyn_sites, solver, narrowed), (chan_origins, found, mut derive_resolver)) = par::both(
         || narrowed_impls(&ctx, &members, &skip_doc, &impls),
         || {
-            let found = adapters::find(&ctx);
+            let chan_origins = context::ChanOrigins::analyze(&ctx, &skip_doc);
+            let found = adapters::find(&ctx, &chan_origins);
             let mut derive_resolver =
                 derive_call::Resolver::new(&ctx, &defs, &members, &skip_doc, &derived_types);
             count_calls(
@@ -1786,7 +1804,7 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
                 &mut derive_resolver,
                 &mut report,
             );
-            (found, derive_resolver)
+            (chan_origins, found, derive_resolver)
         },
     );
     // `?` conversions, callbacks, const/static initializers and derive field calls beside the
@@ -1855,7 +1873,18 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
         &members,
         &mut report,
     );
-    let (edges, incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
+    let (mut edges, incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
+    context::attach_edge_contexts(
+        &ctx,
+        &ids,
+        &graph,
+        &skip_doc,
+        &solver,
+        &chan_origins,
+        &found.chan_sites,
+        &dyn_sites,
+        &mut edges,
+    );
     let tests = build_tests(&ctx, &out, &prod_non_fn_symbols, &mut report);
     let commands = build_commands(
         &ctx,

@@ -95,24 +95,8 @@ impl<'a> View<'a> {
             return Some(scene);
         };
         // hops over every listed edge, for functions the shortest paths do not reach (an edge
-        // hidden from searches, or a removed one in a comparison)
-        let mut hops = vec![0u32; g.len()];
-        let mut bfs_order = Vec::new();
-        let mut queue = VecDeque::from([root]);
-        hops[root as usize] = 1;
-        while let Some(u) = queue.pop_front() {
-            if !g.is_function(u) {
-                continue;
-            }
-            bfs_order.push(u);
-            let h = hops[u as usize];
-            for (v, _) in g.out(u) {
-                if hops[v as usize] == 0 {
-                    hops[v as usize] = h + 1;
-                    queue.push_back(v);
-                }
-            }
-        }
+        // hidden from searches, or a removed one in a comparison), respecting call contexts
+        let (hops, bfs_order, active_edges) = g.scene_reach(root);
         let sp = self.shortest(command);
         let mut place = vec![usize::MAX; g.len()];
         let mut tail = 0;
@@ -188,6 +172,12 @@ impl<'a> View<'a> {
             let from = index[id];
             let mut to_more: FxIndexMap<usize, usize> = FxIndexMap::default();
             for (i, e) in s.edges.get(id).into_iter().flatten().enumerate() {
+                if active_edges
+                    .as_ref()
+                    .is_some_and(|act| !act.contains(&(std::ptr::from_ref(*e) as usize)))
+                {
+                    continue;
+                }
                 if let Some(&to) = index.get(e.to.as_str()) {
                     scene.edges.push(SceneEdge {
                         from,

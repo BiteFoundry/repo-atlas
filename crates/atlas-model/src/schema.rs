@@ -218,6 +218,15 @@ pub enum Confidence {
     Inferred,
 }
 
+record!(EdgeContext {
+    /// Incoming call context on `from` (`None` matches any incoming context).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Outgoing call context entered on `to` (`None` enters the unconstrained base state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+});
+
 record!(Edge {
     pub from: String,
     pub to: String,
@@ -228,7 +237,56 @@ record!(Edge {
     pub via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conf: Option<Confidence>,
+    /// Optional call-context transition/guard rules (absent for normal context-free edges).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx: Option<Vec<EdgeContext>>,
 });
+
+impl Edge {
+    /// Outgoing call context(s) entered on `self.to` when traversing this edge from `(self.from, cur)`.
+    /// An empty vector means this edge is not permitted in context `cur`.
+    /// `None` in the returned list means the unconstrained base state of `self.to`.
+    pub fn step_ctx<'a>(&'a self, cur: Option<&str>) -> Vec<Option<&'a str>> {
+        let Some(rules) = self.ctx.as_deref() else {
+            return vec![None];
+        };
+        let mut out: Vec<Option<&'a str>> = Vec::new();
+        match cur {
+            None => {
+                let mut any_wild = false;
+                for r in rules {
+                    if r.from.is_none() {
+                        any_wild = true;
+                        let target = r.to.as_deref();
+                        if !out.contains(&target) {
+                            out.push(target);
+                        }
+                    }
+                }
+                if !any_wild {
+                    out.push(None);
+                }
+            }
+            Some(c) => {
+                let has_specific = rules.iter().any(|r| r.from.is_some());
+                for r in rules {
+                    let matched = if has_specific {
+                        r.from.as_deref() == Some(c)
+                    } else {
+                        true
+                    };
+                    if matched {
+                        let target = r.to.as_deref();
+                        if !out.contains(&target) {
+                            out.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
 
 record!(Command {
     pub id: String,

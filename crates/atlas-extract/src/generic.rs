@@ -24,10 +24,20 @@
 use crate::Ctx;
 use crate::index::{Kind, LocalKind, Pos, Range};
 use crate::symbol::{Desc, Symbol};
-use crate::syntax::{Call, Shape, TyRaw};
+use crate::syntax::{BindPat, Call, Shape, TyRaw};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-type Pid = u32;
+pub(crate) type Pid = u32;
+
+/// A function parameter slot that can carry a concrete receiver type across a call context:
+/// either a generic type parameter (`T` / `impl Trait`) or a positional parameter whose type
+/// contains a trait object (`&dyn Trait`, `Arc<dyn Trait>`, `Box<dyn Trait>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum ParamSlot {
+    TypeParam(Pid),
+    /// Index into `FnInfo::inputs` (including `self` at 0 if present).
+    DynParam(usize),
+}
 
 /// A type with type parameters resolved. `Top` is a type this cannot tell.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -100,11 +110,46 @@ impl Ty {
         }
     }
 
+    fn contains_dyn(&self) -> bool {
+        match self {
+            Ty::Dyn => true,
+            Ty::Ref(t) | Ty::Slice(t) => t.contains_dyn(),
+            Ty::Named(_, a) | Ty::Tuple(a) => a.iter().any(Ty::contains_dyn),
+            Ty::Top | Ty::Param(_) | Ty::Opaque => false,
+        }
+    }
+
     /// One step of auto-deref: a reference's target, a `Box`, `Arc` or `Rc`'s content.
     fn peel(&self) -> Option<&Ty> {
         match self {
             Ty::Ref(t) => Some(t),
             Ty::Named(n, a) if matches!(n.as_str(), "Box" | "Arc" | "Rc") => a.first(),
+            _ => None,
+        }
+    }
+
+    /// Unwraps `Ref`, `Box`, `Arc`, `Rc`, `Option`, `Mutex`, `RwLock`, `MutexGuard`,
+    /// `RwLockReadGuard`, `RwLockWriteGuard`, `Pin` once for `.as_ref()`/`.as_mut()`/`.deref()`.
+    fn peel_smart(&self) -> Option<&Ty> {
+        match self {
+            Ty::Ref(t) => Some(t),
+            Ty::Named(n, a)
+                if matches!(
+                    n.as_str(),
+                    "Box"
+                        | "Arc"
+                        | "Rc"
+                        | "Option"
+                        | "Mutex"
+                        | "RwLock"
+                        | "MutexGuard"
+                        | "RwLockReadGuard"
+                        | "RwLockWriteGuard"
+                        | "Pin"
+                ) =>
+            {
+                a.first()
+            }
             _ => None,
         }
     }
@@ -211,6 +256,8 @@ struct An<'c, 'a> {
     owners: Vec<Vec<Owner>>,
     /// per document: local symbol → where it is defined
     local_defs: Vec<HashMap<&'a str, Pos>>,
+    /// per document: local symbol → initializer expression shapes (for locals holding `dyn Trait`)
+    local_inits: Vec<HashMap<&'a str, Vec<Shape>>>,
     /// symbol → where it is defined
     def_loc: HashMap<&'a str, (usize, Pos)>,
     fns: Vec<Option<FnInfo>>,
@@ -219,6 +266,8 @@ struct An<'c, 'a> {
     trait_pats: HashMap<String, Vec<Ty>>,
     trait_pats_unnamed: HashMap<String, Vec<Ty>>,
     inst: HashMap<(usize, Pid), Val>,
+    /// Concrete types observed for struct fields whose declared type contains `dyn Trait`.
+    field_dyn: HashMap<&'a str, Val>,
     /// after the first fixed point: a parameter with no types yet counts as `Top`
     empty_is_top: bool,
 }
@@ -484,6 +533,10 @@ impl<'c, 'a> An<'c, 'a> {
             }
             Shape::Field(base, p) => self.field_type(doc, g, base, *p, site),
             Shape::Ref(s) => Ty::Ref(Box::new(self.type_of(doc, g, s, site))),
+            Shape::Deref(s) => {
+                let t = self.type_of(doc, g, s, site);
+                t.peel().cloned().unwrap_or(t)
+            }
             Shape::Named(p) => self
                 .ctx
                 .symbol_at(doc, *p)
@@ -502,20 +555,67 @@ impl<'c, 'a> An<'c, 'a> {
                         }
                     }
                 }
+                if sym.ends_with("]clone().")
+                    && let Some(a) = arg.as_ref()
+                {
+                    return self.type_of(doc, g, a, site).strip_refs().clone();
+                }
                 if let Some(c) = self.ctx.by_symbol.get(sym).and_then(|v| v.first()) {
                     return match self.fns[*c].as_ref() {
                         Some(fi) => fi.output.as_ref().map_or(Ty::Tuple(Vec::new()), Ty::tops),
                         None => Ty::Top,
                     };
                 }
+                if sym.ends_with("]default().")
+                    && let Some(parsed) = Symbol::parse(sym)
+                    && let Some((ty, _)) = parsed.impl_of()
+                {
+                    let short = crate::symbol::short_type(ty);
+                    let name = short.split('<').next().unwrap_or(short);
+                    let name = name.rsplit("::").next().unwrap_or(name);
+                    if !name.is_empty() {
+                        return Ty::Named(name.to_string(), Vec::new());
+                    }
+                }
                 self.named_of(sym)
             }
-            Shape::Cast(t) => {
+            Shape::MethodCall(recv, name, at) => match name.as_str() {
+                "clone" => self.type_of(doc, g, recv, site).strip_refs().clone(),
+                "as_ref" | "as_mut" | "deref" | "deref_mut" => {
+                    let rt = self.type_of(doc, g, recv, site);
+                    let inner = rt.strip_refs();
+                    let peeled = inner.peel_smart().unwrap_or(inner).clone();
+                    Ty::Ref(Box::new(peeled))
+                }
+                _ => self
+                    .ctx
+                    .symbol_at(doc, *at)
+                    .and_then(|sym| self.ctx.by_symbol.get(sym))
+                    .and_then(|v| v.first())
+                    .and_then(|c| self.fns[*c].as_ref())
+                    .map_or(Ty::Top, |fi| {
+                        fi.output.as_ref().map_or(Ty::Tuple(Vec::new()), Ty::tops)
+                    }),
+            },
+            Shape::Cast(inner, t) => {
                 let self_ty = g
                     .and_then(|g| self.fns[g].as_ref())
                     .and_then(|f| f.self_ty.as_ref());
-                self.resolve(t, doc, site, self_ty, &HashMap::new(), 0)
+                let cast_ty = self.resolve(t, doc, site, self_ty, &HashMap::new(), 0);
+                if cast_ty.contains_dyn() {
+                    let it = self.type_of(doc, g, inner, site);
+                    if !matches!(it, Ty::Top) && !it.contains_dyn() {
+                        return it;
+                    }
+                }
+                cast_ty
             }
+            Shape::Tuple(elems) => Ty::Tuple(
+                elems
+                    .iter()
+                    .map(|e| self.type_of(doc, g, e, site))
+                    .collect(),
+            ),
             Shape::Other => Ty::Top,
         }
     }
@@ -699,15 +799,18 @@ impl<'c, 'a> An<'c, 'a> {
             pids: HashMap::new(),
             owners: Vec::new(),
             local_defs: Vec::new(),
+            local_inits: Vec::new(),
             def_loc: HashMap::new(),
             fns: Vec::new(),
             trait_pats: HashMap::new(),
             trait_pats_unnamed: HashMap::new(),
             inst: HashMap::new(),
+            field_dyn: HashMap::new(),
             empty_is_top: false,
         };
         for (di, d) in ix.documents.iter().enumerate() {
             let mut v = Vec::new();
+            let mut inits: HashMap<&'a str, Vec<Shape>> = HashMap::new();
             if let Some(s) = ctx.syntax[di].as_ref() {
                 for o in &s.generics {
                     let ps = o
@@ -717,8 +820,18 @@ impl<'c, 'a> An<'c, 'a> {
                         .collect();
                     v.push((o.range, ps));
                 }
+                for lb in &s.locals {
+                    if let BindPat::Single(pos) = lb.pat {
+                        let i = d.local_occ.partition_point(|(q, _, _)| q < &pos);
+                        if let Some((_, sym, _)) = d.local_occ.get(i).filter(|(q, _, _)| *q == pos)
+                        {
+                            inits.entry(&**sym).or_default().push(lb.init.clone());
+                        }
+                    }
+                }
             }
             an.owners.push(v);
+            an.local_inits.push(inits);
             an.local_defs.push(
                 d.local_occ
                     .iter()
@@ -747,7 +860,327 @@ impl<'c, 'a> An<'c, 'a> {
                 }
             }
         }
+        an.collect_field_dyn();
         an
+    }
+
+    /// Resolves a field write's target SCIP field symbol (either directly from SCIP at `field_at`,
+    /// or via the struct type symbol + field name for shorthand initializers like `Self { spawner }`).
+    fn resolve_field_write(&self, di: usize, fw: &crate::syntax::FieldWrite) -> Option<&'a str> {
+        if let Some(sym) = self.ctx.symbol_at(di, fw.field_at)
+            && self.ctx.ix.kind(sym) == Kind::Field
+        {
+            return Some(sym);
+        }
+        let struct_sym = if fw.struct_name.as_deref() == Some("Self") {
+            let g = self.ctx.enclosing(di, fw.field_at)?;
+            let impl_ty = self.ctx.defs[g].sym.impl_of().map(|(ty, _)| ty)?;
+            let short = crate::symbol::short_type(impl_ty);
+            let name = short.split('<').next().unwrap_or(short);
+            let name = name.rsplit("::").next().unwrap_or(name);
+            let pkg = self.ctx.defs[g].sym.package.as_str();
+            let suffix = format!("/{name}#");
+            self.ctx
+                .ix
+                .symbols
+                .keys()
+                .find(|s| {
+                    s.ends_with(&suffix)
+                        && self.ctx.ix.kind(s) == Kind::Type
+                        && Symbol::parse(s).is_some_and(|p| p.package == pkg)
+                })
+                .map(|s| &**s)
+        } else if let Some(sat) = fw.struct_at {
+            self.ctx
+                .symbol_at(di, sat)
+                .filter(|sym| self.ctx.ix.kind(sym) == Kind::Type)
+        } else {
+            None
+        }?;
+        let candidate = format!("{struct_sym}{}.", fw.field_name);
+        self.ctx
+            .ix
+            .symbols
+            .get_key_value(candidate.as_str())
+            .filter(|(_, info)| info.kind == Kind::Field)
+            .map(|(k, _)| &**k)
+    }
+
+    /// Populates `field_dyn` for struct fields whose declared type contains `dyn Trait`.
+    fn collect_field_dyn(&mut self) {
+        let mut updates: Vec<(&'a str, Option<BTreeSet<Ty>>)> = Vec::new();
+        for (di, syn) in self.ctx.syntax.iter().enumerate() {
+            let Some(syn) = syn else { continue };
+            for fw in &syn.field_writes {
+                let Some(fsym) = self.resolve_field_write(di, fw) else {
+                    continue;
+                };
+                let Some(info) = self.ctx.ix.symbols.get(fsym) else {
+                    continue;
+                };
+                let Some(raw) = info
+                    .sig
+                    .as_deref()
+                    .and_then(|s| s.split_once(": "))
+                    .and_then(|(_, t)| crate::syntax::parse_type(t))
+                else {
+                    continue;
+                };
+                let fty = self.resolve(&raw, di, fw.field_at, None, &HashMap::new(), 0);
+                if !fty.contains_dyn() {
+                    continue;
+                }
+                let g = self.ctx.enclosing(di, fw.field_at);
+                let val =
+                    self.eval_shape_with_ctx(di, g, &fw.value, fw.field_at, &HashMap::new(), 0);
+                updates.push((fsym, val));
+            }
+        }
+        for (fsym, val) in updates {
+            let entry = self
+                .field_dyn
+                .entry(fsym)
+                .or_insert_with(|| Val::Set(BTreeSet::new()));
+            match (entry, val) {
+                (Val::Top, _) => {}
+                (e, None) => *e = Val::Top,
+                (Val::Set(s), Some(vs)) => {
+                    for t in vs {
+                        if t == Ty::Top
+                            || t.contains_dyn()
+                            || t.depth() > DEPTH_MAX
+                            || (s.len() >= SET_MAX && !s.contains(&t))
+                        {
+                            *s = BTreeSet::new();
+                            *self.field_dyn.get_mut(fsym).expect("entry") = Val::Top;
+                            break;
+                        }
+                        s.insert(t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates concrete types of `s` inside function `g`, substituting `g`'s parameter context
+    /// (`param_ctx`) and following `dyn` local initializers and `dyn` struct fields.
+    /// Returns `None` for `Top` / unknown concrete type.
+    fn eval_shape_with_ctx(
+        &self,
+        doc: usize,
+        g: Option<usize>,
+        s: &Shape,
+        site: Pos,
+        param_ctx: &HashMap<ParamSlot, BTreeSet<Ty>>,
+        depth: usize,
+    ) -> Option<BTreeSet<Ty>> {
+        if depth > 8 {
+            return None;
+        }
+        let expand_one = |ty: &Ty| -> Option<BTreeSet<Ty>> {
+            let expanded = self.expand_with_ctx(ty, g, param_ctx)?;
+            let mut out = BTreeSet::new();
+            for x in expanded {
+                if matches!(x, Ty::Top | Ty::Opaque) || x.contains_dyn() {
+                    return None;
+                }
+                out.insert(x);
+            }
+            (!out.is_empty()).then_some(out)
+        };
+        let d = &self.ctx.ix.documents[doc];
+        match s {
+            Shape::Local(p) => {
+                let i = d.local_occ.partition_point(|(q, _, _)| q < p);
+                match d.local_occ.get(i).filter(|(q, _, _)| q == p) {
+                    Some((_, sym, _)) => {
+                        if let Some(&def) = self.local_defs[doc].get(&**sym)
+                            && let Some(fi) = g.and_then(|g| self.fns[g].as_ref())
+                            && let Some(idx) =
+                                fi.inputs.iter().position(|(ip, _, _)| *ip == Some(def))
+                        {
+                            if let Some(bound) = param_ctx.get(&ParamSlot::DynParam(idx)) {
+                                return Some(bound.clone());
+                            }
+                            return expand_one(&fi.inputs[idx].1);
+                        }
+                        let ty = self.local_type(doc, g, sym);
+                        if !ty.contains_dyn() && !matches!(ty, Ty::Top) {
+                            return expand_one(&ty);
+                        }
+                        // Local declared as `dyn Trait` (or unannotated): trace its initializer(s).
+                        let inits = self.local_inits[doc].get(&**sym)?;
+                        if inits.is_empty() {
+                            return None;
+                        }
+                        let mut out = BTreeSet::new();
+                        for init in inits {
+                            let vals =
+                                self.eval_shape_with_ctx(doc, g, init, site, param_ctx, depth + 1)?;
+                            out.extend(vals);
+                            if out.len() > SET_MAX {
+                                return None;
+                            }
+                        }
+                        (!out.is_empty()).then_some(out)
+                    }
+                    None => {
+                        let t = self
+                            .ctx
+                            .symbol_at(doc, *p)
+                            .map_or(Ty::Top, |x| self.named_of(x));
+                        expand_one(&t)
+                    }
+                }
+            }
+            Shape::Field(base, p) => {
+                let fty = self.field_type(doc, g, base, *p, site);
+                if fty.contains_dyn() {
+                    let fsym = self.ctx.symbol_at(doc, *p)?;
+                    return match self.field_dyn.get(fsym) {
+                        Some(Val::Set(set)) if !set.is_empty() => Some(set.clone()),
+                        _ => None,
+                    };
+                }
+                expand_one(&fty)
+            }
+            Shape::Ref(inner) => {
+                let vals = self.eval_shape_with_ctx(doc, g, inner, site, param_ctx, depth + 1)?;
+                Some(vals.into_iter().map(|t| Ty::Ref(Box::new(t))).collect())
+            }
+            Shape::Deref(inner) => {
+                let vals = self.eval_shape_with_ctx(doc, g, inner, site, param_ctx, depth + 1)?;
+                Some(
+                    vals.into_iter()
+                        .map(|t| t.peel().cloned().unwrap_or(t))
+                        .collect(),
+                )
+            }
+            Shape::Named(p) => {
+                let t = self
+                    .ctx
+                    .symbol_at(doc, *p)
+                    .map_or(Ty::Top, |x| self.named_of(x));
+                expand_one(&t)
+            }
+            Shape::CallPath(p, arg) => {
+                let sym = self.ctx.symbol_at(doc, *p)?;
+                if sym.ends_with("]new().") {
+                    for w in ["Box", "Arc", "Rc"] {
+                        if sym.contains(&format!("impl#[`{w}<T")) {
+                            let inner = self.eval_shape_with_ctx(
+                                doc,
+                                g,
+                                arg.as_deref()?,
+                                site,
+                                param_ctx,
+                                depth + 1,
+                            )?;
+                            return Some(
+                                inner
+                                    .into_iter()
+                                    .map(|t| Ty::Named(w.to_string(), vec![t]))
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+                if sym.ends_with("]clone().")
+                    && let Some(a) = arg.as_deref()
+                {
+                    let inner = self.eval_shape_with_ctx(doc, g, a, site, param_ctx, depth + 1)?;
+                    return Some(inner.into_iter().map(|t| t.strip_refs().clone()).collect());
+                }
+                let t = self.type_of(doc, g, s, site);
+                expand_one(&t)
+            }
+            Shape::MethodCall(recv, name, _) => match name.as_str() {
+                "clone" => {
+                    let inner =
+                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
+                    Some(inner.into_iter().map(|t| t.strip_refs().clone()).collect())
+                }
+                "as_ref" | "as_mut" | "deref" | "deref_mut" => {
+                    let inner =
+                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
+                    Some(
+                        inner
+                            .into_iter()
+                            .map(|t| {
+                                let s = t.strip_refs();
+                                Ty::Ref(Box::new(s.peel_smart().unwrap_or(s).clone()))
+                            })
+                            .collect(),
+                    )
+                }
+                _ => {
+                    let t = self.type_of(doc, g, s, site);
+                    expand_one(&t)
+                }
+            },
+            Shape::Cast(inner, t) => {
+                let self_ty = g
+                    .and_then(|g| self.fns[g].as_ref())
+                    .and_then(|f| f.self_ty.as_ref());
+                let cast_ty = self.resolve(t, doc, site, self_ty, &HashMap::new(), 0);
+                if cast_ty.contains_dyn() {
+                    return self.eval_shape_with_ctx(doc, g, inner, site, param_ctx, depth + 1);
+                }
+                expand_one(&cast_ty)
+            }
+            Shape::Tuple(_) | Shape::Other => None,
+        }
+    }
+
+    fn expand_with_ctx(
+        &self,
+        t: &Ty,
+        g: Option<usize>,
+        param_ctx: &HashMap<ParamSlot, BTreeSet<Ty>>,
+    ) -> Option<Vec<Ty>> {
+        let mut ps = Vec::new();
+        t.params(&mut ps);
+        if ps.is_empty() {
+            return Some(vec![t.clone()]);
+        }
+        let ctx = self.ctx_of(g);
+        let mut choices: Vec<(Pid, Vec<Ty>)> = Vec::new();
+        let mut n = 1usize;
+        for p in ps {
+            let vals = if let Some(bound) = param_ctx.get(&ParamSlot::TypeParam(p)) {
+                bound.iter().cloned().collect::<Vec<_>>()
+            } else {
+                match (g, ctx.contains(&p)) {
+                    (Some(g), true) => match self.inst.get(&(g, p)) {
+                        Some(Val::Set(s)) if !s.is_empty() => s.iter().cloned().collect(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            };
+            n = n.saturating_mul(vals.len());
+            if n > SET_MAX {
+                return None;
+            }
+            choices.push((p, vals));
+        }
+        let mut out = vec![HashMap::new()];
+        for (p, vals) in &choices {
+            let mut next = Vec::new();
+            for m in &out {
+                for v in vals {
+                    let mut m: HashMap<Pid, Ty> = m.clone();
+                    m.insert(*p, v.clone());
+                    next.push(m);
+                }
+            }
+            out = next;
+        }
+        Some(
+            out.iter()
+                .map(|m| t.subst(&|p| m.get(&p).cloned().unwrap_or(Ty::Top)))
+                .collect(),
+        )
     }
 
     /// One document's calls of functions with type parameters: what each argument binds, and
@@ -982,73 +1415,382 @@ impl<'c, 'a> An<'c, 'a> {
     }
 }
 
+/// Solved type analysis state, reused by context specialization (`context.rs`) to evaluate
+/// concrete `dyn Trait` and generic receiver types per call context.
+pub(crate) struct Solver<'c, 'a> {
+    an: An<'c, 'a>,
+    converged: bool,
+}
+
+impl<'c, 'a> Solver<'c, 'a> {
+    /// Solves generic type instantiations and returns `(solver, narrowed_per_site)`.
+    pub(crate) fn solve(
+        ctx: &'c Ctx<'a>,
+        members: &'c HashSet<&'c str>,
+        sites: &[DynSite],
+    ) -> (Self, Vec<Option<HashSet<usize>>>) {
+        let ix = ctx.ix;
+        let mut an = An::new(ctx, members);
+
+        // call sites of functions with type parameters
+        // each document's calls on their own, on several threads; put together in document order
+        let per_doc = crate::par::map(
+            ix.documents.len(),
+            |di| ix.documents[di].refs.len(),
+            |di| an.doc_contribs(di),
+        );
+        let mut contribs: Vec<Contrib> = Vec::new();
+        let mut tops: Vec<usize> = Vec::new();
+        for (c, t) in per_doc {
+            contribs.extend(c);
+            tops.extend(t);
+        }
+        for f in 0..ctx.defs.len() {
+            if an.fns[f].as_ref().is_some_and(|fi| fi.foreign_trait) {
+                tops.push(f);
+            }
+        }
+
+        // trait calls
+        let pres: Vec<Option<DynPre>> = sites.iter().map(|s| an.dyn_pre(s)).collect();
+
+        // the fixed point: types only grow. What `tops` and an argument type without type parameters
+        // bind is the same every round, so after the first round they change nothing.
+        let fixed: Vec<bool> = contribs.iter().map(|c| !c.act.has_params()).collect();
+        let mut converged = false;
+        for round in 0..200 {
+            let mut changed = false;
+            if round == 0 {
+                for &f in &tops {
+                    changed |= an.top_all(f);
+                }
+            }
+            for (c, &fixed) in contribs.iter().zip(&fixed) {
+                if round == 0 || !fixed {
+                    changed |= an.bind(c.f, &c.pat, &c.act, c.g, c.recv);
+                }
+            }
+            for (s, pre) in sites.iter().zip(&pres) {
+                changed |= an.bind_site(s, pre.as_ref());
+            }
+            if !changed {
+                if an.empty_is_top {
+                    converged = true;
+                    break;
+                }
+                an.empty_is_top = true;
+            }
+        }
+        let narrowed = if !converged {
+            vec![None; sites.len()]
+        } else {
+            sites
+                .iter()
+                .zip(&pres)
+                .map(|(s, pre)| match pre.as_ref().map(|p| an.select(s, p)) {
+                    Some(Sel::Some(v)) => Some(v.into_iter().map(|(f, _)| f).collect()),
+                    _ => None,
+                })
+                .collect()
+        };
+        (Self { an, converged }, narrowed)
+    }
+
+    /// Whether `callee` has any parameter that can carry a concrete `dyn Trait` or generic type.
+    pub(crate) fn has_type_params_or_dyn(&self, callee: usize) -> bool {
+        self.an.fns[callee].as_ref().is_some_and(|fi| {
+            !fi.ctx.is_empty() || fi.inputs.iter().any(|(_, t, _)| t.contains_dyn())
+        })
+    }
+
+    /// Computes concrete receiver type bindings for `callee` at call site `(di, at)` inside `caller`,
+    /// given `caller`'s active type bindings (`caller_ctx`).
+    pub(crate) fn call_type_bindings(
+        &self,
+        di: usize,
+        at: Pos,
+        caller: Option<usize>,
+        call: &Call,
+        callee: usize,
+        caller_ctx: &HashMap<ParamSlot, BTreeSet<Ty>>,
+    ) -> HashMap<ParamSlot, BTreeSet<Ty>> {
+        let mut out: HashMap<ParamSlot, BTreeSet<Ty>> = HashMap::new();
+        if !self.converged {
+            return out;
+        }
+        let Some(fi) = self.an.fns[callee].as_ref() else {
+            return out;
+        };
+        let mut poisoned_pids: HashSet<Pid> = HashSet::new();
+        let bind_param = |pat: &Ty,
+                          acts: &BTreeSet<Ty>,
+                          recv: bool,
+                          out: &mut HashMap<ParamSlot, BTreeSet<Ty>>,
+                          poisoned: &mut HashSet<Pid>| {
+            for a in acts {
+                let mut eqs = Vec::new();
+                let ok = if recv {
+                    let p0 = pat.strip_refs();
+                    let mut a0 = a.strip_refs();
+                    loop {
+                        let mut o = Vec::new();
+                        if unify(p0, a0, &mut o) {
+                            eqs = o;
+                            break true;
+                        }
+                        match a0.peel() {
+                            Some(n) => a0 = n.strip_refs(),
+                            None => break false,
+                        }
+                    }
+                } else {
+                    unify(pat, a, &mut eqs)
+                };
+                if !ok {
+                    let mut ps = Vec::new();
+                    pat.params(&mut ps);
+                    for p in ps {
+                        poisoned.insert(p);
+                    }
+                } else {
+                    for (p, t) in eqs {
+                        if !fi.ctx.contains(&p) {
+                            continue;
+                        }
+                        if t == Ty::Top
+                            || t.contains_dyn()
+                            || t.has_params()
+                            || t.depth() > DEPTH_MAX
+                        {
+                            poisoned.insert(p);
+                        } else {
+                            let set = out.entry(ParamSlot::TypeParam(p)).or_default();
+                            if set.len() < SET_MAX || set.contains(&t) {
+                                set.insert(t);
+                            } else {
+                                poisoned.insert(p);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let has_self = fi.inputs.first().is_some_and(|(_, _, s)| *s);
+        let mut arg_shapes: Vec<&Shape> = call.shapes.iter().collect();
+        let mut pairs: Vec<(usize, &Ty, &Shape, bool)> = Vec::new();
+        if call.method {
+            if let (true, Some(recv)) = (has_self, &call.recv) {
+                pairs.push((0, &fi.inputs[0].1, recv, true));
+            }
+        } else if has_self && !arg_shapes.is_empty() {
+            let s0 = arg_shapes.remove(0);
+            pairs.push((0, &fi.inputs[0].1, s0, true));
+        }
+        let non_self = fi
+            .inputs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, is_self))| !*is_self);
+        for ((idx, (_, pt, _)), sh) in non_self.zip(arg_shapes) {
+            pairs.push((idx, pt, sh, false));
+        }
+
+        for (idx, pt, sh, recv) in pairs {
+            if pt.contains_dyn() {
+                if let Some(vals) = self
+                    .an
+                    .eval_shape_with_ctx(di, caller, sh, at, caller_ctx, 0)
+                {
+                    let stripped: BTreeSet<Ty> = vals
+                        .into_iter()
+                        .map(|t| {
+                            let mut cur = t.strip_refs();
+                            while let Some(next) = cur.peel() {
+                                cur = next.strip_refs();
+                            }
+                            cur.clone()
+                        })
+                        .filter(|t| !matches!(t, Ty::Top | Ty::Dyn | Ty::Opaque))
+                        .collect();
+                    if !stripped.is_empty() && stripped.len() <= SET_MAX {
+                        out.insert(ParamSlot::DynParam(idx), stripped);
+                    }
+                }
+            } else if pt.has_params() {
+                if let Some(vals) = self
+                    .an
+                    .eval_shape_with_ctx(di, caller, sh, at, caller_ctx, 0)
+                {
+                    bind_param(pt, &vals, recv, &mut out, &mut poisoned_pids);
+                } else {
+                    let mut ps = Vec::new();
+                    pt.params(&mut ps);
+                    for p in ps {
+                        poisoned_pids.insert(p);
+                    }
+                }
+            }
+        }
+
+        let caller_self = caller
+            .and_then(|g| self.an.fns[g].as_ref())
+            .and_then(|x| x.self_ty.clone());
+        let none = HashMap::new();
+        if let (Some(q), Some(st)) = (&call.qual, &fi.self_ty)
+            && !q.args.is_empty()
+        {
+            let args = q
+                .args
+                .iter()
+                .map(|a| self.an.resolve(a, di, at, caller_self.as_ref(), &none, 0))
+                .collect();
+            let qual_ty = Ty::Named(q.name.clone(), args);
+            if let Some(expanded) = self.an.expand_with_ctx(&qual_ty, caller, caller_ctx) {
+                let set: BTreeSet<Ty> = expanded.into_iter().collect();
+                bind_param(st, &set, false, &mut out, &mut poisoned_pids);
+            }
+        }
+        for (k, t) in call.turbofish.iter().enumerate() {
+            if let Some(&p) = fi.own.get(k) {
+                let rt = self.an.resolve(t, di, at, caller_self.as_ref(), &none, 0);
+                if let Some(expanded) = self.an.expand_with_ctx(&rt, caller, caller_ctx) {
+                    let set: BTreeSet<Ty> = expanded.into_iter().collect();
+                    bind_param(&Ty::Param(p), &set, false, &mut out, &mut poisoned_pids);
+                }
+            }
+        }
+        for p in poisoned_pids {
+            out.remove(&ParamSlot::TypeParam(p));
+        }
+        out
+    }
+
+    /// Evaluates a trait call site `site` under the enclosing function's active type bindings
+    /// `param_ctx`. Returns `None` when the receiver cannot be narrowed (conservative: allow all
+    /// overrides and default method), or `Some((allowed_overrides, needs_default))`.
+    pub(crate) fn select_for_site(
+        &self,
+        site: &DynSite,
+        param_ctx: &HashMap<ParamSlot, BTreeSet<Ty>>,
+    ) -> Option<(HashSet<usize>, bool)> {
+        if !self.converged {
+            return None;
+        }
+        let syn = self.an.ctx.syntax[site.doc].as_ref()?;
+        let i = syn.calls.partition_point(|c| c.at < site.at);
+        let call = syn.calls.get(i).filter(|c| c.at == site.at)?;
+        let g = self.an.ctx.enclosing(site.doc, site.at);
+        let self_ty = g
+            .and_then(|g| self.an.fns[g].as_ref())
+            .and_then(|x| x.self_ty.clone());
+
+        let (concrete_tys, exact): (BTreeSet<Ty>, bool) = if call.method {
+            let recv = call.recv.as_ref()?;
+            (
+                self.an
+                    .eval_shape_with_ctx(site.doc, g, recv, site.at, param_ctx, 0)?,
+                false,
+            )
+        } else {
+            let q = call.qual.as_ref()?;
+            if let Some(t) = &q.qself {
+                let rt =
+                    self.an
+                        .resolve(t, site.doc, site.at, self_ty.as_ref(), &HashMap::new(), 0);
+                (
+                    self.an
+                        .expand_with_ctx(&rt, g, param_ctx)?
+                        .into_iter()
+                        .collect(),
+                    true,
+                )
+            } else if q.name == "Self" {
+                let st = self_ty?;
+                (
+                    self.an
+                        .expand_with_ctx(&st, g, param_ctx)?
+                        .into_iter()
+                        .collect(),
+                    true,
+                )
+            } else if let Some(p) = self.an.lookup(site.doc, q.at, &q.name) {
+                (
+                    self.an
+                        .expand_with_ctx(&Ty::Param(p), g, param_ctx)?
+                        .into_iter()
+                        .collect(),
+                    true,
+                )
+            } else if self
+                .an
+                .ctx
+                .symbol_at(site.doc, q.at)
+                .is_some_and(|x| self.an.ctx.ix.kind(x) == Kind::Trait)
+            {
+                let s0 = call.shapes.first()?;
+                (
+                    self.an
+                        .eval_shape_with_ctx(site.doc, g, s0, site.at, param_ctx, 0)?,
+                    false,
+                )
+            } else {
+                return None;
+            }
+        };
+
+        if concrete_tys.is_empty() {
+            return None;
+        }
+        let mut allowed = HashSet::new();
+        let mut needs_default = false;
+        for raw_ty in concrete_tys {
+            let mut cur = raw_ty;
+            if !exact {
+                loop {
+                    let c = match &cur {
+                        Ty::Ref(t) => (**t).clone(),
+                        t => t.clone(),
+                    };
+                    if matches!(c, Ty::Top | Ty::Dyn | Ty::Opaque) {
+                        return None;
+                    }
+                    if self.an.trait_has_impl_for(site, &c.tops()) {
+                        cur = c;
+                        break;
+                    }
+                    match c.peel() {
+                        Some(n) => cur = n.clone(),
+                        None => return None,
+                    }
+                }
+            } else if matches!(cur, Ty::Top | Ty::Dyn | Ty::Opaque)
+                || !self.an.trait_has_impl_for(site, &cur)
+            {
+                return None;
+            }
+            let mut matched_override = false;
+            for &f in &site.impls {
+                let pat = self.an.fns[f].as_ref().and_then(|fi| fi.self_ty.as_ref());
+                if pat.is_none_or(|p| matches(p, &cur)) {
+                    allowed.insert(f);
+                    matched_override = true;
+                }
+            }
+            if !matched_override {
+                needs_default = true;
+            }
+        }
+        Some((allowed, needs_default))
+    }
+}
+
 /// For each site, the implementations it can reach (`None`: all of `impls`).
+#[allow(dead_code)]
 pub(crate) fn narrow(
     ctx: &Ctx,
     members: &HashSet<&str>,
     sites: &[DynSite],
 ) -> Vec<Option<HashSet<usize>>> {
-    let ix = ctx.ix;
-    let mut an = An::new(ctx, members);
-
-    // call sites of functions with type parameters
-    // each document's calls on their own, on several threads; put together in document order
-    let per_doc = crate::par::map(
-        ix.documents.len(),
-        |di| ix.documents[di].refs.len(),
-        |di| an.doc_contribs(di),
-    );
-    let mut contribs: Vec<Contrib> = Vec::new();
-    let mut tops: Vec<usize> = Vec::new();
-    for (c, t) in per_doc {
-        contribs.extend(c);
-        tops.extend(t);
-    }
-    for f in 0..ctx.defs.len() {
-        if an.fns[f].as_ref().is_some_and(|fi| fi.foreign_trait) {
-            tops.push(f);
-        }
-    }
-
-    // trait calls
-    let pres: Vec<Option<DynPre>> = sites.iter().map(|s| an.dyn_pre(s)).collect();
-
-    // the fixed point: types only grow. What `tops` and an argument type without type parameters
-    // bind is the same every round, so after the first round they change nothing.
-    let fixed: Vec<bool> = contribs.iter().map(|c| !c.act.has_params()).collect();
-    let mut converged = false;
-    for round in 0..200 {
-        let mut changed = false;
-        if round == 0 {
-            for &f in &tops {
-                changed |= an.top_all(f);
-            }
-        }
-        for (c, &fixed) in contribs.iter().zip(&fixed) {
-            if round == 0 || !fixed {
-                changed |= an.bind(c.f, &c.pat, &c.act, c.g, c.recv);
-            }
-        }
-        for (s, pre) in sites.iter().zip(&pres) {
-            changed |= an.bind_site(s, pre.as_ref());
-        }
-        if !changed {
-            if an.empty_is_top {
-                converged = true;
-                break;
-            }
-            an.empty_is_top = true;
-        }
-    }
-    if !converged {
-        return vec![None; sites.len()];
-    }
-    sites
-        .iter()
-        .zip(&pres)
-        .map(|(s, pre)| match pre.as_ref().map(|p| an.select(s, p)) {
-            Some(Sel::Some(v)) => Some(v.into_iter().map(|(f, _)| f).collect()),
-            _ => None,
-        })
-        .collect()
+    Solver::solve(ctx, members, sites).1
 }

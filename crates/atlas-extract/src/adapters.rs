@@ -70,6 +70,8 @@ pub(crate) struct Found {
     pub spawn: Vec<Vec<Range>>,
     /// edges the adapters add: (from, site)
     pub extra: Vec<(usize, Site)>,
+    /// surviving channel send edges, kept for per-context specialization
+    pub chan_sites: Vec<crate::context::ChanEdgeSite>,
     pub commands: Vec<Command>,
     pub report: AdapterReport,
 }
@@ -381,7 +383,7 @@ fn tonic_module<'a>(sym: &'a Symbol, suffix: &str) -> Option<&'a str> {
     sym.module()?.strip_suffix(suffix).filter(|s| !s.is_empty())
 }
 
-fn is_channel(raw: &str, sym: &Symbol) -> bool {
+pub(crate) fn is_channel(raw: &str, sym: &Symbol) -> bool {
     CHAN_CRATES.contains(&sym.package.as_str()) && CHAN_PATHS.iter().any(|p| raw.contains(p))
 }
 
@@ -473,6 +475,7 @@ struct ChanSend {
     name: String,
     exact: Option<String>,
     field_sym: Option<String>,
+    recv_shape: Option<crate::syntax::Shape>,
 }
 
 struct ChanRecv {
@@ -480,6 +483,7 @@ struct ChanRecv {
     func: usize,
     name: String,
     field_sym: Option<String>,
+    recv_shape: Option<crate::syntax::Shape>,
 }
 
 /// Outcome of reading a channel receiver's message type from SCIP.
@@ -1381,13 +1385,14 @@ impl CallCtx<'_> {
     }
 }
 
-pub(crate) fn find(ctx: &Ctx) -> Found {
+pub(crate) fn find(ctx: &Ctx, chan_origins: &crate::context::ChanOrigins) -> Found {
     let docs = ctx.ix.documents.len();
     let mut scan = Scan {
         f: Found {
             skip: HashSet::new(),
             spawn: vec![Vec::new(); docs],
             extra: Vec::new(),
+            chan_sites: Vec::new(),
             commands: Vec::new(),
             report: AdapterReport::default(),
         },
@@ -1415,7 +1420,7 @@ pub(crate) fn find(ctx: &Ctx) -> Found {
     clap_commands(ctx, &mut scan.f);
     export_commands(ctx, &mut scan.f);
     timer_commands(ctx, &mut scan);
-    channel_edges(ctx, &mut scan);
+    channel_edges(ctx, &mut scan, chan_origins);
     client_edges(ctx, &mut scan, &route_list);
     crate::mcp::find(ctx, &mut scan.f);
     scan.f
@@ -2133,6 +2138,7 @@ fn channel_send(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
                     name,
                     exact: symbol,
                     field_sym,
+                    recv_shape: c.recv.clone(),
                 }),
                 Some(MsgType::Signal) => s.f.report.signal_channels += 1,
                 None => s.f.report.unknown_messages += 1,
@@ -2155,6 +2161,7 @@ fn channel_recv(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
                         func: g,
                         name,
                         field_sym,
+                        recv_shape: c.recv.clone(),
                     });
                 }
                 RecvType::Ignored => {}
@@ -3062,16 +3069,34 @@ fn timer_commands(ctx: &Ctx, s: &mut Scan) {
 }
 
 /// Stage 10: a send of T reaches the functions that receive a channel of T. Returns the
-/// receivers by message type.
+/// receivers by message type together with each receiver's channel creation origin(s).
 fn receivers_by_type(
     ctx: &Ctx,
     chan_types: &ChanTypes,
+    chan_origins: &crate::context::ChanOrigins,
     recv_typed: Vec<ChanRecv>,
     mut receivers: Vec<usize>,
-) -> HashMap<String, Vec<usize>> {
+) -> HashMap<String, Vec<(usize, crate::context::OriginVal)>> {
+    use crate::context::OriginVal;
     let re = regex::Regex::new(r"(?:Receiver|Sender|channel)\s*(?:::)?<\s*(?:[\w]+::)*(\w+)")
         .expect("pattern");
-    let mut by_type: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_type: HashMap<String, HashMap<usize, OriginVal>> = HashMap::new();
+    let merge = |map: &mut HashMap<String, HashMap<usize, OriginVal>>,
+                 key: String,
+                 func: usize,
+                 orig: OriginVal| {
+        let entry = map
+            .entry(key)
+            .or_default()
+            .entry(func)
+            .or_insert(OriginVal::Empty);
+        match (entry, orig) {
+            (_, OriginVal::Empty) | (OriginVal::Top, _) => {}
+            (e, OriginVal::Top) => *e = OriginVal::Top,
+            (e @ OriginVal::Empty, OriginVal::Exact(s)) => *e = OriginVal::Exact(s),
+            (OriginVal::Exact(a), OriginVal::Exact(b)) => a.extend(b),
+        }
+    };
     for r in recv_typed {
         let key = chan_types.key(
             ctx,
@@ -3080,7 +3105,10 @@ fn receivers_by_type(
             Some(ctx.range(r.func)),
             r.field_sym.as_deref(),
         );
-        by_type.entry(key).or_default().push(r.func);
+        let orig = r.recv_shape.as_ref().map_or(OriginVal::Top, |sh| {
+            chan_origins.eval_expr(ctx, r.doc, Some(r.func), sh)
+        });
+        merge(&mut by_type, key, r.func, orig);
     }
     receivers.sort_unstable();
     receivers.dedup();
@@ -3093,21 +3121,26 @@ fn receivers_by_type(
             .collect();
         for t in types {
             let key = chan_types.key(ctx, &t, doc, Some(ctx.range(g)), None);
-            by_type.entry(key).or_default().push(g);
+            merge(&mut by_type, key, g, OriginVal::Top);
         }
     }
-    for v in by_type.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
     by_type
+        .into_iter()
+        .map(|(k, map)| {
+            let mut v: Vec<(usize, OriginVal)> = map.into_iter().collect();
+            v.sort_unstable_by_key(|(g, _)| *g);
+            (k, v)
+        })
+        .collect()
 }
 
 /// // channels: a send of T reaches the functions that receive a channel of T. Receiver message
 /// // types come from SCIP signatures first; the text regex is only a fallback when SCIP had none.
 /// // Types are matched by SCIP type symbol when resolved so unrelated private types with the same
 /// // short name (`Item`, `Command`, `Job`) do not collide across modules.
-fn channel_edges(ctx: &Ctx, scan: &mut Scan) {
+/// // When both sender and receiver resolve to disjoint known channel creation sites, the edge is
+/// // excluded; unclear origins conservatively keep the type-based inferred candidate.
+fn channel_edges(ctx: &Ctx, scan: &mut Scan, chan_origins: &crate::context::ChanOrigins) {
     let Scan {
         f,
         sends,
@@ -3122,6 +3155,7 @@ fn channel_edges(ctx: &Ctx, scan: &mut Scan) {
     let by_type = receivers_by_type(
         ctx,
         &chan_types,
+        chan_origins,
         std::mem::take(recv_typed),
         std::mem::take(receivers),
     );
@@ -3135,9 +3169,23 @@ fn channel_edges(ctx: &Ctx, scan: &mut Scan) {
                 s.field_sym.as_deref(),
             )
         });
-        for &g in by_type.get(&key).into_iter().flatten() {
-            if g != s.from {
+        let send_orig = s
+            .recv_shape
+            .as_ref()
+            .map_or(crate::context::OriginVal::Top, |sh| {
+                chan_origins.eval_expr(ctx, s.doc, Some(s.from), sh)
+            });
+        for (g, recv_orig) in by_type.get(&key).into_iter().flatten() {
+            let g = *g;
+            if g != s.from && send_orig.matches(recv_orig) {
                 let cond = ctx.cond_at(s.doc, s.at, s.from);
+                f.chan_sites.push(crate::context::ChanEdgeSite {
+                    from: s.from,
+                    to: g,
+                    doc: s.doc,
+                    at: s.at,
+                    recv_origins: recv_orig.clone(),
+                });
                 f.extra.push((
                     s.from,
                     Site {

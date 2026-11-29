@@ -443,13 +443,7 @@ fn build_core_rt_doc(symbols: &mut HashMap<Sym, Info>) -> Document {
             0,
             5,
         ),
-        reference(
-            CORE_RT_SRC,
-            box_new_sym(),
-            "Box::new(sink)",
-            0,
-            5,
-        ),
+        reference(CORE_RT_SRC, box_new_sym(), "Box::new(sink)", 0, 5),
         reference(CORE_RT_SRC, log_sym("Log#"), "impl Log for TestSink", 0, 5),
         reference(
             CORE_RT_SRC,
@@ -465,13 +459,7 @@ fn build_core_rt_doc(symbols: &mut HashMap<Sym, Info>) -> Document {
             0,
             5,
         ),
-        reference(
-            CORE_RT_SRC,
-            box_new_sym(),
-            "Box::new(TestSink)",
-            0,
-            5,
-        ),
+        reference(CORE_RT_SRC, box_new_sym(), "Box::new(TestSink)", 0, 5),
         reference(
             CORE_RT_SRC,
             sym("core-rt", "TestSink#"),
@@ -494,13 +482,7 @@ fn build_core_rt_doc(symbols: &mut HashMap<Sym, Info>) -> Document {
             0,
             11,
         ),
-        reference(
-            CORE_RT_SRC,
-            box_new_sym(),
-            "Box::new(FakeSink)",
-            0,
-            5,
-        ),
+        reference(CORE_RT_SRC, box_new_sym(), "Box::new(FakeSink)", 0, 5),
         reference(
             CORE_RT_SRC,
             sym("core-rt", "FakeSink#"),
@@ -541,7 +523,11 @@ fn build_core_rt_doc(symbols: &mut HashMap<Sym, Info>) -> Document {
             false,
         ),
         (at(CORE_RT_SRC, "let r =", 0, 4), "local 2".into(), true),
-        (at(CORE_RT_SRC, "Box::new(r)", 0, 9), "local 2".into(), false),
+        (
+            at(CORE_RT_SRC, "Box::new(r)", 0, 9),
+            "local 2".into(),
+            false,
+        ),
     ];
     local_occ.sort();
     let locals: Vec<Pos> = local_occ.iter().map(|(p, _, _)| *p).collect();
@@ -864,13 +850,7 @@ fn runtime_logger_connects_in_matching_program_without_flush_or_test_leakage() {
                     0,
                     0,
                 ),
-                reference(
-                    APP_ALPHA_SRC,
-                    log_sym("macros/info!"),
-                    "log::info!",
-                    0,
-                    5,
-                ),
+                reference(APP_ALPHA_SRC, log_sym("macros/info!"), "log::info!", 0, 5),
                 reference(
                     APP_ALPHA_SRC,
                     sym("other-log", "macros/info!"),
@@ -894,13 +874,7 @@ fn runtime_logger_connects_in_matching_program_without_flush_or_test_leakage() {
                     0,
                     0,
                 ),
-                reference(
-                    APP_BETA_SRC,
-                    log_sym("macros/warn!"),
-                    "log::warn!",
-                    0,
-                    5,
-                ),
+                reference(APP_BETA_SRC, log_sym("macros/warn!"), "log::warn!", 0, 5),
             ],
             &mut symbols,
         ),
@@ -1028,8 +1002,20 @@ fn runtime_logger_connects_in_matching_program_without_flush_or_test_leakage() {
     assert!(edge("app_alpha::main", "core_rt::<FileSink as Log>::flush").is_none());
     assert!(!alpha_reach.contains("core_rt::<FileSink as Log>::flush"));
     assert!(!alpha_reach.contains("core_rt::DiskWriter::flush_disk"));
-    assert!(edge("core_rt::install_file_sink", "core_rt::<FileSink as Log>::log").is_none());
-    assert!(edge("core_rt::install_file_sink", "core_rt::<FileSink as Log>::flush").is_none());
+    assert!(
+        edge(
+            "core_rt::install_file_sink",
+            "core_rt::<FileSink as Log>::log"
+        )
+        .is_none()
+    );
+    assert!(
+        edge(
+            "core_rt::install_file_sink",
+            "core_rt::<FileSink as Log>::flush"
+        )
+        .is_none()
+    );
 
     // 3. Negative: test loggers (integration test CaptureSink and uncalled TestSink) and
     // other-crate FakeSink must not be connected from app_alpha::main.

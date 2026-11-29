@@ -48,6 +48,7 @@ fn changed(a: &Atlas) -> Atlas {
         cond: None,
         via: None,
         conf: None,
+        ctx: None,
     });
     let e = b
         .base

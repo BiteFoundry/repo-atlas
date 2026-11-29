@@ -16,13 +16,15 @@
 
 use crate::fx::FxIndexMap;
 use crate::schema::{
-    Atlas, Base, Command, CommandDelta, Commit, Confidence, Delta, Edge, EdgeDelta, EdgeKind,
-    Function, FunctionDelta, Hub,
+    Atlas, Base, Command, CommandDelta, Commit, Confidence, Delta, Edge, EdgeContext, EdgeDelta,
+    EdgeKind, Function, FunctionDelta, Hub,
 };
 
-/// The second byte after the name counts format changes (2: functions got `doc`, 3: `libTrait`).
-/// A page holds its own engine, so it never reads another version.
-const MAGIC: &[u8; 8] = b"RATLAS\x03\x00";
+/// The second byte after the name counts format changes (2: functions got `doc`, 3: `libTrait`,
+/// 4: edge `ctx`). A page holds its own engine, so it never reads another version, though `decode`
+/// still reads version 3 for compatibility.
+const MAGIC: &[u8; 8] = b"RATLAS\x04\x00";
+const MAGIC_V3: &[u8; 8] = b"RATLAS\x03\x00";
 const KINDS: [EdgeKind; 6] = [
     EdgeKind::Call,
     EdgeKind::Mw,
@@ -173,6 +175,18 @@ impl<'a> Writer<'a> {
         }
         for e in list {
             self.out.push(u8::from(e.conf.is_some()));
+        }
+        for e in list {
+            match &e.ctx {
+                None => self.num(0),
+                Some(rules) => {
+                    self.num(rules.len() as u64 + 1);
+                    for r in rules {
+                        self.opt(r.from.as_deref());
+                        self.opt(r.to.as_deref());
+                    }
+                }
+            }
         }
     }
     fn commands(&mut self, list: &'a [Command]) {
@@ -363,6 +377,7 @@ pub fn structure_into(
 struct Reader<'b> {
     bytes: &'b [u8],
     at: usize,
+    version: u8,
     strings: Vec<&'b str>,
     code_lens: Vec<u32>,
 }
@@ -511,6 +526,23 @@ impl<'b> Reader<'b> {
             1 => Ok(Some(Confidence::Inferred)),
             _ => Err(PackError::Bad("confidence")),
         })?;
+        let ctxs = if self.version >= 4 {
+            self.column(n, |r| match r.num()? {
+                0 => Ok(None),
+                k => {
+                    let m = usize::try_from(k - 1).map_err(|_| PackError::Bad("edge ctx"))?;
+                    let rules = r.column(m, |r| {
+                        Ok(EdgeContext {
+                            from: r.opt()?,
+                            to: r.opt()?,
+                        })
+                    })?;
+                    Ok(Some(rules))
+                }
+            })?
+        } else {
+            vec![None; n]
+        };
         Ok(from
             .into_iter()
             .zip(to)
@@ -518,13 +550,15 @@ impl<'b> Reader<'b> {
             .zip(conds)
             .zip(vias)
             .zip(confs)
-            .map(|(((((from, to), kind), cond), via), conf)| Edge {
+            .zip(ctxs)
+            .map(|((((((from, to), kind), cond), via), conf), ctx)| Edge {
                 from,
                 to,
                 kind,
                 cond,
                 via,
                 conf,
+                ctx,
             })
             .collect())
     }
@@ -557,12 +591,17 @@ impl<'b> Reader<'b> {
 /// The atlas from its structure part, with empty code bodies, and each function's code length in
 /// record order.
 pub fn decode(bytes: &[u8]) -> Result<(Atlas, Vec<u32>), PackError> {
-    if bytes.get(..MAGIC.len()) != Some(&MAGIC[..]) {
+    let version = if bytes.get(..MAGIC.len()) == Some(&MAGIC[..]) {
+        4
+    } else if bytes.get(..MAGIC_V3.len()) == Some(&MAGIC_V3[..]) {
+        3
+    } else {
         return Err(PackError::Magic);
-    }
+    };
     let mut r = Reader {
         bytes,
         at: MAGIC.len(),
+        version,
         strings: Vec::new(),
         code_lens: Vec::new(),
     };

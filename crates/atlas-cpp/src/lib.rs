@@ -1410,6 +1410,7 @@ fn edge_list(
                 cond: None,
                 via: s.via.clone(),
                 conf: inferred.then_some(Confidence::Inferred),
+                ctx: None,
             });
         }
     }

@@ -143,6 +143,154 @@ pub struct Graph<'s> {
     /// Incoming arcs of node n: `rarc[rstart[n]..rstart[n + 1]]`, in arc order.
     rstart: Vec<u32>,
     rarc: Vec<u32>,
+    /// Context-specialized internal state graph, built only when at least one edge carries `ctx`.
+    /// Base (unconstrained) states occupy `0..ids.len()` so base state numbers equal canonical
+    /// `Node` numbers; specialized `(node, ctx)` states occupy `ids.len()..state_node.len()`.
+    ctx: Option<CtxGraph<'s>>,
+}
+
+struct CtxGraph<'s> {
+    /// Canonical node of each internal state (`state_node[st] == st` for `st < n`).
+    state_node: Vec<Node>,
+    /// All internal states belonging to canonical node `u`: `ns_list[ns_start[u]..ns_start[u+1]]`.
+    ns_start: Vec<u32>,
+    ns_list: Vec<u32>,
+    /// Outgoing state arcs of state `st`: `start[st]..start[st + 1]`, in canonical arc order.
+    start: Vec<u32>,
+    to: Vec<u32>,
+    indirect: Vec<bool>,
+    follow: Vec<bool>,
+    edges: Vec<&'s Edge>,
+    /// Index of the underlying canonical arc in `Graph::edges`.
+    canon_arc: Vec<u32>,
+    from: Vec<u32>,
+    /// Incoming state arcs of state `st`: `rarc[rstart[st]..rstart[st + 1]]`.
+    rstart: Vec<u32>,
+    rarc: Vec<u32>,
+}
+
+impl<'s> CtxGraph<'s> {
+    fn states_of(&self, n: Node) -> &[u32] {
+        &self.ns_list[self.ns_start[n as usize] as usize..self.ns_start[n as usize + 1] as usize]
+    }
+
+    fn arcs(&self, st: u32) -> std::ops::Range<usize> {
+        self.start[st as usize] as usize..self.start[st as usize + 1] as usize
+    }
+
+    fn incoming(&self, st: u32) -> &[u32] {
+        &self.rarc[self.rstart[st as usize] as usize..self.rstart[st as usize + 1] as usize]
+    }
+
+    fn build(
+        n: usize,
+        start: &[u32],
+        to: &[Node],
+        indirect: &[bool],
+        follow: &[bool],
+        edges: &[&'s Edge],
+    ) -> Option<Self> {
+        if !edges.iter().any(|e| e.ctx.is_some()) {
+            return None;
+        }
+        let mut state_node: Vec<Node> = (0..n).map(|i| i as Node).collect();
+        let mut state_ctx: Vec<Option<&'s str>> = vec![None; n];
+        let mut state_map: FxHashMap<(Node, &'s str), u32> = FxHashMap::default();
+        let mut per_node: Vec<Vec<u32>> = (0..n).map(|i| vec![i as u32]).collect();
+        let mut intern_state = |u: Node, c: &'s str| -> u32 {
+            *state_map.entry((u, c)).or_insert_with(|| {
+                let id = u32::try_from(state_node.len()).expect("fewer than 4 billion states");
+                state_node.push(u);
+                state_ctx.push(Some(c));
+                per_node[u as usize].push(id);
+                id
+            })
+        };
+        for u in 0..n {
+            for a in start[u] as usize..start[u + 1] as usize {
+                let v = to[a];
+                if let Some(rules) = edges[a].ctx.as_deref() {
+                    for r in rules {
+                        if let Some(cf) = r.from.as_deref() {
+                            intern_state(u as Node, cf);
+                        }
+                        if let Some(ct) = r.to.as_deref() {
+                            intern_state(v, ct);
+                        }
+                    }
+                }
+            }
+        }
+        let s_len = state_node.len();
+        let mut ns_start = Vec::with_capacity(n + 1);
+        let mut ns_list = Vec::with_capacity(s_len);
+        for list in per_node {
+            ns_start.push(ns_list.len() as u32);
+            ns_list.extend(list);
+        }
+        ns_start.push(ns_list.len() as u32);
+
+        let mut s_start = Vec::with_capacity(s_len + 1);
+        let mut s_to = Vec::with_capacity(edges.len());
+        let mut s_indirect = Vec::with_capacity(edges.len());
+        let mut s_follow = Vec::with_capacity(edges.len());
+        let mut s_edges = Vec::with_capacity(edges.len());
+        let mut s_canon_arc = Vec::with_capacity(edges.len());
+        let mut indeg = vec![0u32; s_len + 1];
+
+        for st in 0..s_len {
+            s_start.push(u32::try_from(s_to.len()).expect("fewer than 4 billion state arcs"));
+            let u = state_node[st] as usize;
+            let cur = state_ctx[st];
+            for a in start[u] as usize..start[u + 1] as usize {
+                let v = to[a];
+                let e = edges[a];
+                for next in e.step_ctx(cur) {
+                    let vst = match next {
+                        None => v,
+                        Some(ct) => state_map[&(v, ct)],
+                    };
+                    s_to.push(vst);
+                    s_indirect.push(indirect[a]);
+                    s_follow.push(follow[a]);
+                    s_edges.push(e);
+                    s_canon_arc.push(a as u32);
+                    indeg[vst as usize + 1] += 1;
+                }
+            }
+        }
+        s_start.push(s_to.len() as u32);
+        for i in 0..s_len {
+            indeg[i + 1] += indeg[i];
+        }
+        let s_rstart = indeg.clone();
+        let mut fill = indeg;
+        let sm = s_to.len();
+        let mut s_rarc = vec![0u32; sm];
+        let mut s_from = vec![0u32; sm];
+        for st in 0..s_len {
+            for a in s_start[st]..s_start[st + 1] {
+                let t = s_to[a as usize] as usize;
+                s_rarc[fill[t] as usize] = a;
+                s_from[a as usize] = st as u32;
+                fill[t] += 1;
+            }
+        }
+        Some(CtxGraph {
+            state_node,
+            ns_start,
+            ns_list,
+            start: s_start,
+            to: s_to,
+            indirect: s_indirect,
+            follow: s_follow,
+            edges: s_edges,
+            canon_arc: s_canon_arc,
+            from: s_from,
+            rstart: s_rstart,
+            rarc: s_rarc,
+        })
+    }
 }
 
 /// How a node was reached: steps counted from the start (the start itself is 1), indirect
@@ -173,36 +321,66 @@ const EMPTY: Slot<'static> = Slot {
 
 pub struct Reach<'s> {
     steps: Vec<Slot<'s>>,
-    /// Reached nodes by steps, and within the same steps in the order of their paths
+    /// When the graph has context-specialized states: maps each internal state to its canonical
+    /// `Node`, and each canonical `Node` to its best reached internal state (`NONE` if unreached).
+    /// `None` when the graph is context-free (`state == node`).
+    ctx: Option<ReachCtx>,
+    /// Reached canonical nodes by steps, and within the same steps in the order of their paths
     order: Vec<Node>,
 }
 
+struct ReachCtx {
+    state_node: Vec<Node>,
+    best_state: Vec<u32>,
+}
+
 impl<'s> Reach<'s> {
+    fn state_of(&self, n: Node) -> Option<u32> {
+        match &self.ctx {
+            None => self.steps.get(n as usize).filter(|s| s.d > 0).map(|_| n),
+            Some(c) => c
+                .best_state
+                .get(n as usize)
+                .copied()
+                .filter(|&st| st != NONE),
+        }
+    }
+
+    fn node_of(&self, st: u32) -> Node {
+        match &self.ctx {
+            None => st,
+            Some(c) => c.state_node[st as usize],
+        }
+    }
+
     pub fn get(&self, n: Node) -> Option<Step<'s>> {
-        let s = self.steps.get(n as usize).filter(|s| s.d > 0)?;
+        let st = self.state_of(n)?;
+        let s = self.steps.get(st as usize).filter(|s| s.d > 0)?;
         Some(Step {
             d: s.d,
             ind: s.ind,
-            prev: (s.prev != NONE).then_some(s.prev),
+            prev: (s.prev != NONE).then(|| self.node_of(s.prev)),
             edge: s.edge,
         })
     }
 
-    /// Reached nodes, first reached first. The start comes first.
+    /// Reached canonical nodes, first reached first. The start comes first.
     pub fn order(&self) -> &[Node] {
         &self.order
     }
 
     pub fn has(&self, n: Node) -> bool {
-        self.steps.get(n as usize).is_some_and(|s| s.d > 0)
+        self.state_of(n).is_some()
     }
 
     /// Nodes and edges from the start to `n`, like `chainOf` in viewer/src/engine.ts.
     pub fn chain(&self, n: Node) -> (Vec<Node>, Vec<&'s Edge>) {
         let (mut ids, mut edges) = (Vec::new(), Vec::new());
-        let mut cur = n;
+        let Some(mut cur) = self.state_of(n) else {
+            return (ids, edges);
+        };
         while let Some(s) = self.steps.get(cur as usize).filter(|s| s.d > 0) {
-            ids.push(cur);
+            ids.push(self.node_of(cur));
             edges.extend(s.edge);
             if s.prev == NONE {
                 break;
@@ -212,6 +390,32 @@ impl<'s> Reach<'s> {
         ids.reverse();
         edges.reverse();
         (ids, edges)
+    }
+
+    /// Number of indirect outgoing edges leaving reached states of this search (deduplicated per
+    /// canonical edge), for the command summary header.
+    pub fn active_indirect_count(&self, g: &Graph<'s>) -> usize {
+        let Some(cg) = &g.ctx else {
+            return self
+                .order
+                .iter()
+                .map(|&n| g.out(n).filter(|(_, e)| e.kind.is_indirect()).count())
+                .sum();
+        };
+        let mut seen = vec![false; g.edges.len()];
+        let mut count = 0;
+        for (st, slot) in self.steps.iter().enumerate() {
+            if slot.d == 0 {
+                continue;
+            }
+            for a in cg.arcs(st as u32) {
+                let ca = cg.canon_arc[a] as usize;
+                if cg.indirect[a] && !std::mem::replace(&mut seen[ca], true) {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 }
 
@@ -361,6 +565,7 @@ impl<'s> Graph<'s> {
                 fill[t] += 1;
             }
         }
+        let ctx = CtxGraph::build(n, &start, &to, &indirect, &follow, &edges);
         Graph {
             ids,
             lookup,
@@ -373,6 +578,7 @@ impl<'s> Graph<'s> {
             from,
             rstart,
             rarc,
+            ctx,
         }
     }
 
@@ -424,56 +630,139 @@ impl<'s> Graph<'s> {
     /// start in data order. Steps are settled one layer at a time, so a layer's labels are final
     /// before the next layer reads them.
     pub fn bfs(&self, start: Node) -> Reach<'s> {
-        let mut steps = vec![EMPTY; self.ids.len()];
+        let Some(cg) = &self.ctx else {
+            let mut steps = vec![EMPTY; self.ids.len()];
+            steps[start as usize] = Slot {
+                d: 1,
+                ind: 0,
+                prev: NONE,
+                edge: None,
+            };
+            // position of each reached node in `order` (the rank of its path), and the arc taken to it
+            let mut pos = vec![0u32; self.ids.len()];
+            let mut via = vec![0u32; self.ids.len()];
+            let mut order = vec![start];
+            let mut layer_start = 0;
+            let mut next: Vec<Node> = Vec::new();
+            while layer_start < order.len() {
+                let layer_end = order.len();
+                next.clear();
+                for &u in &order[layer_start..layer_end] {
+                    let bu = steps[u as usize];
+                    for a in self.arcs(u) {
+                        if !self.follow[a] {
+                            continue;
+                        }
+                        let v = self.to[a] as usize;
+                        let ni = bu.ind + u32::from(self.indirect[a]);
+                        let bv = &mut steps[v];
+                        if bv.d == 0 || (bv.d == bu.d + 1 && ni < bv.ind) {
+                            if bv.d == 0 {
+                                next.push(v as Node);
+                            }
+                            *bv = Slot {
+                                d: bu.d + 1,
+                                ind: ni,
+                                prev: u,
+                                edge: Some(self.edges[a]),
+                            };
+                            via[v] = a as u32;
+                        }
+                    }
+                }
+                // the next layer in the order of its paths: by the rank of the node before, then the arc
+                next.sort_unstable_by_key(|&v| {
+                    (u64::from(pos[steps[v as usize].prev as usize]) << 32)
+                        | u64::from(via[v as usize])
+                });
+                layer_start = layer_end;
+                for &v in &next {
+                    pos[v as usize] = order.len() as u32;
+                    order.push(v);
+                }
+            }
+            return Reach {
+                steps,
+                ctx: None,
+                order,
+            };
+        };
+
+        let s_len = cg.state_node.len();
+        let mut steps = vec![EMPTY; s_len];
         steps[start as usize] = Slot {
             d: 1,
             ind: 0,
             prev: NONE,
             edge: None,
         };
-        // position of each reached node in `order` (the rank of its path), and the arc taken to it
-        let mut pos = vec![0u32; self.ids.len()];
-        let mut via = vec![0u32; self.ids.len()];
+        let mut pos = vec![0u32; s_len];
+        let mut via = vec![0u32; s_len];
+        let mut s_order = vec![start];
+        let mut best_state = vec![NONE; self.ids.len()];
+        best_state[start as usize] = start;
         let mut order = vec![start];
         let mut layer_start = 0;
-        let mut next: Vec<Node> = Vec::new();
-        while layer_start < order.len() {
-            let layer_end = order.len();
+        let mut next: Vec<u32> = Vec::new();
+        let mut new_nodes: Vec<Node> = Vec::new();
+        while layer_start < s_order.len() {
+            let layer_end = s_order.len();
             next.clear();
-            for &u in &order[layer_start..layer_end] {
+            for &u in &s_order[layer_start..layer_end] {
                 let bu = steps[u as usize];
-                for a in self.arcs(u) {
-                    if !self.follow[a] {
+                for a in cg.arcs(u) {
+                    if !cg.follow[a] {
                         continue;
                     }
-                    let v = self.to[a] as usize;
-                    let ni = bu.ind + u32::from(self.indirect[a]);
+                    let v = cg.to[a] as usize;
+                    let ni = bu.ind + u32::from(cg.indirect[a]);
                     let bv = &mut steps[v];
                     if bv.d == 0 || (bv.d == bu.d + 1 && ni < bv.ind) {
                         if bv.d == 0 {
-                            next.push(v as Node);
+                            next.push(v as u32);
                         }
                         *bv = Slot {
                             d: bu.d + 1,
                             ind: ni,
                             prev: u,
-                            edge: Some(self.edges[a]),
+                            edge: Some(cg.edges[a]),
                         };
                         via[v] = a as u32;
                     }
                 }
             }
-            // the next layer in the order of its paths: by the rank of the node before, then the arc
             next.sort_unstable_by_key(|&v| {
                 (u64::from(pos[steps[v as usize].prev as usize]) << 32) | u64::from(via[v as usize])
             });
             layer_start = layer_end;
+            new_nodes.clear();
             for &v in &next {
-                pos[v as usize] = order.len() as u32;
-                order.push(v);
+                pos[v as usize] = s_order.len() as u32;
+                s_order.push(v);
+                let cn = cg.state_node[v as usize];
+                let slot = &mut best_state[cn as usize];
+                if *slot == NONE {
+                    *slot = v;
+                    new_nodes.push(cn);
+                } else {
+                    let cur = steps[*slot as usize];
+                    let cand = steps[v as usize];
+                    if cand.d == cur.d && cand.ind < cur.ind {
+                        *slot = v;
+                    }
+                }
             }
+            new_nodes.sort_unstable_by_key(|&cn| pos[best_state[cn as usize] as usize]);
+            order.extend_from_slice(&new_nodes);
         }
-        Reach { steps, order }
+        Reach {
+            steps,
+            ctx: Some(ReachCtx {
+                state_node: cg.state_node.clone(),
+                best_state,
+            }),
+            order,
+        }
     }
 
     /// Distances toward a set of targets, following edges backwards: for every node, the
@@ -491,41 +780,95 @@ impl<'s> Graph<'s> {
         targets: &[Node],
         mut enough: impl FnMut(&[Node]) -> bool,
     ) -> Toward {
-        let n = self.ids.len();
-        let mut t = Toward {
-            hops: vec![u32::MAX; n],
-            ind: vec![0; n],
-            first: vec![u32::MAX; n],
+        let Some(cg) = &self.ctx else {
+            let n = self.ids.len();
+            let mut t = Toward {
+                hops: vec![u32::MAX; n],
+                ind: vec![0; n],
+                first: vec![u32::MAX; n],
+            };
+            let mut layer: Vec<Node> = Vec::new();
+            for (i, &x) in targets.iter().enumerate() {
+                if t.hops[x as usize] == u32::MAX {
+                    t.hops[x as usize] = 0;
+                    t.first[x as usize] = i as u32;
+                    layer.push(x);
+                }
+            }
+            let mut next = Vec::new();
+            let mut h = 0;
+            while !layer.is_empty() {
+                if enough(&layer) {
+                    break;
+                }
+                next.clear();
+                for &v in &layer {
+                    let (iv, fv) = (t.ind[v as usize], t.first[v as usize]);
+                    for &a in self.incoming(v) {
+                        let a = a as usize;
+                        if !self.follow[a] {
+                            continue;
+                        }
+                        let u = self.from[a] as usize;
+                        let ni = iv + u32::from(self.indirect[a]);
+                        if t.hops[u] == u32::MAX {
+                            t.hops[u] = h + 1;
+                            t.ind[u] = ni;
+                            t.first[u] = fv;
+                            next.push(u as Node);
+                        } else if t.hops[u] == h + 1 && (ni, fv) < (t.ind[u], t.first[u]) {
+                            t.ind[u] = ni;
+                            t.first[u] = fv;
+                        }
+                    }
+                }
+                std::mem::swap(&mut layer, &mut next);
+                h += 1;
+            }
+            return t;
         };
-        let mut layer: Vec<Node> = Vec::new();
+
+        let n = self.ids.len();
+        let s_len = cg.state_node.len();
+        let mut t = Toward {
+            hops: vec![u32::MAX; s_len],
+            ind: vec![0; s_len],
+            first: vec![u32::MAX; s_len],
+        };
+        let mut layer: Vec<u32> = Vec::new();
         for (i, &x) in targets.iter().enumerate() {
-            if t.hops[x as usize] == u32::MAX {
-                t.hops[x as usize] = 0;
-                t.first[x as usize] = i as u32;
-                layer.push(x);
+            for &st in cg.states_of(x) {
+                if t.hops[st as usize] == u32::MAX {
+                    t.hops[st as usize] = 0;
+                    t.first[st as usize] = i as u32;
+                    layer.push(st);
+                }
             }
         }
         let mut next = Vec::new();
+        let mut base_layer = Vec::new();
         let mut h = 0;
         while !layer.is_empty() {
-            if enough(&layer) {
+            base_layer.clear();
+            base_layer.extend(layer.iter().copied().filter(|&st| (st as usize) < n));
+            if !base_layer.is_empty() && enough(&base_layer) {
                 break;
             }
             next.clear();
             for &v in &layer {
                 let (iv, fv) = (t.ind[v as usize], t.first[v as usize]);
-                for &a in self.incoming(v) {
+                for &a in cg.incoming(v) {
                     let a = a as usize;
-                    if !self.follow[a] {
+                    if !cg.follow[a] {
                         continue;
                     }
-                    let u = self.from[a] as usize;
-                    let ni = iv + u32::from(self.indirect[a]);
+                    let u = cg.from[a] as usize;
+                    let ni = iv + u32::from(cg.indirect[a]);
                     if t.hops[u] == u32::MAX {
                         t.hops[u] = h + 1;
                         t.ind[u] = ni;
                         t.first[u] = fv;
-                        next.push(u as Node);
+                        next.push(u as u32);
                     } else if t.hops[u] == h + 1 && (ni, fv) < (t.ind[u], t.first[u]) {
                         t.ind[u] = ni;
                         t.first[u] = fv;
@@ -544,23 +887,44 @@ impl<'s> Graph<'s> {
         if t.hops[start as usize] == u32::MAX {
             return None;
         }
+        let Some(cg) = &self.ctx else {
+            let (mut nodes, mut edges) = (vec![start], Vec::new());
+            let mut u = start as usize;
+            while t.hops[u] > 0 {
+                let a = self
+                    .arcs(u as Node)
+                    .find(|&a| {
+                        let v = self.to[a] as usize;
+                        self.follow[a]
+                            && t.hops[v] != u32::MAX
+                            && t.hops[v] + 1 == t.hops[u]
+                            && t.ind[v] + u32::from(self.indirect[a]) == t.ind[u]
+                            && t.first[v] == t.first[u]
+                    })
+                    .expect("a node on a best path has an arc that continues it");
+                u = self.to[a] as usize;
+                nodes.push(u as Node);
+                edges.push(self.edges[a]);
+            }
+            return Some((nodes, edges));
+        };
         let (mut nodes, mut edges) = (vec![start], Vec::new());
         let mut u = start as usize;
         while t.hops[u] > 0 {
-            let a = self
-                .arcs(u as Node)
+            let a = cg
+                .arcs(u as u32)
                 .find(|&a| {
-                    let v = self.to[a] as usize;
-                    self.follow[a]
+                    let v = cg.to[a] as usize;
+                    cg.follow[a]
                         && t.hops[v] != u32::MAX
                         && t.hops[v] + 1 == t.hops[u]
-                        && t.ind[v] + u32::from(self.indirect[a]) == t.ind[u]
+                        && t.ind[v] + u32::from(cg.indirect[a]) == t.ind[u]
                         && t.first[v] == t.first[u]
                 })
-                .expect("a node on a best path has an arc that continues it");
-            u = self.to[a] as usize;
-            nodes.push(u as Node);
-            edges.push(self.edges[a]);
+                .expect("a state on a best path has an arc that continues it");
+            u = cg.to[a] as usize;
+            nodes.push(cg.state_node[u]);
+            edges.push(cg.edges[a]);
         }
         Some((nodes, edges))
     }
@@ -568,38 +932,103 @@ impl<'s> Graph<'s> {
     /// For each of up to 64 starts at a time: how many nodes the searches from it reach (the start
     /// included) and the most steps any of them takes (the start is 1). Unknown starts give (0, 0).
     pub fn reach_counts(&self, starts: &[Option<Node>]) -> Vec<(u32, u32)> {
+        let Some(cg) = &self.ctx else {
+            let n = self.ids.len();
+            let mut out = vec![(0u32, 0u32); starts.len()];
+            let (mut seen, mut front, mut next) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
+            for (chunk_no, chunk) in starts.chunks(64).enumerate() {
+                seen.fill(0);
+                front.fill(0);
+                let mut active: Vec<Node> = Vec::new();
+                for (bit, s) in chunk.iter().enumerate() {
+                    if let Some(s) = *s {
+                        let o = &mut out[chunk_no * 64 + bit];
+                        *o = (1, 1);
+                        if seen[s as usize] == 0 {
+                            active.push(s);
+                        }
+                        seen[s as usize] |= 1 << bit;
+                        front[s as usize] |= 1 << bit;
+                    }
+                }
+                let mut steps = 1;
+                let mut touched: Vec<Node> = Vec::new();
+                while !active.is_empty() {
+                    steps += 1;
+                    touched.clear();
+                    for &u in &active {
+                        let fu = front[u as usize];
+                        for a in self.arcs(u) {
+                            if self.follow[a] {
+                                let v = self.to[a] as usize;
+                                let add = fu & !seen[v] & !next[v];
+                                if add != 0 {
+                                    if next[v] == 0 {
+                                        touched.push(v as Node);
+                                    }
+                                    next[v] |= add;
+                                }
+                            }
+                        }
+                        front[u as usize] = 0;
+                    }
+                    active.clear();
+                    for &v in &touched {
+                        let bits = std::mem::take(&mut next[v as usize]);
+                        seen[v as usize] |= bits;
+                        front[v as usize] = bits;
+                        active.push(v);
+                        let mut b = bits;
+                        while b != 0 {
+                            let bit = b.trailing_zeros() as usize;
+                            let o = &mut out[chunk_no * 64 + bit];
+                            o.0 += 1;
+                            o.1 = steps;
+                            b &= b - 1;
+                        }
+                    }
+                }
+            }
+            return out;
+        };
+
         let n = self.ids.len();
+        let s_len = cg.state_node.len();
         let mut out = vec![(0u32, 0u32); starts.len()];
-        let (mut seen, mut front, mut next) = (vec![0u64; n], vec![0u64; n], vec![0u64; n]);
+        let (mut seen_st, mut front, mut next) =
+            (vec![0u64; s_len], vec![0u64; s_len], vec![0u64; s_len]);
+        let mut seen_node = vec![0u64; n];
         for (chunk_no, chunk) in starts.chunks(64).enumerate() {
-            seen.fill(0);
+            seen_st.fill(0);
+            seen_node.fill(0);
             front.fill(0);
-            let mut active: Vec<Node> = Vec::new();
+            let mut active: Vec<u32> = Vec::new();
             for (bit, s) in chunk.iter().enumerate() {
                 if let Some(s) = *s {
                     let o = &mut out[chunk_no * 64 + bit];
                     *o = (1, 1);
-                    if seen[s as usize] == 0 {
+                    if seen_st[s as usize] == 0 {
                         active.push(s);
                     }
-                    seen[s as usize] |= 1 << bit;
+                    seen_st[s as usize] |= 1 << bit;
+                    seen_node[s as usize] |= 1 << bit;
                     front[s as usize] |= 1 << bit;
                 }
             }
             let mut steps = 1;
-            let mut touched: Vec<Node> = Vec::new();
+            let mut touched: Vec<u32> = Vec::new();
             while !active.is_empty() {
                 steps += 1;
                 touched.clear();
                 for &u in &active {
                     let fu = front[u as usize];
-                    for a in self.arcs(u) {
-                        if self.follow[a] {
-                            let v = self.to[a] as usize;
-                            let add = fu & !seen[v] & !next[v];
+                    for a in cg.arcs(u) {
+                        if cg.follow[a] {
+                            let v = cg.to[a] as usize;
+                            let add = fu & !seen_st[v] & !next[v];
                             if add != 0 {
                                 if next[v] == 0 {
-                                    touched.push(v as Node);
+                                    touched.push(v as u32);
                                 }
                                 next[v] |= add;
                             }
@@ -610,10 +1039,13 @@ impl<'s> Graph<'s> {
                 active.clear();
                 for &v in &touched {
                     let bits = std::mem::take(&mut next[v as usize]);
-                    seen[v as usize] |= bits;
+                    seen_st[v as usize] |= bits;
                     front[v as usize] = bits;
                     active.push(v);
-                    let mut b = bits;
+                    let cn = cg.state_node[v as usize] as usize;
+                    let newly = bits & !seen_node[cn];
+                    seen_node[cn] |= newly;
+                    let mut b = newly;
                     while b != 0 {
                         let bit = b.trailing_zeros() as usize;
                         let o = &mut out[chunk_no * 64 + bit];
@@ -631,66 +1063,239 @@ impl<'s> Graph<'s> {
     /// to any target, and the earliest target in list order among those that close. This equals
     /// running `bfs` from the node and taking the first target with the fewest steps.
     pub fn nearest(&self, targets: &[Node]) -> Nearest {
+        let Some(cg) = &self.ctx else {
+            let n = self.ids.len();
+            let (mut hops, mut first) = (vec![u32::MAX; n], vec![u32::MAX; n]);
+            let mut q = VecDeque::new();
+            for (i, &t) in targets.iter().enumerate() {
+                if hops[t as usize] == u32::MAX {
+                    hops[t as usize] = 0;
+                    first[t as usize] = i as u32;
+                    q.push_back(t);
+                }
+            }
+            while let Some(u) = q.pop_front() {
+                let (hu, fu) = (hops[u as usize], first[u as usize]);
+                for p in self.callers_of(u) {
+                    let p = p as usize;
+                    if hops[p] == u32::MAX {
+                        hops[p] = hu + 1;
+                        first[p] = fu;
+                        q.push_back(p as Node);
+                    } else if hops[p] == hu + 1 && fu < first[p] {
+                        first[p] = fu;
+                    }
+                }
+            }
+            return Nearest { hops, first };
+        };
         let n = self.ids.len();
-        let (mut hops, mut first) = (vec![u32::MAX; n], vec![u32::MAX; n]);
+        let s_len = cg.state_node.len();
+        let (mut hops, mut first) = (vec![u32::MAX; s_len], vec![u32::MAX; s_len]);
         let mut q = VecDeque::new();
         for (i, &t) in targets.iter().enumerate() {
-            if hops[t as usize] == u32::MAX {
-                hops[t as usize] = 0;
-                first[t as usize] = i as u32;
-                q.push_back(t);
+            for &st in cg.states_of(t) {
+                if hops[st as usize] == u32::MAX {
+                    hops[st as usize] = 0;
+                    first[st as usize] = i as u32;
+                    q.push_back(st);
+                }
             }
         }
         while let Some(u) = q.pop_front() {
             let (hu, fu) = (hops[u as usize], first[u as usize]);
-            for p in self.callers_of(u) {
-                let p = p as usize;
+            for &a in cg.incoming(u) {
+                let p = cg.from[a as usize] as usize;
                 if hops[p] == u32::MAX {
                     hops[p] = hu + 1;
                     first[p] = fu;
-                    q.push_back(p as Node);
+                    q.push_back(p as u32);
                 } else if hops[p] == hu + 1 && fu < first[p] {
                     first[p] = fu;
                 }
             }
         }
+        hops.truncate(n);
+        first.truncate(n);
         Nearest { hops, first }
     }
 
     /// Every node that reaches `target` (the target included) over the edges searches follow.
     pub fn reaches(&self, target: Node) -> Vec<bool> {
-        let mut seen = vec![false; self.ids.len()];
-        seen[target as usize] = true;
-        let mut stack = vec![target];
+        let Some(cg) = &self.ctx else {
+            let mut seen = vec![false; self.ids.len()];
+            seen[target as usize] = true;
+            let mut stack = vec![target];
+            while let Some(u) = stack.pop() {
+                for &a in self.incoming(u) {
+                    let p = self.from[a as usize] as usize;
+                    if self.follow[a as usize] && !std::mem::replace(&mut seen[p], true) {
+                        stack.push(p as Node);
+                    }
+                }
+            }
+            return seen;
+        };
+        let n = self.ids.len();
+        let mut seen = vec![false; cg.state_node.len()];
+        let mut stack: Vec<u32> = Vec::new();
+        for &st in cg.states_of(target) {
+            if !std::mem::replace(&mut seen[st as usize], true) {
+                stack.push(st);
+            }
+        }
         while let Some(u) = stack.pop() {
-            for &a in self.incoming(u) {
-                let p = self.from[a as usize] as usize;
-                if self.follow[a as usize] && !std::mem::replace(&mut seen[p], true) {
-                    stack.push(p as Node);
+            for &a in cg.incoming(u) {
+                let p = cg.from[a as usize] as usize;
+                if cg.follow[a as usize] && !std::mem::replace(&mut seen[p], true) {
+                    stack.push(p as u32);
+                }
+            }
+        }
+        seen.truncate(n);
+        seen
+    }
+
+    /// Every node some start reaches (the starts included) over the edges searches follow.
+    pub fn reached_from(&self, starts: &[Node]) -> Vec<bool> {
+        let Some(cg) = &self.ctx else {
+            let mut seen = vec![false; self.ids.len()];
+            let mut stack: Vec<Node> = Vec::new();
+            for &s in starts {
+                if !std::mem::replace(&mut seen[s as usize], true) {
+                    stack.push(s);
+                }
+            }
+            while let Some(u) = stack.pop() {
+                for a in self.arcs(u) {
+                    let v = self.to[a];
+                    if self.follow[a] && !std::mem::replace(&mut seen[v as usize], true) {
+                        stack.push(v);
+                    }
+                }
+            }
+            return seen;
+        };
+        let mut seen_st = vec![false; cg.state_node.len()];
+        let mut seen_node = vec![false; self.ids.len()];
+        let mut stack: Vec<u32> = Vec::new();
+        for &s in starts {
+            if !std::mem::replace(&mut seen_st[s as usize], true) {
+                seen_node[s as usize] = true;
+                stack.push(s);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            for a in cg.arcs(u) {
+                let v = cg.to[a];
+                if cg.follow[a] && !std::mem::replace(&mut seen_st[v as usize], true) {
+                    seen_node[cg.state_node[v as usize] as usize] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        seen_node
+    }
+
+    /// Every canonical node reachable from `start` over all listed edges (removed ones included),
+    /// depth first, respecting call contexts.
+    pub fn reach_all_nodes(&self, start: Node) -> Vec<Node> {
+        let Some(cg) = &self.ctx else {
+            let mut mark = vec![false; self.ids.len()];
+            mark[start as usize] = true;
+            let (mut seen, mut stack) = (vec![start], vec![start]);
+            while let Some(u) = stack.pop() {
+                for (v, _) in self.out(u) {
+                    if !std::mem::replace(&mut mark[v as usize], true) {
+                        seen.push(v);
+                        stack.push(v);
+                    }
+                }
+            }
+            return seen;
+        };
+        let mut mark_st = vec![false; cg.state_node.len()];
+        let mut mark_node = vec![false; self.ids.len()];
+        mark_st[start as usize] = true;
+        mark_node[start as usize] = true;
+        let (mut seen, mut stack) = (vec![start], vec![start]);
+        while let Some(u) = stack.pop() {
+            for a in cg.arcs(u) {
+                let v = cg.to[a];
+                if !std::mem::replace(&mut mark_st[v as usize], true) {
+                    let cn = cg.state_node[v as usize];
+                    if !std::mem::replace(&mut mark_node[cn as usize], true) {
+                        seen.push(cn);
+                    }
+                    stack.push(v);
                 }
             }
         }
         seen
     }
 
-    /// Every node some start reaches (the starts included) over the edges searches follow.
-    pub fn reached_from(&self, starts: &[Node]) -> Vec<bool> {
-        let mut seen = vec![false; self.ids.len()];
-        let mut stack: Vec<Node> = Vec::new();
-        for &s in starts {
-            if !std::mem::replace(&mut seen[s as usize], true) {
-                stack.push(s);
+    /// Breadth-first over all listed edges (removed ones included) from `root`, respecting call
+    /// contexts. Returns `(min_hops_per_node, function_bfs_order, active_edges)` where
+    /// `active_edges` (present when context rules exist) holds the `Edge` pointers active from at
+    /// least one reached function state.
+    pub(crate) fn scene_reach(
+        &self,
+        root: Node,
+    ) -> (
+        Vec<u32>,
+        Vec<Node>,
+        Option<atlas_model::fx::FxHashSet<usize>>,
+    ) {
+        let Some(cg) = &self.ctx else {
+            let mut hops = vec![0u32; self.ids.len()];
+            let mut bfs_order = Vec::new();
+            let mut queue = VecDeque::from([root]);
+            hops[root as usize] = 1;
+            while let Some(u) = queue.pop_front() {
+                if !self.is_function(u) {
+                    continue;
+                }
+                bfs_order.push(u);
+                let h = hops[u as usize];
+                for (v, _) in self.out(u) {
+                    if hops[v as usize] == 0 {
+                        hops[v as usize] = h + 1;
+                        queue.push_back(v);
+                    }
+                }
             }
-        }
-        while let Some(u) = stack.pop() {
-            for a in self.arcs(u) {
-                let v = self.to[a];
-                if self.follow[a] && !std::mem::replace(&mut seen[v as usize], true) {
-                    stack.push(v);
+            return (hops, bfs_order, None);
+        };
+        let mut hops_st = vec![0u32; cg.state_node.len()];
+        let mut hops_node = vec![0u32; self.ids.len()];
+        let mut bfs_order = Vec::new();
+        let mut active_edges = atlas_model::fx::FxHashSet::default();
+        let mut queue = VecDeque::from([root]);
+        hops_st[root as usize] = 1;
+        hops_node[root as usize] = 1;
+        while let Some(u) = queue.pop_front() {
+            let un = cg.state_node[u as usize];
+            if !self.is_function(un) {
+                continue;
+            }
+            if hops_node[un as usize] == hops_st[u as usize] && !bfs_order.contains(&un) {
+                bfs_order.push(un);
+            }
+            let h = hops_st[u as usize];
+            for a in cg.arcs(u) {
+                active_edges.insert(std::ptr::from_ref(cg.edges[a]) as usize);
+                let v = cg.to[a];
+                if hops_st[v as usize] == 0 {
+                    hops_st[v as usize] = h + 1;
+                    let vn = cg.state_node[v as usize];
+                    if hops_node[vn as usize] == 0 {
+                        hops_node[vn as usize] = h + 1;
+                    }
+                    queue.push_back(v);
                 }
             }
         }
-        seen
+        (hops_node, bfs_order, Some(active_edges))
     }
 
     /// The nodes one followed edge away from `n`, either direction: callees in arc order, then

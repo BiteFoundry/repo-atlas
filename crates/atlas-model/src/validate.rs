@@ -84,6 +84,7 @@ const U32: Ty = Ty::UInt(u32::MAX as u64);
 const U64: Ty = Ty::UInt(u64::MAX);
 const FUNCTION: Ty = Ty::Obj("function");
 const EDGE: Ty = Ty::Obj("edge");
+const EDGE_CTX: Ty = Ty::Obj("edgeCtx");
 const COMMAND: Ty = Ty::Obj("command");
 const CRATE: Ty = Ty::Obj("crate");
 const COMMIT: Ty = Ty::Obj("commit");
@@ -163,7 +164,9 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("cond", STR, Optional),
             ("via", STR, Optional),
             ("conf", STR, Checked),
+            ("ctx", Ty::Arr(&EDGE_CTX), Optional),
         ],
+        "edgeCtx" => &[("from", STR, Optional), ("to", STR, Optional)],
         "command" => &[
             ("id", STR, Checked),
             ("group", STR, Checked),
@@ -1519,35 +1522,96 @@ fn find_unreached<'a>(
                 .collect(),
         )
     };
-    // adjacency lists in one array: the targets of node u are next[start[u]..start[u + 1]]
-    let mut start = vec![0u32; nodes.len() + 1];
-    for &(from, _) in &arcs {
-        start[from as usize + 1] += 1;
-    }
-    for u in 0..nodes.len() {
-        start[u + 1] += start[u];
-    }
-    let mut fill = start.clone();
-    let mut next = vec![0u32; arcs.len()];
-    for &(from, to) in &arcs {
-        let slot = &mut fill[from as usize];
-        next[*slot as usize] = to;
-        *slot += 1;
-    }
-    let mut seen = vec![false; nodes.len()];
-    // a root whose text is no node reaches nothing and is no function id
-    let mut q: Vec<u32> = items(base, "commands")
+    let edge_items = items(base, "edges");
+    let has_ctx = edge_items
         .iter()
-        .filter_map(|c| nodes.get(prop(get(c, "root")).as_ref()).copied())
-        .collect();
-    while let Some(u) = q.pop() {
-        let u = u as usize;
-        if seen[u] {
-            continue;
+        .any(|e| get(e, "ctx").is_some_and(Value::is_array));
+    let seen = if !has_ctx {
+        // adjacency lists in one array: the targets of node u are next[start[u]..start[u + 1]]
+        let mut start = vec![0u32; nodes.len() + 1];
+        for &(from, _) in &arcs {
+            start[from as usize + 1] += 1;
         }
-        seen[u] = true;
-        q.extend_from_slice(&next[start[u] as usize..start[u + 1] as usize]);
-    }
+        for u in 0..nodes.len() {
+            start[u + 1] += start[u];
+        }
+        let mut fill = start.clone();
+        let mut next = vec![0u32; arcs.len()];
+        for &(from, to) in &arcs {
+            let slot = &mut fill[from as usize];
+            next[*slot as usize] = to;
+            *slot += 1;
+        }
+        let mut seen = vec![false; nodes.len()];
+        // a root whose text is no node reaches nothing and is no function id
+        let mut q: Vec<u32> = items(base, "commands")
+            .iter()
+            .filter_map(|c| nodes.get(prop(get(c, "root")).as_ref()).copied())
+            .collect();
+        while let Some(u) = q.pop() {
+            let u = u as usize;
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            q.extend_from_slice(&next[start[u] as usize..start[u + 1] as usize]);
+        }
+        seen
+    } else {
+        // Context-sensitive walk matching `atlas_engine::Graph` semantics: specialize only nodes
+        // that receive context rules into `(node, ctx)` states while base states stay `0..n`.
+        let n = nodes.len();
+        let mut out_by_node: Vec<Vec<(u32, usize)>> = vec![Vec::new(); n];
+        for (ei, &(from, to)) in arcs.iter().enumerate() {
+            out_by_node[from as usize].push((to, ei));
+        }
+        let mut seen_node = vec![false; n];
+        let mut seen_state: FxHashMap<(u32, Option<&str>), ()> = FxHashMap::default();
+        let mut q: Vec<(u32, Option<&str>)> = items(base, "commands")
+            .iter()
+            .filter_map(|c| nodes.get(prop(get(c, "root")).as_ref()).copied())
+            .map(|r| (r, None))
+            .collect();
+        while let Some((u, cur)) = q.pop() {
+            if seen_state.insert((u, cur), ()).is_some() {
+                continue;
+            }
+            seen_node[u as usize] = true;
+            for &(v, ei) in &out_by_node[u as usize] {
+                let e = &edge_items[ei];
+                let Some(rules) = get(e, "ctx").and_then(Value::as_array) else {
+                    q.push((v, None));
+                    continue;
+                };
+                match cur {
+                    None => {
+                        let mut any_wild = false;
+                        for r in rules {
+                            if get(r, "from").and_then(Value::as_str).is_none() {
+                                any_wild = true;
+                                q.push((v, get(r, "to").and_then(Value::as_str)));
+                            }
+                        }
+                        if !any_wild {
+                            q.push((v, None));
+                        }
+                    }
+                    Some(c) => {
+                        let has_specific = rules
+                            .iter()
+                            .any(|r| get(r, "from").and_then(Value::as_str).is_some());
+                        for r in rules {
+                            let rf = get(r, "from").and_then(Value::as_str);
+                            if if has_specific { rf == Some(c) } else { true } {
+                                q.push((v, get(r, "to").and_then(Value::as_str)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        seen_node
+    };
     // a method of a trait from outside the workspace (`libTrait`) is called by library code: no
     // command needs to reach it, nor what it alone reaches (DATA-SCHEMA 3장)
     let lib_roots: Vec<u32> = items(base, "functions")
@@ -1556,16 +1620,83 @@ fn find_unreached<'a>(
         .filter(|&(f, &u)| !seen[u as usize] && lib_trait(f).is_some())
         .map(|(_, &u)| u)
         .collect();
-    let mut by_lib = vec![false; nodes.len()];
-    let mut q = lib_roots;
-    while let Some(u) = q.pop() {
-        let u = u as usize;
-        if seen[u] || by_lib[u] {
-            continue;
+    let by_lib = if !has_ctx {
+        let mut start = vec![0u32; nodes.len() + 1];
+        for &(from, _) in &arcs {
+            start[from as usize + 1] += 1;
         }
-        by_lib[u] = true;
-        q.extend_from_slice(&next[start[u] as usize..start[u + 1] as usize]);
-    }
+        for u in 0..nodes.len() {
+            start[u + 1] += start[u];
+        }
+        let mut fill = start.clone();
+        let mut next = vec![0u32; arcs.len()];
+        for &(from, to) in &arcs {
+            let slot = &mut fill[from as usize];
+            next[*slot as usize] = to;
+            *slot += 1;
+        }
+        let mut by_lib = vec![false; nodes.len()];
+        let mut q = lib_roots;
+        while let Some(u) = q.pop() {
+            let u = u as usize;
+            if seen[u] || by_lib[u] {
+                continue;
+            }
+            by_lib[u] = true;
+            q.extend_from_slice(&next[start[u] as usize..start[u + 1] as usize]);
+        }
+        by_lib
+    } else {
+        let n = nodes.len();
+        let mut out_by_node: Vec<Vec<(u32, usize)>> = vec![Vec::new(); n];
+        for (ei, &(from, to)) in arcs.iter().enumerate() {
+            out_by_node[from as usize].push((to, ei));
+        }
+        let mut by_lib = vec![false; n];
+        let mut seen_state: FxHashMap<(u32, Option<&str>), ()> = FxHashMap::default();
+        let mut q: Vec<(u32, Option<&str>)> = lib_roots.into_iter().map(|r| (r, None)).collect();
+        while let Some((u, cur)) = q.pop() {
+            if seen_state.insert((u, cur), ()).is_some() {
+                continue;
+            }
+            if !seen[u as usize] {
+                by_lib[u as usize] = true;
+            }
+            for &(v, ei) in &out_by_node[u as usize] {
+                let e = &edge_items[ei];
+                let Some(rules) = get(e, "ctx").and_then(Value::as_array) else {
+                    q.push((v, None));
+                    continue;
+                };
+                match cur {
+                    None => {
+                        let mut any_wild = false;
+                        for r in rules {
+                            if get(r, "from").and_then(Value::as_str).is_none() {
+                                any_wild = true;
+                                q.push((v, get(r, "to").and_then(Value::as_str)));
+                            }
+                        }
+                        if !any_wild {
+                            q.push((v, None));
+                        }
+                    }
+                    Some(c) => {
+                        let has_specific = rules
+                            .iter()
+                            .any(|r| get(r, "from").and_then(Value::as_str).is_some());
+                        for r in rules {
+                            let rf = get(r, "from").and_then(Value::as_str);
+                            if if has_specific { rf == Some(c) } else { true } {
+                                q.push((v, get(r, "to").and_then(Value::as_str)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        by_lib
+    };
     let mut orphan: Vec<Option<&Value>> = Vec::new();
     let (mut library, mut under) = (0usize, 0usize);
     let mut traits: IndexMap<&str, usize> = IndexMap::new();

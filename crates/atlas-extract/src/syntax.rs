@@ -67,7 +67,7 @@ pub enum TyRaw {
     Other,
 }
 
-/// What an expression is, as far as its type can be told without type inference.
+/// What an expression is, as far as its type or origin can be told without type inference.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     /// a single-segment path: a local, a parameter (also `self`), a constant or a unit struct
@@ -76,13 +76,48 @@ pub enum Shape {
     Field(Box<Shape>, Pos),
     /// `&x`, `&mut x`
     Ref(Box<Shape>),
+    /// `*x`
+    Deref(Box<Shape>),
     /// a longer path or a struct literal: where its last segment is written
     Named(Pos),
     /// `f(..)`, `T::new(..)`: where the function's name is written, and the first argument
     CallPath(Pos, Option<Box<Shape>>),
-    /// `x as T` (boxed: casts are few, and the other variants are small)
-    Cast(Box<TyRaw>),
+    /// `recv.method(..)`: the receiver, method name, and where the method name is written
+    MethodCall(Box<Shape>, String, Pos),
+    /// `x as T`: the inner expression and target type
+    Cast(Box<Shape>, Box<TyRaw>),
+    /// `(a, b, ...)`
+    Tuple(Vec<Shape>),
     Other,
+}
+
+/// Pattern target of a local binding (`let x = ...`, `let (tx, rx) = ...`, `if let Some(x) = ...`).
+#[derive(Debug, Clone)]
+pub enum BindPat {
+    Single(Pos),
+    Tuple(Vec<Option<Pos>>),
+}
+
+/// A local variable binding with its initializer expression shape.
+#[derive(Debug, Clone)]
+pub struct LocalBind {
+    pub pat: BindPat,
+    pub init: Shape,
+}
+
+/// A write to a struct field (`Struct { tx, spawner: expr }` or `self.tx = expr`).
+#[derive(Debug, Clone)]
+pub struct FieldWrite {
+    /// Where the field name is written.
+    pub field_at: Pos,
+    /// For struct literals: where the struct path's last segment is written.
+    pub struct_at: Option<Pos>,
+    /// For struct literals: the struct path's last segment (`Self`, `PipelineHandle`, ...).
+    pub struct_name: Option<String>,
+    /// The field's name (or tuple index).
+    pub field_name: String,
+    /// The expression written to the field.
+    pub value: Shape,
 }
 
 /// An item with type parameters: a function, an `impl` block, a type, a trait.
@@ -434,6 +469,12 @@ pub struct Syntax {
     /// expected result type of a call from an enclosing `let x: T = …` annotation or function
     /// return type, sorted by call position
     pub call_expected_types: Vec<(Pos, TyRaw)>,
+    /// local variable bindings (`let`, `if let`, `while let`, local assignment) for value flow
+    pub locals: Vec<LocalBind>,
+    /// struct field initializers and field assignments for value flow
+    pub field_writes: Vec<FieldWrite>,
+    /// return and trailing block expressions inside functions: `(pos, shape)`
+    pub returns: Vec<(Pos, Shape)>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -511,6 +552,9 @@ impl Syntax {
             local_aliases,
             local_awaits,
             call_expected_types,
+            locals,
+            field_writes,
+            returns,
         } = self;
         calls.shrink_to_fit();
         conds.shrink_to_fit();
@@ -546,6 +590,9 @@ impl Syntax {
         local_aliases.shrink_to_fit();
         local_awaits.shrink_to_fit();
         call_expected_types.shrink_to_fit();
+        locals.shrink_to_fit();
+        field_writes.shrink_to_fit();
+        returns.shrink_to_fit();
     }
 }
 
@@ -1844,8 +1891,19 @@ impl Walker<'_> {
                 Shape::Field(Box::new(self.shape(&f.base)), at)
             }
             syn::Expr::Reference(r) => Shape::Ref(Box::new(self.shape(&r.expr))),
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+                Shape::Deref(Box::new(self.shape(&u.expr)))
+            }
             syn::Expr::Paren(p) => self.shape(&p.expr),
             syn::Expr::Group(g) => self.shape(&g.expr),
+            syn::Expr::Try(t) => self.shape(&t.expr),
+            syn::Expr::Await(a) => self.shape(&a.base),
+            syn::Expr::Block(b) if b.label.is_none() && b.block.stmts.len() == 1 => {
+                match b.block.stmts.first() {
+                    Some(syn::Stmt::Expr(inner, None)) => self.shape(inner),
+                    _ => Shape::Other,
+                }
+            }
             syn::Expr::Struct(s) if s.qself.is_none() => {
                 s.path.segments.last().map_or(Shape::Other, |l| {
                     Shape::Named(self.pos(l.ident.span().start()))
@@ -1860,8 +1918,70 @@ impl Walker<'_> {
                 }),
                 _ => Shape::Other,
             },
-            syn::Expr::Cast(c) => Shape::Cast(Box::new(self.ty(&c.ty))),
+            syn::Expr::MethodCall(m) => Shape::MethodCall(
+                Box::new(self.shape(&m.receiver)),
+                m.method.to_string(),
+                self.pos(m.method.span().start()),
+            ),
+            syn::Expr::Cast(c) => {
+                Shape::Cast(Box::new(self.shape(&c.expr)), Box::new(self.ty(&c.ty)))
+            }
+            syn::Expr::Tuple(t) => Shape::Tuple(t.elems.iter().map(|x| self.shape(x)).collect()),
             _ => Shape::Other,
+        }
+    }
+
+    fn bind_pat_ident(&self, pat: &syn::Pat) -> Option<Pos> {
+        match pat {
+            syn::Pat::Ident(i) => Some(self.pos(i.ident.span().start())),
+            syn::Pat::Type(t) => self.bind_pat_ident(&t.pat),
+            syn::Pat::Reference(r) => self.bind_pat_ident(&r.pat),
+            syn::Pat::Paren(p) => self.bind_pat_ident(&p.pat),
+            syn::Pat::TupleStruct(ts) if ts.elems.len() == 1 => {
+                self.bind_pat_ident(ts.elems.first()?)
+            }
+            _ => None,
+        }
+    }
+
+    fn bind_pat(&self, pat: &syn::Pat) -> Option<BindPat> {
+        match pat {
+            syn::Pat::Type(t) => self.bind_pat(&t.pat),
+            syn::Pat::Reference(r) => self.bind_pat(&r.pat),
+            syn::Pat::Paren(p) => self.bind_pat(&p.pat),
+            syn::Pat::Tuple(t) => {
+                let elems: Vec<Option<Pos>> =
+                    t.elems.iter().map(|p| self.bind_pat_ident(p)).collect();
+                elems
+                    .iter()
+                    .any(Option::is_some)
+                    .then_some(BindPat::Tuple(elems))
+            }
+            _ => self.bind_pat_ident(pat).map(BindPat::Single),
+        }
+    }
+
+    fn record_let_cond(&mut self, cond: &syn::Expr) {
+        match cond {
+            syn::Expr::Let(el) => {
+                if let Some(pat) = self.bind_pat(&el.pat) {
+                    let init = self.shape(&el.expr);
+                    self.out.locals.push(LocalBind { pat, init });
+                }
+            }
+            syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+                self.record_let_cond(&b.left);
+                self.record_let_cond(&b.right);
+            }
+            syn::Expr::Paren(p) => self.record_let_cond(&p.expr),
+            _ => {}
+        }
+    }
+
+    fn record_block_tail(&mut self, block: &syn::Block) {
+        if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last() {
+            let sh = self.shape(expr);
+            self.out.returns.push((self.pos(expr.span().start()), sh));
         }
     }
 
@@ -2288,12 +2408,19 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_expr_while(&mut self, e: &'ast syn::ExprWhile) {
+        self.record_let_cond(&e.cond);
         let r = self.range(e.span());
         self.out.loops.push(r);
         visit::visit_expr_while(self, e);
     }
 
     fn visit_local(&mut self, l: &'ast syn::Local) {
+        if let Some(init) = &l.init
+            && let Some(pat) = self.bind_pat(&l.pat)
+        {
+            let sh = self.shape(&init.expr);
+            self.out.locals.push(LocalBind { pat, init: sh });
+        }
         self.visit_local_expected(l);
         let ident = match &l.pat {
             syn::Pat::Ident(i) => Some(&i.ident),
@@ -2321,6 +2448,35 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         visit::visit_local(self, l);
     }
 
+    fn visit_expr_struct(&mut self, s: &'ast syn::ExprStruct) {
+        let (struct_at, struct_name) = if s.qself.is_none() {
+            match s.path.segments.last() {
+                Some(seg) => (
+                    Some(self.pos(seg.ident.span().start())),
+                    Some(seg.ident.to_string()),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        for fv in &s.fields {
+            let (field_at, field_name) = match &fv.member {
+                syn::Member::Named(i) => (self.pos(i.span().start()), i.to_string()),
+                syn::Member::Unnamed(i) => (self.pos(i.span().start()), i.index.to_string()),
+            };
+            let value = self.shape(&fv.expr);
+            self.out.field_writes.push(FieldWrite {
+                field_at,
+                struct_at,
+                struct_name: struct_name.clone(),
+                field_name,
+                value,
+            });
+        }
+        visit::visit_expr_struct(self, s);
+    }
+
     fn visit_expr_return(&mut self, r: &'ast syn::ExprReturn) {
         if self.closures == 0
             && let Some(expr) = &r.expr
@@ -2328,10 +2484,42 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         {
             self.record_expected_call(expr, &ret);
         }
+        if let Some(expr) = &r.expr {
+            let sh = self.shape(expr);
+            self.out.returns.push((self.pos(r.span().start()), sh));
+        }
         visit::visit_expr_return(self, r);
     }
 
     fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
+        let rhs = self.shape(&a.right);
+        match &*a.left {
+            syn::Expr::Path(p)
+                if p.qself.is_none()
+                    && p.path.segments.len() == 1
+                    && p.path.segments[0].arguments.is_none() =>
+            {
+                let at = self.pos(p.path.segments[0].ident.span().start());
+                self.out.locals.push(LocalBind {
+                    pat: BindPat::Single(at),
+                    init: rhs,
+                });
+            }
+            syn::Expr::Field(f) => {
+                let (field_at, field_name) = match &f.member {
+                    syn::Member::Named(i) => (self.pos(i.span().start()), i.to_string()),
+                    syn::Member::Unnamed(i) => (self.pos(i.span().start()), i.index.to_string()),
+                };
+                self.out.field_writes.push(FieldWrite {
+                    field_at,
+                    struct_at: None,
+                    struct_name: None,
+                    field_name,
+                    value: rhs,
+                });
+            }
+            _ => {}
+        }
         if let Some(n) = plain_ident(&a.left)
             && let Some(at) = self.builder_of(&a.right)
         {
@@ -2341,6 +2529,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
+        self.record_let_cond(&e.cond);
         self.sub_ifs(e);
         let cond = one_line(&self.text(e.cond.span()));
         let then = self.range(e.then_branch.span());
@@ -2632,6 +2821,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_outputs.push(ret);
         let closures = std::mem::take(&mut self.closures);
         let vars = std::mem::take(&mut self.builder_vars);
+        self.record_block_tail(&f.block);
         visit::visit_item_fn(self, f);
         self.closures = closures;
         self.builder_vars = vars;
@@ -2728,6 +2918,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_outputs.push(ret);
         let closures = std::mem::take(&mut self.closures);
         let vars = std::mem::take(&mut self.builder_vars);
+        self.record_block_tail(&f.block);
         visit::visit_impl_item_fn(self, f);
         self.closures = closures;
         self.builder_vars = vars;
@@ -2743,6 +2934,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_sig(&f.sig);
         self.signature(&f.sig.ident, &f.sig);
         let closures = std::mem::take(&mut self.closures);
+        if let Some(block) = &f.default {
+            self.record_block_tail(block);
+        }
         visit::visit_trait_item_fn(self, f);
         self.closures = closures;
     }
