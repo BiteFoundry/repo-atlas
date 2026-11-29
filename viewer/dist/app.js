@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  // node_modules/solid-js/dist/solid.js
+  // ../../../atlas-rtt-impl-1795961564211/viewer/node_modules/solid-js/dist/solid.js
   var sharedConfig = {
     context: void 0,
     registry: void 0,
@@ -703,7 +703,7 @@
     return createMemo(mapArray(() => props.each, props.children, fallback || void 0));
   }
 
-  // node_modules/solid-js/web/dist/web.js
+  // ../../../atlas-rtt-impl-1795961564211/viewer/node_modules/solid-js/web/dist/web.js
   var booleans = [
     "allowfullscreen",
     "async",
@@ -1142,6 +1142,7 @@
   function reasonText(r) {
     const F = snap().F;
     if (r.kind === "new") return "이 비교에서 추가된 테스트";
+    if (r.kind === "dep") return { const: "상수 변경", type: "타입 스키마 변경", helper: "테스트 헬퍼 변경" }[r.depKind] + " · " + r.id;
     if (r.kind === "call") return "→ " + F[r.fn].name + (r.d === 1 ? " (직접 호출)" : " (" + r.d + "단계)");
     return "데이터 결합: " + groupOf(r.group).label + " (" + F[r.fn].name + ")";
   }
@@ -4111,7 +4112,7 @@
           className(_el$134, cls);
           setAttribute(_el$134, "data-commit", i);
           setAttribute(_el$134, "aria-pressed", i === Hd ? "true" : "false");
-          insert(_el$138, () => c.sha);
+          insert(_el$138, () => c.sha.slice(0, 12));
           insert(_el$137, (() => {
             var _c$14 = memo(() => !!(c.base || !v));
             return () => _c$14() ? _tmpl$432() : (() => {
@@ -4133,22 +4134,6 @@
       });
     });
   }
-  function testCmd() {
-    const D = diff();
-    if (!D) return "";
-    if (cFamily()) {
-      const all = "ctest --output-on-failure";
-      if (D.verdict === "full") return all;
-      if (D.verdict === "widen" && D.hubCrates.length) return "# 타깃 " + D.hubCrates.join(", ") + "에 의존하는 테스트 전체\n" + all;
-      if (!D.tests.length) return "# 선택된 테스트 없음";
-      return all + " \\\n  -R '^(" + D.tests.map((t) => t.name.replace(/[\\.^$|()[\]{}*+?]/g, "\\$&")).join("|") + ")$'";
-    }
-    if (D.verdict === "full") return "cargo nextest run --workspace";
-    const parts = D.tests.map((t) => "test(=" + t.name + ")");
-    if (D.verdict === "widen" && D.hubCrates.length) parts.unshift(...D.hubCrates.map((c) => "rdeps(" + c + ")"));
-    if (!parts.length) return "# 선택된 테스트 없음";
-    return "cargo nextest run -E '" + parts.join(" |\n  ") + "'";
-  }
   var IMPACT_STEP = {
     rows: [12, 100],
     tests: [100, 400]
@@ -4158,11 +4143,10 @@
       const D = diff();
       if (!D) return _tmpl$45();
       const {
-        COMMITS,
-        TESTS
+        COMMITS
       } = ctx(), S = snap(), F = S.F;
       const one = D.hi === D.bi + 1, hc = COMMITS[D.hi], bc = COMMITS[D.bi];
-      const total = TESTS.filter((t) => (t.since || 0) <= D.hi).length;
+      const total = D.tests.length + D.skipped.length;
       const fnN = D.n.add + D.n.mod + D.n.del;
       const vd = VERDICT[D.verdict], hit = D.rules.filter((r) => r.hit && r.level !== "info");
       const ch = Object.keys(D.st);
@@ -4303,7 +4287,7 @@
               return _el$222;
             })() : null;
           })(), _el$199);
-          insert(_el$200, testCmd);
+          insert(_el$200, () => D.testCommand);
           _el$201.$$click = (ev) => copyCommand(ev.currentTarget);
           return _el$196;
         })(), (() => {
@@ -4448,7 +4432,11 @@
     setHb(Math.max(0, COMMITS.length - 2));
     setDiffOn(COMMITS.length > 1);
     if (P) {
-      const at = (sha) => sha === null ? -1 : COMMITS.findIndex((c) => c.sha === sha);
+      const at = (sha) => {
+        if (!sha) return -1;
+        const first = COMMITS.findIndex((c) => c.sha.startsWith(sha));
+        return first >= 0 && COMMITS.some((c, i) => i > first && c.sha.startsWith(sha)) ? -1 : first;
+      };
       const h = at(P.get("h")), b = at(P.get("b"));
       if (h >= 0 && b >= 0 && b < h) {
         setHb(b);
@@ -4493,7 +4481,7 @@
       }), $3("#samples"));
       createEffect(() => {
         const C2 = ctx().COMMITS, on2 = diffOn(), B = hb(), Hd = hh();
-        const opt = (i, sel2) => '<option value="' + i + '"' + (sel2 ? " selected" : "") + ">" + C2[i].sha + " " + esc(C2[i].title) + "</option>";
+        const opt = (i, sel2) => '<option value="' + i + '"' + (sel2 ? " selected" : "") + ">" + esc(C2[i].sha.slice(0, 12)) + " " + esc(C2[i].title) + "</option>";
         const base = $3("#hbase"), head = $3("#hhead"), btn = $3("#hdiff");
         base.innerHTML = C2.map((_, i) => i < C2.length - 1 ? opt(i, i === B) : "").join("");
         head.innerHTML = C2.map((_, i) => i ? opt(i, i === Hd) : "").join("");

@@ -1551,7 +1551,8 @@
     const crateName = Object.fromEntries(DATA.crates.map((c) => [c.id, c.name]));
     const commits = [Object.assign({}, DATA.base.commit, { when: DATA.base.commit.mergedAt || "", base: true })].concat(commitsData.map((c) => Object.assign({}, c, { when: c.mergedAt || "" })));
     const shaIdx = Object.fromEntries(commits.map((c, i) => [c.sha, i]));
-    const tests = (DATA.tests || []).map((t) => ({ name: t.name, cr: t.crate, kind: t.kind || "", entry: t.entry || [], since: t.since ? shaIdx[t.since] : 0 }));
+    const toTest = (t) => ({ name: t.name, cr: t.crate, kind: t.kind || "", entry: t.entry || [], since: t.since ? shaIdx[t.since] : 0 });
+    const tests = (DATA.tests || []).map(toTest);
     const couplings = (DATA.couplings || []).map((g) => ({ id: g.id, label: g.label, fns: g.functions, note: g.note || "" }));
     const policy = DATA.policy || { fullRunPaths: [] };
     function diff(bi, hi, made = {}) {
@@ -1580,11 +1581,12 @@
         cmdNew: r.commandsAdded,
         files: r.files,
         impact,
-        tests: r.testIndex.map((t, j) => Object.assign({}, tests[t], { reason: r.tests[j].reason })),
-        skipped: r.skippedIndex.map((t) => Object.assign({}, tests[t], { reason: null })),
+        tests: r.testIndex.map((t, j) => Object.assign({}, r.testRows?.[j] ? toTest(r.testRows[j]) : tests[t], { reason: r.tests[j].reason })),
+        skipped: r.skippedIndex.map((t, j) => Object.assign({}, r.skippedRows?.[j] ? toTest(r.skippedRows[j]) : tests[t], { reason: null })),
         rules: r.rules,
         verdict: r.verdict,
-        hubCrates: r.hubCrates
+        hubCrates: r.hubCrates,
+        testCommand: r.testCommand
       };
     }
     const snapshot = (i) => build("s:" + i);
