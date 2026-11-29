@@ -1173,6 +1173,21 @@ fn function_targets(
     } else {
         Vec::new()
     };
+    // Some compiler modes expose a header's template body only in the unit that instantiates
+    // it. Other definitions in that header still identify its including targets.
+    let mut header_targets: HashMap<&str, Vec<usize>> = HashMap::new();
+    if targets.from_cmake {
+        for m in merged {
+            if !targets.by_file.contains_key(&m.def.file) {
+                let owners = header_targets.entry(&m.def.file).or_default();
+                for t in m.units.iter().filter_map(|&u| unit_targets[u]) {
+                    if !owners.contains(&t) {
+                        owners.push(t);
+                    }
+                }
+            }
+        }
+    }
     let mut nearness: HashMap<(usize, &str), usize> = HashMap::new();
     merged
         .iter()
@@ -1185,8 +1200,12 @@ fn function_targets(
                 return targets.index_of(&top_folder(f, top)).unwrap_or(0);
             }
             let mut best: Option<(usize, usize)> = None;
-            for &u in &m.units {
-                let Some(t) = unit_targets[u] else { continue };
+            for t in m
+                .units
+                .iter()
+                .filter_map(|&u| unit_targets[u])
+                .chain(header_targets[f.as_str()].iter().copied())
+            {
                 let near = *nearness.entry((t, f.as_str())).or_insert_with(|| {
                     rel_sources[t]
                         .iter()
