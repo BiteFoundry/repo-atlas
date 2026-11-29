@@ -30,6 +30,7 @@ pub mod history;
 pub mod index;
 mod mcp;
 mod par;
+mod process_test;
 mod reach;
 pub mod source;
 pub mod statechart;
@@ -1768,6 +1769,9 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
     for (from, site) in found.extra {
         out[from].push(site);
     }
+    for (from, site) in process_test::edges(&ctx, &defs, &members, &out) {
+        out[from].push(site);
+    }
     report.adapters = found.report;
 
     // 4. records
@@ -2383,6 +2387,26 @@ pub fn to_text(atlas: &Atlas) -> String {
     let mut s = String::from_utf8(buf).expect("serde_json writes UTF-8");
     s.push('\n');
     s
+}
+
+/// Resolves `(package_name, bin_target_name)` to the `Role::Graph` `Def` index of that package's
+/// binary `main` function.
+pub(crate) fn bin_main_def(
+    ctx: &Ctx,
+    defs: &[Def],
+    pkg_name: &str,
+    bin_name: &str,
+) -> Option<usize> {
+    let pkg = ctx.ws.packages.iter().find(|p| p.name == pkg_name)?;
+    let target = pkg
+        .targets
+        .iter()
+        .find(|t| t.kind.iter().any(|k| k == "bin") && t.name == bin_name)?;
+    defs.iter().position(|d| {
+        d.role == Role::Graph
+            && ctx.ix.documents[d.doc].path == target.src_path
+            && d.symbol.ends_with(" main().")
+    })
 }
 
 /// Binary names invoked via `CARGO_BIN_EXE_<name>` in test code.
