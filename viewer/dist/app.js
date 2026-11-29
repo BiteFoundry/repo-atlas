@@ -3557,7 +3557,7 @@
   var _tmpl$323 = /* @__PURE__ */ template(`<span class=empty>`);
   var _tmpl$332 = /* @__PURE__ */ template(`<span class=empty>없음`);
   var _tmpl$342 = /* @__PURE__ */ template(`<p class="empty libn">어느 외부 커맨드에서도 호출 경로가 없습니다. 저장소 밖 trait의 구현이라 라이브러리 코드가 부릅니다.`);
-  var _tmpl$35 = /* @__PURE__ */ template(`<p class=empty>어느 외부 커맨드에서도 호출 경로가 없습니다.`);
+  var _tmpl$35 = /* @__PURE__ */ template(`<p class=empty>어느 외부 커맨드에서도 호출 경로가 없습니다. 테스트나 예제에서만 쓸 수 있습니다.`);
   var _tmpl$36 = /* @__PURE__ */ template(`<p class="empty libn">어느 외부 커맨드에서도 호출 경로가 없습니다. 라이브러리가 부르는 구현에서 닿습니다: `);
   var _tmpl$37 = /* @__PURE__ */ template(`<button class=linkish>`);
   var _tmpl$38 = /* @__PURE__ */ template(`<header><span>"<!>" 결과 <!>개</span><button id=rclose>닫기`);
@@ -3797,7 +3797,7 @@
       if (!id) return null;
       const S = snap(), F = S.F, f = F[id], kin = kinship(id), reach = new Set(kin.map((k) => k.c.id));
       const un = S.CMDS.filter((c) => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
-      const callers = callersOf(id), callees = S.E[id] || [];
+      const callers = callersOf(id), callees = S.E[id] || [], isHandler = S.CMDS.some((c) => c.root === id);
       const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP, true);
       const link = (x, e) => (() => {
         var _el$58 = _tmpl$152(), _el$59 = _el$58.firstChild;
@@ -3961,7 +3961,7 @@
           var _c$1 = memo(() => !!callers.length);
           return () => _c$1() ? callers.map((c) => link(c.id, c.e)) : (() => {
             var _el$109 = _tmpl$323();
-            insert(_el$109, () => f.lt ? "없음. 라이브러리 코드가 부릅니다." : "없음. 외부 커맨드의 핸들러입니다.");
+            insert(_el$109, () => f.lt ? "없음. 라이브러리 코드가 부릅니다." : isHandler ? "없음. 외부 커맨드의 핸들러입니다." : "없음. 공개 그래프 안에 호출자가 없습니다.");
             return _el$109;
           })();
         })());
