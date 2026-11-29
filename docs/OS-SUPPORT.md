@@ -67,7 +67,7 @@ MSVC 명령(`cl.exe`, `clang-cl`, `--driver-mode=cl`)은 repo-atlas가 libclang�
 | `-f…`, `-m…`(`:` 없는 것), `--…`, `-std=`, `-isystem`, `-target` | 그대로 |
 | `/Fo`, `/Fd`, `/O2`, `/W4`, `/Zc:`, `/permissive-`, `/utf-8`, `/nologo`, `/c` 등 나머지 | 뺌(선언을 바꾸지 않고, libclang이 모르는 옵션은 번역 단위를 멈추게 함). `/link` 뒤는 모두 뺌 |
 
-- `command` 문자열은 Windows에서, 또는 컴파일러가 Windows식(`C:\…\cl.exe`, `….exe`, `clang-cl`)이면 Windows 프로그램의 규칙으로 나눈다(`\`는 `"` 앞에서만 특별함). 그 밖에는 POSIX 셸처럼 나눈다
+- 컴파일러가 Windows식(`C:\…\cl.exe`, `….exe`, `clang-cl`)이면 Windows 인용 규칙을 쓴다. `/usr/bin/c++` 같은 POSIX 컴파일러 경로에는 Windows에서도 POSIX 규칙을 적용한다. 컴파일러 이름만 있는 `command`는 작은따옴표로 감싼 경로가 있으면 POSIX 규칙을, 모호하면 호스트 기본 규칙을 쓴다. `arguments` 배열은 다시 나누지 않고, 응답 파일을 펼칠 때 컴파일러 경로로 문법을 고른다.
 - 응답 파일 `@파일`(명령의 폴더에서 본 경로)은 읽어서 그 자리에 펼친다. UTF-8과 BOM이 있는 UTF-16을 읽는다. 없는 응답 파일은 뺀다
 
 ### 2.4 경로

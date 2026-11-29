@@ -85,7 +85,22 @@ pub enum Syntax {
 /// Prefer the compiler's explicit path dialect. A bare, ambiguous compiler name
 /// uses the host convention, as in clang's JSON compilation database.
 pub fn command_syntax(command: &str) -> Syntax {
-    compiler_syntax(first_word(command))
+    let compiler = first_word(command);
+    if cfg!(windows) && !windows_word(compiler) && posix_quoted_path(command) {
+        return Syntax::Gnu;
+    }
+    compiler_syntax(compiler)
+}
+
+/// A standalone single-quoted path, or a single-quoted include directory, is
+/// POSIX quoting. Ignore apostrophes inside Windows double-quoted arguments.
+fn posix_quoted_path(command: &str) -> bool {
+    command.split('"').step_by(2).any(|part| {
+        part.split_whitespace().any(|word| {
+            let path = word.strip_prefix("-I").unwrap_or(word);
+            path.starts_with('\'') && path.contains(['/', '\\'])
+        })
+    })
 }
 
 fn compiler_syntax(compiler: &str) -> Syntax {
@@ -783,6 +798,14 @@ mod tests {
             Syntax::Windows
         );
         assert_eq!(command_syntax("clang-cl /c a.cpp"), Syntax::Windows);
+        assert_eq!(
+            command_syntax("clang++ -I'/inc dir' -c 'src/a.cpp'"),
+            Syntax::Gnu
+        );
+        assert_eq!(
+            command_syntax(r#"cl.exe /I"C:\O'Brien\inc dir" a.cpp"#),
+            Syntax::Windows
+        );
     }
 
     #[test]
