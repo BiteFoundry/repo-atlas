@@ -1078,7 +1078,7 @@ impl<'a> App<'a> {
                 rows: &mut rows,
                 cut: &mut cut,
             };
-            walk.visit(root, 1, None);
+            walk.visit(root, 1, None, None);
         }
         self.rows = rows;
         self.rows_cut = cut;
@@ -1540,8 +1540,8 @@ impl<'a> App<'a> {
 
 struct Walk<'w, 'a> {
     app: &'w App<'a>,
-    seen: HashSet<&'a str>,
-    anc: Vec<&'a str>,
+    seen: HashSet<(&'a str, Option<&'a str>)>,
+    anc: Vec<(&'a str, Option<&'a str>)>,
     key: Vec<u32>,
     rows: &'w mut Vec<TreeRow<'a>>,
     cut: &'w mut bool,
@@ -1550,16 +1550,38 @@ struct Walk<'w, 'a> {
 impl<'a> Walk<'_, 'a> {
     /// Rows in reading order: a function, then its callees when it is open. A function opens by
     /// itself above level 3 when it has callees, is not its own ancestor and has no row above.
-    fn visit(&mut self, id: &'a str, depth: u32, edge: Option<&'a Edge>) {
+    fn visit(
+        &mut self,
+        id: &'a str,
+        depth: u32,
+        edge: Option<&'a Edge>,
+        ctx: Option<&'a str>,
+    ) {
         if self.rows.len() >= MAX_ROWS {
             *self.cut = true;
             return;
         }
         let s = &self.app.view().snapshot;
         let kids: &[&'a Edge] = s.edges.get(id).map(Vec::as_slice).unwrap_or(&[]);
-        let cyc = self.anc.contains(&id);
-        let dup = !self.seen.insert(id);
-        let can_open = !kids.is_empty() && !cyc;
+        let active: Vec<(usize, &'a Edge, Option<&'a str>)> = kids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &e)| {
+                let nexts = e.step_ctx(ctx);
+                let next_ctx = if nexts.is_empty() {
+                    return None;
+                } else if nexts.len() == 1 {
+                    nexts[0]
+                } else {
+                    None
+                };
+                Some((i, e, next_ctx))
+            })
+            .collect();
+        let state = (id, ctx);
+        let cyc = self.anc.contains(&state);
+        let dup = !self.seen.insert(state);
+        let can_open = !active.is_empty() && !cyc;
         let auto = can_open && !dup && depth < AUTO_DEPTH;
         let open = can_open && self.app.open.get(&self.key).copied().unwrap_or(auto);
         self.rows.push(TreeRow {
@@ -1575,11 +1597,11 @@ impl<'a> Walk<'_, 'a> {
         if !open {
             return;
         }
-        self.anc.push(id);
-        for (i, &e) in kids.iter().enumerate() {
+        self.anc.push(state);
+        for (i, e, next_ctx) in active {
             if let Some((&to, _)) = s.functions.get_key_value(e.to.as_str()) {
                 self.key.push(i as u32);
-                self.visit(to, depth + 1, Some(e));
+                self.visit(to, depth + 1, Some(e), next_ctx);
                 self.key.pop();
             }
         }

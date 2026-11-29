@@ -119,11 +119,18 @@ impl Ty {
         }
     }
 
-    /// One step of auto-deref: a reference's target, a `Box`, `Arc` or `Rc`'s content.
+    /// One step of auto-deref: a reference's target, a `Box`, `Arc`, `Rc`, or lock guard's content.
     fn peel(&self) -> Option<&Ty> {
         match self {
             Ty::Ref(t) => Some(t),
-            Ty::Named(n, a) if matches!(n.as_str(), "Box" | "Arc" | "Rc") => a.first(),
+            Ty::Named(n, a)
+                if matches!(
+                    n.as_str(),
+                    "Box" | "Arc" | "Rc" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard"
+                ) =>
+            {
+                a.first()
+            }
             _ => None,
         }
     }
@@ -546,7 +553,7 @@ impl<'c, 'a> An<'c, 'a> {
                     return Ty::Top;
                 };
                 if sym.ends_with("]new().") {
-                    for w in ["Box", "Arc", "Rc"] {
+                    for w in ["Box", "Arc", "Rc", "Mutex", "RwLock", "RefCell"] {
                         if sym.contains(&format!("impl#[`{w}<T")) {
                             let inner = arg
                                 .as_ref()
@@ -586,6 +593,42 @@ impl<'c, 'a> An<'c, 'a> {
                     let inner = rt.strip_refs();
                     let peeled = inner.peel_smart().unwrap_or(inner).clone();
                     Ty::Ref(Box::new(peeled))
+                }
+                "lock" | "read" | "write" | "try_lock" | "try_read" | "try_write" => {
+                    let rt = self.type_of(doc, g, recv, site);
+                    let mut cur = rt.strip_refs();
+                    while let Some(next) = cur.peel() {
+                        cur = next.strip_refs();
+                    }
+                    match cur {
+                        Ty::Named(n, a) if matches!(n.as_str(), "Mutex" | "RwLock") => {
+                            a.first()
+                                .map_or(Ty::Top, |t| Ty::Named("Result".to_string(), vec![t.clone()]))
+                        }
+                        _ => Ty::Top,
+                    }
+                }
+                "borrow" | "borrow_mut" => {
+                    let rt = self.type_of(doc, g, recv, site);
+                    let mut cur = rt.strip_refs();
+                    while let Some(next) = cur.peel() {
+                        cur = next.strip_refs();
+                    }
+                    match cur {
+                        Ty::Named(n, a) if n == "RefCell" => {
+                            a.first().map_or(Ty::Top, |t| Ty::Ref(Box::new(t.clone())))
+                        }
+                        _ => Ty::Top,
+                    }
+                }
+                "unwrap" | "expect" => {
+                    let rt = self.type_of(doc, g, recv, site);
+                    match rt.strip_refs() {
+                        Ty::Named(n, a) if matches!(n.as_str(), "Result" | "Option") => {
+                            a.first().cloned().unwrap_or(Ty::Top)
+                        }
+                        _ => Ty::Top,
+                    }
                 }
                 _ => self
                     .ctx
@@ -1066,7 +1109,7 @@ impl<'c, 'a> An<'c, 'a> {
             Shape::CallPath(p, arg) => {
                 let sym = self.ctx.symbol_at(doc, *p)?;
                 if sym.ends_with("]new().") {
-                    for w in ["Box", "Arc", "Rc"] {
+                    for w in ["Box", "Arc", "Rc", "Mutex", "RwLock", "RefCell"] {
                         if sym.contains(&format!("impl#[`{w}<T")) {
                             let inner = self.eval_shape_with_ctx(
                                 doc,
@@ -1112,6 +1155,62 @@ impl<'c, 'a> An<'c, 'a> {
                             })
                             .collect(),
                     )
+                }
+                "lock" | "read" | "write" | "try_lock" | "try_read" | "try_write" => {
+                    let inner =
+                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
+                    let mut out = BTreeSet::new();
+                    for t in inner {
+                        let mut cur = t.strip_refs();
+                        while let Some(next) = cur.peel() {
+                            cur = next.strip_refs();
+                        }
+                        if let Ty::Named(n, a) = cur
+                            && matches!(n.as_str(), "Mutex" | "RwLock")
+                            && let Some(first) = a.first()
+                        {
+                            out.insert(Ty::Named("Result".to_string(), vec![first.clone()]));
+                        } else {
+                            return None;
+                        }
+                    }
+                    (!out.is_empty()).then_some(out)
+                }
+                "borrow" | "borrow_mut" => {
+                    let inner =
+                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
+                    let mut out = BTreeSet::new();
+                    for t in inner {
+                        let mut cur = t.strip_refs();
+                        while let Some(next) = cur.peel() {
+                            cur = next.strip_refs();
+                        }
+                        if let Ty::Named(n, a) = cur
+                            && n == "RefCell"
+                            && let Some(first) = a.first()
+                        {
+                            out.insert(Ty::Ref(Box::new(first.clone())));
+                        } else {
+                            return None;
+                        }
+                    }
+                    (!out.is_empty()).then_some(out)
+                }
+                "unwrap" | "expect" => {
+                    let inner =
+                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
+                    let mut out = BTreeSet::new();
+                    for t in inner {
+                        if let Ty::Named(n, a) = t.strip_refs()
+                            && matches!(n.as_str(), "Result" | "Option")
+                            && let Some(first) = a.first()
+                        {
+                            out.insert(first.clone());
+                        } else {
+                            return None;
+                        }
+                    }
+                    (!out.is_empty()).then_some(out)
                 }
                 _ => {
                     let t = self.type_of(doc, g, s, site);
