@@ -1572,4 +1572,20 @@ fn build_report_includes_reachability_breakdown_and_crate_counts() {
         + nb["testAndExample"].as_u64().unwrap()
         + nb["unreached"].as_u64().unwrap();
     assert_eq!(sum, r["unreached"]["nowhere"].as_u64().unwrap());
+    assert_eq!(
+        nb["testOnlyFunctions"].as_array().unwrap().len() as u64,
+        nb["testOnly"].as_u64().unwrap()
+    );
+    assert_eq!(
+        nb["exampleOnlyFunctions"].as_array().unwrap().len() as u64,
+        nb["exampleOnly"].as_u64().unwrap()
+    );
+    assert_eq!(
+        nb["testAndExampleFunctions"].as_array().unwrap().len() as u64,
+        nb["testAndExample"].as_u64().unwrap()
+    );
+    assert_eq!(
+        nb["unreachedFunctions"].as_array().unwrap().len() as u64,
+        nb["unreached"].as_u64().unwrap()
+    );
 }

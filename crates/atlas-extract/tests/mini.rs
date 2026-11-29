@@ -368,6 +368,16 @@ fn examples_files_are_excluded_from_graph() {
             + nb.unreached.unwrap(),
         report.unreached.nowhere
     );
+    assert_eq!(nb.test_only_functions.as_ref().map(Vec::len), nb.test_only);
+    assert_eq!(
+        nb.example_only_functions.as_ref().map(Vec::len),
+        nb.example_only
+    );
+    assert_eq!(
+        nb.test_and_example_functions.as_ref().map(Vec::len),
+        nb.test_and_example
+    );
+    assert_eq!(nb.unreached_functions.as_ref().map(Vec::len), nb.unreached);
 }
 
 #[test]

@@ -577,7 +577,7 @@ fn read_sources(
         matched += usize::from(in_ws);
         let inner = ws.in_package(&d.path);
         let outside = !in_ws
-            || example_docs.is_example[di]
+            || example_docs.skip_from_graph[di]
             || ["benches/", "examples/"]
                 .iter()
                 .any(|p| inner.starts_with(p))
