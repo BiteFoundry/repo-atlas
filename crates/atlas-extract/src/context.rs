@@ -374,65 +374,64 @@ impl<'a> ChanOrigins<'a> {
             return origins;
         }
 
-        // Fixed-point propagation of field, parameter, and return origins.
-        // Round 0..: unvisited params/fields stay `Empty` until populated; after convergence,
-        // remaining `Empty` fields/params are treated as `Top` on queries.
+        // First discover known origins, then widen missing inputs to unknown. Each join
+        // grows a finite set or widens it to Top, including for recursive wrappers.
         let empty_ctx = HashMap::new();
-        for _ in 0..32 {
-            let mut changed = false;
-            for (di, g, fsym, sh) in &field_writes {
-                let v = origins.eval_shape_inner(ctx, *di, *g, sh, None, &empty_ctx, false, 0);
-                let entry = origins
-                    .field_origins
-                    .entry(*fsym)
-                    .or_insert(OriginVal::Empty);
-                changed |= entry.join(&v);
-            }
-            for (di, caller, callee, pidx, sh) in &param_calls {
-                let v = origins.eval_shape_inner(ctx, *di, *caller, sh, None, &empty_ctx, false, 0);
-                let entry = origins
-                    .param_origins
-                    .entry((*callee, *pidx))
-                    .or_insert(OriginVal::Empty);
-                changed |= entry.join(&v);
-            }
-            for (di, f, sh) in &fn_rets {
-                let v =
-                    origins.eval_shape_inner(ctx, *di, Some(*f), sh, None, &empty_ctx, false, 0);
-                if matches!(v, OriginVal::Exact(_)) {
+        for empty_is_top in [false, true] {
+            loop {
+                let mut changed = false;
+                for (di, g, fsym, sh) in &field_writes {
+                    let v = origins.eval_shape_inner(
+                        ctx,
+                        *di,
+                        *g,
+                        sh,
+                        None,
+                        &empty_ctx,
+                        empty_is_top,
+                        0,
+                    );
+                    changed |= origins
+                        .field_origins
+                        .entry(*fsym)
+                        .or_insert(OriginVal::Empty)
+                        .join(&v);
+                }
+                for (di, caller, callee, pidx, sh) in &param_calls {
+                    let v = origins.eval_shape_inner(
+                        ctx,
+                        *di,
+                        *caller,
+                        sh,
+                        None,
+                        &empty_ctx,
+                        empty_is_top,
+                        0,
+                    );
+                    changed |= origins
+                        .param_origins
+                        .entry((*callee, *pidx))
+                        .or_insert(OriginVal::Empty)
+                        .join(&v);
+                }
+                for (di, f, sh) in &fn_rets {
+                    let v = origins.eval_shape_inner(
+                        ctx,
+                        *di,
+                        Some(*f),
+                        sh,
+                        None,
+                        &empty_ctx,
+                        empty_is_top,
+                        0,
+                    );
                     changed |= origins.ret_origins[*f].join(&v);
                 }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        // Second pass with `empty_is_top = true` so fields/params written from unknown sources
-        // (e.g., parameters of uncalled public functions) widen conservatively to `Top`.
-        for _ in 0..16 {
-            let mut changed = false;
-            for (di, g, fsym, sh) in &field_writes {
-                let v = origins.eval_shape_inner(ctx, *di, *g, sh, None, &empty_ctx, true, 0);
-                let entry = origins
-                    .field_origins
-                    .entry(*fsym)
-                    .or_insert(OriginVal::Empty);
-                changed |= entry.join(&v);
-            }
-            for (di, caller, callee, pidx, sh) in &param_calls {
-                let v = origins.eval_shape_inner(ctx, *di, *caller, sh, None, &empty_ctx, true, 0);
-                let entry = origins
-                    .param_origins
-                    .entry((*callee, *pidx))
-                    .or_insert(OriginVal::Empty);
-                changed |= entry.join(&v);
-            }
-            if !changed {
-                break;
+                if !changed {
+                    break;
+                }
             }
         }
-
         origins
     }
 
@@ -830,11 +829,10 @@ pub(crate) fn attach_edge_contexts(
 
     // Any edge that has neither trait sites nor channel sites (e.g. `?` conversion, callback,
     // const-init, HTTP/gRPC) is unconditional.
-    for (ei, src) in sources.iter_mut().enumerate() {
+    for src in &mut sources {
         if src.trait_sites.is_empty() && src.chan_sites.is_empty() {
             src.has_unconditional = true;
         }
-        let _ = ei;
     }
 
     // Outgoing edge indices per graph function def.

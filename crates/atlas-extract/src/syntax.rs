@@ -1979,7 +1979,9 @@ impl Walker<'_> {
     }
 
     fn record_block_tail(&mut self, block: &syn::Block) {
-        if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last() {
+        if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last()
+            && !matches!(expr, syn::Expr::Return(_))
+        {
             let sh = self.shape(expr);
             self.out.returns.push((self.pos(expr.span().start()), sh));
         }
@@ -2480,11 +2482,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     fn visit_expr_return(&mut self, r: &'ast syn::ExprReturn) {
         if self.closures == 0
             && let Some(expr) = &r.expr
-            && let Some(Some(ret)) = self.fn_outputs.last().cloned()
         {
-            self.record_expected_call(expr, &ret);
-        }
-        if let Some(expr) = &r.expr {
+            if let Some(Some(ret)) = self.fn_outputs.last().cloned() {
+                self.record_expected_call(expr, &ret);
+            }
             let sh = self.shape(expr);
             self.out.returns.push((self.pos(r.span().start()), sh));
         }
