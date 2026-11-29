@@ -1179,6 +1179,7 @@
   var toE = (r) => {
     const e = { to: r[0], k: r[1], cond: r[2] || "", via: r[3] || "", conf: r[4] || "" };
     if (r[5]) e.d = r[5];
+    if (r[6] !== void 0) e.ctx = r[6];
     return e;
   };
   var toC = (r) => {

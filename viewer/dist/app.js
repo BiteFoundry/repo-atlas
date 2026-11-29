@@ -1341,18 +1341,53 @@
   // src/app/tree.ts
   var expandDepth = 3;
   var firstSeen = /* @__PURE__ */ new Map();
+  var firstInContext = /* @__PURE__ */ new Map();
+  var stateKey = (id, ctx2) => JSON.stringify([id, ctx2]);
   var tree = () => document.getElementById("tree");
   var isNode = (x) => !!x && x.classList.contains("node");
-  function makeNode(id, depth, e, anc) {
-    const S = snap(), f = S.F[id], kids = S.E[id] || [], cyc = anc.includes(id), dup = firstSeen.has(id);
+  function stepEdge(e, cur2) {
+    if (e.ctx === void 0) return [null];
+    const out = [];
+    if (cur2 === null) {
+      let anyWild = false;
+      for (const [from, to] of e.ctx) {
+        if (from === null) {
+          anyWild = true;
+          if (!out.includes(to)) out.push(to);
+        }
+      }
+      if (!anyWild) out.push(null);
+    } else {
+      const hasSpecific = e.ctx.some(([from]) => from !== null);
+      for (const [from, to] of e.ctx) {
+        if (hasSpecific ? from === cur2 : true) {
+          if (!out.includes(to)) out.push(to);
+        }
+      }
+    }
+    return out;
+  }
+  function kidsOf(id, ctx2) {
+    const raw = snap().E[id] || [];
+    const out = [];
+    for (const e of raw) {
+      for (const next of stepEdge(e, ctx2)) out.push({ e, ctx: next });
+    }
+    return out;
+  }
+  function makeNode(id, depth, e, anc, ctx2) {
+    const S = snap(), f = S.F[id], kids = kidsOf(id, ctx2), state = stateKey(id, ctx2);
+    const cyc = anc.includes(state), dup = firstInContext.has(state);
     const node = document.createElement("div");
     node.className = "node" + (f.hub ? " hub" : "");
     node.dataset.id = id;
     node._depth = depth;
-    node._anc = anc.concat(id);
+    node._anc = anc.concat(state);
+    node._ctx = ctx2;
     const canOpen = kids.length > 0 && !cyc;
     node.innerHTML = '<div class="row' + (e && e.d === "del" ? " edel" : "") + '"><button class="caret' + (canOpen ? "" : " none") + '" aria-expanded="false" aria-label="하위 호출 펼치기"' + (canOpen ? "" : ' tabindex="-1"') + '>▸</button><span class="step" title="커맨드에서 이 갈래로 몇 번째 호출인지">' + depth + "</span>" + ekTagHTML(e) + '<button class="fname">' + nameHTML(f.name) + "</button>" + (f.d ? '<span class="dchip d-' + f.d + '">' + dlabel(f.d) + "</span>" : "") + crateChipHTML(f.cr) + (e && e.cond ? '<span class="cond">' + esc(e.cond) + "</span>" : "") + (e && e.d ? '<span class="dchip d-' + e.d + '">' + (e.d === "add" ? "호출 추가" : "호출 삭제") + "</span>" : "") + (f.hub ? '<span class="tag">공통 유틸 · ' + esc(f.hub) + "</span>" : "") + (cyc ? '<span class="tag">순환</span>' : "") + (dup && !cyc ? '<button class="jump">위에도 나옴 · 이동</button>' : "") + '<span class="rowsp"></span><button class="codebtn" aria-pressed="false">코드</button></div><div class="sum">' + esc(f.sum) + '</div><div class="codewrap" hidden></div><div class="kids" hidden></div>';
-    if (!dup) firstSeen.set(id, node);
+    if (!dup) firstInContext.set(state, node);
+    if (!firstSeen.has(id)) firstSeen.set(id, node);
     node._auto = canOpen && !dup && depth < expandDepth;
     return node;
   }
@@ -1361,8 +1396,8 @@
     if (caret.classList.contains("none")) return;
     if (open && !node._rendered) {
       node._rendered = true;
-      for (const e of snap().E[node.dataset.id] || []) {
-        const child = makeNode(e.to, node._depth + 1, e, node._anc);
+      for (const { e, ctx: ctx2 } of kidsOf(node.dataset.id, node._ctx)) {
+        const child = makeNode(e.to, node._depth + 1, e, node._anc, ctx2);
         kidsEl.appendChild(child);
         if (child._auto) expand(child, true);
       }
@@ -1371,10 +1406,11 @@
     caret.setAttribute("aria-expanded", String(open));
   }
   function renderTree() {
-    firstSeen = /* @__PURE__ */ new Map();
+    firstSeen.clear();
+    firstInContext.clear();
     const t = tree();
     t.innerHTML = "";
-    const root = makeNode(snap().CMD[cur()].root, 1, null, []);
+    const root = makeNode(snap().CMD[cur()].root, 1, null, [], null);
     t.appendChild(root);
     if (expandDepth > 1) expand(root, true);
   }
@@ -1398,13 +1434,21 @@
     node.scrollIntoView({ block: "center", behavior: "smooth" });
   }
   function openPath(path, doFlash) {
-    let node = tree().querySelector(":scope > .node");
+    const root = tree().querySelector(":scope > .node");
+    if (!isNode(root) || root.dataset.id !== path[0]) return;
+    let candidates = [root];
     for (let i = 1; i < path.length; i++) {
-      expand(node, true);
-      const next = [...node.querySelector(":scope > .kids").children].find((c) => c.dataset.id === path[i]);
-      if (!isNode(next || null)) break;
-      node = next;
+      const next = /* @__PURE__ */ new Map();
+      for (const parent of candidates) {
+        expand(parent, true);
+        for (const child of parent.querySelector(":scope > .kids").children) {
+          if (isNode(child) && child.dataset.id === path[i]) next.set(child._ctx, child);
+        }
+      }
+      if (!next.size) return;
+      candidates = [...next.values()];
     }
+    const node = candidates[0];
     clearSel();
     node.classList.add("sel");
     if (doFlash) flash(node);
@@ -1423,7 +1467,7 @@
         return inspect2(id);
       }
       if (t.classList.contains("jump")) {
-        const first = firstSeen.get(id);
+        const first = firstInContext.get(stateKey(id, node._ctx));
         if (!first) return;
         let a = first.parentElement && first.parentElement.closest(".node");
         while (isNode(a)) {
