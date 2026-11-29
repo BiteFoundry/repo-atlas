@@ -121,6 +121,7 @@
 | `edges.added` | 새 엣지 |
 | `edges.removed` | `[{from, to}]` |
 | `commands.added`, `commands.removed` | 커맨드 추가(전체 레코드), 삭제(`id`) |
+| `tests.added`, `tests.modified`, `tests.removed` | 기준 커밋의 `base.tests`에 적용하는 테스트 변경. 추가와 수정은 전체 레코드, 삭제는 식별자 목록 |
 
 - 적용 순서: 함수 추가와 수정, 함수 삭제, 엣지 삭제, 엣지 추가, 커맨드 삭제, 커맨드 추가
 - 뷰어는 기준 스냅샷에 커밋 변경분을 차례로 적용해 원하는 커밋의 스냅샷을 만듦. 두 스냅샷의 그래프끼리 비교하므로 소스 텍스트 diff는 쓰지 않음
@@ -128,7 +129,10 @@
 
 ## 7. 테스트, 데이터 결합, 정책, 화면
 
-**테스트**: `{name, crate, kind?, framework?, entry, since?}`
+**테스트 레코드** `{id?, name, crate, kind?, framework?, entry, deps?, since?}`
+- Rust 색인에서 `id`는 패키지, Cargo 타깃, 테스트 경로를 담는다. 다른 타깃의 동명 테스트는 서로 다른 레코드를 갖는다.
+- `deps`는 이 테스트가 의존하는 상수·정적 변수(`const`), Serde 타입(`type`), 테스트 전용 헬퍼(`helper`)의 `{id, kind, hash}` 목록이다. 비교 구간에서 지문이 바뀌면 선택 이유에 항목의 종류와 식별자가 나온다. Serde 타입 지문은 타입 전체에 적용된다.
+- 최상위 `tests`는 마지막 커밋의 테스트 목록이다. 새 히스토리에서는 `base.tests`와 커밋별 변경을 적용해 비교 시점의 진입점과 의존성을 복원한다. 구버전 자료를 그대로 열면 저장 당시의 테스트 목록과 `since`를 사용한다.
 - `framework`: C/C++ 시험의 시험 틀(`gtest`, `Catch2`, `doctest`, `ctest`, 또는 `atlas.toml`의 `[cpp] test_macros`에 적은 매크로 이름). Rust 데이터에는 없음
 - `entry`: 테스트가 직접 부르는 함수 `id` 목록. 여기서 바뀐 함수에 닿으면 선택됨
 - `since`: 이 테스트가 추가된 커밋의 `sha`. 그 커밋을 포함하는 비교에서는 "추가된 테스트"로 선택

@@ -219,6 +219,10 @@ fn commit_scoped_test_history_preserves_historical_entries_and_same_name_identit
 
         // B..C selects both new beta tests (including same-name `tests::tracks_a`) and skips alpha's.
         let bc = engine.diff(1, 2);
+        assert!(
+            bc.nextest()
+                .contains("(package(=beta) & kind(lib) & binary(=beta) & test(=tests::tracks_a))")
+        );
         let selected_ids: Vec<_> = bc
             .tests
             .iter()
