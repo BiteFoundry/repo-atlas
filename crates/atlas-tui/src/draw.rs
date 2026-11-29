@@ -827,7 +827,7 @@ fn no_kin(app: &App, id: &str) -> String {
                 }
             )
         }
-        _ => none.to_string(),
+        _ => format!("{none} 테스트나 예제에서만 쓸 수 있습니다."),
     }
 }
 
@@ -980,11 +980,14 @@ fn detail(f: &mut Frame, area: Rect, app: &mut App) {
         rows.push(fn_row(app, Some(e), from, w));
     }
     if callers.is_empty() {
+        let is_handler = v.snapshot.commands.iter().any(|c| c.root == id);
         rows.push(Row::text(vec![Line::styled(
             if func.lib_trait.is_some() {
                 "  없음. 라이브러리 코드가 부릅니다."
-            } else {
+            } else if is_handler {
                 "  없음. 외부 커맨드의 핸들러입니다."
+            } else {
+                "  없음. 공개 그래프 안에 호출자가 없습니다."
             },
             dim(),
         )]));

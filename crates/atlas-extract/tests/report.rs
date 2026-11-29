@@ -2,7 +2,7 @@
 //! (N1, N3~N5, reached/reachedRatio). The SCIP index is written here by hand.
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
 use atlas_extract::workspace::{Package, Target, Workspace};
-use atlas_extract::{Input, config::Config};
+use atlas_extract::{ExcludedCrateReason, Input, ReachScope, config::Config};
 use atlas_model::schema::{BaseCommit, Repo};
 use std::collections::HashMap;
 
@@ -549,10 +549,37 @@ fn run(with_dev_deps: bool) -> (atlas_model::Atlas, atlas_extract::BuildReport) 
 fn report_splits_dev_crates_requests_const_tests_derived_calls_and_reach() {
     let (atlas, report) = run(true);
 
-    // N1: testkit and test-base become Role::TestOnly and leave the graph; tests calling through
-    // testkit still reach core_lib::work as their entry function.
+    // N1 + D4: testkit and test-base become Role::TestOnly and leave the graph; tests calling
+    // through testkit still reach core_lib::work as their entry function, and report.excludedCrates
+    // explains why both crates are absent from the public graph.
     let crates: Vec<&str> = atlas.crates.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(crates, ["app", "core-lib", "ext-lib"]);
+    assert_eq!(report.workspace_crates, 5);
+    assert_eq!(report.graph_crates, 3);
+    assert_eq!(
+        report.workspace_crates,
+        report.graph_crates + report.excluded_crates.len()
+    );
+    let excluded: Vec<(&str, ExcludedCrateReason, usize, usize, usize)> = report
+        .excluded_crates
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.reason,
+                c.tests,
+                c.tests_with_entry,
+                c.test_only_functions,
+            )
+        })
+        .collect();
+    assert_eq!(
+        excluded,
+        [
+            ("test-base", ExcludedCrateReason::DevOnly, 0, 0, 1),
+            ("testkit", ExcludedCrateReason::DevOnly, 0, 0, 1),
+        ]
+    );
     let fn_ids: Vec<&str> = atlas.base.functions.iter().map(|f| f.id.as_str()).collect();
     assert!(
         fn_ids
@@ -581,6 +608,14 @@ fn report_splits_dev_crates_requests_const_tests_derived_calls_and_reach() {
     assert_eq!(report.unreached.nowhere, 3);
     assert_eq!(report.unreached.outside_workspace, 2);
     assert_eq!(report.unreached.outside_workspace_crates, ["ext-lib"]);
+    assert_eq!(
+        report.unreached.nowhere_breakdown.scope,
+        ReachScope::Complete
+    );
+    assert_eq!(report.unreached.nowhere_breakdown.test_only, Some(0));
+    assert_eq!(report.unreached.nowhere_breakdown.example_only, Some(0));
+    assert_eq!(report.unreached.nowhere_breakdown.test_and_example, Some(0));
+    assert_eq!(report.unreached.nowhere_breakdown.unreached, Some(3));
 
     // N3: HTTP client requests split into externalRequests, unknownUrlRequests, unmatchedRequests.
     assert_eq!(
@@ -626,4 +661,828 @@ fn old_workspace_without_dev_deps_keeps_previous_behavior() {
     );
     assert_eq!(report.unreached.outside_workspace, 0);
     assert!(report.unreached.outside_workspace_crates.is_empty());
+    assert_eq!(report.workspace_crates, 5);
+    assert_eq!(report.graph_crates, 5);
+    assert!(report.excluded_crates.is_empty());
+}
+
+fn empty_repo() -> Repo {
+    Repo {
+        name: "demo".into(),
+        badge: None,
+        example: None,
+        version: None,
+        lang: None,
+    }
+}
+
+fn empty_commit() -> BaseCommit {
+    BaseCommit {
+        sha: "0000000".into(),
+        title: None,
+        pr: None,
+        merged_at: None,
+    }
+}
+
+fn target(name: &str, kind: &str, src: &str, optional_feature: bool) -> Target {
+    Target {
+        name: name.into(),
+        kind: vec![kind.into()],
+        src_path: src.into(),
+        optional_feature,
+    }
+}
+
+fn make_doc(path: &str, defs: Vec<Def>, refs: Vec<Ref>) -> Document {
+    Document {
+        path: path.into(),
+        defs,
+        refs,
+        locals: Vec::new(),
+        local_occ: Vec::new(),
+        local_info: HashMap::new(),
+    }
+}
+
+#[test]
+fn d4_excluded_crates_report_reasons_and_keep_testkit_test_entries() {
+    const PROD: &str = r#"pub fn run() {
+}
+
+pub fn used_by_kit() {
+}
+"#;
+    const BIN: &str = r#"fn main() {
+    prod::run();
+}
+"#;
+    const KIT: &str = r#"pub fn helper() {
+    prod::used_by_kit();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn kit_hits_prod() {
+        crate::helper();
+    }
+
+    #[test]
+    fn kit_empty() {
+        let _ = 1 + 1;
+    }
+}
+"#;
+    const XTASK: &str = r#"fn main() {
+}
+"#;
+    const ONLY_TESTS: &str = r#"#[cfg(test)]
+mod tests {
+    #[test]
+    fn standalone() {
+        let _ = 1;
+    }
+}
+"#;
+    const TYPES_ONLY: &str = r#"pub const VERSION: u32 = 1;
+"#;
+
+    let mut symbols = HashMap::new();
+    let mut add = |pkg: &str, desc: &str, kind: Kind| {
+        symbols.insert(
+            sym(pkg, desc),
+            Info {
+                kind,
+                doc: None,
+                sig: None,
+            },
+        );
+    };
+    add("prod", "run().", Kind::Function);
+    add("prod", "used_by_kit().", Kind::Function);
+    add("bin-app", "main().", Kind::Function);
+    add("dev-kit", "helper().", Kind::Function);
+    add("dev-kit", "tests/", Kind::Module);
+    add("dev-kit", "tests/kit_hits_prod().", Kind::Function);
+    add("dev-kit", "tests/kit_empty().", Kind::Function);
+    add("xtask", "main().", Kind::Function);
+    add("only-tests", "tests/", Kind::Module);
+    add("only-tests", "tests/standalone().", Kind::Function);
+    add("types-only", "VERSION.", Kind::Other);
+
+    let mut prod_defs = vec![
+        fn_def(PROD, "prod", "", "run", None),
+        fn_def(PROD, "prod", "", "used_by_kit", None),
+    ];
+    prod_defs.sort_by_key(|d| (d.range.start, d.at));
+
+    let bin_defs = vec![fn_def(BIN, "bin-app", "", "main", None)];
+    let bin_refs = vec![Ref {
+        symbol: sym("prod", "run()."),
+        at: at(BIN, "prod::run(", 0, 6),
+    }];
+
+    let mut kit_defs = vec![
+        fn_def(KIT, "dev-kit", "", "helper", None),
+        mod_def(KIT, "dev-kit", "tests"),
+        fn_def(KIT, "dev-kit", "tests/", "kit_hits_prod", Some("#[test]")),
+        fn_def(KIT, "dev-kit", "tests/", "kit_empty", Some("#[test]")),
+    ];
+    kit_defs.sort_by_key(|d| (d.range.start, d.at));
+    let mut kit_refs = vec![
+        Ref {
+            symbol: sym("prod", "used_by_kit()."),
+            at: at(KIT, "prod::used_by_kit(", 0, 6),
+        },
+        Ref {
+            symbol: sym("dev-kit", "helper()."),
+            at: at(KIT, "crate::helper(", 0, 7),
+        },
+    ];
+    kit_refs.sort_by_key(|r| r.at);
+
+    let xtask_defs = vec![fn_def(XTASK, "xtask", "", "main", None)];
+    let mut only_tests_defs = vec![
+        mod_def(ONLY_TESTS, "only-tests", "tests"),
+        fn_def(
+            ONLY_TESTS,
+            "only-tests",
+            "tests/",
+            "standalone",
+            Some("#[test]"),
+        ),
+    ];
+    only_tests_defs.sort_by_key(|d| (d.range.start, d.at));
+    let types_defs = vec![line_def(
+        TYPES_ONLY,
+        "types-only",
+        "",
+        "pub const VERSION",
+        10,
+        "VERSION",
+    )];
+
+    let mut documents = vec![
+        make_doc("crates/bin-app/src/main.rs", bin_defs, bin_refs),
+        make_doc("crates/dev-kit/src/lib.rs", kit_defs, kit_refs),
+        make_doc("crates/only-tests/src/lib.rs", only_tests_defs, Vec::new()),
+        make_doc("crates/prod/src/lib.rs", prod_defs, Vec::new()),
+        make_doc("crates/types-only/src/lib.rs", types_defs, Vec::new()),
+        make_doc("crates/xtask/src/main.rs", xtask_defs, Vec::new()),
+    ];
+    documents.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let ws = Workspace {
+        packages: vec![
+            Package {
+                name: "bin-app".into(),
+                dir: "crates/bin-app".into(),
+                description: None,
+                targets: vec![target(
+                    "bin-app",
+                    "bin",
+                    "crates/bin-app/src/main.rs",
+                    false,
+                )],
+                deps: Some(vec!["prod".into()]),
+                dev_deps: Some(vec!["dev-kit".into()]),
+            },
+            Package {
+                name: "dev-kit".into(),
+                dir: "crates/dev-kit".into(),
+                description: None,
+                targets: vec![target("dev_kit", "lib", "crates/dev-kit/src/lib.rs", false)],
+                deps: Some(vec!["prod".into()]),
+                dev_deps: Some(Vec::new()),
+            },
+            Package {
+                name: "not-indexed".into(),
+                dir: "crates/not-indexed".into(),
+                description: None,
+                targets: vec![target(
+                    "not_indexed",
+                    "lib",
+                    "crates/not-indexed/src/lib.rs",
+                    false,
+                )],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+            },
+            Package {
+                name: "only-tests".into(),
+                dir: "crates/only-tests".into(),
+                description: None,
+                targets: vec![target(
+                    "only_tests",
+                    "lib",
+                    "crates/only-tests/src/lib.rs",
+                    false,
+                )],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+            },
+            Package {
+                name: "prod".into(),
+                dir: "crates/prod".into(),
+                description: None,
+                targets: vec![target("prod", "lib", "crates/prod/src/lib.rs", false)],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+            },
+            Package {
+                name: "types-only".into(),
+                dir: "crates/types-only".into(),
+                description: None,
+                targets: vec![target(
+                    "types_only",
+                    "lib",
+                    "crates/types-only/src/lib.rs",
+                    false,
+                )],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+            },
+            Package {
+                name: "xtask".into(),
+                dir: "crates/xtask".into(),
+                description: None,
+                targets: vec![target("xtask", "bin", "crates/xtask/src/main.rs", false)],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+            },
+        ],
+    };
+
+    let config = Config::from_toml(r#"exclude = ["crates/xtask/"]"#).expect("config");
+    let read = |p: &str| {
+        Some(
+            match p {
+                "crates/bin-app/src/main.rs" => BIN,
+                "crates/dev-kit/src/lib.rs" => KIT,
+                "crates/only-tests/src/lib.rs" => ONLY_TESTS,
+                "crates/prod/src/lib.rs" => PROD,
+                "crates/types-only/src/lib.rs" => TYPES_ONLY,
+                "crates/xtask/src/main.rs" => XTASK,
+                _ => return None,
+            }
+            .to_string(),
+        )
+    };
+    let index = Index { documents, symbols };
+    let (atlas, report) = atlas_extract::extract(&Input {
+        index: &index,
+        workspace: &ws,
+        read: &read,
+        repo: empty_repo(),
+        commit: empty_commit(),
+        config: &config,
+    });
+
+    assert_eq!(report.workspace_crates, 7);
+    assert_eq!(report.graph_crates, 2);
+    assert_eq!(
+        report.workspace_crates,
+        report.graph_crates + report.excluded_crates.len()
+    );
+    let reasons: Vec<(&str, ExcludedCrateReason, usize, usize, usize)> = report
+        .excluded_crates
+        .iter()
+        .map(|c| {
+            (
+                c.name.as_str(),
+                c.reason,
+                c.tests,
+                c.tests_with_entry,
+                c.test_only_functions,
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            ("dev-kit", ExcludedCrateReason::DevOnly, 2, 1, 1),
+            (
+                "not-indexed",
+                ExcludedCrateReason::NoIndexDocuments,
+                0,
+                0,
+                0
+            ),
+            ("only-tests", ExcludedCrateReason::TestOnly, 1, 0, 0),
+            ("types-only", ExcludedCrateReason::NoGraphFunctions, 0, 0, 0),
+            ("xtask", ExcludedCrateReason::ConfigExcluded, 0, 0, 0),
+        ]
+    );
+
+    // dev-kit's own tests remain in atlas.tests and keep their product entry through Role::TestOnly helper
+    let kit_tests: Vec<(&str, Vec<String>)> = atlas
+        .tests
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| t.krate.as_deref() == Some("dev-kit"))
+        .map(|t| (t.name.as_str(), t.entry.clone().unwrap_or_default()))
+        .collect();
+    assert_eq!(
+        kit_tests,
+        [
+            (
+                "tests::kit_hits_prod",
+                vec!["prod::used_by_kit".to_string()]
+            ),
+            ("tests::kit_empty", Vec::new()),
+        ]
+    );
+}
+
+#[test]
+fn d3_nowhere_breakdown_partitions_tests_standard_and_custom_examples_without_double_counting() {
+    const LIB: &str = r#"pub fn prod_entry() {
+}
+
+pub fn test_only_entry() {
+    test_only_leaf();
+}
+
+fn test_only_leaf() {
+}
+
+pub fn std_ex_entry() {
+    std_ex_leaf();
+}
+
+fn std_ex_leaf() {
+}
+
+pub fn custom_ex_entry() {
+    custom_ex_leaf();
+}
+
+fn custom_ex_leaf() {
+}
+
+pub fn both_entry() {
+    both_leaf();
+}
+
+fn both_leaf() {
+}
+
+pub fn truly_unreached() {
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn exercises_test_and_both() {
+        crate::test_only_entry();
+        crate::both_entry();
+    }
+}
+"#;
+    const BIN: &str = r#"fn main() {
+    demo_lib::prod_entry();
+}
+"#;
+    const STD_EX: &str = r#"mod common;
+
+fn local_helper() {
+    demo_lib::std_ex_entry();
+}
+
+fn unused_example_helper() {
+    demo_lib::truly_unreached();
+}
+
+fn main() {
+    local_helper();
+    common::call_both();
+}
+"#;
+    const STD_COMMON: &str = r#"pub fn call_both() {
+    demo_lib::both_entry();
+}
+"#;
+    const CUSTOM_EX: &str = r#"mod util;
+
+fn main() {
+    util::drive_custom();
+}
+"#;
+    const CUSTOM_UTIL: &str = r#"pub fn drive_custom() {
+    demo_lib::custom_ex_entry();
+}
+"#;
+
+    let mut symbols = HashMap::new();
+    let mut add = |pkg: &str, desc: &str, kind: Kind| {
+        symbols.insert(
+            sym(pkg, desc),
+            Info {
+                kind,
+                doc: None,
+                sig: None,
+            },
+        );
+    };
+    for f in [
+        "prod_entry",
+        "test_only_entry",
+        "test_only_leaf",
+        "std_ex_entry",
+        "std_ex_leaf",
+        "custom_ex_entry",
+        "custom_ex_leaf",
+        "both_entry",
+        "both_leaf",
+        "truly_unreached",
+        "tests/exercises_test_and_both",
+        "local_helper",
+        "unused_example_helper",
+        "main",
+        "common/call_both",
+        "util/drive_custom",
+    ] {
+        add("demo-lib", &format!("{f}()."), Kind::Function);
+    }
+    add("demo-lib", "tests/", Kind::Module);
+    add("demo-bin", "main().", Kind::Function);
+
+    let mut lib_defs = vec![
+        fn_def(LIB, "demo-lib", "", "prod_entry", None),
+        fn_def(LIB, "demo-lib", "", "test_only_entry", None),
+        fn_def(LIB, "demo-lib", "", "test_only_leaf", None),
+        fn_def(LIB, "demo-lib", "", "std_ex_entry", None),
+        fn_def(LIB, "demo-lib", "", "std_ex_leaf", None),
+        fn_def(LIB, "demo-lib", "", "custom_ex_entry", None),
+        fn_def(LIB, "demo-lib", "", "custom_ex_leaf", None),
+        fn_def(LIB, "demo-lib", "", "both_entry", None),
+        fn_def(LIB, "demo-lib", "", "both_leaf", None),
+        fn_def(LIB, "demo-lib", "", "truly_unreached", None),
+        mod_def(LIB, "demo-lib", "tests"),
+        fn_def(
+            LIB,
+            "demo-lib",
+            "tests/",
+            "exercises_test_and_both",
+            Some("#[test]"),
+        ),
+    ];
+    lib_defs.sort_by_key(|d| (d.range.start, d.at));
+    let mut lib_refs = vec![
+        Ref {
+            symbol: sym("demo-lib", "test_only_leaf()."),
+            at: at(LIB, "test_only_leaf();", 0, 0),
+        },
+        Ref {
+            symbol: sym("demo-lib", "std_ex_leaf()."),
+            at: at(LIB, "std_ex_leaf();", 0, 0),
+        },
+        Ref {
+            symbol: sym("demo-lib", "custom_ex_leaf()."),
+            at: at(LIB, "custom_ex_leaf();", 0, 0),
+        },
+        Ref {
+            symbol: sym("demo-lib", "both_leaf()."),
+            at: at(LIB, "both_leaf();", 0, 0),
+        },
+        Ref {
+            symbol: sym("demo-lib", "test_only_entry()."),
+            at: at(LIB, "crate::test_only_entry(", 0, 7),
+        },
+        Ref {
+            symbol: sym("demo-lib", "both_entry()."),
+            at: at(LIB, "crate::both_entry(", 0, 7),
+        },
+    ];
+    lib_refs.sort_by_key(|r| r.at);
+
+    let bin_defs = vec![fn_def(BIN, "demo-bin", "", "main", None)];
+    let bin_refs = vec![Ref {
+        symbol: sym("demo-lib", "prod_entry()."),
+        at: at(BIN, "demo_lib::prod_entry(", 0, 10),
+    }];
+
+    let mut std_ex_defs = vec![
+        fn_def(STD_EX, "demo-lib", "", "local_helper", None),
+        fn_def(STD_EX, "demo-lib", "", "unused_example_helper", None),
+        fn_def(STD_EX, "demo-lib", "", "main", None),
+    ];
+    std_ex_defs.sort_by_key(|d| (d.range.start, d.at));
+    let mut std_ex_refs = vec![
+        Ref {
+            symbol: sym("demo-lib", "std_ex_entry()."),
+            at: at(STD_EX, "demo_lib::std_ex_entry(", 0, 10),
+        },
+        Ref {
+            symbol: sym("demo-lib", "truly_unreached()."),
+            at: at(STD_EX, "demo_lib::truly_unreached(", 0, 10),
+        },
+        Ref {
+            symbol: sym("demo-lib", "local_helper()."),
+            at: at(STD_EX, "local_helper();", 0, 0),
+        },
+        Ref {
+            symbol: sym("demo-lib", "common/call_both()."),
+            at: at(STD_EX, "common::call_both(", 0, 8),
+        },
+    ];
+    std_ex_refs.sort_by_key(|r| r.at);
+
+    let std_common_defs = vec![fn_def(STD_COMMON, "demo-lib", "common/", "call_both", None)];
+    let std_common_refs = vec![Ref {
+        symbol: sym("demo-lib", "both_entry()."),
+        at: at(STD_COMMON, "demo_lib::both_entry(", 0, 10),
+    }];
+
+    let custom_ex_defs = vec![fn_def(CUSTOM_EX, "demo-lib", "", "main", None)];
+    let custom_ex_refs = vec![Ref {
+        symbol: sym("demo-lib", "util/drive_custom()."),
+        at: at(CUSTOM_EX, "util::drive_custom(", 0, 6),
+    }];
+
+    let custom_util_defs = vec![fn_def(
+        CUSTOM_UTIL,
+        "demo-lib",
+        "util/",
+        "drive_custom",
+        None,
+    )];
+    let custom_util_refs = vec![Ref {
+        symbol: sym("demo-lib", "custom_ex_entry()."),
+        at: at(CUSTOM_UTIL, "demo_lib::custom_ex_entry(", 0, 10),
+    }];
+
+    let mut documents = vec![
+        make_doc("crates/demo-bin/src/main.rs", bin_defs, bin_refs),
+        make_doc(
+            "crates/demo-lib/demos/custom.rs",
+            custom_ex_defs,
+            custom_ex_refs,
+        ),
+        make_doc(
+            "crates/demo-lib/demos/util.rs",
+            custom_util_defs,
+            custom_util_refs,
+        ),
+        make_doc(
+            "crates/demo-lib/examples/common/mod.rs",
+            std_common_defs,
+            std_common_refs,
+        ),
+        make_doc(
+            "crates/demo-lib/examples/std_demo.rs",
+            std_ex_defs,
+            std_ex_refs,
+        ),
+        make_doc("crates/demo-lib/src/lib.rs", lib_defs, lib_refs),
+    ];
+    documents.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let ws = Workspace {
+        packages: vec![
+            Package {
+                name: "demo-bin".into(),
+                dir: "crates/demo-bin".into(),
+                description: None,
+                targets: vec![target(
+                    "demo-bin",
+                    "bin",
+                    "crates/demo-bin/src/main.rs",
+                    false,
+                )],
+                deps: Some(vec!["demo-lib".into()]),
+                dev_deps: Some(Vec::new()),
+            },
+            Package {
+                name: "demo-lib".into(),
+                dir: "crates/demo-lib".into(),
+                description: None,
+                targets: vec![
+                    target("demo_lib", "lib", "crates/demo-lib/src/lib.rs", false),
+                    target(
+                        "std_demo",
+                        "example",
+                        "crates/demo-lib/examples/std_demo.rs",
+                        false,
+                    ),
+                    target(
+                        "custom_demo",
+                        "example",
+                        "crates/demo-lib/demos/custom.rs",
+                        false,
+                    ),
+                ],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+            },
+        ],
+    };
+
+    let read = |p: &str| {
+        Some(
+            match p {
+                "crates/demo-bin/src/main.rs" => BIN,
+                "crates/demo-lib/src/lib.rs" => LIB,
+                "crates/demo-lib/examples/std_demo.rs" => STD_EX,
+                "crates/demo-lib/examples/common/mod.rs" => STD_COMMON,
+                "crates/demo-lib/demos/custom.rs" => CUSTOM_EX,
+                "crates/demo-lib/demos/util.rs" => CUSTOM_UTIL,
+                _ => return None,
+            }
+            .to_string(),
+        )
+    };
+    let index = Index { documents, symbols };
+    let (atlas, report) = atlas_extract::extract(&Input {
+        index: &index,
+        workspace: &ws,
+        read: &read,
+        repo: empty_repo(),
+        commit: empty_commit(),
+        config: &Config::default(),
+    });
+
+    // Neither standard nor custom-path examples (nor their helpers) leak into the public graph.
+    assert!(
+        atlas
+            .base
+            .functions
+            .iter()
+            .all(|f| !f.file.contains("/examples/") && !f.file.contains("/demos/")),
+        "example files leaked into graph functions"
+    );
+    assert_eq!(atlas.base.commands.len(), 1);
+    assert_eq!(atlas.base.commands[0].id, "bin:demo-bin");
+
+    // Command reachability stays unchanged: 2 reached (bin::main, prod_entry), 9 nowhere.
+    assert_eq!(report.functions, 11);
+    assert_eq!(report.reached, 2);
+    assert_eq!(report.unreached.nowhere, 9);
+
+    let nb = &report.unreached.nowhere_breakdown;
+    assert_eq!(nb.scope, ReachScope::Complete);
+    assert_eq!(nb.example_targets, 2);
+    assert_eq!(nb.test_roots, Some(2));
+    assert_eq!(nb.example_roots, Some(3));
+    assert_eq!(nb.test_only, Some(2));
+    assert_eq!(nb.example_only, Some(4));
+    assert_eq!(nb.test_and_example, Some(2));
+    assert_eq!(nb.unreached, Some(1));
+    assert!(nb.missing_roots.is_empty());
+    assert_eq!(
+        nb.test_only.unwrap()
+            + nb.example_only.unwrap()
+            + nb.test_and_example.unwrap()
+            + nb.unreached.unwrap(),
+        report.unreached.nowhere
+    );
+}
+
+#[test]
+fn d3_nowhere_breakdown_marks_unknown_when_root_inputs_are_missing() {
+    let (base_index, base_ws) = make_input(true);
+    let read_all = |p: &str| {
+        Some(
+            match p {
+                "crates/app/src/main.rs" => APP,
+                "crates/core-lib/src/lib.rs" => CORE,
+                "crates/ext-lib/src/lib.rs" => EXT_LIB,
+                "crates/test-base/src/lib.rs" => TEST_BASE,
+                "crates/testkit/src/lib.rs" => TESTKIT,
+                _ => return None,
+            }
+            .to_string(),
+        )
+    };
+
+    // 1. Active example target missing from SCIP index -> Unknown, four counts omitted.
+    let mut ws_missing_ex = base_ws.clone();
+    ws_missing_ex.packages[0].targets.push(target(
+        "missing_demo",
+        "example",
+        "crates/app/examples/missing_demo.rs",
+        false,
+    ));
+    let (_, r1) = atlas_extract::extract(&Input {
+        index: &base_index,
+        workspace: &ws_missing_ex,
+        read: &read_all,
+        repo: empty_repo(),
+        commit: empty_commit(),
+        config: &Config::default(),
+    });
+    let nb1 = &r1.unreached.nowhere_breakdown;
+    assert_eq!(nb1.scope, ReachScope::Unknown);
+    assert_eq!(nb1.example_targets, 1);
+    assert_eq!(nb1.example_roots, None);
+    assert_eq!(nb1.test_only, None);
+    assert_eq!(nb1.example_only, None);
+    assert_eq!(nb1.test_and_example, None);
+    assert_eq!(nb1.unreached, None);
+    assert!(
+        nb1.missing_roots
+            .iter()
+            .any(|m| m.contains("crates/app/examples/missing_demo.rs"))
+    );
+    let json1 = serde_json::to_value(&r1).expect("report json");
+    let nb1_json = &json1["unreached"]["nowhereBreakdown"];
+    assert_eq!(nb1_json["scope"], "unknown");
+    assert!(nb1_json.get("testOnly").is_none());
+    assert!(nb1_json.get("exampleOnly").is_none());
+    assert!(nb1_json.get("testAndExample").is_none());
+    assert!(nb1_json.get("unreached").is_none());
+
+    // 2. Active integration test target missing from SCIP index -> Unknown, four counts omitted.
+    let mut ws_missing_test = base_ws.clone();
+    ws_missing_test.packages[0].targets.push(target(
+        "it_missing",
+        "test",
+        "crates/app/tests/it_missing.rs",
+        false,
+    ));
+    let (_, r2) = atlas_extract::extract(&Input {
+        index: &base_index,
+        workspace: &ws_missing_test,
+        read: &read_all,
+        repo: empty_repo(),
+        commit: empty_commit(),
+        config: &Config::default(),
+    });
+    let nb2 = &r2.unreached.nowhere_breakdown;
+    assert_eq!(nb2.scope, ReachScope::Unknown);
+    assert_eq!(nb2.test_roots, None);
+    assert_eq!(nb2.test_only, None);
+    assert_eq!(nb2.example_only, None);
+    assert_eq!(nb2.test_and_example, None);
+    assert_eq!(nb2.unreached, None);
+    assert!(
+        nb2.missing_roots
+            .iter()
+            .any(|m| m.contains("crates/app/tests/it_missing.rs"))
+    );
+
+    // 3. Example target present in SCIP but unreadable -> Unknown.
+    let (mut idx_unreadable, _) = make_input(true);
+    idx_unreadable.documents.push(make_doc(
+        "crates/app/examples/missing_demo.rs",
+        Vec::new(),
+        Vec::new(),
+    ));
+    idx_unreadable.documents.sort_by(|a, b| a.path.cmp(&b.path));
+    let (_, r3) = atlas_extract::extract(&Input {
+        index: &idx_unreadable,
+        workspace: &ws_missing_ex,
+        read: &read_all,
+        repo: empty_repo(),
+        commit: empty_commit(),
+        config: &Config::default(),
+    });
+    assert_eq!(r3.unreached.nowhere_breakdown.scope, ReachScope::Unknown);
+    assert_eq!(r3.unreached.nowhere_breakdown.unreached, None);
+
+    // 4. Active example target excluded by atlas.toml -> Unknown.
+    let ex_excl_cfg = Config::from_toml(r#"exclude = ["crates/app/examples/"]"#).expect("cfg");
+    let (_, r_excl) = atlas_extract::extract(&Input {
+        index: &idx_unreadable,
+        workspace: &ws_missing_ex,
+        read: &read_all,
+        repo: empty_repo(),
+        commit: empty_commit(),
+        config: &ex_excl_cfg,
+    });
+    assert_eq!(
+        r_excl.unreached.nowhere_breakdown.scope,
+        ReachScope::Unknown
+    );
+    assert_eq!(r_excl.unreached.nowhere_breakdown.unreached, None);
+    assert!(
+        r_excl
+            .unreached
+            .nowhere_breakdown
+            .missing_roots
+            .iter()
+            .any(|m| m.contains("exclude"))
+    );
+
+    // 5. Optional-feature example absent from SCIP -> stays Complete (inactive under default features).
+    let mut ws_opt_ex = base_ws.clone();
+    ws_opt_ex.packages[0].targets.push(target(
+        "opt_demo",
+        "example",
+        "crates/app/examples/opt_demo.rs",
+        true,
+    ));
+    let (_, r4) = atlas_extract::extract(&Input {
+        index: &base_index,
+        workspace: &ws_opt_ex,
+        read: &read_all,
+        repo: empty_repo(),
+        commit: empty_commit(),
+        config: &Config::default(),
+    });
+    assert_eq!(r4.unreached.nowhere_breakdown.scope, ReachScope::Complete);
+    assert_eq!(r4.unreached.nowhere_breakdown.example_targets, 0);
+    assert_eq!(r4.unreached.nowhere_breakdown.unreached, Some(3));
 }

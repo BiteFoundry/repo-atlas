@@ -28,11 +28,14 @@ pub mod history;
 pub mod index;
 mod mcp;
 mod par;
+mod reach;
 pub mod source;
 pub mod statechart;
 pub mod symbol;
 pub mod syntax;
 pub mod workspace;
+
+pub use reach::{ExcludedCrate, ExcludedCrateReason, NowhereBreakdown, ReachScope};
 
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub, Policy,
@@ -110,6 +113,12 @@ pub struct BuildReport {
     pub reached: usize,
     /// `reached` over `functions`, to 4 decimals
     pub reached_ratio: f64,
+    /// workspace member packages reported by `cargo metadata`
+    pub workspace_crates: usize,
+    /// workspace crates present in the public graph (`atlas.crates.len()`)
+    pub graph_crates: usize,
+    /// workspace member crates absent from the public graph, with the observed reason
+    pub excluded_crates: Vec<ExcludedCrate>,
 }
 
 /// Functions no command reaches (`atlas_engine::Unreached`): `library` implement a trait from
@@ -131,6 +140,9 @@ pub struct Unreached {
     /// the workspace library crates counted in `outside_workspace`
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outside_workspace_crates: Vec<String>,
+    /// additional reachability of `nowhere` functions from tests (`tests[].entry`) and Cargo
+    /// examples (`kind = "example"`)
+    pub nowhere_breakdown: NowhereBreakdown,
 }
 
 /// Call expressions (`f(…)`, `x.m(…)`, outside macro arguments) in the graph's functions. A
@@ -541,7 +553,11 @@ struct Sources {
 
 /// Reads every document's source, except files outside the workspace, benches, examples,
 /// `build.rs` and excluded paths; fills the file counts of the report.
-fn read_sources(input: &Input, report: &mut BuildReport) -> Sources {
+fn read_sources(
+    input: &Input,
+    example_docs: &reach::ExampleDocs,
+    report: &mut BuildReport,
+) -> Sources {
     let ix = input.index;
     let ws = input.workspace;
     let mut texts: Vec<Option<String>> = Vec::with_capacity(ix.documents.len());
@@ -552,6 +568,7 @@ fn read_sources(input: &Input, report: &mut BuildReport) -> Sources {
         matched += usize::from(in_ws);
         let inner = ws.in_package(&d.path);
         let outside = !in_ws
+            || example_docs.is_example[di]
             || ["benches/", "examples/"]
                 .iter()
                 .any(|p| inner.starts_with(p))
@@ -1349,7 +1366,16 @@ fn repo_of(input: &Input) -> Repo {
 }
 
 /// Fills the report's lib-trait, unreached and reached numbers from the finished atlas.
-fn measure_reach(atlas: &Atlas, ws: &Workspace, report: &mut BuildReport) {
+fn measure_reach(
+    input: &Input,
+    atlas: &Atlas,
+    skip_doc: &[bool],
+    texts: &[Option<String>],
+    test_dirs: &[String],
+    example_roots: &reach::ExampleRoots,
+    report: &mut BuildReport,
+) {
+    let ws = input.workspace;
     let outside_ws = ws.outside_workspace_crates();
     report.lib_trait_functions = atlas
         .base
@@ -1358,7 +1384,8 @@ fn measure_reach(atlas: &Atlas, ws: &Workspace, report: &mut BuildReport) {
         .filter(|f| f.lib_trait.is_some())
         .count();
     let history = atlas_model::History::new(atlas);
-    let u = atlas_engine::View::new(history.snapshot(0)).unreached();
+    let view = atlas_engine::View::new(history.snapshot(0));
+    let u = view.unreached();
     let fn_crate: HashMap<&str, &str> = atlas
         .base
         .functions
@@ -1378,6 +1405,15 @@ fn measure_reach(atlas: &Atlas, ws: &Workspace, report: &mut BuildReport) {
     let mut outside_workspace_crates: Vec<String> =
         outside_seen.into_iter().map(String::from).collect();
     outside_workspace_crates.sort();
+    let nowhere_breakdown = reach::nowhere_breakdown(
+        input,
+        atlas,
+        &view,
+        skip_doc,
+        texts,
+        test_dirs,
+        example_roots,
+    );
     let unreached_total = u.library.len() + u.under_library.len() + u.nowhere.len();
     report.unreached = Unreached {
         total: unreached_total,
@@ -1391,6 +1427,7 @@ fn measure_reach(atlas: &Atlas, ws: &Workspace, report: &mut BuildReport) {
             .collect(),
         outside_workspace,
         outside_workspace_crates,
+        nowhere_breakdown,
     };
     report.reached = atlas.base.functions.len().saturating_sub(unreached_total);
     report.reached_ratio = ratio(report.reached, atlas.base.functions.len());
@@ -1403,7 +1440,8 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     let mut report = BuildReport::default();
 
     // 1. definitions in workspace files
-    let Sources { texts, skip_doc } = read_sources(input, &mut report);
+    let example_docs = reach::find_example_docs(input);
+    let Sources { texts, skip_doc } = read_sources(input, &example_docs, &mut report);
     let test_modules = cfg_test_modules(ix, &texts);
     let syntax = parse_sources(ix, &texts, &mut report);
     let test_dirs = test_module_dirs(ix, &syntax);
@@ -1497,11 +1535,16 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
     );
     mark_handler_candidates(&ctx, &graph, &functions, &incoming, &commands, &mut report);
     let crates = used_crates(ws, &functions);
+    let example_roots =
+        reach::collect_example_roots(input, &example_docs, &ctx, &members, &impls, &out);
 
     report.functions = functions.len();
     report.inferred_edge_ratio = ratio(report.inferred_edges, edges.len());
     report.commands = commands.len();
     report.tests = tests.len();
+    report.workspace_crates = ws.packages.len();
+    report.graph_crates = crates.len();
+    report.excluded_crates = reach::excluded_crates(input, &crates, &defs, &tests, &skip_doc);
     let cfg = input.config;
     let atlas = Atlas {
         schema: atlas_model::SCHEMA.into(),
@@ -1521,7 +1564,15 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
         ui: cfg.ui(),
         statechart: None,
     };
-    measure_reach(&atlas, ws, &mut report);
+    measure_reach(
+        input,
+        &atlas,
+        &skip_doc,
+        &texts,
+        &test_dirs,
+        &example_roots,
+        &mut report,
+    );
     (atlas, report)
 }
 

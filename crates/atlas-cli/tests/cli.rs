@@ -1541,3 +1541,35 @@ fn build_fails_early_when_no_scip_document_matches_workspace() {
     assert!(err.contains("crates/gen-demo/src/main.rs"), "{err}");
     assert!(!out.exists());
 }
+
+#[test]
+fn build_report_includes_reachability_breakdown_and_crate_counts() {
+    let out = tmp("extract-mini-reach.json");
+    let report = tmp("extract-mini-reach-report.json");
+    let dir = fixture("extract-mini");
+    let o = run(&[
+        OsString::from("build"),
+        dir.clone().into(),
+        "--scip".into(),
+        dir.join("index.scip").into(),
+        "--out".into(),
+        out.into(),
+        "--report".into(),
+        report.clone().into(),
+    ]);
+    assert!(o.status.success(), "{}{}", text(&o.stdout), text(&o.stderr));
+    let stdout = text(&o.stdout);
+    assert!(stdout.contains("커맨드 도달 "), "{stdout}");
+    let r: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(r["workspaceCrates"], 3);
+    assert_eq!(r["graphCrates"], 3);
+    assert_eq!(r["excludedCrates"].as_array().unwrap().len(), 0);
+    let nb = &r["unreached"]["nowhereBreakdown"];
+    assert_eq!(nb["scope"], "complete");
+    assert_eq!(nb["exampleTargets"], 1);
+    let sum = nb["testOnly"].as_u64().unwrap()
+        + nb["exampleOnly"].as_u64().unwrap()
+        + nb["testAndExample"].as_u64().unwrap()
+        + nb["unreached"].as_u64().unwrap();
+    assert_eq!(sum, r["unreached"]["nowhere"].as_u64().unwrap());
+}

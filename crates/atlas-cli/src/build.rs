@@ -1149,6 +1149,52 @@ pub fn text(b: &Built) -> String {
         r.unreadable.len()
     ));
     s.push_str(&format!(
+        "커맨드 도달 {}/{} ({:.1}%), 커맨드 미도달 {} (라이브러리 {}, 라이브러리 경유 {}, 나머지 {})\n",
+        r.reached,
+        r.functions,
+        r.reached_ratio * 100.0,
+        r.unreached.total,
+        r.unreached.library,
+        r.unreached.under_library,
+        r.unreached.nowhere,
+    ));
+    let nb = &r.unreached.nowhere_breakdown;
+    if r.unreached.nowhere > 0 || nb.scope == atlas_extract::ReachScope::Unknown {
+        match nb.scope {
+            atlas_extract::ReachScope::Complete => {
+                s.push_str(&format!(
+                    "커맨드 미도달 나머지 {}: 테스트만 {}, 예제만 {}, 테스트+예제 {}, 분석한 루트에서 미도달 {}\n",
+                    r.unreached.nowhere,
+                    nb.test_only.unwrap_or(0),
+                    nb.example_only.unwrap_or(0),
+                    nb.test_and_example.unwrap_or(0),
+                    nb.unreached.unwrap_or(0),
+                ));
+            }
+            atlas_extract::ReachScope::Unknown => {
+                s.push_str(&format!(
+                    "커맨드 미도달 나머지 {}: 테스트·예제 분석 범위 미상 ({})\n",
+                    r.unreached.nowhere,
+                    nb.missing_roots.join(", "),
+                ));
+            }
+        }
+    }
+    if !r.excluded_crates.is_empty() {
+        let items: Vec<String> = r
+            .excluded_crates
+            .iter()
+            .map(|c| format!("{} ({})", c.name, c.reason.as_str()))
+            .collect();
+        s.push_str(&format!(
+            "공개 그래프 crate {}/{} (제외 {}: {})\n",
+            r.graph_crates,
+            r.workspace_crates,
+            r.excluded_crates.len(),
+            items.join(", "),
+        ));
+    }
+    s.push_str(&format!(
         "색인 문서 {} 중 workspace {}\n",
         r.index_documents, r.matched_documents
     ));

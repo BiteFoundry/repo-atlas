@@ -571,5 +571,11 @@ fn library_called_functions() {
         s.contains("어느 외부 커맨드에서도 호출 경로가 없습니다."),
         "{s}"
     );
+    assert!(s.contains("테스트나 예제에서만 쓸 수 있습니다."), "{s}");
+    assert!(
+        s.contains("없음. 공개 그래프 안에 호출자가 없습니다."),
+        "{s}"
+    );
+    assert!(!s.contains("외부 커맨드의 핸들러입니다."), "{s}");
     assert!(!s.contains("라이브러리"), "{s}");
 }

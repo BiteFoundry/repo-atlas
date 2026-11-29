@@ -1,6 +1,6 @@
 //! Functions no command reaches, split by whether library code calls them (`libTrait`).
 
-use atlas_engine::{Engine, Reached};
+use atlas_engine::{Engine, NowhereReach, Reached};
 use atlas_model::Atlas;
 use serde_json::{Value, json};
 
@@ -73,4 +73,82 @@ fn data_without_lib_trait_has_only_command_and_nowhere() {
         let u = v.unreached();
         assert!(u.library.is_empty() && u.under_library.is_empty() && u.traits.is_empty());
     }
+}
+
+#[test]
+fn nowhere_reach_partitions_nowhere_without_overlap_and_handles_missing_roots() {
+    let mut d: Value =
+        serde_json::from_str(include_str!("../../../fixtures/strata/atlas-data.json")).unwrap();
+    let base = &mut d["base"];
+    let fs = base["functions"].as_array_mut().unwrap();
+    let mut fmt = function("lib_fmt");
+    fmt["libTrait"] = json!("core::fmt::Display");
+    fs.extend([
+        fmt,
+        function("only_test_root"),
+        function("only_test_leaf"),
+        function("only_ex_root"),
+        function("only_ex_leaf"),
+        function("shared_leaf"),
+        function("truly_unreached"),
+    ]);
+    let es = base["edges"].as_array_mut().unwrap();
+    es.extend([
+        json!({"from": "only_test_root", "to": "only_test_leaf", "kind": "call"}),
+        json!({"from": "only_test_leaf", "to": "shared_leaf", "kind": "call"}),
+        json!({"from": "only_ex_root", "to": "only_ex_leaf", "kind": "call"}),
+        json!({"from": "only_ex_leaf", "to": "shared_leaf", "kind": "call"}),
+    ]);
+    let a = Atlas::from_value(d).unwrap();
+    let engine = Engine::new(&a).unwrap();
+    let v = engine.view(0);
+    let u = v.unreached();
+    assert_eq!(u.library, ["lib_fmt"]);
+    assert_eq!(
+        u.nowhere,
+        [
+            "only_test_root",
+            "only_test_leaf",
+            "only_ex_root",
+            "only_ex_leaf",
+            "shared_leaf",
+            "truly_unreached",
+        ]
+    );
+
+    let got = v.nowhere_reach(
+        Some(&["only_test_root", "put_object", "missing_id"]),
+        Some(&["only_ex_root", "lib_fmt"]),
+    );
+    assert_eq!(
+        got,
+        NowhereReach::Complete {
+            test_only: vec!["only_test_root", "only_test_leaf"],
+            example_only: vec!["only_ex_root", "only_ex_leaf"],
+            test_and_example: vec!["shared_leaf"],
+            unreached: vec!["truly_unreached"],
+        }
+    );
+    if let NowhereReach::Complete {
+        test_only,
+        example_only,
+        test_and_example,
+        unreached,
+    } = got
+    {
+        assert_eq!(
+            test_only.len() + example_only.len() + test_and_example.len() + unreached.len(),
+            u.nowhere.len()
+        );
+    }
+
+    assert_eq!(
+        v.nowhere_reach(None, Some(&["only_ex_root"])),
+        NowhereReach::Unknown
+    );
+    assert_eq!(
+        v.nowhere_reach(Some(&["only_test_root"]), None),
+        NowhereReach::Unknown
+    );
+    assert_eq!(v.nowhere_reach(None, None), NowhereReach::Unknown);
 }

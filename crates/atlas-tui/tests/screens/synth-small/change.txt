@@ -1,35 +1,35 @@
 ── keys: 2 G enter
  Repo Atlas synth  │  비교 100b99a..100d889 합성 커밋 7  │  함수 157 · 커맨드 10
 ┌ 커맨드 10/10 ──────────────────┐┌ 영향 범위 ────────────────────────────────────────┐┌ 함수 · m35::f35 ──────────────────────────────────┐
-│ HTTP API  4                    ││     test(=test_25) |                              ││ 합성 함수 35. 입력을 읽어 다음 단계로 넘긴다      │
-│▷● GET /v1/synth/0              ││     test(=test_27) |                              ││                                                   │
-│   [영향 2촌 · 직접] 함수 107개…││     test(=test_29)'                               ││ 이번 비교에서 바뀐 코드 [삭제]                    │
-│   GET /v1/synth/3              ││   y 키로 복사                                     ││ crates/c35/src/m35.rs:1086  삭제                  │
-│   함수 30개 · 최대 6촌         ││                                                   ││ 1086 -pub fn f35(ctx: &mut Ctx, input: &[u8]) -> R│
-│   GET /v1/synth/6              ││ 판정 규칙                                         ││ 1087 -    let v0 = ctx.read(input, 895).await?; //│
-│   함수 40개 · 최대 7촌         ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││ 1088 -    if v0 > 74 { ctx.metrics.inc("f35.1"); }│
-│   GET /v1/synth/6              ││     전체 실행 대상 파일 변경 없음                 ││ 1089 -    /* checked */ let w2 = v0 .wrapping_mul(│
-│   함수 1개 · 최대 1촌          ││   [해당 없음] 데이터로 결합된 코드 변경           ││ 1090 -    tracing::debug!("f35 {}", w2);          │
-│ gRPC  3                        ││     등록된 데이터 결합(섬 공유 형식, 공유 형식 0, ││ 1091 -    let v4 = ctx.read(input, 685).await?; //│
-│   gRPC /v1/synth/1             ││     공유 형식 1, 공유 형식 2)에 닿는 변경 없음    ││ 1092 -    if v4 > 20 { ctx.metrics.inc("f35.5"); }│
-│   [영향 4촌 · 직접] 함수 97개 …││   [범위 넓힘] 공통 유틸 변경                      ││ 1093 -    /* checked */ let w6 = v4 .wrapping_mul(│
-│   gRPC /v1/synth/4             ││     m60::f157 변경. 호출 지점이 많아 synth-37에   ││ 1094 -    tracing::debug!("f35 {}", w6);          │
-│   [영향 3촌 · 직접] 함수 56개 …││     의존하는 crate 전체 테스트로 넓힌다.          ││ 1095 -    let v8 = ctx.read(input, 280).await?; //│
-│   gRPC /v1/synth/7             ││   [해당 없음] dyn 구현체를 거치는 경로            ││ 1096 -    if v8 > 32 { ctx.metrics.inc("f35.9"); }│
-│   [영향 2촌 · 직접] 함수 67개 …││     영향 경로에 dyn 호출 없음                     ││ 1097 -    /* checked */ let w10 = v8 .wrapping_mul│
-│ CLI  3                         ││                                                   ││ 1098 -    tracing::debug!("f35 {}", w10);         │
-│   CLI /v1/synth/2              ││ 바뀐 파일과 함수                                  ││ 1099 -    let v12 = ctx.read(input, 370).await?; /│
-│   [영향 4촌 · 직접] 함수 92개 …││   crates/c3/src/m56.rs +19 −15                    ││ 1100 -    if v12 > 30 { ctx.metrics.inc("f35.13");│
-│   CLI /v1/synth/5              ││   crates/c27/src/m35.rs +22 −35                   ││ 1101 -    /* checked */ let w14 = v12 .wrapping_mu│
-│   [영향 4촌 · 직접] 함수 60개 …││   crates/c26/src/m88.rs +29 −33                   ││ 1102 -    tracing::debug!("f35 {}", w14);         │
-│   CLI /v1/synth/8              ││   crates/c28/src/m64.rs +15 −8                    ││ 1103 -    let v16 = ctx.read(input, 757).await?; /│
-│   함수 3개 · 최대 3촌          ││   crates/c2/src/m17.rs +27 −34                    ││ 1104 -    if v16 > 65 { ctx.metrics.inc("f35.17");│
-│                                ││   crates/c39/src/m92.rs +35 −17                   ││ 1105 -    /* checked */ let w18 = v16 .wrapping_mu│
-│                                ││   crates/c5/src/m11.rs +20 −4                     ││ 1106 -    Ok(0)                                   │
-│                                ││   crates/c4/src/m19.rs +10 −12                    ││ 1107 -}                                           │
-│                                ││   [수정] m1::f1                                   ││                                                   │
-│                                ││   [수정] m31::f31                                 ││ 커맨드와의 촌수                                   │
-│                                ││   [수정] m77::f77                                 ││ 어느 외부 커맨드에서도 호출 경로가 없습니다.      │
+│ HTTP API  4                    ││     test(=test_25) |                              ││                                                   │
+│▷● GET /v1/synth/0              ││     test(=test_27) |                              ││ 이번 비교에서 바뀐 코드 [삭제]                    │
+│   [영향 2촌 · 직접] 함수 107개…││     test(=test_29)'                               ││ crates/c35/src/m35.rs:1086  삭제                  │
+│   GET /v1/synth/3              ││   y 키로 복사                                     ││ 1086 -pub fn f35(ctx: &mut Ctx, input: &[u8]) -> R│
+│   함수 30개 · 최대 6촌         ││                                                   ││ 1087 -    let v0 = ctx.read(input, 895).await?; //│
+│   GET /v1/synth/6              ││ 판정 규칙                                         ││ 1088 -    if v0 > 74 { ctx.metrics.inc("f35.1"); }│
+│   함수 40개 · 최대 7촌         ││   [해당 없음] 의존성 또는 빌드 파일 변경          ││ 1089 -    /* checked */ let w2 = v0 .wrapping_mul(│
+│   GET /v1/synth/6              ││     전체 실행 대상 파일 변경 없음                 ││ 1090 -    tracing::debug!("f35 {}", w2);          │
+│   함수 1개 · 최대 1촌          ││   [해당 없음] 데이터로 결합된 코드 변경           ││ 1091 -    let v4 = ctx.read(input, 685).await?; //│
+│ gRPC  3                        ││     등록된 데이터 결합(섬 공유 형식, 공유 형식 0, ││ 1092 -    if v4 > 20 { ctx.metrics.inc("f35.5"); }│
+│   gRPC /v1/synth/1             ││     공유 형식 1, 공유 형식 2)에 닿는 변경 없음    ││ 1093 -    /* checked */ let w6 = v4 .wrapping_mul(│
+│   [영향 4촌 · 직접] 함수 97개 …││   [범위 넓힘] 공통 유틸 변경                      ││ 1094 -    tracing::debug!("f35 {}", w6);          │
+│   gRPC /v1/synth/4             ││     m60::f157 변경. 호출 지점이 많아 synth-37에   ││ 1095 -    let v8 = ctx.read(input, 280).await?; //│
+│   [영향 3촌 · 직접] 함수 56개 …││     의존하는 crate 전체 테스트로 넓힌다.          ││ 1096 -    if v8 > 32 { ctx.metrics.inc("f35.9"); }│
+│   gRPC /v1/synth/7             ││   [해당 없음] dyn 구현체를 거치는 경로            ││ 1097 -    /* checked */ let w10 = v8 .wrapping_mul│
+│   [영향 2촌 · 직접] 함수 67개 …││     영향 경로에 dyn 호출 없음                     ││ 1098 -    tracing::debug!("f35 {}", w10);         │
+│ CLI  3                         ││                                                   ││ 1099 -    let v12 = ctx.read(input, 370).await?; /│
+│   CLI /v1/synth/2              ││ 바뀐 파일과 함수                                  ││ 1100 -    if v12 > 30 { ctx.metrics.inc("f35.13");│
+│   [영향 4촌 · 직접] 함수 92개 …││   crates/c3/src/m56.rs +19 −15                    ││ 1101 -    /* checked */ let w14 = v12 .wrapping_mu│
+│   CLI /v1/synth/5              ││   crates/c27/src/m35.rs +22 −35                   ││ 1102 -    tracing::debug!("f35 {}", w14);         │
+│   [영향 4촌 · 직접] 함수 60개 …││   crates/c26/src/m88.rs +29 −33                   ││ 1103 -    let v16 = ctx.read(input, 757).await?; /│
+│   CLI /v1/synth/8              ││   crates/c28/src/m64.rs +15 −8                    ││ 1104 -    if v16 > 65 { ctx.metrics.inc("f35.17");│
+│   함수 3개 · 최대 3촌          ││   crates/c2/src/m17.rs +27 −34                    ││ 1105 -    /* checked */ let w18 = v16 .wrapping_mu│
+│                                ││   crates/c39/src/m92.rs +35 −17                   ││ 1106 -    Ok(0)                                   │
+│                                ││   crates/c5/src/m11.rs +20 −4                     ││ 1107 -}                                           │
+│                                ││   crates/c4/src/m19.rs +10 −12                    ││                                                   │
+│                                ││   [수정] m1::f1                                   ││ 커맨드와의 촌수                                   │
+│                                ││   [수정] m31::f31                                 ││ 어느 외부 커맨드에서도 호출 경로가 없습니다.      │
+│                                ││   [수정] m77::f77                                 ││ 테스트나 예제에서만 쓸 수 있습니다.               │
 │                                ││   [수정] m81::f81                                 ││   호출 경로가 없는 커맨드 10개                    │
 │                                ││   [추가] m58::f155                                ││                                                   │
 │                                ││   [추가] m59::f156                                ││ GET /v1/synth/0 에서 오는 경로                    │

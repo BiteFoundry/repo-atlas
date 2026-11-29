@@ -51,6 +51,22 @@ pub struct Unreached<'a> {
     pub traits: Vec<(&'a str, usize)>,
 }
 
+/// How [`Unreached::nowhere`] functions partition across test and example roots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NowhereReach<'a> {
+    /// Both test and example root sets were collected; the four lists partition
+    /// [`Unreached::nowhere`] without overlap, in snapshot order.
+    Complete {
+        test_only: Vec<&'a str>,
+        example_only: Vec<&'a str>,
+        test_and_example: Vec<&'a str>,
+        unreached: Vec<&'a str>,
+    },
+    /// At least one root set (tests or examples) was missing from the input, so the four
+    /// categories are left uncounted.
+    Unknown,
+}
+
 /// One command's distance to a function: steps (the handler is 1촌), indirect crossings, and the
 /// names of the indirect boundaries on the path.
 #[derive(Debug, Clone, PartialEq)]
@@ -329,6 +345,50 @@ impl<'a> View<'a> {
         u.traits = traits.into_iter().collect();
         u.traits.sort_by_key(|a| std::cmp::Reverse(a.1));
         u
+    }
+
+    /// Partitions [`Unreached::nowhere`] by reachability from `test_roots` and `example_roots`,
+    /// using [`Graph::reached_from`]. Returns [`NowhereReach::Unknown`] when either root set is
+    /// missing (`None`).
+    pub fn nowhere_reach(
+        &self,
+        test_roots: Option<&[&str]>,
+        example_roots: Option<&[&str]>,
+    ) -> NowhereReach<'a> {
+        let (Some(tests), Some(examples)) = (test_roots, example_roots) else {
+            return NowhereReach::Unknown;
+        };
+        let g = &self.graph;
+        let test_nodes: Vec<Node> = tests.iter().filter_map(|id| g.node(id)).collect();
+        let example_nodes: Vec<Node> = examples.iter().filter_map(|id| g.node(id)).collect();
+        let by_test = g.reached_from(&test_nodes);
+        let by_example = g.reached_from(&example_nodes);
+        let classes = self.reached_all();
+        let mut test_only = Vec::new();
+        let mut example_only = Vec::new();
+        let mut test_and_example = Vec::new();
+        let mut unreached = Vec::new();
+        for ((&id, _), &r) in self.snapshot.functions.iter().zip(classes) {
+            if r != Reached::Nowhere {
+                continue;
+            }
+            let Some(n) = g.node(id) else {
+                unreached.push(id);
+                continue;
+            };
+            match (by_test[n as usize], by_example[n as usize]) {
+                (true, false) => test_only.push(id),
+                (false, true) => example_only.push(id),
+                (true, true) => test_and_example.push(id),
+                (false, false) => unreached.push(id),
+            }
+        }
+        NowhereReach::Complete {
+            test_only,
+            example_only,
+            test_and_example,
+            unreached,
+        }
     }
 
     /// For a function no command reaches: the [`Reached::Library`] functions that reach it (itself

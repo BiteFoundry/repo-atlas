@@ -351,6 +351,23 @@ fn examples_files_are_excluded_from_graph() {
             .all(|f| !f.file.contains("/examples/"))
     );
     assert!(atlas.base.commands.iter().all(|c| c.id != "bin:demo"));
+    assert_eq!(report.workspace_crates, 3);
+    assert_eq!(report.graph_crates, 3);
+    assert!(report.excluded_crates.is_empty());
+    let nb = &report.unreached.nowhere_breakdown;
+    assert_eq!(nb.scope, atlas_extract::ReachScope::Complete);
+    assert_eq!(nb.example_targets, 1);
+    assert!(
+        nb.example_roots.unwrap_or(0) >= 3,
+        "demo.rs (via demo_helper) should collect at least validate, price_with_tax, MemStore::put: {nb:?}"
+    );
+    assert_eq!(
+        nb.test_only.unwrap()
+            + nb.example_only.unwrap()
+            + nb.test_and_example.unwrap()
+            + nb.unreached.unwrap(),
+        report.unreached.nowhere
+    );
 }
 
 #[test]

@@ -115,7 +115,7 @@ export function Inspector(): JSX.Element {
     if (!id) return null;
     const S = snap(), F = S.F, f = F[id], kin = kinship(id), reach = new Set(kin.map(k => k.c.id));
     const un = S.CMDS.filter(c => !reach.has(c.id)), c0 = S.CMD[cur()], p = pathTo(c0.id, id);
-    const callers = callersOf(id), callees = S.E[id] || [];
+    const callers = callersOf(id), callees = S.E[id] || [], isHandler = S.CMDS.some(c => c.root === id);
     // a function many commands reach lists them all; the rows past the panel's height come later,
     // once clicks have stopped for a moment (drawing them took the processor from the next click)
     const kinShown = progressive(kin.length, KIN_FIRST, KIN_STEP, true);
@@ -137,7 +137,7 @@ export function Inspector(): JSX.Element {
           return <>{i ? <span class={'arr' + (ind ? ' ind' : '')}>{ind && s.e ? s.e.via || '⇢' : '→'}</span> : null}<button data-go={s.id} onClick={() => { reveal(cur(), s.id, true); focusIfGraph(); }}><FnName n={F[s.id].name} /></button></>;
         })}</div> : <p class="empty">현재 커맨드에서는 이 함수에 닿지 않습니다.</p>}
       </section>
-      <section><span class="label">호출하는 곳 {callers.length}</span><div class="links">{callers.length ? callers.map(c => link(c.id, c.e)) : <span class="empty">{f.lt ? '없음. 라이브러리 코드가 부릅니다.' : '없음. 외부 커맨드의 핸들러입니다.'}</span>}</div>
+      <section><span class="label">호출하는 곳 {callers.length}</span><div class="links">{callers.length ? callers.map(c => link(c.id, c.e)) : <span class="empty">{f.lt ? '없음. 라이브러리 코드가 부릅니다.' : isHandler ? '없음. 외부 커맨드의 핸들러입니다.' : '없음. 공개 그래프 안에 호출자가 없습니다.'}</span>}</div>
         <span class="label">호출하는 대상 {callees.length}</span><div class="links">{callees.length ? callees.map(e => link(e.to, e)) : <span class="empty">없음</span>}</div></section>
       <section><span class="label">코드</span><CodeBlock f={f} /></section>
     </>;
@@ -151,7 +151,7 @@ const LIB_SHOWN = 3;
 function NoKin(p: { id: string }): JSX.Element {
   const S = snap(), r = ENG.reached(S, p.id), none = '어느 외부 커맨드에서도 호출 경로가 없습니다.';
   if (r === 'library') return <p class="empty libn">{none} 저장소 밖 trait의 구현이라 라이브러리 코드가 부릅니다.</p>;
-  if (r !== 'underLibrary') return <p class="empty">{none}</p>;
+  if (r !== 'underLibrary') return <p class="empty">{none} 테스트나 예제에서만 쓸 수 있습니다.</p>;
   const lc = ENG.libraryCallers(S, p.id, LIB_SHOWN);
   return <p class="empty libn">{none} 라이브러리가 부르는 구현에서 닿습니다: {lc.ids.map((x, i) => <>{i ? ', ' : ''}<button class="linkish" data-inspect={x} onClick={() => inspectLink(x)}>{S.F[x].name}</button></>)}{lc.total > lc.ids.length ? ' 외 ' + (lc.total - lc.ids.length) + '개' : ''}</p>;
 }
