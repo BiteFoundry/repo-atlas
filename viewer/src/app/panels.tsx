@@ -195,26 +195,6 @@ export function Timeline(): JSX.Element {
   })()}</>;
 }
 
-/** The command that runs the selected tests (atlas-tui impact.rs test_command): cargo nextest
- * for Rust, ctest for C and C++ (gtest and Catch2 tests registered by name). ctest cannot pick
- * the tests of the targets that depend on another, so a widened selection runs them all. */
-function testCmd(): string {
-  const D = diff();
-  if (!D) return '';
-  if (cFamily()) {
-    const all = 'ctest --output-on-failure';
-    if (D.verdict === 'full') return all;
-    if (D.verdict === 'widen' && D.hubCrates.length) return '# 타깃 ' + D.hubCrates.join(', ') + '에 의존하는 테스트 전체\n' + all;
-    if (!D.tests.length) return '# 선택된 테스트 없음';
-    return all + " \\\n  -R '^(" + D.tests.map(t => t.name.replace(/[\\.^$|()[\]{}*+?]/g, '\\$&')).join('|') + ")$'";
-  }
-  if (D.verdict === 'full') return 'cargo nextest run --workspace';
-  const parts = D.tests.map(t => 'test(=' + t.name + ')');
-  if (D.verdict === 'widen' && D.hubCrates.length) parts.unshift(...D.hubCrates.map(c => 'rdeps(' + c + ')'));
-  if (!parts.length) return '# 선택된 테스트 없음';
-  return "cargo nextest run -E '" + parts.join(' |\n  ') + "'";
-}
-
 /** Impact rows and test rows the comparison view draws at once, and then after each frame. */
 const IMPACT_STEP = { rows: [12, 100], tests: [100, 400] };
 
@@ -258,7 +238,7 @@ export function ImpactView(): JSX.Element {
             : <p class="iempty">바뀐 함수에 닿는 테스트가 없습니다.</p>}
           {D.verdict === 'full' ? <p class="ifoot">PR 단계에서는 테스트 {total}개를 모두 돌립니다.</p>
             : D.skipped.length ? <details class="unreach"><summary>이번에 건너뛰는 테스트 {D.skipped.length}개</summary><p class="mono">{D.skipped.map(t => t.name).join(', ')}</p></details> : null}
-          <div class="cmdline"><pre id="ncmd">{testCmd()}</pre><button id="ncopy" onClick={ev => copyCommand(ev.currentTarget)}>복사</button></div>
+          <div class="cmdline"><pre id="ncmd">{D.testCommand}</pre><button id="ncopy" onClick={ev => copyCommand(ev.currentTarget)}>복사</button></div>
         </section>
         <section class="isec"><span class="label">판정 규칙</span><ul class="rules">{D.rules.map(r => <li class={r.hit ? 'hit ' + r.level : ''}><span class="st">{r.hit ? (r.level === 'full' ? '전체 실행' : r.level === 'widen' ? '범위 넓힘' : '참고') : '해당 없음'}</span><b>{ruleLabel(r.id)}</b><span class="dt">{ruleDetail(r)}</span></li>)}</ul></section>
         <section class="isec"><span class="label">바뀐 파일과 함수</span><div class="flist">{D.files.map(f => <span class="f"><span class="p">{f.path}</span><span class="pa">+{f.add}</span><span class="pd">−{f.del}</span>{one ? null : <span class="mono hnote">{f.sha}</span>}</span>)}</div>

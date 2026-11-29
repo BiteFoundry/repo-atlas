@@ -33,7 +33,7 @@ export interface Diff {
   bi: number; hi: number; readonly U: Snap; st: Record<string, 'add' | 'mod' | 'del'>; n: { add: number; mod: number; del: number };
   eAdd: number; eDel: number; cmdNew: string[]; files: { path: string; add: number; del: number; sha: string }[];
   impact: Impact[]; tests: (Test & { reason: Reason })[]; skipped: (Test & { reason: null })[]; rules: Rule[];
-  verdict: 'select' | 'widen' | 'full'; hubCrates: string[];
+  verdict: 'select' | 'widen' | 'full'; hubCrates: string[]; testCommand: string;
 }
 export interface Commit extends S.Commit { when: string; base?: boolean }
 export interface Atlas {
@@ -437,7 +437,7 @@ export function load(src: Source): Atlas {
       eAdd: r.edges.added.length, eDel: r.edges.removed.length, cmdNew: r.commandsAdded, files: r.files, impact,
       tests: (r.testIndex as number[]).map((t, j) => Object.assign({}, tests[t], { reason: r.tests[j].reason as Reason })),
       skipped: (r.skippedIndex as number[]).map(t => Object.assign({}, tests[t], { reason: null })),
-      rules: r.rules, verdict: r.verdict, hubCrates: r.hubCrates,
+      rules: r.rules, verdict: r.verdict, hubCrates: r.hubCrates, testCommand: r.testCommand,
     };
   }
   const snapshot = (i: number): Snap => build('s:' + i);
