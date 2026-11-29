@@ -1825,6 +1825,18 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
     for (from, site) in process_test::edges(&ctx, &defs, &members, &out) {
         out[from].push(site);
     }
+    for (from, site) in callback::logger_edges(
+        &ctx,
+        &defs,
+        &members,
+        &skip_doc,
+        &found.skip,
+        &out,
+        resolved.as_ref(),
+        target_cfg,
+    ) {
+        out[from].push(site);
+    }
     report.adapters = found.report;
 
     // 4. records
@@ -2060,7 +2072,8 @@ fn module_dir(src_path: &str) -> String {
     }
 }
 
-const LIB_KINDS: [&str; 6] = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
+pub(crate) const LIB_KINDS: [&str; 6] =
+    ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
 
 /// The target of a package whose code `file` is: the one it is the root file of, else the one whose
 /// module folder holds it most closely. `None` when two targets share that folder (`src/main.rs`
