@@ -1783,7 +1783,9 @@ fn spawn_call(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
 fn local_sym_at<'a>(ctx: &'a Ctx, doc: usize, at: Pos) -> Option<&'a str> {
     let occ = &ctx.ix.documents[doc].local_occ;
     let i = occ.partition_point(|(q, _, _)| *q < at);
-    occ.get(i).filter(|(q, _, _)| *q == at).map(|(_, s, _)| &**s)
+    occ.get(i)
+        .filter(|(q, _, _)| *q == at)
+        .map(|(_, s, _)| &**s)
 }
 
 fn is_catch_unwind(raw: &str, sym: &Symbol) -> bool {

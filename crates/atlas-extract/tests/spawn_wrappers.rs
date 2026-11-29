@@ -3,7 +3,9 @@
 //! `panic::catch_unwind(job)`, direct `thread::Builder::spawn`, and chained wrappers) mark only
 //! the deferred task body as `spawn` without duplicate `call` edges, while keeping pre-call
 //! arguments, same-thread wrappers, and pass-through wrappers as plain `call`.
-use atlas_extract::index::{Def, Document, Index, Info, Kind, LocalInfo, LocalKind, Pos, Range, Ref, Sym};
+use atlas_extract::index::{
+    Def, Document, Index, Info, Kind, LocalInfo, LocalKind, Pos, Range, Ref, Sym,
+};
 use atlas_extract::workspace::{Package, Target, Workspace};
 use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
@@ -255,11 +257,26 @@ fn input() -> (Index, Workspace) {
             "    ",
             "guard/impl#[Sink]launch_method().",
         ),
-        def(GUARD_SRC, "launch_supervised", "", "guard/launch_supervised()."),
-        def(GUARD_SRC, "launch_catch_direct", "", "guard/launch_catch_direct()."),
+        def(
+            GUARD_SRC,
+            "launch_supervised",
+            "",
+            "guard/launch_supervised().",
+        ),
+        def(
+            GUARD_SRC,
+            "launch_catch_direct",
+            "",
+            "guard/launch_catch_direct().",
+        ),
         def(GUARD_SRC, "launch_layered", "", "guard/launch_layered()."),
         def(GUARD_SRC, "run_inline", "", "guard/run_inline()."),
-        def(GUARD_SRC, "run_inline_guarded", "", "guard/run_inline_guarded()."),
+        def(
+            GUARD_SRC,
+            "run_inline_guarded",
+            "",
+            "guard/run_inline_guarded().",
+        ),
         def(GUARD_SRC, "pass_only", "", "guard/pass_only()."),
         def(
             GUARD_SRC,
@@ -277,7 +294,13 @@ fn input() -> (Index, Workspace) {
     let assert_unwind_safe = core_sym("panic/unwind_safe/AssertUnwindSafe#");
 
     let mut guard_refs = vec![
-        reference(GUARD_SRC, thread_spawn.clone(), "thread::spawn(move || {", 0, 8),
+        reference(
+            GUARD_SRC,
+            thread_spawn.clone(),
+            "thread::spawn(move || {",
+            0,
+            8,
+        ),
         reference(
             GUARD_SRC,
             catch_unwind.clone(),
@@ -314,7 +337,13 @@ fn input() -> (Index, Workspace) {
             0,
             5,
         ),
-        reference(GUARD_SRC, thread_spawn.clone(), "thread::spawn(move || {", 1, 8),
+        reference(
+            GUARD_SRC,
+            thread_spawn.clone(),
+            "thread::spawn(move || {",
+            1,
+            8,
+        ),
         reference(GUARD_SRC, catch_unwind.clone(), "catch_unwind(job)", 0, 0),
         reference(
             GUARD_SRC,
@@ -354,8 +383,16 @@ fn input() -> (Index, Workspace) {
         // launch_supervised(label, sink, job)
         (at(GUARD_SRC, "label: String", 0, 0), "local 1".into(), true),
         (at(GUARD_SRC, "name(label)", 0, 5), "local 1".into(), false),
-        (at(GUARD_SRC, "sink: Sink, job", 0, 0), "local 2".into(), true),
-        (at(GUARD_SRC, "sink.notify()", 0, 0), "local 2".into(), false),
+        (
+            at(GUARD_SRC, "sink: Sink, job", 0, 0),
+            "local 2".into(),
+            true,
+        ),
+        (
+            at(GUARD_SRC, "sink.notify()", 0, 0),
+            "local 2".into(),
+            false,
+        ),
         (at(GUARD_SRC, "job: F)", 1, 0), "local 3".into(), true),
         (
             at(GUARD_SRC, "AssertUnwindSafe(job)", 1, 17),
@@ -364,9 +401,17 @@ fn input() -> (Index, Workspace) {
         ),
         // launch_catch_direct(job)
         (at(GUARD_SRC, "job: F)", 2, 0), "local 4".into(), true),
-        (at(GUARD_SRC, "catch_unwind(job)", 0, 13), "local 4".into(), false),
+        (
+            at(GUARD_SRC, "catch_unwind(job)", 0, 13),
+            "local 4".into(),
+            false,
+        ),
         // launch_layered(sink, task)
-        (at(GUARD_SRC, "sink: Sink, task", 0, 0), "local 5".into(), true),
+        (
+            at(GUARD_SRC, "sink: Sink, task", 0, 0),
+            "local 5".into(),
+            true,
+        ),
         (at(GUARD_SRC, ", sink, task", 0, 2), "local 5".into(), false),
         (at(GUARD_SRC, "task: F)", 0, 0), "local 6".into(), true),
         (at(GUARD_SRC, ", sink, task", 0, 8), "local 6".into(), false),
@@ -404,7 +449,12 @@ fn input() -> (Index, Workspace) {
         def(ENGINE_SRC, "pre_name", "", "engine/pre_name()."),
         def(ENGINE_SRC, "build_label", "", "engine/build_label()."),
         def(ENGINE_SRC, "make_sink", "", "engine/make_sink()."),
-        def(ENGINE_SRC, "prep_before_spawn", "", "engine/prep_before_spawn()."),
+        def(
+            ENGINE_SRC,
+            "prep_before_spawn",
+            "",
+            "engine/prep_before_spawn().",
+        ),
         def(ENGINE_SRC, "prep_factory", "", "engine/prep_factory()."),
         def(ENGINE_SRC, "build_job", "", "engine/build_job()."),
         def(ENGINE_SRC, "direct_worker", "", "engine/direct_worker()."),
@@ -417,7 +467,12 @@ fn input() -> (Index, Workspace) {
             "engine/direct_catch_worker().",
         ),
         def(ENGINE_SRC, "layered_worker", "", "engine/layered_worker()."),
-        def(ENGINE_SRC, "deferred_worker", "", "engine/deferred_worker()."),
+        def(
+            ENGINE_SRC,
+            "deferred_worker",
+            "",
+            "engine/deferred_worker().",
+        ),
         def(ENGINE_SRC, "inline_worker", "", "engine/inline_worker()."),
         def(
             ENGINE_SRC,
@@ -444,9 +499,27 @@ fn input() -> (Index, Workspace) {
     engine_defs.sort_by_key(|d| (d.range.start, d.at));
 
     let mut engine_refs = vec![
-        reference(ENGINE_SRC, std_sym("thread/spawn()."), "thread::spawn(make_direct", 0, 8),
-        reference(ENGINE_SRC, sym("worker", "engine/make_direct()."), "make_direct()", 1, 0),
-        reference(ENGINE_SRC, sym("worker", "engine/pre_name()."), "pre_name()", 1, 0),
+        reference(
+            ENGINE_SRC,
+            std_sym("thread/spawn()."),
+            "thread::spawn(make_direct",
+            0,
+            8,
+        ),
+        reference(
+            ENGINE_SRC,
+            sym("worker", "engine/make_direct()."),
+            "make_direct()",
+            1,
+            0,
+        ),
+        reference(
+            ENGINE_SRC,
+            sym("worker", "engine/pre_name()."),
+            "pre_name()",
+            1,
+            0,
+        ),
         reference(ENGINE_SRC, builder_spawn, ".spawn(move || {", 0, 1),
         reference(
             ENGINE_SRC,
