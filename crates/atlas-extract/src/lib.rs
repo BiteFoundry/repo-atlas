@@ -25,6 +25,7 @@ mod const_init;
 mod context;
 mod convert;
 mod derive_call;
+mod fmt_macro;
 mod generic;
 pub mod git;
 pub mod history;
@@ -84,6 +85,8 @@ pub struct BuildReport {
     pub unresolved_calls: usize,
     /// `unresolved_calls` over `call_sites.total`, to 4 decimals
     pub unresolved_call_ratio: f64,
+    /// raw SCIP unresolved calls separated from post-resolution derived calls and inactive cfg
+    pub unresolved_call_breakdown: UnresolvedCallBreakdown,
     /// where the unresolved calls are: `file:line name`
     pub unresolved_call_sites: Vec<String>,
     pub commands: usize,
@@ -174,6 +177,34 @@ pub struct CallSites {
     /// share of `no_definition` calling a `#[derive]`-generated impl of a standard derivable trait
     /// on a workspace type that carries that derive
     pub no_definition_derived: usize,
+}
+
+/// Separates raw SCIP unresolved call counts (`unresolved_calls`) from post-resolution derived
+/// call analysis (`derived_calls`) and `#[cfg(...)]`-gated `no_symbol` sites.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnresolvedCallBreakdown {
+    /// raw SCIP `no_definition` sites (matches `call_sites.no_definition`)
+    pub raw_no_definition: usize,
+    /// raw SCIP `no_definition` sites calling a `#[derive]`-generated std impl
+    pub raw_no_definition_derived: usize,
+    /// raw SCIP `no_definition` sites not matched as a derived std impl
+    pub raw_no_definition_other: usize,
+    /// derived sites fully explained by `derived_calls` (matches `derived_calls.resolved`)
+    pub derived_resolved: usize,
+    /// derived sites still partial or unresolved (`derived_calls.partial + derived_calls.unresolved`)
+    pub derived_remaining: usize,
+    /// raw SCIP `no_symbol` sites (matches `call_sites.no_symbol`)
+    pub no_symbol: usize,
+    /// share of `no_symbol` under an inactive or narrower `#[cfg(...)]` scope
+    pub no_symbol_inactive_cfg: usize,
+    /// share of `no_symbol` outside any inactive/narrower `#[cfg(...)]` scope
+    pub no_symbol_other: usize,
+    /// calls still unresolved after subtracting `derived_resolved`
+    /// (`no_symbol + raw_no_definition_other + derived_remaining`)
+    pub remaining_after_derived: usize,
+    /// `remaining_after_derived` over `call_sites.total`, to 4 decimals
+    pub remaining_after_derived_ratio: f64,
 }
 
 /// `part / whole` to 4 decimals, 0 for an empty whole.
@@ -1370,6 +1401,7 @@ fn extra_sites(
         skip_doc,
         &found.skip,
     ));
+    out.extend(fmt_macro::edges(ctx, defs, members, skip_doc, &found.skip));
     out
 }
 
@@ -1799,6 +1831,8 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
                 &skip_doc,
                 &members,
                 &derived_types,
+                resolved.as_ref(),
+                target_cfg,
                 &mut derive_resolver,
                 &mut report,
             );
@@ -1969,11 +2003,14 @@ fn is_derived_std_call(raw: &str, derived_types: &HashMap<TypeKey, HashSet<Strin
 }
 
 /// Sorts the call expressions in the graph's functions by what the index says they call.
+#[allow(clippy::too_many_arguments)]
 fn count_calls(
     ctx: &Ctx,
     skip_doc: &[bool],
     members: &HashSet<&str>,
     derived_types: &HashMap<TypeKey, HashSet<String>>,
+    resolved: Option<&workspace::ResolvedFeatures>,
+    target_cfg: Option<&cfg::TargetCfg>,
     derive_resolver: &mut derive_call::Resolver,
     report: &mut BuildReport,
 ) {
@@ -1985,14 +2022,19 @@ fn count_calls(
         .collect();
     let mut c = CallSites::default();
     let mut dc = DerivedCalls::default();
+    let mut no_symbol_inactive_cfg = 0usize;
     for (di, d) in ctx.ix.documents.iter().enumerate() {
         let Some(syn) = ctx.syntax[di].as_ref().filter(|_| !skip_doc[di]) else {
             continue;
         };
+        let pkg_features = ctx
+            .ws
+            .package_of(&d.path)
+            .and_then(|p| resolved.and_then(|r| r.product.get(&p.name)));
         for call in &syn.calls {
-            if !ctx.enclosing(di, call.at).is_some_and(|i| ctx.is_graph(i)) {
+            let Some(from) = ctx.enclosing(di, call.at).filter(|&i| ctx.is_graph(i)) else {
                 continue;
-            }
+            };
             let unresolved = match ctx.symbol_at(di, call.at) {
                 // a constructor: `Some(x)`, `Wrapper(x)`
                 Some(raw) if !raw.ends_with(").") => continue,
@@ -2027,6 +2069,24 @@ fn count_calls(
                 }
                 None => {
                     c.no_symbol += 1;
+                    let fn_range = ctx.range(from);
+                    let cfgs = syn.cfgs_at(call.at);
+                    let eval_false = !cfgs.is_empty()
+                        && (target_cfg.is_some() || pkg_features.is_some())
+                        && cfg::CfgExpr::all(cfgs).eval(&cfg::CfgContext {
+                            test: false,
+                            features: pkg_features,
+                            target: target_cfg,
+                        }) == cfg::Tri::False;
+                    let in_narrower_cfg_scope = syn.cfg_scopes.iter().any(|(r, _)| {
+                        r.contains(call.at)
+                            && fn_range.start <= r.start
+                            && r.end <= fn_range.end
+                            && *r != fn_range
+                    });
+                    if eval_false || in_narrower_cfg_scope {
+                        no_symbol_inactive_cfg += 1;
+                    }
                     Some("no symbol")
                 }
             };
@@ -2042,8 +2102,23 @@ fn count_calls(
         }
     }
     derive_call::Resolver::finish_report(&mut dc);
+    let raw_no_definition_other = c.no_definition.saturating_sub(c.no_definition_derived);
+    let derived_remaining = dc.partial + dc.unresolved;
+    let remaining_after_derived = c.no_symbol + raw_no_definition_other + derived_remaining;
     report.unresolved_calls = c.no_symbol + c.no_definition;
     report.unresolved_call_ratio = ratio(report.unresolved_calls, c.total);
+    report.unresolved_call_breakdown = UnresolvedCallBreakdown {
+        raw_no_definition: c.no_definition,
+        raw_no_definition_derived: c.no_definition_derived,
+        raw_no_definition_other,
+        derived_resolved: dc.resolved,
+        derived_remaining,
+        no_symbol: c.no_symbol,
+        no_symbol_inactive_cfg,
+        no_symbol_other: c.no_symbol.saturating_sub(no_symbol_inactive_cfg),
+        remaining_after_derived,
+        remaining_after_derived_ratio: ratio(remaining_after_derived, c.total),
+    };
     report.call_sites = c;
     report.derived_calls = dc;
 }

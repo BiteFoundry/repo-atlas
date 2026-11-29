@@ -11,9 +11,14 @@
 //! - primitive and purely external field types (whose generic arguments, if any, are also purely
 //!   external or primitive) cannot call workspace std-trait impls by Rust's orphan rules and count
 //!   as explained with no workspace edge
-//! - generic type parameters, wrappers containing workspace types (`Option<Inner>`, `Vec<Inner>`,
-//!   `&Inner`, `[Inner; N]`), type aliases, unions, non-modeled derive traits (`PartialEq`,
-//!   `Debug`, …) and missing field impls are never guessed: they stay unresolved and record why
+//! - standard library wrappers verified by SCIP type identity (`core`/`alloc`/`std`, never
+//!   shadowed workspace types) follow exact per-`(wrapper, trait)` propagation semantics:
+//!   delegating pairs (`Option<T>::clone`, `Box<T>::default`, `Vec<T>::clone`, …) recurse into
+//!   inner type arguments, while guaranteed non-delegating pairs (`Option<T>::default`,
+//!   `Vec<T>::default`, `Arc<T>::clone`, `Rc<T>::clone`, …) resolve with no edge
+//! - generic type parameters, custom/unknown wrappers containing workspace types, type aliases,
+//!   unions, non-modeled derive traits (`PartialEq`, `Debug`, …) and missing field impls are never
+//!   guessed: they stay unresolved and record why
 use crate::index::{Kind, Pos};
 use crate::symbol::{Desc, Symbol};
 use crate::syntax::{TyRaw, TypeItemKind};
@@ -71,6 +76,141 @@ fn supported_pair(tr: &str, method: &str) -> Option<(&'static str, &'static str)
         ("Ord", "cmp") => Some(("Ord", "cmp")),
         ("Hash", "hash") => Some(("Hash", "hash")),
         _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdWrapper {
+    Option,
+    Box,
+    Vec,
+    VecDeque,
+    LinkedList,
+    BTreeSet,
+    BTreeMap,
+    BinaryHeap,
+    HashMap,
+    HashSet,
+    Arc,
+    Rc,
+    Result,
+    PhantomData,
+    RefCell,
+    Cell,
+    Transparent,
+    Lock,
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperRule {
+    /// Standard wrapper delegates `tr` to the listed type-argument indexes.
+    Propagate(&'static [usize]),
+    /// Standard wrapper's `tr` impl never invokes the inner type's `tr` impl.
+    NoOp,
+    /// Unmodeled or non-standard wrapper (including workspace types shadowing std names).
+    Unknown,
+}
+
+/// Identifies a standard-library wrapper strictly by SCIP package (`core`/`alloc`/`std`, never a
+/// workspace member) and canonical module/type descriptors.
+fn classify_std_wrapper(raw: &str, members: &HashSet<&str>) -> Option<StdWrapper> {
+    let parsed = Symbol::parse(raw)?;
+    let pkg = parsed.package.as_str();
+    if members.contains(pkg) || !matches!(pkg, "core" | "alloc" | "std") {
+        return None;
+    }
+    let (Desc::Type(ty), prefix) = parsed.descriptors.split_last()? else {
+        return None;
+    };
+    let namespaces: Vec<&str> = prefix
+        .iter()
+        .filter_map(|d| match d {
+            Desc::Namespace(ns) => Some(ns.as_str()),
+            _ => None,
+        })
+        .collect();
+    let last_ns = namespaces.last().copied().unwrap_or("");
+    let has_ns = |name: &str| namespaces.contains(&name);
+
+    match (ty.as_str(), last_ns) {
+        ("Option", "option") => Some(StdWrapper::Option),
+        ("Box", "boxed") => Some(StdWrapper::Box),
+        ("Vec", "vec") => Some(StdWrapper::Vec),
+        ("VecDeque", "vec_deque") => Some(StdWrapper::VecDeque),
+        ("LinkedList", "linked_list") => Some(StdWrapper::LinkedList),
+        ("BTreeSet", "set" | "btree_set") if has_ns("collections") || has_ns("btree") => {
+            Some(StdWrapper::BTreeSet)
+        }
+        ("BTreeMap", "map" | "btree_map") if has_ns("collections") || has_ns("btree") => {
+            Some(StdWrapper::BTreeMap)
+        }
+        ("BinaryHeap", "binary_heap") => Some(StdWrapper::BinaryHeap),
+        ("HashMap", "map" | "hash_map") if has_ns("collections") || has_ns("hash") => {
+            Some(StdWrapper::HashMap)
+        }
+        ("HashSet", "set" | "hash_set") if has_ns("collections") || has_ns("hash") => {
+            Some(StdWrapper::HashSet)
+        }
+        ("Arc", "sync") => Some(StdWrapper::Arc),
+        ("Rc", "rc") => Some(StdWrapper::Rc),
+        ("Result", "result") => Some(StdWrapper::Result),
+        ("PhantomData", "marker") => Some(StdWrapper::PhantomData),
+        ("RefCell", "cell") => Some(StdWrapper::RefCell),
+        ("Cell", "cell") => Some(StdWrapper::Cell),
+        ("Wrapping" | "Saturating", "num")
+        | ("Reverse", "cmp")
+        | ("ManuallyDrop", "mem" | "manually_drop") => Some(StdWrapper::Transparent),
+        ("Mutex", "mutex" | "sync") | ("RwLock", "rwlock" | "sync") if has_ns("sync") => {
+            Some(StdWrapper::Lock)
+        }
+        ("Range" | "RangeInclusive" | "RangeFrom" | "RangeTo" | "RangeToInclusive", "range") => {
+            Some(StdWrapper::Range)
+        }
+        _ => None,
+    }
+}
+
+fn std_wrapper_rule(wrapper: StdWrapper, tr: &str) -> (WrapperRule, usize) {
+    // Returns `(rule, expected_value_arg_count)`. Any extra type arguments (such as custom
+    // allocator `A` or hasher `S`) must be purely external for the rule to apply.
+    match (wrapper, tr) {
+        (StdWrapper::Option, "Default") => (WrapperRule::NoOp, 1),
+        (StdWrapper::Option, "Clone" | "Ord" | "Hash") => (WrapperRule::Propagate(&[0]), 1),
+        (StdWrapper::Box, "Default" | "Clone" | "Ord" | "Hash") => {
+            (WrapperRule::Propagate(&[0]), 1)
+        }
+        (
+            StdWrapper::Vec | StdWrapper::VecDeque | StdWrapper::LinkedList | StdWrapper::BTreeSet,
+            "Default",
+        ) => (WrapperRule::NoOp, 1),
+        (
+            StdWrapper::Vec | StdWrapper::VecDeque | StdWrapper::LinkedList | StdWrapper::BTreeSet,
+            "Clone" | "Ord" | "Hash",
+        ) => (WrapperRule::Propagate(&[0]), 1),
+        (StdWrapper::BinaryHeap, "Default") => (WrapperRule::NoOp, 1),
+        (StdWrapper::BinaryHeap, "Clone") => (WrapperRule::Propagate(&[0]), 1),
+        (StdWrapper::BTreeMap, "Default") => (WrapperRule::NoOp, 2),
+        (StdWrapper::BTreeMap, "Clone" | "Ord" | "Hash") => (WrapperRule::Propagate(&[0, 1]), 2),
+        (StdWrapper::HashMap, "Default") => (WrapperRule::NoOp, 2),
+        (StdWrapper::HashMap, "Clone") => (WrapperRule::Propagate(&[0, 1]), 2),
+        (StdWrapper::HashSet, "Default") => (WrapperRule::NoOp, 1),
+        (StdWrapper::HashSet, "Clone") => (WrapperRule::Propagate(&[0]), 1),
+        (StdWrapper::Arc | StdWrapper::Rc, "Clone") => (WrapperRule::NoOp, 1),
+        (StdWrapper::Arc | StdWrapper::Rc, "Default" | "Ord" | "Hash") => {
+            (WrapperRule::Propagate(&[0]), 1)
+        }
+        (StdWrapper::Result, "Clone" | "Ord" | "Hash") => (WrapperRule::Propagate(&[0, 1]), 2),
+        (StdWrapper::PhantomData, "Default" | "Clone" | "Ord" | "Hash") => (WrapperRule::NoOp, 1),
+        (StdWrapper::RefCell, "Default" | "Clone" | "Ord") => (WrapperRule::Propagate(&[0]), 1),
+        (StdWrapper::Cell, "Default") => (WrapperRule::Propagate(&[0]), 1),
+        (StdWrapper::Cell, "Clone") => (WrapperRule::NoOp, 1),
+        (StdWrapper::Transparent, "Default" | "Clone" | "Ord" | "Hash") => {
+            (WrapperRule::Propagate(&[0]), 1)
+        }
+        (StdWrapper::Lock, "Default") => (WrapperRule::Propagate(&[0]), 1),
+        (StdWrapper::Range, "Clone" | "Hash") => (WrapperRule::Propagate(&[0]), 1),
+        _ => (WrapperRule::Unknown, 0),
     }
 }
 
@@ -511,9 +651,44 @@ impl<'a> Resolver<'a> {
                     return;
                 }
                 if !args.is_empty() {
-                    if !self.is_purely_external(type_doc, ty, type_params) {
-                        push_reason(reasons, "wrapper_type");
+                    if self.is_purely_external(type_doc, ty, type_params) {
+                        return;
                     }
+                    if let Some(sym) = self.ctx.symbol_at(type_doc, *at)
+                        && let Some(wrapper) = classify_std_wrapper(sym, self.members)
+                    {
+                        let (rule, value_arity) = std_wrapper_rule(wrapper, tr);
+                        let extra_args_external = args
+                            .get(value_arity..)
+                            .unwrap_or(&[])
+                            .iter()
+                            .all(|a| self.is_purely_external(type_doc, a, type_params));
+                        if args.len() >= value_arity && extra_args_external {
+                            match rule {
+                                WrapperRule::NoOp => return,
+                                WrapperRule::Propagate(indices) => {
+                                    for &idx in indices {
+                                        if let Some(arg) = args.get(idx) {
+                                            self.resolve_field(
+                                                type_doc,
+                                                arg,
+                                                type_params,
+                                                tr,
+                                                method,
+                                                chain,
+                                                visited,
+                                                targets,
+                                                reasons,
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
+                                WrapperRule::Unknown => {}
+                            }
+                        }
+                    }
+                    push_reason(reasons, "wrapper_type");
                     return;
                 }
                 if *segs == 1 && is_primitive(name) {
@@ -575,7 +750,30 @@ impl<'a> Resolver<'a> {
                 }
                 push_reason(reasons, "missing_field_impl");
             }
-            TyRaw::Ref(_) | TyRaw::Slice(_) => {
+            TyRaw::Ref(inner) => {
+                if self.is_purely_external(type_doc, ty, type_params) {
+                    return;
+                }
+                match tr {
+                    // `impl<T: ?Sized> Clone for &T` copies the reference without calling `T::clone`.
+                    "Clone" => {}
+                    "Ord" | "Hash" => {
+                        self.resolve_field(
+                            type_doc,
+                            inner,
+                            type_params,
+                            tr,
+                            method,
+                            chain,
+                            visited,
+                            targets,
+                            reasons,
+                        );
+                    }
+                    _ => push_reason(reasons, "wrapper_type"),
+                }
+            }
+            TyRaw::Slice(_) => {
                 if !self.is_purely_external(type_doc, ty, type_params) {
                     push_reason(reasons, "wrapper_type");
                 }

@@ -387,6 +387,58 @@ pub struct TypeItem {
     pub default_unit_variant: bool,
     /// container-level `#[serde(default)]` / `#[serde(default = "…")]` on a `#[derive(Deserialize)]` struct
     pub serde_default: Option<SerdeContainerDefault>,
+    /// field-level `#[serde(default = "…")]` named callback paths on a `#[derive(Deserialize)]` struct/enum
+    pub serde_field_defaults: Vec<String>,
+}
+
+/// Expression forms inside formatting macro arguments that can be typed without full inference.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FmtExpr {
+    /// Plain expression shape (`Shape::Local`, `Shape::Field`, `Shape::Named`, `Shape::CallPath`, …).
+    Shape(Shape),
+    /// Non-range indexing expression (`cmds[0]`).
+    Index(Box<FmtExpr>),
+    /// Reference (`&x` / `&mut x`).
+    Ref(Box<FmtExpr>),
+    /// Dereference (`*x`).
+    Deref(Box<FmtExpr>),
+    /// Any other expression (handled conservatively).
+    Other,
+}
+
+/// One argument passed after the format string in a formatting macro call.
+#[derive(Debug, Clone)]
+pub struct FmtArg {
+    /// Named argument key (`cmd` in `format!("{cmd:?}", cmd = expr)`), when written.
+    pub name: Option<String>,
+    /// Parsed argument expression shape.
+    pub expr: FmtExpr,
+}
+
+/// A formatting macro invocation (`format!`, `format_args!`, `write!`, `writeln!`, `print!`,
+/// `println!`, `eprint!`, `eprintln!`) observed in source, including when nested inside another
+/// macro (e.g. `assert!(format!("{:?}", cmds[0]).contains(...))`).
+#[derive(Debug, Clone)]
+pub struct FormatMacro {
+    /// Position of the macro's last path segment (`format`, `write`, …).
+    pub at: Pos,
+    /// Macro name (`format`, `format_args`, `write`, `writeln`, `print`, `println`, `eprint`, `eprintln`).
+    pub name: String,
+    /// Static format string literal.
+    pub fmt_str: String,
+    /// Arguments following the format string (positional and `name = expr`).
+    pub args: Vec<FmtArg>,
+}
+
+/// A `let` statement binding a single identifier, with its optional type annotation and full span.
+#[derive(Debug, Clone)]
+pub struct LocalLet {
+    /// Position of the bound identifier.
+    pub at: Pos,
+    /// Written type annotation (`let x: T = …`), if any.
+    pub ty: Option<TyRaw>,
+    /// Range of the entire `let` statement (annotation + initializer).
+    pub range: Range,
 }
 
 /// An out-of-line module declaration (`mod name;`) with its `#[path]` override, enclosing inline
@@ -475,6 +527,12 @@ pub struct Syntax {
     pub field_writes: Vec<FieldWrite>,
     /// return and trailing block expressions inside functions: `(pos, shape)`
     pub returns: Vec<(Pos, Shape)>,
+    /// formatting macro calls (`format!`, `println!`, `write!`, …), including nested inside macros
+    pub format_macros: Vec<FormatMacro>,
+    /// single-identifier `let` bindings with optional written type and full statement range
+    pub local_lets: Vec<LocalLet>,
+    /// lexical scope ranges (blocks, match arms, loops, closures, `if` expressions)
+    pub lexical_scopes: Vec<Range>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -555,6 +613,9 @@ impl Syntax {
             locals,
             field_writes,
             returns,
+            format_macros,
+            local_lets,
+            lexical_scopes,
         } = self;
         calls.shrink_to_fit();
         conds.shrink_to_fit();
@@ -593,6 +654,9 @@ impl Syntax {
         locals.shrink_to_fit();
         field_writes.shrink_to_fit();
         returns.shrink_to_fit();
+        format_macros.shrink_to_fit();
+        local_lets.shrink_to_fit();
+        lexical_scopes.shrink_to_fit();
     }
 }
 
@@ -1243,6 +1307,126 @@ fn serde_container_default(attrs: &[syn::Attribute]) -> Option<SerdeContainerDef
         }
     }
     out
+}
+
+/// Field-level `#[serde(default = "path")]` named callbacks on a `#[derive(Deserialize)]` struct
+/// or enum (including under `#[cfg_attr(..., serde(...))]`). Bare field-level `#[serde(default)]`
+/// without a path is intentionally excluded.
+fn serde_field_defaults<'a>(
+    item_attrs: &[syn::Attribute],
+    fields: impl Iterator<Item = &'a syn::Field>,
+) -> Vec<String> {
+    if !has_derive_deserialize(item_attrs) {
+        return Vec::new();
+    }
+    fn parse_field_serde_meta(
+        meta: syn::meta::ParseNestedMeta<'_>,
+        out: &mut Vec<String>,
+    ) -> syn::Result<()> {
+        if meta.path.is_ident("default") {
+            if meta.input.peek(syn::Token![=]) {
+                let value: syn::Expr = meta.value()?.parse()?;
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) = value
+                {
+                    let path = s.value().split_whitespace().collect::<String>();
+                    if !path.is_empty() && !out.contains(&path) {
+                        out.push(path);
+                    }
+                }
+            }
+        } else if meta.input.peek(syn::Token![=]) {
+            let _: syn::Expr = meta.value()?.parse()?;
+        } else if meta.input.peek(syn::token::Paren) {
+            let content;
+            let _ = syn::parenthesized!(content in meta.input);
+            let _: TokenStream = content.parse()?;
+        }
+        Ok(())
+    }
+
+    let mut out = Vec::new();
+    for f in fields {
+        for a in &f.attrs {
+            if a.path().is_ident("serde") {
+                let _ = a.parse_nested_meta(|meta| parse_field_serde_meta(meta, &mut out));
+            } else if a.path().is_ident("cfg_attr") {
+                let _ = a.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("serde") {
+                        let _ =
+                            meta.parse_nested_meta(|inner| parse_field_serde_meta(inner, &mut out));
+                    } else if meta.input.peek(syn::token::Paren) {
+                        let content;
+                        let _ = syn::parenthesized!(content in meta.input);
+                        let _: TokenStream = content.parse()?;
+                    } else if meta.input.peek(syn::Token![=]) {
+                        let _ = meta.value()?.parse::<syn::Expr>();
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    out
+}
+
+fn is_format_macro_name(name: &str) -> bool {
+    matches!(
+        name,
+        "format"
+            | "format_args"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "write"
+            | "writeln"
+    )
+}
+
+struct ParsedFmtMacro {
+    fmt_str: String,
+    args: Vec<(Option<String>, syn::Expr)>,
+}
+
+fn parse_format_macro_tokens(name: &str, tokens: TokenStream) -> Option<ParsedFmtMacro> {
+    let has_writer = matches!(name, "write" | "writeln");
+    syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream<'_>| -> syn::Result<ParsedFmtMacro> {
+            if has_writer {
+                let _: syn::Expr = input.parse()?;
+                let _: syn::Token![,] = input.parse()?;
+            }
+            let fmt_lit: syn::LitStr = input.parse()?;
+            let mut args = Vec::new();
+            while !input.is_empty() {
+                let _: syn::Token![,] = input.parse()?;
+                if input.is_empty() {
+                    break;
+                }
+                if input.peek(syn::Ident)
+                    && input.peek2(syn::Token![=])
+                    && !input.peek3(syn::Token![=])
+                {
+                    let ident: syn::Ident = input.parse()?;
+                    let _: syn::Token![=] = input.parse()?;
+                    let expr: syn::Expr = input.parse()?;
+                    args.push((Some(ident.to_string()), expr));
+                } else {
+                    let expr: syn::Expr = input.parse()?;
+                    args.push((None, expr));
+                }
+            }
+            Ok(ParsedFmtMacro {
+                fmt_str: fmt_lit.value(),
+                args,
+            })
+        },
+        tokens,
+    )
+    .ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1931,6 +2115,77 @@ impl Walker<'_> {
         }
     }
 
+    fn fmt_expr(&self, e: &syn::Expr) -> FmtExpr {
+        match e {
+            syn::Expr::Paren(p) => self.fmt_expr(&p.expr),
+            syn::Expr::Group(g) => self.fmt_expr(&g.expr),
+            syn::Expr::Reference(r) => FmtExpr::Ref(Box::new(self.fmt_expr(&r.expr))),
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+                FmtExpr::Deref(Box::new(self.fmt_expr(&u.expr)))
+            }
+            syn::Expr::Index(ix) if !matches!(&*ix.index, syn::Expr::Range(_)) => {
+                FmtExpr::Index(Box::new(self.fmt_expr(&ix.expr)))
+            }
+            _ => {
+                let s = self.shape(e);
+                if s == Shape::Other {
+                    FmtExpr::Other
+                } else {
+                    FmtExpr::Shape(s)
+                }
+            }
+        }
+    }
+
+    fn record_format_macro(&mut self, name_ident: &syn::Ident, tokens: TokenStream) {
+        let name = name_ident.to_string();
+        if !is_format_macro_name(&name) {
+            return;
+        }
+        let Some(parsed) = parse_format_macro_tokens(&name, tokens) else {
+            return;
+        };
+        let args = parsed
+            .args
+            .iter()
+            .map(|(arg_name, expr)| FmtArg {
+                name: arg_name.clone(),
+                expr: self.fmt_expr(expr),
+            })
+            .collect();
+        self.out.format_macros.push(FormatMacro {
+            at: self.pos(name_ident.span().start()),
+            name,
+            fmt_str: parsed.fmt_str,
+            args,
+        });
+    }
+
+    fn scan_tokens_for_format_macros(&mut self, ts: TokenStream) {
+        let trees: Vec<TokenTree> = ts.into_iter().collect();
+        let mut i = 0;
+        while i < trees.len() {
+            if let Some(TokenTree::Ident(ident)) = trees.get(i)
+                && let Some(TokenTree::Punct(p)) = trees.get(i + 1)
+                && p.as_char() == '!'
+                && let Some(TokenTree::Group(g)) = trees.get(i + 2)
+            {
+                let name = ident.to_string();
+                if is_format_macro_name(&name) {
+                    let syn_ident = syn::Ident::new(&name, ident.span());
+                    self.record_format_macro(&syn_ident, g.stream());
+                }
+                self.scan_tokens_for_format_macros(g.stream());
+                i += 3;
+                continue;
+            }
+            if let TokenTree::Group(g) = &trees[i] {
+                self.scan_tokens_for_format_macros(g.stream());
+            }
+            i += 1;
+        }
+    }
+
     fn bind_pat_ident(&self, pat: &syn::Pat) -> Option<Pos> {
         match pat {
             syn::Pat::Ident(i) => Some(self.pos(i.ident.span().start())),
@@ -2268,6 +2523,10 @@ fn parse_select_arms(tokens: TokenStream) -> syn::Result<Vec<SelectArm>> {
 
 impl<'ast> Visit<'ast> for Walker<'_> {
     fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
+        let e_range = self.range(e.span());
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((e_range, expr));
+        }
         let recv = self.shape(&e.receiver);
         let turbofish: Vec<TyRaw> = e
             .turbofish
@@ -2311,6 +2570,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_expr_call(&mut self, e: &'ast syn::ExprCall) {
+        let e_range = self.range(e.span());
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((e_range, expr));
+        }
         if let Some(ms) = literal_duration(e) {
             let r = self.range(e.span());
             self.out.durations.push((r, ms));
@@ -2392,20 +2655,51 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_expr_closure(&mut self, e: &'ast syn::ExprClosure) {
+        let range = self.range(e.span());
+        self.out.lexical_scopes.push(range);
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.closures += 1;
         visit::visit_expr_closure(self, e);
         self.closures -= 1;
     }
 
     fn visit_expr_async(&mut self, e: &'ast syn::ExprAsync) {
+        let range = self.range(e.span());
+        self.out.lexical_scopes.push(range);
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
         self.closures += 1;
         visit::visit_expr_async(self, e);
         self.closures -= 1;
     }
 
+    fn visit_expr_block(&mut self, e: &'ast syn::ExprBlock) {
+        let range = self.range(e.span());
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
+        visit::visit_expr_block(self, e);
+    }
+
+    fn visit_expr_for_loop(&mut self, e: &'ast syn::ExprForLoop) {
+        let range = self.range(e.span());
+        self.out.lexical_scopes.push(range);
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((range, expr));
+        }
+        visit::visit_expr_for_loop(self, e);
+    }
+
     fn visit_expr_loop(&mut self, e: &'ast syn::ExprLoop) {
         let r = self.range(e.span());
         self.out.loops.push(r);
+        self.out.lexical_scopes.push(r);
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((r, expr));
+        }
         visit::visit_expr_loop(self, e);
     }
 
@@ -2413,10 +2707,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.record_let_cond(&e.cond);
         let r = self.range(e.span());
         self.out.loops.push(r);
+        self.out.lexical_scopes.push(r);
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((r, expr));
+        }
         visit::visit_expr_while(self, e);
     }
 
     fn visit_local(&mut self, l: &'ast syn::Local) {
+        let l_range = self.range(l.span());
+        for expr in cfg::from_syn_attrs(&l.attrs) {
+            self.out.cfg_scopes.push((l_range, expr));
+        }
         if let Some(init) = &l.init
             && let Some(pat) = self.bind_pat(&l.pat)
         {
@@ -2424,14 +2726,21 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.locals.push(LocalBind { pat, init: sh });
         }
         self.visit_local_expected(l);
-        let ident = match &l.pat {
-            syn::Pat::Ident(i) => Some(&i.ident),
+        let (ident, explicit_ty) = match &l.pat {
+            syn::Pat::Ident(i) => (Some(&i.ident), None),
             syn::Pat::Type(t) => match &*t.pat {
-                syn::Pat::Ident(i) => Some(&i.ident),
-                _ => None,
+                syn::Pat::Ident(i) => (Some(&i.ident), Some(self.ty(&t.ty))),
+                _ => (None, None),
             },
-            _ => None,
+            _ => (None, None),
         };
+        if let Some(ident) = ident {
+            self.out.local_lets.push(LocalLet {
+                at: self.pos(ident.span().start()),
+                ty: explicit_ty,
+                range: l_range,
+            });
+        }
         if let (Some(ident), Some(init)) = (ident, &l.init) {
             if let Some(at) = self.builder_of(&init.expr) {
                 self.builder_vars.push((ident.to_string(), at));
@@ -2530,6 +2839,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
+        let e_range = self.range(e.span());
+        self.out.lexical_scopes.push(e_range);
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((e_range, expr));
+        }
         self.record_let_cond(&e.cond);
         self.sub_ifs(e);
         let cond = one_line(&self.text(e.cond.span()));
@@ -2551,9 +2865,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_expr_match(&mut self, e: &'ast syn::ExprMatch) {
+        let e_range = self.range(e.span());
+        for expr in cfg::from_syn_attrs(&e.attrs) {
+            self.out.cfg_scopes.push((e_range, expr));
+        }
         let scrutinee = one_line(&self.text(e.expr.span()));
         let match_at = self.pos(e.span().start());
         for arm in &e.arms {
+            let arm_range = self.range(arm.span());
+            self.out.lexical_scopes.push(arm_range);
+            for expr in cfg::from_syn_attrs(&arm.attrs) {
+                self.out.cfg_scopes.push((arm_range, expr));
+            }
             let mut pat = one_line(&self.text(arm.pat.span()));
             if let Some((_, g)) = &arm.guard {
                 pat = format!("{pat} if {}", one_line(&self.text(g.span())));
@@ -2619,6 +2942,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        if let Some(last) = m.path.segments.last() {
+            self.record_format_macro(&last.ident, m.tokens.clone());
+        }
+        self.scan_tokens_for_format_macros(m.tokens.clone());
         if is_select_macro(m) && self.visit_select(m) {
             return;
         }
@@ -2700,6 +3027,8 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let default_unit_variant = e.variants.iter().any(|v| {
             matches!(v.fields, syn::Fields::Unit) && v.attrs.iter().any(|a| attr_is(a, "default"))
         });
+        let serde_field_defaults =
+            serde_field_defaults(&e.attrs, e.variants.iter().flat_map(|v| v.fields.iter()));
         self.out.type_items.push(TypeItem {
             at: self.pos(e.ident.span().start()),
             kind: TypeItemKind::Enum,
@@ -2707,6 +3036,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             fields,
             default_unit_variant,
             serde_default: None,
+            serde_field_defaults,
         });
         serde_fns(&e.attrs, &mut self.out.serde_fns);
         for v in &e.variants {
@@ -2955,6 +3285,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             .collect();
         let fields = s.fields.iter().map(|f| self.ty(&f.ty)).collect();
         let serde_default = serde_container_default(&s.attrs);
+        let serde_field_defaults = serde_field_defaults(&s.attrs, s.fields.iter());
         self.out.type_items.push(TypeItem {
             at: self.pos(s.ident.span().start()),
             kind: TypeItemKind::Struct,
@@ -2962,6 +3293,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             fields,
             default_unit_variant: false,
             serde_default,
+            serde_field_defaults,
         });
         serde_fns(&s.attrs, &mut self.out.serde_fns);
         for f in &s.fields {
@@ -3021,6 +3353,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             fields: Vec::new(),
             default_unit_variant: false,
             serde_default: None,
+            serde_field_defaults: Vec::new(),
         });
         visit::visit_item_union(self, s);
     }
@@ -3052,12 +3385,15 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             fields: Vec::new(),
             default_unit_variant: false,
             serde_default: None,
+            serde_field_defaults: Vec::new(),
         });
         visit::visit_item_type(self, t);
     }
 
     fn visit_block(&mut self, b: &'ast syn::Block) {
-        self.blocks.push(self.range(b.span()));
+        let range = self.range(b.span());
+        self.out.lexical_scopes.push(range);
+        self.blocks.push(range);
         visit::visit_block(self, b);
         self.blocks.pop();
     }
@@ -3171,6 +3507,8 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.generics.sort_by_key(|g| g.range.start);
     out.deferred_args.sort_by_key(|&(at, idx, _)| (at, idx));
     out.call_expected_types.sort_by_key(|(at, _)| *at);
+    out.format_macros.sort_by_key(|m| m.at);
+    out.local_lets.sort_by_key(|l| l.at);
     out.shrink();
     Some(out)
 }

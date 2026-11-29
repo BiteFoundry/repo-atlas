@@ -1,20 +1,22 @@
-//! Inferred calls from serde deserialization sites to container-level `#[serde(default)]`
-//! implementations (RCA 6).
+//! Inferred calls from serde deserialization sites to container-level `#[serde(default)]` /
+//! `#[serde(default = "path")]` and field-level `#[serde(default = "path")]` named callbacks.
 //!
 //! When a `#[derive(Deserialize)]` struct carries container-level `#[serde(default)]`, the derived
-//! `Deserialize` impl calls `<T as Default>::default()` whenever input fields are missing. When it
-//! carries container-level `#[serde(default = "path")]`, serde calls `path()` instead of
-//! `Default::default()`.
+//! `Deserialize` impl calls `<T as Default>::default()` whenever input fields are missing. When a
+//! container carries `#[serde(default = "path")]` or a field of a `#[derive(Deserialize)]` struct
+//! or enum carries `#[serde(default = "path")]`, serde calls `path()` when omitted from the input.
 //!
 //! At a serde deserialization call site (`serde_json::from_str`, `from_slice`, `from_reader`,
 //! `from_value`, and equivalents in other serde format crates) whose target type `T` is confirmed
 //! by an explicit type argument (`::<T>`) or explicit type annotation (`let x: T = …`,
 //! `let x: Result<T, _> = …`, function return type), this emits an inferred `call` edge to the
-//! resolved default implementation of `T`:
+//! resolved default implementation(s) of `T`:
 //!
-//! - structs without container-level `#[serde(default)]` (including field-level-only defaults)
-//!   produce no edge to the struct's `Default::default`
+//! - structs with only bare field-level `#[serde(default)]` (no named callback) produce no edge to
+//!   the struct's `Default::default`
 //! - structs with container-level `#[serde(default = "path")]` link to `path`, not `Default::default`
+//! - structs/enums with field-level `#[serde(default = "path")]` link to `path` (distinguished in
+//!   `via` as `serde(field default = "path") Type`, conservative when input presence is dynamic)
 //! - call sites whose target type is generic, inferred without annotation, or unresolved produce no
 //!   edge
 use crate::index::{Kind, Pos};
@@ -63,8 +65,8 @@ fn classify_de_call(raw: &str, members: &HashSet<&str>) -> Option<(DeCallKind, S
 }
 
 struct DefaultTarget {
-    defs: Vec<usize>,
-    via: String,
+    /// `(def_idx, via_label)` pairs invoked when deserializing this type.
+    entries: Vec<(usize, String)>,
 }
 
 /// Maps each concrete workspace type SCIP symbol to its manual `impl Default` graph `Def` indexes.
@@ -303,9 +305,9 @@ pub(crate) fn edges(
         }
     }
 
-    // 1. Collect workspace structs that declare container-level `#[serde(default)]` or
-    //    `#[serde(default = "path")]`.
-    let mut container_defaults: HashMap<&str, DefaultTarget> = HashMap::new();
+    // 1. Collect workspace structs/enums that declare container-level `#[serde(default)]` /
+    //    `#[serde(default = "path")]` or field-level `#[serde(default = "path")]` callbacks.
+    let mut default_targets: HashMap<&str, DefaultTarget> = HashMap::new();
     for (di, d) in ctx.ix.documents.iter().enumerate() {
         if skip_doc[di] {
             continue;
@@ -323,16 +325,14 @@ pub(crate) fn edges(
             if !members.contains(sym.package.as_str()) {
                 continue;
             }
-            let Some(ti) = syn
-                .type_items
-                .iter()
-                .find(|t| t.at == def.at && t.kind == TypeItemKind::Struct)
-            else {
+            let Some(ti) = syn.type_items.iter().find(|t| {
+                t.at == def.at && matches!(t.kind, TypeItemKind::Struct | TypeItemKind::Enum)
+            }) else {
                 continue;
             };
-            let Some(sd) = &ti.serde_default else {
+            if ti.serde_default.is_none() && ti.serde_field_defaults.is_empty() {
                 continue;
-            };
+            }
             let ty_name = sym
                 .descriptors
                 .last()
@@ -341,34 +341,47 @@ pub(crate) fn edges(
                     _ => None,
                 })
                 .unwrap_or("");
-            match sd {
-                SerdeContainerDefault::Trait => {
-                    if let Some(list) = manual_defaults.get(&*def.symbol) {
-                        container_defaults.insert(
-                            &def.symbol,
-                            DefaultTarget {
-                                defs: list.clone(),
-                                via: format!("serde(default) {ty_name}"),
-                            },
-                        );
-                    }
+            let mut entries: Vec<(usize, String)> = Vec::new();
+            let mut push_entry = |idx: usize, via: String| {
+                if !entries.iter().any(|(existing, _)| *existing == idx) {
+                    entries.push((idx, via));
                 }
-                SerdeContainerDefault::Fn(path) => {
-                    if let Some(fn_idx) = crate::resolve_serde_fn(ctx.ix, defs, &by_name, di, path)
-                    {
-                        container_defaults.insert(
-                            &def.symbol,
-                            DefaultTarget {
-                                defs: vec![fn_idx],
-                                via: format!("serde(default = \"{path}\") {ty_name}"),
-                            },
-                        );
+            };
+            if ti.kind == TypeItemKind::Struct
+                && let Some(sd) = &ti.serde_default
+            {
+                match sd {
+                    SerdeContainerDefault::Trait => {
+                        if let Some(list) = manual_defaults.get(&*def.symbol) {
+                            let via = format!("serde(default) {ty_name}");
+                            for &idx in list {
+                                push_entry(idx, via.clone());
+                            }
+                        }
+                    }
+                    SerdeContainerDefault::Fn(path) => {
+                        if let Some(fn_idx) =
+                            crate::resolve_serde_fn(ctx.ix, defs, &by_name, di, path)
+                        {
+                            push_entry(fn_idx, format!("serde(default = \"{path}\") {ty_name}"));
+                        }
                     }
                 }
             }
+            for path in &ti.serde_field_defaults {
+                if let Some(fn_idx) = crate::resolve_serde_fn(ctx.ix, defs, &by_name, di, path) {
+                    push_entry(
+                        fn_idx,
+                        format!("serde(field default = \"{path}\") {ty_name}"),
+                    );
+                }
+            }
+            if !entries.is_empty() {
+                default_targets.insert(&def.symbol, DefaultTarget { entries });
+            }
         }
     }
-    if container_defaults.is_empty() {
+    if default_targets.is_empty() {
         return Vec::new();
     }
 
@@ -438,11 +451,12 @@ pub(crate) fn edges(
             let Some(target_sym) = target_sym else {
                 continue;
             };
-            let Some(target) = container_defaults.get(target_sym) else {
+            let Some(target) = default_targets.get(target_sym) else {
                 continue;
             };
             let cond = ctx.cond_at(di, r.at, from);
-            for &to in &target.defs {
+            for (to, via) in &target.entries {
+                let to = *to;
                 if to == from {
                     continue;
                 }
@@ -458,7 +472,7 @@ pub(crate) fn edges(
                             to,
                             kind: EdgeKind::Call,
                             cond: cond.clone(),
-                            via: Some(target.via.clone()),
+                            via: Some(via.clone()),
                             inferred: true,
                         },
                     ));
