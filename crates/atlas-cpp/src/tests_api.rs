@@ -612,7 +612,10 @@ fn strings(e: &Entity, file_name: &str) -> Vec<String> {
                     d.trim_matches('"').to_string()
                 }
             };
-            if !(s.contains('/') && s.ends_with(file_name)) {
+            if !s
+                .rsplit_once(['/', '\\'])
+                .is_some_and(|(_, leaf)| leaf == file_name)
+            {
                 out.push(s);
             }
         }

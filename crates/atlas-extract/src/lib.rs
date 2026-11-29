@@ -197,9 +197,11 @@ pub struct UnresolvedCallBreakdown {
     pub derived_remaining: usize,
     /// raw SCIP `no_symbol` sites (matches `call_sites.no_symbol`)
     pub no_symbol: usize,
-    /// share of `no_symbol` under an inactive or narrower `#[cfg(...)]` scope
+    /// share of `no_symbol` under a cfg known to be false for the indexed configuration
     pub no_symbol_inactive_cfg: usize,
-    /// share of `no_symbol` outside any inactive/narrower `#[cfg(...)]` scope
+    /// share of `no_symbol` whose enclosing cfg cannot be evaluated with the supplied metadata
+    pub no_symbol_unknown_cfg: usize,
+    /// all other `no_symbol` sites, including those under a cfg known to be true
     pub no_symbol_other: usize,
     /// calls still unresolved after subtracting `derived_resolved`
     /// (`no_symbol + raw_no_definition_other + derived_remaining`)
@@ -2059,6 +2061,7 @@ fn count_calls(
     let mut c = CallSites::default();
     let mut dc = DerivedCalls::default();
     let mut no_symbol_inactive_cfg = 0usize;
+    let mut no_symbol_unknown_cfg = 0usize;
     for (di, d) in ctx.ix.documents.iter().enumerate() {
         let Some(syn) = ctx.syntax[di].as_ref().filter(|_| !skip_doc[di]) else {
             continue;
@@ -2068,9 +2071,9 @@ fn count_calls(
             .package_of(&d.path)
             .and_then(|p| resolved.and_then(|r| r.product.get(&p.name)));
         for call in &syn.calls {
-            let Some(from) = ctx.enclosing(di, call.at).filter(|&i| ctx.is_graph(i)) else {
+            if !ctx.enclosing(di, call.at).is_some_and(|i| ctx.is_graph(i)) {
                 continue;
-            };
+            }
             let unresolved = match ctx.symbol_at(di, call.at) {
                 // a constructor: `Some(x)`, `Wrapper(x)`
                 Some(raw) if !raw.ends_with(").") => continue,
@@ -2105,23 +2108,17 @@ fn count_calls(
                 }
                 None => {
                     c.no_symbol += 1;
-                    let fn_range = ctx.range(from);
                     let cfgs = syn.cfgs_at(call.at);
-                    let eval_false = !cfgs.is_empty()
-                        && (target_cfg.is_some() || pkg_features.is_some())
-                        && cfg::CfgExpr::all(cfgs).eval(&cfg::CfgContext {
+                    if !cfgs.is_empty() {
+                        match cfg::CfgExpr::all(cfgs).eval(&cfg::CfgContext {
                             test: false,
                             features: pkg_features,
                             target: target_cfg,
-                        }) == cfg::Tri::False;
-                    let in_narrower_cfg_scope = syn.cfg_scopes.iter().any(|(r, _)| {
-                        r.contains(call.at)
-                            && fn_range.start <= r.start
-                            && r.end <= fn_range.end
-                            && *r != fn_range
-                    });
-                    if eval_false || in_narrower_cfg_scope {
-                        no_symbol_inactive_cfg += 1;
+                        }) {
+                            cfg::Tri::False => no_symbol_inactive_cfg += 1,
+                            cfg::Tri::Unknown => no_symbol_unknown_cfg += 1,
+                            cfg::Tri::True => {}
+                        }
                     }
                     Some("no symbol")
                 }
@@ -2151,7 +2148,8 @@ fn count_calls(
         derived_remaining,
         no_symbol: c.no_symbol,
         no_symbol_inactive_cfg,
-        no_symbol_other: c.no_symbol.saturating_sub(no_symbol_inactive_cfg),
+        no_symbol_unknown_cfg,
+        no_symbol_other: c.no_symbol - no_symbol_inactive_cfg - no_symbol_unknown_cfg,
         remaining_after_derived,
         remaining_after_derived_ratio: ratio(remaining_after_derived, c.total),
     };

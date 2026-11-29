@@ -1285,6 +1285,10 @@ fn main() {
     {
         inactive_platform_call();
     }
+    #[cfg(any())]
+    { definitely_inactive(); }
+    #[cfg(all())]
+    { definitely_active(); }
     mystery_call();
 }
 "#;
@@ -1714,14 +1718,15 @@ fn main() {
 
     // Raw SCIP vs post-resolution breakdown separates derived resolution and inactive cfg.
     let br = &report.unresolved_call_breakdown;
-    assert_eq!(report.unresolved_calls, 8); // raw: 6 no_definition + 2 no_symbol
+    assert_eq!(report.unresolved_calls, 10); // raw: 6 no_definition + 4 no_symbol
     assert_eq!(br.raw_no_definition, 6);
     assert_eq!(br.raw_no_definition_derived, 6);
     assert_eq!(br.raw_no_definition_other, 0);
     assert_eq!(br.derived_resolved, 4);
     assert_eq!(br.derived_remaining, 2);
-    assert_eq!(br.no_symbol, 2);
+    assert_eq!(br.no_symbol, 4);
     assert_eq!(br.no_symbol_inactive_cfg, 1);
-    assert_eq!(br.no_symbol_other, 1);
-    assert_eq!(br.remaining_after_derived, 4); // 2 unresolved shadow wrappers + 2 no_symbol
+    assert_eq!(br.no_symbol_unknown_cfg, 1);
+    assert_eq!(br.no_symbol_other, 2);
+    assert_eq!(br.remaining_after_derived, 6); // 2 unresolved shadow wrappers + 4 no_symbol
 }
