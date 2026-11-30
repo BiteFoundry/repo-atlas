@@ -49,6 +49,9 @@ pub(crate) struct ExecEvidence {
     /// Per document: reference positions reached via a spawn sink outside `found.spawn[doc]`
     /// (e.g. `let f = worker; thread::spawn(f);` or `let c = || worker(); thread::spawn(c);`).
     spawn_refs: Vec<HashSet<Pos>>,
+    /// Per document: reference positions live only via an inferred external callback, with
+    /// `"callback <package>::<method>"` provenance.
+    inferred_refs: Vec<HashMap<Pos, String>>,
     /// Per document: whether AST syntax was available (`false` falls back to legacy non-self).
     has_syntax: Vec<bool>,
 }
@@ -56,6 +59,7 @@ pub(crate) struct ExecEvidence {
 impl ExecEvidence {
     pub(crate) fn analyze(
         ctx: &Ctx<'_>,
+        members: &HashSet<&str>,
         skip_doc: &[bool],
         impls: &HashMap<(&str, &str), Vec<usize>>,
         found: &adapters::Found,
@@ -80,22 +84,33 @@ impl ExecEvidence {
             |di| ctx.ix.documents[di].refs.len(),
             |di| {
                 if !has_syntax[di] {
-                    return (HashSet::new(), HashSet::new());
+                    return (HashSet::new(), HashSet::new(), HashMap::new());
                 }
-                analyze_document(ctx, di, impls, found, &ws_summary, &discarded_lazy[di])
+                analyze_document(
+                    ctx,
+                    members,
+                    di,
+                    impls,
+                    found,
+                    &ws_summary,
+                    &discarded_lazy[di],
+                )
             },
         );
 
         let mut active_refs = Vec::with_capacity(doc_count);
         let mut spawn_refs = Vec::with_capacity(doc_count);
-        for (a, s) in per_doc {
+        let mut inferred_refs = Vec::with_capacity(doc_count);
+        for (a, s, inf) in per_doc {
             active_refs.push(a);
             spawn_refs.push(s);
+            inferred_refs.push(inf);
         }
 
         Self {
             active_refs,
             spawn_refs,
+            inferred_refs,
             has_syntax,
         }
     }
@@ -116,6 +131,11 @@ impl ExecEvidence {
     /// Whether the reference at `(doc, at)` is reached through a spawn boundary.
     pub(crate) fn is_spawned(&self, doc: usize, at: Pos) -> bool {
         self.spawn_refs[doc].contains(&at)
+    }
+
+    /// Provenance label when `(doc, at)` is live only through an inferred external callback.
+    pub(crate) fn inferred_via(&self, doc: usize, at: Pos) -> Option<&str> {
+        self.inferred_refs[doc].get(&at).map(String::as_str)
     }
 }
 
@@ -878,7 +898,30 @@ fn discarded_lazy_calls(ctx: &Ctx<'_>, doc: usize, syn: &Syntax) -> HashSet<Pos>
     out
 }
 
+enum ArgExec {
+    None,
+    Confirmed { spawn: bool },
+    Inferred(String),
+}
+
+/// Returns `"callback <package>::<method>"` when `raw` is a non-workspace, non-std function or
+/// method symbol that is not known to be non-executing.
+fn external_inferred_callback_via(raw: &str, members: &HashSet<&str>) -> Option<String> {
+    let sym = Symbol::parse(raw)?;
+    if members.contains(sym.package.as_str())
+        || matches!(sym.package.as_str(), "core" | "std" | "alloc")
+        || is_non_executing_symbol(raw, &sym)
+    {
+        return None;
+    }
+    let method = sym.method()?;
+    Some(format!("callback {}::{method}", sym.package))
+}
+
 /// Checks whether an external (non-workspace) call at `(doc, at)` executes argument `arg_idx`.
+/// When `inferred_members` is `Some`, non-std external calls outside `inferred_members` that match
+/// no confirmed rule return [`ArgExec::Inferred`].
+#[allow(clippy::too_many_arguments)]
 fn external_call_executes_arg(
     ctx: &Ctx<'_>,
     doc: usize,
@@ -887,17 +930,18 @@ fn external_call_executes_arg(
     method: bool,
     arg_idx: usize,
     discarded_lazy: &HashSet<Pos>,
-) -> (bool, bool) {
+    inferred_members: Option<&HashSet<&str>>,
+) -> ArgExec {
     if let Some(raw) = ctx.symbol_at(doc, at) {
         if let Some(sym) = Symbol::parse(raw) {
             if is_non_executing_symbol(raw, &sym) {
-                return (false, false);
+                return ArgExec::None;
             }
             if is_direct_spawn_symbol(raw, &sym, Some(arg_idx)) {
-                return (true, true);
+                return ArgExec::Confirmed { spawn: true };
             }
             if dependency_callback(sym.package.as_str(), raw, arg_idx) {
-                return (true, false);
+                return ArgExec::Confirmed { spawn: false };
             }
             if matches!(
                 sym.package.as_str(),
@@ -918,36 +962,41 @@ fn external_call_executes_arg(
                     && is_lazy_iterator_adapter_name(name)
                     && discarded_lazy.contains(&at)
                 {
-                    return (false, false);
+                    return ArgExec::None;
                 }
-                return (true, false);
+                return ArgExec::Confirmed { spawn: false };
             }
         }
         if let Some(sig) = ctx.ix.symbols.get(raw).and_then(|info| info.sig.as_deref())
             && sig_param_is_callable(sig, method, arg_idx)
         {
-            return (true, false);
+            return ArgExec::Confirmed { spawn: false };
         }
-        return (false, false);
+        if let Some(members) = inferred_members
+            && let Some(via) = external_inferred_callback_via(raw, members)
+        {
+            return ArgExec::Inferred(via);
+        }
+        return ArgExec::None;
     }
     // No SCIP symbol at call head (e.g. synthetic test without std symbol entries): fall back to
     // known std executing method/function names, while respecting non-executing wrappers.
     let Some(call) = call_at(syn, at) else {
-        return (false, false);
+        return ArgExec::None;
     };
     if matches!(
         call.name.as_str(),
         "black_box" | "identity" | "drop" | "forget" | "Some" | "Ok" | "Err" | "AssertUnwindSafe"
     ) {
-        return (false, false);
+        return ArgExec::None;
     }
     if SPAWN_NAMES.contains(&call.name.as_str()) {
-        return (true, true);
+        return ArgExec::Confirmed { spawn: true };
     }
     if is_known_exec_api_name(&call.name, method, arg_idx) {
-        return (true, false);
+        return ArgExec::Confirmed { spawn: false };
     }
-    (false, false)
+    ArgExec::None
 }
 
 /// Checks whether a macro call site `(doc, callee_at)` executes any callable argument.
@@ -1023,8 +1072,7 @@ fn macro_callee_executes(
     (false, false)
 }
 
-/// Checks whether a call `ca` at `(doc, ca.at)` executes argument `arg_idx`, returning
-/// `(executes, is_spawn)`.
+/// Checks whether a call `ca` at `(doc, ca.at)` executes argument `arg_idx`.
 #[allow(clippy::too_many_arguments)]
 fn call_executes_arg(
     ctx: &Ctx<'_>,
@@ -1035,7 +1083,8 @@ fn call_executes_arg(
     discarded_lazy: &HashSet<Pos>,
     ca: &CallArgs,
     arg_idx: usize,
-) -> (bool, bool) {
+    inferred_members: Option<&HashSet<&str>>,
+) -> ArgExec {
     // 1. Spawn range already established by adapters (direct spawn or spawn wrapper).
     if let Some(call) = call_at(syn, ca.at)
         && let Some(arg_range) = call.args.get(arg_idx)
@@ -1043,7 +1092,7 @@ fn call_executes_arg(
             .iter()
             .any(|sr| sr.start <= arg_range.start && arg_range.end <= sr.end)
     {
-        return (true, true);
+        return ArgExec::Confirmed { spawn: true };
     }
 
     if let Some(raw) = ctx.symbol_at(doc, ca.at) {
@@ -1055,12 +1104,12 @@ fn call_executes_arg(
                 .get(&callee)
                 .is_some_and(|ps| ps.contains(&p_idx));
             if exec {
-                return (true, false);
+                return ArgExec::Confirmed { spawn: false };
             }
             // Fall through only if `raw` is a workspace trait method (defaulted trait method
             // whose overriding impls may execute the parameter).
             if !ctx.ix.is_trait_method(raw) {
-                return (false, false);
+                return ArgExec::None;
             }
         }
         // 3. Workspace trait method call.
@@ -1072,20 +1121,29 @@ fn call_executes_arg(
             if let Some(ps) = ws.trait_exec_params.get(&key) {
                 let p_idx = call_arg_to_param(ca.method, true, arg_idx);
                 if ps.contains(&p_idx) || (!ca.method && ps.contains(&arg_idx)) {
-                    return (true, false);
+                    return ArgExec::Confirmed { spawn: false };
                 }
             }
             if let Some(sig) = ctx.ix.symbols.get(raw).and_then(|i| i.sig.as_deref())
                 && sig_param_is_callable(sig, ca.method, arg_idx)
             {
-                return (true, false);
+                return ArgExec::Confirmed { spawn: false };
             }
-            return (false, false);
+            return ArgExec::None;
         }
     }
 
     // 4. External / std call.
-    external_call_executes_arg(ctx, doc, syn, ca.at, ca.method, arg_idx, discarded_lazy)
+    external_call_executes_arg(
+        ctx,
+        doc,
+        syn,
+        ca.at,
+        ca.method,
+        arg_idx,
+        discarded_lazy,
+        inferred_members,
+    )
 }
 
 /// Evaluates a [`CallableExpr`] into a set of tracked [`ParamVal`]s inside a workspace function.
@@ -1727,15 +1785,19 @@ fn analyze_workspace_params<'a>(
             }
             for ca in &syn.callable.call_args {
                 for (arg_idx, arg_expr) in &ca.args {
-                    let (exec, _) = call_executes_arg(
-                        ctx,
-                        di,
-                        syn,
-                        found,
-                        &snapshot_ws,
-                        &discarded_lazy[di],
-                        ca,
-                        *arg_idx,
+                    let exec = matches!(
+                        call_executes_arg(
+                            ctx,
+                            di,
+                            syn,
+                            found,
+                            &snapshot_ws,
+                            &discarded_lazy[di],
+                            ca,
+                            *arg_idx,
+                            None,
+                        ),
+                        ArgExec::Confirmed { .. }
                     );
                     if exec {
                         let tags = eval_origin_expr(
@@ -1956,15 +2018,19 @@ fn analyze_workspace_params<'a>(
                         );
                     }
                     for (arg_idx, arg_expr) in &ca.args {
-                        let (exec, _) = call_executes_arg(
-                            ctx,
-                            body.doc,
-                            syn,
-                            found,
-                            &snapshot_ws,
-                            &discarded_lazy[body.doc],
-                            ca,
-                            *arg_idx,
+                        let exec = matches!(
+                            call_executes_arg(
+                                ctx,
+                                body.doc,
+                                syn,
+                                found,
+                                &snapshot_ws,
+                                &discarded_lazy[body.doc],
+                                ca,
+                                *arg_idx,
+                                None,
+                            ),
+                            ArgExec::Confirmed { .. }
                         );
                         if exec {
                             let vals = eval_param_expr(
@@ -2365,18 +2431,20 @@ fn eval_returned_callable_expr<'a>(
 /// Runs per-function execution evidence analysis for one document.
 fn analyze_document(
     ctx: &Ctx<'_>,
+    members: &HashSet<&str>,
     doc: usize,
     impls: &HashMap<(&str, &str), Vec<usize>>,
     found: &adapters::Found,
     ws: &WorkspaceParamSummary<'_>,
     discarded_lazy: &HashSet<Pos>,
-) -> (HashSet<Pos>, HashSet<Pos>) {
+) -> (HashSet<Pos>, HashSet<Pos>, HashMap<Pos, String>) {
     let Some(syn) = ctx.syntax[doc].as_ref() else {
-        return (HashSet::new(), HashSet::new());
+        return (HashSet::new(), HashSet::new(), HashMap::new());
     };
     let d = &ctx.ix.documents[doc];
     let mut active_refs = HashSet::new();
     let mut spawn_refs = HashSet::new();
+    let mut inferred_refs = HashMap::new();
 
     // Collect every function defined in this document.
     let doc_defs: Vec<usize> = ctx
@@ -2558,33 +2626,57 @@ fn analyze_document(
         }
 
         // 2. Top-down activation fixed point for closures and callable values inside `from`.
-        let mut active_closures: HashSet<usize> = HashSet::new();
-        let mut spawned_closures: HashSet<usize> = HashSet::new();
-        let mut active_macro_closures: HashSet<usize> = HashSet::new();
-        let mut spawned_macro_closures: HashSet<usize> = HashSet::new();
-        let mut active_fn_refs: HashSet<Pos> = HashSet::new();
-        let mut spawned_fn_refs: HashSet<Pos> = HashSet::new();
+        #[derive(Default)]
+        struct ActState {
+            active_closures: HashSet<usize>,
+            spawned_closures: HashSet<usize>,
+            inferred_closures: HashMap<usize, String>,
+            active_macro_closures: HashSet<usize>,
+            spawned_macro_closures: HashSet<usize>,
+            inferred_macro_closures: HashMap<usize, String>,
+            active_fn_refs: HashSet<Pos>,
+            spawned_fn_refs: HashSet<Pos>,
+            inferred_fn_refs: HashMap<Pos, String>,
+        }
+        let mut st = ActState::default();
 
-        let is_live = |pos: Pos, ac: &HashSet<usize>, amc: &HashSet<usize>| -> bool {
+        let is_live = |pos: Pos, st: &ActState| -> bool {
+            closures.iter().enumerate().all(|(k, cl)| {
+                !cl.body.contains(pos)
+                    || st.active_closures.contains(&k)
+                    || st.inferred_closures.contains_key(&k)
+            }) && macro_closures.iter().enumerate().all(|(k, mc)| {
+                !mc.range.contains(pos)
+                    || st.active_macro_closures.contains(&k)
+                    || st.inferred_macro_closures.contains_key(&k)
+            })
+        };
+        let inferred_ctx = |pos: Pos, st: &ActState| -> Option<String> {
             closures
                 .iter()
                 .enumerate()
-                .all(|(k, cl)| !cl.body.contains(pos) || ac.contains(&k))
-                && macro_closures
-                    .iter()
-                    .enumerate()
-                    .all(|(k, mc)| !mc.range.contains(pos) || amc.contains(&k))
+                .rfind(|(k, cl)| cl.body.contains(pos) && !st.active_closures.contains(k))
+                .and_then(|(k, _)| st.inferred_closures.get(&k).cloned())
+                .or_else(|| {
+                    macro_closures
+                        .iter()
+                        .enumerate()
+                        .rfind(|(k, mc)| {
+                            mc.range.contains(pos) && !st.active_macro_closures.contains(k)
+                        })
+                        .and_then(|(k, _)| st.inferred_macro_closures.get(&k).cloned())
+                })
         };
-        let is_spawn_ctx = |pos: Pos, sc: &HashSet<usize>, smc: &HashSet<usize>| -> bool {
+        let is_spawn_ctx = |pos: Pos, st: &ActState| -> bool {
             found.spawn[doc].iter().any(|r| r.contains(pos))
                 || closures
                     .iter()
                     .enumerate()
-                    .any(|(k, cl)| cl.body.contains(pos) && sc.contains(&k))
+                    .any(|(k, cl)| cl.body.contains(pos) && st.spawned_closures.contains(&k))
                 || macro_closures
                     .iter()
                     .enumerate()
-                    .any(|(k, mc)| mc.range.contains(pos) && smc.contains(&k))
+                    .any(|(k, mc)| mc.range.contains(pos) && st.spawned_macro_closures.contains(&k))
         };
 
         let call_start = syn.calls.partition_point(|c| c.at < range.start);
@@ -2596,24 +2688,43 @@ fn analyze_document(
         fn apply_callable_vals(
             vals: BTreeSet<CallableVal>,
             spawned: bool,
-            active_fn_refs: &mut HashSet<Pos>,
-            spawned_fn_refs: &mut HashSet<Pos>,
-            active_closures: &mut HashSet<usize>,
-            spawned_closures: &mut HashSet<usize>,
+            inferred_via: Option<&str>,
+            st: &mut ActState,
             changed: &mut bool,
         ) {
             for v in vals {
-                match v {
-                    CallableVal::FnRef(pos) => {
-                        *changed |= active_fn_refs.insert(pos);
-                        if spawned {
-                            *changed |= spawned_fn_refs.insert(pos);
+                if let Some(via) = inferred_via {
+                    match v {
+                        CallableVal::FnRef(pos) => {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                st.inferred_fn_refs.entry(pos)
+                            {
+                                e.insert(via.to_string());
+                                *changed = true;
+                            }
+                        }
+                        CallableVal::Closure(k) => {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                st.inferred_closures.entry(k)
+                            {
+                                e.insert(via.to_string());
+                                *changed = true;
+                            }
                         }
                     }
-                    CallableVal::Closure(k) => {
-                        *changed |= active_closures.insert(k);
-                        if spawned {
-                            *changed |= spawned_closures.insert(k);
+                } else {
+                    match v {
+                        CallableVal::FnRef(pos) => {
+                            *changed |= st.active_fn_refs.insert(pos);
+                            if spawned {
+                                *changed |= st.spawned_fn_refs.insert(pos);
+                            }
+                        }
+                        CallableVal::Closure(k) => {
+                            *changed |= st.active_closures.insert(k);
+                            if spawned {
+                                *changed |= st.spawned_closures.insert(k);
+                            }
                         }
                     }
                 }
@@ -2629,9 +2740,7 @@ fn analyze_document(
                 .iter()
                 .take_while(|c| range.contains(c.at))
             {
-                if ctx.enclosing(doc, c.at) != Some(from)
-                    || !is_live(c.at, &active_closures, &active_macro_closures)
-                {
+                if ctx.enclosing(doc, c.at) != Some(from) || !is_live(c.at, &st) {
                     continue;
                 }
                 if !c.method
@@ -2640,16 +2749,9 @@ fn analyze_document(
                     && let Some(lsym) = local_key_at(ctx, doc, c.at)
                     && let Some(vals) = local_vals.get(&lsym)
                 {
-                    let sp = is_spawn_ctx(c.at, &spawned_closures, &spawned_macro_closures);
-                    apply_callable_vals(
-                        vals.clone(),
-                        sp,
-                        &mut active_fn_refs,
-                        &mut spawned_fn_refs,
-                        &mut active_closures,
-                        &mut spawned_closures,
-                        &mut changed,
-                    );
+                    let sp = is_spawn_ctx(c.at, &st);
+                    let inf = inferred_ctx(c.at, &st);
+                    apply_callable_vals(vals.clone(), sp, inf.as_deref(), &mut st, &mut changed);
                 }
             }
             let mhead_start = syn
@@ -2660,25 +2762,16 @@ fn analyze_document(
                 .iter()
                 .take_while(|&&p| range.contains(p))
             {
-                if ctx.enclosing(doc, at) != Some(from)
-                    || !is_live(at, &active_closures, &active_macro_closures)
-                {
+                if ctx.enclosing(doc, at) != Some(from) || !is_live(at, &st) {
                     continue;
                 }
                 if ctx.symbol_at(doc, at).is_none()
                     && let Some(lsym) = local_key_at(ctx, doc, at)
                     && let Some(vals) = local_vals.get(&lsym)
                 {
-                    let sp = is_spawn_ctx(at, &spawned_closures, &spawned_macro_closures);
-                    apply_callable_vals(
-                        vals.clone(),
-                        sp,
-                        &mut active_fn_refs,
-                        &mut spawned_fn_refs,
-                        &mut active_closures,
-                        &mut spawned_closures,
-                        &mut changed,
-                    );
+                    let sp = is_spawn_ctx(at, &st);
+                    let inf = inferred_ctx(at, &st);
+                    apply_callable_vals(vals.clone(), sp, inf.as_deref(), &mut st, &mut changed);
                 }
             }
 
@@ -2686,7 +2779,7 @@ fn analyze_document(
             for ic in &syn.callable.indirect_calls {
                 if !range.contains(ic.at)
                     || ctx.enclosing(doc, ic.at) != Some(from)
-                    || !is_live(ic.at, &active_closures, &active_macro_closures)
+                    || !is_live(ic.at, &st)
                 {
                     continue;
                 }
@@ -2702,65 +2795,44 @@ fn analyze_document(
                     &ws.passthrough_params,
                     0,
                 );
-                let sp = is_spawn_ctx(ic.at, &spawned_closures, &spawned_macro_closures);
-                apply_callable_vals(
-                    vals,
-                    sp,
-                    &mut active_fn_refs,
-                    &mut spawned_fn_refs,
-                    &mut active_closures,
-                    &mut spawned_closures,
-                    &mut changed,
-                );
+                let sp = is_spawn_ctx(ic.at, &st);
+                let inf = inferred_ctx(ic.at, &st);
+                apply_callable_vals(vals, sp, inf.as_deref(), &mut st, &mut changed);
             }
 
-            // 2c. Explicit `Fn`/`FnMut`/`FnOnce` calls and executing API / workspace / spawn calls.
+            // 2c. Explicit `Fn`/`FnMut`/`FnOnce` calls, external receiver methods, and executing
+            // API / workspace / spawn calls.
             for ca in syn.callable.call_args[ca_start..]
                 .iter()
                 .take_while(|c| range.contains(c.at))
             {
-                if ctx.enclosing(doc, ca.at) != Some(from)
-                    || !is_live(ca.at, &active_closures, &active_macro_closures)
-                {
+                if ctx.enclosing(doc, ca.at) != Some(from) || !is_live(ca.at, &st) {
                     continue;
                 }
-                let base_spawn = is_spawn_ctx(ca.at, &spawned_closures, &spawned_macro_closures);
+                let base_spawn = is_spawn_ctx(ca.at, &st);
+                let base_inf = inferred_ctx(ca.at, &st);
                 if ca.method
-                    && let Some(call) = call_at(syn, ca.at)
-                    && matches!(call.name.as_str(), "call" | "call_mut" | "call_once")
                     && let Some(recv) = &ca.recv
                 {
-                    let vals = eval_callable_expr(
-                        ctx,
-                        doc,
-                        syn,
-                        recv,
-                        None,
-                        &local_vals,
-                        &local_field_vals,
-                        &closure_by_at,
-                        &ws.passthrough_params,
-                        0,
-                    );
-                    apply_callable_vals(
-                        vals,
-                        base_spawn,
-                        &mut active_fn_refs,
-                        &mut spawned_fn_refs,
-                        &mut active_closures,
-                        &mut spawned_closures,
-                        &mut changed,
-                    );
-                }
-                for (arg_idx, arg_expr) in &ca.args {
-                    let (exec, arg_spawn) =
-                        call_executes_arg(ctx, doc, syn, found, ws, discarded_lazy, ca, *arg_idx);
-                    if exec {
+                    let confirmed_recv = call_at(syn, ca.at).is_some_and(|c| {
+                        matches!(c.name.as_str(), "call" | "call_mut" | "call_once")
+                    });
+                    let inferred_recv = if confirmed_recv {
+                        None
+                    } else {
+                        ctx.symbol_at(doc, ca.at)
+                            .filter(|raw| {
+                                ctx.resolve(raw, doc, ca.at).is_none()
+                                    && !ctx.ix.is_trait_method(raw)
+                            })
+                            .and_then(|raw| external_inferred_callback_via(raw, members))
+                    };
+                    if confirmed_recv || inferred_recv.is_some() {
                         let vals = eval_callable_expr(
                             ctx,
                             doc,
                             syn,
-                            arg_expr,
+                            recv,
                             None,
                             &local_vals,
                             &local_field_vals,
@@ -2768,55 +2840,86 @@ fn analyze_document(
                             &ws.passthrough_params,
                             0,
                         );
-                        // Mark `spawn_refs` only for direct spawn calls or already-spawned
-                        // contexts so we preserve `adapters::spawn_wrappers` boundaries cleanly.
-                        let sp = base_spawn || arg_spawn || is_direct_spawn_call(ctx, doc, ca.at);
-                        apply_callable_vals(
-                            vals,
-                            sp,
-                            &mut active_fn_refs,
-                            &mut spawned_fn_refs,
-                            &mut active_closures,
-                            &mut spawned_closures,
-                            &mut changed,
-                        );
+                        let via = inferred_recv.as_deref().or(base_inf.as_deref());
+                        apply_callable_vals(vals, base_spawn, via, &mut st, &mut changed);
                     }
+                }
+                for (arg_idx, arg_expr) in &ca.args {
+                    let arg_exec = call_executes_arg(
+                        ctx,
+                        doc,
+                        syn,
+                        found,
+                        ws,
+                        discarded_lazy,
+                        ca,
+                        *arg_idx,
+                        Some(members),
+                    );
+                    let (arg_spawn, arg_inf) = match arg_exec {
+                        ArgExec::None => continue,
+                        ArgExec::Confirmed { spawn } => (spawn, None),
+                        ArgExec::Inferred(via) => (false, Some(via)),
+                    };
+                    let vals = eval_callable_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        arg_expr,
+                        None,
+                        &local_vals,
+                        &local_field_vals,
+                        &closure_by_at,
+                        &ws.passthrough_params,
+                        0,
+                    );
+                    let via = arg_inf.as_deref().or(base_inf.as_deref());
+                    // Mark `spawn_refs` only for direct spawn calls or already-spawned
+                    // contexts so we preserve `adapters::spawn_wrappers` boundaries cleanly.
+                    let sp = base_spawn || arg_spawn || is_direct_spawn_call(ctx, doc, ca.at);
+                    apply_callable_vals(vals, sp, via, &mut st, &mut changed);
                 }
             }
 
             // 2d. Closures inside macro invocations.
             for (k, mc) in macro_closures.iter().enumerate() {
-                if active_macro_closures.contains(&k) {
+                if st.active_macro_closures.contains(&k) {
                     continue;
                 }
                 // Check enclosing AST closures (and strictly enclosing macro closures).
                 let outer_live = closures.iter().enumerate().all(|(ci, cl)| {
-                    !cl.body.contains(mc.range.start) || active_closures.contains(&ci)
+                    !cl.body.contains(mc.range.start)
+                        || st.active_closures.contains(&ci)
+                        || st.inferred_closures.contains_key(&ci)
                 }) && macro_closures.iter().enumerate().all(|(mk, omc)| {
                     mk == k
                         || !(omc.range.start <= mc.range.start && mc.range.end <= omc.range.end)
-                        || active_macro_closures.contains(&mk)
+                        || st.active_macro_closures.contains(&mk)
+                        || st.inferred_macro_closures.contains_key(&mk)
                 });
                 if !outer_live {
                     continue;
                 }
-                if mc.immediately_called {
-                    changed |= active_macro_closures.insert(k);
-                    if is_spawn_ctx(mc.range.start, &spawned_closures, &spawned_macro_closures) {
-                        changed |= spawned_macro_closures.insert(k);
-                    }
+                let outer_inf = inferred_ctx(mc.range.start, &st);
+                let (exec, sp) = if mc.immediately_called {
+                    (true, false)
                 } else if let Some(callee_at) = mc.arg_of {
-                    let (exec, sp) = macro_callee_executes(ctx, doc, callee_at, impls, ws);
-                    if exec {
-                        changed |= active_macro_closures.insert(k);
-                        if sp
-                            || is_spawn_ctx(
-                                mc.range.start,
-                                &spawned_closures,
-                                &spawned_macro_closures,
-                            )
+                    macro_callee_executes(ctx, doc, callee_at, impls, ws)
+                } else {
+                    (false, false)
+                };
+                if exec {
+                    if let Some(via) = outer_inf {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            st.inferred_macro_closures.entry(k)
                         {
-                            changed |= spawned_macro_closures.insert(k);
+                            e.insert(via);
+                            changed = true;
+                        }
+                    } else {
+                        changed |= st.active_macro_closures.insert(k);
+                        if sp || is_spawn_ctx(mc.range.start, &st) {
+                            changed |= st.spawned_macro_closures.insert(k);
                         }
                     }
                 }
@@ -2826,34 +2929,30 @@ fn analyze_document(
             for &(callee_at, arg_pos) in &syn.callable.macro_callback_refs {
                 if !range.contains(callee_at)
                     || ctx.enclosing(doc, callee_at) != Some(from)
-                    || !is_live(callee_at, &active_closures, &active_macro_closures)
+                    || !is_live(callee_at, &st)
                 {
                     continue;
                 }
                 let (exec, sp) = macro_callee_executes(ctx, doc, callee_at, impls, ws);
                 if exec {
-                    let sp =
-                        sp || is_spawn_ctx(callee_at, &spawned_closures, &spawned_macro_closures);
+                    let sp = sp || is_spawn_ctx(callee_at, &st);
+                    let inf = inferred_ctx(callee_at, &st);
                     if let Some(lsym) = local_key_at(ctx, doc, arg_pos)
                         && let Some(vals) = local_vals.get(&lsym)
                     {
                         apply_callable_vals(
                             vals.clone(),
                             sp,
-                            &mut active_fn_refs,
-                            &mut spawned_fn_refs,
-                            &mut active_closures,
-                            &mut spawned_closures,
+                            inf.as_deref(),
+                            &mut st,
                             &mut changed,
                         );
                     } else if is_fn_ref(ctx, doc, arg_pos) {
                         apply_callable_vals(
                             BTreeSet::from([CallableVal::FnRef(arg_pos)]),
                             sp,
-                            &mut active_fn_refs,
-                            &mut spawned_fn_refs,
-                            &mut active_closures,
-                            &mut spawned_closures,
+                            inf.as_deref(),
+                            &mut st,
                             &mut changed,
                         );
                     }
@@ -2865,7 +2964,7 @@ fn analyze_document(
                 for (ret_at, ret_expr) in &syn.callable.returns {
                     if !range.contains(*ret_at)
                         || ctx.enclosing(doc, *ret_at) != Some(from)
-                        || !is_live(*ret_at, &active_closures, &active_macro_closures)
+                        || !is_live(*ret_at, &st)
                     {
                         continue;
                     }
@@ -2880,16 +2979,9 @@ fn analyze_document(
                         &ws.passthrough_params,
                         0,
                     );
-                    let sp = is_spawn_ctx(*ret_at, &spawned_closures, &spawned_macro_closures);
-                    apply_callable_vals(
-                        vals,
-                        sp,
-                        &mut active_fn_refs,
-                        &mut spawned_fn_refs,
-                        &mut active_closures,
-                        &mut spawned_closures,
-                        &mut changed,
-                    );
+                    let sp = is_spawn_ctx(*ret_at, &st);
+                    let inf = inferred_ctx(*ret_at, &st);
+                    apply_callable_vals(vals, sp, inf.as_deref(), &mut st, &mut changed);
                 }
             }
 
@@ -2898,7 +2990,7 @@ fn analyze_document(
                 for fw in &syn.callable.field_writes {
                     if !range.contains(fw.field_at)
                         || ctx.enclosing(doc, fw.field_at) != Some(from)
-                        || !is_live(fw.field_at, &active_closures, &active_macro_closures)
+                        || !is_live(fw.field_at, &st)
                     {
                         continue;
                     }
@@ -2917,23 +3009,15 @@ fn analyze_document(
                             &ws.passthrough_params,
                             0,
                         );
-                        let sp =
-                            is_spawn_ctx(fw.field_at, &spawned_closures, &spawned_macro_closures);
-                        apply_callable_vals(
-                            vals,
-                            sp,
-                            &mut active_fn_refs,
-                            &mut spawned_fn_refs,
-                            &mut active_closures,
-                            &mut spawned_closures,
-                            &mut changed,
-                        );
+                        let sp = is_spawn_ctx(fw.field_at, &st);
+                        let inf = inferred_ctx(fw.field_at, &st);
+                        apply_callable_vals(vals, sp, inf.as_deref(), &mut st, &mut changed);
                     }
                 }
                 for fa in &syn.callable.field_assigns {
                     if !range.contains(fa.field_at)
                         || ctx.enclosing(doc, fa.field_at) != Some(from)
-                        || !is_live(fa.field_at, &active_closures, &active_macro_closures)
+                        || !is_live(fa.field_at, &st)
                     {
                         continue;
                     }
@@ -2952,17 +3036,9 @@ fn analyze_document(
                             &ws.passthrough_params,
                             0,
                         );
-                        let sp =
-                            is_spawn_ctx(fa.field_at, &spawned_closures, &spawned_macro_closures);
-                        apply_callable_vals(
-                            vals,
-                            sp,
-                            &mut active_fn_refs,
-                            &mut spawned_fn_refs,
-                            &mut active_closures,
-                            &mut spawned_closures,
-                            &mut changed,
-                        );
+                        let sp = is_spawn_ctx(fa.field_at, &st);
+                        let inf = inferred_ctx(fa.field_at, &st);
+                        apply_callable_vals(vals, sp, inf.as_deref(), &mut st, &mut changed);
                     }
                 }
             }
@@ -2978,25 +3054,29 @@ fn analyze_document(
             .iter()
             .take_while(|r| range.contains(r.at))
         {
-            if ctx.enclosing(doc, r.at) != Some(from) {
-                continue;
-            }
-            if !is_live(r.at, &active_closures, &active_macro_closures) {
+            if ctx.enclosing(doc, r.at) != Some(from) || !is_live(r.at, &st) {
                 continue;
             }
             let is_direct_head = is_direct_call_head(syn, r.at, &r.symbol);
-            if is_direct_head || active_fn_refs.contains(&r.at) {
+            let ctx_via = inferred_ctx(r.at, &st);
+            let confirmed_fn = is_direct_head || st.active_fn_refs.contains(&r.at);
+            if confirmed_fn && ctx_via.is_none() {
                 active_refs.insert(r.at);
-                if spawned_fn_refs.contains(&r.at)
-                    || is_spawn_ctx(r.at, &spawned_closures, &spawned_macro_closures)
-                {
+                if st.spawned_fn_refs.contains(&r.at) || is_spawn_ctx(r.at, &st) {
                     spawn_refs.insert(r.at);
                 }
+            } else if let Some(via) = if confirmed_fn {
+                ctx_via
+            } else {
+                ctx_via.or_else(|| st.inferred_fn_refs.get(&r.at).cloned())
+            } {
+                active_refs.insert(r.at);
+                inferred_refs.insert(r.at, via);
             }
         }
     }
 
-    (active_refs, spawn_refs)
+    (active_refs, spawn_refs, inferred_refs)
 }
 
 #[cfg(test)]

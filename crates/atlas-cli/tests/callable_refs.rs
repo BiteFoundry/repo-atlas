@@ -782,3 +782,406 @@ fn spawn_scoped_connects_closures_with_expected_kinds() {
         );
     }
 }
+
+const EXT_DEP_LIB_RS: &str = r#"pub struct Entity;
+pub struct Meta;
+
+impl Entity {
+    pub fn visit_children<F: FnMut(i32) -> bool>(&self, mut f: F) -> bool {
+        f(1)
+    }
+
+    pub fn parse_nested_meta<F: FnMut(Meta) -> Result<(), ()>>(&self, mut f: F) -> Result<(), ()> {
+        f(Meta)
+    }
+
+    /// Known limitation under Option (a): storing a closure without calling it still emits an
+    /// inferred callback edge.
+    pub fn store_only<F: FnOnce() + 'static>(&self, f: F) {
+        let _ = Box::new(f);
+    }
+}
+
+impl Meta {
+    pub fn parse_nested_meta<F: FnMut(i32) -> Result<(), ()>>(&self, mut f: F) -> Result<(), ()> {
+        f(1)
+    }
+}
+
+pub trait Parser: Sized {
+    fn parse2(self, x: i32) -> i32;
+}
+
+impl<F: FnOnce(i32) -> i32> Parser for F {
+    fn parse2(self, x: i32) -> i32 {
+        self(x)
+    }
+}
+"#;
+
+const FAKE_RATATUI_LIB_RS: &str = r#"pub mod terminal {
+    pub mod render {
+        pub struct Terminal<B>(pub B);
+        impl<B> Terminal<B> {
+            pub fn draw<F: FnOnce(i32)>(&mut self, f: F) {
+                f(0);
+            }
+        }
+    }
+}
+"#;
+
+const FAKE_CPAL_LIB_RS: &str = r#"pub mod traits {
+    pub trait DeviceTrait {
+        fn build_input_stream<D: FnMut(i32), E: FnMut(i32)>(
+            &self,
+            cfg: i32,
+            mut data: D,
+            mut err: E,
+        ) {
+            data(1);
+            err(2);
+        }
+    }
+
+    pub struct Device;
+    impl DeviceTrait for Device {}
+}
+"#;
+
+const FAKE_RODIO_LIB_RS: &str = r#"pub mod stream {
+    pub struct DeviceSinkBuilder<E>(pub E);
+    impl<E> DeviceSinkBuilder<E> {
+        pub fn with_error_callback<F: FnMut(i32)>(self, f: F) -> DeviceSinkBuilder<F> {
+            DeviceSinkBuilder(f)
+        }
+    }
+}
+"#;
+
+const EXTERNAL_CLOSURE_MAIN_RS: &str = r#"use cpal::traits::{Device, DeviceTrait};
+use ext_dep::{Entity, Parser};
+use ratatui_core::terminal::render::Terminal;
+use rodio::stream::DeviceSinkBuilder;
+use std::hint::black_box;
+
+fn target_drop() {}
+fn target_black_box() {}
+fn target_unused_closure() -> i32 { 0 }
+fn target_ext_visit() -> bool { true }
+fn target_ext_nested_meta() -> Result<(), ()> { Ok(()) }
+fn target_ext_local() -> bool { true }
+fn target_ext_recv_parse2() -> i32 { 1 }
+fn target_ext_ufcs_parse2() -> i32 { 2 }
+fn target_ext_store_only() {}
+fn target_ratatui_draw() {}
+fn target_cpal_data() {}
+fn target_cpal_err() {}
+fn target_rodio_err() {}
+fn target_coexist(_x: i32) -> bool { true }
+fn target_ws_local() {}
+fn target_ws_unsize() {}
+fn target_ws_field() {}
+fn target_ws_ext_wrap() -> bool { true }
+
+struct Input<'a> {
+    read: &'a dyn Fn(),
+}
+
+fn run_input(inp: &Input<'_>) {
+    (inp.read)();
+}
+
+fn ws_run_dyn(f: &dyn Fn()) {
+    f();
+}
+
+fn ws_ext_wrap<F: FnMut(i32) -> bool>(f: F) {
+    let e = Entity;
+    e.visit_children(f);
+}
+
+// --- 0 edges ---
+fn caller_drop() {
+    std::mem::drop(|| target_drop());
+}
+
+fn caller_black_box() {
+    let _ = black_box(|| target_black_box());
+}
+
+fn caller_unused_closure() {
+    let p = |_| target_unused_closure();
+    let _ = p;
+}
+
+fn caller_ws_ext_wrap() {
+    ws_ext_wrap(|_| target_ws_ext_wrap());
+}
+
+// --- 1 inferred edge ---
+fn caller_ext_visit() {
+    let e = Entity;
+    e.visit_children(|_| target_ext_visit());
+}
+
+fn caller_ext_nested_meta() {
+    let a = Entity;
+    let _ = a.parse_nested_meta(|m| m.parse_nested_meta(|_| target_ext_nested_meta()));
+}
+
+fn caller_ext_local() {
+    let e = Entity;
+    let mut f = |_| target_ext_local();
+    e.visit_children(&mut f);
+}
+
+fn caller_ext_recv_parse2() {
+    let p = |_| target_ext_recv_parse2();
+    let _ = p.parse2(1);
+}
+
+fn caller_ext_ufcs_parse2() {
+    let _ = Parser::parse2(|_| target_ext_ufcs_parse2(), 1);
+}
+
+fn caller_ext_store_only() {
+    // Known limitation: external storage-only APIs also emit an inferred callback edge.
+    let e = Entity;
+    e.store_only(|| target_ext_store_only());
+}
+
+// --- confirmed edges preserved (no conf) ---
+fn caller_ratatui_draw() {
+    let mut t = Terminal(());
+    t.draw(|_| target_ratatui_draw());
+}
+
+fn caller_cpal_stream() {
+    let d = Device;
+    d.build_input_stream(0, |_| target_cpal_data(), |_| target_cpal_err());
+}
+
+fn caller_rodio_err() {
+    let b = DeviceSinkBuilder(());
+    let _ = b.with_error_callback(|_| target_rodio_err());
+}
+
+fn caller_coexist() {
+    let e = Entity;
+    let mut check = |c| target_coexist(c);
+    let _ = check(0);
+    e.visit_children(|c| check(c));
+}
+
+fn caller_ws_local() {
+    let f = || target_ws_local();
+    ws_run_dyn(&f);
+}
+
+fn caller_ws_unsize() {
+    ws_run_dyn(&|| target_ws_unsize());
+}
+
+fn caller_ws_field() {
+    let read = || target_ws_field();
+    let inp = Input { read: &read };
+    run_input(&inp);
+}
+
+fn main() {
+    caller_drop();
+    caller_black_box();
+    caller_unused_closure();
+    caller_ws_ext_wrap();
+    caller_ext_visit();
+    caller_ext_nested_meta();
+    caller_ext_local();
+    caller_ext_recv_parse2();
+    caller_ext_ufcs_parse2();
+    caller_ext_store_only();
+    caller_ratatui_draw();
+    caller_cpal_stream();
+    caller_rodio_err();
+    caller_coexist();
+    caller_ws_local();
+    caller_ws_unsize();
+    caller_ws_field();
+}
+"#;
+
+fn write_dep_crate(dir: &Path, name: &str, lib_rs: &str) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
+}
+
+fn edge_details(v: &Value, from: &str, to: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    v["base"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["from"] == from && e["to"] == to)
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap().to_string(),
+                e["conf"].as_str().map(str::to_string),
+                e["via"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn external_closure_callbacks_emit_inferred_edges_and_preserve_confirmed() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("external-closures");
+    write_dep_crate(&tmp.child("ext-dep"), "ext-dep", EXT_DEP_LIB_RS);
+    write_dep_crate(
+        &tmp.child("ratatui-core"),
+        "ratatui-core",
+        FAKE_RATATUI_LIB_RS,
+    );
+    write_dep_crate(&tmp.child("cpal"), "cpal", FAKE_CPAL_LIB_RS);
+    write_dep_crate(&tmp.child("rodio"), "rodio", FAKE_RODIO_LIB_RS);
+
+    let ws = tmp.child("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        r#"[package]
+name = "callable_case"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+ext-dep = { path = "../ext-dep" }
+ratatui-core = { path = "../ratatui-core" }
+cpal = { path = "../cpal" }
+rodio = { path = "../rodio" }
+"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/main.rs"), EXTERNAL_CLOSURE_MAIN_RS).unwrap();
+
+    let target = tmp.child("target");
+    let out_json = tmp.child("external-closures.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build external-closures failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let atlas: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+
+    // Table 1: 0 edges (non-executing std, unused closure, and no summary propagation across ws wrapper)
+    for (from, to) in [
+        ("caller_drop", "target_drop"),
+        ("caller_black_box", "target_black_box"),
+        ("caller_unused_closure", "target_unused_closure"),
+        ("caller_ws_ext_wrap", "target_ws_ext_wrap"),
+    ] {
+        assert_eq!(
+            edge_details(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![],
+            "expected no edge for {from} -> {to}"
+        );
+    }
+
+    // Table 2: 1 inferred call edge with `via: "callback <pkg>::<method>"`
+    for (from, to, expected_via) in [
+        (
+            "caller_ext_visit",
+            "target_ext_visit",
+            "callback ext-dep::visit_children",
+        ),
+        (
+            "caller_ext_nested_meta",
+            "target_ext_nested_meta",
+            "callback ext-dep::parse_nested_meta",
+        ),
+        (
+            "caller_ext_local",
+            "target_ext_local",
+            "callback ext-dep::visit_children",
+        ),
+        (
+            "caller_ext_recv_parse2",
+            "target_ext_recv_parse2",
+            "callback ext-dep::parse2",
+        ),
+        (
+            "caller_ext_ufcs_parse2",
+            "target_ext_ufcs_parse2",
+            "callback ext-dep::parse2",
+        ),
+        // Known limitation (accepted false positive under Option (a)):
+        (
+            "caller_ext_store_only",
+            "target_ext_store_only",
+            "callback ext-dep::store_only",
+        ),
+    ] {
+        assert_eq!(
+            edge_details(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![(
+                "call".into(),
+                Some("inferred".into()),
+                Some(expected_via.into()),
+            )],
+            "expected inferred callback edge for {from} -> {to}"
+        );
+    }
+
+    // Table 3: confirmed edges preserved (no `conf`, no `via`)
+    for (from, to) in [
+        ("caller_ratatui_draw", "target_ratatui_draw"),
+        ("caller_cpal_stream", "target_cpal_data"),
+        ("caller_cpal_stream", "target_cpal_err"),
+        ("caller_rodio_err", "target_rodio_err"),
+        ("caller_coexist", "target_coexist"),
+        ("caller_ws_local", "target_ws_local"),
+        ("caller_ws_unsize", "target_ws_unsize"),
+        ("caller_ws_field", "target_ws_field"),
+    ] {
+        assert_eq!(
+            edge_details(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![("call".into(), None, None)],
+            "expected confirmed edge (no conf) for {from} -> {to}"
+        );
+    }
+}
