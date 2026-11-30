@@ -20,7 +20,7 @@
 use crate::adapters::CliSubcommand;
 use crate::index::{Kind, Pos};
 use crate::symbol::{Desc, Symbol};
-use crate::syntax::{BindPat, CmdFactory, FieldWrite, Shape};
+use crate::syntax::{BindPat, Call, CmdFactory, FieldWrite, Shape};
 use crate::{Ctx, Def, EdgeKind, Role, Site};
 use std::collections::{HashMap, HashSet};
 
@@ -104,6 +104,38 @@ fn is_passthrough_method_sym(raw: &str, name: &str) -> bool {
     }
 }
 
+fn is_mut_ref_sig(sig: &str) -> bool {
+    let bytes = sig.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'\'') {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+            if bytes[i..].starts_with(b"mut")
+                && bytes
+                    .get(i + 3)
+                    .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn push_unique_val<'a>(dst: &mut Vec<Val<'a>>, v: Val<'a>) -> bool {
     if dst.len() >= VAL_MAX || dst.contains(&v) {
         return false;
@@ -159,6 +191,9 @@ struct State<'a> {
     local_inits: Vec<LocalWrites<'a>>,
     mut_locals: Vec<HashSet<&'a str>>,
     fn_params: Vec<Vec<Option<Pos>>>,
+    fn_has_self: Vec<bool>,
+    calls_by_at: HashMap<(usize, Pos), Option<&'a Call>>,
+    identity_return_param: HashMap<usize, usize>,
     struct_fields: HashMap<(usize, Pos), Vec<(&'a str, &'a Shape)>>,
     cmd_factories: HashMap<(usize, Pos), &'a CmdFactory>,
     param_vals: HashMap<(usize, usize), Vec<Val<'a>>>,
@@ -172,6 +207,108 @@ impl<'a> State<'a> {
             .get(i)
             .filter(|(q, _, _)| *q == pos)
             .map(|(_, sym, _)| &**sym)
+    }
+
+    fn call_arg_shape<'b>(
+        &'b self,
+        doc: usize,
+        at: Pos,
+        method: bool,
+        callee: usize,
+        pidx: usize,
+        fallback: Option<&'b Shape>,
+    ) -> Option<&'b Shape> {
+        if let Some(opt_call) = self.calls_by_at.get(&(doc, at)) {
+            let call = (*opt_call)?;
+            if call.method != method {
+                return None;
+            }
+            return if method {
+                if !self.fn_has_self[callee] {
+                    return None;
+                }
+                if pidx == 0 {
+                    call.recv.as_ref().or(fallback)
+                } else {
+                    call.shapes.get(pidx - 1)
+                }
+            } else {
+                call.shapes.get(pidx)
+            };
+        }
+        (pidx == 0).then_some(fallback).flatten()
+    }
+
+    /// Returns the formal parameter index when `sh` inside `func` evaluates solely to an
+    /// unmodified formal parameter (directly, via transparent ref/deref or immutable single-bound
+    /// local aliases, or through another proven identity-return function).
+    fn resolve_identity_param(
+        &self,
+        doc: usize,
+        func: usize,
+        sh: &Shape,
+        depth: usize,
+    ) -> Option<usize> {
+        if depth > EVAL_DEPTH_MAX {
+            return None;
+        }
+        match sh {
+            Shape::Ref(inner) | Shape::Deref(inner) => {
+                self.resolve_identity_param(doc, func, inner, depth + 1)
+            }
+            Shape::Local(pos) => {
+                let sym = self.local_sym_at(doc, *pos)?;
+                if self.mut_locals[doc].contains(sym) {
+                    return None;
+                }
+                let writes = self.local_inits[doc].get(sym);
+                if let Some(&def_pos) = self.local_defs[doc].get(sym)
+                    && let Some(pidx) = self.fn_params[func]
+                        .iter()
+                        .position(|op| *op == Some(def_pos))
+                {
+                    if writes.is_some_and(|w| !w.is_empty()) {
+                        return None;
+                    }
+                    if self.ctx.ix.documents[doc]
+                        .local_info
+                        .get(sym)
+                        .and_then(|info| info.sig.as_deref())
+                        .is_some_and(is_mut_ref_sig)
+                    {
+                        return None;
+                    }
+                    return Some(pidx);
+                }
+                let [(init_sh, None)] = writes.map(Vec::as_slice)? else {
+                    return None;
+                };
+                self.resolve_identity_param(doc, func, init_sh, depth + 1)
+            }
+            Shape::CallPath(at, first_arg) => {
+                let raw = self.ctx.symbol_at(doc, *at)?;
+                let callee = self
+                    .ctx
+                    .resolve(raw, doc, *at)
+                    .filter(|&i| self.identity_return_param.contains_key(&i))?;
+                let inner_pidx = self.identity_return_param[&callee];
+                let arg_sh =
+                    self.call_arg_shape(doc, *at, false, callee, inner_pidx, first_arg.as_deref())?;
+                self.resolve_identity_param(doc, func, arg_sh, depth + 1)
+            }
+            Shape::MethodCall(recv, _, at) => {
+                let raw = self.ctx.symbol_at(doc, *at)?;
+                let callee = self
+                    .ctx
+                    .resolve(raw, doc, *at)
+                    .filter(|&i| self.identity_return_param.contains_key(&i))?;
+                let inner_pidx = self.identity_return_param[&callee];
+                let arg_sh =
+                    self.call_arg_shape(doc, *at, true, callee, inner_pidx, Some(recv.as_ref()))?;
+                self.resolve_identity_param(doc, func, arg_sh, depth + 1)
+            }
+            _ => None,
+        }
     }
 
     fn eval_shape(
@@ -316,19 +453,58 @@ impl<'a> State<'a> {
                 if let Some(&origin_fn) = self.current_exe_calls.get(&(doc, *at)) {
                     return vec![Val::CurrentExe(origin_fn)];
                 }
-                if let Some(raw) = self.ctx.symbol_at(doc, *at)
-                    && is_wrapper_call_sym(raw)
-                    && let Some(arg) = first_arg
-                {
-                    return self.eval_shape(doc, func, arg, None, struct_depth, depth + 1);
+                if let Some(raw) = self.ctx.symbol_at(doc, *at) {
+                    if is_wrapper_call_sym(raw)
+                        && let Some(arg) = first_arg
+                    {
+                        return self.eval_shape(doc, func, arg, None, struct_depth, depth + 1);
+                    }
+                    if let Some(callee) = self
+                        .ctx
+                        .resolve(raw, doc, *at)
+                        .filter(|&i| self.identity_return_param.contains_key(&i))
+                    {
+                        let pidx = self.identity_return_param[&callee];
+                        if let Some(arg_sh) =
+                            self.call_arg_shape(doc, *at, false, callee, pidx, first_arg.as_deref())
+                        {
+                            return self.eval_shape(
+                                doc,
+                                func,
+                                arg_sh,
+                                None,
+                                struct_depth,
+                                depth + 1,
+                            );
+                        }
+                    }
                 }
                 Vec::new()
             }
             Shape::MethodCall(recv, name, at) => {
-                if let Some(raw) = self.ctx.symbol_at(doc, *at)
-                    && is_passthrough_method_sym(raw, name)
-                {
-                    return self.eval_shape(doc, func, recv, None, struct_depth, depth + 1);
+                if let Some(raw) = self.ctx.symbol_at(doc, *at) {
+                    if is_passthrough_method_sym(raw, name) {
+                        return self.eval_shape(doc, func, recv, None, struct_depth, depth + 1);
+                    }
+                    if let Some(callee) = self
+                        .ctx
+                        .resolve(raw, doc, *at)
+                        .filter(|&i| self.identity_return_param.contains_key(&i))
+                    {
+                        let pidx = self.identity_return_param[&callee];
+                        if let Some(arg_sh) =
+                            self.call_arg_shape(doc, *at, true, callee, pidx, Some(recv.as_ref()))
+                        {
+                            return self.eval_shape(
+                                doc,
+                                func,
+                                arg_sh,
+                                None,
+                                struct_depth,
+                                depth + 1,
+                            );
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -448,6 +624,10 @@ pub(crate) fn edges(
     let mut struct_fields: HashMap<(usize, Pos), Vec<(&str, &Shape)>> = HashMap::new();
     let mut cmd_factories: HashMap<(usize, Pos), &CmdFactory> = HashMap::new();
 
+    let mut fn_returns: Vec<Vec<&Shape>> = vec![Vec::new(); defs.len()];
+    let mut fn_has_field_mutation = vec![false; defs.len()];
+    let mut calls_by_at: HashMap<(usize, Pos), Option<&Call>> = HashMap::new();
+
     for (di, d) in ctx.ix.documents.iter().enumerate() {
         local_defs.push(
             d.local_occ
@@ -503,7 +683,27 @@ pub(crate) fn edges(
                         .entry((di, sat))
                         .or_default()
                         .push((fsym, &fw.value));
+                } else if fw.struct_at.is_none()
+                    && let Some(f) = ctx
+                        .enclosing(di, fw.field_at)
+                        .filter(|&i| defs[i].role == Role::Graph)
+                {
+                    fn_has_field_mutation[f] = true;
                 }
+            }
+            for (pos, sh) in &syn.returns {
+                if let Some(f) = ctx
+                    .enclosing(di, *pos)
+                    .filter(|&i| defs[i].role == Role::Graph)
+                {
+                    fn_returns[f].push(sh);
+                }
+            }
+            for c in &syn.calls {
+                calls_by_at
+                    .entry((di, c.at))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(c));
             }
             for cf in &syn.cmd_factories {
                 cmd_factories.insert((di, cf.at), cf);
@@ -573,10 +773,54 @@ pub(crate) fn edges(
         local_inits,
         mut_locals,
         fn_params,
+        fn_has_self,
+        calls_by_at,
+        identity_return_param: HashMap::new(),
         struct_fields,
         cmd_factories,
         param_vals: HashMap::new(),
     };
+
+    // Identify functions whose return expressions all unconditionally return the same formal
+    // parameter unchanged, so call sites evaluate that call's own actual argument without
+    // conflating values across distinct callers.
+    loop {
+        let mut changed = false;
+        for (f, rets) in fn_returns.iter().enumerate() {
+            if rets.is_empty()
+                || fn_has_field_mutation[f]
+                || state.identity_return_param.contains_key(&f)
+            {
+                continue;
+            }
+            let doc = defs[f].doc;
+            let mut resolved: Option<usize> = None;
+            let mut all_same = true;
+            for sh in rets {
+                match state.resolve_identity_param(doc, f, sh, 0) {
+                    Some(pidx) => match resolved {
+                        None => resolved = Some(pidx),
+                        Some(prev) if prev == pidx => {}
+                        Some(_) => {
+                            all_same = false;
+                            break;
+                        }
+                    },
+                    None => {
+                        all_same = false;
+                        break;
+                    }
+                }
+            }
+            if all_same && let Some(pidx) = resolved {
+                state.identity_return_param.insert(f, pidx);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 
     loop {
         let mut changed = false;
@@ -809,5 +1053,15 @@ mod tests {
         )
         .unwrap();
         assert!(spawns_inside.cmd_factories.is_empty());
+    }
+
+    #[test]
+    fn mut_ref_sig_predicate() {
+        assert!(is_mut_ref_sig("p: &mut Plan<'_>"));
+        assert!(is_mut_ref_sig("p: &'a mut Plan<'a>"));
+        assert!(is_mut_ref_sig("&mut self"));
+        assert!(!is_mut_ref_sig("p: &'a Plan<'a>"));
+        assert!(!is_mut_ref_sig("mut_plan: &Plan<'_>"));
+        assert!(!is_mut_ref_sig("p: &mut_type"));
     }
 }
