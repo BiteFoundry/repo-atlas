@@ -1810,3 +1810,324 @@ fn parameter_callees_execute_arguments_observed_in_callers() {
         );
     }
 }
+
+const STD_GENERIC_SRC: &str = r#"use std::collections::{BTreeMap, HashMap};
+use std::ops::{Bound, RangeBounds};
+
+pub struct Value;
+impl Default for Value { fn default() -> Self { Self } }
+#[derive(Default)]
+pub struct Derived(Value);
+
+pub struct Wrapper<T>(Option<T>);
+impl<T> Default for Wrapper<T> { fn default() -> Self { Self(None) } }
+pub fn wrapper(v: Option<Wrapper<u16>>) -> Wrapper<u16> { v.unwrap_or_default() }
+
+pub fn option(v: Option<Value>) -> Value { v.unwrap_or_default() }
+pub fn result(v: Result<Value, ()>) -> Value { v.unwrap_or_default() }
+pub fn hash(map: &mut HashMap<u32, Value>) { map.entry(0).or_default(); }
+pub fn btree(map: &mut BTreeMap<u32, Value>) { map.entry(0).or_default(); }
+pub fn take(v: &mut Value) -> Value { std::mem::take(v) }
+pub fn neg_vec(v: Option<Vec<Value>>) -> Vec<Value> { v.unwrap_or_default() }
+pub fn neg_or(v: Option<Value>) -> Value { v.unwrap_or(Value) }
+pub fn neg_option_take(v: &mut Option<Value>) -> Option<Value> { v.take() }
+pub fn neg_replace(v: &mut Value) -> Value { std::mem::replace(v, Value) }
+pub fn neg_derived(v: Option<Derived>) -> Derived { v.unwrap_or_default() }
+pub fn existing(v: Option<Value>) -> Value { let _ = Value::default(); v.unwrap_or_default() }
+
+pub struct Span;
+impl RangeBounds<usize> for Span {
+    fn start_bound(&self) -> Bound<&usize> { Bound::Unbounded }
+    fn end_bound(&self) -> Bound<&usize> { Bound::Unbounded }
+}
+impl RangeBounds<u8> for Span {
+    fn start_bound(&self) -> Bound<&u8> { Bound::Unbounded }
+    fn end_bound(&self) -> Bound<&u8> { Bound::Unbounded }
+}
+pub struct UnusedSpan;
+impl RangeBounds<usize> for UnusedSpan {
+    fn start_bound(&self) -> Bound<&usize> { Bound::Unbounded }
+    fn end_bound(&self) -> Bound<&usize> { Bound::Unbounded }
+}
+pub fn std_bounds<R: RangeBounds<usize>>(v: R) { let _ = (v.start_bound(), v.end_bound()); }
+pub fn dormant<R: RangeBounds<usize>>(v: R) { let _ = v.start_bound(); }
+pub trait LocalBounds { fn start(&self); }
+impl LocalBounds for Span { fn start(&self) {} }
+impl LocalBounds for UnusedSpan { fn start(&self) {} }
+pub fn local_bounds<R: LocalBounds>(v: R) { v.start(); }
+
+pub fn with_closure() { Some(Span).map(|v| std_bounds(v)); }
+fn main() { with_closure(); local_bounds(Span); let _ = option(Some(Value)); }
+"#;
+
+#[test]
+fn cli_std_generic_edges_follow_only_compiled_concrete_implementations() {
+    let ra = find_rust_analyzer().expect("rust-analyzer needed for the standard generic MIR test");
+    let tmp = WorkDir::new("std-generic");
+    let ws = tmp.child("ws");
+    write_project(&ws, STD_GENERIC_SRC);
+    let out_json = tmp.child("generic.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &tmp.child("target"),
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let atlas: Value = serde_json::from_slice(&std::fs::read(out_json).unwrap()).unwrap();
+    let edges = atlas["base"]["edges"].as_array().unwrap();
+    let from_to = |from: &str, to: &str| {
+        let from = format!("callable_case::{from}");
+        let to = format!("callable_case::{to}");
+        edges
+            .iter()
+            .filter(move |e| e["from"] == from && e["to"] == to)
+    };
+    let default = "<Value as Default>::default";
+    for (from, api) in [
+        ("option", "unwrap_or_default"),
+        ("result", "unwrap_or_default"),
+        ("hash", "or_default"),
+        ("btree", "or_default"),
+        ("take", "take"),
+    ] {
+        let got: Vec<_> = from_to(from, default).collect();
+        assert_eq!(got.len(), 1, "{from} -> {default}");
+        assert_eq!(got[0]["kind"], "call");
+        assert_eq!(got[0]["conf"], "inferred");
+        assert_eq!(got[0]["via"], format!("{api}(Default) Value"));
+    }
+    for from in [
+        "neg_vec",
+        "neg_or",
+        "neg_option_take",
+        "neg_replace",
+        "neg_derived",
+    ] {
+        assert_eq!(from_to(from, default).count(), 0, "{from}");
+    }
+    let wrapper = edges
+        .iter()
+        .filter(|e| {
+            e["from"] == "callable_case::wrapper"
+                && e["to"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Wrapper") && t.ends_with(">::default"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(wrapper.len(), 1);
+    assert_eq!(wrapper[0]["conf"], "inferred");
+    let existing: Vec<_> = from_to("existing", default).collect();
+    assert_eq!(existing.len(), 1);
+    assert_eq!(existing[0]["kind"], "call");
+    assert!(existing[0].get("conf").is_none());
+
+    for method in ["start_bound", "end_bound"] {
+        let yes = format!("<Span as RangeBounds<usize>>::{method}");
+        let got: Vec<_> = from_to("std_bounds", &yes).collect();
+        assert_eq!(got.len(), 1, "std_bounds -> {yes}");
+        assert_eq!(got[0]["kind"], "dyn");
+        assert_eq!(got[0]["conf"], "inferred");
+        assert_eq!(from_to("dormant", &yes).count(), 0);
+        for (name, arg) in [("Span", "u8"), ("UnusedSpan", "usize")] {
+            let no = format!("<{name} as RangeBounds<{arg}>>::{method}");
+            assert_eq!(from_to("std_bounds", &no).count(), 0);
+        }
+    }
+    let local: Vec<_> = from_to("local_bounds", "<Span as LocalBounds>::start").collect();
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0]["kind"], "dyn");
+    assert_eq!(
+        from_to("local_bounds", "<UnusedSpan as LocalBounds>::start").count(),
+        0
+    );
+}
+
+const LOCAL_TABLE_SRC: &str = r#"use std::{collections::{BTreeMap, HashMap}, hint::black_box};
+
+type F = fn();
+fn first() {}
+fn second() {}
+fn dormant() {}
+
+macro_rules! commands {
+    ($($name:literal => $f:expr),*) => { [$(($name, $f as F)),*] };
+}
+
+fn map_macro() {
+    let m: BTreeMap<_, _> = commands!("a" => first, "b" => second).into_iter().collect();
+    if let Some(f) = m.get(black_box("a")) { f(); }
+}
+fn map_no_macro() {
+    let entries: [(&str, F); 2] = [("a", first), ("b", second)];
+    let m: BTreeMap<_, _> = entries.into_iter().collect();
+    m.get("a").unwrap()();
+}
+fn map_no_collect() {
+    let m = BTreeMap::from([("a", first as F), ("b", second as F)]);
+    m["a"]();
+}
+fn vec_collect() {
+    let v: Vec<F> = [first as F, second as F].into_iter().collect();
+    for f in v { f(); }
+}
+fn array_get() {
+    let t: [F; 2] = [first, second];
+    t.get(0).unwrap()();
+}
+fn vec_get() {
+    let t = Vec::from([first as F, second]);
+    t.get(0).unwrap()();
+}
+fn vec_repeat() {
+    let t = vec![first as F; 2];
+    t[0]();
+}
+fn array_repeat() {
+    let t = [first as F; 2];
+    t.get(0).unwrap()();
+}
+fn vec_literal() {
+    let v = vec![first as F, second as F];
+    v[0]();
+}
+fn vec_push() {
+    let mut v: Vec<F> = Vec::new();
+    v.push(first);
+    v.push(second);
+    v[0]();
+}
+fn hash_map() {
+    let mut m = HashMap::<&str, F>::new();
+    m.insert("a", first);
+    m.insert("b", second);
+    if let Some(f) = m.get("a") { f(); }
+}
+fn store_map() {
+    let _ = black_box(commands!("a" => dormant).into_iter().collect::<BTreeMap<_, _>>());
+}
+fn store_scalar() { let _ = black_box(dormant as F); }
+fn store_collection() { let _ = black_box([dormant as F]); }
+fn lookup_only() {
+    let m = BTreeMap::from([("a", dormant as F)]);
+    black_box(m.get("a"));
+    let n = BTreeMap::from([("a", first as F)]);
+    n["a"]();
+}
+fn scalar_with_unrelated_store() {
+    let _ = black_box([dormant as F]);
+    let f = black_box(first as F);
+    f();
+}
+fn replaced_vec() {
+    let mut v = vec![dormant as F];
+    black_box(&v);
+    v = vec![first as F];
+    v[0]();
+}
+fn array_into_iter() { for f in [first as F, second as F].into_iter() { f(); } }
+fn local_cast() { let f = first as F; f(); }
+fn tuple_choice() {
+    let t = if black_box(true) { ("a", first as F) } else { ("b", second as F) };
+    (t.1)();
+}
+fn some_iflet() { if let Some(f) = Some(first as F) { f(); } }
+fn direct_and_table() {
+    if black_box(true) { first(); }
+    let m = BTreeMap::from([("a", first as F), ("b", second as F)]);
+    m["a"]();
+}
+
+fn spawned_and_table() {
+    std::thread::spawn(first).join().unwrap();
+    let m = BTreeMap::from([("a", first as F), ("b", second as F)]);
+    m["a"]();
+}
+
+fn main() {
+    map_macro(); map_no_macro(); map_no_collect(); vec_collect(); vec_literal(); vec_push();
+    array_get(); vec_get(); vec_repeat(); array_repeat();
+    hash_map(); store_map(); store_scalar(); store_collection(); lookup_only();
+    scalar_with_unrelated_store(); replaced_vec(); array_into_iter(); local_cast();
+    tuple_choice(); some_iflet(); direct_and_table(); spawned_and_table();
+}
+"#;
+
+#[test]
+fn local_function_pointer_tables_require_a_call_of_a_loaded_value() {
+    let atlas = build_callable_fixture("local-fnptr-tables", LOCAL_TABLE_SRC);
+    let edges = atlas["base"]["edges"].as_array().unwrap();
+    let mut mismatches = Vec::new();
+    for (caller, want) in [
+        ("map_macro", &["first", "second"][..]),
+        ("map_no_macro", &["first", "second"]),
+        ("map_no_collect", &["first", "second"]),
+        ("vec_collect", &["first", "second"]),
+        ("vec_literal", &["first", "second"]),
+        ("array_get", &["first", "second"]),
+        ("vec_get", &["first", "second"]),
+        ("vec_repeat", &["first"]),
+        ("array_repeat", &["first"]),
+        ("vec_push", &["first", "second"]),
+        ("hash_map", &["first", "second"]),
+        ("store_map", &[]),
+        ("store_scalar", &[]),
+        ("store_collection", &[]),
+        ("lookup_only", &["first"]),
+        ("scalar_with_unrelated_store", &["first"]),
+        ("replaced_vec", &["first"]),
+        ("array_into_iter", &["first", "second"]),
+        ("local_cast", &["first"]),
+        ("tuple_choice", &["first", "second"]),
+        ("some_iflet", &["first"]),
+        ("direct_and_table", &["first", "second"]),
+    ] {
+        let caller_id = format!("callable_case::{caller}");
+        let mut actual: Vec<_> = edges
+            .iter()
+            .filter(|edge| edge["from"] == caller_id)
+            .filter_map(|edge| {
+                let name = edge["to"].as_str()?.strip_prefix("callable_case::")?;
+                matches!(name, "first" | "second" | "dormant").then(|| {
+                    assert_eq!(edge["kind"], "call");
+                    assert!(edge.get("conf").is_none());
+                    name
+                })
+            })
+            .collect();
+        actual.sort_unstable();
+        if actual != want {
+            mismatches.push((caller, actual, want));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+    assert_eq!(
+        edges_of(
+            &atlas,
+            "callable_case::direct_and_table",
+            "callable_case::first"
+        ),
+        vec![("call".to_string(), Some("[black_box(true)]".to_string()))],
+    );
+    assert_eq!(
+        edges_of(
+            &atlas,
+            "callable_case::spawned_and_table",
+            "callable_case::first"
+        ),
+        vec![("spawn".to_string(), None)],
+    );
+    assert_eq!(
+        edges_of(
+            &atlas,
+            "callable_case::spawned_and_table",
+            "callable_case::second"
+        ),
+        vec![("call".to_string(), None)],
+    );
+}

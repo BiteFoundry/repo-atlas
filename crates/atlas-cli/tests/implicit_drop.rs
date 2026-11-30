@@ -15,6 +15,200 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
+#[test]
+fn cli_links_concrete_implicit_trait_calls_and_preserves_explicit_edges() {
+    let Some(ra) = find_rust_analyzer() else {
+        return;
+    };
+    let work = WorkDir::new("sugar");
+    let ws = work.child("ws");
+    for dir in ["types/src", "app/src"] {
+        std::fs::create_dir_all(ws.join(dir)).unwrap();
+    }
+    for (file, text) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"types\", \"app\"]",
+        ),
+        (
+            "types/Cargo.toml",
+            "[package]\nname = \"sugar-types\"\nversion = \"0.1.0\"\nedition = \"2024\"",
+        ),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"sugar-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsugar-types = { path = \"../types\" }\nserde_json = \"1\"",
+        ),
+        (
+            "types/src/lib.rs",
+            r#"use std::ops::{Deref, DerefMut};
+pub struct Counter(pub u8);
+impl Iterator for Counter {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> { self.0 = self.0.checked_sub(1)?; Some(self.0) }
+}
+pub struct Owned(pub u8);
+impl IntoIterator for Owned {
+    type Item = u8;
+    type IntoIter = Counter;
+    fn into_iter(self) -> Counter { Counter(self.0) }
+}
+pub struct Borrowed(pub u8);
+impl IntoIterator for &Borrowed {
+    type Item = u8;
+    type IntoIter = Counter;
+    fn into_iter(self) -> Counter { Counter(self.0) }
+}
+pub struct Target { pub n: u8 }
+impl Target {
+    pub fn get(&self) -> u8 { self.n }
+    pub fn inc(&mut self) { self.n += 1; }
+}
+impl std::ops::Index<usize> for Target {
+    type Output = u8;
+    fn index(&self, _: usize) -> &u8 { &self.n }
+}
+impl std::ops::IndexMut<usize> for Target {
+    fn index_mut(&mut self, _: usize) -> &mut u8 { &mut self.n }
+}
+pub struct Wrapper(pub Target);
+impl Deref for Wrapper {
+    type Target = Target;
+    fn deref(&self) -> &Target { &self.0 }
+}
+impl DerefMut for Wrapper {
+    fn deref_mut(&mut self) -> &mut Target { &mut self.0 }
+}
+pub struct Label;
+impl std::fmt::Display for Label {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("label") }
+}
+mod custom {
+    pub trait ToString { fn to_string(&self) -> String; }
+    impl ToString for super::Label {
+        fn to_string(&self) -> String { "custom".to_owned() }
+    }
+}
+pub fn custom_string(x: &Label) -> String {
+    std::hint::black_box(1i32.to_string());
+    custom::ToString::to_string(x)
+}
+"#,
+        ),
+        (
+            "app/src/main.rs",
+            r#"use std::hint::black_box;
+use sugar_types::*;
+fn make_iter() -> Counter { Counter(2) }
+fn for_iterator() { for x in make_iter() { black_box(x); } }
+fn for_owned() { for x in Owned(2) { black_box(x); } }
+fn for_borrowed(b: &Borrowed) { for x in b { black_box(x); } }
+fn for_std() { for x in [1,2] { black_box(x); } for x in vec![1,2] { black_box(x); } }
+fn for_filter() { for x in make_iter().filter(|n| *n != 0) { black_box(x); } }
+fn for_forwarded() { for x in &mut make_iter() { black_box(x); } }
+fn while_next(mut it: Counter) { while let Some(x) = it.next() { black_box(x); } }
+fn method(w: &Wrapper) { black_box(w.get()); }
+fn field(w: &Wrapper) { black_box(w.n); }
+fn index(w: &Wrapper) { black_box(w[0]); }
+fn method_mut(w: &mut Wrapper) { w.inc(); }
+fn field_mut(w: &mut Wrapper) { w.n += 1; }
+fn index_mut(w: &mut Wrapper) { w[0] += 1; }
+fn take(t: &Target) { black_box(t.n); }
+fn take_mut(t: &mut Target) { t.inc(); }
+fn coerce(w: &Wrapper) { take(w); }
+fn coerce_mut(w: &mut Wrapper) { take_mut(w); }
+fn builtin(w: &Target) { black_box(w.n); }
+fn generic<T: std::ops::Deref>(w: &T) -> &T::Target { w }
+fn explicit(w: &Wrapper, yes: bool) { if yes { black_box(&**w); } }
+fn json_only(x: &Label) -> serde_json::Value { serde_json::json!(x.to_string()) }
+fn cross_crate(x: &Label) -> String { x.to_string() }
+fn std_string() { black_box(1i32.to_string()); black_box(String::to_string(&String::new())); }
+fn main() {
+    for_iterator(); for_owned(); for_borrowed(&Borrowed(2)); for_std(); for_filter();
+    for_forwarded(); while_next(make_iter());
+    let mut w = Wrapper(Target { n: 0 });
+    method(&w); field(&w); index(&w); coerce(&w); builtin(&w.0); generic(&w); explicit(&w, true);
+    method_mut(&mut w); field_mut(&mut w); index_mut(&mut w); coerce_mut(&mut w);
+    black_box(json_only(&Label)); black_box(cross_crate(&Label)); std_string();
+    black_box(custom_string(&Label));
+}
+"#,
+        ),
+    ] {
+        std::fs::write(ws.join(file), text).unwrap();
+    }
+    let target_dir = work.child("target");
+    let (atlas, _, _) = build_and_validate(
+        &ws,
+        &work,
+        "sugar",
+        &["--rust-analyzer", &ra],
+        &[
+            ("CARGO_NET_OFFLINE", "true"),
+            ("CARGO_TARGET_DIR", target_dir.to_str().unwrap()),
+        ],
+    );
+    let edges = atlas["base"]["edges"].as_array().unwrap();
+    let check = |caller: &str, callee: &str, inferred: Option<bool>| {
+        let matches: Vec<_> = edges
+            .iter()
+            .filter(|e| e["from"] == caller && e["to"] == callee)
+            .collect();
+        assert_eq!(
+            matches.len(),
+            usize::from(inferred.is_some()),
+            "{caller} -> {callee}"
+        );
+        if let Some(inferred) = inferred {
+            assert_eq!(matches[0]["kind"], "call");
+            assert_eq!(matches[0]["conf"] == "inferred", inferred);
+        }
+    };
+    let next = "sugar_types::<Counter as Iterator>::next";
+    for caller in ["for_iterator", "for_owned", "for_borrowed"] {
+        check(&format!("sugar_app::{caller}"), next, Some(true));
+    }
+    check(
+        "sugar_app::for_owned",
+        "sugar_types::<Owned as IntoIterator>::into_iter",
+        Some(true),
+    );
+    check(
+        "sugar_app::for_borrowed",
+        "sugar_types::<&Borrowed as IntoIterator>::into_iter",
+        Some(true),
+    );
+    check("sugar_app::while_next", next, Some(false));
+    for caller in ["for_std", "for_filter", "for_forwarded"] {
+        check(&format!("sugar_app::{caller}"), next, None);
+    }
+    let shared = "sugar_types::<Wrapper as Deref>::deref";
+    let mutable = "sugar_types::<Wrapper as DerefMut>::deref_mut";
+    for caller in ["method", "field", "index", "coerce"] {
+        check(&format!("sugar_app::{caller}"), shared, Some(true));
+    }
+    for caller in ["method_mut", "field_mut", "index_mut", "coerce_mut"] {
+        check(&format!("sugar_app::{caller}"), mutable, Some(true));
+    }
+    check(
+        "sugar_app::index",
+        "sugar_types::<Target as Index<usize>>::index",
+        None,
+    );
+    check(
+        "sugar_app::index_mut",
+        "sugar_types::<Target as IndexMut<usize>>::index_mut",
+        None,
+    );
+    check("sugar_app::explicit", shared, Some(false));
+    check("sugar_app::builtin", shared, None);
+    check("sugar_app::generic", shared, None);
+    let fmt = "sugar_types::<Label as Display>::fmt";
+    check("sugar_app::json_only", fmt, Some(true));
+    check("sugar_app::cross_crate", fmt, Some(true));
+    check("sugar_app::std_string", fmt, None);
+    check("sugar_types::custom_string", fmt, None);
+}
+
 /// Per-process, per-call unique temporary directory that cleans up on drop.
 struct WorkDir(PathBuf);
 
@@ -48,6 +242,224 @@ fn text(b: &[u8]) -> String {
 
 fn read_json(p: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+#[test]
+fn cli_external_dyn_unsize_edges() {
+    let Some(ra) = find_rust_analyzer() else {
+        return;
+    };
+    let work = WorkDir::new("external-dyn");
+    let external = work.child("external");
+    let app = work.child("app");
+    for path in [&external, &app] {
+        std::fs::create_dir_all(path.join("src")).unwrap();
+    }
+    std::fs::write(
+        external.join("Cargo.toml"),
+        "[package]\nname = 'registered-ext'\nversion = '0.1.0'\nedition = '2024'\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        external.join("src/lib.rs"),
+        r#"
+pub mod hooks {
+    pub trait Sink {
+        fn process(&self) {}
+    }
+
+    pub fn drive(sink: &impl Sink) {
+        sink.process();
+    }
+}
+
+pub mod api {
+    use crate::hooks::Sink;
+
+    pub struct Registry(Option<Box<dyn Sink>>);
+
+    impl Registry {
+        pub fn new() -> Self { Self(None) }
+        pub fn register(&mut self, value: Box<dyn Sink>) { self.0 = Some(value); }
+        pub fn render(&self) { self.0.as_ref().unwrap().process(); }
+    }
+
+    pub struct Parser<T>(T);
+    impl<T: Sink> Parser<T> {
+        pub fn new(sink: T) -> Self { Self(sink) }
+    }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("Cargo.toml"),
+        "[package]\nname = 'registered-app'\nversion = '0.1.0'\nedition = '2024'\n\
+         [dependencies]\nregistered-ext = { path = '../external' }\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("src/main.rs"),
+        r#"
+use registered_ext::api::{Parser, Registry};
+use registered_ext::hooks::{Sink, drive};
+use std::{error::Error, fmt, sync::Arc};
+
+struct Local;
+impl Sink for Local {
+    fn process(&self) { println!("processed"); }
+}
+
+fn rendered() {
+    let mut registry = Registry::new();
+    registry.register(Box::new(Local));
+    registry.render();
+}
+
+fn stored() {
+    let mut registry = Registry::new();
+    registry.register(Box::new(Local));
+    registry.register(Box::new(Local));
+}
+
+fn dyn_direct() {
+    let local = Local;
+    let sink: &dyn Sink = &local;
+    sink.process();
+}
+
+fn arc_sink() -> Arc<dyn Sink> {
+    Arc::new(Local)
+}
+
+fn existing_callback() {
+    let local = Local;
+    drive(&local);
+    let sink: &dyn Sink = &local;
+    std::hint::black_box(sink);
+}
+
+fn existing_direct() {
+    let local = Local;
+    local.process();
+    let sink: &dyn Sink = &local;
+    std::hint::black_box(sink);
+}
+
+mod internal {
+    pub trait Sink { fn run(&self); }
+}
+
+impl internal::Sink for Local {
+    fn run(&self) {}
+}
+
+fn workspace_dyn() {
+    let local = Local;
+    let sink: &dyn internal::Sink = &local;
+    sink.run();
+}
+
+#[derive(Debug)]
+struct Derived;
+
+fn derived_debug() -> Box<dyn fmt::Debug> {
+    Box::new(Derived)
+}
+
+#[derive(Debug)]
+struct EmptyError;
+impl fmt::Display for EmptyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("empty") }
+}
+impl Error for EmptyError {}
+
+fn empty_error() -> Box<dyn Error> {
+    Box::new(EmptyError)
+}
+
+struct ManualDebug;
+impl fmt::Debug for ManualDebug {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("manual") }
+}
+
+fn std_ref(value: &ManualDebug) -> &dyn fmt::Debug {
+    value
+}
+
+fn generic_argument() {
+    let _parser = Parser::new(Local);
+}
+
+fn main() {
+    rendered();
+    stored();
+    dyn_direct();
+    arc_sink();
+    existing_callback();
+    existing_direct();
+    workspace_dyn();
+    derived_debug();
+    empty_error();
+    let _ = std_ref(&ManualDebug);
+    generic_argument();
+}
+"#,
+    )
+    .unwrap();
+    let (atlas, report, _) =
+        build_and_validate(&app, &work, "registered", &["--rust-analyzer", &ra], &[]);
+    assert_mir_report(&report, "complete", 1, 1);
+    let edges = atlas["base"]["edges"].as_array().unwrap();
+    let actual: BTreeSet<_> = edges
+        .iter()
+        .filter(|e| {
+            e["via"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("unsize as "))
+        })
+        .map(|e| {
+            assert_eq!(e["kind"], "dyn");
+            assert_eq!(e["conf"], "inferred");
+            (
+                e["from"].as_str().unwrap(),
+                e["to"].as_str().unwrap(),
+                e["via"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    let mut expected = BTreeSet::from([(
+        "registered_app::std_ref",
+        "registered_app::<ManualDebug as Debug>::fmt",
+        "unsize as core::fmt::Debug",
+    )]);
+    for caller in [
+        "registered_app::rendered",
+        "registered_app::stored",
+        "registered_app::dyn_direct",
+        "registered_app::arc_sink",
+    ] {
+        expected.insert((
+            caller,
+            "registered_app::<Local as Sink>::process",
+            "unsize as registered_ext::hooks::Sink",
+        ));
+    }
+    assert_eq!(actual, expected);
+    for (caller, kind) in [
+        ("registered_app::existing_callback", "dyn"),
+        ("registered_app::existing_direct", "call"),
+    ] {
+        let pair: Vec<_> = edges
+            .iter()
+            .filter(|e| {
+                e["from"] == caller && e["to"] == "registered_app::<Local as Sink>::process"
+            })
+            .collect();
+        assert_eq!(pair.len(), 1, "{caller}");
+        assert_eq!(pair[0]["kind"], kind, "{caller}");
+        assert!(pair[0]["via"].is_null(), "{caller}");
+    }
 }
 
 fn cargo_cmd() -> Command {

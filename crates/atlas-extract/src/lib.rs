@@ -30,6 +30,7 @@ mod context;
 mod convert;
 mod derive_call;
 mod fmt_macro;
+mod fnptr;
 mod generic;
 pub mod git;
 pub mod history;
@@ -44,6 +45,7 @@ mod serde_default;
 pub mod source;
 pub mod source_input;
 pub mod statechart;
+mod sugar;
 pub mod symbol;
 pub mod syntax;
 mod test_deps;
@@ -1532,13 +1534,19 @@ fn collect_sites(
     derive_resolver: &mut derive_call::Resolver,
     mir: &[implicit_drop::MirUnit],
 ) -> CollectedSites {
-    let ((extra, drop_stats), (mut outgoing, reference_counts)) = par::both(
+    let ((mut extra, drop_stats), (mut outgoing, reference_counts)) = par::both(
         || extra_sites(input, found, derive_resolver, mir),
         || reference_sites(input, impls, narrowed, found, exec),
     );
-    for (from, site) in extra.into_iter().chain(found.extra.drain(..)) {
-        outgoing[from].push(site);
-    }
+    let tables = fnptr::take_sites(&mut extra);
+    let (std_generic, extra): (Vec<_>, Vec<_>) = extra
+        .into_iter()
+        .partition(|(_, site)| implicit_drop::std_generic::is_generic_site(site));
+    let (extra, registered) = implicit_drop::registered::separate(extra);
+    sugar::append_sites(
+        &mut outgoing,
+        extra.into_iter().chain(found.extra.drain(..)),
+    );
     let SiteInputs {
         ctx,
         skip_doc,
@@ -1566,6 +1574,9 @@ fn collect_sites(
     ) {
         outgoing[from].push(site);
     }
+    implicit_drop::std_generic::append_sites(&mut outgoing, std_generic);
+    fnptr::append_sites(&mut outgoing, tables);
+    implicit_drop::registered::append(registered, &mut outgoing);
     CollectedSites {
         outgoing,
         reference_counts,
