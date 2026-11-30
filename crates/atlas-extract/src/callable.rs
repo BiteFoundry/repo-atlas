@@ -1,0 +1,2962 @@
+//! Execution evidence for Rust callable references (function items, function pointers) and
+//! closures (Plan §1 / RCA 1, 8).
+//!
+//! `reference_sites` previously treated every SCIP reference inside a function body as an
+//! executed call (except `to == from`, which dropped all self-recursion). Here we distinguish
+//! reading a function value or constructing a dormant closure from actually executing it:
+//!
+//! - Direct calls (`f(...)`, `x.m(...)`, including direct calls inside macro invocations) have
+//!   execution evidence whenever every enclosing closure in the same function is active.
+//! - Function values and closures have execution evidence when, within the enclosing function,
+//!   they flow (through local bindings, casts, references, struct fields, tuples, branches, or
+//!   passthrough wrappers like `black_box`, `Box::new`, `Some`, `AssertUnwindSafe`) into:
+//!   1. a direct or indirect invocation (`f()`, `black_box(f)()`, `(|| ...)()`, `(*f)()`,
+//!      `f.call(...)`),
+//!   2. a spawn boundary (`std::thread::spawn`, `tokio::spawn`, or `adapters::Found::spawn`),
+//!   3. an executing standard-library / external callback API (`Iterator::any`, `Option::map`,
+//!      `panic::catch_unwind`, `panic::set_hook`, or an external function whose SCIP signature
+//!      takes a callable parameter at that argument position), or
+//!   4. a workspace function / trait method that executes that parameter (including across
+//!      multi-hop forwarding wrappers).
+//! - Self-recursion (`to == from`) uses the exact same execution evidence rule: direct
+//!   self-calls, indirect self-pointer calls, and callback self-recursion (`iter().any(check)`)
+//!   are retained, while merely storing a self-address (`let _ = black_box(f as fn());`) is
+//!   rejected.
+
+use crate::adapters;
+use crate::index::{Pos, Range};
+use crate::par;
+use crate::symbol::Symbol;
+use crate::syntax::{BindPat, CallArgs, CallableExpr, ClosureInfo, MacroClosure, Syntax};
+use crate::{Ctx, trait_name};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+const SPAWN_CRATES: [&str; 6] = ["tokio", "std", "async-std", "smol", "rayon", "actix-rt"];
+const SPAWN_NAMES: [&str; 3] = ["spawn", "spawn_blocking", "spawn_local"];
+
+/// Execution evidence for Rust function references across the workspace.
+pub(crate) struct ExecEvidence {
+    /// Per document: reference positions with execution evidence.
+    active_refs: Vec<HashSet<Pos>>,
+    /// Per document: reference positions reached via a spawn sink outside `found.spawn[doc]`
+    /// (e.g. `let f = worker; thread::spawn(f);` or `let c = || worker(); thread::spawn(c);`).
+    spawn_refs: Vec<HashSet<Pos>>,
+    /// Per document: whether AST syntax was available (`false` falls back to legacy non-self).
+    has_syntax: Vec<bool>,
+}
+
+impl ExecEvidence {
+    pub(crate) fn analyze(
+        ctx: &Ctx<'_>,
+        skip_doc: &[bool],
+        impls: &HashMap<(&str, &str), Vec<usize>>,
+        found: &adapters::Found,
+    ) -> Self {
+        let doc_count = ctx.ix.documents.len();
+        let has_syntax: Vec<bool> = (0..doc_count)
+            .map(|di| !skip_doc[di] && ctx.syntax[di].is_some())
+            .collect();
+
+        let ws_summary = analyze_workspace_params(ctx, skip_doc, impls, found);
+
+        let per_doc = par::map(
+            doc_count,
+            |di| ctx.ix.documents[di].refs.len(),
+            |di| {
+                if !has_syntax[di] {
+                    return (HashSet::new(), HashSet::new());
+                }
+                analyze_document(ctx, di, impls, found, &ws_summary)
+            },
+        );
+
+        let mut active_refs = Vec::with_capacity(doc_count);
+        let mut spawn_refs = Vec::with_capacity(doc_count);
+        for (a, s) in per_doc {
+            active_refs.push(a);
+            spawn_refs.push(s);
+        }
+
+        Self {
+            active_refs,
+            spawn_refs,
+            has_syntax,
+        }
+    }
+
+    /// Whether the reference at `(doc, at)` has execution evidence.
+    pub(crate) fn is_executed(&self, doc: usize, at: Pos) -> bool {
+        if !self.has_syntax[doc] {
+            return true;
+        }
+        self.active_refs[doc].contains(&at)
+    }
+
+    /// Whether syntax analysis was available for `doc`.
+    pub(crate) fn has_syntax(&self, doc: usize) -> bool {
+        self.has_syntax[doc]
+    }
+
+    /// Whether the reference at `(doc, at)` is reached through a spawn boundary.
+    pub(crate) fn is_spawned(&self, doc: usize, at: Pos) -> bool {
+        self.spawn_refs[doc].contains(&at)
+    }
+}
+
+/// Workspace-level summary of which function / trait-method parameters, struct fields, and
+/// returned callables are executed or forwarded.
+struct WorkspaceParamSummary<'a> {
+    /// Workspace `Def` index -> parameter indices (in `FnSig::inputs`) that are executed.
+    exec_params: HashMap<usize, HashSet<usize>>,
+    /// Workspace `Def` index -> parameter index returned unchanged without executing it.
+    passthrough_params: HashMap<usize, usize>,
+    /// Workspace `Def` index -> whether `FnSig::inputs[0]` is `self`.
+    has_self: Vec<bool>,
+    /// Workspace trait `(trait_name, method_name)` -> parameter indices (in `FnSig::inputs`)
+    /// that at least one implementation executes (or whose trait signature declares callable).
+    trait_exec_params: HashMap<(String, String), HashSet<usize>>,
+    /// SCIP field symbols that are read and executed somewhere in the workspace
+    /// (e.g. `SessionDeps::make_meter`).
+    executed_fields: HashSet<&'a str>,
+    /// Workspace `Def` indices whose returned callable value is executed (or returned as a
+    /// boxed callback factory like `Box<dyn Fn(...)>` / `*Sink` to a caller).
+    return_executed_fns: HashSet<usize>,
+}
+
+/// A callable value tracked inside one function body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CallableVal {
+    /// A non-call-head function reference written at `Pos` in the current document.
+    FnRef(Pos),
+    /// Closure index in the current function's closure list.
+    Closure(usize),
+}
+
+/// A parameter value tracked when analyzing which parameters of a workspace function are executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ParamVal {
+    Param(usize),
+    Closure(usize),
+}
+
+/// A parameter key inside a workspace function: SCIP local symbol when present, or identifier
+/// name fallback for synthetic indexes without `local_occ`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum LocalKey<'a> {
+    Sym(&'a str),
+    Name(&'a str),
+}
+
+fn local_sym_at<'a>(ctx: &'a Ctx<'a>, doc: usize, at: Pos) -> Option<&'a str> {
+    let occ = &ctx.ix.documents[doc].local_occ;
+    let i = occ.partition_point(|(q, _, _)| *q < at);
+    occ.get(i)
+        .filter(|(q, _, _)| *q == at)
+        .map(|(_, s, _)| &**s)
+}
+
+fn ident_at<'a>(ctx: &'a Ctx<'a>, doc: usize, at: Pos) -> Option<&'a str> {
+    let text = ctx.text(doc)?;
+    let line = text.lines().nth(at.line as usize)?;
+    let rest = line.get(at.col as usize..)?;
+    let len = rest
+        .bytes()
+        .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_')
+        .count();
+    (len > 0).then(|| &rest[..len])
+}
+
+fn local_key_at<'a>(ctx: &'a Ctx<'a>, doc: usize, at: Pos) -> Option<LocalKey<'a>> {
+    if let Some(sym) = local_sym_at(ctx, doc, at) {
+        return Some(LocalKey::Sym(sym));
+    }
+    if ctx.ix.documents[doc].local_occ.is_empty()
+        && ctx.symbol_at(doc, at).is_none()
+        && let Some(name) = ident_at(ctx, doc, at)
+    {
+        return Some(LocalKey::Name(name));
+    }
+    None
+}
+
+fn call_at(syn: &Syntax, at: Pos) -> Option<&crate::syntax::Call> {
+    let i = syn.calls.partition_point(|c| c.at < at);
+    syn.calls.get(i).filter(|c| c.at == at)
+}
+
+/// Checks whether `r.at` is a direct call head in `syn.calls` (including synthetic indexes that
+/// place a method-call reference at `c.range.start` instead of `c.at`).
+fn is_direct_call_head(syn: &Syntax, at: Pos, raw_sym: &str) -> bool {
+    if call_at(syn, at).is_some() {
+        return true;
+    }
+    if syn.callable.macro_call_heads.binary_search(&at).is_ok() {
+        return true;
+    }
+    // Synthetic tests may record a method call ref at `recv.method()`'s start (`c.range.start`).
+    if let Some(method) = Symbol::parse(raw_sym).and_then(|s| s.method().map(str::to_string)) {
+        return syn
+            .calls
+            .iter()
+            .any(|c| c.method && c.range.start == at && c.name == method);
+    }
+    false
+}
+
+fn is_fn_ref(ctx: &Ctx<'_>, doc: usize, at: Pos) -> bool {
+    let Some(raw) = ctx.symbol_at(doc, at) else {
+        return false;
+    };
+    ctx.resolve(raw, doc, at).is_some() || ctx.ix.is_trait_method(raw)
+}
+
+fn call_arg_to_param(method: bool, callee_has_self: bool, arg_idx: usize) -> usize {
+    if method && callee_has_self {
+        arg_idx + 1
+    } else {
+        arg_idx
+    }
+}
+
+fn is_direct_spawn_symbol(raw: &str, sym: &Symbol) -> bool {
+    if !SPAWN_CRATES.contains(&sym.package.as_str()) {
+        return false;
+    }
+    let Some(name) = sym.method() else {
+        return false;
+    };
+    if SPAWN_NAMES.contains(&name) && !raw.contains("process/") {
+        return true;
+    }
+    sym.package == "rayon" && name == "join"
+}
+
+fn is_direct_spawn_call(ctx: &Ctx<'_>, doc: usize, at: Pos) -> bool {
+    let Some(raw) = ctx.symbol_at(doc, at) else {
+        return false;
+    };
+    let Some(sym) = Symbol::parse(raw) else {
+        return false;
+    };
+    is_direct_spawn_symbol(raw, &sym)
+}
+
+/// External / std symbols that NEVER execute a callable passed as an argument (value sinks,
+/// opaque hints, identity/wrapper constructors, container insertions).
+fn is_non_executing_symbol(raw: &str, sym: &Symbol) -> bool {
+    let pkg = sym.package.as_str();
+    let method = sym.method().unwrap_or("");
+    if matches!(pkg, "core" | "std" | "alloc") {
+        if matches!(
+            method,
+            "black_box"
+                | "identity"
+                | "drop"
+                | "forget"
+                | "size_of_val"
+                | "align_of_val"
+                | "type_name_of_val"
+                | "addr_of"
+                | "addr_of_mut"
+                | "fn_addr_eq"
+                | "transmute"
+                | "transmute_copy"
+                | "replace"
+                | "swap"
+                | "take"
+                | "write"
+                | "eq"
+        ) {
+            return true;
+        }
+        if matches!(method, "new" | "new_unchecked" | "pin" | "leak")
+            && [
+                "Box",
+                "Arc",
+                "Rc",
+                "Pin",
+                "ManuallyDrop",
+                "MaybeUninit",
+                "NonNull",
+                "UnsafeCell",
+                "Cell",
+                "RefCell",
+                "Mutex",
+                "RwLock",
+            ]
+            .iter()
+            .any(|t| raw.contains(t))
+        {
+            return true;
+        }
+        if raw.contains("AssertUnwindSafe")
+            || raw.ends_with("Option#Some#")
+            || raw.ends_with("Result#Ok#")
+            || raw.ends_with("Result#Err#")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `call_at` is a transparent passthrough / wrapper call whose `returned_arg` flows into
+/// its return value (e.g. `black_box(x)`, `Box::new(x)`, `Some(x)`, `AssertUnwindSafe(x)`, or a
+/// workspace passthrough function `fn id<F>(f: F) -> F { f }`).
+fn passthrough_call_arg(
+    ctx: &Ctx<'_>,
+    doc: usize,
+    syn: &Syntax,
+    at: Pos,
+    passthrough_params: &HashMap<usize, usize>,
+) -> Option<usize> {
+    if let Some(raw) = ctx.symbol_at(doc, at) {
+        if let Some(callee) = ctx.resolve(raw, doc, at) {
+            return passthrough_params.get(&callee).copied();
+        }
+        if let Some(sym) = Symbol::parse(raw) {
+            let pkg = sym.package.as_str();
+            let method = sym.method().unwrap_or("");
+            if matches!(pkg, "core" | "std" | "alloc") {
+                if matches!(method, "black_box" | "identity") {
+                    return Some(0);
+                }
+                if matches!(method, "new" | "new_unchecked" | "pin" | "leak")
+                    && [
+                        "Box",
+                        "Arc",
+                        "Rc",
+                        "Pin",
+                        "ManuallyDrop",
+                        "Cell",
+                        "RefCell",
+                        "Mutex",
+                        "RwLock",
+                    ]
+                    .iter()
+                    .any(|t| raw.contains(t))
+                {
+                    return Some(0);
+                }
+                if raw.contains("AssertUnwindSafe")
+                    || raw.ends_with("Option#Some#")
+                    || raw.ends_with("Result#Ok#")
+                {
+                    return Some(0);
+                }
+            }
+        }
+        return None;
+    }
+    // Fallback when SCIP has no symbol for a std wrapper in a synthetic test.
+    let call = call_at(syn, at)?;
+    let qual = call.qual.as_ref().map(|q| q.name.as_str());
+    match (qual, call.name.as_str()) {
+        (_, "black_box" | "identity" | "Some" | "Ok" | "AssertUnwindSafe") => Some(0),
+        (
+            Some(
+                "Box" | "Arc" | "Rc" | "Pin" | "ManuallyDrop" | "Cell" | "RefCell" | "Mutex"
+                | "RwLock",
+            ),
+            "new" | "pin" | "leak",
+        ) => Some(0),
+        _ => None,
+    }
+}
+
+fn is_passthrough_method(name: &str) -> bool {
+    matches!(
+        name,
+        "clone"
+            | "as_ref"
+            | "as_mut"
+            | "deref"
+            | "deref_mut"
+            | "as_deref"
+            | "as_deref_mut"
+            | "unwrap"
+            | "expect"
+            | "lock"
+            | "read"
+            | "write"
+            | "borrow"
+            | "borrow_mut"
+            | "into_inner"
+            | "get_mut"
+            | "take"
+            | "cloned"
+            | "copied"
+            | "ok"
+            | "iter"
+            | "into_iter"
+            | "iter_mut"
+    )
+}
+
+/// Known standard-library / common ecosystem APIs that execute their callable argument at
+/// `arg_idx`. Used both alongside SCIP signature checks and when synthetic unit tests omit std
+/// SCIP signatures.
+fn is_known_exec_api_name(name: &str, method: bool, arg_idx: usize) -> bool {
+    if method {
+        match name {
+            // Arg 0 is the callback
+            "any"
+            | "all"
+            | "find"
+            | "find_map"
+            | "try_find"
+            | "position"
+            | "rposition"
+            | "map"
+            | "map_err"
+            | "map_while"
+            | "filter"
+            | "filter_map"
+            | "flat_map"
+            | "for_each"
+            | "try_for_each"
+            | "reduce"
+            | "try_reduce"
+            | "inspect"
+            | "inspect_err"
+            | "take_while"
+            | "skip_while"
+            | "partition"
+            | "partition_in_place"
+            | "max_by"
+            | "max_by_key"
+            | "min_by"
+            | "min_by_key"
+            | "is_sorted_by"
+            | "is_sorted_by_key"
+            | "dedup_by"
+            | "dedup_by_key"
+            | "and_then"
+            | "or_else"
+            | "unwrap_or_else"
+            | "ok_or_else"
+            | "is_some_and"
+            | "is_none_or"
+            | "is_ok_and"
+            | "is_err_and"
+            | "get_or_insert_with"
+            | "then"
+            | "then_with"
+            | "retain"
+            | "retain_mut"
+            | "sort_by"
+            | "sort_by_key"
+            | "sort_by_cached_key"
+            | "sort_unstable_by"
+            | "sort_unstable_by_key"
+            | "binary_search_by"
+            | "partition_point"
+            | "chunk_by"
+            | "chunk_by_mut"
+            | "split"
+            | "split_mut"
+            | "rsplit"
+            | "rsplit_mut"
+            | "split_inclusive"
+            | "split_inclusive_mut"
+            | "trim_matches"
+            | "trim_start_matches"
+            | "trim_end_matches"
+            | "matches"
+            | "rmatches"
+            | "match_indices"
+            | "rmatch_indices"
+            | "extract_if"
+            | "drain_filter"
+            | "fill_with"
+            | "or_insert_with"
+            | "or_insert_with_key"
+            | "and_modify"
+            | "call_once"
+            | "call_once_force"
+            | "get_or_init"
+            | "get_or_try_init"
+            | "with"
+            | "try_with"
+            | "with_borrow"
+            | "with_borrow_mut"
+            | "update"
+            | "spawn"
+            | "spawn_blocking"
+            | "spawn_local"
+            | "block_on"
+            | "configure" => arg_idx == 0,
+            // Arg 1 is the callback
+            "fold"
+            | "try_fold"
+            | "rfold"
+            | "try_rfold"
+            | "scan"
+            | "map_or"
+            | "map_or_default"
+            | "zip_with"
+            | "cmp_by"
+            | "partial_cmp_by"
+            | "eq_by"
+            | "select_nth_unstable_by"
+            | "select_nth_unstable_by_key"
+            | "binary_search_by_key"
+            | "splitn"
+            | "rsplitn"
+            | "resize_with" => arg_idx == 1,
+            // Both args 0 and 1 are callbacks
+            "map_or_else" => arg_idx <= 1,
+            _ => false,
+        }
+    } else {
+        match name {
+            "spawn" | "spawn_blocking" | "spawn_local" | "scope" | "catch_unwind" | "set_hook"
+            | "update_hook" | "from_fn" | "repeat_with" | "poll_fn" | "block_on" => arg_idx == 0,
+            "successors" => arg_idx == 1,
+            "join" | "try_join" => arg_idx <= 1,
+            _ => false,
+        }
+    }
+}
+
+/// Checks whether a Rust function signature (from SCIP `signature_documentation`) declares
+/// argument `arg_idx` (excluding `self` when `method == true`) with a callable type (`Fn`,
+/// `FnMut`, `FnOnce`, `fn(...)`, or FFI callback proc/handler alias).
+pub(crate) fn sig_param_is_callable(sig: &str, method: bool, arg_idx: usize) -> bool {
+    let Some(fn_pos) = sig.find("fn ") else {
+        return false;
+    };
+    let after_fn = &sig[fn_pos + 3..];
+    // Find parameter list `(...)` skipping any generic list `<...>` on the function name.
+    let bytes = after_fn.as_bytes();
+    let mut i = 0;
+    let mut angle = 0usize;
+    let mut lparen = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'(' if angle == 0 => {
+                lparen = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(lp) = lparen else {
+        return false;
+    };
+    let generics_part = &after_fn[..lp];
+    let Some(rp_rel) = find_matching_delim(&after_fn[lp..], b'(', b')') else {
+        return false;
+    };
+    let params_str = &after_fn[lp + 1..lp + rp_rel];
+    let tail = &after_fn[lp + rp_rel + 1..];
+
+    let mut params = split_top_level(params_str, b',');
+    if method && params.first().is_some_and(|p| is_self_param(p.trim())) {
+        params.remove(0);
+    }
+    let Some(param) = params.get(arg_idx) else {
+        return false;
+    };
+    let param = param.trim();
+    let ty = match param.split_once(':') {
+        Some((_, t)) => t.trim(),
+        None => param,
+    };
+    if ty_contains_callable_syntax(ty) {
+        return true;
+    }
+    // Check generic bounds in `<...>` and `where ...` for any type parameter named in `ty`.
+    let mut bounds_text = String::new();
+    if let Some(lt) = generics_part.find('<')
+        && let Some(gt) = generics_part.rfind('>')
+        && gt > lt
+    {
+        bounds_text.push_str(&generics_part[lt + 1..gt]);
+    }
+    if let Some(wp) = tail.find("where") {
+        if !bounds_text.is_empty() {
+            bounds_text.push(',');
+        }
+        bounds_text.push_str(&tail[wp + 5..]);
+    }
+    if bounds_text.is_empty() {
+        return false;
+    }
+    let idents = type_idents(ty);
+    if idents.is_empty() {
+        return false;
+    }
+    for clause in split_top_level(&bounds_text, b',') {
+        let clause = clause.trim();
+        let Some((lhs, rhs)) = clause.split_once(':') else {
+            continue;
+        };
+        let lhs = lhs.trim();
+        if idents.iter().any(|id| id == lhs) && ty_contains_callable_syntax(rhs) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_self_param(p: &str) -> bool {
+    let p = p.trim();
+    p == "self"
+        || p == "mut self"
+        || p.starts_with("&self")
+        || p.starts_with("&mut self")
+        || p.starts_with("&'") && p.ends_with(" self")
+        || p.starts_with("self:")
+        || p.starts_with("mut self:")
+}
+
+fn ty_contains_callable_syntax(s: &str) -> bool {
+    if contains_word_followed_by(s, "Fn", '(')
+        || contains_word_followed_by(s, "FnMut", '(')
+        || contains_word_followed_by(s, "FnOnce", '(')
+        || contains_word_followed_by(s, "fn", '(')
+    {
+        return true;
+    }
+    // FFI / callback type aliases (e.g. Win32 `WNDENUMPROC`, `HOOKPROC`, `CaptionSink`,
+    // `UiCommandSink`, `Callback`).
+    type_idents(s).iter().any(|id| {
+        (id.len() > 4 && id.ends_with("PROC"))
+            || (id.len() > 4 && id.ends_with("Sink"))
+            || (id.len() > 8 && id.ends_with("Callback"))
+    })
+}
+
+fn contains_word_followed_by(s: &str, word: &str, ch: char) -> bool {
+    let bytes = s.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(rel) = s[start..].find(word) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+        let after_idx = idx + wlen;
+        if before_ok {
+            let rest = s[after_idx..].trim_start();
+            if rest.starts_with(ch) {
+                return true;
+            }
+        }
+        start = idx + wlen;
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn type_idents(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &s[start..i];
+            if !matches!(
+                word,
+                "dyn" | "impl" | "mut" | "const" | "for" | "unsafe" | "extern" | "static"
+            ) {
+                out.push(word.to_string());
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn find_matching_delim(s: &str, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut paren = 0usize;
+    let mut angle = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut start = 0usize;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => {
+                // Ignore `->` arrow when tracking angle brackets.
+                if i == 0 || bytes[i - 1] != b'-' {
+                    angle = angle.saturating_sub(1);
+                }
+            }
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            c if c == sep && paren == 0 && angle == 0 && bracket == 0 && brace == 0 => {
+                let part = s[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Callback positions at dependency boundaries with no signature in the workspace index.
+/// The crate and descriptor identify the API even when unrelated functions share its name.
+fn dependency_callback(package: &str, raw: &str, arg: usize) -> bool {
+    let descriptor = raw.splitn(5, ' ').nth(4);
+    matches!(
+        (package, descriptor, arg),
+        (
+            "actix-web",
+            Some(
+                "app/impl#[`App<T>`]configure()."
+                    | "scope/impl#[`Scope<T>`]configure()."
+                    | "server/impl#[`HttpServer<F, I, S, B>`]new()."
+            ),
+            0
+        ) | (
+            "cpal",
+            Some("traits/DeviceTrait#build_input_stream()."),
+            1 | 2
+        ) | (
+            "ratatui-core",
+            Some("terminal/render/impl#[`Terminal<B>`]draw()."),
+            0
+        ) | (
+            "rodio",
+            Some("stream/impl#[`DeviceSinkBuilder<E>`]with_error_callback()."),
+            0
+        ) | (
+            "windows",
+            Some("Win32/UI/WindowsAndMessaging/EnumWindows()."),
+            0
+        )
+    )
+}
+
+/// Checks whether an external (non-workspace) call at `(doc, at)` executes argument `arg_idx`.
+fn external_call_executes_arg(
+    ctx: &Ctx<'_>,
+    doc: usize,
+    syn: &Syntax,
+    at: Pos,
+    method: bool,
+    arg_idx: usize,
+) -> (bool, bool) {
+    if let Some(raw) = ctx.symbol_at(doc, at) {
+        if let Some(sym) = Symbol::parse(raw) {
+            if is_non_executing_symbol(raw, &sym) {
+                return (false, false);
+            }
+            if is_direct_spawn_symbol(raw, &sym) {
+                return (true, true);
+            }
+            if dependency_callback(sym.package.as_str(), raw, arg_idx) {
+                return (true, false);
+            }
+            if matches!(
+                sym.package.as_str(),
+                "core"
+                    | "std"
+                    | "alloc"
+                    | "tokio"
+                    | "rayon"
+                    | "futures"
+                    | "futures-util"
+                    | "itertools"
+            ) && let Some(name) = sym.method()
+                && is_known_exec_api_name(name, method, arg_idx)
+            {
+                return (true, false);
+            }
+        }
+        if let Some(sig) = ctx.ix.symbols.get(raw).and_then(|info| info.sig.as_deref())
+            && sig_param_is_callable(sig, method, arg_idx)
+        {
+            return (true, false);
+        }
+        return (false, false);
+    }
+    // No SCIP symbol at call head (e.g. synthetic test without std symbol entries): fall back to
+    // known std executing method/function names, while respecting non-executing wrappers.
+    let Some(call) = call_at(syn, at) else {
+        return (false, false);
+    };
+    if matches!(
+        call.name.as_str(),
+        "black_box" | "identity" | "drop" | "forget" | "Some" | "Ok" | "Err" | "AssertUnwindSafe"
+    ) {
+        return (false, false);
+    }
+    if SPAWN_NAMES.contains(&call.name.as_str()) {
+        return (true, true);
+    }
+    if is_known_exec_api_name(&call.name, method, arg_idx) {
+        return (true, false);
+    }
+    (false, false)
+}
+
+/// Checks whether a macro call site `(doc, callee_at)` executes any callable argument.
+fn macro_callee_executes(
+    ctx: &Ctx<'_>,
+    doc: usize,
+    callee_at: Pos,
+    impls: &HashMap<(&str, &str), Vec<usize>>,
+    ws: &WorkspaceParamSummary<'_>,
+) -> (bool, bool) {
+    let Some(raw) = ctx.symbol_at(doc, callee_at) else {
+        return (false, false);
+    };
+    if let Some(callee) = ctx.resolve(raw, doc, callee_at) {
+        let exec = ws.exec_params.get(&callee).is_some_and(|s| !s.is_empty());
+        return (exec, false);
+    }
+    if ctx.ix.is_trait_method(raw)
+        && let Some(sym) = Symbol::parse(raw)
+        && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
+    {
+        let key = (trait_name(tr).to_string(), m.to_string());
+        if ws
+            .trait_exec_params
+            .get(&key)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return (true, false);
+        }
+        if let Some(list) = impls.get(&(trait_name(tr), m))
+            && list
+                .iter()
+                .any(|imp| ws.exec_params.get(imp).is_some_and(|s| !s.is_empty()))
+        {
+            return (true, false);
+        }
+    }
+    if let Some(sym) = Symbol::parse(raw) {
+        if is_non_executing_symbol(raw, &sym) {
+            return (false, false);
+        }
+        if is_direct_spawn_symbol(raw, &sym) {
+            return (true, true);
+        }
+        if let Some(name) = sym.method() {
+            // Check arg 0 or arg 1 for known std executing combinators inside macros.
+            if (is_known_exec_api_name(name, true, 0)
+                || is_known_exec_api_name(name, true, 1)
+                || is_known_exec_api_name(name, false, 0))
+                && matches!(
+                    sym.package.as_str(),
+                    "core"
+                        | "std"
+                        | "alloc"
+                        | "tokio"
+                        | "rayon"
+                        | "futures"
+                        | "futures-util"
+                        | "itertools"
+                )
+            {
+                return (true, false);
+            }
+        }
+    }
+    if let Some(sig) = ctx.ix.symbols.get(raw).and_then(|i| i.sig.as_deref()) {
+        for idx in 0..4 {
+            if sig_param_is_callable(sig, true, idx) || sig_param_is_callable(sig, false, idx) {
+                return (true, false);
+            }
+        }
+    }
+    (false, false)
+}
+
+/// Checks whether a call `ca` at `(doc, ca.at)` executes argument `arg_idx`, returning
+/// `(executes, is_spawn)`.
+fn call_executes_arg(
+    ctx: &Ctx<'_>,
+    doc: usize,
+    syn: &Syntax,
+    found: &adapters::Found,
+    ws: &WorkspaceParamSummary<'_>,
+    ca: &CallArgs,
+    arg_idx: usize,
+) -> (bool, bool) {
+    // 1. Spawn range already established by adapters (direct spawn or spawn wrapper).
+    if let Some(call) = call_at(syn, ca.at)
+        && let Some(arg_range) = call.args.get(arg_idx)
+        && found.spawn[doc]
+            .iter()
+            .any(|sr| sr.start <= arg_range.start && arg_range.end <= sr.end)
+    {
+        return (true, true);
+    }
+
+    if let Some(raw) = ctx.symbol_at(doc, ca.at) {
+        // 2. Workspace function call.
+        if let Some(callee) = ctx.resolve(raw, doc, ca.at) {
+            let p_idx = call_arg_to_param(ca.method, ws.has_self[callee], arg_idx);
+            let exec = ws
+                .exec_params
+                .get(&callee)
+                .is_some_and(|ps| ps.contains(&p_idx));
+            if exec {
+                return (true, false);
+            }
+            // Fall through only if `raw` is a workspace trait method (defaulted trait method
+            // whose overriding impls may execute the parameter).
+            if !ctx.ix.is_trait_method(raw) {
+                return (false, false);
+            }
+        }
+        // 3. Workspace trait method call.
+        if ctx.ix.is_trait_method(raw)
+            && let Some(sym) = Symbol::parse(raw)
+            && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
+        {
+            let key = (trait_name(tr).to_string(), m.to_string());
+            if let Some(ps) = ws.trait_exec_params.get(&key) {
+                let p_idx = call_arg_to_param(ca.method, true, arg_idx);
+                if ps.contains(&p_idx) || (!ca.method && ps.contains(&arg_idx)) {
+                    return (true, false);
+                }
+            }
+            if let Some(sig) = ctx.ix.symbols.get(raw).and_then(|i| i.sig.as_deref())
+                && sig_param_is_callable(sig, ca.method, arg_idx)
+            {
+                return (true, false);
+            }
+            return (false, false);
+        }
+    }
+
+    // 4. External / std call.
+    external_call_executes_arg(ctx, doc, syn, ca.at, ca.method, arg_idx)
+}
+
+/// Evaluates a [`CallableExpr`] into a set of tracked [`ParamVal`]s inside a workspace function.
+#[allow(clippy::too_many_arguments)]
+fn eval_param_expr<'a>(
+    ctx: &'a Ctx<'a>,
+    doc: usize,
+    syn: &Syntax,
+    expr: &CallableExpr,
+    tuple_slot: Option<usize>,
+    local_vals: &HashMap<LocalKey<'a>, BTreeSet<ParamVal>>,
+    closure_idx_by_at: &HashMap<Pos, usize>,
+    passthrough_params: &HashMap<usize, usize>,
+    depth: usize,
+) -> BTreeSet<ParamVal> {
+    if depth > 12 {
+        return BTreeSet::new();
+    }
+    if let Some(slot) = tuple_slot {
+        if let CallableExpr::Tuple(elems) = expr {
+            return elems
+                .get(slot)
+                .map(|e| {
+                    eval_param_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        e,
+                        None,
+                        local_vals,
+                        closure_idx_by_at,
+                        passthrough_params,
+                        depth + 1,
+                    )
+                })
+                .unwrap_or_default();
+        }
+        return BTreeSet::new();
+    }
+    match expr {
+        CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
+            .and_then(|s| local_vals.get(&s))
+            .cloned()
+            .unwrap_or_default(),
+        CallableExpr::Closure(at) => closure_idx_by_at
+            .get(at)
+            .copied()
+            .map(|k| BTreeSet::from([ParamVal::Closure(k)]))
+            .unwrap_or_default(),
+        CallableExpr::Call { at, args } => {
+            let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params) else {
+                return BTreeSet::new();
+            };
+            args.get(p_arg)
+                .map(|a| {
+                    eval_param_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        a,
+                        None,
+                        local_vals,
+                        closure_idx_by_at,
+                        passthrough_params,
+                        depth + 1,
+                    )
+                })
+                .unwrap_or_default()
+        }
+        CallableExpr::MethodCall { recv, name, .. } => {
+            if is_passthrough_method(name) {
+                eval_param_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    recv,
+                    None,
+                    local_vals,
+                    closure_idx_by_at,
+                    passthrough_params,
+                    depth + 1,
+                )
+            } else {
+                BTreeSet::new()
+            }
+        }
+        CallableExpr::Index(base) => eval_param_expr(
+            ctx,
+            doc,
+            syn,
+            base,
+            None,
+            local_vals,
+            closure_idx_by_at,
+            passthrough_params,
+            depth + 1,
+        ),
+        CallableExpr::AnyOf(opts) => {
+            let mut out = BTreeSet::new();
+            for o in opts {
+                out.extend(eval_param_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    o,
+                    None,
+                    local_vals,
+                    closure_idx_by_at,
+                    passthrough_params,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        CallableExpr::Path(_)
+        | CallableExpr::Struct(_)
+        | CallableExpr::Field(_, _, _)
+        | CallableExpr::Tuple(_)
+        | CallableExpr::Other => BTreeSet::new(),
+    }
+}
+
+/// Evaluates a returned [`CallableExpr`] deeply (unwrapping `Tuple`, `Ok`, `Some`, `Box::new`,
+/// etc.) into all [`ParamVal`]s contained in the returned value.
+#[allow(clippy::too_many_arguments)]
+fn eval_returned_param_expr<'a>(
+    ctx: &'a Ctx<'a>,
+    doc: usize,
+    syn: &Syntax,
+    expr: &CallableExpr,
+    local_vals: &HashMap<LocalKey<'a>, BTreeSet<ParamVal>>,
+    closure_idx_by_at: &HashMap<Pos, usize>,
+    passthrough_params: &HashMap<usize, usize>,
+    depth: usize,
+) -> BTreeSet<ParamVal> {
+    if depth > 12 {
+        return BTreeSet::new();
+    }
+    match expr {
+        CallableExpr::Tuple(elems) => {
+            let mut out = BTreeSet::new();
+            for e in elems {
+                out.extend(eval_returned_param_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    e,
+                    local_vals,
+                    closure_idx_by_at,
+                    passthrough_params,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        CallableExpr::Call { at, args } => {
+            if let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                && let Some(a) = args.get(p_arg)
+            {
+                return eval_returned_param_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    a,
+                    local_vals,
+                    closure_idx_by_at,
+                    passthrough_params,
+                    depth + 1,
+                );
+            }
+            BTreeSet::new()
+        }
+        CallableExpr::AnyOf(opts) => {
+            let mut out = BTreeSet::new();
+            for o in opts {
+                out.extend(eval_returned_param_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    o,
+                    local_vals,
+                    closure_idx_by_at,
+                    passthrough_params,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        _ => eval_param_expr(
+            ctx,
+            doc,
+            syn,
+            expr,
+            None,
+            local_vals,
+            closure_idx_by_at,
+            passthrough_params,
+            depth + 1,
+        ),
+    }
+}
+
+/// Tracks which SCIP struct fields and workspace function return values flow into an execution
+/// sink anywhere in the workspace.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum OriginTag<'a> {
+    Field(&'a str),
+    CallRet(usize),
+}
+
+fn eval_origin_expr<'a>(
+    ctx: &'a Ctx<'a>,
+    doc: usize,
+    syn: &Syntax,
+    expr: &CallableExpr,
+    locals: &HashMap<LocalKey<'a>, BTreeSet<OriginTag<'a>>>,
+    passthrough_params: &HashMap<usize, usize>,
+    depth: usize,
+) -> BTreeSet<OriginTag<'a>> {
+    if depth > 12 {
+        return BTreeSet::new();
+    }
+    match expr {
+        CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
+            .and_then(|k| locals.get(&k))
+            .cloned()
+            .unwrap_or_default(),
+        CallableExpr::Field(_, _, field_at) => {
+            if let Some(sym) = ctx.symbol_at(doc, *field_at)
+                && ctx.ix.kind(sym) == crate::index::Kind::Field
+            {
+                return BTreeSet::from([OriginTag::Field(sym)]);
+            }
+            BTreeSet::new()
+        }
+        CallableExpr::Call { at, args } => {
+            if let Some(raw) = ctx.symbol_at(doc, *at)
+                && let Some(callee) = ctx.resolve(raw, doc, *at)
+            {
+                let mut out = BTreeSet::from([OriginTag::CallRet(callee)]);
+                if let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                    && let Some(a) = args.get(p_arg)
+                {
+                    out.extend(eval_origin_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        a,
+                        locals,
+                        passthrough_params,
+                        depth + 1,
+                    ));
+                }
+                return out;
+            }
+            if let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                && let Some(a) = args.get(p_arg)
+            {
+                return eval_origin_expr(ctx, doc, syn, a, locals, passthrough_params, depth + 1);
+            }
+            BTreeSet::new()
+        }
+        CallableExpr::MethodCall { recv, name, at } => {
+            let mut out = BTreeSet::new();
+            if let Some(raw) = ctx.symbol_at(doc, *at)
+                && let Some(callee) = ctx.resolve(raw, doc, *at)
+            {
+                out.insert(OriginTag::CallRet(callee));
+            }
+            if is_passthrough_method(name) {
+                out.extend(eval_origin_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    recv,
+                    locals,
+                    passthrough_params,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        CallableExpr::Index(base) => {
+            eval_origin_expr(ctx, doc, syn, base, locals, passthrough_params, depth + 1)
+        }
+        CallableExpr::AnyOf(opts) | CallableExpr::Tuple(opts) => {
+            let mut out = BTreeSet::new();
+            for o in opts {
+                out.extend(eval_origin_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    o,
+                    locals,
+                    passthrough_params,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        CallableExpr::Path(_)
+        | CallableExpr::Closure(_)
+        | CallableExpr::Struct(_)
+        | CallableExpr::Other => BTreeSet::new(),
+    }
+}
+
+/// Whether a workspace function's signature returns a boxed/trait-object callback factory (e.g.
+/// `-> io::Result<(Self, UiCommandSink)>` or `-> Box<dyn Fn(...)>`).
+fn sig_returns_callback_factory(sig: &str) -> bool {
+    let Some((_, ret)) = sig.split_once("->") else {
+        return false;
+    };
+    let ret = ret.split("where").next().unwrap_or(ret);
+    ty_contains_callable_syntax(ret)
+}
+
+/// Computes which parameters of workspace functions and workspace trait methods are executed or
+/// returned unchanged.
+fn analyze_workspace_params<'a>(
+    ctx: &'a Ctx<'a>,
+    skip_doc: &[bool],
+    impls: &HashMap<(&str, &str), Vec<usize>>,
+    found: &adapters::Found,
+) -> WorkspaceParamSummary<'a> {
+    struct FnBody<'a> {
+        def_idx: usize,
+        doc: usize,
+        range: Range,
+        closures: Vec<ClosureInfo>,
+        closure_by_at: HashMap<Pos, usize>,
+        param_syms: Vec<(usize, LocalKey<'a>)>,
+    }
+
+    let mut has_self = vec![false; ctx.defs.len()];
+    let mut bodies: Vec<FnBody<'_>> = Vec::new();
+
+    for (i, def) in ctx.defs.iter().enumerate() {
+        let doc = def.doc;
+        if skip_doc[doc] {
+            continue;
+        }
+        let Some(syn) = ctx.syntax[doc].as_ref() else {
+            continue;
+        };
+        let Some(sig) = syn.fn_sigs.iter().find(|s| s.at == def.at) else {
+            continue;
+        };
+        has_self[i] = sig.inputs.first().is_some_and(|inp| inp.is_self);
+        let mut param_syms = Vec::new();
+        for (p_idx, inp) in sig.inputs.iter().enumerate() {
+            if inp.is_self {
+                continue;
+            }
+            if let Some(at) = inp.at
+                && let Some(key) = local_key_at(ctx, doc, at)
+            {
+                param_syms.push((p_idx, key));
+            }
+        }
+        if param_syms.is_empty() {
+            continue;
+        }
+        let range = def.range;
+        let closures: Vec<ClosureInfo> = syn
+            .callable
+            .closures
+            .iter()
+            .filter(|cl| range.contains(cl.at) && ctx.enclosing(doc, cl.at) == Some(i))
+            .cloned()
+            .collect();
+        let closure_by_at: HashMap<Pos, usize> = closures
+            .iter()
+            .enumerate()
+            .map(|(k, cl)| (cl.at, k))
+            .collect();
+        bodies.push(FnBody {
+            def_idx: i,
+            doc,
+            range,
+            closures,
+            closure_by_at,
+            param_syms,
+        });
+    }
+
+    let mut exec_params: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut passthrough_params: HashMap<usize, usize> = HashMap::new();
+    let mut trait_exec_params: HashMap<(String, String), HashSet<usize>> = HashMap::new();
+    let mut executed_fields: HashSet<&'a str> = HashSet::new();
+    let mut return_executed_fns: HashSet<usize> = HashSet::new();
+
+    // Seed `return_executed_fns` for workspace functions that explicitly return a callback
+    // factory type (`Box<dyn Fn...>`, `*Sink`, `fn(...)`) and are called somewhere in the
+    // workspace (e.g. `AssembledRuntime::start_gated_inner`, `AppRuntime::start`).
+    let mut called_workspace_fns: HashSet<usize> = HashSet::new();
+    for (di, d) in ctx.ix.documents.iter().enumerate() {
+        if skip_doc[di] {
+            continue;
+        }
+        let Some(syn) = ctx.syntax[di].as_ref() else {
+            continue;
+        };
+        for r in &d.refs {
+            if let Some(callee) = ctx.resolve(&r.symbol, di, r.at)
+                && is_direct_call_head(syn, r.at, &r.symbol)
+            {
+                called_workspace_fns.insert(callee);
+            }
+        }
+    }
+    for (i, def) in ctx.defs.iter().enumerate() {
+        if !called_workspace_fns.contains(&i) {
+            continue;
+        }
+        if let Some(sig) = ctx
+            .ix
+            .symbols
+            .get(&def.symbol)
+            .and_then(|info| info.sig.as_deref())
+            && sig_returns_callback_factory(sig)
+        {
+            return_executed_fns.insert(i);
+        }
+    }
+
+    // Seed passthrough functions (`fn pass_only<F>(job: F) -> F { job }`).
+    for body in &bodies {
+        let Some(syn) = ctx.syntax[body.doc].as_ref() else {
+            continue;
+        };
+        let mut local_vals: HashMap<LocalKey<'_>, BTreeSet<ParamVal>> = HashMap::new();
+        for (p_idx, sym) in &body.param_syms {
+            local_vals
+                .entry(sym.clone())
+                .or_default()
+                .insert(ParamVal::Param(*p_idx));
+        }
+        // Simple local aliases for passthrough return detection.
+        for _ in 0..4 {
+            let mut changed = false;
+            for b in &syn.callable.binds {
+                let first_pos = match &b.pat {
+                    BindPat::Single(p) => *p,
+                    BindPat::Tuple(elems) => match elems.iter().flatten().next() {
+                        Some(p) => *p,
+                        None => continue,
+                    },
+                };
+                if !body.range.contains(first_pos)
+                    || ctx.enclosing(body.doc, first_pos) != Some(body.def_idx)
+                {
+                    continue;
+                }
+                if let BindPat::Single(p) = &b.pat
+                    && let Some(lsym) = local_key_at(ctx, body.doc, *p)
+                {
+                    let vals = eval_param_expr(
+                        ctx,
+                        body.doc,
+                        syn,
+                        &b.init,
+                        None,
+                        &local_vals,
+                        &body.closure_by_at,
+                        &passthrough_params,
+                        0,
+                    );
+                    if !vals.is_empty() {
+                        let entry = local_vals.entry(lsym).or_default();
+                        for v in vals {
+                            changed |= entry.insert(v);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut returned_params = BTreeSet::new();
+        for (ret_at, ret_shape) in &syn.returns {
+            if !body.range.contains(*ret_at)
+                || ctx.enclosing(body.doc, *ret_at) != Some(body.def_idx)
+            {
+                continue;
+            }
+            if let crate::syntax::Shape::Local(p) = ret_shape
+                && let Some(lsym) = local_key_at(ctx, body.doc, *p)
+                && let Some(vals) = local_vals.get(&lsym)
+            {
+                for v in vals {
+                    if let ParamVal::Param(p_idx) = v {
+                        returned_params.insert(*p_idx);
+                    }
+                }
+            }
+        }
+        if returned_params.len() == 1 {
+            let p_idx = *returned_params.iter().next().expect("one");
+            let arg_idx = if has_self[body.def_idx] {
+                p_idx.checked_sub(1)
+            } else {
+                Some(p_idx)
+            };
+            if let Some(arg_idx) = arg_idx {
+                passthrough_params.insert(body.def_idx, arg_idx);
+            }
+        }
+    }
+
+    // Seed trait_exec_params from trait method SCIP signatures (for traits with dyn/Fn params
+    // whose impls may not all be in scope).
+    for (&(tr, m), list) in impls {
+        for &imp in list {
+            let doc = ctx.defs[imp].doc;
+            if let Some(syn) = ctx.syntax[doc].as_ref()
+                && let Some(sig) = syn.fn_sigs.iter().find(|s| s.at == ctx.defs[imp].at)
+                && let Some(raw_sig) = ctx
+                    .ix
+                    .symbols
+                    .get(&ctx.defs[imp].symbol)
+                    .and_then(|info| info.sig.as_deref())
+            {
+                let imp_has_self = sig.inputs.first().is_some_and(|i| i.is_self);
+                let non_self = sig.inputs.len().saturating_sub(usize::from(imp_has_self));
+                for arg_idx in 0..non_self {
+                    if sig_param_is_callable(raw_sig, imp_has_self, arg_idx) {
+                        let p_idx = call_arg_to_param(imp_has_self, imp_has_self, arg_idx);
+                        trait_exec_params
+                            .entry((tr.to_string(), m.to_string()))
+                            .or_default()
+                            .insert(p_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fixed-point propagation of `exec_params` and `trait_exec_params` across workspace calls
+    // (capped at 32 iterations to cover deep chains like RTT's 8-hop `make_source` forwarding).
+    for _ in 0..32 {
+        let mut changed = false;
+        let snapshot_ws = WorkspaceParamSummary {
+            exec_params: exec_params.clone(),
+            passthrough_params: passthrough_params.clone(),
+            has_self: has_self.clone(),
+            trait_exec_params: trait_exec_params.clone(),
+            executed_fields: executed_fields.clone(),
+            return_executed_fns: return_executed_fns.clone(),
+        };
+
+        // Discover SCIP struct fields and workspace function return values that flow into an
+        // execution sink anywhere in the workspace.
+        for (di, syn) in ctx.syntax.iter().enumerate() {
+            if skip_doc[di] {
+                continue;
+            }
+            let Some(syn) = syn.as_ref() else {
+                continue;
+            };
+            let mut origin_locals: HashMap<LocalKey<'_>, BTreeSet<OriginTag<'_>>> = HashMap::new();
+            for _ in 0..4 {
+                let mut ochanged = false;
+                for b in &syn.callable.binds {
+                    let tags = eval_origin_expr(
+                        ctx,
+                        di,
+                        syn,
+                        &b.init,
+                        &origin_locals,
+                        &snapshot_ws.passthrough_params,
+                        0,
+                    );
+                    if tags.is_empty() {
+                        continue;
+                    }
+                    match &b.pat {
+                        BindPat::Single(p) => {
+                            if let Some(k) = local_key_at(ctx, di, *p) {
+                                let entry = origin_locals.entry(k).or_default();
+                                for t in tags {
+                                    ochanged |= entry.insert(t);
+                                }
+                            }
+                        }
+                        BindPat::Tuple(elems) => {
+                            for p in elems.iter().flatten() {
+                                if let Some(k) = local_key_at(ctx, di, *p) {
+                                    let entry = origin_locals.entry(k).or_default();
+                                    for t in &tags {
+                                        ochanged |= entry.insert(t.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !ochanged {
+                    break;
+                }
+            }
+            let mut mark_origin = |tags: BTreeSet<OriginTag<'a>>| {
+                for t in tags {
+                    match t {
+                        OriginTag::Field(f) => {
+                            changed |= executed_fields.insert(f);
+                        }
+                        OriginTag::CallRet(callee) => {
+                            if !snapshot_ws.passthrough_params.contains_key(&callee) {
+                                changed |= return_executed_fns.insert(callee);
+                            }
+                        }
+                    }
+                }
+            };
+            for c in &syn.calls {
+                if !c.method
+                    && c.qual.is_none()
+                    && ctx.symbol_at(di, c.at).is_none()
+                    && let Some(k) = local_key_at(ctx, di, c.at)
+                    && let Some(tags) = origin_locals.get(&k)
+                {
+                    mark_origin(tags.clone());
+                }
+            }
+            for ic in &syn.callable.indirect_calls {
+                let tags = eval_origin_expr(
+                    ctx,
+                    di,
+                    syn,
+                    &ic.callee,
+                    &origin_locals,
+                    &snapshot_ws.passthrough_params,
+                    0,
+                );
+                mark_origin(tags);
+            }
+            for ca in &syn.callable.call_args {
+                for (arg_idx, arg_expr) in &ca.args {
+                    let (exec, _) =
+                        call_executes_arg(ctx, di, syn, found, &snapshot_ws, ca, *arg_idx);
+                    if exec {
+                        let tags = eval_origin_expr(
+                            ctx,
+                            di,
+                            syn,
+                            arg_expr,
+                            &origin_locals,
+                            &snapshot_ws.passthrough_params,
+                            0,
+                        );
+                        mark_origin(tags);
+                    }
+                }
+            }
+        }
+
+        for body in &bodies {
+            let Some(syn) = ctx.syntax[body.doc].as_ref() else {
+                continue;
+            };
+            let mut local_vals: HashMap<LocalKey<'_>, BTreeSet<ParamVal>> = HashMap::new();
+            for (p_idx, sym) in &body.param_syms {
+                local_vals
+                    .entry(sym.clone())
+                    .or_default()
+                    .insert(ParamVal::Param(*p_idx));
+            }
+            // Local value propagation within `body`.
+            for _ in 0..8 {
+                let mut lchanged = false;
+                for b in &syn.callable.binds {
+                    match &b.pat {
+                        BindPat::Single(p) => {
+                            if !body.range.contains(*p)
+                                || ctx.enclosing(body.doc, *p) != Some(body.def_idx)
+                            {
+                                continue;
+                            }
+                            if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
+                                let vals = eval_param_expr(
+                                    ctx,
+                                    body.doc,
+                                    syn,
+                                    &b.init,
+                                    None,
+                                    &local_vals,
+                                    &body.closure_by_at,
+                                    &snapshot_ws.passthrough_params,
+                                    0,
+                                );
+                                if !vals.is_empty() {
+                                    let entry = local_vals.entry(lsym).or_default();
+                                    for v in vals {
+                                        lchanged |= entry.insert(v);
+                                    }
+                                }
+                            }
+                        }
+                        BindPat::Tuple(elems) => {
+                            for (slot, opt_p) in elems.iter().enumerate() {
+                                let Some(p) = opt_p else { continue };
+                                if !body.range.contains(*p)
+                                    || ctx.enclosing(body.doc, *p) != Some(body.def_idx)
+                                {
+                                    continue;
+                                }
+                                if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
+                                    let vals = eval_param_expr(
+                                        ctx,
+                                        body.doc,
+                                        syn,
+                                        &b.init,
+                                        Some(slot),
+                                        &local_vals,
+                                        &body.closure_by_at,
+                                        &snapshot_ws.passthrough_params,
+                                        0,
+                                    );
+                                    if !vals.is_empty() {
+                                        let entry = local_vals.entry(lsym).or_default();
+                                        for v in vals {
+                                            lchanged |= entry.insert(v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !lchanged {
+                    break;
+                }
+            }
+
+            // Top-down activation inside `body`: closures activated by executing APIs (e.g.
+            // `panic::set_hook(Box::new(move |_| dispatch(..., &restore_fn)))`) become live and
+            // can in turn execute parameters.
+            let mut active_closures: HashSet<usize> = HashSet::new();
+            let mut found_params: HashSet<usize> = HashSet::new();
+            let is_live = |pos: Pos, active: &HashSet<usize>| -> bool {
+                body.closures
+                    .iter()
+                    .enumerate()
+                    .all(|(k, cl)| !cl.body.contains(pos) || active.contains(&k))
+            };
+
+            let call_start = syn.calls.partition_point(|c| c.at < body.range.start);
+            let ca_start = syn
+                .callable
+                .call_args
+                .partition_point(|c| c.at < body.range.start);
+
+            fn apply_param_vals(
+                vals: BTreeSet<ParamVal>,
+                found_params: &mut HashSet<usize>,
+                active_closures: &mut HashSet<usize>,
+                inner_changed: &mut bool,
+            ) {
+                for v in vals {
+                    match v {
+                        ParamVal::Param(p) => {
+                            found_params.insert(p);
+                        }
+                        ParamVal::Closure(k) => {
+                            *inner_changed |= active_closures.insert(k);
+                        }
+                    }
+                }
+            }
+
+            for _ in 0..16 {
+                let mut inner_changed = false;
+
+                // 1. Direct calls to local/parameter variables (`param()`).
+                for c in syn.calls[call_start..]
+                    .iter()
+                    .take_while(|c| body.range.contains(c.at))
+                {
+                    if ctx.enclosing(body.doc, c.at) != Some(body.def_idx)
+                        || !is_live(c.at, &active_closures)
+                    {
+                        continue;
+                    }
+                    if !c.method
+                        && c.qual.is_none()
+                        && ctx.symbol_at(body.doc, c.at).is_none()
+                        && let Some(lsym) = local_key_at(ctx, body.doc, c.at)
+                        && let Some(vals) = local_vals.get(&lsym)
+                    {
+                        apply_param_vals(
+                            vals.clone(),
+                            &mut found_params,
+                            &mut active_closures,
+                            &mut inner_changed,
+                        );
+                    }
+                }
+
+                // 2. Indirect calls (`(*param)()`, `black_box(param)()`).
+                for ic in &syn.callable.indirect_calls {
+                    if !body.range.contains(ic.at)
+                        || ctx.enclosing(body.doc, ic.at) != Some(body.def_idx)
+                        || !is_live(ic.at, &active_closures)
+                    {
+                        continue;
+                    }
+                    let vals = eval_param_expr(
+                        ctx,
+                        body.doc,
+                        syn,
+                        &ic.callee,
+                        None,
+                        &local_vals,
+                        &body.closure_by_at,
+                        &snapshot_ws.passthrough_params,
+                        0,
+                    );
+                    apply_param_vals(
+                        vals,
+                        &mut found_params,
+                        &mut active_closures,
+                        &mut inner_changed,
+                    );
+                }
+
+                // 3. Explicit `Fn`/`FnMut`/`FnOnce` calls and executing API / workspace calls.
+                for ca in syn.callable.call_args[ca_start..]
+                    .iter()
+                    .take_while(|c| body.range.contains(c.at))
+                {
+                    if ctx.enclosing(body.doc, ca.at) != Some(body.def_idx)
+                        || !is_live(ca.at, &active_closures)
+                    {
+                        continue;
+                    }
+                    if ca.method
+                        && let Some(call) = call_at(syn, ca.at)
+                        && matches!(call.name.as_str(), "call" | "call_mut" | "call_once")
+                        && let Some(recv) = &ca.recv
+                    {
+                        let vals = eval_param_expr(
+                            ctx,
+                            body.doc,
+                            syn,
+                            recv,
+                            None,
+                            &local_vals,
+                            &body.closure_by_at,
+                            &snapshot_ws.passthrough_params,
+                            0,
+                        );
+                        apply_param_vals(
+                            vals,
+                            &mut found_params,
+                            &mut active_closures,
+                            &mut inner_changed,
+                        );
+                    }
+                    for (arg_idx, arg_expr) in &ca.args {
+                        let (exec, _) = call_executes_arg(
+                            ctx,
+                            body.doc,
+                            syn,
+                            found,
+                            &snapshot_ws,
+                            ca,
+                            *arg_idx,
+                        );
+                        if exec {
+                            let vals = eval_param_expr(
+                                ctx,
+                                body.doc,
+                                syn,
+                                arg_expr,
+                                None,
+                                &local_vals,
+                                &body.closure_by_at,
+                                &snapshot_ws.passthrough_params,
+                                0,
+                            );
+                            apply_param_vals(
+                                vals,
+                                &mut found_params,
+                                &mut active_closures,
+                                &mut inner_changed,
+                            );
+                        }
+                    }
+                }
+
+                // 4. Returned callables when this function's return value is executed by callers.
+                if snapshot_ws.return_executed_fns.contains(&body.def_idx) {
+                    for (ret_at, ret_expr) in &syn.callable.returns {
+                        if !body.range.contains(*ret_at)
+                            || ctx.enclosing(body.doc, *ret_at) != Some(body.def_idx)
+                            || !is_live(*ret_at, &active_closures)
+                        {
+                            continue;
+                        }
+                        let vals = eval_returned_param_expr(
+                            ctx,
+                            body.doc,
+                            syn,
+                            ret_expr,
+                            &local_vals,
+                            &body.closure_by_at,
+                            &snapshot_ws.passthrough_params,
+                            0,
+                        );
+                        apply_param_vals(
+                            vals,
+                            &mut found_params,
+                            &mut active_closures,
+                            &mut inner_changed,
+                        );
+                    }
+                }
+
+                // 5. Writes to struct fields that are executed elsewhere in the workspace.
+                if !snapshot_ws.executed_fields.is_empty() {
+                    for fw in &syn.callable.field_writes {
+                        if !body.range.contains(fw.field_at)
+                            || ctx.enclosing(body.doc, fw.field_at) != Some(body.def_idx)
+                            || !is_live(fw.field_at, &active_closures)
+                        {
+                            continue;
+                        }
+                        if let Some(fsym) = ctx.symbol_at(body.doc, fw.field_at)
+                            && snapshot_ws.executed_fields.contains(fsym)
+                        {
+                            let vals = eval_param_expr(
+                                ctx,
+                                body.doc,
+                                syn,
+                                &fw.value,
+                                None,
+                                &local_vals,
+                                &body.closure_by_at,
+                                &snapshot_ws.passthrough_params,
+                                0,
+                            );
+                            apply_param_vals(
+                                vals,
+                                &mut found_params,
+                                &mut active_closures,
+                                &mut inner_changed,
+                            );
+                        }
+                    }
+                }
+
+                if !inner_changed {
+                    break;
+                }
+            }
+
+            if !found_params.is_empty() {
+                // If a function executes its parameter, it is not a dormant passthrough.
+                if let Some(&pass_arg) = passthrough_params.get(&body.def_idx) {
+                    let pass_p =
+                        call_arg_to_param(has_self[body.def_idx], has_self[body.def_idx], pass_arg);
+                    if found_params.contains(&pass_p) {
+                        passthrough_params.remove(&body.def_idx);
+                    }
+                }
+                let entry = exec_params.entry(body.def_idx).or_default();
+                for p in found_params {
+                    changed |= entry.insert(p);
+                }
+            }
+        }
+
+        // Propagate impl `exec_params` up to their workspace trait method.
+        for (&(tr, m), list) in impls {
+            for &imp in list {
+                if let Some(ps) = exec_params.get(&imp) {
+                    let entry = trait_exec_params
+                        .entry((tr.to_string(), m.to_string()))
+                        .or_default();
+                    for &p in ps {
+                        changed |= entry.insert(p);
+                    }
+                }
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    WorkspaceParamSummary {
+        exec_params,
+        passthrough_params,
+        has_self,
+        trait_exec_params,
+        executed_fields,
+        return_executed_fns,
+    }
+}
+
+/// Evaluates a [`CallableExpr`] into tracked [`CallableVal`]s inside one function.
+#[allow(clippy::too_many_arguments)]
+fn eval_callable_expr<'a>(
+    ctx: &'a Ctx<'a>,
+    doc: usize,
+    syn: &Syntax,
+    expr: &CallableExpr,
+    tuple_slot: Option<usize>,
+    local_vals: &HashMap<LocalKey<'a>, BTreeSet<CallableVal>>,
+    local_field_vals: &HashMap<(LocalKey<'a>, String), BTreeSet<CallableVal>>,
+    closure_by_at: &HashMap<Pos, usize>,
+    passthrough_params: &HashMap<usize, usize>,
+    depth: usize,
+) -> BTreeSet<CallableVal> {
+    if depth > 12 {
+        return BTreeSet::new();
+    }
+    if let Some(slot) = tuple_slot {
+        if let CallableExpr::Tuple(elems) = expr {
+            return elems
+                .get(slot)
+                .map(|e| {
+                    eval_callable_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        e,
+                        None,
+                        local_vals,
+                        local_field_vals,
+                        closure_by_at,
+                        passthrough_params,
+                        depth + 1,
+                    )
+                })
+                .unwrap_or_default();
+        }
+        return BTreeSet::new();
+    }
+    match expr {
+        CallableExpr::Local(pos) => {
+            if is_fn_ref(ctx, doc, *pos) {
+                return BTreeSet::from([CallableVal::FnRef(*pos)]);
+            }
+            if let Some(lsym) = local_key_at(ctx, doc, *pos) {
+                return local_vals.get(&lsym).cloned().unwrap_or_default();
+            }
+            BTreeSet::new()
+        }
+        CallableExpr::Path(pos) => {
+            if is_fn_ref(ctx, doc, *pos) {
+                BTreeSet::from([CallableVal::FnRef(*pos)])
+            } else {
+                BTreeSet::new()
+            }
+        }
+        CallableExpr::Closure(at) => closure_by_at
+            .get(at)
+            .copied()
+            .map(|k| BTreeSet::from([CallableVal::Closure(k)]))
+            .unwrap_or_default(),
+        CallableExpr::Call { at, args } => {
+            let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params) else {
+                return BTreeSet::new();
+            };
+            args.get(p_arg)
+                .map(|a| {
+                    eval_callable_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        a,
+                        None,
+                        local_vals,
+                        local_field_vals,
+                        closure_by_at,
+                        passthrough_params,
+                        depth + 1,
+                    )
+                })
+                .unwrap_or_default()
+        }
+        CallableExpr::MethodCall { recv, name, .. } => {
+            if is_passthrough_method(name) {
+                eval_callable_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    recv,
+                    None,
+                    local_vals,
+                    local_field_vals,
+                    closure_by_at,
+                    passthrough_params,
+                    depth + 1,
+                )
+            } else {
+                BTreeSet::new()
+            }
+        }
+        CallableExpr::Field(base, field, _) => match &**base {
+            CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
+                .and_then(|lsym| local_field_vals.get(&(lsym, field.clone())))
+                .cloned()
+                .unwrap_or_default(),
+            CallableExpr::Struct(fields) => fields
+                .iter()
+                .find(|(n, _)| n == field)
+                .map(|(_, v)| {
+                    eval_callable_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        v,
+                        None,
+                        local_vals,
+                        local_field_vals,
+                        closure_by_at,
+                        passthrough_params,
+                        depth + 1,
+                    )
+                })
+                .unwrap_or_default(),
+            CallableExpr::Tuple(elems) => field
+                .parse::<usize>()
+                .ok()
+                .and_then(|idx| elems.get(idx))
+                .map(|e| {
+                    eval_callable_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        e,
+                        None,
+                        local_vals,
+                        local_field_vals,
+                        closure_by_at,
+                        passthrough_params,
+                        depth + 1,
+                    )
+                })
+                .unwrap_or_default(),
+            _ => BTreeSet::new(),
+        },
+        CallableExpr::Index(base) => eval_callable_expr(
+            ctx,
+            doc,
+            syn,
+            base,
+            None,
+            local_vals,
+            local_field_vals,
+            closure_by_at,
+            passthrough_params,
+            depth + 1,
+        ),
+        CallableExpr::AnyOf(opts) => {
+            let mut out = BTreeSet::new();
+            for o in opts {
+                out.extend(eval_callable_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    o,
+                    None,
+                    local_vals,
+                    local_field_vals,
+                    closure_by_at,
+                    passthrough_params,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        CallableExpr::Struct(_) | CallableExpr::Tuple(_) | CallableExpr::Other => BTreeSet::new(),
+    }
+}
+
+/// Evaluates a returned [`CallableExpr`] deeply (unwrapping `Tuple`, `Ok`, `Some`, `Box::new`,
+/// etc.) into all [`CallableVal`]s contained in the returned value.
+#[allow(clippy::too_many_arguments)]
+fn eval_returned_callable_expr<'a>(
+    ctx: &'a Ctx<'a>,
+    doc: usize,
+    syn: &Syntax,
+    expr: &CallableExpr,
+    local_vals: &HashMap<LocalKey<'a>, BTreeSet<CallableVal>>,
+    local_field_vals: &HashMap<(LocalKey<'a>, String), BTreeSet<CallableVal>>,
+    closure_by_at: &HashMap<Pos, usize>,
+    passthrough_params: &HashMap<usize, usize>,
+    depth: usize,
+) -> BTreeSet<CallableVal> {
+    if depth > 12 {
+        return BTreeSet::new();
+    }
+    match expr {
+        CallableExpr::Tuple(elems) => {
+            let mut out = BTreeSet::new();
+            for e in elems {
+                out.extend(eval_returned_callable_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    e,
+                    local_vals,
+                    local_field_vals,
+                    closure_by_at,
+                    passthrough_params,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        CallableExpr::Call { at, args } => {
+            if let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                && let Some(a) = args.get(p_arg)
+            {
+                return eval_returned_callable_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    a,
+                    local_vals,
+                    local_field_vals,
+                    closure_by_at,
+                    passthrough_params,
+                    depth + 1,
+                );
+            }
+            BTreeSet::new()
+        }
+        CallableExpr::AnyOf(opts) => {
+            let mut out = BTreeSet::new();
+            for o in opts {
+                out.extend(eval_returned_callable_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    o,
+                    local_vals,
+                    local_field_vals,
+                    closure_by_at,
+                    passthrough_params,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        _ => eval_callable_expr(
+            ctx,
+            doc,
+            syn,
+            expr,
+            None,
+            local_vals,
+            local_field_vals,
+            closure_by_at,
+            passthrough_params,
+            depth + 1,
+        ),
+    }
+}
+
+/// Runs per-function execution evidence analysis for one document.
+fn analyze_document(
+    ctx: &Ctx<'_>,
+    doc: usize,
+    impls: &HashMap<(&str, &str), Vec<usize>>,
+    found: &adapters::Found,
+    ws: &WorkspaceParamSummary<'_>,
+) -> (HashSet<Pos>, HashSet<Pos>) {
+    let Some(syn) = ctx.syntax[doc].as_ref() else {
+        return (HashSet::new(), HashSet::new());
+    };
+    let d = &ctx.ix.documents[doc];
+    let mut active_refs = HashSet::new();
+    let mut spawn_refs = HashSet::new();
+
+    // Collect every function defined in this document.
+    let doc_defs: Vec<usize> = ctx
+        .defs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, def)| (def.doc == doc).then_some(i))
+        .collect();
+
+    for from in doc_defs {
+        let range = ctx.defs[from].range;
+        let closures: Vec<&ClosureInfo> = syn
+            .callable
+            .closures
+            .iter()
+            .filter(|cl| range.contains(cl.at) && ctx.enclosing(doc, cl.at) == Some(from))
+            .collect();
+        let closure_by_at: HashMap<Pos, usize> = closures
+            .iter()
+            .enumerate()
+            .map(|(k, cl)| (cl.at, k))
+            .collect();
+
+        let macro_closures: Vec<&MacroClosure> = syn
+            .callable
+            .macro_closures
+            .iter()
+            .filter(|mc| {
+                range.contains(mc.range.start) && ctx.enclosing(doc, mc.range.start) == Some(from)
+            })
+            .collect();
+
+        // 1. Local callable value propagation within `from`.
+        let mut local_vals: HashMap<LocalKey<'_>, BTreeSet<CallableVal>> = HashMap::new();
+        let mut local_field_vals: HashMap<(LocalKey<'_>, String), BTreeSet<CallableVal>> =
+            HashMap::new();
+
+        for _ in 0..16 {
+            let mut changed = false;
+            for b in &syn.callable.binds {
+                match &b.pat {
+                    BindPat::Single(p) => {
+                        if !range.contains(*p) || ctx.enclosing(doc, *p) != Some(from) {
+                            continue;
+                        }
+                        let Some(lsym) = local_key_at(ctx, doc, *p) else {
+                            continue;
+                        };
+                        // Record struct literal fields directly on `(lsym, field)`.
+                        if let CallableExpr::Struct(fields) = &b.init {
+                            for (fname, fexpr) in fields {
+                                let vals = eval_callable_expr(
+                                    ctx,
+                                    doc,
+                                    syn,
+                                    fexpr,
+                                    None,
+                                    &local_vals,
+                                    &local_field_vals,
+                                    &closure_by_at,
+                                    &ws.passthrough_params,
+                                    0,
+                                );
+                                if !vals.is_empty() {
+                                    let entry = local_field_vals
+                                        .entry((lsym.clone(), fname.clone()))
+                                        .or_default();
+                                    for v in vals {
+                                        changed |= entry.insert(v);
+                                    }
+                                }
+                            }
+                        } else if let CallableExpr::Tuple(elems) = &b.init {
+                            for (idx, elem) in elems.iter().enumerate() {
+                                let vals = eval_callable_expr(
+                                    ctx,
+                                    doc,
+                                    syn,
+                                    elem,
+                                    None,
+                                    &local_vals,
+                                    &local_field_vals,
+                                    &closure_by_at,
+                                    &ws.passthrough_params,
+                                    0,
+                                );
+                                if !vals.is_empty() {
+                                    let entry = local_field_vals
+                                        .entry((lsym.clone(), idx.to_string()))
+                                        .or_default();
+                                    for v in vals {
+                                        changed |= entry.insert(v);
+                                    }
+                                }
+                            }
+                        } else {
+                            let vals = eval_callable_expr(
+                                ctx,
+                                doc,
+                                syn,
+                                &b.init,
+                                None,
+                                &local_vals,
+                                &local_field_vals,
+                                &closure_by_at,
+                                &ws.passthrough_params,
+                                0,
+                            );
+                            if !vals.is_empty() {
+                                let entry = local_vals.entry(lsym).or_default();
+                                for v in vals {
+                                    changed |= entry.insert(v);
+                                }
+                            }
+                        }
+                    }
+                    BindPat::Tuple(elems) => {
+                        for (slot, opt_p) in elems.iter().enumerate() {
+                            let Some(p) = opt_p else { continue };
+                            if !range.contains(*p) || ctx.enclosing(doc, *p) != Some(from) {
+                                continue;
+                            }
+                            let Some(lsym) = local_key_at(ctx, doc, *p) else {
+                                continue;
+                            };
+                            let vals = eval_callable_expr(
+                                ctx,
+                                doc,
+                                syn,
+                                &b.init,
+                                Some(slot),
+                                &local_vals,
+                                &local_field_vals,
+                                &closure_by_at,
+                                &ws.passthrough_params,
+                                0,
+                            );
+                            if !vals.is_empty() {
+                                let entry = local_vals.entry(lsym).or_default();
+                                for v in vals {
+                                    changed |= entry.insert(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for fa in &syn.callable.field_assigns {
+                if !range.contains(fa.base_at) || ctx.enclosing(doc, fa.base_at) != Some(from) {
+                    continue;
+                }
+                let Some(lsym) = local_key_at(ctx, doc, fa.base_at) else {
+                    continue;
+                };
+                let vals = eval_callable_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    &fa.value,
+                    None,
+                    &local_vals,
+                    &local_field_vals,
+                    &closure_by_at,
+                    &ws.passthrough_params,
+                    0,
+                );
+                if !vals.is_empty() {
+                    let entry = local_field_vals
+                        .entry((lsym, fa.field.clone()))
+                        .or_default();
+                    for v in vals {
+                        changed |= entry.insert(v);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // 2. Top-down activation fixed point for closures and callable values inside `from`.
+        let mut active_closures: HashSet<usize> = HashSet::new();
+        let mut spawned_closures: HashSet<usize> = HashSet::new();
+        let mut active_macro_closures: HashSet<usize> = HashSet::new();
+        let mut spawned_macro_closures: HashSet<usize> = HashSet::new();
+        let mut active_fn_refs: HashSet<Pos> = HashSet::new();
+        let mut spawned_fn_refs: HashSet<Pos> = HashSet::new();
+
+        let is_live = |pos: Pos, ac: &HashSet<usize>, amc: &HashSet<usize>| -> bool {
+            closures
+                .iter()
+                .enumerate()
+                .all(|(k, cl)| !cl.body.contains(pos) || ac.contains(&k))
+                && macro_closures
+                    .iter()
+                    .enumerate()
+                    .all(|(k, mc)| !mc.range.contains(pos) || amc.contains(&k))
+        };
+        let is_spawn_ctx = |pos: Pos, sc: &HashSet<usize>, smc: &HashSet<usize>| -> bool {
+            found.spawn[doc].iter().any(|r| r.contains(pos))
+                || closures
+                    .iter()
+                    .enumerate()
+                    .any(|(k, cl)| cl.body.contains(pos) && sc.contains(&k))
+                || macro_closures
+                    .iter()
+                    .enumerate()
+                    .any(|(k, mc)| mc.range.contains(pos) && smc.contains(&k))
+        };
+
+        let call_start = syn.calls.partition_point(|c| c.at < range.start);
+        let ca_start = syn
+            .callable
+            .call_args
+            .partition_point(|c| c.at < range.start);
+
+        fn apply_callable_vals(
+            vals: BTreeSet<CallableVal>,
+            spawned: bool,
+            active_fn_refs: &mut HashSet<Pos>,
+            spawned_fn_refs: &mut HashSet<Pos>,
+            active_closures: &mut HashSet<usize>,
+            spawned_closures: &mut HashSet<usize>,
+            changed: &mut bool,
+        ) {
+            for v in vals {
+                match v {
+                    CallableVal::FnRef(pos) => {
+                        *changed |= active_fn_refs.insert(pos);
+                        if spawned {
+                            *changed |= spawned_fn_refs.insert(pos);
+                        }
+                    }
+                    CallableVal::Closure(k) => {
+                        *changed |= active_closures.insert(k);
+                        if spawned {
+                            *changed |= spawned_closures.insert(k);
+                        }
+                    }
+                }
+            }
+        }
+
+        for _ in 0..32 {
+            let mut changed = false;
+
+            // 2a. Local variable direct calls (`f()`), including calls inside macro invocations
+            // (`vec![row_val_style(...)]`).
+            for c in syn.calls[call_start..]
+                .iter()
+                .take_while(|c| range.contains(c.at))
+            {
+                if ctx.enclosing(doc, c.at) != Some(from)
+                    || !is_live(c.at, &active_closures, &active_macro_closures)
+                {
+                    continue;
+                }
+                if !c.method
+                    && c.qual.is_none()
+                    && ctx.symbol_at(doc, c.at).is_none()
+                    && let Some(lsym) = local_key_at(ctx, doc, c.at)
+                    && let Some(vals) = local_vals.get(&lsym)
+                {
+                    let sp = is_spawn_ctx(c.at, &spawned_closures, &spawned_macro_closures);
+                    apply_callable_vals(
+                        vals.clone(),
+                        sp,
+                        &mut active_fn_refs,
+                        &mut spawned_fn_refs,
+                        &mut active_closures,
+                        &mut spawned_closures,
+                        &mut changed,
+                    );
+                }
+            }
+            let mhead_start = syn
+                .callable
+                .macro_call_heads
+                .partition_point(|&p| p < range.start);
+            for &at in syn.callable.macro_call_heads[mhead_start..]
+                .iter()
+                .take_while(|&&p| range.contains(p))
+            {
+                if ctx.enclosing(doc, at) != Some(from)
+                    || !is_live(at, &active_closures, &active_macro_closures)
+                {
+                    continue;
+                }
+                if ctx.symbol_at(doc, at).is_none()
+                    && let Some(lsym) = local_key_at(ctx, doc, at)
+                    && let Some(vals) = local_vals.get(&lsym)
+                {
+                    let sp = is_spawn_ctx(at, &spawned_closures, &spawned_macro_closures);
+                    apply_callable_vals(
+                        vals.clone(),
+                        sp,
+                        &mut active_fn_refs,
+                        &mut spawned_fn_refs,
+                        &mut active_closures,
+                        &mut spawned_closures,
+                        &mut changed,
+                    );
+                }
+            }
+
+            // 2b. Indirect calls (`(|| body())()`, `black_box(f)()`, `(*f)()`, `(s.cb)()`).
+            for ic in &syn.callable.indirect_calls {
+                if !range.contains(ic.at)
+                    || ctx.enclosing(doc, ic.at) != Some(from)
+                    || !is_live(ic.at, &active_closures, &active_macro_closures)
+                {
+                    continue;
+                }
+                let vals = eval_callable_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    &ic.callee,
+                    None,
+                    &local_vals,
+                    &local_field_vals,
+                    &closure_by_at,
+                    &ws.passthrough_params,
+                    0,
+                );
+                let sp = is_spawn_ctx(ic.at, &spawned_closures, &spawned_macro_closures);
+                apply_callable_vals(
+                    vals,
+                    sp,
+                    &mut active_fn_refs,
+                    &mut spawned_fn_refs,
+                    &mut active_closures,
+                    &mut spawned_closures,
+                    &mut changed,
+                );
+            }
+
+            // 2c. Explicit `Fn`/`FnMut`/`FnOnce` calls and executing API / workspace / spawn calls.
+            for ca in syn.callable.call_args[ca_start..]
+                .iter()
+                .take_while(|c| range.contains(c.at))
+            {
+                if ctx.enclosing(doc, ca.at) != Some(from)
+                    || !is_live(ca.at, &active_closures, &active_macro_closures)
+                {
+                    continue;
+                }
+                let base_spawn = is_spawn_ctx(ca.at, &spawned_closures, &spawned_macro_closures);
+                if ca.method
+                    && let Some(call) = call_at(syn, ca.at)
+                    && matches!(call.name.as_str(), "call" | "call_mut" | "call_once")
+                    && let Some(recv) = &ca.recv
+                {
+                    let vals = eval_callable_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        recv,
+                        None,
+                        &local_vals,
+                        &local_field_vals,
+                        &closure_by_at,
+                        &ws.passthrough_params,
+                        0,
+                    );
+                    apply_callable_vals(
+                        vals,
+                        base_spawn,
+                        &mut active_fn_refs,
+                        &mut spawned_fn_refs,
+                        &mut active_closures,
+                        &mut spawned_closures,
+                        &mut changed,
+                    );
+                }
+                for (arg_idx, arg_expr) in &ca.args {
+                    let (exec, arg_spawn) =
+                        call_executes_arg(ctx, doc, syn, found, ws, ca, *arg_idx);
+                    if exec {
+                        let vals = eval_callable_expr(
+                            ctx,
+                            doc,
+                            syn,
+                            arg_expr,
+                            None,
+                            &local_vals,
+                            &local_field_vals,
+                            &closure_by_at,
+                            &ws.passthrough_params,
+                            0,
+                        );
+                        // Mark `spawn_refs` only for direct spawn calls or already-spawned
+                        // contexts so we preserve `adapters::spawn_wrappers` boundaries cleanly.
+                        let sp = base_spawn || arg_spawn || is_direct_spawn_call(ctx, doc, ca.at);
+                        apply_callable_vals(
+                            vals,
+                            sp,
+                            &mut active_fn_refs,
+                            &mut spawned_fn_refs,
+                            &mut active_closures,
+                            &mut spawned_closures,
+                            &mut changed,
+                        );
+                    }
+                }
+            }
+
+            // 2d. Closures inside macro invocations.
+            for (k, mc) in macro_closures.iter().enumerate() {
+                if active_macro_closures.contains(&k) {
+                    continue;
+                }
+                // Check enclosing AST closures (and strictly enclosing macro closures).
+                let outer_live = closures.iter().enumerate().all(|(ci, cl)| {
+                    !cl.body.contains(mc.range.start) || active_closures.contains(&ci)
+                }) && macro_closures.iter().enumerate().all(|(mk, omc)| {
+                    mk == k
+                        || !(omc.range.start <= mc.range.start && mc.range.end <= omc.range.end)
+                        || active_macro_closures.contains(&mk)
+                });
+                if !outer_live {
+                    continue;
+                }
+                if mc.immediately_called {
+                    changed |= active_macro_closures.insert(k);
+                    if is_spawn_ctx(mc.range.start, &spawned_closures, &spawned_macro_closures) {
+                        changed |= spawned_macro_closures.insert(k);
+                    }
+                } else if let Some(callee_at) = mc.arg_of {
+                    let (exec, sp) = macro_callee_executes(ctx, doc, callee_at, impls, ws);
+                    if exec {
+                        changed |= active_macro_closures.insert(k);
+                        if sp
+                            || is_spawn_ctx(
+                                mc.range.start,
+                                &spawned_closures,
+                                &spawned_macro_closures,
+                            )
+                        {
+                            changed |= spawned_macro_closures.insert(k);
+                        }
+                    }
+                }
+            }
+
+            // 2e. Callback function refs passed to executing calls inside macros.
+            for &(callee_at, arg_pos) in &syn.callable.macro_callback_refs {
+                if !range.contains(callee_at)
+                    || ctx.enclosing(doc, callee_at) != Some(from)
+                    || !is_live(callee_at, &active_closures, &active_macro_closures)
+                {
+                    continue;
+                }
+                let (exec, sp) = macro_callee_executes(ctx, doc, callee_at, impls, ws);
+                if exec {
+                    let sp =
+                        sp || is_spawn_ctx(callee_at, &spawned_closures, &spawned_macro_closures);
+                    if let Some(lsym) = local_key_at(ctx, doc, arg_pos)
+                        && let Some(vals) = local_vals.get(&lsym)
+                    {
+                        apply_callable_vals(
+                            vals.clone(),
+                            sp,
+                            &mut active_fn_refs,
+                            &mut spawned_fn_refs,
+                            &mut active_closures,
+                            &mut spawned_closures,
+                            &mut changed,
+                        );
+                    } else if is_fn_ref(ctx, doc, arg_pos) {
+                        apply_callable_vals(
+                            BTreeSet::from([CallableVal::FnRef(arg_pos)]),
+                            sp,
+                            &mut active_fn_refs,
+                            &mut spawned_fn_refs,
+                            &mut active_closures,
+                            &mut spawned_closures,
+                            &mut changed,
+                        );
+                    }
+                }
+            }
+
+            // 2f. Returned callables when `from`'s return value is executed by callers.
+            if ws.return_executed_fns.contains(&from) {
+                for (ret_at, ret_expr) in &syn.callable.returns {
+                    if !range.contains(*ret_at)
+                        || ctx.enclosing(doc, *ret_at) != Some(from)
+                        || !is_live(*ret_at, &active_closures, &active_macro_closures)
+                    {
+                        continue;
+                    }
+                    let vals = eval_returned_callable_expr(
+                        ctx,
+                        doc,
+                        syn,
+                        ret_expr,
+                        &local_vals,
+                        &local_field_vals,
+                        &closure_by_at,
+                        &ws.passthrough_params,
+                        0,
+                    );
+                    let sp = is_spawn_ctx(*ret_at, &spawned_closures, &spawned_macro_closures);
+                    apply_callable_vals(
+                        vals,
+                        sp,
+                        &mut active_fn_refs,
+                        &mut spawned_fn_refs,
+                        &mut active_closures,
+                        &mut spawned_closures,
+                        &mut changed,
+                    );
+                }
+            }
+
+            // 2g. Struct field writes / assignments to fields executed elsewhere in the workspace.
+            if !ws.executed_fields.is_empty() {
+                for fw in &syn.callable.field_writes {
+                    if !range.contains(fw.field_at)
+                        || ctx.enclosing(doc, fw.field_at) != Some(from)
+                        || !is_live(fw.field_at, &active_closures, &active_macro_closures)
+                    {
+                        continue;
+                    }
+                    if let Some(fsym) = ctx.symbol_at(doc, fw.field_at)
+                        && ws.executed_fields.contains(fsym)
+                    {
+                        let vals = eval_callable_expr(
+                            ctx,
+                            doc,
+                            syn,
+                            &fw.value,
+                            None,
+                            &local_vals,
+                            &local_field_vals,
+                            &closure_by_at,
+                            &ws.passthrough_params,
+                            0,
+                        );
+                        let sp =
+                            is_spawn_ctx(fw.field_at, &spawned_closures, &spawned_macro_closures);
+                        apply_callable_vals(
+                            vals,
+                            sp,
+                            &mut active_fn_refs,
+                            &mut spawned_fn_refs,
+                            &mut active_closures,
+                            &mut spawned_closures,
+                            &mut changed,
+                        );
+                    }
+                }
+                for fa in &syn.callable.field_assigns {
+                    if !range.contains(fa.field_at)
+                        || ctx.enclosing(doc, fa.field_at) != Some(from)
+                        || !is_live(fa.field_at, &active_closures, &active_macro_closures)
+                    {
+                        continue;
+                    }
+                    if let Some(fsym) = ctx.symbol_at(doc, fa.field_at)
+                        && ws.executed_fields.contains(fsym)
+                    {
+                        let vals = eval_callable_expr(
+                            ctx,
+                            doc,
+                            syn,
+                            &fa.value,
+                            None,
+                            &local_vals,
+                            &local_field_vals,
+                            &closure_by_at,
+                            &ws.passthrough_params,
+                            0,
+                        );
+                        let sp =
+                            is_spawn_ctx(fa.field_at, &spawned_closures, &spawned_macro_closures);
+                        apply_callable_vals(
+                            vals,
+                            sp,
+                            &mut active_fn_refs,
+                            &mut spawned_fn_refs,
+                            &mut active_closures,
+                            &mut spawned_closures,
+                            &mut changed,
+                        );
+                    }
+                }
+            }
+
+            if !changed {
+                break;
+            }
+        }
+
+        // 3. Record all executed references inside `from`.
+        let ref_start = d.refs.partition_point(|r| r.at < range.start);
+        for r in d.refs[ref_start..]
+            .iter()
+            .take_while(|r| range.contains(r.at))
+        {
+            if ctx.enclosing(doc, r.at) != Some(from) {
+                continue;
+            }
+            if !is_live(r.at, &active_closures, &active_macro_closures) {
+                continue;
+            }
+            let is_direct_head = is_direct_call_head(syn, r.at, &r.symbol);
+            if is_direct_head || active_fn_refs.contains(&r.at) {
+                active_refs.insert(r.at);
+                if spawned_fn_refs.contains(&r.at)
+                    || is_spawn_ctx(r.at, &spawned_closures, &spawned_macro_closures)
+                {
+                    spawn_refs.insert(r.at);
+                }
+            }
+        }
+    }
+
+    (active_refs, spawn_refs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_contracts_apply_to_the_registered_argument() {
+        let input = "rust-analyzer cargo cpal 0.18.2 traits/DeviceTrait#build_input_stream().";
+        assert!(dependency_callback("cpal", input, 1));
+        assert!(dependency_callback("cpal", input, 2));
+        assert!(!dependency_callback("cpal", input, 0));
+        assert!(!dependency_callback(
+            "external",
+            "rust-analyzer cargo external 0.1.0 register().",
+            0
+        ));
+    }
+
+    #[test]
+    fn sig_param_detects_callables_and_rejects_generic_value_sinks() {
+        assert!(!sig_param_is_callable(
+            "pub const fn black_box<T>(dummy: T) -> T",
+            false,
+            0
+        ));
+        assert!(!sig_param_is_callable("pub fn drop<T>(_x: T)", false, 0));
+        assert!(!sig_param_is_callable(
+            "pub fn push(&mut self, value: T)",
+            true,
+            0
+        ));
+        assert!(!sig_param_is_callable(
+            "pub fn new(x: T) -> Box<T>",
+            false,
+            0
+        ));
+
+        assert!(sig_param_is_callable(
+            "fn any<F>(&mut self, f: F) -> bool where Self: Sized, F: FnMut(Self::Item) -> bool",
+            true,
+            0
+        ));
+        assert!(sig_param_is_callable(
+            "pub fn map<U, F>(self, f: F) -> Option<U> where F: FnOnce(T) -> U",
+            true,
+            0
+        ));
+        assert!(sig_param_is_callable(
+            "pub fn draw<F>(&mut self, f: F) -> io::Result<CompletedFrame<'_>> where F: FnOnce(&mut Frame)",
+            true,
+            0
+        ));
+        assert!(sig_param_is_callable(
+            "pub fn new<F, I, S, B>(factory: F) -> Self where F: Fn() -> I + Send + Clone + 'static",
+            false,
+            0
+        ));
+        assert!(sig_param_is_callable(
+            "pub fn configure<F>(self, f: F) -> Self where F: FnOnce(&mut ServiceConfig)",
+            true,
+            0
+        ));
+        assert!(sig_param_is_callable(
+            "fn build_input_stream<T, D, E>(&self, config: &StreamConfig, data_callback: D, error_callback: E, timeout: Option<Duration>) -> Result<Self::Stream, BuildStreamError> where D: FnMut(&[T], &InputCallbackInfo) + Send + 'static, E: FnMut(StreamError) + Send + 'static",
+            true,
+            1
+        ));
+        assert!(sig_param_is_callable(
+            "fn build_input_stream<T, D, E>(&self, config: &StreamConfig, data_callback: D, error_callback: E, timeout: Option<Duration>) -> Result<Self::Stream, BuildStreamError> where D: FnMut(&[T], &InputCallbackInfo) + Send + 'static, E: FnMut(StreamError) + Send + 'static",
+            true,
+            2
+        ));
+        assert!(!sig_param_is_callable(
+            "fn build_input_stream<T, D, E>(&self, config: &StreamConfig, data_callback: D, error_callback: E, timeout: Option<Duration>) -> Result<Self::Stream, BuildStreamError> where D: FnMut(&[T], &InputCallbackInfo) + Send + 'static, E: FnMut(StreamError) + Send + 'static",
+            true,
+            0
+        ));
+        assert!(sig_param_is_callable(
+            "pub unsafe fn EnumWindows(lpenumfunc: WNDENUMPROC, lparam: LPARAM) -> Result<()>",
+            false,
+            0
+        ));
+        assert!(sig_param_is_callable(
+            "pub fn set_hook(hook: Box<dyn for<'a, 'b> Fn(&'a PanicHookInfo<'b>) + Sync + Send + 'static>)",
+            false,
+            0
+        ));
+        assert!(sig_param_is_callable(
+            "pub fn spawn<F, T>(f: F) -> JoinHandle<T> where F: FnOnce() -> T + Send + 'static",
+            false,
+            0
+        ));
+    }
+}

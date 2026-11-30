@@ -80,7 +80,8 @@ pub fn handle_worker(input: impl BufRead, mut output: impl Write) -> std::io::Re
             .append(true)
             .open(path)
     {
-        let _ = writeln!(f, "{}", std::process::id());
+        // Append the PID and its newline together when workers share this test log.
+        let _ = f.write_all(format!("{}\n", std::process::id()).as_bytes());
     }
     for line in input.lines() {
         let line = line?;

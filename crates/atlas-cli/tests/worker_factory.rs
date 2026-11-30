@@ -281,12 +281,65 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
         "must not add indiscriminate run_batch -> handle_worker shortcut"
     );
 
+    // 1b. Identity-return positive controls: passing `&plan` through a call-site-specific
+    // identity helper (single-arg and multi-arg) preserves the exact inferred spawn edge.
+    for label in ["identityPlanHelper", "secondArgIdentityHelper"] {
+        let case_ws = work.child(label);
+        copy_dir_recursive(&fixture_dir(), &case_ws);
+        let cli_path = case_ws.join("crates/tool-cli/src/main.rs");
+        let code = std::fs::read_to_string(&cli_path).unwrap();
+        let start = code.find("fn run_batch(").unwrap();
+        let end = code[start..].find("\n}").unwrap() + start + 2;
+        let before = &code[start..end];
+        let mut after = before.to_string();
+        match label {
+            "identityPlanHelper" => {
+                after = after.replace(
+                    "let out = worker_core::execute(&plan,",
+                    "let out = worker_core::execute(identity_plan(&plan),",
+                );
+                after.push_str(
+                    "\nfn identity_plan<'a>(p: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { p }\n",
+                );
+            }
+            "secondArgIdentityHelper" => {
+                after = after.replace(
+                    "let out = worker_core::execute(&plan,",
+                    "let out = worker_core::execute(select_plan(\"active\", &plan),",
+                );
+                after.push_str(
+                    "\nfn select_plan<'a>(_label: &str, p: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { return p; }\n",
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_ne!(before, after.as_str(), "mutation for {label} had no effect");
+        let updated = format!("{}{}{}", &code[..start], after, &code[end..]);
+        std::fs::write(&cli_path, updated).unwrap();
+        let atlas = build_and_validate(&case_ws, &work, label, &ra);
+        assert_eq!(
+            spawn_edges_to(&atlas, "worker_core::handle_worker"),
+            vec![(
+                "worker_core::spawn_unit".to_string(),
+                "inferred".to_string(),
+                Some("CLI batch-tool batch-worker ⇢".to_string()),
+            )],
+            "positive control {label} must emit 1 spawn edge to handle_worker"
+        );
+        let reached = reachable_from(&atlas, "tool_cli::run_batch");
+        assert!(reached.contains("worker_core::spawn_unit"));
+        assert!(reached.contains("worker_core::handle_worker"));
+    }
+
     // 2. Adversarial negative controls: every single variant must emit 0 spawn edges to handle_worker.
     let cases = [
         "differentProgram",
         "factoryNotPassed",
         "commandOnlyBuilt",
         "disjointHelperCalls",
+        "wrongArgIdentityHelper",
+        "mutatedRefIdentityHelper",
+        "branchingReturnHelper",
         "unknownLeadingArg",
         "mutatedPath",
         "literalMethod",
@@ -325,6 +378,38 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
                 );
                 after.push_str(
                     "\nfn pass_plan<'a>(p: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { p }\n",
+                );
+            }
+            "wrongArgIdentityHelper" => {
+                after = after.replace(
+                    "let out = worker_core::execute(&plan,",
+                    "let other = || ProcessCommand::new(\"unrelated-program\"); let active = worker_core::Plan { jobs, worker: Some(&other) }; let out = worker_core::execute(pick_second(&plan, &active),",
+                );
+                after.push_str(
+                    "\nfn pick_second<'a>(_first: &'a worker_core::Plan<'a>, second: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { second }\n",
+                );
+            }
+            "mutatedRefIdentityHelper" => {
+                after = after
+                    .replace(
+                        "let plan = worker_core::Plan",
+                        "let mut plan = worker_core::Plan",
+                    )
+                    .replace(
+                        "let out = worker_core::execute(&plan,",
+                        "let out = worker_core::execute(clear_worker(&mut plan),",
+                    );
+                after.push_str(
+                    "\nfn clear_worker<'a>(p: &'a mut worker_core::Plan<'a>) -> &'a mut worker_core::Plan<'a> { p.worker = None; p }\n",
+                );
+            }
+            "branchingReturnHelper" => {
+                after = after.replace(
+                    "let out = worker_core::execute(&plan,",
+                    "let other = || ProcessCommand::new(\"unrelated-program\"); let active = worker_core::Plan { jobs, worker: Some(&other) }; let out = worker_core::execute(maybe_plan(&plan, &active, false),",
+                );
+                after.push_str(
+                    "\nfn maybe_plan<'a>(p: &'a worker_core::Plan<'a>, other: &'a worker_core::Plan<'a>, flag: bool) -> &'a worker_core::Plan<'a> { if flag { return p; } other }\n",
                 );
             }
             "mutatedPath" => {

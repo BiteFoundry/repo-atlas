@@ -954,10 +954,11 @@ pub(crate) fn attach_edge_contexts(
     graph: &[usize],
     skip_doc: &[bool],
     out: &[Vec<Site>],
+    exec: &crate::callable::ExecEvidence,
     process_res: &process_test::ProcessTestResult,
     solver: &Solver<'_, '_>,
     chan_origins: &ChanOrigins<'_>,
-    chan_sites: &[ChanEdgeSite],
+    found: &crate::adapters::Found,
     dyn_sites: &[generic::DynSite],
     edges: &mut [Edge],
 ) -> HashMap<(usize, usize), Vec<String>> {
@@ -965,13 +966,15 @@ pub(crate) fn attach_edge_contexts(
         return HashMap::new();
     }
     let id_to_def: HashMap<&str, usize> = graph.iter().map(|&i| (ids[i].as_str(), i)).collect();
-    let edge_by_pair: HashMap<(usize, usize), usize> = edges
+    let chan_sites = &found.chan_sites;
+    let edge_by_kind: HashMap<(usize, usize, EdgeKind), usize> = edges
         .iter()
         .enumerate()
         .filter_map(|(ei, e)| {
             Some((
                 *id_to_def.get(e.from.as_str())?,
                 *id_to_def.get(e.to.as_str())?,
+                e.kind,
             ))
             .map(|pair| (pair, ei))
         })
@@ -989,7 +992,7 @@ pub(crate) fn attach_edge_contexts(
 
     // Index channel send sites.
     for (ci, cs) in chan_sites.iter().enumerate() {
-        if let Some(&ei) = edge_by_pair.get(&(cs.from, cs.to)) {
+        if let Some(&ei) = edge_by_kind.get(&(cs.from, cs.to, EdgeKind::Chan)) {
             sources[ei].chan_sites.push(ci);
             sources[ei].ref_positions.push(cs.at);
         }
@@ -1012,9 +1015,12 @@ pub(crate) fn attach_edge_contexts(
             if ctx.in_local_const_init(di, r.at, from) {
                 continue;
             }
+            if !exec.is_executed(di, r.at) {
+                continue;
+            }
             if !ctx.is_graph(from) {
                 if let Some(to) = ctx.resolve(&r.symbol, di, r.at)
-                    && to != from
+                    && (to != from || exec.has_syntax(di))
                     && defs[to].role != Role::Test
                 {
                     if let Some(call) = syn.and_then(|s| {
@@ -1028,17 +1034,27 @@ pub(crate) fn attach_edge_contexts(
                 }
                 continue;
             }
+            if found.skip.contains(&(di, r.at)) {
+                continue;
+            }
+            let direct_kind = if exec.is_spawned(di, r.at)
+                || found.spawn[di].iter().any(|range| range.contains(r.at))
+            {
+                EdgeKind::Spawn
+            } else {
+                EdgeKind::Call
+            };
             if let Some(&ds_idx) = dyn_by_pos.get(&(di, r.at)) {
                 if let Some(def_to) = ctx
                     .resolve(&r.symbol, di, r.at)
                     .filter(|&i| ctx.is_graph(i))
-                    && let Some(&ei) = edge_by_pair.get(&(from, def_to))
+                    && let Some(&ei) = edge_by_kind.get(&(from, def_to, direct_kind))
                 {
                     sources[ei].trait_sites.push((ds_idx, true));
                     sources[ei].ref_positions.push(r.at);
                 }
                 for &imp in &dyn_sites[ds_idx].impls {
-                    if let Some(&ei) = edge_by_pair.get(&(from, imp)) {
+                    if let Some(&ei) = edge_by_kind.get(&(from, imp, EdgeKind::Dyn)) {
                         sources[ei].trait_sites.push((ds_idx, false));
                         sources[ei].ref_positions.push(r.at);
                     }
@@ -1048,8 +1064,8 @@ pub(crate) fn attach_edge_contexts(
             if let Some(to) = ctx
                 .resolve(&r.symbol, di, r.at)
                 .filter(|&i| ctx.is_graph(i))
-                && to != from
-                && let Some(&ei) = edge_by_pair.get(&(from, to))
+                && (to != from || exec.has_syntax(di))
+                && let Some(&ei) = edge_by_kind.get(&(from, to, direct_kind))
             {
                 sources[ei].has_unconditional = true;
                 sources[ei].ref_positions.push(r.at);

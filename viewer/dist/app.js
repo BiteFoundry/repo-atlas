@@ -1115,7 +1115,7 @@
     full: ["전체 실행 필요", "그래프로 영향 범위를 확정할 수 없어서 PR 단계에서 전체 테스트를 돌립니다"]
   };
   var KIND_LABEL = { dir: "직접", ind: "간접", data: "데이터 결합", new: "새 커맨드" };
-  var EK = { mw: ["ek-mw", "미들웨어"], dyn: ["ek-dyn", "dyn 구현체"], chan: ["ek-chan", "채널 ⇢"], net: ["ek-net", "네트워크 ⇢"] };
+  var EK = { mw: ["ek-mw", "미들웨어"], dyn: ["ek-dyn", "dyn 구현체"], chan: ["ek-chan", "채널 ⇢"], spawn: ["ek-chan", "별도 태스크 ⇢"], net: ["ek-net", "네트워크 ⇢"] };
   var cFamily = () => {
     const l = ctx().DATA.repo.lang;
     return l === "c" || l === "cpp";
@@ -2067,7 +2067,7 @@
   var E_DOWN = 2;
   var E_DIM = 3;
   function strokeW(h, st) {
-    return h.dd === "add" ? 2.2 : h.dd === "del" ? 1.6 : st === E_UP ? 2.4 : st === E_DOWN ? 1.8 : h.k === "chan" || h.k === "net" ? 1.6 : 1.3;
+    return h.dd === "add" ? 2.2 : h.dd === "del" ? 1.6 : st === E_UP ? 2.4 : st === E_DOWN ? 1.8 : h.k === "chan" || h.k === "spawn" || h.k === "net" ? 1.6 : 1.3;
   }
   var f2 = (v) => v.toFixed(2);
   function headD(h, sw) {
@@ -2419,7 +2419,7 @@
     }
     let changed = false;
     L.edges.forEach((e, i) => {
-      const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
+      const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && (down.has(w) || v === S && w === S);
       const st = isUp ? E_UP : isDown ? E_DOWN : on ? E_DIM : E_NONE, was = R.es[i];
       if (st === was) return;
       R.es[i] = st;

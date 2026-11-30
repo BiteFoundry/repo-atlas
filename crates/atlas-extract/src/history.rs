@@ -53,6 +53,20 @@ fn test_delta(old: &[Test], new: &[Test]) -> Option<TestDelta> {
     })
 }
 
+fn edge_groups(edges: &[Edge]) -> HashMap<(&str, &str), Vec<&Edge>> {
+    let mut groups: HashMap<_, Vec<_>> = HashMap::new();
+    for e in edges {
+        groups
+            .entry((e.from.as_str(), e.to.as_str()))
+            .or_default()
+            .push(e);
+    }
+    for group in groups.values_mut() {
+        group.sort_by_key(|e| e.kind.as_str());
+    }
+    groups
+}
+
 /// What turns snapshot `old` into snapshot `new`.
 pub fn delta(old: &Base, new: &Base) -> Delta {
     let old_fns: HashMap<&str, &Function> =
@@ -76,27 +90,26 @@ pub fn delta(old: &Base, new: &Base) -> Delta {
     removed.sort_unstable();
     let gone: HashSet<&str> = removed.iter().map(String::as_str).collect();
 
-    let key = |e: &Edge| (e.from.clone(), e.to.clone());
-    let old_edges: HashMap<(String, String), &Edge> =
-        old.edges.iter().map(|e| (key(e), e)).collect();
-    let new_edges: HashMap<(String, String), &Edge> =
-        new.edges.iter().map(|e| (key(e), e)).collect();
-    // removing a function already drops its edges
-    let mut edges_removed: Vec<EdgeRef> = old
-        .edges
+    // EdgeRef removes the entire endpoint pair during replay. Replace all its kinds together.
+    let old_edges = edge_groups(&old.edges);
+    let new_edges = edge_groups(&new.edges);
+    let mut edges_removed: Vec<EdgeRef> = old_edges
         .iter()
-        .filter(|e| !gone.contains(e.from.as_str()) && !gone.contains(e.to.as_str()))
-        .filter(|e| new_edges.get(&key(e)).is_none_or(|n| *n != *e))
-        .map(|e| EdgeRef {
-            from: e.from.clone(),
-            to: e.to.clone(),
+        .filter(|((from, to), _)| !gone.contains(from) && !gone.contains(to))
+        .filter(|(pair, group)| new_edges.get(*pair) != Some(*group))
+        .map(|(&(from, to), _)| EdgeRef {
+            from: from.into(),
+            to: to.into(),
         })
         .collect();
     edges_removed.sort_unstable_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
     let edges_added: Vec<Edge> = new
         .edges
         .iter()
-        .filter(|e| old_edges.get(&key(e)).is_none_or(|o| *o != *e))
+        .filter(|e| {
+            let pair = (e.from.as_str(), e.to.as_str());
+            old_edges.get(&pair) != new_edges.get(&pair)
+        })
         .cloned()
         .collect();
 

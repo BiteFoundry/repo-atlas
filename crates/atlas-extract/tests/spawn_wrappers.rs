@@ -854,12 +854,11 @@ fn guarded_spawn_wrappers_apply_spawn_only_to_deferred_task_bodies() {
         );
     }
 
-    // Negative: same-thread wrappers, pass-through wrappers, and wrappers that spawn a different
-    // task while executing `job` synchronously must remain `call`.
+    // Negative: same-thread wrappers and wrappers that spawn a different task while executing
+    // `job` synchronously must remain `call`.
     for target in [
         "worker::engine::inline_worker",
         "worker::engine::inline_guarded_worker",
-        "worker::engine::passthrough_worker",
         "worker::engine::sync_after_other_spawn",
     ] {
         assert_eq!(
@@ -868,6 +867,14 @@ fn guarded_spawn_wrappers_apply_spawn_only_to_deferred_task_bodies() {
             "non-spawning wrapper target {target} must stay call, not spawn"
         );
     }
+
+    // Discarded pass-through wrapper (`let _ = pass_only(move || passthrough_worker())`) never
+    // executes the closure, so it produces neither a `spawn` edge nor a false `call` edge.
+    assert_eq!(
+        edges_for(start, "worker::engine::passthrough_worker"),
+        vec![],
+        "discarded pass-through closure must produce no edge"
+    );
 
     // The unrelated thread spawned inside `spawn_other_and_run_sync` itself stays `spawn`.
     assert_eq!(

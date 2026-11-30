@@ -1,8 +1,10 @@
 //! One translation unit through libclang: the function definitions in repository files, the calls
 //! in their bodies and the virtual methods they override. What a worker process sends back.
-use clang::{Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage};
+use clang::{
+    Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage, StorageClass, TemplateArgument,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A translation unit to parse: the source file and the compiler arguments of its compile
@@ -90,6 +92,52 @@ pub struct Call {
     pub at: At,
 }
 
+/// An automatic-storage object's scope-exit destructor candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImplicitDtor {
+    /// the destructor's USR (normalized via `origin`)
+    pub usr: String,
+    pub at: At,
+}
+
+/// A resolved repository method target for a specialized template receiver binding.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TemplateTarget {
+    /// resolved method USR (normalized via `origin`)
+    pub usr: String,
+    /// whether the call is a virtual dispatch on a reference/pointer receiver
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic: bool,
+}
+
+/// A transitive template-to-template forwarding step induced by a concrete specialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateStep {
+    pub from_usr: String,
+    pub from_key: String,
+    pub to_usr: String,
+    pub to_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<TemplateTarget>,
+}
+
+/// A specialized template call observed at a concrete call site in `Def`, carrying the resolved
+/// concrete receiver targets (and any chained forwarding steps) for that caller's binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateBinding {
+    /// the called primary template function's USR (`origin(r)`)
+    pub callee_usr: String,
+    /// deterministic key identifying the concrete receiver binding(s) (e.g. class USRs)
+    pub binding_key: String,
+    /// concrete repository method targets resolved directly inside `callee_usr` for this binding
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<TemplateTarget>,
+    /// transitive template forwarding steps induced by this specialization
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<TemplateStep>,
+    pub at: At,
+}
+
 /// A function or method definition in a repository file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Def {
@@ -115,6 +163,12 @@ pub struct Def {
     /// USRs of the virtual methods it overrides directly
     pub overrides: Vec<String>,
     pub calls: Vec<Call>,
+    /// implicit scope-exit destructors for automatic-storage objects in this body
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implicit_dtors: Vec<ImplicitDtor>,
+    /// specialized template receiver bindings observed at call sites in this body
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub template_bindings: Vec<TemplateBinding>,
 }
 
 /// A virtual method declared in a repository file and what it overrides, for the chain of
@@ -208,6 +262,8 @@ impl Tu {
             d.scope.shrink_to_fit();
             d.overrides.shrink_to_fit();
             d.calls.shrink_to_fit();
+            d.implicit_dtors.shrink_to_fit();
+            d.template_bindings.shrink_to_fit();
         }
         self.virtuals.shrink_to_fit();
         for v in &mut self.virtuals {
@@ -395,6 +451,7 @@ impl Parser {
             scope,
             files: HashMap::new(),
             tu: &mut tu,
+            template_infos: HashMap::new(),
         };
         w.walk_decls(root);
         prof.lap("walk");
@@ -499,11 +556,52 @@ fn canonical(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-struct Walker<'a> {
+struct Walker<'a, 'tu> {
     scope: &'a Scope,
     /// file path as clang gives it → relative path (None: outside or excluded)
     files: HashMap<PathBuf, Option<String>>,
     tu: &'a mut Tu,
+    /// cached template receiver/forwarding metadata per primary template USR
+    template_infos: HashMap<String, TemplateInfo<'tu>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamTypeSource {
+    FnTp(usize),
+    ClsTp(usize),
+}
+
+#[derive(Debug, Clone)]
+struct TemplateMemberCall {
+    source: Option<ParamTypeSource>,
+    arg_idx: Option<usize>,
+    method: String,
+    nargs: usize,
+    constant: bool,
+    by_ref_or_ptr: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TemplateForward<'tu> {
+    callee: Entity<'tu>,
+    callee_usr: String,
+    arg_sources: Vec<Option<ParamTypeSource>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TemplateInfo<'tu> {
+    fn_tp_count: usize,
+    cls_tp_count: usize,
+    param_sources: Vec<Option<ParamTypeSource>>,
+    member_calls: Vec<TemplateMemberCall>,
+    forwards: Vec<TemplateForward<'tu>>,
+}
+
+#[derive(Debug, Clone)]
+struct BoundClass<'tu> {
+    class: Entity<'tu>,
+    usr: String,
+    constant: bool,
 }
 
 fn is_function(k: EntityKind) -> bool {
@@ -552,7 +650,7 @@ fn origin<'tu>(mut e: Entity<'tu>) -> Entity<'tu> {
     e
 }
 
-impl Walker<'_> {
+impl<'tu> Walker<'_, 'tu> {
     /// The file an entity is written in (its expansion location), relative to the root. A
     /// repository file counts even when an `-isystem` path reaches it (CMake gives test targets
     /// the repository root that way).
@@ -572,7 +670,7 @@ impl Walker<'_> {
         self.file_of(e).is_some()
     }
 
-    fn walk_decls(&mut self, parent: Entity) {
+    fn walk_decls(&mut self, parent: Entity<'tu>) {
         for e in parent.get_children() {
             let k = e.get_kind();
             if !is_container(k) && !is_function(k) {
@@ -600,7 +698,7 @@ impl Walker<'_> {
         }
     }
 
-    fn function(&mut self, e: Entity) {
+    fn function(&mut self, e: Entity<'tu>) {
         let Some(file) = self.file_of(&e) else { return };
         if crate::vendored::of(&e, &self.tu.vendored) {
             return;
@@ -657,7 +755,10 @@ impl Walker<'_> {
                 Some(Linkage::Internal | Linkage::UniqueExternal)
             );
         let mut calls = Vec::new();
-        self.calls(e, &mut calls);
+        let mut template_bindings = Vec::new();
+        self.calls(e, &mut calls, &mut template_bindings);
+        let mut implicit_dtors = Vec::new();
+        self.collect_implicit_dtors(e, &mut implicit_dtors);
         let key = crate::cli::FnRef {
             usr: usr.0.clone(),
             file: file.clone(),
@@ -689,11 +790,18 @@ impl Walker<'_> {
             comment: e.get_comment(),
             overrides: overridden(&e),
             calls,
+            implicit_dtors,
+            template_bindings,
         });
     }
 
     /// Every call expression under `e`, lambdas and local classes included.
-    fn calls(&mut self, e: Entity, out: &mut Vec<Call>) {
+    fn calls(
+        &mut self,
+        e: Entity<'tu>,
+        out: &mut Vec<Call>,
+        template_bindings: &mut Vec<TemplateBinding>,
+    ) {
         let mut found: Vec<Entity> = Vec::new();
         e.visit_children(|c, _| {
             if c.get_kind() == EntityKind::CallExpr {
@@ -789,7 +897,8 @@ impl Walker<'_> {
                 self.tu.sites.indirect += 1;
                 continue;
             }
-            let r = origin(r);
+            let r_spec = r;
+            let r = origin(r_spec);
             if !self.in_repo(&r) {
                 self.tu.sites.external += 1;
                 // a virtual call to a method declared outside (a generated gRPC stub interface)
@@ -810,6 +919,9 @@ impl Walker<'_> {
             }
             self.tu.sites.repo += 1;
             let Some(usr) = r.get_usr() else { continue };
+            if r_spec != r {
+                self.resolve_template_specialization(&c, r_spec, r, &usr.0, at, template_bindings);
+            }
             out.push(Call {
                 usr: usr.0,
                 dynamic: c.is_dynamic_call() && !on_value_object(&c),
@@ -818,6 +930,716 @@ impl Walker<'_> {
             });
         }
     }
+
+    /// Inspects a specialized template call `c` (`r_spec` before `origin`, `r` after `origin`)
+    /// to resolve type-parameter receiver method calls (and chained template forwarding) for this
+    /// caller's concrete receiver bindings.
+    fn resolve_template_specialization(
+        &mut self,
+        c: &Entity<'tu>,
+        r_spec: Entity<'tu>,
+        r: Entity<'tu>,
+        callee_usr: &str,
+        at: At,
+        out: &mut Vec<TemplateBinding>,
+    ) {
+        let r_def = r.get_definition().unwrap_or(r);
+        if !has_body(&r_def) {
+            return;
+        }
+        let info = self.template_info(r_def, callee_usr);
+        if info.member_calls.is_empty() && info.forwards.is_empty() {
+            return;
+        }
+        // 1. Primary: template arguments exposed on the specialized cursor before `origin`.
+        let mut fn_bindings: Vec<Option<BoundClass<'tu>>> = vec![None; info.fn_tp_count];
+        if let Some(targs) = r_spec.get_template_arguments() {
+            for (i, ta) in targs.into_iter().enumerate() {
+                if i >= fn_bindings.len() {
+                    break;
+                }
+                if let TemplateArgument::Type(ty) = ta
+                    && let Some(bound) = bound_class_of(ty)
+                {
+                    fn_bindings[i] = Some(bound);
+                }
+            }
+        }
+        // 2. Class template arguments when calling a method of a specialized class template.
+        let mut cls_bindings: Vec<Option<BoundClass<'tu>>> = vec![None; info.cls_tp_count];
+        if info.cls_tp_count > 0
+            && let Some(parent) = r_spec.get_semantic_parent()
+            && origin(parent) != parent
+            && let Some(targs) = parent
+                .get_type()
+                .and_then(|t| t.get_template_argument_types())
+        {
+            for (i, ty) in targs.into_iter().enumerate() {
+                if i >= cls_bindings.len() {
+                    break;
+                }
+                if let Some(bound) = ty.and_then(bound_class_of) {
+                    cls_bindings[i] = Some(bound);
+                }
+            }
+        }
+        // 3. Fallback: concrete parameter types on `r_spec` and actual call argument types on `c`.
+        let spec_args = r_spec.get_arguments().unwrap_or_default();
+        let call_args = c.get_arguments().unwrap_or_default();
+        let arg_len = spec_args.len().max(call_args.len());
+        let arg_bindings: Vec<Option<BoundClass<'tu>>> = (0..arg_len)
+            .map(|i| {
+                spec_args
+                    .get(i)
+                    .and_then(|a| a.get_type())
+                    .and_then(bound_class_of)
+                    .or_else(|| {
+                        call_args
+                            .get(i)
+                            .and_then(|a| a.get_type())
+                            .and_then(bound_class_of)
+                    })
+            })
+            .collect();
+        for (arg_idx, src) in info.param_sources.iter().enumerate() {
+            let Some(src) = *src else { continue };
+            let Some(bound) = arg_bindings.get(arg_idx).and_then(|b| b.as_ref()) else {
+                continue;
+            };
+            match src {
+                ParamTypeSource::FnTp(i) if i < fn_bindings.len() && fn_bindings[i].is_none() => {
+                    fn_bindings[i] = Some(bound.clone());
+                }
+                ParamTypeSource::ClsTp(i)
+                    if i < cls_bindings.len() && cls_bindings[i].is_none() =>
+                {
+                    cls_bindings[i] = Some(bound.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let binding_key = template_binding_key(&fn_bindings, &cls_bindings, &arg_bindings, &info);
+        let targets = self.resolve_member_calls(&info, &fn_bindings, &cls_bindings, &arg_bindings);
+        let mut steps = Vec::new();
+        let mut visited = HashSet::from([(callee_usr.to_string(), binding_key.clone())]);
+        self.resolve_forwards(
+            callee_usr,
+            &binding_key,
+            &info,
+            &fn_bindings,
+            &cls_bindings,
+            0,
+            &mut visited,
+            &mut steps,
+        );
+        out.push(TemplateBinding {
+            callee_usr: callee_usr.to_string(),
+            binding_key,
+            targets,
+            steps,
+            at,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_forwards(
+        &mut self,
+        from_usr: &str,
+        from_key: &str,
+        info: &TemplateInfo<'tu>,
+        fn_bindings: &[Option<BoundClass<'tu>>],
+        cls_bindings: &[Option<BoundClass<'tu>>],
+        depth: usize,
+        visited: &mut HashSet<(String, String)>,
+        steps: &mut Vec<TemplateStep>,
+    ) {
+        if depth >= 6 {
+            return;
+        }
+        for fwd in &info.forwards {
+            let callee_def = fwd.callee.get_definition().unwrap_or(fwd.callee);
+            if !has_body(&callee_def) {
+                continue;
+            }
+            let next_info = self.template_info(callee_def, &fwd.callee_usr);
+            if next_info.member_calls.is_empty() && next_info.forwards.is_empty() {
+                continue;
+            }
+            let mut next_arg_bindings: Vec<Option<BoundClass<'tu>>> =
+                vec![None; fwd.arg_sources.len()];
+            let mut next_fn_bindings: Vec<Option<BoundClass<'tu>>> =
+                vec![None; next_info.fn_tp_count];
+            let next_cls_bindings: Vec<Option<BoundClass<'tu>>> =
+                vec![None; next_info.cls_tp_count];
+            for (arg_idx, src) in fwd.arg_sources.iter().enumerate() {
+                let bound = src.and_then(|s| match s {
+                    ParamTypeSource::FnTp(i) => fn_bindings.get(i).and_then(|b| b.clone()),
+                    ParamTypeSource::ClsTp(i) => cls_bindings.get(i).and_then(|b| b.clone()),
+                });
+                if let Some(b) = bound {
+                    next_arg_bindings[arg_idx] = Some(b.clone());
+                    if let Some(Some(ParamTypeSource::FnTp(ti))) =
+                        next_info.param_sources.get(arg_idx)
+                        && *ti < next_fn_bindings.len()
+                        && next_fn_bindings[*ti].is_none()
+                    {
+                        next_fn_bindings[*ti] = Some(b);
+                    }
+                }
+            }
+            let next_key = template_binding_key(
+                &next_fn_bindings,
+                &next_cls_bindings,
+                &next_arg_bindings,
+                &next_info,
+            );
+            let targets = self.resolve_member_calls(
+                &next_info,
+                &next_fn_bindings,
+                &next_cls_bindings,
+                &next_arg_bindings,
+            );
+            steps.push(TemplateStep {
+                from_usr: from_usr.to_string(),
+                from_key: from_key.to_string(),
+                to_usr: fwd.callee_usr.clone(),
+                to_key: next_key.clone(),
+                targets,
+            });
+            if visited.insert((fwd.callee_usr.clone(), next_key.clone())) {
+                self.resolve_forwards(
+                    &fwd.callee_usr,
+                    &next_key,
+                    &next_info,
+                    &next_fn_bindings,
+                    &next_cls_bindings,
+                    depth + 1,
+                    visited,
+                    steps,
+                );
+            }
+        }
+    }
+
+    fn resolve_member_calls(
+        &mut self,
+        info: &TemplateInfo<'tu>,
+        fn_bindings: &[Option<BoundClass<'tu>>],
+        cls_bindings: &[Option<BoundClass<'tu>>],
+        arg_bindings: &[Option<BoundClass<'tu>>],
+    ) -> Vec<TemplateTarget> {
+        let mut out = Vec::new();
+        for tmc in &info.member_calls {
+            let bound = tmc
+                .source
+                .and_then(|s| match s {
+                    ParamTypeSource::FnTp(i) => fn_bindings.get(i).and_then(|b| b.as_ref()),
+                    ParamTypeSource::ClsTp(i) => cls_bindings.get(i).and_then(|b| b.as_ref()),
+                })
+                .or_else(|| {
+                    tmc.arg_idx
+                        .and_then(|i| arg_bindings.get(i).and_then(|b| b.as_ref()))
+                });
+            let Some(bound) = bound else { continue };
+            if !self.in_repo(&bound.class) {
+                continue;
+            }
+            let mut list = members(bound.class, &tmc.method, tmc.nargs, 0);
+            let constant = tmc.constant || bound.constant;
+            if constant && list.iter().any(|k| k.is_const_method()) {
+                list.retain(|k| k.is_const_method());
+            }
+            for m in list {
+                let dynamic = m.is_virtual_method() && tmc.by_ref_or_ptr;
+                let m = origin(m);
+                if is_function(m.get_kind())
+                    && self.in_repo(&m)
+                    && let Some(u) = m.get_usr()
+                {
+                    let target = TemplateTarget { usr: u.0, dynamic };
+                    if !out.contains(&target) {
+                        out.push(target);
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Collects and caches type-parameter receiver member calls and template forwarding calls in
+    /// template definition `def`.
+    fn template_info(&mut self, def: Entity<'tu>, usr: &str) -> TemplateInfo<'tu> {
+        if let Some(cached) = self.template_infos.get(usr) {
+            return cached.clone();
+        }
+        let fn_tps: Vec<String> = def
+            .get_children()
+            .into_iter()
+            .filter(|c| c.get_kind() == EntityKind::TemplateTypeParameter)
+            .map(|c| c.get_name().unwrap_or_default())
+            .collect();
+        let cls_tps: Vec<String> = def
+            .get_semantic_parent()
+            .filter(|p| {
+                matches!(
+                    p.get_kind(),
+                    EntityKind::ClassTemplate | EntityKind::ClassTemplatePartialSpecialization
+                )
+            })
+            .map(|p| {
+                p.get_children()
+                    .into_iter()
+                    .filter(|c| c.get_kind() == EntityKind::TemplateTypeParameter)
+                    .map(|c| c.get_name().unwrap_or_default())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let lookup_tp = |name: &str| -> Option<ParamTypeSource> {
+            fn_tps
+                .iter()
+                .position(|n| n == name)
+                .map(ParamTypeSource::FnTp)
+                .or_else(|| {
+                    cls_tps
+                        .iter()
+                        .position(|n| n == name)
+                        .map(ParamTypeSource::ClsTp)
+                })
+        };
+        let parms: Vec<Entity<'tu>> = def
+            .get_children()
+            .into_iter()
+            .filter(|c| c.get_kind() == EntityKind::ParmDecl)
+            .collect();
+        let param_sources: Vec<Option<ParamTypeSource>> = parms
+            .iter()
+            .map(|p| {
+                p.get_type()
+                    .and_then(peel_type_param_name)
+                    .and_then(|n| lookup_tp(&n))
+            })
+            .collect();
+
+        let mut call_exprs: Vec<Entity<'tu>> = Vec::new();
+        def.visit_children(|c, _| {
+            if c.get_kind() == EntityKind::CallExpr {
+                call_exprs.push(c);
+            }
+            EntityVisitResult::Recurse
+        });
+
+        let mut member_calls = Vec::new();
+        let mut forwards = Vec::new();
+        for c in call_exprs {
+            if c.get_reference().is_some() {
+                continue;
+            }
+            let callee = c.get_children().into_iter().next();
+            let nargs = call_nargs(&c, callee.as_ref());
+            // Case 1: dependent member call on a template type parameter (`h.process()`, `p->f()`).
+            if let Some(mref) = callee.filter(|k| k.get_kind() == EntityKind::MemberRefExpr) {
+                if let Some(base) = mref.get_children().first()
+                    && let Some(t) = base.get_type()
+                    && class_of(t).is_none()
+                    && is_type_param(t)
+                    && let Some(method) = member_name(&mref)
+                {
+                    let source = peel_type_param_name(t).and_then(|n| lookup_tp(&n));
+                    let arg_idx = base_param_index(base, &parms);
+                    if source.is_some() || arg_idx.is_some() {
+                        member_calls.push(TemplateMemberCall {
+                            source,
+                            arg_idx,
+                            method,
+                            nargs,
+                            constant: is_const_object(t),
+                            by_ref_or_ptr: base_is_ref_or_ptr(base, t),
+                        });
+                    }
+                }
+                continue;
+            }
+            // Case 2: dependent call forwarding a template type parameter to another repo template
+            // function (`inner(h)`).
+            let Some(candidates) = callee.as_ref().and_then(overload_set) else {
+                continue;
+            };
+            let args = c.get_arguments().unwrap_or_default();
+            let arg_sources: Vec<Option<ParamTypeSource>> = args
+                .iter()
+                .map(|a| {
+                    a.get_type()
+                        .and_then(peel_type_param_name)
+                        .and_then(|n| lookup_tp(&n))
+                })
+                .collect();
+            if arg_sources.iter().all(Option::is_none) {
+                continue;
+            }
+            for cand in candidates {
+                let cand = origin(cand);
+                if cand.get_kind() == EntityKind::FunctionTemplate
+                    && self.in_repo(&cand)
+                    && takes(&cand, nargs)
+                    && let Some(cu) = cand.get_usr()
+                    && cu.0 != usr
+                {
+                    forwards.push(TemplateForward {
+                        callee: cand,
+                        callee_usr: cu.0,
+                        arg_sources: arg_sources.clone(),
+                    });
+                }
+            }
+        }
+        let info = TemplateInfo {
+            fn_tp_count: fn_tps.len(),
+            cls_tp_count: cls_tps.len(),
+            param_sources,
+            member_calls,
+            forwards,
+        };
+        self.template_infos.insert(usr.to_string(), info.clone());
+        info
+    }
+
+    /// Collects implicit scope-exit destructors for automatic-storage local objects (and by-value
+    /// parameters) in `e` whose construction can complete.
+    fn collect_implicit_dtors(&mut self, e: Entity, out: &mut Vec<ImplicitDtor>) {
+        let Some(body) = function_body(&e) else {
+            return;
+        };
+        // By-value parameters are automatic objects already constructed by the caller.
+        for child in e.get_children() {
+            if child.get_kind() == EntityKind::ParmDecl
+                && let Some(usr) = child
+                    .get_type()
+                    .and_then(owned_value_class)
+                    .and_then(|c| self.user_destructor(c))
+            {
+                out.push(ImplicitDtor {
+                    usr,
+                    at: at_of(&child),
+                });
+            }
+        }
+        // Local automatic-storage `VarDecl`s in the function body.
+        let mut vars = Vec::new();
+        body.visit_children(|c, _| {
+            if is_automatic_var(&c) {
+                vars.push(c);
+            }
+            EntityVisitResult::Recurse
+        });
+        for var in vars {
+            if local_init_always_throws(&var) {
+                continue;
+            }
+            if let Some(usr) = var
+                .get_type()
+                .and_then(owned_value_class)
+                .and_then(|c| self.user_destructor(c))
+            {
+                out.push(ImplicitDtor {
+                    usr,
+                    at: at_of(&var),
+                });
+            }
+        }
+    }
+
+    /// Finds the user-declared (non-defaulted, non-deleted) destructor declared directly on
+    /// concrete class `class` (or its primary class template), when declared in the repository.
+    fn user_destructor(&mut self, class: Entity) -> Option<String> {
+        let def = class.get_definition().unwrap_or(class);
+        let dtor = find_destructor(def).or_else(|| {
+            let primary = origin(def);
+            (primary != def).then(|| find_destructor(primary)).flatten()
+        })?;
+        let dtor = origin(dtor);
+        if !self.in_repo(&dtor) {
+            return None;
+        }
+        dtor.get_usr().map(|u| u.0)
+    }
+}
+
+/// Local AST check for an object whose construction provably cannot complete: either its
+/// initializer directly executes `throw`, or its invoked constructor has a visible body in this
+/// translation unit that unconditionally throws at top level before any `return`.
+fn local_init_always_throws(var: &Entity) -> bool {
+    var.get_children()
+        .iter()
+        .filter(|c| c.is_expression())
+        .any(direct_init_throws)
+}
+
+fn direct_init_throws(expr: &Entity) -> bool {
+    match expr.get_kind() {
+        EntityKind::ThrowExpr => true,
+        EntityKind::LambdaExpr | EntityKind::ConditionalOperator | EntityKind::BinaryOperator => {
+            false
+        }
+        EntityKind::CallExpr => {
+            if let Some(r) = expr.get_reference()
+                && r.get_kind() == EntityKind::Constructor
+            {
+                let def = r.get_definition().unwrap_or(r);
+                if let Some(body) = function_body(&def)
+                    && compound_always_throws(&body)
+                {
+                    return true;
+                }
+            }
+            expr.get_children()
+                .iter()
+                .filter(|c| c.is_expression())
+                .any(direct_init_throws)
+        }
+        _ => expr
+            .get_children()
+            .iter()
+            .filter(|c| c.is_expression())
+            .any(direct_init_throws),
+    }
+}
+
+/// True when a constructor's top-level block unconditionally hits `throw` before any `return`.
+fn compound_always_throws(stmt: &Entity) -> bool {
+    match stmt.get_kind() {
+        EntityKind::ThrowExpr => true,
+        EntityKind::CompoundStmt => {
+            for c in stmt.get_children() {
+                if c.get_kind() == EntityKind::ReturnStmt {
+                    return false;
+                }
+                if compound_always_throws(&c) {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn at_of(e: &Entity) -> At {
+    e.get_location()
+        .map(|l| l.get_expansion_location())
+        .map_or(At { line: 0, col: 0 }, |l| At {
+            line: l.line,
+            col: l.column,
+        })
+}
+
+fn function_body<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
+    e.get_children()
+        .into_iter()
+        .find(|c| matches!(c.get_kind(), EntityKind::CompoundStmt | EntityKind::TryStmt))
+}
+
+fn is_automatic_var(e: &Entity) -> bool {
+    e.get_kind() == EntityKind::VarDecl
+        && e.get_tls_kind().is_none()
+        && matches!(
+            e.get_storage_class(),
+            None | Some(StorageClass::None | StorageClass::Auto | StorageClass::Register)
+        )
+}
+
+fn find_destructor<'tu>(owner: Entity<'tu>) -> Option<Entity<'tu>> {
+    owner.get_children().into_iter().find(|c| {
+        c.get_kind() == EntityKind::Destructor && !c.is_defaulted() && !is_deleted_decl(c)
+    })
+}
+
+fn is_deleted_decl(e: &Entity) -> bool {
+    if has_body(e) {
+        return false;
+    }
+    let Some(range) = e.get_range() else {
+        return false;
+    };
+    let tokens: Vec<String> = range
+        .tokenize()
+        .into_iter()
+        .map(|t| t.get_spelling())
+        .collect();
+    tokens.windows(2).any(|w| w[0] == "=" && w[1] == "delete")
+}
+
+/// The concrete class owned by value by type `t` (unwrapping typedefs, elaborated types, and
+/// arrays, but NEVER pointers or references).
+fn owned_value_class<'tu>(mut t: clang::Type<'tu>) -> Option<Entity<'tu>> {
+    for _ in 0..TYPE_DEPTH {
+        use clang::TypeKind as K;
+        match t.get_kind() {
+            K::Pointer | K::LValueReference | K::RValueReference => return None,
+            K::ConstantArray | K::IncompleteArray | K::VariableArray => {
+                t = t.get_element_type()?;
+                continue;
+            }
+            _ => {}
+        }
+        let d = t.get_declaration()?;
+        match d.get_kind() {
+            EntityKind::TypedefDecl | EntityKind::TypeAliasDecl => {
+                t = d.get_typedef_underlying_type()?;
+            }
+            k if is_class(k) => return Some(d),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn bound_class_of<'tu>(t: clang::Type<'tu>) -> Option<BoundClass<'tu>> {
+    let class = class_of(t)?;
+    let def = class.get_definition().unwrap_or(class);
+    let usr = origin(def).get_usr()?.0;
+    Some(BoundClass {
+        class: def,
+        usr,
+        constant: is_const_object(t),
+    })
+}
+
+fn template_binding_key(
+    fn_bindings: &[Option<BoundClass>],
+    cls_bindings: &[Option<BoundClass>],
+    arg_bindings: &[Option<BoundClass>],
+    info: &TemplateInfo,
+) -> String {
+    let mut parts = Vec::new();
+    for (i, b) in fn_bindings.iter().enumerate() {
+        let val = b.as_ref().map_or("_", |x| x.usr.as_str());
+        let cv = if b.as_ref().is_some_and(|x| x.constant) {
+            ":const"
+        } else {
+            ""
+        };
+        parts.push(format!("f{i}={val}{cv}"));
+    }
+    for (i, b) in cls_bindings.iter().enumerate() {
+        let val = b.as_ref().map_or("_", |x| x.usr.as_str());
+        let cv = if b.as_ref().is_some_and(|x| x.constant) {
+            ":const"
+        } else {
+            ""
+        };
+        parts.push(format!("c{i}={val}{cv}"));
+    }
+    if parts.is_empty() || info.member_calls.iter().any(|m| m.source.is_none()) {
+        for (i, b) in arg_bindings.iter().enumerate() {
+            let val = b.as_ref().map_or("_", |x| x.usr.as_str());
+            parts.push(format!("a{i}={val}"));
+        }
+    }
+    parts.join(",")
+}
+
+fn call_nargs(c: &Entity, callee: Option<&Entity>) -> usize {
+    c.get_arguments().map_or_else(
+        || {
+            let kids = c.get_children();
+            let skip = usize::from(callee.is_some_and(|k| k.is_expression()));
+            kids.iter().skip(skip).filter(|k| k.is_expression()).count()
+        },
+        |a| a.len(),
+    )
+}
+
+/// The template type parameter name peeled from a dependent type (`const Handler&` -> `"Handler"`).
+fn peel_type_param_name(mut t: clang::Type) -> Option<String> {
+    use clang::TypeKind as K;
+    for _ in 0..TYPE_DEPTH {
+        match t.get_kind() {
+            K::Pointer | K::LValueReference | K::RValueReference => {
+                t = t.get_pointee_type()?;
+            }
+            K::Unexposed | K::Dependent => {
+                if t.get_declaration().is_some() {
+                    return None;
+                }
+                let raw = t.get_display_name();
+                let ident = raw.split_whitespace().find(|w| {
+                    !matches!(*w, "const" | "volatile" | "typename" | "struct" | "class")
+                })?;
+                let ident = ident.trim_end_matches(['&', '*']);
+                if !ident.is_empty()
+                    && ident.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && ident.chars().next().is_some_and(|c| !c.is_ascii_digit())
+                {
+                    return Some(ident.to_string());
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn base_param_index(base: &Entity, parms: &[Entity]) -> Option<usize> {
+    let mut cur = *base;
+    for _ in 0..4 {
+        if !matches!(
+            cur.get_kind(),
+            EntityKind::UnexposedExpr | EntityKind::ParenExpr
+        ) {
+            break;
+        }
+        match cur.get_children().into_iter().next() {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    if cur.get_kind() != EntityKind::DeclRefExpr {
+        return None;
+    }
+    let r = cur.get_reference()?;
+    if r.get_kind() != EntityKind::ParmDecl {
+        return None;
+    }
+    parms.iter().position(|p| p == &r)
+}
+
+fn base_is_ref_or_ptr(base: &Entity, t: clang::Type) -> bool {
+    use clang::TypeKind as K;
+    if matches!(
+        t.get_kind(),
+        K::Pointer | K::LValueReference | K::RValueReference
+    ) {
+        return true;
+    }
+    let mut cur = *base;
+    for _ in 0..4 {
+        if !matches!(
+            cur.get_kind(),
+            EntityKind::UnexposedExpr | EntityKind::ParenExpr
+        ) {
+            break;
+        }
+        match cur.get_children().into_iter().next() {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    if matches!(
+        cur.get_kind(),
+        EntityKind::DeclRefExpr | EntityKind::MemberRefExpr
+    ) && let Some(r) = cur.get_reference()
+        && let Some(rt) = r.get_type()
+    {
+        return matches!(
+            rt.get_kind(),
+            K::Pointer | K::LValueReference | K::RValueReference
+        );
+    }
+    false
 }
 
 /// What a dependent call in a template names, found from the types written in the template
@@ -838,7 +1660,7 @@ enum Dependent<'tu> {
 
 const TYPE_DEPTH: usize = 8;
 
-impl<'tu> Walker<'_> {
+impl<'tu> Walker<'_, 'tu> {
     /// The functions a dependent call `c` in function `around` can mean, by the types written:
     /// `s.size()` on a `basic_string_view<Char>` names that template's `size` methods,
     /// `view<Char>(p, n)` its constructors.

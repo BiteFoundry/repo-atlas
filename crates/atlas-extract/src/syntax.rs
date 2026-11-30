@@ -196,6 +196,8 @@ pub struct Try {
 pub struct FnSig {
     /// where the name is written
     pub at: Pos,
+    /// Parameter returned unchanged by a single-expression identity helper.
+    pub returned_param: Option<usize>,
     pub inputs: Vec<FnInput>,
     pub output: Option<TyRaw>,
     /// the function's own type parameters, in order (also in [`Syntax::generics`])
@@ -215,7 +217,7 @@ pub struct FnInput {
 pub struct Cond {
     pub range: Range,
     pub label: String,
-    /// Unshortened condition identity when `label` was clipped or a `match` scrutinee was elided.
+    /// Full condition identity when the display omits a long match scrutinee.
     /// `None` means `label` itself is exact.
     pub full: Option<String>,
 }
@@ -498,6 +500,150 @@ pub struct InputLiteral {
     pub direct: bool,
 }
 
+/// A closure expression recorded for callable execution analysis.
+#[derive(Debug, Clone)]
+pub struct ClosureInfo {
+    /// Start position of the closure expression (`e.span().start()`).
+    pub at: Pos,
+    /// Full span of the closure expression.
+    pub range: Range,
+    /// Span of the closure body expression.
+    pub body: Range,
+}
+
+/// Expression form relevant to tracking callable values (function items, function pointers,
+/// closures) within a function body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallableExpr {
+    /// Single-segment identifier path (`f`, `invoked`, `check`).
+    Local(Pos),
+    /// Multi-segment or turbofish path (`Type::method`, `mod::func`, `func::<T>`).
+    Path(Pos),
+    /// Closure expression identified by its start position ([`ClosureInfo::at`]).
+    Closure(Pos),
+    /// Call expression whose return value may forward a callable (`black_box(f)`, `Some(f)`,
+    /// `Box::new(c)`, `pass_only(c)`).
+    Call { at: Pos, args: Vec<CallableExpr> },
+    /// Method call whose return value may forward a callable (`x.clone()`, `x.as_ref()`,
+    /// `x.unwrap()`).
+    MethodCall {
+        recv: Box<CallableExpr>,
+        name: String,
+        at: Pos,
+    },
+    /// Struct literal with fields holding callable-relevant expressions.
+    Struct(Vec<(String, CallableExpr)>),
+    /// Struct field read (`s.cb`, `self.handler`): `(base, field_name, field_at)`.
+    Field(Box<CallableExpr>, String, Pos),
+    /// Indexing into an array/slice/vec (`handlers[i]`).
+    Index(Box<CallableExpr>),
+    /// Tuple expression (`(a, b)`).
+    Tuple(Vec<CallableExpr>),
+    /// Collection or branch producing any of several candidate callables (`[a, b]`,
+    /// `if c { a } else { b }`, `match x { ... }`).
+    AnyOf(Vec<CallableExpr>),
+    /// Expression that does not directly produce a tracked callable value.
+    Other,
+}
+
+/// Local variable binding of a callable-relevant expression (`let`, `if let`, `while let`,
+/// `for`, `match` arm, assignment).
+#[derive(Debug, Clone)]
+pub struct CallableBind {
+    pub pat: BindPat,
+    pub init: CallableExpr,
+}
+
+/// A call expression `callee(args)` whose callee is NOT a simple `Expr::Path` (already in
+/// `Syntax::calls`), e.g. `(|| body())()`, `black_box(f)()`, `(*f)()`, `(s.cb)()`, `arr[0]()`.
+#[derive(Debug, Clone)]
+pub struct IndirectCall {
+    /// Position of the call expression (`e.span().start()`).
+    pub at: Pos,
+    pub callee: CallableExpr,
+}
+
+/// A call site's receiver and arguments in [`CallableExpr`] form.
+#[derive(Debug, Clone)]
+pub struct CallArgs {
+    pub at: Pos,
+    pub method: bool,
+    pub recv: Option<CallableExpr>,
+    pub args: Vec<(usize, CallableExpr)>,
+}
+
+/// A field assignment (`s.cb = f`) within a function body.
+#[derive(Debug, Clone)]
+pub struct CallableFieldAssign {
+    pub base_at: Pos,
+    pub field_at: Pos,
+    pub field: String,
+    pub value: CallableExpr,
+}
+
+/// A struct-literal field initializer (`Deps { make_meter: Some(Box::new(|..| ..)) }`).
+#[derive(Debug, Clone)]
+pub struct CallableFieldWrite {
+    pub field_at: Pos,
+    pub value: CallableExpr,
+}
+
+/// A closure found inside a macro invocation token stream.
+#[derive(Debug, Clone)]
+pub struct MacroClosure {
+    pub range: Range,
+    /// Position of the enclosing call identifier if the closure is passed as a call argument
+    /// (e.g. `cli.from.map(|l| l.tag())` inside `log::info!`).
+    pub arg_of: Option<Pos>,
+    /// True if the closure is immediately invoked inside the macro (e.g. `(|| f())()`).
+    pub immediately_called: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct CallableSyntax {
+    pub closures: Vec<ClosureInfo>,
+    pub binds: Vec<CallableBind>,
+    pub indirect_calls: Vec<IndirectCall>,
+    pub call_args: Vec<CallArgs>,
+    pub field_assigns: Vec<CallableFieldAssign>,
+    pub field_writes: Vec<CallableFieldWrite>,
+    pub returns: Vec<(Pos, CallableExpr)>,
+    /// Direct call heads (`ident(...)` / `ident::<...>(...)`) found inside macro invocations.
+    pub macro_call_heads: Vec<Pos>,
+    /// `(callee_pos, arg_pos)` for bare function/path arguments passed to a call inside a macro
+    /// (e.g. `assert!(items.iter().any(check))`).
+    pub macro_callback_refs: Vec<(Pos, Pos)>,
+    /// Closures found inside macro invocations.
+    pub macro_closures: Vec<MacroClosure>,
+}
+
+impl CallableSyntax {
+    fn shrink(&mut self) {
+        let Self {
+            closures,
+            binds,
+            indirect_calls,
+            call_args,
+            field_assigns,
+            field_writes,
+            returns,
+            macro_call_heads,
+            macro_callback_refs,
+            macro_closures,
+        } = self;
+        closures.shrink_to_fit();
+        binds.shrink_to_fit();
+        indirect_calls.shrink_to_fit();
+        call_args.shrink_to_fit();
+        field_assigns.shrink_to_fit();
+        field_writes.shrink_to_fit();
+        returns.shrink_to_fit();
+        macro_call_heads.shrink_to_fit();
+        macro_callback_refs.shrink_to_fit();
+        macro_closures.shrink_to_fit();
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Syntax {
     pub calls: Vec<Call>,
@@ -588,6 +734,8 @@ pub struct Syntax {
     pub let_closure_ranges: Vec<Range>,
     /// positions of `mut` identifier bindings (`let mut x`, `fn f(mut x)`, tuple/destructuring `mut`)
     pub mut_bindings: Vec<Pos>,
+    /// AST facts for Rust callable reference, closure, and indirect call execution evidence
+    pub callable: CallableSyntax,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -676,6 +824,7 @@ impl Syntax {
             cmd_factories,
             let_closure_ranges,
             mut_bindings,
+            callable,
         } = self;
         calls.shrink_to_fit();
         conds.shrink_to_fit();
@@ -722,6 +871,7 @@ impl Syntax {
         cmd_factories.shrink_to_fit();
         let_closure_ranges.shrink_to_fit();
         mut_bindings.shrink_to_fit();
+        callable.shrink();
     }
 }
 
@@ -958,7 +1108,7 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn clip(s: String) -> String {
+pub(crate) fn clip(s: String) -> String {
     if s.chars().count() <= LABEL_MAX {
         return s;
     }
@@ -968,15 +1118,9 @@ fn clip(s: String) -> String {
 }
 
 fn make_cond(range: Range, display: String, full: Option<String>) -> Cond {
-    let clipped = display.chars().count() > LABEL_MAX;
-    let full = match (full, clipped) {
-        (Some(f), _) => Some(f),
-        (None, true) => Some(display.clone()),
-        (None, false) => None,
-    };
     Cond {
         range,
-        label: clip(display),
+        label: display,
         full,
     }
 }
@@ -2337,6 +2481,495 @@ impl Walker<'_> {
         }
     }
 
+    fn callable_expr(&self, e: &syn::Expr) -> CallableExpr {
+        match e {
+            syn::Expr::Path(p) => {
+                if p.qself.is_none()
+                    && p.path.segments.len() == 1
+                    && p.path.segments[0].arguments.is_none()
+                {
+                    CallableExpr::Local(self.pos(p.path.segments[0].ident.span().start()))
+                } else if let Some(last) = p.path.segments.last() {
+                    CallableExpr::Path(self.pos(last.ident.span().start()))
+                } else {
+                    CallableExpr::Other
+                }
+            }
+            syn::Expr::Closure(c) => CallableExpr::Closure(self.pos(c.span().start())),
+            syn::Expr::Paren(p) => self.callable_expr(&p.expr),
+            syn::Expr::Group(g) => self.callable_expr(&g.expr),
+            syn::Expr::Reference(r) => self.callable_expr(&r.expr),
+            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+                self.callable_expr(&u.expr)
+            }
+            syn::Expr::Try(t) => self.callable_expr(&t.expr),
+            syn::Expr::Await(a) => self.callable_expr(&a.base),
+            syn::Expr::Cast(c) => self.callable_expr(&c.expr),
+            syn::Expr::Unsafe(u) => match u.block.stmts.last() {
+                Some(syn::Stmt::Expr(inner, None)) => self.callable_expr(inner),
+                _ => CallableExpr::Other,
+            },
+            syn::Expr::Block(b) => match b.block.stmts.last() {
+                Some(syn::Stmt::Expr(inner, None)) => self.callable_expr(inner),
+                _ => CallableExpr::Other,
+            },
+            syn::Expr::Call(c) => match peel_parens(&c.func) {
+                syn::Expr::Path(p) => p.path.segments.last().map_or(CallableExpr::Other, |l| {
+                    let args: Vec<CallableExpr> =
+                        c.args.iter().map(|a| self.callable_expr(a)).collect();
+                    if args.iter().all(|a| *a == CallableExpr::Other) {
+                        CallableExpr::Other
+                    } else {
+                        CallableExpr::Call {
+                            at: self.pos(l.ident.span().start()),
+                            args,
+                        }
+                    }
+                }),
+                _ => CallableExpr::Other,
+            },
+            syn::Expr::MethodCall(m) => {
+                let recv = self.callable_expr(&m.receiver);
+                if recv == CallableExpr::Other {
+                    CallableExpr::Other
+                } else {
+                    CallableExpr::MethodCall {
+                        recv: Box::new(recv),
+                        name: m.method.to_string(),
+                        at: self.pos(m.method.span().start()),
+                    }
+                }
+            }
+            syn::Expr::Struct(s) => {
+                let fields: Vec<(String, CallableExpr)> = s
+                    .fields
+                    .iter()
+                    .filter_map(|fv| {
+                        let val = self.callable_expr(&fv.expr);
+                        if val == CallableExpr::Other {
+                            return None;
+                        }
+                        let name = match &fv.member {
+                            syn::Member::Named(i) => i.to_string(),
+                            syn::Member::Unnamed(i) => i.index.to_string(),
+                        };
+                        Some((name, val))
+                    })
+                    .collect();
+                if fields.is_empty() {
+                    CallableExpr::Other
+                } else {
+                    CallableExpr::Struct(fields)
+                }
+            }
+            syn::Expr::Field(f) => {
+                let base = self.callable_expr(&f.base);
+                let (name, field_at) = match &f.member {
+                    syn::Member::Named(i) => (i.to_string(), self.pos(i.span().start())),
+                    syn::Member::Unnamed(i) => (i.index.to_string(), self.pos(i.span().start())),
+                };
+                CallableExpr::Field(Box::new(base), name, field_at)
+            }
+            syn::Expr::Index(ix) if !matches!(&*ix.index, syn::Expr::Range(_)) => {
+                let base = self.callable_expr(&ix.expr);
+                if base == CallableExpr::Other {
+                    CallableExpr::Other
+                } else {
+                    CallableExpr::Index(Box::new(base))
+                }
+            }
+            syn::Expr::Tuple(t) => {
+                let elems: Vec<CallableExpr> =
+                    t.elems.iter().map(|x| self.callable_expr(x)).collect();
+                if elems.iter().all(|e| *e == CallableExpr::Other) {
+                    CallableExpr::Other
+                } else {
+                    CallableExpr::Tuple(elems)
+                }
+            }
+            syn::Expr::Array(a) => {
+                let elems: Vec<CallableExpr> = a
+                    .elems
+                    .iter()
+                    .map(|x| self.callable_expr(x))
+                    .filter(|x| *x != CallableExpr::Other)
+                    .collect();
+                match elems.len() {
+                    0 => CallableExpr::Other,
+                    1 => elems.into_iter().next().expect("one"),
+                    _ => CallableExpr::AnyOf(elems),
+                }
+            }
+            syn::Expr::Repeat(r) => self.callable_expr(&r.expr),
+            syn::Expr::If(i) => {
+                let mut opts = Vec::new();
+                if let Some(syn::Stmt::Expr(inner, None)) = i.then_branch.stmts.last() {
+                    let c = self.callable_expr(inner);
+                    if c != CallableExpr::Other {
+                        opts.push(c);
+                    }
+                }
+                if let Some((_, else_expr)) = &i.else_branch {
+                    let c = self.callable_expr(else_expr);
+                    if c != CallableExpr::Other {
+                        opts.push(c);
+                    }
+                }
+                match opts.len() {
+                    0 => CallableExpr::Other,
+                    1 => opts.into_iter().next().expect("one"),
+                    _ => CallableExpr::AnyOf(opts),
+                }
+            }
+            syn::Expr::Match(m) => {
+                let opts: Vec<CallableExpr> = m
+                    .arms
+                    .iter()
+                    .map(|a| self.callable_expr(&a.body))
+                    .filter(|c| *c != CallableExpr::Other)
+                    .collect();
+                match opts.len() {
+                    0 => CallableExpr::Other,
+                    1 => opts.into_iter().next().expect("one"),
+                    _ => CallableExpr::AnyOf(opts),
+                }
+            }
+            _ => CallableExpr::Other,
+        }
+    }
+
+    fn callable_bind_pat(&self, pat: &syn::Pat) -> Option<BindPat> {
+        match pat {
+            syn::Pat::Type(t) => self.callable_bind_pat(&t.pat),
+            syn::Pat::Reference(r) => self.callable_bind_pat(&r.pat),
+            syn::Pat::Paren(p) => self.callable_bind_pat(&p.pat),
+            syn::Pat::TupleStruct(ts) if ts.elems.len() == 1 => {
+                self.callable_bind_pat(ts.elems.first()?)
+            }
+            syn::Pat::Tuple(t) => {
+                let elems: Vec<Option<Pos>> =
+                    t.elems.iter().map(|p| self.bind_pat_ident(p)).collect();
+                elems
+                    .iter()
+                    .any(Option::is_some)
+                    .then_some(BindPat::Tuple(elems))
+            }
+            _ => self.bind_pat_ident(pat).map(BindPat::Single),
+        }
+    }
+
+    fn record_call_args(
+        &mut self,
+        at: Pos,
+        method: bool,
+        recv: Option<&syn::Expr>,
+        args: &[&syn::Expr],
+    ) {
+        let recv_expr = recv
+            .map(|r| self.callable_expr(r))
+            .filter(|e| *e != CallableExpr::Other);
+        let arg_exprs: Vec<(usize, CallableExpr)> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let ce = self.callable_expr(a);
+                (ce != CallableExpr::Other).then_some((i, ce))
+            })
+            .collect();
+        if recv_expr.is_some() || !arg_exprs.is_empty() {
+            self.out.callable.call_args.push(CallArgs {
+                at,
+                method,
+                recv: recv_expr,
+                args: arg_exprs,
+            });
+        }
+    }
+
+    fn scan_macro_callables(
+        &mut self,
+        ts: TokenStream,
+        enclosing_call: Option<Pos>,
+        immediately_called: bool,
+    ) {
+        use proc_macro2::{Delimiter, Spacing};
+        let trees: Vec<TokenTree> = ts.into_iter().collect();
+
+        // If inside a call's parenthesized argument list, record bare path / cast / `Some(path)`
+        // callback arguments (e.g. `assert!(items.iter().any(check))`).
+        if let Some(callee_at) = enclosing_call {
+            for arg in trees.split(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ',')) {
+                if let Some(arg_pos) = self.macro_callback_arg_pos(arg) {
+                    self.out
+                        .callable
+                        .macro_callback_refs
+                        .push((callee_at, arg_pos));
+                }
+            }
+        }
+
+        let is_expr_start = |idx: usize| -> bool {
+            if idx == 0 {
+                return true;
+            }
+            match &trees[idx - 1] {
+                TokenTree::Punct(p) => matches!(
+                    p.as_char(),
+                    ',' | '='
+                        | ':'
+                        | ';'
+                        | '>'
+                        | '&'
+                        | '!'
+                        | '+'
+                        | '-'
+                        | '*'
+                        | '/'
+                        | '%'
+                        | '|'
+                        | '^'
+                ),
+                TokenTree::Ident(id) => matches!(
+                    id.to_string().as_str(),
+                    "move" | "async" | "return" | "match" | "if" | "else" | "mut" | "ref" | "in"
+                ),
+                _ => false,
+            }
+        };
+
+        let mut i = 0;
+        while i < trees.len() {
+            // Check for closure: `[async] [move] || body` or `[async] [move] |params| body`
+            if is_expr_start(i) {
+                let mut k = i;
+                while let Some(TokenTree::Ident(id)) = trees.get(k) {
+                    if id == "async" || id == "move" {
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(TokenTree::Punct(p1)) = trees.get(k)
+                    && p1.as_char() == '|'
+                {
+                    let body_start = if let Some(TokenTree::Punct(p2)) = trees.get(k + 1)
+                        && p2.as_char() == '|'
+                    {
+                        Some(k + 2)
+                    } else {
+                        // Scan for matching closing `|` of closure parameters.
+                        let mut j = k + 1;
+                        let mut angle = 0usize;
+                        let mut found_end = None;
+                        while j < trees.len() {
+                            match &trees[j] {
+                                TokenTree::Punct(p) if p.as_char() == '<' => angle += 1,
+                                TokenTree::Punct(p) if p.as_char() == '>' => {
+                                    angle = angle.saturating_sub(1);
+                                }
+                                TokenTree::Punct(p) if p.as_char() == ';' && angle == 0 => break,
+                                TokenTree::Punct(p) if p.as_char() == '|' && angle == 0 => {
+                                    found_end = Some(j + 1);
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        found_end
+                    };
+                    if let Some(mut bs) = body_start
+                        && bs < trees.len()
+                    {
+                        // Skip optional `-> RetTy` before `{ ... }`
+                        if let (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) =
+                            (trees.get(bs), trees.get(bs + 1))
+                            && a.as_char() == '-'
+                            && a.spacing() == Spacing::Joint
+                            && b.as_char() == '>'
+                        {
+                            let mut j = bs + 2;
+                            while j < trees.len() {
+                                if matches!(&trees[j], TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
+                                {
+                                    bs = j;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        }
+                        let end_idx = if matches!(&trees[bs], TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
+                        {
+                            bs
+                        } else {
+                            let mut j = bs;
+                            while j + 1 < trees.len() {
+                                if matches!(&trees[j + 1], TokenTree::Punct(p) if matches!(p.as_char(), ',' | ';'))
+                                {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            j
+                        };
+                        let range = Range {
+                            start: self.pos(trees[i].span().start()),
+                            end: self.pos(trees[end_idx].span().end()),
+                        };
+                        self.out.callable.macro_closures.push(MacroClosure {
+                            range,
+                            arg_of: enclosing_call,
+                            immediately_called,
+                        });
+                        // Scan tokens of the closure body for direct calls / nested closures.
+                        let body_stream: TokenStream =
+                            trees[bs..=end_idx].iter().cloned().collect();
+                        self.scan_macro_callables(body_stream, None, false);
+                        i = end_idx + 1;
+                        continue;
+                    }
+                }
+            }
+
+            // Direct call head: `ident(...)` or `ident::<...>(...)`
+            if let TokenTree::Ident(ident) = &trees[i] {
+                let prev_is_item_kw = i > 0
+                    && matches!(
+                        &trees[i - 1],
+                        TokenTree::Ident(prev)
+                            if matches!(
+                                prev.to_string().as_str(),
+                                "fn" | "struct" | "enum" | "trait" | "union" | "mod" | "type"
+                            )
+                    );
+                if !prev_is_item_kw {
+                    if let Some(TokenTree::Group(g)) = trees.get(i + 1)
+                        && g.delimiter() == Delimiter::Parenthesis
+                    {
+                        let at = self.pos(ident.span().start());
+                        self.out.callable.macro_call_heads.push(at);
+                        self.scan_macro_callables(g.stream(), Some(at), false);
+                        i += 2;
+                        continue;
+                    }
+                    // Turbofish: `ident::<...>(...)`
+                    if let (
+                        Some(TokenTree::Punct(c1)),
+                        Some(TokenTree::Punct(c2)),
+                        Some(TokenTree::Punct(lt)),
+                    ) = (trees.get(i + 1), trees.get(i + 2), trees.get(i + 3))
+                        && c1.as_char() == ':'
+                        && c1.spacing() == Spacing::Joint
+                        && c2.as_char() == ':'
+                        && lt.as_char() == '<'
+                    {
+                        let mut depth = 1usize;
+                        let mut j = i + 4;
+                        while j < trees.len() && depth > 0 {
+                            if let TokenTree::Punct(p) = &trees[j] {
+                                if p.as_char() == '<' {
+                                    depth += 1;
+                                } else if p.as_char() == '>' {
+                                    depth -= 1;
+                                }
+                            }
+                            j += 1;
+                        }
+                        if depth == 0
+                            && let Some(TokenTree::Group(g)) = trees.get(j)
+                            && g.delimiter() == Delimiter::Parenthesis
+                        {
+                            let at = self.pos(ident.span().start());
+                            self.out.callable.macro_call_heads.push(at);
+                            self.scan_macro_callables(g.stream(), Some(at), false);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if let TokenTree::Group(g) = &trees[i] {
+                let iife = g.delimiter() == Delimiter::Parenthesis
+                    && matches!(
+                        trees.get(i + 1),
+                        Some(TokenTree::Group(next)) if next.delimiter() == Delimiter::Parenthesis
+                    );
+                self.scan_macro_callables(g.stream(), None, iife);
+            }
+            i += 1;
+        }
+    }
+
+    fn macro_callback_arg_pos(&self, mut arg: &[TokenTree]) -> Option<Pos> {
+        use proc_macro2::Delimiter;
+        loop {
+            // Strip leading `&` / `mut`
+            if let Some(TokenTree::Punct(p)) = arg.first()
+                && p.as_char() == '&'
+            {
+                arg = &arg[1..];
+                if let Some(TokenTree::Ident(id)) = arg.first()
+                    && id == "mut"
+                {
+                    arg = &arg[1..];
+                }
+                continue;
+            }
+            // Strip outer parens
+            if arg.len() == 1
+                && let TokenTree::Group(g) = &arg[0]
+                && g.delimiter() == Delimiter::Parenthesis
+            {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                return self.macro_callback_arg_pos(&inner);
+            }
+            // Strip `Some(inner)` / `Ok(inner)` / `black_box(inner)` wrapper
+            if arg.len() == 2
+                && let (TokenTree::Ident(id), TokenTree::Group(g)) = (&arg[0], &arg[1])
+                && matches!(id.to_string().as_str(), "Some" | "Ok" | "black_box")
+                && g.delimiter() == Delimiter::Parenthesis
+            {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                return self.macro_callback_arg_pos(&inner);
+            }
+            break;
+        }
+        // Strip trailing `as ...` cast
+        let path_part = match arg
+            .iter()
+            .position(|t| matches!(t, TokenTree::Ident(id) if id == "as"))
+        {
+            Some(as_idx) => &arg[..as_idx],
+            None => arg,
+        };
+        if path_part.is_empty() {
+            return None;
+        }
+        // Must be a pure path: `ident` or `a::b::ident` (no `(` call, no operators)
+        let mut last_ident = None;
+        let mut i = 0;
+        while i < path_part.len() {
+            match &path_part[i] {
+                TokenTree::Ident(id) => {
+                    last_ident = Some(self.pos(id.span().start()));
+                    i += 1;
+                }
+                TokenTree::Punct(p1) if p1.as_char() == ':' => {
+                    if let Some(TokenTree::Punct(p2)) = path_part.get(i + 1)
+                        && p2.as_char() == ':'
+                    {
+                        i += 2;
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        last_ident
+    }
+
     fn fmt_expr(&self, e: &syn::Expr) -> FmtExpr {
         match e {
             syn::Expr::Paren(p) => self.fmt_expr(&p.expr),
@@ -2461,6 +3094,12 @@ impl Walker<'_> {
                     let init = self.shape(&el.expr);
                     self.out.locals.push(LocalBind { pat, init });
                 }
+                if let Some(pat) = self.callable_bind_pat(&el.pat) {
+                    let init = self.callable_expr(&el.expr);
+                    if init != CallableExpr::Other {
+                        self.out.callable.binds.push(CallableBind { pat, init });
+                    }
+                }
             }
             syn::Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
                 self.record_let_cond(&b.left);
@@ -2475,8 +3114,13 @@ impl Walker<'_> {
         if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last()
             && !matches!(expr, syn::Expr::Return(_))
         {
+            let at = self.pos(expr.span().start());
             let sh = self.shape(expr);
-            self.out.returns.push((self.pos(expr.span().start()), sh));
+            self.out.returns.push((at, sh));
+            let ce = self.callable_expr(expr);
+            if ce != CallableExpr::Other {
+                self.out.callable.returns.push((at, ce));
+            }
         }
     }
 
@@ -2589,7 +3233,7 @@ impl Walker<'_> {
         self.out.generics.push(GenericOwner { range, params });
     }
 
-    fn fn_sig(&mut self, sig: &syn::Signature) {
+    fn fn_sig(&mut self, sig: &syn::Signature, body: Option<&syn::Block>) {
         let inputs = sig
             .inputs
             .iter()
@@ -2614,7 +3258,21 @@ impl Walker<'_> {
             syn::ReturnType::Type(_, t) => Some(self.ty(t)),
         };
         let generics = self.type_params(&sig.generics);
+        let returned_param = body.and_then(|block| {
+            let [syn::Stmt::Expr(expr, semi)] = &block.stmts[..] else { return None };
+            let returned = match expr {
+                syn::Expr::Return(ret) => ret.expr.as_deref()?,
+                _ if semi.is_none() => expr,
+                _ => return None,
+            };
+            let name = plain_ident(returned)?;
+            sig.inputs.iter().position(|arg| match arg {
+                syn::FnArg::Typed(t) => matches!(&*t.pat, syn::Pat::Ident(p) if p.subpat.is_none() && p.by_ref.is_none() && p.ident == name),
+                syn::FnArg::Receiver(_) => name == "self",
+            })
+        });
         self.out.fn_sigs.push(FnSig {
+            returned_param,
             at: self.pos(sig.ident.span().start()),
             inputs,
             output,
@@ -2869,10 +3527,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 _ => None,
             })
             .collect();
-        let c = self.call(&e.method, e.span(), e.args.iter().collect());
+        let args_refs: Vec<&syn::Expr> = e.args.iter().collect();
+        let c = self.call(&e.method, e.span(), args_refs.clone());
+        let call_at = c.at;
         c.method = true;
         c.recv = Some(recv);
         c.turbofish = turbofish;
+        self.record_call_args(call_at, true, Some(&e.receiver), &args_refs);
         self.builder_method(e);
         if e.method == "about"
             && let Some(syn::Expr::Lit(syn::ExprLit {
@@ -2933,9 +3594,20 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 })
             });
             let turbofish = self.type_args(&last.arguments);
-            let c = self.call(&ident, e.span(), e.args.iter().collect());
+            let args_refs: Vec<&syn::Expr> = e.args.iter().collect();
+            let c = self.call(&ident, e.span(), args_refs.clone());
+            let call_at = c.at;
             c.qual = qual;
             c.turbofish = turbofish;
+            self.record_call_args(call_at, false, None, &args_refs);
+        } else {
+            let callee = self.callable_expr(func);
+            if callee != CallableExpr::Other {
+                self.out.callable.indirect_calls.push(IndirectCall {
+                    at: self.pos(e.span().start()),
+                    callee,
+                });
+            }
         }
         visit::visit_expr_call(self, e);
     }
@@ -2989,6 +3661,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     fn visit_expr_closure(&mut self, e: &'ast syn::ExprClosure) {
         let range = self.range(e.span());
         self.out.lexical_scopes.push(range);
+        self.out.callable.closures.push(ClosureInfo {
+            at: self.pos(e.span().start()),
+            range,
+            body: self.range(e.body.span()),
+        });
         for expr in cfg::from_syn_attrs(&e.attrs) {
             self.out.cfg_scopes.push((range, expr));
         }
@@ -3022,6 +3699,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     fn visit_expr_for_loop(&mut self, e: &'ast syn::ExprForLoop) {
         let range = self.range(e.span());
         self.out.lexical_scopes.push(range);
+        if let Some(pat) = self.callable_bind_pat(&e.pat) {
+            let init = self.callable_expr(&e.expr);
+            if init != CallableExpr::Other {
+                self.out.callable.binds.push(CallableBind { pat, init });
+            }
+        }
         for expr in cfg::from_syn_attrs(&e.attrs) {
             self.out.cfg_scopes.push((range, expr));
         }
@@ -3066,6 +3749,14 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         {
             let sh = self.shape(&init.expr);
             self.out.locals.push(LocalBind { pat, init: sh });
+        }
+        if let Some(init) = &l.init
+            && let Some(pat) = self.callable_bind_pat(&l.pat)
+        {
+            let ce = self.callable_expr(&init.expr);
+            if ce != CallableExpr::Other {
+                self.out.callable.binds.push(CallableBind { pat, init: ce });
+            }
         }
         if let Some(init) = &l.init
             && let Some(cl_range) = direct_closure_range(&init.expr, &|s| self.range(s))
@@ -3124,6 +3815,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 syn::Member::Unnamed(i) => (self.pos(i.span().start()), i.index.to_string()),
             };
             let value = self.shape(&fv.expr);
+            let ce = self.callable_expr(&fv.expr);
+            if ce != CallableExpr::Other {
+                self.out.callable.field_writes.push(CallableFieldWrite {
+                    field_at,
+                    value: ce,
+                });
+            }
             self.out.field_writes.push(FieldWrite {
                 field_at,
                 struct_at,
@@ -3142,14 +3840,20 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             if let Some(Some(ret)) = self.fn_outputs.last().cloned() {
                 self.record_expected_call(expr, &ret);
             }
+            let at = self.pos(r.span().start());
             let sh = self.shape(expr);
-            self.out.returns.push((self.pos(r.span().start()), sh));
+            self.out.returns.push((at, sh));
+            let ce = self.callable_expr(expr);
+            if ce != CallableExpr::Other {
+                self.out.callable.returns.push((at, ce));
+            }
         }
         visit::visit_expr_return(self, r);
     }
 
     fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
         let rhs = self.shape(&a.right);
+        let rhs_callable = self.callable_expr(&a.right);
         match &*a.left {
             syn::Expr::Path(p)
                 if p.qself.is_none()
@@ -3161,12 +3865,31 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                     pat: BindPat::Single(at),
                     init: rhs,
                 });
+                if rhs_callable != CallableExpr::Other {
+                    self.out.callable.binds.push(CallableBind {
+                        pat: BindPat::Single(at),
+                        init: rhs_callable,
+                    });
+                }
             }
             syn::Expr::Field(f) => {
                 let (field_at, field_name) = match &f.member {
                     syn::Member::Named(i) => (self.pos(i.span().start()), i.to_string()),
                     syn::Member::Unnamed(i) => (self.pos(i.span().start()), i.index.to_string()),
                 };
+                if rhs_callable != CallableExpr::Other
+                    && let syn::Expr::Path(base_p) = peel_parens(&f.base)
+                    && base_p.qself.is_none()
+                    && base_p.path.segments.len() == 1
+                    && base_p.path.segments[0].arguments.is_none()
+                {
+                    self.out.callable.field_assigns.push(CallableFieldAssign {
+                        base_at: self.pos(base_p.path.segments[0].ident.span().start()),
+                        field_at,
+                        field: field_name.clone(),
+                        value: rhs_callable,
+                    });
+                }
                 self.out.field_writes.push(FieldWrite {
                     field_at,
                     struct_at: None,
@@ -3215,8 +3938,17 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((e_range, expr));
         }
         let scrutinee = one_line(&self.text(e.expr.span()));
+        let scrutinee_callable = self.callable_expr(&e.expr);
         let match_at = self.pos(e.span().start());
         for arm in &e.arms {
+            if scrutinee_callable != CallableExpr::Other
+                && let Some(pat) = self.callable_bind_pat(&arm.pat)
+            {
+                self.out.callable.binds.push(CallableBind {
+                    pat,
+                    init: scrutinee_callable.clone(),
+                });
+            }
             let arm_range = self.range(arm.span());
             self.out.lexical_scopes.push(arm_range);
             for expr in cfg::from_syn_attrs(&arm.attrs) {
@@ -3294,6 +4026,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.scan_tokens_for_macros(m.tokens.clone());
         if is_select_macro(m) && self.visit_select(m) {
             return;
+        }
+        if !m.path.is_ident("macro_rules") {
+            self.scan_macro_callables(m.tokens.clone(), None, false);
         }
         self.strings_in(m.tokens.clone());
         visit::visit_macro(self, m);
@@ -3494,7 +4229,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.generic_owner(f.span(), &f.sig.generics);
-        self.fn_sig(&f.sig);
+        self.fn_sig(&f.sig, Some(&f.block));
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
         self.exports(&f.attrs, &f.sig.ident, None);
@@ -3594,7 +4329,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.generic_owner(f.span(), &f.sig.generics);
-        self.fn_sig(&f.sig);
+        self.fn_sig(&f.sig, Some(&f.block));
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
         let ret = match &f.sig.output {
@@ -3618,7 +4353,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.generic_owner(f.span(), &f.sig.generics);
-        self.fn_sig(&f.sig);
+        self.fn_sig(&f.sig, f.default.as_ref());
         self.signature(&f.sig.ident, &f.sig);
         let closures = std::mem::take(&mut self.closures);
         if let Some(block) = &f.default {
@@ -3870,6 +4605,10 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.format_macros.sort_by_key(|m| m.at);
     out.include_strs.sort_by_key(|input| input.at);
     out.local_lets.sort_by_key(|l| l.at);
+    out.callable.closures.sort_by_key(|c| c.at);
+    out.callable.call_args.sort_by_key(|c| c.at);
+    out.callable.macro_call_heads.sort_unstable();
+    out.callable.macro_call_heads.dedup();
     out.shrink();
     Some(out)
 }

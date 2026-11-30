@@ -159,6 +159,7 @@ struct State<'a> {
     local_inits: Vec<LocalWrites<'a>>,
     mut_locals: Vec<HashSet<&'a str>>,
     fn_params: Vec<Vec<Option<Pos>>>,
+    returned_param: Vec<Option<usize>>,
     struct_fields: HashMap<(usize, Pos), Vec<(&'a str, &'a Shape)>>,
     cmd_factories: HashMap<(usize, Pos), &'a CmdFactory>,
     param_vals: HashMap<(usize, usize), Vec<Val<'a>>>,
@@ -321,6 +322,18 @@ impl<'a> State<'a> {
                     && let Some(arg) = first_arg
                 {
                     return self.eval_shape(doc, func, arg, None, struct_depth, depth + 1);
+                }
+                if let Some(raw) = self.ctx.symbol_at(doc, *at)
+                    && let Some(callee) = self.ctx.resolve(raw, doc, *at)
+                    && let Some(param) = self.returned_param[callee]
+                    && let Some(syntax) = &self.ctx.syntax[doc]
+                {
+                    let i = syntax.calls.partition_point(|c| c.at < *at);
+                    if let Some(call) = syntax.calls.get(i).filter(|c| c.at == *at && !c.method)
+                        && let Some(actual) = call.shapes.get(param)
+                    {
+                        return self.eval_shape(doc, func, actual, None, struct_depth, depth + 1);
+                    }
                 }
                 Vec::new()
             }
@@ -514,12 +527,14 @@ pub(crate) fn edges(
     }
 
     let mut fn_params = vec![Vec::new(); defs.len()];
+    let mut returned_param = vec![None; defs.len()];
     let mut fn_has_self = vec![false; defs.len()];
     for (i, def) in defs.iter().enumerate() {
         if let Some(syn) = ctx.syntax[def.doc].as_ref()
             && let Some(sig) = syn.fn_sigs.iter().find(|s| s.at == def.at)
         {
             fn_has_self[i] = sig.inputs.first().is_some_and(|inp| inp.is_self);
+            returned_param[i] = sig.returned_param;
             fn_params[i] = sig.inputs.iter().map(|inp| inp.at).collect();
         }
     }
@@ -573,6 +588,7 @@ pub(crate) fn edges(
         local_inits,
         mut_locals,
         fn_params,
+        returned_param,
         struct_fields,
         cmd_factories,
         param_vals: HashMap::new(),

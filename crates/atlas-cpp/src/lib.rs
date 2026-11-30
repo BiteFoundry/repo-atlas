@@ -33,13 +33,13 @@ pub mod vendored;
 use anyhow::{Context, bail};
 use atlas_extract::config::Config;
 use atlas_model::schema::{
-    Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeKind, Function, Hub, Policy,
-    Repo,
+    Atlas, Base, BaseCommit, Command, Confidence, Crate, Edge, EdgeContext, EdgeKind, Function,
+    Hub, Policy, Repo,
 };
 use indexmap::{IndexMap, IndexSet};
-use parse::{Call, Def, FnKind, Scope, Sites, Tu, Unit};
+use parse::{Call, Def, FnKind, ImplicitDtor, Scope, Sites, TemplateBinding, Tu, Unit};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -605,6 +605,10 @@ struct Merged {
     units: Vec<usize>,
     /// (call, unit index) in the order first seen
     calls: Vec<(Call, usize)>,
+    /// (implicit destructor, unit index) in the order first seen
+    implicit_dtors: Vec<(ImplicitDtor, usize)>,
+    /// (specialized template receiver binding, unit index) in the order first seen
+    template_bindings: Vec<(TemplateBinding, usize)>,
 }
 
 /// How the targets were found.
@@ -890,6 +894,10 @@ struct Gather {
     /// header function read by hundreds of units brings its calls from each; looking them up in
     /// the kept list was quadratic in a large C++ repository
     kept_calls: HashMap<(usize, parse::At), Vec<usize>>,
+    /// (merged index, position) → kept implicit destructors there (indices into `implicit_dtors`)
+    kept_dtors: HashMap<(usize, parse::At), Vec<usize>>,
+    /// (merged index, position) → kept template bindings there (indices into `template_bindings`)
+    kept_bindings: HashMap<(usize, parse::At), Vec<usize>>,
     /// virtual method → the methods it overrides directly
     bases: HashMap<String, Vec<String>>,
     /// each unit's result without its definitions, virtual methods, error lines, unresolved
@@ -1070,6 +1078,8 @@ impl Gather {
                 .map(|x| x.2)
         });
         let calls = std::mem::take(&mut d.calls);
+        let implicit_dtors = std::mem::take(&mut d.implicit_dtors);
+        let template_bindings = std::mem::take(&mut d.template_bindings);
         match found {
             Some(i) => {
                 let m = &mut self.merged[i];
@@ -1081,11 +1091,34 @@ impl Gather {
                         m.calls.push((c, ui));
                     }
                 }
+                for dtor in implicit_dtors {
+                    let kept = self.kept_dtors.entry((i, dtor.at)).or_default();
+                    if !kept.iter().any(|&k| m.implicit_dtors[k].0.usr == dtor.usr) {
+                        kept.push(m.implicit_dtors.len());
+                        m.implicit_dtors.push((dtor, ui));
+                    }
+                }
+                for tb in template_bindings {
+                    let kept = self.kept_bindings.entry((i, tb.at)).or_default();
+                    if !kept.iter().any(|&k| {
+                        m.template_bindings[k].0.callee_usr == tb.callee_usr
+                            && m.template_bindings[k].0.binding_key == tb.binding_key
+                    }) {
+                        kept.push(m.template_bindings.len());
+                        m.template_bindings.push((tb, ui));
+                    }
+                }
             }
             None => {
                 let i = self.merged.len();
                 for (k, c) in calls.iter().enumerate() {
                     self.kept_calls.entry((i, c.at)).or_default().push(k);
+                }
+                for (k, dtor) in implicit_dtors.iter().enumerate() {
+                    self.kept_dtors.entry((i, dtor.at)).or_default().push(k);
+                }
+                for (k, tb) in template_bindings.iter().enumerate() {
+                    self.kept_bindings.entry((i, tb.at)).or_default().push(k);
                 }
                 self.by_key.entry(d.usr.clone()).or_default().push((
                     d.file.clone(),
@@ -1096,6 +1129,8 @@ impl Gather {
                     def: d,
                     units: vec![ui],
                     calls: calls.into_iter().map(|c| (c, ui)).collect(),
+                    implicit_dtors: implicit_dtors.into_iter().map(|c| (c, ui)).collect(),
+                    template_bindings: template_bindings.into_iter().map(|c| (c, ui)).collect(),
                 });
             }
         }
@@ -1294,13 +1329,19 @@ struct Site {
     via: Option<String>,
 }
 
-/// The edges each function's calls make, and how many graph functions call each with a plain
-/// `call` (what hubs count, as Rust's do).
+/// The edges each function's calls make, per-edge context transition rules for specialized
+/// templates, and how many graph functions call each with a plain `call` (what hubs count, as
+/// Rust's do).
+#[allow(clippy::type_complexity)]
 fn direct_sites(
     p: &Placed,
     bases: &HashMap<String, Vec<String>>,
     c2: &tests_api::Found,
-) -> (Vec<Vec<Site>>, Vec<u64>) {
+) -> (
+    Vec<Vec<Site>>,
+    Vec<u64>,
+    HashMap<(usize, usize), Vec<EdgeContext>>,
+) {
     let merged = p.merged;
     let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, m) in merged.iter().enumerate() {
@@ -1394,14 +1435,290 @@ fn direct_sites(
                 }
             }
         }
+        // Implicit scope-exit destructors for automatic-storage objects whose construction can complete.
+        for (dtor, unit) in &m.implicit_dtors {
+            if let Some(to) = pick(&dtor.usr, from, *unit)
+                && to != from
+            {
+                out[from].push(Site {
+                    to,
+                    kind: EdgeKind::Call,
+                    inferred: true,
+                    via: Some("implicit dtor".to_string()),
+                });
+            }
+        }
     }
-    (out, call_sites)
+
+    // Specialized template receiver bindings and per-caller call-context rules (RCA 6).
+    let edge_ctxs = resolve_template_contexts(p, &pick, &all_overrides, c2, &mut out);
+    (out, call_sites, edge_ctxs)
+}
+
+/// Resolves specialized template receiver method edges and builds `EdgeContext` transition rules
+/// whenever a template has multiple distinct caller-dependent target sets.
+fn resolve_template_contexts<'b>(
+    p: &Placed,
+    pick: &dyn Fn(&str, usize, usize) -> Option<usize>,
+    all_overrides: &dyn Fn(&str) -> Vec<&'b str>,
+    c2: &tests_api::Found,
+    out: &mut [Vec<Site>],
+) -> HashMap<(usize, usize), Vec<EdgeContext>> {
+    let merged = p.merged;
+    // (caller, callee_tpl) -> binding keys entered by concrete call sites
+    let mut caller_entries: BTreeMap<(usize, usize), BTreeSet<String>> = BTreeMap::new();
+    // (tpl, binding_key) -> resolved direct method targets (target_idx, is_dyn)
+    let mut tpl_targets: BTreeMap<(usize, String), BTreeSet<(usize, bool)>> = BTreeMap::new();
+    // (from_tpl, from_key) -> forwarded (to_tpl, to_key)
+    let mut tpl_forwards: BTreeMap<(usize, String), BTreeSet<(usize, String)>> = BTreeMap::new();
+    // tpl -> all observed binding keys
+    let mut tpl_keys: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+
+    let resolve_targets =
+        |owner: usize, unit: usize, targets: &[parse::TemplateTarget]| -> Vec<(usize, bool)> {
+            let mut resolved = Vec::new();
+            for t in targets {
+                let overrides = if t.dynamic {
+                    all_overrides(&t.usr)
+                } else {
+                    Vec::new()
+                };
+                if let Some(to) = pick(&t.usr, owner, unit)
+                    && to != owner
+                    && c2.graph(to)
+                {
+                    resolved.push((to, !overrides.is_empty()));
+                }
+                if t.dynamic {
+                    for o in overrides {
+                        if let Some(to) = pick(o, owner, unit)
+                            && to != owner
+                            && c2.graph(to)
+                        {
+                            resolved.push((to, true));
+                        }
+                    }
+                }
+            }
+            resolved
+        };
+
+    for (caller, m) in merged.iter().enumerate() {
+        if !c2.graph(caller) {
+            continue;
+        }
+        for (tb, unit) in &m.template_bindings {
+            let Some(callee) = pick(&tb.callee_usr, caller, *unit) else {
+                continue;
+            };
+            if callee == caller || !c2.graph(callee) {
+                continue;
+            }
+            caller_entries
+                .entry((caller, callee))
+                .or_default()
+                .insert(tb.binding_key.clone());
+            tpl_keys
+                .entry(callee)
+                .or_default()
+                .insert(tb.binding_key.clone());
+            let entry = tpl_targets
+                .entry((callee, tb.binding_key.clone()))
+                .or_default();
+            for item in resolve_targets(callee, *unit, &tb.targets) {
+                entry.insert(item);
+            }
+            for step in &tb.steps {
+                let Some(sf) = pick(&step.from_usr, caller, *unit) else {
+                    continue;
+                };
+                let Some(st) = pick(&step.to_usr, caller, *unit) else {
+                    continue;
+                };
+                if sf == st || !c2.graph(sf) || !c2.graph(st) {
+                    continue;
+                }
+                tpl_keys
+                    .entry(sf)
+                    .or_default()
+                    .insert(step.from_key.clone());
+                tpl_keys.entry(st).or_default().insert(step.to_key.clone());
+                tpl_forwards
+                    .entry((sf, step.from_key.clone()))
+                    .or_default()
+                    .insert((st, step.to_key.clone()));
+                let s_entry = tpl_targets.entry((st, step.to_key.clone())).or_default();
+                for item in resolve_targets(st, *unit, &step.targets) {
+                    s_entry.insert(item);
+                }
+            }
+        }
+    }
+
+    if tpl_keys.is_empty() {
+        return HashMap::new();
+    }
+
+    // Track plain non-inferred direct edges already on each template so we never guard an
+    // unconditional call with a receiver-specialization context.
+    let mut certain_edges: HashSet<(usize, usize)> = HashSet::new();
+    for (from, sites) in out.iter().enumerate() {
+        for s in sites {
+            if s.kind == EdgeKind::Call && !s.inferred {
+                certain_edges.insert((from, s.to));
+            }
+        }
+    }
+
+    // Emit resolved receiver method sites (and any forwarded template call sites if absent).
+    let mut emitted_targets: HashSet<(usize, usize)> = HashSet::new();
+    for (&(tpl, _), targets) in &tpl_targets {
+        for &(to, is_dyn) in targets {
+            if emitted_targets.insert((tpl, to)) {
+                out[tpl].push(Site {
+                    to,
+                    kind: if is_dyn {
+                        EdgeKind::Dyn
+                    } else {
+                        EdgeKind::Call
+                    },
+                    inferred: true,
+                    via: Some("template receiver".to_string()),
+                });
+            }
+        }
+    }
+    for (&(sf, _), nexts) in &tpl_forwards {
+        for &(st, _) in nexts {
+            if !out[sf].iter().any(|s| s.to == st) {
+                out[sf].push(Site {
+                    to: st,
+                    kind: EdgeKind::Call,
+                    inferred: true,
+                    via: Some("template receiver".to_string()),
+                });
+            }
+        }
+    }
+
+    // Compute transitive resolved target sets per `(tpl, key)` to decide which templates need
+    // context differentiation.
+    let mut reach_targets: BTreeMap<(usize, String), BTreeSet<usize>> = BTreeMap::new();
+    for (&tpl, keys) in &tpl_keys {
+        for k in keys {
+            let set: BTreeSet<usize> = tpl_targets
+                .get(&(tpl, k.clone()))
+                .into_iter()
+                .flatten()
+                .map(|&(to, _)| to)
+                .collect();
+            reach_targets.insert((tpl, k.clone()), set);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (src, nexts) in &tpl_forwards {
+            let mut add = Vec::new();
+            for next in nexts {
+                if let Some(ns) = reach_targets.get(next) {
+                    add.extend(ns.iter().copied());
+                }
+            }
+            let cur = reach_targets.entry(src.clone()).or_default();
+            for t in add {
+                if cur.insert(t) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Assign deterministic context labels (`c0`, `c1`, ...) to templates whose callers produce at
+    // least two distinct resolved target sets.
+    let mut labels: BTreeMap<(usize, String), String> = BTreeMap::new();
+    let mut useful_tpls: HashSet<usize> = HashSet::new();
+    for (&tpl, keys) in &tpl_keys {
+        let distinct: BTreeSet<&BTreeSet<usize>> = keys
+            .iter()
+            .filter_map(|k| reach_targets.get(&(tpl, k.clone())))
+            .collect();
+        if distinct.len() >= 2 {
+            useful_tpls.insert(tpl);
+            for (idx, k) in keys.iter().enumerate() {
+                labels.insert((tpl, k.clone()), format!("c{idx}"));
+            }
+        }
+    }
+    if useful_tpls.is_empty() {
+        return HashMap::new();
+    }
+
+    type CtxRule = (Option<String>, Option<String>);
+    let mut rule_sets: BTreeMap<(usize, usize), BTreeSet<CtxRule>> = BTreeMap::new();
+
+    // 1. Concrete caller -> specialized template edges (`from: None, to: Some(lbl)`).
+    for (&(caller, callee), keys) in &caller_entries {
+        if !useful_tpls.contains(&callee) {
+            continue;
+        }
+        let set = rule_sets.entry((caller, callee)).or_default();
+        for k in keys {
+            if let Some(lbl) = labels.get(&(callee, k.clone())) {
+                set.insert((None, Some(lbl.clone())));
+            }
+        }
+    }
+
+    // 2. Template -> forwarded template edges (`from: Some(lbl1), to: Some(lbl2)`).
+    for ((sf, fk), nexts) in &tpl_forwards {
+        let from_lbl = labels.get(&(*sf, fk.clone())).cloned();
+        for (st, tk) in nexts {
+            let to_lbl = labels.get(&(*st, tk.clone())).cloned();
+            if from_lbl.is_some() || to_lbl.is_some() {
+                rule_sets
+                    .entry((*sf, *st))
+                    .or_default()
+                    .insert((from_lbl.clone(), to_lbl));
+            }
+        }
+    }
+
+    // 3. Specialized template -> resolved receiver method edges (`from: Some(lbl), to: None`).
+    for ((tpl, k), targets) in &tpl_targets {
+        let Some(lbl) = labels.get(&(*tpl, k.clone())) else {
+            continue;
+        };
+        for &(to, _) in targets {
+            if certain_edges.contains(&(*tpl, to)) {
+                continue;
+            }
+            rule_sets
+                .entry((*tpl, to))
+                .or_default()
+                .insert((Some(lbl.clone()), None));
+        }
+    }
+
+    rule_sets
+        .into_iter()
+        .map(|(pair, set)| {
+            let rules = set
+                .into_iter()
+                .map(|(from, to)| EdgeContext { from, to })
+                .collect();
+            (pair, rules)
+        })
+        .collect()
 }
 
 /// The edges between graph functions, each pair once with its first kind; counted in the
 /// report.
 fn edge_list(
     out: &[Vec<Site>],
+    edge_ctxs: &HashMap<(usize, usize), Vec<EdgeContext>>,
     ids: &[String],
     c2: &tests_api::Found,
     report: &mut BuildReport,
@@ -1423,7 +1740,10 @@ fn edge_list(
             if !c2.graph(s.to) || !done.insert(s.to) {
                 continue;
             }
-            let inferred = s.inferred && !(s.kind == EdgeKind::Call && certain.contains(&s.to));
+            let is_certain = s.kind == EdgeKind::Call && certain.contains(&s.to);
+            let inferred = s.inferred && !is_certain;
+            let via = if is_certain { None } else { s.via.clone() };
+            let ctx = edge_ctxs.get(&(from, s.to)).cloned();
             report.inferred_edges += usize::from(inferred);
             *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
             edges.push(Edge {
@@ -1431,9 +1751,9 @@ fn edge_list(
                 to: ids[s.to].clone(),
                 kind: s.kind,
                 cond: None,
-                via: s.via.clone(),
+                via,
                 conf: inferred.then_some(Confidence::Inferred),
-                ctx: None,
+                ctx,
             });
         }
     }
@@ -1778,7 +2098,7 @@ fn assemble(
     };
     laps.lap("ids");
     // 4. edges; indirect edges after the direct ones: a pair keeps its first kind
-    let (mut out, call_sites) = direct_sites(&placed, &bases, &c2);
+    let (mut out, call_sites, edge_ctxs) = direct_sites(&placed, &bases, &c2);
     laps.lap("edges");
     let ind = indirect::resolve(
         &tus,
@@ -1801,7 +2121,7 @@ fn assemble(
             via: e.via.clone(),
         });
     }
-    let mut edges = edge_list(&out, &ids, &c2, &mut report);
+    let mut edges = edge_list(&out, &edge_ctxs, &ids, &c2, &mut report);
     let adj: Vec<Vec<usize>> = out
         .iter()
         .map(|l| l.iter().map(|s| s.to).collect())

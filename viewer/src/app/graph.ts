@@ -117,7 +117,7 @@ interface Head { x: number; y: number; ux: number; uy: number; k: string; dd: st
 /** Edge highlight states, and the stroke widths the template gives each (.ge rules). */
 const E_NONE = 0, E_UP = 1, E_DOWN = 2, E_DIM = 3;
 function strokeW(h: Head, st: number): number {
-  return h.dd === 'add' ? 2.2 : h.dd === 'del' ? 1.6 : st === E_UP ? 2.4 : st === E_DOWN ? 1.8 : h.k === 'chan' || h.k === 'net' ? 1.6 : 1.3;
+  return h.dd === 'add' ? 2.2 : h.dd === 'del' ? 1.6 : st === E_UP ? 2.4 : st === E_DOWN ? 1.8 : h.k === 'chan' || h.k === 'spawn' || h.k === 'net' ? 1.6 : 1.3;
 }
 const f2 = (v: number): string => v.toFixed(2);
 function headD(h: Head, sw: number): string {
@@ -388,7 +388,7 @@ export function applyHighlight(): void {
   }
   let changed = false;
   L.edges.forEach((e, i) => {
-    const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && down.has(w);
+    const v = e.v, w = e.w, isUp = on && up.has(v) && (up.has(w) || w === S), isDown = on && !isUp && (v === S || down.has(v)) && (down.has(w) || (v === S && w === S));
     const st = isUp ? E_UP : isDown ? E_DOWN : on ? E_DIM : E_NONE, was = R.es[i];
     if (st === was) return;
     R.es[i] = st; changed = true;

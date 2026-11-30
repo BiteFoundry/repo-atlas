@@ -657,6 +657,28 @@
         "src/text.cpp:9"
       ],
       "stage": "C1"
+    },
+    {
+      "from": "precise::visit(H &)",
+      "to": "precise::Printer::on_item(int)",
+      "kind": "call",
+      "at": [
+        "include/precise/text.h:49"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "text_demo에서 전달한 Printer의 on_item 구현을 호출한다."
+    },
+    {
+      "from": "precise::scoped(int *)",
+      "to": "precise::Guard::~Guard()",
+      "kind": "call",
+      "at": [
+        "src/scope.cpp:17"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "지역 Guard가 생성되면 스코프를 벗어날 때 소멸한다."
     }
   ],
   "commands": [
@@ -719,18 +741,6 @@
       "to": "precise::Wrapper::Remove(const char *)",
       "kind": "dyn",
       "why": "같음"
-    },
-    {
-      "from": "precise::visit(H &)",
-      "to": "precise::Printer::on_item(int)",
-      "kind": "call",
-      "why": "h.on_item(…)의 h는 템플릿 매개변수 타입. 어느 함수인지는 인스턴스가 정하고 libclang은 인스턴스 본문을 보이지 않음. 이름만 같은 함수로 잇지 않음"
-    },
-    {
-      "from": "precise::scoped(int *)",
-      "to": "precise::Guard::~Guard()",
-      "kind": "call",
-      "why": "범위 끝의 암시적 소멸자 호출. Rust의 Drop처럼 엣지가 아님(C3-2)"
     },
     {
       "from": "precise::drop(Guard *)",
