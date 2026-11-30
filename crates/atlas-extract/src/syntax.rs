@@ -152,6 +152,7 @@ pub struct GenericOwner {
 /// `#[derive(Deserialize)]` writes calls it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerdeFn {
+    pub key: String,
     /// the path as written: `is_zero`, `Note::is_blank`, `stamp::serialize` (from `with = "stamp"`)
     pub path: String,
     /// the derived `Serialize` calls it (`skip_serializing_if`, `serialize_with`); else
@@ -403,6 +404,7 @@ pub enum TypeItemKind {
 /// A `struct`, `enum`, `union` or `type` alias, for resolving `#[derive(...)]` field calls.
 #[derive(Debug, Clone)]
 pub struct TypeItem {
+    pub serde: SerdeItem,
     /// where the type's name is written
     pub at: Pos,
     pub kind: TypeItemKind,
@@ -418,6 +420,13 @@ pub struct TypeItem {
     pub serde_field_defaults: Vec<String>,
     /// for a `type Alias = Target;` item: the right-hand side type as written
     pub alias_target: Option<TyRaw>,
+}
+
+/// For each serde direction (deserialize, then serialize), the derived callbacks and fields.
+#[derive(Debug, Clone, Default)]
+pub struct SerdeItem {
+    pub callbacks: [Vec<usize>; 2],
+    pub fields: [Vec<usize>; 2],
 }
 
 /// A named module-level `pub use` re-export (`pub use a::Foo;` or `pub use a::Foo as Bar;`).
@@ -731,6 +740,7 @@ pub struct Syntax {
     pub locals: Vec<LocalBind>,
     /// struct field initializers and field assignments for value flow
     pub field_writes: Vec<FieldWrite>,
+    pub field_types: Vec<(Pos, TyRaw)>,
     /// return and trailing block expressions inside functions: `(pos, shape)`
     pub returns: Vec<(Pos, Shape)>,
     /// formatting macro calls (`format!`, `println!`, `write!`, …), including nested inside macros
@@ -829,6 +839,7 @@ impl Syntax {
             call_expected_types,
             locals,
             field_writes,
+            field_types,
             returns,
             format_macros,
             include_strs,
@@ -876,6 +887,7 @@ impl Syntax {
         call_expected_types.shrink_to_fit();
         locals.shrink_to_fit();
         field_writes.shrink_to_fit();
+        field_types.shrink_to_fit();
         returns.shrink_to_fit();
         format_macros.shrink_to_fit();
         include_strs.shrink_to_fit();
@@ -1518,18 +1530,30 @@ fn serde_fns(attrs: &[syn::Attribute], out: &mut Vec<SerdeFn>) {
                     return Ok(());
                 };
                 let path = s.value().split_whitespace().collect::<String>();
-                let key = meta.path.get_ident().map(ToString::to_string);
-                match key.as_deref() {
-                    Some("skip_serializing_if" | "serialize_with") => {
-                        out.push(SerdeFn { path, ser: true })
-                    }
-                    Some("deserialize_with" | "default") => out.push(SerdeFn { path, ser: false }),
-                    Some("with") => {
+                let Some(key) = meta.path.get_ident().map(ToString::to_string) else {
+                    return Ok(());
+                };
+                match key.as_str() {
+                    "skip_serializing_if" | "serialize_with" => {
                         out.push(SerdeFn {
+                            key,
+                            path,
+                            ser: true,
+                        });
+                    }
+                    "deserialize_with" | "default" => out.push(SerdeFn {
+                        key,
+                        path,
+                        ser: false,
+                    }),
+                    "with" => {
+                        out.push(SerdeFn {
+                            key: key.clone(),
                             path: format!("{path}::serialize"),
                             ser: true,
                         });
                         out.push(SerdeFn {
+                            key,
                             path: format!("{path}::deserialize"),
                             ser: false,
                         });
@@ -1550,18 +1574,74 @@ fn serde_fns(attrs: &[syn::Attribute], out: &mut Vec<SerdeFn>) {
     }
 }
 
+/// Records field and variant delegation separately from callbacks used by the existing libTrait
+/// marker. Custom serializers and skipped members do not delegate to the member's derived impl.
+fn serde_item<'a>(
+    attrs: &[syn::Attribute],
+    variants: impl Iterator<Item = (&'a [syn::Attribute], &'a syn::Fields)>,
+    out: &mut Vec<SerdeFn>,
+) -> SerdeItem {
+    let derives = [
+        has_derive_deserialize(attrs),
+        has_serde_derive(attrs, "Serialize"),
+    ];
+    let mut item = SerdeItem::default();
+    serde_fns(attrs, out);
+    let mut field_index = 0;
+    let mut member = |attrs: &[syn::Attribute], parent: [bool; 2]| {
+        let start = out.len();
+        serde_fns(attrs, out);
+        let mut delegates = parent;
+        for (dir, (skip, custom)) in [
+            ("skip_deserializing", "deserialize_with"),
+            ("skip_serializing", "serialize_with"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let skipped = attrs
+                .iter()
+                .filter(|a| attr_is(a, "serde"))
+                .any(|a| has_flag(a, "skip") || has_flag(a, skip));
+            if parent[dir] && !skipped {
+                item.callbacks[dir].extend((start..out.len()).filter(|&i| {
+                    let f = &out[i];
+                    usize::from(f.ser) == dir && f.key != "default"
+                }));
+            }
+            delegates[dir] &= !skipped
+                && !out[start..]
+                    .iter()
+                    .any(|f| usize::from(f.ser) == dir && (f.key == custom || f.key == "with"));
+        }
+        delegates
+    };
+    for (variant, fields) in variants {
+        let delegates = member(variant, derives);
+        for field in fields {
+            let directions = member(&field.attrs, delegates);
+            for (keep, fields) in directions.into_iter().zip(&mut item.fields) {
+                if keep {
+                    fields.push(field_index);
+                }
+            }
+            field_index += 1;
+        }
+    }
+    item
+}
+
 /// Whether `attrs` derives `serde::Deserialize` (directly or under `#[cfg_attr(..., derive(...))]`).
 fn has_derive_deserialize(attrs: &[syn::Attribute]) -> bool {
+    has_serde_derive(attrs, "Deserialize")
+}
+
+fn has_serde_derive(attrs: &[syn::Attribute], name: &str) -> bool {
     let mut found = false;
     for attr in attrs {
         if attr.path().is_ident("derive") {
             let _ = attr.parse_nested_meta(|meta| {
-                if meta
-                    .path
-                    .segments
-                    .last()
-                    .is_some_and(|s| s.ident == "Deserialize")
-                {
+                if meta.path.segments.last().is_some_and(|s| s.ident == name) {
                     found = true;
                 }
                 Ok(())
@@ -1570,12 +1650,7 @@ fn has_derive_deserialize(attrs: &[syn::Attribute]) -> bool {
             let _ = attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("derive") {
                     let _ = meta.parse_nested_meta(|inner| {
-                        if inner
-                            .path
-                            .segments
-                            .last()
-                            .is_some_and(|s| s.ident == "Deserialize")
-                        {
+                        if inner.path.segments.last().is_some_and(|s| s.ident == name) {
                             found = true;
                         }
                         Ok(())
@@ -3880,6 +3955,17 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         visit::visit_local(self, l);
     }
 
+    fn visit_field(&mut self, field: &'ast syn::Field) {
+        let at = field
+            .ident
+            .as_ref()
+            .map_or_else(|| field.ty.span().start(), |ident| ident.span().start());
+        self.out
+            .field_types
+            .push((self.pos(at), self.ty(&field.ty)));
+        visit::visit_field(self, field);
+    }
+
     fn visit_expr_struct(&mut self, s: &'ast syn::ExprStruct) {
         let (struct_at, struct_name) = if s.qself.is_none() {
             match s.path.segments.last() {
@@ -4193,7 +4279,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         });
         let serde_field_defaults =
             serde_field_defaults(&e.attrs, e.variants.iter().flat_map(|v| v.fields.iter()));
+        let serde = serde_item(
+            &e.attrs,
+            e.variants.iter().map(|v| (v.attrs.as_slice(), &v.fields)),
+            &mut self.out.serde_fns,
+        );
         self.out.type_items.push(TypeItem {
+            serde,
             at: self.pos(e.ident.span().start()),
             kind: TypeItemKind::Enum,
             type_params,
@@ -4203,13 +4295,6 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             serde_field_defaults,
             alias_target: None,
         });
-        serde_fns(&e.attrs, &mut self.out.serde_fns);
-        for v in &e.variants {
-            serde_fns(&v.attrs, &mut self.out.serde_fns);
-            for f in &v.fields {
-                serde_fns(&f.attrs, &mut self.out.serde_fns);
-            }
-        }
         let sub = e
             .attrs
             .iter()
@@ -4460,7 +4545,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let fields = s.fields.iter().map(|f| self.ty(&f.ty)).collect();
         let serde_default = serde_container_default(&s.attrs);
         let serde_field_defaults = serde_field_defaults(&s.attrs, s.fields.iter());
+        let serde = serde_item(
+            &s.attrs,
+            std::iter::once((&[][..], &s.fields)),
+            &mut self.out.serde_fns,
+        );
         self.out.type_items.push(TypeItem {
+            serde,
             at: self.pos(s.ident.span().start()),
             kind: TypeItemKind::Struct,
             type_params,
@@ -4470,10 +4561,6 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             serde_field_defaults,
             alias_target: None,
         });
-        serde_fns(&s.attrs, &mut self.out.serde_fns);
-        for f in &s.fields {
-            serde_fns(&f.attrs, &mut self.out.serde_fns);
-        }
         let derives = |flag: &str| {
             s.attrs
                 .iter()
@@ -4523,6 +4610,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             .collect();
         self.out.type_items.push(TypeItem {
             at: self.pos(s.ident.span().start()),
+            serde: SerdeItem::default(),
             kind: TypeItemKind::Union,
             type_params,
             fields: Vec::new(),
@@ -4557,6 +4645,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let alias_target = Some(self.ty(&t.ty));
         self.out.type_items.push(TypeItem {
             at: self.pos(t.ident.span().start()),
+            serde: SerdeItem::default(),
             kind: TypeItemKind::Alias,
             type_params,
             fields: Vec::new(),
@@ -4690,6 +4779,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.generics.sort_by_key(|g| g.range.start);
     out.deferred_args.sort_by_key(|&(at, idx, _)| (at, idx));
     out.call_expected_types.sort_by_key(|(at, _)| *at);
+    out.field_types.sort_by_key(|(at, _)| *at);
     out.format_macros.sort_by_key(|m| m.at);
     out.include_strs.sort_by_key(|input| input.at);
     out.local_lets.sort_by_key(|l| l.at);

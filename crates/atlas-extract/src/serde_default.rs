@@ -1,27 +1,8 @@
-//! Inferred calls from serde deserialization sites to container-level `#[serde(default)]` /
-//! `#[serde(default = "path")]` and field-level `#[serde(default = "path")]` named callbacks.
-//!
-//! When a `#[derive(Deserialize)]` struct carries container-level `#[serde(default)]`, the derived
-//! `Deserialize` impl calls `<T as Default>::default()` whenever input fields are missing. When a
-//! container carries `#[serde(default = "path")]` or a field of a `#[derive(Deserialize)]` struct
-//! or enum carries `#[serde(default = "path")]`, serde calls `path()` when omitted from the input.
-//!
-//! At a serde deserialization call site (`serde_json::from_str`, `from_slice`, `from_reader`,
-//! `from_value`, and equivalents in other serde format crates) whose target type `T` is confirmed
-//! by an explicit type argument (`::<T>`) or explicit type annotation (`let x: T = …`,
-//! `let x: Result<T, _> = …`, function return type), this emits an inferred `call` edge to the
-//! resolved default implementation(s) of `T`:
-//!
-//! - structs with only bare field-level `#[serde(default)]` (no named callback) produce no edge to
-//!   the struct's `Default::default`
-//! - structs with container-level `#[serde(default = "path")]` link to `path`, not `Default::default`
-//! - structs/enums with field-level `#[serde(default = "path")]` link to `path` (distinguished in
-//!   `via` as `serde(field default = "path") Type`, conservative when input presence is dynamic)
-//! - call sites whose target type is generic, inferred without annotation, or unresolved produce no
-//!   edge
+//! Inferred calls from serde format calls to the concrete payload's derived callbacks.
+//! The original top-level deserialization defaults also support explicit types in macros.
 use crate::index::{Kind, Pos};
 use crate::symbol::{Desc, Symbol};
-use crate::syntax::{SerdeContainerDefault, TyRaw, TypeItemKind};
+use crate::syntax::{BindPat, SerdeContainerDefault, Shape, TyRaw, TypeItem, TypeItemKind};
 use crate::{Ctx, Def, EdgeKind, Role, Site, TypeKey, desc_prefix_key, trait_name};
 use std::collections::{HashMap, HashSet};
 
@@ -64,9 +45,26 @@ fn classify_de_call(raw: &str, members: &HashSet<&str>) -> Option<(DeCallKind, S
     }
 }
 
+/// Index of the value argument (also the index of its explicit type argument).
+fn classify_ser_call(raw: &str, members: &HashSet<&str>) -> Option<usize> {
+    let sym = Symbol::parse(raw)?;
+    if members.contains(sym.package.as_str()) {
+        return None;
+    }
+    match (sym.package.as_str(), sym.method()?) {
+        (
+            "serde_json",
+            "to_string" | "to_string_pretty" | "to_value" | "to_vec" | "to_vec_pretty",
+        )
+        | ("toml", "to_string" | "to_string_pretty") => Some(0),
+        ("serde_json", "to_writer" | "to_writer_pretty") => Some(1),
+        _ => None,
+    }
+}
+
 struct DefaultTarget {
-    /// `(def_idx, via_label)` pairs invoked when deserializing this type.
-    entries: Vec<(usize, String)>,
+    /// `(def_idx, via_label, is_bare_default)` entries invoked when deserializing this type.
+    entries: Vec<(usize, String, bool)>,
 }
 
 /// Maps each concrete workspace type SCIP symbol to its manual `impl Default` graph `Def` indexes.
@@ -286,8 +284,183 @@ fn resolve_target_type_sym<'a>(
     ctx.symbol_at(doc, *at)
 }
 
-/// Emits inferred `call` sites from serde deserialization call sites to the default function
-/// invoked by container-level `#[serde(default)]` / `#[serde(default = "path")]`.
+struct Payloads<'c, 'a> {
+    ctx: &'c Ctx<'a>,
+    members: &'c HashSet<&'c str>,
+    types: HashMap<&'a str, (usize, &'c TypeItem)>,
+    fields: HashMap<&'a str, (usize, &'c TyRaw)>,
+}
+
+impl<'a> Payloads<'_, 'a> {
+    fn written(&self, doc: usize, ty: &TyRaw, out: &mut Vec<&'a str>) {
+        match ty {
+            TyRaw::Path { at, args, .. } => {
+                let Some(syn) = self.ctx.syntax[doc].as_ref() else {
+                    return;
+                };
+                let Some(sym) = resolve_target_type_sym(self.ctx, doc, syn, *at, ty) else {
+                    return;
+                };
+                if let Some(arity) = crate::derive_call::serde_wrapper_arity(sym, self.members) {
+                    for arg in args.iter().take(arity) {
+                        self.written(doc, arg, out);
+                    }
+                } else if self.types.contains_key(sym) {
+                    out.push(sym);
+                }
+            }
+            TyRaw::Ref(inner) | TyRaw::Slice(inner) | TyRaw::Array(inner, _) => {
+                self.written(doc, inner, out);
+            }
+            TyRaw::Tuple(elems) => {
+                for elem in elems {
+                    self.written(doc, elem, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expression(
+        &self,
+        from: usize,
+        shape: &Shape,
+        seen: &mut HashSet<Pos>,
+        out: &mut Vec<&'a str>,
+    ) {
+        let def = &self.ctx.defs[from];
+        let doc = def.doc;
+        let Some(syn) = self.ctx.syntax[doc].as_ref() else {
+            return;
+        };
+        let named = |pos| {
+            let sym = self.ctx.symbol_at(doc, pos)?;
+            if self.ctx.ix.kind(sym) == Kind::Variant {
+                return sym
+                    .strip_suffix('#')?
+                    .rsplit_once('#')
+                    .map(|(parent, _)| &sym[..parent.len() + 1]);
+            }
+            Some(sym)
+        };
+        match shape {
+            Shape::Ref(inner) | Shape::Deref(inner) => self.expression(from, inner, seen, out),
+            Shape::Tuple(values) => {
+                for value in values {
+                    self.expression(from, value, seen, out);
+                }
+            }
+            Shape::Cast(_, ty) => self.written(doc, ty, out),
+            Shape::Named(pos) => out.extend(named(*pos).filter(|s| self.types.contains_key(s))),
+            Shape::Field(_, pos) => {
+                if let Some((field_doc, ty)) = self
+                    .ctx
+                    .symbol_at(doc, *pos)
+                    .and_then(|sym| self.fields.get(sym))
+                {
+                    self.written(*field_doc, ty, out);
+                }
+            }
+            Shape::CallPath(pos, _) | Shape::MethodCall(_, _, pos) => {
+                if let Some(callee) = self
+                    .ctx
+                    .symbol_at(doc, *pos)
+                    .and_then(|sym| self.ctx.resolve(sym, doc, *pos))
+                {
+                    let callee = &self.ctx.defs[callee];
+                    if let Some(ty) = self.ctx.syntax[callee.doc]
+                        .as_ref()
+                        .and_then(|s| s.fn_sigs.iter().find(|s| s.at == callee.at))
+                        .and_then(|s| s.output.as_ref())
+                    {
+                        self.written(callee.doc, ty, out);
+                    }
+                } else {
+                    out.extend(named(*pos).filter(|s| self.types.contains_key(s)));
+                }
+            }
+            Shape::Local(pos) => {
+                let d = &self.ctx.ix.documents[doc];
+                let i = d.local_occ.partition_point(|(p, _, _)| p < pos);
+                let Some((_, local, _)) = d.local_occ.get(i).filter(|(p, _, _)| p == pos) else {
+                    out.extend(named(*pos).filter(|s| self.types.contains_key(s)));
+                    return;
+                };
+                let Some((binding, _, _)) = d
+                    .local_occ
+                    .iter()
+                    .find(|(_, s, is_def)| s == local && *is_def)
+                else {
+                    return;
+                };
+                if !seen.insert(*binding) {
+                    return;
+                }
+                if let Some(ty) = syn
+                    .fn_sigs
+                    .iter()
+                    .find(|s| s.at == def.at)
+                    .and_then(|s| s.inputs.iter().find(|i| i.at == Some(*binding)))
+                    .map(|i| &i.ty)
+                    .or_else(|| {
+                        syn.local_lets
+                            .iter()
+                            .find(|l| l.at == *binding)?
+                            .ty
+                            .as_ref()
+                    })
+                {
+                    self.written(doc, ty, out);
+                } else if let Some(local) = syn
+                    .locals
+                    .iter()
+                    .find(|l| matches!(l.pat, BindPat::Single(p) if p == *binding))
+                {
+                    self.expression(from, &local.init, seen, out);
+                }
+            }
+            Shape::Closure(_) | Shape::Other => {}
+        }
+    }
+
+    fn follow_fields(&self, roots: &mut Vec<&'a str>, dir: usize) {
+        let mut seen = HashSet::new();
+        let mut next = 0;
+        while let Some(&sym) = roots.get(next) {
+            next += 1;
+            if !seen.insert(sym) {
+                continue;
+            }
+            let Some(&(doc, item)) = self.types.get(sym) else {
+                continue;
+            };
+            if let Some(ty) = &item.alias_target {
+                self.written(doc, ty, roots);
+            }
+            for &field in &item.serde.fields[dir] {
+                self.written(doc, &item.fields[field], roots);
+            }
+        }
+        seen.clear();
+        roots.retain(|s| seen.insert(*s));
+    }
+}
+
+fn payload_types<'t>(
+    kind: &DeCallKind,
+    call: &'t crate::syntax::Call,
+    expected_ty: Option<&'t TyRaw>,
+) -> Option<&'t TyRaw> {
+    match kind {
+        DeCallKind::Free { turbo_idx } => call.turbofish.get(*turbo_idx).filter(|ty| {
+            !matches!(ty, TyRaw::Path { name, .. } if name == "_") && **ty != TyRaw::Other
+        }),
+        DeCallKind::TraitMethod => call.qual.as_ref().and_then(|q| q.qself.as_ref()),
+    }
+    .or(expected_ty)
+}
+
+/// Emits inferred calls to callbacks reached by a concrete serialization or deserialization.
 pub(crate) fn edges(
     ctx: &Ctx,
     defs: &[Def],
@@ -305,9 +478,16 @@ pub(crate) fn edges(
         }
     }
 
-    // 1. Collect workspace structs/enums that declare container-level `#[serde(default)]` /
-    //    `#[serde(default = "path")]` or field-level `#[serde(default = "path")]` callbacks.
+    // 1. Index payload types, field declarations and derived callbacks.
     let mut default_targets: HashMap<&str, DefaultTarget> = HashMap::new();
+    type Callbacks = [Vec<(usize, String)>; 2];
+    let mut serde_targets: HashMap<&str, Callbacks> = HashMap::new();
+    let mut payloads = Payloads {
+        ctx,
+        members,
+        types: HashMap::new(),
+        fields: HashMap::new(),
+    };
     for (di, d) in ctx.ix.documents.iter().enumerate() {
         if skip_doc[di] {
             continue;
@@ -316,8 +496,16 @@ pub(crate) fn edges(
             continue;
         };
         for def in &d.defs {
-            if ctx.ix.kind(&def.symbol) != Kind::Type {
-                continue;
+            match ctx.ix.kind(&def.symbol) {
+                Kind::Field => {
+                    let i = syn.field_types.partition_point(|(at, _)| *at < def.at);
+                    if let Some((_, ty)) = syn.field_types.get(i).filter(|(at, _)| *at == def.at) {
+                        payloads.fields.insert(&def.symbol, (di, ty));
+                    }
+                    continue;
+                }
+                Kind::Type => {}
+                _ => continue,
             }
             let Some(sym) = Symbol::parse(&def.symbol) else {
                 continue;
@@ -325,14 +513,10 @@ pub(crate) fn edges(
             if !members.contains(sym.package.as_str()) {
                 continue;
             }
-            let Some(ti) = syn.type_items.iter().find(|t| {
-                t.at == def.at && matches!(t.kind, TypeItemKind::Struct | TypeItemKind::Enum)
-            }) else {
+            let Some(ti) = syn.type_items.iter().find(|t| t.at == def.at) else {
                 continue;
             };
-            if ti.serde_default.is_none() && ti.serde_field_defaults.is_empty() {
-                continue;
-            }
+            payloads.types.insert(&def.symbol, (di, ti));
             let ty_name = sym
                 .descriptors
                 .last()
@@ -341,10 +525,35 @@ pub(crate) fn edges(
                     _ => None,
                 })
                 .unwrap_or("");
-            let mut entries: Vec<(usize, String)> = Vec::new();
-            let mut push_entry = |idx: usize, via: String| {
-                if !entries.iter().any(|(existing, _)| *existing == idx) {
-                    entries.push((idx, via));
+            let callbacks = ti.serde.callbacks.each_ref().map(|callbacks| {
+                callbacks
+                    .iter()
+                    .filter_map(|&idx| {
+                        let callback = &syn.serde_fns[idx];
+                        if matches!(callback.path.split("::").next()?, "std" | "core" | "alloc") {
+                            return None;
+                        }
+                        let target =
+                            crate::resolve_serde_fn(ctx.ix, defs, &by_name, di, &callback.path)?;
+                        let path = if callback.key == "with" {
+                            callback.path.rsplit_once("::")?.0
+                        } else {
+                            &callback.path
+                        };
+                        Some((
+                            target,
+                            format!("serde({} = \"{path}\") {ty_name}", callback.key),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if callbacks.iter().any(|c| !c.is_empty()) {
+                serde_targets.insert(&def.symbol, callbacks);
+            }
+            let mut entries = Vec::new();
+            let mut push_entry = |idx: usize, via: String, bare: bool| {
+                if !entries.iter().any(|(existing, _, _)| *existing == idx) {
+                    entries.push((idx, via, bare));
                 }
             };
             if ti.kind == TypeItemKind::Struct
@@ -355,7 +564,7 @@ pub(crate) fn edges(
                         if let Some(list) = manual_defaults.get(&*def.symbol) {
                             let via = format!("serde(default) {ty_name}");
                             for &idx in list {
-                                push_entry(idx, via.clone());
+                                push_entry(idx, via.clone(), true);
                             }
                         }
                     }
@@ -363,7 +572,11 @@ pub(crate) fn edges(
                         if let Some(fn_idx) =
                             crate::resolve_serde_fn(ctx.ix, defs, &by_name, di, path)
                         {
-                            push_entry(fn_idx, format!("serde(default = \"{path}\") {ty_name}"));
+                            push_entry(
+                                fn_idx,
+                                format!("serde(default = \"{path}\") {ty_name}"),
+                                false,
+                            );
                         }
                     }
                 }
@@ -373,6 +586,7 @@ pub(crate) fn edges(
                     push_entry(
                         fn_idx,
                         format!("serde(field default = \"{path}\") {ty_name}"),
+                        false,
                     );
                 }
             }
@@ -381,11 +595,11 @@ pub(crate) fn edges(
             }
         }
     }
-    if default_targets.is_empty() {
+    if default_targets.is_empty() && serde_targets.is_empty() {
         return Vec::new();
     }
 
-    // 2. Match serde deserialization call sites whose target type is explicitly known.
+    // 2. Match serde call sites with a concrete payload type.
     let linkable = ctx.ws.linkable();
     let mut out = Vec::new();
     for (di, d) in ctx.ix.documents.iter().enumerate() {
@@ -399,9 +613,11 @@ pub(crate) fn edges(
             if !r.symbol.ends_with(").") || skip.contains(&(di, r.at)) {
                 continue;
             }
-            let Some((kind, method_name)) = classify_de_call(&r.symbol, members) else {
+            let ser = classify_ser_call(&r.symbol, members);
+            let de = classify_de_call(&r.symbol, members);
+            if ser.is_none() && de.is_none() {
                 continue;
-            };
+            }
             let Some(from) = ctx.enclosing(di, r.at) else {
                 continue;
             };
@@ -417,47 +633,83 @@ pub(crate) fn edges(
                 .filter(|(p, _)| *p == r.at)
                 .map(|(_, ty)| ty);
 
-            let target_sym: Option<&str> = match (&kind, call) {
-                (DeCallKind::Free { turbo_idx }, Some(call)) => call
-                    .turbofish
-                    .get(*turbo_idx)
-                    .and_then(|ty| resolve_target_type_sym(ctx, di, syn, r.at, ty))
-                    .or_else(|| {
-                        expected_ty.and_then(|ty| resolve_target_type_sym(ctx, di, syn, r.at, ty))
-                    }),
-                (DeCallKind::Free { turbo_idx }, None) => ctx
-                    .text(di)
-                    .and_then(|text| {
-                        macro_turbofish_ty_pos(text, r.at, method_name.len(), *turbo_idx)
-                    })
-                    .and_then(|ty_at| ctx.symbol_at(di, ty_at)),
-                (DeCallKind::TraitMethod, Some(call)) => {
-                    let from_qual = call.qual.as_ref().and_then(|q| {
-                        if let Some(qs) = &q.qself {
-                            resolve_target_type_sym(ctx, di, syn, r.at, qs)
-                        } else if q.name != "Deserialize" {
-                            ctx.symbol_at(di, q.at)
-                        } else {
-                            None
-                        }
-                    });
-                    from_qual.or_else(|| {
-                        expected_ty.and_then(|ty| resolve_target_type_sym(ctx, di, syn, r.at, ty))
-                    })
-                }
-                (DeCallKind::TraitMethod, None) => None,
-            };
+            let target_sym = de
+                .as_ref()
+                .and_then(|(kind, method_name)| match (kind, call) {
+                    (DeCallKind::Free { turbo_idx }, Some(call)) => call
+                        .turbofish
+                        .get(*turbo_idx)
+                        .and_then(|ty| resolve_target_type_sym(ctx, di, syn, r.at, ty))
+                        .or_else(|| {
+                            expected_ty
+                                .and_then(|ty| resolve_target_type_sym(ctx, di, syn, r.at, ty))
+                        }),
+                    (DeCallKind::Free { turbo_idx }, None) => ctx
+                        .text(di)
+                        .and_then(|text| {
+                            macro_turbofish_ty_pos(text, r.at, method_name.len(), *turbo_idx)
+                        })
+                        .and_then(|ty_at| ctx.symbol_at(di, ty_at)),
+                    (DeCallKind::TraitMethod, Some(call)) => {
+                        let from_qual = call.qual.as_ref().and_then(|q| {
+                            if let Some(qs) = &q.qself {
+                                resolve_target_type_sym(ctx, di, syn, r.at, qs)
+                            } else if q.name != "Deserialize" {
+                                ctx.symbol_at(di, q.at)
+                            } else {
+                                None
+                            }
+                        });
+                        from_qual.or_else(|| {
+                            expected_ty
+                                .and_then(|ty| resolve_target_type_sym(ctx, di, syn, r.at, ty))
+                        })
+                    }
+                    (DeCallKind::TraitMethod, None) => None,
+                });
 
-            let Some(target_sym) = target_sym else {
+            let dir = usize::from(ser.is_some());
+            let mut roots: Vec<_> = target_sym.into_iter().collect();
+            if let Some(call) = call {
+                if let Some(arg_idx) = ser {
+                    if let Some(ty) = call.turbofish.get(arg_idx) {
+                        payloads.written(di, ty, &mut roots);
+                    }
+                    if roots.is_empty()
+                        && let Some(shape) = call.shapes.get(arg_idx)
+                    {
+                        payloads.expression(from, shape, &mut HashSet::new(), &mut roots);
+                    }
+                } else if let Some((kind, _)) = &de
+                    && let Some(ty) = payload_types(kind, call, expected_ty)
+                {
+                    payloads.written(di, ty, &mut roots);
+                }
+            }
+            payloads.follow_fields(&mut roots, dir);
+            let entries = roots.into_iter().flat_map(|sym| {
+                let defaults = default_targets
+                    .get(sym)
+                    .into_iter()
+                    .flat_map(|target| &target.entries)
+                    .filter(move |(_, _, bare)| dir == 0 && (!bare || target_sym == Some(sym)))
+                    .map(|(to, via, _)| (to, via));
+                let callbacks = serde_targets
+                    .get(sym)
+                    .into_iter()
+                    .flat_map(|targets| &targets[dir])
+                    .map(|(to, via)| (to, via));
+                defaults.chain(callbacks)
+            });
+            let mut entries = entries.peekable();
+            if entries.peek().is_none() {
                 continue;
-            };
-            let Some(target) = default_targets.get(target_sym) else {
-                continue;
-            };
+            }
             let cond = ctx.cond_at(di, r.at, from);
-            for (to, via) in &target.entries {
+            let mut targets = HashSet::new();
+            for (to, via) in entries {
                 let to = *to;
-                if to == from {
+                if to == from || !targets.insert(to) {
                     continue;
                 }
                 let together = defs[from].role != Role::Graph
