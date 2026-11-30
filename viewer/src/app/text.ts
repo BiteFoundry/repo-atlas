@@ -10,7 +10,7 @@ export const VERDICT: Record<Diff['verdict'], [string, string]> = {
   full: ['전체 실행 필요', '그래프로 영향 범위를 확정할 수 없어서 PR 단계에서 전체 테스트를 돌립니다'],
 };
 export const KIND_LABEL: Record<Impact['kind'], string> = { dir: '직접', ind: '간접', data: '데이터 결합', new: '새 커맨드' };
-export const EK: Partial<Record<EdgeV['k'], [string, string]>> = { mw: ['ek-mw', '미들웨어'], dyn: ['ek-dyn', 'dyn 구현체'], chan: ['ek-chan', '채널 ⇢'], net: ['ek-net', '네트워크 ⇢'] };
+export const EK: Partial<Record<EdgeV['k'], [string, string]>> = { mw: ['ek-mw', '미들웨어'], dyn: ['ek-dyn', 'dyn 구현체'], chan: ['ek-chan', '채널 ⇢'], spawn: ['ek-chan', '별도 태스크 ⇢'], net: ['ek-net', '네트워크 ⇢'] };
 
 /** C and C++ data (repo.lang c or cpp): its crates are (CMake) targets and its code is C/C++.
  * Rust data (no lang) keeps every word and mark it had. */

@@ -734,49 +734,38 @@ fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
     out
 }
 
-/// Known framework / FFI / third-party callback APIs outside `core`/`std`/`alloc` whose SCIP
-/// signatures are not embedded in workspace SCIP documents.
-///
-/// For non-std external crates, passing a closure or function item to a non-storage API (not a
-/// container insertion or lock/cell wrapper constructor) is callback execution evidence.
-fn is_known_external_exec_api(raw: &str, sym: &Symbol, method: bool, arg_idx: usize) -> bool {
-    let pkg = sym.package.as_str();
-    if matches!(pkg, "core" | "std" | "alloc") {
-        return false;
-    }
-    let Some(name) = sym.method() else {
-        return false;
-    };
-    // Explicit non-executing container / lock / cell storage APIs in third-party crates.
-    if matches!(
-        name,
-        "push"
-            | "push_back"
-            | "push_front"
-            | "insert"
-            | "set"
-            | "store"
-            | "swap"
-            | "replace"
-            | "black_box"
-            | "drop"
-            | "forget"
-    ) {
-        return false;
-    }
-    if !method
-        && matches!(name, "new" | "from" | "with_capacity")
-        && [
-            "Mutex", "RwLock", "OnceCell", "OnceLock", "ArcSwap", "Cell", "RefCell", "SmallVec",
-            "IndexMap", "IndexSet", "HashMap", "HashSet", "Vec", "Box", "Arc", "Rc",
-        ]
-        .iter()
-        .any(|t| raw.contains(t))
-    {
-        return false;
-    }
-    let _ = arg_idx;
-    true
+/// Callback positions at dependency boundaries with no signature in the workspace index.
+/// The crate and descriptor identify the API even when unrelated functions share its name.
+fn dependency_callback(package: &str, raw: &str, arg: usize) -> bool {
+    let descriptor = raw.splitn(5, ' ').nth(4);
+    matches!(
+        (package, descriptor, arg),
+        (
+            "actix-web",
+            Some(
+                "app/impl#[`App<T>`]configure()."
+                    | "scope/impl#[`Scope<T>`]configure()."
+                    | "server/impl#[`HttpServer<F, I, S, B>`]new()."
+            ),
+            0
+        ) | (
+            "cpal",
+            Some("traits/DeviceTrait#build_input_stream()."),
+            1 | 2
+        ) | (
+            "ratatui-core",
+            Some("terminal/render/impl#[`Terminal<B>`]draw()."),
+            0
+        ) | (
+            "rodio",
+            Some("stream/impl#[`DeviceSinkBuilder<E>`]with_error_callback()."),
+            0
+        ) | (
+            "windows",
+            Some("Win32/UI/WindowsAndMessaging/EnumWindows()."),
+            0
+        )
+    )
 }
 
 /// Checks whether an external (non-workspace) call at `(doc, at)` executes argument `arg_idx`.
@@ -796,6 +785,9 @@ fn external_call_executes_arg(
             if is_direct_spawn_symbol(raw, &sym) {
                 return (true, true);
             }
+            if dependency_callback(sym.package.as_str(), raw, arg_idx) {
+                return (true, false);
+            }
             if matches!(
                 sym.package.as_str(),
                 "core"
@@ -809,9 +801,6 @@ fn external_call_executes_arg(
             ) && let Some(name) = sym.method()
                 && is_known_exec_api_name(name, method, arg_idx)
             {
-                return (true, false);
-            }
-            if is_known_external_exec_api(raw, &sym, method, arg_idx) {
                 return (true, false);
             }
         }
@@ -2881,6 +2870,19 @@ fn analyze_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_contracts_apply_to_the_registered_argument() {
+        let input = "rust-analyzer cargo cpal 0.18.2 traits/DeviceTrait#build_input_stream().";
+        assert!(dependency_callback("cpal", input, 1));
+        assert!(dependency_callback("cpal", input, 2));
+        assert!(!dependency_callback("cpal", input, 0));
+        assert!(!dependency_callback(
+            "external",
+            "rust-analyzer cargo external 0.1.0 register().",
+            0
+        ));
+    }
 
     #[test]
     fn sig_param_detects_callables_and_rejects_generic_value_sinks() {
