@@ -171,6 +171,17 @@ fn classify_std_wrapper(raw: &str, members: &HashSet<&str>) -> Option<StdWrapper
     }
 }
 
+/// Number of value arguments serde visits (excluding allocators and hashers).
+pub(crate) fn serde_wrapper_arity(raw: &str, members: &HashSet<&str>) -> Option<usize> {
+    use StdWrapper::*;
+    match classify_std_wrapper(raw, members)? {
+        Result | BTreeMap | HashMap => Some(2),
+        Option | Box | Vec | VecDeque | LinkedList | BTreeSet | BinaryHeap | HashSet | Arc | Rc
+        | RefCell | Cell | Lock | Range => Some(1),
+        PhantomData | Transparent => None,
+    }
+}
+
 fn std_wrapper_rule(wrapper: StdWrapper, tr: &str) -> (WrapperRule, usize) {
     // Returns `(rule, expected_value_arg_count)`. Any extra type arguments (such as custom
     // allocator `A` or hasher `S`) must be purely external for the rule to apply.

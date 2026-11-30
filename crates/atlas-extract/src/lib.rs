@@ -691,7 +691,7 @@ pub fn try_extract_with_conditions(
 }
 
 /// Like [`try_extract_with_conditions`], additionally reading compiler-emitted stable MIR units
-/// (`rustc --emit=mir`) to recover implicit `Drop::drop` call edges.
+/// (`rustc --emit=mir`) to recover implicit drop and conversion call edges.
 pub fn try_extract_with_mir(
     input: &Input,
     env: &conditions::BuildEnv,
@@ -1508,8 +1508,15 @@ fn extra_sites(
         &found.skip,
     ));
     out.extend(fmt_macro::edges(ctx, defs, members, skip_doc, &found.skip));
-    let (drops, stats) = implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir);
-    out.extend(drops);
+    let (mir_sites, stats) = implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir);
+    let existing: HashSet<_> = out
+        .iter()
+        .map(|(from, site)| (*from, site.to, site.kind))
+        .collect();
+    out.extend(mir_sites.into_iter().filter(|(from, site)| {
+        site.via.as_deref() == Some("implicit Drop")
+            || !existing.contains(&(*from, site.to, site.kind))
+    }));
     (out, stats)
 }
 

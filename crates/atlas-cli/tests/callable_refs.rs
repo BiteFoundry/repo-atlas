@@ -1551,3 +1551,262 @@ rodio = { path = "../rodio" }
         );
     }
 }
+
+const COMBINATOR_RECEIVERS_SRC: &str = r#"fn cb_opt_direct_map() {}
+fn cb_opt_wrap_map() {}
+fn cb_opt_store() {}
+fn cb_other_map() {}
+fn cb_result_err() {}
+fn cb_opt_local() {}
+fn cb_result_local() {}
+fn cb_opt_and_then() {}
+fn cb_opt_map_or() {}
+fn cb_opt_map_or_else() {}
+fn cb_opt_inspect() {}
+fn cb_result_and_then() {}
+fn cb_result_inspect() {}
+
+fn opt_start_map(h: Option<impl FnOnce()>) { let _ = h.map(|m| m()); }
+fn opt_with_helpers_map(h: impl FnOnce()) { opt_start_map(Some(h)); }
+fn store_only(h: Option<impl FnOnce()>) { let _ = h.map(|m| (m, 1)); }
+fn caller_opt_direct_map() { opt_start_map(Some(|| cb_opt_direct_map())); }
+fn caller_opt_wrap_map() { opt_with_helpers_map(|| cb_opt_wrap_map()); }
+fn caller_opt_store() { store_only(Some(|| cb_opt_store())); }
+fn none_map() { let h: Option<fn()> = None; h.map(|m| m()); }
+fn opt_local_map() { Some(cb_opt_local as fn()).map(|m| { let f = m; f() }); }
+fn result_local_map() { let _ = Ok::<_, ()>(cb_result_local as fn()).map(|m| m()); }
+fn result_err_map() { let _ = Err::<fn(), _>(cb_result_err as fn()).map(|m| m()); }
+fn opt_and_then() { let _ = Some(cb_opt_and_then as fn()).and_then(|m| { m(); Some(()) }); }
+fn opt_map_or() { Some(cb_opt_map_or as fn()).map_or((), |m| m()); }
+fn opt_map_or_else() { Some(cb_opt_map_or_else as fn()).map_or_else(|| {}, |m| m()); }
+fn opt_inspect() { Some(cb_opt_inspect as fn()).inspect(|m| m()); }
+fn result_and_then() { let _ = Ok::<_, ()>(cb_result_and_then as fn()).and_then(|m| Ok(m())); }
+fn result_inspect() { let _ = Ok::<_, ()>(cb_result_inspect as fn()).inspect(|m| m()); }
+
+trait OtherMap {
+    fn map(&self, f: impl FnOnce(fn()));
+}
+impl OtherMap for fn() {
+    fn map(&self, f: impl FnOnce(fn())) { f(|| {}); }
+}
+fn other_map() { (cb_other_map as fn()).map(|m| m()); }
+
+fn main() {
+    caller_opt_direct_map();
+    caller_opt_wrap_map();
+    caller_opt_store();
+    none_map();
+    opt_local_map();
+    result_local_map();
+    result_err_map();
+    opt_and_then();
+    opt_map_or();
+    opt_map_or_else();
+    opt_inspect();
+    result_and_then();
+    result_inspect();
+    other_map();
+}
+"#;
+
+#[test]
+fn option_and_result_combinators_pass_callable_receivers() {
+    let atlas = build_callable_fixture("combinator-receivers", COMBINATOR_RECEIVERS_SRC);
+    for (from, to) in [
+        ("caller_opt_direct_map", "cb_opt_direct_map"),
+        ("caller_opt_wrap_map", "cb_opt_wrap_map"),
+        ("opt_local_map", "cb_opt_local"),
+        ("result_local_map", "cb_result_local"),
+        ("opt_and_then", "cb_opt_and_then"),
+        ("opt_map_or", "cb_opt_map_or"),
+        ("opt_map_or_else", "cb_opt_map_or_else"),
+        ("opt_inspect", "cb_opt_inspect"),
+        ("result_and_then", "cb_result_and_then"),
+        ("result_inspect", "cb_result_inspect"),
+    ] {
+        assert_eq!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}")
+            ),
+            vec![("call".to_string(), None)],
+            "{from} -> {to}"
+        );
+    }
+    for (from, to) in [
+        ("caller_opt_store", "cb_opt_store"),
+        ("other_map", "cb_other_map"),
+        ("result_err_map", "cb_result_err"),
+    ] {
+        assert!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}")
+            )
+            .is_empty(),
+            "{from} -> {to}"
+        );
+    }
+    assert!(
+        atlas["base"]["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| edge["from"] != "callable_case::none_map")
+    );
+}
+
+fn build_callable_fixture(tag: &str, source: &str) -> Value {
+    let ra =
+        find_rust_analyzer().expect("rust-analyzer must be available for callable_refs CLI test");
+    let tmp = WorkDir::new(tag);
+    let ws = tmp.child("ws");
+    let target = tmp.child("target");
+    let out_json = tmp.child("atlas.json");
+    write_project(&ws, source);
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build {tag} failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    serde_json::from_str(&std::fs::read_to_string(out_json).unwrap()).unwrap()
+}
+
+const PARAM_CALLEE_SRC: &str = r#"fn cb_ho_dyn() {}
+fn cb_ho_impl() {}
+fn cb_ho_fn() {}
+fn cb_ho_second() {}
+fn cb_ho_first() {}
+fn cb_ignored_slot() {}
+fn cb_runner_dormant() {}
+fn cb_no_call() {}
+fn cb_no_caller() {}
+fn cb_dormant_callsite() {}
+fn cb_ws_dyn() {}
+fn cb_opt_iflet() {}
+fn cb_scope_spawn() {}
+fn cb_dormant() {}
+
+fn ho_param_dyn(runner: impl FnOnce(&mut dyn FnMut())) {
+    runner(&mut || cb_ho_dyn());
+}
+fn ho_param_impl(runner: impl FnOnce(fn())) {
+    runner(cb_ho_impl);
+}
+fn ho_param_fn(runner: fn(fn())) {
+    runner(cb_ho_fn);
+}
+fn run_fn(f: fn()) { f(); }
+fn ho_param_second(runner: impl FnOnce(fn(), fn())) {
+    let run = runner;
+    run(cb_ho_first, cb_ho_second);
+}
+fn forward_runner(runner: impl FnOnce(fn(), fn())) {
+    ho_param_second(runner);
+}
+fn ignored_slot(_unused: bool, _: impl FnOnce(fn())) {
+    Some(|_: fn()| {}).map(|ignore| ignore(cb_ignored_slot));
+}
+fn runner_dormant(runner: impl FnOnce(&mut dyn FnMut())) {
+    runner(&mut || cb_runner_dormant());
+}
+fn no_call(runner: impl FnOnce(&mut dyn FnMut())) {
+    let _ = (runner, || cb_no_call());
+}
+pub fn no_caller(runner: impl FnOnce(fn())) {
+    runner(cb_no_caller);
+}
+fn dormant_callsite(runner: impl FnOnce(fn())) {
+    runner(cb_dormant_callsite);
+}
+fn ws_fn_dyn(f: &mut dyn FnMut()) { f(); }
+fn opt_start_iflet(helpers: Option<impl FnOnce()>) {
+    if let Some(make) = helpers { make(); }
+}
+fn opt_with_helpers_iflet(helpers: impl FnOnce()) { opt_start_iflet(Some(helpers)); }
+fn wrap_scope_spawn(f: impl FnOnce() + Send) {
+    std::thread::scope(|s| { s.spawn(f).join().unwrap(); });
+}
+fn wrap_dormant<F>(_f: F) {}
+
+fn caller_ws_dyn() { ws_fn_dyn(&mut || cb_ws_dyn()); }
+fn caller_opt_iflet() { opt_with_helpers_iflet(|| cb_opt_iflet()); }
+fn caller_scope_spawn() { wrap_scope_spawn(|| cb_scope_spawn()); }
+fn caller_dormant() { wrap_dormant(|| cb_dormant()); }
+
+fn main() {
+    ho_param_dyn(|f| f());
+    ho_param_impl(|f| f());
+    ho_param_fn(run_fn);
+    let second = |_: fn(), f: fn()| { let callback = f; callback(); };
+    forward_runner(second);
+    ignored_slot(false, run_fn);
+    runner_dormant(|_f| {});
+    no_call(|f| f());
+    let _ = || dormant_callsite(|f| f());
+    dormant_callsite(|_f| {});
+    caller_ws_dyn();
+    caller_opt_iflet();
+    caller_scope_spawn();
+    caller_dormant();
+}
+"#;
+
+#[test]
+fn parameter_callees_execute_arguments_observed_in_callers() {
+    let atlas = build_callable_fixture("parameter-callees", PARAM_CALLEE_SRC);
+    let expected = [
+        ("ho_param_dyn", "cb_ho_dyn", "call"),
+        ("ho_param_impl", "cb_ho_impl", "call"),
+        ("ho_param_fn", "cb_ho_fn", "call"),
+        ("ho_param_second", "cb_ho_second", "call"),
+        ("caller_ws_dyn", "cb_ws_dyn", "call"),
+        ("caller_opt_iflet", "cb_opt_iflet", "call"),
+        ("caller_scope_spawn", "cb_scope_spawn", "spawn"),
+    ];
+    let missing: Vec<_> = expected
+        .into_iter()
+        .filter(|(from, to, kind)| {
+            !edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            )
+            .contains(&((*kind).to_string(), None))
+        })
+        .collect();
+    assert!(missing.is_empty(), "missing edges: {missing:?}");
+    for (from, to) in [
+        ("runner_dormant", "cb_runner_dormant"),
+        ("no_call", "cb_no_call"),
+        ("ho_param_second", "cb_ho_first"),
+        ("ignored_slot", "cb_ignored_slot"),
+        ("no_caller", "cb_no_caller"),
+        ("dormant_callsite", "cb_dormant_callsite"),
+        ("caller_dormant", "cb_dormant"),
+    ] {
+        assert!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}")
+            )
+            .is_empty(),
+            "{from} -> {to}"
+        );
+    }
+}

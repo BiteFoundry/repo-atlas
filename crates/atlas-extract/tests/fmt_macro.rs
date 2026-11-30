@@ -1,5 +1,5 @@
 //! Regression tests for implicit `Debug` and `Display` edge resolution from standard formatting
-//! macros (`format!`, `println!`, `write!`, including nested inside `assert!` / `assert_eq!`),
+//! macros (`format!`, `println!`, `write!`, including nested inside `assert!` / `assert_eq!`) and `log`,
 //! covering positional `{:?}`, inline capture `{cmd:?}`, indexing `cmds[0]`, distinct type
 //! controls, same-named module disambiguation, Display-only vs Debug isolation, lexical scoping,
 //! and conservative handling of generics / non-std macros.
@@ -81,11 +81,71 @@ pub mod mod_b {
 }
 
 pub fn render_debug(cmd: &Command) -> String {
+    log::debug!("{cmd:?}");
     format!("{cmd:?}")
 }
 
 pub fn render_generic<T: fmt::Debug>(value: &T) -> String {
     format!("{value:?}")
+}
+
+#[derive(Debug)]
+pub struct Id;
+
+impl fmt::Display for Id {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Id")
+    }
+}
+
+pub struct Wrapper {
+    pub id: Id,
+}
+
+pub fn log_inline(id: Id) {
+    log::warn!("id={id}");
+}
+
+pub fn log_field(w: &Wrapper) {
+    log::debug!("id={}", w.id);
+}
+
+pub fn log_target(cmd: Command) {
+    log::error!(target: concat!("ap", "p"), "cmd={cmd:?}");
+}
+
+pub fn log_info(id: Id) {
+    log::info!("{id}");
+}
+
+pub fn log_trace(id: Id) {
+    log::trace!("{id}");
+}
+
+pub fn log_literal() {
+    log::warn!("literal only");
+}
+
+#[derive(Debug)]
+pub struct Derived;
+
+pub fn log_derived(d: Derived) {
+    log::debug!("{d:?}");
+}
+
+pub fn log_wrong_trait(id: Id) {
+    log::warn!("{id:?}");
+}
+
+#[macro_export]
+macro_rules! warn { ($($tt:tt)*) => {} }
+
+pub mod my_mod {
+    pub(crate) use crate::warn;
+}
+
+pub fn log_same_name(id: Id) {
+    my_mod::warn!("id={id}");
 }
 
 #[cfg(test)]
@@ -166,9 +226,9 @@ mod tests {
 "#;
 
 fn at(needle: &str, n: usize, skip: u32) -> Pos {
-    let i = SRC.match_indices(needle).nth(n).expect(needle).0;
+    let i = SRC.match_indices(needle).nth(n).expect(needle).0 + skip as usize;
     let line = SRC[..i].matches('\n').count() as u32;
-    let col = (i - SRC[..i].rfind('\n').map_or(0, |j| j + 1)) as u32 + skip;
+    let col = (i - SRC[..i].rfind('\n').map_or(0, |j| j + 1)) as u32;
     Pos { line, col }
 }
 
@@ -225,6 +285,42 @@ fn type_def(needle: &str, occ: usize, skip: u32, symbol_desc: &str) -> Def {
 
 #[test]
 fn format_macro_implicit_debug_edges_controls_and_diff() {
+    let log_cases = [
+        (
+            "log_inline",
+            "log::warn!",
+            "(id: Id)",
+            Some(("Id", "Display")),
+        ),
+        (
+            "log_field",
+            "log::debug!",
+            "(w: &Wrapper)",
+            Some(("Id", "Display")),
+        ),
+        (
+            "log_target",
+            "log::error!",
+            "(cmd: Command)",
+            Some(("Command", "Debug")),
+        ),
+        (
+            "log_info",
+            "log::info!",
+            "(id: Id)",
+            Some(("Id", "Display")),
+        ),
+        (
+            "log_trace",
+            "log::trace!",
+            "(id: Id)",
+            Some(("Id", "Display")),
+        ),
+        ("log_literal", "log::warn!", "()", None),
+        ("log_derived", "log::debug!", "(d: Derived)", None),
+        ("log_wrong_trait", "log::warn!", "(id: Id)", None),
+        ("log_same_name", "my_mod::warn!", "(id: Id)", None),
+    ];
     let mut defs = vec![
         type_def("pub struct Secret;", 0, 11, "Secret#"),
         fn_def("fn new()", 0, "impl#[Secret]new()."),
@@ -259,6 +355,14 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         ),
         fn_def("fn render_debug(", 0, "render_debug()."),
         fn_def("fn render_generic<", 0, "render_generic()."),
+        type_def("pub struct Id;", 0, 11, "Id#"),
+        type_def("pub struct Derived;", 0, 11, "Derived#"),
+        type_def("pub struct Wrapper", 0, 11, "Wrapper#"),
+        fn_def(
+            "fn fmt(&self, f: &mut fmt::Formatter<'_>)",
+            5,
+            "impl#[Id][Display]fmt().",
+        ),
         fn_def(
             "fn pos_positional_debug()",
             0,
@@ -305,12 +409,18 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
             "tests/neg_range_slice_and_user_macro_do_not_link().",
         ),
     ];
+    defs.extend(
+        log_cases
+            .iter()
+            .map(|(name, _, _, _)| fn_def(&format!("fn {name}("), 0, &format!("{name}()."))),
+    );
     defs.sort_by_key(|d| (d.range.start, d.at));
 
     let format_macro_sym: Sym =
         "rust-analyzer cargo alloc https://github.com/rust-lang/rust/library/alloc macros/format!"
             .into();
     let user_macro_sym: Sym = sym("demo", "my_fmt!");
+    let id_field = sym("demo", "Wrapper#id.");
     let core_debug: Sym =
         "rust-analyzer cargo core https://github.com/rust-lang/rust/library/core fmt/Debug#".into();
     let core_display: Sym =
@@ -350,6 +460,10 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         sym("demo", "Command#"),
     );
     push_ref("impl fmt::Display for Command", 0, 10, core_display.clone());
+    push_ref("impl fmt::Display for Id", 0, 10, core_display.clone());
+    push_ref("impl fmt::Display for Id", 0, 22, sym("demo", "Id#"));
+    push_ref("pub id: Id,", 0, 8, sym("demo", "Id#"));
+    push_ref("w.id);", 0, 2, id_field.clone());
     push_ref(
         "impl fmt::Display for Command",
         0,
@@ -380,6 +494,12 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
 
     // Signature, annotation, and constructor refs.
     push_ref("cmd: &Command", 0, 6, sym("demo", "Command#"));
+    push_ref(
+        "log::debug!(\"{cmd:?}\")",
+        0,
+        5,
+        "rust-analyzer cargo log 0.4.35 macros/debug!".into(),
+    );
     push_ref("Secret::new()", 0, 8, sym("demo", "impl#[Secret]new()."));
     for (occ, _) in SRC.match_indices("Command::Ping").enumerate() {
         push_ref("Command::Ping", occ, 0, sym("demo", "Command#"));
@@ -391,6 +511,26 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
     push_ref("mod_b::Item { b: 2 }", 0, 7, sym("demo", "mod_b/Item#"));
     for (occ, _) in SRC.match_indices("Unrelated { label").enumerate() {
         push_ref("Unrelated { label", occ, 0, sym("demo", "Unrelated#"));
+    }
+    for (name, path, param, _) in log_cases {
+        let (pkg, mac) = path.split_once("::").unwrap();
+        let symbol = if pkg == "log" {
+            format!("rust-analyzer cargo log 0.4.35 macros/{mac}").into()
+        } else {
+            sym("demo", "warn!")
+        };
+        let heading = format!("fn {name}{param} {{\n    {path}");
+        push_ref(&heading, 0, (heading.len() - mac.len()) as u32, symbol);
+        if let Some((_, ty)) = param.split_once(": ") {
+            let ty = ty.trim_end_matches(')').trim_start_matches('&');
+            let signature = format!("fn {name}{param}");
+            push_ref(
+                &signature,
+                0,
+                (signature.len() - ty.len() - 1) as u32,
+                sym("demo", &format!("{ty}#")),
+            );
+        }
     }
     refs.sort_by_key(|r| r.at);
 
@@ -510,6 +650,21 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         LocalKind::Variable,
         "let cmds: [Command; 1]",
     );
+    for (name, _, param, _) in log_cases {
+        if param != "()" {
+            let uses = if name == "log_field" {
+                vec![at("w.id);", 0, 0)]
+            } else {
+                Vec::new()
+            };
+            add_local(
+                at(&format!("fn {name}{param}"), 0, (name.len() + 4) as u32),
+                &uses,
+                LocalKind::Param,
+                &param[1..param.len() - 1],
+            );
+        }
+    }
     local_occ.sort_by_key(|(p, _, _)| *p);
     let locals: Vec<Pos> = local_occ.iter().map(|(p, _, _)| *p).collect();
 
@@ -545,6 +700,15 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
             },
         );
     }
+
+    symbols.insert(
+        id_field,
+        Info {
+            kind: Kind::Field,
+            doc: None,
+            sig: Some("id: Id".into()),
+        },
+    );
 
     let index = Index {
         documents: vec![Document {
@@ -604,6 +768,7 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         .expect("render_debug -> Command::fmt edge");
     assert_eq!(render_edge.kind, EdgeKind::Call);
     assert_eq!(render_edge.conf, Some(Confidence::Inferred));
+    assert_eq!(render_edge.via.as_deref(), Some("format!(Debug) Command"));
     assert!(
         atlas
             .base
@@ -612,6 +777,25 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
             .all(|e| e.from != "demo::render_generic"),
         "generic formatter must not link to concrete Debug impls"
     );
+
+    let mut actual_log_edges = Vec::new();
+    let mut expected_log_edges = Vec::new();
+    for (name, path, _, expected) in log_cases {
+        let from = format!("demo::{name}");
+        for e in atlas.base.edges.iter().filter(|e| e.from == from) {
+            assert_eq!(e.kind, EdgeKind::Call, "{name}");
+            assert_eq!(e.conf, Some(Confidence::Inferred), "{name}");
+            actual_log_edges.push((name, e.to.clone(), e.via.clone()));
+        }
+        if let Some((ty, tr)) = expected {
+            expected_log_edges.push((
+                name,
+                format!("demo::<{ty} as {tr}>::fmt"),
+                Some(format!("{path}({tr}) {ty}")),
+            ));
+        }
+    }
+    assert_eq!(actual_log_edges, expected_log_edges);
 
     let entry_of = |name: &str| -> Vec<String> {
         let mut e = atlas
