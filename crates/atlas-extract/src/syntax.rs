@@ -1728,7 +1728,11 @@ fn is_format_macro_name(name: &str) -> bool {
             | "eprintln"
             | "write"
             | "writeln"
-    )
+    ) || is_log_format_macro_name(name)
+}
+
+pub(crate) fn is_log_format_macro_name(name: &str) -> bool {
+    matches!(name, "error" | "warn" | "info" | "debug" | "trace")
 }
 
 struct ParsedFmtMacro {
@@ -1737,10 +1741,17 @@ struct ParsedFmtMacro {
 }
 
 fn parse_format_macro_tokens(name: &str, tokens: TokenStream) -> Option<ParsedFmtMacro> {
+    syn::custom_keyword!(target);
+
     let has_writer = matches!(name, "write" | "writeln");
     syn::parse::Parser::parse2(
         |input: syn::parse::ParseStream<'_>| -> syn::Result<ParsedFmtMacro> {
             if has_writer {
+                let _: syn::Expr = input.parse()?;
+                let _: syn::Token![,] = input.parse()?;
+            } else if is_log_format_macro_name(name) && input.peek(target) {
+                let _: target = input.parse()?;
+                let _: syn::Token![:] = input.parse()?;
                 let _: syn::Expr = input.parse()?;
                 let _: syn::Token![,] = input.parse()?;
             }

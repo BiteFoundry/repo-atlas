@@ -1,5 +1,5 @@
 //! Inferred calls from standard formatting macros (`format!`, `format_args!`, `write!`,
-//! `writeln!`, `print!`, `println!`, `eprint!`, `eprintln!`) to manual workspace
+//! `writeln!`, `print!`, `println!`, `eprint!`, `eprintln!`) and `log` level macros to manual workspace
 //! `core::fmt::Debug::fmt` and `core::fmt::Display::fmt` implementations.
 //!
 //! `rust-analyzer scip` emits a reference to the formatting macro itself (`alloc ... macros/format!`)
@@ -9,7 +9,7 @@
 //! concrete workspace type symbol before linking to that exact type's manual trait implementation.
 //!
 //! Conservative rules:
-//! - Only confirmed standard-library formatting macros (`core`/`alloc`/`std`) are analyzed.
+//! - Macro symbols must identify a standard-library formatter (`core`/`alloc`/`std`) or `log` level.
 //! - Format trait matching is strict: `{:?}` / `{:#?}` / `{:x?}` / `{:X?}` link only to manual
 //!   `core::fmt::Debug::fmt`; `{}` (Display) links only to manual `core::fmt::Display::fmt`;
 //!   other formatters (`{:x}`, `{:p}`, …) produce no edge.
@@ -17,7 +17,7 @@
 //!   produce no edge.
 use crate::index::{Kind, LocalKind, Pos, Range};
 use crate::symbol::{Desc, Symbol};
-use crate::syntax::{FmtExpr, FormatMacro, Shape, Syntax, TyRaw};
+use crate::syntax::{FmtExpr, FormatMacro, Shape, Syntax, TyRaw, is_log_format_macro_name};
 use crate::{Ctx, Def, EdgeKind, Role, Site, TypeKey, desc_prefix_key, trait_name};
 use std::collections::{HashMap, HashSet};
 
@@ -1060,6 +1060,11 @@ impl<'a> FmtIndex<'a> {
             return;
         }
         let cond = self.ctx.cond_at(doc, fm.at, from);
+        let prefix = if is_log_format_macro_name(&fm.name) {
+            "log::"
+        } else {
+            ""
+        };
         let mut emitted: HashSet<usize> = HashSet::new();
 
         for (arg, fmt_trait) in placeholders {
@@ -1118,7 +1123,7 @@ impl<'a> FmtIndex<'a> {
                             to,
                             kind: EdgeKind::Call,
                             cond: cond.clone(),
-                            via: Some(format!("{}!({tr_label}) {ty_name}", fm.name)),
+                            via: Some(format!("{prefix}{}!({tr_label}) {ty_name}", fm.name)),
                             inferred: true,
                         },
                     ));
@@ -1146,7 +1151,7 @@ fn self_type_of_ref<'a>(
     None
 }
 
-/// Emits inferred `call` sites from standard formatting macros to manual workspace
+/// Emits inferred `call` sites from standard formatting and `log` level macros to manual workspace
 /// `core::fmt::Debug::fmt` and `core::fmt::Display::fmt` implementations.
 pub(crate) fn edges(
     ctx: &Ctx,
@@ -1169,14 +1174,28 @@ pub(crate) fn edges(
             continue;
         };
         let mut seen_at: HashSet<Pos> = HashSet::new();
-        for fm in &syn.format_macros {
+        // Edge folding keeps the first inferred site's via for duplicate calls.
+        let macros = syn.format_macros.iter();
+        let std_macros = macros
+            .clone()
+            .filter(|fm| !is_log_format_macro_name(&fm.name));
+        let log_macros = macros.filter(|fm| is_log_format_macro_name(&fm.name));
+        for fm in std_macros.chain(log_macros) {
             if !seen_at.insert(fm.at) || skip.contains(&(di, fm.at)) {
                 continue;
             }
             let Some(raw) = ctx.symbol_at(di, fm.at) else {
                 continue;
             };
-            if !is_std_format_macro(raw, &fm.name, members) {
+            let is_format_macro = if is_log_format_macro_name(&fm.name) {
+                !members.contains("log") && Symbol::parse(raw).is_some_and(|sym| {
+                    sym.package == "log"
+                        && matches!(sym.descriptors.last(), Some(Desc::Macro(m)) if m == &fm.name)
+                })
+            } else {
+                is_std_format_macro(raw, &fm.name, members)
+            };
+            if !is_format_macro {
                 continue;
             }
             let Some(from) = ctx.enclosing(di, fm.at) else {
