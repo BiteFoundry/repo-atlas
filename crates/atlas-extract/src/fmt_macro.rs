@@ -1018,7 +1018,7 @@ impl<'a> FmtIndex<'a> {
                 ty,
                 index_depth,
             ),
-            Shape::MethodCall(_, _, _) | Shape::Tuple(_) | Shape::Other => None,
+            Shape::MethodCall(_, _, _) | Shape::Tuple(_) | Shape::Closure(_) | Shape::Other => None,
         }
     }
 

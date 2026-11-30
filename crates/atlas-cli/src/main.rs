@@ -5,6 +5,7 @@
 mod build;
 mod chart;
 mod diff;
+mod mir;
 mod scip_cache;
 
 use anyhow::Context;

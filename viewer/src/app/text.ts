@@ -20,8 +20,12 @@ export const unit = (): string => cFamily() ? '타깃' : 'crate';
 /** The language in a sentence ("바뀐 Rust 함수"). */
 export const langWord = (): string => { const l = ctx().DATA.repo.lang; return l === 'c' ? 'C' : l === 'cpp' ? 'C++' : 'Rust'; };
 export const ruleLabel = (id: Rule['id']): string => id === 'dyn' && cFamily() ? '가상 함수 구현체를 거치는 경로' : RULE_LABEL[id];
-/** An edge kind's tag: a virtual call in C and C++ data. */
-export const ekOf = (k: EdgeV['k']): [string, string] | undefined => k === 'dyn' && cFamily() ? ['ek-dyn', '가상 호출'] : EK[k];
+/** Show the reason for inferred calls and the usual labels for other edge kinds. */
+export function ekOf(e: EdgeV): [string, string] | undefined {
+  if (e.k === 'call' && e.conf === 'inferred' && e.via) return ['', e.via + ' (추론)'];
+  const tag = e.k === 'dyn' && cFamily() ? ['ek-dyn', '가상 호출'] : EK[e.k];
+  if (tag) return [tag[0], e.via || tag[1]];
+}
 
 const groupOf = (id: string) => {
   const g = ctx().COUPLINGS.find(x => x.id === id);
@@ -130,6 +134,6 @@ export const codeBlockHTML = (f: Fn): string =>
 export const crateChipHTML = (cr: string, n?: number): string =>
   '<span class="crate"><i style="background:var(--cr' + ctx().CRI[cr] + ')"></i>' + esc(ctx().CR[cr]) + (n ? ' · ' + n : '') + '</span>';
 export const ekTagHTML = (e: EdgeV | null): string => {
-  const k = e && ekOf(e.k);
-  return e && k ? '<span class="ek ' + k[0] + '">' + esc(e.via || k[1]) + '</span>' : '';
+  const k = e && ekOf(e);
+  return k ? '<span class="ek ' + k[0] + '">' + esc(k[1]) + '</span>' : '';
 };

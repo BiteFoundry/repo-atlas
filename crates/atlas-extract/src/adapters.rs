@@ -63,6 +63,19 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// A registered CLI subcommand (clap derive or builder) for resolving self-exec subcommand spawns.
+#[derive(Debug, Clone)]
+pub(crate) struct CliSubcommand {
+    /// Enclosing function where the subcommand dispatch arm lives.
+    pub dispatch_fn: Option<usize>,
+    /// Subcommand path words after the top command/binary name (e.g. `["cpp-worker"]`).
+    pub subcommand: Vec<String>,
+    /// Root handler function `Def` index.
+    pub root: usize,
+    /// Full display label (e.g. `"repo-atlas cpp-worker"`).
+    pub label: String,
+}
+
 pub(crate) struct Found {
     /// reference positions that register a function rather than call it
     pub skip: HashSet<(usize, Pos)>,
@@ -73,6 +86,8 @@ pub(crate) struct Found {
     /// surviving channel send edges, kept for per-context specialization
     pub chan_sites: Vec<crate::context::ChanEdgeSite>,
     pub commands: Vec<Command>,
+    /// registered CLI subcommands (clap derive and builder), for self-exec subcommand resolution
+    pub cli_subcommands: Vec<CliSubcommand>,
     pub report: AdapterReport,
 }
 
@@ -1394,6 +1409,7 @@ pub(crate) fn find(ctx: &Ctx, chan_origins: &crate::context::ChanOrigins) -> Fou
             extra: Vec::new(),
             chan_sites: Vec::new(),
             commands: Vec::new(),
+            cli_subcommands: Vec::new(),
             report: AdapterReport::default(),
         },
         routes: Vec::new(),
@@ -2963,6 +2979,14 @@ fn cli_commands(ctx: &Ctx, f: &mut Found, picks: &[Pick], ids: &HashMap<usize, S
                 .push(format!("{id} {file}:{}", a.range.start.line + 1));
             continue;
         };
+        if p.words.len() >= 2 {
+            f.cli_subcommands.push(CliSubcommand {
+                dispatch_fn: ctx.enclosing(doc, a.range.start),
+                subcommand: p.words[1..].to_vec(),
+                root,
+                label: label.clone(),
+            });
+        }
         f.commands.push(Command {
             id: id.clone(),
             group: "CLI".into(),

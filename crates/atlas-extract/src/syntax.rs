@@ -88,7 +88,25 @@ pub enum Shape {
     Cast(Box<Shape>, Box<TyRaw>),
     /// `(a, b, ...)`
     Tuple(Vec<Shape>),
+    /// a closure expression (`|| { ... }`), identified by its start position
+    Closure(Pos),
     Other,
+}
+
+/// A 0-arg closure that constructs and returns a `std::process::Command` with constant leading
+/// string-literal arguments (without calling `.spawn`/`.status`/`.output` inside the closure).
+#[derive(Debug, Clone)]
+pub struct CmdFactory {
+    /// Where the closure expression starts (matches [`Shape::Closure`]).
+    pub at: Pos,
+    /// Where `Command::new` is written (verified via SCIP to be `std::process::Command::new`).
+    pub cmd_new_at: Pos,
+    /// Expression shape of the executable passed to `Command::new(exe)`.
+    pub exe: Shape,
+    /// Constant leading string-literal arguments.
+    pub args: Vec<String>,
+    /// Positions and names of command builder methods inside the factory (SCIP-verified later).
+    pub method_ats: Vec<(Pos, String)>,
 }
 
 /// Pattern target of a local binding (`let x = ...`, `let (tx, rx) = ...`, `if let Some(x) = ...`).
@@ -153,6 +171,8 @@ pub enum SerdeContainerDefault {
 #[derive(Debug, Clone)]
 pub struct ImplInfo {
     pub range: Range,
+    /// where the `impl` keyword is written
+    pub impl_at: Pos,
     pub self_ty: TyRaw,
     /// the trait's last path segment and where it is written
     pub trait_: Option<(String, Pos)>,
@@ -195,6 +215,9 @@ pub struct FnInput {
 pub struct Cond {
     pub range: Range,
     pub label: String,
+    /// Unshortened condition identity when `label` was clipped or a `match` scrutinee was elided.
+    /// `None` means `label` itself is exact.
+    pub full: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -389,6 +412,19 @@ pub struct TypeItem {
     pub serde_default: Option<SerdeContainerDefault>,
     /// field-level `#[serde(default = "…")]` named callback paths on a `#[derive(Deserialize)]` struct/enum
     pub serde_field_defaults: Vec<String>,
+    /// for a `type Alias = Target;` item: the right-hand side type as written
+    pub alias_target: Option<TyRaw>,
+}
+
+/// A named module-level `pub use` re-export (`pub use a::Foo;` or `pub use a::Foo as Bar;`).
+#[derive(Debug, Clone)]
+pub struct Reexport {
+    /// exported name (`Foo`, or `Bar` when renamed)
+    pub name: String,
+    /// position of the target identifier (`Foo`) where SCIP records the reference
+    pub target_at: Pos,
+    /// enclosing inline `mod` names from outermost to innermost
+    pub inline_mods: Vec<String>,
 }
 
 /// Expression forms inside formatting macro arguments that can be typed without full inference.
@@ -506,6 +542,8 @@ pub struct Syntax {
     /// names a `use` brings in, with the path they stand for: `use uv::main as uv_main;` →
     /// `("uv_main", ["uv", "main"])`
     pub uses: Vec<(String, Vec<String>)>,
+    /// module-level `pub use` re-exports with target reference positions
+    pub reexports: Vec<Reexport>,
     /// every `use` item
     pub use_ranges: Vec<Range>,
     /// every item with type parameters (functions, `impl` blocks, types, traits), sorted by start
@@ -544,6 +582,12 @@ pub struct Syntax {
     pub local_lets: Vec<LocalLet>,
     /// lexical scope ranges (blocks, match arms, loops, closures, `if` expressions)
     pub lexical_scopes: Vec<Range>,
+    /// 0-arg closures that construct and return a `std::process::Command`
+    pub cmd_factories: Vec<CmdFactory>,
+    /// ranges of closures assigned directly to `let` bindings (not invoked at definition site)
+    pub let_closure_ranges: Vec<Range>,
+    /// positions of `mut` identifier bindings (`let mut x`, `fn f(mut x)`, tuple/destructuring `mut`)
+    pub mut_bindings: Vec<Pos>,
 }
 
 /// Route attribute names (actix-web, also rocket and others; the SCIP symbol tells them apart).
@@ -610,6 +654,7 @@ impl Syntax {
             cfg_scopes,
             out_of_line_mods,
             uses,
+            reexports,
             use_ranges,
             generics,
             impls,
@@ -628,6 +673,9 @@ impl Syntax {
             include_strs,
             local_lets,
             lexical_scopes,
+            cmd_factories,
+            let_closure_ranges,
+            mut_bindings,
         } = self;
         calls.shrink_to_fit();
         conds.shrink_to_fit();
@@ -652,6 +700,7 @@ impl Syntax {
         cfg_scopes.shrink_to_fit();
         out_of_line_mods.shrink_to_fit();
         uses.shrink_to_fit();
+        reexports.shrink_to_fit();
         use_ranges.shrink_to_fit();
         generics.shrink_to_fit();
         impls.shrink_to_fit();
@@ -670,7 +719,120 @@ impl Syntax {
         include_strs.shrink_to_fit();
         local_lets.shrink_to_fit();
         lexical_scopes.shrink_to_fit();
+        cmd_factories.shrink_to_fit();
+        let_closure_ranges.shrink_to_fit();
+        mut_bindings.shrink_to_fit();
     }
+}
+
+fn peel_parens(mut e: &syn::Expr) -> &syn::Expr {
+    loop {
+        match e {
+            syn::Expr::Paren(p) => e = &p.expr,
+            syn::Expr::Group(g) => e = &g.expr,
+            _ => return e,
+        }
+    }
+}
+
+fn direct_closure_range(expr: &syn::Expr, range_of: &dyn Fn(Span) -> Range) -> Option<Range> {
+    let mut cur = expr;
+    loop {
+        match cur {
+            syn::Expr::Paren(p) => cur = &p.expr,
+            syn::Expr::Group(g) => cur = &g.expr,
+            syn::Expr::Reference(r) => cur = &r.expr,
+            syn::Expr::Closure(c) => return Some(range_of(c.span())),
+            _ => return None,
+        }
+    }
+}
+
+fn literal_str(e: &syn::Expr) -> Option<String> {
+    match peel_parens(e) {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) => Some(s.value()),
+        syn::Expr::Reference(r) => literal_str(&r.expr),
+        _ => None,
+    }
+}
+
+fn literal_str_slice(e: &syn::Expr) -> Option<Vec<String>> {
+    match peel_parens(e) {
+        syn::Expr::Reference(r) => literal_str_slice(&r.expr),
+        syn::Expr::Array(a) => a.elems.iter().map(literal_str).collect(),
+        _ => None,
+    }
+}
+
+fn apply_cmd_method(
+    m: &syn::ExprMethodCall,
+    args: &mut Vec<String>,
+    method_ats: &mut Vec<(Pos, String)>,
+    pos_of: &dyn Fn(Span) -> Pos,
+) -> bool {
+    let name = m.method.to_string();
+    let at = pos_of(m.method.span());
+    if matches!(name.as_str(), "arg" | "raw_arg") && m.args.len() == 1 {
+        let Some(s) = literal_str(&m.args[0]) else {
+            return false;
+        };
+        args.push(s);
+        method_ats.push((at, name));
+        true
+    } else if name == "args" && m.args.len() == 1 {
+        let Some(xs) = literal_str_slice(&m.args[0]) else {
+            return false;
+        };
+        args.extend(xs);
+        method_ats.push((at, name));
+        true
+    } else if matches!(
+        name.as_str(),
+        "env"
+            | "envs"
+            | "env_remove"
+            | "env_clear"
+            | "current_dir"
+            | "stdin"
+            | "stdout"
+            | "stderr"
+            | "uid"
+            | "gid"
+            | "groups"
+            | "creation_flags"
+    ) {
+        method_ats.push((at, name));
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_cmd_stmt(
+    e: &syn::Expr,
+    var: &str,
+    args: &mut Vec<String>,
+    method_ats: &mut Vec<(Pos, String)>,
+    pos_of: &dyn Fn(Span) -> Pos,
+) -> bool {
+    let mut chain: Vec<&syn::ExprMethodCall> = Vec::new();
+    let mut cur = peel_parens(e);
+    while let syn::Expr::MethodCall(m) = cur {
+        chain.push(m);
+        cur = peel_parens(&m.receiver);
+    }
+    if chain.is_empty() || plain_ident(cur).as_deref() != Some(var) {
+        return false;
+    }
+    for m in chain.into_iter().rev() {
+        if !apply_cmd_method(m, args, method_ats, pos_of) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A whole number written with literals only: `600`, `10 * 60`.
@@ -803,6 +965,20 @@ fn clip(s: String) -> String {
     let mut t: String = s.chars().take(LABEL_MAX - 1).collect();
     t.push('…');
     t
+}
+
+fn make_cond(range: Range, display: String, full: Option<String>) -> Cond {
+    let clipped = display.chars().count() > LABEL_MAX;
+    let full = match (full, clipped) {
+        (Some(f), _) => Some(f),
+        (None, true) => Some(display.clone()),
+        (None, false) => None,
+    };
+    Cond {
+        range,
+        label: clip(display),
+        full,
+    }
 }
 
 /// The name clap gives a variant: `GenProto` → `gen-proto`, `GenerateJSONSchema` →
@@ -1986,6 +2162,38 @@ impl Walker<'_> {
         }
     }
 
+    fn collect_reexports(&mut self, tree: &syn::UseTree, inline_mods: &[String]) {
+        match tree {
+            syn::UseTree::Path(p) => self.collect_reexports(&p.tree, inline_mods),
+            syn::UseTree::Group(g) => {
+                for item in &g.items {
+                    self.collect_reexports(item, inline_mods);
+                }
+            }
+            syn::UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                if name != "self" && name != "_" {
+                    self.out.reexports.push(Reexport {
+                        name,
+                        target_at: self.pos(n.ident.span().start()),
+                        inline_mods: inline_mods.to_vec(),
+                    });
+                }
+            }
+            syn::UseTree::Rename(r) => {
+                let name = r.rename.to_string();
+                if name != "_" && r.ident != "self" {
+                    self.out.reexports.push(Reexport {
+                        name,
+                        target_at: self.pos(r.ident.span().start()),
+                        inline_mods: inline_mods.to_vec(),
+                    });
+                }
+            }
+            syn::UseTree::Glob(_) => {}
+        }
+    }
+
     fn range(&self, s: Span) -> Range {
         Range {
             start: self.pos(s.start()),
@@ -2124,6 +2332,7 @@ impl Walker<'_> {
                 Shape::Cast(Box::new(self.shape(&c.expr)), Box::new(self.ty(&c.ty)))
             }
             syn::Expr::Tuple(t) => Shape::Tuple(t.elems.iter().map(|x| self.shape(x)).collect()),
+            syn::Expr::Closure(c) => Shape::Closure(self.pos(c.span().start())),
             _ => Shape::Other,
         }
     }
@@ -2271,6 +2480,103 @@ impl Walker<'_> {
         }
     }
 
+    /// Recognizes a strict straight-line 0-arg closure that builds and returns a `Command::new(exe)`
+    /// with only verified literal `.arg(...)`/`.args([...])` and non-argv command statements.
+    /// Any other statement, unknown side effect, dynamic arg, or execution inside the closure is
+    /// rejected conservatively.
+    fn cmd_factory_of(&self, e: &syn::ExprClosure) -> Option<CmdFactory> {
+        if !e.inputs.is_empty() {
+            return None;
+        }
+        let at = self.pos(e.span().start());
+        let body = peel_parens(&e.body);
+        if let syn::Expr::Block(b) = body {
+            let stmts = &b.block.stmts;
+            let (last_expr, prefix_stmts) = match stmts.last()? {
+                syn::Stmt::Expr(ex, None) => (peel_parens(ex), &stmts[..stmts.len() - 1]),
+                syn::Stmt::Expr(syn::Expr::Return(r), _) => {
+                    (peel_parens(r.expr.as_deref()?), &stmts[..stmts.len() - 1])
+                }
+                _ => return None,
+            };
+            if prefix_stmts.is_empty() {
+                return self.extract_cmd_chain(at, last_expr);
+            }
+            let var = plain_ident(last_expr)?;
+            // First statement must bind `var = Command::new(exe)...`; every subsequent statement
+            // before the returned `var` must be a plain whitelisted method call statement on `var`.
+            let syn::Stmt::Local(first_local) = &prefix_stmts[0] else {
+                return None;
+            };
+            let lhs = match &first_local.pat {
+                syn::Pat::Ident(i) => Some(i.ident.to_string()),
+                syn::Pat::Type(t) => match &*t.pat {
+                    syn::Pat::Ident(i) => Some(i.ident.to_string()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if lhs.as_deref() != Some(var.as_str()) {
+                return None;
+            }
+            let init = first_local.init.as_ref()?;
+            if init.diverge.is_some() {
+                return None;
+            }
+            let mut cf = self.extract_cmd_chain(at, &init.expr)?;
+            for stmt in &prefix_stmts[1..] {
+                let syn::Stmt::Expr(ex, _) = stmt else {
+                    return None;
+                };
+                if !apply_cmd_stmt(ex, &var, &mut cf.args, &mut cf.method_ats, &|s| {
+                    self.pos(s.start())
+                }) {
+                    return None;
+                }
+            }
+            return Some(cf);
+        }
+        self.extract_cmd_chain(at, body)
+    }
+
+    fn extract_cmd_chain(&self, at: Pos, expr: &syn::Expr) -> Option<CmdFactory> {
+        let mut chain: Vec<&syn::ExprMethodCall> = Vec::new();
+        let mut cur = peel_parens(expr);
+        while let syn::Expr::MethodCall(m) = cur {
+            chain.push(m);
+            cur = peel_parens(&m.receiver);
+        }
+        let syn::Expr::Call(c) = cur else {
+            return None;
+        };
+        if c.args.len() != 1 {
+            return None;
+        }
+        let syn::Expr::Path(p) = &*c.func else {
+            return None;
+        };
+        let last = p.path.segments.last()?;
+        if last.ident != "new" {
+            return None;
+        }
+        let cmd_new_at = self.pos(last.ident.span().start());
+        let exe = self.shape(&c.args[0]);
+        let mut args = Vec::new();
+        let mut method_ats = Vec::new();
+        for m in chain.into_iter().rev() {
+            if !apply_cmd_method(m, &mut args, &mut method_ats, &|s| self.pos(s.start())) {
+                return None;
+            }
+        }
+        Some(CmdFactory {
+            at,
+            cmd_new_at,
+            exe,
+            args,
+            method_ats,
+        })
+    }
+
     fn type_params(&self, g: &syn::Generics) -> Vec<(String, Pos)> {
         g.type_params()
             .map(|p| (p.ident.to_string(), self.pos(p.ident.span().start())))
@@ -2411,10 +2717,7 @@ impl Walker<'_> {
                 _ => "[select]".to_string(),
             };
             let body_range = self.range(arm.body.span());
-            self.out.conds.push(Cond {
-                range: body_range,
-                label: clip(label),
-            });
+            self.out.conds.push(make_cond(body_range, label, None));
             if let Some(fut) = &arm.future {
                 self.visit_expr(fut);
             }
@@ -2689,6 +2992,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         for expr in cfg::from_syn_attrs(&e.attrs) {
             self.out.cfg_scopes.push((range, expr));
         }
+        if let Some(cf) = self.cmd_factory_of(e) {
+            self.out.cmd_factories.push(cf);
+        }
         self.closures += 1;
         visit::visit_expr_closure(self, e);
         self.closures -= 1;
@@ -2743,6 +3049,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         visit::visit_expr_while(self, e);
     }
 
+    fn visit_pat_ident(&mut self, i: &'ast syn::PatIdent) {
+        if i.mutability.is_some() {
+            self.out.mut_bindings.push(self.pos(i.ident.span().start()));
+        }
+        visit::visit_pat_ident(self, i);
+    }
+
     fn visit_local(&mut self, l: &'ast syn::Local) {
         let l_range = self.range(l.span());
         for expr in cfg::from_syn_attrs(&l.attrs) {
@@ -2753,6 +3066,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         {
             let sh = self.shape(&init.expr);
             self.out.locals.push(LocalBind { pat, init: sh });
+        }
+        if let Some(init) = &l.init
+            && let Some(cl_range) = direct_closure_range(&init.expr, &|s| self.range(s))
+        {
+            self.out.let_closure_ranges.push(cl_range);
         }
         self.visit_local_expected(l);
         let (ident, explicit_ty) = match &l.pat {
@@ -2877,18 +3195,16 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.sub_ifs(e);
         let cond = one_line(&self.text(e.cond.span()));
         let then = self.range(e.then_branch.span());
-        self.out.conds.push(Cond {
-            range: then,
-            label: clip(format!("[{cond}]")),
-        });
+        self.out
+            .conds
+            .push(make_cond(then, format!("[{cond}]"), None));
         if let Some((_, other)) = &e.else_branch
             && let syn::Expr::Block(b) = &**other
         {
             let r = self.range(b.span());
-            self.out.conds.push(Cond {
-                range: r,
-                label: clip(format!("[{cond} 아님]")),
-            });
+            self.out
+                .conds
+                .push(make_cond(r, format!("[{cond} 아님]"), None));
         }
         visit::visit_expr_if(self, e);
     }
@@ -2910,16 +3226,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             if let Some((_, g)) = &arm.guard {
                 pat = format!("{pat} if {}", one_line(&self.text(g.span())));
             }
-            let label = if scrutinee.chars().count() <= 24 {
-                format!("[{scrutinee} = {pat}]")
+            let (label, full) = if scrutinee.chars().count() <= 24 {
+                (format!("[{scrutinee} = {pat}]"), None)
             } else {
-                format!("[{pat}]")
+                (format!("[{pat}]"), Some(format!("[{scrutinee} = {pat}]")))
             };
             let body = self.range(arm.body.span());
-            self.out.conds.push(Cond {
-                range: body,
-                label: clip(label),
-            });
+            self.out.conds.push(make_cond(body, label, full));
             let pat_str = arm
                 .pat
                 .to_token_stream()
@@ -3070,6 +3383,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             default_unit_variant,
             serde_default: None,
             serde_field_defaults,
+            alias_target: None,
         });
         serde_fns(&e.attrs, &mut self.out.serde_fns);
         for v in &e.variants {
@@ -3163,6 +3477,14 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let r = self.range(u.span());
         self.out.use_ranges.push(r);
         use_names(&u.tree, &mut Vec::new(), &mut self.out.uses);
+        if !matches!(u.vis, syn::Visibility::Inherited) && self.blocks.is_empty() {
+            let inline_mods: Vec<String> = self
+                .inline_mod_stack
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect();
+            self.collect_reexports(&u.tree, &inline_mods);
+        }
         visit::visit_item_use(self, u);
     }
 
@@ -3226,6 +3548,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             .unwrap_or_default();
         self.out.impls.push(ImplInfo {
             range,
+            impl_at: self.pos(i.impl_token.span().start()),
             self_ty,
             trait_,
             trait_args,
@@ -3327,6 +3650,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             default_unit_variant: false,
             serde_default,
             serde_field_defaults,
+            alias_target: None,
         });
         serde_fns(&s.attrs, &mut self.out.serde_fns);
         for f in &s.fields {
@@ -3387,6 +3711,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             default_unit_variant: false,
             serde_default: None,
             serde_field_defaults: Vec::new(),
+            alias_target: None,
         });
         visit::visit_item_union(self, s);
     }
@@ -3411,6 +3736,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             .type_params()
             .map(|p| p.ident.to_string())
             .collect();
+        let alias_target = Some(self.ty(&t.ty));
         self.out.type_items.push(TypeItem {
             at: self.pos(t.ident.span().start()),
             kind: TypeItemKind::Alias,
@@ -3419,6 +3745,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             default_unit_variant: false,
             serde_default: None,
             serde_field_defaults: Vec::new(),
+            alias_target,
         });
         visit::visit_item_type(self, t);
     }

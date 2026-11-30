@@ -1,0 +1,50 @@
+{
+  "description": "Ground-truth expectations for fixtures/implicit-drop (verified against rustc 1.99.1 stable MIR and runtime AtomicUsize drop counters).",
+  "edge": {
+    "kind": "call",
+    "conf": "inferred",
+    "via": "implicit Drop"
+  },
+  "default_unwind_positive_pairs": [
+    ["app::main", "guard_lib::<SingleInstanceGuard as Drop>::drop"],
+    ["guard_lib::local_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::take_and_drop", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::early_return_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::branch_return_or_drop", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::own_guard_alias", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::own_alpha_token", "guard_lib::alpha::<Token as Drop>::drop"],
+    ["guard_lib::own_beta_token", "guard_lib::beta::<Token as Drop>::drop"],
+    ["guard_lib::own_cfg_guard", "guard_lib::<CfgGuard as Drop>::drop"],
+    ["guard_lib::hold_then_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::return_or_panic", "guard_lib::<Guard as Drop>::drop"]
+  ],
+  "panic_unwind_only_pairs": [
+    ["guard_lib::hold_then_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::return_or_panic", "guard_lib::<Guard as Drop>::drop"]
+  ],
+  "alt_drop_extra_positive_pairs": [
+    ["guard_lib::gated::own_gated_guard", "guard_lib::gated::<GatedGuard as Drop>::drop"],
+    ["guard_lib::gated::own_gated_same_name_guard", "guard_lib::gated::<Guard as Drop>::drop"]
+  ],
+  "forbidden_negative_callers": [
+    "guard_lib::return_new_guard",
+    "guard_lib::passthrough_guard",
+    "guard_lib::forward_to_sink",
+    "guard_lib::create_and_forward",
+    "guard_lib::move_in_all_branches",
+    "guard_lib::dead_drop_flag_after_move",
+    "guard_lib::borrow_guard",
+    "guard_lib::borrow_mut_guard",
+    "guard_lib::forget_owned_guard",
+    "guard_lib::forget_local_guard",
+    "guard_lib::manually_drop_wrap",
+    "guard_lib::manually_drop_hold_local"
+  ],
+  "forbidden_cross_links": [
+    ["app::main", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::own_alpha_token", "guard_lib::beta::<Token as Drop>::drop"],
+    ["guard_lib::own_beta_token", "guard_lib::alpha::<Token as Drop>::drop"],
+    ["guard_lib::local_shadow_ambiguous", "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs"],
+    ["guard_lib::own_outer_ambiguous", "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs#2"]
+  ]
+}

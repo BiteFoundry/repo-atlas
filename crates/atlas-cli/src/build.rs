@@ -785,11 +785,24 @@ fn snapshot(
     };
     let build_env = probe_build_env(dir, o, config, indexed.as_ref());
     let used_ra = indexed.map(|i| i.ra);
+    let t_mir = Instant::now();
+    let (mir_units, mir_report) = crate::mir::collect_mir(
+        dir,
+        &workspace,
+        config,
+        &features,
+        &build_env,
+        used_ra.as_deref(),
+        target_dir,
+    );
+    if mir_report.status != atlas_extract::MirCollectionStatus::Unavailable {
+        times.push(("MIR", t_mir.elapsed().as_secs_f64()));
+    }
     let t = Instant::now();
     let index = Index::from_bytes(&bytes)?;
     drop(bytes);
-    let root = dir.to_path_buf();
-    let read = move |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
+    let source = atlas_extract::source_input::SourceReader::new(dir);
+    let read = |rel: &str| source.read(rel);
     let input = Input {
         index: &index,
         workspace: &workspace,
@@ -804,87 +817,24 @@ fn snapshot(
         commit,
         config,
     };
-    let (atlas, report) = atlas_extract::try_extract_with_conditions(&input, &build_env)?;
+    let (atlas, mut report) = atlas_extract::try_extract_with_mir(&input, &build_env, &mir_units)?;
+    report.implicit_drop_mir = Some(mir_report);
+    report.source_input = Some(source.finish());
     times.push(("추출", t.elapsed().as_secs_f64()));
     Ok((atlas, report, used_ra))
 }
 
-/// Removes the worktree when dropped, also on errors.
-struct Worktree<'a> {
-    repo: &'a Path,
-    path: PathBuf,
-}
-
-impl<'a> Worktree<'a> {
-    /// A detached worktree of `repo` at `rev` for history job `job`. Its path is the same each run
-    /// (from the repository's path and the job), so the build scripts and proc macros cargo builds
-    /// there for rust-analyzer are found again in the shared target folder next time. A path still
-    /// there (another run of the same repository, or one that was killed) gives a path of this
-    /// process instead.
-    fn add(repo: &'a Path, job: usize, rev: &str) -> anyhow::Result<Self> {
-        use std::hash::{Hash, Hasher};
-        let _ = git(repo, &["worktree", "prune"]);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        std::path::absolute(repo)?.hash(&mut h);
-        let tmp = std::env::temp_dir();
-        let stable = format!("repo-atlas-wt-{:016x}-{job}", h.finish());
-        let mine = format!("repo-atlas-wt-{}-{job}", std::process::id());
-        add_worktree(repo, &tmp, &stable, &mine, rev).map(|path| Self { repo, path })
-    }
-}
-
-impl Drop for Worktree<'_> {
-    fn drop(&mut self) {
-        let p = self.path.to_string_lossy().into_owned();
-        let _ = git(self.repo, &["worktree", "remove", "--force", &p]);
-    }
-}
-
-/// Makes a detached worktree of `repo` at `rev` in `tmp`: at `stable`, else at `mine`, else at
-/// `mine` with a number. A path is taken by creating its folder (`create_dir`, which fails when
-/// the folder is there), not by looking whether it is there: of two runs that want the same path
-/// at the same moment only one gets it, and the other goes on to the next, so neither checks out
-/// into or removes the other's worktree. A second failing `git worktree add` gives up, as before.
-fn add_worktree(
-    repo: &Path,
-    tmp: &Path,
-    stable: &str,
-    mine: &str,
-    rev: &str,
-) -> anyhow::Result<PathBuf> {
-    let names = std::iter::once(stable.to_string())
-        .chain(std::iter::once(mine.to_string()))
-        .chain((2..100).map(|n| format!("{mine}-{n}")));
-    let mut last = None;
-    let mut failed = 0;
-    for name in names {
-        let path = tmp.join(name);
-        match std::fs::create_dir(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                last = Some(anyhow::Error::new(e));
-                break;
-            }
-        }
-        // git takes an empty folder that is already there
-        let p = path.to_string_lossy().into_owned();
-        match git(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]) {
-            Ok(_) => return Ok(path),
-            Err(e) => {
-                let _ = std::fs::remove_dir(&path);
-                last = Some(e);
-                failed += 1;
-                if failed == 2 {
-                    break;
-                }
-            }
-        }
-    }
-    match last {
-        Some(e) => bail!("임시 worktree를 만들지 못함 ({}): {e}", tmp.display()),
-        None => bail!("임시 worktree를 만들지 못함 ({})", tmp.display()),
-    }
+/// Candidate worktree folder names (`stable`, `fallback`) for Rust history job `job`. `stable` is
+/// the same each run (from the repository's path and the job), so the build scripts and proc macros
+/// cargo builds there for rust-analyzer are found again in the shared target folder next time. When
+/// another run holds `stable`, `fallback` scopes the path to this process instead.
+fn worktree_names(repo: &Path, job: usize) -> std::io::Result<(String, String)> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::path::absolute(repo)?.hash(&mut h);
+    let stable = format!("repo-atlas-wt-{:016x}-{job}", h.finish());
+    let mine = format!("repo-atlas-wt-{}-{job}", std::process::id());
+    Ok((stable, mine))
 }
 
 /// The target folder of the checkout at `dir` (`cargo metadata`), for the history worktrees: the
@@ -959,10 +909,11 @@ fn walk_chunk(
     // a workspace in a subfolder of its repository (a monorepo): the worktree holds the whole
     // repository and the workspace is at the same place in it
     let prefix = git(&o.dir, &["rev-parse", "--show-prefix"])?;
-    let wt = Worktree::add(&o.dir, job, start)?;
+    let (stable, mine) = worktree_names(&o.dir, job)?;
+    let wt = atlas_extract::git::Worktree::add(&o.dir, &stable, &mine, start)?;
     let dir = match prefix.trim() {
-        "" => wt.path.clone(),
-        p => wt.path.join(p),
+        "" => wt.path().to_path_buf(),
+        p => wt.path().join(p),
     };
     let mut out = Vec::with_capacity(shas.len());
     let mut report = BuildReport::default();
@@ -971,7 +922,7 @@ fn walk_chunk(
     for (i, sha) in shas.iter().enumerate() {
         let t = Instant::now();
         if i > 0 {
-            git(&wt.path, &["checkout", "--quiet", "--detach", sha])?;
+            git(wt.path(), &["checkout", "--quiet", "--detach", sha])?;
         }
         let commit = atlas_extract::git::commit(&o.dir, sha)?;
         let (atlas, r, ra) = snapshot(
@@ -1368,6 +1319,9 @@ pub fn text(b: &Built) -> String {
             }
         }
     }
+    if let Some(input) = &r.source_input {
+        s.push_str(&format!("{input}\n"));
+    }
     if !r.excluded_crates.is_empty() {
         let items: Vec<String> = r
             .excluded_crates
@@ -1388,6 +1342,44 @@ pub fn text(b: &Built) -> String {
     ));
     if let Some(ra) = &b.rust_analyzer {
         s.push_str(&format!("rust-analyzer: {ra}\n"));
+    }
+    if let Some(mir) = &r.implicit_drop_mir {
+        match mir.status {
+            atlas_extract::MirCollectionStatus::Complete => {
+                s.push_str(&format!(
+                    "암시적 Drop MIR: {}/{} 타깃 ({:.1} KB)\n",
+                    mir.targets_collected,
+                    mir.targets_expected,
+                    mir.total_bytes as f64 / 1024.0
+                ));
+            }
+            atlas_extract::MirCollectionStatus::Partial => {
+                let failed: Vec<String> = mir
+                    .targets_failed
+                    .iter()
+                    .map(|f| format!("{}:{}:{}", f.package, f.kind, f.target_name))
+                    .collect();
+                s.push_str(&format!(
+                    "암시적 Drop MIR: 일부 실패 {}/{} 타깃 (실패: {})\n",
+                    mir.targets_collected,
+                    mir.targets_expected,
+                    failed.join(", ")
+                ));
+            }
+            atlas_extract::MirCollectionStatus::Failed => {
+                s.push_str(&format!(
+                    "암시적 Drop MIR: 실패 0/{} 타깃 ({})\n",
+                    mir.targets_expected,
+                    mir.reason.as_deref().unwrap_or("오류")
+                ));
+            }
+            atlas_extract::MirCollectionStatus::Unavailable => {
+                s.push_str(&format!(
+                    "암시적 Drop MIR: 미수집 ({})\n",
+                    mir.reason.as_deref().unwrap_or("미지원")
+                ));
+            }
+        }
     }
     if b.atlas.index.is_some() {
         s.push_str(&format!(
@@ -1631,5 +1623,117 @@ mod tests {
         );
         assert_eq!(env_single.target_multi, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn text_report_includes_implicit_drop_mir_summary() {
+        let make = |mir: atlas_extract::ImplicitDropMirReport| {
+            let report = BuildReport {
+                implicit_drop_mir: Some(mir),
+                ..BuildReport::default()
+            };
+            let atlas = Atlas {
+                schema: atlas_model::SCHEMA.into(),
+                repo: Repo {
+                    name: "demo".into(),
+                    badge: None,
+                    example: None,
+                    version: None,
+                    lang: None,
+                },
+                index: None,
+                crates: Vec::new(),
+                base: atlas_model::schema::Base {
+                    commit: BaseCommit {
+                        sha: "abc".into(),
+                        title: None,
+                        pr: None,
+                        merged_at: None,
+                    },
+                    functions: Vec::new(),
+                    edges: Vec::new(),
+                    commands: Vec::new(),
+                    tests: None,
+                },
+                commits: None,
+                tests: None,
+                couplings: None,
+                policy: None,
+                ui: None,
+                statechart: None,
+            };
+            text(&Built {
+                atlas,
+                report,
+                rust_analyzer: None,
+                snapshots: 1,
+                commits_total: None,
+                times: vec![("MIR", 0.4), ("추출", 0.1)],
+            })
+        };
+
+        let complete = make(atlas_extract::ImplicitDropMirReport {
+            status: atlas_extract::MirCollectionStatus::Complete,
+            reason: None,
+            targets_expected: 2,
+            targets_collected: 2,
+            collected_targets: vec!["a:lib:a".into(), "b:bin:b".into()],
+            targets_failed: Vec::new(),
+            total_bytes: 2048,
+        });
+        assert!(
+            complete.contains("암시적 Drop MIR: 2/2 타깃 (2.0 KB)\n"),
+            "{complete}"
+        );
+
+        let partial = make(atlas_extract::ImplicitDropMirReport {
+            status: atlas_extract::MirCollectionStatus::Partial,
+            reason: Some("일부 실패".into()),
+            targets_expected: 2,
+            targets_collected: 1,
+            collected_targets: vec!["a:lib:a".into()],
+            targets_failed: vec![atlas_extract::MirTargetFailure {
+                package: "b".into(),
+                target_name: "b".into(),
+                kind: "bin".into(),
+                root_file: "crates/b/src/main.rs".into(),
+                error: "compile error".into(),
+            }],
+            total_bytes: 1024,
+        });
+        assert!(
+            partial.contains("암시적 Drop MIR: 일부 실패 1/2 타깃 (실패: b:bin:b)\n"),
+            "{partial}"
+        );
+
+        let unavailable = make(atlas_extract::ImplicitDropMirReport {
+            status: atlas_extract::MirCollectionStatus::Unavailable,
+            reason: Some("external-scip".into()),
+            targets_expected: 0,
+            targets_collected: 0,
+            collected_targets: Vec::new(),
+            targets_failed: Vec::new(),
+            total_bytes: 0,
+        });
+        assert!(
+            unavailable.contains("암시적 Drop MIR: 미수집 (external-scip)\n"),
+            "{unavailable}"
+        );
+    }
+
+    #[test]
+    fn rust_worktree_names_preserve_job_and_stable_prefix() {
+        let repo = Path::new(".");
+        let (s0, m0) = worktree_names(repo, 0).expect("job 0");
+        let (s0_again, m0_again) = worktree_names(repo, 0).expect("job 0 again");
+        let (s1, m1) = worktree_names(repo, 1).expect("job 1");
+        assert_eq!(s0, s0_again);
+        assert_eq!(m0, m0_again);
+        assert_ne!(s0, s1);
+        assert!(s0.starts_with("repo-atlas-wt-"), "{s0}");
+        assert!(s0.ends_with("-0"), "{s0}");
+        assert_eq!(s0.len(), "repo-atlas-wt-".len() + 16 + "-0".len());
+        assert_eq!(m0, format!("repo-atlas-wt-{}-0", std::process::id()));
+        assert_eq!(m1, format!("repo-atlas-wt-{}-1", std::process::id()));
     }
 }

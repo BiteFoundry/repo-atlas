@@ -102,6 +102,8 @@ fn two_history_builds_at_once_keep_their_own_worktrees() {
                 .args(["--commits", "HEAD~2..HEAD", "--jobs", "3", "--out"])
                 .arg(out)
                 .env("TMPDIR", &shared)
+                .env("TMP", &shared)
+                .env("TEMP", &shared)
                 .env("CARGO_TARGET_DIR", &target)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

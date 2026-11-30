@@ -772,7 +772,7 @@ pub(crate) fn logger_edges(
 
     // 3. Connect product `log` emissions to registered loggers in the same program.
     let mut edges_out: Vec<(usize, Site)> = Vec::new();
-    let mut seen_site: HashSet<(usize, usize, Option<String>)> = HashSet::new();
+    let mut seen_site: HashSet<(usize, usize, Option<crate::SiteCond>)> = HashSet::new();
     for (di, d) in ctx.ix.documents.iter().enumerate() {
         if skip_doc[di] {
             continue;

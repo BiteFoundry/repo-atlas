@@ -1,0 +1,3758 @@
+//! Implicit `Drop::drop` call edges extracted from stable `rustc --emit=mir` output.
+//!
+//! Ownership transfer and drop elaboration are determined by the Rust compiler in MIR; caller and
+//! callee identities are conservatively mapped back to active workspace `Role::Graph` definitions
+//! in SCIP without short-name guessing.
+//!
+//! Scope:
+//! - Active product library/binary functions (`Role::Graph`)
+//! - Concrete owned locals and parameters with a reachable `drop(_N)` terminator (normal control
+//!   flow or reachable unwind cleanup blocks)
+//! - Dead/unreachable blocks and drops guarded by a provably-`false` boolean drop flag (e.g.
+//!   unconditionally moved values before an unwind edge) are filtered out
+//! - References, raw pointers, `mem::forget`, `ManuallyDrop`, non-local projections (`drop((_1.0))`),
+//!   closures/async state machines, ambiguous names/scopes, and unrecoverable short paths produce
+//!   no guessed edges.
+
+use crate::index::{Kind, Pos, Sym};
+use crate::symbol::{Desc, Symbol};
+use crate::syntax::{ImplInfo, TyRaw, TypeItemKind};
+use crate::{Ctx, Def, EdgeKind, LIB_KINDS, Role, Site, module_dir};
+use std::collections::{HashMap, HashSet};
+
+/// One compiled Cargo target's textual stable MIR (`rustc --emit=mir`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirUnit {
+    pub package: String,
+    pub target_name: String,
+    /// Repository-relative Cargo target `src_path`, slash-normalized (e.g. `crates/app/src/main.rs`).
+    pub root_file: String,
+    pub text: String,
+}
+
+/// Control-flow classification of a reachable implicit drop of a local/parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropPathKind {
+    /// Reachable only on normal (non-cleanup) control flow.
+    NormalOnly,
+    /// Reachable only on unwind cleanup blocks (`bbN (cleanup):`).
+    UnwindOnly,
+    /// Reachable on both normal control flow and unwind cleanup blocks.
+    NormalAndUnwind,
+}
+
+/// Diagnostic summary of stable MIR implicit-drop analysis (for tests and inspection).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisStats {
+    pub units_received: usize,
+    pub units_matched: usize,
+    pub functions_parsed: usize,
+    pub dead_drops_pruned: usize,
+    pub resolved_edges: usize,
+    pub normal_edges: usize,
+    pub unwind_only_edges: usize,
+    pub ambiguous_callers: usize,
+    pub unresolved_short_callers: usize,
+    pub ambiguous_types: usize,
+    pub unrecoverable_short_types: usize,
+    pub ambiguous_drop_impls: usize,
+}
+
+/// Parsed source span from rustc's `<impl at file:L1:C1: L2:C2>` header segment (1-based).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImplSpan {
+    pub file: String,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MirFnHeader {
+    ImplMethod {
+        module_prefix: Vec<String>,
+        impl_span: ImplSpan,
+        method: String,
+    },
+    PathFn {
+        segments: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MirBasicBlock {
+    pub id: u32,
+    pub is_cleanup: bool,
+    pub stmts: Vec<String>,
+    pub terminator: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedMirFn {
+    pub header: MirFnHeader,
+    /// Parameter index (`1..=N`) and raw type string from the `fn` signature.
+    pub params: Vec<(u32, String)>,
+    /// Local declarations `let [mut] _N: <ty>;` (including inside `scope` blocks).
+    pub locals: HashMap<u32, String>,
+    pub blocks: HashMap<u32, MirBasicBlock>,
+}
+
+/// One live local/parameter drop found by CFG + drop-flag analysis of a [`ParsedMirFn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveLocalDrop {
+    pub local: u32,
+    pub is_param: bool,
+    pub ty: String,
+    pub path_kind: DropPathKind,
+}
+
+/// Result of analyzing one [`ParsedMirFn`]'s control flow and boolean drop flags.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FnDropAnalysis {
+    pub live: Vec<LiveLocalDrop>,
+    pub dead_drops: Vec<u32>,
+}
+
+/// Normalizes backslashes to forward slashes and strips leading `./`.
+fn norm_slash(path: &str) -> String {
+    let s = path.replace('\\', "/");
+    s.strip_prefix("./").unwrap_or(&s).to_string()
+}
+
+/// Whether `text` carries the standard `rustc --emit=mir` header banner.
+fn is_full_rustc_mir(text: &str) -> bool {
+    text.lines()
+        .take(5)
+        .any(|l| l.contains("This output format is intended for human consumers only"))
+}
+
+/// Finds the first `(` at bracket depth 0 (skipping `<...>` and `{...}`) and its matching `)`.
+fn find_param_parens(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut angle: i32 = 0;
+    let mut brace: i32 = 0;
+    let mut paren: i32 = 0;
+    let mut open = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            continue;
+        }
+        if open.is_none() {
+            match b {
+                b'<' => angle += 1,
+                b'>' => angle = (angle - 1).max(0),
+                b'{' => brace += 1,
+                b'}' => brace = (brace - 1).max(0),
+                b'(' if angle == 0 && brace == 0 => {
+                    open = Some(i);
+                    paren = 1;
+                }
+                _ => {}
+            }
+        } else {
+            match b {
+                b'(' => paren += 1,
+                b')' => {
+                    paren -= 1;
+                    if paren == 0 {
+                        return Some((open?, i));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits a comma-separated list at nesting depth 0, ignoring `->` arrows.
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut angle: i32 = 0;
+    let mut paren: i32 = 0;
+    let mut bracket: i32 = 0;
+    let mut brace: i32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'-' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
+            continue;
+        }
+        match b {
+            b'<' => angle += 1,
+            b'>' => angle = (angle - 1).max(0),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'{' => brace += 1,
+            b'}' => brace = (brace - 1).max(0),
+            b',' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                let part = s[start..i].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Parses `_123` into `123` when the whole string is a MIR local identifier.
+fn parse_local_id(s: &str) -> Option<u32> {
+    let rest = s.strip_prefix('_')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// Parses `<file>:<L1>:<C1>: <L2>:<C2>` from the right so Windows drive colons (`C:/...`) survive.
+fn parse_impl_span(inner: &str) -> Option<ImplSpan> {
+    let (left, right) = inner.rsplit_once(": ")?;
+    let (end_line_s, end_col_s) = right.trim().rsplit_once(':')?;
+    let end_line: u32 = end_line_s.trim().parse().ok()?;
+    let end_col: u32 = end_col_s.trim().parse().ok()?;
+
+    let (file_and_line, start_col_s) = left.trim().rsplit_once(':')?;
+    let (file_part, start_line_s) = file_and_line.rsplit_once(':')?;
+    let start_line: u32 = start_line_s.trim().parse().ok()?;
+    let start_col: u32 = start_col_s.trim().parse().ok()?;
+    let file = norm_slash(file_part.trim());
+    if file.is_empty() {
+        return None;
+    }
+    Some(ImplSpan {
+        file,
+        start_line,
+        start_col,
+        end_line,
+        end_col,
+    })
+}
+
+/// Parses the function path before `(` in `fn <head>(...) -> ... {`.
+/// Returns `None` for closures, coroutines, async bodies, promoted items, or malformed headers.
+pub(crate) fn parse_fn_header(head: &str) -> Option<MirFnHeader> {
+    let head = head.trim();
+    if head.is_empty()
+        || head.contains("{closure#")
+        || head.contains("{coroutine#")
+        || head.contains("{async")
+        || head.contains("promoted[")
+    {
+        return None;
+    }
+    if let Some(impl_idx) = head.find("<impl at ") {
+        let prefix_part = &head[..impl_idx];
+        let rest = &head[impl_idx + "<impl at ".len()..];
+        let close = rest.find('>')?;
+        let span_inner = &rest[..close];
+        let after = &rest[close + 1..];
+        let method = after.strip_prefix("::")?;
+        // Nested impl inside impl or extra path segments after method are out of scope.
+        if method.is_empty() || method.contains("::") || method.contains('<') {
+            return None;
+        }
+        let impl_span = parse_impl_span(span_inner)?;
+        let module_prefix = if prefix_part.is_empty() {
+            Vec::new()
+        } else {
+            let trimmed = prefix_part.strip_suffix("::")?;
+            trimmed
+                .split("::")
+                .map(|s| s.strip_prefix("r#").unwrap_or(s).to_string())
+                .collect()
+        };
+        return Some(MirFnHeader::ImplMethod {
+            module_prefix,
+            impl_span,
+            method: method.strip_prefix("r#").unwrap_or(method).to_string(),
+        });
+    }
+    if head.contains('<') || head.contains('>') || head.contains('{') || head.contains('}') {
+        return None;
+    }
+    let segments: Vec<String> = head
+        .split("::")
+        .map(|s| s.trim().strip_prefix("r#").unwrap_or(s.trim()).to_string())
+        .collect();
+    if segments.is_empty() || segments.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    Some(MirFnHeader::PathFn { segments })
+}
+
+/// Parses all non-CTFE, non-closure `fn` items from a stable textual MIR unit.
+pub(crate) fn parse_mir_functions(text: &str) -> Vec<ParsedMirFn> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut next_is_ctfe = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed == "// MIR FOR CTFE" {
+            next_is_ctfe = true;
+            i += 1;
+            continue;
+        }
+        if !line.starts_with("fn ") {
+            if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                next_is_ctfe = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        let is_ctfe = next_is_ctfe;
+        next_is_ctfe = false;
+
+        // Collect body lines until top-level closing `}`.
+        let hdr = line;
+        let mut j = i + 1;
+        while j < lines.len() && lines[j] != "}" {
+            j += 1;
+        }
+        let body = &lines[i + 1..j];
+        i = if j < lines.len() { j + 1 } else { j };
+
+        if is_ctfe {
+            continue;
+        }
+        let Some(after_fn) = hdr.strip_prefix("fn ") else {
+            continue;
+        };
+        let Some((open_p, close_p)) = find_param_parens(after_fn) else {
+            continue;
+        };
+        let Some(header) = parse_fn_header(&after_fn[..open_p]) else {
+            continue;
+        };
+        let params_str = &after_fn[open_p + 1..close_p];
+        let mut params = Vec::new();
+        for part in split_top_level_commas(params_str) {
+            if let Some((lhs, rhs)) = part.split_once(':')
+                && let Some(id) = parse_local_id(lhs.trim())
+            {
+                params.push((id, rhs.trim().to_string()));
+            }
+        }
+
+        let mut locals = HashMap::new();
+        let mut blocks = HashMap::new();
+        let mut cur_bb: Option<(u32, bool, Vec<String>)> = None;
+
+        for &bl in body {
+            let t = bl.trim();
+            if let Some((bb_id, is_cleanup, ref mut bb_lines)) = cur_bb {
+                if t == "}" {
+                    let terminator = bb_lines.pop();
+                    let stmts = std::mem::take(bb_lines);
+                    blocks.insert(
+                        bb_id,
+                        MirBasicBlock {
+                            id: bb_id,
+                            is_cleanup,
+                            stmts,
+                            terminator,
+                        },
+                    );
+                    cur_bb = None;
+                } else if !t.is_empty() && !t.starts_with("//") {
+                    bb_lines.push(t.to_string());
+                }
+                continue;
+            }
+
+            if let Some((bb_id, is_cleanup)) = parse_bb_header(t) {
+                cur_bb = Some((bb_id, is_cleanup, Vec::new()));
+            } else if let Some((id, ty)) = parse_local_decl(t) {
+                locals.insert(id, ty);
+            }
+        }
+
+        out.push(ParsedMirFn {
+            header,
+            params,
+            locals,
+            blocks,
+        });
+    }
+    out
+}
+
+/// Parses `bb12: {` or `bb12 (cleanup): {`.
+fn parse_bb_header(trimmed: &str) -> Option<(u32, bool)> {
+    let rest = trimmed.strip_prefix("bb")?;
+    let digits_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let id: u32 = rest[..digits_end].parse().ok()?;
+    let tail = rest[digits_end..].trim();
+    if tail == ": {" {
+        Some((id, false))
+    } else if tail == "(cleanup): {" {
+        Some((id, true))
+    } else {
+        None
+    }
+}
+
+/// Parses `let _12: some::Type;` or `let mut _12: some::Type;`.
+fn parse_local_decl(trimmed: &str) -> Option<(u32, String)> {
+    let rest = trimmed.strip_prefix("let ")?;
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    let body = rest.strip_suffix(';')?;
+    let (lhs, rhs) = body.split_once(':')?;
+    let id = parse_local_id(lhs.trim())?;
+    let ty = rhs.trim();
+    if ty.is_empty() {
+        return None;
+    }
+    Some((id, ty.to_string()))
+}
+
+/// Parses a plain local `drop(_N) -> ...;` terminator, returning `Some(N)`.
+/// Rejects projections like `drop((_1.0: T))`, `drop((*_1))`, `drop(_1[_2])`.
+fn parse_local_drop_terminator(term: &str) -> Option<u32> {
+    let rest = term.strip_prefix("drop(")?;
+    let close = rest.find(')')?;
+    let inside = rest[..close].trim();
+    let after = rest[close + 1..].trim_start();
+    if !after.starts_with("->") {
+        return None;
+    }
+    parse_local_id(inside)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoolVal {
+    False,
+    True,
+    Top,
+}
+
+impl BoolVal {
+    fn join(self, other: Self) -> Self {
+        if self == other { self } else { Self::Top }
+    }
+
+    fn negate(self) -> Self {
+        match self {
+            Self::False => Self::True,
+            Self::True => Self::False,
+            Self::Top => Self::Top,
+        }
+    }
+}
+
+/// Returns true if `line` takes the address of `_id` (`&_id`, `&mut _id`, `&raw const _id`, `&raw mut _id`).
+fn line_takes_addr_of_local(line: &str, out: &mut HashSet<u32>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            // Skip optional `raw`, `const`, `mut` keywords.
+            loop {
+                let rem = &line[j..];
+                if let Some(next) = rem
+                    .strip_prefix("raw")
+                    .or_else(|| rem.strip_prefix("const"))
+                    .or_else(|| rem.strip_prefix("mut"))
+                    && next.starts_with(|c: char| c.is_ascii_whitespace())
+                {
+                    j = line.len() - next.trim_start().len();
+                } else {
+                    break;
+                }
+            }
+            if bytes.get(j) == Some(&b'_') {
+                let start = j + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start
+                    && bytes
+                        .get(end)
+                        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                    && let Ok(id) = line[start..end].parse::<u32>()
+                {
+                    out.insert(id);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Parses `copy _N` or `move _N`.
+fn parse_copy_or_move_local(expr: &str) -> Option<u32> {
+    let e = expr.trim();
+    let rest = e
+        .strip_prefix("copy ")
+        .or_else(|| e.strip_prefix("move "))?;
+    parse_local_id(rest.trim())
+}
+
+/// Parses `bb<N>` token.
+fn parse_bb_id(tok: &str) -> Option<u32> {
+    let rest = tok.trim().strip_prefix("bb")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+/// Parses target `(label, bb_id)` pairs after `->` in a MIR terminator.
+/// Handles `[return: bb1, unwind: bb2]`, `[return: bb1, unwind continue]`, `unwind: bb2`, etc.
+fn parse_labeled_targets(after_arrow: &str) -> Vec<(&str, u32)> {
+    let s = after_arrow.trim().trim_end_matches(';').trim();
+    let inner = s
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .unwrap_or(s);
+    let mut out = Vec::new();
+    for part in inner.split(',') {
+        let part = part.trim();
+        if let Some((label, target)) = part.split_once(':')
+            && let Some(bb) = parse_bb_id(target.trim())
+        {
+            out.push((label.trim(), bb));
+        }
+    }
+    out
+}
+
+/// Runs forward CFG reachability with sound boolean drop-flag constant propagation on `func`.
+pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
+    let mut out = FnDropAnalysis::default();
+
+    // Collect every basic block that executes a local `drop(_N)`.
+    let mut all_local_drops: Vec<(u32, bool, u32)> = Vec::new();
+    for bb in func.blocks.values() {
+        if let Some(term) = &bb.terminator
+            && let Some(local) = parse_local_drop_terminator(term)
+        {
+            all_local_drops.push((bb.id, bb.is_cleanup, local));
+        }
+    }
+    if all_local_drops.is_empty() || !func.blocks.contains_key(&0) {
+        return out;
+    }
+
+    // Track non-address-taken `bool` locals (never parameters).
+    let param_ids: HashSet<u32> = func.params.iter().map(|(id, _)| *id).collect();
+    let mut addr_taken = HashSet::new();
+    for bb in func.blocks.values() {
+        for stmt in &bb.stmts {
+            line_takes_addr_of_local(stmt, &mut addr_taken);
+        }
+        if let Some(term) = &bb.terminator {
+            line_takes_addr_of_local(term, &mut addr_taken);
+        }
+    }
+    let mut tracked_ids: Vec<u32> = func
+        .locals
+        .iter()
+        .filter(|(id, ty)| {
+            ty.as_str() == "bool" && !param_ids.contains(id) && !addr_taken.contains(id)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    tracked_ids.sort_unstable();
+    let tracked_idx: HashMap<u32, usize> = tracked_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+    let n_tracked = tracked_ids.len();
+
+    let mut in_state: HashMap<u32, Vec<BoolVal>> = HashMap::new();
+    in_state.insert(0, vec![BoolVal::Top; n_tracked]);
+    let mut worklist: Vec<u32> = vec![0];
+
+    while let Some(bb_id) = worklist.pop() {
+        let Some(bb) = func.blocks.get(&bb_id) else {
+            continue;
+        };
+        let mut st = in_state[&bb_id].clone();
+
+        // Statement transfer.
+        for stmt in &bb.stmts {
+            let s = stmt.trim().trim_end_matches(';').trim();
+            if let Some(inner) = s
+                .strip_prefix("StorageDead(")
+                .and_then(|r| r.strip_suffix(')'))
+            {
+                if let Some(id) = parse_local_id(inner.trim())
+                    && let Some(&idx) = tracked_idx.get(&id)
+                {
+                    st[idx] = BoolVal::Top;
+                }
+                continue;
+            }
+            if let Some((lhs_raw, rhs_raw)) = s.split_once('=') {
+                let lhs = lhs_raw.trim();
+                let rhs = rhs_raw.trim();
+                if let Some(id) = parse_local_id(lhs)
+                    && let Some(&idx) = tracked_idx.get(&id)
+                {
+                    st[idx] = if rhs == "const false" {
+                        BoolVal::False
+                    } else if rhs == "const true" {
+                        BoolVal::True
+                    } else if let Some(src) = parse_copy_or_move_local(rhs) {
+                        tracked_idx.get(&src).map_or(BoolVal::Top, |&sidx| st[sidx])
+                    } else if let Some(inner) =
+                        rhs.strip_prefix("Not(").and_then(|r| r.strip_suffix(')'))
+                        && let Some(src) = parse_copy_or_move_local(inner)
+                    {
+                        tracked_idx
+                            .get(&src)
+                            .map_or(BoolVal::Top, |&sidx| st[sidx].negate())
+                    } else {
+                        BoolVal::Top
+                    };
+                }
+            }
+        }
+
+        // Terminator transfer.
+        let Some(term) = &bb.terminator else {
+            continue;
+        };
+        let term = term.trim();
+        let mut edges: Vec<(u32, Vec<BoolVal>)> = Vec::new();
+
+        if let Some(rest) = term.strip_prefix("goto -> ") {
+            if let Some(tgt) = parse_bb_id(rest.trim_end_matches(';')) {
+                edges.push((tgt, st));
+            }
+        } else if let Some(rest) = term.strip_prefix("switchInt(") {
+            if let Some((scrut, arrow_rest)) = rest.split_once(") -> ") {
+                let scrut = scrut.trim();
+                let arms_str = arrow_rest
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|r| r.strip_suffix(']'))
+                    .unwrap_or("");
+                let mut arms: Vec<(&str, u32)> = Vec::new();
+                for arm in arms_str.split(',') {
+                    if let Some((k, tgt)) = arm.split_once(':')
+                        && let Some(bb_t) = parse_bb_id(tgt.trim())
+                    {
+                        arms.push((k.trim(), bb_t));
+                    }
+                }
+                let scrut_idx =
+                    parse_copy_or_move_local(scrut).and_then(|id| tracked_idx.get(&id).copied());
+                let val = if scrut == "const false"
+                    || scrut.starts_with("const 0_")
+                    || scrut == "const 0"
+                {
+                    BoolVal::False
+                } else if scrut == "const true"
+                    || scrut.starts_with("const 1_")
+                    || scrut == "const 1"
+                {
+                    BoolVal::True
+                } else {
+                    scrut_idx.map_or(BoolVal::Top, |idx| st[idx])
+                };
+
+                match val {
+                    BoolVal::False => {
+                        let mut matched = false;
+                        for &(k, tgt) in &arms {
+                            if k == "0" || k == "false" {
+                                edges.push((tgt, st.clone()));
+                                matched = true;
+                            }
+                        }
+                        if !matched {
+                            for &(k, tgt) in &arms {
+                                if k == "otherwise" {
+                                    edges.push((tgt, st.clone()));
+                                }
+                            }
+                        }
+                    }
+                    BoolVal::True => {
+                        let mut matched = false;
+                        for &(k, tgt) in &arms {
+                            if k == "1" || k == "true" {
+                                edges.push((tgt, st.clone()));
+                                matched = true;
+                            }
+                        }
+                        if !matched {
+                            for &(k, tgt) in &arms {
+                                if k == "otherwise" {
+                                    edges.push((tgt, st.clone()));
+                                }
+                            }
+                        }
+                    }
+                    BoolVal::Top => {
+                        let has_false_arm = arms.iter().any(|(k, _)| *k == "0" || *k == "false");
+                        let has_true_arm = arms.iter().any(|(k, _)| *k == "1" || *k == "true");
+                        for &(k, tgt) in &arms {
+                            let mut nst = st.clone();
+                            if let Some(idx) = scrut_idx {
+                                if k == "0" || k == "false" {
+                                    nst[idx] = BoolVal::False;
+                                } else if k == "1" || k == "true" {
+                                    nst[idx] = BoolVal::True;
+                                } else if k == "otherwise" {
+                                    if has_false_arm && !has_true_arm {
+                                        nst[idx] = BoolVal::True;
+                                    } else if has_true_arm && !has_false_arm {
+                                        nst[idx] = BoolVal::False;
+                                    }
+                                }
+                            }
+                            edges.push((tgt, nst));
+                        }
+                    }
+                }
+            }
+        } else if term.starts_with("falseEdge") || term.starts_with("falseUnwind") {
+            if let Some((_, after)) = term.split_once("->") {
+                for (label, tgt) in parse_labeled_targets(after) {
+                    if label == "real" {
+                        edges.push((tgt, st.clone()));
+                    }
+                }
+            }
+        } else if term == "return;"
+            || term == "resume;"
+            || term == "unreachable;"
+            || term.starts_with("terminate(")
+            || term.starts_with("tailcall ")
+        {
+            // No successors.
+        } else if let Some((before_arrow, after_arrow)) = term.rsplit_once("->") {
+            // Call, drop, assert, yield, inline asm.
+            let ret_lhs_idx = before_arrow
+                .split_once('=')
+                .and_then(|(lhs, _)| parse_local_id(lhs.trim()))
+                .and_then(|id| tracked_idx.get(&id).copied());
+            for (label, tgt) in parse_labeled_targets(after_arrow) {
+                let mut nst = st.clone();
+                if matches!(label, "return" | "success" | "resume" | "target")
+                    && let Some(idx) = ret_lhs_idx
+                {
+                    nst[idx] = BoolVal::Top;
+                }
+                edges.push((tgt, nst));
+            }
+        }
+
+        for (tgt, nst) in edges {
+            if !func.blocks.contains_key(&tgt) {
+                continue;
+            }
+            match in_state.get_mut(&tgt) {
+                None => {
+                    in_state.insert(tgt, nst);
+                    worklist.push(tgt);
+                }
+                Some(cur) => {
+                    let mut changed = false;
+                    for (c, n) in cur.iter_mut().zip(nst.iter()) {
+                        let joined = c.join(*n);
+                        if joined != *c {
+                            *c = joined;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        worklist.push(tgt);
+                    }
+                }
+            }
+        }
+    }
+
+    // Aggregate live vs dead local drops.
+    let param_map: HashMap<u32, &str> = func
+        .params
+        .iter()
+        .map(|(id, ty)| (*id, ty.as_str()))
+        .collect();
+    let mut live_by_local: HashMap<u32, (bool, bool)> = HashMap::new();
+    let mut dead_set: HashSet<u32> = HashSet::new();
+
+    for (bb_id, is_cleanup, local) in all_local_drops {
+        if in_state.contains_key(&bb_id) {
+            let entry = live_by_local.entry(local).or_insert((false, false));
+            if is_cleanup {
+                entry.1 = true;
+            } else {
+                entry.0 = true;
+            }
+        } else {
+            dead_set.insert(local);
+        }
+    }
+
+    let mut live_locals: Vec<u32> = live_by_local.keys().copied().collect();
+    live_locals.sort_unstable();
+    for local in live_locals {
+        let (has_normal, has_cleanup) = live_by_local[&local];
+        let (is_param, ty) = if let Some(&ty) = param_map.get(&local) {
+            (true, ty.to_string())
+        } else if let Some(ty) = func.locals.get(&local) {
+            (false, ty.clone())
+        } else {
+            continue;
+        };
+        let path_kind = match (has_normal, has_cleanup) {
+            (true, true) => DropPathKind::NormalAndUnwind,
+            (true, false) => DropPathKind::NormalOnly,
+            (false, true) => DropPathKind::UnwindOnly,
+            (false, false) => continue,
+        };
+        out.live.push(LiveLocalDrop {
+            local,
+            is_param,
+            ty,
+            path_kind,
+        });
+    }
+    let mut dead: Vec<u32> = dead_set
+        .into_iter()
+        .filter(|id| !live_by_local.contains_key(id))
+        .collect();
+    dead.sort_unstable();
+    out.dead_drops = dead;
+    out
+}
+
+/// Parsed concrete owned type path from a MIR type string (top-level generics stripped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MirTypePath {
+    segments: Vec<String>,
+}
+
+/// Parses a MIR type string into a concrete owned path (rejecting references, pointers, tuples,
+/// arrays/slices, `dyn`, `impl`, `fn`, closures, primitives, and `!`).
+fn parse_concrete_mir_type(raw: &str) -> Option<MirTypePath> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.starts_with('&')
+        || s.starts_with('*')
+        || s.starts_with('(')
+        || s.starts_with('[')
+        || s.starts_with('{')
+        || s.starts_with('<')
+        || s.starts_with("dyn ")
+        || s.starts_with("impl ")
+        || s.starts_with("fn(")
+        || s.starts_with("unsafe ")
+        || s.starts_with("extern ")
+        || s.starts_with("for<")
+        || s == "!"
+    {
+        return None;
+    }
+
+    // Strip optional trailing `<...>` generic arguments at the top level.
+    let base = if let Some(open) = s.find('<') {
+        // Verify matching `>` reaches the very end of `s`.
+        let bytes = s.as_bytes();
+        let mut depth: i32 = 0;
+        let mut end = None;
+        let mut i = open;
+        while i < bytes.len() {
+            if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'>') {
+                i += 2;
+                continue;
+            }
+            match bytes[i] {
+                b'<' => depth += 1,
+                b'>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let close = end?;
+        if !s[close + 1..].trim().is_empty() {
+            return None;
+        }
+        s[..open].trim()
+    } else {
+        s
+    };
+
+    let mut segments = Vec::new();
+    for seg in base.split("::") {
+        let seg = seg.trim();
+        let seg = seg.strip_prefix("r#").unwrap_or(seg);
+        if seg.is_empty()
+            || !seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || seg.starts_with(|c: char| c.is_ascii_digit())
+        {
+            return None;
+        }
+        segments.push(seg.to_string());
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    if segments.len() == 1
+        && matches!(
+            segments[0].as_str(),
+            "bool"
+                | "char"
+                | "str"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "f32"
+                | "f64"
+        )
+    {
+        return None;
+    }
+    Some(MirTypePath { segments })
+}
+
+/// Converts a 1-based `(line, char_col)` MIR position into a 0-based UTF-8 byte-offset [`Pos`].
+fn mir_pos_to_scip(text: Option<&str>, line_1: u32, col_1: u32) -> Pos {
+    let line0 = line_1.saturating_sub(1);
+    let char_col0 = col_1.saturating_sub(1) as usize;
+    let byte_col = text
+        .and_then(|t| t.lines().nth(line0 as usize))
+        .map_or(char_col0, |line| {
+            line.char_indices()
+                .nth(char_col0)
+                .map_or(line.len(), |(b, _)| b)
+        });
+    Pos {
+        line: line0,
+        col: byte_col as u32,
+    }
+}
+
+/// Distinguishes a module-level workspace type from a function-local shadowing type that
+/// `rust-analyzer scip` assigns the same SCIP symbol string.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TypeId {
+    sym: Sym,
+    local_scope: Option<usize>,
+}
+
+/// Whether `symbol` is `core::ops::drop::Drop` or `std::ops::drop::Drop` (never a workspace trait).
+fn is_std_drop_trait(symbol: &str, members: &HashSet<&str>) -> bool {
+    let Some(sym) = Symbol::parse(symbol) else {
+        return false;
+    };
+    if members.contains(sym.package.as_str()) {
+        return false;
+    }
+    matches!(sym.package.as_str(), "core" | "std")
+        && sym.descriptors.last() == Some(&Desc::Type("Drop".into()))
+}
+
+/// Computes a document's crate-relative module path segments (e.g. `crates/foo/src/a/b.rs` -> `["a", "b"]`).
+fn doc_module_segments(ctx: &Ctx, doc: usize, target_src: &str) -> Vec<String> {
+    let d = &ctx.ix.documents[doc];
+    if d.path == target_src {
+        return Vec::new();
+    }
+    // Prefer SCIP namespaces of a top-level non-module def in `doc` when unambiguous (handles #[path]).
+    let mut shortest_ns: Option<Vec<String>> = None;
+    for def in &d.defs {
+        let kind = ctx.ix.kind(&def.symbol);
+        if kind == Kind::Module || kind == Kind::Field || kind == Kind::Variant {
+            continue;
+        }
+        let Some(sym) = Symbol::parse(&def.symbol) else {
+            continue;
+        };
+        let ns: Vec<String> = sym
+            .descriptors
+            .iter()
+            .take_while(|x| matches!(x, Desc::Namespace(_)))
+            .map(|x| match x {
+                Desc::Namespace(n) => n.clone(),
+                _ => unreachable!(),
+            })
+            .collect();
+        if shortest_ns.as_ref().is_none_or(|cur| ns.len() < cur.len()) {
+            shortest_ns = Some(ns);
+        }
+    }
+    if let Some(ns) = shortest_ns {
+        return ns;
+    }
+    // Fallback for barrel files containing only `pub use` items: derive from path relative to target root.
+    let dir = module_dir(target_src);
+    let rel = d.path.strip_prefix(&dir).unwrap_or(&d.path);
+    let rel = rel.strip_suffix(".rs").unwrap_or(rel);
+    let rel = rel.strip_suffix("/mod").unwrap_or(rel);
+    if rel.is_empty() || matches!(rel, "lib" | "main" | "mod") {
+        Vec::new()
+    } else {
+        rel.split('/')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect()
+    }
+}
+
+/// Whether document `doc` can belong to Cargo target `(pkg_idx, target_idx)`.
+fn doc_in_target(ctx: &Ctx, doc: usize, pkg_idx: usize, target_idx: usize) -> bool {
+    match ctx.target_of_doc(doc) {
+        Some((p, t)) => p == pkg_idx && t == target_idx,
+        None => {
+            let path = &ctx.ix.documents[doc].path;
+            let pkg = &ctx.ws.packages[pkg_idx];
+            if ctx
+                .ws
+                .package_of(path)
+                .is_none_or(|p| !std::ptr::eq(p, pkg))
+            {
+                return false;
+            }
+            let dir = module_dir(&pkg.targets[target_idx].src_path);
+            path.starts_with(&dir)
+        }
+    }
+}
+
+/// Finds the innermost `ImplInfo` in `doc` containing `at`.
+fn innermost_impl<'c, 'a>(ctx: &'c Ctx<'a>, doc: usize, at: Pos) -> Option<(usize, &'c ImplInfo)> {
+    ctx.syntax[doc]
+        .as_ref()?
+        .impls
+        .iter()
+        .enumerate()
+        .filter(|(_, im)| im.range.contains(at))
+        .max_by_key(|(_, im)| im.range.start)
+}
+
+/// Matches a MIR `<impl at file:L1:C1: L2:C2>` position to its `ImplInfo` index in `doc`.
+fn match_mir_impl_block(ctx: &Ctx, doc: usize, span: &ImplSpan) -> Option<usize> {
+    let syn = ctx.syntax[doc].as_ref()?;
+    let impl_pos = mir_pos_to_scip(ctx.text(doc), span.start_line, span.start_col);
+    let mut matches: Vec<(usize, &ImplInfo)> = syn
+        .impls
+        .iter()
+        .enumerate()
+        .filter(|(_, im)| {
+            if !im.range.contains(impl_pos) {
+                return false;
+            }
+            // Match `impl ...` directly or `unsafe impl ...` (where MIR span starts at `unsafe`
+            // right before `impl_at` inside the same impl header, never inside a method body).
+            im.impl_at == impl_pos
+                || (impl_pos < im.impl_at && im.impl_at.line - impl_pos.line <= 1)
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort_by_key(|(_, im)| std::cmp::Reverse(im.range.start));
+    // Prefer exact `impl_at` hit, else innermost enclosing impl header.
+    if let Some((idx, _)) = matches.iter().find(|(_, im)| im.impl_at == impl_pos) {
+        return Some(*idx);
+    }
+    Some(matches[0].0)
+}
+
+/// Computes transitive normal dependency reachability per workspace package index.
+fn reachable_workspace_packages(ctx: &Ctx) -> Vec<Option<HashSet<usize>>> {
+    let name_to_idx: HashMap<&str, usize> = ctx
+        .ws
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.as_str(), i))
+        .collect();
+    let n = ctx.ws.packages.len();
+    let mut out = Vec::with_capacity(n);
+    for start in 0..n {
+        if ctx.ws.packages[start].deps.is_none() {
+            out.push(None);
+            continue;
+        }
+        let mut seen = HashSet::from([start]);
+        let mut stack = vec![start];
+        while let Some(cur) = stack.pop() {
+            if let Some(deps) = &ctx.ws.packages[cur].deps {
+                for dep in deps {
+                    if let Some(&di) = name_to_idx.get(dep.as_str())
+                        && seen.insert(di)
+                    {
+                        stack.push(di);
+                    }
+                }
+            }
+        }
+        out.push(Some(seen));
+    }
+    out
+}
+
+type WorkspaceTypePaths = HashMap<(usize, String), Vec<(Option<usize>, TypeId)>>;
+type ParsedUnit = (Option<(usize, usize)>, bool, Vec<ParsedMirFn>);
+
+struct DropIndex<'a> {
+    ctx: &'a Ctx<'a>,
+    defs: &'a [Def],
+    /// `crate_ident` (`target.name.replace('-', "_")`) -> workspace `(pkg_idx, target_idx)` for lib targets.
+    crate_ident_to_lib: HashMap<String, Vec<(usize, usize)>>,
+    /// Per package: transitive reachable workspace package indices (`None` if deps metadata absent).
+    reachable_pkgs: Vec<Option<HashSet<usize>>>,
+    /// `(pkg_idx, crate_rel_path)` -> `(target_opt, TypeId)` for canonical type defs and `pub use` re-exports.
+    type_by_path: WorkspaceTypePaths,
+    /// How many distinct workspace type definitions share a `TypeId` (detects intra-function collisions).
+    type_def_count: HashMap<TypeId, usize>,
+    /// Workspace `type Alias = Target;` definitions: `TypeId` -> `(doc, rhs TyRaw)`.
+    aliases: HashMap<TypeId, Vec<(usize, TyRaw)>>,
+    /// `TypeId` -> active `Role::Graph` `Drop::drop` def indices.
+    drop_impls: HashMap<TypeId, Vec<usize>>,
+    /// Known workspace type names that have a `Drop::drop` impl (for accurate unresolved diagnostics).
+    drop_type_names: HashSet<String>,
+    /// Per `(pkg_idx, target_idx)` with a full rustc `MirUnit`: set of `(doc, impl_idx)` whose `::drop` was compiled.
+    compiled_drop_impls: HashMap<(usize, usize), HashSet<(usize, usize)>>,
+}
+
+impl<'a> DropIndex<'a> {
+    fn build(
+        ctx: &'a Ctx<'a>,
+        defs: &'a [Def],
+        members: &HashSet<&str>,
+        skip_doc: &[bool],
+        parsed_units: &[ParsedUnit],
+    ) -> Self {
+        let mut crate_ident_to_lib: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let pkg_name_to_idx: HashMap<&str, usize> = ctx
+            .ws
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.name.as_str(), i))
+            .collect();
+        for (pi, p) in ctx.ws.packages.iter().enumerate() {
+            let mut has_lib = false;
+            for (ti, t) in p.targets.iter().enumerate() {
+                if t.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str())) {
+                    has_lib = true;
+                    crate_ident_to_lib
+                        .entry(t.name.replace('-', "_"))
+                        .or_default()
+                        .push((pi, ti));
+                }
+            }
+            if !has_lib && !p.targets.is_empty() {
+                crate_ident_to_lib
+                    .entry(p.name.replace('-', "_"))
+                    .or_default()
+                    .push((pi, 0));
+            }
+        }
+
+        let reachable_pkgs = reachable_workspace_packages(ctx);
+
+        // 1. Collect all workspace Type defs (separating aliases from concrete ADTs).
+        let mut type_by_path = WorkspaceTypePaths::new();
+        let mut type_def_count: HashMap<TypeId, usize> = HashMap::new();
+        let mut aliases: HashMap<TypeId, Vec<(usize, TyRaw)>> = HashMap::new();
+
+        for (di, d) in ctx.ix.documents.iter().enumerate() {
+            if skip_doc[di] {
+                continue;
+            }
+            let syn = ctx.syntax[di].as_ref();
+            let target_opt = ctx.target_of_doc(di).map(|(_, t)| t);
+            for def in &d.defs {
+                if ctx.ix.kind(&def.symbol) != Kind::Type {
+                    continue;
+                }
+                let Some(sym) = Symbol::parse(&def.symbol) else {
+                    continue;
+                };
+                if !members.contains(sym.package.as_str()) {
+                    continue;
+                }
+                let Some(&pi) = pkg_name_to_idx.get(sym.package.as_str()) else {
+                    continue;
+                };
+                let enclosing_fn = ctx.enclosing(di, def.at);
+                if let Some(f) = enclosing_fn
+                    && defs[f].role != Role::Graph
+                {
+                    continue;
+                }
+                let tid = TypeId {
+                    sym: def.symbol.clone(),
+                    local_scope: enclosing_fn,
+                };
+                // Check if this is a `type Alias = Target;`.
+                if let Some(ti) = syn.and_then(|s| s.type_items.iter().find(|t| t.at == def.at))
+                    && ti.kind == TypeItemKind::Alias
+                {
+                    if let Some(rhs) = &ti.alias_target {
+                        aliases.entry(tid).or_default().push((di, rhs.clone()));
+                    }
+                    continue;
+                }
+
+                *type_def_count.entry(tid.clone()).or_default() += 1;
+                let crate_path = if let Some(f) = enclosing_fn {
+                    let fn_path = defs[f].sym.crate_path();
+                    let raw_cp = sym.crate_path();
+                    if raw_cp.starts_with(&format!("{fn_path}::")) {
+                        raw_cp
+                    } else if let Some(Desc::Type(ty_name)) = sym.descriptors.last() {
+                        format!("{fn_path}::{ty_name}")
+                    } else {
+                        raw_cp
+                    }
+                } else {
+                    sym.crate_path()
+                };
+                type_by_path
+                    .entry((pi, crate_path))
+                    .or_default()
+                    .push((target_opt, tid));
+            }
+        }
+
+        // Helper to resolve workspace type aliases conservatively (before `self` is constructed).
+        let resolve_alias_raw = |start: &TypeId| -> Option<TypeId> {
+            let mut cur = start.clone();
+            let mut visited = HashSet::new();
+            for _ in 0..8 {
+                let Some(list) = aliases.get(&cur) else {
+                    return Some(cur);
+                };
+                if list.len() != 1 || !visited.insert(cur.clone()) {
+                    return None;
+                }
+                let (adoc, rhs) = &list[0];
+                let TyRaw::Path {
+                    at, qself: false, ..
+                } = rhs
+                else {
+                    return None;
+                };
+                let target_raw = ctx.symbol_at(*adoc, *at)?;
+                if ctx.ix.kind(target_raw) != Kind::Type {
+                    return None;
+                }
+                let target_sym = Symbol::parse(target_raw)?;
+                if !members.contains(target_sym.package.as_str()) {
+                    return None;
+                }
+                let next_scope = cur.local_scope.filter(|&f| {
+                    let cand = TypeId {
+                        sym: Sym::from(target_raw),
+                        local_scope: Some(f),
+                    };
+                    type_def_count.contains_key(&cand) || aliases.contains_key(&cand)
+                });
+                cur = TypeId {
+                    sym: Sym::from(target_raw),
+                    local_scope: next_scope,
+                };
+            }
+            None
+        };
+
+        // 2. Collect module-level `pub use` re-exports into `type_by_path`.
+        for (di, d) in ctx.ix.documents.iter().enumerate() {
+            if skip_doc[di] {
+                continue;
+            }
+            let Some(syn) = ctx.syntax[di].as_ref() else {
+                continue;
+            };
+            if syn.reexports.is_empty() {
+                continue;
+            }
+            let Some(pkg) = ctx.ws.package_of(&d.path) else {
+                continue;
+            };
+            let Some(&pi) = pkg_name_to_idx.get(pkg.name.as_str()) else {
+                continue;
+            };
+            let target_opt = ctx.target_of_doc(di).map(|(_, t)| t);
+            let target_src = target_opt
+                .and_then(|t| pkg.targets.get(t))
+                .or_else(|| pkg.targets.first())
+                .map_or("", |t| t.src_path.as_str());
+            let doc_mods = doc_module_segments(ctx, di, target_src);
+
+            for re in &syn.reexports {
+                let Some(target_raw) = ctx.symbol_at(di, re.target_at) else {
+                    continue;
+                };
+                if ctx.ix.kind(target_raw) != Kind::Type {
+                    continue;
+                }
+                let Some(target_sym) = Symbol::parse(target_raw) else {
+                    continue;
+                };
+                if !members.contains(target_sym.package.as_str()) {
+                    continue;
+                }
+                let raw_tid = TypeId {
+                    sym: Sym::from(target_raw),
+                    local_scope: None,
+                };
+                let Some(resolved) = resolve_alias_raw(&raw_tid) else {
+                    continue;
+                };
+                if !type_def_count.contains_key(&resolved) {
+                    continue;
+                }
+                let mut segs = doc_mods.clone();
+                segs.extend(re.inline_mods.iter().cloned());
+                segs.push(re.name.clone());
+                let exported_path = segs.join("::");
+                type_by_path
+                    .entry((pi, exported_path))
+                    .or_default()
+                    .push((target_opt, resolved));
+            }
+        }
+
+        // 3. Index active `Role::Graph` manual `Drop::drop` implementations.
+        let mut drop_impls: HashMap<TypeId, Vec<usize>> = HashMap::new();
+        let mut drop_type_names: HashSet<String> = HashSet::new();
+
+        for (i, d) in defs.iter().enumerate() {
+            if d.role != Role::Graph || d.sym.method() != Some("drop") || d.sym.impl_of().is_none()
+            {
+                continue;
+            }
+            let Some((_, im)) = innermost_impl(ctx, d.doc, d.at) else {
+                continue;
+            };
+            let Some((_, trait_at)) = &im.trait_ else {
+                continue;
+            };
+            let Some(tr_sym) = ctx.symbol_at(d.doc, *trait_at) else {
+                continue;
+            };
+            if !is_std_drop_trait(tr_sym, members) {
+                continue;
+            }
+            let TyRaw::Path {
+                at: self_at,
+                qself: false,
+                ..
+            } = &im.self_ty
+            else {
+                continue;
+            };
+            let Some(self_raw) = ctx.symbol_at(d.doc, *self_at) else {
+                continue;
+            };
+            if ctx.ix.kind(self_raw) != Kind::Type {
+                continue;
+            }
+            let Some(self_sym) = Symbol::parse(self_raw) else {
+                continue;
+            };
+            if !members.contains(self_sym.package.as_str()) {
+                continue;
+            }
+            let impl_fn = ctx.enclosing(d.doc, im.range.start);
+            let local_scope = impl_fn.filter(|&f| {
+                let cand = TypeId {
+                    sym: Sym::from(self_raw),
+                    local_scope: Some(f),
+                };
+                type_def_count.contains_key(&cand) || aliases.contains_key(&cand)
+            });
+            let raw_tid = TypeId {
+                sym: Sym::from(self_raw),
+                local_scope,
+            };
+            let Some(resolved_tid) = resolve_alias_raw(&raw_tid) else {
+                continue;
+            };
+            if let Some(parsed) = Symbol::parse(&resolved_tid.sym)
+                && let Some(Desc::Type(ty_name)) = parsed.descriptors.last()
+            {
+                drop_type_names.insert(ty_name.clone());
+            }
+            drop_impls.entry(resolved_tid).or_default().push(i);
+        }
+
+        // 4. Record MIR-compiled `::drop` impl blocks per `(pkg_idx, target_idx)` from full rustc MIR.
+        let mut compiled_drop_impls: HashMap<(usize, usize), HashSet<(usize, usize)>> =
+            HashMap::new();
+        for (target_key, full_rustc, fns) in parsed_units {
+            let Some((pi, ti)) = *target_key else {
+                continue;
+            };
+            if !*full_rustc {
+                continue;
+            }
+            let entry = compiled_drop_impls.entry((pi, ti)).or_default();
+            for f in fns {
+                if let MirFnHeader::ImplMethod {
+                    impl_span, method, ..
+                } = &f.header
+                    && method == "drop"
+                    && let Some(doc) = find_doc_for_mir_file(ctx, pi, ti, &impl_span.file)
+                    && let Some(impl_idx) = match_mir_impl_block(ctx, doc, impl_span)
+                {
+                    entry.insert((doc, impl_idx));
+                }
+            }
+        }
+
+        Self {
+            ctx,
+            defs,
+            crate_ident_to_lib,
+            reachable_pkgs,
+            type_by_path,
+            type_def_count,
+            aliases,
+            drop_impls,
+            drop_type_names,
+            compiled_drop_impls,
+        }
+    }
+
+    fn resolve_alias(&self, start: &TypeId) -> Option<TypeId> {
+        let mut cur = start.clone();
+        let mut visited = HashSet::new();
+        for _ in 0..8 {
+            let Some(list) = self.aliases.get(&cur) else {
+                return Some(cur);
+            };
+            if list.len() != 1 || !visited.insert(cur.clone()) {
+                return None;
+            }
+            let (adoc, rhs) = &list[0];
+            let TyRaw::Path {
+                at, qself: false, ..
+            } = rhs
+            else {
+                return None;
+            };
+            let target_raw = self.ctx.symbol_at(*adoc, *at)?;
+            if self.ctx.ix.kind(target_raw) != Kind::Type {
+                return None;
+            }
+            let next_scope = cur.local_scope.filter(|&f| {
+                let cand = TypeId {
+                    sym: Sym::from(target_raw),
+                    local_scope: Some(f),
+                };
+                self.type_def_count.contains_key(&cand) || self.aliases.contains_key(&cand)
+            });
+            cur = TypeId {
+                sym: Sym::from(target_raw),
+                local_scope: next_scope,
+            };
+        }
+        None
+    }
+
+    /// Resolves a MIR `ParsedMirFn` in `(pkg_idx, target_idx)` to a unique `Role::Graph` caller `Def`.
+    fn resolve_caller(
+        &self,
+        pkg_idx: usize,
+        target_idx: usize,
+        func: &ParsedMirFn,
+        stats: &mut AnalysisStats,
+    ) -> Option<usize> {
+        let pkg_name = self.ctx.ws.packages[pkg_idx].name.as_str();
+        match &func.header {
+            MirFnHeader::ImplMethod {
+                module_prefix,
+                impl_span,
+                method,
+            } => {
+                let doc = find_doc_for_mir_file(self.ctx, pkg_idx, target_idx, &impl_span.file)?;
+                let impl_idx = match_mir_impl_block(self.ctx, doc, impl_span)?;
+                let mut cands: Vec<usize> = self
+                    .defs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| {
+                        d.role == Role::Graph
+                            && d.doc == doc
+                            && d.sym.package == pkg_name
+                            && d.sym.impl_of().is_some()
+                            && d.sym.method() == Some(method.as_str())
+                            && innermost_impl(self.ctx, doc, d.at).map(|(idx, _)| idx)
+                                == Some(impl_idx)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+
+                if !module_prefix.is_empty() && cands.len() > 1 {
+                    cands.retain(|&i| {
+                        impl_def_matches_prefix(self.ctx, self.defs, i, module_prefix)
+                    });
+                }
+                match cands.as_slice() {
+                    [one] => Some(*one),
+                    [] => None,
+                    _ => {
+                        stats.ambiguous_callers += 1;
+                        None
+                    }
+                }
+            }
+            MirFnHeader::PathFn { segments } => {
+                let joined = segments.join("::");
+                let exact: Vec<usize> = self
+                    .defs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| {
+                        d.role == Role::Graph
+                            && d.sym.package == pkg_name
+                            && d.sym.impl_of().is_none()
+                            && doc_in_target(self.ctx, d.doc, pkg_idx, target_idx)
+                            && d.sym.crate_path() == joined
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                match exact.as_slice() {
+                    [one] => {
+                        if fn_arity_compatible(self.ctx, self.defs, *one, func.params.len()) {
+                            return Some(*one);
+                        }
+                        return None;
+                    }
+                    [] => {}
+                    _ => {
+                        stats.ambiguous_callers += 1;
+                        return None;
+                    }
+                }
+
+                // Single bare segment: rustc `trimmed_def_paths` omits module prefixes for free
+                // functions when unambiguous in the crate. Accept ONLY if there is a unique active
+                // free function with that name in `(pkg_idx, target_idx)` and compatible arity.
+                if segments.len() == 1 {
+                    let name = segments[0].as_str();
+                    let free_cands: Vec<usize> = self
+                        .defs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| {
+                            d.role == Role::Graph
+                                && d.sym.package == pkg_name
+                                && d.sym.impl_of().is_none()
+                                && !self.ctx.ix.is_trait_method(&d.symbol)
+                                && doc_in_target(self.ctx, d.doc, pkg_idx, target_idx)
+                                && d.sym.method() == Some(name)
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    match free_cands.as_slice() {
+                        [one] => {
+                            if fn_arity_compatible(self.ctx, self.defs, *one, func.params.len()) {
+                                return Some(*one);
+                            }
+                            stats.unresolved_short_callers += 1;
+                            None
+                        }
+                        [] => None,
+                        _ => {
+                            stats.ambiguous_callers += 1;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Resolves a MIR local/parameter type path to a unique workspace [`TypeId`].
+    fn resolve_drop_type(
+        &self,
+        pkg_idx: usize,
+        target_idx: usize,
+        caller_idx: usize,
+        func: &ParsedMirFn,
+        drop: &LiveLocalDrop,
+        stats: &mut AnalysisStats,
+    ) -> Option<TypeId> {
+        let concrete = parse_concrete_mir_type(&drop.ty)?;
+        let last_seg = concrete.segments.last()?.as_str();
+
+        // Fast skip for std/core/alloc paths unless shadowed by a local workspace module.
+        if concrete.segments.len() >= 2
+            && matches!(concrete.segments[0].as_str(), "std" | "core" | "alloc")
+            && !self
+                .type_by_path
+                .contains_key(&(pkg_idx, concrete.segments.join("::")))
+        {
+            return None;
+        }
+
+        // For parameters `_1 .. _K`, resolve directly from the caller's SCIP/syn `FnSig`
+        // (or enclosing `ImplInfo.self_ty` for owned `self`) so trimmed parameter short names
+        // never rely on short-name guessing.
+        if drop.is_param {
+            if let Some(tid) =
+                self.resolve_param_type_from_scip(caller_idx, func, drop.local, &concrete)
+            {
+                return Some(tid);
+            }
+            // If MIR already provided a qualified path (`a::Guard` or `dep::Guard`), fall through
+            // to exact path resolution; if MIR only gave a bare short name, only allow exact
+            // crate-root match and otherwise report unrecoverable short type.
+            if concrete.segments.len() == 1 {
+                let root_match =
+                    self.lookup_type_in_crate(pkg_idx, target_idx, &concrete.segments[0]);
+                match root_match.as_slice() {
+                    [one] => return Some(one.clone()),
+                    [] => {
+                        if self.drop_type_names.contains(last_seg) {
+                            stats.unrecoverable_short_types += 1;
+                        }
+                        return None;
+                    }
+                    _ => {
+                        stats.ambiguous_types += 1;
+                        return None;
+                    }
+                }
+            }
+        }
+
+        // Exact path resolution for locals (and fallback for qualified params):
+        // 1. Current crate canonical path / re-export.
+        // 2. Reachable external workspace crate canonical path / re-export (when `segments.len() >= 2`).
+        let full_path = concrete.segments.join("::");
+        let mut candidates: Vec<TypeId> =
+            self.lookup_type_in_crate(pkg_idx, target_idx, &full_path);
+
+        if concrete.segments.len() >= 2 {
+            let first = concrete.segments[0].as_str();
+            let rest = concrete.segments[1..].join("::");
+            if let Some(libs) = self.crate_ident_to_lib.get(first) {
+                let reach = &self.reachable_pkgs[pkg_idx];
+                for &(ext_pkg, ext_target) in libs {
+                    if ext_pkg == pkg_idx {
+                        continue;
+                    }
+                    if reach.as_ref().is_some_and(|set| !set.contains(&ext_pkg)) {
+                        continue;
+                    }
+                    candidates.extend(self.lookup_type_in_crate(ext_pkg, ext_target, &rest));
+                }
+            }
+        }
+
+        let mut unique: Vec<TypeId> = Vec::new();
+        for c in candidates {
+            if !unique.contains(&c) {
+                unique.push(c);
+            }
+        }
+        match unique.as_slice() {
+            [one] => Some(one.clone()),
+            [] => {
+                if concrete.segments.len() == 1 && self.drop_type_names.contains(last_seg) {
+                    stats.unrecoverable_short_types += 1;
+                }
+                None
+            }
+            _ => {
+                stats.ambiguous_types += 1;
+                None
+            }
+        }
+    }
+
+    fn lookup_type_in_crate(
+        &self,
+        pkg_idx: usize,
+        target_idx: usize,
+        crate_rel_path: &str,
+    ) -> Vec<TypeId> {
+        let Some(entries) = self
+            .type_by_path
+            .get(&(pkg_idx, crate_rel_path.to_string()))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (topt, tid) in entries {
+            if (topt.is_none() || *topt == Some(target_idx)) && !out.contains(tid) {
+                out.push(tid.clone());
+            }
+        }
+        out
+    }
+
+    fn resolve_param_type_from_scip(
+        &self,
+        caller_idx: usize,
+        func: &ParsedMirFn,
+        local_id: u32,
+        concrete: &MirTypePath,
+    ) -> Option<TypeId> {
+        let param_pos = func.params.iter().position(|(id, _)| *id == local_id)?;
+        let caller = &self.defs[caller_idx];
+        let syn = self.ctx.syntax[caller.doc].as_ref()?;
+        let sig = syn.fn_sigs.iter().find(|s| s.at == caller.at)?;
+        if sig.inputs.len() != func.params.len() {
+            return None;
+        }
+        let input = &sig.inputs[param_pos];
+        let is_owned_self = matches!(
+            &input.ty,
+            TyRaw::Path {
+                name,
+                segs: 1,
+                qself: false,
+                ..
+            } if name == "Self"
+        );
+        let ty_raw = if is_owned_self {
+            let (_, im) = innermost_impl(self.ctx, caller.doc, caller.at)?;
+            &im.self_ty
+        } else {
+            &input.ty
+        };
+        let TyRaw::Path {
+            at, qself: false, ..
+        } = *ty_raw
+        else {
+            return None;
+        };
+        let raw_sym = self.ctx.symbol_at(caller.doc, at)?;
+        if self.ctx.ix.kind(raw_sym) != Kind::Type {
+            return None;
+        }
+        let raw_tid = TypeId {
+            sym: Sym::from(raw_sym),
+            local_scope: None,
+        };
+        let resolved = self.resolve_alias(&raw_tid)?;
+        let parsed = Symbol::parse(&resolved.sym)?;
+        let Some(Desc::Type(ty_name)) = parsed.descriptors.last() else {
+            return None;
+        };
+        // Cross-check resolved SCIP type name against the MIR parameter type's final segment.
+        if ty_name.as_str() != concrete.segments.last()?.as_str() {
+            return None;
+        }
+        Some(resolved)
+    }
+
+    /// Resolves a workspace [`TypeId`] to its unique active `Role::Graph` `Drop::drop` definition.
+    fn resolve_drop_callee(&self, tid: &TypeId, stats: &mut AnalysisStats) -> Option<usize> {
+        if self.type_def_count.get(tid).copied().unwrap_or(0) > 1 {
+            stats.ambiguous_types += 1;
+            return None;
+        }
+        let all = self.drop_impls.get(tid)?;
+        if all.is_empty() {
+            return None;
+        }
+        let mut filtered: Vec<usize> = all.clone();
+        // If multiple Drop impls exist for `tid` (e.g. unknown-cfg platforms) or the Drop impl
+        // carries a non-unconditional `#[cfg]`, cross-check against full rustc MIR of the defining
+        // target when available.
+        let need_mir_check = filtered.len() > 1
+            || filtered
+                .iter()
+                .any(|&c| !self.defs[c].cfg.is_unconditional());
+        if need_mir_check {
+            filtered.retain(|&c| {
+                let d = &self.defs[c];
+                let Some((pi, ti)) = self.ctx.target_of_doc(d.doc) else {
+                    return true;
+                };
+                let Some(compiled) = self.compiled_drop_impls.get(&(pi, ti)) else {
+                    return true;
+                };
+                let Some((impl_idx, _)) = innermost_impl(self.ctx, d.doc, d.at) else {
+                    return true;
+                };
+                compiled.contains(&(d.doc, impl_idx))
+            });
+        }
+        match filtered.as_slice() {
+            [one] => Some(*one),
+            [] => None,
+            _ => {
+                stats.ambiguous_drop_impls += 1;
+                None
+            }
+        }
+    }
+}
+
+/// Checks whether `defs[idx]`'s `syn` `FnSig` (when present) has the same parameter count as MIR.
+fn fn_arity_compatible(ctx: &Ctx, defs: &[Def], idx: usize, mir_params: usize) -> bool {
+    let d = &defs[idx];
+    let Some(syn) = ctx.syntax[d.doc].as_ref() else {
+        return true;
+    };
+    let Some(sig) = syn.fn_sigs.iter().find(|s| s.at == d.at) else {
+        return true;
+    };
+    sig.inputs.len() == mir_params
+}
+
+/// Checks whether an impl method `Def`'s module/enclosing-fn prefix matches MIR's `module_prefix`.
+fn impl_def_matches_prefix(ctx: &Ctx, defs: &[Def], idx: usize, prefix: &[String]) -> bool {
+    let d = &defs[idx];
+    let mut segs: Vec<String> = d
+        .sym
+        .descriptors
+        .iter()
+        .take_while(|x| matches!(x, Desc::Namespace(_)))
+        .map(|x| match x {
+            Desc::Namespace(n) => n.clone(),
+            _ => unreachable!(),
+        })
+        .collect();
+    if let Some(enclosing) = ctx.enclosing(d.doc, d.range.start)
+        && let Some(m) = defs[enclosing].sym.method()
+    {
+        segs.push(m.to_string());
+    }
+    segs == prefix
+}
+
+/// Matches a `MirUnit` to its workspace `(package_idx, target_idx)`.
+fn match_mir_unit_target(ctx: &Ctx, unit: &MirUnit) -> Option<(usize, usize)> {
+    let root_norm = norm_slash(&unit.root_file);
+    let (pi, pkg) = ctx
+        .ws
+        .packages
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.name == unit.package)?;
+    // Prefer exact match on both `src_path` and `target_name`.
+    if let Some(ti) = pkg
+        .targets
+        .iter()
+        .position(|t| norm_slash(&t.src_path) == root_norm && t.name == unit.target_name)
+    {
+        return Some((pi, ti));
+    }
+    // Fallback: unique match on `src_path` within the package.
+    let by_root: Vec<usize> = pkg
+        .targets
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| norm_slash(&t.src_path) == root_norm)
+        .map(|(i, _)| i)
+        .collect();
+    if by_root.len() == 1 {
+        return Some((pi, by_root[0]));
+    }
+    None
+}
+
+/// Matches a MIR `<impl at file:...>` path to a unique SCIP document in `(pkg_idx, target_idx)`.
+fn find_doc_for_mir_file(
+    ctx: &Ctx,
+    pkg_idx: usize,
+    target_idx: usize,
+    mir_file: &str,
+) -> Option<usize> {
+    let norm = norm_slash(mir_file);
+    // Exact path match across docs in target.
+    for (di, d) in ctx.ix.documents.iter().enumerate() {
+        if d.path == norm && doc_in_target(ctx, di, pkg_idx, target_idx) {
+            return Some(di);
+        }
+    }
+    // Absolute path suffix match (`C:/.../crates/foo/src/bar.rs` ends with `/crates/foo/src/bar.rs`).
+    let suffix_matches: Vec<usize> = ctx
+        .ix
+        .documents
+        .iter()
+        .enumerate()
+        .filter(|&(di, d)| {
+            doc_in_target(ctx, di, pkg_idx, target_idx) && norm.ends_with(&format!("/{}", d.path))
+        })
+        .map(|(di, _)| di)
+        .collect();
+    if suffix_matches.len() == 1 {
+        Some(suffix_matches[0])
+    } else {
+        None
+    }
+}
+
+/// Extracts `implicit Drop` call sites together with detailed diagnostic counts.
+pub(crate) fn analyze_edges(
+    ctx: &Ctx,
+    defs: &[Def],
+    members: &HashSet<&str>,
+    skip_doc: &[bool],
+    mir: &[MirUnit],
+) -> (Vec<(usize, Site)>, AnalysisStats) {
+    let mut stats = AnalysisStats {
+        units_received: mir.len(),
+        ..AnalysisStats::default()
+    };
+    if mir.is_empty() {
+        return (Vec::new(), stats);
+    }
+
+    let parsed_units: Vec<ParsedUnit> = mir
+        .iter()
+        .map(|unit| {
+            let target = match_mir_unit_target(ctx, unit);
+            let full = is_full_rustc_mir(&unit.text);
+            let fns = if target.is_some() {
+                parse_mir_functions(&unit.text)
+            } else {
+                Vec::new()
+            };
+            (target, full, fns)
+        })
+        .collect();
+
+    stats.units_matched = parsed_units.iter().filter(|(t, _, _)| t.is_some()).count();
+    stats.functions_parsed = parsed_units.iter().map(|(_, _, fns)| fns.len()).sum();
+
+    let drop_index = DropIndex::build(ctx, defs, members, skip_doc, &parsed_units);
+    if drop_index.drop_impls.is_empty() {
+        return (Vec::new(), stats);
+    }
+
+    // Track per-(caller, callee) whether normal and/or unwind paths exist; preserve deterministic order.
+    let mut pair_order: Vec<(usize, usize)> = Vec::new();
+    let mut pair_kinds: HashMap<(usize, usize), (bool, bool)> = HashMap::new();
+
+    for (target_key, _, fns) in &parsed_units {
+        let Some((pkg_idx, target_idx)) = *target_key else {
+            continue;
+        };
+        for func in fns {
+            let analysis = analyze_fn_drops(func);
+            stats.dead_drops_pruned += analysis.dead_drops.len();
+            if analysis.live.is_empty() {
+                continue;
+            }
+            let Some(caller_idx) = drop_index.resolve_caller(pkg_idx, target_idx, func, &mut stats)
+            else {
+                continue;
+            };
+            for drop in &analysis.live {
+                let Some(tid) = drop_index
+                    .resolve_drop_type(pkg_idx, target_idx, caller_idx, func, drop, &mut stats)
+                else {
+                    continue;
+                };
+                let Some(callee_idx) = drop_index.resolve_drop_callee(&tid, &mut stats) else {
+                    continue;
+                };
+                if callee_idx == caller_idx {
+                    continue;
+                }
+                let pair = (caller_idx, callee_idx);
+                let entry = pair_kinds.entry(pair).or_insert_with(|| {
+                    pair_order.push(pair);
+                    (false, false)
+                });
+                match drop.path_kind {
+                    DropPathKind::NormalOnly => entry.0 = true,
+                    DropPathKind::UnwindOnly => entry.1 = true,
+                    DropPathKind::NormalAndUnwind => {
+                        entry.0 = true;
+                        entry.1 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(pair_order.len());
+    for (from, to) in pair_order {
+        let (has_normal, has_unwind) = pair_kinds[&(from, to)];
+        stats.resolved_edges += 1;
+        if has_normal {
+            stats.normal_edges += 1;
+        } else if has_unwind {
+            stats.unwind_only_edges += 1;
+        }
+        out.push((
+            from,
+            Site {
+                to,
+                kind: EdgeKind::Call,
+                cond: None,
+                via: Some("implicit Drop".to_string()),
+                inferred: true,
+            },
+        ));
+    }
+    (out, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_impl_and_path_headers() {
+        let h = parse_fn_header(
+            r"meter::<impl at crates\rtt-audio\src\meter.rs:121:1: 121:25>::with_frame_observer",
+        )
+        .expect("impl header");
+        assert_eq!(
+            h,
+            MirFnHeader::ImplMethod {
+                module_prefix: vec!["meter".into()],
+                impl_span: ImplSpan {
+                    file: "crates/rtt-audio/src/meter.rs".into(),
+                    start_line: 121,
+                    start_col: 1,
+                    end_line: 121,
+                    end_col: 25,
+                },
+                method: "with_frame_observer".into(),
+            }
+        );
+
+        let win_abs =
+            parse_fn_header(r"a::<impl at C:\Users\user\proj\src\lib.rs:5:5: 5:24>::drop")
+                .expect("windows abs impl header");
+        assert_eq!(
+            win_abs,
+            MirFnHeader::ImplMethod {
+                module_prefix: vec!["a".into()],
+                impl_span: ImplSpan {
+                    file: "C:/Users/user/proj/src/lib.rs".into(),
+                    start_line: 5,
+                    start_col: 5,
+                    end_line: 5,
+                    end_col: 24,
+                },
+                method: "drop".into(),
+            }
+        );
+
+        assert_eq!(
+            parse_fn_header("m1::deep::dup"),
+            Some(MirFnHeader::PathFn {
+                segments: vec!["m1".into(), "deep".into(), "dup".into()]
+            })
+        );
+        assert_eq!(
+            parse_fn_header("load_target"),
+            Some(MirFnHeader::PathFn {
+                segments: vec!["load_target".into()]
+            })
+        );
+        assert!(parse_fn_header("foo::{closure#0}").is_none());
+        assert!(parse_fn_header("afn::{coroutine#0}").is_none());
+    }
+
+    #[test]
+    fn skips_ctfe_and_handles_fn_trait_arrow_in_params() {
+        let mir = r#"
+// MIR FOR CTFE
+fn a::Guard(_1: i32) -> a::Guard {
+    let mut _0: a::Guard;
+    bb0: {
+        return;
+    }
+}
+
+fn meter::<impl at crates\rtt-audio\src\meter.rs:121:1: 121:25>::with_frame_observer(_1: WasapiActivityMeter, _2: Arc<dyn Fn(u32, u32) -> bool + Send + Sync>) -> WasapiActivityMeter {
+    let mut _0: meter::WasapiActivityMeter;
+    bb0: {
+        drop(_1) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        return;
+    }
+}
+"#;
+        let fns = parse_mir_functions(mir);
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].params.len(), 2);
+        assert_eq!(fns[0].params[0], (1, "WasapiActivityMeter".into()));
+        assert_eq!(
+            fns[0].params[1],
+            (2, "Arc<dyn Fn(u32, u32) -> bool + Send + Sync>".into())
+        );
+    }
+
+    #[test]
+    fn prunes_dead_drop_after_unconditional_move_drop_flag() {
+        // Mirrors RTT's `merge_notion_proposal`: `_45` is set true then immediately false before unwind.
+        let mir = r#"
+fn review::<impl at crates\rtt-notes\src\review.rs:398:1: 398:17>::merge_notion_proposal(_1: &ReviewQueue) -> () {
+    let mut _0: ();
+    let _8: exporter::TempMarkdownFile;
+    let mut _13: exporter::TempMarkdownFile;
+    let mut _45: bool;
+    scope 1 {
+        debug tmp => _8;
+    }
+
+    bb0: {
+        _45 = const false;
+        goto -> bb1;
+    }
+
+    bb1: {
+        _45 = const true;
+        _8 = move _13;
+        _45 = const false;
+        _0 = callee(move _8) -> [return: bb2, unwind: bb4];
+    }
+
+    bb2: {
+        return;
+    }
+
+    bb3 (cleanup): {
+        drop(_8) -> [return: bb5, unwind terminate(cleanup)];
+    }
+
+    bb4 (cleanup): {
+        switchInt(copy _45) -> [0: bb5, otherwise: bb3];
+    }
+
+    bb5 (cleanup): {
+        resume;
+    }
+}
+"#;
+        let fns = parse_mir_functions(mir);
+        assert_eq!(fns.len(), 1);
+        let analysis = analyze_fn_drops(&fns[0]);
+        assert!(
+            analysis.live.is_empty(),
+            "expected dead drop to be pruned: {analysis:?}"
+        );
+        assert_eq!(analysis.dead_drops, vec![8]);
+    }
+
+    #[test]
+    fn keeps_live_branch_drop_and_distinguishes_normal_vs_unwind_vs_abort() {
+        let unwind_mir = r#"
+fn branch_move(_1: bool) -> Option<a::Guard> {
+    let mut _0: std::option::Option<a::Guard>;
+    let _2: a::Guard;
+    let mut _4: bool;
+
+    bb0: {
+        _4 = const false;
+        _4 = const true;
+        switchInt(copy _1) -> [0: bb2, otherwise: bb1];
+    }
+    bb1: {
+        _4 = const false;
+        goto -> bb3;
+    }
+    bb2: {
+        goto -> bb3;
+    }
+    bb3: {
+        switchInt(copy _4) -> [0: bb4, otherwise: bb5];
+    }
+    bb4: {
+        return;
+    }
+    bb5: {
+        drop(_2) -> [return: bb4, unwind continue];
+    }
+}
+
+fn panic_only() -> a::Guard {
+    let mut _0: a::Guard;
+    let _1: a::Guard;
+    let _2: ();
+
+    bb0: {
+        _2 = may_panic() -> [return: bb1, unwind: bb2];
+    }
+    bb1: {
+        _0 = move _1;
+        return;
+    }
+    bb2 (cleanup): {
+        drop(_1) -> [return: bb3, unwind terminate(cleanup)];
+    }
+    bb3 (cleanup): {
+        resume;
+    }
+}
+
+fn dead_cleanup_abort() -> a::Guard {
+    let mut _0: a::Guard;
+    let _1: a::Guard;
+    let _2: ();
+
+    bb0: {
+        _2 = may_panic() -> [return: bb1, unwind unreachable];
+    }
+    bb1: {
+        _0 = move _1;
+        return;
+    }
+    bb2 (cleanup): {
+        drop(_1) -> [return: bb3, unwind terminate(cleanup)];
+    }
+    bb3 (cleanup): {
+        resume;
+    }
+}
+"#;
+        let fns = parse_mir_functions(unwind_mir);
+        assert_eq!(fns.len(), 3);
+
+        let a0 = analyze_fn_drops(&fns[0]);
+        assert_eq!(a0.live.len(), 1);
+        assert_eq!(a0.live[0].local, 2);
+        assert_eq!(a0.live[0].path_kind, DropPathKind::NormalOnly);
+
+        let a1 = analyze_fn_drops(&fns[1]);
+        assert_eq!(a1.live.len(), 1);
+        assert_eq!(a1.live[0].local, 1);
+        assert_eq!(a1.live[0].path_kind, DropPathKind::UnwindOnly);
+
+        let a2 = analyze_fn_drops(&fns[2]);
+        assert!(a2.live.is_empty());
+        assert_eq!(a2.dead_drops, vec![1]);
+    }
+
+    #[test]
+    fn concrete_type_parser_filters_refs_wrappers_and_strips_top_level_generics() {
+        assert_eq!(
+            parse_concrete_mir_type("terminal::TerminalGuard<terminal::CrosstermOps>"),
+            Some(MirTypePath {
+                segments: vec!["terminal".into(), "TerminalGuard".into()]
+            })
+        );
+        assert_eq!(
+            parse_concrete_mir_type("rtt_runtime::single_instance::SingleInstanceGuard"),
+            Some(MirTypePath {
+                segments: vec![
+                    "rtt_runtime".into(),
+                    "single_instance".into(),
+                    "SingleInstanceGuard".into(),
+                ]
+            })
+        );
+        assert!(parse_concrete_mir_type("&a::Guard").is_none());
+        assert!(parse_concrete_mir_type("&mut a::Guard").is_none());
+        assert!(parse_concrete_mir_type("*mut a::Guard").is_none());
+        assert!(parse_concrete_mir_type("(a::Guard, u32)").is_none());
+        assert!(parse_concrete_mir_type("[a::Guard; 2]").is_none());
+        assert!(parse_concrete_mir_type("dyn MyTrait").is_none());
+        assert!(parse_concrete_mir_type("u32").is_none());
+        assert!(parse_concrete_mir_type("!").is_none());
+    }
+
+    #[test]
+    fn ignores_field_and_deref_projection_drops_and_false_edges() {
+        let mir = r#"
+fn proj_and_false_edge(_1: a::Guard) -> () {
+    let mut _0: ();
+    let _2: a::Guard;
+    bb0: {
+        drop((_1.0: a::Inner)) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        drop((*_1)) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        falseEdge -> [real: bb3, imaginary: bb4];
+    }
+    bb3: {
+        return;
+    }
+    bb4: {
+        drop(_2) -> [return: bb3, unwind continue];
+    }
+}
+"#;
+        let fns = parse_mir_functions(mir);
+        let analysis = analyze_fn_drops(&fns[0]);
+        assert!(analysis.live.is_empty());
+        assert_eq!(analysis.dead_drops, vec![2]);
+    }
+
+    // ---- End-to-end extraction & conservative symbol-to-def mapping tests ----
+
+    use crate::conditions::BuildEnv;
+    use crate::config::Config;
+    use crate::index::{Def as ScipDef, Document, Index, Info, Range, Ref as ScipRef};
+    use crate::workspace::{Package, Target, Workspace};
+    use atlas_model::schema::{BaseCommit, Confidence, Repo};
+
+    fn pos_of(src: &str, needle: &str) -> Pos {
+        let byte = src
+            .find(needle)
+            .unwrap_or_else(|| panic!("needle not found: {needle:?}"));
+        let line = src[..byte].bytes().filter(|&b| b == b'\n').count() as u32;
+        let line_start = src[..byte].rfind('\n').map_or(0, |i| i + 1);
+        Pos {
+            line,
+            col: (byte - line_start) as u32,
+        }
+    }
+
+    fn pos_of_nth(src: &str, needle: &str, nth: usize) -> Pos {
+        let mut start = 0;
+        for _ in 0..=nth {
+            let rel = src[start..]
+                .find(needle)
+                .unwrap_or_else(|| panic!("needle #{nth} not found: {needle:?}"));
+            start += rel + needle.len();
+        }
+        let byte = start - needle.len();
+        let line = src[..byte].bytes().filter(|&b| b == b'\n').count() as u32;
+        let line_start = src[..byte].rfind('\n').map_or(0, |i| i + 1);
+        Pos {
+            line,
+            col: (byte - line_start) as u32,
+        }
+    }
+
+    fn item_range(src: &str, header_needle: &str) -> Range {
+        let byte = src
+            .find(header_needle)
+            .unwrap_or_else(|| panic!("item not found: {header_needle:?}"));
+        let start = pos_of(src, header_needle);
+        // Walk from `byte` until balanced `{ ... }` closes (or `;` for unit structs).
+        let bytes = src.as_bytes();
+        let mut i = byte;
+        let mut depth = 0i32;
+        let mut seen_brace = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'{' => {
+                    depth += 1;
+                    seen_brace = true;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if seen_brace && depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                b';' if !seen_brace => {
+                    i += 1;
+                    break;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let line = src[..i].bytes().filter(|&b| b == b'\n').count() as u32;
+        let line_start = src[..i].rfind('\n').map_or(0, |p| p + 1);
+        Range {
+            start,
+            end: Pos {
+                line,
+                col: (i - line_start) as u32,
+            },
+        }
+    }
+
+    fn add_sym(ix: &mut Index, sym: &str, kind: Kind) {
+        ix.symbols.insert(
+            Sym::from(sym),
+            Info {
+                kind,
+                doc: None,
+                sig: None,
+            },
+        );
+    }
+
+    fn make_doc(path: &str, defs: Vec<ScipDef>, mut refs: Vec<ScipRef>) -> Document {
+        refs.sort_by_key(|r| r.at);
+        Document {
+            path: path.to_string(),
+            defs,
+            refs,
+            locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
+        }
+    }
+
+    fn dummy_repo() -> (Repo, BaseCommit, Config) {
+        (
+            Repo {
+                name: "demo".into(),
+                badge: None,
+                version: None,
+                example: None,
+                lang: None,
+            },
+            BaseCommit {
+                sha: "0000000".into(),
+                title: Some("test".into()),
+                pr: None,
+                merged_at: None,
+            },
+            Config::default(),
+        )
+    }
+
+    #[test]
+    fn end_to_end_cross_crate_reexport_alias_params_shadowing_and_negatives() {
+        let lib_src = r#"pub mod inner {
+    pub struct Guard(pub u32);
+    impl Drop for Guard {
+        fn drop(&mut self) {}
+    }
+    impl Guard {
+        pub fn consume(self) -> u32 {
+            self.0
+        }
+    }
+    pub fn trimmed_free_owner() -> u32 {
+        let g = Guard(1);
+        g.0
+    }
+}
+
+pub use inner::Guard;
+
+pub type GuardAlias = inner::Guard;
+
+pub fn take_param(g: Guard) -> u32 {
+    g.0
+}
+
+pub fn take_alias_param(g: GuardAlias) -> u32 {
+    g.0
+}
+
+pub fn early_return_multi(flag: bool) -> u32 {
+    let g = Guard(2);
+    if flag {
+        return g.0;
+    }
+    g.0 + 1
+}
+
+pub fn return_only() -> Guard {
+    Guard(3)
+}
+
+pub mod alpha {
+    pub struct Token;
+    impl Drop for Token {
+        fn drop(&mut self) {}
+    }
+    pub fn own_alpha() {
+        let _t = Token;
+    }
+}
+
+pub mod beta {
+    pub struct Token;
+    impl Drop for Token {
+        fn drop(&mut self) {}
+    }
+    pub fn own_beta() {
+        let _t = Token;
+    }
+}
+
+pub struct Ambiguous(pub u32);
+impl Drop for Ambiguous {
+    fn drop(&mut self) {}
+}
+
+pub fn own_outer_ambiguous() -> u32 {
+    let a = Ambiguous(1);
+    a.0
+}
+
+pub fn local_shadow_ambiguous() -> u32 {
+    struct Ambiguous(u32);
+    impl Drop for Ambiguous {
+        fn drop(&mut self) {}
+    }
+    let inner = Ambiguous(2);
+    inner.0
+}
+
+pub struct GenGuard<T>(pub T);
+impl<T> Drop for GenGuard<T> {
+    fn drop(&mut self) {}
+}
+pub fn own_generic_guard() {
+    let _g = GenGuard(1u32);
+}
+
+pub trait Drop {
+    fn drop(&mut self);
+}
+pub struct FakeDropTy;
+impl Drop for FakeDropTy {
+    fn drop(&mut self) {}
+}
+pub fn own_fake_drop() {
+    let _f = FakeDropTy;
+}
+"#;
+
+        let bin_src = r#"fn main() {
+    let _g = guard_lib::Guard(9);
+}
+"#;
+
+        let std_drop = "rust-analyzer cargo core std ops/drop/Drop#";
+        let guard_ty = "rust-analyzer cargo guard-lib 0.1.0 inner/Guard#";
+        let guard_drop = "rust-analyzer cargo guard-lib 0.1.0 inner/impl#[Guard][Drop]drop().";
+        let guard_consume = "rust-analyzer cargo guard-lib 0.1.0 inner/impl#[Guard]consume().";
+        let trimmed_free = "rust-analyzer cargo guard-lib 0.1.0 inner/trimmed_free_owner().";
+        let alias_ty = "rust-analyzer cargo guard-lib 0.1.0 GuardAlias#";
+        let take_param = "rust-analyzer cargo guard-lib 0.1.0 take_param().";
+        let take_alias_param = "rust-analyzer cargo guard-lib 0.1.0 take_alias_param().";
+        let early_ret = "rust-analyzer cargo guard-lib 0.1.0 early_return_multi().";
+        let ret_only = "rust-analyzer cargo guard-lib 0.1.0 return_only().";
+        let alpha_tok = "rust-analyzer cargo guard-lib 0.1.0 alpha/Token#";
+        let alpha_drop = "rust-analyzer cargo guard-lib 0.1.0 alpha/impl#[Token][Drop]drop().";
+        let own_alpha = "rust-analyzer cargo guard-lib 0.1.0 alpha/own_alpha().";
+        let beta_tok = "rust-analyzer cargo guard-lib 0.1.0 beta/Token#";
+        let beta_drop = "rust-analyzer cargo guard-lib 0.1.0 beta/impl#[Token][Drop]drop().";
+        let own_beta = "rust-analyzer cargo guard-lib 0.1.0 beta/own_beta().";
+        let amb_ty = "rust-analyzer cargo guard-lib 0.1.0 Ambiguous#";
+        let amb_drop = "rust-analyzer cargo guard-lib 0.1.0 impl#[Ambiguous][Drop]drop().";
+        let own_outer_amb = "rust-analyzer cargo guard-lib 0.1.0 own_outer_ambiguous().";
+        let local_shadow = "rust-analyzer cargo guard-lib 0.1.0 local_shadow_ambiguous().";
+        let gen_ty = "rust-analyzer cargo guard-lib 0.1.0 GenGuard#";
+        let gen_drop = "rust-analyzer cargo guard-lib 0.1.0 impl#[`GenGuard<T>`][Drop]drop().";
+        let own_gen = "rust-analyzer cargo guard-lib 0.1.0 own_generic_guard().";
+        let fake_trait = "rust-analyzer cargo guard-lib 0.1.0 Drop#";
+        let fake_ty = "rust-analyzer cargo guard-lib 0.1.0 FakeDropTy#";
+        let fake_drop = "rust-analyzer cargo guard-lib 0.1.0 impl#[FakeDropTy][Drop]drop().";
+        let own_fake = "rust-analyzer cargo guard-lib 0.1.0 own_fake_drop().";
+        let app_main = "rust-analyzer cargo app 0.1.0 main().";
+
+        let mut ix = Index::default();
+        add_sym(&mut ix, std_drop, Kind::Trait);
+        for s in [
+            guard_ty, alias_ty, alpha_tok, beta_tok, amb_ty, gen_ty, fake_ty,
+        ] {
+            add_sym(&mut ix, s, Kind::Type);
+        }
+        add_sym(&mut ix, fake_trait, Kind::Trait);
+        for s in [
+            guard_drop,
+            guard_consume,
+            trimmed_free,
+            take_param,
+            take_alias_param,
+            early_ret,
+            ret_only,
+            alpha_drop,
+            own_alpha,
+            beta_drop,
+            own_beta,
+            amb_drop,
+            own_outer_amb,
+            local_shadow,
+            gen_drop,
+            own_gen,
+            fake_drop,
+            own_fake,
+            app_main,
+        ] {
+            add_sym(&mut ix, s, Kind::Function);
+        }
+
+        // Helper for local Ambiguous def/drop positions (second occurrence in file).
+        let outer_amb_impl_drop_at = pos_of_nth(lib_src, "fn drop(", 3);
+        let local_amb_impl_drop_at = pos_of_nth(lib_src, "fn drop(", 4);
+        let gen_impl_drop_at = pos_of_nth(lib_src, "fn drop(", 5);
+        let fake_impl_drop_at = pos_of_nth(lib_src, "fn drop(", 7);
+
+        let fn_range_at = |src: &str, needle: &str, nth: usize| -> Range {
+            let p = pos_of_nth(src, needle, nth);
+            let line_start = src
+                .lines()
+                .take(p.line as usize)
+                .map(|l| l.len() + 1)
+                .sum::<usize>();
+            let byte = line_start + p.col as usize;
+            let bytes = src.as_bytes();
+            let mut i = byte;
+            let mut depth = 0i32;
+            let mut seen = false;
+            while i < bytes.len() {
+                if bytes[i] == b'{' {
+                    depth += 1;
+                    seen = true;
+                } else if bytes[i] == b'}' {
+                    depth -= 1;
+                    if seen && depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let end_line = src[..i].bytes().filter(|&b| b == b'\n').count() as u32;
+            let end_ls = src[..i].rfind('\n').map_or(0, |k| k + 1);
+            Range {
+                start: p,
+                end: Pos {
+                    line: end_line,
+                    col: (i - end_ls) as u32,
+                },
+            }
+        };
+
+        let lib_defs = vec![
+            ScipDef {
+                symbol: Sym::from(guard_ty),
+                at: pos_of(lib_src, "Guard(pub u32)"),
+                range: item_range(lib_src, "pub struct Guard(pub u32);"),
+            },
+            ScipDef {
+                symbol: Sym::from(guard_drop),
+                at: pos_of_nth(lib_src, "drop(&mut self)", 0),
+                range: fn_range_at(lib_src, "fn drop(&mut self)", 0),
+            },
+            ScipDef {
+                symbol: Sym::from(guard_consume),
+                at: pos_of(lib_src, "consume(self)"),
+                range: item_range(lib_src, "pub fn consume(self)"),
+            },
+            ScipDef {
+                symbol: Sym::from(trimmed_free),
+                at: pos_of(lib_src, "trimmed_free_owner()"),
+                range: item_range(lib_src, "pub fn trimmed_free_owner()"),
+            },
+            ScipDef {
+                symbol: Sym::from(alias_ty),
+                at: pos_of(lib_src, "GuardAlias ="),
+                range: item_range(lib_src, "pub type GuardAlias = inner::Guard;"),
+            },
+            ScipDef {
+                symbol: Sym::from(take_param),
+                at: pos_of(lib_src, "take_param("),
+                range: item_range(lib_src, "pub fn take_param("),
+            },
+            ScipDef {
+                symbol: Sym::from(take_alias_param),
+                at: pos_of(lib_src, "take_alias_param("),
+                range: item_range(lib_src, "pub fn take_alias_param("),
+            },
+            ScipDef {
+                symbol: Sym::from(early_ret),
+                at: pos_of(lib_src, "early_return_multi("),
+                range: item_range(lib_src, "pub fn early_return_multi("),
+            },
+            ScipDef {
+                symbol: Sym::from(ret_only),
+                at: pos_of(lib_src, "return_only("),
+                range: item_range(lib_src, "pub fn return_only("),
+            },
+            ScipDef {
+                symbol: Sym::from(alpha_tok),
+                at: pos_of_nth(lib_src, "Token;", 0),
+                range: item_range(lib_src, "pub struct Token;"),
+            },
+            ScipDef {
+                symbol: Sym::from(alpha_drop),
+                at: pos_of_nth(lib_src, "drop(&mut self)", 1),
+                range: fn_range_at(lib_src, "fn drop(&mut self)", 1),
+            },
+            ScipDef {
+                symbol: Sym::from(own_alpha),
+                at: pos_of(lib_src, "own_alpha()"),
+                range: item_range(lib_src, "pub fn own_alpha()"),
+            },
+            ScipDef {
+                symbol: Sym::from(beta_tok),
+                at: Pos {
+                    line: pos_of_nth(lib_src, "pub struct Token;", 1).line,
+                    col: pos_of_nth(lib_src, "pub struct Token;", 1).col
+                        + "pub struct ".len() as u32,
+                },
+                range: Range {
+                    start: pos_of_nth(lib_src, "pub struct Token;", 1),
+                    end: pos_of_nth(lib_src, "pub struct Token;", 1),
+                },
+            },
+            ScipDef {
+                symbol: Sym::from(beta_drop),
+                at: pos_of_nth(lib_src, "drop(&mut self)", 2),
+                range: fn_range_at(lib_src, "fn drop(&mut self)", 2),
+            },
+            ScipDef {
+                symbol: Sym::from(own_beta),
+                at: pos_of(lib_src, "own_beta()"),
+                range: item_range(lib_src, "pub fn own_beta()"),
+            },
+            ScipDef {
+                symbol: Sym::from(amb_ty),
+                at: pos_of(lib_src, "Ambiguous(pub u32)"),
+                range: item_range(lib_src, "pub struct Ambiguous(pub u32);"),
+            },
+            ScipDef {
+                symbol: Sym::from(amb_drop),
+                at: Pos {
+                    line: outer_amb_impl_drop_at.line,
+                    col: outer_amb_impl_drop_at.col + 3,
+                },
+                range: fn_range_at(lib_src, "fn drop(", 3),
+            },
+            ScipDef {
+                symbol: Sym::from(own_outer_amb),
+                at: pos_of(lib_src, "own_outer_ambiguous()"),
+                range: item_range(lib_src, "pub fn own_outer_ambiguous()"),
+            },
+            ScipDef {
+                symbol: Sym::from(local_shadow),
+                at: pos_of(lib_src, "local_shadow_ambiguous()"),
+                range: item_range(lib_src, "pub fn local_shadow_ambiguous()"),
+            },
+            // Function-local `struct Ambiguous` and `impl Drop for Ambiguous` with IDENTICAL SCIP symbols!
+            ScipDef {
+                symbol: Sym::from(amb_ty),
+                at: pos_of(lib_src, "Ambiguous(u32)"),
+                range: item_range(lib_src, "struct Ambiguous(u32);"),
+            },
+            ScipDef {
+                symbol: Sym::from(amb_drop),
+                at: Pos {
+                    line: local_amb_impl_drop_at.line,
+                    col: local_amb_impl_drop_at.col + 3,
+                },
+                range: fn_range_at(lib_src, "fn drop(", 4),
+            },
+            ScipDef {
+                symbol: Sym::from(gen_ty),
+                at: pos_of(lib_src, "GenGuard<T>(pub T)"),
+                range: item_range(lib_src, "pub struct GenGuard<T>(pub T);"),
+            },
+            ScipDef {
+                symbol: Sym::from(gen_drop),
+                at: Pos {
+                    line: gen_impl_drop_at.line,
+                    col: gen_impl_drop_at.col + 3,
+                },
+                range: fn_range_at(lib_src, "fn drop(", 5),
+            },
+            ScipDef {
+                symbol: Sym::from(own_gen),
+                at: pos_of(lib_src, "own_generic_guard()"),
+                range: item_range(lib_src, "pub fn own_generic_guard()"),
+            },
+            ScipDef {
+                symbol: Sym::from(fake_ty),
+                at: pos_of(lib_src, "FakeDropTy;"),
+                range: item_range(lib_src, "pub struct FakeDropTy;"),
+            },
+            ScipDef {
+                symbol: Sym::from(fake_drop),
+                at: Pos {
+                    line: fake_impl_drop_at.line,
+                    col: fake_impl_drop_at.col + 3,
+                },
+                range: fn_range_at(lib_src, "fn drop(", 7),
+            },
+            ScipDef {
+                symbol: Sym::from(own_fake),
+                at: pos_of(lib_src, "own_fake_drop()"),
+                range: item_range(lib_src, "pub fn own_fake_drop()"),
+            },
+        ];
+
+        // Add SCIP references for impl traits, impl self types, pub use re-export, alias RHS, and fn param types.
+        let mut lib_refs = Vec::new();
+        // `impl Drop for Guard`
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(std_drop),
+            at: pos_of(lib_src, "Drop for Guard"),
+        });
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(guard_ty),
+            at: pos_of(lib_src, "Guard {\n        fn drop"),
+        });
+        // `impl Guard`
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(guard_ty),
+            at: pos_of(lib_src, "Guard {\n        pub fn consume"),
+        });
+        // `pub use inner::Guard;`
+        let reex_guard = pos_of(lib_src, "inner::Guard;");
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(guard_ty),
+            at: Pos {
+                line: reex_guard.line,
+                col: reex_guard.col + "inner::".len() as u32,
+            },
+        });
+        // `pub type GuardAlias = inner::Guard;`
+        let alias_rhs = pos_of(lib_src, "inner::Guard;\n\npub fn take_param");
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(guard_ty),
+            at: Pos {
+                line: alias_rhs.line,
+                col: alias_rhs.col + "inner::".len() as u32,
+            },
+        });
+        // `fn take_param(g: Guard)`
+        let tp_pos = pos_of(lib_src, "g: Guard)");
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(guard_ty),
+            at: Pos {
+                line: tp_pos.line,
+                col: tp_pos.col + 3,
+            },
+        });
+        // `fn take_alias_param(g: GuardAlias)`
+        let tap_pos = pos_of(lib_src, "g: GuardAlias)");
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(alias_ty),
+            at: Pos {
+                line: tap_pos.line,
+                col: tap_pos.col + 3,
+            },
+        });
+        // `alpha::Token` Drop
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(std_drop),
+            at: pos_of_nth(lib_src, "Drop for Token", 0),
+        });
+        let at_tok = pos_of_nth(lib_src, "for Token {", 0);
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(alpha_tok),
+            at: Pos {
+                line: at_tok.line,
+                col: at_tok.col + 4,
+            },
+        });
+        // `beta::Token` Drop
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(std_drop),
+            at: pos_of_nth(lib_src, "Drop for Token", 1),
+        });
+        let bt_tok = pos_of_nth(lib_src, "for Token {", 1);
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(beta_tok),
+            at: Pos {
+                line: bt_tok.line,
+                col: bt_tok.col + 4,
+            },
+        });
+        // outer `impl Drop for Ambiguous`
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(std_drop),
+            at: pos_of_nth(lib_src, "Drop for Ambiguous", 0),
+        });
+        let oa_pos = pos_of_nth(lib_src, "for Ambiguous {", 0);
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(amb_ty),
+            at: Pos {
+                line: oa_pos.line,
+                col: oa_pos.col + 4,
+            },
+        });
+        // local `impl Drop for Ambiguous`
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(std_drop),
+            at: pos_of_nth(lib_src, "Drop for Ambiguous", 1),
+        });
+        let la_pos = pos_of_nth(lib_src, "for Ambiguous {", 1);
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(amb_ty),
+            at: Pos {
+                line: la_pos.line,
+                col: la_pos.col + 4,
+            },
+        });
+        // `impl<T> Drop for GenGuard<T>`
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(std_drop),
+            at: pos_of(lib_src, "Drop for GenGuard<T>"),
+        });
+        let gg_pos = pos_of(lib_src, "for GenGuard<T>");
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(gen_ty),
+            at: Pos {
+                line: gg_pos.line,
+                col: gg_pos.col + 4,
+            },
+        });
+        // workspace fake `impl Drop for FakeDropTy` -> ref points to workspace `fake_trait`!
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(fake_trait),
+            at: pos_of(lib_src, "Drop for FakeDropTy"),
+        });
+        let fd_pos = pos_of(lib_src, "for FakeDropTy");
+        lib_refs.push(ScipRef {
+            symbol: Sym::from(fake_ty),
+            at: Pos {
+                line: fd_pos.line,
+                col: fd_pos.col + 4,
+            },
+        });
+
+        let bin_defs = vec![ScipDef {
+            symbol: Sym::from(app_main),
+            at: pos_of(bin_src, "main()"),
+            range: item_range(bin_src, "fn main()"),
+        }];
+
+        ix.documents = vec![
+            make_doc("crates/app/src/main.rs", bin_defs, Vec::new()),
+            make_doc("crates/guard-lib/src/lib.rs", lib_defs, lib_refs),
+        ];
+
+        let ws = Workspace {
+            packages: vec![
+                Package {
+                    name: "app".into(),
+                    dir: "crates/app".into(),
+                    description: None,
+                    targets: vec![Target {
+                        name: "app".into(),
+                        kind: vec!["bin".into()],
+                        src_path: "crates/app/src/main.rs".into(),
+                        optional_feature: false,
+                        required_features: Vec::new(),
+                    }],
+                    deps: Some(vec!["guard-lib".into()]),
+                    dev_deps: Some(Vec::new()),
+                    features: None,
+                    dep_edges: None,
+                },
+                Package {
+                    name: "guard-lib".into(),
+                    dir: "crates/guard-lib".into(),
+                    description: None,
+                    targets: vec![Target {
+                        name: "guard_lib".into(),
+                        kind: vec!["lib".into()],
+                        src_path: "crates/guard-lib/src/lib.rs".into(),
+                        optional_feature: false,
+                        required_features: Vec::new(),
+                    }],
+                    deps: Some(Vec::new()),
+                    dev_deps: Some(Vec::new()),
+                    features: None,
+                    dep_edges: None,
+                },
+            ],
+        };
+
+        let consume_impl_line = pos_of(lib_src, "impl Guard {").line + 1;
+        let lib_mir = format!(
+            r#"
+fn inner::<impl at crates\guard-lib\src\lib.rs:{consume_impl_line}:5: {consume_impl_line}:15>::consume(_1: Guard) -> u32 {{
+    let mut _0: u32;
+    bb0: {{
+        _0 = copy (_1.0: u32);
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn trimmed_free_owner() -> u32 {{
+    let mut _0: u32;
+    let _1: inner::Guard;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn take_param(_1: Guard) -> u32 {{
+    let mut _0: u32;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn take_alias_param(_1: Guard) -> u32 {{
+    let mut _0: u32;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn early_return_multi(_1: bool) -> u32 {{
+    let mut _0: u32;
+    let _2: inner::Guard;
+    bb0: {{
+        switchInt(copy _1) -> [0: bb2, otherwise: bb1];
+    }}
+    bb1: {{
+        drop(_2) -> [return: bb3, unwind: bb4];
+    }}
+    bb2: {{
+        drop(_2) -> [return: bb3, unwind: bb4];
+    }}
+    bb3: {{
+        return;
+    }}
+    bb4 (cleanup): {{
+        drop(_2) -> [return: bb5, unwind terminate(cleanup)];
+    }}
+    bb5 (cleanup): {{
+        resume;
+    }}
+}}
+
+fn return_only() -> Guard {{
+    let mut _0: inner::Guard;
+    bb0: {{
+        return;
+    }}
+}}
+
+fn own_alpha() -> () {{
+    let mut _0: ();
+    let _1: alpha::Token;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn own_beta() -> () {{
+    let mut _0: ();
+    let _1: beta::Token;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn own_outer_ambiguous() -> u32 {{
+    let mut _0: u32;
+    let _1: Ambiguous;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn local_shadow_ambiguous() -> u32 {{
+    let mut _0: u32;
+    let _1: local_shadow_ambiguous::Ambiguous;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn own_generic_guard() -> () {{
+    let mut _0: ();
+    let _1: GenGuard<u32>;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn own_fake_drop() -> () {{
+    let mut _0: ();
+    let _1: FakeDropTy;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+"#
+        );
+
+        let bin_mir = r#"
+fn main() -> () {
+    let mut _0: ();
+    let _1: guard_lib::Guard;
+    bb0: {
+        drop(_1) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        return;
+    }
+}
+"#;
+
+        let read = |p: &str| -> Option<String> {
+            match p {
+                "crates/guard-lib/src/lib.rs" => Some(lib_src.to_string()),
+                "crates/app/src/main.rs" => Some(bin_src.to_string()),
+                _ => None,
+            }
+        };
+        let (repo, commit, config) = dummy_repo();
+        let input = crate::Input {
+            index: &ix,
+            workspace: &ws,
+            read: &read,
+            repo,
+            commit,
+            config: &config,
+        };
+        let env = BuildEnv::direct(&config);
+
+        // 1. Empty MIR matches existing `try_extract_with_conditions` identically.
+        let (base_atlas, _) = crate::try_extract_with_conditions(&input, &env).expect("base");
+        let (empty_mir_atlas, _) =
+            crate::try_extract_with_mir(&input, &env, &[]).expect("empty mir");
+        assert_eq!(base_atlas.base.edges, empty_mir_atlas.base.edges);
+
+        // 2. With MIR units: check exact recovered implicit Drop pairs, edge attributes, dedup,
+        //    and zero cross-links / false positives.
+        let units = vec![
+            MirUnit {
+                package: "guard-lib".into(),
+                target_name: "guard_lib".into(),
+                root_file: "crates/guard-lib/src/lib.rs".into(),
+                text: lib_mir,
+            },
+            MirUnit {
+                package: "app".into(),
+                target_name: "app".into(),
+                root_file: "crates/app/src/main.rs".into(),
+                text: bin_mir.into(),
+            },
+        ];
+        let (atlas, _report) = crate::try_extract_with_mir(&input, &env, &units).expect("with mir");
+
+        let drop_edges: Vec<(&str, &str)> = atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.via.as_deref() == Some("implicit Drop"))
+            .map(|e| {
+                assert_eq!(e.kind, EdgeKind::Call);
+                assert_eq!(e.conf, Some(Confidence::Inferred));
+                assert_eq!(e.cond, None);
+                (e.from.as_str(), e.to.as_str())
+            })
+            .collect();
+
+        // Expected exact set of implicit Drop edges (10 pairs, no duplicates, no cross-links).
+        let expected = [
+            ("app::main", "guard_lib::inner::<Guard as Drop>::drop"),
+            (
+                "guard_lib::inner::Guard::consume",
+                "guard_lib::inner::<Guard as Drop>::drop",
+            ),
+            (
+                "guard_lib::inner::trimmed_free_owner",
+                "guard_lib::inner::<Guard as Drop>::drop",
+            ),
+            (
+                "guard_lib::take_param",
+                "guard_lib::inner::<Guard as Drop>::drop",
+            ),
+            (
+                "guard_lib::take_alias_param",
+                "guard_lib::inner::<Guard as Drop>::drop",
+            ),
+            (
+                "guard_lib::early_return_multi",
+                "guard_lib::inner::<Guard as Drop>::drop",
+            ),
+            (
+                "guard_lib::alpha::own_alpha",
+                "guard_lib::alpha::<Token as Drop>::drop",
+            ),
+            (
+                "guard_lib::beta::own_beta",
+                "guard_lib::beta::<Token as Drop>::drop",
+            ),
+            (
+                "guard_lib::own_outer_ambiguous",
+                "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs",
+            ),
+            (
+                "guard_lib::local_shadow_ambiguous",
+                "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs#2",
+            ),
+            (
+                "guard_lib::own_generic_guard",
+                "guard_lib::<GenGuard<T> as Drop>::drop",
+            ),
+        ];
+
+        assert_eq!(
+            drop_edges.len(),
+            expected.len(),
+            "got edges: {drop_edges:#?}"
+        );
+        for pair in expected {
+            assert!(
+                drop_edges.contains(&pair),
+                "missing expected edge {pair:?}; got: {drop_edges:#?}"
+            );
+        }
+        // Forbidden negatives & cross-links:
+        assert!(
+            !drop_edges
+                .iter()
+                .any(|(f, _)| *f == "guard_lib::return_only")
+        );
+        assert!(
+            !drop_edges
+                .iter()
+                .any(|(f, _)| *f == "guard_lib::own_fake_drop")
+        );
+        assert!(!drop_edges.contains(&(
+            "guard_lib::own_outer_ambiguous",
+            "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs#2"
+        )));
+        assert!(!drop_edges.contains(&(
+            "guard_lib::local_shadow_ambiguous",
+            "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs"
+        )));
+        assert!(!drop_edges.contains(&(
+            "guard_lib::alpha::own_alpha",
+            "guard_lib::beta::<Token as Drop>::drop"
+        )));
+
+        // Verify `libTrait` on Drop::drop functions is preserved.
+        let guard_drop_fn = atlas
+            .base
+            .functions
+            .iter()
+            .find(|f| f.id == "guard_lib::inner::<Guard as Drop>::drop")
+            .expect("guard drop fn");
+        assert_eq!(
+            guard_drop_fn.lib_trait.as_deref(),
+            Some("core::ops::drop::Drop")
+        );
+    }
+
+    #[test]
+    fn refuses_ambiguous_bare_callers_and_unrecoverable_short_param_types() {
+        let lib_src = r#"pub mod a {
+    pub struct Hidden;
+    impl Drop for Hidden {
+        fn drop(&mut self) {}
+    }
+    pub fn dup() {
+        let _h = Hidden;
+    }
+}
+pub mod b {
+    pub fn dup() {}
+}
+pub fn unparsed_param_owner() {}
+"#;
+
+        let std_drop = "rust-analyzer cargo core std ops/drop/Drop#";
+        let hidden_ty = "rust-analyzer cargo demo 0.1.0 a/Hidden#";
+        let hidden_drop = "rust-analyzer cargo demo 0.1.0 a/impl#[Hidden][Drop]drop().";
+        let dup_a = "rust-analyzer cargo demo 0.1.0 a/dup().";
+        let dup_b = "rust-analyzer cargo demo 0.1.0 b/dup().";
+        let unparsed_owner = "rust-analyzer cargo demo 0.1.0 unparsed_param_owner().";
+
+        let mut ix = Index::default();
+        add_sym(&mut ix, std_drop, Kind::Trait);
+        add_sym(&mut ix, hidden_ty, Kind::Type);
+        for s in [hidden_drop, dup_a, dup_b, unparsed_owner] {
+            add_sym(&mut ix, s, Kind::Function);
+        }
+
+        let mut refs = vec![
+            ScipRef {
+                symbol: Sym::from(std_drop),
+                at: pos_of(lib_src, "Drop for Hidden"),
+            },
+            ScipRef {
+                symbol: Sym::from(hidden_ty),
+                at: Pos {
+                    line: pos_of(lib_src, "for Hidden {").line,
+                    col: pos_of(lib_src, "for Hidden {").col + 4,
+                },
+            },
+        ];
+        refs.sort_by_key(|r| r.at);
+
+        ix.documents = vec![make_doc(
+            "src/lib.rs",
+            vec![
+                ScipDef {
+                    symbol: Sym::from(hidden_ty),
+                    at: pos_of(lib_src, "Hidden;"),
+                    range: item_range(lib_src, "pub struct Hidden;"),
+                },
+                ScipDef {
+                    symbol: Sym::from(hidden_drop),
+                    at: pos_of(lib_src, "drop(&mut self)"),
+                    range: item_range(lib_src, "fn drop(&mut self)"),
+                },
+                ScipDef {
+                    symbol: Sym::from(dup_a),
+                    at: pos_of_nth(lib_src, "dup()", 0),
+                    range: item_range(lib_src, "pub fn dup() {\n        let _h = Hidden;"),
+                },
+                ScipDef {
+                    symbol: Sym::from(dup_b),
+                    at: pos_of_nth(lib_src, "dup()", 1),
+                    range: item_range(lib_src, "pub fn dup() {}"),
+                },
+                ScipDef {
+                    symbol: Sym::from(unparsed_owner),
+                    at: pos_of(lib_src, "unparsed_param_owner()"),
+                    range: item_range(lib_src, "pub fn unparsed_param_owner()"),
+                },
+            ],
+            refs,
+        )];
+
+        let ws = Workspace {
+            packages: vec![Package {
+                name: "demo".into(),
+                dir: String::new(),
+                description: None,
+                targets: vec![Target {
+                    name: "demo".into(),
+                    kind: vec!["lib".into()],
+                    src_path: "src/lib.rs".into(),
+                    optional_feature: false,
+                    required_features: Vec::new(),
+                }],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+                features: None,
+                dep_edges: None,
+            }],
+        };
+
+        // 1. Bare `fn dup()` with two active `dup` fns -> ambiguous, MUST NOT guess either.
+        // 2. `unparsed_param_owner(_1: Hidden)` where FnSig has 0 params (arity mismatch) and
+        //    MIR gave a bare short submodule type `Hidden` -> MUST NOT guess `a::Hidden`.
+        let mir = r#"
+fn dup() -> () {
+    let mut _0: ();
+    let _1: a::Hidden;
+    bb0: {
+        drop(_1) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        return;
+    }
+}
+
+fn unparsed_param_owner() -> () {
+    let mut _0: ();
+    let _1: Hidden;
+    bb0: {
+        drop(_1) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        return;
+    }
+}
+"#;
+        let read = |p: &str| (p == "src/lib.rs").then(|| lib_src.to_string());
+        let (repo, commit, config) = dummy_repo();
+        let input = crate::Input {
+            index: &ix,
+            workspace: &ws,
+            read: &read,
+            repo,
+            commit,
+            config: &config,
+        };
+        let env = BuildEnv::direct(&config);
+        let units = vec![MirUnit {
+            package: "demo".into(),
+            target_name: "demo".into(),
+            root_file: "src/lib.rs".into(),
+            text: mir.into(),
+        }];
+        let (atlas, _) = crate::try_extract_with_mir(&input, &env, &units).expect("extract");
+        let drop_edges: Vec<_> = atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.via.as_deref() == Some("implicit Drop"))
+            .collect();
+        assert!(
+            drop_edges.is_empty(),
+            "ambiguous bare caller and bare submodule type must produce 0 edges, got: {drop_edges:#?}"
+        );
+    }
+
+    #[test]
+    fn cfg_gated_drop_and_unwind_vs_abort_mir() {
+        let lib_src = r#"pub struct CfgGuard;
+
+#[cfg(not(feature = "alt"))]
+impl Drop for CfgGuard {
+    fn drop(&mut self) {}
+}
+
+#[cfg(feature = "alt")]
+impl Drop for CfgGuard {
+    fn drop(&mut self) {}
+}
+
+pub fn own_cfg_guard() {
+    let _g = CfgGuard;
+}
+
+pub fn panic_only_guard() -> CfgGuard {
+    let g = CfgGuard;
+    panic!("boom");
+}
+"#;
+
+        let std_drop = "rust-analyzer cargo core std ops/drop/Drop#";
+        let cfg_ty = "rust-analyzer cargo cfg-demo 0.1.0 CfgGuard#";
+        let cfg_drop = "rust-analyzer cargo cfg-demo 0.1.0 impl#[CfgGuard][Drop]drop().";
+        let own_cfg = "rust-analyzer cargo cfg-demo 0.1.0 own_cfg_guard().";
+        let panic_only = "rust-analyzer cargo cfg-demo 0.1.0 panic_only_guard().";
+
+        let mut ix = Index::default();
+        add_sym(&mut ix, std_drop, Kind::Trait);
+        add_sym(&mut ix, cfg_ty, Kind::Type);
+        for s in [cfg_drop, own_cfg, panic_only] {
+            add_sym(&mut ix, s, Kind::Function);
+        }
+
+        let fn_range_nth = |needle: &str, nth: usize| -> Range {
+            let p = pos_of_nth(lib_src, needle, nth);
+            let line_start = lib_src
+                .lines()
+                .take(p.line as usize)
+                .map(|l| l.len() + 1)
+                .sum::<usize>();
+            let byte = line_start + p.col as usize;
+            let bytes = lib_src.as_bytes();
+            let mut i = byte;
+            let mut depth = 0i32;
+            let mut seen = false;
+            while i < bytes.len() {
+                if bytes[i] == b'{' {
+                    depth += 1;
+                    seen = true;
+                } else if bytes[i] == b'}' {
+                    depth -= 1;
+                    if seen && depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            let end_line = lib_src[..i].bytes().filter(|&b| b == b'\n').count() as u32;
+            let end_ls = lib_src[..i].rfind('\n').map_or(0, |k| k + 1);
+            Range {
+                start: p,
+                end: Pos {
+                    line: end_line,
+                    col: (i - end_ls) as u32,
+                },
+            }
+        };
+
+        let drop0_fn = pos_of_nth(lib_src, "fn drop(&mut self)", 0);
+        let drop1_fn = pos_of_nth(lib_src, "fn drop(&mut self)", 1);
+        let mut refs = vec![
+            ScipRef {
+                symbol: Sym::from(std_drop),
+                at: pos_of_nth(lib_src, "Drop for CfgGuard", 0),
+            },
+            ScipRef {
+                symbol: Sym::from(cfg_ty),
+                at: Pos {
+                    line: pos_of_nth(lib_src, "for CfgGuard {", 0).line,
+                    col: pos_of_nth(lib_src, "for CfgGuard {", 0).col + 4,
+                },
+            },
+            ScipRef {
+                symbol: Sym::from(std_drop),
+                at: pos_of_nth(lib_src, "Drop for CfgGuard", 1),
+            },
+            ScipRef {
+                symbol: Sym::from(cfg_ty),
+                at: Pos {
+                    line: pos_of_nth(lib_src, "for CfgGuard {", 1).line,
+                    col: pos_of_nth(lib_src, "for CfgGuard {", 1).col + 4,
+                },
+            },
+        ];
+        refs.sort_by_key(|r| r.at);
+
+        ix.documents = vec![make_doc(
+            "src/lib.rs",
+            vec![
+                ScipDef {
+                    symbol: Sym::from(cfg_ty),
+                    at: pos_of(lib_src, "CfgGuard;"),
+                    range: item_range(lib_src, "pub struct CfgGuard;"),
+                },
+                ScipDef {
+                    symbol: Sym::from(cfg_drop),
+                    at: Pos {
+                        line: drop0_fn.line,
+                        col: drop0_fn.col + 3,
+                    },
+                    range: fn_range_nth("fn drop(&mut self)", 0),
+                },
+                ScipDef {
+                    symbol: Sym::from(cfg_drop),
+                    at: Pos {
+                        line: drop1_fn.line,
+                        col: drop1_fn.col + 3,
+                    },
+                    range: fn_range_nth("fn drop(&mut self)", 1),
+                },
+                ScipDef {
+                    symbol: Sym::from(own_cfg),
+                    at: pos_of(lib_src, "own_cfg_guard()"),
+                    range: item_range(lib_src, "pub fn own_cfg_guard()"),
+                },
+                ScipDef {
+                    symbol: Sym::from(panic_only),
+                    at: pos_of(lib_src, "panic_only_guard()"),
+                    range: item_range(lib_src, "pub fn panic_only_guard()"),
+                },
+            ],
+            refs,
+        )];
+
+        let mut features = std::collections::BTreeMap::new();
+        features.insert("alt".into(), Vec::new());
+        let ws = Workspace {
+            packages: vec![Package {
+                name: "cfg-demo".into(),
+                dir: String::new(),
+                description: None,
+                targets: vec![Target {
+                    name: "cfg_demo".into(),
+                    kind: vec!["lib".into()],
+                    src_path: "src/lib.rs".into(),
+                    optional_feature: false,
+                    required_features: Vec::new(),
+                }],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+                features: Some(features),
+                dep_edges: Some(Vec::new()),
+            }],
+        };
+
+        let active_drop_line = pos_of_nth(lib_src, "impl Drop for CfgGuard", 0).line + 1;
+        let unwind_mir = format!(
+            r#"// WARNING: This output format is intended for human consumers only
+fn <impl at src\lib.rs:{active_drop_line}:1: {active_drop_line}:23>::drop(_1: &mut CfgGuard) -> () {{
+    let mut _0: ();
+    bb0: {{
+        return;
+    }}
+}}
+
+fn own_cfg_guard() -> () {{
+    let mut _0: ();
+    let _1: CfgGuard;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind continue];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn panic_only_guard() -> CfgGuard {{
+    let mut _0: CfgGuard;
+    let _1: CfgGuard;
+    let _2: !;
+    bb0: {{
+        _2 = core::panicking::panic(const "boom") -> unwind: bb1;
+    }}
+    bb1 (cleanup): {{
+        drop(_1) -> [return: bb2, unwind terminate(cleanup)];
+    }}
+    bb2 (cleanup): {{
+        resume;
+    }}
+}}
+"#
+        );
+
+        let abort_mir = format!(
+            r#"// WARNING: This output format is intended for human consumers only
+fn <impl at src\lib.rs:{active_drop_line}:1: {active_drop_line}:23>::drop(_1: &mut CfgGuard) -> () {{
+    let mut _0: ();
+    bb0: {{
+        return;
+    }}
+}}
+
+fn own_cfg_guard() -> () {{
+    let mut _0: ();
+    let _1: CfgGuard;
+    bb0: {{
+        drop(_1) -> [return: bb1, unwind unreachable];
+    }}
+    bb1: {{
+        return;
+    }}
+}}
+
+fn panic_only_guard() -> CfgGuard {{
+    let mut _0: CfgGuard;
+    let _1: !;
+    bb0: {{
+        _1 = core::panicking::panic(const "boom") -> unwind unreachable;
+    }}
+}}
+"#
+        );
+
+        let read = |p: &str| (p == "src/lib.rs").then(|| lib_src.to_string());
+        let (repo, commit, config) = dummy_repo();
+        let input = crate::Input {
+            index: &ix,
+            workspace: &ws,
+            read: &read,
+            repo,
+            commit,
+            config: &config,
+        };
+        let env = BuildEnv::direct(&config);
+
+        // Unwind build: both `own_cfg_guard` and `panic_only_guard` link to the single active Drop impl.
+        let (unwind_atlas, _) = crate::try_extract_with_mir(
+            &input,
+            &env,
+            &[MirUnit {
+                package: "cfg-demo".into(),
+                target_name: "cfg_demo".into(),
+                root_file: "src/lib.rs".into(),
+                text: unwind_mir,
+            }],
+        )
+        .expect("unwind");
+        let unwind_edges: Vec<(&str, &str)> = unwind_atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.via.as_deref() == Some("implicit Drop"))
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(
+            unwind_edges,
+            vec![
+                (
+                    "cfg_demo::own_cfg_guard",
+                    "cfg_demo::<CfgGuard as Drop>::drop"
+                ),
+                (
+                    "cfg_demo::panic_only_guard",
+                    "cfg_demo::<CfgGuard as Drop>::drop"
+                ),
+            ]
+        );
+
+        // Abort build: `own_cfg_guard` keeps its normal drop edge, while `panic_only_guard` has 0.
+        let (abort_atlas, _) = crate::try_extract_with_mir(
+            &input,
+            &env,
+            &[MirUnit {
+                package: "cfg-demo".into(),
+                target_name: "cfg_demo".into(),
+                root_file: "src/lib.rs".into(),
+                text: abort_mir,
+            }],
+        )
+        .expect("abort");
+        let abort_edges: Vec<(&str, &str)> = abort_atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.via.as_deref() == Some("implicit Drop"))
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(
+            abort_edges,
+            vec![(
+                "cfg_demo::own_cfg_guard",
+                "cfg_demo::<CfgGuard as Drop>::drop"
+            )]
+        );
+    }
+}

@@ -10,7 +10,9 @@
 //!   methods, clap subcommands (builder and derive), `#[wasm_bindgen]` and `#[no_mangle]` exports,
 //!   periodic jobs (a spawned function looping on a timer), `spawn`, channels, HTTP and gRPC clients matched to routes and service methods (see
 //!   [`adapters`]); each binary's `main` when nothing else covers it
-//! - cond: the `if` condition or `match` arm a call sits in, as written
+//! - cond: the `if` condition or `match` arm a call sits in, as written; omitted when a
+//!   caller–callee pair combines differing, mixed conditional/unconditional, or indistinguishable
+//!   clipped conditions
 //!
 //! The same index and sources always give the same data.
 #![forbid(unsafe_code)]
@@ -30,13 +32,16 @@ mod fmt_macro;
 mod generic;
 pub mod git;
 pub mod history;
+pub mod implicit_drop;
 pub mod index;
 mod mcp;
 mod par;
 mod process_test;
 mod reach;
+mod self_exec;
 mod serde_default;
 pub mod source;
+pub mod source_input;
 pub mod statechart;
 pub mod symbol;
 pub mod syntax;
@@ -72,6 +77,8 @@ pub struct Input<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_input: Option<source_input::SourceInput>,
     pub files: usize,
     pub functions: usize,
     pub edges: IndexMap<String, usize>,
@@ -132,6 +139,53 @@ pub struct BuildReport {
     /// requested feature options vs observed indexer/compiler build conditions and provenance (D5)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_conditions: Option<conditions::BuildConditions>,
+    /// Cargo targets for which the CLI collected compiler evidence of implicit drops.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implicit_drop_mir: Option<ImplicitDropMirReport>,
+    /// Resolution coverage for the MIR units actually supplied to the extractor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub implicit_drop_resolution: Option<implicit_drop::AnalysisStats>,
+}
+
+/// Status of automatic stable `--emit=mir` collection for implicit `Drop` analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MirCollectionStatus {
+    /// All eligible active product lib/bin targets produced MIR.
+    Complete,
+    /// At least one eligible target produced MIR and at least one failed.
+    Partial,
+    /// MIR collection was attempted for eligible targets, but none succeeded.
+    Failed,
+    /// MIR collection was not run (e.g., `--scip`, custom `--rust-analyzer`, multi-target config).
+    Unavailable,
+}
+
+/// One active workspace product target whose MIR could not be collected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirTargetFailure {
+    pub package: String,
+    pub target_name: String,
+    pub kind: String,
+    pub root_file: String,
+    pub error: String,
+}
+
+/// Coverage report for automatic stable `--emit=mir` collection (attached to [`BuildReport`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImplicitDropMirReport {
+    pub status: MirCollectionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub targets_expected: usize,
+    pub targets_collected: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collected_targets: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub targets_failed: Vec<MirTargetFailure>,
+    pub total_bytes: u64,
 }
 
 /// Functions no command reaches (`atlas_engine::Unreached`): `library` implement a trait from
@@ -632,8 +686,18 @@ pub fn try_extract_with_conditions(
     input: &Input,
     env: &conditions::BuildEnv,
 ) -> Result<(Atlas, BuildReport), ExtractError> {
+    try_extract_with_mir(input, env, &[])
+}
+
+/// Like [`try_extract_with_conditions`], additionally reading compiler-emitted stable MIR units
+/// (`rustc --emit=mir`) to recover implicit `Drop::drop` call edges.
+pub fn try_extract_with_mir(
+    input: &Input,
+    env: &conditions::BuildEnv,
+    mir: &[implicit_drop::MirUnit],
+) -> Result<(Atlas, BuildReport), ExtractError> {
     check_workspace_match(input.index, input.workspace)?;
-    Ok(extract_with_conditions(input, env))
+    Ok(extract_with_mir(input, env, mir))
 }
 
 /// What the SCIP documents' source files gave: their text (none for files the graph leaves out)
@@ -1201,22 +1265,40 @@ fn narrowed_impls<'c, 'a>(
     (dyn_sites, solver, narrowed)
 }
 
+/// Common lookup and visibility inputs for all call-site passes.
+struct SiteInputs<'s, 'a> {
+    ctx: &'s Ctx<'a>,
+    skip_doc: &'s [bool],
+    members: &'s HashSet<&'s str>,
+    resolved: Option<&'s workspace::ResolvedFeatures>,
+    target_cfg: Option<&'s cfg::TargetCfg>,
+}
+
+struct CollectedSites {
+    outgoing: Vec<Vec<Site>>,
+    reference_counts: Vec<u64>,
+    processes: process_test::ProcessTestResult,
+    drop_stats: implicit_drop::AnalysisStats,
+}
+
 /// Turns each reference inside a function into a call site of the innermost function around it:
 /// `call` or `spawn` edges to the function referred to, and `dyn` edges to the implementations
 /// when it is a workspace trait method. Returns the sites per function and how many call sites
 /// each function has from graph functions.
-#[allow(clippy::too_many_arguments)]
 fn reference_sites(
-    ctx: &Ctx,
-    defs: &[Def],
-    skip_doc: &[bool],
-    members: &HashSet<&str>,
+    input: &SiteInputs,
     impls: &HashMap<(&str, &str), Vec<usize>>,
     narrowed: &ImplsBySite,
     found: &adapters::Found,
-    resolved: Option<&workspace::ResolvedFeatures>,
-    target_cfg: Option<&cfg::TargetCfg>,
 ) -> (Vec<Vec<Site>>, Vec<u64>) {
+    let SiteInputs {
+        ctx,
+        skip_doc,
+        members,
+        resolved,
+        target_cfg,
+    } = *input;
+    let defs = ctx.defs;
     let ix = ctx.ix;
     let linkable = ctx.ws.linkable();
     let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
@@ -1369,16 +1451,22 @@ fn reference_sites(
 }
 
 /// The sites that do not come from a plain reference: `?` conversions, library callbacks,
-/// `const`/`static` initializers and `#[derive]` field calls, by the function they are in,
-/// in the order they go after the reference sites.
+/// `const`/`static` initializers, `#[derive]` field calls, formatting macros and compiler-observed
+/// implicit `Drop::drop` calls, by the function they are in, in the order they go after the
+/// reference sites.
 fn extra_sites(
-    ctx: &Ctx,
-    defs: &[Def],
-    members: &HashSet<&str>,
-    skip_doc: &[bool],
+    input: &SiteInputs,
     found: &adapters::Found,
     derive_resolver: &mut derive_call::Resolver,
-) -> Vec<(usize, Site)> {
+    mir: &[implicit_drop::MirUnit],
+) -> (Vec<(usize, Site)>, implicit_drop::AnalysisStats) {
+    let SiteInputs {
+        ctx,
+        skip_doc,
+        members,
+        ..
+    } = *input;
+    let defs = ctx.defs;
     let mut out = Vec::new();
     // `f(x)?` reaches `From::from` of the error types the two functions declare
     for (from, to, di, at) in convert::try_edges(ctx, skip_doc) {
@@ -1406,7 +1494,62 @@ fn extra_sites(
         &found.skip,
     ));
     out.extend(fmt_macro::edges(ctx, defs, members, skip_doc, &found.skip));
-    out
+    let (drops, stats) = implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir);
+    out.extend(drops);
+    (out, stats)
+}
+
+/// Reference and implicit sites can be found independently. Process analysis reads their
+/// combined result (including adapter registrations); logger analysis also reads process sites.
+/// Preserve insertion order because it determines which site's evidence represents each pair.
+fn collect_sites(
+    input: &SiteInputs,
+    impls: &HashMap<(&str, &str), Vec<usize>>,
+    narrowed: &ImplsBySite,
+    found: &mut adapters::Found,
+    derive_resolver: &mut derive_call::Resolver,
+    mir: &[implicit_drop::MirUnit],
+) -> CollectedSites {
+    let ((extra, drop_stats), (mut outgoing, reference_counts)) = par::both(
+        || extra_sites(input, found, derive_resolver, mir),
+        || reference_sites(input, impls, narrowed, found),
+    );
+    for (from, site) in extra.into_iter().chain(found.extra.drain(..)) {
+        outgoing[from].push(site);
+    }
+    let SiteInputs {
+        ctx,
+        skip_doc,
+        members,
+        resolved,
+        target_cfg,
+    } = *input;
+    let processes = process_test::edges(ctx, ctx.defs, members, &outgoing);
+    for (from, site) in &processes.sites {
+        outgoing[*from].push(site.clone());
+    }
+    for (from, site) in self_exec::edges(ctx, ctx.defs, skip_doc, &outgoing, &found.cli_subcommands)
+    {
+        outgoing[from].push(site);
+    }
+    for (from, site) in callback::logger_edges(
+        ctx,
+        ctx.defs,
+        members,
+        skip_doc,
+        &found.skip,
+        &outgoing,
+        resolved,
+        target_cfg,
+    ) {
+        outgoing[from].push(site);
+    }
+    CollectedSites {
+        outgoing,
+        reference_counts,
+        processes,
+        drop_stats,
+    }
 }
 
 /// The number of call sites at which a function counts as a hub.
@@ -1513,21 +1656,27 @@ fn build_edges(
     let mut incoming = vec![0usize; defs.len()];
     for &i in graph {
         let mut order: Vec<usize> = Vec::new();
-        let mut first: HashMap<usize, (&Site, bool)> = HashMap::new();
+        let mut first: HashMap<usize, (&Site, Option<&SiteCond>)> = HashMap::new();
         for s in &out[i] {
             if defs[s.to].role != Role::Graph {
                 continue;
             }
             match first.get_mut(&s.to) {
-                Some((_, all_cond)) => *all_cond &= s.cond.is_some(),
+                Some((_, cond)) => {
+                    *cond = cond.filter(|prev| {
+                        s.cond
+                            .as_ref()
+                            .is_some_and(|next| prev.same_condition(next))
+                    });
+                }
                 None => {
                     order.push(s.to);
-                    first.insert(s.to, (s, s.cond.is_some()));
+                    first.insert(s.to, (s, s.cond.as_ref()));
                 }
             }
         }
         for to in order {
-            let (s, all_cond) = first[&to];
+            let (s, cond) = first[&to];
             let conf = s.inferred.then_some(Confidence::Inferred);
             report.inferred_edges += usize::from(s.inferred);
             *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
@@ -1536,7 +1685,7 @@ fn build_edges(
                 from: ids[i].clone(),
                 to: ids[to].clone(),
                 kind: s.kind,
-                cond: if all_cond { s.cond.clone() } else { None },
+                cond: cond.map(|c| c.label.clone()),
                 via: s.via.clone(),
                 conf,
                 ctx: None,
@@ -1800,6 +1949,16 @@ pub fn extract(input: &Input) -> (Atlas, BuildReport) {
 /// Like [`extract`], using observed build environment metadata (`target_triple`, `target_cfg`,
 /// rust-analyzer provenance) for D2 `#[cfg(...)]` filtering and D5 report provenance.
 pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (Atlas, BuildReport) {
+    extract_with_mir(input, env, &[])
+}
+
+/// Like [`extract_with_conditions`], additionally incorporating compiler-emitted stable MIR units
+/// (`rustc --emit=mir`) for implicit `Drop::drop` call edges.
+pub fn extract_with_mir(
+    input: &Input,
+    env: &conditions::BuildEnv,
+    mir: &[implicit_drop::MirUnit],
+) -> (Atlas, BuildReport) {
     let ix = input.index;
     let ws = input.workspace;
     let members: HashSet<&str> = ws.packages.iter().map(|p| p.name.as_str()).collect();
@@ -1866,7 +2025,7 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
     // narrowing the trait calls takes longest and needs neither of the other two
-    let ((dyn_sites, solver, narrowed), (chan_origins, found, mut derive_resolver)) = par::both(
+    let ((dyn_sites, solver, narrowed), (chan_origins, mut found, mut derive_resolver)) = par::both(
         || narrowed_impls(&ctx, &members, &skip_doc, &impls),
         || {
             let chan_origins = context::ChanOrigins::analyze(&ctx, &skip_doc);
@@ -1886,54 +2045,27 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
             (chan_origins, found, derive_resolver)
         },
     );
-    // `?` conversions, callbacks, const/static initializers and derive field calls beside the
-    // references; the sites go in in the same order
-    let (extra, (mut out, sites)) = par::both(
-        || {
-            extra_sites(
-                &ctx,
-                &defs,
-                &members,
-                &skip_doc,
-                &found,
-                &mut derive_resolver,
-            )
+    let CollectedSites {
+        outgoing: out,
+        reference_counts: sites,
+        processes: process_res,
+        drop_stats,
+    } = collect_sites(
+        &SiteInputs {
+            ctx: &ctx,
+            skip_doc: &skip_doc,
+            members: &members,
+            resolved: resolved.as_ref(),
+            target_cfg,
         },
-        || {
-            reference_sites(
-                &ctx,
-                &defs,
-                &skip_doc,
-                &members,
-                &impls,
-                &narrowed,
-                &found,
-                resolved.as_ref(),
-                target_cfg,
-            )
-        },
+        &impls,
+        &narrowed,
+        &mut found,
+        &mut derive_resolver,
+        mir,
     );
-    for (from, site) in extra {
-        out[from].push(site);
-    }
-    for (from, site) in found.extra {
-        out[from].push(site);
-    }
-    let process_res = process_test::edges(&ctx, &defs, &members, &out);
-    for (from, site) in &process_res.sites {
-        out[*from].push(site.clone());
-    }
-    for (from, site) in callback::logger_edges(
-        &ctx,
-        &defs,
-        &members,
-        &skip_doc,
-        &found.skip,
-        &out,
-        resolved.as_ref(),
-        target_cfg,
-    ) {
-        out[from].push(site);
+    if !mir.is_empty() {
+        report.implicit_drop_resolution = Some(drop_stats);
     }
     report.adapters = found.report;
 
@@ -2180,12 +2312,47 @@ fn count_calls(
     report.derived_calls = dc;
 }
 
+/// Condition label attached to a call site before edge folding.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SiteCond {
+    /// Display label written to `Edge.cond` (already clipped to `LABEL_MAX`).
+    pub label: String,
+    /// Unshortened condition identity when `label` was clipped or a `match` scrutinee was elided.
+    /// When `None`, `label` is exact unless it ends with `…`, in which case multiple sites cannot
+    /// be proved equal and the merged edge omits `cond`.
+    pub full: Option<String>,
+}
+
+impl SiteCond {
+    pub(crate) fn from_cond(c: &syntax::Cond) -> Self {
+        Self {
+            label: c.label.clone(),
+            full: c.full.clone(),
+        }
+    }
+
+    fn same_condition(&self, other: &Self) -> bool {
+        if self.label != other.label {
+            return false;
+        }
+        match (&self.full, &other.full) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => !is_clipped_cond_label(&self.label),
+            _ => false,
+        }
+    }
+}
+
+fn is_clipped_cond_label(label: &str) -> bool {
+    label.ends_with('…')
+}
+
 /// One place a function reaches another.
 #[derive(Debug, Clone)]
 pub(crate) struct Site {
     pub to: usize,
     pub kind: EdgeKind,
-    pub cond: Option<String>,
+    pub cond: Option<SiteCond>,
     pub via: Option<String>,
     pub inferred: bool,
 }
@@ -2596,7 +2763,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// The condition label of the innermost `if` branch or `match` arm around `at` inside `func`.
-    pub fn cond_at(&self, doc: usize, at: Pos, func: usize) -> Option<String> {
+    pub fn cond_at(&self, doc: usize, at: Pos, func: usize) -> Option<SiteCond> {
         let f = self.defs[func].range;
         self.syntax[doc]
             .as_ref()?
@@ -2604,7 +2771,7 @@ impl<'a> Ctx<'a> {
             .iter()
             .filter(|c| c.range.contains(at) && f.start <= c.range.start && c.range.end <= f.end)
             .max_by_key(|c| c.range.start)
-            .map(|c| c.label.clone())
+            .map(SiteCond::from_cond)
     }
 }
 
@@ -2782,5 +2949,103 @@ mod tests {
         assert_eq!(ratio(35, 3220), 0.0109);
         assert_eq!(ratio(1, 3), 0.3333);
         assert_eq!(ratio(0, 0), 0.0);
+    }
+
+    #[test]
+    fn build_edges_cond_corners_and_field_preservation() {
+        let make_def = |name: &str| Def {
+            symbol: format!("rust-analyzer cargo demo 0.1.0 {name}().").into(),
+            sym: Symbol::parse(&format!("rust-analyzer cargo demo 0.1.0 {name}().")).unwrap(),
+            doc: 0,
+            at: Pos { line: 0, col: 0 },
+            range: Range {
+                start: Pos { line: 0, col: 0 },
+                end: Pos { line: 1, col: 0 },
+            },
+            item: source::Item {
+                line: 1,
+                code: format!("fn {name}() {{}}"),
+                attrs: String::new(),
+            },
+            role: Role::Graph,
+            integration: false,
+            cfg: cfg::CfgExpr::True,
+        };
+        let cond = |label: &str, full: Option<&str>| {
+            Some(SiteCond {
+                label: label.into(),
+                full: full.map(String::from),
+            })
+        };
+        let site = |to: usize, kind: EdgeKind, c: Option<SiteCond>, via: Option<&str>, inf| Site {
+            to,
+            kind,
+            cond: c,
+            via: via.map(String::from),
+            inferred: inf,
+        };
+
+        let names = [
+            "caller",
+            "first_meta",
+            "three_sites",
+            "clipped_no_full",
+            "elided_vs_if",
+        ];
+        let defs: Vec<Def> = names.iter().map(|n| make_def(n)).collect();
+        let ids: Vec<String> = names.iter().map(|n| format!("demo::{n}")).collect();
+        let graph: Vec<usize> = (0..defs.len()).collect();
+        let clipped = "[shared_long_condition_prefix_exceeding_sixty_characters_00…";
+
+        let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
+        out[0] = vec![
+            // First site's kind/via/conf win even when differing conds clear `Edge.cond`
+            site(1, EdgeKind::Dyn, cond("[left]", None), Some("via-1"), true),
+            site(
+                1,
+                EdgeKind::Call,
+                cond("[right]", None),
+                Some("via-2"),
+                false,
+            ),
+            // Sticky omission across 3 sites ([a], [b], [a])
+            site(2, EdgeKind::Call, cond("[a]", None), None, false),
+            site(2, EdgeKind::Call, cond("[b]", None), None, false),
+            site(2, EdgeKind::Call, cond("[a]", None), None, false),
+            // Clipped label without full text is indistinguishable when repeated
+            site(3, EdgeKind::Call, cond(clipped, None), None, false),
+            site(3, EdgeKind::Call, cond(clipped, None), None, false),
+            // Elided long-scrutinee match arm vs `if` with identical display label
+            site(
+                4,
+                EdgeKind::Call,
+                cond("[flag]", Some("[long_scrutinee_expr = flag]")),
+                None,
+                false,
+            ),
+            site(4, EdgeKind::Call, cond("[flag]", None), None, false),
+        ];
+
+        let mut report = BuildReport::default();
+        let (edges, incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
+
+        assert_eq!(
+            edges.iter().map(|e| e.to.as_str()).collect::<Vec<_>>(),
+            [
+                "demo::first_meta",
+                "demo::three_sites",
+                "demo::clipped_no_full",
+                "demo::elided_vs_if"
+            ]
+        );
+        assert_eq!(incoming, [0, 1, 1, 1, 1]);
+        assert_eq!(report.inferred_edges, 1);
+        assert_eq!(report.edges.get("dyn"), Some(&1));
+        assert_eq!(report.edges.get("call"), Some(&3));
+        assert_eq!(edges[0].kind, EdgeKind::Dyn);
+        assert_eq!(edges[0].via.as_deref(), Some("via-1"));
+        assert_eq!(edges[0].conf, Some(Confidence::Inferred));
+        assert_eq!(edges[0].ctx, None);
+        assert!(edges.iter().all(|e| e.cond.is_none()));
     }
 }

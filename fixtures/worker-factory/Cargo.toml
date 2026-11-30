@@ -1,0 +1,13 @@
+# A std-only multi-crate workspace reproducing cross-crate command-factory worker spawning:
+# `tool-cli` builds a `current_exe() + "batch-worker"` closure factory, stores it in
+# `worker_core::Plan`, and `worker_core::spawn_unit` invokes `.spawn()` when `jobs > 1`.
+# Also includes negative controls (constructed-only, unused plan, other exe, dynamic args,
+# unknown subcommand, ignored factory, `worker: None`).
+[workspace]
+resolver = "3"
+members = ["crates/clap-shim", "crates/worker-core", "crates/tool-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
