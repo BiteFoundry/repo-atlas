@@ -56,8 +56,16 @@ impl ExecEvidence {
         let has_syntax: Vec<bool> = (0..doc_count)
             .map(|di| !skip_doc[di] && ctx.syntax[di].is_some())
             .collect();
+        let discarded_lazy: Vec<HashSet<Pos>> = (0..doc_count)
+            .map(|di| {
+                if !has_syntax[di] {
+                    return HashSet::new();
+                }
+                discarded_lazy_calls(ctx, di, ctx.syntax[di].as_ref().expect("has_syntax"))
+            })
+            .collect();
 
-        let ws_summary = analyze_workspace_params(ctx, skip_doc, impls, found);
+        let ws_summary = analyze_workspace_params(ctx, skip_doc, impls, found, &discarded_lazy);
 
         let per_doc = par::map(
             doc_count,
@@ -66,7 +74,7 @@ impl ExecEvidence {
                 if !has_syntax[di] {
                     return (HashSet::new(), HashSet::new());
                 }
-                analyze_document(ctx, di, impls, found, &ws_summary)
+                analyze_document(ctx, di, impls, found, &ws_summary, &discarded_lazy[di])
             },
         );
 
@@ -768,6 +776,93 @@ fn dependency_callback(package: &str, raw: &str, arg: usize) -> bool {
     )
 }
 
+fn is_core_iterator_symbol(sym: &Symbol) -> bool {
+    sym.package == "core"
+        && (sym.owner_type() == Some("Iterator")
+            || sym.impl_of().is_some_and(|(_, tr)| tr == Some("Iterator")))
+}
+
+fn is_lazy_iterator_adapter_name(name: &str) -> bool {
+    matches!(
+        name,
+        "map"
+            | "map_while"
+            | "filter"
+            | "filter_map"
+            | "flat_map"
+            | "inspect"
+            | "take_while"
+            | "skip_while"
+            | "scan"
+    )
+}
+
+fn is_passthrough_iterator_adapter_name(name: &str) -> bool {
+    is_lazy_iterator_adapter_name(name)
+        || matches!(
+            name,
+            "enumerate"
+                | "peekable"
+                | "skip"
+                | "take"
+                | "step_by"
+                | "chain"
+                | "zip"
+                | "rev"
+                | "cloned"
+                | "copied"
+                | "fuse"
+                | "cycle"
+                | "flatten"
+                | "by_ref"
+        )
+}
+
+/// Collects `core::iter::Iterator` lazy adapter calls whose result chain is proven discarded
+/// (`expr;`, `let _ = expr;`, or `let x = expr;` where `x` is never referenced afterwards).
+fn discarded_lazy_calls(ctx: &Ctx<'_>, doc: usize, syn: &Syntax) -> HashSet<Pos> {
+    if syn.callable.discarded_method_roots.is_empty() {
+        return HashSet::new();
+    }
+    let referenced_locals: HashSet<&str> = ctx.ix.documents[doc]
+        .local_occ
+        .iter()
+        .filter_map(|(_, sym, is_def)| (!is_def).then_some(&**sym))
+        .collect();
+    let mut out = HashSet::new();
+    for &(root_at, bind_ident) in &syn.callable.discarded_method_roots {
+        let discarded = match bind_ident {
+            None => true,
+            Some(id_pos) => {
+                local_sym_at(ctx, doc, id_pos).is_some_and(|sym| !referenced_locals.contains(sym))
+            }
+        };
+        if !discarded {
+            continue;
+        }
+        let mut cur_at = Some(root_at);
+        while let Some(at) = cur_at {
+            let Some(sym) = ctx.symbol_at(doc, at).and_then(Symbol::parse) else {
+                break;
+            };
+            let Some(name) = sym.method() else {
+                break;
+            };
+            if !is_core_iterator_symbol(&sym) || !is_passthrough_iterator_adapter_name(name) {
+                break;
+            }
+            if is_lazy_iterator_adapter_name(name) {
+                out.insert(at);
+            }
+            cur_at = match call_at(syn, at).and_then(|c| c.recv.as_ref()) {
+                Some(crate::syntax::Shape::MethodCall(_, _, prev_at)) => Some(*prev_at),
+                _ => None,
+            };
+        }
+    }
+    out
+}
+
 /// Checks whether an external (non-workspace) call at `(doc, at)` executes argument `arg_idx`.
 fn external_call_executes_arg(
     ctx: &Ctx<'_>,
@@ -776,6 +871,7 @@ fn external_call_executes_arg(
     at: Pos,
     method: bool,
     arg_idx: usize,
+    discarded_lazy: &HashSet<Pos>,
 ) -> (bool, bool) {
     if let Some(raw) = ctx.symbol_at(doc, at) {
         if let Some(sym) = Symbol::parse(raw) {
@@ -801,6 +897,13 @@ fn external_call_executes_arg(
             ) && let Some(name) = sym.method()
                 && is_known_exec_api_name(name, method, arg_idx)
             {
+                if method
+                    && is_core_iterator_symbol(&sym)
+                    && is_lazy_iterator_adapter_name(name)
+                    && discarded_lazy.contains(&at)
+                {
+                    return (false, false);
+                }
                 return (true, false);
             }
         }
@@ -906,12 +1009,14 @@ fn macro_callee_executes(
 
 /// Checks whether a call `ca` at `(doc, ca.at)` executes argument `arg_idx`, returning
 /// `(executes, is_spawn)`.
+#[allow(clippy::too_many_arguments)]
 fn call_executes_arg(
     ctx: &Ctx<'_>,
     doc: usize,
     syn: &Syntax,
     found: &adapters::Found,
     ws: &WorkspaceParamSummary<'_>,
+    discarded_lazy: &HashSet<Pos>,
     ca: &CallArgs,
     arg_idx: usize,
 ) -> (bool, bool) {
@@ -964,7 +1069,7 @@ fn call_executes_arg(
     }
 
     // 4. External / std call.
-    external_call_executes_arg(ctx, doc, syn, ca.at, ca.method, arg_idx)
+    external_call_executes_arg(ctx, doc, syn, ca.at, ca.method, arg_idx, discarded_lazy)
 }
 
 /// Evaluates a [`CallableExpr`] into a set of tracked [`ParamVal`]s inside a workspace function.
@@ -1289,6 +1394,7 @@ fn analyze_workspace_params<'a>(
     skip_doc: &[bool],
     impls: &HashMap<(&str, &str), Vec<usize>>,
     found: &adapters::Found,
+    discarded_lazy: &[HashSet<Pos>],
 ) -> WorkspaceParamSummary<'a> {
     struct FnBody<'a> {
         def_idx: usize,
@@ -1605,8 +1711,16 @@ fn analyze_workspace_params<'a>(
             }
             for ca in &syn.callable.call_args {
                 for (arg_idx, arg_expr) in &ca.args {
-                    let (exec, _) =
-                        call_executes_arg(ctx, di, syn, found, &snapshot_ws, ca, *arg_idx);
+                    let (exec, _) = call_executes_arg(
+                        ctx,
+                        di,
+                        syn,
+                        found,
+                        &snapshot_ws,
+                        &discarded_lazy[di],
+                        ca,
+                        *arg_idx,
+                    );
                     if exec {
                         let tags = eval_origin_expr(
                             ctx,
@@ -1832,6 +1946,7 @@ fn analyze_workspace_params<'a>(
                             syn,
                             found,
                             &snapshot_ws,
+                            &discarded_lazy[body.doc],
                             ca,
                             *arg_idx,
                         );
@@ -2238,6 +2353,7 @@ fn analyze_document(
     impls: &HashMap<(&str, &str), Vec<usize>>,
     found: &adapters::Found,
     ws: &WorkspaceParamSummary<'_>,
+    discarded_lazy: &HashSet<Pos>,
 ) -> (HashSet<Pos>, HashSet<Pos>) {
     let Some(syn) = ctx.syntax[doc].as_ref() else {
         return (HashSet::new(), HashSet::new());
@@ -2622,7 +2738,7 @@ fn analyze_document(
                 }
                 for (arg_idx, arg_expr) in &ca.args {
                     let (exec, arg_spawn) =
-                        call_executes_arg(ctx, doc, syn, found, ws, ca, *arg_idx);
+                        call_executes_arg(ctx, doc, syn, found, ws, discarded_lazy, ca, *arg_idx);
                     if exec {
                         let vals = eval_callable_expr(
                             ctx,

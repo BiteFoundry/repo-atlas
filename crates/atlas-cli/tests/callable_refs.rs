@@ -364,3 +364,206 @@ fn cli_build_validate_pack_and_tui_self_recursion_navigation() {
         vec![]
     );
 }
+
+const LAZY_ADAPTERS_SRC: &str = r#"fn count(x: u8) -> u8 { x + 1 }
+fn cb_map(x: u8) -> u8 { x }
+fn cb_map_while(x: u8) -> Option<u8> { Some(x) }
+fn cb_filter(x: &u8) -> bool { *x > 0 }
+fn cb_filter_map(x: u8) -> Option<u8> { Some(x) }
+fn cb_flat_map(x: u8) -> [u8; 1] { [x] }
+fn cb_inspect(_x: &u8) {}
+fn cb_take_while(x: &u8) -> bool { *x > 0 }
+fn cb_skip_while(x: &u8) -> bool { *x == 0 }
+fn cb_scan(_s: &mut u8, x: u8) -> Option<u8> { Some(x) }
+fn cb_chain_pred(x: &u8) -> bool { *x > 0 }
+fn cb_chain_map(x: u8) -> u8 { x }
+fn cb_wild(x: u8) -> u8 { x }
+fn cb_for(x: u8) -> u8 { x }
+fn cb_extend(x: u8) -> u8 { x }
+fn cb_bound_used(x: u8) -> u8 { x }
+fn cb_returned(x: u8) -> u8 { x }
+fn cb_opt_map(x: u8) -> u8 { x }
+fn cb_res_map(x: u8) -> u8 { x }
+fn cb_arr_map(x: u8) -> u8 { x }
+fn cb_opt_filter(x: &u8) -> bool { *x > 0 }
+fn cb_opt_inspect(_x: &u8) {}
+
+// Negative controls (expected: 0 edges)
+fn lazy_unused_binding() { let _unused = [1u8].into_iter().map(count); }
+fn lazy_wildcard_discard() { let _ = [1u8].into_iter().map(cb_wild); }
+fn lazy_chain_stmt() { [1u8].into_iter().filter(cb_chain_pred).enumerate().map(|(_, x)| cb_chain_map(x)); }
+
+fn lazy_map_fn() { let _unused = [1u8].into_iter().map(cb_map); }
+fn lazy_map_cl() { let _unused = [1u8].into_iter().map(|x| cb_map(x)); }
+fn lazy_map_while_fn() { let _unused = [1u8].into_iter().map_while(cb_map_while); }
+fn lazy_map_while_cl() { let _unused = [1u8].into_iter().map_while(|x| cb_map_while(x)); }
+fn lazy_filter_fn() { let _unused = [1u8].into_iter().filter(cb_filter); }
+fn lazy_filter_cl() { let _unused = [1u8].into_iter().filter(|x| cb_filter(x)); }
+fn lazy_filter_map_fn() { let _unused = [1u8].into_iter().filter_map(cb_filter_map); }
+fn lazy_filter_map_cl() { let _unused = [1u8].into_iter().filter_map(|x| cb_filter_map(x)); }
+fn lazy_flat_map_fn() { let _unused = [1u8].into_iter().flat_map(cb_flat_map); }
+fn lazy_flat_map_cl() { let _unused = [1u8].into_iter().flat_map(|x| cb_flat_map(x)); }
+fn lazy_inspect_fn() { let _unused = [1u8].into_iter().inspect(cb_inspect); }
+fn lazy_inspect_cl() { let _unused = [1u8].into_iter().inspect(|x| cb_inspect(x)); }
+fn lazy_take_while_fn() { let _unused = [1u8].into_iter().take_while(cb_take_while); }
+fn lazy_take_while_cl() { let _unused = [1u8].into_iter().take_while(|x| cb_take_while(x)); }
+fn lazy_skip_while_fn() { let _unused = [1u8].into_iter().skip_while(cb_skip_while); }
+fn lazy_skip_while_cl() { let _unused = [1u8].into_iter().skip_while(|x| cb_skip_while(x)); }
+fn lazy_scan_fn() { let _unused = [1u8].into_iter().scan(0u8, cb_scan); }
+fn lazy_scan_cl() { let _unused = [1u8].into_iter().scan(0u8, |s, x| cb_scan(s, x)); }
+
+// Positive controls (expected: 1 edge each)
+fn consumed_count() { let _: Vec<_> = [1u8].into_iter().map(count).collect(); }
+fn consumed_chain_len() { let _ = [1u8].into_iter().filter(cb_chain_pred).enumerate().map(|(_, x)| cb_chain_map(x)).collect::<Vec<_>>().len(); }
+fn consumed_map() { let _: Vec<_> = [1u8].into_iter().map(cb_map).collect(); }
+fn consumed_map_while() { let _: Vec<_> = [1u8].into_iter().map_while(cb_map_while).collect(); }
+fn consumed_filter() { let _: Vec<_> = [1u8].into_iter().filter(cb_filter).collect(); }
+fn consumed_filter_map() { let _: Vec<_> = [1u8].into_iter().filter_map(cb_filter_map).collect(); }
+fn consumed_flat_map() { let _: Vec<_> = [1u8].into_iter().flat_map(cb_flat_map).collect(); }
+fn consumed_inspect() { let _: Vec<_> = [1u8].into_iter().inspect(cb_inspect).collect(); }
+fn consumed_take_while() { let _: Vec<_> = [1u8].into_iter().take_while(cb_take_while).collect(); }
+fn consumed_skip_while() { let _: Vec<_> = [1u8].into_iter().skip_while(cb_skip_while).collect(); }
+fn consumed_scan() { let _: Vec<_> = [1u8].into_iter().scan(0u8, cb_scan).collect(); }
+
+fn consumed_for_loop() { for _ in [1u8].into_iter().map(cb_for) {} }
+fn consumed_extend() { let mut v = Vec::new(); v.extend([1u8].into_iter().map(cb_extend)); }
+fn consumed_bound_later() { let it = [1u8].into_iter().map(cb_bound_used); for _ in it {} }
+fn returned_iter() -> impl Iterator<Item = u8> { [1u8].into_iter().map(cb_returned) }
+
+// Eager same-name std APIs keep their edge even when the result is discarded.
+fn eager_option_map_discarded() { let _ = Some(1u8).map(cb_opt_map); }
+fn eager_result_map_discarded() { let _ = Ok::<_, ()>(1u8).map(cb_res_map); }
+fn eager_array_map_discarded() { let _ = [1u8].map(cb_arr_map); }
+fn eager_option_filter_discarded() { let _ = Some(1u8).filter(cb_opt_filter); }
+fn eager_option_inspect_discarded() { let _ = Some(1u8).inspect(cb_opt_inspect); }
+
+fn main() {
+    lazy_unused_binding();
+    lazy_wildcard_discard();
+    lazy_chain_stmt();
+    lazy_map_fn(); lazy_map_cl();
+    lazy_map_while_fn(); lazy_map_while_cl();
+    lazy_filter_fn(); lazy_filter_cl();
+    lazy_filter_map_fn(); lazy_filter_map_cl();
+    lazy_flat_map_fn(); lazy_flat_map_cl();
+    lazy_inspect_fn(); lazy_inspect_cl();
+    lazy_take_while_fn(); lazy_take_while_cl();
+    lazy_skip_while_fn(); lazy_skip_while_cl();
+    lazy_scan_fn(); lazy_scan_cl();
+    consumed_count();
+    consumed_chain_len();
+    consumed_map(); consumed_map_while(); consumed_filter(); consumed_filter_map();
+    consumed_flat_map(); consumed_inspect(); consumed_take_while(); consumed_skip_while();
+    consumed_scan();
+    consumed_for_loop();
+    consumed_extend();
+    consumed_bound_later();
+    let _ = returned_iter().count();
+    eager_option_map_discarded();
+    eager_result_map_discarded();
+    eager_array_map_discarded();
+    eager_option_filter_discarded();
+    eager_option_inspect_discarded();
+}
+"#;
+
+#[test]
+fn discarded_lazy_iterator_adapters_omit_callback_edges() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("lazy-adapters");
+    let ws = tmp.child("ws");
+    let target = tmp.child("target");
+    write_project(&ws, LAZY_ADAPTERS_SRC);
+
+    let out_json = tmp.child("lazy.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build lazy failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let atlas: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+
+    for (from, to) in [
+        ("lazy_unused_binding", "count"),
+        ("lazy_wildcard_discard", "cb_wild"),
+        ("lazy_chain_stmt", "cb_chain_pred"),
+        ("lazy_chain_stmt", "cb_chain_map"),
+        ("lazy_map_fn", "cb_map"),
+        ("lazy_map_cl", "cb_map"),
+        ("lazy_map_while_fn", "cb_map_while"),
+        ("lazy_map_while_cl", "cb_map_while"),
+        ("lazy_filter_fn", "cb_filter"),
+        ("lazy_filter_cl", "cb_filter"),
+        ("lazy_filter_map_fn", "cb_filter_map"),
+        ("lazy_filter_map_cl", "cb_filter_map"),
+        ("lazy_flat_map_fn", "cb_flat_map"),
+        ("lazy_flat_map_cl", "cb_flat_map"),
+        ("lazy_inspect_fn", "cb_inspect"),
+        ("lazy_inspect_cl", "cb_inspect"),
+        ("lazy_take_while_fn", "cb_take_while"),
+        ("lazy_take_while_cl", "cb_take_while"),
+        ("lazy_skip_while_fn", "cb_skip_while"),
+        ("lazy_skip_while_cl", "cb_skip_while"),
+        ("lazy_scan_fn", "cb_scan"),
+        ("lazy_scan_cl", "cb_scan"),
+    ] {
+        assert_eq!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![],
+            "expected no edge for discarded lazy adapter {from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        ("consumed_count", "count"),
+        ("consumed_chain_len", "cb_chain_pred"),
+        ("consumed_chain_len", "cb_chain_map"),
+        ("consumed_map", "cb_map"),
+        ("consumed_map_while", "cb_map_while"),
+        ("consumed_filter", "cb_filter"),
+        ("consumed_filter_map", "cb_filter_map"),
+        ("consumed_flat_map", "cb_flat_map"),
+        ("consumed_inspect", "cb_inspect"),
+        ("consumed_take_while", "cb_take_while"),
+        ("consumed_skip_while", "cb_skip_while"),
+        ("consumed_scan", "cb_scan"),
+        ("consumed_for_loop", "cb_for"),
+        ("consumed_extend", "cb_extend"),
+        ("consumed_bound_later", "cb_bound_used"),
+        ("returned_iter", "cb_returned"),
+        ("eager_option_map_discarded", "cb_opt_map"),
+        ("eager_result_map_discarded", "cb_res_map"),
+        ("eager_array_map_discarded", "cb_arr_map"),
+        ("eager_option_filter_discarded", "cb_opt_filter"),
+        ("eager_option_inspect_discarded", "cb_opt_inspect"),
+    ] {
+        assert_eq!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![("call".into(), None)],
+            "expected call edge for {from} -> {to}"
+        );
+    }
+}
