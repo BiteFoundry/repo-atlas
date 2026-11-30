@@ -1537,6 +1537,9 @@ fn collect_sites(
         || extra_sites(input, found, derive_resolver, mir),
         || reference_sites(input, impls, narrowed, found, exec),
     );
+    let (std_generic, extra): (Vec<_>, Vec<_>) = extra
+        .into_iter()
+        .partition(|(_, site)| implicit_drop::std_generic::is_generic_site(site));
     sugar::append_sites(
         &mut outgoing,
         extra.into_iter().chain(found.extra.drain(..)),
@@ -1568,6 +1571,7 @@ fn collect_sites(
     ) {
         outgoing[from].push(site);
     }
+    implicit_drop::std_generic::append_sites(&mut outgoing, std_generic);
     CollectedSites {
         outgoing,
         reference_counts,

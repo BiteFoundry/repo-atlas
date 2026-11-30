@@ -17,6 +17,9 @@
 //!   closures/async state machines, ambiguous names/scopes, and unrecoverable short paths produce
 //!   no guessed edges.
 
+#[path = "std_generic.rs"]
+pub(crate) mod std_generic;
+
 use crate::index::{Kind, Pos, Sym};
 use crate::symbol::{Desc, Symbol};
 use crate::syntax::{ImplInfo, TyRaw, TypeItemKind};
@@ -3623,6 +3626,7 @@ pub(crate) fn analyze_edges(
     let drop_index = DropIndex::build(ctx, defs, members, skip_doc, &parsed_units);
     let mut conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
     conversions.extend(crate::sugar::mir_edges(ctx, &drop_index, &parsed_units));
+    conversions.extend(std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir));
     if drop_index.drop_impls.is_empty() {
         return (conversions, stats);
     }

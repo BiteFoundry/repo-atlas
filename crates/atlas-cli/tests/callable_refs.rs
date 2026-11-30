@@ -1810,3 +1810,140 @@ fn parameter_callees_execute_arguments_observed_in_callers() {
         );
     }
 }
+
+const STD_GENERIC_SRC: &str = r#"use std::collections::{BTreeMap, HashMap};
+use std::ops::{Bound, RangeBounds};
+
+pub struct Value;
+impl Default for Value { fn default() -> Self { Self } }
+#[derive(Default)]
+pub struct Derived(Value);
+
+pub struct Wrapper<T>(Option<T>);
+impl<T> Default for Wrapper<T> { fn default() -> Self { Self(None) } }
+pub fn wrapper(v: Option<Wrapper<u16>>) -> Wrapper<u16> { v.unwrap_or_default() }
+
+pub fn option(v: Option<Value>) -> Value { v.unwrap_or_default() }
+pub fn result(v: Result<Value, ()>) -> Value { v.unwrap_or_default() }
+pub fn hash(map: &mut HashMap<u32, Value>) { map.entry(0).or_default(); }
+pub fn btree(map: &mut BTreeMap<u32, Value>) { map.entry(0).or_default(); }
+pub fn take(v: &mut Value) -> Value { std::mem::take(v) }
+pub fn neg_vec(v: Option<Vec<Value>>) -> Vec<Value> { v.unwrap_or_default() }
+pub fn neg_or(v: Option<Value>) -> Value { v.unwrap_or(Value) }
+pub fn neg_option_take(v: &mut Option<Value>) -> Option<Value> { v.take() }
+pub fn neg_replace(v: &mut Value) -> Value { std::mem::replace(v, Value) }
+pub fn neg_derived(v: Option<Derived>) -> Derived { v.unwrap_or_default() }
+pub fn existing(v: Option<Value>) -> Value { let _ = Value::default(); v.unwrap_or_default() }
+
+pub struct Span;
+impl RangeBounds<usize> for Span {
+    fn start_bound(&self) -> Bound<&usize> { Bound::Unbounded }
+    fn end_bound(&self) -> Bound<&usize> { Bound::Unbounded }
+}
+impl RangeBounds<u8> for Span {
+    fn start_bound(&self) -> Bound<&u8> { Bound::Unbounded }
+    fn end_bound(&self) -> Bound<&u8> { Bound::Unbounded }
+}
+pub struct UnusedSpan;
+impl RangeBounds<usize> for UnusedSpan {
+    fn start_bound(&self) -> Bound<&usize> { Bound::Unbounded }
+    fn end_bound(&self) -> Bound<&usize> { Bound::Unbounded }
+}
+pub fn std_bounds<R: RangeBounds<usize>>(v: R) { let _ = (v.start_bound(), v.end_bound()); }
+pub fn dormant<R: RangeBounds<usize>>(v: R) { let _ = v.start_bound(); }
+pub trait LocalBounds { fn start(&self); }
+impl LocalBounds for Span { fn start(&self) {} }
+impl LocalBounds for UnusedSpan { fn start(&self) {} }
+pub fn local_bounds<R: LocalBounds>(v: R) { v.start(); }
+
+pub fn with_closure() { Some(Span).map(|v| std_bounds(v)); }
+fn main() { with_closure(); local_bounds(Span); let _ = option(Some(Value)); }
+"#;
+
+#[test]
+fn cli_std_generic_edges_follow_only_compiled_concrete_implementations() {
+    let ra = find_rust_analyzer().expect("rust-analyzer needed for the standard generic MIR test");
+    let tmp = WorkDir::new("std-generic");
+    let ws = tmp.child("ws");
+    write_project(&ws, STD_GENERIC_SRC);
+    let out_json = tmp.child("generic.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &tmp.child("target"),
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let atlas: Value = serde_json::from_slice(&std::fs::read(out_json).unwrap()).unwrap();
+    let edges = atlas["base"]["edges"].as_array().unwrap();
+    let from_to = |from: &str, to: &str| {
+        let from = format!("callable_case::{from}");
+        let to = format!("callable_case::{to}");
+        edges
+            .iter()
+            .filter(move |e| e["from"] == from && e["to"] == to)
+    };
+    let default = "<Value as Default>::default";
+    for (from, api) in [
+        ("option", "unwrap_or_default"),
+        ("result", "unwrap_or_default"),
+        ("hash", "or_default"),
+        ("btree", "or_default"),
+        ("take", "take"),
+    ] {
+        let got: Vec<_> = from_to(from, default).collect();
+        assert_eq!(got.len(), 1, "{from} -> {default}");
+        assert_eq!(got[0]["kind"], "call");
+        assert_eq!(got[0]["conf"], "inferred");
+        assert_eq!(got[0]["via"], format!("{api}(Default) Value"));
+    }
+    for from in [
+        "neg_vec",
+        "neg_or",
+        "neg_option_take",
+        "neg_replace",
+        "neg_derived",
+    ] {
+        assert_eq!(from_to(from, default).count(), 0, "{from}");
+    }
+    let wrapper = edges
+        .iter()
+        .filter(|e| {
+            e["from"] == "callable_case::wrapper"
+                && e["to"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Wrapper") && t.ends_with(">::default"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(wrapper.len(), 1);
+    assert_eq!(wrapper[0]["conf"], "inferred");
+    let existing: Vec<_> = from_to("existing", default).collect();
+    assert_eq!(existing.len(), 1);
+    assert_eq!(existing[0]["kind"], "call");
+    assert!(existing[0].get("conf").is_none());
+
+    for method in ["start_bound", "end_bound"] {
+        let yes = format!("<Span as RangeBounds<usize>>::{method}");
+        let got: Vec<_> = from_to("std_bounds", &yes).collect();
+        assert_eq!(got.len(), 1, "std_bounds -> {yes}");
+        assert_eq!(got[0]["kind"], "dyn");
+        assert_eq!(got[0]["conf"], "inferred");
+        assert_eq!(from_to("dormant", &yes).count(), 0);
+        for (name, arg) in [("Span", "u8"), ("UnusedSpan", "usize")] {
+            let no = format!("<{name} as RangeBounds<{arg}>>::{method}");
+            assert_eq!(from_to("std_bounds", &no).count(), 0);
+        }
+    }
+    let local: Vec<_> = from_to("local_bounds", "<Span as LocalBounds>::start").collect();
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0]["kind"], "dyn");
+    assert_eq!(
+        from_to("local_bounds", "<UnusedSpan as LocalBounds>::start").count(),
+        0
+    );
+}
