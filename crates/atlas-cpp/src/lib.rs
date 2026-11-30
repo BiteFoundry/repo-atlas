@@ -37,7 +37,7 @@ use atlas_model::schema::{
     Repo,
 };
 use indexmap::{IndexMap, IndexSet};
-use parse::{Call, Def, FnKind, Scope, Sites, Tu, Unit};
+use parse::{Call, Def, FnKind, ImplicitDtor, Scope, Sites, Tu, Unit};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -605,6 +605,8 @@ struct Merged {
     units: Vec<usize>,
     /// (call, unit index) in the order first seen
     calls: Vec<(Call, usize)>,
+    /// (implicit destructor, unit index) in the order first seen
+    implicit_dtors: Vec<(ImplicitDtor, usize)>,
 }
 
 /// How the targets were found.
@@ -890,6 +892,8 @@ struct Gather {
     /// header function read by hundreds of units brings its calls from each; looking them up in
     /// the kept list was quadratic in a large C++ repository
     kept_calls: HashMap<(usize, parse::At), Vec<usize>>,
+    /// (merged index, position) → kept implicit destructors there (indices into `implicit_dtors`)
+    kept_dtors: HashMap<(usize, parse::At), Vec<usize>>,
     /// virtual method → the methods it overrides directly
     bases: HashMap<String, Vec<String>>,
     /// each unit's result without its definitions, virtual methods, error lines, unresolved
@@ -1070,10 +1074,17 @@ impl Gather {
                 .map(|x| x.2)
         });
         let calls = std::mem::take(&mut d.calls);
+        let implicit_dtors = std::mem::take(&mut d.implicit_dtors);
         match found {
             Some(i) => {
                 let m = &mut self.merged[i];
                 m.units.push(ui);
+                m.def.always_throws |= d.always_throws;
+                for u in d.must_calls {
+                    if !m.def.must_calls.contains(&u) {
+                        m.def.must_calls.push(u);
+                    }
+                }
                 for c in calls {
                     let kept = self.kept_calls.entry((i, c.at)).or_default();
                     if !kept.iter().any(|&k| m.calls[k].0.usr == c.usr) {
@@ -1081,11 +1092,21 @@ impl Gather {
                         m.calls.push((c, ui));
                     }
                 }
+                for dtor in implicit_dtors {
+                    let kept = self.kept_dtors.entry((i, dtor.at)).or_default();
+                    if !kept.iter().any(|&k| m.implicit_dtors[k].0.usr == dtor.usr) {
+                        kept.push(m.implicit_dtors.len());
+                        m.implicit_dtors.push((dtor, ui));
+                    }
+                }
             }
             None => {
                 let i = self.merged.len();
                 for (k, c) in calls.iter().enumerate() {
                     self.kept_calls.entry((i, c.at)).or_default().push(k);
+                }
+                for (k, dtor) in implicit_dtors.iter().enumerate() {
+                    self.kept_dtors.entry((i, dtor.at)).or_default().push(k);
                 }
                 self.by_key.entry(d.usr.clone()).or_default().push((
                     d.file.clone(),
@@ -1096,6 +1117,7 @@ impl Gather {
                     def: d,
                     units: vec![ui],
                     calls: calls.into_iter().map(|c| (c, ui)).collect(),
+                    implicit_dtors: implicit_dtors.into_iter().map(|c| (c, ui)).collect(),
                 });
             }
         }
@@ -1291,7 +1313,38 @@ struct Site {
     to: usize,
     kind: EdgeKind,
     inferred: bool,
+    cond: Option<String>,
     via: Option<String>,
+}
+
+/// USRs of functions/constructors across all translation units that provably exit via `throw` on
+/// every path (propagating through unconditional calls).
+fn always_throwing_usrs(merged: &[Merged]) -> HashSet<&str> {
+    let mut throwing: HashSet<&str> = merged
+        .iter()
+        .filter(|m| m.def.always_throws)
+        .map(|m| m.def.usr.as_str())
+        .collect();
+    loop {
+        let mut changed = false;
+        for m in merged {
+            if throwing.contains(m.def.usr.as_str()) {
+                continue;
+            }
+            if m.def
+                .must_calls
+                .iter()
+                .any(|u| throwing.contains(u.as_str()))
+            {
+                throwing.insert(m.def.usr.as_str());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    throwing
 }
 
 /// The edges each function's calls make, and how many graph functions call each with a plain
@@ -1349,6 +1402,7 @@ fn direct_sites(
             .or(list.first())
             .copied()
     };
+    let throwing = always_throwing_usrs(merged);
     let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
     let mut call_sites = vec![0u64; merged.len()];
     for (from, m) in merged.iter().enumerate() {
@@ -1372,6 +1426,7 @@ fn direct_sites(
                         EdgeKind::Call
                     },
                     inferred: c.inferred || dynamic,
+                    cond: None,
                     via: None,
                 });
                 // hubs count `call` edges, as Rust's do
@@ -1388,10 +1443,37 @@ fn direct_sites(
                             to,
                             kind: EdgeKind::Dyn,
                             inferred: true,
+                            cond: None,
                             via: None,
                         });
                     }
                 }
+            }
+        }
+        // Implicit scope-exit destructors for automatic-storage objects that complete construction.
+        for (dtor, unit) in &m.implicit_dtors {
+            if dtor
+                .init_calls
+                .iter()
+                .any(|u| throwing.contains(u.as_str()))
+            {
+                continue;
+            }
+            let unwind_only = dtor.unwind_only
+                || dtor
+                    .after_calls
+                    .iter()
+                    .any(|u| throwing.contains(u.as_str()));
+            if let Some(to) = pick(&dtor.usr, from, *unit)
+                && to != from
+            {
+                out[from].push(Site {
+                    to,
+                    kind: EdgeKind::Call,
+                    inferred: true,
+                    cond: unwind_only.then(|| "unwind".to_string()),
+                    via: Some("implicit dtor".to_string()),
+                });
             }
         }
     }
@@ -1419,19 +1501,33 @@ fn edge_list(
             .filter(|s| s.kind == EdgeKind::Call && !s.inferred)
             .map(|s| s.to)
             .collect();
+        // If any `call` site to `to` is unconditional (`cond: None`), it dominates unwind-only
+        // sites for the same `(from, to)` pair.
+        let uncond_call: HashSet<usize> = list
+            .iter()
+            .filter(|s| s.kind == EdgeKind::Call && s.cond.is_none())
+            .map(|s| s.to)
+            .collect();
         for s in list {
             if !c2.graph(s.to) || !done.insert(s.to) {
                 continue;
             }
-            let inferred = s.inferred && !(s.kind == EdgeKind::Call && certain.contains(&s.to));
+            let is_certain = s.kind == EdgeKind::Call && certain.contains(&s.to);
+            let inferred = s.inferred && !is_certain;
+            let cond = if is_certain || (s.kind == EdgeKind::Call && uncond_call.contains(&s.to)) {
+                None
+            } else {
+                s.cond.clone()
+            };
+            let via = if is_certain { None } else { s.via.clone() };
             report.inferred_edges += usize::from(inferred);
             *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
             edges.push(Edge {
                 from: ids[from].clone(),
                 to: ids[s.to].clone(),
                 kind: s.kind,
-                cond: None,
-                via: s.via.clone(),
+                cond,
+                via,
                 conf: inferred.then_some(Confidence::Inferred),
                 ctx: None,
             });
@@ -1798,6 +1894,7 @@ fn assemble(
             to: e.to,
             kind: e.kind,
             inferred: e.inferred,
+            cond: None,
             via: e.via.clone(),
         });
     }

@@ -1,8 +1,8 @@
 //! One translation unit through libclang: the function definitions in repository files, the calls
 //! in their bodies and the virtual methods they override. What a worker process sends back.
-use clang::{Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage};
+use clang::{Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage, StorageClass};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A translation unit to parse: the source file and the compiler arguments of its compile
@@ -90,6 +90,26 @@ pub struct Call {
     pub at: At,
 }
 
+/// An automatic-storage object's scope-exit destructor candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImplicitDtor {
+    /// the destructor's USR (normalized via `origin`)
+    pub usr: String,
+    /// true when statements after construction in the same scope unconditionally throw
+    /// (cleanup runs only on exception unwinding, never on normal scope exit)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unwind_only: bool,
+    /// repo constructor/function USRs called unconditionally during initialization; if any
+    /// always throws, construction never completes and this destructor never runs
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub init_calls: Vec<String>,
+    /// repo constructor/function USRs called unconditionally after initialization in the same
+    /// scope before normal exit; if any always throws, cleanup becomes `unwind_only`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_calls: Vec<String>,
+    pub at: At,
+}
+
 /// A function or method definition in a repository file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Def {
@@ -115,6 +135,15 @@ pub struct Def {
     /// USRs of the virtual methods it overrides directly
     pub overrides: Vec<String>,
     pub calls: Vec<Call>,
+    /// implicit scope-exit destructors for automatic-storage objects in this body
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub implicit_dtors: Vec<ImplicitDtor>,
+    /// true when every path through this function/constructor body exits via `throw`
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always_throws: bool,
+    /// repo function/constructor USRs called unconditionally before any normal return in this body
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub must_calls: Vec<String>,
 }
 
 /// A virtual method declared in a repository file and what it overrides, for the chain of
@@ -208,6 +237,8 @@ impl Tu {
             d.scope.shrink_to_fit();
             d.overrides.shrink_to_fit();
             d.calls.shrink_to_fit();
+            d.implicit_dtors.shrink_to_fit();
+            d.must_calls.shrink_to_fit();
         }
         self.virtuals.shrink_to_fit();
         for v in &mut self.virtuals {
@@ -658,6 +689,9 @@ impl Walker<'_> {
             );
         let mut calls = Vec::new();
         self.calls(e, &mut calls);
+        let mut implicit_dtors = Vec::new();
+        let (always_throws, must_calls) = self.body_throw_summary(&e);
+        self.collect_implicit_dtors(e, &mut implicit_dtors);
         let key = crate::cli::FnRef {
             usr: usr.0.clone(),
             file: file.clone(),
@@ -689,6 +723,9 @@ impl Walker<'_> {
             comment: e.get_comment(),
             overrides: overridden(&e),
             calls,
+            implicit_dtors,
+            always_throws,
+            must_calls,
         });
     }
 
@@ -818,6 +855,696 @@ impl Walker<'_> {
             });
         }
     }
+
+    /// Summary of whether `e`'s body always exits via `throw`, plus the repo function/constructor
+    /// USRs called unconditionally before any normal exit (for cross-TU propagation).
+    fn body_throw_summary(&mut self, e: &Entity) -> (bool, Vec<String>) {
+        let Some(body) = function_body(e) else {
+            return (false, Vec::new());
+        };
+        let mut seen = HashSet::new();
+        if let Some(u) = e.get_usr() {
+            seen.insert(u.0);
+        }
+        let flow = self.stmt_flow(&body, 0, &mut seen);
+        let mut must_calls = Vec::new();
+        if !flow.always_throws {
+            self.stmt_must_calls(&body, &mut must_calls);
+            dedup_preserve(&mut must_calls);
+        }
+        (flow.always_throws, must_calls)
+    }
+
+    /// Collects implicit scope-exit destructor candidates for automatic-storage local objects
+    /// (and by-value parameters) in `e`.
+    fn collect_implicit_dtors(&mut self, e: Entity, out: &mut Vec<ImplicitDtor>) {
+        let Some(body) = function_body(&e) else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        if let Some(u) = e.get_usr() {
+            seen.insert(u.0);
+        }
+        let body_flow = self.stmt_flow(&body, 0, &mut seen);
+        let mut body_must_calls = Vec::new();
+        if !body_flow.always_throws && !body_flow.normal_exit {
+            self.stmt_must_calls(&body, &mut body_must_calls);
+            dedup_preserve(&mut body_must_calls);
+        }
+        // Direct by-value parameters of `e` are owned automatic objects whose construction already
+        // finished in the caller.
+        for child in e.get_children() {
+            if child.get_kind() == EntityKind::ParmDecl
+                && let Some(usr) = child
+                    .get_type()
+                    .and_then(owned_value_class)
+                    .and_then(|c| self.user_destructor(c))
+            {
+                out.push(ImplicitDtor {
+                    usr,
+                    unwind_only: body_flow.always_throws,
+                    init_calls: Vec::new(),
+                    after_calls: body_must_calls.clone(),
+                    at: at_of(&child),
+                });
+            }
+        }
+        self.walk_dtors_stmt(body, out);
+    }
+
+    fn walk_dtors_stmt(&mut self, stmt: Entity, out: &mut Vec<ImplicitDtor>) {
+        match stmt.get_kind() {
+            EntityKind::CompoundStmt => {
+                let stmts = stmt.get_children();
+                for (i, s) in stmts.iter().enumerate() {
+                    if s.get_kind() == EntityKind::DeclStmt {
+                        let vars: Vec<Entity> = s
+                            .get_children()
+                            .into_iter()
+                            .filter(|c| c.get_kind() == EntityKind::VarDecl)
+                            .collect();
+                        let mut stopped = false;
+                        for (vi, var) in vars.iter().enumerate() {
+                            let mut seen = HashSet::new();
+                            let init_throws = self.var_init_always_throws(var, 0, &mut seen);
+                            // Recurse into any lambdas inside the initializer even if outer init
+                            // doesn't produce an automatic destructor.
+                            self.walk_dtors_lambdas(*var, out);
+                            if init_throws {
+                                stopped = true;
+                                break;
+                            }
+                            if is_automatic_var(var)
+                                && let Some(usr) = var
+                                    .get_type()
+                                    .and_then(owned_value_class)
+                                    .and_then(|c| self.user_destructor(c))
+                            {
+                                let mut init_calls = Vec::new();
+                                self.var_init_must_calls(var, &mut init_calls);
+                                dedup_preserve(&mut init_calls);
+                                let (unwind_only, after_calls) =
+                                    self.after_scope_throw_info(&vars[vi + 1..], &stmts[i + 1..]);
+                                out.push(ImplicitDtor {
+                                    usr,
+                                    unwind_only,
+                                    init_calls,
+                                    after_calls,
+                                    at: at_of(var),
+                                });
+                            }
+                        }
+                        if stopped {
+                            break;
+                        }
+                        continue;
+                    }
+                    self.walk_dtors_stmt(*s, out);
+                    let mut seen = HashSet::new();
+                    if !self.stmt_flow(s, 0, &mut seen).falls_through {
+                        break;
+                    }
+                }
+            }
+            EntityKind::TryStmt => {
+                for c in stmt.get_children() {
+                    self.walk_dtors_stmt(c, out);
+                }
+            }
+            EntityKind::CatchStmt => {
+                let kids = stmt.get_children();
+                let body = kids.iter().rfind(|c| !c.is_declaration()).copied();
+                for c in &kids {
+                    if is_automatic_var(c)
+                        && let Some(usr) = c
+                            .get_type()
+                            .and_then(owned_value_class)
+                            .and_then(|cls| self.user_destructor(cls))
+                    {
+                        let (unwind_only, after_calls) = match body {
+                            Some(b) => self.after_scope_throw_info(&[], &[b]),
+                            None => (false, Vec::new()),
+                        };
+                        out.push(ImplicitDtor {
+                            usr,
+                            unwind_only,
+                            init_calls: Vec::new(),
+                            after_calls,
+                            at: at_of(c),
+                        });
+                    }
+                }
+                if let Some(b) = body {
+                    self.walk_dtors_stmt(b, out);
+                }
+            }
+            EntityKind::IfStmt
+            | EntityKind::WhileStmt
+            | EntityKind::ForStmt
+            | EntityKind::DoStmt
+            | EntityKind::SwitchStmt
+            | EntityKind::ForRangeStmt => {
+                let kids = stmt.get_children();
+                for (i, c) in kids.iter().enumerate() {
+                    match c.get_kind() {
+                        EntityKind::DeclStmt => {
+                            let vars: Vec<Entity> = c
+                                .get_children()
+                                .into_iter()
+                                .filter(|v| v.get_kind() == EntityKind::VarDecl)
+                                .collect();
+                            for var in vars {
+                                let mut seen = HashSet::new();
+                                self.walk_dtors_lambdas(var, out);
+                                if self.var_init_always_throws(&var, 0, &mut seen) {
+                                    break;
+                                }
+                                if is_automatic_var(&var)
+                                    && let Some(usr) = var
+                                        .get_type()
+                                        .and_then(owned_value_class)
+                                        .and_then(|cls| self.user_destructor(cls))
+                                {
+                                    let mut init_calls = Vec::new();
+                                    self.var_init_must_calls(&var, &mut init_calls);
+                                    dedup_preserve(&mut init_calls);
+                                    out.push(ImplicitDtor {
+                                        usr,
+                                        unwind_only: false,
+                                        init_calls,
+                                        after_calls: Vec::new(),
+                                        at: at_of(&var),
+                                    });
+                                }
+                            }
+                        }
+                        EntityKind::VarDecl => {
+                            let mut seen = HashSet::new();
+                            self.walk_dtors_lambdas(*c, out);
+                            if !self.var_init_always_throws(c, 0, &mut seen)
+                                && is_automatic_var(c)
+                                && let Some(usr) = c
+                                    .get_type()
+                                    .and_then(owned_value_class)
+                                    .and_then(|cls| self.user_destructor(cls))
+                            {
+                                let mut init_calls = Vec::new();
+                                self.var_init_must_calls(c, &mut init_calls);
+                                dedup_preserve(&mut init_calls);
+                                // For `if (Guard g = ...; cond) body`, remaining children aren't
+                                // guaranteed to throw unless both branches do; conservative normal.
+                                let _ = i;
+                                out.push(ImplicitDtor {
+                                    usr,
+                                    unwind_only: false,
+                                    init_calls,
+                                    after_calls: Vec::new(),
+                                    at: at_of(c),
+                                });
+                            }
+                        }
+                        _ => self.walk_dtors_stmt(*c, out),
+                    }
+                }
+            }
+            EntityKind::LambdaExpr => {
+                if let Some(body) = function_body(&stmt) {
+                    self.walk_dtors_stmt(body, out);
+                }
+            }
+            _ => {
+                if stmt.is_statement() {
+                    for c in stmt.get_children() {
+                        self.walk_dtors_stmt(c, out);
+                    }
+                } else {
+                    self.walk_dtors_lambdas(stmt, out);
+                }
+            }
+        }
+    }
+
+    fn walk_dtors_lambdas(&mut self, expr: Entity, out: &mut Vec<ImplicitDtor>) {
+        let mut lambdas = Vec::new();
+        expr.visit_children(|c, _| {
+            if c.get_kind() == EntityKind::LambdaExpr {
+                lambdas.push(c);
+                EntityVisitResult::Continue
+            } else {
+                EntityVisitResult::Recurse
+            }
+        });
+        for lam in lambdas {
+            if let Some(body) = function_body(&lam) {
+                self.walk_dtors_stmt(body, out);
+            }
+        }
+    }
+
+    /// Analyzes the remaining variable declarations in the same `DeclStmt` plus the remaining
+    /// statements in the same `CompoundStmt` after an object finishes construction.
+    fn after_scope_throw_info(
+        &mut self,
+        rem_vars: &[Entity],
+        rem_stmts: &[Entity],
+    ) -> (bool, Vec<String>) {
+        let mut seen = HashSet::new();
+        let mut falls_through = true;
+        let mut normal_exit = false;
+        let mut after_calls = Vec::new();
+        for var in rem_vars {
+            if !falls_through {
+                break;
+            }
+            if self.var_init_always_throws(var, 0, &mut seen) {
+                falls_through = false;
+                break;
+            }
+            if !normal_exit {
+                self.var_init_must_calls(var, &mut after_calls);
+            }
+        }
+        for s in rem_stmts {
+            if !falls_through {
+                break;
+            }
+            let f = self.stmt_flow(s, 0, &mut seen);
+            if !normal_exit && !f.normal_exit {
+                self.stmt_must_calls(s, &mut after_calls);
+            }
+            normal_exit |= f.normal_exit;
+            falls_through = f.falls_through;
+        }
+        let always_throws = !falls_through && !normal_exit;
+        if always_throws || normal_exit {
+            after_calls.clear();
+        } else {
+            dedup_preserve(&mut after_calls);
+        }
+        (always_throws, after_calls)
+    }
+
+    /// Finds the user-declared (non-defaulted, non-deleted) destructor declared directly on
+    /// concrete class `class` (or its primary class template), when declared in the repository.
+    fn user_destructor(&mut self, class: Entity) -> Option<String> {
+        let def = class.get_definition().unwrap_or(class);
+        let dtor = find_destructor(def).or_else(|| {
+            let primary = origin(def);
+            (primary != def).then(|| find_destructor(primary)).flatten()
+        })?;
+        let dtor = origin(dtor);
+        if !self.in_repo(&dtor) {
+            return None;
+        }
+        dtor.get_usr().map(|u| u.0)
+    }
+
+    fn stmt_flow(&mut self, stmt: &Entity, depth: usize, seen: &mut HashSet<String>) -> Flow {
+        match stmt.get_kind() {
+            EntityKind::ThrowExpr => Flow::ALWAYS_THROWS,
+            EntityKind::ReturnStmt => {
+                if stmt
+                    .get_children()
+                    .iter()
+                    .any(|c| self.expr_always_throws(c, depth, seen))
+                {
+                    Flow::ALWAYS_THROWS
+                } else {
+                    Flow::NORMAL_EXIT
+                }
+            }
+            EntityKind::BreakStmt | EntityKind::ContinueStmt | EntityKind::GotoStmt => {
+                Flow::NORMAL_EXIT
+            }
+            EntityKind::CompoundStmt => {
+                let mut ft = true;
+                let mut ne = false;
+                for c in stmt.get_children() {
+                    if !ft {
+                        break;
+                    }
+                    let cf = self.stmt_flow(&c, depth, seen);
+                    ne |= cf.normal_exit;
+                    ft = cf.falls_through;
+                }
+                Flow {
+                    falls_through: ft,
+                    normal_exit: ne,
+                    always_throws: !ft && !ne,
+                }
+            }
+            EntityKind::IfStmt => {
+                let kids = stmt.get_children();
+                let (cond, then_s, else_s) = match kids.len() {
+                    0 => (None, None, None),
+                    1 => (Some(kids[0]), None, None),
+                    2 => (Some(kids[0]), Some(kids[1]), None),
+                    3 => (Some(kids[0]), Some(kids[1]), Some(kids[2])),
+                    n => (Some(kids[n - 3]), Some(kids[n - 2]), Some(kids[n - 1])),
+                };
+                if cond.is_some_and(|c| self.expr_always_throws(&c, depth, seen)) {
+                    return Flow::ALWAYS_THROWS;
+                }
+                let tf = then_s.map_or(Flow::FALL_THROUGH, |t| self.stmt_flow(&t, depth, seen));
+                let ef = else_s.map_or(Flow::FALL_THROUGH, |e| self.stmt_flow(&e, depth, seen));
+                Flow {
+                    falls_through: tf.falls_through || ef.falls_through,
+                    normal_exit: tf.normal_exit || ef.normal_exit,
+                    always_throws: tf.always_throws && ef.always_throws,
+                }
+            }
+            EntityKind::TryStmt => {
+                let kids = stmt.get_children();
+                let Some(try_body) = kids.first() else {
+                    return Flow::FALL_THROUGH;
+                };
+                let bf = self.stmt_flow(try_body, depth, seen);
+                let catches: Vec<Entity> = kids
+                    .iter()
+                    .skip(1)
+                    .copied()
+                    .filter(|c| c.get_kind() == EntityKind::CatchStmt)
+                    .collect();
+                if catches.is_empty() {
+                    return bf;
+                }
+                let catch_flows: Vec<Flow> = catches
+                    .iter()
+                    .map(|c| {
+                        c.get_children()
+                            .into_iter()
+                            .rfind(|k| !k.is_declaration())
+                            .map_or(Flow::FALL_THROUGH, |b| self.stmt_flow(&b, depth, seen))
+                    })
+                    .collect();
+                let any_ft = catch_flows.iter().any(|f| f.falls_through);
+                let any_ne = catch_flows.iter().any(|f| f.normal_exit);
+                let all_throw = catch_flows.iter().all(|f| f.always_throws);
+                Flow {
+                    falls_through: bf.falls_through || any_ft,
+                    normal_exit: bf.normal_exit || any_ne,
+                    always_throws: bf.always_throws && all_throw,
+                }
+            }
+            EntityKind::DeclStmt => {
+                for c in stmt.get_children() {
+                    if c.get_kind() == EntityKind::VarDecl
+                        && self.var_init_always_throws(&c, depth, seen)
+                    {
+                        return Flow::ALWAYS_THROWS;
+                    }
+                }
+                Flow::FALL_THROUGH
+            }
+            EntityKind::NullStmt => Flow::FALL_THROUGH,
+            EntityKind::WhileStmt
+            | EntityKind::ForStmt
+            | EntityKind::DoStmt
+            | EntityKind::SwitchStmt
+            | EntityKind::ForRangeStmt => Flow::FALL_THROUGH,
+            _ => {
+                if self.expr_always_throws(stmt, depth, seen) {
+                    Flow::ALWAYS_THROWS
+                } else {
+                    Flow::FALL_THROUGH
+                }
+            }
+        }
+    }
+
+    fn var_init_always_throws(
+        &mut self,
+        var: &Entity,
+        depth: usize,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        var.get_children()
+            .iter()
+            .filter(|c| c.is_expression())
+            .any(|c| self.expr_always_throws(c, depth, seen))
+    }
+
+    fn expr_always_throws(
+        &mut self,
+        expr: &Entity,
+        depth: usize,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        match expr.get_kind() {
+            EntityKind::ThrowExpr => true,
+            EntityKind::LambdaExpr => false,
+            EntityKind::ConditionalOperator => {
+                let kids = expr.get_children();
+                if kids.first().is_some_and(|c| self.expr_always_throws(c, depth, seen)) {
+                    return true;
+                }
+                kids.len() >= 3
+                    && self.expr_always_throws(&kids[1], depth, seen)
+                    && self.expr_always_throws(&kids[2], depth, seen)
+            }
+            EntityKind::BinaryOperator => {
+                // Only LHS is unconditionally evaluated (avoids short-circuiting `&&`/`||`).
+                expr.get_children()
+                    .first()
+                    .is_some_and(|c| self.expr_always_throws(c, depth, seen))
+            }
+            EntityKind::CallExpr => {
+                if expr
+                    .get_children()
+                    .iter()
+                    .any(|c| self.expr_always_throws(c, depth, seen))
+                {
+                    return true;
+                }
+                if depth >= 6 {
+                    return false;
+                }
+                let Some(r) = expr.get_reference() else {
+                    return false;
+                };
+                if !is_function(r.get_kind()) {
+                    return false;
+                }
+                let def = r.get_definition().unwrap_or(r);
+                if !has_body(&def) {
+                    return false;
+                }
+                let Some(usr) = origin(def).get_usr() else {
+                    return false;
+                };
+                if !seen.insert(usr.0.clone()) {
+                    return false;
+                }
+                let res = function_body(&def)
+                    .is_some_and(|b| self.stmt_flow(&b, depth + 1, seen).always_throws);
+                seen.remove(&usr.0);
+                res
+            }
+            _ => expr
+                .get_children()
+                .iter()
+                .filter(|c| c.is_expression())
+                .any(|c| self.expr_always_throws(c, depth, seen)),
+        }
+    }
+
+    fn var_init_must_calls(&mut self, var: &Entity, out: &mut Vec<String>) {
+        for c in var.get_children() {
+            if c.is_expression() {
+                self.expr_must_calls(&c, out);
+            }
+        }
+    }
+
+    fn stmt_must_calls(&mut self, stmt: &Entity, out: &mut Vec<String>) {
+        match stmt.get_kind() {
+            EntityKind::CompoundStmt => {
+                let mut seen = HashSet::new();
+                for c in stmt.get_children() {
+                    let f = self.stmt_flow(&c, 0, &mut seen);
+                    if !f.normal_exit {
+                        self.stmt_must_calls(&c, out);
+                    }
+                    if f.normal_exit || !f.falls_through {
+                        break;
+                    }
+                }
+            }
+            EntityKind::DeclStmt => {
+                for c in stmt.get_children() {
+                    if c.get_kind() == EntityKind::VarDecl {
+                        self.var_init_must_calls(&c, out);
+                    }
+                }
+            }
+            EntityKind::IfStmt => {
+                // Only the condition runs unconditionally.
+                if let Some(cond) = stmt.get_children().first() {
+                    self.expr_must_calls(cond, out);
+                }
+            }
+            EntityKind::ReturnStmt => {
+                for c in stmt.get_children() {
+                    if c.is_expression() {
+                        self.expr_must_calls(&c, out);
+                    }
+                }
+            }
+            EntityKind::TryStmt
+            | EntityKind::WhileStmt
+            | EntityKind::ForStmt
+            | EntityKind::DoStmt
+            | EntityKind::SwitchStmt
+            | EntityKind::ForRangeStmt
+            | EntityKind::BreakStmt
+            | EntityKind::ContinueStmt
+            | EntityKind::GotoStmt
+            | EntityKind::NullStmt => {}
+            _ => {
+                if stmt.is_expression() {
+                    self.expr_must_calls(stmt, out);
+                }
+            }
+        }
+    }
+
+    fn expr_must_calls(&mut self, expr: &Entity, out: &mut Vec<String>) {
+        match expr.get_kind() {
+            EntityKind::LambdaExpr => {}
+            EntityKind::ConditionalOperator | EntityKind::BinaryOperator => {
+                if let Some(lhs) = expr.get_children().first() {
+                    self.expr_must_calls(lhs, out);
+                }
+            }
+            EntityKind::CallExpr => {
+                for c in expr.get_children() {
+                    if c.is_expression() {
+                        self.expr_must_calls(&c, out);
+                    }
+                }
+                if let Some(r) = expr.get_reference()
+                    && is_function(r.get_kind())
+                    && !r.is_copy_constructor()
+                    && !r.is_move_constructor()
+                {
+                    let r = origin(r);
+                    if self.in_repo(&r)
+                        && let Some(usr) = r.get_usr()
+                    {
+                        out.push(usr.0);
+                    }
+                }
+            }
+            _ => {
+                for c in expr.get_children() {
+                    if c.is_expression() {
+                        self.expr_must_calls(&c, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Flow {
+    falls_through: bool,
+    normal_exit: bool,
+    always_throws: bool,
+}
+
+impl Flow {
+    const FALL_THROUGH: Self = Self {
+        falls_through: true,
+        normal_exit: false,
+        always_throws: false,
+    };
+    const NORMAL_EXIT: Self = Self {
+        falls_through: false,
+        normal_exit: true,
+        always_throws: false,
+    };
+    const ALWAYS_THROWS: Self = Self {
+        falls_through: false,
+        normal_exit: false,
+        always_throws: true,
+    };
+}
+
+fn at_of(e: &Entity) -> At {
+    e.get_location().map(|l| l.get_expansion_location()).map_or(
+        At { line: 0, col: 0 },
+        |l| At {
+            line: l.line,
+            col: l.column,
+        },
+    )
+}
+
+fn function_body<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
+    e.get_children()
+        .into_iter()
+        .find(|c| matches!(c.get_kind(), EntityKind::CompoundStmt | EntityKind::TryStmt))
+}
+
+fn dedup_preserve(list: &mut Vec<String>) {
+    let mut seen = HashSet::new();
+    list.retain(|s| seen.insert(s.clone()));
+}
+
+fn is_automatic_var(e: &Entity) -> bool {
+    e.get_kind() == EntityKind::VarDecl
+        && e.get_tls_kind().is_none()
+        && matches!(
+            e.get_storage_class(),
+            None | Some(StorageClass::None | StorageClass::Auto | StorageClass::Register)
+        )
+}
+
+fn find_destructor<'tu>(owner: Entity<'tu>) -> Option<Entity<'tu>> {
+    owner.get_children().into_iter().find(|c| {
+        c.get_kind() == EntityKind::Destructor && !c.is_defaulted() && !is_deleted_decl(c)
+    })
+}
+
+fn is_deleted_decl(e: &Entity) -> bool {
+    if has_body(e) {
+        return false;
+    }
+    let Some(range) = e.get_range() else {
+        return false;
+    };
+    let tokens: Vec<String> = range
+        .tokenize()
+        .into_iter()
+        .map(|t| t.get_spelling())
+        .collect();
+    tokens.windows(2).any(|w| w[0] == "=" && w[1] == "delete")
+}
+
+/// The concrete class owned by value by type `t` (unwrapping typedefs, elaborated types, and
+/// arrays, but NEVER pointers or references).
+fn owned_value_class<'tu>(mut t: clang::Type<'tu>) -> Option<Entity<'tu>> {
+    for _ in 0..TYPE_DEPTH {
+        use clang::TypeKind as K;
+        match t.get_kind() {
+            K::Pointer | K::LValueReference | K::RValueReference => return None,
+            K::ConstantArray | K::IncompleteArray | K::VariableArray => {
+                t = t.get_element_type()?;
+                continue;
+            }
+            _ => {}
+        }
+        let d = t.get_declaration()?;
+        match d.get_kind() {
+            EntityKind::TypedefDecl | EntityKind::TypeAliasDecl => {
+                t = d.get_typedef_underlying_type()?;
+            }
+            k if is_class(k) => return Some(d),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// What a dependent call in a template names, found from the types written in the template
