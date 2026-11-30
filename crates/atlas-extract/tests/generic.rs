@@ -152,6 +152,260 @@ fn question_mark_reaches_the_from_impl_of_the_two_error_types() {
 }
 
 #[test]
+fn mir_conversions_reach_only_concrete_workspace_implementations() {
+    use atlas_extract::conditions::BuildEnv;
+    use atlas_extract::implicit_drop::MirUnit;
+    use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
+    use atlas_extract::{Input, config::Config, try_extract_with_mir};
+    use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
+
+    let src = r#"pub struct Src;
+pub struct Dst;
+pub struct L;
+type Alias<T> = Result<T, Src>;
+impl From<Src> for Dst {
+    fn from(_: Src) -> Self { Dst }
+}
+impl From<std::io::Error> for Dst {
+    fn from(_: std::io::Error) -> Self { Dst }
+}
+impl std::fmt::Display for L {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "L") }
+}
+fn fallible() -> Alias<()> { Err(Src) }
+pub fn alias() -> Result<(), Dst> { fallible()?; Ok(()) }
+pub fn external() -> Result<(), Dst> { std::fs::read("x")?; Ok(()) }
+pub fn convert(s: Src) -> Dst { s.into() }
+pub fn render(l: L) -> String { l.to_string() }
+pub fn identity(s: Src) -> Src { s.into() }
+pub fn same_error() -> Alias<()> { fallible()?; Ok(()) }
+pub fn optional() -> Option<i32> { Some(1)?; None }
+pub fn std_only() { let _: String = "x".into(); let _ = 1i32.to_string(); let _ = String::to_string(&String::new()); }
+pub fn generic<L: std::fmt::Display>(l: L) -> String { l.to_string() }
+pub struct Arr<const N: usize>;
+impl<const N: usize> From<Arr<N>> for Dst {
+    fn from(_: Arr<N>) -> Self { Dst }
+}
+pub fn generic_const<const N: usize>(s: Arr<N>) -> Dst { s.into() }
+"#;
+    let lines: Vec<_> = src.lines().collect();
+    let at = |line: usize, name: &str| Pos {
+        line: line as u32,
+        col: lines[line].find(name).expect(name) as u32,
+    };
+    let sym = |name: &str| Sym::from(format!("rust-analyzer cargo demo 0.1.0 {name}"));
+    let mut index = Index::default();
+    let mut defs = Vec::new();
+    for (line, needle, symbol, kind) in [
+        (0, "Src", "Src#", Kind::Type),
+        (1, "Dst", "Dst#", Kind::Type),
+        (2, "L", "L#", Kind::Type),
+        (5, "from", "impl#[Dst][`From<Src>`]from().", Kind::Function),
+        (
+            8,
+            "from",
+            "impl#[Dst][`From<Error>`]from().",
+            Kind::Function,
+        ),
+        (11, "fmt", "impl#[L][Display]fmt().", Kind::Function),
+        (13, "fallible", "fallible().", Kind::Function),
+        (14, "alias", "alias().", Kind::Function),
+        (15, "external", "external().", Kind::Function),
+        (16, "convert", "convert().", Kind::Function),
+        (17, "render", "render().", Kind::Function),
+        (18, "identity", "identity().", Kind::Function),
+        (19, "same_error", "same_error().", Kind::Function),
+        (20, "optional", "optional().", Kind::Function),
+        (21, "std_only", "std_only().", Kind::Function),
+        (22, "generic", "generic().", Kind::Function),
+        (
+            25,
+            "from",
+            "impl#[Dst][`From<Arr<N>>`]from().",
+            Kind::Function,
+        ),
+        (27, "generic_const", "generic_const().", Kind::Function),
+    ] {
+        let symbol = sym(symbol);
+        index.symbols.insert(
+            symbol.clone(),
+            Info {
+                kind,
+                doc: None,
+                sig: None,
+            },
+        );
+        defs.push(Def {
+            symbol,
+            at: at(line, needle),
+            range: Range {
+                start: at(line, ""),
+                end: Pos {
+                    line: line as u32,
+                    col: lines[line].len() as u32,
+                },
+            },
+        });
+    }
+    let core_from = "rust-analyzer cargo core std convert/From#";
+    let core_display = "rust-analyzer cargo core std fmt/Display#";
+    let into = "rust-analyzer cargo core std convert/impl#[T][`Into<U>`]into().";
+    let to_string = "rust-analyzer cargo alloc std string/impl#[T][ToString]to_string().";
+    index.documents.push(Document {
+        path: "src/lib.rs".into(),
+        defs,
+        refs: [
+            (4, "From", core_from),
+            (7, "From", core_from),
+            (10, "Display", core_display),
+            (16, "into", into),
+            (17, "to_string", to_string),
+            (18, "into", into),
+            (21, "into", into),
+            (21, "to_string", to_string),
+            (22, "to_string", to_string),
+            (24, "From", core_from),
+            (27, "into", into),
+        ]
+        .into_iter()
+        .map(|(line, name, symbol)| Ref {
+            at: at(line, name),
+            symbol: Sym::from(symbol),
+        })
+        .collect(),
+        locals: Vec::new(),
+        local_occ: Vec::new(),
+        local_info: Default::default(),
+    });
+    let config = Config::default();
+    let workspace = serde_json::from_str(r#"{"packages":[{"name":"demo","dir":"","targets":[{"name":"demo","kind":["lib"],"src_path":"src/lib.rs"}]}]}"#).expect("workspace");
+    let input = Input {
+        index: &index,
+        workspace: &workspace,
+        read: &|p| (p == "src/lib.rs").then(|| src.to_string()),
+        repo: Repo {
+            name: "demo".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &config,
+    };
+    let mut mir = String::new();
+    for (header, ret, callee) in [
+        ("<impl at src/lib.rs:5:1: 5:23>::from(_1: Src)", "Dst", ""),
+        (
+            "<impl at src/lib.rs:8:1: 8:33>::from(_1: std::io::Error)",
+            "Dst",
+            "",
+        ),
+        (
+            "<impl at src/lib.rs:11:1: 11:28>::fmt(_1: &L, _2: &mut Formatter<'_>)",
+            "Result<(), std::fmt::Error>",
+            "",
+        ),
+        (
+            "alias()",
+            "Result<(), Dst>",
+            "<Result<(), Dst> as FromResidual<Result<Infallible, Src>>>::from_residual",
+        ),
+        (
+            "external()",
+            "Result<(), Dst>",
+            "<Result<(), Dst> as FromResidual<Result<Infallible, std::io::Error>>>::from_residual",
+        ),
+        ("convert(_1: Src)", "Dst", "<Src as Into<Dst>>::into"),
+        ("render(_1: L)", "String", "<L as ToString>::to_string"),
+        ("identity(_1: Src)", "Src", "<Src as Into<Src>>::into"),
+        (
+            "same_error()",
+            "Result<(), Src>",
+            "<Result<(), Src> as FromResidual<Result<Infallible, Src>>>::from_residual",
+        ),
+        (
+            "optional()",
+            "Option<i32>",
+            "<Option<i32> as FromResidual<Option<Infallible>>>::from_residual",
+        ),
+        (
+            "std_only()",
+            "()",
+            "<&str as Into<String>>::into;<i32 as ToString>::to_string;<String as ToString>::to_string",
+        ),
+        ("generic(_1: L)", "String", "<L as ToString>::to_string"),
+        (
+            "<impl at src/lib.rs:25:1: 25:41>::from(_1: Arr<N>)",
+            "Dst",
+            "",
+        ),
+        (
+            "generic_const(_1: Arr<N>)",
+            "Dst",
+            "<Arr<N> as Into<Dst>>::into",
+        ),
+    ] {
+        use std::fmt::Write as _;
+        // rustc can qualify the return local even though the signature shortens its name.
+        let local = if header.starts_with("<impl") && ret == "Dst" {
+            "demo::Dst"
+        } else {
+            ret
+        };
+        writeln!(mir, "fn {header} -> {ret} {{\n    let mut _0: {local};").unwrap();
+        for (bb, call) in callee.split(';').filter(|s| !s.is_empty()).enumerate() {
+            writeln!(mir, "    bb{bb}: {{\n        _0 = {call}(move _1) -> [return: bb9, unwind continue];\n    }}").unwrap();
+        }
+        mir.push_str("    bb9: {\n        return;\n    }\n}\n");
+    }
+    let (atlas, _) = try_extract_with_mir(
+        &input,
+        &BuildEnv::direct(&config),
+        &[MirUnit {
+            package: "demo".into(),
+            target_name: "demo".into(),
+            root_file: "src/lib.rs".into(),
+            text: mir,
+        }],
+    )
+    .expect("atlas");
+    let mut observed: Vec<_> = atlas
+        .base
+        .edges
+        .iter()
+        .map(|e| {
+            assert_eq!(e.kind, EdgeKind::Call);
+            assert_eq!(e.conf, Some(Confidence::Inferred));
+            (e.from.as_str(), e.to.as_str(), e.via.as_deref())
+        })
+        .collect();
+    observed.sort_unstable();
+    assert_eq!(
+        observed,
+        [
+            ("demo::alias", "demo::<Dst as From<Src>>::from", None),
+            (
+                "demo::convert",
+                "demo::<Dst as From<Src>>::from",
+                Some("into(From) Dst")
+            ),
+            ("demo::external", "demo::<Dst as From<Error>>::from", None),
+            (
+                "demo::render",
+                "demo::<L as Display>::fmt",
+                Some("to_string(Display) L")
+            ),
+        ]
+    );
+}
+
+#[test]
 fn a_method_of_a_trait_from_outside_the_workspace_names_the_trait() {
     let (index, ws) = generic_input::load();
     let (atlas, report) = generic_input::build(&index, &ws);

@@ -97,6 +97,8 @@ pub(crate) struct ParsedMirFn {
     pub header: MirFnHeader,
     /// Parameter index (`1..=N`) and raw type string from the `fn` signature.
     pub params: Vec<(u32, String)>,
+    /// Return type as printed in the signature, using the same paths as MIR call terminators.
+    pub return_ty: Option<String>,
     /// Local declarations `let [mut] _N: <ty>;` (including inside `scope` blocks).
     pub locals: HashMap<u32, String>,
     pub blocks: HashMap<u32, MirBasicBlock>,
@@ -189,7 +191,7 @@ fn find_param_parens(s: &str) -> Option<(usize, usize)> {
 }
 
 /// Splits a comma-separated list at nesting depth 0, ignoring `->` arrows.
-fn split_top_level_commas(s: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_commas(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
@@ -409,6 +411,10 @@ pub(crate) fn parse_mir_functions(text: &str) -> Vec<ParsedMirFn> {
         out.push(ParsedMirFn {
             header,
             params,
+            return_ty: after_fn[close_p + 1..]
+                .strip_prefix(" -> ")
+                .and_then(|ret| ret.strip_suffix(" {"))
+                .map(str::to_owned),
             locals,
             blocks,
         });
@@ -682,7 +688,7 @@ fn parse_mir_array_len(s: &str) -> Option<usize> {
 
 /// Splits a MIR call expression before `->` (`[_lhs = ]callee(arg0, arg1, ...)`) into
 /// `(lhs_local, callee, args)`.
-fn split_mir_call(before_arrow: &str) -> Option<(Option<u32>, &str, Vec<&str>)> {
+pub(crate) fn split_mir_call(before_arrow: &str) -> Option<(Option<u32>, &str, Vec<&str>)> {
     let s = before_arrow.trim();
     let (lhs, call_part) = if let Some((l, r)) = s.split_once('=')
         && let Some(id) = parse_local_id(l.trim())
@@ -2411,7 +2417,11 @@ fn doc_in_target(ctx: &Ctx, doc: usize, pkg_idx: usize, target_idx: usize) -> bo
 }
 
 /// Finds the innermost `ImplInfo` in `doc` containing `at`.
-fn innermost_impl<'c, 'a>(ctx: &'c Ctx<'a>, doc: usize, at: Pos) -> Option<(usize, &'c ImplInfo)> {
+pub(crate) fn innermost_impl<'c, 'a>(
+    ctx: &'c Ctx<'a>,
+    doc: usize,
+    at: Pos,
+) -> Option<(usize, &'c ImplInfo)> {
     ctx.syntax[doc]
         .as_ref()?
         .impls
@@ -2487,7 +2497,7 @@ fn reachable_workspace_packages(ctx: &Ctx) -> Vec<Option<HashSet<usize>>> {
 const MAX_FIELD_DEPTH: usize = 16;
 
 type WorkspaceTypePaths = HashMap<(usize, String), Vec<(Option<usize>, TypeId)>>;
-type ParsedUnit = (Option<(usize, usize)>, bool, Vec<ParsedMirFn>);
+pub(crate) type ParsedUnit = (Option<(usize, usize)>, bool, Vec<ParsedMirFn>);
 
 struct StructDefInfo {
     doc: usize,
@@ -2505,7 +2515,7 @@ enum OwnedTy {
     Tuple(Vec<OwnedTy>),
 }
 
-struct DropIndex<'a> {
+pub(crate) struct DropIndex<'a> {
     ctx: &'a Ctx<'a>,
     defs: &'a [Def],
     members: HashSet<String>,
@@ -2530,6 +2540,50 @@ struct DropIndex<'a> {
 }
 
 impl<'a> DropIndex<'a> {
+    pub(crate) fn impl_visible(&self, caller: (usize, usize), owner: (usize, usize)) -> bool {
+        caller == owner
+            || ((caller.0 == owner.0
+                || self.reachable_pkgs[caller.0]
+                    .as_ref()
+                    .is_some_and(|set| set.contains(&owner.0)))
+                && self.ctx.ws.packages[owner.0].targets[owner.1]
+                    .kind
+                    .iter()
+                    .any(|k| LIB_KINDS.contains(&k.as_str())))
+    }
+
+    /// Stable MIR may omit the package and module from a type that is unique in its unit.
+    pub(crate) fn mir_type_ambiguous(&self, target: (usize, usize), raw: &str) -> bool {
+        let raw = raw.trim_start_matches('&').trim_start_matches("mut ");
+        let Some((path, _)) = parse_mir_type_base_and_args(raw) else {
+            return false;
+        };
+        let name = path.segments.join("::");
+        let mut types = self
+            .type_by_path
+            .iter()
+            .filter(|((_, path), _)| {
+                path == &name || (!name.contains("::") && path.rsplit("::").next() == Some(&name))
+            })
+            .flat_map(|((pkg, _), entries)| {
+                entries.iter().filter_map(|(ti, tid)| {
+                    let visible = match ti {
+                        Some(ti) => self.impl_visible(target, (*pkg, *ti)),
+                        None => {
+                            target.0 == *pkg
+                                || self.reachable_pkgs[target.0]
+                                    .as_ref()
+                                    .is_some_and(|set| set.contains(pkg))
+                        }
+                    };
+                    visible.then_some(tid)
+                })
+            });
+        types
+            .next()
+            .is_some_and(|first| types.any(|other| first != other))
+    }
+
     fn build(
         ctx: &'a Ctx<'a>,
         defs: &'a [Def],
@@ -2846,7 +2900,7 @@ impl<'a> DropIndex<'a> {
     }
 
     /// Resolves a MIR `ParsedMirFn` in `(pkg_idx, target_idx)` to a unique `Role::Graph` caller `Def`.
-    fn resolve_caller(
+    pub(crate) fn resolve_caller(
         &self,
         pkg_idx: usize,
         target_idx: usize,
@@ -3533,7 +3587,7 @@ fn find_doc_for_mir_file(
     }
 }
 
-/// Extracts `implicit Drop` call sites together with detailed diagnostic counts.
+/// Extracts MIR call sites together with detailed implicit Drop diagnostic counts.
 pub(crate) fn analyze_edges(
     ctx: &Ctx,
     defs: &[Def],
@@ -3567,8 +3621,9 @@ pub(crate) fn analyze_edges(
     stats.functions_parsed = parsed_units.iter().map(|(_, _, fns)| fns.len()).sum();
 
     let drop_index = DropIndex::build(ctx, defs, members, skip_doc, &parsed_units);
+    let conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
     if drop_index.drop_impls.is_empty() {
-        return (Vec::new(), stats);
+        return (conversions, stats);
     }
 
     // Track per-(caller, callee) whether normal and/or unwind paths exist; preserve deterministic order.
@@ -3691,6 +3746,7 @@ pub(crate) fn analyze_edges(
             },
         ));
     }
+    out.extend(conversions);
     (out, stats)
 }
 

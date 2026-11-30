@@ -145,6 +145,7 @@ pub struct GenericOwner {
     pub range: Range,
     /// type parameters, in order, with where their names are written
     pub params: Vec<(String, Pos)>,
+    pub const_params: Vec<String>,
 }
 
 /// A function a `#[serde(...)]` attribute names as a string: the code `#[derive(Serialize)]` or
@@ -3283,7 +3284,12 @@ impl Walker<'_> {
     fn generic_owner(&mut self, whole: Span, g: &syn::Generics) {
         let range = self.range(whole);
         let params = self.type_params(g);
-        self.out.generics.push(GenericOwner { range, params });
+        let const_params = g.const_params().map(|p| p.ident.to_string()).collect();
+        self.out.generics.push(GenericOwner {
+            range,
+            params,
+            const_params,
+        });
     }
 
     fn fn_sig(&mut self, sig: &syn::Signature, body: Option<&syn::Block>) {
