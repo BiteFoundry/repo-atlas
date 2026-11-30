@@ -366,6 +366,165 @@ fn cli_operator_trait_impl_call_edges_positive_and_negative() {
     }
 }
 
+const TUPLE_FN_PTR_CONTROLS_SRC: &str = r#"fn f1(x: usize) -> usize {
+    x + 1
+}
+
+fn f2(x: usize) -> usize {
+    x + 2
+}
+
+fn f3(x: usize) -> usize {
+    x + 3
+}
+
+fn f4(x: usize) -> usize {
+    x + 4
+}
+
+fn forward_via_tuple_if(cond: bool, cb: fn(usize) -> usize) -> usize {
+    let (_tag, g): (usize, fn(usize) -> usize) = if cond { (1, cb) } else { (2, cb) };
+    g(1)
+}
+
+pub fn tuple_if_destructure(cond: bool) -> usize {
+    let (_tag, f): (usize, fn(usize) -> usize) = if cond { (1, f1) } else { (2, f2) };
+    f(1)
+}
+
+pub fn tuple_match_destructure(cond: bool) -> usize {
+    let (_tag, f): (usize, fn(usize) -> usize) = match cond {
+        true => (1, f1),
+        false => (2, f2),
+    };
+    f(1)
+}
+
+pub fn tuple_local_then_destructure() -> usize {
+    let p: (usize, fn(usize) -> usize) = (1, f1);
+    let (_tag, f) = p;
+    f(1)
+}
+
+pub fn tuple_if_field_call(cond: bool) -> usize {
+    let p: (usize, fn(usize) -> usize) = if cond { (1, f1) } else { (2, f2) };
+    (p.1)(1)
+}
+
+pub fn tuple_if_param_forward(cond: bool) -> usize {
+    forward_via_tuple_if(cond, f1)
+}
+
+pub fn tuple_if_slot_precision(cond: bool) -> usize {
+    let (f, _g): (fn(usize) -> usize, fn(usize) -> usize) =
+        if cond { (f1, f3) } else { (f2, f4) };
+    f(1)
+}
+
+pub fn neg_tuple_if_unused(cond: bool) -> usize {
+    let (tag, _f): (usize, fn(usize) -> usize) = if cond { (1, f3) } else { (2, f4) };
+    tag
+}
+
+fn main() {
+    let _ = tuple_if_destructure(true);
+    let _ = tuple_match_destructure(false);
+    let _ = tuple_local_then_destructure();
+    let _ = tuple_if_field_call(true);
+    let _ = tuple_if_param_forward(true);
+    let _ = tuple_if_slot_precision(true);
+    let _ = neg_tuple_if_unused(true);
+}
+"#;
+
+#[test]
+fn cli_tuple_branch_fn_pointer_call_edges_positive_and_negative() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("tuple-fnptr");
+    let ws = tmp.child("ws");
+    let target = tmp.child("target");
+    write_project(&ws, TUPLE_FN_PTR_CONTROLS_SRC);
+
+    let out_json = tmp.child("tuple-fnptr.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build tuple-fnptr failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let edges = v["base"]["edges"].as_array().unwrap();
+    let targets_of = |from: &str| -> Vec<(String, String, Option<String>)> {
+        let mut out: Vec<_> = edges
+            .iter()
+            .filter(|e| e["from"] == from)
+            .map(|e| {
+                (
+                    e["to"].as_str().unwrap().to_string(),
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["conf"].as_str().map(str::to_string),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    let expected_f1_f2 = vec![
+        ("callable_case::f1".to_string(), "call".to_string(), None),
+        ("callable_case::f2".to_string(), "call".to_string(), None),
+    ];
+    assert_eq!(
+        targets_of("callable_case::tuple_if_destructure"),
+        expected_f1_f2
+    );
+    assert_eq!(
+        targets_of("callable_case::tuple_match_destructure"),
+        expected_f1_f2
+    );
+    assert_eq!(
+        targets_of("callable_case::tuple_local_then_destructure"),
+        vec![("callable_case::f1".to_string(), "call".to_string(), None)]
+    );
+    assert_eq!(
+        targets_of("callable_case::tuple_if_field_call"),
+        expected_f1_f2
+    );
+    assert_eq!(
+        targets_of("callable_case::tuple_if_param_forward"),
+        vec![
+            ("callable_case::f1".to_string(), "call".to_string(), None),
+            (
+                "callable_case::forward_via_tuple_if".to_string(),
+                "call".to_string(),
+                None,
+            ),
+        ]
+    );
+    // Slot precision: slot 0 (`f1`, `f2`) called, slot 1 (`f3`, `f4`) unused -> must NOT leak.
+    assert_eq!(
+        targets_of("callable_case::tuple_if_slot_precision"),
+        expected_f1_f2
+    );
+    // Negative control: destructured from `if` tuple without calling -> 0 edges.
+    assert_eq!(targets_of("callable_case::neg_tuple_if_unused"), vec![]);
+}
+
 #[test]
 fn cli_build_validate_pack_and_tui_self_recursion_navigation() {
     let Some(ra) = find_rust_analyzer() else {

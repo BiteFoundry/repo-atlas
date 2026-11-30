@@ -1148,6 +1148,20 @@ fn call_executes_arg(
     )
 }
 
+/// Collects every `CallableExpr::Tuple` branch reachable directly or through `CallableExpr::AnyOf`
+/// (e.g. `if c { (a, f1) } else { (b, f2) }`), preserving per-slot element positions.
+fn collect_tuple_branches<'a>(expr: &'a CallableExpr, out: &mut Vec<&'a [CallableExpr]>) {
+    match expr {
+        CallableExpr::Tuple(elems) => out.push(elems),
+        CallableExpr::AnyOf(opts) => {
+            for o in opts {
+                collect_tuple_branches(o, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Evaluates a [`CallableExpr`] into a set of tracked [`ParamVal`]s inside a workspace function.
 #[allow(clippy::too_many_arguments)]
 fn eval_param_expr<'a>(
@@ -1157,6 +1171,7 @@ fn eval_param_expr<'a>(
     expr: &CallableExpr,
     tuple_slot: Option<usize>,
     local_vals: &HashMap<LocalKey<'a>, BTreeSet<ParamVal>>,
+    local_tuple_vals: &HashMap<(LocalKey<'a>, usize), BTreeSet<ParamVal>>,
     closure_idx_by_at: &HashMap<Pos, usize>,
     passthrough_params: &HashMap<usize, usize>,
     depth: usize,
@@ -1164,26 +1179,39 @@ fn eval_param_expr<'a>(
     if depth > 12 {
         return BTreeSet::new();
     }
+    let rec = |e, s| {
+        eval_param_expr(
+            ctx,
+            doc,
+            syn,
+            e,
+            s,
+            local_vals,
+            local_tuple_vals,
+            closure_idx_by_at,
+            passthrough_params,
+            depth + 1,
+        )
+    };
     if let Some(slot) = tuple_slot {
-        if let CallableExpr::Tuple(elems) = expr {
-            return elems
-                .get(slot)
-                .map(|e| {
-                    eval_param_expr(
-                        ctx,
-                        doc,
-                        syn,
-                        e,
-                        None,
-                        local_vals,
-                        closure_idx_by_at,
-                        passthrough_params,
-                        depth + 1,
-                    )
-                })
-                .unwrap_or_default();
-        }
-        return BTreeSet::new();
+        return match expr {
+            CallableExpr::Tuple(elems) => elems.get(slot).map(|e| rec(e, None)).unwrap_or_default(),
+            CallableExpr::AnyOf(opts) => opts.iter().flat_map(|o| rec(o, Some(slot))).collect(),
+            CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
+                .and_then(|s| local_tuple_vals.get(&(s, slot)))
+                .cloned()
+                .unwrap_or_default(),
+            CallableExpr::Call { at, args } => {
+                passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                    .and_then(|p_arg| args.get(p_arg))
+                    .map(|a| rec(a, Some(slot)))
+                    .unwrap_or_default()
+            }
+            CallableExpr::MethodCall { recv, name, .. } if is_passthrough_method(name) => {
+                rec(recv, Some(slot))
+            }
+            _ => BTreeSet::new(),
+        };
     }
     match expr {
         CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
@@ -1196,73 +1224,24 @@ fn eval_param_expr<'a>(
             .map(|k| BTreeSet::from([ParamVal::Closure(k)]))
             .unwrap_or_default(),
         CallableExpr::Call { at, args } => {
-            let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params) else {
-                return BTreeSet::new();
-            };
-            args.get(p_arg)
-                .map(|a| {
-                    eval_param_expr(
-                        ctx,
-                        doc,
-                        syn,
-                        a,
-                        None,
-                        local_vals,
-                        closure_idx_by_at,
-                        passthrough_params,
-                        depth + 1,
-                    )
-                })
+            passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                .and_then(|p_arg| args.get(p_arg))
+                .map(|a| rec(a, None))
                 .unwrap_or_default()
         }
-        CallableExpr::MethodCall { recv, name, .. } => {
-            if is_passthrough_method(name) {
-                eval_param_expr(
-                    ctx,
-                    doc,
-                    syn,
-                    recv,
-                    None,
-                    local_vals,
-                    closure_idx_by_at,
-                    passthrough_params,
-                    depth + 1,
-                )
-            } else {
-                BTreeSet::new()
-            }
+        CallableExpr::MethodCall { recv, name, .. } if is_passthrough_method(name) => {
+            rec(recv, None)
         }
-        CallableExpr::Index(base) => eval_param_expr(
-            ctx,
-            doc,
-            syn,
-            base,
-            None,
-            local_vals,
-            closure_idx_by_at,
-            passthrough_params,
-            depth + 1,
-        ),
-        CallableExpr::AnyOf(opts) => {
-            let mut out = BTreeSet::new();
-            for o in opts {
-                out.extend(eval_param_expr(
-                    ctx,
-                    doc,
-                    syn,
-                    o,
-                    None,
-                    local_vals,
-                    closure_idx_by_at,
-                    passthrough_params,
-                    depth + 1,
-                ));
-            }
-            out
-        }
-        CallableExpr::Path(_)
+        CallableExpr::Field(base, field, _) => field
+            .parse::<usize>()
+            .ok()
+            .map(|slot| rec(base, Some(slot)))
+            .unwrap_or_default(),
+        CallableExpr::Index(base) => rec(base, None),
+        CallableExpr::AnyOf(opts) => opts.iter().flat_map(|o| rec(o, None)).collect(),
+        CallableExpr::MethodCall { .. }
+        | CallableExpr::Path(_)
         | CallableExpr::Struct(_)
-        | CallableExpr::Field(_, _, _)
         | CallableExpr::Tuple(_)
         | CallableExpr::Other => BTreeSet::new(),
     }
@@ -1334,17 +1313,21 @@ fn eval_returned_param_expr<'a>(
             }
             out
         }
-        _ => eval_param_expr(
-            ctx,
-            doc,
-            syn,
-            expr,
-            None,
-            local_vals,
-            closure_idx_by_at,
-            passthrough_params,
-            depth + 1,
-        ),
+        _ => {
+            let empty_tuples = HashMap::new();
+            eval_param_expr(
+                ctx,
+                doc,
+                syn,
+                expr,
+                None,
+                local_vals,
+                &empty_tuples,
+                closure_idx_by_at,
+                passthrough_params,
+                depth + 1,
+            )
+        }
     }
 }
 
@@ -1604,6 +1587,7 @@ fn analyze_workspace_params<'a>(
                 if let BindPat::Single(p) = &b.pat
                     && let Some(lsym) = local_key_at(ctx, body.doc, *p)
                 {
+                    let empty_tuples = HashMap::new();
                     let vals = eval_param_expr(
                         ctx,
                         body.doc,
@@ -1611,6 +1595,7 @@ fn analyze_workspace_params<'a>(
                         &b.init,
                         None,
                         &local_vals,
+                        &empty_tuples,
                         &body.closure_by_at,
                         &passthrough_params,
                         0,
@@ -1822,6 +1807,8 @@ fn analyze_workspace_params<'a>(
                 continue;
             };
             let mut local_vals: HashMap<LocalKey<'_>, BTreeSet<ParamVal>> = HashMap::new();
+            let mut local_tuple_vals: HashMap<(LocalKey<'_>, usize), BTreeSet<ParamVal>> =
+                HashMap::new();
             for (p_idx, sym) in &body.param_syms {
                 local_vals
                     .entry(sym.clone())
@@ -1840,21 +1827,51 @@ fn analyze_workspace_params<'a>(
                                 continue;
                             }
                             if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
-                                let vals = eval_param_expr(
-                                    ctx,
-                                    body.doc,
-                                    syn,
-                                    &b.init,
-                                    None,
-                                    &local_vals,
-                                    &body.closure_by_at,
-                                    &snapshot_ws.passthrough_params,
-                                    0,
-                                );
-                                if !vals.is_empty() {
-                                    let entry = local_vals.entry(lsym).or_default();
-                                    for v in vals {
-                                        lchanged |= entry.insert(v);
+                                let mut tuples = Vec::new();
+                                collect_tuple_branches(&b.init, &mut tuples);
+                                if !tuples.is_empty() {
+                                    for elems in tuples {
+                                        for (slot, elem) in elems.iter().enumerate() {
+                                            let vals = eval_param_expr(
+                                                ctx,
+                                                body.doc,
+                                                syn,
+                                                elem,
+                                                None,
+                                                &local_vals,
+                                                &local_tuple_vals,
+                                                &body.closure_by_at,
+                                                &snapshot_ws.passthrough_params,
+                                                0,
+                                            );
+                                            if !vals.is_empty() {
+                                                let entry = local_tuple_vals
+                                                    .entry((lsym.clone(), slot))
+                                                    .or_default();
+                                                for v in vals {
+                                                    lchanged |= entry.insert(v);
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let vals = eval_param_expr(
+                                        ctx,
+                                        body.doc,
+                                        syn,
+                                        &b.init,
+                                        None,
+                                        &local_vals,
+                                        &local_tuple_vals,
+                                        &body.closure_by_at,
+                                        &snapshot_ws.passthrough_params,
+                                        0,
+                                    );
+                                    if !vals.is_empty() {
+                                        let entry = local_vals.entry(lsym).or_default();
+                                        for v in vals {
+                                            lchanged |= entry.insert(v);
+                                        }
                                     }
                                 }
                             }
@@ -1875,6 +1892,7 @@ fn analyze_workspace_params<'a>(
                                         &b.init,
                                         Some(slot),
                                         &local_vals,
+                                        &local_tuple_vals,
                                         &body.closure_by_at,
                                         &snapshot_ws.passthrough_params,
                                         0,
@@ -1974,6 +1992,7 @@ fn analyze_workspace_params<'a>(
                         &ic.callee,
                         None,
                         &local_vals,
+                        &local_tuple_vals,
                         &body.closure_by_at,
                         &snapshot_ws.passthrough_params,
                         0,
@@ -2008,6 +2027,7 @@ fn analyze_workspace_params<'a>(
                             recv,
                             None,
                             &local_vals,
+                            &local_tuple_vals,
                             &body.closure_by_at,
                             &snapshot_ws.passthrough_params,
                             0,
@@ -2042,6 +2062,7 @@ fn analyze_workspace_params<'a>(
                                 arg_expr,
                                 None,
                                 &local_vals,
+                                &local_tuple_vals,
                                 &body.closure_by_at,
                                 &snapshot_ws.passthrough_params,
                                 0,
@@ -2103,6 +2124,7 @@ fn analyze_workspace_params<'a>(
                                 &fw.value,
                                 None,
                                 &local_vals,
+                                &local_tuple_vals,
                                 &body.closure_by_at,
                                 &snapshot_ws.passthrough_params,
                                 0,
@@ -2184,27 +2206,39 @@ fn eval_callable_expr<'a>(
     if depth > 12 {
         return BTreeSet::new();
     }
+    let rec = |e, s| {
+        eval_callable_expr(
+            ctx,
+            doc,
+            syn,
+            e,
+            s,
+            local_vals,
+            local_field_vals,
+            closure_by_at,
+            passthrough_params,
+            depth + 1,
+        )
+    };
     if let Some(slot) = tuple_slot {
-        if let CallableExpr::Tuple(elems) = expr {
-            return elems
-                .get(slot)
-                .map(|e| {
-                    eval_callable_expr(
-                        ctx,
-                        doc,
-                        syn,
-                        e,
-                        None,
-                        local_vals,
-                        local_field_vals,
-                        closure_by_at,
-                        passthrough_params,
-                        depth + 1,
-                    )
-                })
-                .unwrap_or_default();
-        }
-        return BTreeSet::new();
+        return match expr {
+            CallableExpr::Tuple(elems) => elems.get(slot).map(|e| rec(e, None)).unwrap_or_default(),
+            CallableExpr::AnyOf(opts) => opts.iter().flat_map(|o| rec(o, Some(slot))).collect(),
+            CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
+                .and_then(|lsym| local_field_vals.get(&(lsym, slot.to_string())))
+                .cloned()
+                .unwrap_or_default(),
+            CallableExpr::Call { at, args } => {
+                passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                    .and_then(|p_arg| args.get(p_arg))
+                    .map(|a| rec(a, Some(slot)))
+                    .unwrap_or_default()
+            }
+            CallableExpr::MethodCall { recv, name, .. } if is_passthrough_method(name) => {
+                rec(recv, Some(slot))
+            }
+            _ => BTreeSet::new(),
+        };
     }
     match expr {
         CallableExpr::Local(pos) => {
@@ -2229,119 +2263,37 @@ fn eval_callable_expr<'a>(
             .map(|k| BTreeSet::from([CallableVal::Closure(k)]))
             .unwrap_or_default(),
         CallableExpr::Call { at, args } => {
-            let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params) else {
-                return BTreeSet::new();
-            };
-            args.get(p_arg)
-                .map(|a| {
-                    eval_callable_expr(
-                        ctx,
-                        doc,
-                        syn,
-                        a,
-                        None,
-                        local_vals,
-                        local_field_vals,
-                        closure_by_at,
-                        passthrough_params,
-                        depth + 1,
-                    )
-                })
+            passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                .and_then(|p_arg| args.get(p_arg))
+                .map(|a| rec(a, None))
                 .unwrap_or_default()
         }
-        CallableExpr::MethodCall { recv, name, .. } => {
-            if is_passthrough_method(name) {
-                eval_callable_expr(
-                    ctx,
-                    doc,
-                    syn,
-                    recv,
-                    None,
-                    local_vals,
-                    local_field_vals,
-                    closure_by_at,
-                    passthrough_params,
-                    depth + 1,
-                )
-            } else {
-                BTreeSet::new()
+        CallableExpr::MethodCall { recv, name, .. } if is_passthrough_method(name) => {
+            rec(recv, None)
+        }
+        CallableExpr::Field(base, field, _) => {
+            if let Ok(slot) = field.parse::<usize>() {
+                return rec(base, Some(slot));
+            }
+            match &**base {
+                CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
+                    .and_then(|lsym| local_field_vals.get(&(lsym, field.clone())))
+                    .cloned()
+                    .unwrap_or_default(),
+                CallableExpr::Struct(fields) => fields
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .map(|(_, v)| rec(v, None))
+                    .unwrap_or_default(),
+                _ => BTreeSet::new(),
             }
         }
-        CallableExpr::Field(base, field, _) => match &**base {
-            CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
-                .and_then(|lsym| local_field_vals.get(&(lsym, field.clone())))
-                .cloned()
-                .unwrap_or_default(),
-            CallableExpr::Struct(fields) => fields
-                .iter()
-                .find(|(n, _)| n == field)
-                .map(|(_, v)| {
-                    eval_callable_expr(
-                        ctx,
-                        doc,
-                        syn,
-                        v,
-                        None,
-                        local_vals,
-                        local_field_vals,
-                        closure_by_at,
-                        passthrough_params,
-                        depth + 1,
-                    )
-                })
-                .unwrap_or_default(),
-            CallableExpr::Tuple(elems) => field
-                .parse::<usize>()
-                .ok()
-                .and_then(|idx| elems.get(idx))
-                .map(|e| {
-                    eval_callable_expr(
-                        ctx,
-                        doc,
-                        syn,
-                        e,
-                        None,
-                        local_vals,
-                        local_field_vals,
-                        closure_by_at,
-                        passthrough_params,
-                        depth + 1,
-                    )
-                })
-                .unwrap_or_default(),
-            _ => BTreeSet::new(),
-        },
-        CallableExpr::Index(base) => eval_callable_expr(
-            ctx,
-            doc,
-            syn,
-            base,
-            None,
-            local_vals,
-            local_field_vals,
-            closure_by_at,
-            passthrough_params,
-            depth + 1,
-        ),
-        CallableExpr::AnyOf(opts) => {
-            let mut out = BTreeSet::new();
-            for o in opts {
-                out.extend(eval_callable_expr(
-                    ctx,
-                    doc,
-                    syn,
-                    o,
-                    None,
-                    local_vals,
-                    local_field_vals,
-                    closure_by_at,
-                    passthrough_params,
-                    depth + 1,
-                ));
-            }
-            out
-        }
-        CallableExpr::Struct(_) | CallableExpr::Tuple(_) | CallableExpr::Other => BTreeSet::new(),
+        CallableExpr::Index(base) => rec(base, None),
+        CallableExpr::AnyOf(opts) => opts.iter().flat_map(|o| rec(o, None)).collect(),
+        CallableExpr::MethodCall { .. }
+        | CallableExpr::Struct(_)
+        | CallableExpr::Tuple(_)
+        | CallableExpr::Other => BTreeSet::new(),
     }
 }
 
@@ -2519,13 +2471,40 @@ fn analyze_document(
                                     }
                                 }
                             }
-                        } else if let CallableExpr::Tuple(elems) = &b.init {
-                            for (idx, elem) in elems.iter().enumerate() {
+                        } else {
+                            let mut tuples = Vec::new();
+                            collect_tuple_branches(&b.init, &mut tuples);
+                            if !tuples.is_empty() {
+                                for elems in tuples {
+                                    for (idx, elem) in elems.iter().enumerate() {
+                                        let vals = eval_callable_expr(
+                                            ctx,
+                                            doc,
+                                            syn,
+                                            elem,
+                                            None,
+                                            &local_vals,
+                                            &local_field_vals,
+                                            &closure_by_at,
+                                            &ws.passthrough_params,
+                                            0,
+                                        );
+                                        if !vals.is_empty() {
+                                            let entry = local_field_vals
+                                                .entry((lsym.clone(), idx.to_string()))
+                                                .or_default();
+                                            for v in vals {
+                                                changed |= entry.insert(v);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
                                 let vals = eval_callable_expr(
                                     ctx,
                                     doc,
                                     syn,
-                                    elem,
+                                    &b.init,
                                     None,
                                     &local_vals,
                                     &local_field_vals,
@@ -2534,31 +2513,10 @@ fn analyze_document(
                                     0,
                                 );
                                 if !vals.is_empty() {
-                                    let entry = local_field_vals
-                                        .entry((lsym.clone(), idx.to_string()))
-                                        .or_default();
+                                    let entry = local_vals.entry(lsym).or_default();
                                     for v in vals {
                                         changed |= entry.insert(v);
                                     }
-                                }
-                            }
-                        } else {
-                            let vals = eval_callable_expr(
-                                ctx,
-                                doc,
-                                syn,
-                                &b.init,
-                                None,
-                                &local_vals,
-                                &local_field_vals,
-                                &closure_by_at,
-                                &ws.passthrough_params,
-                                0,
-                            );
-                            if !vals.is_empty() {
-                                let entry = local_vals.entry(lsym).or_default();
-                                for v in vals {
-                                    changed |= entry.insert(v);
                                 }
                             }
                         }
