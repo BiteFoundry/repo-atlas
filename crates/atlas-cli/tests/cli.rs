@@ -786,6 +786,84 @@ fn write_tiny_chart(dir: &Path, function: &str) {
 }
 
 #[test]
+fn parallel_edge_kinds_survive_full_and_appended_history() {
+    if !Command::new("rust-analyzer")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("rust-analyzer unavailable");
+        return;
+    }
+    let dir = own_tmp("edge-kinds").join("repo");
+    std::fs::create_dir_all(&dir).unwrap();
+    git_in(&dir, &["init", "--quiet"]);
+    let source = |body: &str| {
+        format!("fn target() {{}}\nfn run(flag: bool) {{ {body} }}\nfn main() {{ run(true); }}\n")
+    };
+    let call = "if flag { target() }";
+    let spawn = "if !flag { std::thread::spawn(target).join().unwrap(); }";
+    let part = dir.with_file_name("append.json");
+    let full = dir.with_file_name("full.json");
+    let first = commit_files(
+        &dir,
+        "call",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='multi'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+            ),
+            (".gitignore", "/target\n/index.scip\n"),
+            ("src/main.rs", &source(call)),
+        ],
+    );
+    let second = commit_files(
+        &dir,
+        "both",
+        &[("src/main.rs", &source(&format!("{call} {spawn}")))],
+    );
+    ok(&build_in(
+        &dir,
+        &[
+            "--commits",
+            &format!("{first}..{second}"),
+            "--out",
+            part.to_str().unwrap(),
+        ],
+    ));
+    commit_files(&dir, "spawn", &[("src/main.rs", &source(spawn))]);
+    ok(&build_in(&dir, &["--append", part.to_str().unwrap()]));
+    ok(&build_in(
+        &dir,
+        &[
+            "--commits",
+            &format!("{first}..HEAD"),
+            "--out",
+            full.to_str().unwrap(),
+        ],
+    ));
+    for path in [&part, &full] {
+        let data: atlas_model::Atlas =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let history = atlas_model::History::new(&data);
+        let call = ("call", Some("[flag]"));
+        let spawn = ("spawn", Some("[!flag]"));
+        let expected = [vec![call], vec![call, spawn], vec![spawn]];
+        assert_eq!(history.len(), expected.len());
+        for (index, want) in expected.iter().enumerate() {
+            let snap = history.snapshot(index);
+            let mut actual: Vec<_> = snap.edges["multi::run"]
+                .iter()
+                .filter(|e| e.to == "multi::target")
+                .map(|e| (e.kind.as_str(), e.cond.as_deref()))
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(&actual, want);
+        }
+    }
+}
+
+#[test]
 fn append_gives_the_same_bytes_as_one_full_build() {
     let ra = Command::new("rust-analyzer").arg("--version").output();
     if !ra.is_ok_and(|o| o.status.success()) {

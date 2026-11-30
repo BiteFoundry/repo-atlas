@@ -144,7 +144,44 @@ pub fn different_long_scrutinee_matches(
     sum
 }
 
+pub fn shared_outer(outer: bool, inner: bool, other: bool) {
+    if outer {
+        if inner { sink(); }
+        if other { sink(); }
+    }
+}
+
+pub fn nested_else(outer: bool, inner: bool) {
+    if outer {
+        if inner {} else { sink(); }
+    }
+}
+
+pub fn nested_match(outer: bool, val: Option<u8>) {
+    if outer {
+        match val {
+            Some(n) if n > 0 => { sink(); }
+            _ => {}
+        }
+    }
+}
+
+pub fn call_spawn(direct: bool, thread: bool) {
+    if direct { sink(); }
+    if thread { std::thread::spawn(sink).join().unwrap(); }
+}
+
+pub fn spawn_call(direct: bool, thread: bool) {
+    if thread { std::thread::spawn(sink).join().unwrap(); }
+    if direct { sink(); }
+}
+
 fn main() {
+    shared_outer(true, true, false);
+    nested_else(true, false);
+    nested_match(true, Some(1));
+    call_spawn(true, true);
+    spawn_call(true, true);
     assert_eq!(single_cond(true), 1);
     assert_eq!(repeated_same_cond(true), 2);
     assert_eq!(left_first(false, true), 1);

@@ -205,6 +205,9 @@ fn condition_merge_fixture_runtime_and_public_cli() {
 
     let clipped = "[shared_long_condition_prefix_exceeding_sixty_characters_00…";
     let expected: &[(&str, Option<&str>)] = &[
+        ("shared_outer", Some("[outer]")),
+        ("nested_else", Some("[outer] && [inner 아님]")),
+        ("nested_match", Some("[outer] && [val = Some(n) if n > 0]")),
         ("single_cond", Some("[flag]")),
         ("repeated_same_cond", Some("[flag]")),
         ("left_first", None),
@@ -232,5 +235,16 @@ fn condition_merge_fixture_runtime_and_public_cli() {
         assert!(e.get("via").is_none(), "via for {caller}: {e}");
         assert!(e.get("conf").is_none(), "conf for {caller}: {e}");
         assert!(e.get("ctx").is_none(), "ctx for {caller}: {e}");
+    }
+
+    for caller in ["call_spawn", "spawn_call"] {
+        let from = format!("condition_merge::{caller}");
+        let mut actual: Vec<_> = edges
+            .iter()
+            .filter(|e| e["from"] == from && e["to"] == "condition_merge::sink")
+            .map(|e| (e["kind"].as_str().unwrap(), e["cond"].as_str().unwrap()))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, [("call", "[direct]"), ("spawn", "[thread]")]);
     }
 }

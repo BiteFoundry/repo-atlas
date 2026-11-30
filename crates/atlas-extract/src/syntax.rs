@@ -215,7 +215,7 @@ pub struct FnInput {
 pub struct Cond {
     pub range: Range,
     pub label: String,
-    /// Unshortened condition identity when `label` was clipped or a `match` scrutinee was elided.
+    /// Full condition identity when the display omits a long match scrutinee.
     /// `None` means `label` itself is exact.
     pub full: Option<String>,
 }
@@ -958,7 +958,7 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn clip(s: String) -> String {
+pub(crate) fn clip(s: String) -> String {
     if s.chars().count() <= LABEL_MAX {
         return s;
     }
@@ -968,15 +968,9 @@ fn clip(s: String) -> String {
 }
 
 fn make_cond(range: Range, display: String, full: Option<String>) -> Cond {
-    let clipped = display.chars().count() > LABEL_MAX;
-    let full = match (full, clipped) {
-        (Some(f), _) => Some(f),
-        (None, true) => Some(display.clone()),
-        (None, false) => None,
-    };
     Cond {
         range,
-        label: clip(display),
+        label: display,
         full,
     }
 }

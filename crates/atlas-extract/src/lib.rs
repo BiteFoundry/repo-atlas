@@ -1643,7 +1643,7 @@ fn build_functions(
     functions
 }
 
-/// Folds the call sites into one edge per (from, to) between graph functions. Returns the edges and
+/// Folds the call sites into one edge per (from, to, kind) between graph functions. Returns the edges and
 /// how many edges come into each definition.
 fn build_edges(
     defs: &[Def],
@@ -1655,28 +1655,22 @@ fn build_edges(
     let mut edges = Vec::new();
     let mut incoming = vec![0usize; defs.len()];
     for &i in graph {
-        let mut order: Vec<usize> = Vec::new();
-        let mut first: HashMap<usize, (&Site, Option<&SiteCond>)> = HashMap::new();
-        for s in &out[i] {
-            if defs[s.to].role != Role::Graph {
+        let mut groups: IndexMap<(usize, EdgeKind), (&Site, SiteCond)> = IndexMap::new();
+        for site in &out[i] {
+            if defs[site.to].role != Role::Graph {
                 continue;
             }
-            match first.get_mut(&s.to) {
-                Some((_, cond)) => {
-                    *cond = cond.filter(|prev| {
-                        s.cond
-                            .as_ref()
-                            .is_some_and(|next| prev.same_condition(next))
-                    });
-                }
-                None => {
-                    order.push(s.to);
-                    first.insert(s.to, (s, s.cond.as_ref()));
-                }
-            }
+            groups
+                .entry((site.to, site.kind))
+                .and_modify(|(evidence, common)| {
+                    common.retain(|guard| site.cond.iter().flatten().any(|g| guard == g));
+                    if evidence.inferred && !site.inferred {
+                        *evidence = site;
+                    }
+                })
+                .or_insert_with(|| (site, site.cond.clone().unwrap_or_default()));
         }
-        for to in order {
-            let (s, cond) = first[&to];
+        for ((to, _), (s, common)) in groups {
             let conf = s.inferred.then_some(Confidence::Inferred);
             report.inferred_edges += usize::from(s.inferred);
             *report.edges.entry(s.kind.as_str().to_string()).or_default() += 1;
@@ -1685,7 +1679,15 @@ fn build_edges(
                 from: ids[i].clone(),
                 to: ids[to].clone(),
                 kind: s.kind,
-                cond: cond.map(|c| c.label.clone()),
+                cond: (!common.is_empty()).then(|| {
+                    syntax::clip(
+                        common
+                            .iter()
+                            .map(|g| g.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" && "),
+                    )
+                }),
                 via: s.via.clone(),
                 conf,
                 ctx: None,
@@ -2067,7 +2069,6 @@ pub fn extract_with_mir(
     if !mir.is_empty() {
         report.implicit_drop_resolution = Some(drop_stats);
     }
-    report.adapters = found.report;
 
     // 4. records
     let graph: Vec<usize> = (0..defs.len())
@@ -2096,10 +2097,11 @@ pub fn extract_with_mir(
         &process_res,
         &solver,
         &chan_origins,
-        &found.chan_sites,
+        &found,
         &dyn_sites,
         &mut edges,
     );
+    report.adapters = found.report;
     let tests = build_tests(
         &ctx,
         &out,
@@ -2314,37 +2316,22 @@ fn count_calls(
 
 /// Condition label attached to a call site before edge folding.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct SiteCond {
-    /// Display label written to `Edge.cond` (already clipped to `LABEL_MAX`).
+pub(crate) struct Guard {
+    /// Display text before the final edge label is clipped.
     pub label: String,
-    /// Unshortened condition identity when `label` was clipped or a `match` scrutinee was elided.
-    /// When `None`, `label` is exact unless it ends with `…`, in which case multiple sites cannot
-    /// be proved equal and the merged edge omits `cond`.
+    /// Full identity when the display omits a long match scrutinee.
     pub full: Option<String>,
 }
 
-impl SiteCond {
+type SiteCond = Vec<Guard>;
+
+impl Guard {
     pub(crate) fn from_cond(c: &syntax::Cond) -> Self {
         Self {
             label: c.label.clone(),
             full: c.full.clone(),
         }
     }
-
-    fn same_condition(&self, other: &Self) -> bool {
-        if self.label != other.label {
-            return false;
-        }
-        match (&self.full, &other.full) {
-            (Some(a), Some(b)) => a == b,
-            (None, None) => !is_clipped_cond_label(&self.label),
-            _ => false,
-        }
-    }
-}
-
-fn is_clipped_cond_label(label: &str) -> bool {
-    label.ends_with('…')
 }
 
 /// One place a function reaches another.
@@ -2762,16 +2749,17 @@ impl<'a> Ctx<'a> {
             .and_then(source::first_sentence)
     }
 
-    /// The condition label of the innermost `if` branch or `match` arm around `at` inside `func`.
+    /// All branch and match guards enclosing this position within the function, outermost first.
     pub fn cond_at(&self, doc: usize, at: Pos, func: usize) -> Option<SiteCond> {
         let f = self.defs[func].range;
-        self.syntax[doc]
+        let mut guards: Vec<_> = self.syntax[doc]
             .as_ref()?
             .conds
             .iter()
             .filter(|c| c.range.contains(at) && f.start <= c.range.start && c.range.end <= f.end)
-            .max_by_key(|c| c.range.start)
-            .map(SiteCond::from_cond)
+            .collect();
+        guards.sort_by_key(|c| (c.range.start, std::cmp::Reverse(c.range.end)));
+        (!guards.is_empty()).then(|| guards.into_iter().map(Guard::from_cond).collect())
     }
 }
 
@@ -2972,10 +2960,10 @@ mod tests {
             cfg: cfg::CfgExpr::True,
         };
         let cond = |label: &str, full: Option<&str>| {
-            Some(SiteCond {
+            Some(vec![Guard {
                 label: label.into(),
                 full: full.map(String::from),
-            })
+            }])
         };
         let site = |to: usize, kind: EdgeKind, c: Option<SiteCond>, via: Option<&str>, inf| Site {
             to,
@@ -2989,7 +2977,7 @@ mod tests {
             "caller",
             "first_meta",
             "three_sites",
-            "clipped_no_full",
+            "long_distinct",
             "elided_vs_if",
         ];
         let defs: Vec<Def> = names.iter().map(|n| make_def(n)).collect();
@@ -2999,7 +2987,7 @@ mod tests {
 
         let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
         out[0] = vec![
-            // First site's kind/via/conf win even when differing conds clear `Edge.cond`
+            // Each kind keeps its own condition and representative evidence.
             site(1, EdgeKind::Dyn, cond("[left]", None), Some("via-1"), true),
             site(
                 1,
@@ -3008,13 +2996,32 @@ mod tests {
                 Some("via-2"),
                 false,
             ),
+            site(
+                1,
+                EdgeKind::Call,
+                cond("[right]", None),
+                Some("indirect"),
+                true,
+            ),
             // Sticky omission across 3 sites ([a], [b], [a])
             site(2, EdgeKind::Call, cond("[a]", None), None, false),
             site(2, EdgeKind::Call, cond("[b]", None), None, false),
             site(2, EdgeKind::Call, cond("[a]", None), None, false),
-            // Clipped label without full text is indistinguishable when repeated
-            site(3, EdgeKind::Call, cond(clipped, None), None, false),
-            site(3, EdgeKind::Call, cond(clipped, None), None, false),
+            // Distinct source guards would clip to the same display prefix
+            site(
+                3,
+                EdgeKind::Call,
+                cond(&format!("{clipped}left]"), None),
+                None,
+                false,
+            ),
+            site(
+                3,
+                EdgeKind::Call,
+                cond(&format!("{clipped}right]"), None),
+                None,
+                false,
+            ),
             // Elided long-scrutinee match arm vs `if` with identical display label
             site(
                 4,
@@ -3033,19 +3040,24 @@ mod tests {
             edges.iter().map(|e| e.to.as_str()).collect::<Vec<_>>(),
             [
                 "demo::first_meta",
+                "demo::first_meta",
                 "demo::three_sites",
-                "demo::clipped_no_full",
+                "demo::long_distinct",
                 "demo::elided_vs_if"
             ]
         );
-        assert_eq!(incoming, [0, 1, 1, 1, 1]);
+        assert_eq!(incoming, [0, 2, 1, 1, 1]);
         assert_eq!(report.inferred_edges, 1);
         assert_eq!(report.edges.get("dyn"), Some(&1));
-        assert_eq!(report.edges.get("call"), Some(&3));
+        assert_eq!(report.edges.get("call"), Some(&4));
         assert_eq!(edges[0].kind, EdgeKind::Dyn);
         assert_eq!(edges[0].via.as_deref(), Some("via-1"));
         assert_eq!(edges[0].conf, Some(Confidence::Inferred));
         assert_eq!(edges[0].ctx, None);
-        assert!(edges.iter().all(|e| e.cond.is_none()));
+        assert_eq!(edges[0].cond.as_deref(), Some("[left]"));
+        assert_eq!(edges[1].cond.as_deref(), Some("[right]"));
+        assert_eq!(edges[1].via.as_deref(), Some("via-2"));
+        assert_eq!(edges[1].conf, None);
+        assert!(edges[2..].iter().all(|e| e.cond.is_none()));
     }
 }
