@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  // node_modules/solid-js/dist/solid.js
+  // ../../atlas-include-1796005282451/viewer/node_modules/solid-js/dist/solid.js
   var sharedConfig = {
     context: void 0,
     registry: void 0,
@@ -703,7 +703,7 @@
     return createMemo(mapArray(() => props.each, props.children, fallback || void 0));
   }
 
-  // node_modules/solid-js/web/dist/web.js
+  // ../../atlas-include-1796005282451/viewer/node_modules/solid-js/web/dist/web.js
   var booleans = [
     "allowfullscreen",
     "async",
