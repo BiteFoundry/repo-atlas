@@ -1,0 +1,13 @@
+[package]
+name = "tool-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "batch-tool"
+path = "src/main.rs"
+
+[dependencies]
+clap-shim = { path = "../clap-shim" }
+worker-core = { path = "../worker-core" }

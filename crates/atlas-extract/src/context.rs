@@ -894,7 +894,7 @@ impl<'a> ChanOrigins<'a> {
                 }
                 unknown()
             }
-            Shape::Named(_) | Shape::Other => unknown(),
+            Shape::Named(_) | Shape::Closure(_) | Shape::Other => unknown(),
         }
     }
 }

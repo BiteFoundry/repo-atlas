@@ -660,7 +660,7 @@ impl<'c, 'a> An<'c, 'a> {
                     .map(|e| self.type_of(doc, g, e, site))
                     .collect(),
             ),
-            Shape::Other => Ty::Top,
+            Shape::Closure(_) | Shape::Other => Ty::Top,
         }
     }
 
@@ -1228,7 +1228,7 @@ impl<'c, 'a> An<'c, 'a> {
                 }
                 expand_one(&cast_ty)
             }
-            Shape::Tuple(_) | Shape::Other => None,
+            Shape::Tuple(_) | Shape::Closure(_) | Shape::Other => None,
         }
     }
 

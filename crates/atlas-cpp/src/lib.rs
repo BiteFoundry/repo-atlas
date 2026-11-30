@@ -65,6 +65,8 @@ pub struct Options<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_input: Option<atlas_extract::source_input::SourceInput>,
     /// `cpp`, or `c` when every translation unit is C
     pub lang: String,
     /// the compile commands file read
@@ -839,9 +841,11 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     times.push(("파싱", t.elapsed().as_secs_f64()));
 
     let t = Instant::now();
-    let read = |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
+    let source = atlas_extract::source_input::SourceReader::new(&root);
+    let read = |rel: &str| source.read(rel);
     let (atlas, mut report) = assemble(o, &scope, &targets, &project, &units, gathered, &read);
     report.compile_commands = cc.display().to_string();
+    report.source_input = Some(source.finish());
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
     report.skipped_units = skipped;
     report.targets_note = targets_note;
@@ -1889,6 +1893,9 @@ pub fn text(b: &Built) -> String {
     );
     if let Some(note) = &r.targets_note {
         s.push_str(&format!("타깃: {note}\n"));
+    }
+    if let Some(input) = &r.source_input {
+        s.push_str(&format!("{input}\n"));
     }
     s.push_str(&format!(
         "파일 {}, 함수 {} (템플릿 {}), 엣지 {} (추론 {}), 커맨드 {}\n",

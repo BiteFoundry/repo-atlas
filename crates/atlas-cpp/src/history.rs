@@ -159,77 +159,14 @@ fn path_hash(p: &Path) -> anyhow::Result<u64> {
     Ok(h.finish())
 }
 
-/// Removes the worktree when dropped, also on errors.
-struct Worktree<'a> {
-    repo: &'a Path,
-    path: PathBuf,
-}
-
-impl<'a> Worktree<'a> {
-    /// A detached worktree of `repo` at `rev`, at a path that is the same each run (from the
-    /// repository's path); a path still there (another run, or one that was killed) gives a path
-    /// of this process instead, with a number when that one is taken too (another thread).
-    fn add(repo: &'a Path, rev: &str) -> anyhow::Result<Self> {
-        let _ = git(repo, &["worktree", "prune"]);
-        let tmp = std::env::temp_dir();
-        let stable = format!("repo-atlas-wt-{:016x}-cpp", path_hash(repo)?);
-        let mine = format!("repo-atlas-wt-{}-cpp", std::process::id());
-        add_worktree(repo, &tmp, &stable, &mine, rev).map(|path| Self { repo, path })
-    }
-}
-
-impl Drop for Worktree<'_> {
-    fn drop(&mut self) {
-        let p = self.path.to_string_lossy().into_owned();
-        let _ = git(self.repo, &["worktree", "remove", "--force", &p]);
-    }
-}
-
-/// Makes a detached worktree of `repo` at `rev` in `tmp`: at `stable`, else at `mine`, else at
-/// `mine` with a number. A path is taken by creating its folder (`create_dir`, which fails when
-/// the folder is there), not by looking whether it is there: of two runs that want the same path
-/// at the same moment only one gets it, and the other goes on to the next, so neither checks out
-/// into or removes the other's worktree. A second failing `git worktree add` gives up, as before.
-fn add_worktree(
-    repo: &Path,
-    tmp: &Path,
-    stable: &str,
-    mine: &str,
-    rev: &str,
-) -> anyhow::Result<PathBuf> {
-    let names = std::iter::once(stable.to_string())
-        .chain(std::iter::once(mine.to_string()))
-        .chain((2..100).map(|n| format!("{mine}-{n}")));
-    let mut last = None;
-    let mut failed = 0;
-    for name in names {
-        let path = tmp.join(name);
-        match std::fs::create_dir(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                last = Some(anyhow::Error::new(e));
-                break;
-            }
-        }
-        // git takes an empty folder that is already there
-        let p = path.to_string_lossy().into_owned();
-        match git(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]) {
-            Ok(_) => return Ok(path),
-            Err(e) => {
-                let _ = std::fs::remove_dir(&path);
-                last = Some(e);
-                failed += 1;
-                if failed == 2 {
-                    break;
-                }
-            }
-        }
-    }
-    match last {
-        Some(e) => bail!("임시 worktree를 만들지 못함 ({}): {e}", tmp.display()),
-        None => bail!("임시 worktree를 만들지 못함 ({})", tmp.display()),
-    }
+/// Candidate worktree folder names (`stable`, `fallback`) for C/C++ history. `stable` is the same
+/// each run (from the repository's path), so the CMake build folder named after the worktree's path
+/// is found again next time; `fallback` scopes the path to this process when another run holds
+/// `stable`.
+fn worktree_names(repo: &Path) -> anyhow::Result<(String, String)> {
+    let stable = format!("repo-atlas-wt-{:016x}-cpp", path_hash(repo)?);
+    let mine = format!("repo-atlas-wt-{}-cpp", std::process::id());
+    Ok((stable, mine))
 }
 
 /// Files CMake reads when it configures: the CMake scripts, presets and `configure_file` inputs
@@ -488,12 +425,13 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
     };
 
     let total = shas.len();
-    let wt = Worktree::add(&root, &shas[0])?;
+    let (stable, mine) = worktree_names(&root)?;
+    let wt = atlas_extract::git::Worktree::add(&root, &stable, &mine, &shas[0])?;
     // the repository folder may be a folder inside the git repository
     let prefix = git(&root, &["rev-parse", "--show-prefix"])?
         .trim()
         .to_string();
-    let checkout = wt.path.join(&prefix);
+    let checkout = wt.path().join(&prefix);
     let mut snapshots: Vec<(BaseCommit, Atlas)> = Vec::with_capacity(total);
     let mut report = BuildReport::default();
     let mut times = Vec::new();
@@ -501,7 +439,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
     for (i, sha) in shas.iter().enumerate() {
         let t = Instant::now();
         if i > 0 {
-            git(&wt.path, &["checkout", "--quiet", "--detach", sha])?;
+            git(wt.path(), &["checkout", "--quiet", "--detach", sha])?;
         }
         let commit = atlas_extract::git::commit(&root, sha)?;
         let tc = Instant::now();
@@ -656,5 +594,18 @@ mod tests {
         assert!(cmake_input("cmake/Flags.cmake"));
         assert!(!cmake_input("src/main.cc"));
         assert!(!cmake_input("README.md"));
+    }
+
+    #[test]
+    fn cpp_worktree_names_preserve_stable_and_pid_suffix() {
+        let repo = Path::new(".");
+        let (stable, mine) = worktree_names(repo).expect("names");
+        let (stable_again, mine_again) = worktree_names(repo).expect("names again");
+        assert_eq!(stable, stable_again);
+        assert_eq!(mine, mine_again);
+        assert!(stable.starts_with("repo-atlas-wt-"), "{stable}");
+        assert!(stable.ends_with("-cpp"), "{stable}");
+        assert_eq!(stable.len(), "repo-atlas-wt-".len() + 16 + "-cpp".len());
+        assert_eq!(mine, format!("repo-atlas-wt-{}-cpp", std::process::id()));
     }
 }

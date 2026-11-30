@@ -153,6 +153,7 @@ dependencies = [
  "scip",
  "serde",
  "serde_json",
+ "sha2",
  "syn 2.0.119",
  "thiserror 2.0.21",
  "toml",

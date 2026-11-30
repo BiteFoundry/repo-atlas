@@ -7,8 +7,8 @@ export function CrateChip(p: { cr: string; n?: number }): JSX.Element {
   return <span class="crate"><i style={'background:var(--cr' + ctx().CRI[p.cr] + ')'}></i>{ctx().CR[p.cr]}{p.n ? ' · ' + p.n : ''}</span>;
 }
 export function EkTag(p: { e: EdgeV | null }): JSX.Element {
-  const k = p.e && ekOf(p.e.k);
-  return p.e && k ? <span class={'ek ' + k[0]}>{p.e.via || k[1]}</span> : null;
+  const k = p.e && ekOf(p.e);
+  return k ? <span class={'ek ' + k[0]}>{k[1]}</span> : null;
 }
 /** A function name: as text in Rust data, with break points after :: and commas in C and C++. */
 export function FnName(p: { n: string }): JSX.Element {

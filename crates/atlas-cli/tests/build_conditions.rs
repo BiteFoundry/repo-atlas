@@ -290,6 +290,11 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
     );
     let def_atlas = read_json(&def_out);
     let def_report = read_json(&def_rep);
+    let provenance = &def_report["sourceInput"];
+    assert_eq!(provenance["gitState"], "clean");
+    assert_eq!(provenance["head"], def_atlas["base"]["commit"]["sha"]);
+    assert_eq!(provenance["sourceSha256"].as_str().unwrap().len(), 64);
+    assert!(provenance["filesRead"].as_u64().unwrap() >= 2);
 
     // D2: FakeRunner & fake_leaf are NOT in the product graph and have 0 dyn edges from dispatch.
     let ids = fn_ids(&def_atlas);
@@ -383,10 +388,12 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
         std::fs::read(&cached_out).unwrap(),
         std::fs::read(&def_out).unwrap()
     );
+    let repeated = read_json(&cached_rep);
     assert_eq!(
-        read_json(&cached_rep)["buildConditions"]["rustAnalyzer"]["cacheHit"],
+        repeated["buildConditions"]["rustAnalyzer"]["cacheHit"],
         true
     );
+    assert_eq!(&repeated["sourceInput"], provenance);
 
     // 2. Explicit `--features sim`: FakeRunner enters the product graph & dyn candidates!
     let (exp_out, exp_rep) = (tmp("exp-atlas.json"), tmp("exp-report.json"));

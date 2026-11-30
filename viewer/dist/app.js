@@ -1126,7 +1126,11 @@
     return l === "c" ? "C" : l === "cpp" ? "C++" : "Rust";
   };
   var ruleLabel = (id) => id === "dyn" && cFamily() ? "가상 함수 구현체를 거치는 경로" : RULE_LABEL[id];
-  var ekOf = (k) => k === "dyn" && cFamily() ? ["ek-dyn", "가상 호출"] : EK[k];
+  function ekOf(e) {
+    if (e.k === "call" && e.conf === "inferred" && e.via) return ["", e.via + " (추론)"];
+    const tag = e.k === "dyn" && cFamily() ? ["ek-dyn", "가상 호출"] : EK[e.k];
+    if (tag) return [tag[0], e.via || tag[1]];
+  }
   var groupOf = (id) => {
     const g = ctx().COUPLINGS.find((x) => x.id === id);
     if (!g) throw new Error("coupling " + id + " not in the data");
@@ -1231,8 +1235,8 @@
   var codeBlockHTML = (f) => '<div class="codecap"><span>' + esc(f.file) + ":" + f.line + badgeHTML(f.file) + "</span><span>" + esc(ctx().CR[f.cr]) + '</span></div><pre class="code">' + codeLines(f) + "</pre>";
   var crateChipHTML = (cr, n) => '<span class="crate"><i style="background:var(--cr' + ctx().CRI[cr] + ')"></i>' + esc(ctx().CR[cr]) + (n ? " · " + n : "") + "</span>";
   var ekTagHTML = (e) => {
-    const k = e && ekOf(e.k);
-    return e && k ? '<span class="ek ' + k[0] + '">' + esc(e.via || k[1]) + "</span>" : "";
+    const k = e && ekOf(e);
+    return k ? '<span class="ek ' + k[0] + '">' + esc(k[1]) + "</span>" : "";
   };
 
   // src/app/bits.tsx
@@ -1255,10 +1259,10 @@
     })();
   }
   function EkTag(p) {
-    const k = p.e && ekOf(p.e.k);
-    return p.e && k ? (() => {
+    const k = p.e && ekOf(p.e);
+    return k ? (() => {
       var _el$3 = _tmpl$2();
-      insert(_el$3, () => p.e.via || k[1]);
+      insert(_el$3, () => k[1]);
       createRenderEffect(() => className(_el$3, "ek " + k[0]));
       return _el$3;
     })() : null;
