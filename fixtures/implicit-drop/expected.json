@@ -16,11 +16,30 @@
     ["guard_lib::own_beta_token", "guard_lib::beta::<Token as Drop>::drop"],
     ["guard_lib::own_cfg_guard", "guard_lib::<CfgGuard as Drop>::drop"],
     ["guard_lib::hold_then_panic", "guard_lib::<Guard as Drop>::drop"],
-    ["guard_lib::return_or_panic", "guard_lib::<Guard as Drop>::drop"]
+    ["guard_lib::return_or_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_envelope", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::take_envelope", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_nested_envelope", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_generic_holder", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_outer_hook", "guard_lib::<OuterHook as Drop>::drop"],
+    ["guard_lib::owns_outer_hook", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::own_mixed_manual_holder", "guard_lib::alpha::<Token as Drop>::drop"],
+    ["guard_lib::owns_vec_macro", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_vec_push", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_vec_from_arr", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_vec_envelope", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_vec_holder_nonempty", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_vec_holder_push", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::envelope_return_or_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::vec_return_or_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::vec_push_then_panic", "guard_lib::<Guard as Drop>::drop"]
   ],
   "panic_unwind_only_pairs": [
     ["guard_lib::hold_then_panic", "guard_lib::<Guard as Drop>::drop"],
-    ["guard_lib::return_or_panic", "guard_lib::<Guard as Drop>::drop"]
+    ["guard_lib::return_or_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::envelope_return_or_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::vec_return_or_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::vec_push_then_panic", "guard_lib::<Guard as Drop>::drop"]
   ],
   "alt_drop_extra_positive_pairs": [
     ["guard_lib::gated::own_gated_guard", "guard_lib::gated::<GatedGuard as Drop>::drop"],
@@ -38,13 +57,29 @@
     "guard_lib::forget_owned_guard",
     "guard_lib::forget_local_guard",
     "guard_lib::manually_drop_wrap",
-    "guard_lib::manually_drop_hold_local"
+    "guard_lib::manually_drop_hold_local",
+    "guard_lib::return_envelope",
+    "guard_lib::forward_envelope",
+    "guard_lib::move_envelope_field",
+    "guard_lib::own_borrow_holder",
+    "guard_lib::own_manual_holder",
+    "guard_lib::own_empty_vec_new",
+    "guard_lib::own_empty_vec_macro",
+    "guard_lib::own_empty_vec_with_capacity",
+    "guard_lib::own_empty_vec_from_arr",
+    "guard_lib::own_vec_holder_empty",
+    "guard_lib::empty_vec_then_panic",
+    "guard_lib::return_vec_guard",
+    "guard_lib::forget_vec_guard",
+    "guard_lib::manually_drop_vec_guard",
+    "guard_lib::pop_and_forget_vec_guard"
   ],
   "forbidden_cross_links": [
     ["app::main", "guard_lib::<Guard as Drop>::drop"],
     ["guard_lib::own_alpha_token", "guard_lib::beta::<Token as Drop>::drop"],
     ["guard_lib::own_beta_token", "guard_lib::alpha::<Token as Drop>::drop"],
     ["guard_lib::local_shadow_ambiguous", "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs"],
-    ["guard_lib::own_outer_ambiguous", "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs#2"]
+    ["guard_lib::own_outer_ambiguous", "guard_lib::<Ambiguous as Drop>::drop@crates/guard-lib/src/lib.rs#2"],
+    ["guard_lib::own_mixed_manual_holder", "guard_lib::<Guard as Drop>::drop"]
   ]
 }

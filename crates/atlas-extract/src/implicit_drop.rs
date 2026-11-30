@@ -8,8 +8,11 @@
 //! - Active product library/binary functions (`Role::Graph`)
 //! - Concrete owned locals and parameters with a reachable `drop(_N)` terminator (normal control
 //!   flow or reachable unwind cleanup blocks)
-//! - Dead/unreachable blocks and drops guarded by a provably-`false` boolean drop flag (e.g.
-//!   unconditionally moved values before an unwind edge) are filtered out
+//! - Direct `Drop` implementations, recursively owned workspace `struct` fields (retaining the
+//!   outer type's own `Drop` impl), and `Vec<T>` locals/struct fields with MIR-proven live contents
+//! - Dead/unreachable blocks, drops guarded by a provably-`false` boolean drop flag (e.g.
+//!   unconditionally moved values before an unwind edge), and empty/unproven `Vec<T>` values are
+//!   filtered out
 //! - References, raw pointers, `mem::forget`, `ManuallyDrop`, non-local projections (`drop((_1.0))`),
 //!   closures/async state machines, ambiguous names/scopes, and unrecoverable short paths produce
 //!   no guessed edges.
@@ -106,6 +109,9 @@ pub(crate) struct LiveLocalDrop {
     pub is_param: bool,
     pub ty: String,
     pub path_kind: DropPathKind,
+    /// Element MIR types of `Vec<T>` proven to hold live elements at reachable `drop(_N)` sites
+    /// (directly when `_N` is a `Vec<T>` or via a proven non-empty `Vec<T>` moved into struct `_N`).
+    pub proven_vec_elems: Vec<(String, DropPathKind)>,
 }
 
 /// Result of analyzing one [`ParsedMirFn`]'s control flow and boolean drop flags.
@@ -550,7 +556,458 @@ fn parse_labeled_targets(after_arrow: &str) -> Vec<(&str, u32)> {
     out
 }
 
-/// Runs forward CFG reachability with sound boolean drop-flag constant propagation on `func`.
+/// Parses a MIR `usize` constant operand (`const 1_usize`, `1_usize`, `1`, `const 0`).
+fn parse_mir_const_usize(s: &str) -> Option<usize> {
+    let s = s.trim();
+    let s = s.strip_prefix("const ").unwrap_or(s).trim();
+    let s = s.strip_suffix("_usize").unwrap_or(s).trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// Parses a MIR array type `[Elem; N]` (with optional surrounding `std::boxed::Box<...>`),
+/// returning `N`.
+fn parse_mir_array_len(s: &str) -> Option<usize> {
+    let s = s.trim();
+    let inner = s.strip_prefix('[')?.strip_suffix(']')?;
+    let bytes = inner.as_bytes();
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut semi = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => angle += 1,
+            b'>' => angle = (angle - 1).max(0),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'{' => brace += 1,
+            b'}' => brace = (brace - 1).max(0),
+            b';' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                semi = Some(i);
+            }
+            _ => {}
+        }
+    }
+    parse_mir_const_usize(&inner[semi? + 1..])
+}
+
+/// Splits a MIR call expression before `->` (`[_lhs = ]callee(arg0, arg1, ...)`) into
+/// `(lhs_local, callee, args)`.
+fn split_mir_call(before_arrow: &str) -> Option<(Option<u32>, &str, Vec<&str>)> {
+    let s = before_arrow.trim();
+    let (lhs, call_part) = if let Some((l, r)) = s.split_once('=')
+        && let Some(id) = parse_local_id(l.trim())
+    {
+        (Some(id), r.trim())
+    } else {
+        (None, s)
+    };
+    let (open, close) = find_param_parens(call_part)?;
+    if !call_part[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let callee = call_part[..open].trim();
+    let args = split_top_level_commas(&call_part[open + 1..close]);
+    Some((lhs, callee, args))
+}
+
+/// Splits a MIR path into `(prefix_without_method, method_name)` at the last top-level `::`.
+fn split_last_mir_segment(path: &str) -> Option<(&str, &str)> {
+    let bytes = path.as_bytes();
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut last_sep = None;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'-' if bytes[i + 1] == b'>' => {
+                i += 2;
+                continue;
+            }
+            b'<' => angle += 1,
+            b'>' => angle = (angle - 1).max(0),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'{' => brace += 1,
+            b'}' => brace = (brace - 1).max(0),
+            b':' if bytes[i + 1] == b':'
+                && angle == 0
+                && paren == 0
+                && bracket == 0
+                && brace == 0 =>
+            {
+                last_sep = Some(i);
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let sep = last_sep?;
+    Some((path[..sep].trim(), path[sep + 2..].trim()))
+}
+
+/// Strips a trailing `::<...>` turbofish from a MIR path, returning `(base, turbofish_args)`.
+fn strip_mir_turbofish(path: &str) -> (&str, Option<Vec<&str>>) {
+    let s = path.trim();
+    if !s.ends_with('>') {
+        return (s, None);
+    }
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut open = None;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'>' && i > 0 && bytes[i - 1] == b'-' {
+            i -= 1;
+            continue;
+        }
+        match bytes[i] {
+            b'>' => depth += 1,
+            b'<' => {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open) = open else {
+        return (s, None);
+    };
+    let Some(base) = s[..open].strip_suffix("::") else {
+        return (s, None);
+    };
+    let args = split_top_level_commas(&s[open + 1..s.len() - 1]);
+    (base.trim(), Some(args))
+}
+
+/// Returns true if `path` names `std::vec::Vec`, `alloc::vec::Vec`, or `Vec`.
+fn is_std_vec_base_path(path: &str) -> bool {
+    let base = strip_mir_turbofish(path).0;
+    matches!(base, "Vec" | "std::vec::Vec" | "alloc::vec::Vec")
+}
+
+/// Parses a `Vec<Elem>` (or `Vec<Elem, Alloc>`) MIR type string, returning `Elem`.
+fn parse_vec_elem_type(raw: &str) -> Option<&str> {
+    let (base, args) = parse_mir_type_base_and_args(raw)?;
+    let is_vec = matches!(
+        base.segments
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["Vec"] | ["std", "vec", "Vec"] | ["alloc", "vec", "Vec"]
+    );
+    if !is_vec {
+        return None;
+    }
+    let type_args: Vec<&str> = args.into_iter().filter(|a| !a.starts_with('\'')).collect();
+    if type_args.is_empty() || type_args.len() > 2 {
+        return None;
+    }
+    Some(type_args[0])
+}
+
+/// Parses a `&mut std::vec::Vec<Elem>` MIR local type, returning `Elem`.
+fn parse_mut_ref_vec_elem(raw: &str) -> Option<&str> {
+    let rest = raw.trim().strip_prefix("&mut ")?.trim();
+    parse_vec_elem_type(rest)
+}
+
+/// Classifies a MIR call returning a `Vec<T>`:
+/// - `Some(true)` if MIR proves the constructed `Vec` has at least one live element (`N > 0`)
+/// - `Some(false)` if MIR proves the constructed `Vec` is empty (`N == 0`, `new`, `with_capacity`, `default`)
+/// - `None` for any other call (treated conservatively as not proven live).
+fn classify_vec_ctor_call(
+    callee: &str,
+    args: &[&str],
+    locals: &HashMap<u32, String>,
+) -> Option<bool> {
+    let (fn_base, turbo) = strip_mir_turbofish(callee);
+    // 1. `vec![a, b, ...]` in Rust 1.99+: `std::boxed::box_assume_init_into_vec_unsafe::<T, N>(...)`.
+    if matches!(
+        fn_base,
+        "std::boxed::box_assume_init_into_vec_unsafe"
+            | "alloc::boxed::box_assume_init_into_vec_unsafe"
+            | "box_assume_init_into_vec_unsafe"
+    ) {
+        let count = turbo
+            .as_ref()
+            .and_then(|t| t.last())
+            .and_then(|n| parse_mir_const_usize(n))?;
+        return Some(count > 0);
+    }
+
+    // 2. `vec![elem; N]`: `std::vec::from_elem::<T>(val, const N_usize)`.
+    if matches!(
+        fn_base,
+        "std::vec::from_elem" | "alloc::vec::from_elem" | "from_elem"
+    ) {
+        let count = args.get(1).and_then(|a| parse_mir_const_usize(a))?;
+        return Some(count > 0);
+    }
+
+    // 3. `Vec::new` / `Vec::with_capacity` / `new_in` / `with_capacity_in`.
+    if let Some((ty_part, method)) = split_last_mir_segment(callee)
+        && is_std_vec_base_path(ty_part)
+        && matches!(
+            method,
+            "new" | "with_capacity" | "new_in" | "with_capacity_in"
+        )
+    {
+        return Some(false);
+    }
+
+    // 4. `<Vec<T> as From<[T; N]>>::from(...)` and `<Vec<T> as Default>::default()`.
+    if let Some((qself_part, method)) = split_last_mir_segment(callee)
+        && let Some(inner) = qself_part
+            .strip_prefix('<')
+            .and_then(|r| r.strip_suffix('>'))
+        && let Some((self_ty, trait_ty)) = inner.split_once(" as ")
+        && parse_vec_elem_type(self_ty.trim()).is_some()
+    {
+        if method == "default"
+            && matches!(
+                trait_ty.trim(),
+                "Default" | "std::default::Default" | "core::default::Default"
+            )
+        {
+            return Some(false);
+        }
+        if method == "from"
+            && let Some((tr_base, tr_args)) = parse_mir_type_base_and_args(trait_ty.trim())
+            && matches!(
+                tr_base
+                    .segments
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                ["From"] | ["std", "convert", "From"] | ["core", "convert", "From"]
+            )
+            && let Some(arr_ty) = tr_args.first()
+            && let Some(n) = parse_mir_array_len(arr_ty)
+        {
+            return Some(n > 0);
+        }
+    }
+
+    // 5. `std::slice::<impl [T]>::into_vec(box_arr)` when input local is `Box<[T; N]>`.
+    if callee.ends_with("::into_vec")
+        && callee.contains("slice::")
+        && let Some(arg0) = args.first()
+        && let Some(arg_id) = parse_copy_or_move_local(arg0)
+        && let Some(arg_ty) = locals.get(&arg_id)
+        && let Some((box_base, box_args)) = parse_mir_type_base_and_args(arg_ty)
+        && matches!(
+            box_base
+                .segments
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            ["Box"] | ["std", "boxed", "Box"] | ["alloc", "boxed", "Box"]
+        )
+        && let Some(arr_ty) = box_args.first()
+        && let Some(n) = parse_mir_array_len(arr_ty)
+    {
+        return Some(n > 0);
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VecMutOp {
+    /// Appends or inserts a live element into the `Vec` on normal return.
+    Insert,
+    /// Capacity-only operation that preserves whether live elements exist.
+    Preserve,
+    /// Removes elements or runs an unknown `&mut Vec` mutator; conservatively clears proven liveness.
+    ClearOrUnknown,
+}
+
+fn classify_vec_mut_callee(callee: &str) -> VecMutOp {
+    if let Some((ty_part, method)) = split_last_mir_segment(callee)
+        && is_std_vec_base_path(ty_part)
+    {
+        return match method {
+            "push" | "push_within_capacity" | "insert" => VecMutOp::Insert,
+            "reserve" | "reserve_exact" | "try_reserve" | "try_reserve_exact" | "shrink_to_fit"
+            | "shrink_to" => VecMutOp::Preserve,
+            _ => VecMutOp::ClearOrUnknown,
+        };
+    }
+    VecMutOp::ClearOrUnknown
+}
+
+/// Returns true for infallible `Vec` methods that never allocate, never invoke `Drop`, and never
+/// panic, so unoptimized MIR's conservative `unwind:` cleanup edge cannot actually fire.
+fn is_infallible_vec_method(callee: &str) -> bool {
+    split_last_mir_segment(callee).is_some_and(|(ty_part, method)| {
+        is_std_vec_base_path(ty_part) && matches!(method, "pop" | "len" | "is_empty" | "capacity")
+    })
+}
+
+/// Parses `&mut _N` into `Some(N)`.
+fn parse_mut_ref_local(rhs: &str) -> Option<u32> {
+    let rest = rhs.trim().strip_prefix("&mut ")?.trim();
+    parse_local_id(rest)
+}
+
+/// Parses `&mut (*_N)` into `Some(N)`.
+fn parse_mut_reborrow_local(rhs: &str) -> Option<u32> {
+    let rest = rhs.trim().strip_prefix("&mut ")?.trim();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let target = inner.strip_prefix('*')?.trim();
+    parse_local_id(target)
+}
+
+/// Parses `&mut (_N.k: std::vec::Vec<Elem>)` into `Some((N, Elem))`.
+fn parse_struct_vec_field_mut_ref(rhs: &str) -> Option<(u32, &str)> {
+    let rest = rhs.trim().strip_prefix("&mut ")?.trim();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let (place, ty_str) = inner.split_once(':')?;
+    let (base, field_idx) = place.trim().split_once('.')?;
+    let owner = parse_local_id(base.trim())?;
+    if field_idx.is_empty() || !field_idx.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let elem = parse_vec_elem_type(ty_str.trim())?;
+    Some((owner, elem))
+}
+
+/// Parses `move _N` specifically (ownership transfer out of `_N`).
+fn parse_move_local(expr: &str) -> Option<u32> {
+    let rest = expr.trim().strip_prefix("move ")?;
+    parse_local_id(rest.trim())
+}
+
+/// Extracts local ids moved/copied directly as operands inside a struct or tuple aggregate RHS
+/// (e.g. `VecHolder { items: move _2 }` or `(move _2, const 1_u32)`), returning `(local_id, is_move)`.
+fn extract_aggregate_operand_locals(rhs: &str) -> Vec<(u32, bool)> {
+    let s = rhs.trim();
+    if s.starts_with('&') || s.starts_with("const ") || s.starts_with("discriminant(") {
+        return Vec::new();
+    }
+    // Only consider struct literals (`Foo { ... }`), tuple structs (`Foo(...)`), or tuples (`(...)`).
+    if !((s.contains('{') && s.ends_with('}')) || (s.contains('(') && s.ends_with(')'))) {
+        return Vec::new();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rem = &s[i..];
+        let is_move = if rem.starts_with("move _") {
+            Some(true)
+        } else if rem.starts_with("copy _") {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(moved) = is_move
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i + 6;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && bytes
+                    .get(end)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_' && *b != b'.')
+                && let Ok(id) = s[start..end].parse::<u32>()
+            {
+                out.push((id, moved));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VecRefTarget {
+    Unknown,
+    LocalVec(usize),
+    StructVecField(usize, usize),
+    Conflict,
+}
+
+impl VecRefTarget {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, x) | (x, Self::Unknown) => x,
+            (a, b) if a == b => a,
+            _ => Self::Conflict,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DropFlowState {
+    bools: Vec<BoolVal>,
+    vecs: Vec<bool>,
+    vec_refs: Vec<VecRefTarget>,
+    struct_vecs: Vec<u64>,
+}
+
+impl DropFlowState {
+    fn join_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (c, n) in self.bools.iter_mut().zip(other.bools.iter()) {
+            let joined = c.join(*n);
+            if joined != *c {
+                *c = joined;
+                changed = true;
+            }
+        }
+        for (c, n) in self.vecs.iter_mut().zip(other.vecs.iter()) {
+            let joined = *c || *n;
+            if joined != *c {
+                *c = joined;
+                changed = true;
+            }
+        }
+        for (c, n) in self.vec_refs.iter_mut().zip(other.vec_refs.iter()) {
+            let joined = c.join(*n);
+            if joined != *c {
+                *c = joined;
+                changed = true;
+            }
+        }
+        for (c, n) in self.struct_vecs.iter_mut().zip(other.struct_vecs.iter()) {
+            let joined = *c | *n;
+            if joined != *c {
+                *c = joined;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// Runs forward CFG reachability with sound boolean drop-flag constant propagation and MIR-evidenced
+/// `Vec` live-contents tracking on `func`.
 pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
     let mut out = FnDropAnalysis::default();
 
@@ -594,8 +1051,142 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         .collect();
     let n_tracked = tracked_ids.len();
 
-    let mut in_state: HashMap<u32, Vec<BoolVal>> = HashMap::new();
-    in_state.insert(0, vec![BoolVal::Top; n_tracked]);
+    // Track non-param `Vec<Elem>` locals, `&mut Vec<Elem>` ref locals, and struct locals that
+    // receive a tracked `Vec` or have a `&mut (_N.k: Vec<Elem>)` field borrow.
+    let mut elem_ty_pool: Vec<String> = Vec::new();
+    let mut elem_ty_idx: HashMap<String, usize> = HashMap::new();
+    let mut intern_elem = |elem: &str| -> Option<usize> {
+        if let Some(&idx) = elem_ty_idx.get(elem) {
+            return Some(idx);
+        }
+        if elem_ty_pool.len() >= 64 {
+            return None;
+        }
+        let idx = elem_ty_pool.len();
+        elem_ty_pool.push(elem.to_string());
+        elem_ty_idx.insert(elem.to_string(), idx);
+        Some(idx)
+    };
+
+    let mut tracked_vec_ids: Vec<u32> = func
+        .locals
+        .iter()
+        .filter(|(id, ty)| !param_ids.contains(id) && parse_vec_elem_type(ty).is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    tracked_vec_ids.sort_unstable();
+    let tracked_vec_idx: HashMap<u32, usize> = tracked_vec_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+    let mut vec_elem_pool: Vec<Option<usize>> = Vec::with_capacity(tracked_vec_ids.len());
+    for &id in &tracked_vec_ids {
+        let elem = parse_vec_elem_type(&func.locals[&id]).and_then(&mut intern_elem);
+        vec_elem_pool.push(elem);
+    }
+
+    let mut tracked_ref_ids: Vec<u32> = func
+        .locals
+        .iter()
+        .filter(|(id, ty)| !param_ids.contains(id) && parse_mut_ref_vec_elem(ty).is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    tracked_ref_ids.sort_unstable();
+    let tracked_ref_idx: HashMap<u32, usize> = tracked_ref_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+
+    // Pre-scan for struct locals that may hold a proven-live `Vec` (either initialized via an
+    // aggregate referencing a tracked `Vec`, or mutated via `&mut (_owner.k: Vec<Elem>)`).
+    let mut struct_vec_set: HashSet<u32> = HashSet::new();
+    if !tracked_vec_ids.is_empty() || !tracked_ref_ids.is_empty() {
+        for bb in func.blocks.values() {
+            for stmt in &bb.stmts {
+                let s = stmt.trim().trim_end_matches(';').trim();
+                let Some((lhs_raw, rhs_raw)) = s.split_once('=') else {
+                    continue;
+                };
+                let lhs = lhs_raw.trim();
+                let rhs = rhs_raw.trim();
+                if let Some(lhs_id) = parse_local_id(lhs) {
+                    if let Some((owner, elem)) = parse_struct_vec_field_mut_ref(rhs) {
+                        if !param_ids.contains(&owner)
+                            && !tracked_vec_idx.contains_key(&owner)
+                            && func.locals.contains_key(&owner)
+                        {
+                            struct_vec_set.insert(owner);
+                            let _ = intern_elem(elem);
+                        }
+                    } else if !param_ids.contains(&lhs_id)
+                        && !tracked_vec_idx.contains_key(&lhs_id)
+                        && !tracked_ref_idx.contains_key(&lhs_id)
+                        && !tracked_idx.contains_key(&lhs_id)
+                        && func.locals.contains_key(&lhs_id)
+                        && extract_aggregate_operand_locals(rhs)
+                            .iter()
+                            .any(|(op, _)| tracked_vec_idx.contains_key(op))
+                    {
+                        struct_vec_set.insert(lhs_id);
+                    }
+                }
+            }
+        }
+        // Include locals that receive copies/moves or outer aggregates from already-marked struct locals.
+        loop {
+            let before = struct_vec_set.len();
+            for bb in func.blocks.values() {
+                for stmt in &bb.stmts {
+                    let s = stmt.trim().trim_end_matches(';').trim();
+                    let Some((lhs_raw, rhs_raw)) = s.split_once('=') else {
+                        continue;
+                    };
+                    let Some(lhs_id) = parse_local_id(lhs_raw.trim()) else {
+                        continue;
+                    };
+                    if param_ids.contains(&lhs_id)
+                        || tracked_vec_idx.contains_key(&lhs_id)
+                        || tracked_ref_idx.contains_key(&lhs_id)
+                        || tracked_idx.contains_key(&lhs_id)
+                        || !func.locals.contains_key(&lhs_id)
+                    {
+                        continue;
+                    }
+                    let rhs = rhs_raw.trim();
+                    let from_struct = parse_copy_or_move_local(rhs)
+                        .is_some_and(|op| struct_vec_set.contains(&op))
+                        || extract_aggregate_operand_locals(rhs)
+                            .iter()
+                            .any(|(op, _)| struct_vec_set.contains(op));
+                    if from_struct {
+                        struct_vec_set.insert(lhs_id);
+                    }
+                }
+            }
+            if struct_vec_set.len() == before {
+                break;
+            }
+        }
+    }
+    let mut struct_vec_ids: Vec<u32> = struct_vec_set.into_iter().collect();
+    struct_vec_ids.sort_unstable();
+    let struct_vec_idx: HashMap<u32, usize> = struct_vec_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+
+    let init_state = DropFlowState {
+        bools: vec![BoolVal::Top; n_tracked],
+        vecs: vec![false; tracked_vec_ids.len()],
+        vec_refs: vec![VecRefTarget::Unknown; tracked_ref_ids.len()],
+        struct_vecs: vec![0; struct_vec_ids.len()],
+    };
+    let mut in_state: HashMap<u32, DropFlowState> = HashMap::new();
+    let mut pre_term_state: HashMap<u32, DropFlowState> = HashMap::new();
+    in_state.insert(0, init_state);
     let mut worklist: Vec<u32> = vec![0];
 
     while let Some(bb_id) = worklist.pop() {
@@ -611,45 +1202,150 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                 .strip_prefix("StorageDead(")
                 .and_then(|r| r.strip_suffix(')'))
             {
-                if let Some(id) = parse_local_id(inner.trim())
-                    && let Some(&idx) = tracked_idx.get(&id)
-                {
-                    st[idx] = BoolVal::Top;
+                if let Some(id) = parse_local_id(inner.trim()) {
+                    if let Some(&idx) = tracked_idx.get(&id) {
+                        st.bools[idx] = BoolVal::Top;
+                    }
+                    if let Some(&vidx) = tracked_vec_idx.get(&id) {
+                        st.vecs[vidx] = false;
+                        for r in &mut st.vec_refs {
+                            if *r == VecRefTarget::LocalVec(vidx) {
+                                *r = VecRefTarget::Unknown;
+                            }
+                        }
+                    }
+                    if let Some(&ridx) = tracked_ref_idx.get(&id) {
+                        st.vec_refs[ridx] = VecRefTarget::Unknown;
+                    }
+                    if let Some(&sidx) = struct_vec_idx.get(&id) {
+                        st.struct_vecs[sidx] = 0;
+                        for r in &mut st.vec_refs {
+                            if matches!(*r, VecRefTarget::StructVecField(o, _) if o == sidx) {
+                                *r = VecRefTarget::Unknown;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
             if let Some((lhs_raw, rhs_raw)) = s.split_once('=') {
                 let lhs = lhs_raw.trim();
                 let rhs = rhs_raw.trim();
-                if let Some(id) = parse_local_id(lhs)
-                    && let Some(&idx) = tracked_idx.get(&id)
-                {
-                    st[idx] = if rhs == "const false" {
-                        BoolVal::False
-                    } else if rhs == "const true" {
-                        BoolVal::True
-                    } else if let Some(src) = parse_copy_or_move_local(rhs) {
-                        tracked_idx.get(&src).map_or(BoolVal::Top, |&sidx| st[sidx])
-                    } else if let Some(inner) =
-                        rhs.strip_prefix("Not(").and_then(|r| r.strip_suffix(')'))
-                        && let Some(src) = parse_copy_or_move_local(inner)
-                    {
-                        tracked_idx
-                            .get(&src)
-                            .map_or(BoolVal::Top, |&sidx| st[sidx].negate())
+                if let Some(id) = parse_local_id(lhs) {
+                    if let Some(&idx) = tracked_idx.get(&id) {
+                        st.bools[idx] = if rhs == "const false" {
+                            BoolVal::False
+                        } else if rhs == "const true" {
+                            BoolVal::True
+                        } else if let Some(src) = parse_copy_or_move_local(rhs) {
+                            tracked_idx
+                                .get(&src)
+                                .map_or(BoolVal::Top, |&sidx| st.bools[sidx])
+                        } else if let Some(inner) =
+                            rhs.strip_prefix("Not(").and_then(|r| r.strip_suffix(')'))
+                            && let Some(src) = parse_copy_or_move_local(inner)
+                        {
+                            tracked_idx
+                                .get(&src)
+                                .map_or(BoolVal::Top, |&sidx| st.bools[sidx].negate())
+                        } else {
+                            BoolVal::Top
+                        };
+                    } else if let Some(&vidx) = tracked_vec_idx.get(&id) {
+                        let live = parse_copy_or_move_local(rhs)
+                            .and_then(|src| tracked_vec_idx.get(&src).copied())
+                            .is_some_and(|src_vidx| {
+                                let was = st.vecs[src_vidx];
+                                if parse_move_local(rhs).is_some() {
+                                    st.vecs[src_vidx] = false;
+                                }
+                                was
+                            });
+                        st.vecs[vidx] = live;
+                    } else if let Some(&ridx) = tracked_ref_idx.get(&id) {
+                        st.vec_refs[ridx] = if let Some(v_id) = parse_mut_ref_local(rhs)
+                            && let Some(&vidx) = tracked_vec_idx.get(&v_id)
+                        {
+                            VecRefTarget::LocalVec(vidx)
+                        } else if let Some((owner, elem)) = parse_struct_vec_field_mut_ref(rhs)
+                            && let Some(&sidx) = struct_vec_idx.get(&owner)
+                            && let Some(&pidx) = elem_ty_idx.get(elem)
+                        {
+                            VecRefTarget::StructVecField(sidx, pidx)
+                        } else if let Some(src_r) =
+                            parse_copy_or_move_local(rhs).or_else(|| parse_mut_reborrow_local(rhs))
+                            && let Some(&src_ridx) = tracked_ref_idx.get(&src_r)
+                        {
+                            st.vec_refs[src_ridx]
+                        } else {
+                            VecRefTarget::Unknown
+                        };
+                    } else if let Some(&sidx) = struct_vec_idx.get(&id) {
+                        if let Some(src) = parse_copy_or_move_local(rhs)
+                            && let Some(&src_sidx) = struct_vec_idx.get(&src)
+                        {
+                            let was = st.struct_vecs[src_sidx];
+                            if parse_move_local(rhs).is_some() {
+                                st.struct_vecs[src_sidx] = 0;
+                            }
+                            st.struct_vecs[sidx] = was;
+                        } else {
+                            let mut mask = 0u64;
+                            for (op, moved) in extract_aggregate_operand_locals(rhs) {
+                                if let Some(&vidx) = tracked_vec_idx.get(&op) {
+                                    if st.vecs[vidx]
+                                        && let Some(pidx) = vec_elem_pool[vidx]
+                                    {
+                                        mask |= 1u64 << pidx;
+                                    }
+                                    if moved {
+                                        st.vecs[vidx] = false;
+                                    }
+                                } else if let Some(&src_sidx) = struct_vec_idx.get(&op) {
+                                    mask |= st.struct_vecs[src_sidx];
+                                    if moved {
+                                        st.struct_vecs[src_sidx] = 0;
+                                    }
+                                }
+                            }
+                            st.struct_vecs[sidx] = mask;
+                        }
                     } else {
-                        BoolVal::Top
-                    };
+                        // Moving a tracked `Vec` or struct local into any untracked destination
+                        // (e.g. a temporary before a call or return slot `_0`) transfers ownership
+                        // out of the source local.
+                        if let Some(src) = parse_move_local(rhs) {
+                            if let Some(&vidx) = tracked_vec_idx.get(&src) {
+                                st.vecs[vidx] = false;
+                            }
+                            if let Some(&sidx) = struct_vec_idx.get(&src) {
+                                st.struct_vecs[sidx] = 0;
+                            }
+                        }
+                        for (op, moved) in extract_aggregate_operand_locals(rhs) {
+                            if moved {
+                                if let Some(&vidx) = tracked_vec_idx.get(&op) {
+                                    st.vecs[vidx] = false;
+                                }
+                                if let Some(&sidx) = struct_vec_idx.get(&op) {
+                                    st.struct_vecs[sidx] = 0;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+
+        // Snapshot post-statement state right before the block's terminator (`drop(_N)`).
+        pre_term_state.insert(bb_id, st.clone());
 
         // Terminator transfer.
         let Some(term) = &bb.terminator else {
             continue;
         };
         let term = term.trim();
-        let mut edges: Vec<(u32, Vec<BoolVal>)> = Vec::new();
+        let mut edges: Vec<(u32, DropFlowState)> = Vec::new();
 
         if let Some(rest) = term.strip_prefix("goto -> ") {
             if let Some(tgt) = parse_bb_id(rest.trim_end_matches(';')) {
@@ -686,7 +1382,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                 {
                     BoolVal::True
                 } else {
-                    scrut_idx.map_or(BoolVal::Top, |idx| st[idx])
+                    scrut_idx.map_or(BoolVal::Top, |idx| st.bools[idx])
                 };
 
                 match val {
@@ -729,14 +1425,14 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                             let mut nst = st.clone();
                             if let Some(idx) = scrut_idx {
                                 if k == "0" || k == "false" {
-                                    nst[idx] = BoolVal::False;
+                                    nst.bools[idx] = BoolVal::False;
                                 } else if k == "1" || k == "true" {
-                                    nst[idx] = BoolVal::True;
+                                    nst.bools[idx] = BoolVal::True;
                                 } else if k == "otherwise" {
                                     if has_false_arm && !has_true_arm {
-                                        nst[idx] = BoolVal::True;
+                                        nst.bools[idx] = BoolVal::True;
                                     } else if has_true_arm && !has_false_arm {
-                                        nst[idx] = BoolVal::False;
+                                        nst.bools[idx] = BoolVal::False;
                                     }
                                 }
                             }
@@ -762,16 +1458,99 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
             // No successors.
         } else if let Some((before_arrow, after_arrow)) = term.rsplit_once("->") {
             // Call, drop, assert, yield, inline asm.
-            let ret_lhs_idx = before_arrow
+            let ret_lhs_id = before_arrow
                 .split_once('=')
-                .and_then(|(lhs, _)| parse_local_id(lhs.trim()))
-                .and_then(|id| tracked_idx.get(&id).copied());
+                .and_then(|(lhs, _)| parse_local_id(lhs.trim()));
+            let ret_lhs_bool = ret_lhs_id.and_then(|id| tracked_idx.get(&id).copied());
+            let parsed_call = split_mir_call(before_arrow);
+            // Any `Vec` or struct local moved as a call argument transfers ownership to the callee
+            // before the call body executes (on both return and unwind paths).
+            let mut post_move_st = st.clone();
+            if let Some((_, _, args)) = &parsed_call {
+                for arg in args {
+                    if let Some(moved_id) = parse_move_local(arg) {
+                        if let Some(&vidx) = tracked_vec_idx.get(&moved_id) {
+                            post_move_st.vecs[vidx] = false;
+                        }
+                        if let Some(&sidx) = struct_vec_idx.get(&moved_id) {
+                            post_move_st.struct_vecs[sidx] = 0;
+                        }
+                    }
+                }
+            }
+            let infallible_vec_call = parsed_call
+                .as_ref()
+                .is_some_and(|(_, callee, _)| is_infallible_vec_method(callee));
             for (label, tgt) in parse_labeled_targets(after_arrow) {
-                let mut nst = st.clone();
-                if matches!(label, "return" | "success" | "resume" | "target")
-                    && let Some(idx) = ret_lhs_idx
-                {
-                    nst[idx] = BoolVal::Top;
+                if label == "unwind" && infallible_vec_call {
+                    continue;
+                }
+                let mut nst = post_move_st.clone();
+                if matches!(label, "return" | "success" | "resume" | "target") {
+                    if let Some(idx) = ret_lhs_bool {
+                        nst.bools[idx] = BoolVal::Top;
+                    }
+                    if let Some(lhs_id) = ret_lhs_id {
+                        if let Some(&vidx) = tracked_vec_idx.get(&lhs_id) {
+                            let is_live = parsed_call
+                                .as_ref()
+                                .and_then(|(_, callee, args)| {
+                                    classify_vec_ctor_call(callee, args, &func.locals)
+                                })
+                                .unwrap_or(false);
+                            nst.vecs[vidx] = is_live;
+                        }
+                        if let Some(&ridx) = tracked_ref_idx.get(&lhs_id) {
+                            nst.vec_refs[ridx] = VecRefTarget::Unknown;
+                        }
+                        if let Some(&sidx) = struct_vec_idx.get(&lhs_id) {
+                            nst.struct_vecs[sidx] = 0;
+                        }
+                    }
+                    // Apply `&mut Vec` method effects on the normal return edge only (not on
+                    // unwind, so e.g. an OOM unwind during `Vec::push` on an empty Vec stays empty).
+                    if let Some((_, callee, args)) = &parsed_call {
+                        let op = classify_vec_mut_callee(callee);
+                        if op != VecMutOp::Preserve {
+                            // If `arg0` is a `&mut Vec` ref local, apply `op` to its target; if any
+                            // other argument passes a `&mut Vec` ref local to an unknown callee,
+                            // conservatively clear its proven liveness.
+                            for (aidx, arg) in args.iter().enumerate() {
+                                let Some(arg_id) = parse_copy_or_move_local(arg) else {
+                                    continue;
+                                };
+                                let Some(&ridx) = tracked_ref_idx.get(&arg_id) else {
+                                    continue;
+                                };
+                                let eff = if aidx == 0 {
+                                    op
+                                } else {
+                                    VecMutOp::ClearOrUnknown
+                                };
+                                match (eff, st.vec_refs[ridx]) {
+                                    (VecMutOp::Insert, VecRefTarget::LocalVec(vidx)) => {
+                                        nst.vecs[vidx] = true;
+                                    }
+                                    (
+                                        VecMutOp::Insert,
+                                        VecRefTarget::StructVecField(sidx, pidx),
+                                    ) => {
+                                        nst.struct_vecs[sidx] |= 1u64 << pidx;
+                                    }
+                                    (VecMutOp::ClearOrUnknown, VecRefTarget::LocalVec(vidx)) => {
+                                        nst.vecs[vidx] = false;
+                                    }
+                                    (
+                                        VecMutOp::ClearOrUnknown,
+                                        VecRefTarget::StructVecField(sidx, pidx),
+                                    ) => {
+                                        nst.struct_vecs[sidx] &= !(1u64 << pidx);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
                 edges.push((tgt, nst));
             }
@@ -787,15 +1566,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                     worklist.push(tgt);
                 }
                 Some(cur) => {
-                    let mut changed = false;
-                    for (c, n) in cur.iter_mut().zip(nst.iter()) {
-                        let joined = c.join(*n);
-                        if joined != *c {
-                            *c = joined;
-                            changed = true;
-                        }
-                    }
-                    if changed {
+                    if cur.join_from(&nst) {
                         worklist.push(tgt);
                     }
                 }
@@ -810,15 +1581,50 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         .map(|(id, ty)| (*id, ty.as_str()))
         .collect();
     let mut live_by_local: HashMap<u32, (bool, bool)> = HashMap::new();
+    let mut live_vecs_by_local: HashMap<u32, HashMap<usize, (bool, bool)>> = HashMap::new();
     let mut dead_set: HashSet<u32> = HashSet::new();
 
     for (bb_id, is_cleanup, local) in all_local_drops {
-        if in_state.contains_key(&bb_id) {
+        if let Some(st) = pre_term_state.get(&bb_id) {
             let entry = live_by_local.entry(local).or_insert((false, false));
             if is_cleanup {
                 entry.1 = true;
             } else {
                 entry.0 = true;
+            }
+            if let Some(&vidx) = tracked_vec_idx.get(&local)
+                && st.vecs[vidx]
+                && let Some(pidx) = vec_elem_pool[vidx]
+            {
+                let ve = live_vecs_by_local
+                    .entry(local)
+                    .or_default()
+                    .entry(pidx)
+                    .or_insert((false, false));
+                if is_cleanup {
+                    ve.1 = true;
+                } else {
+                    ve.0 = true;
+                }
+            }
+            if let Some(&sidx) = struct_vec_idx.get(&local)
+                && st.struct_vecs[sidx] != 0
+            {
+                let mask = st.struct_vecs[sidx];
+                for pidx in 0..elem_ty_pool.len() {
+                    if (mask & (1u64 << pidx)) != 0 {
+                        let ve = live_vecs_by_local
+                            .entry(local)
+                            .or_default()
+                            .entry(pidx)
+                            .or_insert((false, false));
+                        if is_cleanup {
+                            ve.1 = true;
+                        } else {
+                            ve.0 = true;
+                        }
+                    }
+                }
             }
         } else {
             dead_set.insert(local);
@@ -842,11 +1648,27 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
             (false, true) => DropPathKind::UnwindOnly,
             (false, false) => continue,
         };
+        let mut proven_vec_elems = Vec::new();
+        if let Some(map) = live_vecs_by_local.get(&local) {
+            let mut idxs: Vec<usize> = map.keys().copied().collect();
+            idxs.sort_unstable();
+            for pidx in idxs {
+                let (vn, vu) = map[&pidx];
+                let vkind = match (vn, vu) {
+                    (true, true) => DropPathKind::NormalAndUnwind,
+                    (true, false) => DropPathKind::NormalOnly,
+                    (false, true) => DropPathKind::UnwindOnly,
+                    (false, false) => continue,
+                };
+                proven_vec_elems.push((elem_ty_pool[pidx].clone(), vkind));
+            }
+        }
         out.live.push(LiveLocalDrop {
             local,
             is_param,
             ty,
             path_kind,
+            proven_vec_elems,
         });
     }
     let mut dead: Vec<u32> = dead_set
@@ -864,9 +1686,10 @@ struct MirTypePath {
     segments: Vec<String>,
 }
 
-/// Parses a MIR type string into a concrete owned path (rejecting references, pointers, tuples,
-/// arrays/slices, `dyn`, `impl`, `fn`, closures, primitives, and `!`).
-fn parse_concrete_mir_type(raw: &str) -> Option<MirTypePath> {
+/// Parses a MIR type string into its concrete owned path and optional top-level generic arguments
+/// (rejecting references, pointers, tuples, arrays/slices, `dyn`, `impl`, `fn`, closures,
+/// primitives, and `!`).
+fn parse_mir_type_base_and_args(raw: &str) -> Option<(MirTypePath, Vec<&str>)> {
     let s = raw.trim();
     if s.is_empty()
         || s.starts_with('&')
@@ -886,8 +1709,8 @@ fn parse_concrete_mir_type(raw: &str) -> Option<MirTypePath> {
         return None;
     }
 
-    // Strip optional trailing `<...>` generic arguments at the top level.
-    let base = if let Some(open) = s.find('<') {
+    // Parse optional trailing `<...>` generic arguments at the top level.
+    let (base, args) = if let Some(open) = s.find('<') {
         // Verify matching `>` reaches the very end of `s`.
         let bytes = s.as_bytes();
         let mut depth: i32 = 0;
@@ -915,9 +1738,10 @@ fn parse_concrete_mir_type(raw: &str) -> Option<MirTypePath> {
         if !s[close + 1..].trim().is_empty() {
             return None;
         }
-        s[..open].trim()
+        let args = split_top_level_commas(&s[open + 1..close]);
+        (s[..open].trim(), args)
     } else {
-        s
+        (s, Vec::new())
     };
 
     let mut segments = Vec::new();
@@ -959,7 +1783,14 @@ fn parse_concrete_mir_type(raw: &str) -> Option<MirTypePath> {
     {
         return None;
     }
-    Some(MirTypePath { segments })
+    Some((MirTypePath { segments }, args))
+}
+
+/// Parses a MIR type string into a concrete owned path (rejecting references, pointers, tuples,
+/// arrays/slices, `dyn`, `impl`, `fn`, closures, primitives, and `!`).
+#[cfg(test)]
+fn parse_concrete_mir_type(raw: &str) -> Option<MirTypePath> {
+    parse_mir_type_base_and_args(raw).map(|(p, _)| p)
 }
 
 /// Converts a 1-based `(line, char_col)` MIR position into a 0-based UTF-8 byte-offset [`Pos`].
@@ -1140,12 +1971,31 @@ fn reachable_workspace_packages(ctx: &Ctx) -> Vec<Option<HashSet<usize>>> {
     out
 }
 
+const MAX_FIELD_DEPTH: usize = 16;
+
 type WorkspaceTypePaths = HashMap<(usize, String), Vec<(Option<usize>, TypeId)>>;
 type ParsedUnit = (Option<(usize, usize)>, bool, Vec<ParsedMirFn>);
+
+struct StructDefInfo {
+    doc: usize,
+    type_params: Vec<String>,
+    fields: Vec<TyRaw>,
+}
+
+/// Resolved owned type for recursive workspace struct-field drop expansion.
+#[derive(Debug, Clone)]
+enum OwnedTy {
+    Workspace {
+        tid: TypeId,
+        type_args: Vec<Option<OwnedTy>>,
+    },
+    Tuple(Vec<OwnedTy>),
+}
 
 struct DropIndex<'a> {
     ctx: &'a Ctx<'a>,
     defs: &'a [Def],
+    members: HashSet<String>,
     /// `crate_ident` (`target.name.replace('-', "_")`) -> workspace `(pkg_idx, target_idx)` for lib targets.
     crate_ident_to_lib: HashMap<String, Vec<(usize, usize)>>,
     /// Per package: transitive reachable workspace package indices (`None` if deps metadata absent).
@@ -1154,6 +2004,8 @@ struct DropIndex<'a> {
     type_by_path: WorkspaceTypePaths,
     /// How many distinct workspace type definitions share a `TypeId` (detects intra-function collisions).
     type_def_count: HashMap<TypeId, usize>,
+    /// Workspace `struct` definitions with their owned field ASTs (for field drop descent).
+    struct_defs: HashMap<TypeId, Vec<StructDefInfo>>,
     /// Workspace `type Alias = Target;` definitions: `TypeId` -> `(doc, rhs TyRaw)`.
     aliases: HashMap<TypeId, Vec<(usize, TyRaw)>>,
     /// `TypeId` -> active `Role::Graph` `Drop::drop` def indices.
@@ -1204,6 +2056,7 @@ impl<'a> DropIndex<'a> {
         // 1. Collect all workspace Type defs (separating aliases from concrete ADTs).
         let mut type_by_path = WorkspaceTypePaths::new();
         let mut type_def_count: HashMap<TypeId, usize> = HashMap::new();
+        let mut struct_defs: HashMap<TypeId, Vec<StructDefInfo>> = HashMap::new();
         let mut aliases: HashMap<TypeId, Vec<(usize, TyRaw)>> = HashMap::new();
 
         for (di, d) in ctx.ix.documents.iter().enumerate() {
@@ -1235,14 +2088,24 @@ impl<'a> DropIndex<'a> {
                     sym: def.symbol.clone(),
                     local_scope: enclosing_fn,
                 };
-                // Check if this is a `type Alias = Target;`.
-                if let Some(ti) = syn.and_then(|s| s.type_items.iter().find(|t| t.at == def.at))
-                    && ti.kind == TypeItemKind::Alias
-                {
-                    if let Some(rhs) = &ti.alias_target {
-                        aliases.entry(tid).or_default().push((di, rhs.clone()));
+                // Check if this is a `type Alias = Target;` or a `struct` with owned fields.
+                if let Some(ti) = syn.and_then(|s| s.type_items.iter().find(|t| t.at == def.at)) {
+                    if ti.kind == TypeItemKind::Alias {
+                        if let Some(rhs) = &ti.alias_target {
+                            aliases.entry(tid).or_default().push((di, rhs.clone()));
+                        }
+                        continue;
                     }
-                    continue;
+                    if ti.kind == TypeItemKind::Struct && !ti.fields.is_empty() {
+                        struct_defs
+                            .entry(tid.clone())
+                            .or_default()
+                            .push(StructDefInfo {
+                                doc: di,
+                                type_params: ti.type_params.clone(),
+                                fields: ti.fields.clone(),
+                            });
+                    }
                 }
 
                 *type_def_count.entry(tid.clone()).or_default() += 1;
@@ -1456,51 +2319,17 @@ impl<'a> DropIndex<'a> {
         Self {
             ctx,
             defs,
+            members: members.iter().map(|s| (*s).to_string()).collect(),
             crate_ident_to_lib,
             reachable_pkgs,
             type_by_path,
             type_def_count,
+            struct_defs,
             aliases,
             drop_impls,
             drop_type_names,
             compiled_drop_impls,
         }
-    }
-
-    fn resolve_alias(&self, start: &TypeId) -> Option<TypeId> {
-        let mut cur = start.clone();
-        let mut visited = HashSet::new();
-        for _ in 0..8 {
-            let Some(list) = self.aliases.get(&cur) else {
-                return Some(cur);
-            };
-            if list.len() != 1 || !visited.insert(cur.clone()) {
-                return None;
-            }
-            let (adoc, rhs) = &list[0];
-            let TyRaw::Path {
-                at, qself: false, ..
-            } = rhs
-            else {
-                return None;
-            };
-            let target_raw = self.ctx.symbol_at(*adoc, *at)?;
-            if self.ctx.ix.kind(target_raw) != Kind::Type {
-                return None;
-            }
-            let next_scope = cur.local_scope.filter(|&f| {
-                let cand = TypeId {
-                    sym: Sym::from(target_raw),
-                    local_scope: Some(f),
-                };
-                self.type_def_count.contains_key(&cand) || self.aliases.contains_key(&cand)
-            });
-            cur = TypeId {
-                sym: Sym::from(target_raw),
-                local_scope: next_scope,
-            };
-        }
-        None
     }
 
     /// Resolves a MIR `ParsedMirFn` in `(pkg_idx, target_idx)` to a unique `Role::Graph` caller `Def`.
@@ -1619,17 +2448,120 @@ impl<'a> DropIndex<'a> {
         }
     }
 
-    /// Resolves a MIR local/parameter type path to a unique workspace [`TypeId`].
-    fn resolve_drop_type(
+    /// Resolves a workspace `TyRaw` (from a `struct` field, type alias RHS, or parameter signature)
+    /// into an [`OwnedTy`], rejecting references, raw pointers, slices/arrays, `dyn`, `impl`, and
+    /// external/std wrappers (including `ManuallyDrop`, `MaybeUninit`, `PhantomData`, `Vec`, `Option`).
+    fn ty_raw_to_owned_ty(
+        &self,
+        doc: usize,
+        local_scope: Option<usize>,
+        ty_raw: &TyRaw,
+        bindings: &HashMap<&str, &OwnedTy>,
+        depth: usize,
+    ) -> Option<OwnedTy> {
+        if depth > MAX_FIELD_DEPTH {
+            return None;
+        }
+        match ty_raw {
+            TyRaw::Tuple(elems) => {
+                let resolved: Vec<OwnedTy> = elems
+                    .iter()
+                    .filter_map(|e| {
+                        self.ty_raw_to_owned_ty(doc, local_scope, e, bindings, depth + 1)
+                    })
+                    .collect();
+                (!resolved.is_empty()).then_some(OwnedTy::Tuple(resolved))
+            }
+            TyRaw::Path {
+                name,
+                segs,
+                args,
+                at,
+                qself: false,
+                ..
+            } => {
+                if *segs == 1
+                    && args.is_empty()
+                    && let Some(bound) = bindings.get(name.as_str())
+                {
+                    return Some((*bound).clone());
+                }
+                let raw_sym = self.ctx.symbol_at(doc, *at)?;
+                if self.ctx.ix.kind(raw_sym) != Kind::Type {
+                    return None;
+                }
+                let parsed_sym = Symbol::parse(raw_sym)?;
+                if !self.members.contains(parsed_sym.package.as_str()) {
+                    return None;
+                }
+                let next_scope = local_scope.filter(|&f| {
+                    let cand = TypeId {
+                        sym: Sym::from(raw_sym),
+                        local_scope: Some(f),
+                    };
+                    self.type_def_count.contains_key(&cand) || self.aliases.contains_key(&cand)
+                });
+                let raw_tid = TypeId {
+                    sym: Sym::from(raw_sym),
+                    local_scope: next_scope,
+                };
+                if let Some(list) = self.aliases.get(&raw_tid) {
+                    if list.len() != 1 {
+                        return None;
+                    }
+                    let (adoc, rhs) = &list[0];
+                    return self.ty_raw_to_owned_ty(
+                        *adoc,
+                        raw_tid.local_scope,
+                        rhs,
+                        bindings,
+                        depth + 1,
+                    );
+                }
+                let type_args: Vec<Option<OwnedTy>> = args
+                    .iter()
+                    .map(|a| self.ty_raw_to_owned_ty(doc, local_scope, a, bindings, depth + 1))
+                    .collect();
+                Some(OwnedTy::Workspace {
+                    tid: raw_tid,
+                    type_args,
+                })
+            }
+            TyRaw::Path { qself: true, .. }
+            | TyRaw::Ref(_)
+            | TyRaw::Slice(_)
+            | TyRaw::Dyn
+            | TyRaw::Impl(_)
+            | TyRaw::Other => None,
+        }
+    }
+
+    /// Resolves a MIR type string into an [`OwnedTy`] (supporting workspace paths, generic type
+    /// arguments, and owned tuples; returning `None` for refs, pointers, primitives, and std/core/alloc).
+    fn resolve_mir_owned_type(
         &self,
         pkg_idx: usize,
         target_idx: usize,
-        caller_idx: usize,
-        func: &ParsedMirFn,
-        drop: &LiveLocalDrop,
+        raw_ty: &str,
+        depth: usize,
+        record_unresolved: bool,
         stats: &mut AnalysisStats,
-    ) -> Option<TypeId> {
-        let concrete = parse_concrete_mir_type(&drop.ty)?;
+    ) -> Option<OwnedTy> {
+        if depth > MAX_FIELD_DEPTH {
+            return None;
+        }
+        let trimmed = raw_ty.trim();
+        if let Some(inner) = trimmed.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            let elems: Vec<OwnedTy> = split_top_level_commas(inner)
+                .into_iter()
+                .filter_map(|e| {
+                    self.resolve_mir_owned_type(pkg_idx, target_idx, e, depth + 1, false, stats)
+                })
+                .collect();
+            return (!elems.is_empty()).then_some(OwnedTy::Tuple(elems));
+        }
+
+        let (concrete, raw_args) = parse_mir_type_base_and_args(trimmed)?;
         let last_seg = concrete.segments.last()?.as_str();
 
         // Fast skip for std/core/alloc paths unless shadowed by a local workspace module.
@@ -1642,40 +2574,6 @@ impl<'a> DropIndex<'a> {
             return None;
         }
 
-        // For parameters `_1 .. _K`, resolve directly from the caller's SCIP/syn `FnSig`
-        // (or enclosing `ImplInfo.self_ty` for owned `self`) so trimmed parameter short names
-        // never rely on short-name guessing.
-        if drop.is_param {
-            if let Some(tid) =
-                self.resolve_param_type_from_scip(caller_idx, func, drop.local, &concrete)
-            {
-                return Some(tid);
-            }
-            // If MIR already provided a qualified path (`a::Guard` or `dep::Guard`), fall through
-            // to exact path resolution; if MIR only gave a bare short name, only allow exact
-            // crate-root match and otherwise report unrecoverable short type.
-            if concrete.segments.len() == 1 {
-                let root_match =
-                    self.lookup_type_in_crate(pkg_idx, target_idx, &concrete.segments[0]);
-                match root_match.as_slice() {
-                    [one] => return Some(one.clone()),
-                    [] => {
-                        if self.drop_type_names.contains(last_seg) {
-                            stats.unrecoverable_short_types += 1;
-                        }
-                        return None;
-                    }
-                    _ => {
-                        stats.ambiguous_types += 1;
-                        return None;
-                    }
-                }
-            }
-        }
-
-        // Exact path resolution for locals (and fallback for qualified params):
-        // 1. Current crate canonical path / re-export.
-        // 2. Reachable external workspace crate canonical path / re-export (when `segments.len() >= 2`).
         let full_path = concrete.segments.join("::");
         let mut candidates: Vec<TypeId> =
             self.lookup_type_in_crate(pkg_idx, target_idx, &full_path);
@@ -1703,19 +2601,102 @@ impl<'a> DropIndex<'a> {
                 unique.push(c);
             }
         }
-        match unique.as_slice() {
-            [one] => Some(one.clone()),
+        let tid = match unique.as_slice() {
+            [one] => one.clone(),
             [] => {
-                if concrete.segments.len() == 1 && self.drop_type_names.contains(last_seg) {
+                if record_unresolved
+                    && concrete.segments.len() == 1
+                    && self.drop_type_names.contains(last_seg)
+                {
                     stats.unrecoverable_short_types += 1;
                 }
-                None
+                return None;
             }
             _ => {
                 stats.ambiguous_types += 1;
-                None
+                return None;
+            }
+        };
+
+        let type_args: Vec<Option<OwnedTy>> = raw_args
+            .into_iter()
+            .filter(|a| !a.starts_with('\'') && parse_mir_const_usize(a).is_none())
+            .map(|a| self.resolve_mir_owned_type(pkg_idx, target_idx, a, depth + 1, false, stats))
+            .collect();
+        Some(OwnedTy::Workspace { tid, type_args })
+    }
+
+    /// Resolves a MIR local/parameter drop type to a unique workspace [`OwnedTy`].
+    fn resolve_drop_owned_type(
+        &self,
+        pkg_idx: usize,
+        target_idx: usize,
+        caller_idx: usize,
+        func: &ParsedMirFn,
+        drop: &LiveLocalDrop,
+        stats: &mut AnalysisStats,
+    ) -> Option<OwnedTy> {
+        let trimmed = drop.ty.trim();
+        if trimmed.starts_with('(') && trimmed.ends_with(')') {
+            return self.resolve_mir_owned_type(pkg_idx, target_idx, trimmed, 0, false, stats);
+        }
+        let (concrete, raw_args) = parse_mir_type_base_and_args(trimmed)?;
+        let last_seg = concrete.segments.last()?.as_str();
+
+        // Fast skip for std/core/alloc paths unless shadowed by a local workspace module.
+        if concrete.segments.len() >= 2
+            && matches!(concrete.segments[0].as_str(), "std" | "core" | "alloc")
+            && !self
+                .type_by_path
+                .contains_key(&(pkg_idx, concrete.segments.join("::")))
+        {
+            return None;
+        }
+
+        // For parameters `_1 .. _K`, resolve directly from the caller's SCIP/syn `FnSig`
+        // (or enclosing `ImplInfo.self_ty` for owned `self`) so trimmed parameter short names
+        // never rely on short-name guessing.
+        if drop.is_param {
+            if let Some(owned) =
+                self.resolve_param_owned_type_from_scip(caller_idx, func, drop.local, &concrete)
+            {
+                return Some(owned);
+            }
+            // If MIR already provided a qualified path (`a::Guard` or `dep::Guard`), fall through
+            // to exact path resolution; if MIR only gave a bare short name, only allow exact
+            // crate-root match and otherwise report unrecoverable short type.
+            if concrete.segments.len() == 1 {
+                let root_match =
+                    self.lookup_type_in_crate(pkg_idx, target_idx, &concrete.segments[0]);
+                return match root_match.as_slice() {
+                    [one] => {
+                        let type_args = raw_args
+                            .into_iter()
+                            .filter(|a| !a.starts_with('\'') && parse_mir_const_usize(a).is_none())
+                            .map(|a| {
+                                self.resolve_mir_owned_type(pkg_idx, target_idx, a, 1, false, stats)
+                            })
+                            .collect();
+                        Some(OwnedTy::Workspace {
+                            tid: one.clone(),
+                            type_args,
+                        })
+                    }
+                    [] => {
+                        if self.drop_type_names.contains(last_seg) {
+                            stats.unrecoverable_short_types += 1;
+                        }
+                        None
+                    }
+                    _ => {
+                        stats.ambiguous_types += 1;
+                        None
+                    }
+                };
             }
         }
+
+        self.resolve_mir_owned_type(pkg_idx, target_idx, trimmed, 0, true, stats)
     }
 
     fn lookup_type_in_crate(
@@ -1739,13 +2720,13 @@ impl<'a> DropIndex<'a> {
         out
     }
 
-    fn resolve_param_type_from_scip(
+    fn resolve_param_owned_type_from_scip(
         &self,
         caller_idx: usize,
         func: &ParsedMirFn,
         local_id: u32,
         concrete: &MirTypePath,
-    ) -> Option<TypeId> {
+    ) -> Option<OwnedTy> {
         let param_pos = func.params.iter().position(|(id, _)| *id == local_id)?;
         let caller = &self.defs[caller_idx];
         let syn = self.ctx.syntax[caller.doc].as_ref()?;
@@ -1769,22 +2750,12 @@ impl<'a> DropIndex<'a> {
         } else {
             &input.ty
         };
-        let TyRaw::Path {
-            at, qself: false, ..
-        } = *ty_raw
-        else {
+        let empty = HashMap::new();
+        let owned = self.ty_raw_to_owned_ty(caller.doc, None, ty_raw, &empty, 0)?;
+        let OwnedTy::Workspace { ref tid, .. } = owned else {
             return None;
         };
-        let raw_sym = self.ctx.symbol_at(caller.doc, at)?;
-        if self.ctx.ix.kind(raw_sym) != Kind::Type {
-            return None;
-        }
-        let raw_tid = TypeId {
-            sym: Sym::from(raw_sym),
-            local_scope: None,
-        };
-        let resolved = self.resolve_alias(&raw_tid)?;
-        let parsed = Symbol::parse(&resolved.sym)?;
+        let parsed = Symbol::parse(&tid.sym)?;
         let Some(Desc::Type(ty_name)) = parsed.descriptors.last() else {
             return None;
         };
@@ -1792,7 +2763,65 @@ impl<'a> DropIndex<'a> {
         if ty_name.as_str() != concrete.segments.last()?.as_str() {
             return None;
         }
-        Some(resolved)
+        Some(owned)
+    }
+
+    /// Collects the outer type's own active `Drop::drop` impl (if any) and recursively descends
+    /// into owned fields of uniquely defined workspace `struct` definitions.
+    fn collect_drop_callees(
+        &self,
+        owned: &OwnedTy,
+        visited: &mut HashSet<TypeId>,
+        depth: usize,
+        stats: &mut AnalysisStats,
+        out: &mut Vec<usize>,
+    ) {
+        if depth > MAX_FIELD_DEPTH {
+            return;
+        }
+        match owned {
+            OwnedTy::Tuple(elems) => {
+                for el in elems {
+                    self.collect_drop_callees(el, visited, depth + 1, stats, out);
+                }
+            }
+            OwnedTy::Workspace { tid, type_args } => {
+                // 1. Retain outer type's own manual `Drop::drop` impl when present.
+                if let Some(callee) = self.resolve_drop_callee(tid, stats)
+                    && !out.contains(&callee)
+                {
+                    out.push(callee);
+                }
+                // 2. Descend into owned fields of a uniquely defined workspace `struct`.
+                if self.type_def_count.get(tid).copied().unwrap_or(0) != 1 {
+                    return;
+                }
+                let Some(defs_list) = self.struct_defs.get(tid) else {
+                    return;
+                };
+                if defs_list.len() != 1 {
+                    return;
+                }
+                if !visited.insert(tid.clone()) {
+                    return;
+                }
+                let info = &defs_list[0];
+                let mut bindings: HashMap<&str, &OwnedTy> = HashMap::new();
+                for (pname, arg) in info.type_params.iter().zip(type_args.iter()) {
+                    if let Some(a) = arg {
+                        bindings.insert(pname.as_str(), a);
+                    }
+                }
+                for field_ty in &info.fields {
+                    if let Some(field_owned) =
+                        self.ty_raw_to_owned_ty(info.doc, tid.local_scope, field_ty, &bindings, 0)
+                    {
+                        self.collect_drop_callees(&field_owned, visited, depth + 1, stats, out);
+                    }
+                }
+                visited.remove(tid);
+            }
+        }
     }
 
     /// Resolves a workspace [`TypeId`] to its unique active `Role::Graph` `Drop::drop` definition.
@@ -1976,6 +3005,24 @@ pub(crate) fn analyze_edges(
     // Track per-(caller, callee) whether normal and/or unwind paths exist; preserve deterministic order.
     let mut pair_order: Vec<(usize, usize)> = Vec::new();
     let mut pair_kinds: HashMap<(usize, usize), (bool, bool)> = HashMap::new();
+    let mut record_pair = |caller_idx: usize, callee_idx: usize, path_kind: DropPathKind| {
+        if callee_idx == caller_idx {
+            return;
+        }
+        let pair = (caller_idx, callee_idx);
+        let entry = pair_kinds.entry(pair).or_insert_with(|| {
+            pair_order.push(pair);
+            (false, false)
+        });
+        match path_kind {
+            DropPathKind::NormalOnly => entry.0 = true,
+            DropPathKind::UnwindOnly => entry.1 = true,
+            DropPathKind::NormalAndUnwind => {
+                entry.0 = true;
+                entry.1 = true;
+            }
+        }
+    };
 
     for (target_key, _, fns) in &parsed_units {
         let Some((pkg_idx, target_idx)) = *target_key else {
@@ -1992,28 +3039,40 @@ pub(crate) fn analyze_edges(
                 continue;
             };
             for drop in &analysis.live {
-                let Some(tid) = drop_index
-                    .resolve_drop_type(pkg_idx, target_idx, caller_idx, func, drop, &mut stats)
-                else {
-                    continue;
-                };
-                let Some(callee_idx) = drop_index.resolve_drop_callee(&tid, &mut stats) else {
-                    continue;
-                };
-                if callee_idx == caller_idx {
-                    continue;
+                // 1. Direct type's own `Drop` impl + recursively owned workspace struct fields.
+                if let Some(owned) = drop_index.resolve_drop_owned_type(
+                    pkg_idx, target_idx, caller_idx, func, drop, &mut stats,
+                ) {
+                    let mut callees = Vec::new();
+                    let mut visited = HashSet::new();
+                    drop_index.collect_drop_callees(
+                        &owned,
+                        &mut visited,
+                        0,
+                        &mut stats,
+                        &mut callees,
+                    );
+                    for callee_idx in callees {
+                        record_pair(caller_idx, callee_idx, drop.path_kind);
+                    }
                 }
-                let pair = (caller_idx, callee_idx);
-                let entry = pair_kinds.entry(pair).or_insert_with(|| {
-                    pair_order.push(pair);
-                    (false, false)
-                });
-                match drop.path_kind {
-                    DropPathKind::NormalOnly => entry.0 = true,
-                    DropPathKind::UnwindOnly => entry.1 = true,
-                    DropPathKind::NormalAndUnwind => {
-                        entry.0 = true;
-                        entry.1 = true;
+                // 2. Proven live `Vec<T>` contents (directly or moved into a dropped struct).
+                for (elem_ty, vec_path_kind) in &drop.proven_vec_elems {
+                    if let Some(elem_owned) = drop_index
+                        .resolve_mir_owned_type(pkg_idx, target_idx, elem_ty, 0, false, &mut stats)
+                    {
+                        let mut callees = Vec::new();
+                        let mut visited = HashSet::new();
+                        drop_index.collect_drop_callees(
+                            &elem_owned,
+                            &mut visited,
+                            0,
+                            &mut stats,
+                            &mut callees,
+                        );
+                        for callee_idx in callees {
+                            record_pair(caller_idx, callee_idx, *vec_path_kind);
+                        }
                     }
                 }
             }
@@ -3753,6 +4812,216 @@ fn panic_only_guard() -> CfgGuard {{
                 "cfg_demo::own_cfg_guard",
                 "cfg_demo::<CfgGuard as Drop>::drop"
             )]
+        );
+    }
+
+    #[test]
+    fn vec_liveness_distinguishes_proven_live_from_empty_popped_and_push_unwind() {
+        let mir = r#"
+fn owns_vec_macro() -> () {
+    let mut _0: ();
+    let _1: std::vec::Vec<sub::Guard>;
+    let mut _2: std::boxed::Box<std::mem::MaybeUninit<[sub::Guard; 1]>>;
+    bb0: {
+        _1 = std::boxed::box_assume_init_into_vec_unsafe::<Guard, 1>(copy _2) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        drop(_1) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        return;
+    }
+}
+
+fn owns_vec_push_split_bb() -> () {
+    let mut _0: ();
+    let mut _1: std::vec::Vec<sub::Guard>;
+    let _2: ();
+    let mut _3: &mut std::vec::Vec<sub::Guard>;
+    let mut _4: sub::Guard;
+    bb0: {
+        _1 = Vec::<sub::Guard>::new() -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _3 = &mut _1;
+        _4 = sub::Guard::new(const 1_u32) -> [return: bb2, unwind: bb4];
+    }
+    bb2: {
+        _2 = Vec::<sub::Guard>::push(move _3, move _4) -> [return: bb3, unwind: bb4];
+    }
+    bb3: {
+        drop(_1) -> [return: bb5, unwind continue];
+    }
+    bb4 (cleanup): {
+        drop(_1) -> [return: bb6, unwind terminate(cleanup)];
+    }
+    bb5: {
+        return;
+    }
+    bb6 (cleanup): {
+        resume;
+    }
+}
+
+fn vec_push_then_forget() -> () {
+    let mut _0: ();
+    let mut _1: std::vec::Vec<sub::Guard>;
+    let _2: ();
+    let mut _3: &mut std::vec::Vec<sub::Guard>;
+    let mut _4: sub::Guard;
+    let _5: ();
+    let mut _6: std::vec::Vec<sub::Guard>;
+    let mut _7: bool;
+    bb0: {
+        _7 = const true;
+        _1 = Vec::<sub::Guard>::new() -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _3 = &mut _1;
+        _4 = sub::Guard(const 1_u32);
+        _2 = Vec::<sub::Guard>::push(move _3, move _4) -> [return: bb2, unwind: bb6];
+    }
+    bb2: {
+        _7 = const false;
+        _6 = move _1;
+        _5 = std::mem::forget::<Vec<sub::Guard>>(move _6) -> [return: bb3, unwind: bb6];
+    }
+    bb3: {
+        return;
+    }
+    bb4 (cleanup): {
+        resume;
+    }
+    bb5 (cleanup): {
+        drop(_1) -> [return: bb4, unwind terminate(cleanup)];
+    }
+    bb6 (cleanup): {
+        switchInt(copy _7) -> [0: bb4, otherwise: bb5];
+    }
+}
+
+fn vec_empty_and_zero_len() -> () {
+    let mut _0: ();
+    let _1: std::vec::Vec<sub::Guard>;
+    let _2: std::vec::Vec<sub::Guard>;
+    let _3: std::vec::Vec<sub::Guard>;
+    bb0: {
+        _1 = Vec::<sub::Guard>::new() -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _2 = Vec::<sub::Guard>::with_capacity(const 4_usize) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        _3 = <Vec<sub::Guard> as From<[sub::Guard; 0]>>::from(const []) -> [return: bb3, unwind continue];
+    }
+    bb3: {
+        drop(_3) -> [return: bb4, unwind continue];
+    }
+    bb4: {
+        drop(_2) -> [return: bb5, unwind continue];
+    }
+    bb5: {
+        drop(_1) -> [return: bb6, unwind continue];
+    }
+    bb6: {
+        return;
+    }
+}
+
+fn vec_push_then_pop() -> () {
+    let mut _0: ();
+    let mut _1: std::vec::Vec<sub::Guard>;
+    let _2: ();
+    let mut _3: &mut std::vec::Vec<sub::Guard>;
+    let mut _4: sub::Guard;
+    let mut _5: std::option::Option<sub::Guard>;
+    let mut _6: &mut std::vec::Vec<sub::Guard>;
+    bb0: {
+        _1 = Vec::<sub::Guard>::new() -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _3 = &mut _1;
+        _4 = sub::Guard(const 1_u32);
+        _2 = Vec::<sub::Guard>::push(move _3, move _4) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        _6 = &mut _1;
+        _5 = Vec::<sub::Guard>::pop(move _6) -> [return: bb3, unwind continue];
+    }
+    bb3: {
+        drop(_1) -> [return: bb4, unwind continue];
+    }
+    bb4: {
+        return;
+    }
+}
+
+fn vec_push_then_panic_unwind_only() -> () {
+    let mut _0: ();
+    let mut _1: std::vec::Vec<sub::Guard>;
+    let _2: ();
+    let mut _3: &mut std::vec::Vec<sub::Guard>;
+    let mut _4: sub::Guard;
+    let _5: !;
+    bb0: {
+        _1 = Vec::<sub::Guard>::new() -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _3 = &mut _1;
+        _4 = sub::Guard(const 1_u32);
+        _2 = Vec::<sub::Guard>::push(move _3, move _4) -> [return: bb2, unwind: bb3];
+    }
+    bb2: {
+        _5 = core::panicking::panic(const "boom") -> unwind: bb3;
+    }
+    bb3 (cleanup): {
+        drop(_1) -> [return: bb4, unwind terminate(cleanup)];
+    }
+    bb4 (cleanup): {
+        resume;
+    }
+}
+"#;
+        let fns = parse_mir_functions(mir);
+        assert_eq!(fns.len(), 6);
+
+        let a_macro = analyze_fn_drops(&fns[0]);
+        assert_eq!(
+            a_macro.live[0].proven_vec_elems,
+            vec![("sub::Guard".to_string(), DropPathKind::NormalOnly)]
+        );
+
+        let a_push = analyze_fn_drops(&fns[1]);
+        assert_eq!(
+            a_push.live[0].proven_vec_elems,
+            vec![("sub::Guard".to_string(), DropPathKind::NormalOnly)]
+        );
+
+        let a_forget = analyze_fn_drops(&fns[2]);
+        assert!(
+            a_forget.live.iter().all(|d| d.proven_vec_elems.is_empty()),
+            "OOM unwind before push returns must not claim live vec contents: {:?}",
+            a_forget.live
+        );
+
+        let a_empty = analyze_fn_drops(&fns[3]);
+        assert!(
+            a_empty.live.iter().all(|d| d.proven_vec_elems.is_empty()),
+            "empty Vec constructors must not claim live vec contents: {:?}",
+            a_empty.live
+        );
+
+        let a_pop = analyze_fn_drops(&fns[4]);
+        assert!(
+            a_pop.live.iter().all(|d| d.proven_vec_elems.is_empty()),
+            "popped Vec must not claim live vec contents: {:?}",
+            a_pop.live
+        );
+
+        let a_panic = analyze_fn_drops(&fns[5]);
+        assert_eq!(
+            a_panic.live[0].proven_vec_elems,
+            vec![("sub::Guard".to_string(), DropPathKind::UnwindOnly)]
         );
     }
 }

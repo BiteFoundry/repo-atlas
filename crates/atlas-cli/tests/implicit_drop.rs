@@ -338,6 +338,7 @@ fn cli_default_build_positive_negative_cfg_and_warm_cache() {
     for id in [
         "guard_lib::<SingleInstanceGuard as Drop>::drop",
         "guard_lib::<Guard as Drop>::drop",
+        "guard_lib::<OuterHook as Drop>::drop",
         "guard_lib::alpha::<Token as Drop>::drop",
         "guard_lib::beta::<Token as Drop>::drop",
         "guard_lib::<CfgGuard as Drop>::drop",

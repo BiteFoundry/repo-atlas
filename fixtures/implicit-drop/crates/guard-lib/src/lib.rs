@@ -17,6 +17,7 @@ static DEFAULT_CFG_DROPS: AtomicUsize = AtomicUsize::new(0);
 static ALT_CFG_DROPS: AtomicUsize = AtomicUsize::new(0);
 static OUTER_AMBIGUOUS_DROPS: AtomicUsize = AtomicUsize::new(0);
 static LOCAL_AMBIGUOUS_DROPS: AtomicUsize = AtomicUsize::new(0);
+static OUTER_HOOK_DROPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Closes the simulated OS mutex handle when `SingleInstanceGuard` is dropped.
 pub fn close_handle() {
@@ -334,6 +335,272 @@ pub fn local_shadow_ambiguous() -> u32 {
     inner.0
 }
 
+/// Struct owning a `Guard` field without its own manual `Drop` impl.
+pub struct Envelope {
+    pub inner: Guard,
+}
+
+/// Nested struct owning an `Envelope` (transitively owning `Guard`).
+pub struct OuterEnvelope {
+    pub env: Envelope,
+}
+
+/// Generic struct owning a field of type `T`.
+pub struct Holder<T> {
+    pub value: T,
+}
+
+/// Struct with BOTH its own manual `Drop` impl AND an owned `Guard` field.
+pub struct OuterHook {
+    pub inner: Guard,
+}
+
+impl Drop for OuterHook {
+    fn drop(&mut self) {
+        let _ = self.inner.id;
+        OUTER_HOOK_DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Struct holding only a shared borrow of `Guard` (must not drop `Guard`).
+pub struct BorrowHolder<'a> {
+    pub borrowed: &'a Guard,
+}
+
+/// Struct holding `ManuallyDrop<Guard>` alone (must not drop `Guard`).
+pub struct ManualHolder {
+    pub skipped: ManuallyDrop<Guard>,
+}
+
+/// Struct holding BOTH `ManuallyDrop<Guard>` and a live owned `alpha::Token`:
+/// dropping it drops `alpha::Token` ONLY and must NOT drop `Guard`.
+pub struct MixedManualHolder {
+    pub skipped: ManuallyDrop<Guard>,
+    pub live: alpha::Token,
+}
+
+/// Struct holding an owned `Vec<Guard>`.
+pub struct VecHolder {
+    pub items: Vec<Guard>,
+}
+
+/// Positive (struct field): owns `Envelope { inner: Guard }` and drops `Guard` on exit.
+pub fn owns_envelope() -> u32 {
+    let env = Envelope {
+        inner: Guard::new(201),
+    };
+    env.inner.id
+}
+
+/// Positive (struct field param): takes owned `Envelope` and drops `Guard` on exit.
+pub fn take_envelope(env: Envelope) -> u32 {
+    env.inner.id
+}
+
+/// Positive (nested struct field): owns `OuterEnvelope { env: Envelope { inner: Guard } }`.
+pub fn owns_nested_envelope() -> u32 {
+    let outer = OuterEnvelope {
+        env: Envelope {
+            inner: Guard::new(202),
+        },
+    };
+    outer.env.inner.id
+}
+
+/// Positive (generic struct field): owns `Holder<Guard>` and drops `Guard` on exit.
+pub fn owns_generic_holder() -> u32 {
+    let h = Holder {
+        value: Guard::new(203),
+    };
+    h.value.id
+}
+
+/// Positive (retained outer own Drop + owned field): drops BOTH `OuterHook` and inner `Guard`.
+pub fn owns_outer_hook() -> u32 {
+    let h = OuterHook {
+        inner: Guard::new(204),
+    };
+    h.inner.id
+}
+
+/// Positive (mixed ManuallyDrop + live field): drops `alpha::Token` ONLY, never `Guard`.
+pub fn own_mixed_manual_holder() -> u32 {
+    let h = MixedManualHolder {
+        skipped: ManuallyDrop::new(Guard::new(205)),
+        live: alpha::Token(5),
+    };
+    h.skipped.id + h.live.0
+}
+
+/// Positive (`vec![Guard]`): drops live `Guard` element on exit.
+pub fn owns_vec_macro() -> usize {
+    let v = vec![Guard::new(210)];
+    v.len()
+}
+
+/// Positive (`Vec::new()` + `push`): drops live `Guard` element on exit.
+pub fn owns_vec_push() -> usize {
+    let mut v = Vec::new();
+    v.push(Guard::new(211));
+    v.len()
+}
+
+/// Positive (`Vec::from([Guard])`): drops live `Guard` element on exit.
+pub fn owns_vec_from_arr() -> usize {
+    let v = Vec::from([Guard::new(212)]);
+    v.len()
+}
+
+/// Positive (`vec![Envelope]`): descends from proven live `Vec` element into `Envelope::inner`.
+pub fn owns_vec_envelope() -> usize {
+    let v = vec![Envelope {
+        inner: Guard::new(213),
+    }];
+    v.len()
+}
+
+/// Positive (`VecHolder` with non-empty `Vec`): drops live `Guard` element on exit.
+pub fn owns_vec_holder_nonempty() -> usize {
+    let h = VecHolder {
+        items: vec![Guard::new(214)],
+    };
+    h.items.len()
+}
+
+/// Positive (`VecHolder` field push): drops live `Guard` element pushed into `h.items`.
+pub fn owns_vec_holder_push() -> usize {
+    let mut h = VecHolder { items: Vec::new() };
+    h.items.push(Guard::new(215));
+    h.items.len()
+}
+
+/// Panic control (struct field): returns `Envelope` normally, drops `Guard` only on unwind.
+pub fn envelope_return_or_panic(should_panic: bool) -> Envelope {
+    let env = Envelope {
+        inner: Guard::new(220),
+    };
+    if should_panic {
+        panic!("envelope unwind drop only");
+    }
+    env
+}
+
+/// Panic control (`Vec`): returns `vec![Guard]` normally, drops `Guard` only on unwind.
+pub fn vec_return_or_panic(should_panic: bool) -> Vec<Guard> {
+    let v = vec![Guard::new(221)];
+    if should_panic {
+        panic!("vec unwind drop only");
+    }
+    v
+}
+
+/// Panic control (`Vec::push`): pushes `Guard` then unconditionally panics (unwind-only drop).
+pub fn vec_push_then_panic() -> ! {
+    let mut v = Vec::new();
+    v.push(Guard::new(222));
+    panic!("vec push unwind drop only")
+}
+
+/// Negative (moved struct): constructs and returns `Envelope` without dropping `Guard`.
+pub fn return_envelope() -> Envelope {
+    Envelope {
+        inner: Guard::new(230),
+    }
+}
+
+/// Negative (moved struct): forwards `Envelope` into `take_envelope` without dropping locally.
+pub fn forward_envelope() -> u32 {
+    let env = Envelope {
+        inner: Guard::new(231),
+    };
+    take_envelope(env)
+}
+
+/// Negative (moved struct field): moves `env.inner` into `take_and_drop`, leaving nothing to drop.
+pub fn move_envelope_field() -> u32 {
+    let env = Envelope {
+        inner: Guard::new(232),
+    };
+    take_and_drop(env.inner)
+}
+
+/// Negative (borrowed struct field): holds `&Guard` inside a struct without owning or dropping it.
+pub fn own_borrow_holder(g: &Guard) -> u32 {
+    let b = BorrowHolder { borrowed: g };
+    b.borrowed.id
+}
+
+/// Negative (`ManuallyDrop` struct field): holds `ManuallyDrop<Guard>` without dropping `Guard`.
+pub fn own_manual_holder() -> u32 {
+    let m = ManualHolder {
+        skipped: ManuallyDrop::new(Guard::new(233)),
+    };
+    m.skipped.id
+}
+
+/// Negative (empty `Vec::new`): drops empty `Vec<Guard>` with 0 `Guard` elements.
+pub fn own_empty_vec_new() -> usize {
+    let v: Vec<Guard> = Vec::new();
+    v.len()
+}
+
+/// Negative (empty `vec![]`): drops empty `Vec<Guard>` with 0 `Guard` elements.
+pub fn own_empty_vec_macro() -> usize {
+    let v: Vec<Guard> = vec![];
+    v.len()
+}
+
+/// Negative (empty `Vec::with_capacity`): drops empty `Vec<Guard>` with 0 `Guard` elements.
+pub fn own_empty_vec_with_capacity() -> usize {
+    let v: Vec<Guard> = Vec::with_capacity(4);
+    v.len()
+}
+
+/// Negative (empty `Vec::from([])`): drops empty `Vec<Guard>` with 0 `Guard` elements.
+pub fn own_empty_vec_from_arr() -> usize {
+    let v: Vec<Guard> = Vec::from([]);
+    v.len()
+}
+
+/// Negative (`VecHolder` with empty `Vec`): drops `VecHolder { items: Vec::new() }` with 0 `Guard`s.
+pub fn own_vec_holder_empty() -> usize {
+    let h = VecHolder { items: Vec::new() };
+    h.items.len()
+}
+
+/// Negative (empty `Vec` on panic): panics while holding an empty `Vec<Guard>` (0 `Guard` drops).
+pub fn empty_vec_then_panic() -> ! {
+    let _v: Vec<Guard> = Vec::new();
+    panic!("empty vec unwind drops no Guard")
+}
+
+/// Negative (moved `Vec`): returns `vec![Guard]` without dropping locally.
+pub fn return_vec_guard() -> Vec<Guard> {
+    vec![Guard::new(234)]
+}
+
+/// Negative (forgotten `Vec`): pushes `Guard` then calls `mem::forget(v)` (0 drops).
+pub fn forget_vec_guard() {
+    let mut v = Vec::new();
+    v.push(Guard::new(235));
+    core::mem::forget(v);
+}
+
+/// Negative (`ManuallyDrop<Vec<Guard>>`): wraps non-empty `Vec<Guard>` in `ManuallyDrop` (0 drops).
+pub fn manually_drop_vec_guard() -> usize {
+    let m = ManuallyDrop::new(vec![Guard::new(236)]);
+    m.len()
+}
+
+/// Negative (popped & forgotten `Vec`): pushes `Guard`, pops and forgets it, leaving empty `Vec`.
+pub fn pop_and_forget_vec_guard() {
+    let mut v = Vec::new();
+    v.push(Guard::new(237));
+    if let Some(g) = v.pop() {
+        core::mem::forget(g);
+    }
+}
+
 #[cfg(test)]
 mod runtime_controls {
     use super::*;
@@ -350,6 +617,7 @@ mod runtime_controls {
         ALT_CFG_DROPS.store(0, Ordering::SeqCst);
         OUTER_AMBIGUOUS_DROPS.store(0, Ordering::SeqCst);
         LOCAL_AMBIGUOUS_DROPS.store(0, Ordering::SeqCst);
+        OUTER_HOOK_DROPS.store(0, Ordering::SeqCst);
     }
 
     #[test]
@@ -473,6 +741,89 @@ mod runtime_controls {
             assert_eq!(SINGLE_INSTANCE_DROPS.load(Ordering::SeqCst), 0);
         }
         assert_eq!(SINGLE_INSTANCE_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        // Owned struct fields, nested/generic structs, and retained outer own Drop.
+        assert_eq!(owns_envelope(), 201);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(
+            take_envelope(Envelope {
+                inner: Guard::new(201)
+            }),
+            201
+        );
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_nested_envelope(), 202);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_generic_holder(), 203);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_outer_hook(), 204);
+        assert_eq!(OUTER_HOOK_DROPS.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(own_mixed_manual_holder(), 210);
+        assert_eq!(ALPHA_TOKEN_DROPS.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        // Proven live Vec contents (macro, push, From<[T; 1]>, Vec<Envelope>, VecHolder).
+        assert_eq!(owns_vec_macro(), 1);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_vec_push(), 1);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_vec_from_arr(), 1);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_vec_envelope(), 1);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_vec_holder_nonempty(), 1);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_vec_holder_push(), 1);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        // Negative controls for moved/borrowed/ManuallyDrop structs and empty/moved/ManuallyDrop Vecs.
+        let env = return_envelope();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        assert_eq!(own_borrow_holder(&env.inner), 230);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(env);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(forward_envelope(), 231);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(move_envelope_field(), 232);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(own_manual_holder(), 233);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        assert_eq!(own_empty_vec_new(), 0);
+        assert_eq!(own_empty_vec_macro(), 0);
+        assert_eq!(own_empty_vec_with_capacity(), 0);
+        assert_eq!(own_empty_vec_from_arr(), 0);
+        assert_eq!(own_vec_holder_empty(), 0);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        let v = return_vec_guard();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(v);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        forget_vec_guard();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        assert_eq!(manually_drop_vec_guard(), 1);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        pop_and_forget_vec_guard();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -499,5 +850,40 @@ mod runtime_controls {
         });
         assert!(res.is_err());
         assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        // Struct field & Vec unwind vs empty-Vec panic controls.
+        let env = envelope_return_or_panic(false);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(env);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let res = std::panic::catch_unwind(|| {
+            let _ = envelope_return_or_panic(true);
+        });
+        assert!(res.is_err());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let v = vec_return_or_panic(false);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(v);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let res = std::panic::catch_unwind(|| {
+            let _ = vec_return_or_panic(true);
+        });
+        assert!(res.is_err());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let res = std::panic::catch_unwind(|| {
+            vec_push_then_panic();
+        });
+        assert!(res.is_err());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let res = std::panic::catch_unwind(|| {
+            empty_vec_then_panic();
+        });
+        assert!(res.is_err());
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
     }
 }
