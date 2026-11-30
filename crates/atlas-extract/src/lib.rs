@@ -44,6 +44,7 @@ mod serde_default;
 pub mod source;
 pub mod source_input;
 pub mod statechart;
+mod sugar;
 pub mod symbol;
 pub mod syntax;
 mod test_deps;
@@ -1536,9 +1537,10 @@ fn collect_sites(
         || extra_sites(input, found, derive_resolver, mir),
         || reference_sites(input, impls, narrowed, found, exec),
     );
-    for (from, site) in extra.into_iter().chain(found.extra.drain(..)) {
-        outgoing[from].push(site);
-    }
+    sugar::append_sites(
+        &mut outgoing,
+        extra.into_iter().chain(found.extra.drain(..)),
+    );
     let SiteInputs {
         ctx,
         skip_doc,

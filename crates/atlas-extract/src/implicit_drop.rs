@@ -2158,14 +2158,14 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
 
 /// Parsed concrete owned type path from a MIR type string (top-level generics stripped).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MirTypePath {
-    segments: Vec<String>,
+pub(crate) struct MirTypePath {
+    pub(crate) segments: Vec<String>,
 }
 
 /// Parses a MIR type string into its concrete owned path and optional top-level generic arguments
 /// (rejecting references, pointers, tuples, arrays/slices, `dyn`, `impl`, `fn`, closures,
 /// primitives, and `!`).
-fn parse_mir_type_base_and_args(raw: &str) -> Option<(MirTypePath, Vec<&str>)> {
+pub(crate) fn parse_mir_type_base_and_args(raw: &str) -> Option<(MirTypePath, Vec<&str>)> {
     let s = raw.trim();
     if s.is_empty()
         || s.starts_with('&')
@@ -2289,9 +2289,9 @@ fn mir_pos_to_scip(text: Option<&str>, line_1: u32, col_1: u32) -> Pos {
 /// Distinguishes a module-level workspace type from a function-local shadowing type that
 /// `rust-analyzer scip` assigns the same SCIP symbol string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct TypeId {
+pub(crate) struct TypeId {
     sym: Sym,
-    local_scope: Option<usize>,
+    pub(crate) local_scope: Option<usize>,
 }
 
 /// Whether `symbol` is `core::ops::drop::Drop` or `std::ops::drop::Drop` (never a workspace trait).
@@ -2496,7 +2496,7 @@ fn reachable_workspace_packages(ctx: &Ctx) -> Vec<Option<HashSet<usize>>> {
 
 const MAX_FIELD_DEPTH: usize = 16;
 
-type WorkspaceTypePaths = HashMap<(usize, String), Vec<(Option<usize>, TypeId)>>;
+pub(crate) type WorkspaceTypePaths = HashMap<(usize, String), Vec<(Option<usize>, TypeId)>>;
 pub(crate) type ParsedUnit = (Option<(usize, usize)>, bool, Vec<ParsedMirFn>);
 
 struct StructDefInfo {
@@ -2524,7 +2524,7 @@ pub(crate) struct DropIndex<'a> {
     /// Per package: transitive reachable workspace package indices (`None` if deps metadata absent).
     reachable_pkgs: Vec<Option<HashSet<usize>>>,
     /// `(pkg_idx, crate_rel_path)` -> `(target_opt, TypeId)` for canonical type defs and `pub use` re-exports.
-    type_by_path: WorkspaceTypePaths,
+    pub(crate) type_by_path: WorkspaceTypePaths,
     /// How many distinct workspace type definitions share a `TypeId` (detects intra-function collisions).
     type_def_count: HashMap<TypeId, usize>,
     /// Workspace `struct` definitions with their owned field ASTs (for field drop descent).
@@ -3621,7 +3621,8 @@ pub(crate) fn analyze_edges(
     stats.functions_parsed = parsed_units.iter().map(|(_, _, fns)| fns.len()).sum();
 
     let drop_index = DropIndex::build(ctx, defs, members, skip_doc, &parsed_units);
-    let conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
+    let mut conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
+    conversions.extend(crate::sugar::mir_edges(ctx, &drop_index, &parsed_units));
     if drop_index.drop_impls.is_empty() {
         return (conversions, stats);
     }

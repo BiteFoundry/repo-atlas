@@ -111,7 +111,6 @@ pub(crate) fn try_edges(ctx: &Ctx, skip_doc: &[bool]) -> Vec<(usize, usize, usiz
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Conversion<'a> {
     From(&'a str, &'a str),
-    Display(&'a str),
 }
 
 fn type_args<'a>(ty: &'a str, paths: &[&str]) -> Option<Vec<&'a str>> {
@@ -148,14 +147,6 @@ fn mir_call(term: &str) -> Option<(Conversion<'_>, Option<&str>)> {
             let [dst] = args.as_slice() else { return None };
             Some((Conversion::From(receiver, dst), Some(method)))
         }
-        "to_string"
-            if matches!(
-                trait_ty,
-                "ToString" | "std::string::ToString" | "alloc::string::ToString"
-            ) =>
-        {
-            Some((Conversion::Display(receiver), Some(method)))
-        }
         "from_residual" => {
             let args = type_args(
                 trait_ty,
@@ -187,7 +178,6 @@ fn is_concrete(ctx: &Ctx, index: usize, key: Conversion<'_>) -> bool {
     };
     let types = match key {
         Conversion::From(src, dst) if src != dst => [src, dst],
-        Conversion::Display(ty) => [ty, ""],
         _ => return false,
     };
     let generic = |name: &str| {
@@ -215,7 +205,6 @@ fn compiled_impl<'a>(ctx: &Ctx, index: usize, f: &'a ParsedMirFn) -> Option<Conv
         d.sym.method()?,
     ) {
         ("core", "convert/From#", "from") => Conversion::From(receiver, f.return_ty.as_deref()?),
-        ("core", "fmt/Display#", "fmt") => Conversion::Display(receiver.strip_prefix('&')?),
         _ => return None,
     };
     is_concrete(ctx, index, key).then_some(key)
@@ -236,10 +225,6 @@ fn is_standard_call(ctx: &Ctx, from: usize, method: &str) -> bool {
                     "into" => {
                         package == Some("core")
                             && sym.ends_with(" convert/impl#[T][`Into<U>`]into().")
-                    }
-                    "to_string" => {
-                        package == Some("alloc")
-                            && sym.ends_with(" string/impl#[T][ToString]to_string().")
                     }
                     _ => false,
                 }
@@ -263,7 +248,7 @@ pub(crate) fn mir_edges(
             let MirFnHeader::ImplMethod { method, .. } = &f.header else {
                 continue;
             };
-            if matches!(method.as_str(), "from" | "fmt")
+            if method == "from"
                 && let Some(to) = index.resolve_caller(pkg, target_idx, f, &mut stats)
                 && let Some(key) = compiled_impl(ctx, to, f)
             {
@@ -313,9 +298,6 @@ pub(crate) fn mir_edges(
                                         !index.mir_type_ambiguous(target, src)
                                             && !index.mir_type_ambiguous(target, dst)
                                     }
-                                    Conversion::Display(ty) => {
-                                        !index.mir_type_ambiguous(target, ty)
-                                    }
                                 })
                     })
                     .map(|&(_, _, to)| to);
@@ -327,7 +309,6 @@ pub(crate) fn mir_edges(
                 }
                 let via = match (method, key) {
                     (Some("into"), Conversion::From(_, dst)) => Some(format!("into(From) {dst}")),
-                    (_, Conversion::Display(ty)) => Some(format!("to_string(Display) {ty}")),
                     _ => None,
                 };
                 out.push((
