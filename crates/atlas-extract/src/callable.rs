@@ -27,7 +27,9 @@ use crate::adapters;
 use crate::index::{Pos, Range};
 use crate::par;
 use crate::symbol::Symbol;
-use crate::syntax::{BindPat, CallArgs, CallableExpr, ClosureInfo, MacroClosure, Syntax};
+use crate::syntax::{
+    BindPat, CallArgs, CallableBind, CallableExpr, ClosureInfo, MacroClosure, Syntax,
+};
 use crate::{Ctx, trait_name};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -144,6 +146,8 @@ impl ExecEvidence {
 struct WorkspaceParamSummary<'a> {
     /// Workspace `Def` index -> parameter indices (in `FnSig::inputs`) that are executed.
     exec_params: HashMap<usize, HashSet<usize>>,
+    /// Local call arguments executed by a workspace caller's actual runner.
+    local_exec_args: HashSet<(usize, Pos, usize)>,
     /// Workspace `Def` index -> parameter index returned unchanged without executing it.
     passthrough_params: HashMap<usize, usize>,
     /// Workspace `Def` index -> whether `FnSig::inputs[0]` is `self`.
@@ -168,11 +172,12 @@ enum CallableVal {
     Closure(usize),
 }
 
-/// A parameter value tracked when analyzing which parameters of a workspace function are executed.
+/// A callable or parameter value tracked while summarizing a workspace function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ParamVal {
     Param(usize),
     Closure(usize),
+    Function(usize),
 }
 
 /// A parameter key inside a workspace function: SCIP local symbol when present, or identifier
@@ -1148,6 +1153,38 @@ fn call_executes_arg(
     )
 }
 
+/// Treat an inline combinator callback's first parameter like a binding of the payload.
+fn combinator_receiver_binds(ctx: &Ctx<'_>, doc: usize, syn: &Syntax) -> Vec<CallableBind> {
+    syn.callable
+        .call_args
+        .iter()
+        .filter_map(|ca| {
+            let receiver = ca.recv.as_ref()?;
+            let sym = Symbol::parse(ctx.symbol_at(doc, ca.at)?)?;
+            if sym.package != "core" {
+                return None;
+            }
+            let owner = sym.owner_type().or_else(|| {
+                sym.impl_of()
+                    .map(|(ty, _)| ty.split('<').next().unwrap_or(ty))
+            })?;
+            let arg = match (owner, sym.method()?) {
+                ("Option" | "Result", "map" | "and_then" | "inspect") => 0,
+                ("Option", "map_or" | "map_or_else") => 1,
+                _ => return None,
+            };
+            let (_, CallableExpr::Closure(at)) = ca.args.iter().find(|(i, _)| *i == arg)? else {
+                return None;
+            };
+            let closure = syn.callable.closures.iter().find(|cl| cl.at == *at)?;
+            Some(CallableBind {
+                pat: BindPat::Single(closure.params.first().copied().flatten()?),
+                init: receiver.clone(),
+            })
+        })
+        .collect()
+}
+
 /// Collects every `CallableExpr::Tuple` branch reachable directly or through `CallableExpr::AnyOf`
 /// (e.g. `if c { (a, f1) } else { (b, f2) }`), preserving per-slot element positions.
 fn collect_tuple_branches<'a>(expr: &'a CallableExpr, out: &mut Vec<&'a [CallableExpr]>) {
@@ -1214,10 +1251,16 @@ fn eval_param_expr<'a>(
         };
     }
     match expr {
-        CallableExpr::Local(pos) => local_key_at(ctx, doc, *pos)
-            .and_then(|s| local_vals.get(&s))
-            .cloned()
-            .unwrap_or_default(),
+        CallableExpr::Local(pos) | CallableExpr::Path(pos) => {
+            if let Some(vals) = local_key_at(ctx, doc, *pos).and_then(|key| local_vals.get(&key)) {
+                vals.clone()
+            } else {
+                ctx.symbol_at(doc, *pos)
+                    .and_then(|raw| ctx.resolve(raw, doc, *pos))
+                    .map(|callee| BTreeSet::from([ParamVal::Function(callee)]))
+                    .unwrap_or_default()
+            }
+        }
         CallableExpr::Closure(at) => closure_idx_by_at
             .get(at)
             .copied()
@@ -1240,7 +1283,6 @@ fn eval_param_expr<'a>(
         CallableExpr::Index(base) => rec(base, None),
         CallableExpr::AnyOf(opts) => opts.iter().flat_map(|o| rec(o, None)).collect(),
         CallableExpr::MethodCall { .. }
-        | CallableExpr::Path(_)
         | CallableExpr::Struct(_)
         | CallableExpr::Tuple(_)
         | CallableExpr::Other => BTreeSet::new(),
@@ -1461,6 +1503,7 @@ fn analyze_workspace_params<'a>(
         range: Range,
         closures: Vec<ClosureInfo>,
         closure_by_at: HashMap<Pos, usize>,
+        param_count: usize,
         param_syms: Vec<(usize, LocalKey<'a>)>,
     }
 
@@ -1490,10 +1533,20 @@ fn analyze_workspace_params<'a>(
                 param_syms.push((p_idx, key));
             }
         }
-        if param_syms.is_empty() {
+        let range = def.range;
+        let calls = &syn.callable.call_args;
+        let call_start = calls.partition_point(|c| c.at < range.start);
+        if param_syms.is_empty()
+            && !calls[call_start..]
+                .iter()
+                .take_while(|c| range.contains(c.at))
+                .any(|c| {
+                    ctx.symbol_at(doc, c.at)
+                        .is_some_and(|raw| ctx.resolve(raw, doc, c.at).is_some())
+                })
+        {
             continue;
         }
-        let range = def.range;
         let closures: Vec<ClosureInfo> = syn
             .callable
             .closures
@@ -1512,11 +1565,15 @@ fn analyze_workspace_params<'a>(
             range,
             closures,
             closure_by_at,
+            param_count: sig.inputs.len(),
             param_syms,
         });
     }
 
     let mut exec_params: HashMap<usize, HashSet<usize>> = HashMap::new();
+    // (callee, runner parameter) -> argument indices executed by an observed runner.
+    let mut runner_exec_args: HashMap<(usize, usize), HashSet<usize>> = HashMap::new();
+    let mut local_exec_args = HashSet::new();
     let mut passthrough_params: HashMap<usize, usize> = HashMap::new();
     let mut trait_exec_params: HashMap<(String, String), HashSet<usize>> = HashMap::new();
     let mut executed_fields: HashSet<&'a str> = HashSet::new();
@@ -1671,12 +1728,24 @@ fn analyze_workspace_params<'a>(
         }
     }
 
+    let receiver_binds: Vec<_> = ctx
+        .syntax
+        .iter()
+        .enumerate()
+        .map(|(doc, syn)| {
+            syn.as_ref()
+                .filter(|_| !skip_doc[doc])
+                .map_or_else(Vec::new, |syn| combinator_receiver_binds(ctx, doc, syn))
+        })
+        .collect();
+
     // Fixed-point propagation of `exec_params` and `trait_exec_params` across workspace calls
     // (capped at 32 iterations to cover deep chains like RTT's 8-hop `make_source` forwarding).
     for _ in 0..32 {
         let mut changed = false;
         let snapshot_ws = WorkspaceParamSummary {
             exec_params: exec_params.clone(),
+            local_exec_args: HashSet::new(),
             passthrough_params: passthrough_params.clone(),
             has_self: has_self.clone(),
             trait_exec_params: trait_exec_params.clone(),
@@ -1815,10 +1884,25 @@ fn analyze_workspace_params<'a>(
                     .or_default()
                     .insert(ParamVal::Param(*p_idx));
             }
+            // Closure inputs occupy their own slots after the function's parameter indices.
+            let first_closure_slot = body.param_count;
+            let mut closure_param_slots = Vec::new();
+            for (k, cl) in body.closures.iter().enumerate() {
+                for (arg, pos) in cl.params.iter().enumerate() {
+                    if let Some(key) = pos.and_then(|p| local_key_at(ctx, body.doc, p)) {
+                        let slot = first_closure_slot + closure_param_slots.len();
+                        closure_param_slots.push((k, arg));
+                        local_vals
+                            .entry(key)
+                            .or_default()
+                            .insert(ParamVal::Param(slot));
+                    }
+                }
+            }
             // Local value propagation within `body`.
             for _ in 0..8 {
                 let mut lchanged = false;
-                for b in &syn.callable.binds {
+                for b in syn.callable.binds.iter().chain(&receiver_binds[body.doc]) {
                     match &b.pat {
                         BindPat::Single(p) => {
                             if !body.range.contains(*p)
@@ -1945,6 +2029,7 @@ fn analyze_workspace_params<'a>(
                         ParamVal::Closure(k) => {
                             *inner_changed |= active_closures.insert(k);
                         }
+                        ParamVal::Function(_) => {}
                     }
                 }
             }
@@ -2144,6 +2229,69 @@ fn analyze_workspace_params<'a>(
                 }
             }
 
+            let mut closure_exec_args: HashMap<usize, HashSet<usize>> = HashMap::new();
+            for slot in found_params.extract_if(|p| *p >= first_closure_slot) {
+                let (closure, arg) = closure_param_slots[slot - first_closure_slot];
+                closure_exec_args.entry(closure).or_default().insert(arg);
+            }
+
+            // Use only actual runners supplied at live call sites. Record their callback effects
+            // separately, so executing one runner doesn't mark every caller's values as executed.
+            for ca in syn.callable.call_args[ca_start..]
+                .iter()
+                .take_while(|c| body.range.contains(c.at))
+            {
+                if ctx.enclosing(body.doc, ca.at) != Some(body.def_idx)
+                    || !is_live(ca.at, &active_closures)
+                {
+                    continue;
+                }
+                if let Some(raw) = ctx.symbol_at(body.doc, ca.at) {
+                    let Some(callee) = ctx.resolve(raw, body.doc, ca.at) else {
+                        continue;
+                    };
+                    for (arg_idx, arg_expr) in &ca.args {
+                        let idx = call_arg_to_param(ca.method, has_self[callee], *arg_idx);
+                        let actuals = eval_param_expr(
+                            ctx,
+                            body.doc,
+                            syn,
+                            arg_expr,
+                            None,
+                            &local_vals,
+                            &local_tuple_vals,
+                            &body.closure_by_at,
+                            &snapshot_ws.passthrough_params,
+                            0,
+                        );
+                        for actual in actuals {
+                            let executed = match actual {
+                                ParamVal::Closure(k) => closure_exec_args.get(&k),
+                                ParamVal::Function(f) => snapshot_ws.exec_params.get(&f),
+                                ParamVal::Param(p) => runner_exec_args.get(&(body.def_idx, p)),
+                            };
+                            if let Some(args) = executed.cloned() {
+                                let entry = runner_exec_args.entry((callee, idx)).or_default();
+                                for arg in args {
+                                    changed |= entry.insert(arg);
+                                }
+                            }
+                        }
+                    }
+                } else if !ca.method
+                    && let Some(key) = local_key_at(ctx, body.doc, ca.at)
+                    && let Some(runners) = local_vals.get(&key)
+                {
+                    for runner in runners {
+                        if let ParamVal::Param(p) = runner
+                            && let Some(args) = runner_exec_args.get(&(body.def_idx, *p))
+                        {
+                            local_exec_args.extend(args.iter().map(|&arg| (body.doc, ca.at, arg)));
+                        }
+                    }
+                }
+            }
+
             if !found_params.is_empty() {
                 // If a function executes its parameter, it is not a dormant passthrough.
                 if let Some(&pass_arg) = passthrough_params.get(&body.def_idx) {
@@ -2181,6 +2329,7 @@ fn analyze_workspace_params<'a>(
 
     WorkspaceParamSummary {
         exec_params,
+        local_exec_args,
         passthrough_params,
         has_self,
         trait_exec_params,
@@ -2396,6 +2545,7 @@ fn analyze_document(
         return (HashSet::new(), HashSet::new(), HashMap::new());
     };
     let d = &ctx.ix.documents[doc];
+    let receiver_binds = combinator_receiver_binds(ctx, doc, syn);
     let mut active_refs = HashSet::new();
     let mut spawn_refs = HashSet::new();
     let mut inferred_refs = HashMap::new();
@@ -2438,7 +2588,7 @@ fn analyze_document(
 
         for _ in 0..16 {
             let mut changed = false;
-            for b in &syn.callable.binds {
+            for b in syn.callable.binds.iter().chain(&receiver_binds) {
                 match &b.pat {
                     BindPat::Single(p) => {
                         if !range.contains(*p) || ctx.enclosing(doc, *p) != Some(from) {
@@ -2817,6 +2967,9 @@ fn analyze_document(
                         Some(members),
                     );
                     let (arg_spawn, arg_inf) = match arg_exec {
+                        ArgExec::None if ws.local_exec_args.contains(&(doc, ca.at, *arg_idx)) => {
+                            (false, None)
+                        }
                         ArgExec::None => continue,
                         ArgExec::Confirmed { spawn } => (spawn, None),
                         ArgExec::Inferred(via) => (false, Some(via)),

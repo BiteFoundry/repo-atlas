@@ -520,6 +520,8 @@ pub struct ClosureInfo {
     pub range: Range,
     /// Span of the closure body expression.
     pub body: Range,
+    /// Binding positions for simple parameters, in argument order.
+    pub params: Vec<Option<Pos>>,
 }
 
 /// Expression form relevant to tracking callable values (function items, function pointers,
@@ -3817,6 +3819,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             at: self.pos(e.span().start()),
             range,
             body: self.range(e.body.span()),
+            params: e
+                .inputs
+                .iter()
+                .map(|pat| self.bind_pat_ident(pat))
+                .collect(),
         });
         for expr in cfg::from_syn_attrs(&e.attrs) {
             self.out.cfg_scopes.push((range, expr));
