@@ -117,10 +117,18 @@ pub(crate) struct LiveLocalDrop {
     pub proven_enum_inners: Vec<(String, DropPathKind)>,
 }
 
+/// One live typed projection drop (`drop((<place>: <ty>))`) found by CFG + drop-flag analysis.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LiveProjectionDrop {
+    pub ty: String,
+    pub path_kind: DropPathKind,
+}
+
 /// Result of analyzing one [`ParsedMirFn`]'s control flow and boolean drop flags.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FnDropAnalysis {
     pub live: Vec<LiveLocalDrop>,
+    pub live_projections: Vec<LiveProjectionDrop>,
     pub dead_drops: Vec<u32>,
 }
 
@@ -454,6 +462,71 @@ fn parse_local_drop_terminator(term: &str) -> Option<u32> {
         return None;
     }
     parse_local_id(inside)
+}
+
+/// Parses a typed projection `drop((<place>: <Type>)) -> ...;` terminator (covering `local_field`,
+/// `deref_field`, and `variant_downcast`), returning `(type_str, optional_variant_guard)`.
+/// Rejects untyped projections like `drop((*_1))` and `drop(_1[_2])`.
+fn parse_typed_projection_drop_terminator(term: &str) -> Option<(String, Option<(u32, u8)>)> {
+    let (before_arrow, _) = term.rsplit_once("->")?;
+    let inside = before_arrow
+        .trim()
+        .strip_prefix("drop(")?
+        .strip_suffix(')')?
+        .trim();
+    let inner = inside.strip_prefix('(')?.strip_suffix(')')?;
+    let ib = inner.as_bytes();
+    let (mut angle, mut paren, mut bracket, mut brace) = (0i32, 0i32, 0i32, 0i32);
+    let mut colon = None;
+    let mut i = 0;
+    while i < ib.len() {
+        if (ib[i] == b'-' && ib.get(i + 1) == Some(&b'>'))
+            || (ib[i] == b':' && ib.get(i + 1) == Some(&b':'))
+        {
+            i += 2;
+            continue;
+        }
+        match ib[i] {
+            b'<' => angle += 1,
+            b'>' => angle = (angle - 1).max(0),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'[' => bracket += 1,
+            b']' => bracket = (bracket - 1).max(0),
+            b'{' => brace += 1,
+            b'}' => brace = (brace - 1).max(0),
+            b':' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                colon = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let colon = colon?;
+    let place = inner[..colon].trim();
+    let ty = inner[colon + 1..].trim();
+    if place.is_empty() || ty.is_empty() {
+        return None;
+    }
+    Some((ty.to_string(), parse_variant_downcast_guard(place)))
+}
+
+/// Extracts `(local_id, variant_bit)` from `(_N as Some).0` / `(_N as Ok).0` / `(_N as Err).0`.
+fn parse_variant_downcast_guard(place: &str) -> Option<(u32, u8)> {
+    let (base, field) = place.rsplit_once('.')?;
+    if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let downcast = base.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let (lhs, variant) = downcast.split_once(" as ")?;
+    let local = parse_local_id(lhs.trim())?;
+    let bit = match variant.trim() {
+        "Some" | "Ok" => 1,
+        "Err" => 2,
+        _ => return None,
+    };
+    Some((local, bit))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -919,31 +992,38 @@ fn parse_mut_ref_enum_wrap(raw: &str) -> Option<EnumWrapKind> {
     parse_enum_wrap_type(rest)
 }
 
-/// Classifies an `Option`/`Result` variant constructor RHS into a 2-bit liveness mask:
-/// bit 0 (`1`) = `Some`/`Ok`, bit 1 (`2`) = `Err`, `0` = `None` or unrecognized.
-fn classify_enum_variant_ctor(rhs: &str, is_result: bool) -> u8 {
+/// Bit 2 of `DropFlowState::enum_wraps`: marks an `Option`/`Result` local whose variant is
+/// unknown (e.g. returned from a callee or extracted from a tuple) rather than provably `None`.
+const ENUM_UNKNOWN: u8 = 1 << 2;
+
+/// Classifies an `Option`/`Result` variant constructor RHS into a known 2-bit liveness mask:
+/// `Some(1)` = `Some`/`Ok`, `Some(2)` = `Err`, `Some(0)` = `None`, `None` = unrecognized.
+fn classify_enum_variant_ctor(rhs: &str, is_result: bool) -> Option<u8> {
     let s = rhs.trim();
+    let s = s.strip_prefix("const ").unwrap_or(s).trim();
     let path = if let Some((open, close)) = find_param_parens(s) {
         if !s[close + 1..].trim().is_empty() {
-            return 0;
+            return None;
         }
         s[..open].trim()
     } else {
         s
     };
-    let Some((ty_part, variant)) = split_last_mir_segment(path) else {
-        return 0;
-    };
+    let (ty_part, variant) = split_last_mir_segment(path)?;
     if !is_result && is_std_option_base_path(ty_part) {
-        u8::from(variant == "Some")
+        match variant {
+            "Some" => Some(1),
+            "None" => Some(0),
+            _ => None,
+        }
     } else if is_result && is_std_result_base_path(ty_part) {
         match variant {
-            "Ok" => 1,
-            "Err" => 2,
-            _ => 0,
+            "Ok" => Some(1),
+            "Err" => Some(2),
+            _ => None,
         }
     } else {
-        0
+        None
     }
 }
 
@@ -1156,16 +1236,30 @@ impl DropFlowState {
 pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
     let mut out = FnDropAnalysis::default();
 
-    // Collect every basic block that executes a local `drop(_N)`.
+    // Collect every basic block that executes a local `drop(_N)` or typed projection `drop((p: T))`.
+    struct ProjDropSite {
+        bb_id: u32,
+        is_cleanup: bool,
+        ty: String,
+        variant_guard: Option<(u32, u8)>,
+    }
     let mut all_local_drops: Vec<(u32, bool, u32)> = Vec::new();
+    let mut all_proj_drops: Vec<ProjDropSite> = Vec::new();
     for bb in func.blocks.values() {
-        if let Some(term) = &bb.terminator
-            && let Some(local) = parse_local_drop_terminator(term)
-        {
-            all_local_drops.push((bb.id, bb.is_cleanup, local));
+        if let Some(term) = &bb.terminator {
+            if let Some(local) = parse_local_drop_terminator(term) {
+                all_local_drops.push((bb.id, bb.is_cleanup, local));
+            } else if let Some((ty, variant_guard)) = parse_typed_projection_drop_terminator(term) {
+                all_proj_drops.push(ProjDropSite {
+                    bb_id: bb.id,
+                    is_cleanup: bb.is_cleanup,
+                    ty,
+                    variant_guard,
+                });
+            }
         }
     }
-    if all_local_drops.is_empty() || !func.blocks.contains_key(&0) {
+    if (all_local_drops.is_empty() && all_proj_drops.is_empty()) || !func.blocks.contains_key(&0) {
         return out;
     }
 
@@ -1443,7 +1537,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                             }
                             was
                         } else {
-                            classify_enum_variant_ctor(rhs, is_result)
+                            classify_enum_variant_ctor(rhs, is_result).unwrap_or(ENUM_UNKNOWN)
                         };
                         st.enum_wraps[eidx] = live_mask;
                     } else if let Some(&eridx) = tracked_enum_ref_idx.get(&id) {
@@ -1732,7 +1826,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                     if let Some(idx) = ret_lhs_bool {
                         nst.bools[idx] = BoolVal::Top;
                     }
-                    let mut transferred_enum: u8 = 0;
+                    let mut transferred_enum: Option<u8> = None;
                     let mut transferred_struct_vec: u64 = 0;
                     if let Some((_, callee, args)) = &parsed_call {
                         let opt_op = classify_option_mut_callee(callee);
@@ -1742,7 +1836,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                             && let Some(&eridx) = tracked_enum_ref_idx.get(&arg0_id)
                             && let LocalRefTarget::Local(src_eidx) = st.enum_refs[eridx]
                         {
-                            transferred_enum = st.enum_wraps[src_eidx];
+                            transferred_enum = Some(st.enum_wraps[src_eidx]);
                             if let Some(&src_sidx) = struct_vec_idx.get(&tracked_enum_ids[src_eidx])
                             {
                                 transferred_struct_vec = st.struct_vecs[src_sidx];
@@ -1766,7 +1860,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                             nst.struct_vecs[sidx] = transferred_struct_vec;
                         }
                         if let Some(&eidx) = tracked_enum_idx.get(&lhs_id) {
-                            nst.enum_wraps[eidx] = transferred_enum;
+                            nst.enum_wraps[eidx] = transferred_enum.unwrap_or(ENUM_UNKNOWN);
                         }
                         if let Some(&eridx) = tracked_enum_ref_idx.get(&lhs_id) {
                             nst.enum_refs[eridx] = LocalRefTarget::Unknown;
@@ -1794,7 +1888,12 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                                     nst.enum_wraps[target_eidx] = 1;
                                 }
                                 OptionMutOp::Take | OptionMutOp::ClearOrUnknown => {
-                                    nst.enum_wraps[target_eidx] = 0;
+                                    nst.enum_wraps[target_eidx] =
+                                        if matches!(eff, OptionMutOp::Take) {
+                                            0
+                                        } else {
+                                            ENUM_UNKNOWN
+                                        };
                                     if let Some(&sidx) =
                                         struct_vec_idx.get(&tracked_enum_ids[target_eidx])
                                     {
@@ -1891,7 +1990,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                 entry.0 = true;
             }
             if let Some(&eidx) = tracked_enum_idx.get(&local)
-                && st.enum_wraps[eidx] != 0
+                && (st.enum_wraps[eidx] & 0b11) != 0
             {
                 let mask = st.enum_wraps[eidx];
                 let slots = live_enums_by_local.entry(local).or_default();
@@ -2010,6 +2109,37 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
             proven_vec_elems,
             proven_enum_inners,
         });
+    }
+    let mut live_proj_by_ty: HashMap<String, (bool, bool)> = HashMap::new();
+    for proj in all_proj_drops {
+        let Some(st) = pre_term_state.get(&proj.bb_id) else {
+            continue;
+        };
+        if let Some((enum_local, bit)) = proj.variant_guard
+            && let Some(&eidx) = tracked_enum_idx.get(&enum_local)
+            && (st.enum_wraps[eidx] & (bit | ENUM_UNKNOWN)) == 0
+        {
+            continue;
+        }
+        let entry = live_proj_by_ty.entry(proj.ty).or_insert((false, false));
+        if proj.is_cleanup {
+            entry.1 = true;
+        } else {
+            entry.0 = true;
+        }
+    }
+    let mut proj_tys: Vec<String> = live_proj_by_ty.keys().cloned().collect();
+    proj_tys.sort_unstable();
+    for ty in proj_tys {
+        let (has_normal, has_cleanup) = live_proj_by_ty[&ty];
+        let path_kind = match (has_normal, has_cleanup) {
+            (true, true) => DropPathKind::NormalAndUnwind,
+            (true, false) => DropPathKind::NormalOnly,
+            (false, true) => DropPathKind::UnwindOnly,
+            (false, false) => continue,
+        };
+        out.live_projections
+            .push(LiveProjectionDrop { ty, path_kind });
     }
     let mut dead: Vec<u32> = dead_set
         .into_iter()
@@ -3470,7 +3600,7 @@ pub(crate) fn analyze_edges(
         for func in fns {
             let analysis = analyze_fn_drops(func);
             stats.dead_drops_pruned += analysis.dead_drops.len();
-            if analysis.live.is_empty() {
+            if analysis.live.is_empty() && analysis.live_projections.is_empty() {
                 continue;
             }
             let Some(caller_idx) = drop_index.resolve_caller(pkg_idx, target_idx, func, &mut stats)
@@ -3516,6 +3646,25 @@ pub(crate) fn analyze_edges(
                         for callee_idx in callees {
                             record_pair(caller_idx, callee_idx, *elem_path_kind);
                         }
+                    }
+                }
+            }
+            // 3. Concrete typed projection drops (`local_field`, `deref_field`, `variant_downcast`).
+            for proj in &analysis.live_projections {
+                if let Some(owned) = drop_index
+                    .resolve_mir_owned_type(pkg_idx, target_idx, &proj.ty, 0, false, &mut stats)
+                {
+                    let mut callees = Vec::new();
+                    let mut visited = HashSet::new();
+                    drop_index.collect_drop_callees(
+                        &owned,
+                        &mut visited,
+                        0,
+                        &mut stats,
+                        &mut callees,
+                    );
+                    for callee_idx in callees {
+                        record_pair(caller_idx, callee_idx, proj.path_kind);
                     }
                 }
             }
@@ -3805,7 +3954,7 @@ fn dead_cleanup_abort() -> a::Guard {
     }
 
     #[test]
-    fn ignores_field_and_deref_projection_drops_and_false_edges() {
+    fn handles_typed_field_projection_drops_and_ignores_untyped_deref_and_false_edges() {
         let mir = r#"
 fn proj_and_false_edge(_1: a::Guard) -> () {
     let mut _0: ();
@@ -3830,7 +3979,114 @@ fn proj_and_false_edge(_1: a::Guard) -> () {
         let fns = parse_mir_functions(mir);
         let analysis = analyze_fn_drops(&fns[0]);
         assert!(analysis.live.is_empty());
+        assert_eq!(analysis.live_projections.len(), 1);
+        assert_eq!(analysis.live_projections[0].ty, "a::Inner");
+        assert_eq!(
+            analysis.live_projections[0].path_kind,
+            DropPathKind::NormalOnly
+        );
         assert_eq!(analysis.dead_drops, vec![2]);
+    }
+
+    #[test]
+    fn typed_projection_drops_respect_parser_drop_flags_and_variant_downcast_none() {
+        assert_eq!(
+            parse_typed_projection_drop_terminator(
+                "drop((_8.1: writer::WriterHandle)) -> [return: bb1, unwind continue];"
+            ),
+            Some(("writer::WriterHandle".to_string(), None))
+        );
+        assert_eq!(
+            parse_typed_projection_drop_terminator(
+                "drop(((*_1).0: a::Guard)) -> [return: bb1, unwind continue];"
+            ),
+            Some(("a::Guard".to_string(), None))
+        );
+        assert_eq!(
+            parse_typed_projection_drop_terminator(
+                "drop(((_4 as Some).0: hotkey::HotkeyHandle)) -> [return: bb1, unwind continue];"
+            ),
+            Some(("hotkey::HotkeyHandle".to_string(), Some((4, 1))))
+        );
+        assert_eq!(
+            parse_typed_projection_drop_terminator(
+                "drop(((_5 as Err).0: a::ErrGuard)) -> [return: bb1, unwind continue];"
+            ),
+            Some(("a::ErrGuard".to_string(), Some((5, 2))))
+        );
+        assert_eq!(
+            parse_typed_projection_drop_terminator(
+                "drop((*_1)) -> [return: bb1, unwind continue];"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_typed_projection_drop_terminator(
+                "drop(_1[_2]) -> [return: bb1, unwind continue];"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_typed_projection_drop_terminator("drop(_1) -> [return: bb1, unwind continue];"),
+            None
+        );
+
+        let mir = r#"
+fn dead_field_proj_drop(_1: a::Pair) -> () {
+    let mut _0: ();
+    let mut _2: bool;
+    bb0: {
+        _2 = const true;
+        _2 = const false;
+        switchInt(copy _2) -> [0: bb2, otherwise: bb1];
+    }
+    bb1: {
+        drop((_1.1: a::Guard)) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        return;
+    }
+}
+
+fn variant_downcast_none_vs_unknown() -> () {
+    let mut _0: ();
+    let _1: std::option::Option<a::Guard>;
+    let _2: std::option::Option<a::Guard>;
+    let _3: ();
+    bb0: {
+        _1 = Option::<a::Guard>::None;
+        _2 = make_opt() -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _3 = may_panic() -> [return: bb2, unwind: bb3];
+    }
+    bb2: {
+        return;
+    }
+    bb3 (cleanup): {
+        drop(((_1 as Some).0: a::Guard)) -> [return: bb4, unwind terminate(cleanup)];
+    }
+    bb4 (cleanup): {
+        drop(((_2 as Some).0: a::Inner)) -> [return: bb5, unwind terminate(cleanup)];
+    }
+    bb5 (cleanup): {
+        resume;
+    }
+}
+"#;
+        let fns = parse_mir_functions(mir);
+        assert_eq!(fns.len(), 2);
+
+        let a_dead = analyze_fn_drops(&fns[0]);
+        assert!(a_dead.live_projections.is_empty());
+
+        let a_downcast = analyze_fn_drops(&fns[1]);
+        assert_eq!(a_downcast.live_projections.len(), 1);
+        assert_eq!(a_downcast.live_projections[0].ty, "a::Inner");
+        assert_eq!(
+            a_downcast.live_projections[0].path_kind,
+            DropPathKind::UnwindOnly
+        );
     }
 
     // ---- End-to-end extraction & conservative symbol-to-def mapping tests ----
