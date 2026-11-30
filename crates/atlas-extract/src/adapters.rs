@@ -94,8 +94,16 @@ pub(crate) struct Found {
 const VERBS: [&str; 8] = [
     "get", "post", "put", "delete", "patch", "head", "options", "any",
 ];
-const SPAWN_CRATES: [&str; 6] = ["tokio", "std", "async-std", "smol", "rayon", "actix-rt"];
-const SPAWN_NAMES: [&str; 3] = ["spawn", "spawn_blocking", "spawn_local"];
+const SPAWN_CRATES: [&str; 7] = [
+    "tokio",
+    "std",
+    "async-std",
+    "smol",
+    "rayon",
+    "rayon-core",
+    "actix-rt",
+];
+const SPAWN_NAMES: [&str; 4] = ["spawn", "spawn_blocking", "spawn_local", "spawn_fifo"];
 const CHAN_CRATES: [&str; 8] = [
     "tokio",
     "std",

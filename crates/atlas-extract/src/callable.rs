@@ -31,8 +31,16 @@ use crate::syntax::{BindPat, CallArgs, CallableExpr, ClosureInfo, MacroClosure, 
 use crate::{Ctx, trait_name};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-const SPAWN_CRATES: [&str; 6] = ["tokio", "std", "async-std", "smol", "rayon", "actix-rt"];
-const SPAWN_NAMES: [&str; 3] = ["spawn", "spawn_blocking", "spawn_local"];
+const SPAWN_CRATES: [&str; 7] = [
+    "tokio",
+    "std",
+    "async-std",
+    "smol",
+    "rayon",
+    "rayon-core",
+    "actix-rt",
+];
+const SPAWN_NAMES: [&str; 4] = ["spawn", "spawn_blocking", "spawn_local", "spawn_fifo"];
 
 /// Execution evidence for Rust function references across the workspace.
 pub(crate) struct ExecEvidence {
@@ -239,7 +247,9 @@ fn is_direct_spawn_symbol(raw: &str, sym: &Symbol, arg_idx: Option<usize>) -> bo
     if SPAWN_NAMES.contains(&name) && !raw.contains("process/") {
         return true;
     }
-    sym.package == "rayon" && name == "join"
+    matches!(sym.package.as_str(), "rayon" | "rayon-core")
+        && name == "join"
+        && arg_idx.is_none_or(|i| i <= 1)
 }
 
 fn is_direct_spawn_call(ctx: &Ctx<'_>, doc: usize, at: Pos) -> bool {
@@ -522,8 +532,9 @@ fn is_known_exec_api_name(name: &str, method: bool, arg_idx: usize) -> bool {
         }
     } else {
         match name {
-            "spawn" | "spawn_blocking" | "spawn_local" | "scope" | "catch_unwind" | "set_hook"
-            | "update_hook" | "from_fn" | "repeat_with" | "poll_fn" | "block_on" => arg_idx == 0,
+            "spawn" | "spawn_blocking" | "spawn_local" | "spawn_fifo" | "scope" | "scope_fifo"
+            | "in_place_scope" | "catch_unwind" | "set_hook" | "update_hook" | "from_fn"
+            | "repeat_with" | "poll_fn" | "block_on" => arg_idx == 0,
             "successors" => arg_idx == 1,
             "join" | "try_join" => arg_idx <= 1,
             _ => false,
@@ -895,6 +906,7 @@ fn external_call_executes_arg(
                     | "alloc"
                     | "tokio"
                     | "rayon"
+                    | "rayon-core"
                     | "futures"
                     | "futures-util"
                     | "itertools"
@@ -3078,5 +3090,341 @@ mod tests {
             false,
             0
         ));
+    }
+
+    #[test]
+    fn rayon_core_scip_symbols_are_recognized_for_spawn_and_scope() {
+        for raw in [
+            "rust-analyzer cargo rayon-core 1.13.0 spawn/spawn().",
+            "rust-analyzer cargo rayon-core 1.13.0 spawn/spawn_fifo().",
+            "rust-analyzer cargo rayon-core 1.13.0 scope/impl#[`Scope<'scope>`]spawn().",
+            "rust-analyzer cargo rayon-core 1.13.0 scope/impl#[`ScopeFifo<'scope>`]spawn_fifo().",
+            "rust-analyzer cargo rayon 1.12.0 spawn/spawn().",
+        ] {
+            let sym = Symbol::parse(raw).expect("symbol");
+            assert!(
+                is_direct_spawn_symbol(raw, &sym, Some(0)),
+                "expected direct spawn for {raw}"
+            );
+        }
+
+        for raw in [
+            "rust-analyzer cargo rayon-core 1.13.0 join/join().",
+            "rust-analyzer cargo rayon 1.12.0 join/join().",
+        ] {
+            let sym = Symbol::parse(raw).expect("symbol");
+            assert!(is_direct_spawn_symbol(raw, &sym, Some(0)), "{raw} arg 0");
+            assert!(is_direct_spawn_symbol(raw, &sym, Some(1)), "{raw} arg 1");
+            assert!(!is_direct_spawn_symbol(raw, &sym, Some(2)), "{raw} arg 2");
+        }
+
+        for raw in [
+            "rust-analyzer cargo rayon-core 1.13.0 thread_pool/impl#[ThreadPoolBuilder]spawn_handler().",
+            "rust-analyzer cargo other 0.1.0 join/join().",
+        ] {
+            let sym = Symbol::parse(raw).expect("symbol");
+            assert!(
+                !is_direct_spawn_symbol(raw, &sym, Some(0)),
+                "did not expect direct spawn for {raw}"
+            );
+        }
+
+        for name in ["scope", "scope_fifo", "in_place_scope"] {
+            assert!(is_known_exec_api_name(name, false, 0), "{name} arg 0");
+            assert!(!is_known_exec_api_name(name, false, 1), "{name} arg 1");
+        }
+    }
+
+    #[test]
+    fn rayon_core_callbacks_connect_and_unused_closure_stays_unlinked() {
+        use crate::index::{Def, Document, Index, Info, Kind, Ref, Sym};
+        use crate::workspace::{Package, Target, Workspace};
+        use crate::{Input, config::Config};
+        use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
+
+        let src = r#"fn cb_join_a() {}
+fn cb_join_b() {}
+fn cb_scope() {}
+fn cb_scope_fifo() {}
+fn cb_in_place() {}
+fn cb_spawn() {}
+fn cb_spawn_fifo() {}
+fn cb_unused() {}
+
+fn caller_join() {
+    rayon::join(|| cb_join_a(), || cb_join_b());
+}
+
+fn caller_scope() {
+    rayon::scope(|s| { s.spawn(|_| cb_scope()); });
+}
+
+fn caller_scope_fifo() {
+    rayon::scope_fifo(|s| { s.spawn_fifo(|_| cb_scope_fifo()); });
+}
+
+fn caller_in_place() {
+    rayon::in_place_scope(|s| { s.spawn(|_| cb_in_place()); });
+}
+
+fn caller_spawn() {
+    rayon::spawn(|| cb_spawn());
+}
+
+fn caller_spawn_fifo() {
+    rayon::spawn_fifo(|| cb_spawn_fifo());
+}
+
+fn caller_unused() {
+    let _cl = || cb_unused();
+}
+"#;
+        let find = |needle: &str| -> Pos {
+            let off = src.find(needle).expect(needle);
+            let before = &src[..off];
+            let line = before.bytes().filter(|&b| b == b'\n').count() as u32;
+            let col = before.rsplit('\n').next().unwrap_or("").len() as u32;
+            Pos { line, col }
+        };
+        let find_after = |anchor: &str, needle: &str| -> Pos {
+            let start = src.find(anchor).expect(anchor);
+            let rel = src[start..].find(needle).expect(needle);
+            let off = start + rel;
+            let before = &src[..off];
+            let line = before.bytes().filter(|&b| b == b'\n').count() as u32;
+            let col = before.rsplit('\n').next().unwrap_or("").len() as u32;
+            Pos { line, col }
+        };
+
+        let fn_names = [
+            "cb_join_a",
+            "cb_join_b",
+            "cb_scope",
+            "cb_scope_fifo",
+            "cb_in_place",
+            "cb_spawn",
+            "cb_spawn_fifo",
+            "cb_unused",
+            "caller_join",
+            "caller_scope",
+            "caller_scope_fifo",
+            "caller_in_place",
+            "caller_spawn",
+            "caller_spawn_fifo",
+            "caller_unused",
+        ];
+        let lines: Vec<&str> = src.lines().collect();
+        let mut defs = Vec::new();
+        let mut symbols = HashMap::new();
+        for name in fn_names {
+            let sym: Sym = format!("rust-analyzer cargo demo 0.1.0 {name}().").into();
+            let at = find(&format!("fn {name}("));
+            let end_line = (at.line as usize..lines.len())
+                .find(|&l| lines[l].ends_with('}'))
+                .expect("closing brace") as u32;
+            defs.push(Def {
+                symbol: sym.clone(),
+                at: Pos {
+                    line: at.line,
+                    col: at.col + 3,
+                },
+                range: Range {
+                    start: Pos {
+                        line: at.line,
+                        col: 0,
+                    },
+                    end: Pos {
+                        line: end_line,
+                        col: lines[end_line as usize].len() as u32,
+                    },
+                },
+            });
+            symbols.insert(
+                sym,
+                Info {
+                    kind: Kind::Function,
+                    doc: None,
+                    sig: None,
+                },
+            );
+        }
+
+        let find_call = |anchor: &str, needle: &str, skip: u32| -> Pos {
+            let start = src.find(anchor).expect(anchor);
+            let rel = src[start..].find(needle).expect(needle);
+            let off = start + rel + skip as usize;
+            let before = &src[..off];
+            let line = before.bytes().filter(|&b| b == b'\n').count() as u32;
+            let col = before.rsplit('\n').next().unwrap_or("").len() as u32;
+            Pos { line, col }
+        };
+
+        let refs = vec![
+            Ref {
+                symbol: "rust-analyzer cargo rayon-core 1.13.0 join/join().".into(),
+                at: find_call("fn caller_join", "::join(", 2),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo demo 0.1.0 cb_join_a().".into(),
+                at: find_after("fn caller_join", "cb_join_a"),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo demo 0.1.0 cb_join_b().".into(),
+                at: find_after("fn caller_join", "cb_join_b"),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo rayon-core 1.13.0 scope/scope().".into(),
+                at: find_call("fn caller_scope()", "::scope(", 2),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo rayon-core 1.13.0 scope/impl#[`Scope<'scope>`]spawn()."
+                    .into(),
+                at: find_call("fn caller_scope()", ".spawn(", 1),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo demo 0.1.0 cb_scope().".into(),
+                at: find_after("fn caller_scope()", "cb_scope"),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo rayon-core 1.13.0 scope/scope_fifo().".into(),
+                at: find_call("fn caller_scope_fifo", "::scope_fifo(", 2),
+            },
+            Ref {
+                symbol:
+                    "rust-analyzer cargo rayon-core 1.13.0 scope/impl#[`ScopeFifo<'scope>`]spawn_fifo()."
+                        .into(),
+                at: find_call("fn caller_scope_fifo", ".spawn_fifo(", 1),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo demo 0.1.0 cb_scope_fifo().".into(),
+                at: find_after("fn caller_scope_fifo", "cb_scope_fifo"),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo rayon-core 1.13.0 scope/in_place_scope().".into(),
+                at: find_call("fn caller_in_place", "::in_place_scope(", 2),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo rayon-core 1.13.0 scope/impl#[`Scope<'scope>`]spawn()."
+                    .into(),
+                at: find_call("fn caller_in_place", ".spawn(", 1),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo demo 0.1.0 cb_in_place().".into(),
+                at: find_after("fn caller_in_place", "cb_in_place"),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo rayon-core 1.13.0 spawn/spawn().".into(),
+                at: find_call("fn caller_spawn()", "::spawn(", 2),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo demo 0.1.0 cb_spawn().".into(),
+                at: find_after("fn caller_spawn()", "cb_spawn"),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo rayon-core 1.13.0 spawn/spawn_fifo().".into(),
+                at: find_call("fn caller_spawn_fifo", "::spawn_fifo(", 2),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo demo 0.1.0 cb_spawn_fifo().".into(),
+                at: find_after("fn caller_spawn_fifo", "cb_spawn_fifo"),
+            },
+            Ref {
+                symbol: "rust-analyzer cargo demo 0.1.0 cb_unused().".into(),
+                at: find_after("fn caller_unused", "cb_unused"),
+            },
+        ];
+
+        let mut ix = Index {
+            documents: vec![Document {
+                path: "demo/src/lib.rs".into(),
+                defs,
+                refs,
+                locals: Vec::new(),
+                local_occ: Vec::new(),
+                local_info: HashMap::new(),
+            }],
+            symbols,
+        };
+        ix.documents[0].refs.sort_by_key(|r| r.at);
+
+        let ws = Workspace {
+            packages: vec![Package {
+                name: "demo".into(),
+                dir: "demo".into(),
+                description: None,
+                deps: Some(vec!["rayon".into(), "rayon-core".into()]),
+                dev_deps: Some(Vec::new()),
+                targets: vec![Target {
+                    name: "demo".into(),
+                    kind: vec!["lib".into()],
+                    src_path: "demo/src/lib.rs".into(),
+                    optional_feature: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let repo = Repo {
+            name: "demo".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        };
+        let commit = BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        };
+        let read = |p: &str| (p == "demo/src/lib.rs").then(|| src.to_string());
+        let (atlas, _) = crate::extract(&Input {
+            index: &ix,
+            workspace: &ws,
+            config: &Config::default(),
+            repo,
+            commit,
+            read: &read,
+        });
+
+        let name_by_id: HashMap<&str, &str> = atlas
+            .base
+            .functions
+            .iter()
+            .map(|f| (f.id.as_str(), f.name.as_str()))
+            .collect();
+        let edge_kinds = |from: &str, to: &str| -> Vec<EdgeKind> {
+            atlas
+                .base
+                .edges
+                .iter()
+                .filter(|e| {
+                    name_by_id.get(e.from.as_str()) == Some(&from)
+                        && name_by_id.get(e.to.as_str()) == Some(&to)
+                })
+                .map(|e| e.kind)
+                .collect()
+        };
+
+        for (from, to) in [
+            ("caller_join", "cb_join_a"),
+            ("caller_join", "cb_join_b"),
+            ("caller_scope", "cb_scope"),
+            ("caller_scope_fifo", "cb_scope_fifo"),
+            ("caller_in_place", "cb_in_place"),
+            ("caller_spawn", "cb_spawn"),
+            ("caller_spawn_fifo", "cb_spawn_fifo"),
+        ] {
+            assert_eq!(
+                edge_kinds(from, to),
+                vec![EdgeKind::Spawn],
+                "expected spawn edge for {from} -> {to}"
+            );
+        }
+        assert_eq!(
+            edge_kinds("caller_unused", "cb_unused"),
+            vec![],
+            "unused closure must not create an edge"
+        );
     }
 }
