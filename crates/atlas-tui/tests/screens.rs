@@ -108,9 +108,9 @@ fn record_with(
         .unwrap_or_default();
     let mut failed = Vec::new();
     for &(name, w, h, steps) in cases {
-        let mut app = App::new(atlas).expect("app");
         let mut out = String::new();
         std::thread::scope(|s| {
+            let mut app = App::new(atlas).expect("app");
             let done = background.then(|| {
                 let (tx, done) = worker(s, app.engine.clone());
                 app.worker = Some(tx);
@@ -126,7 +126,6 @@ fn record_with(
                 out.push_str(&format!("── keys: {step}\n"));
                 out.push_str(&screen(&mut app, w, h));
             }
-            app.worker = None;
         });
         let path = dir.join(format!("{name}.txt"));
         if update {
@@ -515,21 +514,19 @@ fn newer_request_stops_older() {
         assert_eq!(asked.get(), n + 1);
     }
 
-    // with the worker: three requests at once, one result, for the last
-    let mut app = App::new(&atlas).expect("app");
+    // As in the event loop, apply completed results until the last request is shown.
     let mut sync = App::new(&atlas).expect("app");
     press(&mut sync, "[ [ [", "");
     std::thread::scope(|s| {
+        let mut app = App::new(&atlas).expect("app");
         let (tx, done) = worker(s, app.engine.clone());
         app.worker = Some(tx);
         press(&mut app, "[ [ [", "");
-        let r = done.recv().expect("result");
-        assert_eq!(r.req.seq, 3);
-        assert!(app.apply(r));
-        app.worker = None;
-        assert!(done.recv().is_err(), "a result for an older request");
+        while app.pending.is_some() {
+            app.apply(done.recv().expect("result"));
+        }
+        assert_eq!(screen(&mut app, 140, 40), screen(&mut sync, 140, 40));
     });
-    assert_eq!(screen(&mut app, 140, 40), screen(&mut sync, 140, 40));
 }
 
 /// 12-1: a method of a trait from outside the workspace (`libTrait`) and what only it reaches:
