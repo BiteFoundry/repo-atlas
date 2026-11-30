@@ -32,7 +32,17 @@
     ["guard_lib::owns_vec_holder_push", "guard_lib::<Guard as Drop>::drop"],
     ["guard_lib::envelope_return_or_panic", "guard_lib::<Guard as Drop>::drop"],
     ["guard_lib::vec_return_or_panic", "guard_lib::<Guard as Drop>::drop"],
-    ["guard_lib::vec_push_then_panic", "guard_lib::<Guard as Drop>::drop"]
+    ["guard_lib::vec_push_then_panic", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_box_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::take_box_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_box_holder", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_array_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_arr_holder", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_refcell_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_cell_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_mutex_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_rwlock_guard", "guard_lib::<Guard as Drop>::drop"],
+    ["guard_lib::owns_pin_box_guard", "guard_lib::<Guard as Drop>::drop"]
   ],
   "panic_unwind_only_pairs": [
     ["guard_lib::hold_then_panic", "guard_lib::<Guard as Drop>::drop"],
@@ -72,7 +82,11 @@
     "guard_lib::return_vec_guard",
     "guard_lib::forget_vec_guard",
     "guard_lib::manually_drop_vec_guard",
-    "guard_lib::pop_and_forget_vec_guard"
+    "guard_lib::pop_and_forget_vec_guard",
+    "guard_lib::return_box_guard",
+    "guard_lib::own_box_u8",
+    "guard_lib::own_zero_array_guard",
+    "guard_lib::own_pin_mut_ref_guard"
   ],
   "forbidden_cross_links": [
     ["app::main", "guard_lib::<Guard as Drop>::drop"],

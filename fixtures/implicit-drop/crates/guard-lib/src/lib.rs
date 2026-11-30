@@ -4,8 +4,11 @@
 //! same-name module disambiguation, cfg-gated `Drop` impls, local shadowing ambiguity, and
 //! unwind-only panic controls, paired with runtime `AtomicUsize` drop counter tests.
 
+use core::cell::{Cell, RefCell};
 use core::mem::ManuallyDrop;
+use core::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
 static SINGLE_INSTANCE_DROPS: AtomicUsize = AtomicUsize::new(0);
 static GUARD_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -384,6 +387,16 @@ pub struct VecHolder {
     pub items: Vec<Guard>,
 }
 
+/// Struct holding an owned `Box<Guard>`.
+pub struct BoxHolder {
+    pub boxed: Box<Guard>,
+}
+
+/// Struct holding an owned `[Guard; 2]`.
+pub struct ArrHolder {
+    pub arr: [Guard; 2],
+}
+
 /// Positive (struct field): owns `Envelope { inner: Guard }` and drops `Guard` on exit.
 pub fn owns_envelope() -> u32 {
     let env = Envelope {
@@ -599,6 +612,93 @@ pub fn pop_and_forget_vec_guard() {
     if let Some(g) = v.pop() {
         core::mem::forget(g);
     }
+}
+
+/// Positive (`Box<Guard>`): owns a boxed `Guard` and drops it on exit.
+pub fn owns_box_guard() -> u32 {
+    let b = Box::new(Guard { id: 240 });
+    b.id
+}
+
+/// Positive (`Box<Guard>` param): receives boxed `Guard` by value (trimmed MIR param `Box<Guard>`).
+pub fn take_box_guard(b: Box<Guard>) -> u32 {
+    b.id
+}
+
+/// Positive (`BoxHolder`): owns `Box<Guard>` through a struct field.
+pub fn owns_box_holder() -> u32 {
+    let h = BoxHolder {
+        boxed: Box::new(Guard { id: 241 }),
+    };
+    h.boxed.id
+}
+
+/// Positive (`[Guard; 2]`): owns a non-empty array of `Guard`s.
+pub fn owns_array_guard() -> u32 {
+    let a = [Guard { id: 242 }, Guard { id: 243 }];
+    a[0].id
+}
+
+/// Positive (`ArrHolder`): owns `[Guard; 2]` through a struct field.
+pub fn owns_arr_holder() -> u32 {
+    let h = ArrHolder {
+        arr: [Guard { id: 244 }, Guard { id: 245 }],
+    };
+    h.arr[0].id
+}
+
+/// Positive (`RefCell<Guard>`): owns `Guard` inside `RefCell`.
+pub fn owns_refcell_guard() -> u32 {
+    let c = RefCell::new(Guard { id: 246 });
+    c.borrow().id
+}
+
+/// Positive (`Cell<Guard>`): owns `Guard` inside `Cell`.
+pub fn owns_cell_guard() -> u32 {
+    let c = Cell::new(Guard { id: 247 });
+    let _ = &c;
+    247
+}
+
+/// Positive (`Mutex<Guard>`): owns `Guard` inside `Mutex`.
+pub fn owns_mutex_guard() -> u32 {
+    let m = Mutex::new(Guard { id: 248 });
+    m.lock().unwrap().id
+}
+
+/// Positive (`RwLock<Guard>`): owns `Guard` inside `RwLock`.
+pub fn owns_rwlock_guard() -> u32 {
+    let r = RwLock::new(Guard { id: 249 });
+    r.read().unwrap().id
+}
+
+/// Positive (`Pin<Box<Guard>>`): owns `Guard` inside nested `Pin<Box<_>>`.
+pub fn owns_pin_box_guard() -> u32 {
+    let p = Pin::new(Box::new(Guard { id: 250 }));
+    p.id
+}
+
+/// Negative (returned `Box<Guard>`): constructs and returns `Box<Guard>` without dropping locally.
+pub fn return_box_guard() -> Box<Guard> {
+    Box::new(Guard { id: 251 })
+}
+
+/// Negative (`Box<u8>`): owns a primitive inside `Box`, never dropping `Guard`.
+pub fn own_box_u8() -> u8 {
+    let b = Box::new(7u8);
+    *b
+}
+
+/// Negative (`[Guard; 0]`): zero-length array drops 0 `Guard`s.
+pub fn own_zero_array_guard() -> usize {
+    let a: [Guard; 0] = [];
+    a.len()
+}
+
+/// Negative (`Pin<&mut Guard>`): pins a mutable borrow without owning `Guard`.
+pub fn own_pin_mut_ref_guard(g: &mut Guard) -> u32 {
+    let p = Pin::new(g);
+    p.id
 }
 
 #[cfg(test)]
@@ -823,6 +923,48 @@ mod runtime_controls {
         assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
 
         pop_and_forget_vec_guard();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        // Always-owning std wrappers & arrays (2-1 controls).
+        assert_eq!(owns_box_guard(), 240);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(take_box_guard(Box::new(Guard::new(240))), 240);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_box_holder(), 241);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_array_guard(), 242);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 2);
+
+        assert_eq!(owns_arr_holder(), 244);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 2);
+
+        assert_eq!(owns_refcell_guard(), 246);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_cell_guard(), 247);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_mutex_guard(), 248);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_rwlock_guard(), 249);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_pin_box_guard(), 250);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let mut returned_box = return_box_guard();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        assert_eq!(own_pin_mut_ref_guard(&mut returned_box), 251);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(returned_box);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(own_box_u8(), 7);
+        assert_eq!(own_zero_array_guard(), 0);
         assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
     }
 

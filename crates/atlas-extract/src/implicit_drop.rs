@@ -567,9 +567,8 @@ fn parse_mir_const_usize(s: &str) -> Option<usize> {
     s.parse().ok()
 }
 
-/// Parses a MIR array type `[Elem; N]` (with optional surrounding `std::boxed::Box<...>`),
-/// returning `N`.
-fn parse_mir_array_len(s: &str) -> Option<usize> {
+/// Parses a MIR array type `[Elem; N]`, returning `(Elem, N)`.
+fn parse_mir_array_type(s: &str) -> Option<(&str, usize)> {
     let s = s.trim();
     let inner = s.strip_prefix('[')?.strip_suffix(']')?;
     let bytes = inner.as_bytes();
@@ -594,7 +593,15 @@ fn parse_mir_array_len(s: &str) -> Option<usize> {
             _ => {}
         }
     }
-    parse_mir_const_usize(&inner[semi? + 1..])
+    let sep = semi?;
+    let elem = inner[..sep].trim();
+    let len = parse_mir_const_usize(&inner[sep + 1..])?;
+    (!elem.is_empty()).then_some((elem, len))
+}
+
+/// Parses a MIR array type `[Elem; N]`, returning `N`.
+fn parse_mir_array_len(s: &str) -> Option<usize> {
+    parse_mir_array_type(s).map(|(_, len)| len)
 }
 
 /// Splits a MIR call expression before `->` (`[_lhs = ]callee(arg0, arg1, ...)`) into
@@ -1830,6 +1837,49 @@ fn is_std_drop_trait(symbol: &str, members: &HashSet<&str>) -> bool {
         && sym.descriptors.last() == Some(&Desc::Type("Drop".into()))
 }
 
+/// First non-lifetime, non-const-usize generic argument from a parsed MIR type argument list.
+fn first_mir_type_arg<'a>(args: &[&'a str]) -> Option<&'a str> {
+    args.iter()
+        .copied()
+        .find(|a| !a.starts_with('\'') && parse_mir_const_usize(a).is_none())
+}
+
+/// Whether `segments` names a std/core/alloc wrapper that unconditionally drops its first type arg.
+fn is_always_owning_std_mir_path(segments: &[String]) -> bool {
+    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    matches!(
+        segs.as_slice(),
+        ["std" | "alloc", "boxed", "Box"]
+            | ["std" | "core", "pin", "Pin"]
+            | ["std" | "core", "cell", "RefCell" | "Cell"]
+            | ["std", "sync", "Mutex" | "RwLock"]
+            | ["std", "sync", "poison", "mutex", "Mutex"]
+            | ["std", "sync", "poison", "rwlock", "RwLock"]
+    )
+}
+
+/// Whether SCIP `symbol` is an external std/core/alloc always-owning wrapper (never a workspace type).
+fn is_always_owning_std_scip_symbol(symbol: &str, members: &HashSet<String>) -> bool {
+    let Some(sym) = Symbol::parse(symbol) else {
+        return false;
+    };
+    if members.contains(sym.package.as_str()) {
+        return false;
+    }
+    let (Some(Desc::Namespace(ns)), Some(Desc::Type(ty))) =
+        (sym.descriptors.first(), sym.descriptors.last())
+    else {
+        return false;
+    };
+    matches!(
+        (sym.package.as_str(), ns.as_str(), ty.as_str()),
+        ("alloc" | "std", "boxed", "Box")
+            | ("core" | "std", "pin", "Pin")
+            | ("core" | "std", "cell", "RefCell" | "Cell")
+            | ("std", "sync", "Mutex" | "RwLock")
+    )
+}
+
 /// Computes a document's crate-relative module path segments (e.g. `crates/foo/src/a/b.rs` -> `["a", "b"]`).
 fn doc_module_segments(ctx: &Ctx, doc: usize, target_src: &str) -> Vec<String> {
     let d = &ctx.ix.documents[doc];
@@ -2487,6 +2537,10 @@ impl<'a> DropIndex<'a> {
                     return Some((*bound).clone());
                 }
                 let raw_sym = self.ctx.symbol_at(doc, *at)?;
+                if is_always_owning_std_scip_symbol(raw_sym, &self.members) {
+                    let inner = args.first()?;
+                    return self.ty_raw_to_owned_ty(doc, local_scope, inner, bindings, depth + 1);
+                }
                 if self.ctx.ix.kind(raw_sym) != Kind::Type {
                     return None;
                 }
@@ -2527,9 +2581,11 @@ impl<'a> DropIndex<'a> {
                     type_args,
                 })
             }
+            TyRaw::Slice(elem) => {
+                self.ty_raw_to_owned_ty(doc, local_scope, elem, bindings, depth + 1)
+            }
             TyRaw::Path { qself: true, .. }
             | TyRaw::Ref(_)
-            | TyRaw::Slice(_)
             | TyRaw::Dyn
             | TyRaw::Impl(_)
             | TyRaw::Other => None,
@@ -2560,17 +2616,37 @@ impl<'a> DropIndex<'a> {
                 .collect();
             return (!elems.is_empty()).then_some(OwnedTy::Tuple(elems));
         }
+        if let Some((elem, len)) = parse_mir_array_type(trimmed) {
+            return (len > 0)
+                .then(|| {
+                    self.resolve_mir_owned_type(pkg_idx, target_idx, elem, depth + 1, false, stats)
+                })
+                .flatten();
+        }
 
         let (concrete, raw_args) = parse_mir_type_base_and_args(trimmed)?;
         let last_seg = concrete.segments.last()?.as_str();
 
-        // Fast skip for std/core/alloc paths unless shadowed by a local workspace module.
+        // Fast skip for std/core/alloc paths unless shadowed by a local workspace module,
+        // unwrapping always-owning wrappers into their first type argument.
         if concrete.segments.len() >= 2
             && matches!(concrete.segments[0].as_str(), "std" | "core" | "alloc")
             && !self
                 .type_by_path
                 .contains_key(&(pkg_idx, concrete.segments.join("::")))
         {
+            if is_always_owning_std_mir_path(&concrete.segments)
+                && let Some(inner) = first_mir_type_arg(&raw_args)
+            {
+                return self.resolve_mir_owned_type(
+                    pkg_idx,
+                    target_idx,
+                    inner,
+                    depth + 1,
+                    false,
+                    stats,
+                );
+            }
             return None;
         }
 
@@ -2637,7 +2713,9 @@ impl<'a> DropIndex<'a> {
         stats: &mut AnalysisStats,
     ) -> Option<OwnedTy> {
         let trimmed = drop.ty.trim();
-        if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        if (trimmed.starts_with('(') && trimmed.ends_with(')'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        {
             return self.resolve_mir_owned_type(pkg_idx, target_idx, trimmed, 0, false, stats);
         }
         let (concrete, raw_args) = parse_mir_type_base_and_args(trimmed)?;
@@ -2650,7 +2728,7 @@ impl<'a> DropIndex<'a> {
                 .type_by_path
                 .contains_key(&(pkg_idx, concrete.segments.join("::")))
         {
-            return None;
+            return self.resolve_mir_owned_type(pkg_idx, target_idx, trimmed, 0, false, stats);
         }
 
         // For parameters `_1 .. _K`, resolve directly from the caller's SCIP/syn `FnSig`
@@ -2683,6 +2761,15 @@ impl<'a> DropIndex<'a> {
                         })
                     }
                     [] => {
+                        if matches!(
+                            last_seg,
+                            "Box" | "Pin" | "RefCell" | "Cell" | "Mutex" | "RwLock"
+                        ) && let Some(inner) = first_mir_type_arg(&raw_args)
+                        {
+                            return self.resolve_mir_owned_type(
+                                pkg_idx, target_idx, inner, 1, false, stats,
+                            );
+                        }
                         if self.drop_type_names.contains(last_seg) {
                             stats.unrecoverable_short_types += 1;
                         }
@@ -2752,6 +2839,24 @@ impl<'a> DropIndex<'a> {
         };
         let empty = HashMap::new();
         let owned = self.ty_raw_to_owned_ty(caller.doc, None, ty_raw, &empty, 0)?;
+        let expected_name = concrete.segments.last()?.as_str();
+        // Cross-check resolved SCIP type name (or unwrapped always-owning std wrapper) against MIR.
+        let wrapper_matches = matches!(
+            ty_raw,
+            TyRaw::Path { at, qself: false, .. }
+                if self.ctx.symbol_at(caller.doc, *at).is_some_and(|raw_sym| {
+                    is_always_owning_std_scip_symbol(raw_sym, &self.members)
+                        && Symbol::parse(raw_sym)
+                            .and_then(|p| match p.descriptors.last() {
+                                Some(Desc::Type(ty_name)) => Some(ty_name.as_str() == expected_name),
+                                _ => None,
+                            })
+                            .unwrap_or(false)
+                })
+        );
+        if wrapper_matches {
+            return Some(owned);
+        }
         let OwnedTy::Workspace { ref tid, .. } = owned else {
             return None;
         };
@@ -2759,8 +2864,7 @@ impl<'a> DropIndex<'a> {
         let Some(Desc::Type(ty_name)) = parsed.descriptors.last() else {
             return None;
         };
-        // Cross-check resolved SCIP type name against the MIR parameter type's final segment.
-        if ty_name.as_str() != concrete.segments.last()?.as_str() {
+        if ty_name.as_str() != expected_name {
             return None;
         }
         Some(owned)
