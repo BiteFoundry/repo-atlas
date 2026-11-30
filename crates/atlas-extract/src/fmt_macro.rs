@@ -355,7 +355,7 @@ fn peel_ty_raw<'t>(
     loop {
         match ty {
             TyRaw::Ref(inner) => ty = inner,
-            TyRaw::Slice(inner) if index_depth > 0 => {
+            TyRaw::Slice(inner) | TyRaw::Array(inner, _) if index_depth > 0 => {
                 ty = inner;
                 index_depth -= 1;
             }

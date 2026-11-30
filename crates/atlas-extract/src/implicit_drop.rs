@@ -112,6 +112,9 @@ pub(crate) struct LiveLocalDrop {
     /// Element MIR types of `Vec<T>` proven to hold live elements at reachable `drop(_N)` sites
     /// (directly when `_N` is a `Vec<T>` or via a proven non-empty `Vec<T>` moved into struct `_N`).
     pub proven_vec_elems: Vec<(String, DropPathKind)>,
+    /// Inner MIR types of `Option<T>` / `Result<T, E>` locals proven to hold a live variant
+    /// (`Some` / `Ok` / `Err`) at reachable `drop(_N)` sites.
+    pub proven_enum_inners: Vec<(String, DropPathKind)>,
 }
 
 /// Result of analyzing one [`ParsedMirFn`]'s control flow and boolean drop flags.
@@ -871,6 +874,108 @@ fn is_infallible_vec_method(callee: &str) -> bool {
     })
 }
 
+fn is_std_option_base_path(path: &str) -> bool {
+    let base = strip_mir_turbofish(path).0;
+    matches!(
+        base,
+        "Option" | "std::option::Option" | "core::option::Option"
+    )
+}
+
+fn is_std_result_base_path(path: &str) -> bool {
+    let base = strip_mir_turbofish(path).0;
+    matches!(
+        base,
+        "Result" | "std::result::Result" | "core::result::Result"
+    )
+}
+
+#[derive(Debug, Clone)]
+enum EnumWrapKind {
+    Option(String),
+    Result(String, String),
+}
+
+fn parse_enum_wrap_type(raw: &str) -> Option<EnumWrapKind> {
+    let (base, args) = parse_mir_type_base_and_args(raw)?;
+    let segs: Vec<&str> = base.segments.iter().map(String::as_str).collect();
+    let type_args: Vec<&str> = args
+        .into_iter()
+        .filter(|a| !a.starts_with('\'') && parse_mir_const_usize(a).is_none())
+        .collect();
+    match segs.as_slice() {
+        ["Option"] | ["std" | "core", "option", "Option"] if type_args.len() == 1 => {
+            Some(EnumWrapKind::Option(type_args[0].to_string()))
+        }
+        ["Result"] | ["std" | "core", "result", "Result"] if type_args.len() == 2 => Some(
+            EnumWrapKind::Result(type_args[0].to_string(), type_args[1].to_string()),
+        ),
+        _ => None,
+    }
+}
+
+fn parse_mut_ref_enum_wrap(raw: &str) -> Option<EnumWrapKind> {
+    let rest = raw.trim().strip_prefix("&mut ")?.trim();
+    parse_enum_wrap_type(rest)
+}
+
+/// Classifies an `Option`/`Result` variant constructor RHS into a 2-bit liveness mask:
+/// bit 0 (`1`) = `Some`/`Ok`, bit 1 (`2`) = `Err`, `0` = `None` or unrecognized.
+fn classify_enum_variant_ctor(rhs: &str, is_result: bool) -> u8 {
+    let s = rhs.trim();
+    let path = if let Some((open, close)) = find_param_parens(s) {
+        if !s[close + 1..].trim().is_empty() {
+            return 0;
+        }
+        s[..open].trim()
+    } else {
+        s
+    };
+    let Some((ty_part, variant)) = split_last_mir_segment(path) else {
+        return 0;
+    };
+    if !is_result && is_std_option_base_path(ty_part) {
+        u8::from(variant == "Some")
+    } else if is_result && is_std_result_base_path(ty_part) {
+        match variant {
+            "Ok" => 1,
+            "Err" => 2,
+            _ => 0,
+        }
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionMutOp {
+    Take,
+    Replace,
+    InsertLive,
+    ClearOrUnknown,
+}
+
+fn classify_option_mut_callee(callee: &str) -> OptionMutOp {
+    if let Some((ty_part, method)) = split_last_mir_segment(callee)
+        && is_std_option_base_path(ty_part)
+    {
+        return match method {
+            "take" => OptionMutOp::Take,
+            "replace" => OptionMutOp::Replace,
+            "insert" | "get_or_insert" => OptionMutOp::InsertLive,
+            _ => OptionMutOp::ClearOrUnknown,
+        };
+    }
+    OptionMutOp::ClearOrUnknown
+}
+
+fn is_infallible_option_method(callee: &str) -> bool {
+    split_last_mir_segment(callee).is_some_and(|(ty_part, method)| {
+        is_std_option_base_path(ty_part)
+            && matches!(method, "take" | "is_some" | "is_none" | "as_ref" | "as_mut")
+    })
+}
+
 /// Parses `&mut _N` into `Some(N)`.
 fn parse_mut_ref_local(rhs: &str) -> Option<u32> {
     let rest = rhs.trim().strip_prefix("&mut ")?.trim();
@@ -970,12 +1075,31 @@ impl VecRefTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRefTarget {
+    Unknown,
+    Local(usize),
+    Conflict,
+}
+
+impl LocalRefTarget {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, x) | (x, Self::Unknown) => x,
+            (a, b) if a == b => a,
+            _ => Self::Conflict,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct DropFlowState {
     bools: Vec<BoolVal>,
     vecs: Vec<bool>,
     vec_refs: Vec<VecRefTarget>,
     struct_vecs: Vec<u64>,
+    enum_wraps: Vec<u8>,
+    enum_refs: Vec<LocalRefTarget>,
 }
 
 impl DropFlowState {
@@ -1004,6 +1128,20 @@ impl DropFlowState {
         }
         for (c, n) in self.struct_vecs.iter_mut().zip(other.struct_vecs.iter()) {
             let joined = *c | *n;
+            if joined != *c {
+                *c = joined;
+                changed = true;
+            }
+        }
+        for (c, n) in self.enum_wraps.iter_mut().zip(other.enum_wraps.iter()) {
+            let joined = *c | *n;
+            if joined != *c {
+                *c = joined;
+                changed = true;
+            }
+        }
+        for (c, n) in self.enum_refs.iter_mut().zip(other.enum_refs.iter()) {
+            let joined = c.join(*n);
             if joined != *c {
                 *c = joined;
                 changed = true;
@@ -1177,6 +1315,48 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
             }
         }
     }
+    let mut tracked_enum_ids: Vec<u32> = func
+        .locals
+        .iter()
+        .filter(|(id, ty)| !param_ids.contains(id) && parse_enum_wrap_type(ty).is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    tracked_enum_ids.sort_unstable();
+    let tracked_enum_idx: HashMap<u32, usize> = tracked_enum_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+    let enum_wrap_kinds: Vec<EnumWrapKind> = tracked_enum_ids
+        .iter()
+        .map(|id| parse_enum_wrap_type(&func.locals[id]).expect("tracked enum wrap"))
+        .collect();
+
+    let mut tracked_enum_ref_ids: Vec<u32> = func
+        .locals
+        .iter()
+        .filter(|(id, ty)| !param_ids.contains(id) && parse_mut_ref_enum_wrap(ty).is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    tracked_enum_ref_ids.sort_unstable();
+    let tracked_enum_ref_idx: HashMap<u32, usize> = tracked_enum_ref_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+
+    // Include `Option::take` / `Option::replace` receiver locals that hold a tracked `Vec` so
+    // `struct_vecs` transfers cleanly on `Option<Vec<T>>::take`.
+    if !struct_vec_set.is_empty() {
+        for &eid in &tracked_enum_ids {
+            if let EnumWrapKind::Option(inner) = &enum_wrap_kinds[tracked_enum_idx[&eid]]
+                && parse_vec_elem_type(inner).is_some()
+            {
+                struct_vec_set.insert(eid);
+            }
+        }
+    }
+
     let mut struct_vec_ids: Vec<u32> = struct_vec_set.into_iter().collect();
     struct_vec_ids.sort_unstable();
     let struct_vec_idx: HashMap<u32, usize> = struct_vec_ids
@@ -1190,6 +1370,8 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         vecs: vec![false; tracked_vec_ids.len()],
         vec_refs: vec![VecRefTarget::Unknown; tracked_ref_ids.len()],
         struct_vecs: vec![0; struct_vec_ids.len()],
+        enum_wraps: vec![0; tracked_enum_ids.len()],
+        enum_refs: vec![LocalRefTarget::Unknown; tracked_enum_ref_ids.len()],
     };
     let mut in_state: HashMap<u32, DropFlowState> = HashMap::new();
     let mut pre_term_state: HashMap<u32, DropFlowState> = HashMap::new();
@@ -1232,6 +1414,17 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                             }
                         }
                     }
+                    if let Some(&eidx) = tracked_enum_idx.get(&id) {
+                        st.enum_wraps[eidx] = 0;
+                        for r in &mut st.enum_refs {
+                            if *r == LocalRefTarget::Local(eidx) {
+                                *r = LocalRefTarget::Unknown;
+                            }
+                        }
+                    }
+                    if let Some(&eridx) = tracked_enum_ref_idx.get(&id) {
+                        st.enum_refs[eridx] = LocalRefTarget::Unknown;
+                    }
                 }
                 continue;
             }
@@ -1239,6 +1432,45 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                 let lhs = lhs_raw.trim();
                 let rhs = rhs_raw.trim();
                 if let Some(id) = parse_local_id(lhs) {
+                    if let Some(&eidx) = tracked_enum_idx.get(&id) {
+                        let is_result = matches!(enum_wrap_kinds[eidx], EnumWrapKind::Result(_, _));
+                        let live_mask = if let Some(src) = parse_copy_or_move_local(rhs)
+                            && let Some(&src_eidx) = tracked_enum_idx.get(&src)
+                        {
+                            let was = st.enum_wraps[src_eidx];
+                            if parse_move_local(rhs).is_some() {
+                                st.enum_wraps[src_eidx] = 0;
+                            }
+                            was
+                        } else {
+                            classify_enum_variant_ctor(rhs, is_result)
+                        };
+                        st.enum_wraps[eidx] = live_mask;
+                    } else if let Some(&eridx) = tracked_enum_ref_idx.get(&id) {
+                        st.enum_refs[eridx] = if let Some(e_id) = parse_mut_ref_local(rhs)
+                            && let Some(&eidx) = tracked_enum_idx.get(&e_id)
+                        {
+                            LocalRefTarget::Local(eidx)
+                        } else if let Some(src_r) =
+                            parse_copy_or_move_local(rhs).or_else(|| parse_mut_reborrow_local(rhs))
+                            && let Some(&src_eridx) = tracked_enum_ref_idx.get(&src_r)
+                        {
+                            st.enum_refs[src_eridx]
+                        } else {
+                            LocalRefTarget::Unknown
+                        };
+                    } else {
+                        if let Some(src) = parse_move_local(rhs)
+                            && let Some(&eidx) = tracked_enum_idx.get(&src)
+                        {
+                            st.enum_wraps[eidx] = 0;
+                        }
+                        for (op, moved) in extract_aggregate_operand_locals(rhs) {
+                            if moved && let Some(&eidx) = tracked_enum_idx.get(&op) {
+                                st.enum_wraps[eidx] = 0;
+                            }
+                        }
+                    }
                     if let Some(&idx) = tracked_idx.get(&id) {
                         st.bools[idx] = if rhs == "const false" {
                             BoolVal::False
@@ -1482,20 +1714,40 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                         if let Some(&sidx) = struct_vec_idx.get(&moved_id) {
                             post_move_st.struct_vecs[sidx] = 0;
                         }
+                        if let Some(&eidx) = tracked_enum_idx.get(&moved_id) {
+                            post_move_st.enum_wraps[eidx] = 0;
+                        }
                     }
                 }
             }
-            let infallible_vec_call = parsed_call
-                .as_ref()
-                .is_some_and(|(_, callee, _)| is_infallible_vec_method(callee));
+            let infallible_call = parsed_call.as_ref().is_some_and(|(_, callee, _)| {
+                is_infallible_vec_method(callee) || is_infallible_option_method(callee)
+            });
             for (label, tgt) in parse_labeled_targets(after_arrow) {
-                if label == "unwind" && infallible_vec_call {
+                if label == "unwind" && infallible_call {
                     continue;
                 }
                 let mut nst = post_move_st.clone();
                 if matches!(label, "return" | "success" | "resume" | "target") {
                     if let Some(idx) = ret_lhs_bool {
                         nst.bools[idx] = BoolVal::Top;
+                    }
+                    let mut transferred_enum: u8 = 0;
+                    let mut transferred_struct_vec: u64 = 0;
+                    if let Some((_, callee, args)) = &parsed_call {
+                        let opt_op = classify_option_mut_callee(callee);
+                        if matches!(opt_op, OptionMutOp::Take | OptionMutOp::Replace)
+                            && let Some(arg0) = args.first()
+                            && let Some(arg0_id) = parse_copy_or_move_local(arg0)
+                            && let Some(&eridx) = tracked_enum_ref_idx.get(&arg0_id)
+                            && let LocalRefTarget::Local(src_eidx) = st.enum_refs[eridx]
+                        {
+                            transferred_enum = st.enum_wraps[src_eidx];
+                            if let Some(&src_sidx) = struct_vec_idx.get(&tracked_enum_ids[src_eidx])
+                            {
+                                transferred_struct_vec = st.struct_vecs[src_sidx];
+                            }
+                        }
                     }
                     if let Some(lhs_id) = ret_lhs_id {
                         if let Some(&vidx) = tracked_vec_idx.get(&lhs_id) {
@@ -1511,7 +1763,45 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                             nst.vec_refs[ridx] = VecRefTarget::Unknown;
                         }
                         if let Some(&sidx) = struct_vec_idx.get(&lhs_id) {
-                            nst.struct_vecs[sidx] = 0;
+                            nst.struct_vecs[sidx] = transferred_struct_vec;
+                        }
+                        if let Some(&eidx) = tracked_enum_idx.get(&lhs_id) {
+                            nst.enum_wraps[eidx] = transferred_enum;
+                        }
+                        if let Some(&eridx) = tracked_enum_ref_idx.get(&lhs_id) {
+                            nst.enum_refs[eridx] = LocalRefTarget::Unknown;
+                        }
+                    }
+                    if let Some((_, callee, args)) = &parsed_call {
+                        let opt_op = classify_option_mut_callee(callee);
+                        for (aidx, arg) in args.iter().enumerate() {
+                            let Some(arg_id) = parse_copy_or_move_local(arg) else {
+                                continue;
+                            };
+                            let Some(&eridx) = tracked_enum_ref_idx.get(&arg_id) else {
+                                continue;
+                            };
+                            let LocalRefTarget::Local(target_eidx) = st.enum_refs[eridx] else {
+                                continue;
+                            };
+                            let eff = if aidx == 0 {
+                                opt_op
+                            } else {
+                                OptionMutOp::ClearOrUnknown
+                            };
+                            match eff {
+                                OptionMutOp::InsertLive | OptionMutOp::Replace => {
+                                    nst.enum_wraps[target_eidx] = 1;
+                                }
+                                OptionMutOp::Take | OptionMutOp::ClearOrUnknown => {
+                                    nst.enum_wraps[target_eidx] = 0;
+                                    if let Some(&sidx) =
+                                        struct_vec_idx.get(&tracked_enum_ids[target_eidx])
+                                    {
+                                        nst.struct_vecs[sidx] = 0;
+                                    }
+                                }
+                            }
                         }
                     }
                     // Apply `&mut Vec` method effects on the normal return edge only (not on
@@ -1589,6 +1879,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         .collect();
     let mut live_by_local: HashMap<u32, (bool, bool)> = HashMap::new();
     let mut live_vecs_by_local: HashMap<u32, HashMap<usize, (bool, bool)>> = HashMap::new();
+    let mut live_enums_by_local: HashMap<u32, [(bool, bool); 2]> = HashMap::new();
     let mut dead_set: HashSet<u32> = HashSet::new();
 
     for (bb_id, is_cleanup, local) in all_local_drops {
@@ -1598,6 +1889,21 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                 entry.1 = true;
             } else {
                 entry.0 = true;
+            }
+            if let Some(&eidx) = tracked_enum_idx.get(&local)
+                && st.enum_wraps[eidx] != 0
+            {
+                let mask = st.enum_wraps[eidx];
+                let slots = live_enums_by_local.entry(local).or_default();
+                for (bit, slot) in slots.iter_mut().enumerate() {
+                    if (mask & (1u8 << bit)) != 0 {
+                        if is_cleanup {
+                            slot.1 = true;
+                        } else {
+                            slot.0 = true;
+                        }
+                    }
+                }
             }
             if let Some(&vidx) = tracked_vec_idx.get(&local)
                 && st.vecs[vidx]
@@ -1670,12 +1976,39 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                 proven_vec_elems.push((elem_ty_pool[pidx].clone(), vkind));
             }
         }
+        let mut proven_enum_inners = Vec::new();
+        if let Some(slots) = live_enums_by_local.get(&local)
+            && let Some(&eidx) = tracked_enum_idx.get(&local)
+        {
+            let kind_of = |(n, u)| match (n, u) {
+                (true, true) => Some(DropPathKind::NormalAndUnwind),
+                (true, false) => Some(DropPathKind::NormalOnly),
+                (false, true) => Some(DropPathKind::UnwindOnly),
+                (false, false) => None,
+            };
+            match &enum_wrap_kinds[eidx] {
+                EnumWrapKind::Option(inner) => {
+                    if let Some(ekind) = kind_of(slots[0]) {
+                        proven_enum_inners.push((inner.clone(), ekind));
+                    }
+                }
+                EnumWrapKind::Result(ok_ty, err_ty) => {
+                    if let Some(ekind) = kind_of(slots[0]) {
+                        proven_enum_inners.push((ok_ty.clone(), ekind));
+                    }
+                    if let Some(ekind) = kind_of(slots[1]) {
+                        proven_enum_inners.push((err_ty.clone(), ekind));
+                    }
+                }
+            }
+        }
         out.live.push(LiveLocalDrop {
             local,
             is_param,
             ty,
             path_kind,
             proven_vec_elems,
+            proven_enum_inners,
         });
     }
     let mut dead: Vec<u32> = dead_set
@@ -2581,14 +2914,16 @@ impl<'a> DropIndex<'a> {
                     type_args,
                 })
             }
-            TyRaw::Slice(elem) => {
-                self.ty_raw_to_owned_ty(doc, local_scope, elem, bindings, depth + 1)
-            }
-            TyRaw::Path { qself: true, .. }
+            TyRaw::Array(_, Some(0))
+            | TyRaw::Path { qself: true, .. }
             | TyRaw::Ref(_)
+            | TyRaw::Slice(_)
             | TyRaw::Dyn
             | TyRaw::Impl(_)
             | TyRaw::Other => None,
+            TyRaw::Array(elem, _) => {
+                self.ty_raw_to_owned_ty(doc, local_scope, elem, bindings, depth + 1)
+            }
         }
     }
 
@@ -3160,8 +3495,12 @@ pub(crate) fn analyze_edges(
                         record_pair(caller_idx, callee_idx, drop.path_kind);
                     }
                 }
-                // 2. Proven live `Vec<T>` contents (directly or moved into a dropped struct).
-                for (elem_ty, vec_path_kind) in &drop.proven_vec_elems {
+                // 2. Proven live `Vec<T>` contents and proven `Option`/`Result` variant inners.
+                for (elem_ty, elem_path_kind) in drop
+                    .proven_vec_elems
+                    .iter()
+                    .chain(drop.proven_enum_inners.iter())
+                {
                     if let Some(elem_owned) = drop_index
                         .resolve_mir_owned_type(pkg_idx, target_idx, elem_ty, 0, false, &mut stats)
                     {
@@ -3175,7 +3514,7 @@ pub(crate) fn analyze_edges(
                             &mut callees,
                         );
                         for callee_idx in callees {
-                            record_pair(caller_idx, callee_idx, *vec_path_kind);
+                            record_pair(caller_idx, callee_idx, *elem_path_kind);
                         }
                     }
                 }

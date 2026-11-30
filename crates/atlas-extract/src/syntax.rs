@@ -59,6 +59,7 @@ pub enum TyRaw {
     Ref(Box<TyRaw>),
     Tuple(Vec<TyRaw>),
     Slice(Box<TyRaw>),
+    Array(Box<TyRaw>, Option<usize>),
     /// `dyn Trait`
     Dyn,
     /// `impl Trait` and where `impl` is written
@@ -1941,7 +1942,16 @@ fn ty_raw(t: &syn::Type, pos: &dyn Fn(Span) -> Pos) -> TyRaw {
         syn::Type::Group(g) => ty_raw(&g.elem, pos),
         syn::Type::Tuple(t) => TyRaw::Tuple(t.elems.iter().map(|e| ty_raw(e, pos)).collect()),
         syn::Type::Slice(s) => TyRaw::Slice(Box::new(ty_raw(&s.elem, pos))),
-        syn::Type::Array(a) => TyRaw::Slice(Box::new(ty_raw(&a.elem, pos))),
+        syn::Type::Array(a) => {
+            let len = match &a.len {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Int(n),
+                    ..
+                }) => n.base10_parse::<usize>().ok(),
+                _ => None,
+            };
+            TyRaw::Array(Box::new(ty_raw(&a.elem, pos)), len)
+        }
         syn::Type::TraitObject(_) => TyRaw::Dyn,
         syn::Type::ImplTrait(i) => TyRaw::Impl(pos(i.impl_token.span)),
         _ => TyRaw::Other,

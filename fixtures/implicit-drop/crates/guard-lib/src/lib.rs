@@ -397,6 +397,22 @@ pub struct ArrHolder {
     pub arr: [Guard; 2],
 }
 
+/// Struct holding an owned boxed slice `Box<[Guard]>` (may be empty).
+pub struct SliceHolder {
+    pub b: Box<[Guard]>,
+}
+
+/// Struct holding an owned zero-length array `[Guard; 0]`.
+pub struct ZeroArrHolder {
+    pub a: [Guard; 0],
+}
+
+/// Struct holding a dropping `String` alongside `[Guard; 0]` so rustc emits `drop(_1)`.
+pub struct MixedZeroArrHolder {
+    pub live: String,
+    pub a: [Guard; 0],
+}
+
 /// Positive (struct field): owns `Envelope { inner: Guard }` and drops `Guard` on exit.
 pub fn owns_envelope() -> u32 {
     let env = Envelope {
@@ -695,10 +711,176 @@ pub fn own_zero_array_guard() -> usize {
     a.len()
 }
 
+/// Negative (`SliceHolder` with empty `Box<[Guard]>`): empty boxed slice drops 0 `Guard`s.
+pub fn own_empty_slice_holder() -> usize {
+    let h = SliceHolder {
+        b: Vec::new().into_boxed_slice(),
+    };
+    h.b.len()
+}
+
+/// Negative (`ZeroArrHolder`): zero-length array field drops 0 `Guard`s.
+pub fn own_zero_arr_holder() -> usize {
+    let h = ZeroArrHolder { a: [] };
+    h.a.len()
+}
+
+/// Negative (`MixedZeroArrHolder`): `String` forces struct drop, `[Guard; 0]` field drops 0 `Guard`s.
+pub fn own_mixed_zero_arr_holder() -> usize {
+    let h = MixedZeroArrHolder {
+        live: String::from("ok"),
+        a: [],
+    };
+    h.live.len() + h.a.len()
+}
+
 /// Negative (`Pin<&mut Guard>`): pins a mutable borrow without owning `Guard`.
 pub fn own_pin_mut_ref_guard(g: &mut Guard) -> u32 {
     let p = Pin::new(g);
     p.id
+}
+
+/// Positive (`Some(Guard)`): owns `Guard` inside a proven `Some` local.
+pub fn owns_option_some() -> bool {
+    let o = Some(Guard { id: 260 });
+    o.is_some()
+}
+
+/// Positive (conditional `Some`): proven `Some` on at least one branch.
+pub fn owns_option_conditional(flag: bool) -> bool {
+    let o = if flag { Some(Guard { id: 261 }) } else { None };
+    o.is_some()
+}
+
+/// Positive (`Option::take` dropped locally): `_taken` inherits `Some` state and drops `Guard`.
+pub fn owns_option_take_drop_taken() -> bool {
+    let mut opt = Some(Guard { id: 262 });
+    let taken = opt.take();
+    taken.is_some()
+}
+
+/// Positive (`Option::insert`): transitions `None` to proven `Some`.
+pub fn owns_option_none_then_insert() -> u32 {
+    let mut opt: Option<Guard> = None;
+    opt.insert(Guard { id: 263 }).id
+}
+
+/// Positive (`Option::replace`): transitions `None` to proven `Some`.
+pub fn owns_option_none_then_replace() -> bool {
+    let mut opt: Option<Guard> = None;
+    let _old = opt.replace(Guard { id: 264 });
+    opt.is_some()
+}
+
+/// Positive (`Option::get_or_insert`): transitions `None` to proven `Some`.
+pub fn owns_option_none_then_get_or_insert() -> u32 {
+    let mut opt: Option<Guard> = None;
+    opt.get_or_insert(Guard { id: 265 }).id
+}
+
+/// Positive (`Ok(Guard)`): `Result<Guard, u8>` with proven `Ok` variant.
+pub fn owns_result_ok_guard() -> bool {
+    let r: Result<Guard, u8> = Ok(Guard { id: 266 });
+    r.is_ok()
+}
+
+/// Positive (`Err(Guard)`): `Result<u8, Guard>` with proven `Err` variant.
+pub fn owns_result_err_guard() -> bool {
+    let r: Result<u8, Guard> = Err(Guard { id: 267 });
+    r.is_err()
+}
+
+/// Positive (`Some(Envelope)`): proven `Some` descends into owned struct fields.
+pub fn owns_option_envelope() -> bool {
+    let o = Some(Envelope {
+        inner: Guard { id: 268 },
+    });
+    o.is_some()
+}
+
+/// Positive (`Some(Box<Guard>)`): proven `Some` composes with always-owning `Box`.
+pub fn owns_option_box_guard() -> bool {
+    let o = Some(Box::new(Guard { id: 269 }));
+    o.is_some()
+}
+
+/// Helper returning `None::<Guard>` across a function boundary.
+#[inline(never)]
+pub fn make_none_guard() -> Option<Guard> {
+    None
+}
+
+/// Negative (`None::<Guard>` local): drops empty `Option<Guard>` (0 `Guard` drops).
+pub fn own_option_none_local() -> bool {
+    let o: Option<Guard> = None;
+    o.is_some()
+}
+
+/// Negative (callee-returned `None`): unproven `Option<Guard>` from another function (0 edges).
+pub fn own_option_from_make_none() -> bool {
+    let o = make_none_guard();
+    o.is_some()
+}
+
+/// Negative (`Option::take` returned): `opt` is emptied before scope exit (0 drops in this fn).
+#[inline(never)]
+pub fn option_take_return_taken() -> Option<Guard> {
+    let mut opt = Some(Guard { id: 270 });
+    opt.take()
+}
+
+/// Negative (`if let Some(g)` moved to sink): `Guard` drops inside `take_and_drop`, not here.
+pub fn option_if_let_move_to_sink() -> u32 {
+    let opt = Some(Guard { id: 271 });
+    if let Some(g) = opt {
+        take_and_drop(g)
+    } else {
+        0
+    }
+}
+
+/// Negative (`Err(1u8)` on `Result<Guard, u8>`): proven `Err`, so `Guard` never drops.
+pub fn own_result_err_u8_for_guard() -> bool {
+    let r: Result<Guard, u8> = Err(1u8);
+    r.is_err()
+}
+
+/// Negative (`Ok(1u8)` on `Result<u8, Guard>`): proven `Ok`, so `Guard` never drops.
+pub fn own_result_ok_u8_for_guard() -> bool {
+    let r: Result<u8, Guard> = Ok(1u8);
+    r.is_ok()
+}
+
+/// Negative (`None::<Envelope>`): empty `Option<Envelope>` drops 0 `Guard`s.
+pub fn own_option_none_envelope() -> bool {
+    let o: Option<Envelope> = None;
+    o.is_some()
+}
+
+/// Negative (`None::<Box<Guard>>`): empty `Option<Box<Guard>>` drops 0 `Guard`s.
+pub fn own_option_none_box_guard() -> bool {
+    let o: Option<Box<Guard>> = None;
+    o.is_some()
+}
+
+/// Negative (`Option<Guard>` param): variant is unproven in callee MIR (0 edges).
+pub fn own_option_param(o: Option<Guard>) -> bool {
+    o.is_some()
+}
+
+/// Helper that mutates `&mut Option<Guard>` to `None` (drops inside helper, not caller).
+#[inline(never)]
+pub fn clear_option_mut(o: &mut Option<Guard>) {
+    *o = None;
+}
+
+/// Unwind-only control (unknown `&mut Option` mutator): clears proven liveness on the normal
+/// return path (`panic=abort` -> 0 edges), while keeping the unwind cleanup path if the callee
+/// panics before clearing `*o`.
+pub fn option_cleared_by_unknown_mut() -> bool {
+    let mut opt = Some(Guard { id: 272 });
+    clear_option_mut(&mut opt);
+    opt.is_some()
 }
 
 #[cfg(test)]
@@ -965,6 +1147,64 @@ mod runtime_controls {
 
         assert_eq!(own_box_u8(), 7);
         assert_eq!(own_zero_array_guard(), 0);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        // Option / Result variant liveness (2-2 controls).
+        assert!(owns_option_some());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_option_conditional(true));
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+        assert!(!owns_option_conditional(false));
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        assert!(owns_option_take_drop_taken());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_option_none_then_insert(), 263);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_option_none_then_replace());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_option_none_then_get_or_insert(), 265);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_result_ok_guard());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_result_err_guard());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_option_envelope());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_option_box_guard());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(!own_option_none_local());
+        assert!(!own_option_from_make_none());
+        assert!(own_result_err_u8_for_guard());
+        assert!(own_result_ok_u8_for_guard());
+        assert!(!own_option_none_envelope());
+        assert!(!own_option_none_box_guard());
+        assert!(!own_option_param(None));
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        let taken = option_take_return_taken();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(taken);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(option_if_let_move_to_sink(), 271);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(!option_cleared_by_unknown_mut());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(own_empty_slice_holder(), 0);
+        assert_eq!(own_zero_arr_holder(), 0);
+        assert_eq!(own_mixed_zero_arr_holder(), 2);
         assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
     }
 
