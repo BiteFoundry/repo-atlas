@@ -1084,12 +1084,6 @@ impl Gather {
             Some(i) => {
                 let m = &mut self.merged[i];
                 m.units.push(ui);
-                m.def.always_throws |= d.always_throws;
-                for u in d.must_calls {
-                    if !m.def.must_calls.contains(&u) {
-                        m.def.must_calls.push(u);
-                    }
-                }
                 for c in calls {
                     let kept = self.kept_calls.entry((i, c.at)).or_default();
                     if !kept.iter().any(|&k| m.calls[k].0.usr == c.usr) {
@@ -1332,38 +1326,7 @@ struct Site {
     to: usize,
     kind: EdgeKind,
     inferred: bool,
-    cond: Option<String>,
     via: Option<String>,
-}
-
-/// USRs of functions/constructors across all translation units that provably exit via `throw` on
-/// every path (propagating through unconditional calls).
-fn always_throwing_usrs(merged: &[Merged]) -> HashSet<&str> {
-    let mut throwing: HashSet<&str> = merged
-        .iter()
-        .filter(|m| m.def.always_throws)
-        .map(|m| m.def.usr.as_str())
-        .collect();
-    loop {
-        let mut changed = false;
-        for m in merged {
-            if throwing.contains(m.def.usr.as_str()) {
-                continue;
-            }
-            if m.def
-                .must_calls
-                .iter()
-                .any(|u| throwing.contains(u.as_str()))
-            {
-                throwing.insert(m.def.usr.as_str());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    throwing
 }
 
 /// The edges each function's calls make, per-edge context transition rules for specialized
@@ -1427,7 +1390,6 @@ fn direct_sites(
             .or(list.first())
             .copied()
     };
-    let throwing = always_throwing_usrs(merged);
     let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
     let mut call_sites = vec![0u64; merged.len()];
     for (from, m) in merged.iter().enumerate() {
@@ -1451,7 +1413,6 @@ fn direct_sites(
                         EdgeKind::Call
                     },
                     inferred: c.inferred || dynamic,
-                    cond: None,
                     via: None,
                 });
                 // hubs count `call` edges, as Rust's do
@@ -1468,27 +1429,14 @@ fn direct_sites(
                             to,
                             kind: EdgeKind::Dyn,
                             inferred: true,
-                            cond: None,
                             via: None,
                         });
                     }
                 }
             }
         }
-        // Implicit scope-exit destructors for automatic-storage objects that complete construction.
+        // Implicit scope-exit destructors for automatic-storage objects whose construction can complete.
         for (dtor, unit) in &m.implicit_dtors {
-            if dtor
-                .init_calls
-                .iter()
-                .any(|u| throwing.contains(u.as_str()))
-            {
-                continue;
-            }
-            let unwind_only = dtor.unwind_only
-                || dtor
-                    .after_calls
-                    .iter()
-                    .any(|u| throwing.contains(u.as_str()));
             if let Some(to) = pick(&dtor.usr, from, *unit)
                 && to != from
             {
@@ -1496,7 +1444,6 @@ fn direct_sites(
                     to,
                     kind: EdgeKind::Call,
                     inferred: true,
-                    cond: unwind_only.then(|| "unwind".to_string()),
                     via: Some("implicit dtor".to_string()),
                 });
             }
@@ -1591,7 +1538,10 @@ fn resolve_template_contexts<'b>(
                 if sf == st || !c2.graph(sf) || !c2.graph(st) {
                     continue;
                 }
-                tpl_keys.entry(sf).or_default().insert(step.from_key.clone());
+                tpl_keys
+                    .entry(sf)
+                    .or_default()
+                    .insert(step.from_key.clone());
                 tpl_keys.entry(st).or_default().insert(step.to_key.clone());
                 tpl_forwards
                     .entry((sf, step.from_key.clone()))
@@ -1627,9 +1577,12 @@ fn resolve_template_contexts<'b>(
             if emitted_targets.insert((tpl, to)) {
                 out[tpl].push(Site {
                     to,
-                    kind: if is_dyn { EdgeKind::Dyn } else { EdgeKind::Call },
+                    kind: if is_dyn {
+                        EdgeKind::Dyn
+                    } else {
+                        EdgeKind::Call
+                    },
                     inferred: true,
-                    cond: None,
                     via: Some("template receiver".to_string()),
                 });
             }
@@ -1642,7 +1595,6 @@ fn resolve_template_contexts<'b>(
                     to: st,
                     kind: EdgeKind::Call,
                     inferred: true,
-                    cond: None,
                     via: Some("template receiver".to_string()),
                 });
             }
@@ -1784,24 +1736,12 @@ fn edge_list(
             .filter(|s| s.kind == EdgeKind::Call && !s.inferred)
             .map(|s| s.to)
             .collect();
-        // If any `call` site to `to` is unconditional (`cond: None`), it dominates unwind-only
-        // sites for the same `(from, to)` pair.
-        let uncond_call: HashSet<usize> = list
-            .iter()
-            .filter(|s| s.kind == EdgeKind::Call && s.cond.is_none())
-            .map(|s| s.to)
-            .collect();
         for s in list {
             if !c2.graph(s.to) || !done.insert(s.to) {
                 continue;
             }
             let is_certain = s.kind == EdgeKind::Call && certain.contains(&s.to);
             let inferred = s.inferred && !is_certain;
-            let cond = if is_certain || (s.kind == EdgeKind::Call && uncond_call.contains(&s.to)) {
-                None
-            } else {
-                s.cond.clone()
-            };
             let via = if is_certain { None } else { s.via.clone() };
             let ctx = edge_ctxs.get(&(from, s.to)).cloned();
             report.inferred_edges += usize::from(inferred);
@@ -1810,7 +1750,7 @@ fn edge_list(
                 from: ids[from].clone(),
                 to: ids[s.to].clone(),
                 kind: s.kind,
-                cond,
+                cond: None,
                 via,
                 conf: inferred.then_some(Confidence::Inferred),
                 ctx,
@@ -2178,7 +2118,6 @@ fn assemble(
             to: e.to,
             kind: e.kind,
             inferred: e.inferred,
-            cond: None,
             via: e.via.clone(),
         });
     }

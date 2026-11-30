@@ -61,7 +61,11 @@ fn build_fixture(dir: &Path, name: &str, files: &[(&str, &str)]) -> atlas_cpp::B
         config: &Config::default(),
     })
     .expect("atlas_cpp::build");
-    assert_eq!(built.report.units_with_errors, 0, "{:?}", built.report.errors);
+    assert_eq!(
+        built.report.units_with_errors, 0,
+        "{:?}",
+        built.report.errors
+    );
     let data = serde_json::to_value(&built.atlas).expect("serialize atlas");
     let report = atlas_model::validate(&data);
     assert!(report.ok(), "validation errors: {:?}", report.errors);
@@ -88,7 +92,11 @@ fn reaches(atlas: &atlas_model::Atlas, from: &str, to: &str) -> bool {
 fn clangxx_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("LIBCLANG_PATH") {
         let dir = PathBuf::from(p);
-        let exe = if cfg!(windows) { "clang++.exe" } else { "clang++" };
+        let exe = if cfg!(windows) {
+            "clang++.exe"
+        } else {
+            "clang++"
+        };
         let cand = dir.join(exe);
         if cand.is_file() {
             return Some(cand);
@@ -127,7 +135,9 @@ fn emit_llvm_ir(src_file: &Path, include_dir: &Path, opt: &str) -> Option<String
 
 /// Extract the IR body of the first `define` whose header line contains `needle`.
 fn ir_fn_body<'a>(ir: &'a str, needle: &str) -> Option<&'a str> {
-    let start = ir.lines().position(|l| l.starts_with("define ") && l.contains(needle))?;
+    let start = ir
+        .lines()
+        .position(|l| l.starts_with("define ") && l.contains(needle))?;
     let mut offset = 0usize;
     for l in ir.lines().take(start) {
         offset += l.len() + 1;
@@ -171,8 +181,8 @@ int main() {
 
     // Cross-check with actual LLVM IR when clang++ is available.
     if let Some(ir) = emit_llvm_ir(&dir.join("main.cpp"), &dir, "-O0") {
-        let handle_alpha = ir_fn_body(&ir, "handle")
-            .expect("LLVM IR must contain handle<Alpha> specialization");
+        let handle_alpha =
+            ir_fn_body(&ir, "handle").expect("LLVM IR must contain handle<Alpha> specialization");
         assert!(
             handle_alpha.contains("process") && handle_alpha.contains("Alpha"),
             "handle<Alpha> IR must call Alpha::process:\n{handle_alpha}"
@@ -190,7 +200,10 @@ int main() {
     assert_eq!(e.kind, EdgeKind::Call);
     assert_eq!(e.conf, Some(Confidence::Inferred));
     assert_eq!(e.via.as_deref(), Some("template receiver"));
-    assert_eq!(e.ctx, None, "single concrete specialization needs no ctx rules");
+    assert_eq!(
+        e.ctx, None,
+        "single concrete specialization needs no ctx rules"
+    );
 
     assert!(
         find_edge(edges, "alpha-only::handle", "alpha-only::Beta::process").is_none(),
@@ -437,9 +450,21 @@ int main() {
         assert!(!reaches(atlas, "ctx-tpl::runner_beta", alpha_proc));
 
         // Const receiver picks ONLY the `const` overload `Alpha::tag() const`:
-        assert!(reaches(atlas, "ctx-tpl::const_alpha", "ctx-tpl::Alpha::tag() const"));
-        assert!(!reaches(atlas, "ctx-tpl::const_alpha", "ctx-tpl::Alpha::tag()"));
-        assert!(!reaches(atlas, "ctx-tpl::const_alpha", "ctx-tpl::Beta::tag() const"));
+        assert!(reaches(
+            atlas,
+            "ctx-tpl::const_alpha",
+            "ctx-tpl::Alpha::tag() const"
+        ));
+        assert!(!reaches(
+            atlas,
+            "ctx-tpl::const_alpha",
+            "ctx-tpl::Alpha::tag()"
+        ));
+        assert!(!reaches(
+            atlas,
+            "ctx-tpl::const_alpha",
+            "ctx-tpl::Beta::tag() const"
+        ));
     }
 
     // Check explicit `ctx` rules exist on `run_alpha -> handle`, `run_beta -> handle`,
@@ -519,7 +544,11 @@ fn cpp_precise_fixture_resolves_visit_printer_on_item_without_cmake() {
     .expect("build cpp-precise");
     let _ = std::fs::remove_dir_all(&dir);
 
-    assert_eq!(built.report.units_with_errors, 0, "{:?}", built.report.errors);
+    assert_eq!(
+        built.report.units_with_errors, 0,
+        "{:?}",
+        built.report.errors
+    );
     let data = serde_json::to_value(&built.atlas).expect("json");
     let report = atlas_model::validate(&data);
     assert!(report.ok(), "{:?}", report.errors);
@@ -647,7 +676,10 @@ int main() {
     let ir_o0 = emit_llvm_ir(&dir.join("main.cpp"), &dir, "-O0")
         .expect("clang++ must be available alongside LIBCLANG_PATH for LLVM IR cross-check");
     let ir_owned = ir_fn_body(&ir_o0, "owned").expect("IR for owned");
-    assert!(ir_owned.contains("Guard"), "owned IR must invoke ~Guard:\n{ir_owned}");
+    assert!(
+        ir_owned.contains("Guard"),
+        "owned IR must invoke ~Guard:\n{ir_owned}"
+    );
     let ir_unwind = ir_fn_body(&ir_o0, "unwind_only").expect("IR for unwind_only");
     assert!(
         ir_unwind.contains("Guard")
@@ -656,8 +688,7 @@ int main() {
     );
     // At -O1, LLVM proves AlwaysThrowsGuard::AlwaysThrowsGuard always throws and eliminates
     // ~AlwaysThrowsGuard as dead code in failing_ctor.
-    let ir_o1 = emit_llvm_ir(&dir.join("main.cpp"), &dir, "-O1")
-        .expect("clang++ -O1 LLVM IR");
+    let ir_o1 = emit_llvm_ir(&dir.join("main.cpp"), &dir, "-O1").expect("clang++ -O1 LLVM IR");
     let ir_failing = ir_fn_body(&ir_o1, "failing_ctor").expect("IR for failing_ctor");
     assert!(
         !ir_failing.contains("~AlwaysThrowsGuard") && !ir_failing.contains("??1AlwaysThrowsGuard"),
@@ -688,9 +719,13 @@ int main() {
     assert!(reaches(atlas, "combined::unwind_only", guard_dtor));
     assert!(reaches(atlas, "combined::explicit_destroy", guard_dtor));
 
-    // Explicit dtor vs normal implicit dtor vs unwind-only implicit dtor differences:
+    // Explicit dtor vs post-construction implicit dtor (both normal and post-throw cleanup)
+    // vs failed construction (`failing_ctor` has 0 dtor edges):
     let e_exp = find_edge(edges, "combined::explicit_destroy", guard_dtor).expect("explicit");
-    assert_eq!((e_exp.conf, e_exp.via.as_deref(), e_exp.cond.as_deref()), (None, None, None));
+    assert_eq!(
+        (e_exp.conf, e_exp.via.as_deref(), e_exp.cond.as_deref()),
+        (None, None, None)
+    );
 
     let e_own = find_edge(edges, "combined::owned", guard_dtor).expect("owned");
     assert_eq!(
@@ -701,7 +736,6 @@ int main() {
     let e_unw = find_edge(edges, "combined::unwind_only", guard_dtor).expect("unwind_only");
     assert_eq!(
         (e_unw.conf, e_unw.via.as_deref(), e_unw.cond.as_deref()),
-        (Some(Confidence::Inferred), Some("implicit dtor"), Some("unwind"))
+        (Some(Confidence::Inferred), Some("implicit dtor"), None)
     );
 }
-
