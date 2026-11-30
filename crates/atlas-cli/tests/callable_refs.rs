@@ -159,6 +159,213 @@ fn edges_of(v: &Value, from: &str, to: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+const OPERATOR_CONTROLS_SRC: &str = r#"use std::ops::{Add, AddAssign, Deref, DerefMut, Neg, Not};
+
+#[derive(Clone, Copy)]
+pub struct Num(pub i32);
+
+impl Not for Num {
+    type Output = Self;
+    fn not(self) -> Self {
+        Num(!self.0)
+    }
+}
+
+impl Neg for Num {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Num(-self.0)
+    }
+}
+
+impl Add for Num {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Num(self.0 + rhs.0)
+    }
+}
+
+impl PartialEq for Num {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl AddAssign for Num {
+    fn add_assign(&mut self, rhs: Self) {
+        self.0 += rhs.0;
+    }
+}
+
+#[derive(PartialEq)]
+pub struct DerivedPlain {
+    pub x: i32,
+}
+
+pub struct BoxedVal {
+    pub val: i32,
+}
+
+impl Deref for BoxedVal {
+    type Target = i32;
+    fn deref(&self) -> &Self::Target {
+        &self.val
+    }
+}
+
+impl DerefMut for BoxedVal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.val
+    }
+}
+
+pub fn op_not(x: Num) -> Num {
+    !x
+}
+
+pub fn op_neg(x: Num) -> Num {
+    -x
+}
+
+pub fn op_add(a: Num, b: Num) -> Num {
+    a + b
+}
+
+pub fn op_eq_manual(a: Num, b: Num) -> bool {
+    a == b
+}
+
+pub fn op_add_assign(mut a: Num, b: Num) -> Num {
+    a += b;
+    a
+}
+
+pub fn op_deref(b: &BoxedVal) -> i32 {
+    **b
+}
+
+pub fn op_deref_mut(b: &mut BoxedVal) {
+    **b = 42;
+}
+
+pub fn neg_primitives() -> (bool, i32) {
+    (!true, 1 + 2)
+}
+
+pub fn neg_derived_eq(a: DerivedPlain, b: DerivedPlain) -> bool {
+    a == b
+}
+
+pub fn neg_dormant_closure_not(x: Num) {
+    let _c = || !x;
+}
+
+fn main() {
+    let _ = op_not(Num(1));
+    let _ = op_neg(Num(2));
+    let _ = op_add(Num(1), Num(2));
+    let _ = op_eq_manual(Num(1), Num(1));
+    let _ = op_add_assign(Num(1), Num(2));
+    let mut bv = BoxedVal { val: 5 };
+    let _ = op_deref(&bv);
+    op_deref_mut(&mut bv);
+    let _ = neg_primitives();
+    let _ = neg_derived_eq(DerivedPlain { x: 1 }, DerivedPlain { x: 1 });
+    neg_dormant_closure_not(Num(3));
+}
+"#;
+
+#[test]
+fn cli_operator_trait_impl_call_edges_positive_and_negative() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("ops");
+    let ws = tmp.child("ws");
+    let target = tmp.child("target");
+    write_project(&ws, OPERATOR_CONTROLS_SRC);
+
+    let out_json = tmp.child("ops.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build ops failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let edges = v["base"]["edges"].as_array().unwrap();
+    let edge_meta = |from: &str, to: &str| -> Vec<(String, Option<String>)> {
+        edges
+            .iter()
+            .filter(|e| e["from"] == from && e["to"] == to)
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["conf"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    };
+
+    // Positive controls: direct `call` edge with no `inferred` confidence.
+    for (from, to) in [
+        ("callable_case::op_not", "callable_case::<Num as Not>::not"),
+        ("callable_case::op_neg", "callable_case::<Num as Neg>::neg"),
+        (
+            "callable_case::op_add",
+            "callable_case::<Num as Add<Self>>::add",
+        ),
+        (
+            "callable_case::op_eq_manual",
+            "callable_case::<Num as PartialEq<Self>>::eq",
+        ),
+        (
+            "callable_case::op_add_assign",
+            "callable_case::<Num as AddAssign<Self>>::add_assign",
+        ),
+        (
+            "callable_case::op_deref",
+            "callable_case::<BoxedVal as Deref>::deref",
+        ),
+        (
+            "callable_case::op_deref_mut",
+            "callable_case::<BoxedVal as DerefMut>::deref_mut",
+        ),
+    ] {
+        assert_eq!(
+            edge_meta(from, to),
+            vec![("call".to_string(), None)],
+            "expected direct call edge {from} -> {to}"
+        );
+    }
+
+    // Negative controls: primitives, derived PartialEq, and dormant closure produce 0 edges.
+    for neg_from in [
+        "callable_case::neg_primitives",
+        "callable_case::neg_derived_eq",
+        "callable_case::neg_dormant_closure_not",
+    ] {
+        let outgoing: Vec<&Value> = edges.iter().filter(|e| e["from"] == neg_from).collect();
+        assert!(
+            outgoing.is_empty(),
+            "expected no outgoing edges from {neg_from}, got {outgoing:?}"
+        );
+    }
+}
+
 #[test]
 fn cli_build_validate_pack_and_tui_self_recursion_navigation() {
     let Some(ra) = find_rust_analyzer() else {

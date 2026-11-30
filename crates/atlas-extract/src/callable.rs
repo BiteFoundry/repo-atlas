@@ -226,7 +226,9 @@ fn is_direct_call_head(syn: &Syntax, at: Pos, raw_sym: &str) -> bool {
     if call_at(syn, at).is_some() {
         return true;
     }
-    if syn.callable.macro_call_heads.binary_search(&at).is_ok() {
+    if syn.callable.macro_call_heads.binary_search(&at).is_ok()
+        || syn.callable.operator_calls.binary_search(&at).is_ok()
+    {
         return true;
     }
     // Synthetic tests may record a method call ref at `recv.method()`'s start (`c.range.start`).
