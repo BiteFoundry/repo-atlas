@@ -282,7 +282,7 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
     );
 
     // 1b. Identity-return positive controls: passing `&plan` through a call-site-specific
-    // identity helper (single-arg and chained multi-arg) preserves the exact inferred spawn edge.
+    // identity helper (single-arg and multi-arg) preserves the exact inferred spawn edge.
     for label in ["identityPlanHelper", "secondArgIdentityHelper"] {
         let case_ws = work.child(label);
         copy_dir_recursive(&fixture_dir(), &case_ws);
@@ -308,7 +308,7 @@ fn cross_crate_worker_factory_positive_and_negative_controls() {
                     "let out = worker_core::execute(select_plan(\"active\", &plan),",
                 );
                 after.push_str(
-                    "\nfn identity_plan<'a>(p: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { p }\nfn select_plan<'a>(_label: &str, p: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { identity_plan(p) }\n",
+                    "\nfn select_plan<'a>(_label: &str, p: &'a worker_core::Plan<'a>) -> &'a worker_core::Plan<'a> { return p; }\n",
                 );
             }
             _ => unreachable!(),

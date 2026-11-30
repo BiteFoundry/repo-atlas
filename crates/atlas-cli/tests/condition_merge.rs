@@ -247,4 +247,24 @@ fn condition_merge_fixture_runtime_and_public_cli() {
         actual.sort_unstable();
         assert_eq!(actual, [("call", "[direct]"), ("spawn", "[thread]")]);
     }
+
+    // The same generic function receives a different concrete type on each edge.
+    for (kind, receiver) in [("call", "First"), ("spawn", "Second")] {
+        let incoming = edges
+            .iter()
+            .find(|e| {
+                e["from"] == "condition_merge::main"
+                    && e["to"] == "condition_merge::route"
+                    && e["kind"] == kind
+            })
+            .unwrap();
+        let dest = format!("condition_merge::<{receiver} as Handler>::handle");
+        let outgoing = edges
+            .iter()
+            .find(|e| e["from"] == "condition_merge::route" && e["to"] == dest)
+            .unwrap();
+        let ctx = incoming["ctx"][0]["to"].as_str().unwrap();
+        assert_eq!(incoming["ctx"].as_array().unwrap().len(), 1);
+        assert_eq!(outgoing["ctx"], serde_json::json!([{ "from": ctx }]));
+    }
 }

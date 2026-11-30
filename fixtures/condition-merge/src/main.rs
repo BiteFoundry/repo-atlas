@@ -70,9 +70,7 @@ pub fn match_two_arms(words: &[&str]) -> u8 {
     }
 }
 
-pub fn single_clipped(
-    shared_long_condition_prefix_exceeding_sixty_characters_00_only: bool,
-) -> u8 {
+pub fn single_clipped(shared_long_condition_prefix_exceeding_sixty_characters_00_only: bool) -> u8 {
     if shared_long_condition_prefix_exceeding_sixty_characters_00_only {
         return sink();
     }
@@ -146,37 +144,70 @@ pub fn different_long_scrutinee_matches(
 
 pub fn shared_outer(outer: bool, inner: bool, other: bool) {
     if outer {
-        if inner { sink(); }
-        if other { sink(); }
+        if inner {
+            sink();
+        }
+        if other {
+            sink();
+        }
     }
 }
 
 pub fn nested_else(outer: bool, inner: bool) {
     if outer {
-        if inner {} else { sink(); }
+        if inner {
+        } else {
+            sink();
+        }
     }
 }
 
 pub fn nested_match(outer: bool, val: Option<u8>) {
     if outer {
         match val {
-            Some(n) if n > 0 => { sink(); }
+            Some(n) if n > 0 => {
+                sink();
+            }
             _ => {}
         }
     }
 }
 
 pub fn call_spawn(direct: bool, thread: bool) {
-    if direct { sink(); }
-    if thread { std::thread::spawn(sink).join().unwrap(); }
+    if direct {
+        sink();
+    }
+    if thread {
+        std::thread::spawn(sink).join().unwrap();
+    }
 }
 
 pub fn spawn_call(direct: bool, thread: bool) {
-    if thread { std::thread::spawn(sink).join().unwrap(); }
-    if direct { sink(); }
+    if thread {
+        std::thread::spawn(sink).join().unwrap();
+    }
+    if direct {
+        sink();
+    }
 }
 
+trait Handler {
+    fn handle(&self);
+}
+struct First;
+struct Second;
+impl Handler for First {
+    fn handle(&self) {}
+}
+impl Handler for Second {
+    fn handle(&self) {}
+}
+fn route<H: Handler>(h: H) {
+    h.handle();
+}
 fn main() {
+    route(First);
+    std::thread::spawn(|| route(Second)).join().unwrap();
     shared_outer(true, true, false);
     nested_else(true, false);
     nested_match(true, Some(1));
@@ -189,7 +220,10 @@ fn main() {
     assert_eq!(cond_then_uncond(false), 1);
     assert_eq!(uncond_then_cond(false), 1);
     assert_eq!(all_uncond(), 2);
-    assert_eq!(match_two_arms(&["rustup", "run", "1.99.1", "rust-analyzer"]), 1);
+    assert_eq!(
+        match_two_arms(&["rustup", "run", "1.99.1", "rust-analyzer"]),
+        1
+    );
     assert_eq!(single_clipped(true), 1);
     assert_eq!(different_clipped_left_first(false, true), 1);
     assert_eq!(different_clipped_right_first(false, true), 1);

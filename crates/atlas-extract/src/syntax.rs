@@ -196,6 +196,8 @@ pub struct Try {
 pub struct FnSig {
     /// where the name is written
     pub at: Pos,
+    /// Parameter returned unchanged by a single-expression identity helper.
+    pub returned_param: Option<usize>,
     pub inputs: Vec<FnInput>,
     pub output: Option<TyRaw>,
     /// the function's own type parameters, in order (also in [`Syntax::generics`])
@@ -2583,7 +2585,7 @@ impl Walker<'_> {
         self.out.generics.push(GenericOwner { range, params });
     }
 
-    fn fn_sig(&mut self, sig: &syn::Signature) {
+    fn fn_sig(&mut self, sig: &syn::Signature, body: Option<&syn::Block>) {
         let inputs = sig
             .inputs
             .iter()
@@ -2608,7 +2610,21 @@ impl Walker<'_> {
             syn::ReturnType::Type(_, t) => Some(self.ty(t)),
         };
         let generics = self.type_params(&sig.generics);
+        let returned_param = body.and_then(|block| {
+            let [syn::Stmt::Expr(expr, semi)] = &block.stmts[..] else { return None };
+            let returned = match expr {
+                syn::Expr::Return(ret) => ret.expr.as_deref()?,
+                _ if semi.is_none() => expr,
+                _ => return None,
+            };
+            let name = plain_ident(returned)?;
+            sig.inputs.iter().position(|arg| match arg {
+                syn::FnArg::Typed(t) => matches!(&*t.pat, syn::Pat::Ident(p) if p.subpat.is_none() && p.by_ref.is_none() && p.ident == name),
+                syn::FnArg::Receiver(_) => name == "self",
+            })
+        });
         self.out.fn_sigs.push(FnSig {
+            returned_param,
             at: self.pos(sig.ident.span().start()),
             inputs,
             output,
@@ -3488,7 +3504,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.generic_owner(f.span(), &f.sig.generics);
-        self.fn_sig(&f.sig);
+        self.fn_sig(&f.sig, Some(&f.block));
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
         self.exports(&f.attrs, &f.sig.ident, None);
@@ -3588,7 +3604,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.generic_owner(f.span(), &f.sig.generics);
-        self.fn_sig(&f.sig);
+        self.fn_sig(&f.sig, Some(&f.block));
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
         let ret = match &f.sig.output {
@@ -3612,7 +3628,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.generic_owner(f.span(), &f.sig.generics);
-        self.fn_sig(&f.sig);
+        self.fn_sig(&f.sig, f.default.as_ref());
         self.signature(&f.sig.ident, &f.sig);
         let closures = std::mem::take(&mut self.closures);
         if let Some(block) = &f.default {
