@@ -26,6 +26,8 @@ use crate::syntax::{ImplInfo, TyRaw, TypeItemKind};
 use crate::{Ctx, Def, EdgeKind, LIB_KINDS, Role, Site, module_dir};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod registered;
+
 /// One compiled Cargo target's textual stable MIR (`rustc --emit=mir`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirUnit {
@@ -3628,6 +3630,7 @@ pub(crate) fn analyze_edges(
     conversions.extend(crate::sugar::mir_edges(ctx, &drop_index, &parsed_units));
     conversions.extend(std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir));
     conversions.extend(crate::fnptr::mir_edges(ctx, &drop_index, &parsed_units));
+    conversions.extend(registered::mir_edges(ctx, &drop_index, &parsed_units));
     if drop_index.drop_impls.is_empty() {
         return (conversions, stats);
     }
