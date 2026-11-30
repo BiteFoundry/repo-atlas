@@ -617,7 +617,8 @@
      "kind": "type",
      "hash": "ab93860dcf91450b"
     }
-   ]
+   ],
+   "inputFiles": []
   },
   {
    "id": "shop-core::lib:shop_core::tests::tax_is_added",
@@ -633,7 +634,8 @@
      "kind": "type",
      "hash": "ab93860dcf91450b"
     }
-   ]
+   ],
+   "inputFiles": []
   },
   {
    "id": "shop-core::test:store::mem_store_round_trip",
@@ -650,7 +652,8 @@
      "kind": "type",
      "hash": "ab93860dcf91450b"
     }
-   ]
+   ],
+   "inputFiles": []
   }
  ],
  "couplings": [

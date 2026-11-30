@@ -69,6 +69,7 @@ pub fn reason(r: &Reason) -> Value {
         Reason::New => json!({"kind": "new"}),
         Reason::Call { function, d } => json!({"kind": "call", "fn": function, "d": d}),
         Reason::Dep { id, kind } => json!({"kind": "dep", "depKind": kind.as_str(), "id": id}),
+        Reason::InputFile { path } => json!({"kind": "inputFile", "path": path}),
         Reason::Data { group, function } => json!({"kind": "data", "group": group, "fn": function}),
     }
 }

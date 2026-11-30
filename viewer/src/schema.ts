@@ -21,7 +21,7 @@ export interface Atlas {
   crates: { id: string; name: string }[];
   base: { commit: Commit; functions: Function[]; edges: Edge[]; commands: Command[] };
   commits?: Commit[];
-  tests?: { name: string; crate?: string; kind?: string; entry?: string[]; since?: string }[];
+  tests?: { name: string; crate?: string; kind?: string; entry?: string[]; inputFiles?: string[]; since?: string }[];
   couplings?: { id: string; label: string; functions: string[]; note?: string }[];
   policy?: Policy;
   ui?: { start?: { command?: string; function?: string }; samples?: string[]; searchPlaceholder?: string; catalogNote?: string };

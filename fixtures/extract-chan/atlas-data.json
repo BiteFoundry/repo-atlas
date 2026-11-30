@@ -424,7 +424,8 @@
    "kind": "단위",
    "entry": [
     "chan_demo::on_tick"
-   ]
+   ],
+   "inputFiles": []
   }
  ],
  "policy": {

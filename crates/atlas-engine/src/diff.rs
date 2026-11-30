@@ -57,6 +57,8 @@ pub enum Reason {
     Call { function: String, d: u32 },
     /// A non-graph dependency (const/static, serde type, or test-only helper) changed
     Dep { id: String, kind: TestDepKind },
+    /// A repository file directly read by the test (e.g. `include_str!`) changed in git
+    InputFile { path: String },
     /// An entry function reaches an unchanged member of a coupling group that changed
     Data { group: String, function: String },
 }
@@ -374,6 +376,15 @@ fn changed_test_dep<'a>(
     best
 }
 
+/// First repository-relative input file recorded on `ht` that appears in the compared git files.
+fn changed_test_input_file<'a>(ht: &'a Test, changed_files: &HashSet<&str>) -> Option<&'a str> {
+    let files = ht.input_files.as_deref()?;
+    files
+        .iter()
+        .map(String::as_str)
+        .find(|path| changed_files.contains(path))
+}
+
 fn edge_key(from: &str, to: &str, kind: EdgeKind) -> String {
     format!("{from}>{to}:{}", kind.as_str())
 }
@@ -580,7 +591,7 @@ impl<'a> Engine<'a> {
             commands_added,
         };
         let impact = self.impact(&cmp);
-        let (tests, skipped) = self.select_tests(&cmp);
+        let (tests, skipped) = self.select_tests(&cmp, &files);
         let (rules, verdict, hub_crates) = self.rules_and_verdict(&cmp, &files, &impact);
         Diff {
             base: bi,
@@ -748,6 +759,7 @@ impl<'a> Engine<'a> {
     fn select_tests(
         &self,
         cmp: &Compared<'_, 'a>,
+        files: &[ChangedFile],
     ) -> (Vec<SelectedTest<'a>>, Vec<SkippedTest<'a>>) {
         let (bi, hi, h, gh) = (cmp.bi, cmp.hi, cmp.h, &cmp.gh);
         let (status, changed, groups) = (&cmp.status, &cmp.changed[..], &cmp.groups[..]);
@@ -807,6 +819,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        let changed_file_paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
         let selection_reason = |test: &'a Test, before: Option<&'a Test>| {
             let entries = entries(test);
             let nearest = entries
@@ -825,6 +838,11 @@ impl<'a> Engine<'a> {
                 return Some(Reason::Dep {
                     id: id.to_string(),
                     kind,
+                });
+            }
+            if let Some(path) = changed_test_input_file(test, &changed_file_paths) {
+                return Some(Reason::InputFile {
+                    path: path.to_string(),
                 });
             }
             groups.iter().find_map(|group| {

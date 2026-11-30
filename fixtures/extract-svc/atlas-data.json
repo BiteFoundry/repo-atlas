@@ -755,7 +755,8 @@
    "kind": "단위",
    "entry": [
     "svc_core::Stock::take"
-   ]
+   ],
+   "inputFiles": []
   }
  ],
  "policy": {

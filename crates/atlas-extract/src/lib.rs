@@ -1549,6 +1549,7 @@ fn build_edges(
 /// Builds the test records: what each test reaches through test-only helpers is its entry,
 /// alongside compact non-graph dependency fingerprints (`const`/`static`, serde types, helpers)
 /// and target-scoped stable test IDs.
+#[allow(clippy::too_many_arguments)]
 fn build_tests(
     ctx: &Ctx,
     out: &[Vec<Site>],
@@ -1556,10 +1557,12 @@ fn build_tests(
     members: &HashSet<&str>,
     skip_doc: &[bool],
     test_entry_ctxs: &HashMap<(usize, usize), Vec<String>>,
+    read: &dyn Fn(&str) -> Option<String>,
     report: &mut BuildReport,
 ) -> Vec<Test> {
     let (ix, defs, ids) = (ctx.ix, ctx.defs, ctx.ids);
     let dep_index = test_deps::TestDepIndex::build(ctx, defs, members, skip_doc);
+    let mut file_exists = HashMap::new();
     let mut tests = Vec::new();
     let mut seen_test_ids: HashMap<String, usize> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
@@ -1625,6 +1628,7 @@ fn build_tests(
             id = format!("{id}#{n}");
         }
         let deps = dep_index.deps_for_test(ctx, defs, &helper_defs, &seen, &entry_defs);
+        let input_files = test_deps::test_input_files(ctx, i, read, &mut file_exists);
         tests.push(Test {
             id: Some(id),
             name: d.sym.crate_path(),
@@ -1634,6 +1638,7 @@ fn build_tests(
             entry: Some(entry),
             deps: (!deps.is_empty()).then_some(deps),
             entry_ctx: (!entry_ctx.is_empty()).then_some(entry_ctx),
+            input_files,
             since: None,
         });
     }
@@ -1970,6 +1975,7 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
         &members,
         &skip_doc,
         &test_entry_ctxs,
+        input.read,
         &mut report,
     );
     let commands = build_commands(

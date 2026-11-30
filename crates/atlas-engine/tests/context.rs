@@ -72,6 +72,7 @@ fn test_entry(name: &str, entry: &[&str]) -> Test {
         entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
         deps: None,
         entry_ctx: None,
+        input_files: None,
         since: None,
     }
 }
@@ -633,6 +634,7 @@ fn test_entry_with_ctx(name: &str, entry: &[&str], entry_ctx: &[(&str, &[&str])]
                 })
                 .collect(),
         ),
+        input_files: None,
         since: None,
     }
 }

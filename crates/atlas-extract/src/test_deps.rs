@@ -659,3 +659,66 @@ impl<'a> TestDepIndex<'a> {
         out
     }
 }
+
+/// Resolves a literal from the including file, retaining only repository-relative paths.
+fn included_path(source_file: &str, literal: &str) -> Option<String> {
+    use std::path::{Component, Path};
+
+    let parent = Path::new(source_file).parent()?;
+    let mut parts = Vec::new();
+    for part in parent.components().chain(Path::new(literal).components()) {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(name) => parts.push(name.to_str()?),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::Prefix(_) | Component::RootDir => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// A resolved symbol distinguishes built-ins from user macros. If an external index
+/// omits the symbol, retain an unqualified call in the AST conservatively. Tokens
+/// inside another macro need positive resolution (e.g. stringify! never reads them).
+pub(super) fn test_input_files(
+    ctx: &Ctx,
+    index: usize,
+    read: &dyn Fn(&str) -> Option<String>,
+    exists: &mut HashMap<String, bool>,
+) -> Option<Vec<String>> {
+    let def = &ctx.defs[index];
+    let syntax = ctx.syntax[def.doc].as_ref()?;
+    let source_file = &ctx.ix.documents[def.doc].path;
+    let mut files = Vec::new();
+    let start = syntax
+        .include_strs
+        .partition_point(|input| input.at < def.range.start);
+    for input in syntax.include_strs[start..]
+        .iter()
+        .take_while(|input| def.range.contains(input.at))
+    {
+        if input.at <= def.at || ctx.enclosing(def.doc, input.at) != Some(index) {
+            continue;
+        }
+        let builtin = match ctx.symbol_at(def.doc, input.at) {
+            Some(symbol) => {
+                symbol.starts_with("rust-analyzer cargo core ")
+                    && symbol.ends_with(" macros/builtin/include_str!")
+            }
+            None => input.direct,
+        };
+        if builtin
+            && let Some(path) = included_path(source_file, &input.path)
+            && *exists
+                .entry(path.clone())
+                .or_insert_with(|| read(&path).is_some())
+        {
+            files.push(path);
+        }
+    }
+    files.sort_unstable();
+    files.dedup();
+    Some(files)
+}

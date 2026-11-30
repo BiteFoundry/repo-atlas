@@ -409,6 +409,10 @@ record!(Test {
     /// Optional per-entry call contexts entered by this test (absent means unconstrained base state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_ctx: Option<Vec<TestEntryCtx>>,
+    /// Repository-relative paths directly read by the test (e.g. `include_str!`).
+    /// `None` means uncollected; `Some(vec![])` means collected with no input files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_files: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
 });

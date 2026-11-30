@@ -453,6 +453,15 @@ pub struct OutOfLineMod {
     pub cfgs: Vec<CfgExpr>,
 }
 
+/// A candidate file read. Nested macro arguments need an index reference to establish
+/// that the outer macro actually expanded them.
+#[derive(Debug)]
+pub struct InputLiteral {
+    pub at: Pos,
+    pub path: String,
+    pub direct: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Syntax {
     pub calls: Vec<Call>,
@@ -529,6 +538,8 @@ pub struct Syntax {
     pub returns: Vec<(Pos, Shape)>,
     /// formatting macro calls (`format!`, `println!`, `write!`, …), including nested inside macros
     pub format_macros: Vec<FormatMacro>,
+    /// Literal include_str! candidates, checked against the macro identity in SCIP.
+    pub include_strs: Vec<InputLiteral>,
     /// single-identifier `let` bindings with optional written type and full statement range
     pub local_lets: Vec<LocalLet>,
     /// lexical scope ranges (blocks, match arms, loops, closures, `if` expressions)
@@ -614,6 +625,7 @@ impl Syntax {
             field_writes,
             returns,
             format_macros,
+            include_strs,
             local_lets,
             lexical_scopes,
         } = self;
@@ -655,6 +667,7 @@ impl Syntax {
         field_writes.shrink_to_fit();
         returns.shrink_to_fit();
         format_macros.shrink_to_fit();
+        include_strs.shrink_to_fit();
         local_lets.shrink_to_fit();
         lexical_scopes.shrink_to_fit();
     }
@@ -2137,7 +2150,23 @@ impl Walker<'_> {
         }
     }
 
-    fn record_format_macro(&mut self, name_ident: &syn::Ident, tokens: TokenStream) {
+    fn record_macro(&mut self, name_ident: &syn::Ident, tokens: TokenStream, direct: bool) {
+        if name_ident == "include_str" {
+            use syn::parse::Parser;
+            let args = syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated;
+            if let Ok(literals) = args.parse2(tokens)
+                && literals.len() == 1
+                && let Some(path) = literals.first()
+                && path.suffix().is_empty()
+            {
+                self.out.include_strs.push(InputLiteral {
+                    at: self.pos(name_ident.span().start()),
+                    path: path.value(),
+                    direct,
+                });
+            }
+            return;
+        }
         let name = name_ident.to_string();
         if !is_format_macro_name(&name) {
             return;
@@ -2161,7 +2190,7 @@ impl Walker<'_> {
         });
     }
 
-    fn scan_tokens_for_format_macros(&mut self, ts: TokenStream) {
+    fn scan_tokens_for_macros(&mut self, ts: TokenStream) {
         let trees: Vec<TokenTree> = ts.into_iter().collect();
         let mut i = 0;
         while i < trees.len() {
@@ -2171,16 +2200,16 @@ impl Walker<'_> {
                 && let Some(TokenTree::Group(g)) = trees.get(i + 2)
             {
                 let name = ident.to_string();
-                if is_format_macro_name(&name) {
+                if is_format_macro_name(&name) || name == "include_str" {
                     let syn_ident = syn::Ident::new(&name, ident.span());
-                    self.record_format_macro(&syn_ident, g.stream());
+                    self.record_macro(&syn_ident, g.stream(), false);
                 }
-                self.scan_tokens_for_format_macros(g.stream());
+                self.scan_tokens_for_macros(g.stream());
                 i += 3;
                 continue;
             }
             if let TokenTree::Group(g) = &trees[i] {
-                self.scan_tokens_for_format_macros(g.stream());
+                self.scan_tokens_for_macros(g.stream());
             }
             i += 1;
         }
@@ -2943,9 +2972,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
         if let Some(last) = m.path.segments.last() {
-            self.record_format_macro(&last.ident, m.tokens.clone());
+            self.record_macro(
+                &last.ident,
+                m.tokens.clone(),
+                m.path.is_ident("include_str"),
+            );
         }
-        self.scan_tokens_for_format_macros(m.tokens.clone());
+        self.scan_tokens_for_macros(m.tokens.clone());
         if is_select_macro(m) && self.visit_select(m) {
             return;
         }
@@ -3508,6 +3541,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.deferred_args.sort_by_key(|&(at, idx, _)| (at, idx));
     out.call_expected_types.sort_by_key(|(at, _)| *at);
     out.format_macros.sort_by_key(|m| m.at);
+    out.include_strs.sort_by_key(|input| input.at);
     out.local_lets.sort_by_key(|l| l.at);
     out.shrink();
     Some(out)

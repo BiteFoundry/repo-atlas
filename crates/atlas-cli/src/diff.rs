@@ -182,6 +182,7 @@ pub fn text(engine: &Engine<'_>, d: &Diff<'_>, base: &Snapshot<'_>, head: &Snaps
                 TestDepKind::Type => format!("타입 스키마 변경: {id} (타입 단위)"),
                 TestDepKind::Helper => format!("테스트 헬퍼 변경: {id}"),
             },
+            Reason::InputFile { path } => format!("입력 파일 변경: {path}"),
             Reason::Data { group, function } => {
                 format!("데이터 결합: {} ({})", group_label(group), name(function))
             }

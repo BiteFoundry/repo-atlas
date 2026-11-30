@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  // ../../../atlas-rtt-impl-1795961564211/viewer/node_modules/solid-js/dist/solid.js
+  // node_modules/solid-js/dist/solid.js
   var sharedConfig = {
     context: void 0,
     registry: void 0,
@@ -703,7 +703,7 @@
     return createMemo(mapArray(() => props.each, props.children, fallback || void 0));
   }
 
-  // ../../../atlas-rtt-impl-1795961564211/viewer/node_modules/solid-js/web/dist/web.js
+  // node_modules/solid-js/web/dist/web.js
   var booleans = [
     "allowfullscreen",
     "async",
@@ -1143,6 +1143,7 @@
     const F = snap().F;
     if (r.kind === "new") return "이 비교에서 추가된 테스트";
     if (r.kind === "dep") return { const: "상수 변경", type: "타입 스키마 변경", helper: "테스트 헬퍼 변경" }[r.depKind] + " · " + r.id;
+    if (r.kind === "inputFile") return "입력 파일 변경: " + r.path;
     if (r.kind === "call") return "→ " + F[r.fn].name + (r.d === 1 ? " (직접 호출)" : " (" + r.d + "단계)");
     return "데이터 결합: " + groupOf(r.group).label + " (" + F[r.fn].name + ")";
   }

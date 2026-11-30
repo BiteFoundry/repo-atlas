@@ -4,6 +4,8 @@
 //! 3. Dev-only crate helpers & integration-test helpers (with product-graph isolation)
 //! 4. Commit-scoped test history, same-name identity across crates and test targets,
 //!    before/after `history::extend` (`--append`), and legacy atlas migration.
+//! 5. Rust `include_str!` direct literal input-file tracking, same-basename different-directory
+//!    disambiguation, per-commit/`--append` parity, JSON `inputFile` reason, and legacy compat.
 use atlas_engine::{Engine, Reason};
 use atlas_extract::history::{
     Step, assemble, extend, extend_with_tip_tests, last_snapshot, needs_legacy_test_upgrade,
@@ -12,9 +14,10 @@ use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sy
 use atlas_extract::workspace::{Package, Target, Workspace};
 use atlas_extract::{Input, config::Config};
 use atlas_model::packed::{decode_with_code, encode};
-use atlas_model::schema::{Atlas, BaseCommit, Repo, Test, TestDep, TestDepKind};
+use atlas_model::schema::{Atlas, BaseCommit, FileChange, Repo, Test, TestDep, TestDepKind};
 use atlas_model::validate;
 use pretty_assertions::assert_eq;
+
 use std::collections::HashMap;
 
 fn sym(pkg: &str, desc: &str) -> Sym {
@@ -1311,6 +1314,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
             entry_ctx: None,
             entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
             deps: (!deps.is_empty()).then_some(deps),
+            input_files: None,
             since: since.map(String::from),
         }
     };
@@ -1362,7 +1366,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
         )],
         "a000001",
     );
-    let tip_b = vec![t(
+    let mut tip_b = vec![t(
         Some("alpha::lib:alpha::smoke"),
         "smoke",
         Some("alpha"),
@@ -1375,6 +1379,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
         }],
         None,
     )];
+    tip_b[0].input_files = Some(vec!["cases.txt".into()]);
     let mut step_c_two = make_base(
         vec![
             t(
@@ -1427,6 +1432,16 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
         "must not fabricate deps onto older base revision A"
     );
     let eng_tip = Engine::new(&with_tip).unwrap();
+    assert!(
+        with_tip.base.tests.as_ref().unwrap()[0]
+            .input_files
+            .is_none()
+    );
+    let at_tip = eng_tip.history().snapshot(1);
+    assert_eq!(
+        at_tip.tests.unwrap().values().next().unwrap().input_files,
+        tip_b[0].input_files
+    );
     assert!(
         eng_tip.diff(0, 1).tests.is_empty(),
         "A..B must not falsely select from observed tip B deps"
@@ -1596,5 +1611,130 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
             .flatten()
             .all(|x| x.id.is_none()),
         "ambiguous legacy tests with identical crate/kind/name/entry must not be guessed"
+    );
+}
+
+#[test]
+fn direct_include_str_selects_only_the_reader_across_history() {
+    const SOURCE: &str = r#"fn main() {
+}
+#[test]
+fn reads_input() {
+    assert_eq!(include_str!("../data/value.txt"), "old");
+}
+#[test]
+fn independent() {
+    assert_eq!(1, 1);
+}
+"#;
+    let source_path = "src/main.rs";
+    let names = ["main", "reads_input", "independent"];
+    let ws = Workspace {
+        packages: vec![Package {
+            name: "demo".into(),
+            dir: String::new(),
+            targets: vec![Target {
+                name: "demo".into(),
+                kind: vec!["bin".into()],
+                src_path: source_path.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let index = Index {
+        documents: vec![Document {
+            path: source_path.into(),
+            defs: names
+                .iter()
+                .map(|n| fn_def(SOURCE, "demo", "", n, (*n != "main").then_some("#[test]")))
+                .collect(),
+            refs: vec![Ref {
+                symbol: "rust-analyzer cargo core stdlib macros/builtin/include_str!".into(),
+                at: pos_of(SOURCE, "include_str!", 0, 0),
+            }],
+            locals: vec![],
+            local_occ: vec![],
+            local_info: HashMap::new(),
+        }],
+        symbols: names
+            .iter()
+            .map(|n| {
+                (
+                    sym("demo", &format!("{n}().")),
+                    Info {
+                        kind: Kind::Function,
+                        doc: None,
+                        sig: None,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let snapshot = |sha, included: &str, sibling: &str| {
+        let files = HashMap::from([
+            (source_path, SOURCE.to_string()),
+            ("data/value.txt", included.to_string()),
+            ("other/value.txt", sibling.to_string()),
+        ]);
+        extract_from(&ws, &index, &files, sha)
+    };
+    let step = |sha, path: &str, included: &str, sibling: &str| Step {
+        commit: commit_meta(sha, sha),
+        files: vec![FileChange {
+            path: path.into(),
+            add: 1,
+            del: 1,
+        }],
+        atlas: snapshot(sha, included, sibling),
+    };
+    let base = snapshot("a000001", "old", "old");
+    let tests = base.tests.as_ref().unwrap();
+    let reader = tests
+        .iter()
+        .find(|t| t.name.ends_with("reads_input"))
+        .unwrap();
+    assert_eq!(reader.input_files.as_ref().unwrap(), &["data/value.txt"]);
+    let independent = tests
+        .iter()
+        .find(|t| t.name.ends_with("independent"))
+        .unwrap();
+    assert!(independent.input_files.as_ref().unwrap().is_empty());
+
+    let unrelated = || step("b000002", "other/value.txt", "old", "new");
+    let relevant = || step("c000003", "data/value.txt", "new", "new");
+    let full = assemble(base.clone(), vec![unrelated(), relevant()]);
+    let partial = assemble(base.clone(), vec![unrelated()]);
+    let tip = last_snapshot(&partial);
+    let appended = extend(partial, tip, vec![relevant()]);
+    assert_eq!(full, appended);
+    let (structure, code) = encode(&full);
+    assert_eq!(decode_with_code(&structure, &code).unwrap(), full);
+
+    let eng = Engine::new(&full).unwrap();
+    assert!(eng.diff(0, 1).tests.is_empty());
+    let hit = eng.diff(1, 2);
+    assert_eq!(hit.tests.len(), 1);
+    assert_eq!(hit.tests[0].id, reader.id);
+    assert_eq!(
+        hit.tests[0].reason,
+        Reason::InputFile {
+            path: "data/value.txt".into()
+        }
+    );
+    assert_eq!(hit.skipped.len(), 1);
+    assert_eq!(hit.skipped[0].id, independent.id);
+
+    let mut legacy = serde_json::to_value(&base).unwrap();
+    for test in legacy["tests"].as_array_mut().unwrap() {
+        test.as_object_mut().unwrap().remove("inputFiles");
+    }
+    let legacy = Atlas::from_value(legacy).unwrap();
+    assert!(
+        legacy
+            .tests
+            .unwrap()
+            .iter()
+            .all(|t| t.input_files.is_none())
     );
 }

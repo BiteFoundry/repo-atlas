@@ -54,6 +54,7 @@ fn test_rec(
         entry_ctx: None,
         entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
         deps: (!deps.is_empty()).then_some(deps),
+        input_files: None,
         since: since.map(String::from),
     }
 }

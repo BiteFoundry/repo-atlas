@@ -307,8 +307,13 @@ pub fn extend_with_tip_tests(
                 let mut rec = without_since(t);
                 if let Some(ref_t) = legacy_matches[i] {
                     rec.id = ref_t.id.clone();
-                    if from_tip_reindex && rec.deps.is_none() {
-                        rec.deps = ref_t.deps.clone();
+                    if from_tip_reindex {
+                        if rec.deps.is_none() {
+                            rec.deps = ref_t.deps.clone();
+                        }
+                        if rec.input_files.is_none() {
+                            rec.input_files = ref_t.input_files.clone();
+                        }
                     }
                 }
                 test_since.insert(rec.identity_key().into_owned(), t.since.clone());
@@ -321,7 +326,7 @@ pub fn extend_with_tip_tests(
         } else {
             // Legacy multi-commit atlas without commit-scoped test history: preserve its recorded
             // base/since split, upgrade unambiguously matched test IDs, and never fabricate `deps`
-            // onto older revisions (base or commits before the re-indexed tip).
+            // or `input_files` onto older revisions (base or commits before the re-indexed tip).
             let last_sha = commits.last().map(|c| c.sha.clone()).unwrap_or_default();
             let mut base_tests = Vec::new();
             let mut added_by_sha: HashMap<String, Vec<Test>> = HashMap::new();
@@ -335,40 +340,28 @@ pub fn extend_with_tip_tests(
                 }
                 test_since.insert(rec.identity_key().into_owned(), t.since.clone());
 
-                let observed_tip_deps = if from_tip_reindex && rec.deps.is_none() {
-                    matched.and_then(|ref_t| ref_t.deps.clone())
-                } else {
-                    None
-                };
-
+                let mut tip = rec.clone();
+                if from_tip_reindex && let Some(observed) = matched {
+                    if tip.deps.is_none() {
+                        tip.deps.clone_from(&observed.deps);
+                    }
+                    if tip.input_files.is_none() {
+                        tip.input_files.clone_from(&observed.input_files);
+                    }
+                }
+                // Only the freshly indexed tip can acquire these relations.
+                let added_at_tip = t.since.as_deref() == Some(last_sha.as_str());
+                if !added_at_tip && rec != tip {
+                    tip_modified.push(tip.clone());
+                }
                 match &t.since {
                     Some(sha) => {
-                        let mut added_rec = rec.clone();
-                        if *sha == last_sha && observed_tip_deps.is_some() {
-                            added_rec.deps = observed_tip_deps.clone();
-                        }
-                        added_by_sha.entry(sha.clone()).or_default().push(added_rec);
-                        if *sha != last_sha
-                            && let Some(deps) = observed_tip_deps.clone()
-                        {
-                            let mut mod_rec = rec.clone();
-                            mod_rec.deps = Some(deps);
-                            tip_modified.push(mod_rec);
-                        }
+                        let added = if added_at_tip { tip.clone() } else { rec };
+                        added_by_sha.entry(sha.clone()).or_default().push(added);
                     }
-                    None => {
-                        base_tests.push(rec.clone());
-                        if let Some(deps) = observed_tip_deps.clone() {
-                            let mut mod_rec = rec.clone();
-                            mod_rec.deps = Some(deps);
-                            tip_modified.push(mod_rec);
-                        }
-                    }
+                    None => base_tests.push(rec),
                 }
-                if let Some(deps) = observed_tip_deps {
-                    rec.deps = Some(deps);
-                }
-                tip_state.push(rec);
+                tip_state.push(tip);
             }
             data.base.tests = Some(base_tests);
             for c in &mut commits {

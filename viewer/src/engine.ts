@@ -26,7 +26,8 @@ export interface Kin { c: Cmd; d: number; ind: number; via: string[] }
 export interface Test { name: string; cr?: string; kind: string; entry: string[]; since: number }
 export interface Group { id: string; label: string; fns: string[]; note: string }
 export type Reason = { kind: 'new' } | { kind: 'call'; fn: string; d: number } | { kind: 'data'; group: string; fn: string }
-  | { kind: 'dep'; depKind: 'const' | 'type' | 'helper'; id: string };
+  | { kind: 'dep'; depKind: 'const' | 'type' | 'helper'; id: string }
+  | { kind: 'inputFile'; path: string };
 export interface Impact { c: Cmd; d: number; ind: number; via: string; kind: 'new' | 'dir' | 'ind' | 'data'; ids: string[]; edges: EdgeV[]; group?: Group }
 export interface Rule { id: 'deps' | 'coupling' | 'hub' | 'dyn'; level: 'full' | 'widen' | 'info'; hit: boolean; evidence: Record<string, unknown> }
 export interface Diff {

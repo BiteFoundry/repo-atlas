@@ -76,6 +76,7 @@ fn changed(a: &Atlas) -> Atlas {
         entry: Some(vec!["shop_core::discount".into()]),
         deps: None,
         entry_ctx: None,
+        input_files: None,
         since: None,
     });
     b

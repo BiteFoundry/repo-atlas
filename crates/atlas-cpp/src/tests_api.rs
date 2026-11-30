@@ -1562,6 +1562,7 @@ impl Found {
                 entry: Some(entry),
                 deps: None,
                 entry_ctx: None,
+                input_files: None,
                 since: None,
             });
         }

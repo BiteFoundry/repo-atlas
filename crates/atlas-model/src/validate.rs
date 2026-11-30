@@ -227,6 +227,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("entry", Ty::Arr(&STR), Optional),
             ("deps", Ty::Arr(&TEST_DEP), Optional),
             ("entryCtx", Ty::Arr(&TEST_ENTRY_CTX), Optional),
+            ("inputFiles", Ty::Arr(&STR), Optional),
             ("since", STR, Optional),
         ],
         "testDep" => &[
@@ -1398,7 +1399,11 @@ fn check_test_record(
             );
         }
     }
-    if warn_empty && entry.is_empty() && items(t, "deps").is_empty() {
+    if warn_empty
+        && entry.is_empty()
+        && items(t, "deps").is_empty()
+        && items(t, "inputFiles").is_empty()
+    {
         ck.warn(
             "test_entry_empty",
             w,
