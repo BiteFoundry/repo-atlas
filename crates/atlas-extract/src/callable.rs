@@ -226,13 +226,16 @@ fn call_arg_to_param(method: bool, callee_has_self: bool, arg_idx: usize) -> usi
     }
 }
 
-fn is_direct_spawn_symbol(raw: &str, sym: &Symbol) -> bool {
+fn is_direct_spawn_symbol(raw: &str, sym: &Symbol, arg_idx: Option<usize>) -> bool {
     if !SPAWN_CRATES.contains(&sym.package.as_str()) {
         return false;
     }
     let Some(name) = sym.method() else {
         return false;
     };
+    if sym.package == "std" && raw.contains("thread/") && name == "spawn_scoped" {
+        return arg_idx.is_none_or(|i| i == 1);
+    }
     if SPAWN_NAMES.contains(&name) && !raw.contains("process/") {
         return true;
     }
@@ -246,7 +249,7 @@ fn is_direct_spawn_call(ctx: &Ctx<'_>, doc: usize, at: Pos) -> bool {
     let Some(sym) = Symbol::parse(raw) else {
         return false;
     };
-    is_direct_spawn_symbol(raw, &sym)
+    is_direct_spawn_symbol(raw, &sym, None)
 }
 
 /// External / std symbols that NEVER execute a callable passed as an argument (value sinks,
@@ -494,6 +497,7 @@ fn is_known_exec_api_name(name: &str, method: bool, arg_idx: usize) -> bool {
             | "spawn_local"
             | "block_on"
             | "configure" => arg_idx == 0,
+            "spawn_scoped" => arg_idx == 1,
             // Arg 1 is the callback
             "fold"
             | "try_fold"
@@ -878,7 +882,7 @@ fn external_call_executes_arg(
             if is_non_executing_symbol(raw, &sym) {
                 return (false, false);
             }
-            if is_direct_spawn_symbol(raw, &sym) {
+            if is_direct_spawn_symbol(raw, &sym, Some(arg_idx)) {
                 return (true, true);
             }
             if dependency_callback(sym.package.as_str(), raw, arg_idx) {
@@ -973,7 +977,7 @@ fn macro_callee_executes(
         if is_non_executing_symbol(raw, &sym) {
             return (false, false);
         }
-        if is_direct_spawn_symbol(raw, &sym) {
+        if is_direct_spawn_symbol(raw, &sym, None) {
             return (true, true);
         }
         if let Some(name) = sym.method() {

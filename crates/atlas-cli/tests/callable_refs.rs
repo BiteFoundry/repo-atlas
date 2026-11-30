@@ -567,3 +567,218 @@ fn discarded_lazy_iterator_adapters_omit_callback_edges() {
         );
     }
 }
+
+const SPAWN_SCOPED_SRC: &str = r#"
+fn cb_direct_bspawns() {}
+fn cb_wrap_spawn_scoped() {}
+fn cb_local_cl_spawn_scoped() {}
+fn cb_both_a() {}
+fn cb_both_b() {}
+fn cb_scope_spawn() {}
+fn cb_builder_spawn() {}
+fn cb_nested_scope() {}
+fn cb_unused_cl() {}
+fn cb_local_cl_unused() {}
+fn cb_nonstd_arg0() {}
+fn cb_nonstd_arg1() {}
+
+struct FakeBuilder;
+impl FakeBuilder {
+    fn spawn_scoped<A, B>(&self, _a: A, _b: B) {}
+}
+
+fn wrap_spawn_scoped(f: impl FnOnce() + Send) {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .spawn_scoped(s, f)
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+fn wrap_local_cl_spawn_scoped(f: impl Fn() + Sync) {
+    let work = || f();
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .spawn_scoped(s, work)
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+fn wrap_local_cl_unused(f: impl Fn()) {
+    let work = || f();
+    let _ = work;
+}
+
+fn wrap_both_like(a: impl FnOnce() + Send, b: impl FnOnce()) {
+    std::thread::scope(|s| {
+        let h = std::thread::Builder::new().spawn_scoped(s, a).unwrap();
+        b();
+        h.join().unwrap();
+    });
+}
+
+fn wrap_scope_spawn(f: impl FnOnce() + Send) {
+    std::thread::scope(|s| {
+        s.spawn(f).join().unwrap();
+    });
+}
+
+fn wrap_builder_spawn(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn wrap_nested_scope(f: impl FnOnce() + Send) {
+    std::thread::scope(|s1| {
+        s1.spawn(|| {
+            std::thread::scope(|s2| {
+                s2.spawn(f).join().unwrap();
+            });
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+fn caller_direct_bspawns() {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .spawn_scoped(s, || cb_direct_bspawns())
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+fn caller_wrap_spawn_scoped() {
+    wrap_spawn_scoped(|| cb_wrap_spawn_scoped());
+}
+
+fn caller_local_cl_spawn_scoped() {
+    wrap_local_cl_spawn_scoped(|| cb_local_cl_spawn_scoped());
+}
+
+fn caller_both_like() {
+    wrap_both_like(|| cb_both_a(), || cb_both_b());
+}
+
+fn caller_scope_spawn() {
+    wrap_scope_spawn(|| cb_scope_spawn());
+}
+
+fn caller_builder_spawn() {
+    wrap_builder_spawn(|| cb_builder_spawn());
+}
+
+fn caller_nested_scope() {
+    wrap_nested_scope(|| cb_nested_scope());
+}
+
+fn caller_unused_cl() {
+    let _cl = || cb_unused_cl();
+}
+
+fn caller_local_cl_unused() {
+    wrap_local_cl_unused(|| cb_local_cl_unused());
+}
+
+fn caller_nonstd_spawn_scoped() {
+    let fake = FakeBuilder;
+    fake.spawn_scoped(|| cb_nonstd_arg0(), 0usize);
+    fake.spawn_scoped(0usize, || cb_nonstd_arg1());
+}
+
+fn main() {
+    caller_direct_bspawns();
+    caller_wrap_spawn_scoped();
+    caller_local_cl_spawn_scoped();
+    caller_both_like();
+    caller_scope_spawn();
+    caller_builder_spawn();
+    caller_nested_scope();
+    caller_unused_cl();
+    caller_local_cl_unused();
+    caller_nonstd_spawn_scoped();
+}
+"#;
+
+#[test]
+fn spawn_scoped_connects_closures_with_expected_kinds() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("spawn-scoped");
+    let ws = tmp.child("ws");
+    let target = tmp.child("target");
+    write_project(&ws, SPAWN_SCOPED_SRC);
+
+    let out_json = tmp.child("spawn-scoped.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build spawn-scoped failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let atlas: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+
+    for (from, to, kind) in [
+        ("caller_direct_bspawns", "cb_direct_bspawns", "spawn"),
+        ("caller_wrap_spawn_scoped", "cb_wrap_spawn_scoped", "spawn"),
+        (
+            "caller_local_cl_spawn_scoped",
+            "cb_local_cl_spawn_scoped",
+            "call",
+        ),
+        ("caller_both_like", "cb_both_a", "spawn"),
+        ("caller_both_like", "cb_both_b", "call"),
+        ("caller_scope_spawn", "cb_scope_spawn", "spawn"),
+        ("caller_builder_spawn", "cb_builder_spawn", "spawn"),
+        ("caller_nested_scope", "cb_nested_scope", "spawn"),
+    ] {
+        assert_eq!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![(kind.into(), None)],
+            "expected {kind} edge for {from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        ("caller_unused_cl", "cb_unused_cl"),
+        ("caller_local_cl_unused", "cb_local_cl_unused"),
+        ("caller_nonstd_spawn_scoped", "cb_nonstd_arg0"),
+        ("caller_nonstd_spawn_scoped", "cb_nonstd_arg1"),
+    ] {
+        assert_eq!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![],
+            "expected no edge for {from} -> {to}"
+        );
+    }
+}
