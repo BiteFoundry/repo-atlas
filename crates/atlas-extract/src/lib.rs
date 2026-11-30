@@ -30,6 +30,7 @@ mod context;
 mod convert;
 mod derive_call;
 mod fmt_macro;
+mod fnptr;
 mod generic;
 pub mod git;
 pub mod history;
@@ -1533,10 +1534,11 @@ fn collect_sites(
     derive_resolver: &mut derive_call::Resolver,
     mir: &[implicit_drop::MirUnit],
 ) -> CollectedSites {
-    let ((extra, drop_stats), (mut outgoing, reference_counts)) = par::both(
+    let ((mut extra, drop_stats), (mut outgoing, reference_counts)) = par::both(
         || extra_sites(input, found, derive_resolver, mir),
         || reference_sites(input, impls, narrowed, found, exec),
     );
+    let tables = fnptr::take_sites(&mut extra);
     let (std_generic, extra): (Vec<_>, Vec<_>) = extra
         .into_iter()
         .partition(|(_, site)| implicit_drop::std_generic::is_generic_site(site));
@@ -1572,6 +1574,7 @@ fn collect_sites(
         outgoing[from].push(site);
     }
     implicit_drop::std_generic::append_sites(&mut outgoing, std_generic);
+    fnptr::append_sites(&mut outgoing, tables);
     CollectedSites {
         outgoing,
         reference_counts,

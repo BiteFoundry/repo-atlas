@@ -613,7 +613,7 @@ fn parse_copy_or_move_local(expr: &str) -> Option<u32> {
 }
 
 /// Parses `bb<N>` token.
-fn parse_bb_id(tok: &str) -> Option<u32> {
+pub(crate) fn parse_bb_id(tok: &str) -> Option<u32> {
     let rest = tok.trim().strip_prefix("bb")?;
     if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -623,7 +623,7 @@ fn parse_bb_id(tok: &str) -> Option<u32> {
 
 /// Parses target `(label, bb_id)` pairs after `->` in a MIR terminator.
 /// Handles `[return: bb1, unwind: bb2]`, `[return: bb1, unwind continue]`, `unwind: bb2`, etc.
-fn parse_labeled_targets(after_arrow: &str) -> Vec<(&str, u32)> {
+pub(crate) fn parse_labeled_targets(after_arrow: &str) -> Vec<(&str, u32)> {
     let s = after_arrow.trim().trim_end_matches(';').trim();
     let inner = s
         .strip_prefix('[')
@@ -710,7 +710,7 @@ pub(crate) fn split_mir_call(before_arrow: &str) -> Option<(Option<u32>, &str, V
 }
 
 /// Splits a MIR path into `(prefix_without_method, method_name)` at the last top-level `::`.
-fn split_last_mir_segment(path: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_last_mir_segment(path: &str) -> Option<(&str, &str)> {
     let bytes = path.as_bytes();
     let mut angle = 0i32;
     let mut paren = 0i32;
@@ -751,7 +751,7 @@ fn split_last_mir_segment(path: &str) -> Option<(&str, &str)> {
 }
 
 /// Strips a trailing `::<...>` turbofish from a MIR path, returning `(base, turbofish_args)`.
-fn strip_mir_turbofish(path: &str) -> (&str, Option<Vec<&str>>) {
+pub(crate) fn strip_mir_turbofish(path: &str) -> (&str, Option<Vec<&str>>) {
     let s = path.trim();
     if !s.ends_with('>') {
         return (s, None);
@@ -3627,6 +3627,7 @@ pub(crate) fn analyze_edges(
     let mut conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
     conversions.extend(crate::sugar::mir_edges(ctx, &drop_index, &parsed_units));
     conversions.extend(std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir));
+    conversions.extend(crate::fnptr::mir_edges(ctx, &drop_index, &parsed_units));
     if drop_index.drop_impls.is_empty() {
         return (conversions, stats);
     }
