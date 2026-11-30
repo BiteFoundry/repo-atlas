@@ -59,6 +59,7 @@ pub enum TyRaw {
     Ref(Box<TyRaw>),
     Tuple(Vec<TyRaw>),
     Slice(Box<TyRaw>),
+    Array(Box<TyRaw>, Option<usize>),
     /// `dyn Trait`
     Dyn,
     /// `impl Trait` and where `impl` is written
@@ -615,6 +616,10 @@ pub struct CallableSyntax {
     pub macro_callback_refs: Vec<(Pos, Pos)>,
     /// Closures found inside macro invocations.
     pub macro_closures: Vec<MacroClosure>,
+    /// Outermost method-call position of an expression whose value is discarded:
+    /// `None` for `;`-terminated expression statements and `let _ = …;`, or `Some(ident_pos)`
+    /// for `let x = …;` (discarded when `x` is never referenced after definition).
+    pub discarded_method_roots: Vec<(Pos, Option<Pos>)>,
 }
 
 impl CallableSyntax {
@@ -630,6 +635,7 @@ impl CallableSyntax {
             macro_call_heads,
             macro_callback_refs,
             macro_closures,
+            discarded_method_roots,
         } = self;
         closures.shrink_to_fit();
         binds.shrink_to_fit();
@@ -641,6 +647,7 @@ impl CallableSyntax {
         macro_call_heads.shrink_to_fit();
         macro_callback_refs.shrink_to_fit();
         macro_closures.shrink_to_fit();
+        discarded_method_roots.shrink_to_fit();
     }
 }
 
@@ -1935,7 +1942,16 @@ fn ty_raw(t: &syn::Type, pos: &dyn Fn(Span) -> Pos) -> TyRaw {
         syn::Type::Group(g) => ty_raw(&g.elem, pos),
         syn::Type::Tuple(t) => TyRaw::Tuple(t.elems.iter().map(|e| ty_raw(e, pos)).collect()),
         syn::Type::Slice(s) => TyRaw::Slice(Box::new(ty_raw(&s.elem, pos))),
-        syn::Type::Array(a) => TyRaw::Slice(Box::new(ty_raw(&a.elem, pos))),
+        syn::Type::Array(a) => {
+            let len = match &a.len {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Int(n),
+                    ..
+                }) => n.base10_parse::<usize>().ok(),
+                _ => None,
+            };
+            TyRaw::Array(Box::new(ty_raw(&a.elem, pos)), len)
+        }
         syn::Type::TraitObject(_) => TyRaw::Dyn,
         syn::Type::ImplTrait(i) => TyRaw::Impl(pos(i.impl_token.span)),
         _ => TyRaw::Other,
@@ -2655,6 +2671,27 @@ impl Walker<'_> {
                     .then_some(BindPat::Tuple(elems))
             }
             _ => self.bind_pat_ident(pat).map(BindPat::Single),
+        }
+    }
+
+    fn discarded_local_pat(&self, pat: &syn::Pat) -> Option<Option<Pos>> {
+        match pat {
+            syn::Pat::Wild(_) => Some(None),
+            syn::Pat::Ident(i) if i.subpat.is_none() => {
+                Some(Some(self.pos(i.ident.span().start())))
+            }
+            syn::Pat::Type(t) => self.discarded_local_pat(&t.pat),
+            syn::Pat::Paren(p) => self.discarded_local_pat(&p.pat),
+            _ => None,
+        }
+    }
+
+    fn record_discarded_method_root(&mut self, expr: &syn::Expr, bind_ident: Option<Pos>) {
+        if let syn::Expr::MethodCall(m) = peel_parens(expr) {
+            self.out
+                .callable
+                .discarded_method_roots
+                .push((self.pos(m.method.span().start()), bind_ident));
         }
     }
 
@@ -3759,6 +3796,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             }
         }
         if let Some(init) = &l.init
+            && init.diverge.is_none()
+            && let Some(bind_ident) = self.discarded_local_pat(&l.pat)
+        {
+            self.record_discarded_method_root(&init.expr, bind_ident);
+        }
+        if let Some(init) = &l.init
             && let Some(cl_range) = direct_closure_range(&init.expr, &|s| self.range(s))
         {
             self.out.let_closure_ranges.push(cl_range);
@@ -4489,6 +4532,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let range = self.range(b.span());
         self.out.lexical_scopes.push(range);
         self.blocks.push(range);
+        for stmt in &b.stmts {
+            if let syn::Stmt::Expr(expr, Some(_)) = stmt {
+                self.record_discarded_method_root(expr, None);
+            }
+        }
         visit::visit_block(self, b);
         self.blocks.pop();
     }

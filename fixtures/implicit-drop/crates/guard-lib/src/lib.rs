@@ -4,8 +4,11 @@
 //! same-name module disambiguation, cfg-gated `Drop` impls, local shadowing ambiguity, and
 //! unwind-only panic controls, paired with runtime `AtomicUsize` drop counter tests.
 
+use core::cell::{Cell, RefCell};
 use core::mem::ManuallyDrop;
+use core::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
 static SINGLE_INSTANCE_DROPS: AtomicUsize = AtomicUsize::new(0);
 static GUARD_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -384,6 +387,88 @@ pub struct VecHolder {
     pub items: Vec<Guard>,
 }
 
+/// Struct holding an owned `Box<Guard>`.
+pub struct BoxHolder {
+    pub boxed: Box<Guard>,
+}
+
+/// Struct holding an owned `[Guard; 2]`.
+pub struct ArrHolder {
+    pub arr: [Guard; 2],
+}
+
+/// Struct holding an owned boxed slice `Box<[Guard]>` (may be empty).
+pub struct SliceHolder {
+    pub b: Box<[Guard]>,
+}
+
+/// Struct holding an owned zero-length array `[Guard; 0]`.
+pub struct ZeroArrHolder {
+    pub a: [Guard; 0],
+}
+
+/// Struct holding a dropping `String` alongside `[Guard; 0]` so rustc emits `drop(_1)`.
+pub struct MixedZeroArrHolder {
+    pub live: String,
+    pub a: [Guard; 0],
+}
+
+/// Struct with two owned fields for partial-move projection drop controls.
+pub struct GuardPair {
+    pub first: String,
+    pub second: Guard,
+}
+
+/// Struct with an `Envelope` second field for partial-move nested field drop controls.
+pub struct EnvPair {
+    pub first: String,
+    pub env: Envelope,
+}
+
+/// Struct with a `ManuallyDrop<Guard>` second field for partial-move negative controls.
+pub struct ManualPair {
+    pub first: String,
+    pub skipped: ManuallyDrop<Guard>,
+}
+
+/// Struct holding a concrete owned `Guard` field for overwrite projection controls.
+pub struct GuardFieldHolder {
+    pub guard: Guard,
+}
+
+impl GuardFieldHolder {
+    /// Positive (`deref_field` concrete overwrite): drops the previous `self.guard`.
+    pub fn replace(&mut self, g: Guard) {
+        self.guard = g;
+    }
+
+    /// Positive (`local_field` concrete overwrite on `mut self`): drops the previous `self.guard`.
+    pub fn with_guard(mut self, g: Guard) -> Self {
+        self.guard = g;
+        self
+    }
+}
+
+/// Struct holding an `Option<Guard>` field for overwrite projection negative controls.
+pub struct OptionFieldHolder {
+    pub opt: Option<Guard>,
+}
+
+impl OptionFieldHolder {
+    /// Negative (`deref_field` `Option` overwrite guarded by `is_none`): always overwrites `None`.
+    pub fn init_if_none(&mut self) {
+        if self.opt.is_none() {
+            self.opt = Some(Guard { id: 283 });
+        }
+    }
+
+    /// Negative (`local_field` `Option` builder overwrite): previous `self.opt` is unproven (`None`).
+    pub fn with_opt(mut self, g: Guard) -> Self {
+        self.opt = Some(g);
+        self
+    }
+}
+
 /// Positive (struct field): owns `Envelope { inner: Guard }` and drops `Guard` on exit.
 pub fn owns_envelope() -> u32 {
     let env = Envelope {
@@ -599,6 +684,348 @@ pub fn pop_and_forget_vec_guard() {
     if let Some(g) = v.pop() {
         core::mem::forget(g);
     }
+}
+
+/// Positive (`Box<Guard>`): owns a boxed `Guard` and drops it on exit.
+pub fn owns_box_guard() -> u32 {
+    let b = Box::new(Guard { id: 240 });
+    b.id
+}
+
+/// Positive (`Box<Guard>` param): receives boxed `Guard` by value (trimmed MIR param `Box<Guard>`).
+pub fn take_box_guard(b: Box<Guard>) -> u32 {
+    b.id
+}
+
+/// Positive (`BoxHolder`): owns `Box<Guard>` through a struct field.
+pub fn owns_box_holder() -> u32 {
+    let h = BoxHolder {
+        boxed: Box::new(Guard { id: 241 }),
+    };
+    h.boxed.id
+}
+
+/// Positive (`[Guard; 2]`): owns a non-empty array of `Guard`s.
+pub fn owns_array_guard() -> u32 {
+    let a = [Guard { id: 242 }, Guard { id: 243 }];
+    a[0].id
+}
+
+/// Positive (`ArrHolder`): owns `[Guard; 2]` through a struct field.
+pub fn owns_arr_holder() -> u32 {
+    let h = ArrHolder {
+        arr: [Guard { id: 244 }, Guard { id: 245 }],
+    };
+    h.arr[0].id
+}
+
+/// Positive (`RefCell<Guard>`): owns `Guard` inside `RefCell`.
+pub fn owns_refcell_guard() -> u32 {
+    let c = RefCell::new(Guard { id: 246 });
+    c.borrow().id
+}
+
+/// Positive (`Cell<Guard>`): owns `Guard` inside `Cell`.
+pub fn owns_cell_guard() -> u32 {
+    let c = Cell::new(Guard { id: 247 });
+    let _ = &c;
+    247
+}
+
+/// Positive (`Mutex<Guard>`): owns `Guard` inside `Mutex`.
+pub fn owns_mutex_guard() -> u32 {
+    let m = Mutex::new(Guard { id: 248 });
+    m.lock().unwrap().id
+}
+
+/// Positive (`RwLock<Guard>`): owns `Guard` inside `RwLock`.
+pub fn owns_rwlock_guard() -> u32 {
+    let r = RwLock::new(Guard { id: 249 });
+    r.read().unwrap().id
+}
+
+/// Positive (`Pin<Box<Guard>>`): owns `Guard` inside nested `Pin<Box<_>>`.
+pub fn owns_pin_box_guard() -> u32 {
+    let p = Pin::new(Box::new(Guard { id: 250 }));
+    p.id
+}
+
+/// Negative (returned `Box<Guard>`): constructs and returns `Box<Guard>` without dropping locally.
+pub fn return_box_guard() -> Box<Guard> {
+    Box::new(Guard { id: 251 })
+}
+
+/// Negative (`Box<u8>`): owns a primitive inside `Box`, never dropping `Guard`.
+pub fn own_box_u8() -> u8 {
+    let b = Box::new(7u8);
+    *b
+}
+
+/// Negative (`[Guard; 0]`): zero-length array drops 0 `Guard`s.
+pub fn own_zero_array_guard() -> usize {
+    let a: [Guard; 0] = [];
+    a.len()
+}
+
+/// Negative (`SliceHolder` with empty `Box<[Guard]>`): empty boxed slice drops 0 `Guard`s.
+pub fn own_empty_slice_holder() -> usize {
+    let h = SliceHolder {
+        b: Vec::new().into_boxed_slice(),
+    };
+    h.b.len()
+}
+
+/// Negative (`ZeroArrHolder`): zero-length array field drops 0 `Guard`s.
+pub fn own_zero_arr_holder() -> usize {
+    let h = ZeroArrHolder { a: [] };
+    h.a.len()
+}
+
+/// Negative (`MixedZeroArrHolder`): `String` forces struct drop, `[Guard; 0]` field drops 0 `Guard`s.
+pub fn own_mixed_zero_arr_holder() -> usize {
+    let h = MixedZeroArrHolder {
+        live: String::from("ok"),
+        a: [],
+    };
+    h.live.len() + h.a.len()
+}
+
+/// Negative (`Pin<&mut Guard>`): pins a mutable borrow without owning `Guard`.
+pub fn own_pin_mut_ref_guard(g: &mut Guard) -> u32 {
+    let p = Pin::new(g);
+    p.id
+}
+
+/// Positive (`Some(Guard)`): owns `Guard` inside a proven `Some` local.
+pub fn owns_option_some() -> bool {
+    let o = Some(Guard { id: 260 });
+    o.is_some()
+}
+
+/// Positive (conditional `Some`): proven `Some` on at least one branch.
+pub fn owns_option_conditional(flag: bool) -> bool {
+    let o = if flag { Some(Guard { id: 261 }) } else { None };
+    o.is_some()
+}
+
+/// Positive (`Option::take` dropped locally): `_taken` inherits `Some` state and drops `Guard`.
+pub fn owns_option_take_drop_taken() -> bool {
+    let mut opt = Some(Guard { id: 262 });
+    let taken = opt.take();
+    taken.is_some()
+}
+
+/// Positive (`Option::insert`): transitions `None` to proven `Some`.
+pub fn owns_option_none_then_insert() -> u32 {
+    let mut opt: Option<Guard> = None;
+    opt.insert(Guard { id: 263 }).id
+}
+
+/// Positive (`Option::replace`): transitions `None` to proven `Some`.
+pub fn owns_option_none_then_replace() -> bool {
+    let mut opt: Option<Guard> = None;
+    let _old = opt.replace(Guard { id: 264 });
+    opt.is_some()
+}
+
+/// Positive (`Option::get_or_insert`): transitions `None` to proven `Some`.
+pub fn owns_option_none_then_get_or_insert() -> u32 {
+    let mut opt: Option<Guard> = None;
+    opt.get_or_insert(Guard { id: 265 }).id
+}
+
+/// Positive (`Ok(Guard)`): `Result<Guard, u8>` with proven `Ok` variant.
+pub fn owns_result_ok_guard() -> bool {
+    let r: Result<Guard, u8> = Ok(Guard { id: 266 });
+    r.is_ok()
+}
+
+/// Positive (`Err(Guard)`): `Result<u8, Guard>` with proven `Err` variant.
+pub fn owns_result_err_guard() -> bool {
+    let r: Result<u8, Guard> = Err(Guard { id: 267 });
+    r.is_err()
+}
+
+/// Positive (`Some(Envelope)`): proven `Some` descends into owned struct fields.
+pub fn owns_option_envelope() -> bool {
+    let o = Some(Envelope {
+        inner: Guard { id: 268 },
+    });
+    o.is_some()
+}
+
+/// Positive (`Some(Box<Guard>)`): proven `Some` composes with always-owning `Box`.
+pub fn owns_option_box_guard() -> bool {
+    let o = Some(Box::new(Guard { id: 269 }));
+    o.is_some()
+}
+
+/// Helper returning `None::<Guard>` across a function boundary.
+#[inline(never)]
+pub fn make_none_guard() -> Option<Guard> {
+    None
+}
+
+/// Negative (`None::<Guard>` local): drops empty `Option<Guard>` (0 `Guard` drops).
+pub fn own_option_none_local() -> bool {
+    let o: Option<Guard> = None;
+    o.is_some()
+}
+
+/// Negative (callee-returned `None`): unproven `Option<Guard>` from another function (0 edges).
+pub fn own_option_from_make_none() -> bool {
+    let o = make_none_guard();
+    o.is_some()
+}
+
+/// Negative (`Option::take` returned): `opt` is emptied before scope exit (0 drops in this fn).
+#[inline(never)]
+pub fn option_take_return_taken() -> Option<Guard> {
+    let mut opt = Some(Guard { id: 270 });
+    opt.take()
+}
+
+/// Negative (`if let Some(g)` moved to sink): `Guard` drops inside `take_and_drop`, not here.
+pub fn option_if_let_move_to_sink() -> u32 {
+    let opt = Some(Guard { id: 271 });
+    if let Some(g) = opt {
+        take_and_drop(g)
+    } else {
+        0
+    }
+}
+
+/// Negative (`Err(1u8)` on `Result<Guard, u8>`): proven `Err`, so `Guard` never drops.
+pub fn own_result_err_u8_for_guard() -> bool {
+    let r: Result<Guard, u8> = Err(1u8);
+    r.is_err()
+}
+
+/// Negative (`Ok(1u8)` on `Result<u8, Guard>`): proven `Ok`, so `Guard` never drops.
+pub fn own_result_ok_u8_for_guard() -> bool {
+    let r: Result<u8, Guard> = Ok(1u8);
+    r.is_ok()
+}
+
+/// Negative (`None::<Envelope>`): empty `Option<Envelope>` drops 0 `Guard`s.
+pub fn own_option_none_envelope() -> bool {
+    let o: Option<Envelope> = None;
+    o.is_some()
+}
+
+/// Negative (`None::<Box<Guard>>`): empty `Option<Box<Guard>>` drops 0 `Guard`s.
+pub fn own_option_none_box_guard() -> bool {
+    let o: Option<Box<Guard>> = None;
+    o.is_some()
+}
+
+/// Negative (`Option<Guard>` param): variant is unproven in callee MIR (0 edges).
+pub fn own_option_param(o: Option<Guard>) -> bool {
+    o.is_some()
+}
+
+/// Helper that mutates `&mut Option<Guard>` to `None` (drops inside helper, not caller).
+#[inline(never)]
+pub fn clear_option_mut(o: &mut Option<Guard>) {
+    *o = None;
+}
+
+/// Unwind-only control (unknown `&mut Option` mutator): clears proven liveness on the normal
+/// return path (`panic=abort` -> 0 edges), while keeping the unwind cleanup path if the callee
+/// panics before clearing `*o`.
+pub fn option_cleared_by_unknown_mut() -> bool {
+    let mut opt = Some(Guard { id: 272 });
+    clear_option_mut(&mut opt);
+    opt.is_some()
+}
+
+/// Positive (`local_field` partial move): moves `p.first` out and drops remaining `p.second: Guard`.
+pub fn partial_move_drop_remaining() -> u32 {
+    let p = GuardPair {
+        first: String::from("a"),
+        second: Guard { id: 280 },
+    };
+    drop(p.first);
+    p.second.id
+}
+
+/// Negative (`local_field` dead drop-flag): conditionally initializes `GuardPair` and moves both
+/// fields out on that branch, leaving only dead drop-flag-guarded drops in MIR.
+pub fn partial_move_all_moved(flag: bool) -> u32 {
+    let mut id = 0;
+    let p: GuardPair;
+    if flag {
+        p = GuardPair {
+            first: String::from("a"),
+            second: Guard { id: 281 },
+        };
+        id = take_and_drop(p.second);
+        drop(p.first);
+    }
+    id
+}
+
+/// Helper returning `Option<Guard>` across a function boundary for `variant_downcast` controls.
+#[inline(never)]
+pub fn maybe_guard(give_some: bool) -> Option<Guard> {
+    if give_some {
+        Some(Guard { id: 282 })
+    } else {
+        None
+    }
+}
+
+#[inline(never)]
+fn maybe_panic_proj(should_panic: bool) {
+    if should_panic {
+        panic!("trigger unwind projection drop");
+    }
+}
+
+/// Positive (`variant_downcast` `as Some`, unwind-only): if `maybe_panic_proj` unwinds while
+/// `opt` holds `Some(Guard)`, MIR drops `((_opt as Some).0: Guard)`.
+pub fn variant_downcast_some_unwind(give_some: bool, should_panic: bool) -> u32 {
+    let opt = maybe_guard(give_some);
+    maybe_panic_proj(should_panic);
+    if let Some(g) = opt {
+        take_and_drop(g)
+    } else {
+        0
+    }
+}
+
+/// Negative (`variant_downcast` on proven-local `None`): `opt` is provably `None`, so the
+/// `((_opt as Some).0: Guard)` cleanup projection can never execute.
+pub fn variant_downcast_local_none(should_panic: bool) -> u32 {
+    let opt: Option<Guard> = None;
+    maybe_panic_proj(should_panic);
+    if let Some(g) = opt {
+        take_and_drop(g)
+    } else {
+        0
+    }
+}
+
+/// Positive (`local_field` partial move with nested struct): remaining `p.env: Envelope` drops `Guard`.
+pub fn partial_move_remaining_envelope() -> u32 {
+    let p = EnvPair {
+        first: String::from("e"),
+        env: Envelope {
+            inner: Guard { id: 284 },
+        },
+    };
+    drop(p.first);
+    p.env.inner.id
+}
+
+/// Negative (`local_field` partial move with `ManuallyDrop`): remaining `ManuallyDrop<Guard>` drops 0.
+pub fn partial_move_remaining_manually_drop() -> u32 {
+    let p = ManualPair {
+        first: String::from("m"),
+        skipped: ManuallyDrop::new(Guard { id: 285 }),
+    };
+    drop(p.first);
+    p.skipped.id
 }
 
 #[cfg(test)]
@@ -824,6 +1251,149 @@ mod runtime_controls {
 
         pop_and_forget_vec_guard();
         assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        // Always-owning std wrappers & arrays (2-1 controls).
+        assert_eq!(owns_box_guard(), 240);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(take_box_guard(Box::new(Guard::new(240))), 240);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_box_holder(), 241);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_array_guard(), 242);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 2);
+
+        assert_eq!(owns_arr_holder(), 244);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 2);
+
+        assert_eq!(owns_refcell_guard(), 246);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_cell_guard(), 247);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_mutex_guard(), 248);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_rwlock_guard(), 249);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_pin_box_guard(), 250);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let mut returned_box = return_box_guard();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        assert_eq!(own_pin_mut_ref_guard(&mut returned_box), 251);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(returned_box);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(own_box_u8(), 7);
+        assert_eq!(own_zero_array_guard(), 0);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        // Option / Result variant liveness (2-2 controls).
+        assert!(owns_option_some());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_option_conditional(true));
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+        assert!(!owns_option_conditional(false));
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        assert!(owns_option_take_drop_taken());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_option_none_then_insert(), 263);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_option_none_then_replace());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(owns_option_none_then_get_or_insert(), 265);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_result_ok_guard());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_result_err_guard());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_option_envelope());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(owns_option_box_guard());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(!own_option_none_local());
+        assert!(!own_option_from_make_none());
+        assert!(own_result_err_u8_for_guard());
+        assert!(own_result_ok_u8_for_guard());
+        assert!(!own_option_none_envelope());
+        assert!(!own_option_none_box_guard());
+        assert!(!own_option_param(None));
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        let taken = option_take_return_taken();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(taken);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(option_if_let_move_to_sink(), 271);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert!(!option_cleared_by_unknown_mut());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(own_empty_slice_holder(), 0);
+        assert_eq!(own_zero_arr_holder(), 0);
+        assert_eq!(own_mixed_zero_arr_holder(), 2);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        // Projection drop controls (normal paths).
+        assert_eq!(partial_move_drop_remaining(), 280);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(partial_move_all_moved(false), 0);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        assert_eq!(partial_move_all_moved(true), 281);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1); // dropped inside take_and_drop
+
+        assert_eq!(variant_downcast_some_unwind(true, false), 282);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1); // dropped inside take_and_drop
+        assert_eq!(variant_downcast_local_none(false), 0);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        let mut gh = GuardFieldHolder {
+            guard: Guard { id: 290 },
+        };
+        gh.replace(Guard { id: 291 });
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+        let gh = gh.with_guard(Guard { id: 292 });
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+        drop(gh);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let mut oh = OptionFieldHolder { opt: None };
+        oh.init_if_none();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        oh.init_if_none();
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(oh);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let oh2 = OptionFieldHolder { opt: None }.with_opt(Guard { id: 293 });
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+        drop(oh2);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(partial_move_remaining_envelope(), 284);
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        assert_eq!(partial_move_remaining_manually_drop(), 285);
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -882,6 +1452,19 @@ mod runtime_controls {
 
         let res = std::panic::catch_unwind(|| {
             empty_vec_then_panic();
+        });
+        assert!(res.is_err());
+        assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);
+
+        // Projection unwind controls: variant_downcast drops on unwind; local_none drops 0.
+        let res = std::panic::catch_unwind(|| {
+            let _ = variant_downcast_some_unwind(true, true);
+        });
+        assert!(res.is_err());
+        assert_eq!(GUARD_DROPS.swap(0, Ordering::SeqCst), 1);
+
+        let res = std::panic::catch_unwind(|| {
+            let _ = variant_downcast_local_none(true);
         });
         assert!(res.is_err());
         assert_eq!(GUARD_DROPS.load(Ordering::SeqCst), 0);

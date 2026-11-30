@@ -337,7 +337,7 @@ impl<'c, 'a> An<'c, 'a> {
                 Ty::Named(name.clone(), args.iter().map(r).collect())
             }
             TyRaw::Ref(t) => Ty::Ref(Box::new(r(t))),
-            TyRaw::Slice(t) => Ty::Slice(Box::new(r(t))),
+            TyRaw::Slice(t) | TyRaw::Array(t, _) => Ty::Slice(Box::new(r(t))),
             TyRaw::Tuple(v) => Ty::Tuple(v.iter().map(r).collect()),
             TyRaw::Dyn => Ty::Dyn,
             TyRaw::Impl(p) => anon.get(p).map_or(Ty::Top, |&x| Ty::Param(x)),
@@ -368,7 +368,7 @@ impl<'c, 'a> An<'c, 'a> {
                 TyRaw::Path { args, .. } | TyRaw::Tuple(args) => {
                     args.iter().for_each(|a| impls_in(a, out))
                 }
-                TyRaw::Ref(t) | TyRaw::Slice(t) => impls_in(t, out),
+                TyRaw::Ref(t) | TyRaw::Slice(t) | TyRaw::Array(t, _) => impls_in(t, out),
                 TyRaw::Dyn | TyRaw::Other => {}
             }
         }

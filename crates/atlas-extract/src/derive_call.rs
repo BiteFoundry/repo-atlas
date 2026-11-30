@@ -250,7 +250,9 @@ fn contains_type_param(ty: &TyRaw, type_params: &[String]) -> bool {
             }
             args.iter().any(|a| contains_type_param(a, type_params))
         }
-        TyRaw::Ref(inner) | TyRaw::Slice(inner) => contains_type_param(inner, type_params),
+        TyRaw::Ref(inner) | TyRaw::Slice(inner) | TyRaw::Array(inner, _) => {
+            contains_type_param(inner, type_params)
+        }
         TyRaw::Tuple(elems) => elems.iter().any(|e| contains_type_param(e, type_params)),
         TyRaw::Dyn | TyRaw::Impl(_) | TyRaw::Other => false,
     }
@@ -487,7 +489,7 @@ impl<'a> Resolver<'a> {
                 args.iter()
                     .all(|a| self.is_purely_external(doc, a, type_params))
             }
-            TyRaw::Ref(inner) | TyRaw::Slice(inner) => {
+            TyRaw::Ref(inner) | TyRaw::Slice(inner) | TyRaw::Array(inner, _) => {
                 self.is_purely_external(doc, inner, type_params)
             }
             TyRaw::Tuple(elems) => elems
@@ -773,7 +775,7 @@ impl<'a> Resolver<'a> {
                     _ => push_reason(reasons, "wrapper_type"),
                 }
             }
-            TyRaw::Slice(_) => {
+            TyRaw::Slice(_) | TyRaw::Array(_, _) => {
                 if !self.is_purely_external(type_doc, ty, type_params) {
                     push_reason(reasons, "wrapper_type");
                 }
