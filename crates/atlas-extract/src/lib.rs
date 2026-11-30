@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod adapters;
+mod callable;
 mod callback;
 pub mod cfg;
 mod clap_builder;
@@ -1290,6 +1291,7 @@ fn reference_sites(
     impls: &HashMap<(&str, &str), Vec<usize>>,
     narrowed: &ImplsBySite,
     found: &adapters::Found,
+    exec: &callable::ExecEvidence,
 ) -> (Vec<Vec<Site>>, Vec<u64>) {
     let SiteInputs {
         ctx,
@@ -1325,10 +1327,15 @@ fn reference_sites(
                 if found.skip.contains(&(di, r.at)) {
                     continue;
                 }
+                if !exec.is_executed(di, r.at) {
+                    continue;
+                }
                 let cond = ctx.cond_at(di, r.at, from);
                 if let Some(to) = ctx.resolve(&r.symbol, di, r.at) {
-                    if to != from && defs[to].role != Role::Test {
-                        let spawned = found.spawn[di].iter().any(|s| s.contains(r.at));
+                    let allow_target = to != from || exec.has_syntax(di);
+                    if allow_target && defs[to].role != Role::Test {
+                        let spawned = exec.is_spawned(di, r.at)
+                            || found.spawn[di].iter().any(|s| s.contains(r.at));
                         let kind = if spawned {
                             EdgeKind::Spawn
                         } else {
@@ -1344,7 +1351,7 @@ fn reference_sites(
                                 inferred: false,
                             },
                         ));
-                        if defs[from].role == Role::Graph && kind == EdgeKind::Call {
+                        if to != from && defs[from].role == Role::Graph && kind == EdgeKind::Call {
                             counted.push(to);
                         }
                     }
@@ -1507,12 +1514,13 @@ fn collect_sites(
     impls: &HashMap<(&str, &str), Vec<usize>>,
     narrowed: &ImplsBySite,
     found: &mut adapters::Found,
+    exec: &callable::ExecEvidence,
     derive_resolver: &mut derive_call::Resolver,
     mir: &[implicit_drop::MirUnit],
 ) -> CollectedSites {
     let ((extra, drop_stats), (mut outgoing, reference_counts)) = par::both(
         || extra_sites(input, found, derive_resolver, mir),
-        || reference_sites(input, impls, narrowed, found),
+        || reference_sites(input, impls, narrowed, found, exec),
     );
     for (from, site) in extra.into_iter().chain(found.extra.drain(..)) {
         outgoing[from].push(site);
@@ -2047,6 +2055,7 @@ pub fn extract_with_mir(
             (chan_origins, found, derive_resolver)
         },
     );
+    let exec = callable::ExecEvidence::analyze(&ctx, &skip_doc, &impls, &found);
     let CollectedSites {
         outgoing: out,
         reference_counts: sites,
@@ -2063,6 +2072,7 @@ pub fn extract_with_mir(
         &impls,
         &narrowed,
         &mut found,
+        &exec,
         &mut derive_resolver,
         mir,
     );
@@ -2094,6 +2104,7 @@ pub fn extract_with_mir(
         &graph,
         &skip_doc,
         &out,
+        &exec,
         &process_res,
         &solver,
         &chan_origins,

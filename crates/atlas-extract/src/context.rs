@@ -954,6 +954,7 @@ pub(crate) fn attach_edge_contexts(
     graph: &[usize],
     skip_doc: &[bool],
     out: &[Vec<Site>],
+    exec: &crate::callable::ExecEvidence,
     process_res: &process_test::ProcessTestResult,
     solver: &Solver<'_, '_>,
     chan_origins: &ChanOrigins<'_>,
@@ -1014,9 +1015,12 @@ pub(crate) fn attach_edge_contexts(
             if ctx.in_local_const_init(di, r.at, from) {
                 continue;
             }
+            if !exec.is_executed(di, r.at) {
+                continue;
+            }
             if !ctx.is_graph(from) {
                 if let Some(to) = ctx.resolve(&r.symbol, di, r.at)
-                    && to != from
+                    && (to != from || exec.has_syntax(di))
                     && defs[to].role != Role::Test
                 {
                     if let Some(call) = syn.and_then(|s| {
@@ -1033,7 +1037,9 @@ pub(crate) fn attach_edge_contexts(
             if found.skip.contains(&(di, r.at)) {
                 continue;
             }
-            let direct_kind = if found.spawn[di].iter().any(|range| range.contains(r.at)) {
+            let direct_kind = if exec.is_spawned(di, r.at)
+                || found.spawn[di].iter().any(|range| range.contains(r.at))
+            {
                 EdgeKind::Spawn
             } else {
                 EdgeKind::Call
@@ -1058,6 +1064,7 @@ pub(crate) fn attach_edge_contexts(
             if let Some(to) = ctx
                 .resolve(&r.symbol, di, r.at)
                 .filter(|&i| ctx.is_graph(i))
+                && (to != from || exec.has_syntax(di))
                 && let Some(&ei) = edge_by_kind.get(&(from, to, direct_kind))
             {
                 sources[ei].has_unconditional = true;
