@@ -1105,10 +1105,10 @@ fn extract_aggregate_operand_locals(rhs: &str) -> Vec<(u32, bool)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        let rem = &s[i..];
-        let is_move = if rem.starts_with("move _") {
+        let rem = &bytes[i..];
+        let is_move = if rem.starts_with(b"move _") {
             Some(true)
-        } else if rem.starts_with("copy _") {
+        } else if rem.starts_with(b"copy _") {
             Some(false)
         } else {
             None
@@ -3697,6 +3697,22 @@ pub(crate) fn analyze_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A MIR aggregate line can carry a non-ASCII string constant; scanning it for
+    /// `move _N` / `copy _N` operands must not slice inside a multi-byte character.
+    #[test]
+    fn aggregate_operands_with_non_ascii_const() {
+        assert_eq!(
+            extract_aggregate_operand_locals("(const \"컴파일\", move _2)"),
+            vec![(2, true)]
+        );
+        assert_eq!(
+            extract_aggregate_operand_locals(
+                "Holder { name: const \"이름\", a: copy _3, b: move _14 }"
+            ),
+            vec![(3, false), (14, true)]
+        );
+    }
 
     #[test]
     fn parses_impl_and_path_headers() {

@@ -611,6 +611,9 @@ pub struct CallableSyntax {
     pub returns: Vec<(Pos, CallableExpr)>,
     /// Direct call heads (`ident(...)` / `ident::<...>(...)`) found inside macro invocations.
     pub macro_call_heads: Vec<Pos>,
+    /// Operator token start positions (`!`, `-`, `*`, `+`, `==`, `+=`, …) from `Expr::Unary` and
+    /// `Expr::Binary`, matched strictly on the token start (ignoring surrounding whitespace).
+    pub operator_calls: Vec<Pos>,
     /// `(callee_pos, arg_pos)` for bare function/path arguments passed to a call inside a macro
     /// (e.g. `assert!(items.iter().any(check))`).
     pub macro_callback_refs: Vec<(Pos, Pos)>,
@@ -633,6 +636,7 @@ impl CallableSyntax {
             field_writes,
             returns,
             macro_call_heads,
+            operator_calls,
             macro_callback_refs,
             macro_closures,
             discarded_method_roots,
@@ -645,6 +649,7 @@ impl CallableSyntax {
         field_writes.shrink_to_fit();
         returns.shrink_to_fit();
         macro_call_heads.shrink_to_fit();
+        operator_calls.shrink_to_fit();
         macro_callback_refs.shrink_to_fit();
         macro_closures.shrink_to_fit();
         discarded_method_roots.shrink_to_fit();
@@ -3549,6 +3554,24 @@ fn parse_select_arms(tokens: TokenStream) -> syn::Result<Vec<SelectArm>> {
 }
 
 impl<'ast> Visit<'ast> for Walker<'_> {
+    fn visit_expr_unary(&mut self, e: &'ast syn::ExprUnary) {
+        self.out
+            .callable
+            .operator_calls
+            .push(self.pos(e.op.span().start()));
+        visit::visit_expr_unary(self, e);
+    }
+
+    fn visit_expr_binary(&mut self, e: &'ast syn::ExprBinary) {
+        if !matches!(e.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
+            self.out
+                .callable
+                .operator_calls
+                .push(self.pos(e.op.span().start()));
+        }
+        visit::visit_expr_binary(self, e);
+    }
+
     fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
         let e_range = self.range(e.span());
         for expr in cfg::from_syn_attrs(&e.attrs) {
@@ -4657,6 +4680,8 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.callable.call_args.sort_by_key(|c| c.at);
     out.callable.macro_call_heads.sort_unstable();
     out.callable.macro_call_heads.dedup();
+    out.callable.operator_calls.sort_unstable();
+    out.callable.operator_calls.dedup();
     out.shrink();
     Some(out)
 }

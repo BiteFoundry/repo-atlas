@@ -1334,8 +1334,11 @@ fn reference_sites(
                 if let Some(to) = ctx.resolve(&r.symbol, di, r.at) {
                     let allow_target = to != from || exec.has_syntax(di);
                     if allow_target && defs[to].role != Role::Test {
-                        let spawned = exec.is_spawned(di, r.at)
-                            || found.spawn[di].iter().any(|s| s.contains(r.at));
+                        let inferred_via = exec.inferred_via(di, r.at);
+                        let inferred = inferred_via.is_some();
+                        let spawned = !inferred
+                            && (exec.is_spawned(di, r.at)
+                                || found.spawn[di].iter().any(|s| s.contains(r.at)));
                         let kind = if spawned {
                             EdgeKind::Spawn
                         } else {
@@ -1347,11 +1350,15 @@ fn reference_sites(
                                 to,
                                 kind,
                                 cond: cond.clone(),
-                                via: None,
-                                inferred: false,
+                                via: inferred_via.map(str::to_string),
+                                inferred,
                             },
                         ));
-                        if to != from && defs[from].role == Role::Graph && kind == EdgeKind::Call {
+                        if !inferred
+                            && to != from
+                            && defs[from].role == Role::Graph
+                            && kind == EdgeKind::Call
+                        {
                             counted.push(to);
                         }
                     }
@@ -2055,7 +2062,7 @@ pub fn extract_with_mir(
             (chan_origins, found, derive_resolver)
         },
     );
-    let exec = callable::ExecEvidence::analyze(&ctx, &skip_doc, &impls, &found);
+    let exec = callable::ExecEvidence::analyze(&ctx, &members, &skip_doc, &impls, &found);
     let CollectedSites {
         outgoing: out,
         reference_counts: sites,

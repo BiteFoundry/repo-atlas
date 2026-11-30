@@ -159,6 +159,372 @@ fn edges_of(v: &Value, from: &str, to: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
+const OPERATOR_CONTROLS_SRC: &str = r#"use std::ops::{Add, AddAssign, Deref, DerefMut, Neg, Not};
+
+#[derive(Clone, Copy)]
+pub struct Num(pub i32);
+
+impl Not for Num {
+    type Output = Self;
+    fn not(self) -> Self {
+        Num(!self.0)
+    }
+}
+
+impl Neg for Num {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Num(-self.0)
+    }
+}
+
+impl Add for Num {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        Num(self.0 + rhs.0)
+    }
+}
+
+impl PartialEq for Num {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl AddAssign for Num {
+    fn add_assign(&mut self, rhs: Self) {
+        self.0 += rhs.0;
+    }
+}
+
+#[derive(PartialEq)]
+pub struct DerivedPlain {
+    pub x: i32,
+}
+
+pub struct BoxedVal {
+    pub val: i32,
+}
+
+impl Deref for BoxedVal {
+    type Target = i32;
+    fn deref(&self) -> &Self::Target {
+        &self.val
+    }
+}
+
+impl DerefMut for BoxedVal {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.val
+    }
+}
+
+pub fn op_not(x: Num) -> Num {
+    !x
+}
+
+pub fn op_neg(x: Num) -> Num {
+    -x
+}
+
+pub fn op_add(a: Num, b: Num) -> Num {
+    a + b
+}
+
+pub fn op_eq_manual(a: Num, b: Num) -> bool {
+    a == b
+}
+
+pub fn op_add_assign(mut a: Num, b: Num) -> Num {
+    a += b;
+    a
+}
+
+pub fn op_deref(b: &BoxedVal) -> i32 {
+    **b
+}
+
+pub fn op_deref_mut(b: &mut BoxedVal) {
+    **b = 42;
+}
+
+pub fn neg_primitives() -> (bool, i32) {
+    (!true, 1 + 2)
+}
+
+pub fn neg_derived_eq(a: DerivedPlain, b: DerivedPlain) -> bool {
+    a == b
+}
+
+pub fn neg_dormant_closure_not(x: Num) {
+    let _c = || !x;
+}
+
+fn main() {
+    let _ = op_not(Num(1));
+    let _ = op_neg(Num(2));
+    let _ = op_add(Num(1), Num(2));
+    let _ = op_eq_manual(Num(1), Num(1));
+    let _ = op_add_assign(Num(1), Num(2));
+    let mut bv = BoxedVal { val: 5 };
+    let _ = op_deref(&bv);
+    op_deref_mut(&mut bv);
+    let _ = neg_primitives();
+    let _ = neg_derived_eq(DerivedPlain { x: 1 }, DerivedPlain { x: 1 });
+    neg_dormant_closure_not(Num(3));
+}
+"#;
+
+#[test]
+fn cli_operator_trait_impl_call_edges_positive_and_negative() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("ops");
+    let ws = tmp.child("ws");
+    let target = tmp.child("target");
+    write_project(&ws, OPERATOR_CONTROLS_SRC);
+
+    let out_json = tmp.child("ops.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build ops failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let edges = v["base"]["edges"].as_array().unwrap();
+    let edge_meta = |from: &str, to: &str| -> Vec<(String, Option<String>)> {
+        edges
+            .iter()
+            .filter(|e| e["from"] == from && e["to"] == to)
+            .map(|e| {
+                (
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["conf"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    };
+
+    // Positive controls: direct `call` edge with no `inferred` confidence.
+    for (from, to) in [
+        ("callable_case::op_not", "callable_case::<Num as Not>::not"),
+        ("callable_case::op_neg", "callable_case::<Num as Neg>::neg"),
+        (
+            "callable_case::op_add",
+            "callable_case::<Num as Add<Self>>::add",
+        ),
+        (
+            "callable_case::op_eq_manual",
+            "callable_case::<Num as PartialEq<Self>>::eq",
+        ),
+        (
+            "callable_case::op_add_assign",
+            "callable_case::<Num as AddAssign<Self>>::add_assign",
+        ),
+        (
+            "callable_case::op_deref",
+            "callable_case::<BoxedVal as Deref>::deref",
+        ),
+        (
+            "callable_case::op_deref_mut",
+            "callable_case::<BoxedVal as DerefMut>::deref_mut",
+        ),
+    ] {
+        assert_eq!(
+            edge_meta(from, to),
+            vec![("call".to_string(), None)],
+            "expected direct call edge {from} -> {to}"
+        );
+    }
+
+    // Negative controls: primitives, derived PartialEq, and dormant closure produce 0 edges.
+    for neg_from in [
+        "callable_case::neg_primitives",
+        "callable_case::neg_derived_eq",
+        "callable_case::neg_dormant_closure_not",
+    ] {
+        let outgoing: Vec<&Value> = edges.iter().filter(|e| e["from"] == neg_from).collect();
+        assert!(
+            outgoing.is_empty(),
+            "expected no outgoing edges from {neg_from}, got {outgoing:?}"
+        );
+    }
+}
+
+const TUPLE_FN_PTR_CONTROLS_SRC: &str = r#"fn f1(x: usize) -> usize {
+    x + 1
+}
+
+fn f2(x: usize) -> usize {
+    x + 2
+}
+
+fn f3(x: usize) -> usize {
+    x + 3
+}
+
+fn f4(x: usize) -> usize {
+    x + 4
+}
+
+fn forward_via_tuple_if(cond: bool, cb: fn(usize) -> usize) -> usize {
+    let (_tag, g): (usize, fn(usize) -> usize) = if cond { (1, cb) } else { (2, cb) };
+    g(1)
+}
+
+pub fn tuple_if_destructure(cond: bool) -> usize {
+    let (_tag, f): (usize, fn(usize) -> usize) = if cond { (1, f1) } else { (2, f2) };
+    f(1)
+}
+
+pub fn tuple_match_destructure(cond: bool) -> usize {
+    let (_tag, f): (usize, fn(usize) -> usize) = match cond {
+        true => (1, f1),
+        false => (2, f2),
+    };
+    f(1)
+}
+
+pub fn tuple_local_then_destructure() -> usize {
+    let p: (usize, fn(usize) -> usize) = (1, f1);
+    let (_tag, f) = p;
+    f(1)
+}
+
+pub fn tuple_if_field_call(cond: bool) -> usize {
+    let p: (usize, fn(usize) -> usize) = if cond { (1, f1) } else { (2, f2) };
+    (p.1)(1)
+}
+
+pub fn tuple_if_param_forward(cond: bool) -> usize {
+    forward_via_tuple_if(cond, f1)
+}
+
+pub fn tuple_if_slot_precision(cond: bool) -> usize {
+    let (f, _g): (fn(usize) -> usize, fn(usize) -> usize) =
+        if cond { (f1, f3) } else { (f2, f4) };
+    f(1)
+}
+
+pub fn neg_tuple_if_unused(cond: bool) -> usize {
+    let (tag, _f): (usize, fn(usize) -> usize) = if cond { (1, f3) } else { (2, f4) };
+    tag
+}
+
+fn main() {
+    let _ = tuple_if_destructure(true);
+    let _ = tuple_match_destructure(false);
+    let _ = tuple_local_then_destructure();
+    let _ = tuple_if_field_call(true);
+    let _ = tuple_if_param_forward(true);
+    let _ = tuple_if_slot_precision(true);
+    let _ = neg_tuple_if_unused(true);
+}
+"#;
+
+#[test]
+fn cli_tuple_branch_fn_pointer_call_edges_positive_and_negative() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("tuple-fnptr");
+    let ws = tmp.child("ws");
+    let target = tmp.child("target");
+    write_project(&ws, TUPLE_FN_PTR_CONTROLS_SRC);
+
+    let out_json = tmp.child("tuple-fnptr.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build tuple-fnptr failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let edges = v["base"]["edges"].as_array().unwrap();
+    let targets_of = |from: &str| -> Vec<(String, String, Option<String>)> {
+        let mut out: Vec<_> = edges
+            .iter()
+            .filter(|e| e["from"] == from)
+            .map(|e| {
+                (
+                    e["to"].as_str().unwrap().to_string(),
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["conf"].as_str().map(str::to_string),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+
+    let expected_f1_f2 = vec![
+        ("callable_case::f1".to_string(), "call".to_string(), None),
+        ("callable_case::f2".to_string(), "call".to_string(), None),
+    ];
+    assert_eq!(
+        targets_of("callable_case::tuple_if_destructure"),
+        expected_f1_f2
+    );
+    assert_eq!(
+        targets_of("callable_case::tuple_match_destructure"),
+        expected_f1_f2
+    );
+    assert_eq!(
+        targets_of("callable_case::tuple_local_then_destructure"),
+        vec![("callable_case::f1".to_string(), "call".to_string(), None)]
+    );
+    assert_eq!(
+        targets_of("callable_case::tuple_if_field_call"),
+        expected_f1_f2
+    );
+    assert_eq!(
+        targets_of("callable_case::tuple_if_param_forward"),
+        vec![
+            ("callable_case::f1".to_string(), "call".to_string(), None),
+            (
+                "callable_case::forward_via_tuple_if".to_string(),
+                "call".to_string(),
+                None,
+            ),
+        ]
+    );
+    // Slot precision: slot 0 (`f1`, `f2`) called, slot 1 (`f3`, `f4`) unused -> must NOT leak.
+    assert_eq!(
+        targets_of("callable_case::tuple_if_slot_precision"),
+        expected_f1_f2
+    );
+    // Negative control: destructured from `if` tuple without calling -> 0 edges.
+    assert_eq!(targets_of("callable_case::neg_tuple_if_unused"), vec![]);
+}
+
 #[test]
 fn cli_build_validate_pack_and_tui_self_recursion_navigation() {
     let Some(ra) = find_rust_analyzer() else {
@@ -564,6 +930,624 @@ fn discarded_lazy_iterator_adapters_omit_callback_edges() {
             ),
             vec![("call".into(), None)],
             "expected call edge for {from} -> {to}"
+        );
+    }
+}
+
+const SPAWN_SCOPED_SRC: &str = r#"
+fn cb_direct_bspawns() {}
+fn cb_wrap_spawn_scoped() {}
+fn cb_local_cl_spawn_scoped() {}
+fn cb_both_a() {}
+fn cb_both_b() {}
+fn cb_scope_spawn() {}
+fn cb_builder_spawn() {}
+fn cb_nested_scope() {}
+fn cb_unused_cl() {}
+fn cb_local_cl_unused() {}
+fn cb_nonstd_arg0() {}
+fn cb_nonstd_arg1() {}
+
+struct FakeBuilder;
+impl FakeBuilder {
+    fn spawn_scoped<A, B>(&self, _a: A, _b: B) {}
+}
+
+fn wrap_spawn_scoped(f: impl FnOnce() + Send) {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .spawn_scoped(s, f)
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+fn wrap_local_cl_spawn_scoped(f: impl Fn() + Sync) {
+    let work = || f();
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .spawn_scoped(s, work)
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+fn wrap_local_cl_unused(f: impl Fn()) {
+    let work = || f();
+    let _ = work;
+}
+
+fn wrap_both_like(a: impl FnOnce() + Send, b: impl FnOnce()) {
+    std::thread::scope(|s| {
+        let h = std::thread::Builder::new().spawn_scoped(s, a).unwrap();
+        b();
+        h.join().unwrap();
+    });
+}
+
+fn wrap_scope_spawn(f: impl FnOnce() + Send) {
+    std::thread::scope(|s| {
+        s.spawn(f).join().unwrap();
+    });
+}
+
+fn wrap_builder_spawn(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn wrap_nested_scope(f: impl FnOnce() + Send) {
+    std::thread::scope(|s1| {
+        s1.spawn(|| {
+            std::thread::scope(|s2| {
+                s2.spawn(f).join().unwrap();
+            });
+        })
+        .join()
+        .unwrap();
+    });
+}
+
+fn caller_direct_bspawns() {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .spawn_scoped(s, || cb_direct_bspawns())
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+fn caller_wrap_spawn_scoped() {
+    wrap_spawn_scoped(|| cb_wrap_spawn_scoped());
+}
+
+fn caller_local_cl_spawn_scoped() {
+    wrap_local_cl_spawn_scoped(|| cb_local_cl_spawn_scoped());
+}
+
+fn caller_both_like() {
+    wrap_both_like(|| cb_both_a(), || cb_both_b());
+}
+
+fn caller_scope_spawn() {
+    wrap_scope_spawn(|| cb_scope_spawn());
+}
+
+fn caller_builder_spawn() {
+    wrap_builder_spawn(|| cb_builder_spawn());
+}
+
+fn caller_nested_scope() {
+    wrap_nested_scope(|| cb_nested_scope());
+}
+
+fn caller_unused_cl() {
+    let _cl = || cb_unused_cl();
+}
+
+fn caller_local_cl_unused() {
+    wrap_local_cl_unused(|| cb_local_cl_unused());
+}
+
+fn caller_nonstd_spawn_scoped() {
+    let fake = FakeBuilder;
+    fake.spawn_scoped(|| cb_nonstd_arg0(), 0usize);
+    fake.spawn_scoped(0usize, || cb_nonstd_arg1());
+}
+
+fn main() {
+    caller_direct_bspawns();
+    caller_wrap_spawn_scoped();
+    caller_local_cl_spawn_scoped();
+    caller_both_like();
+    caller_scope_spawn();
+    caller_builder_spawn();
+    caller_nested_scope();
+    caller_unused_cl();
+    caller_local_cl_unused();
+    caller_nonstd_spawn_scoped();
+}
+"#;
+
+#[test]
+fn spawn_scoped_connects_closures_with_expected_kinds() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("spawn-scoped");
+    let ws = tmp.child("ws");
+    let target = tmp.child("target");
+    write_project(&ws, SPAWN_SCOPED_SRC);
+
+    let out_json = tmp.child("spawn-scoped.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build spawn-scoped failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let atlas: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+
+    for (from, to, kind) in [
+        ("caller_direct_bspawns", "cb_direct_bspawns", "spawn"),
+        ("caller_wrap_spawn_scoped", "cb_wrap_spawn_scoped", "spawn"),
+        (
+            "caller_local_cl_spawn_scoped",
+            "cb_local_cl_spawn_scoped",
+            "call",
+        ),
+        ("caller_both_like", "cb_both_a", "spawn"),
+        ("caller_both_like", "cb_both_b", "call"),
+        ("caller_scope_spawn", "cb_scope_spawn", "spawn"),
+        ("caller_builder_spawn", "cb_builder_spawn", "spawn"),
+        ("caller_nested_scope", "cb_nested_scope", "spawn"),
+    ] {
+        assert_eq!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![(kind.into(), None)],
+            "expected {kind} edge for {from} -> {to}"
+        );
+    }
+
+    for (from, to) in [
+        ("caller_unused_cl", "cb_unused_cl"),
+        ("caller_local_cl_unused", "cb_local_cl_unused"),
+        ("caller_nonstd_spawn_scoped", "cb_nonstd_arg0"),
+        ("caller_nonstd_spawn_scoped", "cb_nonstd_arg1"),
+    ] {
+        assert_eq!(
+            edges_of(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![],
+            "expected no edge for {from} -> {to}"
+        );
+    }
+}
+
+const EXT_DEP_LIB_RS: &str = r#"pub struct Entity;
+pub struct Meta;
+
+impl Entity {
+    pub fn visit_children<F: FnMut(i32) -> bool>(&self, mut f: F) -> bool {
+        f(1)
+    }
+
+    pub fn parse_nested_meta<F: FnMut(Meta) -> Result<(), ()>>(&self, mut f: F) -> Result<(), ()> {
+        f(Meta)
+    }
+
+    /// Known limitation under Option (a): storing a closure without calling it still emits an
+    /// inferred callback edge.
+    pub fn store_only<F: FnOnce() + 'static>(&self, f: F) {
+        let _ = Box::new(f);
+    }
+}
+
+impl Meta {
+    pub fn parse_nested_meta<F: FnMut(i32) -> Result<(), ()>>(&self, mut f: F) -> Result<(), ()> {
+        f(1)
+    }
+}
+
+pub trait Parser: Sized {
+    fn parse2(self, x: i32) -> i32;
+}
+
+impl<F: FnOnce(i32) -> i32> Parser for F {
+    fn parse2(self, x: i32) -> i32 {
+        self(x)
+    }
+}
+"#;
+
+const FAKE_RATATUI_LIB_RS: &str = r#"pub mod terminal {
+    pub mod render {
+        pub struct Terminal<B>(pub B);
+        impl<B> Terminal<B> {
+            pub fn draw<F: FnOnce(i32)>(&mut self, f: F) {
+                f(0);
+            }
+        }
+    }
+}
+"#;
+
+const FAKE_CPAL_LIB_RS: &str = r#"pub mod traits {
+    pub trait DeviceTrait {
+        fn build_input_stream<D: FnMut(i32), E: FnMut(i32)>(
+            &self,
+            cfg: i32,
+            mut data: D,
+            mut err: E,
+        ) {
+            data(1);
+            err(2);
+        }
+    }
+
+    pub struct Device;
+    impl DeviceTrait for Device {}
+}
+"#;
+
+const FAKE_RODIO_LIB_RS: &str = r#"pub mod stream {
+    pub struct DeviceSinkBuilder<E>(pub E);
+    impl<E> DeviceSinkBuilder<E> {
+        pub fn with_error_callback<F: FnMut(i32)>(self, f: F) -> DeviceSinkBuilder<F> {
+            DeviceSinkBuilder(f)
+        }
+    }
+}
+"#;
+
+const EXTERNAL_CLOSURE_MAIN_RS: &str = r#"use cpal::traits::{Device, DeviceTrait};
+use ext_dep::{Entity, Parser};
+use ratatui_core::terminal::render::Terminal;
+use rodio::stream::DeviceSinkBuilder;
+use std::hint::black_box;
+
+fn target_drop() {}
+fn target_black_box() {}
+fn target_unused_closure() -> i32 { 0 }
+fn target_ext_visit() -> bool { true }
+fn target_ext_nested_meta() -> Result<(), ()> { Ok(()) }
+fn target_ext_local() -> bool { true }
+fn target_ext_recv_parse2() -> i32 { 1 }
+fn target_ext_ufcs_parse2() -> i32 { 2 }
+fn target_ext_store_only() {}
+fn target_ratatui_draw() {}
+fn target_cpal_data() {}
+fn target_cpal_err() {}
+fn target_rodio_err() {}
+fn target_coexist(_x: i32) -> bool { true }
+fn target_ws_local() {}
+fn target_ws_unsize() {}
+fn target_ws_field() {}
+fn target_ws_ext_wrap() -> bool { true }
+
+struct Input<'a> {
+    read: &'a dyn Fn(),
+}
+
+fn run_input(inp: &Input<'_>) {
+    (inp.read)();
+}
+
+fn ws_run_dyn(f: &dyn Fn()) {
+    f();
+}
+
+fn ws_ext_wrap<F: FnMut(i32) -> bool>(f: F) {
+    let e = Entity;
+    e.visit_children(f);
+}
+
+// --- 0 edges ---
+fn caller_drop() {
+    std::mem::drop(|| target_drop());
+}
+
+fn caller_black_box() {
+    let _ = black_box(|| target_black_box());
+}
+
+fn caller_unused_closure() {
+    let p = |_| target_unused_closure();
+    let _ = p;
+}
+
+fn caller_ws_ext_wrap() {
+    ws_ext_wrap(|_| target_ws_ext_wrap());
+}
+
+// --- 1 inferred edge ---
+fn caller_ext_visit() {
+    let e = Entity;
+    e.visit_children(|_| target_ext_visit());
+}
+
+fn caller_ext_nested_meta() {
+    let a = Entity;
+    let _ = a.parse_nested_meta(|m| m.parse_nested_meta(|_| target_ext_nested_meta()));
+}
+
+fn caller_ext_local() {
+    let e = Entity;
+    let mut f = |_| target_ext_local();
+    e.visit_children(&mut f);
+}
+
+fn caller_ext_recv_parse2() {
+    let p = |_| target_ext_recv_parse2();
+    let _ = p.parse2(1);
+}
+
+fn caller_ext_ufcs_parse2() {
+    let _ = Parser::parse2(|_| target_ext_ufcs_parse2(), 1);
+}
+
+fn caller_ext_store_only() {
+    // Known limitation: external storage-only APIs also emit an inferred callback edge.
+    let e = Entity;
+    e.store_only(|| target_ext_store_only());
+}
+
+// --- confirmed edges preserved (no conf) ---
+fn caller_ratatui_draw() {
+    let mut t = Terminal(());
+    t.draw(|_| target_ratatui_draw());
+}
+
+fn caller_cpal_stream() {
+    let d = Device;
+    d.build_input_stream(0, |_| target_cpal_data(), |_| target_cpal_err());
+}
+
+fn caller_rodio_err() {
+    let b = DeviceSinkBuilder(());
+    let _ = b.with_error_callback(|_| target_rodio_err());
+}
+
+fn caller_coexist() {
+    let e = Entity;
+    let mut check = |c| target_coexist(c);
+    let _ = check(0);
+    e.visit_children(|c| check(c));
+}
+
+fn caller_ws_local() {
+    let f = || target_ws_local();
+    ws_run_dyn(&f);
+}
+
+fn caller_ws_unsize() {
+    ws_run_dyn(&|| target_ws_unsize());
+}
+
+fn caller_ws_field() {
+    let read = || target_ws_field();
+    let inp = Input { read: &read };
+    run_input(&inp);
+}
+
+fn main() {
+    caller_drop();
+    caller_black_box();
+    caller_unused_closure();
+    caller_ws_ext_wrap();
+    caller_ext_visit();
+    caller_ext_nested_meta();
+    caller_ext_local();
+    caller_ext_recv_parse2();
+    caller_ext_ufcs_parse2();
+    caller_ext_store_only();
+    caller_ratatui_draw();
+    caller_cpal_stream();
+    caller_rodio_err();
+    caller_coexist();
+    caller_ws_local();
+    caller_ws_unsize();
+    caller_ws_field();
+}
+"#;
+
+fn write_dep_crate(dir: &Path, name: &str, lib_rs: &str) {
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
+}
+
+fn edge_details(v: &Value, from: &str, to: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    v["base"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["from"] == from && e["to"] == to)
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap().to_string(),
+                e["conf"].as_str().map(str::to_string),
+                e["via"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn external_closure_callbacks_emit_inferred_edges_and_preserve_confirmed() {
+    let Some(ra) = find_rust_analyzer() else {
+        panic!("rust-analyzer must be available for callable_refs CLI test");
+    };
+
+    let tmp = WorkDir::new("external-closures");
+    write_dep_crate(&tmp.child("ext-dep"), "ext-dep", EXT_DEP_LIB_RS);
+    write_dep_crate(
+        &tmp.child("ratatui-core"),
+        "ratatui-core",
+        FAKE_RATATUI_LIB_RS,
+    );
+    write_dep_crate(&tmp.child("cpal"), "cpal", FAKE_CPAL_LIB_RS);
+    write_dep_crate(&tmp.child("rodio"), "rodio", FAKE_RODIO_LIB_RS);
+
+    let ws = tmp.child("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        r#"[package]
+name = "callable_case"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+ext-dep = { path = "../ext-dep" }
+ratatui-core = { path = "../ratatui-core" }
+cpal = { path = "../cpal" }
+rodio = { path = "../rodio" }
+"#,
+    )
+    .unwrap();
+    std::fs::write(ws.join("src/main.rs"), EXTERNAL_CLOSURE_MAIN_RS).unwrap();
+
+    let target = tmp.child("target");
+    let out_json = tmp.child("external-closures.json");
+    let out = run_atlas(
+        &[
+            "build",
+            ws.to_str().unwrap(),
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            out_json.to_str().unwrap(),
+        ],
+        &target,
+    );
+    assert!(
+        out.status.success(),
+        "build external-closures failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let atlas: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+
+    // Table 1: 0 edges (non-executing std, unused closure, and no summary propagation across ws wrapper)
+    for (from, to) in [
+        ("caller_drop", "target_drop"),
+        ("caller_black_box", "target_black_box"),
+        ("caller_unused_closure", "target_unused_closure"),
+        ("caller_ws_ext_wrap", "target_ws_ext_wrap"),
+    ] {
+        assert_eq!(
+            edge_details(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![],
+            "expected no edge for {from} -> {to}"
+        );
+    }
+
+    // Table 2: 1 inferred call edge with `via: "callback <pkg>::<method>"`
+    for (from, to, expected_via) in [
+        (
+            "caller_ext_visit",
+            "target_ext_visit",
+            "callback ext-dep::visit_children",
+        ),
+        (
+            "caller_ext_nested_meta",
+            "target_ext_nested_meta",
+            "callback ext-dep::parse_nested_meta",
+        ),
+        (
+            "caller_ext_local",
+            "target_ext_local",
+            "callback ext-dep::visit_children",
+        ),
+        (
+            "caller_ext_recv_parse2",
+            "target_ext_recv_parse2",
+            "callback ext-dep::parse2",
+        ),
+        (
+            "caller_ext_ufcs_parse2",
+            "target_ext_ufcs_parse2",
+            "callback ext-dep::parse2",
+        ),
+        // Known limitation (accepted false positive under Option (a)):
+        (
+            "caller_ext_store_only",
+            "target_ext_store_only",
+            "callback ext-dep::store_only",
+        ),
+    ] {
+        assert_eq!(
+            edge_details(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![(
+                "call".into(),
+                Some("inferred".into()),
+                Some(expected_via.into()),
+            )],
+            "expected inferred callback edge for {from} -> {to}"
+        );
+    }
+
+    // Table 3: confirmed edges preserved (no `conf`, no `via`)
+    for (from, to) in [
+        ("caller_ratatui_draw", "target_ratatui_draw"),
+        ("caller_cpal_stream", "target_cpal_data"),
+        ("caller_cpal_stream", "target_cpal_err"),
+        ("caller_rodio_err", "target_rodio_err"),
+        ("caller_coexist", "target_coexist"),
+        ("caller_ws_local", "target_ws_local"),
+        ("caller_ws_unsize", "target_ws_unsize"),
+        ("caller_ws_field", "target_ws_field"),
+    ] {
+        assert_eq!(
+            edge_details(
+                &atlas,
+                &format!("callable_case::{from}"),
+                &format!("callable_case::{to}"),
+            ),
+            vec![("call".into(), None, None)],
+            "expected confirmed edge (no conf) for {from} -> {to}"
         );
     }
 }

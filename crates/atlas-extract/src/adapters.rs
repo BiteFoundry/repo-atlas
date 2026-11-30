@@ -94,8 +94,16 @@ pub(crate) struct Found {
 const VERBS: [&str; 8] = [
     "get", "post", "put", "delete", "patch", "head", "options", "any",
 ];
-const SPAWN_CRATES: [&str; 6] = ["tokio", "std", "async-std", "smol", "rayon", "actix-rt"];
-const SPAWN_NAMES: [&str; 3] = ["spawn", "spawn_blocking", "spawn_local"];
+const SPAWN_CRATES: [&str; 7] = [
+    "tokio",
+    "std",
+    "async-std",
+    "smol",
+    "rayon",
+    "rayon-core",
+    "actix-rt",
+];
+const SPAWN_NAMES: [&str; 4] = ["spawn", "spawn_blocking", "spawn_local", "spawn_fifo"];
 const CHAN_CRATES: [&str; 8] = [
     "tokio",
     "std",
@@ -1780,6 +1788,14 @@ fn tonic_client_call(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
 
 /// A spawn call: its arguments are registered, not called, where it is written.
 fn spawn_call(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
+    if cs.pkg == "std" && cs.raw.contains("thread/") && cs.name == "spawn_scoped" {
+        let deferred: Vec<Range> = deferred_spawn_range(ctx, cs.doc, cs.syn, cs.c, 1)
+            .into_iter()
+            .collect();
+        s.f.spawn[cs.doc].extend(deferred.iter().copied());
+        s.spawns.push((cs.doc, cs.c.at, deferred));
+        return true;
+    }
     if SPAWN_CRATES.contains(&cs.pkg)
         && SPAWN_NAMES.contains(&cs.name)
         && !cs.raw.contains("process/")
