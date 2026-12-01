@@ -150,7 +150,7 @@ impl ExecEvidence {
         ctx: &Ctx<'_>,
         members: &HashSet<&str>,
         skip_doc: &[bool],
-        impls: &HashMap<(&str, &str), Vec<usize>>,
+        impls: &crate::TraitImpls<'_>,
         found: &adapters::Found,
         timings: &mut Vec<PhaseTiming>,
     ) -> Self {
@@ -1125,7 +1125,7 @@ fn macro_callee_executes(
     ctx: &Ctx<'_>,
     doc: usize,
     callee_at: Pos,
-    impls: &HashMap<(&str, &str), Vec<usize>>,
+    impls: &crate::TraitImpls<'_>,
     ws: &WorkspaceParamSummary<'_>,
 ) -> (bool, bool) {
     let Some(raw) = ctx.symbol_at(doc, callee_at) else {
@@ -1147,7 +1147,7 @@ fn macro_callee_executes(
         {
             return (true, false);
         }
-        if let Some(list) = impls.get(&(trait_name(tr), m))
+        if let Some(list) = crate::trait_key(raw, &sym).and_then(|key| impls.get(&key))
             && list
                 .iter()
                 .any(|imp| ws.exec_params.get(imp).is_some_and(|s| !s.is_empty()))
@@ -1610,7 +1610,7 @@ fn sig_returns_callback_factory(sig: &str) -> bool {
 fn analyze_workspace_params<'a>(
     ctx: &'a Ctx<'a>,
     skip_doc: &[bool],
-    impls: &HashMap<(&str, &str), Vec<usize>>,
+    impls: &crate::TraitImpls<'_>,
     found: &adapters::Found,
     facts: &[DocumentFacts<'_>],
     facts_visited: &mut usize,
@@ -2651,7 +2651,7 @@ fn analyze_document(
     ctx: &Ctx<'_>,
     members: &HashSet<&str>,
     doc: usize,
-    impls: &HashMap<(&str, &str), Vec<usize>>,
+    impls: &crate::TraitImpls<'_>,
     found: &adapters::Found,
     ws: &WorkspaceParamSummary<'_>,
     doc_facts: &DocumentFacts<'_>,

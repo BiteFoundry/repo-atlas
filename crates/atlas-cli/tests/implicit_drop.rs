@@ -286,6 +286,93 @@ fn main() { caller(); }
     }
 }
 
+#[test]
+fn cli_dyn_dispatch_and_cfg_variants_follow_cargo_targets() {
+    let Some(ra) = find_rust_analyzer() else {
+        return;
+    };
+    let work = WorkDir::new("dyn-targets");
+    let ws = work.child("ws");
+    for name in ["app", "support"] {
+        std::fs::create_dir_all(ws.join(name).join("src")).unwrap();
+        let manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"");
+        std::fs::write(ws.join(name).join("Cargo.toml"), manifest).unwrap();
+    }
+    for (file, text) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"app\", \"support\"]",
+        ),
+        ("support/src/lib.rs", "pub mod shared;"),
+        ("support/src/shared.rs", "pub fn shared_fn() {}"),
+        (
+            "app/src/lib.rs",
+            r#"
+#[path = "../../support/src/shared.rs"]
+mod shared;
+pub mod left { pub trait Access<T> { fn read(&self); } }
+pub mod right { pub trait Access<T> { fn read(&self); } }
+pub struct Good;
+pub struct WrongArgs;
+pub struct WrongTrait;
+impl left::Access<u8> for Good { fn read(&self) {} }
+impl left::Access<u16> for WrongArgs { fn read(&self) {} }
+impl right::Access<u8> for WrongTrait { fn read(&self) {} }
+#[cfg(not(test))]
+fn selected() { shared::shared_fn(); }
+#[cfg(test)]
+fn selected() {}
+pub fn run() { selected(); }
+"#,
+        ),
+        (
+            "app/src/bin/first.rs",
+            r#"
+use app::left::Access;
+fn dispatch(x: &dyn Access<u8>) { x.read(); }
+fn main() { app::run(); std::hint::black_box(dispatch); }
+"#,
+        ),
+        (
+            "app/src/bin/second.rs",
+            r#"
+use app::left::Access;
+struct Second;
+impl Access<u8> for Second { fn read(&self) {} }
+fn main() { Second.read(); }
+"#,
+        ),
+    ] {
+        let path = ws.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let target_dir = work.child("target");
+    let (atlas, _, _) = build_and_validate(
+        &ws,
+        &work,
+        "dyn-targets",
+        &["--rust-analyzer", &ra],
+        &[("CARGO_TARGET_DIR", target_dir.to_str().unwrap())],
+    );
+    let edges = atlas["base"]["edges"].as_array().unwrap();
+    let dyn_targets = edges
+        .iter()
+        .filter(|e| e["from"] == "app::dispatch" && e["kind"] == "dyn");
+    let [edge] = dyn_targets.collect::<Vec<_>>()[..] else {
+        panic!("expected only the Good implementation")
+    };
+    assert!(edge["to"].as_str().unwrap().contains("<Good as "), "{edge}");
+    let functions = atlas["base"]["functions"].as_array().unwrap();
+    assert!(
+        functions.iter().any(|f| f["id"] == "app::selected"
+            && f["code"].as_str().unwrap().contains("shared::shared_fn"))
+    );
+    assert!(edges.iter().any(|e| e["from"] == "app::selected"
+        && e["to"].as_str().unwrap().ends_with("::shared::shared_fn")));
+}
+
 /// Per-process, per-call unique temporary directory that cleans up on drop.
 struct WorkDir(PathBuf);
 

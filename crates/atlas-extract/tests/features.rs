@@ -25,11 +25,15 @@ impl Store for RealStore {
 pub fn prod_leaf() {}
 
 pub fn dispatch(s: &dyn Store) {
+    #[cfg(not(feature = "extra-prod"))]
     s.load();
 }
 
 #[cfg(any(test, feature = "sim-fakes"))]
 pub mod fakes;
+#[cfg(test)]
+#[path = "fakes.rs"]
+mod test_alias;
 
 #[cfg(feature = "sim-fakes")]
 #[path = "custom_mocks/alt.rs"]
@@ -441,7 +445,7 @@ fn make_input() -> (Index, Workspace) {
         },
         Ref {
             symbol: s_trait_load.into(),
-            at: find_pos(CORE_LIB, "s.load();"),
+            at: find_pos(CORE_LIB, "load();"),
         },
         Ref {
             symbol: s_inline_leaf.into(),
@@ -605,11 +609,7 @@ fn make_input() -> (Index, Workspace) {
     };
     let mut documents = vec![
         doc("crates/core/src/lib.rs", core_defs, core_refs),
-        doc(
-            "crates/core/src/fakes/mod.rs",
-            fakes_mod_defs,
-            fakes_mod_refs,
-        ),
+        doc("crates/core/src/fakes.rs", fakes_mod_defs, fakes_mod_refs),
         doc(
             "crates/core/src/fakes/deep.rs",
             fakes_deep_defs,
@@ -640,7 +640,7 @@ fn run_with(config: &Config, env: &BuildEnv) -> (Atlas, BuildReport) {
         Some(
             match p {
                 "crates/core/src/lib.rs" => CORE_LIB,
-                "crates/core/src/fakes/mod.rs" => CORE_FAKES_MOD,
+                "crates/core/src/fakes.rs" => CORE_FAKES_MOD,
                 "crates/core/src/fakes/deep.rs" => CORE_FAKES_DEEP,
                 "crates/core/src/custom_mocks/alt.rs" => CORE_ALT_MOCK,
                 "crates/core/src/inline_parent/child_file.rs" => CORE_INLINE_CHILD,
@@ -738,6 +738,10 @@ fn dev_only_feature_impls_are_excluded_by_default_and_re_enabled_explicitly() {
             "core::<ExtraProdStore as Store>::load",
             "core::<RealStore as Store>::load",
         ]
+    );
+    assert_eq!(
+        dyn_targets(&atlas, "core::dispatch"),
+        ["core::<RealStore as Store>::load"]
     );
     // Test entrypoint through `fakes::drive_prod` (now Role::TestOnly) still reaches `core::dispatch`.
     let unit = atlas

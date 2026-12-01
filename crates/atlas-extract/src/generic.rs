@@ -206,6 +206,7 @@ enum Val {
 }
 
 /// A trait method call to narrow: the implementations the trait and method name give.
+#[derive(Clone)]
 pub(crate) struct DynSite {
     pub doc: usize,
     pub at: Pos,
@@ -339,7 +340,7 @@ impl<'c, 'a> An<'c, 'a> {
             TyRaw::Ref(t) => Ty::Ref(Box::new(r(t))),
             TyRaw::Slice(t) | TyRaw::Array(t, _) => Ty::Slice(Box::new(r(t))),
             TyRaw::Tuple(v) => Ty::Tuple(v.iter().map(r).collect()),
-            TyRaw::Dyn => Ty::Dyn,
+            TyRaw::Dyn(_) => Ty::Dyn,
             TyRaw::Impl(p) => anon.get(p).map_or(Ty::Top, |&x| Ty::Param(x)),
             TyRaw::Other => Ty::Opaque,
         }
@@ -369,7 +370,7 @@ impl<'c, 'a> An<'c, 'a> {
                     args.iter().for_each(|a| impls_in(a, out))
                 }
                 TyRaw::Ref(t) | TyRaw::Slice(t) | TyRaw::Array(t, _) => impls_in(t, out),
-                TyRaw::Dyn | TyRaw::Other => {}
+                TyRaw::Dyn(_) | TyRaw::Other => {}
             }
         }
         let mut at_impl = Vec::new();
@@ -1407,6 +1408,90 @@ impl<'c, 'a> An<'c, 'a> {
         }
     }
 
+    fn trait_args_at(&self, site: &DynSite) -> Option<&[TyRaw]> {
+        let syn = self.ctx.syntax[site.doc].as_ref()?;
+        let i = syn.calls.partition_point(|c| c.at < site.at);
+        let call = syn.calls.get(i).filter(|c| c.at == site.at)?;
+        let matches_trait = |at| self.ctx.symbol_at(site.doc, at) == Some(site.trait_sym.as_str());
+        let by_generic = |name: &str| {
+            syn.generics
+                .iter()
+                .filter(|g| g.range.contains(site.at))
+                .flat_map(|g| &g.trait_bounds)
+                .find(|(n, b)| n == name && matches_trait(b.at))
+                .map(|(_, b)| b.args.as_slice())
+        };
+        if let Some(q) = &call.qual {
+            if matches_trait(q.at) {
+                return Some(&q.args);
+            }
+            if let Some(args) = by_generic(&q.name) {
+                return Some(args);
+            }
+        }
+        let mut recv = if call.method {
+            call.recv.as_ref()?
+        } else {
+            call.shapes.first()?
+        };
+        let mut ty = loop {
+            match recv {
+                Shape::Ref(inner) | Shape::Deref(inner) => recv = inner,
+                Shape::Cast(_, raw) => break raw.as_ref(),
+                Shape::Local(at) => {
+                    let doc = &self.ctx.ix.documents[site.doc];
+                    let i = doc.local_occ.partition_point(|(p, _, _)| p < at);
+                    let (_, sym, _) = doc.local_occ.get(i).filter(|(p, _, _)| p == at)?;
+                    let pos = *self.local_defs[site.doc].get(sym.as_ref())?;
+                    let f = &self.ctx.defs[self.ctx.enclosing(site.doc, site.at)?];
+                    break &syn
+                        .fn_sig_at(f.at)?
+                        .inputs
+                        .iter()
+                        .find(|inp| inp.at == Some(pos))?
+                        .ty;
+                }
+                _ => return None,
+            }
+        };
+        loop {
+            match ty {
+                TyRaw::Ref(inner) => ty = inner,
+                TyRaw::Path { name, args, .. } if matches!(name.as_str(), "Box" | "Arc" | "Rc") => {
+                    ty = args.first()?
+                }
+                TyRaw::Dyn(bounds) => {
+                    return bounds
+                        .iter()
+                        .find(|b| matches_trait(b.at))
+                        .map(|b| b.args.as_slice());
+                }
+                TyRaw::Path { name, segs: 1, .. } => return by_generic(name),
+                _ => return None,
+            }
+        }
+    }
+
+    fn narrow_trait_args(&self, site: &mut DynSite) {
+        let Some(args) = self.trait_args_at(site).filter(|args| !args.is_empty()) else {
+            return;
+        };
+        let resolve = |raw, doc, at| self.resolve(raw, doc, at, None, &HashMap::new(), 0).tops();
+        let args: Vec<_> = args
+            .iter()
+            .map(|raw| resolve(raw, site.doc, site.at))
+            .collect();
+        site.impls.retain(|&i| {
+            let d = &self.ctx.defs[i];
+            crate::implicit_drop::innermost_impl(self.ctx, d.doc, d.at).is_none_or(|(_, im)| {
+                im.trait_args
+                    .iter()
+                    .zip(&args)
+                    .all(|(raw, given)| matches(&resolve(raw, d.doc, d.at), given))
+            })
+        });
+    }
+
     /// A trait call's receiver (or the type it names) and argument types, read once before the
     /// fixed point; `None` when the call cannot be read.
     fn dyn_pre(&self, s: &DynSite) -> Option<DynPre> {
@@ -1527,7 +1612,7 @@ impl<'c, 'a> Solver<'c, 'a> {
     pub(crate) fn solve(
         ctx: &'c Ctx<'a>,
         members: &'c HashSet<&'c str>,
-        sites: &[DynSite],
+        sites: &mut [DynSite],
     ) -> (Self, Vec<Option<HashSet<usize>>>) {
         let ix = ctx.ix;
         let mut an = An::new(ctx, members);
@@ -1552,6 +1637,9 @@ impl<'c, 'a> Solver<'c, 'a> {
         }
 
         // trait calls
+        for site in sites.iter_mut() {
+            an.narrow_trait_args(site);
+        }
         let pres: Vec<Option<DynPre>> = sites.iter().map(|s| an.dyn_pre(s)).collect();
 
         // the fixed point: types only grow. What `tops` and an argument type without type parameters
@@ -2013,5 +2101,5 @@ pub(crate) fn narrow(
     members: &HashSet<&str>,
     sites: &[DynSite],
 ) -> Vec<Option<HashSet<usize>>> {
-    Solver::solve(ctx, members, sites).1
+    Solver::solve(ctx, members, &mut sites.to_vec()).1
 }

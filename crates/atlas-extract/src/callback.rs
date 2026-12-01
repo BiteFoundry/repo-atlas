@@ -542,7 +542,11 @@ fn compatible_in_bin(
     }
     let bin_pkg = ctx.ws.packages[bin.pkg_idx].name.as_str();
     if let Some(res) = resolved {
-        let Some(prog) = res.per_program.iter().find(|p| p.root == bin_pkg) else {
+        let Some(prog) = res
+            .per_program
+            .iter()
+            .find(|p| p.unit == (bin.pkg_idx, bin.target_idx))
+        else {
             return false;
         };
         for f in [bin.main_fn, emit_fn, reg_fn, log_fn] {
@@ -593,7 +597,7 @@ fn compatible_any_program(
     let required_root = non_lib.map(|(p, _)| ctx.ws.packages[p].name.as_str());
     if let Some(res) = resolved {
         res.per_program.iter().any(|prog| {
-            if required_root.is_some_and(|r| prog.root != r) {
+            if non_lib.is_some_and(|unit| prog.unit != unit) {
                 return false;
             }
             [emit_fn, reg_fn, log_fn].iter().all(|&f| {

@@ -265,7 +265,7 @@ fn contains_type_param(ty: &TyRaw, type_params: &[String]) -> bool {
             contains_type_param(inner, type_params)
         }
         TyRaw::Tuple(elems) => elems.iter().any(|e| contains_type_param(e, type_params)),
-        TyRaw::Dyn | TyRaw::Impl(_) | TyRaw::Other => false,
+        TyRaw::Dyn(_) | TyRaw::Impl(_) | TyRaw::Other => false,
     }
 }
 
@@ -506,7 +506,7 @@ impl<'a> Resolver<'a> {
             TyRaw::Tuple(elems) => elems
                 .iter()
                 .all(|e| self.is_purely_external(doc, e, type_params)),
-            TyRaw::Dyn | TyRaw::Impl(_) | TyRaw::Other => false,
+            TyRaw::Dyn(_) | TyRaw::Impl(_) | TyRaw::Other => false,
         }
     }
 
@@ -791,7 +791,7 @@ impl<'a> Resolver<'a> {
                     push_reason(reasons, "wrapper_type");
                 }
             }
-            TyRaw::Dyn | TyRaw::Impl(_) | TyRaw::Other => {
+            TyRaw::Dyn(_) | TyRaw::Impl(_) | TyRaw::Other => {
                 push_reason(reasons, "unknown_field_type");
             }
         }

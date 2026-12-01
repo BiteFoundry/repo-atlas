@@ -1,5 +1,6 @@
 //! The cargo workspace: member packages and their targets, from `cargo metadata`. Paths are kept
 //! relative to the workspace root so that the result does not depend on where the checkout is.
+use crate::BuildUnit;
 use crate::cfg::{CfgContext, TargetCfg, Tri};
 use crate::config::IndexConfig;
 use serde::{Deserialize, Serialize};
@@ -460,7 +461,7 @@ impl Workspace {
 
     /// Resolves effective workspace features separately for product builds (normal + build
     /// dependencies of non-dev-only packages) and dev/test builds (including dev-dependencies),
-    /// plus per-program product feature maps for each non-dev-only workspace package.
+    /// plus a product feature map for each enabled Cargo target.
     ///
     /// Returns `None` when the workspace lacks feature/dependency metadata (older `workspace.json`).
     pub fn resolve_features(
@@ -486,15 +487,57 @@ impl Workspace {
         let (dev, _) =
             self.resolve_for_roots(&all_roots, req, target_cfg, target_triple, true, true);
 
-        let mut per_program = Vec::with_capacity(prod_roots.len());
-        for &root in &prod_roots {
+        let mut per_program = Vec::new();
+        for (pi, pkg) in self.packages.iter().enumerate() {
+            if dev_only.contains(pkg.name.as_str()) {
+                continue;
+            }
             let (features, linked) =
-                self.resolve_for_roots(&[root], req, target_cfg, target_triple, false, false);
-            per_program.push(ProgramFeatures {
-                root: root.to_string(),
-                linked,
-                features,
-            });
+                self.resolve_for_roots(&[&pkg.name], req, target_cfg, target_triple, false, false);
+            let enabled = |p: &Package, t: &Target| {
+                t.required_features
+                    .iter()
+                    .all(|f| features[&p.name].contains(f))
+            };
+            let mut libs = Vec::new();
+            for (pi, dep) in self
+                .packages
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| linked.contains(&p.name))
+            {
+                for (ti, target) in dep.targets.iter().enumerate() {
+                    if target
+                        .kind
+                        .iter()
+                        .any(|k| matches!(k.as_str(), "lib" | "rlib" | "dylib"))
+                        && enabled(dep, target)
+                    {
+                        libs.push((pi, ti));
+                    }
+                }
+            }
+            for (ti, target) in pkg.targets.iter().enumerate() {
+                let kinds = ["bin", "lib", "rlib", "dylib", "cdylib", "staticlib"];
+                if !target.kind.iter().any(|k| kinds.contains(&k.as_str())) || !enabled(pkg, target)
+                {
+                    continue;
+                }
+                let unit = (pi, ti);
+                let units = libs
+                    .iter()
+                    .copied()
+                    .filter(|&lib| lib != unit)
+                    .chain([unit])
+                    .collect();
+                per_program.push(ProgramFeatures {
+                    root: pkg.name.clone(),
+                    unit,
+                    units,
+                    linked: linked.clone(),
+                    features: features.clone(),
+                });
+            }
         }
 
         Some(ResolvedFeatures {
@@ -784,11 +827,13 @@ impl FeatureRequest {
     }
 }
 
-/// One non-dev-only package's product build: the crates linked together and the product features
+/// One Cargo product target, the units linked into it, and the product features
 /// active on each crate in that build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramFeatures {
     pub root: String,
+    pub(crate) unit: BuildUnit,
+    pub(crate) units: Vec<BuildUnit>,
     pub linked: HashSet<String>,
     pub features: BTreeMap<String, BTreeSet<String>>,
 }

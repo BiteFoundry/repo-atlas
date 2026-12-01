@@ -812,16 +812,18 @@ fn normalize_rel_path(base: &str, rel: &str) -> String {
 fn resolve_out_of_line_mod(
     parent_file: &str,
     m: &syntax::OutOfLineMod,
-    target_roots: &HashSet<&str>,
+    root_or_pathed: bool,
 ) -> (Vec<String>, Option<String>) {
     let (dir, base) = parent_file.rsplit_once('/').unwrap_or(("", parent_file));
     let stem = base.strip_suffix(".rs").unwrap_or(base);
-    let mut cur_dir =
-        if ["mod", "lib", "main"].contains(&stem) || target_roots.contains(parent_file) {
-            dir.to_string()
-        } else {
-            normalize_rel_path(dir, stem)
-        };
+    let mut cur_dir = if ["mod", "lib", "main"].contains(&stem)
+        || root_or_pathed
+        || (m.inline_parents.is_empty() && m.path.is_some())
+    {
+        dir.to_string()
+    } else {
+        normalize_rel_path(dir, stem)
+    };
     for (inline_name, inline_path) in &m.inline_parents {
         match inline_path {
             Some(p) => cur_dir = normalize_rel_path(&cur_dir, p),
@@ -845,93 +847,148 @@ fn resolve_out_of_line_mod(
     )
 }
 
-/// Propagates `#[cfg(...)]` predicates from parent `mod name;` declarations and file-level
-/// `#![cfg(...)]` attributes across the workspace module tree.
-fn doc_cfgs(ix: &Index, ws: &Workspace, syntax: &[Option<syntax::Syntax>]) -> Vec<cfg::CfgExpr> {
+type BuildUnit = (usize, usize);
+type ModuleLinks = Vec<Vec<(usize, cfg::CfgExpr)>>;
+
+struct DocModules {
+    cfgs: Vec<cfg::CfgExpr>,
+    units: Vec<BTreeMap<BuildUnit, cfg::CfgExpr>>,
+}
+
+/// A file can be mounted both as an ordinary module and via a path attribute. Each
+/// document has two nodes because the two mounts resolve child modules differently.
+fn doc_cfgs(ix: &Index, ws: &Workspace, syntax: &[Option<syntax::Syntax>]) -> DocModules {
     let n = ix.documents.len();
-    let target_roots: HashSet<&str> = ws
-        .packages
-        .iter()
-        .flat_map(|p| p.targets.iter().map(|t| t.src_path.as_str()))
-        .collect();
-    let path_to_doc: HashMap<&str, usize> = ix
+    let by_path: HashMap<&str, usize> = ix
         .documents
         .iter()
         .enumerate()
         .map(|(di, d)| (d.path.as_str(), di))
         .collect();
-
-    let mut incoming: Vec<Vec<(usize, cfg::CfgExpr)>> = vec![Vec::new(); n];
-    let mut prefix_rules: Vec<(usize, String, cfg::CfgExpr)> = Vec::new();
+    let mut links: ModuleLinks = vec![Vec::new(); n * 2];
+    let mut incoming = vec![false; n];
+    let mut prefixes = Vec::new();
     for (di, syn) in syntax.iter().enumerate() {
         let Some(syn) = syn else { continue };
-        let parent_path = ix.documents[di].path.as_str();
-        for m in &syn.out_of_line_mods {
-            let edge_cfg = cfg::CfgExpr::all(m.cfgs.iter().cloned());
-            let (candidates, prefix) = resolve_out_of_line_mod(parent_path, m, &target_roots);
-            for cand in candidates {
-                if let Some(&child_di) = path_to_doc.get(cand.as_str())
-                    && child_di != di
+        for pathed in [false, true] {
+            let node = di * 2 + usize::from(pathed);
+            for m in &syn.out_of_line_mods {
+                let gate = cfg::CfgExpr::all(m.cfgs.iter().cloned());
+                let (paths, prefix) = resolve_out_of_line_mod(&ix.documents[di].path, m, pathed);
+                for path in paths {
+                    if let Some(&child) = by_path.get(path.as_str())
+                        && child != di
+                    {
+                        links[node].push((child * 2 + usize::from(m.path.is_some()), gate.clone()));
+                        incoming[child] = true;
+                    }
+                }
+                if let Some(prefix) = prefix
+                    && !gate.is_unconditional()
                 {
-                    incoming[child_di].push((di, edge_cfg.clone()));
+                    prefixes.push((node, prefix, gate));
                 }
             }
-            if let Some(prefix) = prefix
-                && !edge_cfg.is_unconditional()
-            {
-                prefix_rules.push((di, prefix, edge_cfg));
-            }
         }
     }
-
-    // Fallback for files nested under a gated module directory whose intermediate `mod.rs` was not
-    // parsed or linked directly.
-    for (di, d) in ix.documents.iter().enumerate() {
-        if !incoming[di].is_empty() || target_roots.contains(d.path.as_str()) {
-            continue;
-        }
-        for (parent_di, prefix, edge_cfg) in &prefix_rules {
-            if *parent_di != di
-                && d.path
-                    .strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
-            {
-                incoming[di].push((*parent_di, edge_cfg.clone()));
-            }
-        }
-    }
-
-    let file_own: Vec<cfg::CfgExpr> = syntax
+    // A partially indexed module tree can omit intermediate module documents.
+    for (di, doc) in ix
+        .documents
         .iter()
-        .map(|s| {
-            s.as_ref()
-                .map(|s| cfg::CfgExpr::all(s.file_cfgs.iter().cloned()))
-                .unwrap_or(cfg::CfgExpr::True)
+        .enumerate()
+        .filter(|(di, _)| !incoming[*di])
+    {
+        for (parent, prefix, gate) in &prefixes {
+            if parent / 2 != di
+                && doc
+                    .path
+                    .strip_prefix(prefix)
+                    .is_some_and(|t| t == ".rs" || t.starts_with('/'))
+            {
+                links[*parent].push((di * 2, gate.clone()));
+            }
+        }
+    }
+    let file_cfg: Vec<_> = syntax
+        .iter()
+        .map(|s| cfg::CfgExpr::all(s.iter().flat_map(|s| s.file_cfgs.iter().cloned())))
+        .collect();
+    fn walk(
+        node: usize,
+        gate: cfg::CfgExpr,
+        links: &ModuleLinks,
+        file_cfg: &[cfg::CfgExpr],
+        seen: &mut [bool],
+        merge: &mut dyn FnMut(usize, cfg::CfgExpr),
+    ) {
+        if seen[node] {
+            return;
+        }
+        seen[node] = true;
+        let gate = cfg::CfgExpr::all([gate, file_cfg[node / 2].clone()]);
+        merge(node / 2, gate.clone());
+        for (child, edge) in &links[node] {
+            walk(
+                *child,
+                cfg::CfgExpr::all([gate.clone(), edge.clone()]),
+                links,
+                file_cfg,
+                seen,
+                merge,
+            );
+        }
+        seen[node] = false;
+    }
+    let mut units: Vec<BTreeMap<BuildUnit, cfg::CfgExpr>> = vec![BTreeMap::new(); n];
+    let mut seen = vec![false; n * 2];
+    let mut visit = |node, merge: &mut dyn FnMut(usize, cfg::CfgExpr)| {
+        walk(
+            node,
+            cfg::CfgExpr::True,
+            &links,
+            &file_cfg,
+            &mut seen,
+            merge,
+        );
+    };
+    for (pi, pkg) in ws.packages.iter().enumerate() {
+        for (ti, target) in pkg.targets.iter().enumerate() {
+            if let Some(&di) = by_path.get(target.src_path.as_str()) {
+                visit(di * 2 + 1, &mut |doc, gate| {
+                    units[doc]
+                        .entry((pi, ti))
+                        .and_modify(|old| {
+                            if *old != gate {
+                                *old = cfg::CfgExpr::any([old.clone(), gate.clone()]);
+                            }
+                        })
+                        .or_insert(gate);
+                });
+            }
+        }
+    }
+    let mut fallback = vec![None; n];
+    for (di, &linked) in incoming.iter().enumerate() {
+        if !linked && units[di].is_empty() && !links[di * 2].is_empty() {
+            visit(di * 2, &mut |doc, gate| {
+                fallback[doc] = Some(cfg::CfgExpr::any(
+                    fallback[doc].take().into_iter().chain([gate]),
+                ));
+            });
+        }
+    }
+    let cfgs = units
+        .iter()
+        .enumerate()
+        .map(|(di, owners)| {
+            if owners.is_empty() {
+                fallback[di].take().unwrap_or_else(|| file_cfg[di].clone())
+            } else {
+                cfg::CfgExpr::any(owners.values().cloned())
+            }
         })
         .collect();
-
-    let mut effective = file_own.clone();
-    let max_iters = n.clamp(1, 32);
-    for _ in 0..max_iters {
-        let mut changed = false;
-        for di in 0..n {
-            if incoming[di].is_empty() || target_roots.contains(ix.documents[di].path.as_str()) {
-                continue;
-            }
-            let inherited = cfg::CfgExpr::any(incoming[di].iter().map(|(parent_di, edge_cfg)| {
-                cfg::CfgExpr::all([effective[*parent_di].clone(), edge_cfg.clone()])
-            }));
-            let next = cfg::CfgExpr::all([inherited, file_own[di].clone()]);
-            if next != effective[di] {
-                effective[di] = next;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    effective
+    DocModules { cfgs, units }
 }
 
 /// Parses each readable source; files that do not parse are listed in the report.
@@ -1011,7 +1068,7 @@ fn collect_defs<'a>(
     texts: &[Option<String>],
     syntax: &[Option<syntax::Syntax>],
     cfg_modules: &[(String, cfg::CfgExpr)],
-    doc_cfgs: &[cfg::CfgExpr],
+    modules: &DocModules,
     test_dirs: &[String],
     resolved: Option<&workspace::ResolvedFeatures>,
     target_cfg: Option<&cfg::TargetCfg>,
@@ -1035,7 +1092,7 @@ fn collect_defs<'a>(
             };
             let lines: Vec<&str> = text.lines().collect();
             let integration = ws.in_package(&d.path).starts_with("tests/");
-            let test_file = in_test_dir(test_dirs, &d.path);
+            let test_file = modules.units[di].is_empty() && in_test_dir(test_dirs, &d.path);
             let pkg_name = ws.package_of(&d.path).map(|p| p.name.as_str());
             let dev_only_pkg = pkg_name.is_some_and(|n| dev_only.contains(n));
             let syn = syntax[di].as_ref();
@@ -1046,11 +1103,32 @@ fn collect_defs<'a>(
                     target: target_cfg,
                 };
                 expr.eval(&prod_ctx) != cfg::Tri::False
+                    || resolved.is_some_and(|r| {
+                        if expr.eval(&cfg::CfgContext {
+                            features: None,
+                            ..prod_ctx
+                        }) == cfg::Tri::False
+                        {
+                            return false;
+                        }
+                        r.per_program.iter().any(|prog| {
+                            modules.units[di].iter().any(|(&unit, unit_cfg)| {
+                                let features = prog.features.get(&ws.packages[unit.0].name);
+                                let context = cfg::CfgContext {
+                                    features,
+                                    ..prod_ctx
+                                };
+                                prog.units.contains(&unit)
+                                    && unit_cfg.eval(&context) != cfg::Tri::False
+                                    && expr.eval(&context) != cfg::Tri::False
+                            })
+                        })
+                    })
             };
             let combine_cfg = |symbol: &str, at: Pos, attrs: &str| -> cfg::CfgExpr {
                 let mut parts = Vec::new();
-                if !doc_cfgs[di].is_unconditional() {
-                    parts.push(doc_cfgs[di].clone());
+                if !modules.cfgs[di].is_unconditional() {
+                    parts.push(modules.cfgs[di].clone());
                 }
                 if let Some(s) = syn {
                     parts.extend(s.cfgs_at(at));
@@ -1166,6 +1244,51 @@ fn collect_defs<'a>(
                     cfg: def_cfg,
                 });
             }
+            // SCIP can index the test half of a cfg-switched function alone. Its matching
+            // production declaration has the same symbol and a different source range.
+            if let Some(syn) = syn
+                && !integration
+                && !test_file
+                && !dev_only_pkg
+            {
+                let mut recovered = Vec::new();
+                for variants in syn.cfg_functions.values() {
+                    let mut indexed = out
+                        .defs
+                        .iter()
+                        .filter(|d| variants.iter().any(|(at, _)| *at == d.at));
+                    let Some(twin) = indexed.next().filter(|d| d.role == Role::TestOnly) else {
+                        continue;
+                    };
+                    if indexed.next().is_some() {
+                        continue;
+                    }
+                    let pkg = pkg_name.unwrap_or(&twin.sym.package);
+                    let test_ctx =
+                        site_cfg_context(ws.package_of(&d.path), resolved, target_cfg, true);
+                    for &(at, range) in variants.iter().filter(|(at, _)| *at != twin.at) {
+                        let def_cfg = combine_cfg(&twin.symbol, at, "");
+                        if !eval_prod(pkg, &def_cfg) || def_cfg.eval(&test_ctx) != cfg::Tri::False {
+                            continue;
+                        }
+                        if let Some(item) = source::cut(&lines, range) {
+                            recovered.push(Def {
+                                symbol: twin.symbol.clone(),
+                                sym: twin.sym.clone(),
+                                doc: di,
+                                at,
+                                range,
+                                item,
+                                role: Role::Graph,
+                                integration,
+                                cfg: def_cfg,
+                            });
+                        }
+                    }
+                }
+                recovered.sort_by_key(|d| d.at);
+                out.defs.extend(recovered);
+            }
             // the derives were read with syn: let proc-macro2 drop its copies of the items
             proc_macro2::extra::invalidate_current_thread_spans();
             out
@@ -1230,28 +1353,59 @@ fn index_by_symbol(defs: &[Def]) -> HashMap<&str, Vec<usize>> {
     by_symbol
 }
 
-// trait (name, method) → implementations in the graph
-fn trait_impls(defs: &[Def]) -> HashMap<(&str, &str), Vec<usize>> {
-    let mut impls: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
-    for (i, d) in defs.iter().enumerate() {
-        if d.role == Role::Graph
-            && let (Some((_, Some(tr))), Some(m)) = (d.sym.impl_of(), d.sym.method())
+type TraitImpls<'a> = HashMap<(&'a str, &'a str), Vec<usize>>;
+
+fn trait_key<'a>(raw: &'a str, sym: &'a Symbol) -> Option<(&'a str, &'a str)> {
+    Some((&raw[..=raw.rfind('#')?], sym.method()?))
+}
+
+fn trait_impls<'a>(ctx: &Ctx<'a>, members: &HashSet<&str>) -> TraitImpls<'a> {
+    let mut by_name = HashMap::<String, Option<&str>>::new();
+    for (raw, info) in &ctx.ix.symbols {
+        if info.kind == Kind::Trait
+            && let Some(sym) = Symbol::parse(raw)
+            && members.contains(sym.package.as_str())
+            && let Some(symbol::Desc::Type(name)) = sym.descriptors.into_iter().last()
         {
-            impls.entry((trait_name(tr), m)).or_default().push(i);
+            by_name
+                .entry(name)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(raw));
+        }
+    }
+    let mut impls = TraitImpls::new();
+    for (i, d) in ctx.defs.iter().enumerate() {
+        let (Some((_, Some(written))), Some(method)) = (d.sym.impl_of(), d.sym.method()) else {
+            continue;
+        };
+        if d.role != Role::Graph {
+            continue;
+        }
+        let reference = implicit_drop::innermost_impl(ctx, d.doc, d.at)
+            .and_then(|(_, im)| im.trait_.as_ref())
+            .and_then(|(_, at)| ctx.symbol_at(d.doc, *at));
+        let canonical = reference.or_else(|| by_name.get(trait_name(written)).copied().flatten());
+        if let Some(tr) = canonical
+            && ctx.ix.kind(tr) == Kind::Trait
+        {
+            impls.entry((tr, method)).or_default().push(i);
         }
     }
     impls
 }
 
-/// Collects all workspace trait method call sites for generic narrowing and context specialization.
-fn collect_dyn_sites(
-    ctx: &Ctx,
-    members: &HashSet<&str>,
-    skip_doc: &[bool],
-    impls: &HashMap<(&str, &str), Vec<usize>>,
-) -> Vec<generic::DynSite> {
+/// Collects workspace trait method calls for narrowing, edge emission and specialization.
+fn collect_dyn_sites(input: &SiteInputs, impls: &TraitImpls<'_>) -> Vec<generic::DynSite> {
+    let SiteInputs {
+        ctx,
+        skip_doc,
+        members,
+        resolved,
+        target_cfg,
+    } = *input;
     let ix = ctx.ix;
-    let mut dyn_sites: Vec<generic::DynSite> = Vec::new();
+    let linkable = ctx.ws.linkable();
+    let mut dyn_sites = Vec::new();
     for (di, d) in ix.documents.iter().enumerate() {
         if skip_doc[di] {
             continue;
@@ -1260,44 +1414,75 @@ fn collect_dyn_sites(
             if ix.is_trait_method(&r.symbol)
                 && let Some(sym) = Symbol::parse(&r.symbol)
                 && members.contains(sym.package.as_str())
-                && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
-                && let Some(list) = impls.get(&(trait_name(tr), m))
+                && let (Some(tr), Some(key)) = (sym.owner_type(), trait_key(&r.symbol, &sym))
+                && let Some(list) = impls.get(&key)
+                && let Some(from) = ctx.enclosing(di, r.at)
             {
-                let trait_sym = r.symbol.rfind('#').map_or("", |i| &r.symbol[..=i]);
-                dyn_sites.push(generic::DynSite {
-                    doc: di,
-                    at: r.at,
-                    trait_: trait_name(tr).to_string(),
-                    trait_sym: trait_sym.to_string(),
-                    impls: list.clone(),
+                let caller = &ctx.defs[from];
+                let call_cfg =
+                    cfg::CfgExpr::all(ctx.syntax[di].iter().flat_map(|s| s.cfgs_at(r.at)));
+                let programs = resolved.filter(|_| caller.role == Role::Graph).map(|res| {
+                    res.per_program
+                        .iter()
+                        .filter(|prog| ctx.active_in_program(caller, &call_cfg, prog, target_cfg))
+                        .collect::<Vec<_>>()
                 });
+                let compatible = |i: usize| {
+                    let callee = &ctx.defs[i];
+                    if let Some(programs) = &programs {
+                        return programs.iter().any(|prog| {
+                            ctx.active_in_program(callee, &cfg::CfgExpr::True, prog, target_cfg)
+                        });
+                    }
+                    linkable.as_ref().is_none_or(|l| {
+                        l.get(caller.sym.package.as_str())
+                            .is_some_and(|v| v.contains(callee.sym.package.as_str()))
+                    })
+                };
+                let candidates: Vec<_> = list.iter().copied().filter(|&i| compatible(i)).collect();
+                if !candidates.is_empty() {
+                    dyn_sites.push(generic::DynSite {
+                        doc: di,
+                        at: r.at,
+                        trait_: tr.to_string(),
+                        trait_sym: key.0.to_string(),
+                        impls: candidates,
+                    });
+                }
             }
         }
     }
     dyn_sites
 }
 
-type ImplsBySite = HashMap<(usize, Pos), HashSet<usize>>;
+type ImplsBySite = HashMap<(usize, Pos), Vec<usize>>;
 
 /// Solves generic type narrowing and returns `(dyn_sites, solver, narrowed_by_site)`.
 fn narrowed_impls<'c, 'a>(
-    ctx: &'c Ctx<'a>,
-    members: &'c HashSet<&'c str>,
-    skip_doc: &[bool],
-    impls: &HashMap<(&str, &str), Vec<usize>>,
+    input: &SiteInputs<'c, 'a>,
+    impls: &TraitImpls<'_>,
 ) -> (
     Vec<generic::DynSite>,
     generic::Solver<'c, 'a>,
     ImplsBySite,
     PhaseTiming,
 ) {
-    let dyn_sites = collect_dyn_sites(ctx, members, skip_doc, impls);
+    let mut dyn_sites = collect_dyn_sites(input, impls);
     let start = Instant::now();
-    let (solver, per_site) = generic::Solver::solve(ctx, members, &dyn_sites);
+    let (solver, per_site) = generic::Solver::solve(input.ctx, input.members, &mut dyn_sites);
     let narrowed: ImplsBySite = dyn_sites
         .iter()
         .zip(per_site)
-        .filter_map(|(s, a)| a.map(|a| ((s.doc, s.at), a)))
+        .map(|(s, a)| {
+            (
+                (s.doc, s.at),
+                s.impls
+                    .iter()
+                    .copied()
+                    .filter(|i| a.as_ref().is_none_or(|a| a.contains(i)))
+                    .collect(),
+            )
+        })
         .collect();
     let timing = PhaseTiming::new("generic.solve", start, &[("dynamicSites", dyn_sites.len())]);
     (dyn_sites, solver, narrowed, timing)
@@ -1344,7 +1529,6 @@ fn site_cfg_context<'a>(
 /// each function has from graph functions.
 fn reference_sites(
     input: &SiteInputs,
-    impls: &HashMap<(&str, &str), Vec<usize>>,
     narrowed: &ImplsBySite,
     found: &adapters::Found,
     exec: &callable::ExecEvidence,
@@ -1352,13 +1536,12 @@ fn reference_sites(
     let SiteInputs {
         ctx,
         skip_doc,
-        members,
         resolved,
         target_cfg,
+        ..
     } = *input;
     let defs = ctx.defs;
     let ix = ctx.ix;
-    let linkable = ctx.ws.linkable();
     let mut out: Vec<Vec<Site>> = vec![Vec::new(); defs.len()];
     let mut sites: Vec<u64> = vec![0; defs.len()];
     // each document on its own, on several threads; put together in document order
@@ -1387,6 +1570,7 @@ fn reference_sites(
                 };
                 if let Some(syn) = &ctx.syntax[di]
                     && cfg::CfgExpr::all(syn.cfgs_at(r.at)).eval(cfg_context) == cfg::Tri::False
+                    && !narrowed.contains_key(&(di, r.at))
                 {
                     continue;
                 }
@@ -1435,12 +1619,7 @@ fn reference_sites(
                         continue;
                     }
                 }
-                if ix.is_trait_method(&r.symbol)
-                    && let Some(sym) = Symbol::parse(&r.symbol)
-                    && members.contains(sym.package.as_str())
-                    && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
-                    && let Some(list) = impls.get(&(trait_name(tr), m))
-                {
+                if let Some(list) = narrowed.get(&(di, r.at)) {
                     // Inside a trait's default method `m1`, `self.m2()` on the same trait cannot run
                     // for a type that overrides `m1` directly.
                     let self_default_m1 = if ix.is_trait_method(&defs[from].symbol)
@@ -1458,11 +1637,7 @@ fn reference_sites(
                     } else {
                         None
                     };
-                    let allowed = narrowed.get(&(di, r.at));
                     for &to in list {
-                        if allowed.is_some_and(|a| !a.contains(&to)) {
-                            continue;
-                        }
                         if let Some(m1) = self_default_m1
                             && let Some(i) = defs[to].symbol.rfind(']')
                         {
@@ -1473,38 +1648,7 @@ fn reference_sites(
                                 continue;
                             }
                         }
-                        // an implementation in a crate no product program links with the caller's
-                        // crate under compatible cfg/feature conditions cannot be reached
-                        let together = if defs[from].role == Role::Graph
-                            && let Some(res) = resolved
-                        {
-                            let from_pkg = defs[from].sym.package.as_str();
-                            let to_pkg = defs[to].sym.package.as_str();
-                            res.per_program.iter().any(|prog| {
-                                if !prog.linked.contains(from_pkg) || !prog.linked.contains(to_pkg)
-                                {
-                                    return false;
-                                }
-                                let from_ctx = cfg::CfgContext {
-                                    test: false,
-                                    features: prog.features.get(from_pkg),
-                                    target: target_cfg,
-                                };
-                                let to_ctx = cfg::CfgContext {
-                                    test: false,
-                                    features: prog.features.get(to_pkg),
-                                    target: target_cfg,
-                                };
-                                defs[from].cfg.eval(&from_ctx) != cfg::Tri::False
-                                    && defs[to].cfg.eval(&to_ctx) != cfg::Tri::False
-                            })
-                        } else {
-                            linkable.as_ref().is_none_or(|l| {
-                                l.get(defs[from].sym.package.as_str())
-                                    .is_some_and(|s| s.contains(defs[to].sym.package.as_str()))
-                            })
-                        };
-                        if to != from && together {
+                        if to != from {
                             got.push((
                                 from,
                                 Site {
@@ -1601,7 +1745,6 @@ fn extra_sites(
 /// Preserve insertion order because it determines which site's evidence represents each pair.
 fn collect_sites(
     input: &SiteInputs,
-    impls: &HashMap<(&str, &str), Vec<usize>>,
     narrowed: &ImplsBySite,
     found: &mut adapters::Found,
     exec: &callable::ExecEvidence,
@@ -1618,7 +1761,7 @@ fn collect_sites(
         (mut outgoing, reference_counts),
     ) = par::both(
         || extra_sites(input, found, derive_resolver, mir, exec),
-        || reference_sites(input, impls, narrowed, found, exec),
+        || reference_sites(input, narrowed, found, exec),
     );
     let tables = fnptr::take_sites(&mut extra);
     let (std_generic, extra): (Vec<_>, Vec<_>) = extra
@@ -2139,7 +2282,8 @@ pub fn extract_with_mir(
         || parse_sources(ix, &texts, &mut report),
     );
     let test_dirs = test_module_dirs(ix, &syntax);
-    let doc_cfg_list = doc_cfgs(ix, ws, &syntax);
+    let modules = doc_cfgs(ix, ws, &syntax);
+    let doc_cfg_list = &modules.cfgs;
     let doc_test_only: Vec<bool> = ix
         .documents
         .iter()
@@ -2169,7 +2313,7 @@ pub fn extract_with_mir(
         &texts,
         &syntax,
         &cfg_modules,
-        &doc_cfg_list,
+        &modules,
         &test_dirs,
         resolved.as_ref(),
         target_cfg,
@@ -2179,10 +2323,20 @@ pub fn extract_with_mir(
     // 2. ids: the symbol's path; a path several files define in the graph gets the file appended
     let ids = assign_ids(ix, &defs);
     let by_symbol = index_by_symbol(&defs);
-    let impls = trait_impls(&defs);
 
     // 3. adapters, then references → calls by the innermost function around them
-    let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
+    let ctx = Ctx {
+        module_units: modules.units,
+        ..Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts)
+    };
+    let impls = trait_impls(&ctx, &members);
+    let site_inputs = SiteInputs {
+        ctx: &ctx,
+        skip_doc: &skip_doc,
+        members: &members,
+        resolved: resolved.as_ref(),
+        target_cfg,
+    };
     report.timings.push(PhaseTiming::new(
         "extract.prepare",
         start,
@@ -2192,7 +2346,7 @@ pub fn extract_with_mir(
     // narrowing the trait calls takes longest and needs neither of the other two
     let ((dyn_sites, solver, narrowed, timing), (chan_origins, mut found, mut derive_resolver)) =
         par::both(
-            || narrowed_impls(&ctx, &members, &skip_doc, &impls),
+            || narrowed_impls(&site_inputs, &impls),
             || {
                 let chan_origins = context::ChanOrigins::analyze(&ctx, &skip_doc);
                 let found = adapters::find(&ctx, &chan_origins);
@@ -2232,14 +2386,7 @@ pub fn extract_with_mir(
         direct_calls,
         mir_timings,
     } = collect_sites(
-        &SiteInputs {
-            ctx: &ctx,
-            skip_doc: &skip_doc,
-            members: &members,
-            resolved: resolved.as_ref(),
-            target_cfg,
-        },
-        &impls,
+        &site_inputs,
         &narrowed,
         &mut found,
         &exec,
@@ -2569,7 +2716,8 @@ pub(crate) struct Ctx<'a> {
     def_at: HashMap<(usize, Pos), usize>,
     texts: &'a [Option<String>],
     /// per document: the cargo target its code is compiled in, as (package, target) indexes
-    targets: Vec<Option<(usize, usize)>>,
+    targets: Vec<Option<BuildUnit>>,
+    module_units: Vec<BTreeMap<BuildUnit, cfg::CfgExpr>>,
     /// functions `#[serde(...)]` strings name: true for the derived `Serialize`, false for
     /// `Deserialize`
     serde_called: HashMap<usize, bool>,
@@ -2745,6 +2893,7 @@ impl<'a> Ctx<'a> {
             def_at,
             texts,
             targets,
+            module_units: vec![BTreeMap::new(); ix.documents.len()],
             serde_called,
             const_inits,
         }
@@ -2797,6 +2946,19 @@ impl<'a> Ctx<'a> {
         if c.len() == 1 {
             return Some(c[0]);
         }
+        let production = self
+            .enclosing(doc, at)
+            .is_none_or(|i| self.defs[i].role == Role::Graph);
+        let cfg_variant = c.iter().copied().filter(|&i| {
+            let d = &self.defs[i];
+            (d.role == Role::Graph) == production
+                && !d.cfg.is_unconditional()
+                && c.iter()
+                    .any(|&j| self.defs[j].doc == d.doc && self.defs[j].role != d.role)
+        });
+        if let [only] = cfg_variant.collect::<Vec<_>>().as_slice() {
+            return Some(*only);
+        }
         if let Some(i) = self.resolve_in_scope(c, doc, at) {
             return Some(i);
         }
@@ -2842,8 +3004,11 @@ impl<'a> Ctx<'a> {
     /// The candidates the code at `at` can reach when they are in different targets of one
     /// package (see [`Ctx::resolve`]); `None` to leave them as they are.
     fn by_target(&self, c: &[usize], doc: usize, at: Pos) -> Option<Vec<usize>> {
-        let (pkg, here) = self.targets[doc]?;
-        let of = |i: usize| self.targets[self.defs[i].doc].filter(|(p, _)| *p == pkg);
+        let (pkg, here) = self.target_of_doc(doc)?;
+        let of = |i: usize| {
+            self.target_of_doc(self.defs[i].doc)
+                .filter(|(p, _)| *p == pkg)
+        };
         let first = of(c[0])?;
         if c.iter().all(|&i| of(i) == Some(first)) {
             return None;
@@ -2890,8 +3055,57 @@ impl<'a> Ctx<'a> {
         self.defs[i].role == Role::Graph
     }
 
-    pub fn target_of_doc(&self, doc: usize) -> Option<(usize, usize)> {
-        self.targets[doc]
+    pub fn target_of_doc(&self, doc: usize) -> Option<BuildUnit> {
+        let units = &self.module_units[doc];
+        if units.is_empty() {
+            self.targets[doc]
+        } else if units.len() == 1 {
+            units.keys().next().copied()
+        } else {
+            None
+        }
+    }
+
+    fn active_in_program(
+        &self,
+        def: &Def,
+        call_cfg: &cfg::CfgExpr,
+        prog: &workspace::ProgramFeatures,
+        target: Option<&cfg::TargetCfg>,
+    ) -> bool {
+        let units = &self.module_units[def.doc];
+        prog.units.iter().any(|&unit| {
+            if !self.doc_in_target(def.doc, unit) {
+                return false;
+            }
+            let features = prog.features.get(&self.ws.packages[unit.0].name);
+            let context = cfg::CfgContext {
+                test: false,
+                features,
+                target,
+            };
+            def.cfg.eval(&context) != cfg::Tri::False
+                && call_cfg.eval(&context) != cfg::Tri::False
+                && units
+                    .get(&unit)
+                    .is_none_or(|cfg| cfg.eval(&context) != cfg::Tri::False)
+        })
+    }
+
+    fn doc_in_target(&self, doc: usize, (pi, ti): BuildUnit) -> bool {
+        let units = &self.module_units[doc];
+        if !units.is_empty() {
+            return units.contains_key(&(pi, ti));
+        }
+        if let Some(unit) = self.targets[doc] {
+            return unit == (pi, ti);
+        }
+        let path = &self.ix.documents[doc].path;
+        let pkg = &self.ws.packages[pi];
+        self.ws
+            .package_of(path)
+            .is_some_and(|p| std::ptr::eq(p, pkg))
+            && path.starts_with(&module_dir(&pkg.targets[ti].src_path))
     }
 
     pub fn symbol_at(&self, doc: usize, at: Pos) -> Option<&'a str> {

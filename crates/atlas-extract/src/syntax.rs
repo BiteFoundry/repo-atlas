@@ -61,11 +61,18 @@ pub enum TyRaw {
     Slice(Box<TyRaw>),
     Array(Box<TyRaw>, Option<usize>),
     /// `dyn Trait`
-    Dyn,
+    Dyn(Vec<TraitBound>),
     /// `impl Trait` and where `impl` is written
     Impl(Pos),
     /// anything else (function pointers, `!`, macros)
     Other,
+}
+
+/// A trait application as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitBound {
+    pub at: Pos,
+    pub args: Vec<TyRaw>,
 }
 
 /// What an expression is, as far as its type or origin can be told without type inference.
@@ -146,6 +153,7 @@ pub struct GenericOwner {
     /// type parameters, in order, with where their names are written
     pub params: Vec<(String, Pos)>,
     pub const_params: Vec<String>,
+    pub trait_bounds: Vec<(String, TraitBound)>,
 }
 
 /// A function a `#[serde(...)]` attribute names as a string: the code `#[derive(Serialize)]` or
@@ -756,6 +764,7 @@ pub struct Syntax {
     pub signatures: Vec<(Pos, String)>,
     /// function name position → the whole item, attributes and doc comments included
     pub fn_items: Vec<(Pos, Range)>,
+    pub cfg_functions: HashMap<String, Vec<(Pos, Range)>>,
     pub attr_routes: Vec<AttrRoute>,
     pub trait_impls: Vec<TraitImpl>,
     /// every `impl` block
@@ -886,6 +895,7 @@ impl Syntax {
             sub_ifs,
             signatures,
             fn_items,
+            cfg_functions,
             attr_routes,
             trait_impls,
             impl_blocks,
@@ -935,6 +945,7 @@ impl Syntax {
         sub_ifs.shrink_to_fit();
         signatures.shrink_to_fit();
         fn_items.shrink_to_fit();
+        cfg_functions.shrink_to_fit();
         attr_routes.shrink_to_fit();
         trait_impls.shrink_to_fit();
         impl_blocks.shrink_to_fit();
@@ -2084,6 +2095,17 @@ fn doc_of(attrs: &[syn::Attribute]) -> Option<String> {
 }
 
 /// A type as written; `pos` turns a span into a position.
+fn trait_bound(bound: &syn::TypeParamBound, pos: &dyn Fn(Span) -> Pos) -> Option<TraitBound> {
+    let syn::TypeParamBound::Trait(t) = bound else {
+        return None;
+    };
+    let segment = t.path.segments.last()?;
+    Some(TraitBound {
+        at: pos(segment.ident.span()),
+        args: type_args(&segment.arguments, pos),
+    })
+}
+
 fn ty_raw(t: &syn::Type, pos: &dyn Fn(Span) -> Pos) -> TyRaw {
     match t {
         syn::Type::Path(p) => {
@@ -2116,7 +2138,12 @@ fn ty_raw(t: &syn::Type, pos: &dyn Fn(Span) -> Pos) -> TyRaw {
             };
             TyRaw::Array(Box::new(ty_raw(&a.elem, pos)), len)
         }
-        syn::Type::TraitObject(_) => TyRaw::Dyn,
+        syn::Type::TraitObject(t) => TyRaw::Dyn(
+            t.bounds
+                .iter()
+                .filter_map(|b| trait_bound(b, pos))
+                .collect(),
+        ),
         syn::Type::ImplTrait(i) => TyRaw::Impl(pos(i.impl_token.span)),
         _ => TyRaw::Other,
     }
@@ -3432,10 +3459,34 @@ impl Walker<'_> {
         let range = self.range(whole);
         let params = self.type_params(g);
         let const_params = g.const_params().map(|p| p.ident.to_string()).collect();
+        let mut trait_bounds = Vec::new();
+        let mut add_bounds = |name: String,
+                              bounds: &syn::punctuated::Punctuated<
+            syn::TypeParamBound,
+            syn::Token![+],
+        >| {
+            trait_bounds.extend(bounds.iter().filter_map(|b| {
+                trait_bound(b, &|s| self.pos(s.start())).map(|b| (name.clone(), b))
+            }));
+        };
+        for p in g.type_params() {
+            add_bounds(p.ident.to_string(), &p.bounds);
+        }
+        if let Some(clause) = &g.where_clause {
+            for predicate in &clause.predicates {
+                if let syn::WherePredicate::Type(t) = predicate
+                    && let syn::Type::Path(p) = &t.bounded_ty
+                    && let Some(ident) = p.path.get_ident()
+                {
+                    add_bounds(ident.to_string(), &t.bounds);
+                }
+            }
+        }
         self.out.generics.push(GenericOwner {
             range,
             params,
             const_params,
+            trait_bounds,
         });
     }
 
@@ -4470,9 +4521,24 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
         let range = self.range(f.span());
-        for expr in cfg::from_syn_attrs(&f.attrs) {
-            self.out.cfg_scopes.push((range, expr));
+        let cfgs = cfg::from_syn_attrs(&f.attrs);
+        if !cfgs.is_empty() && self.blocks.is_empty() && self.self_types.is_empty() {
+            let mut path: String = self
+                .inline_mod_stack
+                .iter()
+                .map(|(name, _)| format!("{name}/"))
+                .collect();
+            path.push_str(&f.sig.ident.to_string());
+            let at = self.pos(f.sig.ident.span().start());
+            self.out
+                .cfg_functions
+                .entry(path)
+                .or_default()
+                .push((at, range));
         }
+        self.out
+            .cfg_scopes
+            .extend(cfgs.into_iter().map(|expr| (range, expr)));
         self.generic_owner(f.span(), &f.sig.generics);
         self.fn_sig(&f.sig, Some(&f.block));
         self.signature(&f.sig.ident, &f.sig);

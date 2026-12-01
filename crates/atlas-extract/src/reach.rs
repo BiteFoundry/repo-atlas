@@ -4,7 +4,7 @@ use crate::index::{Pos, Range, Sym};
 use crate::symbol::{Desc, Symbol};
 use crate::{
     Ctx, Def, Input, LIB_KINDS, Role, Site, in_test_dir, is_test_attr, path_at, shared_dirs,
-    source, syntax, target_of, trait_name, workspace,
+    source, syntax, target_of, trait_key, workspace,
 };
 use atlas_engine::{NowhereReach, View};
 use atlas_model::schema::{Atlas, Crate, Test};
@@ -729,7 +729,7 @@ pub(crate) fn collect_example_roots(
     example_docs: &ExampleDocs,
     ctx: &Ctx,
     members: &HashSet<&str>,
-    impls: &HashMap<(&str, &str), Vec<usize>>,
+    impls: &crate::TraitImpls<'_>,
     out: &[Vec<Site>],
 ) -> ExampleRoots {
     let ix = input.index;
@@ -1000,8 +1000,8 @@ pub(crate) fn collect_example_roots(
             if ix.is_trait_method(&r.symbol)
                 && let Some(sym) = Symbol::parse(&r.symbol)
                 && members.contains(sym.package.as_str())
-                && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
-                && let Some(list) = impls.get(&(trait_name(tr), m))
+                && let Some(key) = trait_key(&r.symbol, &sym)
+                && let Some(list) = impls.get(&key)
             {
                 for &to in list {
                     let together =

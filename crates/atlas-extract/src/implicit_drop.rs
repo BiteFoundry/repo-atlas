@@ -2424,22 +2424,7 @@ fn doc_module_segments(ctx: &Ctx, doc: usize, target_src: &str) -> Vec<String> {
 
 /// Whether document `doc` can belong to Cargo target `(pkg_idx, target_idx)`.
 fn doc_in_target(ctx: &Ctx, doc: usize, pkg_idx: usize, target_idx: usize) -> bool {
-    match ctx.target_of_doc(doc) {
-        Some((p, t)) => p == pkg_idx && t == target_idx,
-        None => {
-            let path = &ctx.ix.documents[doc].path;
-            let pkg = &ctx.ws.packages[pkg_idx];
-            if ctx
-                .ws
-                .package_of(path)
-                .is_none_or(|p| !std::ptr::eq(p, pkg))
-            {
-                return false;
-            }
-            let dir = module_dir(&pkg.targets[target_idx].src_path);
-            path.starts_with(&dir)
-        }
-    }
+    ctx.doc_in_target(doc, (pkg_idx, target_idx))
 }
 
 /// Finds the innermost `ImplInfo` in `doc` containing `at`.
@@ -2885,16 +2870,25 @@ impl<'a> DropIndex<'a> {
             .enumerate()
             .filter(|(_, d)| d.role == Role::Graph)
         {
-            let entry = caller_defs.entry(&d.sym.package).or_default();
-            if d.sym.impl_of().is_none() {
-                entry.paths.entry(d.sym.crate_path()).or_default().push(i);
-                if let Some(name) = d.sym.method() {
-                    entry.names.entry(name).or_default().push(i);
+            let mut owners = vec![d.sym.package.as_str()];
+            for &(pi, _) in ctx.module_units[d.doc].keys() {
+                let name = ctx.ws.packages[pi].name.as_str();
+                if !owners.contains(&name) {
+                    owners.push(name);
                 }
-            } else if let Some(name) = d.sym.method()
-                && let Some((imp, _)) = innermost_impl(ctx, d.doc, d.at)
-            {
-                entry.methods.entry((d.doc, imp, name)).or_default().push(i);
+            }
+            for owner in owners {
+                let entry = caller_defs.entry(owner).or_default();
+                if d.sym.impl_of().is_none() {
+                    entry.paths.entry(d.sym.crate_path()).or_default().push(i);
+                    if let Some(name) = d.sym.method() {
+                        entry.names.entry(name).or_default().push(i);
+                    }
+                } else if let Some(name) = d.sym.method()
+                    && let Some((imp, _)) = innermost_impl(ctx, d.doc, d.at)
+                {
+                    entry.methods.entry((d.doc, imp, name)).or_default().push(i);
+                }
             }
         }
         let mut docs_by_path: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -3107,7 +3101,7 @@ impl<'a> DropIndex<'a> {
             | TyRaw::Path { qself: true, .. }
             | TyRaw::Ref(_)
             | TyRaw::Slice(_)
-            | TyRaw::Dyn
+            | TyRaw::Dyn(_)
             | TyRaw::Impl(_)
             | TyRaw::Other => None,
             TyRaw::Array(elem, _) => {
