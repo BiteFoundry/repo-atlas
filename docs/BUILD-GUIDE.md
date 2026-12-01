@@ -555,3 +555,14 @@ node scripts/scale-real.mjs --work ~/scale --target uv --steps build --features 
 - `--lang rust`나 `--lang cpp`로 한 언어의 대상만 돌림
 
 준비: libclang 18(`LIBCLANG_PATH`), cmake, ninja, bear(lz4), curl이 configure에서 찾는 OpenSSL, zlib, zstd, libpsl, nghttp2의 개발 헤더. 큰 저장소 둘의 측정값과 줄인 것은 `docs/result-cpp3/C3-3.md`.
+
+### 7.8 컴파일러로 직접 호출 대조
+
+```bash
+CARGO_TARGET_DIR=~/atlas-oracle-target node scripts/oracle.mjs ~/work/project ~/work/maps/project/atlas.json
+```
+
+- 지도의 `index`에 적힌 Cargo feature로 lib·bin을 컴파일한다. `index`가 없으면 기본 feature를 쓴다. rustdoc JSON으로 소스의 함수와 이름을 맞추고, rustc MIR에서 지도에 있는 두 함수 사이의 직접 호출을 모은다.
+- 호출자와 피호출자가 같은 방향의 엣지가 있으면 종류와 관계없이 한 쌍을 찾은 것으로 센다. 누락은 두 함수 ID와 소스 위치를 보인다. 종료 코드는 0 새 누락 없음, 1 새 누락 있음, 2 입력이나 컴파일 오류.
+- `--known-missing <파일>`에 `caller`, `callee`, `reason`을 가진 JSON 배열을 주면 그 쌍은 알려진 누락으로 표시한다. `caller`와 `callee`는 지도 함수 ID다.
+- `scripts/check.sh`는 검사 중인 트리의 `repo-atlas`를 빌드해 자기 지도를 만들고 `target/check/oracle/`에서 대조한다. dyn 호출 후보, 함수 값, 추론 엣지의 정밀도는 비교 범위 밖이다.

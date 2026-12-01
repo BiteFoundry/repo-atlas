@@ -59,4 +59,14 @@ else
   viewer_inputs > "$stamp"
 fi
 node scripts/golden.mjs --check   # the viewer's engine against the golden files the Rust engine writes
+
+echo 'oracle: checking workspace direct calls'
+time (
+  oracle="$root/target/check/oracle"
+  mkdir -p "$oracle"
+  cargo build -p atlas-cli --bin repo-atlas --target-dir "$root/target"
+  export CARGO_TARGET_DIR="$oracle/cargo"
+  "$root/target/debug/repo-atlas" build "$root" --out "$oracle/atlas.json" > "$oracle/build.log"
+  node scripts/oracle.mjs "$root" "$oracle/atlas.json"
+)
 echo "check: PASS"
