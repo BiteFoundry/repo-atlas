@@ -98,6 +98,8 @@ pub enum Shape {
     Cast(Box<Shape>, Box<TyRaw>),
     /// `(a, b, ...)`
     Tuple(Vec<Shape>),
+    /// Value-producing match arms. A diverging expression has no alternatives.
+    Alternatives(Vec<Shape>),
     /// a closure expression (`|| { ... }`), identified by its start position
     Closure(Pos),
     Other,
@@ -132,7 +134,16 @@ pub struct CmdFactory {
 #[derive(Debug, Clone)]
 pub enum BindPat {
     Single(Pos),
+    /// The callable walker's flat tuple bindings.
     Tuple(Vec<Option<Pos>>),
+    Destructure(Vec<(BindProjection, BindPat)>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BindProjection {
+    Tuple(usize),
+    Variant(Pos, usize),
+    Field(Pos),
 }
 
 /// A local variable binding with its initializer expression shape.
@@ -2175,11 +2186,16 @@ impl Walker<'_> {
             syn::Expr::Group(g) => self.shape(&g.expr),
             syn::Expr::Try(t) => Shape::Try(Box::new(self.shape(&t.expr))),
             syn::Expr::Await(a) => self.shape(&a.base),
-            syn::Expr::Block(b) if b.label.is_none() && b.block.stmts.len() == 1 => {
-                match b.block.stmts.first() {
-                    Some(syn::Stmt::Expr(inner, None)) => self.shape(inner),
-                    _ => Shape::Other,
+            syn::Expr::Block(b) if b.label.is_none() => match b.block.stmts.last() {
+                Some(syn::Stmt::Expr(inner, None)) => self.shape(inner),
+                Some(syn::Stmt::Expr(syn::Expr::Return(_) | syn::Expr::Continue(_), _)) => {
+                    Shape::Alternatives(Vec::new())
                 }
+                _ => Shape::Other,
+            },
+            syn::Expr::Return(_) | syn::Expr::Continue(_) => Shape::Alternatives(Vec::new()),
+            syn::Expr::Match(m) => {
+                Shape::Alternatives(m.arms.iter().map(|arm| self.shape(&arm.body)).collect())
             }
             syn::Expr::Struct(s) if s.qself.is_none() => {
                 s.path.segments.last().map_or(Shape::Other, |l| {
@@ -2782,19 +2798,40 @@ impl Walker<'_> {
     }
 
     fn bind_pat(&self, pat: &syn::Pat) -> Option<BindPat> {
+        let positional = |elems: &syn::punctuated::Punctuated<syn::Pat, syn::Token![,]>,
+                          variant: Option<Pos>| {
+            elems
+                .iter()
+                .take_while(|p| !matches!(p, syn::Pat::Rest(_)))
+                .enumerate()
+                .filter_map(|(idx, p)| {
+                    let projection = variant.map_or(BindProjection::Tuple(idx), |at| {
+                        BindProjection::Variant(at, idx)
+                    });
+                    Some((projection, self.bind_pat(p)?))
+                })
+                .collect::<Vec<_>>()
+        };
         match pat {
             syn::Pat::Type(t) => self.bind_pat(&t.pat),
             syn::Pat::Reference(r) => self.bind_pat(&r.pat),
             syn::Pat::Paren(p) => self.bind_pat(&p.pat),
-            syn::Pat::Tuple(t) => {
-                let elems: Vec<Option<Pos>> =
-                    t.elems.iter().map(|p| self.bind_pat_ident(p)).collect();
-                elems
-                    .iter()
-                    .any(Option::is_some)
-                    .then_some(BindPat::Tuple(elems))
+            syn::Pat::Tuple(t) => Some(BindPat::Destructure(positional(&t.elems, None))),
+            syn::Pat::TupleStruct(t) => {
+                let at = self.pos(t.path.segments.last()?.ident.span().start());
+                Some(BindPat::Destructure(positional(&t.elems, Some(at))))
             }
-            _ => self.bind_pat_ident(pat).map(BindPat::Single),
+            syn::Pat::Struct(s) => Some(BindPat::Destructure(
+                s.fields
+                    .iter()
+                    .filter_map(|f| {
+                        let at = self.pos(f.member.span().start());
+                        Some((BindProjection::Field(at), self.bind_pat(&f.pat)?))
+                    })
+                    .collect(),
+            )),
+            syn::Pat::Ident(i) => Some(BindPat::Single(self.pos(i.ident.span().start()))),
+            _ => None,
         }
     }
 
@@ -3756,6 +3793,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let scrutinee_callable = self.callable_expr(&e.expr);
         let match_at = self.pos(e.span().start());
         for arm in &e.arms {
+            if let Some(pat @ BindPat::Destructure(_)) = self.bind_pat(&arm.pat) {
+                self.out.locals.push(LocalBind {
+                    pat,
+                    init: self.shape(&e.expr),
+                });
+            }
             if scrutinee_callable != CallableExpr::Other
                 && let Some(pat) = self.callable_bind_pat(&arm.pat)
             {

@@ -97,3 +97,140 @@ pub fn run_unknown(map: &HashMap<u8, Arc<dyn Operation>>, key: u8) {
     }
     selected(map, key).run();
 }
+
+enum Backend {
+    Control(Arc<dyn Operation>),
+    Unknown(Arc<dyn Operation>),
+}
+fn backend() -> Backend {
+    Backend::Control(Arc::new(Inner))
+}
+pub fn run_variant() {
+    match backend() {
+        Backend::Control(op) => op.run(),
+        Backend::Unknown(_) => {}
+    }
+}
+pub fn run_unknown_variant(op: Arc<dyn Operation>) {
+    if let Backend::Unknown(op) = Backend::Unknown(op) {
+        op.run();
+    }
+}
+
+fn pair() -> Option<(Arc<dyn Operation>, Arc<dyn Operation>)> {
+    Some((Arc::new(Inner), Arc::new(Other)))
+}
+pub fn run_tuple() {
+    let Some((op, _)) = pair() else { return };
+    let (_, op) = ((), op);
+    op.run();
+}
+pub fn run_unknown_tuple() {
+    let Some((op, _)) = missing_pair() else {
+        return;
+    };
+    op.run();
+}
+
+fn missing_pair() -> Option<(Arc<dyn Operation>, Arc<dyn Operation>)> {
+    std::hint::black_box(pair())
+}
+
+struct State {
+    pair: Option<(Arc<dyn Operation>, Arc<dyn Operation>)>,
+}
+impl State {
+    fn new(ready: bool) -> Self {
+        let mut state = Self { pair: None };
+        if ready {
+            state.pair = pair();
+        }
+        state
+    }
+    fn run(&mut self) {
+        let Self { pair } = self;
+        let Some((op, _)) = pair.as_mut() else { return };
+        op.run();
+    }
+}
+pub fn run_optional_field(ready: bool) {
+    State::new(ready).run();
+}
+
+fn with_op(f: impl FnOnce(&dyn Operation)) {
+    f(&Inner);
+}
+fn with_unknown_op(op: &dyn Operation, f: impl FnOnce(&dyn Operation)) {
+    f(op);
+}
+fn forward_callback(f: impl FnOnce(&dyn Operation)) {
+    with_op(f);
+}
+pub fn run_callback() {
+    with_op(|op| op.run());
+}
+pub fn run_local_callback() {
+    let callback = |op: &dyn Operation| op.run();
+    callback(&Inner);
+}
+pub fn run_unknown_callback(op: &dyn Operation) {
+    with_unknown_op(op, |op| op.run());
+}
+pub fn run_forwarded_callback() {
+    forward_callback(|op| op.run());
+}
+
+pub trait Factory {
+    fn create(&self) -> Result<Box<dyn Operation>, ()>;
+}
+struct InnerFactory;
+struct OtherFactory;
+struct UnknownFactory;
+impl Factory for InnerFactory {
+    fn create(&self) -> Result<Box<dyn Operation>, ()> {
+        Ok(Box::new(Inner))
+    }
+}
+impl Factory for OtherFactory {
+    fn create(&self) -> Result<Box<dyn Operation>, ()> {
+        Ok(Box::new(Other))
+    }
+}
+impl Factory for UnknownFactory {
+    fn create(&self) -> Result<Box<dyn Operation>, ()> {
+        std::hint::black_box(Ok(Box::new(Inner)))
+    }
+}
+fn factory() -> Box<dyn Factory> {
+    Box::new(InnerFactory)
+}
+pub fn run_trait_return() {
+    factory().create().unwrap().run();
+}
+pub fn run_trait_path_return() {
+    Factory::create(factory().as_ref()).unwrap().run();
+}
+pub fn run_unknown_trait_return(factory: &dyn Factory) {
+    factory.create().unwrap().run();
+}
+fn unknown_factory() -> Box<dyn Factory> {
+    Box::new(UnknownFactory)
+}
+pub fn run_unknown_impl_return() {
+    unknown_factory().create().unwrap().run();
+}
+
+type Created = ((), Box<dyn Operation>);
+fn create_pair(ready: bool) -> Result<Created, ()> {
+    let op = match ready {
+        true => factory().create()?,
+        false => return Err(()),
+    };
+    Ok(((), op))
+}
+pub fn run_tuple_return(ready: bool) {
+    let Ok(((), op)) = create_pair(ready) else {
+        return;
+    };
+    op.run();
+}

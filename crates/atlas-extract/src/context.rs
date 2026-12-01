@@ -22,7 +22,7 @@ use crate::generic::{self, ParamSlot, Solver, Ty};
 use crate::index::{Kind, Pos};
 use crate::process;
 use crate::symbol::Symbol;
-use crate::syntax::{BindPat, Call, FieldWrite, Shape};
+use crate::syntax::{BindPat, BindProjection, Call, FieldWrite, Shape};
 use crate::{Ctx, Def, EdgeKind, Role, Site};
 use atlas_model::schema::{Edge, EdgeContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -257,9 +257,11 @@ impl<'a> ChanOrigins<'a> {
                                     .push((lb.init.clone(), None));
                             }
                         }
-                        BindPat::Tuple(elems) => {
-                            for (idx, opt_pos) in elems.iter().enumerate() {
-                                if let Some(pos) = opt_pos {
+                        BindPat::Destructure(parts) => {
+                            for (part, pat) in parts {
+                                if let (BindProjection::Tuple(idx), BindPat::Single(pos)) =
+                                    (part, pat)
+                                {
                                     let i = d.local_occ.partition_point(|(q, _, _)| q < pos);
                                     if let Some((_, sym, _)) =
                                         d.local_occ.get(i).filter(|(q, _, _)| q == pos)
@@ -267,11 +269,12 @@ impl<'a> ChanOrigins<'a> {
                                         inits
                                             .entry(&**sym)
                                             .or_default()
-                                            .push((lb.init.clone(), Some(idx)));
+                                            .push((lb.init.clone(), Some(*idx)));
                                     }
                                 }
                             }
                         }
+                        BindPat::Tuple(_) => {}
                     }
                 }
             }
@@ -897,7 +900,11 @@ impl<'a> ChanOrigins<'a> {
                 }
                 unknown()
             }
-            Shape::Named(_) | Shape::Closure(_) | Shape::Try(_) | Shape::Other => unknown(),
+            Shape::Named(_)
+            | Shape::Closure(_)
+            | Shape::Try(_)
+            | Shape::Alternatives(_)
+            | Shape::Other => unknown(),
         }
     }
 }

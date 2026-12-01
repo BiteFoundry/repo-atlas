@@ -48,7 +48,11 @@ fn trait_object_origins_flow_through_fields_and_factory_returns() {
             .base
             .edges
             .iter()
-            .filter(|e| e.from == format!("dyn_field_fixture::{caller}") && e.kind == EdgeKind::Dyn)
+            .filter(|e| {
+                e.from == format!("dyn_field_fixture::{caller}")
+                    && e.kind == EdgeKind::Dyn
+                    && e.to.ends_with(" as Operation>::run")
+            })
             .map(|e| e.to.strip_prefix("dyn_field_fixture::").unwrap())
             .collect::<Vec<_>>();
         targets.sort_unstable();
@@ -62,7 +66,32 @@ fn trait_object_origins_flow_through_fields_and_factory_returns() {
             "{caller}"
         );
     }
-    for caller in ["open_entry", "run_unknown"] {
+    for caller in [
+        "run_variant",
+        "run_tuple",
+        "State::run",
+        "run_callback",
+        "run_local_callback",
+        "run_trait_return",
+        "run_trait_path_return",
+        "run_tuple_return",
+    ] {
+        assert_eq!(
+            candidates(caller),
+            ["<Inner as Operation>::run"],
+            "{caller}"
+        );
+    }
+    for caller in [
+        "open_entry",
+        "run_unknown",
+        "run_unknown_variant",
+        "run_unknown_tuple",
+        "run_unknown_callback",
+        "run_forwarded_callback",
+        "run_unknown_trait_return",
+        "run_unknown_impl_return",
+    ] {
         assert_eq!(
             candidates(caller),
             [

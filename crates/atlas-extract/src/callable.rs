@@ -100,6 +100,7 @@ fn document_facts<'a>(
                     .flatten()
                     .filter_map(|&p| ctx.enclosing(doc, p))
                     .for_each(&mut add),
+                BindPat::Destructure(_) => {}
             }
         }
     }
@@ -1903,6 +1904,7 @@ fn analyze_workspace_params<'a>(
                                 }
                             }
                         }
+                        BindPat::Destructure(_) => {}
                     }
                 }
                 if !ochanged {
@@ -2097,6 +2099,7 @@ fn analyze_workspace_params<'a>(
                                         }
                                     }
                                 }
+                                BindPat::Destructure(_) => {}
                             }
                         }
                         if !lchanged {
@@ -2785,6 +2788,7 @@ fn analyze_document(
                             }
                         }
                     }
+                    BindPat::Destructure(_) => {}
                 }
             }
             for fa in &facts.field_assigns {

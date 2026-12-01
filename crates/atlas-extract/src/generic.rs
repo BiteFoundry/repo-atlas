@@ -23,7 +23,7 @@
 //! [`SET_MAX`] types. So this only removes edges, never adds them.
 use crate::index::{Kind, LocalKind, Pos, Range};
 use crate::symbol::{Desc, Symbol};
-use crate::syntax::{BindPat, Call, Shape, TyRaw};
+use crate::syntax::{BindPat, BindProjection, Call, Shape, TyRaw};
 use crate::{Ctx, SiteInputs, site_cfg_context};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -283,11 +283,18 @@ impl Val {
 
 enum DynSlot<'a> {
     Field(&'a str),
+    VariantField(&'a str, usize),
+    ClosureParam(usize, Pos, usize),
     Return(usize),
     Input(usize, usize),
 }
 
 type DynFlow<'s, 'a> = (DynSlot<'a>, usize, usize, Pos, &'s Shape);
+type LocalOrigin<'s> = (&'s Shape, Vec<BindProjection>);
+
+fn core_variant(sym: &str, suffix: &str) -> bool {
+    sym.starts_with("rust-analyzer cargo core ") && sym.ends_with(suffix)
+}
 
 /// A trait method call to narrow: the implementations the trait and method name give.
 #[derive(Clone)]
@@ -349,7 +356,7 @@ struct An<'c, 'a> {
     /// per document: local symbol → where it is defined
     local_defs: Vec<HashMap<&'a str, Pos>>,
     /// per document: local symbol → initializer expression shapes (for locals holding `dyn Trait`)
-    local_inits: Vec<HashMap<&'a str, Vec<Shape>>>,
+    local_inits: Vec<HashMap<&'a str, Vec<LocalOrigin<'c>>>>,
     /// symbol → where it is defined
     def_loc: HashMap<&'a str, (usize, Pos)>,
     fns: Vec<Option<FnInfo>>,
@@ -360,6 +367,10 @@ struct An<'c, 'a> {
     inst: HashMap<(usize, Pid), Val>,
     /// Concrete types observed for struct fields whose declared type contains `dyn Trait`.
     field_dyn: HashMap<&'a str, Val>,
+    variant_dyn: HashMap<(&'a str, usize), Val>,
+    closure_param_dyn: HashMap<(usize, Pos, usize), Val>,
+    closure_params: HashMap<(usize, Pos), (Pos, usize)>,
+    dyn_return_sites: HashMap<(usize, Pos), (DynSite, Ty)>,
     return_dyn: HashMap<usize, Val>,
     param_dyn: HashMap<(usize, usize), Val>,
     /// after the first fixed point: a parameter with no types yet counts as `Top`
@@ -404,7 +415,7 @@ impl<'c, 'a> An<'c, 'a> {
                 segs,
                 args,
                 qself,
-                ..
+                at: type_at,
             } => {
                 if *qself {
                     return Ty::Top;
@@ -420,6 +431,17 @@ impl<'c, 'a> An<'c, 'a> {
                 // `T::Output`, `Self::Item`: a projection this does not follow
                 if *segs > 1 && (first == "Self" || self.lookup(doc, at, first).is_some()) {
                     return Ty::Top;
+                }
+                if args.is_empty()
+                    && let Some(sym) = self.ctx.symbol_at(doc, *type_at)
+                    && let Some(&(alias_doc, alias_at)) = self.def_loc.get(sym)
+                    && let Some(alias) = self.ctx.syntax[alias_doc]
+                        .as_ref()
+                        .and_then(|syn| syn.type_items.iter().find(|item| item.at == alias_at))
+                    && let Some(target) = &alias.alias_target
+                    && alias.type_params.is_empty()
+                {
+                    return self.resolve(target, alias_doc, alias_at, None, anon, depth + 1);
                 }
                 Ty::Named(name.clone(), args.iter().map(r).collect())
             }
@@ -617,6 +639,14 @@ impl<'c, 'a> An<'c, 'a> {
             .map_or(Ty::Top, ShapeType::symbolic)
     }
 
+    fn local_occ(&self, doc: usize, at: Pos) -> Option<&'a str> {
+        let occs = &self.ctx.ix.documents[doc].local_occ;
+        let i = occs.partition_point(|(p, _, _)| *p < at);
+        occs.get(i)
+            .filter(|(p, _, _)| *p == at)
+            .map(|(_, sym, _)| &**sym)
+    }
+
     /// With bindings, expand leaves and follow dynamic local and field origins to concrete types.
     fn eval_shape(
         &self,
@@ -644,26 +674,25 @@ impl<'c, 'a> An<'c, 'a> {
                 Some(ShapeType::Concrete(expanded.into_iter().collect()))
             }
         };
-        let eval = |shape| self.eval_shape(doc, g, shape, site, bindings, depth + 1);
+        let eval = |shape: &Shape| self.eval_shape(doc, g, shape, site, bindings, depth + 1);
         let named = |p| {
-            self.ctx
-                .symbol_at(doc, p)
-                .map_or(Ty::Top, |x| self.named_of(x))
+            let sym = self.ctx.symbol_at(doc, p);
+            if bindings.is_some() && sym.is_some_and(|sym| core_variant(sym, "/Option#None#")) {
+                return Some(ShapeType::Concrete(BTreeSet::new()));
+            }
+            leaf(sym.map_or(Ty::Top, |x| self.named_of(x)))
         };
         match s {
             Shape::Local(p) => {
-                let locals = &self.ctx.ix.documents[doc].local_occ;
-                let i = locals.partition_point(|(q, _, _)| q < p);
-                let Some((_, sym, _)) = locals.get(i).filter(|(q, _, _)| q == p) else {
-                    return leaf(named(*p));
+                let Some(sym) = self.local_occ(doc, *p) else {
+                    return named(*p);
                 };
                 if let Some(param_ctx) = bindings
-                    && let Some(&def) = self.local_defs[doc].get(&**sym)
+                    && let Some(&def) = self.local_defs[doc].get(sym)
                     && let Some(fi) = g.and_then(|g| self.fns[g].as_ref())
                     && let Some(idx) = fi.inputs.iter().position(|(ip, _, _)| *ip == Some(def))
                 {
-                    if fi.inputs[idx].1.contains_dyn() && self.local_inits[doc].contains_key(&**sym)
-                    {
+                    if fi.inputs[idx].1.contains_dyn() && self.local_inits[doc].contains_key(sym) {
                         return None;
                     }
                     if let Some(bound) = param_ctx.get(&ParamSlot::DynParam(idx)) {
@@ -675,12 +704,22 @@ impl<'c, 'a> An<'c, 'a> {
                     return leaf(fi.inputs[idx].1.clone());
                 }
                 let ty = self.local_type(doc, g, sym);
+                if bindings.is_some()
+                    && (ty.contains_dyn() || ty == Ty::Top)
+                    && !self.local_inits[doc].contains_key(sym)
+                    && let Some(def) = self.local_defs[doc].get(sym)
+                    && let Some(&(closure, idx)) = self.closure_params.get(&(doc, *def))
+                {
+                    return self.dyn_value(self.closure_param_dyn.get(&(doc, closure, idx)));
+                }
                 if bindings.is_none() || (!ty.contains_dyn() && ty != Ty::Top) {
                     return leaf(ty);
                 }
                 let mut out = BTreeSet::new();
-                for init in self.local_inits[doc].get(&**sym)? {
-                    let ShapeType::Concrete(vals) = eval(init)? else {
+                for (init, projections) in self.local_inits[doc].get(sym)? {
+                    let ShapeType::Concrete(vals) =
+                        self.project_local(doc, init, projections, eval)?
+                    else {
                         unreachable!("evaluated with bindings");
                     };
                     out.extend(vals);
@@ -688,7 +727,7 @@ impl<'c, 'a> An<'c, 'a> {
                         return None;
                     }
                 }
-                (!out.is_empty()).then_some(ShapeType::Concrete(out))
+                Some(ShapeType::Concrete(out))
             }
             Shape::Field(base, p) => {
                 let ty = self.field_type(doc, g, base, *p, site);
@@ -706,16 +745,16 @@ impl<'c, 'a> An<'c, 'a> {
                 }
                 value.project(|t| receiver_output(t, "unwrap"))
             }
-            Shape::Named(p) => leaf(named(*p)),
+            Shape::Named(p) => named(*p),
             Shape::CallPath(p, arg) => {
                 let Some(sym) = self.ctx.symbol_at(doc, *p) else {
                     return leaf(Ty::Top);
                 };
-                if bindings.is_some() && sym.starts_with("rust-analyzer cargo core ") {
+                if bindings.is_some() {
                     for (variant, wrapper) in
                         [("/Option#Some#", "Option"), ("/Result#Ok#", "Result")]
                     {
-                        if sym.ends_with(variant) {
+                        if core_variant(sym, variant) {
                             return Some(
                                 eval(arg.as_deref()?)?.map(|t| Ty::Named(wrapper.into(), vec![t])),
                             );
@@ -738,6 +777,13 @@ impl<'c, 'a> An<'c, 'a> {
                 {
                     return Some(eval(a)?.map(|t| t.strip_refs().clone()));
                 }
+                if let Some((site, ty)) = self.dyn_return_sites.get(&(doc, *p)) {
+                    return if bindings.is_some() {
+                        self.trait_return(site, eval(arg.as_deref()?)?)
+                    } else {
+                        leaf(ty.clone())
+                    };
+                }
                 if let Some(c) = self.ctx.resolve(sym, doc, *p) {
                     return self.call_output(c, bindings.is_some(), leaf);
                 }
@@ -755,6 +801,13 @@ impl<'c, 'a> An<'c, 'a> {
                 leaf(self.named_of(sym))
             }
             Shape::MethodCall(recv, name, at) => {
+                if let Some((site, ty)) = self.dyn_return_sites.get(&(doc, *at)) {
+                    return if bindings.is_some() {
+                        self.trait_return(site, eval(recv)?)
+                    } else {
+                        leaf(ty.clone())
+                    };
+                }
                 let name = name.as_str();
                 if name == "map_err"
                     && self.ctx.symbol_at(doc, *at).is_some_and(|sym| {
@@ -771,6 +824,21 @@ impl<'c, 'a> An<'c, 'a> {
                 }
                 let transform: fn(Ty) -> Ty = match name {
                     "clone" => |t: Ty| t.strip_refs().clone(),
+                    "as_ref" | "as_mut"
+                        if bindings.is_some()
+                            && self.ctx.symbol_at(doc, *at).is_some_and(|sym| {
+                                sym.starts_with("rust-analyzer cargo core ")
+                                    && sym.contains("option/impl#[`Option<T>`]")
+                            }) =>
+                    {
+                        return eval(recv)?.project(|t| match t.strip_refs() {
+                            Ty::Named(name, args) if name == "Option" => Some(Ty::Named(
+                                name.clone(),
+                                vec![Ty::Ref(Box::new(args.first()?.clone()))],
+                            )),
+                            _ => None,
+                        });
+                    }
                     "as_ref" | "as_mut" | "deref" | "deref_mut" => |t: Ty| {
                         let t = t.strip_refs();
                         Ty::Ref(Box::new(t.peel_smart().unwrap_or(t).clone()))
@@ -824,8 +892,90 @@ impl<'c, 'a> An<'c, 'a> {
                     .map(|e| self.type_of(doc, g, e, site))
                     .collect(),
             )),
-            Shape::Tuple(_) | Shape::Closure(_) | Shape::Other => leaf(Ty::Top),
+            Shape::Tuple(elems) => {
+                // An unknown sibling must not erase the types of other tuple elements.
+                let mut tuples = vec![Vec::new()];
+                for elem in elems {
+                    let ts = match eval(elem) {
+                        Some(ShapeType::Concrete(ts)) => ts,
+                        None if self.empty_is_top || matches!(elem, Shape::Other) => {
+                            BTreeSet::from([Ty::Top])
+                        }
+                        _ => return None,
+                    };
+                    if tuples.len() * ts.len() > SET_MAX {
+                        return None;
+                    }
+                    tuples = tuples
+                        .into_iter()
+                        .flat_map(|prefix| {
+                            ts.iter().map(move |t| {
+                                let mut tuple = prefix.clone();
+                                tuple.push(t.clone());
+                                tuple
+                            })
+                        })
+                        .collect();
+                }
+                Some(ShapeType::Concrete(
+                    tuples.into_iter().map(Ty::Tuple).collect(),
+                ))
+            }
+            Shape::Alternatives(arms) if bindings.is_some() => {
+                let mut out = BTreeSet::new();
+                for arm in arms {
+                    let ShapeType::Concrete(ts) = eval(arm)? else {
+                        unreachable!()
+                    };
+                    out.extend(ts);
+                    if out.len() > SET_MAX {
+                        return None;
+                    }
+                }
+                Some(ShapeType::Concrete(out))
+            }
+            Shape::Alternatives(_) | Shape::Closure(_) | Shape::Other => leaf(Ty::Top),
         }
+    }
+
+    fn project_local(
+        &self,
+        doc: usize,
+        init: &Shape,
+        projections: &[BindProjection],
+        eval: impl Fn(&Shape) -> Option<ShapeType>,
+    ) -> Option<ShapeType> {
+        let mut projections = projections;
+        let mut value = None;
+        while let Some((&step, rest)) = projections.split_first() {
+            projections = rest;
+            value = Some(match step {
+                BindProjection::Field(at) => {
+                    self.dyn_value(self.field_dyn.get(self.ctx.symbol_at(doc, at)?))?
+                }
+                BindProjection::Variant(at, idx) => {
+                    let sym = self.ctx.symbol_at(doc, at)?;
+                    if idx == 0
+                        && (core_variant(sym, "/Option#Some#") || core_variant(sym, "/Result#Ok#"))
+                    {
+                        value
+                            .or_else(|| eval(init))?
+                            .project(|t| receiver_output(t, "unwrap"))?
+                    } else if self.ctx.ix.kind(sym) == Kind::Variant {
+                        self.dyn_value(self.variant_dyn.get(&(sym, idx)))?
+                    } else {
+                        return None;
+                    }
+                }
+                BindProjection::Tuple(idx) => value.or_else(|| eval(init))?.project(|t| match t
+                    .strip_refs()
+                {
+                    Ty::Tuple(elems) => elems.get(idx).cloned(),
+                    _ => None,
+                })?,
+            });
+        }
+        value.or_else(|| eval(init))
     }
 
     fn dyn_value(&self, value: Option<&Val>) -> Option<ShapeType> {
@@ -857,6 +1007,74 @@ impl<'c, 'a> An<'c, 'a> {
             Some(ty) => leaf(ty.tops()),
             None => leaf(Ty::Tuple(Vec::new())),
         }
+    }
+
+    fn trait_return(&self, site: &DynSite, receiver: ShapeType) -> Option<ShapeType> {
+        let ShapeType::Concrete(types) = receiver else {
+            unreachable!("evaluated with bindings")
+        };
+        let mut out = BTreeSet::new();
+        let (impls, needs_default) = self.select_concrete(site, types, false)?;
+        if needs_default {
+            return None;
+        }
+        for f in impls {
+            let ShapeType::Concrete(ts) = self.dyn_value(self.return_dyn.get(&f))? else {
+                unreachable!("dynamic slot")
+            };
+            out.extend(ts);
+            if out.len() > SET_MAX {
+                return None;
+            }
+        }
+        Some(ShapeType::Concrete(out))
+    }
+
+    fn impl_receiver(&self, site: &DynSite, raw: Ty, exact: bool) -> Option<Ty> {
+        if exact {
+            return (!matches!(raw, Ty::Top | Ty::Dyn | Ty::Opaque)
+                && self.trait_has_impl_for(site, &raw))
+            .then_some(raw);
+        }
+        let mut cur = raw;
+        loop {
+            if let Ty::Ref(t) = cur {
+                cur = *t;
+            }
+            if matches!(cur, Ty::Top | Ty::Dyn | Ty::Opaque) {
+                return None;
+            }
+            if self.trait_has_impl_for(site, &cur.tops()) {
+                return Some(cur);
+            }
+            cur = cur.peel()?.clone();
+        }
+    }
+
+    fn select_concrete(
+        &self,
+        site: &DynSite,
+        types: BTreeSet<Ty>,
+        exact: bool,
+    ) -> Option<(HashSet<usize>, bool)> {
+        let mut allowed = HashSet::new();
+        let mut needs_default = false;
+        for raw in types {
+            let cur = self.impl_receiver(site, raw, exact)?;
+            let mut matched = false;
+            for &f in &site.impls {
+                if self.fns[f]
+                    .as_ref()
+                    .and_then(|fi| fi.self_ty.as_ref())
+                    .is_none_or(|p| matches(p, &cur))
+                {
+                    allowed.insert(f);
+                    matched = true;
+                }
+            }
+            needs_default |= !matched;
+        }
+        Some((allowed, needs_default))
     }
 
     fn ctx_of(&self, g: Option<usize>) -> &[Pid] {
@@ -1045,13 +1263,16 @@ impl<'c, 'a> An<'c, 'a> {
             trait_pats_unnamed: HashMap::new(),
             inst: HashMap::new(),
             field_dyn: HashMap::new(),
+            variant_dyn: HashMap::new(),
+            closure_param_dyn: HashMap::new(),
+            closure_params: HashMap::new(),
+            dyn_return_sites: HashMap::new(),
             return_dyn: HashMap::new(),
             param_dyn: HashMap::new(),
             empty_is_top: false,
         };
         for (di, d) in ix.documents.iter().enumerate() {
             let mut v = Vec::new();
-            let mut inits: HashMap<&'a str, Vec<Shape>> = HashMap::new();
             if let Some(s) = ctx.syntax[di].as_ref() {
                 for o in &s.generics {
                     let ps = o
@@ -1061,18 +1282,21 @@ impl<'c, 'a> An<'c, 'a> {
                         .collect();
                     v.push((o.range, ps));
                 }
-                for lb in &s.locals {
-                    if let BindPat::Single(pos) = lb.pat {
-                        let i = d.local_occ.partition_point(|(q, _, _)| q < &pos);
-                        if let Some((_, sym, _)) = d.local_occ.get(i).filter(|(q, _, _)| *q == pos)
-                        {
-                            inits.entry(&**sym).or_default().push(lb.init.clone());
+                for cl in &s.callable.closures {
+                    for (idx, &pos) in cl.params.iter().enumerate() {
+                        if let Some(pos) = pos {
+                            an.closure_params.insert((di, pos), (cl.at, idx));
                         }
                     }
                 }
             }
             an.owners.push(v);
-            an.local_inits.push(inits);
+            an.local_inits.push(HashMap::new());
+            if let Some(s) = ctx.syntax[di].as_ref() {
+                for lb in &s.locals {
+                    an.record_binding(di, &lb.pat, &lb.init, &mut Vec::new());
+                }
+            }
             an.local_defs.push(
                 d.local_occ
                     .iter()
@@ -1102,6 +1326,34 @@ impl<'c, 'a> An<'c, 'a> {
             }
         }
         an
+    }
+
+    fn record_binding(
+        &mut self,
+        doc: usize,
+        pat: &BindPat,
+        init: &'c Shape,
+        path: &mut Vec<BindProjection>,
+    ) {
+        let mut bind = |at, path: &[BindProjection]| {
+            if let Some(sym) = self.local_occ(doc, at) {
+                self.local_inits[doc]
+                    .entry(sym)
+                    .or_default()
+                    .push((init, path.to_vec()));
+            }
+        };
+        match pat {
+            BindPat::Single(at) => bind(*at, path),
+            BindPat::Tuple(_) => {}
+            BindPat::Destructure(parts) => {
+                for (step, pat) in parts {
+                    path.push(*step);
+                    self.record_binding(doc, pat, init, path);
+                    path.pop();
+                }
+            }
+        }
     }
 
     /// Resolves a field write's target SCIP field symbol (either directly from SCIP at `field_at`,
@@ -1149,6 +1401,28 @@ impl<'c, 'a> An<'c, 'a> {
     /// Locate dyn writes, returns and arguments once. Their values are evaluated in every round.
     fn collect_dyn_flow(&self, input: &SiteInputs<'_, 'a>) -> Vec<DynFlow<'c, 'a>> {
         let mut flow = Vec::new();
+        let variants: HashSet<_> = self
+            .local_inits
+            .iter()
+            .enumerate()
+            .flat_map(|(di, inits)| {
+                inits.values().flatten().flat_map(move |(_, path)| {
+                    path.iter().filter_map(move |p| match *p {
+                        BindProjection::Variant(at, idx) => {
+                            let sym = self.ctx.symbol_at(di, at)?;
+                            self.ctx
+                                .ix
+                                .kind(sym)
+                                .eq(&Kind::Variant)
+                                .then_some((sym, idx))
+                        }
+                        _ => None,
+                    })
+                })
+            })
+            .collect();
+        let mut direct = HashMap::<(usize, &str), Vec<(usize, &Call)>>::new();
+        let mut closure_args = Vec::new();
         for (di, syn) in self.ctx.syntax.iter().enumerate() {
             let Some(syn) = syn else { continue };
             let doc = &self.ctx.ix.documents[di];
@@ -1163,6 +1437,44 @@ impl<'c, 'a> An<'c, 'a> {
                     .enclosing(di, at)
                     .filter(|&g| self.ctx.is_graph(g) && syn.cfg_active_at(at, &cfg))
             };
+            for c in &syn.calls {
+                if !c.method
+                    && let Some(local) = self.local_occ(di, c.at)
+                    && let Some(g) = owner(c.at)
+                {
+                    direct.entry((di, local)).or_default().push((g, c));
+                }
+                if let Some(sym) = self.ctx.symbol_at(di, c.at)
+                    && self.ctx.ix.kind(sym) == Kind::Variant
+                    && let Some(g) = owner(c.at)
+                {
+                    for (idx, sh) in c.shapes.iter().enumerate() {
+                        if variants.contains(&(sym, idx)) {
+                            flow.push((DynSlot::VariantField(sym, idx), di, g, c.at, sh));
+                        }
+                    }
+                }
+                if c.shapes.iter().any(|sh| matches!(sh, Shape::Closure(_)))
+                    && let Some(sym) = self.ctx.symbol_at(di, c.at)
+                    && let Some(f) = self
+                        .ctx
+                        .resolve(sym, di, c.at)
+                        .filter(|&f| self.ctx.is_graph(f))
+                    && let Some(g) = owner(c.at)
+                    && let Some(fi) = self.fns[f].as_ref()
+                {
+                    let skip_self = usize::from(c.method && fi.inputs.first().is_some_and(|i| i.2));
+                    for (sh, &(pos, _, _)) in c.shapes.iter().zip(fi.inputs.iter().skip(skip_self))
+                    {
+                        if let (Shape::Closure(at), Some(pos)) = (sh, pos) {
+                            let target = self.ctx.defs[f].doc;
+                            if let Some(param) = self.local_occ(target, pos) {
+                                closure_args.push((di, *at, target, param, Some(f), g));
+                            }
+                        }
+                    }
+                }
+            }
             for fw in &syn.field_writes {
                 let Some(g) = owner(fw.field_at) else {
                     continue;
@@ -1238,6 +1550,63 @@ impl<'c, 'a> An<'c, 'a> {
                 }
             }
         }
+        for (&(di, sym), calls) in &direct {
+            if let Some(&[(&Shape::Closure(at), ref path)]) =
+                self.local_inits[di].get(sym).map(Vec::as_slice)
+                && path.is_empty()
+            {
+                closure_args.push((di, at, di, sym, None, calls[0].0));
+            }
+        }
+        let mut escapes = HashSet::new();
+        // Other uses can forward the callable or replace its value with an unknown origin.
+        for (di, doc) in self.ctx.ix.documents.iter().enumerate() {
+            for &(pos, ref sym, def) in &doc.local_occ {
+                if !def
+                    && let Some(calls) = direct.get(&(di, &**sym))
+                    && calls
+                        .binary_search_by_key(&pos, |(_, call)| call.at)
+                        .is_err()
+                {
+                    escapes.insert((di, &**sym));
+                }
+            }
+        }
+        for (di, at, target, param, owner, caller) in closure_args {
+            let Some(cl) = self.ctx.syntax[di]
+                .as_ref()
+                .and_then(|syn| syn.callable.closures.iter().find(|cl| cl.at == at))
+            else {
+                continue;
+            };
+            let calls = direct
+                .get(&(target, param))
+                .into_iter()
+                .flatten()
+                .filter(|(g, _)| owner.is_none_or(|f| f == *g));
+            for (idx, _) in cl.params.iter().enumerate().filter(|(_, p)| p.is_some()) {
+                let mut seen = false;
+                for &(g, call) in calls.clone() {
+                    seen = true;
+                    flow.push((
+                        DynSlot::ClosureParam(di, at, idx),
+                        target,
+                        g,
+                        call.at,
+                        call.shapes.get(idx).unwrap_or(&Shape::Other),
+                    ));
+                }
+                if !seen || escapes.contains(&(target, param)) {
+                    flow.push((
+                        DynSlot::ClosureParam(di, at, idx),
+                        di,
+                        caller,
+                        at,
+                        &Shape::Other,
+                    ));
+                }
+            }
+        }
         flow
     }
 
@@ -1269,6 +1638,13 @@ impl<'c, 'a> An<'c, 'a> {
             let empty = || Val::Set(BTreeSet::new());
             let entry = match *slot {
                 DynSlot::Field(sym) => self.field_dyn.entry(sym).or_insert_with(empty),
+                DynSlot::VariantField(sym, i) => {
+                    self.variant_dyn.entry((sym, i)).or_insert_with(empty)
+                }
+                DynSlot::ClosureParam(doc, at, i) => self
+                    .closure_param_dyn
+                    .entry((doc, at, i))
+                    .or_insert_with(empty),
                 DynSlot::Return(f) => self.return_dyn.entry(f).or_insert_with(empty),
                 DynSlot::Input(f, idx) => self.param_dyn.entry((f, idx)).or_insert_with(empty),
             };
@@ -1699,6 +2075,19 @@ impl<'c, 'a> Solver<'c, 'a> {
         // trait calls
         for site in sites.iter_mut() {
             an.narrow_trait_args(site);
+            if let Some(&(doc, at)) = ctx
+                .symbol_at(site.doc, site.at)
+                .and_then(|sym| an.def_loc.get(sym))
+                && let Some(sig) = ctx.syntax[doc].as_ref().and_then(|syn| syn.fn_sig_at(at))
+                && sig.inputs.first().is_some_and(|i| i.is_self)
+                && let Some(raw) = &sig.output
+            {
+                let ty = an.resolve(raw, doc, at, None, &HashMap::new(), 0);
+                if ty.contains_dyn() {
+                    an.dyn_return_sites
+                        .insert((site.doc, site.at), (site.clone(), ty));
+                }
+            }
         }
         let pres: Vec<Option<DynPre>> = sites.iter().map(|s| an.dyn_pre(s)).collect();
 
@@ -2084,43 +2473,7 @@ impl<'c, 'a> Solver<'c, 'a> {
         if concrete_tys.is_empty() {
             return None;
         }
-        let mut allowed = HashSet::new();
-        let mut needs_default = false;
-        for raw_ty in concrete_tys {
-            let mut cur = raw_ty;
-            if !exact {
-                loop {
-                    let c = match &cur {
-                        Ty::Ref(t) => (**t).clone(),
-                        t => t.clone(),
-                    };
-                    if matches!(c, Ty::Top | Ty::Dyn | Ty::Opaque) {
-                        return None;
-                    }
-                    if self.an.trait_has_impl_for(site, &c.tops()) {
-                        cur = c;
-                        break;
-                    }
-                    cur = c.peel()?.clone();
-                }
-            } else if matches!(cur, Ty::Top | Ty::Dyn | Ty::Opaque)
-                || !self.an.trait_has_impl_for(site, &cur)
-            {
-                return None;
-            }
-            let mut matched_override = false;
-            for &f in &site.impls {
-                let pat = self.an.fns[f].as_ref().and_then(|fi| fi.self_ty.as_ref());
-                if pat.is_none_or(|p| matches(p, &cur)) {
-                    allowed.insert(f);
-                    matched_override = true;
-                }
-            }
-            if !matched_override {
-                needs_default = true;
-            }
-        }
-        Some((allowed, needs_default))
+        self.an.select_concrete(site, concrete_tys, exact)
     }
 
     /// Evaluates the concrete receiver types at default-method `site` that actually inherit the
