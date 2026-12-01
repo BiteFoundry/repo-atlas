@@ -60,7 +60,8 @@ use atlas_model::schema::{
 use index::{Index, Kind, Pos, Range, Sym};
 use indexmap::IndexMap;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
 use symbol::Symbol;
 use workspace::Workspace;
 
@@ -76,10 +77,37 @@ pub struct Input<'a> {
     pub config: &'a config::Config,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseTiming {
+    pub phase: &'static str,
+    pub wall_ms: f64,
+    #[serde(flatten)]
+    pub work: BTreeMap<&'static str, usize>,
+}
+
+impl PhaseTiming {
+    fn empty(phase: &'static str) -> Self {
+        Self {
+            phase,
+            ..Self::default()
+        }
+    }
+
+    fn new(phase: &'static str, start: std::time::Instant, work: &[(&'static str, usize)]) -> Self {
+        Self {
+            phase,
+            wall_ms: start.elapsed().as_secs_f64() * 1000.0,
+            work: work.iter().copied().collect(),
+        }
+    }
+}
+
 /// Numbers about the result, for judging its quality (BUILD-GUIDE 6장).
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildReport {
+    pub timings: Vec<PhaseTiming>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_input: Option<source_input::SourceInput>,
     pub files: usize,
@@ -1257,15 +1285,22 @@ fn narrowed_impls<'c, 'a>(
     members: &'c HashSet<&'c str>,
     skip_doc: &[bool],
     impls: &HashMap<(&str, &str), Vec<usize>>,
-) -> (Vec<generic::DynSite>, generic::Solver<'c, 'a>, ImplsBySite) {
+) -> (
+    Vec<generic::DynSite>,
+    generic::Solver<'c, 'a>,
+    ImplsBySite,
+    PhaseTiming,
+) {
     let dyn_sites = collect_dyn_sites(ctx, members, skip_doc, impls);
+    let start = Instant::now();
     let (solver, per_site) = generic::Solver::solve(ctx, members, &dyn_sites);
     let narrowed: ImplsBySite = dyn_sites
         .iter()
         .zip(per_site)
         .filter_map(|(s, a)| a.map(|a| ((s.doc, s.at), a)))
         .collect();
-    (dyn_sites, solver, narrowed)
+    let timing = PhaseTiming::new("generic.solve", start, &[("dynamicSites", dyn_sites.len())]);
+    (dyn_sites, solver, narrowed, timing)
 }
 
 /// Common lookup and visibility inputs for all call-site passes.
@@ -1283,6 +1318,7 @@ struct CollectedSites {
     processes: process_test::ProcessTestResult,
     drop_stats: implicit_drop::AnalysisStats,
     direct_calls: implicit_drop::DirectCalls,
+    mir_timings: Vec<PhaseTiming>,
 }
 
 fn site_cfg_context<'a>(
@@ -1515,34 +1551,39 @@ fn extra_sites(
         ..
     } = *input;
     let defs = ctx.defs;
-    let mut out = Vec::new();
-    // `f(x)?` reaches `From::from` of the error types the two functions declare
-    for (from, to, di, at) in convert::try_edges(ctx, skip_doc) {
-        if to != from {
-            out.push((
-                from,
-                Site {
-                    to,
-                    kind: EdgeKind::Call,
-                    cond: ctx.cond_at(di, at, from),
-                    via: None,
-                    inferred: true,
-                },
+    let (mut analysis, mut out) = par::both(
+        || implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir, exec),
+        || {
+            let mut out = Vec::new();
+            // `f(x)?` reaches `From::from` of the error types the two functions declare
+            for (from, to, di, at) in convert::try_edges(ctx, skip_doc) {
+                if to != from {
+                    out.push((
+                        from,
+                        Site {
+                            to,
+                            kind: EdgeKind::Call,
+                            cond: ctx.cond_at(di, at, from),
+                            via: None,
+                            inferred: true,
+                        },
+                    ));
+                }
+            }
+            out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
+            out.extend(const_init::edges(ctx, defs, members, skip_doc, &found.skip));
+            out.extend(derive_resolver.edges(defs, skip_doc, &found.skip));
+            out.extend(serde_default::edges(
+                ctx,
+                defs,
+                members,
+                skip_doc,
+                &found.skip,
             ));
-        }
-    }
-    out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
-    out.extend(const_init::edges(ctx, defs, members, skip_doc, &found.skip));
-    out.extend(derive_resolver.edges(defs, skip_doc, &found.skip));
-    out.extend(serde_default::edges(
-        ctx,
-        defs,
-        members,
-        skip_doc,
-        &found.skip,
-    ));
-    out.extend(fmt_macro::edges(ctx, defs, members, skip_doc, &found.skip));
-    let mut analysis = implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir, exec);
+            out.extend(fmt_macro::edges(ctx, defs, members, skip_doc, &found.skip));
+            out
+        },
+    );
     let existing: HashSet<_> = out
         .iter()
         .map(|(from, site)| (*from, site.to, site.kind))
@@ -1572,6 +1613,7 @@ fn collect_sites(
             sites: mut extra,
             drop_stats,
             direct_calls,
+            timings: mir_timings,
         },
         (mut outgoing, reference_counts),
     ) = par::both(
@@ -1623,6 +1665,7 @@ fn collect_sites(
         processes,
         drop_stats,
         direct_calls,
+        mir_timings,
     }
 }
 
@@ -1815,7 +1858,7 @@ fn append_mir_calls(
 #[allow(clippy::too_many_arguments)]
 fn build_tests(
     ctx: &Ctx,
-    out: &[Vec<Site>],
+    targets: &[Vec<usize>],
     prod_non_fn_symbols: &HashSet<&str>,
     members: &HashSet<&str>,
     skip_doc: &[bool],
@@ -1842,8 +1885,7 @@ fn build_tests(
             vec![i],
         );
         while let Some(f) = stack.pop() {
-            for s in &out[f] {
-                let to = s.to;
+            for &to in &targets[f] {
                 if !seen.insert(to) {
                     continue;
                 }
@@ -2073,6 +2115,7 @@ pub fn extract_with_mir(
     env: &conditions::BuildEnv,
     mir: &[implicit_drop::MirUnit],
 ) -> (Atlas, BuildReport) {
+    let start = Instant::now();
     let ix = input.index;
     let ws = input.workspace;
     let members: HashSet<&str> = ws.packages.iter().map(|p| p.name.as_str()).collect();
@@ -2091,8 +2134,10 @@ pub fn extract_with_mir(
     // 1. definitions in workspace files
     let example_docs = reach::find_example_docs(input);
     let Sources { texts, skip_doc } = read_sources(input, &example_docs, &mut report);
-    let cfg_modules = cfg_module_symbols(ix, &texts);
-    let syntax = parse_sources(ix, &texts, &mut report);
+    let (cfg_modules, syntax) = par::both(
+        || cfg_module_symbols(ix, &texts),
+        || parse_sources(ix, &texts, &mut report),
+    );
     let test_dirs = test_module_dirs(ix, &syntax);
     let doc_cfg_list = doc_cfgs(ix, ws, &syntax);
     let doc_test_only: Vec<bool> = ix
@@ -2138,34 +2183,54 @@ pub fn extract_with_mir(
 
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts);
+    report.timings.push(PhaseTiming::new(
+        "extract.prepare",
+        start,
+        &[("definitions", defs.len())],
+    ));
+    let start = Instant::now();
     // narrowing the trait calls takes longest and needs neither of the other two
-    let ((dyn_sites, solver, narrowed), (chan_origins, mut found, mut derive_resolver)) = par::both(
-        || narrowed_impls(&ctx, &members, &skip_doc, &impls),
-        || {
-            let chan_origins = context::ChanOrigins::analyze(&ctx, &skip_doc);
-            let found = adapters::find(&ctx, &chan_origins);
-            let mut derive_resolver =
-                derive_call::Resolver::new(&ctx, &defs, &members, &skip_doc, &derived_types);
-            count_calls(
-                &ctx,
-                &skip_doc,
-                &members,
-                &derived_types,
-                resolved.as_ref(),
-                target_cfg,
-                &mut derive_resolver,
-                &mut report,
-            );
-            (chan_origins, found, derive_resolver)
-        },
+    let ((dyn_sites, solver, narrowed, timing), (chan_origins, mut found, mut derive_resolver)) =
+        par::both(
+            || narrowed_impls(&ctx, &members, &skip_doc, &impls),
+            || {
+                let chan_origins = context::ChanOrigins::analyze(&ctx, &skip_doc);
+                let found = adapters::find(&ctx, &chan_origins);
+                let mut derive_resolver =
+                    derive_call::Resolver::new(&ctx, &defs, &members, &skip_doc, &derived_types);
+                count_calls(
+                    &ctx,
+                    &skip_doc,
+                    &members,
+                    &derived_types,
+                    resolved.as_ref(),
+                    target_cfg,
+                    &mut derive_resolver,
+                    &mut report,
+                );
+                (chan_origins, found, derive_resolver)
+            },
+        );
+    report
+        .timings
+        .push(PhaseTiming::new("extract.setup", start, &[]));
+    report.timings.push(timing);
+    let exec = callable::ExecEvidence::analyze(
+        &ctx,
+        &members,
+        &skip_doc,
+        &impls,
+        &found,
+        &mut report.timings,
     );
-    let exec = callable::ExecEvidence::analyze(&ctx, &members, &skip_doc, &impls, &found);
+    let start = Instant::now();
     let CollectedSites {
         outgoing: out,
         reference_counts: sites,
         processes: process_res,
         drop_stats,
         direct_calls,
+        mir_timings,
     } = collect_sites(
         &SiteInputs {
             ctx: &ctx,
@@ -2181,6 +2246,10 @@ pub fn extract_with_mir(
         &mut derive_resolver,
         mir,
     );
+    report
+        .timings
+        .push(PhaseTiming::new("extract.sites", start, &[]));
+    report.timings.extend(mir_timings);
     if !mir.is_empty() {
         report.implicit_drop_resolution = Some(drop_stats);
     }
@@ -2202,6 +2271,24 @@ pub fn extract_with_mir(
         &mut report,
     );
     let (mut edges, mut incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
+    let test_targets: Vec<_> = defs
+        .iter()
+        .zip(&out)
+        .map(|(def, sites)| {
+            let mut seen = HashSet::new();
+            sites
+                .iter()
+                .filter(|_| def.role != Role::Graph)
+                .filter_map(|s| seen.insert(s.to).then_some(s.to))
+                .collect()
+        })
+        .collect();
+    let mut timings = [
+        "context.transitions",
+        "context.prune",
+        "context.test_entries",
+    ]
+    .map(PhaseTiming::empty);
     let test_entry_ctxs = context::attach_edge_contexts(
         &ctx,
         &defs,
@@ -2216,12 +2303,15 @@ pub fn extract_with_mir(
         &found,
         &dyn_sites,
         &mut edges,
+        &test_targets,
+        &mut timings,
     );
     append_mir_calls(&mut edges, &mut incoming, &ids, direct_calls, &mut report);
     report.adapters = found.report;
+    let start_tests = Instant::now();
     let tests = build_tests(
         &ctx,
-        &out,
+        &test_targets,
         &prod_non_fn_symbols,
         &members,
         &skip_doc,
@@ -2229,6 +2319,9 @@ pub fn extract_with_mir(
         input.read,
         &mut report,
     );
+    timings[2].wall_ms += start_tests.elapsed().as_secs_f64() * 1000.0;
+    timings[2].work.insert("testsBuilt", tests.len());
+    report.timings.extend(timings);
     let commands = build_commands(
         &ctx,
         found.commands,
@@ -2270,6 +2363,7 @@ pub fn extract_with_mir(
         ui: cfg.ui(),
         statechart: None,
     };
+    let start = Instant::now();
     measure_reach(
         input,
         &atlas,
@@ -2279,6 +2373,9 @@ pub fn extract_with_mir(
         &example_roots,
         &mut report,
     );
+    report
+        .timings
+        .push(PhaseTiming::new("extract.reach", start, &[]));
     (atlas, report)
 }
 
@@ -2464,6 +2561,8 @@ pub(crate) struct Ctx<'a> {
     pub syntax: Vec<Option<syntax::Syntax>>,
     /// per document: functions sorted by start
     per_doc: Vec<Vec<usize>>,
+    fn_ranges: Vec<syntax::RangeIndex>,
+    line_starts: Vec<Vec<usize>>,
     /// per document: reference position → symbol
     refs_at: Vec<HashMap<Pos, &'a str>>,
     /// (document, name position) → function
@@ -2568,6 +2667,20 @@ impl<'a> Ctx<'a> {
         for v in &mut per_doc {
             v.sort_by_key(|&i| (defs[i].range.start, std::cmp::Reverse(defs[i].range.end)));
         }
+        let fn_ranges = per_doc
+            .iter()
+            .map(|v| syntax::RangeIndex::new(v.iter().map(|&i| defs[i].range)))
+            .collect();
+        let line_starts = texts
+            .iter()
+            .map(|t| {
+                let t = t.as_deref().unwrap_or_default();
+                std::iter::once(0)
+                    .chain(t.match_indices('\n').map(|(i, _)| i + 1))
+                    .take_while(|&i| i < t.len())
+                    .collect()
+            })
+            .collect();
         let refs_at = ix
             .documents
             .iter()
@@ -2626,6 +2739,8 @@ impl<'a> Ctx<'a> {
             by_symbol,
             syntax,
             per_doc,
+            fn_ranges,
+            line_starts,
             refs_at,
             def_at,
             texts,
@@ -2637,13 +2752,9 @@ impl<'a> Ctx<'a> {
 
     /// The innermost function whose item holds `at`.
     pub fn enclosing(&self, doc: usize, at: Pos) -> Option<usize> {
-        let v = &self.per_doc[doc];
-        let n = v.partition_point(|&i| self.defs[i].range.start <= at);
-        v[..n]
-            .iter()
-            .rev()
-            .copied()
-            .find(|&i| self.defs[i].range.contains(at))
+        self.fn_ranges[doc]
+            .find(at, |_| true)
+            .map(|i| self.per_doc[doc][i])
     }
 
     /// Whether `at` in `doc` falls inside a `const` or `static` initializer declared inside
@@ -2760,10 +2871,7 @@ impl<'a> Ctx<'a> {
             return (!reach.is_empty()).then_some(reach);
         }
         let lib_name = p.targets[lib].name.replace('-', "_");
-        let line = self.texts[doc]
-            .as_deref()
-            .and_then(|t| t.lines().nth(at.line as usize))
-            .unwrap_or("");
+        let line = self.line(doc, at.line).unwrap_or("");
         let through_lib = path_at(line, at.col as usize).is_some_and(|(head, _)| {
             // `use uv::main as uv_main;` … `uv_main(…)`
             let head = self.syntax[doc]
@@ -2871,6 +2979,15 @@ impl<'a> Ctx<'a> {
         self.texts[doc].as_deref()
     }
 
+    pub fn line(&self, doc: usize, line: u32) -> Option<&'a str> {
+        let starts = &self.line_starts[doc];
+        let i = line as usize;
+        let start = *starts.get(i)?;
+        let text = self.text(doc)?;
+        let end = starts.get(i + 1).copied().unwrap_or(text.len());
+        text[start..end].lines().next()
+    }
+
     pub fn range(&self, i: usize) -> Range {
         self.defs[i].range
     }
@@ -2894,11 +3011,13 @@ impl<'a> Ctx<'a> {
     /// All branch and match guards enclosing this position within the function, outermost first.
     pub fn cond_at(&self, doc: usize, at: Pos, func: usize) -> Option<SiteCond> {
         let f = self.defs[func].range;
-        let mut guards: Vec<_> = self.syntax[doc]
-            .as_ref()?
-            .conds
-            .iter()
-            .filter(|c| c.range.contains(at) && f.start <= c.range.start && c.range.end <= f.end)
+        let syn = self.syntax[doc].as_ref()?;
+        let mut guards: Vec<_> = syn
+            .cond_ranges
+            .matches(at)
+            .into_iter()
+            .map(|i| &syn.conds[i])
+            .filter(|c| f.start <= c.range.start && c.range.end <= f.end)
             .collect();
         guards.sort_by_key(|c| (c.range.start, std::cmp::Reverse(c.range.end)));
         (!guards.is_empty()).then(|| guards.into_iter().map(Guard::from_cond).collect())

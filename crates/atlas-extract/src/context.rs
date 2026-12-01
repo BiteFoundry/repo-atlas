@@ -129,8 +129,8 @@ pub(crate) struct ChanEdgeSite {
 }
 
 type LocalWrites<'a> = HashMap<&'a str, Vec<(Shape, Option<usize>)>>;
-/// Outgoing edge index, destination function, and possible destination contexts.
-type Transition = (usize, usize, Vec<Option<usize>>);
+/// Function and context indices.
+type ContextKey = (usize, usize);
 
 /// Workspace-wide channel creation origin analysis.
 pub(crate) struct ChanOrigins<'a> {
@@ -961,7 +961,14 @@ pub(crate) fn attach_edge_contexts(
     found: &crate::adapters::Found,
     dyn_sites: &[generic::DynSite],
     edges: &mut [Edge],
+    test_targets: &[Vec<usize>],
+    timings: &mut [crate::PhaseTiming; 3],
 ) -> HashMap<(usize, usize), Vec<String>> {
+    use crate::PhaseTiming;
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let [transitions_timing, prune_timing, test_timing] = timings;
     if edges.is_empty() {
         return HashMap::new();
     }
@@ -1527,6 +1534,7 @@ pub(crate) fn attach_edge_contexts(
     }
 
     if fn_contexts.values().all(Vec::is_empty) {
+        transitions_timing.wall_ms = start.elapsed().as_secs_f64() * 1000.0;
         return HashMap::new();
     }
 
@@ -1584,11 +1592,12 @@ pub(crate) fn attach_edge_contexts(
         false
     };
 
-    // Map `(u, cidx)` → for each outgoing `(ei, v)`: `Option<Vec<Option<usize>>>`
-    // (`None` = edge blocked in this context; `Some(targets)` = target context indices on `v`).
-    let mut ctx_blocked: HashSet<(usize, usize)> = HashSet::new();
-    let mut ctx_trans: HashMap<(usize, usize), Vec<Transition>> = HashMap::new();
-    let mut base_trans: HashMap<usize, Vec<Transition>> = HashMap::new();
+    // Index transitions by edge and collect incoming links for liveness.
+    let mut useful = HashSet::<ContextKey>::new();
+    let mut reverse = HashMap::<ContextKey, Vec<ContextKey>>::new();
+    let mut ctx_trans = HashMap::new();
+    let mut base_trans = vec![Vec::new(); edges.len()];
+    let mut transitions = 0;
 
     let lookup_ctx_idx = |v: usize, target: Option<FnContext>| -> Option<usize> {
         let fc = target?;
@@ -1604,57 +1613,54 @@ pub(crate) fn attach_edge_contexts(
         let Some(outs) = out_edges.get(&u) else {
             continue;
         };
-        let mut b_entries = Vec::new();
         for &(ei, v) in outs {
-            let targets: Vec<Option<usize>> = eval_call_targets(u, v, ei, None)
+            base_trans[ei] = eval_call_targets(u, v, ei, None)
                 .into_iter()
                 .map(|t| lookup_ctx_idx(v, t))
                 .collect();
-            b_entries.push((ei, v, targets));
         }
-        base_trans.insert(u, b_entries);
 
         let Some(list) = fn_contexts.get(&u) else {
             continue;
         };
         for (cidx, fc) in list.iter().enumerate() {
-            let mut entries = Vec::new();
+            let key = (u, cidx);
+            let mut entries = Vec::with_capacity(outs.len());
             for &(ei, v) in outs {
+                transitions += 1;
                 if !edge_allowed_in(u, ei, fc) {
-                    ctx_blocked.insert((u, cidx));
+                    useful.insert(key);
+                    entries.push(None);
                     continue;
                 }
-                let targets: Vec<Option<usize>> = eval_call_targets(u, v, ei, Some(fc))
+                let targets: Vec<_> = eval_call_targets(u, v, ei, Some(fc))
                     .into_iter()
                     .map(|t| lookup_ctx_idx(v, t))
                     .collect();
-                entries.push((ei, v, targets));
+                for &target in targets.iter().flatten() {
+                    reverse.entry((v, target)).or_default().push(key);
+                }
+                entries.push(Some(targets));
             }
-            ctx_trans.insert((u, cidx), entries);
+            ctx_trans.insert(key, entries);
         }
     }
+    *transitions_timing = PhaseTiming::new(
+        "context.transitions",
+        start,
+        &[("transitions", transitions + edges.len())],
+    );
 
-    // 4. Backward liveness pruning: keep ONLY contexts that block at least one edge directly or
-    //    can reach a useful context downstream.
-    let mut useful: HashSet<(usize, usize)> = ctx_blocked;
-    loop {
-        let mut added = false;
-        for (&(u, cidx), entries) in &ctx_trans {
-            if useful.contains(&(u, cidx)) {
-                continue;
+    // 4. Backward liveness: propagate from direct edge guards to their predecessors.
+    let start = Instant::now();
+    let mut queue: VecDeque<_> = useful.iter().copied().collect();
+    let mut queue_pops = 0;
+    while let Some(key) = queue.pop_front() {
+        queue_pops += 1;
+        for &pred in reverse.get(&key).into_iter().flatten() {
+            if useful.insert(pred) {
+                queue.push_back(pred);
             }
-            let reaches_useful = entries.iter().any(|(_, v, targets)| {
-                targets
-                    .iter()
-                    .any(|t| t.is_some_and(|tv| useful.contains(&(*v, tv))))
-            });
-            if reaches_useful {
-                useful.insert((u, cidx));
-                added = true;
-            }
-        }
-        if !added {
-            break;
         }
     }
 
@@ -1680,12 +1686,13 @@ pub(crate) fn attach_edge_contexts(
         if !has_other_useful {
             continue;
         }
-        let needs_ft = base_trans.get(&main_def).is_some_and(|bs| {
-            bs.iter().any(|(ei, v, targets)| {
-                ft_ctx.allowed_edges.contains(ei)
-                    && targets
+        let needs_ft = out_edges.get(&main_def).is_some_and(|outs| {
+            outs.iter().any(|&(ei, v)| {
+                ft_ctx.allowed_edges.contains(&ei)
+                    && base_trans[ei]
                         .iter()
-                        .any(|t| t.is_some_and(|tv| useful.contains(&(*v, tv))))
+                        .flatten()
+                        .any(|&tv| useful.contains(&(v, tv)))
             })
         });
         if needs_ft {
@@ -1693,6 +1700,11 @@ pub(crate) fn attach_edge_contexts(
         }
     }
 
+    *prune_timing = PhaseTiming::new(
+        "context.prune",
+        start,
+        &[("contextSweeps", 0), ("queuePops", queue_pops)],
+    );
     if useful.is_empty() {
         return HashMap::new();
     }
@@ -1745,16 +1757,12 @@ pub(crate) fn attach_edge_contexts(
             continue;
         };
         let u_useful = useful_by_fn.get(&u);
-        for &(ei, v) in outs {
+        for (slot, &(ei, v)) in outs.iter().enumerate() {
             let v_useful = useful_by_fn.contains_key(&v);
             if u_useful.is_none() && !v_useful {
                 continue;
             }
-            let base_targets = base_trans
-                .get(&u)
-                .and_then(|l| l.iter().find(|&&(e, _, _)| e == ei))
-                .map(|(_, _, raw)| resolve_targets(v, raw))
-                .unwrap_or_else(|| vec![None]);
+            let base_targets = resolve_targets(v, &base_trans[ei]);
 
             let Some(u_ctxs) = u_useful else {
                 // `u` has no useful contexts of its own; only emit if `u -> v` enters a useful
@@ -1776,8 +1784,8 @@ pub(crate) fn attach_edge_contexts(
             for (cidx, lbl) in u_ctxs {
                 let targets = ctx_trans
                     .get(&(u, *cidx))
-                    .and_then(|l| l.iter().find(|&&(e, _, _)| e == ei))
-                    .map(|(_, _, raw)| resolve_targets(v, raw))
+                    .and_then(|l| l[slot].as_ref())
+                    .map(|raw| resolve_targets(v, raw))
                     .unwrap_or_default(); // empty = blocked in this context
                 per_ctx.push((lbl.as_str(), targets));
             }
@@ -1823,6 +1831,8 @@ pub(crate) fn attach_edge_contexts(
 
     // 6. Compute per-test entry contexts for every Role::Test reaching a graph function with
     //    surviving useful contexts. Any unconstrained path to an entry falls back to base `None`.
+    let start = Instant::now();
+    let mut entry_states = 0;
     let mut test_entry_ctxs: HashMap<(usize, usize), Vec<String>> = HashMap::new();
     for (t, d) in defs.iter().enumerate() {
         if d.role != Role::Test {
@@ -1848,13 +1858,8 @@ pub(crate) fn attach_edge_contexts(
         visited.insert((t, None));
 
         while let Some((f, fc_opt)) = stack.pop() {
-            let mut next_tos: Vec<usize> = Vec::new();
-            for s in &out[f] {
-                if !next_tos.contains(&s.to) {
-                    next_tos.push(s.to);
-                }
-            }
-            for to in next_tos {
+            entry_states += 1;
+            for &to in &test_targets[f] {
                 match defs[to].role {
                     Role::Test => {}
                     Role::TestOnly => {
@@ -1926,5 +1931,10 @@ pub(crate) fn attach_edge_contexts(
         }
     }
 
+    *test_timing = PhaseTiming::new(
+        "context.test_entries",
+        start,
+        &[("entryStates", entry_states)],
+    );
     test_entry_ctxs
 }

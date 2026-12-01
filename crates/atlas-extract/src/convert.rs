@@ -6,7 +6,7 @@
 //! symbols in the index. Error types with type arguments, aliases of `Result` and `Box<E>` are
 //! left out.
 use crate::implicit_drop::{
-    AnalysisStats, DropIndex, MirFnHeader, ParsedMirFn, ParsedUnit, innermost_impl, split_mir_call,
+    DropIndex, MirFnHeader, ParsedMirFn, ParsedUnit, innermost_impl, split_mir_call,
     split_top_level_commas,
 };
 use crate::index::Pos;
@@ -238,7 +238,6 @@ pub(crate) fn mir_edges(
     index: &DropIndex<'_>,
     units: &[ParsedUnit],
 ) -> Vec<(usize, Site)> {
-    let mut stats = AnalysisStats::default();
     let mut impls = Vec::new();
     for (target, _, fns) in units {
         let Some((pkg, target_idx)) = *target else {
@@ -249,7 +248,7 @@ pub(crate) fn mir_edges(
                 continue;
             };
             if method == "from"
-                && let Some(to) = index.resolve_caller(pkg, target_idx, f, &mut stats)
+                && let Some(to) = f.caller
                 && let Some(key) = compiled_impl(ctx, to, f)
             {
                 impls.push(((pkg, target_idx), key, to));
@@ -277,7 +276,7 @@ pub(crate) fn mir_edges(
                 continue;
             }
             calls.sort_unstable_by_key(|&(id, _)| id);
-            let Some(from) = index.resolve_caller(pkg, target_idx, f, &mut stats) else {
+            let Some(from) = f.caller else {
                 continue;
             };
             for (_, (key, method)) in calls {

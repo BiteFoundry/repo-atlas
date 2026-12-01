@@ -2,9 +2,8 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::implicit_drop::{
-    AnalysisStats, DropIndex, MirFnHeader, ParsedMirFn, ParsedUnit, parse_bb_id,
-    parse_labeled_targets, split_last_mir_segment, split_mir_call, split_top_level_commas,
-    strip_mir_turbofish,
+    MirFnHeader, ParsedMirFn, ParsedUnit, parse_bb_id, parse_labeled_targets,
+    split_last_mir_segment, split_mir_call, split_top_level_commas, strip_mir_turbofish,
 };
 use crate::{Ctx, EdgeKind, Role, Site};
 
@@ -381,15 +380,7 @@ fn executed_items(f: &ParsedMirFn) -> BTreeSet<&str> {
     executed
 }
 
-fn target_item(
-    ctx: &Ctx<'_>,
-    index: &DropIndex<'_>,
-    target: (usize, usize),
-    from: usize,
-    fns: &[ParsedMirFn],
-    item: &str,
-    stats: &mut AnalysisStats,
-) -> Option<usize> {
+fn target_item(ctx: &Ctx<'_>, from: usize, fns: &[ParsedMirFn], item: &str) -> Option<usize> {
     let path = strip_mir_turbofish(item).0;
     let leaf = path.rsplit("::").next()?;
     let d = &ctx.defs[from];
@@ -426,25 +417,22 @@ fn target_item(
     if compiled.next().is_some() {
         return None;
     }
-    index.resolve_caller(target.0, target.1, callee, stats)
+    callee.caller
 }
 
-pub(crate) fn mir_edges(
-    ctx: &Ctx<'_>,
-    index: &DropIndex<'_>,
-    units: &[ParsedUnit],
-) -> Vec<(usize, Site)> {
-    let mut stats = AnalysisStats::default();
+pub(crate) fn mir_edges(ctx: &Ctx<'_>, units: &[ParsedUnit]) -> Vec<(usize, Site)> {
     let mut pairs = BTreeSet::new();
     for (target, _, fns) in units {
-        let Some(target) = *target else { continue };
+        if target.is_none() {
+            continue;
+        }
         for f in fns {
             let items = executed_items(f);
             if !items.is_empty()
-                && let Some(from) = index.resolve_caller(target.0, target.1, f, &mut stats)
+                && let Some(from) = f.caller
             {
                 for item in items {
-                    if let Some(to) = target_item(ctx, index, target, from, fns, item, &mut stats) {
+                    if let Some(to) = target_item(ctx, from, fns, item) {
                         pairs.insert((from, to));
                     }
                 }

@@ -28,10 +28,86 @@ use crate::index::{Pos, Range};
 use crate::par;
 use crate::symbol::Symbol;
 use crate::syntax::{
-    BindPat, CallArgs, CallableBind, CallableExpr, ClosureInfo, MacroClosure, Syntax,
+    BindPat, CallArgs, CallableBind, CallableExpr, CallableFieldAssign, CallableFieldWrite,
+    ClosureInfo, IndirectCall, MacroClosure, Syntax,
 };
-use crate::{Ctx, trait_name};
+use crate::{Ctx, PhaseTiming, trait_name};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Instant;
+
+#[derive(Default)]
+struct FnFacts<'a> {
+    closures: Vec<&'a ClosureInfo>,
+    macro_closures: Vec<&'a MacroClosure>,
+    binds: Vec<&'a CallableBind>,
+    receiver_binds: Vec<&'a CallableBind>,
+    indirect_calls: Vec<&'a IndirectCall>,
+    field_writes: Vec<&'a CallableFieldWrite>,
+    field_assigns: Vec<&'a CallableFieldAssign>,
+    field_effects: Vec<&'a CallableFieldAssign>,
+    returns: Vec<&'a (Pos, CallableExpr)>,
+    macro_callbacks: Vec<&'a (Pos, Pos)>,
+}
+
+#[derive(Default)]
+struct DocumentFacts<'a> {
+    by_fn: HashMap<usize, FnFacts<'a>>,
+    discarded_lazy: HashSet<Pos>,
+}
+
+fn document_facts<'a>(
+    ctx: &Ctx<'a>,
+    doc: usize,
+    syn: &'a Syntax,
+    receiver_binds: &'a [CallableBind],
+) -> DocumentFacts<'a> {
+    let mut facts = HashMap::<_, FnFacts<'_>>::new();
+    let c = &syn.callable;
+    macro_rules! bucket {
+        ($list:ident, $field:ident, $($pos:tt)+) => {
+            for item in &c.$list {
+                if let Some(owner) = ctx.enclosing(doc, item.$($pos)+) {
+                    facts.entry(owner).or_default().$field.push(item);
+                }
+            }
+        };
+    }
+    bucket!(closures, closures, at);
+    bucket!(macro_closures, macro_closures, range.start);
+    bucket!(indirect_calls, indirect_calls, at);
+    bucket!(field_writes, field_writes, field_at);
+    bucket!(field_assigns, field_assigns, base_at);
+    bucket!(field_assigns, field_effects, field_at);
+    bucket!(returns, returns, 0);
+    bucket!(macro_callback_refs, macro_callbacks, 0);
+    for (binds, receiver) in [(c.binds.as_slice(), false), (receiver_binds, true)] {
+        for b in binds {
+            let mut add = |i| {
+                let f = facts.entry(i).or_default();
+                let list = if receiver {
+                    &mut f.receiver_binds
+                } else {
+                    &mut f.binds
+                };
+                if !list.last().is_some_and(|&last| std::ptr::eq(last, b)) {
+                    list.push(b);
+                }
+            };
+            match &b.pat {
+                BindPat::Single(p) => ctx.enclosing(doc, *p).into_iter().for_each(add),
+                BindPat::Tuple(ps) => ps
+                    .iter()
+                    .flatten()
+                    .filter_map(|&p| ctx.enclosing(doc, p))
+                    .for_each(&mut add),
+            }
+        }
+    }
+    DocumentFacts {
+        by_fn: facts,
+        discarded_lazy: discarded_lazy_calls(ctx, doc, syn),
+    }
+}
 
 const SPAWN_CRATES: [&str; 7] = [
     "tokio",
@@ -76,22 +152,33 @@ impl ExecEvidence {
         skip_doc: &[bool],
         impls: &HashMap<(&str, &str), Vec<usize>>,
         found: &adapters::Found,
+        timings: &mut Vec<PhaseTiming>,
     ) -> Self {
+        let start = Instant::now();
         let doc_count = ctx.ix.documents.len();
         let has_syntax: Vec<bool> = (0..doc_count)
             .map(|di| !skip_doc[di] && ctx.syntax[di].is_some())
             .collect();
-        let discarded_lazy: Vec<HashSet<Pos>> = (0..doc_count)
-            .map(|di| {
-                if !has_syntax[di] {
-                    return HashSet::new();
-                }
-                discarded_lazy_calls(ctx, di, ctx.syntax[di].as_ref().expect("has_syntax"))
+        let active_syntax = |doc: usize| ctx.syntax[doc].as_ref().filter(|_| has_syntax[doc]);
+        let weight = |doc: usize| ctx.ix.documents[doc].refs.len();
+        let receiver_binds = par::map(doc_count, weight, |doc| {
+            active_syntax(doc).map_or_else(Vec::new, |syn| combinator_receiver_binds(ctx, doc, syn))
+        });
+        let facts = par::map(doc_count, weight, |doc| {
+            active_syntax(doc).map_or_else(DocumentFacts::default, |syn| {
+                document_facts(ctx, doc, syn, &receiver_binds[doc])
             })
-            .collect();
+        });
+        let mut facts_visited = 0;
+        let ws_summary =
+            analyze_workspace_params(ctx, skip_doc, impls, found, &facts, &mut facts_visited);
+        timings.push(PhaseTiming::new(
+            "callable.summary",
+            start,
+            &[("callableFactsVisited", facts_visited)],
+        ));
 
-        let ws_summary = analyze_workspace_params(ctx, skip_doc, impls, found, &discarded_lazy);
-
+        let start = Instant::now();
         let per_doc = par::map(
             doc_count,
             |di| ctx.ix.documents[di].refs.len(),
@@ -99,15 +186,7 @@ impl ExecEvidence {
                 if !has_syntax[di] {
                     return DocumentEvidence::default();
                 }
-                analyze_document(
-                    ctx,
-                    members,
-                    di,
-                    impls,
-                    found,
-                    &ws_summary,
-                    &discarded_lazy[di],
-                )
+                analyze_document(ctx, members, di, impls, found, &ws_summary, &facts[di])
             },
         );
 
@@ -115,7 +194,9 @@ impl ExecEvidence {
         let mut spawn_refs = Vec::with_capacity(doc_count);
         let mut inferred_refs = Vec::with_capacity(doc_count);
         let mut closures = HashMap::new();
+        let mut facts_visited = 0;
         for evidence in per_doc {
+            facts_visited += evidence.facts_visited;
             active_refs.push(evidence.active_refs);
             spawn_refs.push(evidence.spawn_refs);
             inferred_refs.push(evidence.inferred_refs);
@@ -127,6 +208,11 @@ impl ExecEvidence {
             }
         }
 
+        timings.push(PhaseTiming::new(
+            "callable.documents",
+            start,
+            &[("callableFactsVisited", facts_visited)],
+        ));
         Self {
             active_refs,
             closures,
@@ -226,8 +312,7 @@ fn local_sym_at<'a>(ctx: &'a Ctx<'a>, doc: usize, at: Pos) -> Option<&'a str> {
 }
 
 fn ident_at<'a>(ctx: &'a Ctx<'a>, doc: usize, at: Pos) -> Option<&'a str> {
-    let text = ctx.text(doc)?;
-    let line = text.lines().nth(at.line as usize)?;
+    let line = ctx.line(doc, at.line)?;
     let rest = line.get(at.col as usize..)?;
     let len = rest
         .bytes()
@@ -1205,7 +1290,10 @@ fn combinator_receiver_binds(ctx: &Ctx<'_>, doc: usize, syn: &Syntax) -> Vec<Cal
             let (_, CallableExpr::Closure(at)) = ca.args.iter().find(|(i, _)| *i == arg)? else {
                 return None;
             };
-            let closure = syn.callable.closures.iter().find(|cl| cl.at == *at)?;
+            let closure = {
+                let i = syn.callable.closures.partition_point(|cl| cl.at < *at);
+                syn.callable.closures.get(i).filter(|cl| cl.at == *at)?
+            };
             Some(CallableBind {
                 pat: BindPat::Single(closure.params.first().copied().flatten()?),
                 init: receiver.clone(),
@@ -1524,7 +1612,8 @@ fn analyze_workspace_params<'a>(
     skip_doc: &[bool],
     impls: &HashMap<(&str, &str), Vec<usize>>,
     found: &adapters::Found,
-    discarded_lazy: &[HashSet<Pos>],
+    facts: &[DocumentFacts<'_>],
+    facts_visited: &mut usize,
 ) -> WorkspaceParamSummary<'a> {
     struct FnBody<'a> {
         def_idx: usize,
@@ -1536,6 +1625,7 @@ fn analyze_workspace_params<'a>(
         param_syms: Vec<(usize, LocalKey<'a>)>,
     }
 
+    let empty = FnFacts::default();
     let mut has_self = vec![false; ctx.defs.len()];
     let mut bodies: Vec<FnBody<'_>> = Vec::new();
 
@@ -1547,7 +1637,7 @@ fn analyze_workspace_params<'a>(
         let Some(syn) = ctx.syntax[doc].as_ref() else {
             continue;
         };
-        let Some(sig) = syn.fn_sigs.iter().find(|s| s.at == def.at) else {
+        let Some(sig) = syn.fn_sig_at(def.at) else {
             continue;
         };
         has_self[i] = sig.inputs.first().is_some_and(|inp| inp.is_self);
@@ -1576,13 +1666,13 @@ fn analyze_workspace_params<'a>(
         {
             continue;
         }
-        let closures: Vec<ClosureInfo> = syn
-            .callable
+        let facts = facts[doc].by_fn.get(&i).unwrap_or(&empty);
+        *facts_visited += facts.closures.len();
+        let closures = facts
             .closures
             .iter()
-            .filter(|cl| range.contains(cl.at) && ctx.enclosing(doc, cl.at) == Some(i))
-            .cloned()
-            .collect();
+            .map(|&cl| cl.clone())
+            .collect::<Vec<_>>();
         let closure_by_at: HashMap<Pos, usize> = closures
             .iter()
             .enumerate()
@@ -1627,10 +1717,8 @@ fn analyze_workspace_params<'a>(
             }
         }
     }
-    for (i, def) in ctx.defs.iter().enumerate() {
-        if !called_workspace_fns.contains(&i) {
-            continue;
-        }
+    for i in called_workspace_fns {
+        let def = &ctx.defs[i];
         if let Some(sig) = ctx
             .ix
             .symbols
@@ -1644,6 +1732,8 @@ fn analyze_workspace_params<'a>(
 
     // Seed passthrough functions (`fn pass_only<F>(job: F) -> F { job }`).
     for body in &bodies {
+        let doc_facts = &facts[body.doc];
+        let facts = doc_facts.by_fn.get(&body.def_idx).unwrap_or(&empty);
         let Some(syn) = ctx.syntax[body.doc].as_ref() else {
             continue;
         };
@@ -1657,19 +1747,8 @@ fn analyze_workspace_params<'a>(
         // Simple local aliases for passthrough return detection.
         for _ in 0..4 {
             let mut changed = false;
-            for b in &syn.callable.binds {
-                let first_pos = match &b.pat {
-                    BindPat::Single(p) => *p,
-                    BindPat::Tuple(elems) => match elems.iter().flatten().next() {
-                        Some(p) => *p,
-                        None => continue,
-                    },
-                };
-                if !body.range.contains(first_pos)
-                    || ctx.enclosing(body.doc, first_pos) != Some(body.def_idx)
-                {
-                    continue;
-                }
+            for b in &facts.binds {
+                *facts_visited += 1;
                 if let BindPat::Single(p) = &b.pat
                     && let Some(lsym) = local_key_at(ctx, body.doc, *p)
                 {
@@ -1735,7 +1814,7 @@ fn analyze_workspace_params<'a>(
         for &imp in list {
             let doc = ctx.defs[imp].doc;
             if let Some(syn) = ctx.syntax[doc].as_ref()
-                && let Some(sig) = syn.fn_sigs.iter().find(|s| s.at == ctx.defs[imp].at)
+                && let Some(sig) = syn.fn_sig_at(ctx.defs[imp].at)
                 && let Some(raw_sig) = ctx
                     .ix
                     .symbols
@@ -1757,19 +1836,12 @@ fn analyze_workspace_params<'a>(
         }
     }
 
-    let receiver_binds: Vec<_> = ctx
-        .syntax
-        .iter()
-        .enumerate()
-        .map(|(doc, syn)| {
-            syn.as_ref()
-                .filter(|_| !skip_doc[doc])
-                .map_or_else(Vec::new, |syn| combinator_receiver_binds(ctx, doc, syn))
-        })
-        .collect();
-
     // Fixed-point propagation of `exec_params` and `trait_exec_params` across workspace calls
     // (capped at 32 iterations to cover deep chains like RTT's 8-hop `make_source` forwarding).
+    let mut origin_version = None;
+    let mut direct_origins = BTreeSet::new();
+    let mut arg_origins = Vec::new();
+    let mut param_values = HashMap::new();
     for _ in 0..32 {
         let mut changed = false;
         let snapshot_ws = WorkspaceParamSummary {
@@ -1782,9 +1854,18 @@ fn analyze_workspace_params<'a>(
             return_executed_fns: return_executed_fns.clone(),
         };
 
-        // Discover SCIP struct fields and workspace function return values that flow into an
-        // execution sink anywhere in the workspace.
-        for (di, syn) in ctx.syntax.iter().enumerate() {
+        // Origins depend on passthrough mappings, which only shrink after seeding.
+        let origins_changed = origin_version != Some(snapshot_ws.passthrough_params.len());
+        let docs = if origins_changed {
+            origin_version = Some(snapshot_ws.passthrough_params.len());
+            direct_origins.clear();
+            arg_origins.clear();
+            param_values.clear();
+            &ctx.syntax[..]
+        } else {
+            &[]
+        };
+        for (di, syn) in docs.iter().enumerate() {
             if skip_doc[di] {
                 continue;
             }
@@ -1795,6 +1876,7 @@ fn analyze_workspace_params<'a>(
             for _ in 0..4 {
                 let mut ochanged = false;
                 for b in &syn.callable.binds {
+                    *facts_visited += 1;
                     let tags = eval_origin_expr(
                         ctx,
                         di,
@@ -1832,20 +1914,6 @@ fn analyze_workspace_params<'a>(
                     break;
                 }
             }
-            let mut mark_origin = |tags: BTreeSet<OriginTag<'a>>| {
-                for t in tags {
-                    match t {
-                        OriginTag::Field(f) => {
-                            changed |= executed_fields.insert(f);
-                        }
-                        OriginTag::CallRet(callee) => {
-                            if !snapshot_ws.passthrough_params.contains_key(&callee) {
-                                changed |= return_executed_fns.insert(callee);
-                            }
-                        }
-                    }
-                }
-            };
             for c in &syn.calls {
                 if !c.method
                     && c.qual.is_none()
@@ -1853,7 +1921,7 @@ fn analyze_workspace_params<'a>(
                     && let Some(k) = local_key_at(ctx, di, c.at)
                     && let Some(tags) = origin_locals.get(&k)
                 {
-                    mark_origin(tags.clone());
+                    direct_origins.extend(tags.iter().cloned());
                 }
             }
             for ic in &syn.callable.indirect_calls {
@@ -1866,90 +1934,128 @@ fn analyze_workspace_params<'a>(
                     &snapshot_ws.passthrough_params,
                     0,
                 );
-                mark_origin(tags);
+                direct_origins.extend(tags);
             }
             for ca in &syn.callable.call_args {
                 for (arg_idx, arg_expr) in &ca.args {
-                    let exec = matches!(
-                        call_executes_arg(
-                            ctx,
-                            di,
-                            syn,
-                            found,
-                            &snapshot_ws,
-                            &discarded_lazy[di],
-                            ca,
-                            *arg_idx,
-                            None,
-                        ),
-                        ArgExec::Confirmed { .. }
+                    let tags = eval_origin_expr(
+                        ctx,
+                        di,
+                        syn,
+                        arg_expr,
+                        &origin_locals,
+                        &snapshot_ws.passthrough_params,
+                        0,
                     );
-                    if exec {
-                        let tags = eval_origin_expr(
-                            ctx,
-                            di,
-                            syn,
-                            arg_expr,
-                            &origin_locals,
-                            &snapshot_ws.passthrough_params,
-                            0,
-                        );
-                        mark_origin(tags);
+                    if !tags.is_empty() {
+                        arg_origins.push((di, syn, ca, *arg_idx, tags));
                     }
                 }
             }
         }
+        let mut mark_origin = |t: &OriginTag<'a>| match t {
+            OriginTag::Field(f) => {
+                changed |= executed_fields.insert(*f);
+            }
+            OriginTag::CallRet(callee) => {
+                if !snapshot_ws.passthrough_params.contains_key(callee) {
+                    changed |= return_executed_fns.insert(*callee);
+                }
+            }
+        };
+        direct_origins.iter().for_each(&mut mark_origin);
+        for (di, syn, ca, idx, tags) in &arg_origins {
+            if matches!(
+                call_executes_arg(
+                    ctx,
+                    *di,
+                    syn,
+                    found,
+                    &snapshot_ws,
+                    &facts[*di].discarded_lazy,
+                    ca,
+                    *idx,
+                    None
+                ),
+                ArgExec::Confirmed { .. }
+            ) {
+                tags.iter().for_each(&mut mark_origin);
+            }
+        }
 
         for body in &bodies {
+            let doc_facts = &facts[body.doc];
+            let facts = doc_facts.by_fn.get(&body.def_idx).unwrap_or(&empty);
             let Some(syn) = ctx.syntax[body.doc].as_ref() else {
                 continue;
             };
-            let mut local_vals: HashMap<LocalKey<'_>, BTreeSet<ParamVal>> = HashMap::new();
-            let mut local_tuple_vals: HashMap<(LocalKey<'_>, usize), BTreeSet<ParamVal>> =
-                HashMap::new();
-            for (p_idx, sym) in &body.param_syms {
-                local_vals
-                    .entry(sym.clone())
-                    .or_default()
-                    .insert(ParamVal::Param(*p_idx));
-            }
-            // Closure inputs occupy their own slots after the function's parameter indices.
             let first_closure_slot = body.param_count;
-            let mut closure_param_slots = Vec::new();
-            for (k, cl) in body.closures.iter().enumerate() {
-                for (arg, pos) in cl.params.iter().enumerate() {
-                    if let Some(key) = pos.and_then(|p| local_key_at(ctx, body.doc, p)) {
-                        let slot = first_closure_slot + closure_param_slots.len();
-                        closure_param_slots.push((k, arg));
+            let (local_vals, local_tuple_vals, closure_param_slots) =
+                &*param_values.entry(body.def_idx).or_insert_with(|| {
+                    let mut local_vals: HashMap<LocalKey<'_>, BTreeSet<ParamVal>> = HashMap::new();
+                    let mut local_tuple_vals: HashMap<(LocalKey<'_>, usize), BTreeSet<ParamVal>> =
+                        HashMap::new();
+                    for (p_idx, sym) in &body.param_syms {
                         local_vals
-                            .entry(key)
+                            .entry(sym.clone())
                             .or_default()
-                            .insert(ParamVal::Param(slot));
+                            .insert(ParamVal::Param(*p_idx));
                     }
-                }
-            }
-            // Local value propagation within `body`.
-            for _ in 0..8 {
-                let mut lchanged = false;
-                for b in syn.callable.binds.iter().chain(&receiver_binds[body.doc]) {
-                    match &b.pat {
-                        BindPat::Single(p) => {
-                            if !body.range.contains(*p)
-                                || ctx.enclosing(body.doc, *p) != Some(body.def_idx)
-                            {
-                                continue;
+                    // Closure inputs occupy their own slots after the function's parameter indices.
+                    let mut closure_param_slots = Vec::new();
+                    for (k, cl) in body.closures.iter().enumerate() {
+                        for (arg, pos) in cl.params.iter().enumerate() {
+                            if let Some(key) = pos.and_then(|p| local_key_at(ctx, body.doc, p)) {
+                                let slot = first_closure_slot + closure_param_slots.len();
+                                closure_param_slots.push((k, arg));
+                                local_vals
+                                    .entry(key)
+                                    .or_default()
+                                    .insert(ParamVal::Param(slot));
                             }
-                            if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
-                                let mut tuples = Vec::new();
-                                collect_tuple_branches(&b.init, &mut tuples);
-                                if !tuples.is_empty() {
-                                    for elems in tuples {
-                                        for (slot, elem) in elems.iter().enumerate() {
+                        }
+                    }
+                    // Local value propagation within `body`.
+                    for _ in 0..8 {
+                        let mut lchanged = false;
+                        for b in facts.binds.iter().chain(&facts.receiver_binds) {
+                            *facts_visited += 1;
+                            match &b.pat {
+                                BindPat::Single(p) => {
+                                    if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
+                                        let mut tuples = Vec::new();
+                                        collect_tuple_branches(&b.init, &mut tuples);
+                                        if !tuples.is_empty() {
+                                            for elems in tuples {
+                                                for (slot, elem) in elems.iter().enumerate() {
+                                                    let vals = eval_param_expr(
+                                                        ctx,
+                                                        body.doc,
+                                                        syn,
+                                                        elem,
+                                                        None,
+                                                        &local_vals,
+                                                        &local_tuple_vals,
+                                                        &body.closure_by_at,
+                                                        &snapshot_ws.passthrough_params,
+                                                        0,
+                                                    );
+                                                    if !vals.is_empty() {
+                                                        let entry = local_tuple_vals
+                                                            .entry((lsym.clone(), slot))
+                                                            .or_default();
+                                                        for v in vals {
+                                                            lchanged |= entry.insert(v);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
                                             let vals = eval_param_expr(
                                                 ctx,
                                                 body.doc,
                                                 syn,
-                                                elem,
+                                                &b.init,
                                                 None,
                                                 &local_vals,
                                                 &local_tuple_vals,
@@ -1958,77 +2064,54 @@ fn analyze_workspace_params<'a>(
                                                 0,
                                             );
                                             if !vals.is_empty() {
-                                                let entry = local_tuple_vals
-                                                    .entry((lsym.clone(), slot))
-                                                    .or_default();
+                                                let entry = local_vals.entry(lsym).or_default();
                                                 for v in vals {
                                                     lchanged |= entry.insert(v);
                                                 }
                                             }
                                         }
                                     }
-                                } else {
-                                    let vals = eval_param_expr(
-                                        ctx,
-                                        body.doc,
-                                        syn,
-                                        &b.init,
-                                        None,
-                                        &local_vals,
-                                        &local_tuple_vals,
-                                        &body.closure_by_at,
-                                        &snapshot_ws.passthrough_params,
-                                        0,
-                                    );
-                                    if !vals.is_empty() {
-                                        let entry = local_vals.entry(lsym).or_default();
-                                        for v in vals {
-                                            lchanged |= entry.insert(v);
+                                }
+                                BindPat::Tuple(elems) => {
+                                    for (slot, opt_p) in elems.iter().enumerate() {
+                                        let Some(p) = opt_p else { continue };
+                                        if !body.range.contains(*p)
+                                            || ctx.enclosing(body.doc, *p) != Some(body.def_idx)
+                                        {
+                                            continue;
+                                        }
+                                        if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
+                                            let vals = eval_param_expr(
+                                                ctx,
+                                                body.doc,
+                                                syn,
+                                                &b.init,
+                                                Some(slot),
+                                                &local_vals,
+                                                &local_tuple_vals,
+                                                &body.closure_by_at,
+                                                &snapshot_ws.passthrough_params,
+                                                0,
+                                            );
+                                            if !vals.is_empty() {
+                                                let entry = local_vals.entry(lsym).or_default();
+                                                for v in vals {
+                                                    lchanged |= entry.insert(v);
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        BindPat::Tuple(elems) => {
-                            for (slot, opt_p) in elems.iter().enumerate() {
-                                let Some(p) = opt_p else { continue };
-                                if !body.range.contains(*p)
-                                    || ctx.enclosing(body.doc, *p) != Some(body.def_idx)
-                                {
-                                    continue;
-                                }
-                                if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
-                                    let vals = eval_param_expr(
-                                        ctx,
-                                        body.doc,
-                                        syn,
-                                        &b.init,
-                                        Some(slot),
-                                        &local_vals,
-                                        &local_tuple_vals,
-                                        &body.closure_by_at,
-                                        &snapshot_ws.passthrough_params,
-                                        0,
-                                    );
-                                    if !vals.is_empty() {
-                                        let entry = local_vals.entry(lsym).or_default();
-                                        for v in vals {
-                                            lchanged |= entry.insert(v);
-                                        }
-                                    }
-                                }
-                            }
+                        if !lchanged {
+                            break;
                         }
                     }
-                }
-                if !lchanged {
-                    break;
-                }
-            }
 
-            // Top-down activation inside `body`: closures activated by executing APIs (e.g.
-            // `panic::set_hook(Box::new(move |_| dispatch(..., &restore_fn)))`) become live and
-            // can in turn execute parameters.
+                    (local_vals, local_tuple_vals, closure_param_slots)
+                });
+            // Activated closures can in turn execute parameters.
             let mut active_closures: HashSet<usize> = HashSet::new();
             let mut found_params: HashSet<usize> = HashSet::new();
             let is_live = |pos: Pos, active: &HashSet<usize>| -> bool {
@@ -2092,11 +2175,9 @@ fn analyze_workspace_params<'a>(
                 }
 
                 // 2. Indirect calls (`(*param)()`, `black_box(param)()`).
-                for ic in &syn.callable.indirect_calls {
-                    if !body.range.contains(ic.at)
-                        || ctx.enclosing(body.doc, ic.at) != Some(body.def_idx)
-                        || !is_live(ic.at, &active_closures)
-                    {
+                for ic in &facts.indirect_calls {
+                    *facts_visited += 1;
+                    if !is_live(ic.at, &active_closures) {
                         continue;
                     }
                     let vals = eval_param_expr(
@@ -2105,8 +2186,8 @@ fn analyze_workspace_params<'a>(
                         syn,
                         &ic.callee,
                         None,
-                        &local_vals,
-                        &local_tuple_vals,
+                        local_vals,
+                        local_tuple_vals,
                         &body.closure_by_at,
                         &snapshot_ws.passthrough_params,
                         0,
@@ -2140,8 +2221,8 @@ fn analyze_workspace_params<'a>(
                             syn,
                             recv,
                             None,
-                            &local_vals,
-                            &local_tuple_vals,
+                            local_vals,
+                            local_tuple_vals,
                             &body.closure_by_at,
                             &snapshot_ws.passthrough_params,
                             0,
@@ -2161,7 +2242,7 @@ fn analyze_workspace_params<'a>(
                                 syn,
                                 found,
                                 &snapshot_ws,
-                                &discarded_lazy[body.doc],
+                                &doc_facts.discarded_lazy,
                                 ca,
                                 *arg_idx,
                                 None,
@@ -2175,8 +2256,8 @@ fn analyze_workspace_params<'a>(
                                 syn,
                                 arg_expr,
                                 None,
-                                &local_vals,
-                                &local_tuple_vals,
+                                local_vals,
+                                local_tuple_vals,
                                 &body.closure_by_at,
                                 &snapshot_ws.passthrough_params,
                                 0,
@@ -2193,11 +2274,9 @@ fn analyze_workspace_params<'a>(
 
                 // 4. Returned callables when this function's return value is executed by callers.
                 if snapshot_ws.return_executed_fns.contains(&body.def_idx) {
-                    for (ret_at, ret_expr) in &syn.callable.returns {
-                        if !body.range.contains(*ret_at)
-                            || ctx.enclosing(body.doc, *ret_at) != Some(body.def_idx)
-                            || !is_live(*ret_at, &active_closures)
-                        {
+                    for (ret_at, ret_expr) in &facts.returns {
+                        *facts_visited += 1;
+                        if !is_live(*ret_at, &active_closures) {
                             continue;
                         }
                         let vals = eval_returned_param_expr(
@@ -2205,7 +2284,7 @@ fn analyze_workspace_params<'a>(
                             body.doc,
                             syn,
                             ret_expr,
-                            &local_vals,
+                            local_vals,
                             &body.closure_by_at,
                             &snapshot_ws.passthrough_params,
                             0,
@@ -2221,11 +2300,9 @@ fn analyze_workspace_params<'a>(
 
                 // 5. Writes to struct fields that are executed elsewhere in the workspace.
                 if !snapshot_ws.executed_fields.is_empty() {
-                    for fw in &syn.callable.field_writes {
-                        if !body.range.contains(fw.field_at)
-                            || ctx.enclosing(body.doc, fw.field_at) != Some(body.def_idx)
-                            || !is_live(fw.field_at, &active_closures)
-                        {
+                    for fw in &facts.field_writes {
+                        *facts_visited += 1;
+                        if !is_live(fw.field_at, &active_closures) {
                             continue;
                         }
                         if let Some(fsym) = ctx.symbol_at(body.doc, fw.field_at)
@@ -2237,8 +2314,8 @@ fn analyze_workspace_params<'a>(
                                 syn,
                                 &fw.value,
                                 None,
-                                &local_vals,
-                                &local_tuple_vals,
+                                local_vals,
+                                local_tuple_vals,
                                 &body.closure_by_at,
                                 &snapshot_ws.passthrough_params,
                                 0,
@@ -2287,8 +2364,8 @@ fn analyze_workspace_params<'a>(
                             syn,
                             arg_expr,
                             None,
-                            &local_vals,
-                            &local_tuple_vals,
+                            local_vals,
+                            local_tuple_vals,
                             &body.closure_by_at,
                             &snapshot_ws.passthrough_params,
                             0,
@@ -2562,6 +2639,7 @@ fn eval_returned_callable_expr<'a>(
 
 #[derive(Default)]
 struct DocumentEvidence {
+    facts_visited: usize,
     active_refs: HashSet<Pos>,
     spawn_refs: HashSet<Pos>,
     inferred_refs: HashMap<Pos, String>,
@@ -2576,44 +2654,25 @@ fn analyze_document(
     impls: &HashMap<(&str, &str), Vec<usize>>,
     found: &adapters::Found,
     ws: &WorkspaceParamSummary<'_>,
-    discarded_lazy: &HashSet<Pos>,
+    doc_facts: &DocumentFacts<'_>,
 ) -> DocumentEvidence {
     let mut evidence = DocumentEvidence::default();
     let Some(syn) = ctx.syntax[doc].as_ref() else {
         return evidence;
     };
     let d = &ctx.ix.documents[doc];
-    let receiver_binds = combinator_receiver_binds(ctx, doc, syn);
-
-    // Collect every function defined in this document.
-    let doc_defs: Vec<usize> = ctx
-        .defs
-        .iter()
-        .enumerate()
-        .filter_map(|(i, def)| (def.doc == doc).then_some(i))
-        .collect();
-
-    for from in doc_defs {
+    let empty = FnFacts::default();
+    let discarded_lazy = &doc_facts.discarded_lazy;
+    for &from in &ctx.per_doc[doc] {
         let range = ctx.defs[from].range;
-        let closures: Vec<&ClosureInfo> = syn
-            .callable
-            .closures
-            .iter()
-            .filter(|cl| range.contains(cl.at) && ctx.enclosing(doc, cl.at) == Some(from))
-            .collect();
+        let facts = doc_facts.by_fn.get(&from).unwrap_or(&empty);
+        let closures = &facts.closures;
+        let macro_closures = &facts.macro_closures;
+        evidence.facts_visited += closures.len() + macro_closures.len();
         let closure_by_at: HashMap<Pos, usize> = closures
             .iter()
             .enumerate()
             .map(|(k, cl)| (cl.at, k))
-            .collect();
-
-        let macro_closures: Vec<&MacroClosure> = syn
-            .callable
-            .macro_closures
-            .iter()
-            .filter(|mc| {
-                range.contains(mc.range.start) && ctx.enclosing(doc, mc.range.start) == Some(from)
-            })
             .collect();
 
         // 1. Local callable value propagation within `from`.
@@ -2623,12 +2682,10 @@ fn analyze_document(
 
         for _ in 0..16 {
             let mut changed = false;
-            for b in syn.callable.binds.iter().chain(&receiver_binds) {
+            for b in facts.binds.iter().chain(&facts.receiver_binds) {
+                evidence.facts_visited += 1;
                 match &b.pat {
                     BindPat::Single(p) => {
-                        if !range.contains(*p) || ctx.enclosing(doc, *p) != Some(from) {
-                            continue;
-                        }
                         let Some(lsym) = local_key_at(ctx, doc, *p) else {
                             continue;
                         };
@@ -2737,10 +2794,8 @@ fn analyze_document(
                     }
                 }
             }
-            for fa in &syn.callable.field_assigns {
-                if !range.contains(fa.base_at) || ctx.enclosing(doc, fa.base_at) != Some(from) {
-                    continue;
-                }
+            for fa in &facts.field_assigns {
+                evidence.facts_visited += 1;
                 let Some(lsym) = local_key_at(ctx, doc, fa.base_at) else {
                     continue;
                 };
@@ -2921,11 +2976,9 @@ fn analyze_document(
             }
 
             // 2b. Indirect calls (`(|| body())()`, `black_box(f)()`, `(*f)()`, `(s.cb)()`).
-            for ic in &syn.callable.indirect_calls {
-                if !range.contains(ic.at)
-                    || ctx.enclosing(doc, ic.at) != Some(from)
-                    || !is_live(ic.at, &st)
-                {
+            for ic in &facts.indirect_calls {
+                evidence.facts_visited += 1;
+                if !is_live(ic.at, &st) {
                     continue;
                 }
                 let vals = eval_callable_expr(
@@ -3031,6 +3084,7 @@ fn analyze_document(
 
             // 2d. Closures inside macro invocations.
             for (k, mc) in macro_closures.iter().enumerate() {
+                evidence.facts_visited += 1;
                 if st.active_macro_closures.contains(&k) {
                     continue;
                 }
@@ -3074,11 +3128,9 @@ fn analyze_document(
             }
 
             // 2e. Callback function refs passed to executing calls inside macros.
-            for &(callee_at, arg_pos) in &syn.callable.macro_callback_refs {
-                if !range.contains(callee_at)
-                    || ctx.enclosing(doc, callee_at) != Some(from)
-                    || !is_live(callee_at, &st)
-                {
+            for &&(callee_at, arg_pos) in &facts.macro_callbacks {
+                evidence.facts_visited += 1;
+                if !is_live(callee_at, &st) {
                     continue;
                 }
                 let (exec, sp) = macro_callee_executes(ctx, doc, callee_at, impls, ws);
@@ -3109,11 +3161,9 @@ fn analyze_document(
 
             // 2f. Returned callables when `from`'s return value is executed by callers.
             if ws.return_executed_fns.contains(&from) {
-                for (ret_at, ret_expr) in &syn.callable.returns {
-                    if !range.contains(*ret_at)
-                        || ctx.enclosing(doc, *ret_at) != Some(from)
-                        || !is_live(*ret_at, &st)
-                    {
+                for (ret_at, ret_expr) in &facts.returns {
+                    evidence.facts_visited += 1;
+                    if !is_live(*ret_at, &st) {
                         continue;
                     }
                     let vals = eval_returned_callable_expr(
@@ -3135,11 +3185,9 @@ fn analyze_document(
 
             // 2g. Struct field writes / assignments to fields executed elsewhere in the workspace.
             if !ws.executed_fields.is_empty() {
-                for fw in &syn.callable.field_writes {
-                    if !range.contains(fw.field_at)
-                        || ctx.enclosing(doc, fw.field_at) != Some(from)
-                        || !is_live(fw.field_at, &st)
-                    {
+                for fw in &facts.field_writes {
+                    evidence.facts_visited += 1;
+                    if !is_live(fw.field_at, &st) {
                         continue;
                     }
                     if let Some(fsym) = ctx.symbol_at(doc, fw.field_at)
@@ -3162,11 +3210,9 @@ fn analyze_document(
                         apply_callable_vals(vals, sp, inf.as_deref(), &mut st, &mut changed);
                     }
                 }
-                for fa in &syn.callable.field_assigns {
-                    if !range.contains(fa.field_at)
-                        || ctx.enclosing(doc, fa.field_at) != Some(from)
-                        || !is_live(fa.field_at, &st)
-                    {
+                for fa in &facts.field_effects {
+                    evidence.facts_visited += 1;
+                    if !is_live(fa.field_at, &st) {
                         continue;
                     }
                     if let Some(fsym) = ctx.symbol_at(doc, fa.field_at)

@@ -1,6 +1,6 @@
 //! Compiler-observed calls through a concrete workspace implementation of a standard trait.
 use super::{
-    AnalysisStats, DropIndex, MirFnHeader, MirUnit, ParsedMirFn, ParsedUnit, TypeId,
+    DropIndex, MirFnHeader, MirUnit, ParsedMirFn, ParsedUnit, TypeId, TypePathsByName,
     innermost_impl, mir_base, mir_pos_to_scip, parse_impl_span, parse_mir_functions_as,
     parse_mir_type_base_and_args, split_last_mir_segment, split_mir_call,
 };
@@ -170,6 +170,7 @@ fn resolve_receiver<'a>(
     ctx: &Ctx,
     index: &'a DropIndex<'_>,
     reexports: &CrateReexports,
+    type_paths: &TypePathsByName<'a>,
     target: Target,
     owner: usize,
     raw: &'a str,
@@ -203,15 +204,12 @@ fn resolve_receiver<'a>(
         return None;
     }
     let mut nominal = None;
-    for ((pkg, item_path), entries) in &index.type_by_path {
-        if ty.segments.last()?.as_str() != item_path.rsplit("::").next()? {
-            continue;
-        }
+    for &(pkg, item_path, entries) in type_paths.get(ty.segments.last()?.as_str())? {
         for (target_idx, candidate) in entries {
-            let pkg_info = &ctx.ws.packages[*pkg];
+            let pkg_info = &ctx.ws.packages[pkg];
             let owner_target = if let Some(target_idx) = target_idx {
                 *target_idx
-            } else if *pkg == target.0 {
+            } else if pkg == target.0 {
                 target.1
             } else if let Some(lib) = pkg_info
                 .targets
@@ -222,8 +220,7 @@ fn resolve_receiver<'a>(
             } else {
                 continue;
             };
-            if !index.impl_visible(target, (*pkg, owner_target)) || candidate.local_scope.is_some()
-            {
+            if !index.impl_visible(target, (pkg, owner_target)) || candidate.local_scope.is_some() {
                 continue;
             }
             let name = pkg_info.targets[owner_target].name.replace('-', "_");
@@ -242,7 +239,7 @@ fn resolve_receiver<'a>(
                                     || caller.deps.as_ref().is_some_and(|deps| {
                                         deps.contains(&ctx.ws.packages[facade.0].name)
                                     }))
-                                    && reexports.contains(&(facade, (*pkg, owner_target)))
+                                    && reexports.contains(&(facade, (pkg, owner_target)))
                             })
                         })
                     {
@@ -253,7 +250,7 @@ fn resolve_receiver<'a>(
                 rest == item_path
                     || (!rest.contains("::") && Some(rest) == item_path.rsplit("::").next())
             });
-            if !explicit && ty.segments.len() != 1 && !(*pkg == target.0 && &path == item_path) {
+            if !explicit && ty.segments.len() != 1 && !(pkg == target.0 && path == item_path) {
                 continue;
             }
             if nominal.is_some_and(|other| other != candidate) {
@@ -336,11 +333,7 @@ fn closure_position(ctx: &Ctx, owner: usize, f: &ParsedMirFn<usize>) -> Option<P
     {
         return None;
     }
-    Some(mir_pos_to_scip(
-        ctx.texts[doc].as_deref(),
-        span.start_line,
-        span.start_col,
-    ))
+    Some(mir_pos_to_scip(ctx, doc, span.start_line, span.start_col))
 }
 
 fn split_call(term: &str) -> Option<(usize, &str, &str)> {
@@ -362,9 +355,9 @@ pub(crate) fn mir_edges(
     index: &DropIndex<'_>,
     units: &[ParsedUnit],
     raw_units: &[MirUnit],
+    type_paths: &TypePathsByName<'_>,
     exec: &ExecEvidence,
 ) -> Vec<(usize, Site)> {
-    let mut stats = AnalysisStats::default();
     let mut impls = Implementations::new();
     let reexports = crate_reexports(ctx);
     for (target, _, fns) in units {
@@ -377,7 +370,7 @@ pub(crate) fn mir_edges(
                 continue;
             };
             let bridge = &BRIDGES[id];
-            let Some(to) = index.resolve_caller(target.0, target.1, f, &mut stats) else {
+            let Some(to) = f.caller else {
                 continue;
             };
             let d = &ctx.defs[to];
@@ -399,7 +392,9 @@ pub(crate) fn mir_edges(
             else {
                 continue;
             };
-            let Some(receiver) = resolve_receiver(ctx, index, &reexports, target, to, raw) else {
+            let Some(receiver) =
+                resolve_receiver(ctx, index, &reexports, type_paths, target, to, raw)
+            else {
                 continue;
             };
             impls
@@ -415,18 +410,10 @@ pub(crate) fn mir_edges(
     let mut out = Vec::new();
     for ((target, _, fns), unit) in units.iter().zip(raw_units) {
         let Some(target) = *target else { continue };
-        let mapped: Vec<_> = fns
+        let mapped: Vec<_> = fns.iter().map(|f| (f.caller, f)).collect();
+        let owners = fns
             .iter()
-            .map(|f| (index.resolve_caller(target.0, target.1, f, &mut stats), f))
-            .collect();
-        let owners = mapped
-            .iter()
-            .filter_map(|&(from, f)| {
-                Some((
-                    &f.header,
-                    from.or_else(|| mir_base::caller(index, target, f))?,
-                ))
-            })
+            .filter_map(|f| Some((&f.header, f.lexical_caller?)))
             .collect();
         let closures = parse_mir_functions_as(&unit.text, |head| {
             let (_, name) = split_last_mir_segment(head)?;
@@ -482,7 +469,8 @@ pub(crate) fn mir_edges(
                 {
                     continue;
                 }
-                let Some(receiver) = resolve_receiver(ctx, index, &reexports, target, from, raw)
+                let Some(receiver) =
+                    resolve_receiver(ctx, index, &reexports, type_paths, target, from, raw)
                 else {
                     continue;
                 };

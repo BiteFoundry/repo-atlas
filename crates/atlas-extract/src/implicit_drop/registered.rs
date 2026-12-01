@@ -86,12 +86,11 @@ fn manual_method<'a>(
     index: &DropIndex<'_>,
     owner: (usize, usize),
     f: &ParsedMirFn,
-    stats: &mut AnalysisStats,
 ) -> Option<Method<'a>> {
     let MirFnHeader::ImplMethod { .. } = &f.header else {
         return None;
     };
-    let to = index.resolve_caller(owner.0, owner.1, f, stats)?;
+    let to = f.caller?;
     let def = &ctx.defs[to];
     let written_trait = def.sym.impl_of()?.1?;
     let (block, im) = innermost_impl(ctx, def.doc, def.at)?;
@@ -200,7 +199,7 @@ pub(super) fn mir_edges(ctx: &Ctx<'_>, index: &DropIndex<'_>, units: &[ParsedUni
         .iter()
         .filter_map(|(target, _, fns)| Some(((*target)?, fns)))
         .flat_map(|(target, fns)| fns.iter().map(move |f| (target, f)))
-        .filter_map(|(target, f)| manual_method(ctx, index, target, f, &mut stats))
+        .filter_map(|(target, f)| manual_method(ctx, index, target, f))
         .collect();
     if methods.is_empty() {
         return Vec::new();
@@ -218,7 +217,7 @@ pub(super) fn mir_edges(ctx: &Ctx<'_>, index: &DropIndex<'_>, units: &[ParsedUni
             if coercions.peek().is_none() {
                 continue;
             }
-            let Some(from) = index.resolve_caller(target.0, target.1, f, &mut stats) else {
+            let Some(from) = f.caller else {
                 continue;
             };
             for (raw, trait_path) in coercions {

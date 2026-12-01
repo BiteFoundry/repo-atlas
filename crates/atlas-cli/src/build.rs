@@ -821,6 +821,15 @@ fn snapshot(
     report.implicit_drop_mir = Some(mir_report);
     report.source_input = Some(source.finish());
     times.push(("추출", t.elapsed().as_secs_f64()));
+    eprintln!(
+        "{}",
+        report
+            .timings
+            .iter()
+            .map(|p| format!("{} {:.1}ms", p.phase, p.wall_ms))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok((atlas, report, used_ra))
 }
 
