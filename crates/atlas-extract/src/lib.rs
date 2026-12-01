@@ -28,7 +28,6 @@ mod const_init;
 mod context;
 mod convert;
 mod derive_call;
-mod fmt_macro;
 mod fnptr;
 mod generic;
 pub mod git;
@@ -43,7 +42,6 @@ mod serde_default;
 pub mod source;
 pub mod source_input;
 pub mod statechart;
-use implicit_drop::sugar;
 pub mod symbol;
 pub mod syntax;
 mod test_deps;
@@ -1506,7 +1504,6 @@ struct CollectedSites {
     reference_counts: Vec<u64>,
     processes: process::ProcessResult,
     drop_stats: implicit_drop::AnalysisStats,
-    direct_calls: implicit_drop::DirectCalls,
     mir_timings: Vec<PhaseTiming>,
 }
 
@@ -1681,10 +1678,7 @@ fn reference_sites(
     (out, sites)
 }
 
-/// The sites that do not come from a plain reference: `?` conversions, library callbacks,
-/// `const`/`static` initializers, `#[derive]` field calls, formatting macros and compiler-observed
-/// implicit `Drop::drop` calls, by the function they are in, in the order they go after the
-/// reference sites.
+/// Compiler-observed sites and additional source sites, grouped for assembly after references.
 fn extra_sites(
     input: &SiteInputs,
     found: &adapters::Found,
@@ -1703,21 +1697,6 @@ fn extra_sites(
         || implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir, exec),
         || {
             let mut out = Vec::new();
-            // `f(x)?` reaches `From::from` of the error types the two functions declare
-            for (from, to, di, at) in convert::try_edges(ctx, skip_doc) {
-                if to != from {
-                    out.push((
-                        from,
-                        Site {
-                            to,
-                            kind: EdgeKind::Call,
-                            cond: ctx.cond_at(di, at, from),
-                            via: None,
-                            inferred: true,
-                        },
-                    ));
-                }
-            }
             out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
             out.extend(const_init::edges(ctx, defs, members, skip_doc, &found.skip));
             out.extend(derive_resolver.edges(defs, skip_doc, &found.skip));
@@ -1728,7 +1707,6 @@ fn extra_sites(
                 skip_doc,
                 &found.skip,
             ));
-            out.extend(fmt_macro::edges(ctx, defs, members, skip_doc, &found.skip));
             out
         },
     );
@@ -1759,7 +1737,7 @@ fn collect_sites(
         implicit_drop::MirEdges {
             sites: mut extra,
             drop_stats,
-            direct_calls,
+            direct_sites,
             timings: mir_timings,
         },
         (mut outgoing, reference_counts),
@@ -1772,10 +1750,9 @@ fn collect_sites(
         .into_iter()
         .partition(|(_, site)| implicit_drop::std_generic::is_generic_site(site));
     let (extra, registered) = implicit_drop::registered::separate(extra);
-    sugar::append_sites(
-        &mut outgoing,
-        extra.into_iter().chain(found.extra.drain(..)),
-    );
+    for (from, site) in extra.into_iter().chain(found.extra.drain(..)) {
+        outgoing[from].push(site);
+    }
     let SiteInputs {
         ctx,
         skip_doc,
@@ -1808,13 +1785,28 @@ fn collect_sites(
     implicit_drop::std_generic::append_sites(&mut outgoing, std_generic);
     fnptr::append_sites(&mut outgoing, tables);
     implicit_drop::registered::append(registered, &mut outgoing);
+    add_mir_sites(&mut outgoing, direct_sites);
     CollectedSites {
         outgoing,
         reference_counts,
         processes,
         drop_stats,
-        direct_calls,
         mir_timings,
+    }
+}
+
+fn add_mir_sites(outgoing: &mut [Vec<Site>], direct_sites: Vec<(usize, Site)>) {
+    let mut prior_from = None;
+    let mut existing = HashSet::new();
+    for (from, site) in direct_sites {
+        if prior_from != Some(from) {
+            existing.clear();
+            existing.extend(outgoing[from].iter().map(|prior| prior.to));
+            prior_from = Some(from);
+        }
+        if !existing.contains(&site.to) {
+            outgoing[from].push(site);
+        }
     }
 }
 
@@ -1961,44 +1953,6 @@ fn build_edges(
         }
     }
     (edges, incoming)
-}
-
-fn append_mir_calls(
-    edges: &mut Vec<Edge>,
-    incoming: &mut [usize],
-    ids: &[String],
-    direct_calls: implicit_drop::DirectCalls,
-    report: &mut BuildReport,
-) {
-    if direct_calls.is_empty() {
-        return;
-    }
-    let existing: HashSet<_> = edges
-        .iter()
-        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
-        .collect();
-    let mut added = Vec::new();
-    for ((from, to), inferred) in direct_calls {
-        if existing.contains(&(ids[from].as_str(), ids[to].as_str())) {
-            continue;
-        }
-        incoming[to] += 1;
-        report.inferred_edges += usize::from(inferred);
-        *report
-            .edges
-            .entry(EdgeKind::Call.as_str().to_string())
-            .or_default() += 1;
-        added.push(Edge {
-            from: ids[from].clone(),
-            to: ids[to].clone(),
-            kind: EdgeKind::Call,
-            cond: None,
-            via: Some("MIR call".into()),
-            conf: inferred.then_some(Confidence::Inferred),
-            ctx: None,
-        });
-    }
-    edges.extend(added);
 }
 
 /// Builds the test records: what each test reaches through test-only helpers is its entry,
@@ -2401,7 +2355,6 @@ pub fn extract_with_mir(
         reference_counts: sites,
         processes: process_res,
         drop_stats,
-        direct_calls,
         mir_timings,
     } = collect_sites(
         &site_inputs,
@@ -2447,7 +2400,7 @@ pub fn extract_with_mir(
         &members,
         &mut report,
     );
-    let (mut edges, mut incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
+    let (mut edges, incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
     let test_targets: Vec<_> = defs
         .iter()
         .zip(&out)
@@ -2483,7 +2436,6 @@ pub fn extract_with_mir(
         &test_targets,
         &mut timings,
     );
-    append_mir_calls(&mut edges, &mut incoming, &ids, direct_calls, &mut report);
     report.adapters = found.report;
     let start_tests = Instant::now();
     let tests = build_tests(

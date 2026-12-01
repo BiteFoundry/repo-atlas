@@ -19,8 +19,6 @@
 
 #[path = "std_generic.rs"]
 pub(crate) mod std_generic;
-#[path = "sugar.rs"]
-pub(crate) mod sugar;
 
 use crate::index::{Kind, Pos, Sym};
 use crate::symbol::{Desc, Symbol};
@@ -29,7 +27,6 @@ use crate::{Ctx, Def, EdgeKind, LIB_KINDS, Role, Site, module_dir};
 use std::collections::{HashMap, HashSet};
 
 mod mir_base;
-pub(crate) use mir_base::DirectCalls;
 pub(crate) mod registered;
 
 /// One compiled Cargo target's textual stable MIR (`rustc --emit=mir`).
@@ -99,6 +96,7 @@ pub(crate) struct MirBasicBlock {
     pub is_cleanup: bool,
     pub stmts: Vec<String>,
     pub terminator: Option<String>,
+    pub call_span: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -345,49 +343,41 @@ fn parse_mir_functions_as<H>(
     text: &str,
     mut parse_header: impl FnMut(&str) -> Option<H>,
 ) -> Vec<ParsedMirFn<H>> {
-    let lines: Vec<&str> = text.lines().collect();
+    let mut lines = text.lines();
     let mut out = Vec::new();
-    let mut i = 0;
     let mut next_is_ctfe = false;
 
-    while i < lines.len() {
-        let line = lines[i];
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
         if trimmed == "// MIR FOR CTFE" {
             next_is_ctfe = true;
-            i += 1;
             continue;
         }
         if !line.starts_with("fn ") {
             if !trimmed.is_empty() && !trimmed.starts_with("//") {
                 next_is_ctfe = false;
             }
-            i += 1;
             continue;
         }
 
         let is_ctfe = next_is_ctfe;
         next_is_ctfe = false;
 
-        // Collect body lines until top-level closing `}`.
-        let hdr = line;
-        let mut j = i + 1;
-        while j < lines.len() && lines[j] != "}" {
-            j += 1;
-        }
-        let body = &lines[i + 1..j];
-        i = if j < lines.len() { j + 1 } else { j };
-
-        if is_ctfe {
-            continue;
-        }
-        let Some(after_fn) = hdr.strip_prefix("fn ") else {
-            continue;
-        };
-        let Some((open_p, close_p)) = find_param_parens(after_fn) else {
-            continue;
-        };
-        let Some(header) = parse_header(&after_fn[..open_p]) else {
+        let body = lines.by_ref().take_while(|line| *line != "}");
+        let parsed = (!is_ctfe)
+            .then(|| {
+                let after_fn = line.strip_prefix("fn ")?;
+                let (open_p, close_p) = find_param_parens(after_fn)?;
+                Some((
+                    parse_header(&after_fn[..open_p])?,
+                    after_fn,
+                    open_p,
+                    close_p,
+                ))
+            })
+            .flatten();
+        let Some((header, after_fn, open_p, close_p)) = parsed else {
+            body.for_each(drop);
             continue;
         };
         let params_str = &after_fn[open_p + 1..close_p];
@@ -402,14 +392,22 @@ fn parse_mir_functions_as<H>(
 
         let mut locals = HashMap::new();
         let mut blocks = HashMap::new();
-        let mut cur_bb: Option<(u32, bool, Vec<String>)> = None;
+        let mut cur_bb: Option<(u32, bool, Vec<&str>)> = None;
 
-        for &bl in body {
+        for bl in body {
             let t = bl.trim();
             if let Some((bb_id, is_cleanup, ref mut bb_lines)) = cur_bb {
                 if t == "}" {
-                    let terminator = bb_lines.pop();
-                    let stmts = std::mem::take(bb_lines);
+                    let (terminator, span) = bb_lines.pop().map_or((None, None), |line| {
+                        let (code, span) = mir_line(line);
+                        let call =
+                            code.starts_with('_') && code.contains(" -> [") && code.contains(" = ");
+                        (Some(code.to_owned()), span.filter(|_| call))
+                    });
+                    let stmts = bb_lines
+                        .drain(..)
+                        .map(|line| mir_line(line).0.to_owned())
+                        .collect();
                     blocks.insert(
                         bb_id,
                         MirBasicBlock {
@@ -417,18 +415,19 @@ fn parse_mir_functions_as<H>(
                             is_cleanup,
                             stmts,
                             terminator,
+                            call_span: span.map(str::to_owned),
                         },
                     );
                     cur_bb = None;
                 } else if !t.is_empty() && !t.starts_with("//") {
-                    bb_lines.push(t.to_string());
+                    bb_lines.push(t);
                 }
                 continue;
             }
 
             if let Some((bb_id, is_cleanup)) = parse_bb_header(t) {
                 cur_bb = Some((bb_id, is_cleanup, Vec::new()));
-            } else if let Some((id, ty)) = parse_local_decl(t) {
+            } else if let Some((id, ty)) = parse_local_decl(mir_line(t).0) {
                 locals.insert(id, ty);
             }
         }
@@ -448,6 +447,50 @@ fn parse_mir_functions_as<H>(
         });
     }
     out
+}
+
+// Span-aware rustc appends `// scope N at file:line:col: line:col`.
+fn mir_line(line: &str) -> (&str, Option<&str>) {
+    let Some((code, annotation)) = line.rsplit_once("// ") else {
+        return (line, None);
+    };
+    let code = code.trim_end();
+    if !code.ends_with(';') {
+        return (line, None);
+    }
+    let span = annotation.strip_prefix("at ").or_else(|| {
+        annotation
+            .strip_prefix("scope ")?
+            .split_once(" at ")
+            .map(|(_, at)| at)
+    });
+    (code, span)
+}
+
+pub(crate) fn call_condition(
+    ctx: &Ctx,
+    from: usize,
+    block: &MirBasicBlock,
+) -> Option<crate::SiteCond> {
+    let span = block.call_span.as_deref()?;
+    let start = span.rsplit_once(": ").map_or(span, |(start, _)| start);
+    let (path_line, col) = start.rsplit_once(':')?;
+    let (path, line) = path_line.rsplit_once(':')?;
+    let def = &ctx.defs[from];
+    let path = norm_slash(path);
+    let source = &ctx.ix.documents[def.doc].path;
+    if path != *source && !path.strip_suffix(source).is_some_and(|p| p.ends_with('/')) {
+        return None;
+    }
+    let (line, col) = (line.parse().ok()?, col.parse().ok()?);
+    if line == 0 || col == 0 || ctx.line(def.doc, line - 1)?.chars().count() < (col - 1) as usize {
+        return None;
+    }
+    let at = mir_pos_to_scip(ctx, def.doc, line, col);
+    def.range
+        .contains(at)
+        .then(|| ctx.cond_at(def.doc, at, from))
+        .flatten()
 }
 
 /// Parses `bb12: {` or `bb12 (cleanup): {`.
@@ -2868,7 +2911,7 @@ impl<'a> DropIndex<'a> {
         for (i, d) in defs
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.role == Role::Graph)
+            .filter(|(_, d)| d.role != Role::TestOnly)
         {
             let mut owners = vec![d.sym.package.as_str()];
             for &(pi, _) in ctx.module_units[d.doc].keys() {
@@ -3583,7 +3626,7 @@ fn find_doc_for_mir_file(
 pub(crate) struct MirEdges {
     pub sites: Vec<(usize, Site)>,
     pub drop_stats: AnalysisStats,
-    pub direct_calls: DirectCalls,
+    pub direct_sites: Vec<(usize, Site)>,
     pub timings: Vec<crate::PhaseTiming>,
 }
 
@@ -3608,7 +3651,7 @@ pub(crate) fn analyze_edges(
         return MirEdges {
             sites: Vec::new(),
             drop_stats: stats,
-            direct_calls: DirectCalls::new(),
+            direct_sites: Vec::new(),
             timings: ["mir.parse", "mir.map_callers", "mir.drop_flow"]
                 .map(PhaseTiming::empty)
                 .into(),
@@ -3668,13 +3711,8 @@ pub(crate) fn analyze_edges(
             .or_default()
             .push((*pkg, path, entries));
     }
-    let ((direct_calls, sugar), (mut conversions, generic)) = crate::par::both(
-        || {
-            crate::par::both(
-                || mir_base::direct_calls(&drop_index, &parsed_units, mir, &type_paths, exec),
-                || sugar::mir_edges(ctx, &drop_index, &parsed_units, mir, &type_paths, exec),
-            )
-        },
+    let (direct_sites, (mut conversions, generic)) = crate::par::both(
+        || mir_base::direct_calls(&drop_index, &parsed_units, mir, &type_paths, exec),
         || {
             crate::par::both(
                 || crate::convert::mir_edges(ctx, &drop_index, &parsed_units),
@@ -3682,14 +3720,18 @@ pub(crate) fn analyze_edges(
             )
         },
     );
-    conversions.extend(sugar);
     conversions.extend(generic);
     conversions.extend(crate::fnptr::mir_edges(ctx, &parsed_units));
     conversions.extend(registered::mir_edges(ctx, &drop_index, &parsed_units));
     timings.push(PhaseTiming::new(
         "mir.call_edges",
         start,
-        &[("directCallPairs", direct_calls.len())],
+        &[(
+            "directCallPairs",
+            direct_sites
+                .chunk_by(|(from, a), (other, b)| from == other && a.to == b.to)
+                .count(),
+        )],
     ));
     let start = Instant::now();
     let has_drops = !drop_index.drop_impls.is_empty();
@@ -3835,7 +3877,7 @@ pub(crate) fn analyze_edges(
     MirEdges {
         sites: out,
         drop_stats: stats,
-        direct_calls,
+        direct_sites,
         timings,
     }
 }
@@ -4646,9 +4688,13 @@ async fn outer(flag: bool) {
             }],
         )
         .expect("direct MIR calls");
-        assert_eq!(&atlas.base.edges[..1], &base.base.edges);
-        let added: Vec<_> = atlas.base.edges[1..]
+        let existing = &base.base.edges[0];
+        assert!(atlas.base.edges.contains(existing));
+        let added: Vec<_> = atlas
+            .base
+            .edges
             .iter()
+            .filter(|&edge| edge != existing)
             .map(|e| {
                 assert_eq!(e.kind, EdgeKind::Call);
                 assert_eq!(e.via.as_deref(), Some("MIR call"));
@@ -4799,32 +4845,35 @@ fn solo() {
 
     #[test]
     fn mir_direct_merge_preserves_other_edge_kinds() {
-        let ids = ["caller", "existing", "missing"].map(str::to_owned);
-        let existing = atlas_model::schema::Edge {
-            from: ids[0].clone(),
-            to: ids[1].clone(),
+        let existing = Site {
+            to: 1,
             kind: EdgeKind::Spawn,
-            cond: Some("flag".into()),
+            cond: Some(vec![crate::Guard {
+                label: "flag".into(),
+                full: None,
+            }]),
             via: Some("spawn evidence".into()),
-            conf: Some(Confidence::Inferred),
-            ctx: None,
+            inferred: true,
         };
-        let mut edges = vec![existing.clone()];
-        let mut incoming = [0, 1, 0];
-        let mut report = crate::BuildReport::default();
-        crate::append_mir_calls(
-            &mut edges,
-            &mut incoming,
-            &ids,
-            [((0, 1), true), ((0, 2), false)].into_iter().collect(),
-            &mut report,
-        );
-        assert_eq!(edges.len(), 2);
-        assert_eq!(edges[0], existing);
-        assert_eq!(edges[1].to, "missing");
-        assert_eq!(edges[1].via.as_deref(), Some("MIR call"));
-        assert_eq!(incoming, [0, 1, 1]);
-        assert_eq!(report.inferred_edges, 0);
+        let mir = |to, inferred| Site {
+            to,
+            kind: EdgeKind::Call,
+            cond: None,
+            via: Some("MIR call".into()),
+            inferred,
+        };
+        let mut outgoing = vec![vec![existing.clone()], vec![], vec![]];
+        crate::add_mir_sites(&mut outgoing, vec![(0, mir(1, true)), (0, mir(2, false))]);
+        let sites = &outgoing[0];
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].to, existing.to);
+        assert_eq!(sites[0].kind, existing.kind);
+        assert_eq!(sites[0].cond, existing.cond);
+        assert_eq!(sites[0].via, existing.via);
+        assert!(sites[0].inferred);
+        assert_eq!(sites[1].to, 2);
+        assert_eq!(sites[1].via.as_deref(), Some("MIR call"));
+        assert!(!sites[1].inferred);
     }
 
     #[test]

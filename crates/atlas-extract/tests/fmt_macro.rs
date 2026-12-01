@@ -4,6 +4,8 @@
 //! controls, same-named module disambiguation, Display-only vs Debug isolation, lexical scoping,
 //! and conservative handling of generics / non-std macros.
 use atlas_engine::Engine;
+use atlas_extract::conditions::BuildEnv;
+use atlas_extract::implicit_drop::MirUnit;
 use atlas_extract::index::{
     Def, Document, Index, Info, Kind, LocalInfo, LocalKind, Pos, Range, Ref, Sym,
 };
@@ -738,7 +740,7 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         }],
     };
     let read = |p: &str| (p == "demo/src/lib.rs").then(|| SRC.to_string());
-    let (atlas, _report) = atlas_extract::extract(&Input {
+    let input = Input {
         index: &index,
         workspace: &ws,
         read: &read,
@@ -756,7 +758,14 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
             merged_at: None,
         },
         config: &Config::default(),
-    });
+    };
+    let mir = MirUnit {
+        package: "demo".into(),
+        target_name: "demo".into(),
+        root_file: "demo/src/lib.rs".into(),
+        text: include_str!("fixtures/fmt_macro.mir").into(),
+    };
+    let (atlas, _report) = atlas_extract::extract_with_mir(&input, &BuildEnv::default(), &[mir]);
 
     // Graph function `render_debug` links to `Command::fmt` (inferred call), while generic
     // `render_generic<T>` stays conservative with zero edges.
@@ -768,7 +777,7 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
         .expect("render_debug -> Command::fmt edge");
     assert_eq!(render_edge.kind, EdgeKind::Call);
     assert_eq!(render_edge.conf, Some(Confidence::Inferred));
-    assert_eq!(render_edge.via.as_deref(), Some("format!(Debug) Command"));
+    assert_eq!(render_edge.via.as_deref(), Some("fmt(Debug) Command"));
     assert!(
         atlas
             .base
@@ -780,7 +789,7 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
 
     let mut actual_log_edges = Vec::new();
     let mut expected_log_edges = Vec::new();
-    for (name, path, _, expected) in log_cases {
+    for (name, _, _, expected) in log_cases {
         let from = format!("demo::{name}");
         for e in atlas.base.edges.iter().filter(|e| e.from == from) {
             assert_eq!(e.kind, EdgeKind::Call, "{name}");
@@ -791,7 +800,7 @@ fn format_macro_implicit_debug_edges_controls_and_diff() {
             expected_log_edges.push((
                 name,
                 format!("demo::<{ty} as {tr}>::fmt"),
-                Some(format!("{path}({tr}) {ty}")),
+                Some(format!("fmt({tr}) {ty}")),
             ));
         }
     }

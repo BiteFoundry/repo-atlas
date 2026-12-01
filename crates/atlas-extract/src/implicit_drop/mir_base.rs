@@ -1,12 +1,11 @@
-//! Direct call pairs from stable textual MIR.
+//! Direct calls and standard formatting forwarding calls from textual MIR.
 use super::*;
 use crate::callable::{ClosureExecution, ExecEvidence};
+use crate::workspace::DepKind;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-// The value is true if every occurrence of the pair is inferred.
-pub(crate) type DirectCalls = BTreeMap<(usize, usize), bool>;
 type Target = (usize, usize);
 
 struct Candidate<'a> {
@@ -26,6 +25,11 @@ struct Candidate<'a> {
 fn path_base(raw: &str) -> Option<String> {
     let (path, _) = parse_mir_type_base_and_args(strip_mir_turbofish(raw).0)?;
     Some(path.segments.join("::"))
+}
+
+fn receiver_path(raw: &str) -> Option<String> {
+    let (borrow, ty) = receiver_borrow(raw);
+    path_base(ty).map(|path| format!("{borrow}{path}"))
 }
 
 fn trait_arg_key(raw: &str) -> Option<String> {
@@ -122,24 +126,110 @@ fn owner_path(ctx: &Ctx, d: &Def, at: Pos) -> Option<String> {
     Symbol::parse(ctx.symbol_at(d.doc, at)?).map(|symbol| symbol.path())
 }
 
+// Rustc can print the defining crate's name after the facade, even when the
+// public extern crate declaration has an alias used by all source references.
+fn crate_reexports(ctx: &Ctx) -> HashSet<(Target, Target)> {
+    let mut routes = HashSet::new();
+    for (di, doc) in ctx.ix.documents.iter().enumerate() {
+        let Some(facade) = ctx.target_of_doc(di) else {
+            continue;
+        };
+        let package = &ctx.ws.packages[facade.0];
+        let root = &package.targets[facade.1];
+        let Some(deps) = package.deps.as_ref() else {
+            continue;
+        };
+        if deps.is_empty() || root.src_path != doc.path {
+            continue;
+        }
+        let Some(file) = ctx.texts[di]
+            .as_deref()
+            .and_then(|text| syn::parse_file(text).ok())
+        else {
+            continue;
+        };
+        for item in file.items {
+            let syn::Item::ExternCrate(export) = item else {
+                continue;
+            };
+            if !matches!(export.vis, syn::Visibility::Public(_)) {
+                continue;
+            }
+            for (pkg, origin) in ctx.ws.packages.iter().enumerate() {
+                if !deps.contains(&origin.name) {
+                    continue;
+                }
+                for (ti, lib) in origin.targets.iter().enumerate() {
+                    if lib.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str()))
+                        && package.dep_edges.as_ref().map_or_else(
+                            || export.ident == lib.name.replace('-', "_"),
+                            |edges| {
+                                edges.iter().any(|edge| {
+                                    edge.kind == DepKind::Normal
+                                        && edge.package == origin.name
+                                        && export.ident
+                                            == edge
+                                                .rename
+                                                .as_ref()
+                                                .unwrap_or(&lib.name)
+                                                .replace('-', "_")
+                                })
+                            },
+                        )
+                    {
+                        routes.insert((facade, (pkg, ti)));
+                    }
+                }
+            }
+        }
+    }
+    routes
+}
+
+fn self_path(ctx: &Ctx, d: &Def, ty: &TyRaw, spelling: &str) -> Option<String> {
+    match ty {
+        TyRaw::Path { at, .. } => owner_path(ctx, d, *at),
+        TyRaw::Ref(inner) => {
+            let (borrow, rest) = receiver_borrow(spelling);
+            let path = self_path(ctx, d, inner, rest)?;
+            Some(format!("{borrow}{path}"))
+        }
+        _ => None,
+    }
+}
+
+fn receiver_borrow(ty: &str) -> (&str, &str) {
+    if let Some(rest) = ty.strip_prefix("&mut ") {
+        ("&mut ", rest)
+    } else if let Some(rest) = ty.strip_prefix('&') {
+        ("&", rest)
+    } else {
+        ("", ty)
+    }
+}
+
+fn matches_receiver(full: &str, printed: &str) -> bool {
+    let (full_borrow, full) = receiver_borrow(full);
+    let (printed_borrow, printed) = receiver_borrow(printed);
+    full_borrow == printed_borrow && matches_path(full, printed)
+}
+
 fn candidates<'a>(
     ctx: &Ctx<'a>,
     index: &DropIndex,
     compiled: &HashMap<usize, HashSet<Target>>,
 ) -> HashMap<String, Vec<Candidate<'a>>> {
     let mut result = HashMap::<String, Vec<Candidate<'a>>>::new();
-    let reexports = super::sugar::crate_reexports(ctx);
+    let reexports = crate_reexports(ctx);
     for (&i, targets) in compiled {
         let d = &ctx.defs[i];
         let Some(name) = d.sym.method() else { continue };
         let impl_of = d.sym.impl_of();
         let info = impl_of.and_then(|_| innermost_impl(ctx, d.doc, d.at).map(|(_, info)| info));
-        let self_ty = info
-            .and_then(|info| match &info.self_ty {
-                TyRaw::Path { at, .. } => owner_path(ctx, d, *at),
-                _ => None,
-            })
-            .or_else(|| impl_of.and_then(|(ty, _)| path_base(ty)));
+        let self_ty = impl_of.and_then(|(ty, _)| {
+            info.and_then(|im| self_path(ctx, d, &im.self_ty, ty))
+                .or_else(|| receiver_path(ty))
+        });
         let trait_symbol = info
             .and_then(|info| info.trait_.as_ref())
             .and_then(|(_, at)| ctx.symbol_at(d.doc, *at))
@@ -170,6 +260,25 @@ fn candidates<'a>(
             let crate_name = index.ctx.ws.packages[owner.0].targets[owner.1]
                 .name
                 .replace('-', "_");
+            let self_ty = self_ty.as_ref().map(|ty| {
+                let (borrow, path) = receiver_borrow(ty);
+                let package = &ctx.ws.packages[owner.0].name;
+                let package_prefix = package.replace('-', "_");
+                if let Some(rest) = path
+                    .strip_prefix("crate::")
+                    .or_else(|| path.strip_prefix(&format!("{package_prefix}::")))
+                {
+                    format!("{borrow}{crate_name}::{rest}")
+                } else if !path.contains("::")
+                    && index
+                        .type_by_path
+                        .contains_key(&(owner.0, path.to_string()))
+                {
+                    format!("{borrow}{crate_name}::{path}")
+                } else {
+                    ty.clone()
+                }
+            });
             let defines_self = self_ty
                 .as_deref()
                 .and_then(|ty| ty.split_once("::"))
@@ -192,7 +301,7 @@ fn candidates<'a>(
                 module_end: crate_name.len() + module_len,
                 path: format!("{crate_name}::{path}"),
                 lexical_path: lexical_path.as_ref().map(|p| format!("{crate_name}::{p}")),
-                self_ty: self_ty.clone(),
+                self_ty,
                 facades,
                 trait_ty: trait_ty.clone(),
                 workspace_trait,
@@ -239,6 +348,7 @@ fn resolve(
     from: usize,
     callee: &str,
     args: usize,
+    formatting: bool,
 ) -> Option<usize> {
     if callee.starts_with("copy ")
         || callee.starts_with("move ")
@@ -260,7 +370,7 @@ fn resolve(
     let raw_receiver = written
         .or_else(|| printed_impl.map(|(m, ty)| (ty, m)))
         .map_or(owner, |(recv, _)| recv);
-    let receiver = path_base(
+    let receiver = receiver_path(
         raw_receiver
             .strip_prefix('<')
             .and_then(|s| s.strip_suffix('>'))
@@ -295,12 +405,20 @@ fn resolve(
                             .is_none_or(|symbol| lookup.trait_refs[source.doc].contains(symbol)))
             })
         };
+        if formatting
+            && (!c.is_impl
+                || c.trait_ty.as_deref().is_none_or(|tr| {
+                    !(tr.starts_with("core::fmt::") || tr.starts_with("std::fmt::"))
+                }))
+        {
+            continue;
+        }
         let matches = match (&c.self_ty, &c.trait_ty, written) {
             (Some(ty), Some(tr), Some(_)) => receiver.as_deref().is_some_and(|r| {
                 if !matches_trait(tr) {
                     return false;
                 }
-                let direct = matches_path(ty, r);
+                let direct = matches_receiver(ty, r);
                 if !direct
                     && c.facades.iter().any(|(facade, prefix)| {
                         index.impl_visible(target, *facade)
@@ -313,7 +431,7 @@ fn resolve(
                 direct
             }),
             (Some(ty), None, None) => {
-                receiver.as_deref().is_some_and(|r| matches_path(ty, r))
+                receiver.as_deref().is_some_and(|r| matches_receiver(ty, r))
                     && printed_impl.is_none_or(|(module, _)| {
                         module.is_empty() || matches_path(&c.path[..c.module_end], module)
                     })
@@ -342,7 +460,7 @@ fn resolve(
         }
     }
     // Use the re-export spelling only for the trait-argument tie-break.
-    if matched.is_empty() && defaults.is_empty() && reexported.len() > 1 {
+    if matched.is_empty() && defaults.is_empty() && (formatting || reexported.len() > 1) {
         matched = reexported;
     }
     if matched.len() <= 1 {
@@ -471,13 +589,94 @@ fn call_operand(term: &str) -> Option<(&str, usize)> {
     Some((callee, args.len()))
 }
 
+fn format_argument(callee: &str) -> Option<(&str, &'static str)> {
+    if !callee.starts_with("core::fmt::rt::Argument::")
+        && !callee.starts_with("std::fmt::rt::Argument::")
+        && !callee.starts_with("tracing::field::")
+        && !callee.starts_with("tracing_core::field::")
+    {
+        return None;
+    }
+    let (base, args) = strip_mir_turbofish(callee);
+    let [ty] = args?.try_into().ok()?;
+    let (owner, method) = split_last_mir_segment(base)?;
+    let trait_ = match (strip_mir_turbofish(owner).0, method) {
+        ("tracing::field" | "tracing_core::field", "display") => "Display",
+        ("tracing::field" | "tracing_core::field", "debug") => "Debug",
+        ("core::fmt::rt::Argument" | "std::fmt::rt::Argument", method) => match method {
+            "new_display" => "Display",
+            "new_debug" => "Debug",
+            "new_lower_hex" => "LowerHex",
+            "new_upper_hex" => "UpperHex",
+            "new_octal" => "Octal",
+            "new_binary" => "Binary",
+            "new_pointer" => "Pointer",
+            "new_lower_exp" => "LowerExp",
+            "new_upper_exp" => "UpperExp",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((ty, trait_))
+}
+
+fn to_string_receiver<'a>(ctx: &Ctx, from: usize, callee: &'a str) -> Option<&'a str> {
+    let owner = callee.strip_suffix("::to_string")?;
+    let (ty, trait_) = qualified(owner)?;
+    match trait_ {
+        "std::string::ToString" | "alloc::string::ToString" => Some(ty),
+        "ToString" => {
+            let d = &ctx.defs[from];
+            ctx.ix.documents[d.doc]
+                .refs
+                .iter()
+                .any(|r| {
+                    d.range.contains(r.at)
+                        && r.symbol.split(' ').nth(2) == Some("alloc")
+                        && (r.symbol.ends_with("ToString#to_string().")
+                            || r.symbol.ends_with("[ToString]to_string()."))
+                })
+                .then_some(ty)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_format<'a>(
+    index: &DropIndex,
+    lookup: &CalleeLookup<'_, '_>,
+    target: Target,
+    from: usize,
+    mut ty: &'a str,
+    trait_: &str,
+    ambiguous: &mut HashMap<&'a str, bool>,
+) -> Option<usize> {
+    loop {
+        if *ambiguous
+            .entry(ty)
+            .or_insert_with(|| index.mir_type_ambiguous(target, ty))
+        {
+            return None;
+        }
+        let callee = format!("<{ty} as core::fmt::{trait_}>::fmt");
+        if let Some(to) = resolve(index, lookup, target, from, &callee, 2, true) {
+            return Some(to);
+        }
+        let (borrow, inner) = receiver_borrow(ty);
+        if borrow.is_empty() || trait_ == "Pointer" {
+            return None;
+        }
+        ty = inner;
+    }
+}
+
 pub(super) fn direct_calls(
     index: &DropIndex,
     units: &[ParsedUnit],
     raw: &[MirUnit],
     type_paths: &TypePathsByName<'_>,
     exec: &ExecEvidence,
-) -> DirectCalls {
+) -> Vec<(usize, Site)> {
     let weight = |i: usize| raw[i].text.len();
     let bodies = crate::par::map(units.len(), weight, |i| {
         let (target, _, funcs) = &units[i];
@@ -500,11 +699,16 @@ pub(super) fn direct_calls(
     });
     let mut compiled = HashMap::<usize, HashSet<Target>>::new();
     for (target, mapped, nested) in bodies.iter().flatten() {
-        for i in mapped.iter().map(|&(i, _)| i).chain(
-            nested
-                .iter()
-                .filter_map(|f| f.header.1.then_some(f.header.0)),
-        ) {
+        for i in mapped
+            .iter()
+            .map(|&(i, _)| i)
+            .filter(|&i| index.defs[i].role == Role::Graph)
+            .chain(
+                nested
+                    .iter()
+                    .filter_map(|f| f.header.1.then_some(f.header.0)),
+            )
+        {
             compiled.entry(i).or_default().insert(*target);
         }
     }
@@ -529,9 +733,9 @@ pub(super) fn direct_calls(
         })
         .collect();
     let per_unit = crate::par::map(bodies.len(), weight, |i| {
-        let mut pairs = DirectCalls::new();
+        let mut sites = Vec::new();
         let Some((target, mapped, nested)) = &bodies[i] else {
-            return pairs;
+            return sites;
         };
         let mut names = NamedCallees::new();
         for (name, candidates) in &by_name {
@@ -560,32 +764,71 @@ pub(super) fn direct_calls(
                 };
                 (from, &f.blocks, execution)
             }));
+        let mut ambiguous = HashMap::new();
         for (from, blocks, execution) in callers {
             let inferred = match execution {
                 ClosureExecution::Discarded => continue,
                 ClosureExecution::Dormant | ClosureExecution::Inferred => true,
                 ClosureExecution::Confirmed => false,
             };
-            for (callee, arity) in blocks
+            for (block, (callee, arity)) in blocks
                 .values()
-                .filter_map(|block| call_operand(block.terminator.as_deref()?))
+                .filter_map(|b| Some((b, call_operand(b.terminator.as_deref()?)?)))
             {
-                if let Some(to) = resolve(index, &lookup, *target, from, callee, arity) {
-                    pairs
-                        .entry((from, to))
-                        .and_modify(|prior| *prior &= inferred)
-                        .or_insert(inferred);
-                }
+                let formatting = format_argument(callee)
+                    .map(|(ty, tr)| (ty, tr, "fmt"))
+                    .or_else(|| {
+                        to_string_receiver(index.ctx, from, callee)
+                            .map(|ty| (ty, "Display", "to_string"))
+                    });
+                let (to, via, inferred) = if let Some((ty, trait_, bridge)) = formatting {
+                    let Some(to) =
+                        resolve_format(index, &lookup, *target, from, ty, trait_, &mut ambiguous)
+                    else {
+                        continue;
+                    };
+                    let ty = index.defs[to].sym.impl_of().map_or(ty, |(ty, _)| ty);
+                    (to, format!("{bridge}({trait_}) {ty}"), true)
+                } else {
+                    let Some(to) = resolve(index, &lookup, *target, from, callee, arity, false)
+                    else {
+                        continue;
+                    };
+                    let lowered = split_last_mir_segment(callee).is_some_and(|(owner, method)| {
+                        qualified(owner).is_some_and(|(_, tr)| {
+                            matches!(tr.split("::").next(), Some("std" | "core"))
+                                && matches!(
+                                    (tr.rsplit("::").next().unwrap_or(tr), method),
+                                    ("Iterator", "next")
+                                        | ("IntoIterator", "into_iter")
+                                        | ("Deref", "deref")
+                                        | ("DerefMut", "deref_mut")
+                                )
+                        })
+                    });
+                    (to, "MIR call".into(), inferred || lowered)
+                };
+                sites.push((
+                    from,
+                    block.id,
+                    Site {
+                        to,
+                        kind: EdgeKind::Call,
+                        cond: call_condition(index.ctx, from, block),
+                        via: Some(via),
+                        inferred,
+                    },
+                ));
             }
         }
-        pairs
+        sites.sort_by_key(|(from, id, site)| (*from, site.to, *id));
+        sites
     });
-    let mut pairs = DirectCalls::new();
-    for (pair, inferred) in per_unit.into_iter().flatten() {
-        pairs
-            .entry(pair)
-            .and_modify(|prior| *prior &= inferred)
-            .or_insert(inferred);
-    }
-    pairs
+    let mut sites: Vec<_> = per_unit
+        .into_iter()
+        .flatten()
+        .map(|(from, _, site)| (from, site))
+        .collect();
+    sites.sort_by_key(|(from, site)| (*from, site.to));
+    sites
 }

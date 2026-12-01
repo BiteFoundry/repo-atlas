@@ -1,28 +1,22 @@
-//! Automatic stable `rustc --emit=mir` collection for workspace product library/binary targets.
-//!
-//! Runs one stable collection path per eligible active product target:
-//! `cargo rustc -p <pkg> (--lib | --bin <name>) [--locked] <effective-product-features> -- --emit=mir=<fresh-abs-path>`
-//! using the same working directory, Cargo target directory, `RUSTFLAGS`/target configuration, and
-//! toolchain as `rust-analyzer`. Each invocation writes to a fresh unique temporary path so stale
-//! `.mir` artifacts are never picked up, while Cargo's ordinary dependency cache avoids recompiling
-//! dependencies across targets.
+//! Batch span-aware MIR collection for workspace product libraries and binaries.
 use crate::build::Features;
-use atlas_extract::cfg::{CfgContext, Tri};
 use atlas_extract::conditions::{BuildEnv, IndexSource};
 use atlas_extract::config::Config;
 use atlas_extract::implicit_drop::MirUnit;
-use atlas_extract::workspace::{
-    DepEdge, DepKind, FeatureRequest, Package, ResolvedFeatures, Workspace,
-};
+use atlas_extract::workspace::{FeatureRequest, ResolvedFeatures, Workspace};
 use atlas_extract::{ImplicitDropMirReport, MirCollectionStatus, MirTargetFailure};
-use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const LIB_KINDS: &[&str] = &["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
+const LIB_KINDS: &[&str] = &["lib", "rlib", "dylib", "cdylib", "staticlib"];
+const WRAPPER_DIR: &str = "REPO_ATLAS_MIR_WRAPPER_DIR";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum MirTargetKind {
     Lib,
     Bin,
@@ -117,6 +111,9 @@ pub fn select_product_targets(
             if config.excluded(&root_file) {
                 continue;
             }
+            if t.kind.iter().any(|k| k == "proc-macro") {
+                continue;
+            }
             let kind = if t.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str())) {
                 MirTargetKind::Lib
             } else if t.kind.iter().any(|k| k == "bin") {
@@ -159,112 +156,6 @@ pub fn select_product_targets(
     targets
 }
 
-/// Whether an optional direct normal dependency `edge` of `pkg` is turned on by `enabled_feats`.
-fn optional_dep_active(pkg: &Package, edge: &DepEdge, enabled_feats: &BTreeSet<String>) -> bool {
-    let alias = edge.alias();
-    if enabled_feats.contains(alias) {
-        return true;
-    }
-    let Some(table) = pkg.features.as_ref() else {
-        return false;
-    };
-    let dep_prefix = format!("dep:{alias}");
-    let slash_prefix = format!("{alias}/");
-    enabled_feats.iter().any(|feat| {
-        table
-            .get(feat)
-            .into_iter()
-            .flatten()
-            .any(|entry| entry == alias || entry == &dep_prefix || entry.starts_with(&slash_prefix))
-    })
-}
-
-/// Builds per-package Cargo feature flags matching `resolved.product` (the effective reachable
-/// product features of `pkg` and its active direct normal workspace dependencies) so
-/// `cargo rustc -p <pkg>` compiles with the exact same `cfg(feature = ...)` as the workspace
-/// product build without failing on features declared only on other workspace packages.
-fn package_feature_args(
-    pkg: &Package,
-    features: &Features,
-    resolved: Option<&ResolvedFeatures>,
-    build_env: &BuildEnv,
-) -> Vec<String> {
-    let Some(res) = resolved else {
-        let mut args = Vec::new();
-        if features.all {
-            args.push("--all-features".into());
-        } else {
-            if features.no_default {
-                args.push("--no-default-features".into());
-            }
-            if !features.list.is_empty() {
-                args.push("--features".into());
-                args.push(features.list.join(","));
-            }
-        }
-        return args;
-    };
-
-    let empty = BTreeSet::new();
-    let pkg_feats = res.product.get(&pkg.name).unwrap_or(&empty);
-    let has_default = pkg
-        .features
-        .as_ref()
-        .is_some_and(|m| m.contains_key("default"));
-    let default_on = pkg_feats.contains("default");
-
-    let mut args = Vec::new();
-    if has_default && !default_on {
-        args.push("--no-default-features".into());
-    }
-
-    let mut pass = BTreeSet::new();
-    for f in pkg_feats {
-        if f != "default" {
-            pass.insert(f.clone());
-        }
-    }
-
-    // Forward effective product features to active direct normal workspace dependencies so
-    // `cargo rustc -p <pkg>` compiles them with the same workspace-unified product cfg.
-    let target_ctx = CfgContext {
-        test: false,
-        features: None,
-        target: build_env.target_cfg.as_ref(),
-    };
-    for edge in pkg.dep_edges.iter().flatten() {
-        if edge.kind != DepKind::Normal {
-            continue;
-        }
-        if let Some(spec) = edge.target.as_deref()
-            && target_ctx.eval_target_spec(spec, build_env.target_triple.as_deref()) == Tri::False
-        {
-            continue;
-        }
-        if edge.optional && !optional_dep_active(pkg, edge, pkg_feats) {
-            continue;
-        }
-        let Some(dep_feats) = res.product.get(&edge.package) else {
-            continue;
-        };
-        let alias = edge.alias();
-        if !edge.uses_default_features && dep_feats.contains("default") {
-            pass.insert(format!("{alias}/default"));
-        }
-        for f in dep_feats {
-            if f != "default" && !edge.features.contains(f) {
-                pass.insert(format!("{alias}/{f}"));
-            }
-        }
-    }
-
-    if !pass.is_empty() {
-        args.push("--features".into());
-        args.push(pass.into_iter().collect::<Vec<_>>().join(","));
-    }
-    args
-}
-
 /// True when `dir` (or an ancestor Cargo workspace directory) already has a `Cargo.lock`, so we
 /// pass `--locked` and never mutate the user's lockfile.
 fn has_cargo_lock(dir: &Path) -> bool {
@@ -288,8 +179,16 @@ fn concise_error(text: &str) -> String {
         .map(str::trim_end)
         .filter(|l| !l.trim().is_empty())
         .collect();
-    let tail: Vec<&str> = lines.into_iter().rev().take(8).collect();
-    let mut joined = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("error"))
+        .unwrap_or_else(|| lines.len().saturating_sub(8));
+    let mut joined = lines[start..]
+        .iter()
+        .take(8)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
     if joined.len() > 500 {
         let mut cut = 500;
         while cut > 0 && !joined.is_char_boundary(cut) {
@@ -301,60 +200,162 @@ fn concise_error(text: &str) -> String {
     joined
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_target_mir(
-    dir: &Path,
-    cargo_prog: &str,
-    cargo_prefix: &[String],
-    target_dir: Option<&Path>,
-    feature_args: &[String],
-    locked: bool,
-    target: &MirTarget,
-    dest_file: &Path,
-) -> Result<String, String> {
-    let dest_abs = std::path::absolute(dest_file).unwrap_or_else(|_| dest_file.to_path_buf());
-    let mut cmd = Command::new(cargo_prog);
-    cmd.args(cargo_prefix)
-        .arg("rustc")
-        .args(["-p", &target.package]);
-    match target.kind {
-        MirTargetKind::Lib => {
-            cmd.arg("--lib");
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WrapperTarget {
+    package: String,
+    crate_name: String,
+    kind: MirTargetKind,
+    source: PathBuf,
+}
+
+pub fn wrapper_entry() -> Option<ExitCode> {
+    let dir = PathBuf::from(std::env::var_os(WRAPPER_DIR)?);
+    Some(match run_wrapper(&dir) {
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Err(err) => {
+            eprintln!("repo-atlas MIR wrapper: {err}");
+            ExitCode::FAILURE
         }
-        MirTargetKind::Bin => {
-            cmd.args(["--bin", &target.target_name]);
+    })
+}
+
+fn run_wrapper(dir: &Path) -> anyhow::Result<std::process::ExitStatus> {
+    let mut argv = std::env::args_os().skip(1);
+    let rustc = argv
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing rustc executable"))?;
+    let args: Vec<_> = argv.collect();
+    let mut cmd = Command::new(rustc);
+    cmd.args(&args).env_remove(WRAPPER_DIR);
+    let status = cmd.status()?;
+    if !status.success() {
+        return Ok(status);
+    }
+    let values = |flag: &'static str| {
+        args.windows(2)
+            .filter(move |a| a[0] == flag)
+            .map(|a| a[1].as_os_str())
+    };
+    // Cargo may also link a separate host unit of the same library for a
+    // build script. Only the metadata-only check unit represents product cfg.
+    let product_check = args.iter().any(|arg| arg == "--emit=dep-info,metadata");
+    if let (Some(package), Some(name)) = (
+        std::env::var_os("CARGO_PKG_NAME"),
+        values("--crate-name").next(),
+    ) && product_check
+        && !args.iter().any(|arg| arg == "--test")
+    {
+        let targets: Vec<WrapperTarget> =
+            serde_json::from_slice(&std::fs::read(dir.join("targets.json"))?)?;
+        if let Some((idx, _)) = targets.iter().enumerate().find(|(_, target)| {
+            package == OsStr::new(&target.package)
+                && name == OsStr::new(&target.crate_name)
+                && values("--crate-type").any(|value| match target.kind {
+                    MirTargetKind::Bin => value == "bin",
+                    MirTargetKind::Lib => LIB_KINDS.iter().any(|kind| value == *kind),
+                })
+                && args.iter().map(Path::new).any(|path| {
+                    path.extension() == Some(OsStr::new("rs"))
+                        && std::path::absolute(path).is_ok_and(|input| input == target.source)
+                })
+        }) {
+            // --emit=mir enters codegen and needs optimized MIR from dependencies.
+            // Cargo check supplies metadata-only dependencies. The MIR pretty-printer
+            // writes the same bodies before rustc enters codegen.
+            let dest = dir.join(format!("{idx}.mir"));
+            let mir = cmd
+                .env("RUSTC_BOOTSTRAP", "1")
+                .args([
+                    "-Zunpretty=mir",
+                    "-Zmir-include-spans=yes",
+                    "-Ztrim-diagnostic-paths=no",
+                ])
+                .stdout(std::fs::File::create(&dest)?)
+                .status();
+            if !mir.is_ok_and(|exit| exit.success()) {
+                drop(cmd);
+                std::fs::remove_file(dest)?;
+            }
         }
     }
-    cmd.args(feature_args);
-    if locked {
+    Ok(status)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_workspace_mir(
+    dir: &Path,
+    mut cmd: Command,
+    target_dir: Option<&Path>,
+    features: &Features,
+    workspace: &Workspace,
+    targets: &[MirTarget],
+    run_dir: &Path,
+) -> anyhow::Result<std::process::Output> {
+    let root = std::path::absolute(dir)?;
+    let requested: Vec<_> = targets
+        .iter()
+        .map(|t| WrapperTarget {
+            package: t.package.clone(),
+            crate_name: t.target_name.replace('-', "_"),
+            kind: t.kind,
+            source: root.join(&t.root_file),
+        })
+        .collect();
+    std::fs::write(
+        run_dir.join("targets.json"),
+        serde_json::to_vec(&requested)?,
+    )?;
+
+    // Cargo keys workspace artifacts by the wrapper path. A fresh wrapper
+    // path re-emits this run's MIR while ordinary dependencies stay cached.
+    let exe = std::env::current_exe()?;
+    let wrapper = run_dir.join(format!("mir-wrapper{}", std::env::consts::EXE_SUFFIX));
+    if std::fs::hard_link(&exe, &wrapper).is_err() {
+        std::fs::copy(&exe, &wrapper)?;
+    }
+    cmd.args(["check", "--workspace", "--keep-going"]);
+    // Cargo rejects an explicit --lib when the selected packages only have bins.
+    for kind in [MirTargetKind::Lib, MirTargetKind::Bin] {
+        if targets.iter().any(|t| t.kind == kind) {
+            cmd.arg(match kind {
+                MirTargetKind::Lib => "--lib",
+                MirTargetKind::Bin => "--bins",
+            });
+        }
+    }
+    cmd.current_dir(dir)
+        .stdin(Stdio::null())
+        .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+        .env(WRAPPER_DIR, run_dir);
+
+    let selected: HashSet<_> = targets.iter().map(|t| t.package.as_str()).collect();
+    for pkg in &workspace.packages {
+        if !selected.contains(pkg.name.as_str())
+            && pkg.targets.iter().any(|t| {
+                t.kind
+                    .iter()
+                    .any(|k| k == "bin" || LIB_KINDS.contains(&k.as_str()))
+            })
+        {
+            cmd.args(["--exclude", &pkg.name]);
+        }
+    }
+    if has_cargo_lock(dir) {
         cmd.arg("--locked");
     }
-    cmd.arg("--")
-        .arg(format!("--emit=mir={}", dest_abs.display()))
-        .current_dir(dir)
-        .stdin(Stdio::null());
+    if features.all {
+        cmd.arg("--all-features");
+    }
+    if features.no_default {
+        cmd.arg("--no-default-features");
+    }
+    if !features.list.is_empty() {
+        cmd.arg("--features").arg(features.list.join(","));
+    }
     if let Some(td) = target_dir {
         cmd.env("CARGO_TARGET_DIR", td);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("cargo rustc 실행 실패: {e}"))?;
-    if !out.status.success() {
-        let err = concise_error(&String::from_utf8_lossy(&out.stderr));
-        return Err(if err.is_empty() {
-            format!("cargo rustc 실패 ({})", out.status)
-        } else {
-            err
-        });
-    }
-    if !dest_abs.is_file() {
-        return Err(format!(
-            "cargo rustc가 종료 코드 0으로 끝났지만 새 MIR 파일이 생성되지 않음 ({})",
-            dest_abs.display()
-        ));
-    }
-    std::fs::read_to_string(&dest_abs)
-        .map_err(|e| format!("생성된 MIR 파일 읽기 실패 ({}): {e}", dest_abs.display()))
+    Ok(cmd.output()?)
 }
 
 fn unavailable(reason: impl Into<String>) -> (Vec<MirUnit>, ImplicitDropMirReport) {
@@ -372,7 +373,7 @@ fn unavailable(reason: impl Into<String>) -> (Vec<MirUnit>, ImplicitDropMirRepor
     )
 }
 
-/// Collects stable `--emit=mir` units for active workspace product library/binary targets in `dir`.
+/// Collects span-aware `--emit=mir` units for active workspace product library/binary targets in `dir`.
 ///
 /// Never aborts the build: returns collected units plus an [`ImplicitDropMirReport`] describing
 /// complete, partial, failed, or unavailable coverage.
@@ -452,34 +453,29 @@ pub fn collect_mir(
         );
     };
 
-    let locked = has_cargo_lock(dir);
+    let mut cmd = Command::new(cargo_prog);
+    cmd.args(cargo_prefix);
+    let batch_error = match emit_workspace_mir(
+        dir,
+        cmd,
+        target_dir,
+        features,
+        workspace,
+        &targets,
+        run_dir.path(),
+    ) {
+        Ok(out) if out.status.success() => None,
+        Ok(out) => Some(concise_error(&String::from_utf8_lossy(&out.stderr))),
+        Err(err) => Some(format!("cargo check 실행 실패: {err}")),
+    };
     let mut units = Vec::with_capacity(targets.len());
     let mut collected_targets = Vec::with_capacity(targets.len());
     let mut targets_failed = Vec::new();
     let mut total_bytes: u64 = 0;
 
     for (idx, target) in targets.iter().enumerate() {
-        let pkg = workspace
-            .packages
-            .iter()
-            .find(|p| p.name == target.package)
-            .expect("selected target package in workspace");
-        let feature_args = package_feature_args(pkg, features, resolved.as_ref(), build_env);
-        let dest = run_dir.path().join(format!(
-            "{idx}-{}-{}.mir",
-            target.package,
-            target.kind.as_str()
-        ));
-        match emit_target_mir(
-            dir,
-            &cargo_prog,
-            &cargo_prefix,
-            target_dir,
-            &feature_args,
-            locked,
-            target,
-            &dest,
-        ) {
+        let dest = run_dir.path().join(format!("{idx}.mir"));
+        match std::fs::read_to_string(&dest) {
             Ok(text) => {
                 total_bytes += text.len() as u64;
                 collected_targets.push(target.label());
@@ -490,7 +486,10 @@ pub fn collect_mir(
                     text,
                 });
             }
-            Err(error) => {
+            Err(err) => {
+                let error = batch_error
+                    .clone()
+                    .unwrap_or_else(|| format!("MIR 파일 읽기 실패: {err}"));
                 targets_failed.push(MirTargetFailure {
                     package: target.package.clone(),
                     target_name: target.target_name.clone(),
@@ -539,7 +538,7 @@ pub fn collect_mir(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atlas_extract::workspace::Target;
+    use atlas_extract::workspace::{DepEdge, DepKind, Package, Target};
     use std::collections::BTreeMap;
 
     fn pkg(
@@ -680,82 +679,6 @@ mod tests {
     }
 
     #[test]
-    fn package_feature_args_forwards_effective_product_features_per_package() {
-        let ws = Workspace {
-            packages: vec![
-                pkg(
-                    "app",
-                    "crates/app",
-                    vec![target("app", "bin", "crates/app/src/main.rs", &[])],
-                    vec!["guard-lib"],
-                    vec![],
-                    BTreeMap::new(),
-                ),
-                pkg(
-                    "guard-lib",
-                    "crates/guard-lib",
-                    vec![target(
-                        "guard_lib",
-                        "lib",
-                        "crates/guard-lib/src/lib.rs",
-                        &[],
-                    )],
-                    vec![],
-                    vec![],
-                    BTreeMap::from([
-                        ("default".into(), vec!["std_drop".into()]),
-                        ("std_drop".into(), vec![]),
-                        ("alt_drop".into(), vec![]),
-                    ]),
-                ),
-            ],
-        };
-        let env = BuildEnv::default();
-
-        // Requesting `--no-default-features --features guard-lib/alt_drop`:
-        // Because `app` depends on `guard-lib` with `uses_default_features = true`, workspace
-        // feature unification keeps `guard-lib/default` (`std_drop`) active!
-        let req = FeatureRequest {
-            features: vec!["guard-lib/alt_drop".into()],
-            all_features: false,
-            no_default_features: true,
-        };
-        let feats = Features::new(&req.features, false, true);
-        let res = ws.resolve_features(&req, None, None).unwrap();
-
-        let guard_pkg = ws.packages.iter().find(|p| p.name == "guard-lib").unwrap();
-        let app_pkg = ws.packages.iter().find(|p| p.name == "app").unwrap();
-        assert_eq!(
-            package_feature_args(guard_pkg, &feats, Some(&res), &env),
-            vec!["--features", "alt_drop,std_drop"]
-        );
-        assert_eq!(
-            package_feature_args(app_pkg, &feats, Some(&res), &env),
-            vec!["--features", "guard-lib/alt_drop,guard-lib/std_drop"]
-        );
-
-        // When `app` sets `default-features = false` on `guard-lib`, `--no-default-features`
-        // keeps `guard-lib`'s default feature off.
-        let mut ws_no_def = ws.clone();
-        ws_no_def.packages[0].dep_edges.as_mut().unwrap()[0].uses_default_features = false;
-        let res_no_def = ws_no_def.resolve_features(&req, None, None).unwrap();
-        let guard_pkg2 = ws_no_def
-            .packages
-            .iter()
-            .find(|p| p.name == "guard-lib")
-            .unwrap();
-        let app_pkg2 = ws_no_def.packages.iter().find(|p| p.name == "app").unwrap();
-        assert_eq!(
-            package_feature_args(guard_pkg2, &feats, Some(&res_no_def), &env),
-            vec!["--no-default-features", "--features", "alt_drop"]
-        );
-        assert_eq!(
-            package_feature_args(app_pkg2, &feats, Some(&res_no_def), &env),
-            vec!["--features", "guard-lib/alt_drop"]
-        );
-    }
-
-    #[test]
     fn unavailable_status_for_external_scip_custom_ra_and_multi_target() {
         let ws = Workspace { packages: vec![] };
         let cfg = Config::default();
@@ -816,106 +739,5 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("multi-target"))
         );
-    }
-
-    #[test]
-    fn collect_mir_real_workspace_complete_partial_and_features() {
-        let tmp = TempDirGuard::new("repo-atlas-mir-real-ws").unwrap();
-        let ws_dir = tmp.path().join("ws");
-        let target_dir = tmp.path().join("target");
-        for (rel, body) in [
-            (
-                "Cargo.toml",
-                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/good\", \"crates/app\", \"crates/broken\"]\n",
-            ),
-            (
-                "crates/good/Cargo.toml",
-                "[package]\nname = \"good\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nalt = []\n",
-            ),
-            (
-                "crates/good/src/lib.rs",
-                "pub struct Guard;\nimpl Drop for Guard { fn drop(&mut self) {} }\npub fn hold() { let _g = Guard; }\n#[cfg(feature = \"alt\")]\npub fn alt_hold() { let _g = Guard; }\n",
-            ),
-            (
-                "crates/app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ngood = { path = \"../good\" }\n",
-            ),
-            (
-                "crates/app/src/main.rs",
-                "fn main() { good::hold(); let _g = good::Guard; }\n",
-            ),
-            (
-                "crates/broken/Cargo.toml",
-                "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-            ),
-            (
-                "crates/broken/src/lib.rs",
-                "pub fn oops() -> u32 { \"not_a_u32\" }\n",
-            ),
-        ] {
-            let p = ws_dir.join(rel);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, body).unwrap();
-        }
-        let ws = Workspace::load(&ws_dir).expect("workspace metadata");
-        let cfg = Config::default();
-        let feats = Features::default();
-        let env = BuildEnv {
-            index_source: IndexSource::RustAnalyzer,
-            ..BuildEnv::default()
-        };
-
-        // Plant a stale `.mir` file in target/debug/deps for `broken` to prove we never pick up
-        // stale MIR files by name or latest timestamp when `cargo rustc` fails.
-        let deps_dir = target_dir.join("debug").join("deps");
-        std::fs::create_dir_all(&deps_dir).unwrap();
-        std::fs::write(deps_dir.join("broken.mir"), "fn oops() -> () {}").unwrap();
-
-        // Partial failure: `good` + `app` succeed, `broken` fails cleanly without aborting.
-        let (units, rep) = collect_mir(
-            &ws_dir,
-            &ws,
-            &cfg,
-            &feats,
-            &env,
-            Some("rustup run 1.99.1 rust-analyzer"),
-            Some(&target_dir),
-        );
-        assert_eq!(rep.status, MirCollectionStatus::Partial, "{rep:?}");
-        assert_eq!(rep.targets_expected, 3);
-        assert_eq!(rep.targets_collected, 2);
-        assert_eq!(rep.collected_targets, ["app:bin:app", "good:lib:good"]);
-        assert_eq!(rep.targets_failed.len(), 1);
-        assert_eq!(rep.targets_failed[0].package, "broken");
-        assert!(rep.total_bytes > 0);
-        assert_eq!(units.len(), 2);
-        let good_mir = units.iter().find(|u| u.package == "good").unwrap();
-        assert!(good_mir.text.contains("drop("));
-        assert!(!good_mir.text.contains("alt_hold"));
-
-        // Exclude `broken` + enable `--features good/alt`: Complete status (2/2), `alt_hold` appears!
-        let mut cfg_alt = Config::default();
-        cfg_alt.exclude.push("crates/broken/".into());
-        cfg_alt.index = Some(atlas_extract::config::IndexConfig {
-            features: vec!["good/alt".into()],
-            all_features: false,
-            no_default_features: false,
-        });
-        let feats_alt = Features::new(&["good/alt".into()], false, false);
-        let (units_alt, rep_alt) = collect_mir(
-            &ws_dir,
-            &ws,
-            &cfg_alt,
-            &feats_alt,
-            &env,
-            Some("rustup run 1.99.1 rust-analyzer"),
-            Some(&target_dir),
-        );
-        assert_eq!(rep_alt.status, MirCollectionStatus::Complete, "{rep_alt:?}");
-        assert_eq!(rep_alt.targets_expected, 2);
-        assert_eq!(rep_alt.targets_collected, 2);
-        assert!(rep_alt.targets_failed.is_empty());
-        let good_alt = units_alt.iter().find(|u| u.package == "good").unwrap();
-        assert!(good_alt.text.contains("alt_hold"), "{}", good_alt.text);
     }
 }

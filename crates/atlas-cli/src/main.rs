@@ -869,6 +869,9 @@ fn run_pack(
 }
 
 fn main() -> ExitCode {
+    if let Some(status) = mir::wrapper_entry() {
+        return status;
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Data) => ExitCode::from(1),

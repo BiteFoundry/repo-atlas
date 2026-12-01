@@ -32,12 +32,13 @@ fn cli_links_concrete_implicit_trait_calls_and_preserves_explicit_edges() {
         ),
         (
             "types/Cargo.toml",
-            "[package]\nname = \"sugar-types\"\nversion = \"0.1.0\"\nedition = \"2024\"",
+            "[package]\nname = \"sugar-types\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[features]\nhost = []",
         ),
         (
             "app/Cargo.toml",
-            "[package]\nname = \"sugar-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsugar-types = { path = \"../types\" }\nserde_json = \"1\"",
+            "[package]\nname = \"sugar-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsugar-types = { path = \"../types\" }\nserde_json = \"1\"\ntracing = \"0.1\"\n[build-dependencies]\nsugar-types = { path = \"../types\", features = [\"host\"] }",
         ),
+        ("app/build.rs", "fn main() {}"),
         (
             "types/src/lib.rs",
             r#"use std::ops::{Deref, DerefMut};
@@ -109,6 +110,7 @@ fn while_next(mut it: Counter) { while let Some(x) = it.next() { black_box(x); }
 fn method(w: &Wrapper) { black_box(w.get()); }
 fn field(w: &Wrapper) { black_box(w.n); }
 fn index(w: &Wrapper) { black_box(w[0]); }
+fn guarded_index(w: &Wrapper, yes: bool) { if yes { black_box(w[0]); } }
 fn method_mut(w: &mut Wrapper) { w.inc(); }
 fn field_mut(w: &mut Wrapper) { w.n += 1; }
 fn index_mut(w: &mut Wrapper) { w[0] += 1; }
@@ -121,14 +123,17 @@ fn generic<T: std::ops::Deref>(w: &T) -> &T::Target { w }
 fn explicit(w: &Wrapper, yes: bool) { if yes { black_box(&**w); } }
 fn json_only(x: &Label) -> serde_json::Value { serde_json::json!(x.to_string()) }
 fn cross_crate(x: &Label) -> String { x.to_string() }
+fn guarded_fmt(x: &Label, yes: bool) { if yes { println!("{x}"); } }
+fn trace_fmt(x: &Label) { tracing::info!(value = %x); }
 fn std_string() { black_box(1i32.to_string()); black_box(String::to_string(&String::new())); }
 fn main() {
     for_iterator(); for_owned(); for_borrowed(&Borrowed(2)); for_std(); for_filter();
     for_forwarded(); while_next(make_iter());
     let mut w = Wrapper(Target { n: 0 });
-    method(&w); field(&w); index(&w); coerce(&w); builtin(&w.0); generic(&w); explicit(&w, true);
+    method(&w); field(&w); index(&w); guarded_index(&w, true); coerce(&w); builtin(&w.0); generic(&w); explicit(&w, true);
     method_mut(&mut w); field_mut(&mut w); index_mut(&mut w); coerce_mut(&mut w);
     black_box(json_only(&Label)); black_box(cross_crate(&Label)); std_string();
+    guarded_fmt(&Label, true); trace_fmt(&Label);
     black_box(custom_string(&Label));
 }
 "#,
@@ -137,7 +142,7 @@ fn main() {
         std::fs::write(ws.join(file), text).unwrap();
     }
     let target_dir = work.child("target");
-    let (atlas, _, _) = build_and_validate(
+    let (atlas, report, _) = build_and_validate(
         &ws,
         &work,
         "sugar",
@@ -147,6 +152,7 @@ fn main() {
             ("CARGO_TARGET_DIR", target_dir.to_str().unwrap()),
         ],
     );
+    assert_mir_report(&report, "complete", 2, 2);
     let edges = atlas["base"]["edges"].as_array().unwrap();
     let check = |caller: &str, callee: &str, inferred: Option<bool>| {
         let matches: Vec<_> = edges
@@ -213,6 +219,21 @@ fn main() {
     let fmt = "sugar_types::<Label as Display>::fmt";
     check("sugar_app::json_only", fmt, Some(true));
     check("sugar_app::cross_crate", fmt, Some(true));
+    check("sugar_app::guarded_fmt", fmt, Some(true));
+    check("sugar_app::trace_fmt", fmt, Some(true));
+    for (from, to) in [
+        ("sugar_app::guarded_fmt", fmt),
+        (
+            "sugar_app::guarded_index",
+            "sugar_types::<Target as Index<usize>>::index",
+        ),
+    ] {
+        let edge = edges
+            .iter()
+            .find(|e| e["from"] == from && e["to"] == to)
+            .unwrap();
+        assert_eq!(edge["cond"], "[yes]", "{edge:#?}");
+    }
     check("sugar_app::std_string", fmt, None);
     check(
         "sugar_app::for_iterator",
@@ -1106,6 +1127,13 @@ fn cli_partial_mir_failure_keeps_graph_and_reports_failed_target() {
         failed.iter().any(|f| f["package"] == "broken-lib"),
         "expected broken-lib in targetsFailed: {failed:#?}"
     );
+    std::fs::write(
+        ws.join("atlas.toml"),
+        "exclude = [\"crates/broken-lib/\"]\n",
+    )
+    .unwrap();
+    let (_, excluded, _) = build_and_validate(&ws, &work, "excluded", &[], &[]);
+    assert_mir_report(&excluded, "complete", 1, 1);
 }
 
 /// History build (`--commits`) vs `--append` parity when ownership changes from drop to return,

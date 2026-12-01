@@ -1,0 +1,31 @@
+// Rust 1.99.1 MIR for the residual conversion in fixtures/extract-generic.
+
+fn <impl at crates\gen-demo\src\main.rs:15:1: 15:35>::from(_1: ParseError) -> AppError {
+    bb99: {
+        return;
+    }
+}
+
+fn load(_1: &str) -> std::result::Result<u32, AppError> {
+    bb5: {
+        _0 = <std::result::Result<u32, AppError> as std::ops::FromResidual<std::result::Result<std::convert::Infallible, ParseError>>>::from_residual(const std::result::Result::<std::convert::Infallible, ParseError>::Err(ParseError)) -> [return: bb7, unwind continue]; // scope 3 at crates\gen-demo\src\main.rs:62:13: 62:25
+    }
+    bb99: {
+        return;
+    }
+}
+
+fn load_later(_1: &str) -> std::result::Result<u32, AppError> {
+    bb99: {
+        return;
+    }
+}
+
+fn load_later::{closure#0}(_1: &{closure@crates\gen-demo\src\main.rs:68:16: 68:45}) -> std::result::Result<u32, ParseError> {
+    bb5: {
+        _0 = <std::result::Result<u32, ParseError> as std::ops::FromResidual<std::result::Result<std::convert::Infallible, ParseError>>>::from_residual(const std::result::Result::<std::convert::Infallible, ParseError>::Err(ParseError)) -> [return: bb6, unwind continue]; // scope 3 at crates\gen-demo\src\main.rs:69:17: 69:29
+    }
+    bb99: {
+        return;
+    }
+}

@@ -1,6 +1,9 @@
 //! The fixed case fixtures/extract-generic, shared by tests/generic.rs and examples/generic-index.rs.
 #![allow(dead_code)]
-use atlas_extract::{BuildReport, Input, config::Config, index::Index, workspace::Workspace};
+use atlas_extract::{
+    BuildReport, Input, conditions::BuildEnv, config::Config, implicit_drop::MirUnit, index::Index,
+    workspace::Workspace,
+};
 use atlas_model::schema::{Atlas, BaseCommit, Repo};
 use std::path::PathBuf;
 
@@ -14,7 +17,7 @@ pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
         Config::from_toml(&std::fs::read_to_string(root.join("atlas.toml")).expect("atlas.toml"))
             .expect("config");
     let read = move |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
-    atlas_extract::extract(&Input {
+    let input = Input {
         index,
         workspace,
         read: &read,
@@ -32,7 +35,14 @@ pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
             merged_at: None,
         },
         config: &config,
-    })
+    };
+    let mir = MirUnit {
+        package: "gen-demo".into(),
+        target_name: "gen-demo".into(),
+        root_file: "crates/gen-demo/src/main.rs".into(),
+        text: include_str!("fixtures/convert.mir").into(),
+    };
+    atlas_extract::extract_with_mir(&input, &BuildEnv::default(), &[mir])
 }
 
 pub fn load() -> (Index, Workspace) {
