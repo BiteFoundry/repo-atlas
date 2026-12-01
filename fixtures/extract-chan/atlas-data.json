@@ -12,6 +12,12 @@
   }
  ],
  "base": {
+  "testCoverage": [
+   {
+    "name": "chan-demo",
+    "dir": "crates/chan-demo"
+   }
+  ],
   "commit": {
    "sha": "0000000",
    "title": "채널 고정 사례"
@@ -425,6 +431,7 @@
    "entry": [
     "chan_demo::on_tick"
    ],
+   "deps": [],
    "inputFiles": []
   }
  ],

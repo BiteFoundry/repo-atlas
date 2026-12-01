@@ -66,6 +66,7 @@ pub fn snapshots(engine: &Engine<'_>) -> Value {
 
 pub fn reason(r: &Reason) -> Value {
     match r {
+        Reason::Coverage => json!({"kind": "coverage"}),
         Reason::New => json!({"kind": "new"}),
         Reason::Call { function, d } => json!({"kind": "call", "fn": function, "d": d}),
         Reason::Dep { id, kind } => json!({"kind": "dep", "depKind": kind.as_str(), "id": id}),
@@ -98,6 +99,7 @@ pub fn diff(d: &Diff<'_>) -> Value {
                 RuleId::Deps => "deps",
                 RuleId::Coupling => "coupling",
                 RuleId::Hub => "hub",
+                RuleId::Coverage => "coverage",
                 RuleId::Dyn => "dyn",
             };
             let level = match r.level {
@@ -109,6 +111,8 @@ pub fn diff(d: &Diff<'_>) -> Value {
                 Evidence::Deps { paths } => json!({"paths": paths}),
                 Evidence::Coupling { groups } => json!({"groups": groups}),
                 Evidence::Hub { functions, crates } => json!({"fns": functions, "crates": crates}),
+                Evidence::Coverage { gaps, paths, binaries, packages } =>
+                    json!({"gaps": gaps, "paths": paths, "binaries": binaries, "packages": packages}),
                 Evidence::Dyn => json!({}),
             };
             json!({"id": id, "level": level, "hit": r.hit, "evidence": evidence})

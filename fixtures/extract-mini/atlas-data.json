@@ -20,6 +20,27 @@
   }
  ],
  "base": {
+  "testCoverage": [
+   {
+    "name": "shop-api",
+    "dir": "crates/shop-api",
+    "deps": [
+     "shop-core"
+    ]
+   },
+   {
+    "name": "shop-cli",
+    "dir": "crates/shop-cli",
+    "deps": [
+     "shop-core"
+    ]
+   },
+   {
+    "name": "shop-core",
+    "dir": "crates/shop-core",
+    "deps": []
+   }
+  ],
   "commit": {
    "sha": "0000000",
    "title": "고정 사례"

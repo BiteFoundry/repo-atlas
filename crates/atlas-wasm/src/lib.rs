@@ -697,7 +697,7 @@ impl Session {
     }
 
     /// The comparison in the golden format, plus what the viewer needs to rebuild engine.js's
-    /// result: test positions, the command and edge records along each impact path, hub crates.
+    /// result: test positions, the command and edge records along each impact path, and package scope.
     pub fn diff(&self, base: usize, head: usize) -> Result<String, String> {
         if base > head || head >= self.len() {
             return Err(format!("diff {base}..{head} of {}", self.len()));
@@ -773,6 +773,21 @@ impl Session {
                 .collect::<Vec<_>>()
         );
         v["hubCrates"] = json!(d.hub_crates);
+        let mut packages = d.hub_crates;
+        for rule in d.rules {
+            if let atlas_engine::Evidence::Coverage {
+                packages: widened, ..
+            } = rule.evidence
+            {
+                packages.extend(
+                    widened
+                        .into_iter()
+                        .filter(|p| !packages.contains(p))
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        v["packageScope"] = json!(packages);
         Ok(v.to_string())
     }
 }

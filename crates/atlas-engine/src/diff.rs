@@ -9,7 +9,7 @@ use atlas_model::schema::{Atlas, Coupling, Edge, EdgeKind, Function, Test, TestD
 use atlas_model::{History, Lang, Snapshot};
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,6 +59,8 @@ pub enum Reason {
     Dep { id: String, kind: TestDepKind },
     /// A repository file directly read by the test (e.g. `include_str!`) changed in git
     InputFile { path: String },
+    /// The test belongs to a scope widened by an analysis gap.
+    Coverage,
     /// An entry function reaches an unchanged member of a coupling group that changed
     Data { group: String, function: String },
 }
@@ -90,6 +92,7 @@ pub enum RuleId {
     Deps,
     Coupling,
     Hub,
+    Coverage,
     Dyn,
 }
 
@@ -111,6 +114,12 @@ pub enum Evidence {
     Hub {
         functions: Vec<String>,
         crates: Vec<String>,
+    },
+    Coverage {
+        gaps: Vec<String>,
+        paths: Vec<String>,
+        binaries: BTreeSet<String>,
+        packages: BTreeSet<String>,
     },
     Dyn,
 }
@@ -376,13 +385,27 @@ fn changed_test_dep<'a>(
     best
 }
 
-/// First repository-relative input file recorded on `ht` that appears in the compared git files.
-fn changed_test_input_file<'a>(ht: &'a Test, changed_files: &HashSet<&str>) -> Option<&'a str> {
-    let files = ht.input_files.as_deref()?;
-    files
-        .iter()
-        .map(String::as_str)
-        .find(|path| changed_files.contains(path))
+/// Cargo test binary filter shared by name disambiguation and coverage widening.
+fn binary_filter(test: &Test) -> Option<String> {
+    let (package, rest) = test.id.as_deref()?.split_once("::")?;
+    let (target, _) = rest.split_once("::")?;
+    let (kind, binary) = target.split_once(':')?;
+    let kind = match kind {
+        "proc-macro" => "lib",
+        "lib" | "test" | "bin" | "example" | "bench" => kind,
+        _ => return None,
+    };
+    Some(format!(
+        "package(={package}) & kind({kind}) & binary(={binary})"
+    ))
+}
+
+fn test_binary(test: &Test, lang: Lang) -> Option<String> {
+    if lang.is_c_family() {
+        test.krate.clone()
+    } else {
+        binary_filter(test)
+    }
 }
 
 fn edge_key(from: &str, to: &str, kind: EdgeKind) -> String {
@@ -466,9 +489,8 @@ impl<'a> Engine<'a> {
         self.atlas.couplings.as_deref().unwrap_or_default()
     }
 
-    /// Each commit's verdict against the commit before it (index 0, the base, has none). The
-    /// verdict needs only the changed functions, the changed files, the coupling groups and the
-    /// hub marks, so this keeps the functions of one snapshot and skips impact and tests.
+    /// Each commit's verdict against the commit before it (index 0, the base, has none).
+    /// Replay coverage data when present. Impact paths and test reachability are unnecessary.
     pub fn verdicts(&self) -> Vec<Option<Verdict>> {
         let mut fns: HashMap<&'a str, &'a Function> = self
             .atlas
@@ -477,8 +499,32 @@ impl<'a> Engine<'a> {
             .iter()
             .map(|f| (f.id.as_str(), f))
             .collect();
+        let has_gap = |test: &Test| test.unresolved.is_some();
+        let check_coverage = self.atlas.base.test_coverage.is_some()
+            || self.atlas.base.tests.iter().flatten().any(has_gap)
+            || self.atlas.tests.iter().flatten().any(has_gap)
+            || self
+                .atlas
+                .commits()
+                .iter()
+                .filter_map(|c| c.delta.as_ref())
+                .any(|d| {
+                    d.test_coverage.is_some()
+                        || d.tests.iter().any(|t| {
+                            t.added
+                                .iter()
+                                .flatten()
+                                .chain(t.modified.iter().flatten())
+                                .any(has_gap)
+                        })
+                });
+        let mut snapshot = check_coverage.then(|| self.history.snapshot(0));
+        if let Some(s) = &mut snapshot {
+            s.edges.clear();
+            s.commands.clear();
+        }
         let mut out = vec![None];
-        for c in self.atlas.commits() {
+        for (i, c) in self.atlas.commits().iter().enumerate() {
             let fx = c.delta.as_ref().and_then(|d| d.functions.as_ref());
             // changed ids, with the record that tells whether each is a hub (head, else base)
             let mut changed: Vec<(&'a str, &'a Function)> = Vec::new();
@@ -507,9 +553,22 @@ impl<'a> Engine<'a> {
                     .any(|id| changed.iter().any(|(x, _)| x == id))
             });
             let hub = changed.iter().any(|(_, f)| f.hub.is_some());
-            out.push(Some(if deps {
+            let coverage = snapshot.as_mut().and_then(|s| {
+                let before = s.clone();
+                s.apply(c);
+                s.edges.clear();
+                s.commands.clear();
+                self.coverage_rule(
+                    &before,
+                    s,
+                    i + 1,
+                    c.files.iter().flatten().map(|f| f.path.as_str()),
+                )
+            });
+            let level = coverage.map(|r| r.level);
+            out.push(Some(if deps || level == Some(RuleLevel::Full) {
                 Verdict::Full
-            } else if coupled || hub {
+            } else if coupled || hub || level == Some(RuleLevel::Widen) {
                 Verdict::Widen
             } else {
                 Verdict::Select
@@ -591,8 +650,67 @@ impl<'a> Engine<'a> {
             commands_added,
         };
         let impact = self.impact(&cmp);
-        let (tests, skipped) = self.select_tests(&cmp, &files);
-        let (rules, verdict, hub_crates) = self.rules_and_verdict(&cmp, &files, &impact);
+        let (mut tests, mut skipped) = self.select_tests(&cmp, &files);
+        let (mut rules, mut verdict, hub_crates) = self.rules_and_verdict(&cmp, &files, &impact);
+        if bi < hi
+            && let Some(rule) = self.coverage_rule(b, h, hi, files.iter().map(|f| f.path.as_str()))
+        {
+            let Evidence::Coverage {
+                binaries, packages, ..
+            } = &rule.evidence
+            else {
+                unreachable!()
+            };
+            let lang = self.atlas.repo.lang();
+            let mut members: HashSet<&str> = packages.iter().map(String::as_str).collect();
+            members.extend(hub_crates.iter().map(String::as_str));
+            if !members.is_empty() {
+                loop {
+                    let before = members.len();
+                    for package in h.test_coverage.into_iter().flatten() {
+                        if package
+                            .deps
+                            .iter()
+                            .flatten()
+                            .any(|dep| members.contains(dep.as_str()))
+                        {
+                            members.insert(&package.name);
+                        }
+                    }
+                    if before == members.len() {
+                        break;
+                    }
+                }
+            }
+            verdict = if rule.level == RuleLevel::Full {
+                Verdict::Full
+            } else if verdict == Verdict::Select {
+                Verdict::Widen
+            } else {
+                verdict
+            };
+            skipped.retain(|t| {
+                if verdict == Verdict::Full
+                    || t.record
+                        .krate
+                        .as_deref()
+                        .is_some_and(|p| members.contains(p))
+                    || test_binary(t.record, lang).is_some_and(|b| binaries.contains(&b))
+                {
+                    tests.push(SelectedTest {
+                        record: t.record,
+                        index: t.index,
+                        id: t.id.clone(),
+                        name: t.name.clone(),
+                        reason: Reason::Coverage,
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
+            rules.push(rule);
+        }
         Diff {
             base: bi,
             head: hi,
@@ -761,19 +879,22 @@ impl<'a> Engine<'a> {
         cmp: &Compared<'_, 'a>,
         files: &[ChangedFile],
     ) -> (Vec<SelectedTest<'a>>, Vec<SkippedTest<'a>>) {
-        let (bi, hi, h, gh) = (cmp.bi, cmp.hi, cmp.h, &cmp.gh);
+        let (bi, hi, gh) = (cmp.bi, cmp.hi, &cmp.gh);
         let (status, changed, groups) = (&cmp.status, &cmp.changed[..], &cmp.groups[..]);
         // tests whose entry functions reach the change. One search against the edges from every
         // changed function gives each entry its nearest change (first in change order on ties),
         // the same answer as a search from each entry.
         let (mut tests, mut skipped) = (Vec::new(), Vec::new());
-        let entries = |t: &'a Test| -> Vec<(Node, Option<&'a str>)> {
+        let entries = |t: &'a Test,
+                       graph: &Graph<'a>,
+                       snapshot: &Snapshot<'a>|
+         -> Vec<(Node, Option<&'a str>)> {
             let mut out = Vec::new();
             for en in t.entry.iter().flatten() {
-                if !h.functions.contains_key(en.as_str()) {
+                if !snapshot.functions.contains_key(en.as_str()) {
                     continue;
                 }
-                let Some(node) = gh.node(en) else { continue };
+                let Some(node) = graph.node(en) else { continue };
                 let ctxs = t
                     .entry_ctx
                     .as_deref()
@@ -820,15 +941,45 @@ impl<'a> Engine<'a> {
             }
         }
         let changed_file_paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let base_reach = ((cmp.h.test_coverage.is_some() || cmp.b.test_coverage.is_some())
+            && (!changed.is_empty() || !cmp.gone.is_empty()))
+        .then(|| {
+            let g = Graph::with_ids(cmp.b, &self.ids, |_| false);
+            let nodes: Vec<_> = changed
+                .iter()
+                .chain(&cmp.gone)
+                .filter_map(|id| {
+                    cmp.b
+                        .functions
+                        .contains_key(id)
+                        .then(|| g.node(id))
+                        .flatten()
+                        .map(|n| (n, *id))
+                })
+                .collect();
+            let near = g.nearest_states(&nodes.iter().map(|&(n, _)| n).collect::<Vec<_>>());
+            (g, nodes, near)
+        });
         let selection_reason = |test: &'a Test, before: Option<&'a Test>| {
-            let entries = entries(test);
-            let nearest = entries
+            let head_entries = entries(test, gh, cmp.h);
+            let nearest = head_entries
                 .iter()
                 .filter_map(|&(node, context)| gh.query_nearest(&near, node, context))
                 .min_by_key(|&(hops, _)| hops);
             if let Some((hops, first)) = nearest {
                 return Some(Reason::Call {
                     function: changed_nodes[first as usize].1.to_string(),
+                    d: hops + 1,
+                });
+            }
+            if let (Some(before), Some((graph, nodes, near))) = (before, &base_reach)
+                && let Some((hops, first)) = entries(before, graph, cmp.b)
+                    .iter()
+                    .filter_map(|&(node, context)| graph.query_nearest(near, node, context))
+                    .min_by_key(|&(hops, _)| hops)
+            {
+                return Some(Reason::Call {
+                    function: nodes[first as usize].1.to_string(),
                     d: hops + 1,
                 });
             }
@@ -840,13 +991,21 @@ impl<'a> Engine<'a> {
                     kind,
                 });
             }
-            if let Some(path) = changed_test_input_file(test, &changed_file_paths) {
-                return Some(Reason::InputFile {
-                    path: path.to_string(),
-                });
+            if let Some(path) = test
+                .input_files
+                .iter()
+                .flatten()
+                .chain(
+                    before
+                        .into_iter()
+                        .flat_map(|t| t.input_files.iter().flatten()),
+                )
+                .find(|path| changed_file_paths.contains(path.as_str()))
+            {
+                return Some(Reason::InputFile { path: path.clone() });
             }
             groups.iter().find_map(|group| {
-                entries.iter().find_map(|&(node, context)| {
+                head_entries.iter().find_map(|&(node, context)| {
                     group
                         .functions
                         .iter()
@@ -908,6 +1067,140 @@ impl<'a> Engine<'a> {
             }
         }
         (tests, skipped)
+    }
+
+    /// The smallest runnable scopes covering recorded gaps and files with no graph/input owner.
+    fn coverage_rule<'p>(
+        &self,
+        before: &Snapshot<'a>,
+        after: &Snapshot<'a>,
+        hi: usize,
+        paths: impl IntoIterator<Item = &'p str>,
+    ) -> Option<Rule> {
+        let coverage = after.test_coverage;
+        let lang = self.atlas.repo.lang();
+        let (mut binaries, mut packages, mut gaps) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
+        let mut full = false;
+        let legacy = || self.tests.iter().filter(|t| t.since <= hi).map(|t| t.test);
+        let head_tests: Vec<_> = after
+            .tests
+            .as_ref()
+            .map_or_else(|| legacy().collect(), |ts| ts.values().copied().collect());
+        let base_tests = before.tests.iter().flat_map(|ts| ts.values().copied());
+        for test in &head_tests {
+            let prior = before
+                .tests
+                .as_ref()
+                .and_then(|ts| ts.get(&test.identity_key()))
+                .copied();
+            let notes: BTreeSet<_> = test
+                .unresolved
+                .iter()
+                .flatten()
+                .chain(
+                    prior
+                        .into_iter()
+                        .flat_map(|t| t.unresolved.iter().flatten()),
+                )
+                .collect();
+            let missing = coverage.is_some()
+                && (test.entry.is_none()
+                    || test.deps.is_none()
+                    || test.input_files.is_none()
+                    || prior.is_some_and(|old| {
+                        old.deps.iter().flatten().any(|dep| {
+                            !test
+                                .deps
+                                .iter()
+                                .flatten()
+                                .any(|d| d.id == dep.id && d.kind == dep.kind)
+                        })
+                    }));
+            if !missing && notes.is_empty() {
+                continue;
+            }
+            let id = test.identity_key();
+            if missing {
+                gaps.push(format!("{id}: incomplete test dependencies"));
+            }
+            gaps.extend(notes.into_iter().map(|note| format!("{id}: {note}")));
+            if let Some(binary) = test_binary(test, lang) {
+                binaries.insert(binary);
+            } else if let Some(package) = &test.krate
+                && coverage.is_some_and(|pkgs| pkgs.iter().any(|p| p.name == *package))
+            {
+                packages.insert(package.clone());
+            } else {
+                full = true;
+            }
+        }
+        let mut unowned = BTreeSet::new();
+        if let Some(roots) = coverage {
+            let mut paths: HashSet<_> = paths.into_iter().collect();
+            if !paths.is_empty() {
+                for f in before.functions.values().chain(after.functions.values()) {
+                    paths.remove(f.file.as_str());
+                }
+                for t in head_tests.iter().copied().chain(base_tests) {
+                    for file in t.input_files.iter().flatten() {
+                        paths.remove(file.as_str());
+                    }
+                }
+                for path in paths {
+                    unowned.insert(path.to_owned());
+                    let mut owners = roots
+                        .iter()
+                        .chain(before.test_coverage.into_iter().flatten())
+                        .filter(|p| {
+                            !p.dir.is_empty()
+                                && path
+                                    .strip_prefix(&p.dir)
+                                    .is_some_and(|suffix| suffix.starts_with('/'))
+                        })
+                        .peekable();
+                    if owners.peek().is_some() {
+                        for owner in owners {
+                            if roots.iter().any(|p| p.name == owner.name) {
+                                packages.insert(owner.name.clone());
+                            } else {
+                                full = true;
+                            }
+                        }
+                    } else if let [root] = roots
+                        && root.dir.is_empty()
+                    {
+                        packages.insert(root.name.clone());
+                    } else {
+                        full = true;
+                    }
+                }
+            }
+        }
+        if gaps.is_empty() && unowned.is_empty() {
+            return None;
+        }
+        full |= !packages.is_empty()
+            && (lang.is_c_family()
+                || coverage.is_some_and(|ps| {
+                    ps.iter()
+                        .any(|p| p.deps.is_none() && !packages.contains(&p.name))
+                }));
+
+        Some(Rule {
+            id: RuleId::Coverage,
+            level: if full {
+                RuleLevel::Full
+            } else {
+                RuleLevel::Widen
+            },
+            hit: true,
+            evidence: Evidence::Coverage {
+                gaps,
+                paths: unowned.into_iter().collect(),
+                binaries,
+                packages,
+            },
+        })
     }
 
     /// The rules that hit, the verdict they give, and the crates of the changed hubs.
@@ -1032,6 +1325,20 @@ impl Diff<'_> {
         if self.verdict == Verdict::Widen {
             parts.extend(self.hub_crates.iter().map(|c| format!("rdeps({c})")));
         }
+        for rule in &self.rules {
+            if let Evidence::Coverage {
+                binaries, packages, ..
+            } = &rule.evidence
+            {
+                parts.extend(binaries.iter().map(|b| format!("({b})")));
+                parts.extend(
+                    packages
+                        .iter()
+                        .filter(|p| !self.hub_crates.contains(p))
+                        .map(|p| format!("rdeps({p})")),
+                );
+            }
+        }
         let mut seen = HashSet::new();
         let mut repeated = HashSet::new();
         for name in self
@@ -1046,19 +1353,13 @@ impl Diff<'_> {
         }
         for t in &self.tests {
             let by_name = format!("test(={})", t.name);
+            if matches!(t.reason, Reason::Coverage) {
+                continue;
+            }
             if repeated.contains(&t.name)
-                && let Some((package, rest)) = t.id.as_deref().and_then(|id| id.split_once("::"))
-                && let Some((target, _)) = rest.split_once("::")
-                && let Some((kind, binary)) = target.split_once(':')
-                && matches!(
-                    kind,
-                    "test" | "lib" | "bin" | "example" | "bench" | "proc-macro"
-                )
+                && let Some(binary) = binary_filter(t.record)
             {
-                let kind = if kind == "proc-macro" { "lib" } else { kind };
-                parts.push(format!(
-                    "(package(={package}) & kind({kind}) & binary(={binary}) & {by_name})"
-                ));
+                parts.push(format!("({binary} & {by_name})"));
             } else {
                 parts.push(by_name);
             }
@@ -1066,7 +1367,12 @@ impl Diff<'_> {
         if parts.is_empty() {
             return "# 선택된 테스트 없음".into();
         }
-        format!("cargo nextest run -E '{}'", parts.join(" |\n  "))
+        let workspace = if self.rules.iter().any(|r| r.id == RuleId::Coverage) {
+            " --workspace"
+        } else {
+            ""
+        };
+        format!("cargo nextest run{workspace} -E '{}'", parts.join(" |\n  "))
     }
 
     /// The ctest command for this verdict (C and C++ data), as the viewer shows it: the selected

@@ -22,9 +22,9 @@ pub(crate) struct ProcessResult {
     pub test_edges: Vec<(usize, Site)>,
     pub product_edges: Vec<(usize, Site)>,
     pub exec_sites: HashSet<(usize, usize)>,
-    pub test_argvs: HashMap<(usize, usize), Argvs>,
     test_dispatch: HashMap<(usize, usize), BTreeSet<usize>>,
     pub unresolved: BTreeSet<(usize, Pos)>,
+    pub unresolved_tests: HashSet<usize>,
 }
 
 impl ProcessResult {
@@ -48,6 +48,7 @@ enum Rule {
 enum Origin {
     CargoBinExe(String, String),
     CurrentExe(usize),
+    External,
     Param(usize, bool),
     Dynamic,
 }
@@ -583,7 +584,12 @@ impl Lower<'_, '_> {
                 |s| is_command_method_sym(s, "new"),
             );
             if is_command {
-                return vec![Flow::Command(arg.flow.clone())];
+                let flow = if arg.flow.is_empty() && matches!(arg.arg, Literal::Known(_)) {
+                    vec![Flow::Exe(Origin::External)]
+                } else {
+                    arg.flow.clone()
+                };
+                return vec![Flow::Command(flow)];
             }
         }
         if let Some(callee) = self.callee(at) {
@@ -1172,15 +1178,9 @@ fn site(to: usize, cond: Option<crate::SiteCond>, via: String) -> Site {
     Site { to, kind: EdgeKind::Spawn, cond, via: Some(via), inferred: true }
 }
 
+#[derive(Default)]
 struct Observations {
-    argvs: Argvs,
     roots: BTreeSet<usize>,
-}
-
-impl Default for Observations {
-    fn default() -> Self {
-        Self { argvs: Some(vec![]), roots: BTreeSet::new() }
-    }
 }
 
 struct TestExecutions<'a, 'b> {
@@ -1198,9 +1198,9 @@ impl TestExecutions<'_, '_> {
                 if let Value::Command(Origin::CargoBinExe(pkg, bin), ..) = value
                     && let Some(main) = self.targets.mains.get(&(pkg.as_str(), bin.as_str()))
                 {
-                    let execution = observed.entry(*main).or_default();
-                    execution.argvs = None;
-                    execution.roots.insert(*main);
+                    observed.entry(*main).or_default().roots.insert(*main);
+                } else if matches!(value, Value::Command(origin, ..) if !matches!(origin, Origin::External)) {
+                    unresolved.insert((self.ctx.defs[f].doc, self.ctx.defs[f].at));
                 }
             }
             return;
@@ -1212,20 +1212,16 @@ impl TestExecutions<'_, '_> {
             }
             for v in values {
                 if let Value::Command(origin, rows, _) = v {
-                    if let Origin::CargoBinExe(pkg, bin) = origin
+                    if let Origin::CargoBinExe(ref pkg, ref bin) = origin
                         && let Some(main) = self.targets.mains.get(&(pkg.as_str(), bin.as_str()))
                     {
                         let execution = observed.entry(*main).or_default();
                         if let Some(rows) = &rows {
-                            execution.roots.extend(rows.iter().map(|row| self.targets.declared(&bin, row).map_or(*main, |(root, _)| root)));
+                            execution.roots.extend(rows.iter().map(|row| self.targets.declared(bin, row).map_or(*main, |(root, _)| root)));
                         } else {
                             execution.roots.insert(*main);
                         }
-                        execution.argvs = execution.argvs.take().zip(rows).and_then(|(mut all, rows)| {
-                            extend(&mut all, rows);
-                            (all.len() <= ARGV_MAX).then_some(all)
-                        });
-                    } else {
+                    } else if !matches!(origin, Origin::External) {
                         unresolved.insert((self.ctx.defs[f].doc, *at));
                     }
                 }
@@ -1256,12 +1252,16 @@ fn test_edges(ctx: &Ctx, bodies: &HashMap<usize, Body>, sorted: &[usize], target
     let executions = TestExecutions { eval: Eval { bodies, summaries: None }, summaries: &summaries, ctx, targets };
     for f in sorted.iter().copied().filter(|&f| ctx.defs[f].role == Role::Test) {
         let mut observed = HashMap::new();
-        executions.collect(f, &[], 0, &mut observed, &mut result.unresolved);
+        let mut test_unresolved = BTreeSet::new();
+        executions.collect(f, &[], 0, &mut observed, &mut test_unresolved);
+        if !test_unresolved.is_empty() {
+            result.unresolved_tests.insert(f);
+            result.unresolved.extend(test_unresolved);
+        }
         for (main, execution) in observed {
             if execution.roots.iter().any(|&root| root != main) {
                 result.test_dispatch.insert((f, main), execution.roots);
             }
-            result.test_argvs.insert((f, main), execution.argvs);
         }
     }
 }

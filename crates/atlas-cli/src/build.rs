@@ -1653,6 +1653,7 @@ mod tests {
                 index: None,
                 crates: Vec::new(),
                 base: atlas_model::schema::Base {
+                    test_coverage: None,
                     commit: BaseCommit {
                         sha: "abc".into(),
                         title: None,

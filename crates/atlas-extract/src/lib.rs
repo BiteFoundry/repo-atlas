@@ -22,7 +22,6 @@ mod callable;
 mod callback;
 pub mod cfg;
 mod clap_builder;
-mod cli_guard;
 pub mod conditions;
 pub mod config;
 mod const_init;
@@ -1408,6 +1407,7 @@ fn collect_dyn_sites(input: &SiteInputs, impls: &TraitImpls<'_>) -> Vec<generic:
         members,
         resolved,
         target_cfg,
+        ..
     } = *input;
     let ix = ctx.ix;
     let linkable = ctx.ws.linkable();
@@ -2013,12 +2013,11 @@ fn build_tests(
     members: &HashSet<&str>,
     skip_doc: &[bool],
     test_entry_ctxs: &HashMap<(usize, usize), Vec<String>>,
-    read: &dyn Fn(&str) -> Option<String>,
+    process_gaps: &HashSet<usize>,
     report: &mut BuildReport,
 ) -> Vec<Test> {
     let (ix, defs, ids) = (ctx.ix, ctx.defs, ctx.ids);
     let dep_index = test_deps::TestDepIndex::build(ctx, defs, members, skip_doc);
-    let mut file_exists = HashMap::new();
     let mut tests = Vec::new();
     let mut seen_test_ids: HashMap<String, usize> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
@@ -2083,7 +2082,17 @@ fn build_tests(
             id = format!("{id}#{n}");
         }
         let deps = dep_index.deps_for_test(ctx, defs, &helper_defs, &seen, &entry_defs);
-        let input_files = test_deps::test_input_files(ctx, i, read, &mut file_exists);
+        let mut unresolved = Vec::new();
+        if process_gaps.contains(&i) {
+            unresolved.push("unresolved child-process target".into());
+        }
+        let input_files = test_deps::test_input_files(
+            ctx,
+            std::iter::once(i).chain(helper_defs),
+            &mut unresolved,
+        );
+        unresolved.sort_unstable();
+        unresolved.dedup();
         tests.push(Test {
             id: Some(id),
             name: d.sym.crate_path(),
@@ -2091,9 +2100,10 @@ fn build_tests(
             kind: Some(if d.integration { "통합" } else { "단위" }.into()),
             framework: None,
             entry: Some(entry),
-            deps: (!deps.is_empty()).then_some(deps),
+            deps: Some(deps),
             entry_ctx: (!entry_ctx.is_empty()).then_some(entry_ctx),
-            input_files,
+            input_files: Some(input_files),
+            unresolved: (!unresolved.is_empty()).then_some(unresolved),
             since: None,
         });
     }
@@ -2484,7 +2494,7 @@ pub fn extract_with_mir(
         &members,
         &skip_doc,
         &test_entry_ctxs,
-        input.read,
+        &process_res.unresolved_tests,
         &mut report,
     );
     timings[2].wall_ms += start_tests.elapsed().as_secs_f64() * 1000.0;
@@ -2518,6 +2528,30 @@ pub fn extract_with_mir(
         index: None,
         crates,
         base: Base {
+            test_coverage: Some(
+                ws.packages
+                    .iter()
+                    .map(|p| {
+                        let mut deps: Vec<_> = p
+                            .dep_edges
+                            .iter()
+                            .flatten()
+                            .map(|d| d.package.clone())
+                            .chain(p.deps.iter().flatten().cloned())
+                            .chain(p.dev_deps.iter().flatten().cloned())
+                            .collect();
+                        deps.sort_unstable();
+                        deps.dedup();
+                        atlas_model::schema::TestPackage {
+                            name: p.name.clone(),
+                            dir: p.dir.clone(),
+                            deps: (p.dep_edges.is_some()
+                                || (p.deps.is_some() && p.dev_deps.is_some()))
+                            .then_some(deps),
+                        }
+                    })
+                    .collect(),
+            ),
             commit: input.commit.clone(),
             functions,
             edges,

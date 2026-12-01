@@ -55,6 +55,7 @@ fn rule_label(app: &App, r: RuleId) -> &'static str {
     match r {
         RuleId::Deps => "의존성 또는 빌드 파일 변경",
         RuleId::Coupling => "데이터로 결합된 코드 변경",
+        RuleId::Coverage => "테스트 의존성 분석 공백",
         RuleId::Hub => "공통 유틸 변경",
         RuleId::Dyn if app.lang.is_c_family() => "가상 함수 구현체를 거치는 경로",
         RuleId::Dyn => "dyn 구현체를 거치는 경로",
@@ -104,6 +105,12 @@ fn group_label<'a>(app: &App<'a>, id: &str) -> &'a str {
 fn rule_detail(app: &App, r: &atlas_engine::Rule) -> String {
     let couplings = app.atlas.couplings.as_deref().unwrap_or_default();
     match (&r.evidence, r.hit) {
+        (Evidence::Coverage { gaps, paths, .. }, _) => gaps
+            .iter()
+            .chain(paths)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", "),
         (Evidence::Deps { paths }, true) => format!(
             "{} 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.",
             paths.join(", ")
@@ -157,6 +164,7 @@ fn rule_detail(app: &App, r: &atlas_engine::Rule) -> String {
 /// text.ts `reasonText`
 fn reason_text(app: &App, r: &Reason) -> String {
     match r {
+        Reason::Coverage => "분석 공백으로 확대된 실행 범위".into(),
         Reason::New => "이 비교에서 추가된 테스트".into(),
         Reason::Call { function, d } => {
             let how = if *d == 1 {

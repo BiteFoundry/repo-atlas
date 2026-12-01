@@ -27,14 +27,14 @@ export interface Test { name: string; cr?: string; kind: string; entry: string[]
 export interface Group { id: string; label: string; fns: string[]; note: string }
 export type Reason = { kind: 'new' } | { kind: 'call'; fn: string; d: number } | { kind: 'data'; group: string; fn: string }
   | { kind: 'dep'; depKind: 'const' | 'type' | 'helper'; id: string }
-  | { kind: 'inputFile'; path: string };
+  | { kind: 'inputFile'; path: string } | { kind: 'coverage' };
 export interface Impact { c: Cmd; d: number; ind: number; via: string; kind: 'new' | 'dir' | 'ind' | 'data'; ids: string[]; edges: EdgeV[]; group?: Group }
-export interface Rule { id: 'deps' | 'coupling' | 'hub' | 'dyn'; level: 'full' | 'widen' | 'info'; hit: boolean; evidence: Record<string, unknown> }
+export interface Rule { id: 'deps' | 'coupling' | 'hub' | 'coverage' | 'dyn'; level: 'full' | 'widen' | 'info'; hit: boolean; evidence: Record<string, unknown> }
 export interface Diff {
   bi: number; hi: number; readonly U: Snap; st: Record<string, 'add' | 'mod' | 'del'>; n: { add: number; mod: number; del: number };
   eAdd: number; eDel: number; cmdNew: string[]; files: { path: string; add: number; del: number; sha: string }[];
   impact: Impact[]; tests: (Test & { reason: Reason })[]; skipped: (Test & { reason: null })[]; rules: Rule[];
-  verdict: 'select' | 'widen' | 'full'; hubCrates: string[]; testCommand: string;
+  verdict: 'select' | 'widen' | 'full'; hubCrates: string[]; packageScope: string[]; testCommand: string;
 }
 export interface Commit extends S.Commit { when: string; base?: boolean }
 export interface Atlas {
@@ -439,7 +439,7 @@ export function load(src: Source): Atlas {
       eAdd: r.edges.added.length, eDel: r.edges.removed.length, cmdNew: r.commandsAdded, files: r.files, impact,
       tests: (r.testIndex as number[]).map((t, j) => Object.assign({}, r.testRows?.[j] ? toTest(r.testRows[j]) : tests[t], { reason: r.tests[j].reason as Reason })),
       skipped: (r.skippedIndex as number[]).map((t, j) => Object.assign({}, r.skippedRows?.[j] ? toTest(r.skippedRows[j]) : tests[t], { reason: null })),
-      rules: r.rules, verdict: r.verdict, hubCrates: r.hubCrates, testCommand: r.testCommand,
+      rules: r.rules, verdict: r.verdict, hubCrates: r.hubCrates, packageScope: r.packageScope, testCommand: r.testCommand,
     };
   }
   const snapshot = (i: number): Snap => build('s:' + i);

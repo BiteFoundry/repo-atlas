@@ -213,7 +213,7 @@ export function ImpactView(): JSX.Element {
       <div class="ihead"><span class="label">{one ? '커밋 1개' : '커밋 ' + (D.hi - D.bi) + '개'}</span><h2>{one ? hc.title : bc.sha + ' 이후 ' + (D.hi - D.bi) + '개 커밋'}</h2>
         <span class="range">{bc.sha + '..' + hc.sha + (one && hc.pr ? ' · PR #' + hc.pr : '') + ' · ' + hc.when + ' 머지 · 파일 ' + D.files.length + '개'}</span></div>
       <div class={'verdict v-' + D.verdict}><span class="label">PR 단계 테스트 판정</span><h3>{vd[0]}</h3><p>{vd[1] + '. ' + (hit.length ? '걸린 규칙: ' + hit.map(r => ruleLabel(r.id)).join(', ') + '.' : '걸린 규칙이 없습니다.')}</p>
-        <div class="vstats"><span>바뀐 함수 <b>{fnN}</b>개 (추가 {D.n.add}, 수정 {D.n.mod}, 삭제 {D.n.del})</span><span>호출 관계 <b>+{D.eAdd} −{D.eDel}</b></span><span>영향받는 커맨드 <b>{D.impact.length}</b> / {S.CMDS.length}</span><span>실행할 테스트 <b>{D.verdict === 'full' ? total : D.tests.length}</b> / {total}{D.verdict === 'widen' && D.hubCrates.length ? ' + ' + unit() + ' 범위' : ''}</span></div></div>
+        <div class="vstats"><span>바뀐 함수 <b>{fnN}</b>개 (추가 {D.n.add}, 수정 {D.n.mod}, 삭제 {D.n.del})</span><span>호출 관계 <b>+{D.eAdd} −{D.eDel}</b></span><span>영향받는 커맨드 <b>{D.impact.length}</b> / {S.CMDS.length}</span><span>실행할 테스트 <b>{D.verdict === 'full' ? total : D.tests.length}</b> / {total}{D.verdict === 'widen' && D.packageScope.length ? ' + ' + unit() + ' 범위' : ''}</span></div></div>
       <section class="isec"><span class="label">영향받는 외부 커맨드 {D.impact.length}</span>
         {D.impact.length ? null : <p class="iempty">바뀐 {langWord()} 함수가 없어서 호출 그래프로는 영향받는 커맨드를 찾지 못했습니다.{D.verdict === 'full' ? ' 그래서 아래 규칙에 따라 전체 테스트를 돌립니다.' : ''}</p>}
         <For each={D.impact.slice(0, shownI())}>{x => {

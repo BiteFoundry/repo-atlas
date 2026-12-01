@@ -154,6 +154,11 @@ pub fn delta(old: &Base, new: &Base) -> Delta {
         None
     };
     Delta {
+        test_coverage: if old.test_coverage != new.test_coverage {
+            new.test_coverage.clone()
+        } else {
+            None
+        },
         functions,
         edges,
         commands,
@@ -380,6 +385,7 @@ pub fn extend_with_tip_tests(
             for c in &mut commits {
                 if let Some(added) = added_by_sha.remove(&c.sha) {
                     let d = c.delta.get_or_insert(Delta {
+                        test_coverage: None,
                         functions: None,
                         edges: None,
                         commands: None,
@@ -397,6 +403,7 @@ pub fn extend_with_tip_tests(
                 && let Some(last_commit) = commits.last_mut()
             {
                 let d = last_commit.delta.get_or_insert(Delta {
+                    test_coverage: None,
                     functions: None,
                     edges: None,
                     commands: None,
@@ -482,6 +489,7 @@ pub fn last_snapshot(data: &Atlas) -> Base {
                 .map(|ts| ts.iter().map(without_since).collect())
         });
     Base {
+        test_coverage: s.test_coverage.map(<[_]>::to_vec),
         commit,
         functions: s.functions.values().map(|f| (*f).clone()).collect(),
         edges: s.edges.values().flatten().map(|e| (*e).clone()).collect(),

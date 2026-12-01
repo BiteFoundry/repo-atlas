@@ -1149,6 +1149,7 @@ mod tests {
     // `extend_with_tip_tests`.
     let mut legacy = ab.clone();
     legacy.base.tests = None;
+    legacy.base.test_coverage = None;
     for c in legacy.commits.iter_mut().flatten() {
         if let Some(d) = &mut c.delta {
             d.tests = None;
@@ -1176,7 +1177,13 @@ mod tests {
         let eng_legacy = Engine::new(&legacy_ext).unwrap();
         // Old A..B still selects alpha's `tests::tracks_a` once.
         let d_ab = eng_legacy.diff(0, 1);
-        assert_eq!(d_ab.tests, diff_before_append.tests);
+        let mut expected = diff_before_append.tests.clone();
+        let mut old_record = expected[0].record.clone();
+        if tip_override.is_none() {
+            old_record.deps = None;
+        }
+        expected[0].record = &old_record;
+        assert_eq!(d_ab.tests, expected);
         assert!(d_ab.skipped.is_empty());
         // B..C selects ONLY beta's two new tests; alpha's existing test is skipped, NOT NEW.
         let d_bc = eng_legacy.diff(1, 2);
@@ -1227,6 +1234,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
                 name: "alpha".into(),
             }],
             base: atlas_model::schema::Base {
+                test_coverage: None,
                 commit: commit_meta(sha, sha),
                 functions: vec![
                     atlas_model::schema::Function {
@@ -1281,6 +1289,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
                 merged_at: None,
                 files: Some(vec![]),
                 delta: Some(atlas_model::schema::Delta {
+                    test_coverage: None,
                     functions: None,
                     edges: None,
                     commands: None,
@@ -1314,6 +1323,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
             entry_ctx: None,
             entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
             deps: (!deps.is_empty()).then_some(deps),
+            unresolved: None,
             input_files: None,
             since: since.map(String::from),
         }
@@ -1620,13 +1630,14 @@ fn direct_include_str_selects_only_the_reader_across_history() {
 }
 #[test]
 fn reads_input() {
-    assert_eq!(include_str!("../data/value.txt"), "old");
+    assert_eq!(include_str!("../data/value.rs"), "old");
 }
 #[test]
 fn independent() {
     assert_eq!(1, 1);
 }
 "#;
+    const OTHER: &str = "fn untouched() {\n}\n";
     let source_path = "src/main.rs";
     let names = ["main", "reads_input", "independent"];
     let ws = Workspace {
@@ -1643,22 +1654,33 @@ fn independent() {
         }],
     };
     let index = Index {
-        documents: vec![Document {
-            path: source_path.into(),
-            defs: names
-                .iter()
-                .map(|n| fn_def(SOURCE, "demo", "", n, (*n != "main").then_some("#[test]")))
-                .collect(),
-            refs: vec![Ref {
-                symbol: "rust-analyzer cargo core stdlib macros/builtin/include_str!".into(),
-                at: pos_of(SOURCE, "include_str!", 0, 0),
-            }],
-            locals: vec![],
-            local_occ: vec![],
-            local_info: HashMap::new(),
-        }],
+        documents: vec![
+            Document {
+                path: source_path.into(),
+                defs: names
+                    .iter()
+                    .map(|n| fn_def(SOURCE, "demo", "", n, (*n != "main").then_some("#[test]")))
+                    .collect(),
+                refs: vec![Ref {
+                    symbol: "rust-analyzer cargo core stdlib macros/builtin/include_str!".into(),
+                    at: pos_of(SOURCE, "include_str!", 0, 0),
+                }],
+                locals: vec![],
+                local_occ: vec![],
+                local_info: HashMap::new(),
+            },
+            Document {
+                path: "other/value.rs".into(),
+                defs: vec![fn_def(OTHER, "demo", "", "untouched", None)],
+                refs: vec![],
+                locals: vec![],
+                local_occ: vec![],
+                local_info: HashMap::new(),
+            },
+        ],
         symbols: names
             .iter()
+            .chain(&["untouched"])
             .map(|n| {
                 (
                     sym("demo", &format!("{n}().")),
@@ -1674,8 +1696,8 @@ fn independent() {
     let snapshot = |sha, included: &str, sibling: &str| {
         let files = HashMap::from([
             (source_path, SOURCE.to_string()),
-            ("data/value.txt", included.to_string()),
-            ("other/value.txt", sibling.to_string()),
+            ("data/value.rs", included.to_string()),
+            ("other/value.rs", format!("{OTHER}// {sibling}")),
         ]);
         extract_from(&ws, &index, &files, sha)
     };
@@ -1694,15 +1716,15 @@ fn independent() {
         .iter()
         .find(|t| t.name.ends_with("reads_input"))
         .unwrap();
-    assert_eq!(reader.input_files.as_ref().unwrap(), &["data/value.txt"]);
+    assert_eq!(reader.input_files.as_ref().unwrap(), &["data/value.rs"]);
     let independent = tests
         .iter()
         .find(|t| t.name.ends_with("independent"))
         .unwrap();
     assert!(independent.input_files.as_ref().unwrap().is_empty());
 
-    let unrelated = || step("b000002", "other/value.txt", "old", "new");
-    let relevant = || step("c000003", "data/value.txt", "new", "new");
+    let unrelated = || step("b000002", "other/value.rs", "old", "new");
+    let relevant = || step("c000003", "data/value.rs", "new", "new");
     let full = assemble(base.clone(), vec![unrelated(), relevant()]);
     let partial = assemble(base.clone(), vec![unrelated()]);
     let tip = last_snapshot(&partial);
@@ -1719,7 +1741,7 @@ fn independent() {
     assert_eq!(
         hit.tests[0].reason,
         Reason::InputFile {
-            path: "data/value.txt".into()
+            path: "data/value.rs".into()
         }
     );
     assert_eq!(hit.skipped.len(), 1);
@@ -1737,4 +1759,180 @@ fn independent() {
             .iter()
             .all(|t| t.input_files.is_none())
     );
+}
+
+#[test]
+fn transitive_include_inputs_select_every_code_has_a_case_on_mutation_and_removal() {
+    const SOURCE: &str = r#"fn main() {
+}
+#[cfg(test)]
+fn read_codes() -> &'static str {
+    include_str!("registry.rs")
+}
+#[cfg(test)]
+fn fixture() -> (&'static str, &'static [u8]) {
+    (read_codes(), include_bytes!("../data/expected.bin"))
+}
+#[test]
+fn every_code_has_a_case() {
+    assert!(!fixture().0.is_empty());
+}
+#[test]
+fn dynamic_input() {
+    let _ = include_str!(concat!(env!("OUT_DIR"), "/cases.txt"));
+}
+"#;
+    const REGISTRY: &str = "fn known() {\n}\n";
+    let src = "src/main.rs";
+    let ws = Workspace {
+        packages: vec![Package {
+            name: "demo".into(),
+            targets: vec![Target {
+                name: "demo".into(),
+                kind: vec!["bin".into()],
+                src_path: src.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let names = [
+        "main",
+        "read_codes",
+        "fixture",
+        "every_code_has_a_case",
+        "dynamic_input",
+    ];
+    let document = |path: &str, defs, refs| Document {
+        path: path.into(),
+        defs,
+        refs,
+        locals: vec![],
+        local_occ: vec![],
+        local_info: HashMap::new(),
+    };
+    let snapshot = |sha, source: &str, registry: Option<&str>| {
+        let index = Index {
+            documents: vec![document(
+                src,
+                names
+                    .iter()
+                    .map(|n| {
+                        fn_def(
+                            source,
+                            "demo",
+                            "",
+                            n,
+                            match *n {
+                                "main" => None,
+                                "read_codes" | "fixture" => Some("#[cfg(test)]"),
+                                _ => Some("#[test]"),
+                            },
+                        )
+                    })
+                    .collect(),
+                vec![
+                    Ref {
+                        symbol: sym("demo", "read_codes()."),
+                        at: pos_of(source, "read_codes()", 1, 0),
+                    },
+                    Ref {
+                        symbol: sym("demo", "fixture()."),
+                        at: pos_of(source, "fixture()", 1, 0),
+                    },
+                ],
+            )]
+            .into_iter()
+            .chain(registry.map(|r| {
+                document(
+                    "src/registry.rs",
+                    vec![fn_def(r, "demo", "", "known", None)],
+                    vec![],
+                )
+            }))
+            .collect(),
+            symbols: names
+                .iter()
+                .chain(&["known"])
+                .map(|name| {
+                    (
+                        sym("demo", &format!("{name}().")),
+                        Info {
+                            kind: Kind::Function,
+                            doc: None,
+                            sig: None,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let files = [(src, source.to_owned())]
+            .into_iter()
+            .chain(registry.map(|r| ("src/registry.rs", r.to_owned())))
+            .collect();
+        extract_from(&ws, &index, &files, sha)
+    };
+
+    let base = snapshot("a000001", SOURCE, Some(REGISTRY));
+    let test = |name: &str| {
+        base.tests
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+    };
+    assert_eq!(
+        test("every_code_has_a_case")
+            .input_files
+            .as_deref()
+            .unwrap(),
+        ["data/expected.bin", "src/registry.rs"]
+    );
+    let opaque = test("dynamic_input");
+    assert!(opaque.entry.as_ref().unwrap().is_empty());
+    assert!(opaque.unresolved.as_ref().unwrap()[0].contains("include_str! path"));
+    assert!(validate(&serde_json::to_value(&base).unwrap()).ok());
+
+    let changed = |path: &str, add, del| FileChange {
+        path: path.into(),
+        add,
+        del,
+    };
+    let mutation = Step {
+        commit: commit_meta("b000002", "Change the registry outside any function"),
+        files: vec![changed("src/registry.rs", 1, 0)],
+        atlas: snapshot(
+            "b000002",
+            SOURCE,
+            Some(&format!("{REGISTRY}// extra entry")),
+        ),
+    };
+    let deletion = Step {
+        commit: commit_meta("c000003", "Move the registry"),
+        files: vec![
+            changed("src/registry.rs", 0, 2),
+            changed("src/new-registry.rs", 2, 0),
+        ],
+        atlas: snapshot(
+            "c000003",
+            &SOURCE.replace("registry.rs", "new-registry.rs"),
+            None,
+        ),
+    };
+    let atlas = assemble(base, vec![mutation, deletion]);
+    let engine = Engine::new(&atlas).unwrap();
+    for (before, after) in [(0, 1), (1, 2)] {
+        let diff = engine.diff(before, after);
+        let selected = diff
+            .tests
+            .iter()
+            .find(|t| t.name == "every_code_has_a_case")
+            .unwrap();
+        assert!(matches!(
+            selected.reason,
+            Reason::InputFile { .. } | Reason::Dep { .. }
+        ));
+        assert!(!diff.skipped.iter().any(|t| t.name == selected.name));
+    }
 }

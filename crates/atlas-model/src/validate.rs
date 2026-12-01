@@ -131,7 +131,13 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("noDefaultFeatures", Ty::Bool, Optional),
         ],
         "crate" => &[("id", STR, Required), ("name", STR, Checked)],
+        "testPackage" => &[
+            ("name", STR, Required),
+            ("dir", STR, Required),
+            ("deps", Ty::Arr(&STR), Optional),
+        ],
         "base" => &[
+            ("testCoverage", Ty::Arr(&Ty::Obj("testPackage")), Optional),
             ("commit", Ty::Obj("baseCommit"), Checked),
             ("functions", Ty::Arr(&FUNCTION), Required),
             ("edges", Ty::Arr(&EDGE), Required),
@@ -194,6 +200,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("del", U64, Checked),
         ],
         "delta" => &[
+            ("testCoverage", Ty::Arr(&Ty::Obj("testPackage")), Optional),
             ("functions", Ty::Obj("deltaFunctions"), Optional),
             ("edges", Ty::Obj("deltaEdges"), Optional),
             ("commands", Ty::Obj("deltaCommands"), Optional),
@@ -228,6 +235,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("deps", Ty::Arr(&TEST_DEP), Optional),
             ("entryCtx", Ty::Arr(&TEST_ENTRY_CTX), Optional),
             ("inputFiles", Ty::Arr(&STR), Optional),
+            ("unresolved", Ty::Arr(&STR), Optional),
             ("since", STR, Optional),
         ],
         "testDep" => &[
@@ -1403,6 +1411,7 @@ fn check_test_record(
         && entry.is_empty()
         && items(t, "deps").is_empty()
         && items(t, "inputFiles").is_empty()
+        && items(t, "unresolved").is_empty()
     {
         ck.warn(
             "test_entry_empty",

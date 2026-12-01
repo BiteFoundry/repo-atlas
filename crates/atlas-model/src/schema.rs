@@ -138,6 +138,9 @@ record!(
 record!(Crate { pub id: String, pub name: String });
 
 record!(Base {
+    /// Package roots and dependencies used for widening. Absent in legacy snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_coverage: Option<Vec<TestPackage>>,
     pub commit: BaseCommit,
     pub functions: Vec<Function>,
     pub edges: Vec<Edge>,
@@ -315,6 +318,8 @@ record!(FileChange { pub path: String, pub add: u64, pub del: u64 });
 
 record!(Delta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_coverage: Option<Vec<TestPackage>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub functions: Option<FunctionDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edges: Option<EdgeDelta>,
@@ -388,6 +393,13 @@ record!(TestEntryCtx {
     pub ctx: Vec<String>,
 });
 
+record!(TestPackage {
+    pub name: String,
+    pub dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<Vec<String>>,
+});
+
 record!(Test {
     /// Target-scoped stable identifier distinguishing same-name tests across crates/targets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -409,7 +421,10 @@ record!(Test {
     /// Optional per-entry call contexts entered by this test (absent means unconstrained base state).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_ctx: Option<Vec<TestEntryCtx>>,
-    /// Repository-relative paths directly read by the test (e.g. `include_str!`).
+    /// Analysis gaps in this test and its helpers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<Vec<String>>,
+    /// Repository-relative paths read by the test or its helpers.
     /// `None` means uncollected; `Some(vec![])` means collected with no input files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_files: Option<Vec<String>>,

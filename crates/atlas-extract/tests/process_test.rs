@@ -630,6 +630,7 @@ fn cargo_bin_exe_process_entries_positive_negative_and_diff() {
             merged_at: None,
             files: None,
             delta: Some(Delta {
+                test_coverage: None,
                 functions: Some(FunctionDelta {
                     added: None,
                     modified: Some(vec![f]),
@@ -768,10 +769,16 @@ fn dynamic_arg_stays_conservative() {
 fn normal_flag_reaches_loop() {
     run_cli(&["--mode", "fast"]);
 }
+
+#[test]
+fn unknown_executable() {
+    let exe = std::env::var("APP_UNDER_TEST").unwrap();
+    std::process::Command::new(exe).status().unwrap();
+}
 "#;
 
 #[test]
-fn cli_argv_early_return_guard_filters_flag_tests_and_keeps_unknown_conservative() {
+fn process_entries_follow_all_main_branches_regardless_of_argv() {
     let lib_fns = ["parse_flags", "help_text", "print_keys", "run_loop"];
     let test_fns = [
         "run_cli",
@@ -780,6 +787,7 @@ fn cli_argv_early_return_guard_filters_flag_tests_and_keeps_unknown_conservative
         "keys_via_helper_exits_early",
         "dynamic_arg_stays_conservative",
         "normal_flag_reaches_loop",
+        "unknown_executable",
     ];
     let mut main_refs = vec![
         call_ref(
@@ -877,6 +885,12 @@ fn cli_argv_early_return_guard_filters_flag_tests_and_keeps_unknown_conservative
                     optional_feature: false,
                     ..Default::default()
                 },
+                Target {
+                    name: "cli".into(),
+                    kind: vec!["test".into()],
+                    src_path: "cliapp/tests/cli.rs".into(),
+                    ..Default::default()
+                },
             ],
             deps: Some(Vec::new()),
             dev_deps: Some(Vec::new()),
@@ -914,6 +928,19 @@ fn cli_argv_early_return_guard_filters_flag_tests_and_keeps_unknown_conservative
         config: &Config::default(),
     });
 
+    let opaque = atlas
+        .tests
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|t| t.name == "unknown_executable")
+        .unwrap();
+    assert!(opaque.entry.as_ref().unwrap().is_empty());
+    assert_eq!(
+        opaque.unresolved.as_deref().unwrap(),
+        ["unresolved child-process target"]
+    );
+
     // Validate JSON and packed round-trip.
     let json = serde_json::to_string(&atlas).expect("serialize");
     let val: serde_json::Value = serde_json::from_str(&json).expect("value");
@@ -940,6 +967,7 @@ fn cli_argv_early_return_guard_filters_flag_tests_and_keeps_unknown_conservative
             merged_at: None,
             files: None,
             delta: Some(Delta {
+                test_coverage: None,
                 tests: None,
                 functions: Some(FunctionDelta {
                     added: None,
@@ -958,47 +986,17 @@ fn cli_argv_early_return_guard_filters_flag_tests_and_keeps_unknown_conservative
         (tests, impact)
     };
 
-    // Post-guard `run_loop`: all 3 early-exit flag tests are skipped; dynamic and normal flag
-    // tests remain conservatively selected; `bin:app` impact is preserved.
-    let (sel_loop, imp_loop) = diff_for("cliapp::run_loop");
-    assert_eq!(imp_loop, vec!["bin:app"]);
-    assert_eq!(
-        sel_loop,
-        vec!["dynamic_arg_stays_conservative", "normal_flag_reaches_loop"]
-    );
-
-    // Pre-guard `parse_flags`: ALL 5 tests selected (including `--version`).
-    let (sel_parse, _) = diff_for("cliapp::parse_flags");
-    assert_eq!(
-        sel_parse,
-        vec![
-            "dynamic_arg_stays_conservative",
-            "help_loop_exits_early",
-            "keys_via_helper_exits_early",
-            "normal_flag_reaches_loop",
-            "version_flag_exits_early",
-        ]
-    );
-
-    // Guarded `help_text`: `--help` loop + conservative fallback tests selected; `--version` & `--keys` skipped.
-    let (sel_help, _) = diff_for("cliapp::help_text");
-    assert_eq!(
-        sel_help,
-        vec![
-            "dynamic_arg_stays_conservative",
-            "help_loop_exits_early",
-            "normal_flag_reaches_loop",
-        ]
-    );
-
-    // Guarded `print_keys`: `--keys` helper + conservative fallback tests selected; `--version` & `--help` skipped.
-    let (sel_keys, _) = diff_for("cliapp::print_keys");
-    assert_eq!(
-        sel_keys,
-        vec![
-            "dynamic_arg_stays_conservative",
-            "keys_via_helper_exits_early",
-            "normal_flag_reaches_loop",
-        ]
-    );
+    let all_tests = vec![
+        "dynamic_arg_stays_conservative",
+        "help_loop_exits_early",
+        "keys_via_helper_exits_early",
+        "normal_flag_reaches_loop",
+        "unknown_executable",
+        "version_flag_exits_early",
+    ];
+    for f in ["run_loop", "parse_flags", "help_text", "print_keys"] {
+        let (selected, impact) = diff_for(&format!("cliapp::{f}"));
+        assert_eq!(impact, vec!["bin:app"]);
+        assert_eq!(selected, all_tests, "{f}");
+    }
 }

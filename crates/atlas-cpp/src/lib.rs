@@ -2171,6 +2171,7 @@ fn assemble(
         index: None,
         crates,
         base: Base {
+            test_coverage: None,
             commit: o.commit.clone(),
             functions,
             edges,

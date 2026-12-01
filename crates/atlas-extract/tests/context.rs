@@ -230,6 +230,7 @@ fn diff_selected_tests(atlas: &Atlas, target_fn: &str) -> (Vec<String>, Vec<Stri
         merged_at: None,
         files: None,
         delta: Some(Delta {
+            test_coverage: None,
             tests: None,
             functions: Some(FunctionDelta {
                 added: None,

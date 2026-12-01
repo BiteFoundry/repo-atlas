@@ -2,13 +2,14 @@
 //! edges are grouped by source function in order of first appearance.
 
 use crate::fx::{FxHashSet, FxIndexMap};
-use crate::schema::{Atlas, Command, Commit, Edge, Function, Test};
+use crate::schema::{Atlas, Command, Commit, Edge, Function, Test, TestPackage};
 use std::borrow::Cow;
 
 /// The repository at one commit. Records are borrowed from the atlas, so a snapshot is cheap to
 /// build and a record's address tells which entry of the data it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot<'a> {
+    pub test_coverage: Option<&'a [TestPackage]>,
     pub functions: FxIndexMap<&'a str, &'a Function>,
     /// Outgoing edges by source function id.
     pub edges: FxIndexMap<&'a str, Vec<&'a Edge>>,
@@ -61,6 +62,9 @@ impl<'a> Snapshot<'a> {
     /// added later may point at it again.
     fn apply_deferred(&mut self, commit: &'a Commit, gone: &mut FxHashSet<&'a str>) {
         let Some(delta) = &commit.delta else { return };
+        if let Some(packages) = &delta.test_coverage {
+            self.test_coverage = Some(packages);
+        }
         if let Some(fx) = &delta.functions {
             let back: FxHashSet<&str> = fx
                 .added
@@ -148,6 +152,7 @@ impl<'a> History<'a> {
             map
         });
         let base = Snapshot {
+            test_coverage: atlas.base.test_coverage.as_deref(),
             functions,
             edges,
             commands: atlas.base.commands.iter().collect(),

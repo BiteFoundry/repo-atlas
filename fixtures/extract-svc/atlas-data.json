@@ -20,6 +20,24 @@
   }
  ],
  "base": {
+  "testCoverage": [
+   {
+    "name": "svc-core",
+    "dir": "crates/svc-core"
+   },
+   {
+    "name": "svc-grpc",
+    "dir": "crates/svc-grpc"
+   },
+   {
+    "name": "svc-proto",
+    "dir": "crates/svc-proto"
+   },
+   {
+    "name": "svc-web",
+    "dir": "crates/svc-web"
+   }
+  ],
   "commit": {
    "sha": "0000000",
    "title": "고정 사례"
@@ -756,6 +774,7 @@
    "entry": [
     "svc_core::Stock::take"
    ],
+   "deps": [],
    "inputFiles": []
   }
  ],

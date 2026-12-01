@@ -523,6 +523,7 @@ mod tests {
         merged_at: None,
         files: None,
         delta: Some(Delta {
+            test_coverage: None,
             functions: Some(FunctionDelta {
                 added: None,
                 modified: Some(vec![f]),
@@ -920,6 +921,7 @@ mod tests {
         merged_at: None,
         files: None,
         delta: Some(Delta {
+            test_coverage: None,
             functions: Some(FunctionDelta {
                 added: None,
                 modified: Some(vec![f]),

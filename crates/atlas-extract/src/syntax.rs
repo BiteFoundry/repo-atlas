@@ -512,12 +512,12 @@ pub struct OutOfLineMod {
     pub cfgs: Vec<CfgExpr>,
 }
 
-/// A candidate file read. Nested macro arguments need an index reference to establish
-/// that the outer macro actually expanded them.
+/// A candidate file read from expression syntax or a macro token tree.
 #[derive(Debug)]
-pub struct InputLiteral {
+pub struct IncludeInput {
     pub at: Pos,
-    pub path: String,
+    pub name: &'static str,
+    pub path: Option<String>,
     pub direct: bool,
 }
 
@@ -821,8 +821,8 @@ pub struct Syntax {
     pub returns: Vec<(Pos, Shape)>,
     /// formatting macro calls (`format!`, `println!`, `write!`, …), including nested inside macros
     pub format_macros: Vec<FormatMacro>,
-    /// Literal include_str! candidates, checked against the macro identity in SCIP.
-    pub include_strs: Vec<InputLiteral>,
+    /// File include macro candidates, checked against the macro identity in SCIP.
+    pub include_inputs: Vec<IncludeInput>,
     /// single-identifier `let` bindings with optional written type and full statement range
     pub local_lets: Vec<LocalLet>,
     /// lexical scope ranges (blocks, match arms, loops, closures, `if` expressions)
@@ -932,7 +932,7 @@ impl Syntax {
             field_types,
             returns,
             format_macros,
-            include_strs,
+            include_inputs,
             local_lets,
             lexical_scopes,
             cmd_factories,
@@ -982,7 +982,7 @@ impl Syntax {
         field_types.shrink_to_fit();
         returns.shrink_to_fit();
         format_macros.shrink_to_fit();
-        include_strs.shrink_to_fit();
+        include_inputs.shrink_to_fit();
         local_lets.shrink_to_fit();
         lexical_scopes.shrink_to_fit();
         cmd_factories.shrink_to_fit();
@@ -1883,6 +1883,23 @@ fn serde_field_defaults<'a>(
         }
     }
     out
+}
+
+fn expression_macro(name: &str) -> bool {
+    is_format_macro_name(name)
+        || matches!(
+            name,
+            "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug_assert"
+                | "debug_assert_eq"
+                | "debug_assert_ne"
+                | "dbg"
+                | "vec"
+                | "matches"
+                | "format_args"
+        )
 }
 
 fn is_format_macro_name(name: &str) -> bool {
@@ -3230,23 +3247,26 @@ impl Walker<'_> {
     }
 
     fn record_macro(&mut self, name_ident: &syn::Ident, tokens: TokenStream, direct: bool) {
-        if name_ident == "include_str" {
+        let name = name_ident.to_string();
+        if let Some(name) = match name.as_str() {
+            "include_str" => Some("include_str"),
+            "include_bytes" => Some("include_bytes"),
+            _ => None,
+        } {
             use syn::parse::Parser;
             let args = syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated;
-            if let Ok(literals) = args.parse2(tokens)
-                && literals.len() == 1
-                && let Some(path) = literals.first()
-                && path.suffix().is_empty()
-            {
-                self.out.include_strs.push(InputLiteral {
-                    at: self.pos(name_ident.span().start()),
-                    path: path.value(),
-                    direct,
-                });
-            }
+            let path = args.parse2(tokens).ok().and_then(|literals| {
+                let path = literals.first()?;
+                (literals.len() == 1 && path.suffix().is_empty()).then(|| path.value())
+            });
+            self.out.include_inputs.push(IncludeInput {
+                at: self.pos(name_ident.span().start()),
+                name,
+                path,
+                direct,
+            });
             return;
         }
-        let name = name_ident.to_string();
         if !is_format_macro_name(&name) {
             return;
         }
@@ -3269,7 +3289,7 @@ impl Walker<'_> {
         });
     }
 
-    fn scan_tokens_for_macros(&mut self, ts: TokenStream) {
+    fn scan_tokens_for_macros(&mut self, ts: TokenStream, evaluated: bool) {
         let trees: Vec<TokenTree> = ts.into_iter().collect();
         let mut i = 0;
         while i < trees.len() {
@@ -3279,16 +3299,18 @@ impl Walker<'_> {
                 && let Some(TokenTree::Group(g)) = trees.get(i + 2)
             {
                 let name = ident.to_string();
-                if is_format_macro_name(&name) || name == "include_str" {
+                if is_format_macro_name(&name)
+                    || matches!(name.as_str(), "include_str" | "include_bytes")
+                {
                     let syn_ident = syn::Ident::new(&name, ident.span());
-                    self.record_macro(&syn_ident, g.stream(), false);
+                    self.record_macro(&syn_ident, g.stream(), evaluated);
                 }
-                self.scan_tokens_for_macros(g.stream());
+                self.scan_tokens_for_macros(g.stream(), evaluated && expression_macro(&name));
                 i += 3;
                 continue;
             }
             if let TokenTree::Group(g) = &trees[i] {
-                self.scan_tokens_for_macros(g.stream());
+                self.scan_tokens_for_macros(g.stream(), evaluated);
             }
             i += 1;
         }
@@ -4323,13 +4345,14 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
         if let Some(last) = m.path.segments.last() {
-            self.record_macro(
-                &last.ident,
-                m.tokens.clone(),
-                m.path.is_ident("include_str"),
-            );
+            self.record_macro(&last.ident, m.tokens.clone(), m.path.segments.len() == 1);
         }
-        self.scan_tokens_for_macros(m.tokens.clone());
+        let evaluated = m
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| expression_macro(&s.ident.to_string()));
+        self.scan_tokens_for_macros(m.tokens.clone(), evaluated);
         if is_select_macro(m) && self.visit_select(m) {
             return;
         }
@@ -4936,7 +4959,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.call_expected_types.sort_by_key(|(at, _)| *at);
     out.field_types.sort_by_key(|(at, _)| *at);
     out.format_macros.sort_by_key(|m| m.at);
-    out.include_strs.sort_by_key(|input| input.at);
+    out.include_inputs.sort_by_key(|input| input.at);
     out.local_lets.sort_by_key(|l| l.at);
     out.callable.closures.sort_by_key(|c| c.at);
     out.callable.call_args.sort_by_key(|c| c.at);
