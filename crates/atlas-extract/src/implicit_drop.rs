@@ -101,9 +101,18 @@ pub(crate) struct MirBasicBlock {
     pub terminator: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CallerError {
+    Ambiguous,
+    ShortArity,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedMirFn<H = MirFnHeader> {
     pub header: H,
+    pub caller: Option<usize>,
+    caller_error: Option<CallerError>,
+    lexical_caller: Option<usize>,
     /// Parameter index (`1..=N`) and raw type string from the `fn` signature.
     pub params: Vec<(u32, String)>,
     /// Return type as printed in the signature, using the same paths as MIR call terminators.
@@ -426,6 +435,9 @@ fn parse_mir_functions_as<H>(
 
         out.push(ParsedMirFn {
             header,
+            caller: None,
+            caller_error: None,
+            lexical_caller: None,
             params,
             return_ty: after_fn[close_p + 1..]
                 .strip_prefix(" -> ")
@@ -2286,16 +2298,14 @@ fn parse_concrete_mir_type(raw: &str) -> Option<MirTypePath> {
 }
 
 /// Converts a 1-based `(line, char_col)` MIR position into a 0-based UTF-8 byte-offset [`Pos`].
-fn mir_pos_to_scip(text: Option<&str>, line_1: u32, col_1: u32) -> Pos {
+fn mir_pos_to_scip(ctx: &Ctx, doc: usize, line_1: u32, col_1: u32) -> Pos {
     let line0 = line_1.saturating_sub(1);
     let char_col0 = col_1.saturating_sub(1) as usize;
-    let byte_col = text
-        .and_then(|t| t.lines().nth(line0 as usize))
-        .map_or(char_col0, |line| {
-            line.char_indices()
-                .nth(char_col0)
-                .map_or(line.len(), |(b, _)| b)
-        });
+    let byte_col = ctx.line(doc, line0).map_or(char_col0, |line| {
+        line.char_indices()
+            .nth(char_col0)
+            .map_or(line.len(), |(b, _)| b)
+    });
     Pos {
         line: line0,
         col: byte_col as u32,
@@ -2438,42 +2448,26 @@ pub(crate) fn innermost_impl<'c, 'a>(
     doc: usize,
     at: Pos,
 ) -> Option<(usize, &'c ImplInfo)> {
-    ctx.syntax[doc]
-        .as_ref()?
-        .impls
-        .iter()
-        .enumerate()
-        .filter(|(_, im)| im.range.contains(at))
-        .max_by_key(|(_, im)| im.range.start)
+    let syn = ctx.syntax[doc].as_ref()?;
+    let i = syn.impl_ranges.find(at, |_| true)?;
+    Some((i, &syn.impls[i]))
 }
 
-/// Matches a MIR `<impl at file:L1:C1: L2:C2>` position to its `ImplInfo` index in `doc`.
+/// Matches a MIR impl header to its source impl, preferring an exact token match.
 fn match_mir_impl_block(ctx: &Ctx, doc: usize, span: &ImplSpan) -> Option<usize> {
     let syn = ctx.syntax[doc].as_ref()?;
-    let impl_pos = mir_pos_to_scip(ctx.text(doc), span.start_line, span.start_col);
-    let mut matches: Vec<(usize, &ImplInfo)> = syn
-        .impls
-        .iter()
-        .enumerate()
-        .filter(|(_, im)| {
-            if !im.range.contains(impl_pos) {
-                return false;
-            }
-            // Match `impl ...` directly or `unsafe impl ...` (where MIR span starts at `unsafe`
-            // right before `impl_at` inside the same impl header, never inside a method body).
-            im.impl_at == impl_pos
-                || (impl_pos < im.impl_at && im.impl_at.line - impl_pos.line <= 1)
+    let pos = mir_pos_to_scip(ctx, doc, span.start_line, span.start_col);
+    syn.impl_ranges
+        .matches(pos)
+        .into_iter()
+        .filter(|&i| {
+            let at = syn.impls[i].impl_at;
+            at == pos || (pos < at && at.line - pos.line <= 1)
         })
-        .collect();
-    if matches.is_empty() {
-        return None;
-    }
-    matches.sort_by_key(|(_, im)| std::cmp::Reverse(im.range.start));
-    // Prefer exact `impl_at` hit, else innermost enclosing impl header.
-    if let Some((idx, _)) = matches.iter().find(|(_, im)| im.impl_at == impl_pos) {
-        return Some(*idx);
-    }
-    Some(matches[0].0)
+        .min_by_key(|&i| {
+            let im = &syn.impls[i];
+            (im.impl_at != pos, std::cmp::Reverse(im.range.start), i)
+        })
 }
 
 /// Computes transitive normal dependency reachability per workspace package index.
@@ -2513,6 +2507,7 @@ fn reachable_workspace_packages(ctx: &Ctx) -> Vec<Option<HashSet<usize>>> {
 const MAX_FIELD_DEPTH: usize = 16;
 
 pub(crate) type WorkspaceTypePaths = HashMap<(usize, String), Vec<(Option<usize>, TypeId)>>;
+type TypePathsByName<'a> = HashMap<&'a str, Vec<(usize, &'a str, &'a [(Option<usize>, TypeId)])>>;
 pub(crate) type ParsedUnit = (Option<(usize, usize)>, bool, Vec<ParsedMirFn>);
 
 struct StructDefInfo {
@@ -2531,9 +2526,18 @@ enum OwnedTy {
     Tuple(Vec<OwnedTy>),
 }
 
+#[derive(Default)]
+struct MirCallerDefs<'a> {
+    methods: HashMap<(usize, usize, &'a str), Vec<usize>>,
+    paths: HashMap<String, Vec<usize>>,
+    names: HashMap<&'a str, Vec<usize>>,
+}
+
 pub(crate) struct DropIndex<'a> {
     ctx: &'a Ctx<'a>,
     defs: &'a [Def],
+    caller_defs: HashMap<&'a str, MirCallerDefs<'a>>,
+    docs_by_path: HashMap<&'a str, Vec<usize>>,
     members: HashSet<String>,
     /// `crate_ident` (`target.name.replace('-', "_")`) -> workspace `(pkg_idx, target_idx)` for lib targets.
     crate_ident_to_lib: HashMap<String, Vec<(usize, usize)>>,
@@ -2875,6 +2879,29 @@ impl<'a> DropIndex<'a> {
             drop_impls.entry(resolved_tid).or_default().push(i);
         }
 
+        let mut caller_defs: HashMap<&str, MirCallerDefs<'_>> = HashMap::new();
+        for (i, d) in defs
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.role == Role::Graph)
+        {
+            let entry = caller_defs.entry(&d.sym.package).or_default();
+            if d.sym.impl_of().is_none() {
+                entry.paths.entry(d.sym.crate_path()).or_default().push(i);
+                if let Some(name) = d.sym.method() {
+                    entry.names.entry(name).or_default().push(i);
+                }
+            } else if let Some(name) = d.sym.method()
+                && let Some((imp, _)) = innermost_impl(ctx, d.doc, d.at)
+            {
+                entry.methods.entry((d.doc, imp, name)).or_default().push(i);
+            }
+        }
+        let mut docs_by_path: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, doc) in ctx.ix.documents.iter().enumerate() {
+            docs_by_path.entry(&doc.path).or_default().push(i);
+        }
+
         // 4. Record MIR-compiled `::drop` impl blocks per `(pkg_idx, target_idx)` from full rustc MIR.
         let mut compiled_drop_impls: HashMap<(usize, usize), HashSet<(usize, usize)>> =
             HashMap::new();
@@ -2891,7 +2918,8 @@ impl<'a> DropIndex<'a> {
                     impl_span, method, ..
                 } = &f.header
                     && method == "drop"
-                    && let Some(doc) = find_doc_for_mir_file(ctx, pi, ti, &impl_span.file)
+                    && let Some(doc) =
+                        find_doc_for_mir_file(ctx, &docs_by_path, pi, ti, &impl_span.file)
                     && let Some(impl_idx) = match_mir_impl_block(ctx, doc, impl_span)
                 {
                     entry.insert((doc, impl_idx));
@@ -2902,6 +2930,8 @@ impl<'a> DropIndex<'a> {
         Self {
             ctx,
             defs,
+            caller_defs,
+            docs_by_path,
             members: members.iter().map(|s| (*s).to_string()).collect(),
             crate_ident_to_lib,
             reachable_pkgs,
@@ -2915,118 +2945,77 @@ impl<'a> DropIndex<'a> {
         }
     }
 
-    /// Resolves a MIR `ParsedMirFn` in `(pkg_idx, target_idx)` to a unique `Role::Graph` caller `Def`.
-    pub(crate) fn resolve_caller(
+    fn resolve_caller(
         &self,
         pkg_idx: usize,
         target_idx: usize,
         func: &ParsedMirFn,
-        stats: &mut AnalysisStats,
+        error: &mut Option<CallerError>,
+        compared: &mut usize,
     ) -> Option<usize> {
-        let pkg_name = self.ctx.ws.packages[pkg_idx].name.as_str();
+        let defs = self
+            .caller_defs
+            .get(self.ctx.ws.packages[pkg_idx].name.as_str())?;
+        let in_target = |i: usize| doc_in_target(self.ctx, self.defs[i].doc, pkg_idx, target_idx);
+        let arity = |i| fn_arity_compatible(self.ctx, self.defs, i, func.params.len());
+        let mut unique = |candidates: &mut dyn Iterator<Item = usize>| {
+            let first = candidates.next()?;
+            if candidates.next().is_some() {
+                *error = Some(CallerError::Ambiguous);
+                return None;
+            }
+            Some(first)
+        };
         match &func.header {
             MirFnHeader::ImplMethod {
                 module_prefix,
                 impl_span,
                 method,
             } => {
-                let doc = find_doc_for_mir_file(self.ctx, pkg_idx, target_idx, &impl_span.file)?;
-                let impl_idx = match_mir_impl_block(self.ctx, doc, impl_span)?;
-                let mut cands: Vec<usize> = self
-                    .defs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| {
-                        d.role == Role::Graph
-                            && d.doc == doc
-                            && d.sym.package == pkg_name
-                            && d.sym.impl_of().is_some()
-                            && d.sym.method() == Some(method.as_str())
-                            && innermost_impl(self.ctx, doc, d.at).map(|(idx, _)| idx)
-                                == Some(impl_idx)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-
-                if !module_prefix.is_empty() && cands.len() > 1 {
-                    cands.retain(|&i| {
-                        impl_def_matches_prefix(self.ctx, self.defs, i, module_prefix)
-                    });
-                }
-                match cands.as_slice() {
-                    [one] => Some(*one),
-                    [] => None,
-                    _ => {
-                        stats.ambiguous_callers += 1;
-                        None
-                    }
-                }
+                let doc = find_doc_for_mir_file(
+                    self.ctx,
+                    &self.docs_by_path,
+                    pkg_idx,
+                    target_idx,
+                    &impl_span.file,
+                )?;
+                let imp = match_mir_impl_block(self.ctx, doc, impl_span)?;
+                let cands = defs.methods.get(&(doc, imp, method.as_str()))?;
+                unique(&mut cands.iter().copied().filter(|&i| {
+                    *compared += 1;
+                    module_prefix.is_empty()
+                        || cands.len() == 1
+                        || impl_def_matches_prefix(self.ctx, self.defs, i, module_prefix)
+                }))
             }
             MirFnHeader::PathFn { segments } => {
-                let joined = segments.join("::");
-                let exact: Vec<usize> = self
-                    .defs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| {
-                        d.role == Role::Graph
-                            && d.sym.package == pkg_name
-                            && d.sym.impl_of().is_none()
-                            && doc_in_target(self.ctx, d.doc, pkg_idx, target_idx)
-                            && d.sym.crate_path() == joined
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                match exact.as_slice() {
-                    [one] => {
-                        if fn_arity_compatible(self.ctx, self.defs, *one, func.params.len()) {
-                            return Some(*one);
-                        }
-                        return None;
-                    }
-                    [] => {}
-                    _ => {
-                        stats.ambiguous_callers += 1;
-                        return None;
-                    }
-                }
-
-                // Single bare segment: rustc `trimmed_def_paths` omits module prefixes for free
-                // functions when unambiguous in the crate. Accept ONLY if there is a unique active
-                // free function with that name in `(pkg_idx, target_idx)` and compatible arity.
-                if segments.len() == 1 {
-                    let name = segments[0].as_str();
-                    let free_cands: Vec<usize> = self
-                        .defs
+                if let Some(cands) = defs.paths.get(&segments.join("::")) {
+                    let mut candidates = cands
                         .iter()
-                        .enumerate()
-                        .filter(|(_, d)| {
-                            d.role == Role::Graph
-                                && d.sym.package == pkg_name
-                                && d.sym.impl_of().is_none()
-                                && !self.ctx.ix.is_trait_method(&d.symbol)
-                                && doc_in_target(self.ctx, d.doc, pkg_idx, target_idx)
-                                && d.sym.method() == Some(name)
+                        .copied()
+                        .filter(|&i| {
+                            *compared += 1;
+                            in_target(i)
                         })
-                        .map(|(i, _)| i)
-                        .collect();
-                    match free_cands.as_slice() {
-                        [one] => {
-                            if fn_arity_compatible(self.ctx, self.defs, *one, func.params.len()) {
-                                return Some(*one);
-                            }
-                            stats.unresolved_short_callers += 1;
-                            None
-                        }
-                        [] => None,
-                        _ => {
-                            stats.ambiguous_callers += 1;
-                            None
-                        }
+                        .peekable();
+                    if candidates.peek().is_some() {
+                        return unique(&mut candidates).filter(|&i| arity(i));
                     }
-                } else {
-                    None
                 }
+                let [name] = segments.as_slice() else {
+                    return None;
+                };
+                let i = unique(
+                    &mut defs.names.get(name.as_str())?.iter().copied().filter(|&i| {
+                        *compared += 1;
+                        !self.ctx.ix.is_trait_method(&self.defs[i].symbol) && in_target(i)
+                    }),
+                )?;
+                if !arity(i) {
+                    *error = Some(CallerError::ShortArity);
+                    return None;
+                }
+                Some(i)
             }
         }
     }
@@ -3352,7 +3341,7 @@ impl<'a> DropIndex<'a> {
         let param_pos = func.params.iter().position(|(id, _)| *id == local_id)?;
         let caller = &self.defs[caller_idx];
         let syn = self.ctx.syntax[caller.doc].as_ref()?;
-        let sig = syn.fn_sigs.iter().find(|s| s.at == caller.at)?;
+        let sig = syn.fn_sig_at(caller.at)?;
         if sig.inputs.len() != func.params.len() {
             return None;
         }
@@ -3513,7 +3502,7 @@ fn fn_arity_compatible(ctx: &Ctx, defs: &[Def], idx: usize, mir_params: usize) -
     let Some(syn) = ctx.syntax[d.doc].as_ref() else {
         return true;
     };
-    let Some(sig) = syn.fn_sigs.iter().find(|s| s.at == d.at) else {
+    let Some(sig) = syn.fn_sig_at(d.at) else {
         return true;
     };
     sig.inputs.len() == mir_params
@@ -3574,39 +3563,34 @@ fn match_mir_unit_target(ctx: &Ctx, unit: &MirUnit) -> Option<(usize, usize)> {
 /// Matches a MIR `<impl at file:...>` path to a unique SCIP document in `(pkg_idx, target_idx)`.
 fn find_doc_for_mir_file(
     ctx: &Ctx,
+    docs_by_path: &HashMap<&str, Vec<usize>>,
     pkg_idx: usize,
     target_idx: usize,
     mir_file: &str,
 ) -> Option<usize> {
     let norm = norm_slash(mir_file);
-    // Exact path match across docs in target.
-    for (di, d) in ctx.ix.documents.iter().enumerate() {
-        if d.path == norm && doc_in_target(ctx, di, pkg_idx, target_idx) {
-            return Some(di);
-        }
-    }
-    // Absolute path suffix match (`C:/.../crates/foo/src/bar.rs` ends with `/crates/foo/src/bar.rs`).
-    let suffix_matches: Vec<usize> = ctx
-        .ix
-        .documents
-        .iter()
-        .enumerate()
-        .filter(|&(di, d)| {
-            doc_in_target(ctx, di, pkg_idx, target_idx) && norm.ends_with(&format!("/{}", d.path))
-        })
-        .map(|(di, _)| di)
-        .collect();
-    if suffix_matches.len() == 1 {
-        Some(suffix_matches[0])
-    } else {
-        None
-    }
+    let matching = |path: &str| {
+        docs_by_path
+            .get(path)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&doc| doc_in_target(ctx, doc, pkg_idx, target_idx))
+    };
+    matching(&norm).next().or_else(|| {
+        let mut matches = norm
+            .match_indices('/')
+            .flat_map(|(i, _)| matching(&norm[i + 1..]));
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    })
 }
 
 pub(crate) struct MirEdges {
     pub sites: Vec<(usize, Site)>,
     pub drop_stats: AnalysisStats,
     pub direct_calls: DirectCalls,
+    pub timings: Vec<crate::PhaseTiming>,
 }
 
 /// Extracts MIR call sites, direct call pairs and implicit Drop diagnostic counts.
@@ -3622,46 +3606,99 @@ pub(crate) fn analyze_edges(
         units_received: mir.len(),
         ..AnalysisStats::default()
     };
+    use crate::PhaseTiming;
+    use std::time::Instant;
+
+    let mut timings = Vec::new();
     if mir.is_empty() {
         return MirEdges {
             sites: Vec::new(),
             drop_stats: stats,
             direct_calls: DirectCalls::new(),
+            timings: ["mir.parse", "mir.map_callers", "mir.drop_flow"]
+                .map(PhaseTiming::empty)
+                .into(),
         };
     }
 
-    let parsed_units: Vec<ParsedUnit> = mir
-        .iter()
-        .map(|unit| {
-            let target = match_mir_unit_target(ctx, unit);
-            let full = is_full_rustc_mir(&unit.text);
-            let fns = if target.is_some() {
-                parse_mir_functions(&unit.text)
-            } else {
-                Vec::new()
-            };
-            (target, full, fns)
-        })
-        .collect();
+    let start = Instant::now();
+    let weight = |i: usize| mir[i].text.len();
+    let mut parsed_units: Vec<ParsedUnit> = crate::par::map(mir.len(), weight, |i| {
+        let unit = &mir[i];
+        let target = match_mir_unit_target(ctx, unit);
+        let full = is_full_rustc_mir(&unit.text);
+        let fns = if target.is_some() {
+            parse_mir_functions(&unit.text)
+        } else {
+            Vec::new()
+        };
+        (target, full, fns)
+    });
 
     stats.units_matched = parsed_units.iter().filter(|(t, _, _)| t.is_some()).count();
     stats.functions_parsed = parsed_units.iter().map(|(_, _, fns)| fns.len()).sum();
 
+    timings.push(PhaseTiming::new(
+        "mir.parse",
+        start,
+        &[("mirBodies", stats.functions_parsed)],
+    ));
+    let start = Instant::now();
     let drop_index = DropIndex::build(ctx, defs, members, skip_doc, &parsed_units);
-    let direct_calls = mir_base::direct_calls(&drop_index, &parsed_units, mir, exec);
-    let mut conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
-    conversions.extend(sugar::mir_edges(ctx, &drop_index, &parsed_units, mir, exec));
-    conversions.extend(std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir));
-    conversions.extend(crate::fnptr::mir_edges(ctx, &drop_index, &parsed_units));
-    conversions.extend(registered::mir_edges(ctx, &drop_index, &parsed_units));
-    if drop_index.drop_impls.is_empty() {
-        return MirEdges {
-            sites: conversions,
-            drop_stats: stats,
-            direct_calls,
-        };
+    let mut compared = 0;
+    for (target, _, fns) in &mut parsed_units {
+        let Some((pkg, ti)) = *target else { continue };
+        for f in fns {
+            let mut error = None;
+            f.caller = drop_index.resolve_caller(pkg, ti, f, &mut error, &mut compared);
+            f.caller_error = error;
+            f.lexical_caller = f
+                .caller
+                .or_else(|| mir_base::lexical_caller(&drop_index, (pkg, ti), f, &mut compared));
+        }
     }
-
+    timings.push(PhaseTiming::new(
+        "mir.map_callers",
+        start,
+        &[
+            ("callerLookups", stats.functions_parsed),
+            ("defsCompared", compared),
+        ],
+    ));
+    let start = Instant::now();
+    let mut type_paths = TypePathsByName::new();
+    for ((pkg, path), entries) in &drop_index.type_by_path {
+        let name = path.rsplit("::").next().unwrap_or(path);
+        type_paths
+            .entry(name)
+            .or_default()
+            .push((*pkg, path, entries));
+    }
+    let ((direct_calls, sugar), (mut conversions, generic)) = crate::par::both(
+        || {
+            crate::par::both(
+                || mir_base::direct_calls(&drop_index, &parsed_units, mir, &type_paths, exec),
+                || sugar::mir_edges(ctx, &drop_index, &parsed_units, mir, &type_paths, exec),
+            )
+        },
+        || {
+            crate::par::both(
+                || crate::convert::mir_edges(ctx, &drop_index, &parsed_units),
+                || std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir),
+            )
+        },
+    );
+    conversions.extend(sugar);
+    conversions.extend(generic);
+    conversions.extend(crate::fnptr::mir_edges(ctx, &parsed_units));
+    conversions.extend(registered::mir_edges(ctx, &drop_index, &parsed_units));
+    timings.push(PhaseTiming::new(
+        "mir.call_edges",
+        start,
+        &[("directCallPairs", direct_calls.len())],
+    ));
+    let start = Instant::now();
+    let has_drops = !drop_index.drop_impls.is_empty();
     // Track per-(caller, callee) whether normal and/or unwind paths exist; preserve deterministic order.
     let mut pair_order: Vec<(usize, usize)> = Vec::new();
     let mut pair_kinds: HashMap<(usize, usize), (bool, bool)> = HashMap::new();
@@ -3684,18 +3721,28 @@ pub(crate) fn analyze_edges(
         }
     };
 
-    for (target_key, _, fns) in &parsed_units {
+    let analyses = crate::par::map(if has_drops { mir.len() } else { 0 }, weight, |i| {
+        parsed_units[i]
+            .2
+            .iter()
+            .map(analyze_fn_drops)
+            .collect::<Vec<_>>()
+    });
+    for ((target_key, _, fns), analyses) in parsed_units.iter().zip(analyses) {
         let Some((pkg_idx, target_idx)) = *target_key else {
             continue;
         };
-        for func in fns {
-            let analysis = analyze_fn_drops(func);
+        for (func, analysis) in fns.iter().zip(analyses) {
             stats.dead_drops_pruned += analysis.dead_drops.len();
             if analysis.live.is_empty() && analysis.live_projections.is_empty() {
                 continue;
             }
-            let Some(caller_idx) = drop_index.resolve_caller(pkg_idx, target_idx, func, &mut stats)
-            else {
+            let Some(caller_idx) = func.caller else {
+                match func.caller_error {
+                    Some(CallerError::Ambiguous) => stats.ambiguous_callers += 1,
+                    Some(CallerError::ShortArity) => stats.unresolved_short_callers += 1,
+                    None => {}
+                }
                 continue;
             };
             for drop in &analysis.live {
@@ -3783,10 +3830,19 @@ pub(crate) fn analyze_edges(
         ));
     }
     out.extend(conversions);
+    timings.push(PhaseTiming::new(
+        "mir.drop_flow",
+        start,
+        &[(
+            "mirBodies",
+            if has_drops { stats.functions_parsed } else { 0 },
+        )],
+    ));
     MirEdges {
         sites: out,
         drop_stats: stats,
         direct_calls,
+        timings,
     }
 }
 

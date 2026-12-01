@@ -12,6 +12,7 @@ type Target = (usize, usize);
 struct Candidate<'a> {
     def: usize,
     owner: Target,
+    arity: Option<usize>,
     path: String,
     lexical_path: Option<String>,
     self_ty: Option<String>,
@@ -73,13 +74,11 @@ fn unique(mut candidates: impl Iterator<Item = usize>) -> Option<usize> {
 
 fn enclosing_source(ctx: &Ctx, i: usize) -> Option<usize> {
     let d = &ctx.defs[i];
-    let siblings = &ctx.per_doc[d.doc];
-    let before = siblings.partition_point(|&other| ctx.defs[other].range.start < d.range.start);
-    siblings[..before]
-        .iter()
-        .copied()
-        .rev()
-        .find(|&other| ctx.defs[other].range.contains(d.range.start))
+    ctx.fn_ranges[d.doc]
+        .find(d.range.start, |j| {
+            ctx.defs[ctx.per_doc[d.doc][j]].range.start < d.range.start
+        })
+        .map(|j| ctx.per_doc[d.doc][j])
 }
 
 // SCIP can omit the enclosing function from a local function's symbol.
@@ -93,25 +92,29 @@ fn lexical_path(ctx: &Ctx, i: usize) -> String {
     sym.crate_path()
 }
 
-pub(super) fn caller(index: &DropIndex, target: Target, f: &ParsedMirFn) -> Option<usize> {
-    if let Some(def) = index.resolve_caller(target.0, target.1, f, &mut AnalysisStats::default()) {
-        return Some(def);
-    }
+pub(super) fn lexical_caller(
+    index: &DropIndex,
+    target: Target,
+    f: &ParsedMirFn,
+    compared: &mut usize,
+) -> Option<usize> {
     let MirFnHeader::PathFn { segments } = &f.header else {
         return None;
     };
     let path = segments.join("::");
     let package = &index.ctx.ws.packages[target.0].name;
-    unique(index.defs.iter().enumerate().filter_map(|(i, d)| {
-        (d.role == Role::Graph
-            && &d.sym.package == package
-            && d.sym.impl_of().is_none()
-            && d.sym.method() == segments.last().map(String::as_str)
-            && doc_in_target(index.ctx, d.doc, target.0, target.1)
+    let defs = index
+        .caller_defs
+        .get(package.as_str())?
+        .names
+        .get(segments.last()?.as_str())?;
+    unique(defs.iter().copied().filter(|&i| {
+        *compared += 1;
+        let d = &index.defs[i];
+        doc_in_target(index.ctx, d.doc, target.0, target.1)
             && (matches_path(&d.sym.crate_path(), &path)
                 || matches_path(&lexical_path(index.ctx, i), &path))
-            && fn_arity_compatible(index.ctx, index.defs, i, f.params.len()))
-        .then_some(i)
+            && fn_arity_compatible(index.ctx, index.defs, i, f.params.len())
     }))
 }
 
@@ -159,6 +162,10 @@ fn candidates<'a>(
         let lexical_path = (impl_of.is_none() && d.sym.owner_type().is_none())
             .then(|| lexical_path(ctx, i))
             .filter(|lexical| lexical != &path);
+        let arity = ctx.syntax[d.doc]
+            .as_ref()
+            .and_then(|syn| syn.fn_sig_at(d.at))
+            .map(|sig| sig.inputs.len());
         for &owner in targets {
             let crate_name = index.ctx.ws.packages[owner.0].targets[owner.1]
                 .name
@@ -181,6 +188,7 @@ fn candidates<'a>(
             result.entry(name.to_string()).or_default().push(Candidate {
                 def: i,
                 owner,
+                arity,
                 module_end: crate_name.len() + module_len,
                 path: format!("{crate_name}::{path}"),
                 lexical_path: lexical_path.as_ref().map(|p| format!("{crate_name}::{p}")),
@@ -216,9 +224,17 @@ fn impl_spelling(owner: &str) -> Option<(&str, &str)> {
     Some((module, head.strip_prefix("<impl ")?.strip_suffix('>')?))
 }
 
+type NamedCallees<'a, 'c> = HashMap<(&'a str, Option<usize>), Vec<&'a Candidate<'c>>>;
+
+struct CalleeLookup<'a, 'c> {
+    names: NamedCallees<'a, 'c>,
+    types: &'a TypePathsByName<'c>,
+    trait_refs: &'a [HashSet<&'c str>],
+}
+
 fn resolve(
     index: &DropIndex,
-    entries: &HashMap<String, Vec<Candidate<'_>>>,
+    lookup: &CalleeLookup<'_, '_>,
     target: Target,
     from: usize,
     callee: &str,
@@ -233,6 +249,12 @@ fn resolve(
     let base = strip_mir_turbofish(callee).0;
     let (owner, name) = split_last_mir_segment(base).unwrap_or(("", base));
     let name = name.strip_prefix("r#").unwrap_or(name);
+    let exact = lookup.names.get(&(name, Some(args)));
+    let unknown = lookup.names.get(&(name, None));
+    if exact.is_none() && unknown.is_none() {
+        return None;
+    }
+    let candidates = exact.into_iter().chain(unknown).flatten().copied();
     let written = qualified(owner);
     let printed_impl = impl_spelling(owner);
     let raw_receiver = written
@@ -263,23 +285,14 @@ fn resolve(
     let mut matched = BTreeMap::new();
     let mut reexported = BTreeMap::new();
     let mut defaults = BTreeSet::new();
-    for c in entries.get(name).into_iter().flatten() {
-        if !index.impl_visible(target, c.owner)
-            || !fn_arity_compatible(index.ctx, index.defs, c.def, args)
-        {
-            continue;
-        }
+    for c in candidates {
         let matches_trait = |tr: &str| {
             trait_path.as_deref().is_some_and(|t| {
                 matches_trait_path(tr, t)
                     && (t.contains("::")
                         || target.0 == c.owner.0
-                        || c.workspace_trait.is_none_or(|symbol| {
-                            index.ctx.ix.documents[source.doc]
-                                .refs
-                                .iter()
-                                .any(|r| r.symbol.as_ref() == symbol)
-                        }))
+                        || c.workspace_trait
+                            .is_none_or(|symbol| lookup.trait_refs[source.doc].contains(symbol)))
             })
         };
         let matches = match (&c.self_ty, &c.trait_ty, written) {
@@ -309,7 +322,7 @@ fn resolve(
                 if matches_trait(tr)
                     && receiver
                         .as_ref()
-                        .is_some_and(|ty| workspace_type(index, target, ty))
+                        .is_some_and(|ty| workspace_type(index, lookup.types, target, ty))
                 {
                     defaults.insert(c.def);
                 }
@@ -361,14 +374,24 @@ fn resolve(
     picked
 }
 
-fn workspace_type(index: &DropIndex, target: Target, ty: &str) -> bool {
-    index.type_by_path.iter().any(|((pkg, path), entries)| {
-        let package = index.ctx.ws.packages[*pkg].name.replace('-', "_");
-        (matches_path(path, ty) || matches_path(&format!("{package}::{path}"), ty))
-            && entries.iter().any(|(ti, _)| {
-                ti.map_or(*pkg == target.0, |t| index.impl_visible(target, (*pkg, t)))
-            })
-    })
+fn workspace_type(
+    index: &DropIndex,
+    paths: &TypePathsByName<'_>,
+    target: Target,
+    ty: &str,
+) -> bool {
+    let name = ty.rsplit("::").next().unwrap_or(ty);
+    paths
+        .get(name)
+        .into_iter()
+        .flatten()
+        .any(|&(pkg, path, entries)| {
+            let package = index.ctx.ws.packages[pkg].name.replace('-', "_");
+            (matches_path(path, ty) || matches_path(&format!("{package}::{path}"), ty))
+                && entries.iter().any(|(ti, _)| {
+                    ti.map_or(pkg == target.0, |t| index.impl_visible(target, (pkg, t)))
+                })
+        })
 }
 
 // Unnamed bodies inherit their nearest named owner. A named function printed
@@ -437,7 +460,7 @@ fn closure_execution(
     {
         return ClosureExecution::Confirmed;
     }
-    let at = mir_pos_to_scip(ctx.texts[doc].as_deref(), span.start_line, span.start_col);
+    let at = mir_pos_to_scip(ctx, doc, span.start_line, span.start_col);
     exec.closure_execution(from, at)
 }
 
@@ -452,15 +475,17 @@ pub(super) fn direct_calls(
     index: &DropIndex,
     units: &[ParsedUnit],
     raw: &[MirUnit],
+    type_paths: &TypePathsByName<'_>,
     exec: &ExecEvidence,
 ) -> DirectCalls {
-    let mut compiled = HashMap::<usize, HashSet<Target>>::new();
-    let mut bodies = Vec::new();
-    for ((target, _, funcs), raw) in units.iter().zip(raw) {
-        let Some(target) = *target else { continue };
+    let weight = |i: usize| raw[i].text.len();
+    let bodies = crate::par::map(units.len(), weight, |i| {
+        let (target, _, funcs) = &units[i];
+        let target = (*target)?;
+        let raw = &raw[i];
         let mapped: Vec<_> = funcs
             .iter()
-            .filter_map(|f| caller(index, target, f).map(|def| (def, f)))
+            .filter_map(|f| f.lexical_caller.map(|def| (def, f)))
             .collect();
         let owners = mapped.iter().map(|&(def, f)| (&f.header, def)).collect();
         let nested = parse_mir_functions_as(&raw.text, |head| {
@@ -471,22 +496,60 @@ pub(super) fn direct_calls(
             let owner = body_owner(index.ctx, &owners, head)?;
             Some((owner, !name.starts_with('{')))
         });
+        Some((target, mapped, nested))
+    });
+    let mut compiled = HashMap::<usize, HashSet<Target>>::new();
+    for (target, mapped, nested) in bodies.iter().flatten() {
         for i in mapped.iter().map(|&(i, _)| i).chain(
             nested
                 .iter()
                 .filter_map(|f| f.header.1.then_some(f.header.0)),
         ) {
-            compiled.entry(i).or_default().insert(target);
+            compiled.entry(i).or_default().insert(*target);
         }
-        bodies.push((target, mapped, nested));
     }
 
     let by_name = candidates(index.ctx, index, &compiled);
-    let mut pairs = DirectCalls::new();
-    for (target, mapped, nested) in bodies {
+    let workspace_traits: HashSet<_> = by_name
+        .values()
+        .flatten()
+        .filter_map(|c| c.workspace_trait)
+        .collect();
+    let trait_refs: Vec<_> = index
+        .ctx
+        .ix
+        .documents
+        .iter()
+        .map(|doc| {
+            doc.refs
+                .iter()
+                .map(|r| r.symbol.as_ref())
+                .filter(|r| workspace_traits.contains(r))
+                .collect()
+        })
+        .collect();
+    let per_unit = crate::par::map(bodies.len(), weight, |i| {
+        let mut pairs = DirectCalls::new();
+        let Some((target, mapped, nested)) = &bodies[i] else {
+            return pairs;
+        };
+        let mut names = NamedCallees::new();
+        for (name, candidates) in &by_name {
+            for c in candidates
+                .iter()
+                .filter(|c| index.impl_visible(*target, c.owner))
+            {
+                names.entry((name.as_str(), c.arity)).or_default().push(c);
+            }
+        }
+        let lookup = CalleeLookup {
+            names,
+            types: type_paths,
+            trait_refs: &trait_refs,
+        };
         let callers = mapped
-            .into_iter()
-            .map(|(from, f)| (from, &f.blocks, ClosureExecution::Confirmed))
+            .iter()
+            .map(|&(from, f)| (from, &f.blocks, ClosureExecution::Confirmed))
             .chain(nested.iter().map(|f| {
                 let (from, named) = f.header;
                 let execution = match (named, f.params.first()) {
@@ -507,7 +570,7 @@ pub(super) fn direct_calls(
                 .values()
                 .filter_map(|block| call_operand(block.terminator.as_deref()?))
             {
-                if let Some(to) = resolve(index, &by_name, target, from, callee, arity) {
+                if let Some(to) = resolve(index, &lookup, *target, from, callee, arity) {
                     pairs
                         .entry((from, to))
                         .and_modify(|prior| *prior &= inferred)
@@ -515,6 +578,14 @@ pub(super) fn direct_calls(
                 }
             }
         }
+        pairs
+    });
+    let mut pairs = DirectCalls::new();
+    for (pair, inferred) in per_unit.into_iter().flatten() {
+        pairs
+            .entry(pair)
+            .and_modify(|prior| *prior &= inferred)
+            .or_insert(inferred);
     }
     pairs
 }

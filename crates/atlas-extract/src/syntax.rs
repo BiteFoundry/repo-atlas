@@ -670,10 +670,73 @@ impl CallableSyntax {
     }
 }
 
+/// A point lookup over possibly overlapping half-open ranges, retaining input indices.
+#[derive(Debug, Default)]
+pub(crate) struct RangeIndex {
+    starts: Vec<(Pos, usize)>,
+    max_end: Vec<Pos>,
+}
+
+impl RangeIndex {
+    pub(crate) fn new(ranges: impl IntoIterator<Item = Range>) -> Self {
+        let mut ranges: Vec<_> = ranges.into_iter().enumerate().collect();
+        ranges.sort_by_key(|(_, r)| r.start);
+        let leaves = ranges.len().next_power_of_two();
+        let mut max_end = vec![Pos { line: 0, col: 0 }; 2 * leaves];
+        for (i, (_, r)) in ranges.iter().enumerate() {
+            max_end[leaves + i] = r.end;
+        }
+        for i in (1..leaves).rev() {
+            max_end[i] = max_end[2 * i].max(max_end[2 * i + 1]);
+        }
+        let starts = ranges.into_iter().map(|(i, r)| (r.start, i)).collect();
+        Self { starts, max_end }
+    }
+
+    /// Visits the latest starts first and stops at the first accepted index.
+    pub(crate) fn find(&self, at: Pos, mut accept: impl FnMut(usize) -> bool) -> Option<usize> {
+        fn visit(
+            index: &RangeIndex,
+            at: Pos,
+            limit: usize,
+            node: usize,
+            first: usize,
+            width: usize,
+            accept: &mut impl FnMut(usize) -> bool,
+        ) -> Option<usize> {
+            if first >= limit || index.max_end[node] <= at {
+                return None;
+            }
+            if width == 1 {
+                let i = index.starts[first].1;
+                return accept(i).then_some(i);
+            }
+            let half = width / 2;
+            visit(index, at, limit, 2 * node + 1, first + half, half, accept)
+                .or_else(|| visit(index, at, limit, 2 * node, first, half, accept))
+        }
+        let limit = self.starts.partition_point(|&(start, _)| start <= at);
+        visit(self, at, limit, 1, 0, self.max_end.len() / 2, &mut accept)
+    }
+
+    pub(crate) fn matches(&self, at: Pos) -> Vec<usize> {
+        let mut matches = Vec::new();
+        self.find(at, |i| {
+            matches.push(i);
+            false
+        });
+        matches.sort_unstable();
+        matches
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Syntax {
     pub calls: Vec<Call>,
     pub conds: Vec<Cond>,
+    pub(crate) cond_ranges: RangeIndex,
+    cfg_ranges: RangeIndex,
+    pub(crate) impl_ranges: RangeIndex,
     pub arms: Vec<Arm>,
     pub variants: Vec<Variant>,
     /// clap `Parser` and `Args` types
@@ -775,30 +838,34 @@ impl Syntax {
     /// the whole `impl` block around it. rust-analyzer does that for methods an attribute macro
     /// rewrites (`#[async_trait]`, which tonic's service traits use).
     pub fn narrow(&self, at: Pos, outer: Range) -> Option<Range> {
-        let (_, item) = self.fn_items.iter().find(|(p, _)| *p == at)?;
-        let covers_impl = self.impl_blocks.iter().any(|b| {
-            b.start <= item.start
-                && item.end <= b.end
-                && outer.start <= b.start
-                && b.end <= outer.end
+        let i = self.fn_items.partition_point(|(p, _)| *p < at);
+        let &(_, item) = self.fn_items.get(i).filter(|(p, _)| *p == at)?;
+        let covers_impl = self.impl_ranges.find(item.start, |i| {
+            let b = self.impl_blocks[i];
+            item.end <= b.end && outer.start <= b.start && b.end <= outer.end
         });
-        (covers_impl && *item != outer).then_some(*item)
+        (covers_impl.is_some() && item != outer).then_some(item)
     }
 
-    /// Whether a function item is named at `at` (an attribute macro may have turned it into a type).
+    pub(crate) fn fn_sig_at(&self, at: Pos) -> Option<&FnSig> {
+        let i = self.fn_sigs.partition_point(|s| s.at < at);
+        self.fn_sigs.get(i).filter(|s| s.at == at)
+    }
+
+    /// Whether a function item is named at this position.
     pub fn is_fn_at(&self, at: Pos) -> bool {
-        self.fn_items.iter().any(|(p, _)| *p == at)
+        self.fn_items.binary_search_by_key(&at, |(p, _)| *p).is_ok()
     }
 
-    /// Conjunction of file-level `#![cfg(...)]` and every enclosing item/module/impl `#[cfg(...)]`
-    /// scope covering `at`.
+    /// Conjunction of file-level cfg and every enclosing item/module/impl scope.
     pub fn cfgs_at(&self, at: Pos) -> Vec<CfgExpr> {
         let mut out = self.file_cfgs.clone();
-        for (range, expr) in &self.cfg_scopes {
-            if range.contains(at) {
-                out.push(expr.clone());
-            }
-        }
+        out.extend(
+            self.cfg_ranges
+                .matches(at)
+                .into_iter()
+                .map(|i| self.cfg_scopes[i].1.clone()),
+        );
         out
     }
 
@@ -853,6 +920,7 @@ impl Syntax {
             let_closure_ranges,
             mut_bindings,
             callable,
+            ..
         } = self;
         calls.shrink_to_fit();
         conds.shrink_to_fit();
@@ -4781,6 +4849,11 @@ pub fn parse(text: &str) -> Option<Syntax> {
     };
     w.visit_file(&file);
     let mut out = w.out;
+    out.fn_items.sort_by_key(|(at, _)| *at);
+    out.fn_sigs.sort_by_key(|s| s.at);
+    out.cond_ranges = RangeIndex::new(out.conds.iter().map(|cond| cond.range));
+    out.cfg_ranges = RangeIndex::new(out.cfg_scopes.iter().map(|(range, _)| *range));
+    out.impl_ranges = RangeIndex::new(out.impl_blocks.iter().copied());
     out.calls.sort_by_key(|c| c.at);
     out.strings.sort_by_key(|s| s.0);
     out.generics.sort_by_key(|g| g.range.start);

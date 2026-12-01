@@ -1,8 +1,8 @@
 //! Inferred edges for standard Default APIs and concrete standard-trait instantiations.
 use super::{
-    AnalysisStats, DropIndex, MirFnHeader, MirUnit, ParsedMirFn, ParsedUnit, TypeId,
-    find_param_parens, innermost_impl, parse_fn_header, parse_mir_type_base_and_args,
-    split_last_mir_segment, split_mir_call, strip_mir_turbofish,
+    DropIndex, MirFnHeader, MirUnit, ParsedMirFn, ParsedUnit, TypeId, find_param_parens,
+    innermost_impl, parse_fn_header, parse_mir_type_base_and_args, split_last_mir_segment,
+    split_mir_call, strip_mir_turbofish,
 };
 use crate::syntax::TyRaw;
 use crate::{Ctx, EdgeKind, Site};
@@ -399,7 +399,6 @@ pub(super) fn mir_edges(
         .filter_map(|i| Some((i, manual_impl(ctx, i)?)))
         .collect();
     let methods: std::collections::HashSet<_> = declared.values().map(|im| im.method).collect();
-    let mut stats = AnalysisStats::default();
     let mut compiled = Vec::new();
     let mut bounds: HashMap<_, Vec<_>> = HashMap::new();
     let mut defaults = Vec::new();
@@ -408,7 +407,7 @@ pub(super) fn mir_edges(
         for f in fns {
             if let MirFnHeader::ImplMethod { method, .. } = &f.header
                 && methods.contains(method.as_str())
-                && let Some(to) = index.resolve_caller(target.0, target.1, f, &mut stats)
+                && let Some(to) = f.caller
                 && let Some(im) = declared.get(&to)
             {
                 compiled.push((target, to, im));
@@ -418,7 +417,7 @@ pub(super) fn mir_edges(
             if supported.is_empty() && !has_ufcs {
                 continue;
             }
-            let Some(from) = index.resolve_caller(target.0, target.1, f, &mut stats) else {
+            let Some(from) = f.caller else {
                 continue;
             };
             for (api, raw) in supported {
@@ -469,8 +468,7 @@ pub(super) fn mir_edges(
                 let Some(body) = fns.iter().find(|f| f.header == header) else {
                     continue;
                 };
-                let Some(caller) = index.resolve_caller(target.0, target.1, body, &mut stats)
-                else {
+                let Some(caller) = body.caller else {
                     continue;
                 };
                 let doc = ctx.defs[caller].doc;
