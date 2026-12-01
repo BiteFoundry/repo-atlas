@@ -832,3 +832,36 @@ pub(super) fn direct_calls(
     sites.sort_by_key(|(from, site)| (*from, site.to));
     sites
 }
+
+#[cfg(test)]
+mod tests {
+    use super::format_argument;
+
+    #[test]
+    fn formatting_constructors_identify_the_compiler_selected_trait() {
+        for (method, expected) in [
+            ("new_display", "Display"),
+            ("new_debug", "Debug"),
+            ("new_lower_hex", "LowerHex"),
+            ("new_upper_hex", "UpperHex"),
+            ("new_octal", "Octal"),
+            ("new_binary", "Binary"),
+            ("new_pointer", "Pointer"),
+            ("new_lower_exp", "LowerExp"),
+            ("new_upper_exp", "UpperExp"),
+        ] {
+            for krate in ["core", "std"] {
+                let callee = format!("{krate}::fmt::rt::Argument::<'_>::{method}::<&app::Value>");
+                assert_eq!(format_argument(&callee), Some(("&app::Value", expected)));
+            }
+        }
+        assert_eq!(
+            format_argument("tracing_core::field::debug::<app::Value>"),
+            Some(("app::Value", "Debug"))
+        );
+        assert_eq!(
+            format_argument("other::fmt::rt::Argument::new_display::<app::Value>"),
+            None
+        );
+    }
+}

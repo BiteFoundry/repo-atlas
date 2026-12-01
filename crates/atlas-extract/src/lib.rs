@@ -1561,6 +1561,11 @@ fn reference_sites(
             let product_cfg = site_cfg_context(package, resolved, target_cfg, false);
             let test_cfg = site_cfg_context(package, resolved, target_cfg, true);
             for r in &d.refs {
+                let direct = ctx.resolve(&r.symbol, di, r.at);
+                let implementations = narrowed.get(&(di, r.at));
+                if direct.is_none() && implementations.is_none() {
+                    continue;
+                }
                 let Some(from) = ctx.enclosing(di, r.at) else {
                     continue;
                 };
@@ -1571,7 +1576,7 @@ fn reference_sites(
                 };
                 if let Some(syn) = &ctx.syntax[di]
                     && !syn.cfg_active_at(r.at, cfg_context)
-                    && !narrowed.contains_key(&(di, r.at))
+                    && implementations.is_none()
                 {
                     continue;
                 }
@@ -1584,8 +1589,8 @@ fn reference_sites(
                 if !exec.is_executed(di, r.at) {
                     continue;
                 }
-                let cond = ctx.cond_at(di, r.at, from);
-                if let Some(to) = ctx.resolve(&r.symbol, di, r.at) {
+                let cond = std::cell::LazyCell::new(|| ctx.cond_at(di, r.at, from));
+                if let Some(to) = direct {
                     let allow_target = to != from || exec.has_syntax(di);
                     if allow_target && defs[to].role != Role::Test {
                         let inferred_via = exec.inferred_via(di, r.at);
@@ -1603,7 +1608,7 @@ fn reference_sites(
                             Site {
                                 to,
                                 kind,
-                                cond: cond.clone(),
+                                cond: (*cond).clone(),
                                 via: inferred_via.map(str::to_string),
                                 inferred,
                             },
@@ -1620,7 +1625,7 @@ fn reference_sites(
                         continue;
                     }
                 }
-                if let Some(list) = narrowed.get(&(di, r.at)) {
+                if let Some(list) = implementations {
                     // Inside a trait's default method `m1`, `self.m2()` on the same trait cannot run
                     // for a type that overrides `m1` directly.
                     let self_default_m1 = if ix.is_trait_method(&defs[from].symbol)
@@ -1655,7 +1660,7 @@ fn reference_sites(
                                 Site {
                                     to,
                                     kind: EdgeKind::Dyn,
-                                    cond: cond.clone(),
+                                    cond: (*cond).clone(),
                                     via: None,
                                     inferred: true,
                                 },
