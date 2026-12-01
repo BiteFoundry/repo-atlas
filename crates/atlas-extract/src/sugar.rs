@@ -108,7 +108,7 @@ struct Receiver<'a> {
 
 // Rustc can print the defining crate's name after the facade, even when the
 // public extern crate declaration has an alias used by all source references.
-fn crate_reexports(ctx: &Ctx) -> CrateReexports {
+pub(super) fn crate_reexports(ctx: &Ctx) -> CrateReexports {
     let mut routes = CrateReexports::new();
     for (di, doc) in ctx.ix.documents.iter().enumerate() {
         let Some(facade) = ctx.target_of_doc(di) else {

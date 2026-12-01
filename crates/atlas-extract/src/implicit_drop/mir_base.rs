@@ -1,7 +1,9 @@
 //! Direct call pairs from stable textual MIR.
 use super::*;
 use crate::callable::{ClosureExecution, ExecEvidence};
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 // The value is true if every occurrence of the pair is inferred.
 pub(crate) type DirectCalls = BTreeMap<(usize, usize), bool>;
@@ -13,6 +15,7 @@ struct Candidate<'a> {
     path: String,
     lexical_path: Option<String>,
     self_ty: Option<String>,
+    facades: Vec<(Target, String)>,
     module_end: usize,
     trait_ty: Option<String>,
     workspace_trait: Option<&'a str>,
@@ -22,6 +25,24 @@ struct Candidate<'a> {
 fn path_base(raw: &str) -> Option<String> {
     let (path, _) = parse_mir_type_base_and_args(strip_mir_turbofish(raw).0)?;
     Some(path.segments.join("::"))
+}
+
+fn trait_arg_key(raw: &str) -> Option<String> {
+    // MIR erases lifetimes and can shorten argument paths. Keep the rest of
+    // the spelling, including reference mutability and nested arguments.
+    static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])')|'\w+\s*,?|(?:(?:r#)?\w+\s*::\s*)*(?:r#)?(\w+)|([^\s])"#)
+            .unwrap()
+    });
+    let (_, args) = parse_mir_type_base_and_args(raw)?;
+    Some(
+        TOKENS
+            .captures_iter(&args.join(","))
+            .filter_map(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+            .map(|token| token.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 // Stable MIR can omit intervening modules. Compare ordered path segments and
@@ -104,6 +125,7 @@ fn candidates<'a>(
     compiled: &HashMap<usize, HashSet<Target>>,
 ) -> HashMap<String, Vec<Candidate<'a>>> {
     let mut result = HashMap::<String, Vec<Candidate<'a>>>::new();
+    let reexports = super::sugar::crate_reexports(ctx);
     for (&i, targets) in compiled {
         let d = &ctx.defs[i];
         let Some(name) = d.sym.method() else { continue };
@@ -141,6 +163,21 @@ fn candidates<'a>(
             let crate_name = index.ctx.ws.packages[owner.0].targets[owner.1]
                 .name
                 .replace('-', "_");
+            let defines_self = self_ty
+                .as_deref()
+                .and_then(|ty| ty.split_once("::"))
+                .is_some_and(|(root, _)| root == crate_name);
+            let facades = reexports
+                .iter()
+                .filter(|&&(_, origin)| origin == owner && defines_self && trait_ty.is_some())
+                .map(|&(facade, _)| {
+                    let name = &ctx.ws.packages[facade.0].targets[facade.1].name;
+                    (
+                        facade,
+                        format!("{}::{crate_name}::", name.replace('-', "_")),
+                    )
+                })
+                .collect();
             result.entry(name.to_string()).or_default().push(Candidate {
                 def: i,
                 owner,
@@ -148,6 +185,7 @@ fn candidates<'a>(
                 path: format!("{crate_name}::{path}"),
                 lexical_path: lexical_path.as_ref().map(|p| format!("{crate_name}::{p}")),
                 self_ty: self_ty.clone(),
+                facades,
                 trait_ty: trait_ty.clone(),
                 workspace_trait,
                 is_impl: impl_of.is_some(),
@@ -222,7 +260,8 @@ fn resolve(
     }
 
     let base = base.replace("r#", "");
-    let mut matched = BTreeSet::new();
+    let mut matched = BTreeMap::new();
+    let mut reexported = BTreeMap::new();
     let mut defaults = BTreeSet::new();
     for c in entries.get(name).into_iter().flatten() {
         if !index.impl_visible(target, c.owner)
@@ -244,9 +283,22 @@ fn resolve(
             })
         };
         let matches = match (&c.self_ty, &c.trait_ty, written) {
-            (Some(ty), Some(tr), Some(_)) => {
-                receiver.as_deref().is_some_and(|r| matches_path(ty, r)) && matches_trait(tr)
-            }
+            (Some(ty), Some(tr), Some(_)) => receiver.as_deref().is_some_and(|r| {
+                if !matches_trait(tr) {
+                    return false;
+                }
+                let direct = matches_path(ty, r);
+                if !direct
+                    && c.facades.iter().any(|(facade, prefix)| {
+                        index.impl_visible(target, *facade)
+                            && r.strip_prefix(prefix)
+                                .is_some_and(|path| matches_path(ty, path))
+                    })
+                {
+                    reexported.insert(c.def, c);
+                }
+                direct
+            }),
             (Some(ty), None, None) => {
                 receiver.as_deref().is_some_and(|r| matches_path(ty, r))
                     && printed_impl.is_none_or(|(module, _)| {
@@ -273,17 +325,40 @@ fn resolve(
             _ => false,
         };
         if matches {
-            matched.insert(c.def);
+            matched.insert(c.def, c);
         }
     }
-    unique(
-        if matched.is_empty() {
-            defaults
-        } else {
-            matched
+    // Use the re-export spelling only for the trait-argument tie-break.
+    if matched.is_empty() && defaults.is_empty() && reexported.len() > 1 {
+        matched = reexported;
+    }
+    if matched.len() <= 1 {
+        return matched
+            .into_keys()
+            .next()
+            .or_else(|| unique(defaults.into_iter()));
+    }
+    let (_, printed) = written?;
+    let args = trait_arg_key(printed)?;
+    let first = matched.values().next()?;
+    let (self_ty, _) = index.defs[first.def].sym.impl_of()?;
+    let mut picked = None;
+    for c in matched.values() {
+        let d = &index.defs[c.def];
+        if c.self_ty != first.self_ty
+            || c.trait_ty != first.trait_ty
+            || d.sym.impl_of().map(|(ty, _)| ty) != Some(self_ty)
+        {
+            return None;
         }
-        .into_iter(),
-    )
+        let (_, info) = innermost_impl(index.ctx, d.doc, d.at)?;
+        if trait_arg_key(info.trait_spelling.as_deref()?)? == args
+            && picked.replace(c.def).is_some()
+        {
+            return None;
+        }
+    }
+    picked
 }
 
 fn workspace_type(index: &DropIndex, target: Target, ty: &str) -> bool {

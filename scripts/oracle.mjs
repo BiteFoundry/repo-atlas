@@ -110,6 +110,33 @@ function one(set) {
   return set?.size === 1 ? set.values().next().value : undefined;
 }
 
+function docArgType(type) {
+  if (type.primitive || type.generic) return type.primitive ?? type.generic;
+  const ref = type.borrowed_ref;
+  if (ref) {
+    const inner = docArgType(ref.type);
+    return inner === undefined ? undefined : '&' + (ref.is_mutable ? 'mut ' : '') + inner;
+  }
+  const resolved = type.resolved_path;
+  if (!resolved) return undefined;
+  const args = docTraitArgs(resolved.args);
+  return args === undefined ? undefined : resolved.path + (args ? '<' + args + '>' : '');
+}
+
+function docTraitArgs(args) {
+  if (!args) return '';
+  if (!args.angle_bracketed) return undefined;
+  const written = args.angle_bracketed.args.map(arg => arg.lifetime ?? (arg.type && docArgType(arg.type)));
+  return written.includes(undefined) ? undefined : written.join(',');
+}
+
+// Match the shapes in MIR, where regions are erased and paths may be shortened.
+function traitArgKey(args) {
+  const tokens = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])')|'[\p{ID_Continue}]+\s*,?|(?:(?:r#)?[\p{ID_Continue}]+\s*::\s*)*(?:r#)?([\p{ID_Continue}]+)|([^\s])/gu;
+  return [...args.matchAll(tokens)].map(([, literal, name, punct]) => literal ?? name ?? punct)
+    .filter(token => token !== undefined).join(' ');
+}
+
 function sourcePath(workspace, filename) {
   const relative = path.relative(workspace, path.resolve(workspace, filename.replaceAll('\\', '/')));
   if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) return undefined;
@@ -134,7 +161,7 @@ function makeIndex(workspace, functions) {
   const mapped = [];
   const rustdocFunctions = new Set();
   const symbols = new Map(), types = new Map(), traits = new Set();
-  const impls = new Map(), looseImpls = new Map(), defaults = new Map();
+  const impls = new Map(), looseImpls = new Map(), implArgs = new Map(), defaults = new Map();
   const aliases = new Map(), roots = new Set();
   const at = (file, line, name) => file + ':' + line + ':' + name;
 
@@ -209,6 +236,8 @@ function makeIndex(workspace, functions) {
           if (trait) {
             add(impls, [type, trait, method].join(' '), fnKey);
             add(looseImpls, [type, tail(trait), method].join(' '), fnKey);
+            const args = docTraitArgs(impl.trait.args);
+            implArgs.set(fnKey, { trait, self: JSON.stringify(impl.for.resolved_path.args), args });
           }
         }
       }
@@ -274,7 +303,7 @@ function makeIndex(workspace, functions) {
       }
     }
   }
-  return { addDoc, finish, innermost, functionsAt, symbols, types, traits, impls, looseImpls, defaults, aliases, roots };
+  return { addDoc, finish, innermost, functionsAt, symbols, types, traits, impls, looseImpls, implArgs, defaults, aliases, roots };
 }
 
 function stripAngles(text) {
@@ -372,7 +401,8 @@ function resolveCallee(raw, context, index) {
   const as = topLevel(inside, ' as ');
   if (as < 0) return symbol(stripAngles(inside) + '::' + method);
   const receiver = inside.slice(0, as).trim();
-  const trait = stripAngles(inside.slice(as + 4));
+  const rawTrait = inside.slice(as + 4);
+  const trait = stripAngles(rawTrait);
   if (!RUST_PATH.test(trait) || receiver.startsWith('dyn ')) return undefined;
   const fnItem = /^(?:for<[^>]*> )?(?:unsafe )?(?:extern "[^"]*" )?fn\(.*\{(.+)\}$/.exec(receiver);
   if (fnItem && ['Fn', 'FnMut', 'FnOnce'].includes(tail(trait))) return symbol(fnItem[1]);
@@ -380,9 +410,19 @@ function resolveCallee(raw, context, index) {
   if (!concrete) return undefined;
   const qualifiedTrait = index.traits.has(context.crate + '::' + trait) ? context.crate + '::' + trait : trait;
   const exact = index.impls.get([concrete, qualifiedTrait, method].join(' '));
-  if (exact) return one(exact);
-  if (index.traits.has(qualifiedTrait)) return one(index.defaults.get(qualifiedTrait + '::' + method));
-  return one(index.looseImpls.get([concrete, tail(trait), method].join(' ')));
+  if (!exact && index.traits.has(qualifiedTrait)) return one(index.defaults.get(qualifiedTrait + '::' + method));
+  const candidates = exact ?? index.looseImpls.get([concrete, tail(trait), method].join(' '));
+  if (!candidates || candidates.size < 2) return one(candidates);
+  const first = index.implArgs.get(candidates.values().next().value);
+  const open = rawTrait.indexOf('<');
+  const key = traitArgKey(open < 0 ? '' : rawTrait.slice(open + 1, -1));
+  const matched = new Set();
+  for (const candidate of candidates) {
+    const impl = index.implArgs.get(candidate);
+    if (impl.trait !== first.trait || impl.self !== first.self || impl.args === undefined) return undefined;
+    if (traitArgKey(impl.args) === key) matched.add(candidate);
+  }
+  return one(matched);
 }
 
 function location(line, pattern, workspace) {
