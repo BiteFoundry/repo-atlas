@@ -47,6 +47,7 @@ const SPAWN_NAMES: [&str; 4] = ["spawn", "spawn_blocking", "spawn_local", "spawn
 // The least certain enclosing closure determines whether a body can run.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ClosureExecution {
+    Discarded,
     Dormant,
     Inferred,
     Confirmed,
@@ -3195,12 +3196,40 @@ fn analyze_document(
             }
         }
 
+        // Track closures passed to discarded adapters even inside dormant bodies.
+        let mut discarded_closures = HashSet::new();
+        for ca in syn.callable.call_args[ca_start..]
+            .iter()
+            .take_while(|c| range.contains(c.at))
+            .filter(|ca| discarded_lazy.contains(&ca.at) && ctx.enclosing(doc, ca.at) == Some(from))
+        {
+            for (_, arg) in &ca.args {
+                let vals = eval_callable_expr(
+                    ctx,
+                    doc,
+                    syn,
+                    arg,
+                    None,
+                    &local_vals,
+                    &local_field_vals,
+                    &closure_by_at,
+                    &ws.passthrough_params,
+                    0,
+                );
+                discarded_closures.extend(vals.into_iter().filter_map(|val| match val {
+                    CallableVal::Closure(k) => Some(k),
+                    CallableVal::FnRef(_) => None,
+                }));
+            }
+        }
+
         // Like is_live and inferred_ctx, skip active closures and consider enclosing ones.
         let closures = closures.iter().enumerate().map(|(k, cl)| {
             (
                 cl.range,
                 st.active_closures.contains(&k),
                 st.inferred_closures.contains_key(&k),
+                discarded_closures.contains(&k),
             )
         });
         let macro_closures = macro_closures.iter().enumerate().map(|(k, cl)| {
@@ -3208,12 +3237,15 @@ fn analyze_document(
                 cl.range,
                 st.active_macro_closures.contains(&k),
                 st.inferred_macro_closures.contains_key(&k),
+                false,
             )
         });
-        for (range, active, inferred) in closures.chain(macro_closures) {
+        for (range, active, inferred, discarded) in closures.chain(macro_closures) {
             if !active {
                 let execution = if inferred {
                     ClosureExecution::Inferred
+                } else if discarded {
+                    ClosureExecution::Discarded
                 } else {
                     ClosureExecution::Dormant
                 };
