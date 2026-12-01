@@ -8,11 +8,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 type DebugKey = (u32, String);
+type CallLine = (usize, u32);
+
+#[derive(Default)]
+pub struct Input {
+    pub workspace: PathBuf,
+    pub files: Vec<PathBuf>,
+    pub complete: bool,
+    pub expected_targets: usize,
+}
 
 /// Exact Atlas source keys. Keep all IDs at a shared key so projection can detect ambiguity.
 pub struct DebugIndex {
     files: HashMap<String, HashMap<DebugKey, Vec<usize>>>,
     ids: Vec<String>,
+    trait_lines: HashSet<CallLine>,
 }
 
 impl DebugIndex {
@@ -20,6 +30,7 @@ impl DebugIndex {
         let mut index = Self {
             files: HashMap::new(),
             ids: Vec::new(),
+            trait_lines: HashSet::new(),
         };
         for (file, line, id, code) in functions {
             let name = id.rsplit("::").next().unwrap_or(id);
@@ -43,6 +54,10 @@ impl DebugIndex {
         }
         index
     }
+
+    pub(crate) fn track_trait_lines(&mut self, lines: impl IntoIterator<Item = CallLine>) {
+        self.trait_lines.extend(lines);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +72,24 @@ pub struct Scan {
     pub ir_bytes: u64,
     pub parse_ms: f64,
     pub contract_ms: f64,
+    #[serde(skip)]
+    pub(crate) mapped_units: usize,
+    #[serde(skip)]
+    pub(crate) trait_calls: HashMap<CallLine, TraitCalls>,
+}
+
+impl Scan {
+    pub(crate) fn contains_pair(&self, from: &str, to: &str) -> bool {
+        self.pairs
+            .binary_search_by(|pair| (pair.from.as_str(), pair.to.as_str()).cmp(&(from, to)))
+            .is_ok()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TraitCalls {
+    pub(crate) targets: HashSet<usize>,
+    pub(crate) dynamic: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,6 +124,7 @@ struct Module {
     unresolved: HashSet<usize>,
     ambiguous: usize,
     ssa: usize,
+    workspace_unit: bool,
 }
 
 struct Definition {
@@ -107,6 +141,13 @@ struct Call {
     line: usize,
     boundary: Frame,
     inlined_external: bool,
+    trait_line: Option<u32>,
+}
+
+struct Location {
+    scope: u32,
+    parent: Option<u32>,
+    line: u32,
 }
 
 #[derive(Default)]
@@ -115,7 +156,7 @@ struct Metadata {
     unit: Option<u32>,
     subprograms: HashMap<u32, Frame>,
     scopes: HashMap<u32, u32>,
-    locations: HashMap<u32, (u32, Option<u32>)>,
+    locations: HashMap<u32, Location>,
 }
 
 // LLVM prints escaped UTF-8 bytes and doubled backslashes in quoted fields.
@@ -296,6 +337,7 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
                         line: line_no,
                         boundary: Frame::External,
                         inlined_external: false,
+                        trait_line: None,
                     });
                 }
             }
@@ -353,7 +395,11 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
                     if let Some(scope) = scope() {
                         meta.locations.insert(
                             id,
-                            (scope, field(fields, ", inlinedAt: !").and_then(number)),
+                            Location {
+                                scope,
+                                parent: field(fields, ", inlinedAt: !").and_then(number),
+                                line: field(fields, "line: ").and_then(number).unwrap_or(0),
+                            },
                         );
                     }
                 }
@@ -371,6 +417,7 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
     {
         return Ok(Module::default());
     }
+    module.workspace_unit = meta.unit.is_some();
     for (id, file, line, name) in subprograms {
         let frame = if drop_glue(&name) {
             Frame::Drop
@@ -412,12 +459,21 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
             // The outermost location is the physical body. Each inner location
             // identifies the body inlined at its parent location.
             let mut location = call.debug;
-            while let Some(&(mut scope, parent)) = location.and_then(|id| meta.locations.get(&id)) {
+            while let Some(&Location {
+                mut scope,
+                parent,
+                line,
+            }) = location.and_then(|id| meta.locations.get(&id))
+            {
                 if parent.is_some() {
                     while let Some(&outer) = meta.scopes.get(&scope) {
                         scope = outer;
                     }
                     frames.push(meta.subprograms.get(&scope).copied().unwrap_or_default());
+                } else if let Frame::Workspace(from) = definition.frame
+                    && index.trait_lines.contains(&(from, line))
+                {
+                    call.trait_line = Some(line);
                 }
                 location = parent;
             }
@@ -456,7 +512,10 @@ struct Node<'a> {
     calls: Vec<Arc>,
 }
 
-fn graph<'a>(modules: &'a [Module]) -> (Vec<Node<'a>>, HashSet<usize>) {
+fn graph<'a>(
+    modules: &'a [Module],
+    trait_calls: &mut HashMap<CallLine, TraitCalls>,
+) -> (Vec<Node<'a>>, HashSet<usize>) {
     let mut keys = HashMap::new();
     let mut nodes: Vec<Node<'_>> = Vec::new();
     let locals: Vec<HashSet<&str>> = modules
@@ -500,6 +559,21 @@ fn graph<'a>(modules: &'a [Module]) -> (Vec<Node<'a>>, HashSet<usize>) {
             let i = keys[&key(m, def.symbol.as_str())];
             let mut seen = HashSet::new();
             for call in &def.calls {
+                if let Frame::Workspace(from) = def.frame
+                    && let Some(line) = call.trait_line
+                {
+                    let calls = trait_calls.entry((from, line)).or_default();
+                    let target = call.symbol.as_deref().and_then(|s| keys.get(&key(m, s)));
+                    let frame = if call.boundary == Frame::External {
+                        target.map(|&i| nodes[i].frame)
+                    } else {
+                        Some(call.boundary)
+                    };
+                    if let Some(Frame::Workspace(to)) = frame {
+                        calls.targets.insert(to);
+                    }
+                    calls.dynamic |= call.symbol.is_none();
+                }
                 let to = match call.boundary {
                     Frame::Workspace(id) => Target::Boundary(id),
                     Frame::Drop | Frame::Boundary => continue,
@@ -599,7 +673,8 @@ pub fn scan_ir_files(workspace: &Path, files: &[PathBuf], index: &DebugIndex) ->
     .collect::<io::Result<Vec<_>>>()?;
     let parse_ms = start.elapsed().as_secs_f64() * 1000.0;
     let start = Instant::now();
-    let (nodes, vtable) = graph(&modules);
+    let mut trait_calls = HashMap::new();
+    let (nodes, vtable) = graph(&modules, &mut trait_calls);
     let id = |i: usize| index.ids[i].clone();
     let mut pairs: Vec<_> = contract(&nodes)
         .into_iter()
@@ -638,5 +713,7 @@ pub fn scan_ir_files(workspace: &Path, files: &[PathBuf], index: &DebugIndex) ->
         ir_bytes: sizes.iter().sum(),
         parse_ms,
         contract_ms: start.elapsed().as_secs_f64() * 1000.0,
+        mapped_units: modules.iter().filter(|m| m.workspace_unit).count(),
+        trait_calls,
     })
 }

@@ -631,9 +631,9 @@ fn main() {
         ));
     }
     assert_eq!(actual, expected);
-    for (caller, kind) in [
-        ("registered_app::existing_callback", "dyn"),
-        ("registered_app::existing_direct", "call"),
+    for (caller, via) in [
+        ("registered_app::existing_callback", Value::from("mono")),
+        ("registered_app::existing_direct", Value::Null),
     ] {
         let pair: Vec<_> = edges
             .iter()
@@ -642,8 +642,8 @@ fn main() {
             })
             .collect();
         assert_eq!(pair.len(), 1, "{caller}");
-        assert_eq!(pair[0]["kind"], kind, "{caller}");
-        assert!(pair[0]["via"].is_null(), "{caller}");
+        assert_eq!(pair[0]["kind"], "call", "{caller}");
+        assert_eq!(pair[0]["via"], via, "{caller}");
     }
 }
 

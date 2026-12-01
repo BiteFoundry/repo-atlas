@@ -591,8 +591,18 @@ pub fn try_extract_with_mir(
     env: &conditions::BuildEnv,
     mir: &[implicit_drop::MirUnit],
 ) -> Result<(Atlas, BuildReport), ExtractError> {
+    try_extract_with_compiler(input, env, mir, None)
+}
+
+/// Extract with span-MIR and workspace product LLVM IR.
+pub fn try_extract_with_compiler(
+    input: &Input,
+    env: &conditions::BuildEnv,
+    mir: &[implicit_drop::MirUnit],
+    ir: Option<&mono_ir::Input>,
+) -> Result<(Atlas, BuildReport), ExtractError> {
     check_workspace_match(input.index, input.workspace)?;
-    Ok(extract_with_mir(input, env, mir))
+    Ok(extract_compiler(input, env, mir, ir))
 }
 
 /// What the SCIP documents' source files gave: their text (none for files the graph leaves out)
@@ -1553,6 +1563,7 @@ fn extra_sites(
     found: &adapters::Found,
     mir: &[implicit_drop::MirUnit],
     exec: &callable::ExecEvidence,
+    has_mono: bool,
 ) -> implicit_drop::MirEdges {
     let SiteInputs {
         ctx,
@@ -1565,7 +1576,14 @@ fn extra_sites(
         || implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir, exec),
         || {
             let mut out = Vec::new();
-            out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
+            out.extend(callback::edges(
+                ctx,
+                defs,
+                members,
+                skip_doc,
+                &found.skip,
+                has_mono,
+            ));
             out.extend(const_init::edges(ctx, defs, members, skip_doc, &found.skip));
             out
         },
@@ -1591,6 +1609,7 @@ fn collect_sites(
     found: &mut adapters::Found,
     exec: &callable::ExecEvidence,
     mir: &[implicit_drop::MirUnit],
+    mono: Option<mono_ir::Scan>,
 ) -> CollectedSites {
     let (
         implicit_drop::MirEdges {
@@ -1602,11 +1621,11 @@ fn collect_sites(
         },
         (mut outgoing, reference_counts),
     ) = par::both(
-        || extra_sites(input, found, mir, exec),
+        || extra_sites(input, found, mir, exec, mono.is_some()),
         || reference_sites(input, narrowed, found, exec),
     );
     let tables = fnptr::take_sites(&mut extra);
-    let (extra, registered) = implicit_drop::registered::separate(extra);
+    let (extra, mut registered) = implicit_drop::registered::separate(extra);
     for (from, site) in extra.into_iter().chain(found.extra.drain(..)) {
         outgoing[from].push(site);
     }
@@ -1640,8 +1659,14 @@ fn collect_sites(
         outgoing[from].push(site);
     }
     fnptr::append_sites(&mut outgoing, tables);
+    if let Some(scan) = &mono {
+        registered.retain(|(from, site)| !scan.contains_pair(&ctx.ids[*from], &ctx.ids[site.to]));
+    }
     implicit_drop::registered::append(registered, &mut outgoing);
     add_mir_sites(&mut outgoing, direct_sites);
+    if let Some(scan) = mono {
+        add_mono_sites(ctx, &mut outgoing, scan);
+    }
     CollectedSites {
         outgoing,
         reference_counts,
@@ -1663,6 +1688,104 @@ fn add_mir_sites(outgoing: &mut [Vec<Site>], direct_sites: Vec<(usize, Site)>) {
         }
         if !existing.contains(&site.to) {
             outgoing[from].push(site);
+        }
+    }
+}
+
+fn mono_sites(
+    ctx: &Ctx,
+    ir: &mono_ir::Input,
+    narrowed: &mut ImplsBySite,
+    timings: &mut Vec<PhaseTiming>,
+) -> Option<mono_ir::Scan> {
+    let graph: Vec<_> = (0..ctx.defs.len()).filter(|&i| ctx.is_graph(i)).collect();
+    let mut index = mono_ir::DebugIndex::new(graph.iter().map(|&i| {
+        let def = &ctx.defs[i];
+        (
+            ctx.ix.documents[def.doc].path.as_str(),
+            def.item.line,
+            ctx.ids[i].as_str(),
+            def.item.code.as_str(),
+        )
+    }));
+    let by_def: HashMap<_, _> = graph.iter().enumerate().map(|(n, &i)| (i, n)).collect();
+    let caller = |doc, at| by_def.get(&ctx.enclosing(doc, at)?).copied();
+    if ir.complete {
+        index.track_trait_lines(
+            narrowed
+                .keys()
+                .filter_map(|&(doc, at)| caller(doc, at).map(|from| (from, at.line + 1))),
+        );
+    }
+    let scan = match mono_ir::scan_ir_files(&ir.workspace, &ir.files, &index) {
+        Ok(scan) => scan,
+        Err(err) => {
+            eprintln!("LLVM IR: {err}");
+            return None;
+        }
+    };
+    if ir.complete && scan.mapped_units == ir.files.len() {
+        for (&(doc, at), targets) in narrowed {
+            let Some(from) = caller(doc, at) else {
+                continue;
+            };
+            let calls = scan.trait_calls.get(&(from, at.line + 1)).filter(|calls| {
+                !calls.dynamic
+                    && targets
+                        .iter()
+                        .any(|to| by_def.get(to).is_some_and(|i| calls.targets.contains(i)))
+            });
+            targets.retain(|to| {
+                let id = &ctx.ids[*to];
+                scan.vtable_targets.contains(id)
+                    || scan.unresolved_targets.contains(id)
+                    || (scan.mono_targets.contains(id)
+                        && calls.is_none_or(|calls| {
+                            by_def.get(to).is_some_and(|i| calls.targets.contains(i))
+                        }))
+            });
+        }
+    }
+    timings.extend([
+        PhaseTiming {
+            phase: "mono_ir.parse",
+            wall_ms: scan.parse_ms,
+            work: BTreeMap::from([
+                ("targetsCollected", ir.files.len()),
+                ("targetsExpected", ir.expected_targets),
+                ("workspaceUnits", scan.mapped_units),
+            ]),
+        },
+        PhaseTiming {
+            phase: "mono_ir.contract",
+            wall_ms: scan.contract_ms,
+            work: BTreeMap::from([("pairs", scan.pairs.len())]),
+        },
+    ]);
+    Some(scan)
+}
+
+fn add_mono_sites(ctx: &Ctx, outgoing: &mut [Vec<Site>], scan: mono_ir::Scan) {
+    let by_id: HashMap<_, _> = ctx
+        .ids
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| ctx.is_graph(*i))
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    for pair in scan.pairs {
+        let (from, to) = (by_id[pair.from.as_str()], by_id[pair.to.as_str()]);
+        if !outgoing[from]
+            .iter()
+            .any(|site| site.kind == EdgeKind::Call && site.to == to)
+        {
+            outgoing[from].push(Site {
+                to,
+                kind: EdgeKind::Call,
+                cond: None,
+                via: Some("mono".into()),
+                inferred: true,
+            });
         }
     }
 }
@@ -2097,6 +2220,15 @@ pub fn extract_with_mir(
     env: &conditions::BuildEnv,
     mir: &[implicit_drop::MirUnit],
 ) -> (Atlas, BuildReport) {
+    extract_compiler(input, env, mir, None)
+}
+
+fn extract_compiler(
+    input: &Input,
+    env: &conditions::BuildEnv,
+    mir: &[implicit_drop::MirUnit],
+    ir: Option<&mono_ir::Input>,
+) -> (Atlas, BuildReport) {
     let start = Instant::now();
     let ix = input.index;
     let ws = input.workspace;
@@ -2195,7 +2327,7 @@ pub fn extract_with_mir(
     ));
     let start = Instant::now();
     // Narrowing trait calls runs independently of adapter discovery.
-    let ((dyn_sites, solver, narrowed, timing), (chan_origins, mut found)) = par::both(
+    let ((dyn_sites, solver, mut narrowed, timing), (chan_origins, mut found)) = par::both(
         || narrowed_impls(&site_inputs, &impls),
         || {
             let chan_origins = context::ChanOrigins::analyze(&ctx, &skip_doc);
@@ -2207,6 +2339,9 @@ pub fn extract_with_mir(
         .timings
         .push(PhaseTiming::new("extract.setup", start, &[]));
     report.timings.push(timing);
+    let mono = ir
+        .filter(|ir| !ir.files.is_empty())
+        .and_then(|ir| mono_sites(&ctx, ir, &mut narrowed, &mut report.timings));
     let exec = callable::ExecEvidence::analyze(
         &ctx,
         &members,
@@ -2223,7 +2358,7 @@ pub fn extract_with_mir(
         drop_stats,
         mir_timings,
         generated,
-    } = collect_sites(&site_inputs, &narrowed, &mut found, &exec, mir);
+    } = collect_sites(&site_inputs, &narrowed, &mut found, &exec, mir, mono);
     count_calls(
         &ctx,
         &skip_doc,

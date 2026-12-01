@@ -290,6 +290,18 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
     );
     let def_atlas = read_json(&def_out);
     let def_report = read_json(&def_rep);
+    let check_mono = |report: &Value| {
+        let phases = report["timings"].as_array().unwrap();
+        let parse = phases
+            .iter()
+            .find(|p| p["phase"] == "mono_ir.parse")
+            .unwrap();
+        assert_eq!(parse["targetsExpected"], 2);
+        assert_eq!(parse["targetsCollected"], 2);
+        assert_eq!(parse["workspaceUnits"], 2);
+        assert!(phases.iter().any(|p| p["phase"] == "mono_ir.contract"));
+    };
+    check_mono(&def_report);
     let provenance = &def_report["sourceInput"];
     assert_eq!(provenance["gitState"], "clean");
     assert_eq!(provenance["head"], def_atlas["base"]["commit"]["sha"]);
@@ -389,6 +401,7 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
         std::fs::read(&def_out).unwrap()
     );
     let repeated = read_json(&cached_rep);
+    check_mono(&repeated);
     assert_eq!(
         repeated["buildConditions"]["rustAnalyzer"]["cacheHit"],
         true
@@ -469,6 +482,13 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
     );
     assert_eq!(o_scip.status.code(), Some(0), "{}", text(&o_scip.stderr));
     let scip_report = read_json(&scip_rep);
+    assert!(
+        scip_report["timings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| { !p["phase"].as_str().unwrap().starts_with("mono_ir.") })
+    );
     let sbc = &scip_report["buildConditions"];
     assert_eq!(sbc["indexSource"], "external-scip");
     assert_eq!(sbc["requested"]["source"], "default");

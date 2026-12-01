@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const LIB_KINDS: &[&str] = &["lib", "rlib", "dylib", "cdylib", "staticlib"];
 const WRAPPER_DIR: &str = "REPO_ATLAS_MIR_WRAPPER_DIR";
+const MONO_WRAPPER: &str = "REPO_ATLAS_MONO_WRAPPER";
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -209,14 +210,57 @@ struct WrapperTarget {
 }
 
 pub fn wrapper_entry() -> Option<ExitCode> {
-    let dir = PathBuf::from(std::env::var_os(WRAPPER_DIR)?);
-    Some(match run_wrapper(&dir) {
+    let result = if std::env::var_os(MONO_WRAPPER).is_some() {
+        run_mono_wrapper()
+    } else {
+        run_wrapper(&PathBuf::from(std::env::var_os(WRAPPER_DIR)?))
+    };
+    Some(match result {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(err) => {
             eprintln!("repo-atlas MIR wrapper: {err}");
             ExitCode::FAILURE
         }
     })
+}
+
+fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
+    let mut argv = std::env::args_os().skip(1);
+    let rustc = argv
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing rustc executable"))?;
+    let mut args: Vec<_> = argv.collect();
+    // Cargo also invokes the workspace wrapper for build scripts and host proc macros.
+    let product = args
+        .windows(2)
+        .any(|a| a[0] == "--crate-type" && (a[1] == "bin" || LIB_KINDS.iter().any(|k| a[1] == *k)))
+        && std::env::var_os("CARGO_CRATE_NAME").as_deref()
+            != Some(OsStr::new("build_script_build"));
+    if product
+        && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
+        && let Some(emit) = args.iter_mut().find(|arg| {
+            arg.to_str()
+                .and_then(|a| a.strip_prefix("--emit="))
+                .is_some_and(|modes| modes.split(',').any(|mode| mode == "link"))
+        })
+    {
+        emit.push(",llvm-ir");
+        // A profile can explicitly request multiple CGUs, which produces separate,
+        // differently named .ll files. Use the same single module layout as the oracle.
+        args.extend(
+            [
+                "-Copt-level=0",
+                "-Cdebuginfo=1",
+                "-Csymbol-mangling-version=v0",
+                "-Ccodegen-units=1",
+            ]
+            .map(std::ffi::OsString::from),
+        );
+    }
+    Ok(Command::new(rustc)
+        .args(args)
+        .env_remove(MONO_WRAPPER)
+        .status()?)
 }
 
 fn run_wrapper(dir: &Path) -> anyhow::Result<std::process::ExitStatus> {
@@ -313,7 +357,22 @@ fn emit_workspace_mir(
     if std::fs::hard_link(&exe, &wrapper).is_err() {
         std::fs::copy(&exe, &wrapper)?;
     }
-    cmd.args(["check", "--workspace", "--keep-going"]);
+    cmd.arg("check");
+    product_args(&mut cmd, dir, target_dir, features, workspace, targets);
+    cmd.env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+        .env(WRAPPER_DIR, run_dir);
+    Ok(cmd.output()?)
+}
+
+fn product_args(
+    cmd: &mut Command,
+    dir: &Path,
+    target_dir: Option<&Path>,
+    features: &Features,
+    workspace: &Workspace,
+    targets: &[MirTarget],
+) {
+    cmd.args(["--workspace", "--keep-going"]);
     // Cargo rejects an explicit --lib when the selected packages only have bins.
     for kind in [MirTargetKind::Lib, MirTargetKind::Bin] {
         if targets.iter().any(|t| t.kind == kind) {
@@ -323,10 +382,7 @@ fn emit_workspace_mir(
             });
         }
     }
-    cmd.current_dir(dir)
-        .stdin(Stdio::null())
-        .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
-        .env(WRAPPER_DIR, run_dir);
+    cmd.current_dir(dir).stdin(Stdio::null());
 
     let selected: HashSet<_> = targets.iter().map(|t| t.package.as_str()).collect();
     for pkg in &workspace.packages {
@@ -355,7 +411,115 @@ fn emit_workspace_mir(
     if let Some(td) = target_dir {
         cmd.env("CARGO_TARGET_DIR", td);
     }
-    Ok(cmd.output()?)
+}
+
+#[derive(serde::Deserialize)]
+struct CargoArtifact {
+    target: ArtifactTarget,
+    filenames: Vec<PathBuf>,
+    executable: Option<PathBuf>,
+}
+
+#[derive(serde::Deserialize)]
+struct ArtifactTarget {
+    name: String,
+    kind: Vec<String>,
+    src_path: PathBuf,
+}
+
+impl CargoArtifact {
+    fn llvm_ir(&self) -> Option<PathBuf> {
+        if let Some(meta) = self
+            .filenames
+            .iter()
+            .find(|file| file.extension().is_some_and(|ext| ext == "rmeta"))
+        {
+            let stem = meta.file_stem()?.to_str()?;
+            return Some(
+                meta.with_file_name(format!("{}.ll", stem.strip_prefix("lib").unwrap_or(stem))),
+            );
+        }
+        // Binaries and standalone cdylib/staticlib products can have no .rmeta artifact.
+        let linked = self
+            .executable
+            .as_ref()
+            .or_else(|| self.filenames.first())?;
+        let name = self.target.name.replace('-', "_");
+        Some(linked.parent()?.join("deps").join(format!("{name}.ll")))
+    }
+}
+
+/// Link product targets in the regular Cargo target directory so warm builds can reuse codegen
+/// as well as dependencies. Cargo reports fresh artifacts too, allowing their IR to be reused.
+pub fn collect_mono_ir(
+    dir: &Path,
+    workspace: &Workspace,
+    config: &Config,
+    features: &Features,
+    build_env: &BuildEnv,
+    used_ra: Option<&str>,
+    target_dir: Option<&Path>,
+) -> anyhow::Result<atlas_extract::mono_ir::Input> {
+    let mut ir = atlas_extract::mono_ir::Input {
+        workspace: std::path::absolute(dir)?,
+        ..Default::default()
+    };
+    if build_env.index_source == IndexSource::ExternalScip || build_env.target_multi.is_some() {
+        return Ok(ir);
+    }
+    let Some((cargo, prefix)) = used_ra.and_then(cargo_for_ra) else {
+        return Ok(ir);
+    };
+    let req = FeatureRequest::from_index_config(config.index.as_ref());
+    let resolved = workspace.resolve_features(
+        &req,
+        build_env.target_cfg.as_ref(),
+        build_env.target_triple.as_deref(),
+    );
+    let targets = select_product_targets(workspace, config, resolved.as_ref());
+    if targets.is_empty() {
+        return Ok(ir);
+    }
+    let mut cmd = Command::new(cargo);
+    cmd.args(prefix)
+        .args(["build", "--message-format=json-render-diagnostics"]);
+    product_args(&mut cmd, dir, target_dir, features, workspace, &targets);
+    let out = cmd
+        .env("RUSTC_WORKSPACE_WRAPPER", std::env::current_exe()?)
+        .env(MONO_WRAPPER, "1")
+        .output()?;
+    let records: Vec<_> = out
+        .stdout
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<CargoArtifact>(line).ok())
+        .collect();
+    for target in &targets {
+        let source = ir.workspace.join(&target.root_file);
+        let mut found = records
+            .iter()
+            .filter(|record| {
+                record.target.name == target.target_name
+                    && record.target.src_path == source
+                    && record.target.kind.iter().any(|k| match target.kind {
+                        MirTargetKind::Bin => k == "bin",
+                        MirTargetKind::Lib => LIB_KINDS.contains(&k.as_str()),
+                    })
+            })
+            .filter_map(CargoArtifact::llvm_ir)
+            .filter(|file| file.is_file());
+        if let (Some(file), None) = (found.next(), found.next()) {
+            ir.files.push(file);
+        }
+    }
+    ir.files.sort();
+    ir.files.dedup();
+    ir.complete = out.status.success() && ir.files.len() == targets.len();
+    if !ir.complete {
+        let error = concise_error(&String::from_utf8_lossy(&out.stderr));
+        eprintln!("LLVM IR {}/{}: {error}", ir.files.len(), targets.len());
+    }
+    ir.expected_targets = targets.len();
+    Ok(ir)
 }
 
 fn unavailable(reason: impl Into<String>) -> (Vec<MirUnit>, ImplicitDropMirReport) {

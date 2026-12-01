@@ -326,7 +326,11 @@ pub(crate) fn edges(
     members: &HashSet<&str>,
     skip_doc: &[bool],
     skip: &HashSet<(usize, Pos)>,
+    has_mono: bool,
 ) -> Vec<(usize, Site)> {
+    if has_mono {
+        return Vec::new();
+    }
     let ExternalImpls {
         impls,
         named,

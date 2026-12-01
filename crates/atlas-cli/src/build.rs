@@ -798,6 +798,21 @@ fn snapshot(
     if mir_report.status != atlas_extract::MirCollectionStatus::Unavailable {
         times.push(("MIR", t_mir.elapsed().as_secs_f64()));
     }
+    let t_ir = Instant::now();
+    let mono_ir = crate::mir::collect_mono_ir(
+        dir,
+        &workspace,
+        config,
+        &features,
+        &build_env,
+        used_ra.as_deref(),
+        target_dir,
+    )
+    .inspect_err(|err| eprintln!("LLVM IR: {err}"))
+    .ok();
+    if mono_ir.as_ref().is_some_and(|ir| ir.expected_targets != 0) {
+        times.push(("LLVM IR", t_ir.elapsed().as_secs_f64()));
+    }
     let t = Instant::now();
     let index = Index::from_bytes(&bytes)?;
     drop(bytes);
@@ -817,7 +832,8 @@ fn snapshot(
         commit,
         config,
     };
-    let (atlas, mut report) = atlas_extract::try_extract_with_mir(&input, &build_env, &mir_units)?;
+    let (atlas, mut report) =
+        atlas_extract::try_extract_with_compiler(&input, &build_env, &mir_units, mono_ir.as_ref())?;
     report.implicit_drop_mir = Some(mir_report);
     report.source_input = Some(source.finish());
     times.push(("추출", t.elapsed().as_secs_f64()));
