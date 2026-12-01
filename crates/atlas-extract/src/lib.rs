@@ -1615,7 +1615,7 @@ fn collect_sites(
         implicit_drop::MirEdges {
             sites: mut extra,
             drop_stats,
-            direct_sites,
+            mut direct_sites,
             generated,
             timings: mir_timings,
         },
@@ -1626,11 +1626,13 @@ fn collect_sites(
     );
     let ctx = input.ctx;
     if let Some((scan, true)) = &mono {
-        extra.retain(|(from, site)| {
+        let live = |(from, site): &(usize, Site)| {
             site.kind != EdgeKind::Dyn
                 || !ctx.is_graph(*from)
                 || scan.may_have_target(&ctx.ids[site.to])
-        });
+        };
+        extra.retain(live);
+        direct_sites.retain(live);
     }
     let tables = fnptr::take_sites(&mut extra);
     let (extra, mut registered) = implicit_drop::registered::separate(extra);

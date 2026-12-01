@@ -1880,6 +1880,7 @@ impl RangeBounds<usize> for UnusedSpan {
 }
 pub fn std_bounds<R: RangeBounds<usize>>(v: R) { let _ = (v.start_bound(), v.end_bound()); }
 pub fn dormant<R: RangeBounds<usize>>(v: R) { let _ = v.start_bound(); }
+pub fn uncompiled() { dormant(UnusedSpan); }
 pub trait LocalBounds { fn start(&self); }
 impl LocalBounds for Span { fn start(&self) {} }
 impl LocalBounds for UnusedSpan { fn start(&self) {} }
@@ -1990,6 +1991,7 @@ fn cli_std_generic_edges_follow_only_compiled_concrete_implementations() {
         for (name, arg) in [("Span", "u8"), ("UnusedSpan", "usize")] {
             let no = format!("<{name} as RangeBounds<{arg}>>::{method}");
             assert_eq!(from_to("std_bounds", &no).count(), 0);
+            assert_eq!(from_to("dormant", &no).count(), 0);
         }
     }
     let local: Vec<_> = from_to("local_bounds", "<Span as LocalBounds>::start").collect();
