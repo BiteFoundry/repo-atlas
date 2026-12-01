@@ -179,6 +179,8 @@ pub struct ImplInfo {
     pub self_ty: TyRaw,
     /// the trait's last path segment and where it is written
     pub trait_: Option<(String, Pos)>,
+    /// the trait's last path segment with its written arguments, before SCIP expands defaults
+    pub trait_spelling: Option<String>,
     /// the trait's type arguments: `From<E0>` → [E0]
     pub trait_args: Vec<TyRaw>,
 }
@@ -4444,16 +4446,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let range = self.range(i.span());
         self.out.impl_blocks.push(range);
         self.generic_owner(i.span(), &i.generics);
-        let trait_ = i.trait_.as_ref().and_then(|(_, path, _)| {
-            path.segments
-                .last()
-                .map(|l| (l.ident.to_string(), self.pos(l.ident.span().start())))
-        });
-        let self_ty = self.ty(&i.self_ty);
-        let trait_args = i
+        let trait_segment = i
             .trait_
             .as_ref()
-            .and_then(|(_, path, _)| path.segments.last())
+            .and_then(|(_, path, _)| path.segments.last());
+        let trait_ = trait_segment.map(|l| (l.ident.to_string(), self.pos(l.ident.span().start())));
+        let self_ty = self.ty(&i.self_ty);
+        let trait_args = trait_segment
             .map(|l| self.type_args(&l.arguments))
             .unwrap_or_default();
         self.out.impls.push(ImplInfo {
@@ -4461,6 +4460,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             impl_at: self.pos(i.impl_token.span().start()),
             self_ty,
             trait_,
+            trait_spelling: trait_segment.map(|l| l.to_token_stream().to_string()),
             trait_args,
         });
         let self_type = match &*i.self_ty {

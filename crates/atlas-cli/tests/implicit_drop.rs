@@ -229,6 +229,63 @@ fn main() {
     check("sugar_types::custom_string", fmt, None);
 }
 
+#[test]
+fn mir_direct_calls_select_trait_arguments_in_a_dormant_closure() {
+    let Some(ra) = find_rust_analyzer() else {
+        return;
+    };
+    let work = WorkDir::new("trait-args");
+    let ws = work.child("ws");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\n[package]\nname = \"trait-args\"\nversion = \"0.1.0\"\nedition = \"2024\"",
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("src/main.rs"),
+        r#"use std::ops::AddAssign;
+pub struct Stats;
+impl AddAssign for Stats {
+    fn add_assign(&mut self, _: Self) {}
+}
+impl<'a> AddAssign<&'a Stats> for Stats {
+    fn add_assign(&mut self, _: &'a Stats) {}
+}
+fn caller() {
+    let _callback = || {
+        let mut lhs = Stats;
+        lhs += Stats;
+        lhs += &Stats;
+    };
+}
+fn main() { caller(); }
+"#,
+    )
+    .unwrap();
+    let target_dir = work.child("target");
+    let (atlas, _, _) = build_and_validate(
+        &ws,
+        &work,
+        "trait-args",
+        &["--rust-analyzer", &ra],
+        &[("CARGO_TARGET_DIR", target_dir.to_str().unwrap())],
+    );
+    let edges = atlas["base"]["edges"].as_array().unwrap();
+    for to in [
+        "trait_args::<Stats as AddAssign<Self>>::add_assign",
+        "trait_args::<Stats as AddAssign<&'a Stats>>::add_assign",
+    ] {
+        let edge = edges
+            .iter()
+            .find(|e| e["from"] == "trait_args::caller" && e["to"] == to)
+            .unwrap_or_else(|| panic!("missing trait_args::caller -> {to}"));
+        assert_eq!(edge["kind"], "call");
+        assert_eq!(edge["conf"], "inferred");
+        assert_eq!(edge["via"], "MIR call");
+    }
+}
+
 /// Per-process, per-call unique temporary directory that cleans up on drop.
 struct WorkDir(PathBuf);
 
