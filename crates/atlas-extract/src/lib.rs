@@ -35,6 +35,7 @@ pub mod history;
 pub mod implicit_drop;
 pub mod index;
 mod mcp;
+pub mod mono_ir;
 mod par;
 mod process;
 mod reach;

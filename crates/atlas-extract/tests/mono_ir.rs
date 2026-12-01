@@ -1,0 +1,153 @@
+use atlas_extract::mono_ir::{DebugIndex, Scan, scan_ir_files};
+use std::{env, fs};
+
+fn scan(test: &str, parts: &[&str]) -> Scan {
+    let dir = env::temp_dir().join(format!("atlas-mono-ir-{}-{test}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let files: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let file = dir.join(format!("{i}.ll"));
+            let root = dir.to_string_lossy().replace('\\', "/");
+            fs::write(&file, part.replace("$ROOT", &root)).unwrap();
+            file
+        })
+        .collect();
+    let index = DebugIndex::new([
+        ("src/lib.rs", 10, "test::caller", ""),
+        (
+            "src/lib.rs",
+            20,
+            "test::Walk::next",
+            "#[inline(always)]\nfn next(&mut self) {}",
+        ),
+        ("src/lib.rs", 30, "test::add_parents", ""),
+        ("src/lib.rs", 40, "test::other", ""),
+        ("src/lib.rs", 50, "test::drop_glue", ""),
+        ("src/lib.rs", 60, "test::Left::collision", ""),
+        ("src/lib.rs", 60, "test::Right::collision", ""),
+    ]);
+    let result = scan_ir_files(&dir, &files, &index).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+#[test]
+fn invoke_keeps_outermost_inlined_workspace_boundary() {
+    let result = scan(
+        "inlined",
+        &[r#"
+define void @caller() !dbg !1 {
+  call void @external()
+  ret void
+}
+define internal void @external() !dbg !2 {
+  invoke void @add_parents()
+          to label %ok unwind label %fail, !dbg !100
+ok:
+  ret void
+fail:
+  unreachable
+}
+define void @add_parents() !dbg !4 {
+  ret void
+}
+!1 = distinct !DISubprogram(name: "caller", file: !10, line: 10)
+!2 = distinct !DISubprogram(name: "external", file: !11, line: 20)
+!3 = distinct !DISubprogram(name: "next", file: !10, line: 21)
+!4 = distinct !DISubprogram(name: "add_parents", file: !10, line: 30)
+!5 = distinct !DISubprogram(name: "other", file: !10, line: 40)
+!10 = !DIFile(filename: "src/lib.rs", directory: "$ROOT")
+!11 = !DIFile(filename: "/cargo/dep/src/lib.rs", directory: "")
+!12 = distinct !DICompileUnit(language: DW_LANG_Rust, file: !10)
+!100 = !DILocation(line: 31, scope: !5, inlinedAt: !101)
+!101 = !DILocation(line: 21, scope: !103, inlinedAt: !102)
+!102 = !DILocation(line: 21, scope: !2)
+!103 = !DILexicalBlockFile(scope: !104, file: !10, discriminator: 0)
+!104 = distinct !DILexicalBlock(scope: !3, file: !10, line: 21)
+"#],
+    );
+    assert_eq!(result.pairs.len(), 1);
+    assert_eq!(result.pairs[0].from, "test::caller");
+    assert_eq!(result.pairs[0].to, "test::Walk::next");
+    assert_eq!(result.pairs[0].sample_ir_chain[0].symbol, "external");
+    assert_eq!(
+        result.pairs[0].sample_ir_chain[1].symbol,
+        "test::Walk::next"
+    );
+}
+
+#[test]
+fn contracts_external_instances_keeps_module_local_keys_and_excludes_drop() {
+    let result = scan(
+        "calls",
+        &[
+            r#"
+@vtable.0 = private unnamed_addr constant <{ ptr, ptr, ptr, ptr }> <{ ptr @_RINvNtCs7uUmbfRqPp3_4core3ptr13drop_in_placeT, ptr @glue, ptr @"add.par", ptr @alloc_x }>
+define void @caller() !dbg !1 {
+  call void @helper()
+  call void @cross()
+  call void @glue()
+  call void @_RINvNtCs7uUmbfRqPp3_4core3ptr13drop_in_placeT()
+  tail call void %fn()
+  call void @llvm.assume(i1 true)
+  ret void
+}
+define private void @helper() {
+  call void @"add.par"()
+  call void @cross()
+  ret void
+}
+define internal void @"add.par"() !dbg !3 {
+  ret void
+}
+define void @cross() {
+  call void @helper()
+  ret void
+}
+define void @glue() !dbg !5 {
+  call void @other()
+  ret void
+}
+define void @_RINvNtCs7uUmbfRqPp3_4core3ptr13drop_in_placeT() {
+  call void @other()
+  ret void
+}
+define void @other() !dbg !4 {
+  ret void
+}
+define void @ambiguous() !dbg !6 {
+  ret void
+}
+!10 = !DIFile(filename: "src\5Clib.rs", directory: "$ROOT")
+!1 = distinct !DISubprogram(name: "caller", file: !10, line: 10)
+!3 = distinct !DISubprogram(name: "add_parents<T>", file: !10, line: 30)
+!4 = distinct !DISubprogram(name: "other", file: !10, line: 40)
+!5 = distinct !DISubprogram(name: "drop_glue", file: !10, line: 50)
+!6 = distinct !DISubprogram(name: "collision", file: !10, line: 60)
+"#,
+            r#"
+define private void @helper() {
+  call void @other()
+  ret void
+}
+define void @other() !dbg !4 {
+  ret void
+}
+!10 = !DIFile(filename: "src/lib.rs", directory: "$ROOT")
+!4 = distinct !DISubprogram(name: "other", file: !10, line: 40)
+"#,
+        ],
+    );
+    assert_eq!(result.pairs.len(), 1);
+    assert_eq!(result.pairs[0].to, "test::add_parents");
+    assert_eq!(
+        result.vtable_targets.into_iter().collect::<Vec<_>>(),
+        ["test::add_parents"]
+    );
+    assert_eq!(result.indirect_ssa_calls, 1);
+    assert_eq!(result.ambiguous_debug_map, 1);
+    assert_eq!(result.unresolved_targets.len(), 2);
+    assert!(!result.mono_targets.contains("test::drop_glue"));
+}
