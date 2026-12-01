@@ -408,10 +408,11 @@ pub(super) fn direct_calls(
                 (from, &f.blocks, execution)
             }));
         for (from, blocks, execution) in callers {
-            if execution == ClosureExecution::Dormant {
-                continue;
-            }
-            let inferred = execution == ClosureExecution::Inferred;
+            let inferred = match execution {
+                ClosureExecution::Discarded => continue,
+                ClosureExecution::Dormant | ClosureExecution::Inferred => true,
+                ClosureExecution::Confirmed => false,
+            };
             for (callee, arity) in blocks
                 .values()
                 .filter_map(|block| call_operand(block.terminator.as_deref()?))

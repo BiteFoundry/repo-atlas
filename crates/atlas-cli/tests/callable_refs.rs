@@ -352,11 +352,10 @@ fn cli_operator_trait_impl_call_edges_positive_and_negative() {
         );
     }
 
-    // Negative controls: primitives, derived PartialEq, and dormant closure produce 0 edges.
+    // Primitives and derived PartialEq produce no edges.
     for neg_from in [
         "callable_case::neg_primitives",
         "callable_case::neg_derived_eq",
-        "callable_case::neg_dormant_closure_not",
     ] {
         let outgoing: Vec<&Value> = edges.iter().filter(|e| e["from"] == neg_from).collect();
         assert!(
@@ -364,6 +363,14 @@ fn cli_operator_trait_impl_call_edges_positive_and_negative() {
             "expected no outgoing edges from {neg_from}, got {outgoing:?}"
         );
     }
+    assert_eq!(
+        edges
+            .iter()
+            .filter(|e| e["from"] == "callable_case::neg_dormant_closure_not")
+            .count(),
+        1
+    );
+    assert_inferred_mir_call(&v, "neg_dormant_closure_not", "<Num as Not>::not");
 }
 
 const TUPLE_FN_PTR_CONTROLS_SRC: &str = r#"fn f1(x: usize) -> usize {
@@ -590,14 +597,7 @@ fn cli_build_validate_pack_and_tui_self_recursion_navigation() {
         ),
         vec![]
     );
-    assert_eq!(
-        edges_of(
-            &dormant,
-            "callable_case::closure_only_built",
-            "callable_case::dormant_body"
-        ),
-        vec![]
-    );
+    assert_inferred_mir_call(&dormant, "closure_only_built", "dormant_body");
     assert_eq!(
         edges_of(
             &dormant,
@@ -1137,15 +1137,7 @@ fn spawn_scoped_connects_closures_with_expected_kinds() {
         ("caller_nonstd_spawn_scoped", "cb_nonstd_arg0"),
         ("caller_nonstd_spawn_scoped", "cb_nonstd_arg1"),
     ] {
-        assert_eq!(
-            edges_of(
-                &atlas,
-                &format!("callable_case::{from}"),
-                &format!("callable_case::{to}"),
-            ),
-            vec![],
-            "expected no edge for {from} -> {to}"
-        );
+        assert_inferred_mir_call(&atlas, from, to);
     }
 }
 
@@ -1404,6 +1396,22 @@ fn edge_details(v: &Value, from: &str, to: &str) -> Vec<(String, Option<String>,
         .collect()
 }
 
+fn assert_inferred_mir_call(v: &Value, from: &str, to: &str) {
+    assert_eq!(
+        edge_details(
+            v,
+            &format!("callable_case::{from}"),
+            &format!("callable_case::{to}"),
+        ),
+        vec![(
+            "call".into(),
+            Some("inferred".into()),
+            Some("MIR call".into())
+        )],
+        "{from} -> {to}"
+    );
+}
+
 #[test]
 fn external_closure_callbacks_emit_inferred_edges_and_preserve_confirmed() {
     let Some(ra) = find_rust_analyzer() else {
@@ -1634,8 +1642,8 @@ fn option_and_result_combinators_pass_callable_receivers() {
             "{from} -> {to}"
         );
     }
+    assert_inferred_mir_call(&atlas, "caller_opt_store", "cb_opt_store");
     for (from, to) in [
-        ("caller_opt_store", "cb_opt_store"),
         ("other_map", "cb_other_map"),
         ("result_err_map", "cb_result_err"),
     ] {
@@ -1793,11 +1801,15 @@ fn parameter_callees_execute_arguments_observed_in_callers() {
     for (from, to) in [
         ("runner_dormant", "cb_runner_dormant"),
         ("no_call", "cb_no_call"),
+        ("caller_dormant", "cb_dormant"),
+    ] {
+        assert_inferred_mir_call(&atlas, from, to);
+    }
+    for (from, to) in [
         ("ho_param_second", "cb_ho_first"),
         ("ignored_slot", "cb_ignored_slot"),
         ("no_caller", "cb_no_caller"),
         ("dormant_callsite", "cb_dormant_callsite"),
-        ("caller_dormant", "cb_dormant"),
     ] {
         assert!(
             edges_of(

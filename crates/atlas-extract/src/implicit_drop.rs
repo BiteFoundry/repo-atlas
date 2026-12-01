@@ -4339,6 +4339,8 @@ impl Service for Host {
 fn free() { free(); }
 fn inside_closure() {}
 fn only_inferred() {}
+fn only_dormant() {}
+fn only_discarded() {}
 fn already() {}
 mod other { pub fn inner() {} }
 mod left { pub fn same() {} }
@@ -4353,7 +4355,8 @@ async fn outer(flag: bool) {
     left::same();
     inner();
     async { free(); }.await;
-    let _dormant = || inside_closure();
+    let _dormant = || { only_dormant(); Host::inherent(); };
+    let _ = [0].into_iter().map(|_| only_discarded());
     external::register(|| {
         only_inferred();
         Host::inherent();
@@ -4398,6 +4401,18 @@ async fn outer(flag: bool) {
                 "fn only_inferred()",
                 "only_inferred() {",
             ),
+            (
+                "only_dormant().",
+                Kind::Function,
+                "fn only_dormant()",
+                "only_dormant() {",
+            ),
+            (
+                "only_discarded().",
+                Kind::Function,
+                "fn only_discarded()",
+                "only_discarded() {",
+            ),
             ("already().", Kind::Function, "fn already()", "already() {"),
             (
                 "other/inner().",
@@ -4440,6 +4455,10 @@ async fn outer(flag: bool) {
                     symbol: Sym::from("rust-analyzer cargo external 0.1.0 register()."),
                     at: pos_of(src, "register(||"),
                 },
+                ScipRef {
+                    symbol: Sym::from("rust-analyzer cargo core 0.0.0 iter/Iterator#map()."),
+                    at: pos_of(src, "map(|_|"),
+                },
             ],
         )];
         let ws = Workspace {
@@ -4471,9 +4490,10 @@ async fn outer(flag: bool) {
         };
         let impl_closure = span("closure", "|| inside_closure()", 0);
         let inner_closure = span("closure", "|| inside_closure()", 1);
-        let dormant = span("closure", "|| inside_closure()", 2);
+        let dormant = span("closure", "|| { only_dormant()", 0);
+        let discarded = span("closure", "|_| only_discarded()", 0);
         let inferred = span("closure", "|| {\n        only_inferred()", 0);
-        let inferred_nested = span("closure", "|| inside_closure()", 3);
+        let inferred_nested = span("closure", "|| inside_closure()", 2);
         let future = span("async block", "async { free(); }", 0);
         let mut mir = String::new();
         for (head, calls) in [
@@ -4493,7 +4513,11 @@ async fn outer(flag: bool) {
             ),
             (
                 format!("outer::{{closure#0}}::{{closure#1}}(_1: &{dormant})"),
-                &["inside_closure()"],
+                &["only_dormant()", "Host::inherent()"],
+            ),
+            (
+                format!("outer::{{closure#0}}::{{closure#3}}(_1: &{discarded})"),
+                &["only_discarded()"],
             ),
             (
                 format!("outer::{{closure#0}}::{{closure#2}}(_1: &{inferred})"),
@@ -4520,6 +4544,8 @@ async fn outer(flag: bool) {
             ("free()".into(), &["free()"]),
             ("inside_closure()".into(), &[]),
             ("only_inferred()".into(), &[]),
+            ("only_dormant()".into(), &[]),
+            ("only_discarded()".into(), &[]),
             ("already()".into(), &[]),
             ("other::inner()".into(), &[]),
             ("left::same()".into(), &[]),
@@ -4595,6 +4621,10 @@ async fn outer(flag: bool) {
                     Some(Confidence::Inferred)
                 ),
                 (
+                    ("demo::outer", "demo::only_dormant"),
+                    Some(Confidence::Inferred)
+                ),
+                (
                     ("demo::outer", "demo::inside_closure"),
                     Some(Confidence::Inferred)
                 ),
@@ -4602,9 +4632,9 @@ async fn outer(flag: bool) {
             .into_iter()
             .collect()
         );
-        assert_eq!(atlas.base.edges.len(), 10);
-        assert_eq!(report.edges.get("call"), Some(&10));
-        assert_eq!(report.inferred_edges, 2);
+        assert_eq!(atlas.base.edges.len(), 11);
+        assert_eq!(report.edges.get("call"), Some(&11));
+        assert_eq!(report.inferred_edges, 3);
     }
 
     #[test]
