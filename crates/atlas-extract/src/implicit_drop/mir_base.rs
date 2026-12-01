@@ -469,6 +469,12 @@ fn resolve(
             .next()
             .or_else(|| unique(defaults.into_iter()));
     }
+    if written.is_none() && !owner.is_empty() {
+        return unique(matched.values().filter_map(|c| {
+            let (_, path) = c.path.split_once("::")?;
+            (c.owner == target && path == base).then_some(c.def)
+        }));
+    }
     let (_, printed) = written?;
     let args = trait_arg_key(printed)?;
     let first = matched.values().next()?;
@@ -583,10 +589,283 @@ fn closure_execution(
 }
 
 pub(super) fn call_operand(term: &str) -> Option<(&str, usize)> {
-    let (expression, _) = term.rsplit_once(" -> [")?;
-    let (_, expression) = expression.split_once(" = ")?;
-    let (_, callee, args) = split_mir_call(expression)?;
+    let (_, callee, args) = call_parts(term)?;
     Some((callee, args.len()))
+}
+
+fn call_parts(term: &str) -> Option<(Option<u32>, &str, Vec<&str>)> {
+    let (lhs, rhs) = term.rsplit_once(" -> [")?.0.split_once(" = ")?;
+    let (_, callee, args) = split_mir_call(rhs)?;
+    Some((parse_local_id(lhs), callee, args))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Callback<'a> {
+    Param(Target, usize, u32),
+    Closure(Target, &'a str),
+    Capture(Target, &'a str, u32),
+    DynArgument(Target, &'a str),
+}
+
+fn closure_type(ty: &str) -> Option<&str> {
+    let (_, ty) = ty.split_once("{closure@")?;
+    Some(ty.split_once('}')?.0)
+}
+
+pub(super) fn callback_type(ty: &str) -> bool {
+    ty.contains("Fn") || ty.contains("{closure@")
+}
+
+fn capture_field(place: &str) -> Option<u32> {
+    let place = place.trim_start_matches(['(', '*']).strip_prefix("_1")?;
+    let field = place.trim_start_matches(')').strip_prefix('.')?;
+    field.split_once(':')?.0.parse().ok()
+}
+
+fn operand_place(s: &str) -> &str {
+    let s = s.strip_prefix("no_retag ").unwrap_or(s);
+    ["copy ", "move ", "&mut ", "&"]
+        .into_iter()
+        .find_map(|prefix| s.strip_prefix(prefix))
+        .unwrap_or(s)
+}
+
+fn callback_passthrough(callee: &str) -> bool {
+    split_last_mir_segment(strip_mir_turbofish(callee).0).is_some_and(|(owner, method)| {
+        match strip_mir_turbofish(owner).0 {
+            "std::boxed::Box" | "alloc::boxed::Box" | "Box" => method == "new",
+            "std::option::Option" => matches!(method, "take" | "ok_or_else" | "ok_or"),
+            _ => {
+                method == "branch"
+                    && owner.starts_with("<std::result::Result<")
+                    && owner.ends_with(" as std::ops::Try>")
+            }
+        }
+    })
+}
+
+fn callback_invoke(callee: &str) -> bool {
+    let tr = callee.rsplit_once(" as ").and_then(|(_, tr)| {
+        tr.strip_prefix("std::ops::")
+            .or_else(|| tr.strip_prefix("core::ops::"))
+    });
+    matches!(
+        tr.and_then(|tr| Some((tr.split_once('<')?.0, tr.rsplit_once(">>::")?.1))),
+        Some(("Fn", "call") | ("FnMut", "call_mut") | ("FnOnce", "call_once"))
+    )
+}
+
+// The origin executes if its enclosing closure and the destination parameter
+// execute. The flag records whether the evidence crosses virtual dispatch.
+type CallbackRule<'a> = (
+    Callback<'a>,
+    Option<Callback<'a>>,
+    Option<Callback<'a>>,
+    bool,
+);
+
+fn solve_callbacks<'a>(groups: &[Vec<CallbackRule<'a>>]) -> HashMap<Callback<'a>, bool> {
+    let mut invoked = HashMap::<_, bool>::new();
+    loop {
+        let mut changed = false;
+        for &(origin, body, param, mut dynamic) in groups.iter().flatten() {
+            if [body, param].into_iter().flatten().all(|key| {
+                invoked.get(&key).is_some_and(|&proof| {
+                    dynamic |= proof;
+                    true
+                })
+            }) && invoked.get(&origin).is_none_or(|known| dynamic && !known)
+            {
+                invoked.insert(origin, dynamic);
+                changed = true;
+            }
+        }
+        if !changed {
+            return invoked;
+        }
+    }
+}
+
+// Trace single-definition temporaries through the ownership operations rustc
+// uses to pass a callback. Closure aggregates and capture projections agree on
+// field positions. Rustc can print aggregate field names in a different order.
+fn callback_origin<'a>(
+    target: Target,
+    from: usize,
+    body: Option<&'a str>,
+    f: &'a ParsedMirFn<impl Sized>,
+    defs: &HashMap<u32, &'a str>,
+    mut operand: &'a str,
+) -> Option<Callback<'a>> {
+    for _ in 0..=defs.len() {
+        if let Some((cast, _)) = operand.split_once(" (PointerCoercion(Unsize,") {
+            operand = cast.split_once(" as ")?.0;
+        } else if operand.starts_with("std::option::Option::") {
+            let (_, callee, args) = split_mir_call(operand)?;
+            operand = *args.first().filter(|_| callee.ends_with("::Some"))?;
+        }
+        if operand.starts_with("{closure@") || operand.starts_with("const ZeroSized: {closure@") {
+            return Some(Callback::Closure(target, closure_type(operand)?));
+        }
+        let operand_place = operand_place(operand);
+        if let Some(field) = capture_field(operand_place)
+            && let Some(body) = body
+        {
+            return Some(Callback::Capture(target, body, field));
+        }
+        let place = operand_place.trim_start_matches(['(', '*']);
+        let local = if place.contains(" as Some).0:") || place.contains(" as Continue).0:") {
+            place.split_once(' ')?.0
+        } else {
+            place.trim_end_matches(')')
+        };
+        let id = parse_local_id(local)?;
+        if body.is_none()
+            && let Some((_, ty)) = f.params.iter().find(|(param, _)| *param == id)
+        {
+            let callable = callback_type(ty) || ty.len() == 1;
+            return (callable && !defs.contains_key(&id))
+                .then_some(Callback::Param(target, from, id));
+        }
+        operand = defs.get(&id)?;
+        if operand.starts_with("const ") && operand.contains("::promoted[") {
+            return Some(Callback::Closure(target, closure_type(f.locals.get(&id)?)?));
+        }
+    }
+    None
+}
+
+fn callback_rules<'a, H>(
+    index: &DropIndex,
+    lookup: &CalleeLookup<'_, '_>,
+    target: Target,
+    from: usize,
+    f: &'a ParsedMirFn<H>,
+    body: Option<&'a str>,
+    out: &mut Vec<CallbackRule<'a>>,
+) {
+    let typed_callback = f
+        .params
+        .iter()
+        .skip(usize::from(body.is_some()))
+        .any(|(_, ty)| callback_type(ty))
+        || f.locals.values().any(|ty| callback_type(ty));
+    if !typed_callback
+        && !f
+            .blocks
+            .values()
+            .filter_map(|b| b.terminator.as_deref())
+            .any(callback_type)
+    {
+        return;
+    }
+    let mut defs = HashMap::new();
+    let mut calls = Vec::new();
+    let mut define = |id, rhs| {
+        defs.entry(id).and_modify(|old| *old = "").or_insert(rhs);
+    };
+    for b in f.blocks.values().filter(|b| !b.is_cleanup) {
+        for (id, rhs) in b.stmts.iter().filter_map(|stmt| {
+            let (lhs, rhs) = stmt.strip_suffix(';')?.split_once(" = ")?;
+            Some((parse_local_id(lhs)?, rhs))
+        }) {
+            define(id, rhs);
+        }
+        if let Some((dest, callee, args)) = b.terminator.as_deref().and_then(call_parts) {
+            if let Some(id) = dest {
+                let rhs = args
+                    .first()
+                    .copied()
+                    .filter(|_| callback_passthrough(callee));
+                define(id, rhs.unwrap_or(""));
+            }
+            calls.push((callee, args));
+        }
+    }
+    let entered = body.map(|key| Callback::Closure(target, key));
+    let mut record = |origin, invoked, dynamic| out.push((origin, entered, invoked, dynamic));
+    let origin = |operand| callback_origin(target, from, body, f, &defs, operand);
+    for (key, fields) in defs
+        .values()
+        .filter_map(|rhs| rhs.strip_prefix("{closure@")?.split_once("} { "))
+    {
+        for (field, operand) in split_top_level_commas(fields.trim_end_matches(" }"))
+            .into_iter()
+            .enumerate()
+        {
+            if let Some((_, value)) = operand.split_once(": ")
+                && let Some(origin) = origin(value)
+            {
+                record(
+                    origin,
+                    Some(Callback::Capture(target, key, field as u32)),
+                    false,
+                );
+            }
+        }
+    }
+    for (callee, args) in calls {
+        let arity = args.len();
+        let mut args = args
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, arg)| Some((i, origin(arg)?)))
+            .peekable();
+        let Some(&(first, src)) = args.peek() else {
+            continue;
+        };
+        if callback_invoke(callee) {
+            if first == 0 {
+                record(src, None, false);
+            }
+            continue;
+        }
+        let base = strip_mir_turbofish(callee).0;
+        let (owner, method) = split_last_mir_segment(base).unwrap_or(("", base));
+        let dynamic = qualified(owner).and_then(|(ty, tr)| {
+            ty.strip_prefix("dyn ")?;
+            path_base(tr)
+        });
+        let candidates = lookup.names.get(&(method, Some(arity)));
+        let resolved = (dynamic.is_none() && candidates.is_some())
+            .then(|| resolve(index, lookup, target, from, callee, arity, false))
+            .flatten();
+        let targets: Vec<_> = candidates
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                if let Some(tr) = &dynamic {
+                    c.is_impl
+                        && c.workspace_trait.is_some()
+                        && c.trait_ty
+                            .as_deref()
+                            .is_some_and(|path| matches_trait_path(path, tr))
+                } else {
+                    resolved == Some(c.def)
+                }
+            })
+            .collect();
+        if targets
+            .windows(2)
+            .any(|pair| pair[0].workspace_trait != pair[1].workspace_trait)
+        {
+            continue;
+        }
+        for (i, origin) in args {
+            if dynamic.is_some()
+                && let Callback::Closure(target, key) = origin
+            {
+                record(Callback::DynArgument(target, key), None, false);
+            }
+            for c in &targets {
+                record(
+                    origin,
+                    Some(Callback::Param(c.owner, c.def, i as u32 + 1)),
+                    dynamic.is_some(),
+                );
+            }
+        }
+    }
 }
 
 fn format_argument(callee: &str) -> Option<(&str, &'static str)> {
@@ -675,6 +954,10 @@ pub(super) enum NestedBody {
     Generated(ImplSpan, String),
 }
 
+fn closure_key(f: &ParsedMirFn<NestedBody>) -> Option<&str> {
+    f.params.first().and_then(|(_, ty)| closure_type(ty))
+}
+
 pub(super) fn direct_calls(
     index: &DropIndex,
     units: &[ParsedUnit],
@@ -757,12 +1040,8 @@ pub(super) fn direct_calls(
                 .collect()
         })
         .collect();
-    let per_unit = crate::par::map(bodies.len(), weight, |i| {
-        let mut sites = Vec::new();
-        let mut evidence = generated::Evidence::default();
-        let Some((target, mapped, nested)) = &bodies[i] else {
-            return (sites, evidence);
-        };
+    let lookups = crate::par::map(bodies.len(), weight, |i| {
+        let (target, _, _) = bodies[i].as_ref()?;
         let mut names = NamedCallees::new();
         for (name, candidates) in &by_name {
             for c in candidates
@@ -772,14 +1051,46 @@ pub(super) fn direct_calls(
                 names.entry((name.as_str(), c.arity)).or_default().push(c);
             }
         }
-        let lookup = CalleeLookup {
+        Some(CalleeLookup {
             names,
             types: type_paths,
             trait_refs: &trait_refs,
+        })
+    });
+    let rules = crate::par::map(bodies.len(), weight, |i| {
+        let mut rules = Vec::new();
+        if let (Some((target, mapped, nested)), Some(lookup)) = (&bodies[i], &lookups[i])
+            && index.ctx.ws.packages[target.0].targets[target.1]
+                .kind
+                .iter()
+                .any(|kind| kind == "bin" || LIB_KINDS.contains(&kind.as_str()))
+        {
+            for &(from, f) in mapped {
+                if index.defs[from].role == Role::Graph {
+                    callback_rules(index, lookup, *target, from, f, None, &mut rules);
+                }
+            }
+            for f in nested {
+                if let NestedBody::Source(from, named) = f.header
+                    && index.defs[from].role == Role::Graph
+                    && (named || closure_key(f).is_some())
+                {
+                    callback_rules(index, lookup, *target, from, f, closure_key(f), &mut rules);
+                }
+            }
+        }
+        rules
+    });
+    let invoked = solve_callbacks(&rules);
+    let per_unit = crate::par::map(bodies.len(), weight, |i| {
+        let mut sites = Vec::new();
+        let mut evidence = generated::Evidence::default();
+        let (Some((target, mapped, nested)), Some(lookup)) = (&bodies[i], &lookups[i]) else {
+            return (sites, evidence);
         };
         let callers = mapped
             .iter()
-            .map(|&(from, f)| (from, &f.blocks, ClosureExecution::Confirmed))
+            .map(|&(from, f)| (from, &f.blocks, ClosureExecution::Confirmed, false))
             .chain(nested.iter().filter_map(|f| {
                 let NestedBody::Source(from, named) = f.header else {
                     return None;
@@ -790,18 +1101,29 @@ pub(super) fn direct_calls(
                     }
                     _ => ClosureExecution::Confirmed,
                 };
-                Some((from, &f.blocks, execution))
+                let key = closure_key(f);
+                let proof = key.and_then(|key| invoked.get(&Callback::Closure(*target, key)));
+                if proof.is_none()
+                    && key.is_some_and(|key| {
+                        invoked.contains_key(&Callback::DynArgument(*target, key))
+                    })
+                {
+                    return None;
+                }
+                let dynamic = proof == Some(&true);
+                Some((from, &f.blocks, execution, dynamic))
             }));
         if let Some(&(source, _)) = mapped.first() {
             generated.mark_callbacks(
                 *target,
-                |callee, arity| resolve(index, &lookup, *target, source, callee, arity, false),
+                |callee, arity| resolve(index, lookup, *target, source, callee, arity, false),
                 &mut evidence,
             );
         }
         let mut ambiguous = HashMap::new();
-        for (from, blocks, execution) in callers {
+        for (from, blocks, execution, dynamic) in callers {
             let inferred = match execution {
+                _ if dynamic => true,
                 ClosureExecution::Discarded => continue,
                 ClosureExecution::Dormant | ClosureExecution::Inferred => true,
                 ClosureExecution::Confirmed => false,
@@ -818,14 +1140,14 @@ pub(super) fn direct_calls(
                     });
                 let (to, via, inferred) = if let Some((ty, trait_, bridge)) = formatting {
                     let Some(to) =
-                        resolve_format(index, &lookup, *target, from, ty, trait_, &mut ambiguous)
+                        resolve_format(index, lookup, *target, from, ty, trait_, &mut ambiguous)
                     else {
                         continue;
                     };
                     let ty = index.defs[to].sym.impl_of().map_or(ty, |(ty, _)| ty);
                     (to, format!("{bridge}({trait_}) {ty}"), true)
                 } else {
-                    let Some(to) = resolve(index, &lookup, *target, from, callee, arity, false)
+                    let Some(to) = resolve(index, lookup, *target, from, callee, arity, false)
                     else {
                         if let Some(trace) = generated.trace(
                             index,
@@ -833,7 +1155,7 @@ pub(super) fn direct_calls(
                             callee,
                             arity,
                             |owner, callee, arity| {
-                                resolve(index, &lookup, owner, from, callee, arity, false)
+                                resolve(index, lookup, owner, from, callee, arity, false)
                             },
                         ) {
                             if let Some(method) = trace.derive {
@@ -870,7 +1192,7 @@ pub(super) fn direct_calls(
                         for &(owner, sig, body) in &generic_sources[&to] {
                             if index.impl_visible(*target, owner) {
                                 append_generic_bounds(
-                                    index, &lookup, *target, from, to, sig, body, &args, block.id,
+                                    index, lookup, *target, from, to, sig, body, &args, block.id,
                                     &mut sites,
                                 );
                             }
@@ -888,7 +1210,12 @@ pub(super) fn direct_calls(
                                 )
                         })
                     });
-                    (to, "MIR call".into(), inferred || lowered)
+                    let via = if dynamic {
+                        "MIR dyn closure"
+                    } else {
+                        "MIR call"
+                    };
+                    (to, via.into(), inferred || lowered)
                 };
                 sites.push((
                     from,

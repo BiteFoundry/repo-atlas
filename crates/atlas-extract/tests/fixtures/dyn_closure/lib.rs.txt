@@ -1,0 +1,51 @@
+#![allow(dead_code)]
+pub trait Runtime {
+    fn borrow(&self, callback: &mut dyn FnMut());
+    fn consume(self: Box<Self>, callback: Box<dyn FnOnce()>);
+    fn ignore(&self, callback: Box<dyn FnOnce()>);
+}
+pub struct Product;
+impl Runtime for Product {
+    fn borrow(&self, callback: &mut dyn FnMut()) { callback() }
+    fn consume(self: Box<Self>, callback: Box<dyn FnOnce()>) { callback() }
+    fn ignore(&self, callback: Box<dyn FnOnce()>) { drop(callback) }
+}
+pub trait TestRuntime {
+    fn run(&self, callback: &dyn Fn());
+}
+#[cfg(test)]
+impl TestRuntime for Product {
+    fn run(&self, callback: &dyn Fn()) { callback() }
+}
+
+pub fn borrow(runtime: &dyn Runtime, flag: bool) {
+    runtime.borrow(&mut || { if flag { borrowed(); } });
+}
+pub fn consume(runtime: Box<dyn Runtime>) {
+    runtime.consume(Box::new(|| consumed()));
+}
+pub fn ignore(runtime: &dyn Runtime) {
+    runtime.ignore(Box::new(|| ignored()));
+}
+pub fn test_only(runtime: &dyn TestRuntime) {
+    runtime.run(&|| test_target());
+}
+pub fn generic(runtime: &dyn Runtime) {
+    forward(runtime, || records::forwarded());
+}
+fn forward(runtime: &dyn Runtime, callback: impl FnOnce()) {
+    let mut callback = Some(callback);
+    runtime.borrow(&mut || {
+        if let Some(callback) = callback.take() { callback(); }
+    });
+}
+fn borrowed() {}
+fn consumed() {}
+fn ignored() {}
+pub mod records {
+    pub fn forwarded() {}
+    pub mod nested {
+        pub fn forwarded() {}
+    }
+}
+fn test_target() {}

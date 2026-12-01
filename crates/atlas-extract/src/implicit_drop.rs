@@ -390,6 +390,7 @@ fn parse_mir_functions_as<H>(
             }
         }
 
+        let mut retain_flow = retain_flow;
         let mut locals = HashMap::new();
         let mut blocks = HashMap::new();
         let mut cur_bb: Option<(u32, bool, Vec<&str>)> = None;
@@ -434,7 +435,11 @@ fn parse_mir_functions_as<H>(
 
             if let Some((bb_id, is_cleanup)) = parse_bb_header(t) {
                 cur_bb = Some((bb_id, is_cleanup, Vec::new()));
-            } else if retain_flow && let Some((id, ty)) = parse_local_decl(mir_line(t).0) {
+            } else if t.starts_with("let ")
+                && (retain_flow || mir_base::callback_type(t))
+                && let Some((id, ty)) = parse_local_decl(mir_line(t).0)
+            {
+                retain_flow = true;
                 locals.insert(id, ty);
             }
         }

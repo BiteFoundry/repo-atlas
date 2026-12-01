@@ -1,0 +1,375 @@
+// WARNING: This output format is intended for human consumers only
+fn <impl at src/lib.rs:8:1: 8:25>::borrow(_1: &Product, _2: &mut dyn std::ops::FnMut()) -> () {
+    debug self => _1;                    // in scope 0 at src/lib.rs:9:15: 9:20
+    debug callback => _2;                // in scope 0 at src/lib.rs:9:22: 9:30
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:9:49: 9:49
+
+    bb0: {
+        _0 = <dyn std::ops::FnMut() as std::ops::FnMut<()>>::call_mut(copy _2, const ()) -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:9:52: 9:62
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:9:64: 9:64
+    }
+}
+
+fn <impl at src/lib.rs:8:1: 8:25>::consume(_1: std::boxed::Box<Product>, _2: std::boxed::Box<dyn std::ops::FnOnce()>) -> () {
+    debug self => _1;                    // in scope 0 at src/lib.rs:10:16: 10:20
+    debug callback => _2;                // in scope 0 at src/lib.rs:10:33: 10:41
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:10:61: 10:61
+
+    bb0: {
+        _0 = <std::boxed::Box<dyn std::ops::FnOnce()> as std::ops::FnOnce<()>>::call_once(copy _2, const ()) -> [return: bb1, unwind: bb3]; // scope 0 at src/lib.rs:10:64: 10:74
+    }
+
+    bb1: {
+        drop(_1) -> [return: bb2, unwind continue]; // scope 0 at src/lib.rs:10:75: 10:76
+    }
+
+    bb2: {
+        return;                          // scope 0 at src/lib.rs:10:76: 10:76
+    }
+
+    bb3 (cleanup): {
+        drop(_1) -> [return: bb4, unwind terminate(cleanup)]; // scope 0 at src/lib.rs:10:75: 10:76
+    }
+
+    bb4 (cleanup): {
+        resume;                          // scope 0 at src/lib.rs:10:5: 10:76
+    }
+}
+
+fn <impl at src/lib.rs:8:1: 8:25>::ignore(_1: &Product, _2: std::boxed::Box<dyn std::ops::FnOnce()>) -> () {
+    debug self => _1;                    // in scope 0 at src/lib.rs:11:15: 11:20
+    debug callback => _2;                // in scope 0 at src/lib.rs:11:22: 11:30
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:11:50: 11:50
+
+    bb0: {
+        _0 = std::mem::drop::<std::boxed::Box<dyn std::ops::FnOnce()>>(copy _2) -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:11:53: 11:67
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:11:69: 11:69
+    }
+}
+
+fn borrow(_1: &dyn Runtime, _2: bool) -> () {
+    debug runtime => _1;                 // in scope 0 at src/lib.rs:21:15: 21:22
+    debug flag => _2;                    // in scope 0 at src/lib.rs:21:38: 21:42
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:21:49: 21:49
+    let _3: ();                          // in scope 0 at src/lib.rs:22:5: 22:56
+    let mut _4: &mut dyn std::ops::FnMut(); // in scope 0 at src/lib.rs:22:20: 22:55
+    let mut _5: &mut {closure@src/lib.rs:22:25: 22:27}; // in scope 0 at src/lib.rs:22:20: 22:55
+    let mut _6: {closure@src/lib.rs:22:25: 22:27}; // in scope 0 at src/lib.rs:22:25: 22:55
+    let mut _7: &bool;                   // in scope 0 at src/lib.rs:22:25: 22:55
+
+    bb0: {
+        _7 = &_2;                        // scope 0 at src/lib.rs:22:25: 22:55
+        _6 = {closure@src/lib.rs:22:25: 22:27} { flag: move _7 }; // scope 0 at src/lib.rs:22:25: 22:55
+        _5 = &mut _6;                    // scope 0 at src/lib.rs:22:20: 22:55
+        _4 = copy _5 as &mut dyn std::ops::FnMut() (PointerCoercion(Unsize, Implicit)); // scope 0 at src/lib.rs:22:20: 22:55
+        _3 = <dyn Runtime as Runtime>::borrow(copy _1, move _4) -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:22:5: 22:56
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:23:2: 23:2
+    }
+}
+
+fn borrow::{closure#0}(_1: &mut {closure@src/lib.rs:22:25: 22:27}) -> () {
+    debug flag => (*((*_1).0: &bool));   // in scope 0 at src/lib.rs:21:38: 21:42
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:22:27: 22:27
+    let mut _2: bool;                    // in scope 0 at src/lib.rs:22:33: 22:37
+    let _3: ();                          // in scope 0 at src/lib.rs:22:40: 22:50
+    let mut _4: &bool;                   // in scope 0 at src/lib.rs:22:25: 22:55
+
+    bb0: {
+        _4 = no_retag copy ((*_1).0: &bool); // scope 0 at src/lib.rs:22:33: 22:37
+        _2 = copy (*_4);                 // scope 0 at src/lib.rs:22:33: 22:37
+        switchInt(move _2) -> [0: bb2, otherwise: bb1]; // scope 0 at src/lib.rs:22:33: 22:37
+    }
+
+    bb1: {
+        _3 = borrowed() -> [return: bb2, unwind continue]; // scope 0 at src/lib.rs:22:40: 22:50
+    }
+
+    bb2: {
+        return;                          // scope 0 at src/lib.rs:22:55: 22:55
+    }
+}
+
+fn consume(_1: std::boxed::Box<dyn Runtime>) -> () {
+    debug runtime => _1;                 // in scope 0 at src/lib.rs:24:16: 24:23
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:24:42: 24:42
+    let _2: ();                          // in scope 0 at src/lib.rs:25:5: 25:45
+    let mut _3: std::boxed::Box<dyn Runtime>; // in scope 0 at src/lib.rs:25:5: 25:12
+    let mut _4: std::boxed::Box<dyn std::ops::FnOnce()>; // in scope 0 at src/lib.rs:25:21: 25:44
+    let mut _5: std::boxed::Box<{closure@src/lib.rs:25:30: 25:32}>; // in scope 0 at src/lib.rs:25:21: 25:44
+    let mut _6: bool;                    // in scope 0 at src/lib.rs:25:44: 25:45
+
+    bb0: {
+        _6 = const false;                // scope 0 at src/lib.rs:25:5: 25:45
+        _6 = const true;                 // scope 0 at src/lib.rs:25:5: 25:12
+        _3 = move _1;                    // scope 0 at src/lib.rs:25:5: 25:12
+        _5 = std::boxed::Box::<{closure@src/lib.rs:25:30: 25:32}>::new(const ZeroSized: {closure@src/lib.rs:25:30: 25:32}) -> [return: bb1, unwind: bb5]; // scope 0 at src/lib.rs:25:21: 25:44
+    }
+
+    bb1: {
+        _4 = move _5 as std::boxed::Box<dyn std::ops::FnOnce()> (PointerCoercion(Unsize, Implicit)); // scope 0 at src/lib.rs:25:21: 25:44
+        _6 = const false;                // scope 0 at src/lib.rs:25:5: 25:45
+        _2 = <dyn Runtime as Runtime>::consume(move _3, move _4) -> [return: bb2, unwind: bb5]; // scope 0 at src/lib.rs:25:5: 25:45
+    }
+
+    bb2: {
+        _6 = const false;                // scope 0 at src/lib.rs:25:44: 25:45
+        return;                          // scope 0 at src/lib.rs:26:2: 26:2
+    }
+
+    bb3 (cleanup): {
+        resume;                          // scope 0 at src/lib.rs:24:1: 26:2
+    }
+
+    bb4 (cleanup): {
+        drop(_3) -> [return: bb3, unwind terminate(cleanup)]; // scope 0 at src/lib.rs:25:44: 25:45
+    }
+
+    bb5 (cleanup): {
+        switchInt(copy _6) -> [0: bb3, otherwise: bb4]; // scope 0 at src/lib.rs:25:44: 25:45
+    }
+}
+
+fn consume::{closure#0}(_1: {closure@src/lib.rs:25:30: 25:32}) -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:25:32: 25:32
+
+    bb0: {
+        _0 = consumed() -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:25:33: 25:43
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:25:43: 25:43
+    }
+}
+
+fn ignore(_1: &dyn Runtime) -> () {
+    debug runtime => _1;                 // in scope 0 at src/lib.rs:27:15: 27:22
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:27:37: 27:37
+    let _2: ();                          // in scope 0 at src/lib.rs:28:5: 28:43
+    let mut _3: std::boxed::Box<dyn std::ops::FnOnce()>; // in scope 0 at src/lib.rs:28:20: 28:42
+    let mut _4: std::boxed::Box<{closure@src/lib.rs:28:29: 28:31}>; // in scope 0 at src/lib.rs:28:20: 28:42
+
+    bb0: {
+        _4 = std::boxed::Box::<{closure@src/lib.rs:28:29: 28:31}>::new(const ZeroSized: {closure@src/lib.rs:28:29: 28:31}) -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:28:20: 28:42
+    }
+
+    bb1: {
+        _3 = move _4 as std::boxed::Box<dyn std::ops::FnOnce()> (PointerCoercion(Unsize, Implicit)); // scope 0 at src/lib.rs:28:20: 28:42
+        _2 = <dyn Runtime as Runtime>::ignore(copy _1, move _3) -> [return: bb2, unwind continue]; // scope 0 at src/lib.rs:28:5: 28:43
+    }
+
+    bb2: {
+        return;                          // scope 0 at src/lib.rs:29:2: 29:2
+    }
+}
+
+fn ignore::{closure#0}(_1: {closure@src/lib.rs:28:29: 28:31}) -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:28:31: 28:31
+
+    bb0: {
+        _0 = ignored() -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:28:32: 28:41
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:28:41: 28:41
+    }
+}
+
+fn test_only(_1: &dyn TestRuntime) -> () {
+    debug runtime => _1;                 // in scope 0 at src/lib.rs:30:18: 30:25
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:30:44: 30:44
+    let _2: ();                          // in scope 0 at src/lib.rs:31:5: 31:35
+    let mut _3: &dyn std::ops::Fn();     // in scope 0 at src/lib.rs:31:17: 31:34
+    let _4: &{closure@src/lib.rs:31:18: 31:20}; // in scope 0 at src/lib.rs:31:17: 31:34
+
+    bb0: {
+        _4 = const test_only::promoted[0]; // scope 0 at src/lib.rs:31:17: 31:34
+        _3 = copy _4 as &dyn std::ops::Fn() (PointerCoercion(Unsize, Implicit)); // scope 0 at src/lib.rs:31:17: 31:34
+        _2 = <dyn TestRuntime as TestRuntime>::run(copy _1, move _3) -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:31:5: 31:35
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:32:2: 32:2
+    }
+}
+
+const test_only::promoted[0]: &{closure@src/lib.rs:31:18: 31:20} = {
+    let mut _0: &{closure@src/lib.rs:31:18: 31:20}; // return place in scope 0 at src/lib.rs:31:17: 31:34
+    let mut _1: {closure@src/lib.rs:31:18: 31:20}; // in scope 0 at src/lib.rs:31:18: 31:34
+
+    bb0: {
+        _1 = {closure@src/lib.rs:31:18: 31:20}; // scope 0 at src/lib.rs:31:18: 31:34
+        _0 = &_1;                        // scope 0 at src/lib.rs:31:17: 31:34
+        return;                          // scope 0 at src/lib.rs:31:17: 31:34
+    }
+}
+
+fn test_only::{closure#0}(_1: &{closure@src/lib.rs:31:18: 31:20}) -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:31:20: 31:20
+
+    bb0: {
+        _0 = test_target() -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:31:21: 31:34
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:31:34: 31:34
+    }
+}
+
+fn generic(_1: &dyn Runtime) -> () {
+    debug runtime => _1;                 // in scope 0 at src/lib.rs:33:16: 33:23
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:33:38: 33:38
+    let _2: ();                          // in scope 0 at src/lib.rs:34:5: 34:46
+
+    bb0: {
+        _2 = forward::<{closure@src/lib.rs:34:22: 34:24}>(copy _1, const ZeroSized: {closure@src/lib.rs:34:22: 34:24}) -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:34:5: 34:46
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:35:2: 35:2
+    }
+}
+
+fn generic::{closure#0}(_1: {closure@src/lib.rs:34:22: 34:24}) -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:34:24: 34:24
+
+    bb0: {
+        _0 = records::forwarded() -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:34:25: 34:45
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:34:45: 34:45
+    }
+}
+
+fn forward(_1: &dyn Runtime, _2: impl FnOnce()) -> () {
+    debug runtime => _1;                 // in scope 0 at src/lib.rs:36:12: 36:19
+    debug callback => _2;                // in scope 0 at src/lib.rs:36:35: 36:43
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:36:59: 36:59
+    let mut _3: std::option::Option<impl FnOnce()>; // in scope 0 at src/lib.rs:37:9: 37:21
+    let _4: ();                          // in scope 0 at src/lib.rs:38:5: 40:7
+    let mut _5: &mut dyn std::ops::FnMut(); // in scope 0 at src/lib.rs:38:20: 40:6
+    let mut _6: &mut {closure@src/lib.rs:38:25: 38:27}; // in scope 0 at src/lib.rs:38:20: 40:6
+    let mut _7: {closure@src/lib.rs:38:25: 38:27}; // in scope 0 at src/lib.rs:38:25: 40:6
+    let mut _8: &mut std::option::Option<impl FnOnce()>; // in scope 0 at src/lib.rs:38:25: 40:6
+    scope 1 {
+        debug callback => _3;            // in scope 1 at src/lib.rs:37:9: 37:21
+    }
+
+    bb0: {
+        _3 = std::option::Option::<impl FnOnce()>::Some(copy _2); // scope 0 at src/lib.rs:37:24: 37:38
+        _8 = &mut _3;                    // scope 1 at src/lib.rs:38:25: 40:6
+        _7 = {closure@src/lib.rs:38:25: 38:27} { callback: move _8 }; // scope 1 at src/lib.rs:38:25: 40:6
+        _6 = &mut _7;                    // scope 1 at src/lib.rs:38:20: 40:6
+        _5 = copy _6 as &mut dyn std::ops::FnMut() (PointerCoercion(Unsize, Implicit)); // scope 1 at src/lib.rs:38:20: 40:6
+        _4 = <dyn Runtime as Runtime>::borrow(copy _1, move _5) -> [return: bb1, unwind: bb3]; // scope 1 at src/lib.rs:38:5: 40:7
+    }
+
+    bb1: {
+        drop(_3) -> [return: bb2, unwind continue]; // scope 0 at src/lib.rs:41:1: 41:2
+    }
+
+    bb2: {
+        return;                          // scope 0 at src/lib.rs:41:2: 41:2
+    }
+
+    bb3 (cleanup): {
+        drop(_3) -> [return: bb4, unwind terminate(cleanup)]; // scope 0 at src/lib.rs:41:1: 41:2
+    }
+
+    bb4 (cleanup): {
+        resume;                          // scope 0 at src/lib.rs:36:1: 41:2
+    }
+}
+
+fn forward::{closure#0}(_1: &mut {closure@src/lib.rs:38:25: 38:27}) -> () {
+    debug callback => (*((*_1).0: &mut std::option::Option<impl FnOnce()>)); // in scope 0 at src/lib.rs:37:13: 37:21
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:38:27: 38:27
+    let mut _2: std::option::Option<impl FnOnce()>; // in scope 0 at src/lib.rs:39:33: 39:48
+    let mut _3: isize;                   // in scope 0 at src/lib.rs:39:16: 39:30
+    let _5: ();                          // in scope 0 at src/lib.rs:39:51: 39:61
+    let mut _6: &mut std::option::Option<impl FnOnce()>; // in scope 0 at src/lib.rs:38:25: 40:6
+    scope 1 {
+        debug callback => _4;            // in scope 1 at src/lib.rs:39:21: 39:29
+        let _4: impl FnOnce();           // in scope 1 at src/lib.rs:39:21: 39:29
+    }
+
+    bb0: {
+        _6 = no_retag copy ((*_1).0: &mut std::option::Option<impl FnOnce()>); // scope 1 at src/lib.rs:39:33: 39:41
+        _2 = std::option::Option::<impl FnOnce()>::take(copy _6) -> [return: bb1, unwind continue]; // scope 1 at src/lib.rs:39:33: 39:48
+    }
+
+    bb1: {
+        _3 = discriminant(_2);           // scope 1 at src/lib.rs:39:33: 39:48
+        switchInt(move _3) -> [1: bb2, 0: bb3, otherwise: bb4]; // scope 1 at src/lib.rs:39:16: 39:30
+    }
+
+    bb2: {
+        _4 = move ((_2 as Some).0: impl FnOnce()); // scope 1 at src/lib.rs:39:21: 39:29
+        _5 = <impl FnOnce() as std::ops::FnOnce<()>>::call_once(copy _4, const ()) -> [return: bb3, unwind continue]; // scope 1 at src/lib.rs:39:51: 39:61
+    }
+
+    bb3: {
+        return;                          // scope 0 at src/lib.rs:40:6: 40:6
+    }
+
+    bb4: {
+        unreachable;                     // scope 0 at src/lib.rs:38:25: 40:6
+    }
+}
+
+fn borrowed() -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:42:14: 42:14
+
+    bb0: {
+        return;                          // scope 0 at src/lib.rs:42:17: 42:17
+    }
+}
+
+fn consumed() -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:43:14: 43:14
+
+    bb0: {
+        return;                          // scope 0 at src/lib.rs:43:17: 43:17
+    }
+}
+
+fn ignored() -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:44:13: 44:13
+
+    bb0: {
+        return;                          // scope 0 at src/lib.rs:44:16: 44:16
+    }
+}
+
+fn records::forwarded() -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:46:23: 46:23
+
+    bb0: {
+        return;                          // scope 0 at src/lib.rs:46:26: 46:26
+    }
+}
+
+fn records::nested::forwarded() -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:48:27: 48:27
+
+    bb0: {
+        return;                          // scope 0 at src/lib.rs:48:30: 48:30
+    }
+}
+
+fn test_target() -> () {
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:51:17: 51:17
+
+    bb0: {
+        return;                          // scope 0 at src/lib.rs:51:20: 51:20
+    }
+}
