@@ -44,10 +44,20 @@ const SPAWN_CRATES: [&str; 7] = [
 ];
 const SPAWN_NAMES: [&str; 4] = ["spawn", "spawn_blocking", "spawn_local", "spawn_fifo"];
 
+// The least certain enclosing closure determines whether a body can run.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ClosureExecution {
+    Dormant,
+    Inferred,
+    Confirmed,
+}
+
 /// Execution evidence for Rust function references across the workspace.
 pub(crate) struct ExecEvidence {
     /// Per document: reference positions with execution evidence.
     active_refs: Vec<HashSet<Pos>>,
+    /// Closures of each function without confirmed execution.
+    closures: HashMap<usize, Vec<(Range, ClosureExecution)>>,
     /// Per document: reference positions reached via a spawn sink outside `found.spawn[doc]`
     /// (e.g. `let f = worker; thread::spawn(f);` or `let c = || worker(); thread::spawn(c);`).
     spawn_refs: Vec<HashSet<Pos>>,
@@ -86,7 +96,7 @@ impl ExecEvidence {
             |di| ctx.ix.documents[di].refs.len(),
             |di| {
                 if !has_syntax[di] {
-                    return (HashSet::new(), HashSet::new(), HashMap::new());
+                    return DocumentEvidence::default();
                 }
                 analyze_document(
                     ctx,
@@ -103,14 +113,22 @@ impl ExecEvidence {
         let mut active_refs = Vec::with_capacity(doc_count);
         let mut spawn_refs = Vec::with_capacity(doc_count);
         let mut inferred_refs = Vec::with_capacity(doc_count);
-        for (a, s, inf) in per_doc {
-            active_refs.push(a);
-            spawn_refs.push(s);
-            inferred_refs.push(inf);
+        let mut closures = HashMap::new();
+        for evidence in per_doc {
+            active_refs.push(evidence.active_refs);
+            spawn_refs.push(evidence.spawn_refs);
+            inferred_refs.push(evidence.inferred_refs);
+            for (from, range, execution) in evidence.closures {
+                closures
+                    .entry(from)
+                    .or_insert_with(Vec::new)
+                    .push((range, execution));
+            }
         }
 
         Self {
             active_refs,
+            closures,
             spawn_refs,
             inferred_refs,
             has_syntax,
@@ -123,6 +141,16 @@ impl ExecEvidence {
             return true;
         }
         self.active_refs[doc].contains(&at)
+    }
+
+    pub(crate) fn closure_execution(&self, from: usize, at: Pos) -> ClosureExecution {
+        self.closures
+            .get(&from)
+            .into_iter()
+            .flatten()
+            .filter_map(|(range, execution)| range.contains(at).then_some(*execution))
+            .min()
+            .unwrap_or(ClosureExecution::Confirmed)
     }
 
     /// Whether syntax analysis was available for `doc`.
@@ -2531,6 +2559,14 @@ fn eval_returned_callable_expr<'a>(
     }
 }
 
+#[derive(Default)]
+struct DocumentEvidence {
+    active_refs: HashSet<Pos>,
+    spawn_refs: HashSet<Pos>,
+    inferred_refs: HashMap<Pos, String>,
+    closures: Vec<(usize, Range, ClosureExecution)>,
+}
+
 /// Runs per-function execution evidence analysis for one document.
 fn analyze_document(
     ctx: &Ctx<'_>,
@@ -2540,15 +2576,13 @@ fn analyze_document(
     found: &adapters::Found,
     ws: &WorkspaceParamSummary<'_>,
     discarded_lazy: &HashSet<Pos>,
-) -> (HashSet<Pos>, HashSet<Pos>, HashMap<Pos, String>) {
+) -> DocumentEvidence {
+    let mut evidence = DocumentEvidence::default();
     let Some(syn) = ctx.syntax[doc].as_ref() else {
-        return (HashSet::new(), HashSet::new(), HashMap::new());
+        return evidence;
     };
     let d = &ctx.ix.documents[doc];
     let receiver_binds = combinator_receiver_binds(ctx, doc, syn);
-    let mut active_refs = HashSet::new();
-    let mut spawn_refs = HashSet::new();
-    let mut inferred_refs = HashMap::new();
 
     // Collect every function defined in this document.
     let doc_defs: Vec<usize> = ctx
@@ -3161,6 +3195,32 @@ fn analyze_document(
             }
         }
 
+        // Like is_live and inferred_ctx, skip active closures and consider enclosing ones.
+        let closures = closures.iter().enumerate().map(|(k, cl)| {
+            (
+                cl.range,
+                st.active_closures.contains(&k),
+                st.inferred_closures.contains_key(&k),
+            )
+        });
+        let macro_closures = macro_closures.iter().enumerate().map(|(k, cl)| {
+            (
+                cl.range,
+                st.active_macro_closures.contains(&k),
+                st.inferred_macro_closures.contains_key(&k),
+            )
+        });
+        for (range, active, inferred) in closures.chain(macro_closures) {
+            if !active {
+                let execution = if inferred {
+                    ClosureExecution::Inferred
+                } else {
+                    ClosureExecution::Dormant
+                };
+                evidence.closures.push((from, range, execution));
+            }
+        }
+
         // 3. Record all executed references inside `from`.
         let ref_start = d.refs.partition_point(|r| r.at < range.start);
         for r in d.refs[ref_start..]
@@ -3174,22 +3234,22 @@ fn analyze_document(
             let ctx_via = inferred_ctx(r.at, &st);
             let confirmed_fn = is_direct_head || st.active_fn_refs.contains(&r.at);
             if confirmed_fn && ctx_via.is_none() {
-                active_refs.insert(r.at);
+                evidence.active_refs.insert(r.at);
                 if st.spawned_fn_refs.contains(&r.at) || is_spawn_ctx(r.at, &st) {
-                    spawn_refs.insert(r.at);
+                    evidence.spawn_refs.insert(r.at);
                 }
             } else if let Some(via) = if confirmed_fn {
                 ctx_via
             } else {
                 ctx_via.or_else(|| st.inferred_fn_refs.get(&r.at).cloned())
             } {
-                active_refs.insert(r.at);
-                inferred_refs.insert(r.at, via);
+                evidence.active_refs.insert(r.at);
+                evidence.inferred_refs.insert(r.at, via);
             }
         }
     }
 
-    (active_refs, spawn_refs, inferred_refs)
+    evidence
 }
 
 #[cfg(test)]

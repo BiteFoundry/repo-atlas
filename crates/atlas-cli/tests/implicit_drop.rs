@@ -189,16 +189,24 @@ fn main() {
     for caller in ["method_mut", "field_mut", "index_mut", "coerce_mut"] {
         check(&format!("sugar_app::{caller}"), mutable, Some(true));
     }
-    check(
-        "sugar_app::index",
-        "sugar_types::<Target as Index<usize>>::index",
-        None,
-    );
-    check(
-        "sugar_app::index_mut",
-        "sugar_types::<Target as IndexMut<usize>>::index_mut",
-        None,
-    );
+    for (from, to) in [
+        (
+            "sugar_app::index",
+            "sugar_types::<Target as Index<usize>>::index",
+        ),
+        (
+            "sugar_app::index_mut",
+            "sugar_types::<Target as IndexMut<usize>>::index_mut",
+        ),
+    ] {
+        check(from, to, Some(false));
+        let edge = edges
+            .iter()
+            .find(|e| e["from"] == from && e["to"] == to)
+            .unwrap();
+        assert_eq!(edge["via"], "MIR call");
+        assert!(edge.get("cond").is_none());
+    }
     check("sugar_app::explicit", shared, Some(false));
     check("sugar_app::builtin", shared, None);
     check("sugar_app::generic", shared, None);
@@ -206,6 +214,18 @@ fn main() {
     check("sugar_app::json_only", fmt, Some(true));
     check("sugar_app::cross_crate", fmt, Some(true));
     check("sugar_app::std_string", fmt, None);
+    check(
+        "sugar_app::for_iterator",
+        "sugar_types::<&Borrowed as IntoIterator>::into_iter",
+        None,
+    );
+    for caller in ["sugar_app::json_only", "sugar_app::cross_crate"] {
+        check(
+            caller,
+            "sugar_types::custom::<crate::Label as ToString>::to_string",
+            None,
+        );
+    }
     check("sugar_types::custom_string", fmt, None);
 }
 

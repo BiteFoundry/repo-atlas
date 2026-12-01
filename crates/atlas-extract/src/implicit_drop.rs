@@ -26,6 +26,8 @@ use crate::syntax::{ImplInfo, TyRaw, TypeItemKind};
 use crate::{Ctx, Def, EdgeKind, LIB_KINDS, Role, Site, module_dir};
 use std::collections::{HashMap, HashSet};
 
+mod mir_base;
+pub(crate) use mir_base::DirectCalls;
 pub(crate) mod registered;
 
 /// One compiled Cargo target's textual stable MIR (`rustc --emit=mir`).
@@ -68,7 +70,7 @@ pub struct AnalysisStats {
 }
 
 /// Parsed source span from rustc's `<impl at file:L1:C1: L2:C2>` header segment (1-based).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ImplSpan {
     pub file: String,
     pub start_line: u32,
@@ -77,7 +79,7 @@ pub(crate) struct ImplSpan {
     pub end_col: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum MirFnHeader {
     ImplMethod {
         module_prefix: Vec<String>,
@@ -98,8 +100,8 @@ pub(crate) struct MirBasicBlock {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ParsedMirFn {
-    pub header: MirFnHeader,
+pub(crate) struct ParsedMirFn<H = MirFnHeader> {
+    pub header: H,
     /// Parameter index (`1..=N`) and raw type string from the `fn` signature.
     pub params: Vec<(u32, String)>,
     /// Return type as printed in the signature, using the same paths as MIR call terminators.
@@ -325,6 +327,13 @@ pub(crate) fn parse_fn_header(head: &str) -> Option<MirFnHeader> {
 
 /// Parses all non-CTFE, non-closure `fn` items from a stable textual MIR unit.
 pub(crate) fn parse_mir_functions(text: &str) -> Vec<ParsedMirFn> {
+    parse_mir_functions_as(text, parse_fn_header)
+}
+
+fn parse_mir_functions_as<H>(
+    text: &str,
+    mut parse_header: impl FnMut(&str) -> Option<H>,
+) -> Vec<ParsedMirFn<H>> {
     let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -367,7 +376,7 @@ pub(crate) fn parse_mir_functions(text: &str) -> Vec<ParsedMirFn> {
         let Some((open_p, close_p)) = find_param_parens(after_fn) else {
             continue;
         };
-        let Some(header) = parse_fn_header(&after_fn[..open_p]) else {
+        let Some(header) = parse_header(&after_fn[..open_p]) else {
             continue;
         };
         let params_str = &after_fn[open_p + 1..close_p];
@@ -3592,20 +3601,31 @@ fn find_doc_for_mir_file(
     }
 }
 
-/// Extracts MIR call sites together with detailed implicit Drop diagnostic counts.
+pub(crate) struct MirEdges {
+    pub sites: Vec<(usize, Site)>,
+    pub drop_stats: AnalysisStats,
+    pub direct_calls: DirectCalls,
+}
+
+/// Extracts MIR call sites, direct call pairs and implicit Drop diagnostic counts.
 pub(crate) fn analyze_edges(
     ctx: &Ctx,
     defs: &[Def],
     members: &HashSet<&str>,
     skip_doc: &[bool],
     mir: &[MirUnit],
-) -> (Vec<(usize, Site)>, AnalysisStats) {
+    exec: &crate::callable::ExecEvidence,
+) -> MirEdges {
     let mut stats = AnalysisStats {
         units_received: mir.len(),
         ..AnalysisStats::default()
     };
     if mir.is_empty() {
-        return (Vec::new(), stats);
+        return MirEdges {
+            sites: Vec::new(),
+            drop_stats: stats,
+            direct_calls: DirectCalls::new(),
+        };
     }
 
     let parsed_units: Vec<ParsedUnit> = mir
@@ -3626,13 +3646,18 @@ pub(crate) fn analyze_edges(
     stats.functions_parsed = parsed_units.iter().map(|(_, _, fns)| fns.len()).sum();
 
     let drop_index = DropIndex::build(ctx, defs, members, skip_doc, &parsed_units);
+    let direct_calls = mir_base::direct_calls(&drop_index, &parsed_units, mir, exec);
     let mut conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
     conversions.extend(crate::sugar::mir_edges(ctx, &drop_index, &parsed_units));
     conversions.extend(std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir));
     conversions.extend(crate::fnptr::mir_edges(ctx, &drop_index, &parsed_units));
     conversions.extend(registered::mir_edges(ctx, &drop_index, &parsed_units));
     if drop_index.drop_impls.is_empty() {
-        return (conversions, stats);
+        return MirEdges {
+            sites: conversions,
+            drop_stats: stats,
+            direct_calls,
+        };
     }
 
     // Track per-(caller, callee) whether normal and/or unwind paths exist; preserve deterministic order.
@@ -3756,7 +3781,11 @@ pub(crate) fn analyze_edges(
         ));
     }
     out.extend(conversions);
-    (out, stats)
+    MirEdges {
+        sites: out,
+        drop_stats: stats,
+        direct_calls,
+    }
 }
 
 #[cfg(test)]
@@ -4289,6 +4318,323 @@ fn variant_downcast_none_vs_unknown() -> () {
             },
             Config::default(),
         )
+    }
+
+    #[test]
+    fn mir_direct_calls_fill_missing_edges_and_keep_named_owners() {
+        let src = r#"
+struct Host;
+trait Service { fn serve(); }
+impl Host {
+    fn inherent() {
+        fn impl_inner() {
+            (|| inside_closure())();
+        }
+        impl_inner();
+    }
+}
+impl Service for Host {
+    fn serve() {}
+}
+fn free() { free(); }
+fn inside_closure() {}
+fn only_inferred() {}
+fn already() {}
+mod other { pub fn inner() {} }
+mod left { pub fn same() {} }
+mod right { pub fn same() -> () {} }
+async fn outer(flag: bool) {
+    fn inner() {
+        free();
+        (|| inside_closure())();
+    }
+    Host::inherent();
+    <Host as Service>::serve();
+    left::same();
+    inner();
+    async { free(); }.await;
+    let _dormant = || inside_closure();
+    external::register(|| {
+        only_inferred();
+        Host::inherent();
+        (|| inside_closure())();
+    });
+    if flag { already(); }
+}
+"#;
+        let mut ix = Index::default();
+        let mut defs = Vec::new();
+        for (path, kind, item, name) in [
+            ("Host#", Kind::Type, "struct Host;", "Host;"),
+            ("Service#", Kind::Trait, "trait Service", "Service {"),
+            (
+                "impl#[Host]inherent().",
+                Kind::Function,
+                "fn inherent()",
+                "inherent() {",
+            ),
+            (
+                "impl#[Host][Service]serve().",
+                Kind::Function,
+                "fn serve() {}",
+                "serve() {}",
+            ),
+            (
+                "impl_inner().",
+                Kind::Function,
+                "fn impl_inner()",
+                "impl_inner() {",
+            ),
+            ("free().", Kind::Function, "fn free()", "free() {"),
+            (
+                "inside_closure().",
+                Kind::Function,
+                "fn inside_closure()",
+                "inside_closure() {",
+            ),
+            (
+                "only_inferred().",
+                Kind::Function,
+                "fn only_inferred()",
+                "only_inferred() {",
+            ),
+            ("already().", Kind::Function, "fn already()", "already() {"),
+            (
+                "other/inner().",
+                Kind::Function,
+                "pub fn inner()",
+                "inner() {}",
+            ),
+            (
+                "left/same().",
+                Kind::Function,
+                "pub fn same() {}",
+                "same() {}",
+            ),
+            (
+                "right/same().",
+                Kind::Function,
+                "pub fn same() -> ()",
+                "same() -> ()",
+            ),
+            ("outer().", Kind::Function, "fn outer(", "outer(flag"),
+            ("inner().", Kind::Function, "fn inner() {\n", "inner() {\n"),
+        ] {
+            let sym = format!("rust-analyzer cargo demo 0.1.0 {path}");
+            add_sym(&mut ix, &sym, kind);
+            defs.push(ScipDef {
+                symbol: Sym::from(sym.as_str()),
+                at: pos_of(src, name),
+                range: item_range(src, item),
+            });
+        }
+        ix.documents = vec![make_doc(
+            "src/lib.rs",
+            defs,
+            vec![
+                ScipRef {
+                    symbol: Sym::from("rust-analyzer cargo demo 0.1.0 already()."),
+                    at: pos_of(src, "already();"),
+                },
+                ScipRef {
+                    symbol: Sym::from("rust-analyzer cargo external 0.1.0 register()."),
+                    at: pos_of(src, "register(||"),
+                },
+            ],
+        )];
+        let ws = Workspace {
+            packages: vec![Package {
+                name: "demo".into(),
+                dir: String::new(),
+                description: None,
+                targets: vec![Target {
+                    name: "demo".into(),
+                    kind: vec!["lib".into()],
+                    src_path: "src/lib.rs".into(),
+                    optional_feature: false,
+                    required_features: Vec::new(),
+                }],
+                deps: Some(Vec::new()),
+                dev_deps: Some(Vec::new()),
+                features: None,
+                dep_edges: None,
+            }],
+        };
+        let inherent = pos_of(src, "impl Host {").line + 1;
+        let concrete = pos_of(src, "impl Service for Host {").line + 1;
+        let method = format!("<impl at src/lib.rs:{inherent}:1: {inherent}:10>::inherent");
+        let serve = format!("<impl at src/lib.rs:{concrete}:1: {concrete}:22>::serve");
+        let span = |kind: &str, needle: &str, nth| {
+            let Pos { line, col } = pos_of_nth(src, needle, nth);
+            let (line, col) = (line + 1, col + 1);
+            format!("{{{kind}@src/lib.rs:{line}:{col}: {line}:{}}}", col + 2)
+        };
+        let impl_closure = span("closure", "|| inside_closure()", 0);
+        let inner_closure = span("closure", "|| inside_closure()", 1);
+        let dormant = span("closure", "|| inside_closure()", 2);
+        let inferred = span("closure", "|| {\n        only_inferred()", 0);
+        let inferred_nested = span("closure", "|| inside_closure()", 3);
+        let future = span("async block", "async { free(); }", 0);
+        let mut mir = String::new();
+        for (head, calls) in [
+            ("outer(_1: bool)".into(), &[][..]),
+            (
+                "outer::{closure#0}(_1: Pin<&mut {async fn body of outer()}>)".into(),
+                &[
+                    "Host::inherent()",
+                    "<Host as Service>::serve()",
+                    "same()",
+                    "already()",
+                ][..],
+            ),
+            (
+                format!("outer::{{closure#0}}::{{closure#0}}(_1: Pin<&mut {future}>)"),
+                &["free()"],
+            ),
+            (
+                format!("outer::{{closure#0}}::{{closure#1}}(_1: &{dormant})"),
+                &["inside_closure()"],
+            ),
+            (
+                format!("outer::{{closure#0}}::{{closure#2}}(_1: &{inferred})"),
+                &["only_inferred()", "Host::inherent()"],
+            ),
+            (
+                format!(
+                    "outer::{{closure#0}}::{{closure#2}}::{{closure#0}}(_1: &{inferred_nested})"
+                ),
+                &["inside_closure()"],
+            ),
+            ("outer::inner()".into(), &["free()"]),
+            (
+                format!("outer::inner::{{closure#0}}(_1: &{inner_closure})"),
+                &["inside_closure()"],
+            ),
+            (format!("{method}()"), &[]),
+            (format!("{method}::impl_inner()"), &[]),
+            (
+                format!("{method}::impl_inner::{{closure#0}}(_1: &{impl_closure})"),
+                &["inside_closure()"],
+            ),
+            (format!("{serve}()"), &[]),
+            ("free()".into(), &["free()"]),
+            ("inside_closure()".into(), &[]),
+            ("only_inferred()".into(), &[]),
+            ("already()".into(), &[]),
+            ("other::inner()".into(), &[]),
+            ("left::same()".into(), &[]),
+            ("right::same()".into(), &[]),
+        ] {
+            use std::fmt::Write;
+            writeln!(mir, "fn {head} -> () {{").unwrap();
+            for (bb, call) in calls.iter().enumerate() {
+                writeln!(
+                    mir,
+                    "    bb{bb}: {{\n        _0 = {call} -> [return: bb{}, unwind continue];\n    }}",
+                    bb + 1,
+                )
+                .unwrap();
+            }
+            writeln!(
+                mir,
+                "    bb{}: {{\n        return;\n    }}\n}}\n",
+                calls.len()
+            )
+            .unwrap();
+        }
+
+        let read = |p: &str| (p == "src/lib.rs").then(|| src.to_string());
+        let (repo, commit, config) = dummy_repo();
+        let input = crate::Input {
+            index: &ix,
+            workspace: &ws,
+            read: &read,
+            repo,
+            commit,
+            config: &config,
+        };
+        let env = BuildEnv::direct(&config);
+        let (base, _) = crate::try_extract_with_mir(&input, &env, &[]).expect("base");
+        assert_eq!(base.base.edges.len(), 1);
+        assert!(base.base.edges[0].cond.is_some());
+        let (atlas, report) = crate::try_extract_with_mir(
+            &input,
+            &env,
+            &[MirUnit {
+                package: "demo".into(),
+                target_name: "demo".into(),
+                root_file: "src/lib.rs".into(),
+                text: mir,
+            }],
+        )
+        .expect("direct MIR calls");
+        assert_eq!(&atlas.base.edges[..1], &base.base.edges);
+        let added: Vec<_> = atlas.base.edges[1..]
+            .iter()
+            .map(|e| {
+                assert_eq!(e.kind, EdgeKind::Call);
+                assert_eq!(e.via.as_deref(), Some("MIR call"));
+                assert_eq!(e.cond, None);
+                ((e.from.as_str(), e.to.as_str()), e.conf)
+            })
+            .collect();
+        assert_eq!(
+            added
+                .into_iter()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            [
+                (("demo::impl_inner", "demo::inside_closure"), None),
+                (("demo::inner", "demo::free"), None),
+                (("demo::inner", "demo::inside_closure"), None),
+                (("demo::free", "demo::free"), None),
+                (("demo::outer", "demo::<Host as Service>::serve"), None),
+                (("demo::outer", "demo::Host::inherent"), None),
+                (("demo::outer", "demo::free"), None),
+                (
+                    ("demo::outer", "demo::only_inferred"),
+                    Some(Confidence::Inferred)
+                ),
+                (
+                    ("demo::outer", "demo::inside_closure"),
+                    Some(Confidence::Inferred)
+                ),
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(atlas.base.edges.len(), 10);
+        assert_eq!(report.edges.get("call"), Some(&10));
+        assert_eq!(report.inferred_edges, 2);
+    }
+
+    #[test]
+    fn mir_direct_merge_preserves_other_edge_kinds() {
+        let ids = ["caller", "existing", "missing"].map(str::to_owned);
+        let existing = atlas_model::schema::Edge {
+            from: ids[0].clone(),
+            to: ids[1].clone(),
+            kind: EdgeKind::Spawn,
+            cond: Some("flag".into()),
+            via: Some("spawn evidence".into()),
+            conf: Some(Confidence::Inferred),
+            ctx: None,
+        };
+        let mut edges = vec![existing.clone()];
+        let mut incoming = [0, 1, 0];
+        let mut report = crate::BuildReport::default();
+        crate::append_mir_calls(
+            &mut edges,
+            &mut incoming,
+            &ids,
+            [((0, 1), true), ((0, 2), false)].into_iter().collect(),
+            &mut report,
+        );
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges[0], existing);
+        assert_eq!(edges[1].to, "missing");
+        assert_eq!(edges[1].via.as_deref(), Some("MIR call"));
+        assert_eq!(incoming, [0, 1, 1]);
+        assert_eq!(report.inferred_edges, 0);
     }
 
     #[test]
