@@ -379,3 +379,121 @@ fn library_main_and_nested_subcommands() {
         ]
     );
 }
+
+#[test]
+fn nested_cfg_regression_scip_resolves_the_innermost_visible_item() {
+    let src = r#"
+fn helper() {
+}
+fn first() {
+    fn helper() { helper(); }
+    helper();
+}
+fn second() {
+    fn helper() {}
+    fn deeper() {
+        helper();
+        fn helper() { deeper(); }
+    }
+    deeper();
+    helper();
+}
+fn outside() {
+    helper();
+}
+"#;
+    let (_, workspace) = input();
+    let mut defs: Vec<_> = ["helper", "first", "second", "outside"]
+        .into_iter()
+        .map(|name| def(src, name))
+        .collect();
+    for (name, item) in [
+        ("helper", "fn helper() { helper(); }"),
+        ("helper", "fn helper() {}"),
+        (
+            "deeper",
+            "fn deeper() {\n        helper();\n        fn helper() { deeper(); }\n    }",
+        ),
+        ("helper", "fn helper() { deeper(); }"),
+    ] {
+        defs.push(Def {
+            symbol: sym("app", &format!("{name}().")).into(),
+            at: at(src, item, 0, 3),
+            range: Range {
+                start: at(src, item, 0, 0),
+                end: Pos {
+                    line: at(src, item, 0, 0).line + item.matches('\n').count() as u32,
+                    col: if let Some((_, last)) = item.rsplit_once('\n') {
+                        last.len() as u32
+                    } else {
+                        at(src, item, 0, item.len() as u32).col
+                    },
+                },
+            },
+        });
+    }
+    defs.sort_by_key(|d| d.at);
+    let index = Index {
+        symbols: defs
+            .iter()
+            .map(|d| {
+                (
+                    d.symbol.clone(),
+                    Info {
+                        kind: Kind::Function,
+                        doc: None,
+                        sig: None,
+                    },
+                )
+            })
+            .collect(),
+        documents: vec![Document {
+            path: "app/src/lib.rs".into(),
+            defs,
+            refs: (0..5)
+                .map(|i| call(src, "helper();", i, "helper"))
+                .collect(),
+            locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
+        }],
+    };
+    let (atlas, _) = atlas_extract::extract(&Input {
+        index: &index,
+        workspace: &workspace,
+        read: &|p| (p == "app/src/lib.rs").then(|| src.to_string()),
+        repo: Repo {
+            name: "app".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &Config::default(),
+    });
+    let edges: Vec<_> = atlas
+        .base
+        .edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            ("app::first", "app::helper@app/src/lib.rs#2"),
+            (
+                "app::helper@app/src/lib.rs#2",
+                "app::helper@app/src/lib.rs#2"
+            ),
+            ("app::second", "app::helper@app/src/lib.rs#3"),
+            ("app::deeper", "app::helper@app/src/lib.rs#4"),
+            ("app::outside", "app::helper@app/src/lib.rs"),
+        ]
+    );
+}

@@ -19,6 +19,8 @@
 
 #[path = "std_generic.rs"]
 pub(crate) mod std_generic;
+#[path = "sugar.rs"]
+pub(crate) mod sugar;
 
 use crate::index::{Kind, Pos, Sym};
 use crate::symbol::{Desc, Symbol};
@@ -3648,7 +3650,7 @@ pub(crate) fn analyze_edges(
     let drop_index = DropIndex::build(ctx, defs, members, skip_doc, &parsed_units);
     let direct_calls = mir_base::direct_calls(&drop_index, &parsed_units, mir, exec);
     let mut conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
-    conversions.extend(crate::sugar::mir_edges(ctx, &drop_index, &parsed_units));
+    conversions.extend(sugar::mir_edges(ctx, &drop_index, &parsed_units, mir, exec));
     conversions.extend(std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir));
     conversions.extend(crate::fnptr::mir_edges(ctx, &drop_index, &parsed_units));
     conversions.extend(registered::mir_edges(ctx, &drop_index, &parsed_units));
@@ -4635,6 +4637,114 @@ async fn outer(flag: bool) {
         assert_eq!(atlas.base.edges.len(), 11);
         assert_eq!(report.edges.get("call"), Some(&11));
         assert_eq!(report.inferred_edges, 3);
+    }
+
+    #[test]
+    fn nested_cfg_regression_mir_resolves_qualified_callees_and_bare_pick() {
+        let src = r#"
+fn first() {
+    fn helper() {}
+    helper();
+}
+fn second() {
+    fn helper() { }
+    helper();
+}
+fn solo() {
+    fn pick() {}
+    pick();
+}
+"#;
+        let mut ix = Index::default();
+        let defs = [
+            ("first", "fn first()", "first()"),
+            ("helper", "fn helper() {}", "helper() {}"),
+            ("second", "fn second()", "second()"),
+            ("helper", "fn helper() { }", "helper() { }"),
+            ("solo", "fn solo()", "solo()"),
+            ("pick", "fn pick() {}", "pick() {}"),
+        ]
+        .into_iter()
+        .map(|(name, header, pos)| {
+            let sym = format!("rust-analyzer cargo demo 0.1.0 {name}().");
+            add_sym(&mut ix, &sym, Kind::Function);
+            ScipDef {
+                symbol: sym.into(),
+                at: pos_of(src, pos),
+                range: item_range(src, header),
+            }
+        })
+        .collect();
+        ix.documents = vec![make_doc("src/lib.rs", defs, Vec::new())];
+        let ws = Workspace {
+            packages: vec![Package {
+                name: "demo".into(),
+                targets: vec![Target {
+                    name: "demo".into(),
+                    kind: vec!["lib".into()],
+                    src_path: "src/lib.rs".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let (repo, commit, config) = dummy_repo();
+        let input = crate::Input {
+            index: &ix,
+            workspace: &ws,
+            read: &|p| (p == "src/lib.rs").then(|| src.to_string()),
+            repo,
+            commit,
+            config: &config,
+        };
+        let mut mir = String::new();
+        for (outer, callee) in [
+            ("first", "first::helper"),
+            ("second", "second::helper"),
+            ("solo", "pick"),
+        ] {
+            use std::fmt::Write;
+            writeln!(
+                mir,
+                "fn {outer}() -> () {{\n    bb0: {{\n        _0 = {callee}() -> [return: bb1, unwind continue];\n    }}\n    bb1: {{\n        return;\n    }}\n}}\n"
+            )
+            .unwrap();
+            writeln!(
+                mir,
+                "fn {callee}() -> () {{\n    bb0: {{\n        return;\n    }}\n}}\n"
+            )
+            .unwrap();
+        }
+        let (atlas, _) = crate::try_extract_with_mir(
+            &input,
+            &BuildEnv::direct(&config),
+            &[MirUnit {
+                package: "demo".into(),
+                target_name: "demo".into(),
+                root_file: "src/lib.rs".into(),
+                text: mir,
+            }],
+        )
+        .expect("direct MIR calls");
+        let edges: Vec<_> = atlas
+            .base
+            .edges
+            .iter()
+            .map(|e| {
+                assert_eq!(e.kind, EdgeKind::Call);
+                assert_eq!(e.via.as_deref(), Some("MIR call"));
+                assert_eq!(e.conf, None);
+                (e.from.as_str(), e.to.as_str())
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                ("demo::first", "demo::helper@src/lib.rs"),
+                ("demo::second", "demo::helper@src/lib.rs#2"),
+                ("demo::solo", "demo::pick"),
+            ]
+        );
     }
 
     #[test]

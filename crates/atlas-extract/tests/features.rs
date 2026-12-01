@@ -844,3 +844,151 @@ fn dev_only_feature_impls_are_excluded_by_default_and_re_enabled_explicitly() {
         dyn_targets(&atlas_linux, "app::app_call").contains(&"core::<UnixFake as Store>::load")
     );
 }
+
+#[test]
+fn nested_cfg_regression_scip_ignores_inactive_refs_and_keeps_test_entries() {
+    let src = r#"
+fn run() {
+    #[cfg(unix)]
+    fn pick() { inactive_local(); }
+    #[cfg(windows)]
+    fn pick() { active_local(); }
+    pick();
+    #[cfg(unix)]
+    { inactive_block(); }
+    #[cfg(windows)]
+    { active_block(); }
+    #[cfg(probe_unknown)]
+    { unknown_block(); }
+}
+
+fn inactive_local() {}
+fn active_local() {}
+fn inactive_block() {}
+fn active_block() {}
+fn unknown_block() {}
+fn active_in_tests() {}
+
+#[cfg(unix)]
+fn inactive_top() { inactive_local(); }
+
+struct Widget;
+impl Widget {
+    #[cfg(unix)]
+    fn inactive_method(&self) { inactive_local(); }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "sim-fakes")]
+    fn test_helper() { super::active_in_tests(); }
+
+    #[test]
+    fn test_entry() { test_helper(); }
+}
+"#;
+    let (_, workspace) = make_input();
+    let mut symbols = HashMap::new();
+    let defs = [
+        ("run", "fn run()"),
+        ("pick", "fn pick() { active_local(); }"),
+        ("inactive_local", "fn inactive_local()"),
+        ("active_local", "fn active_local()"),
+        ("inactive_block", "fn inactive_block()"),
+        ("active_block", "fn active_block()"),
+        ("unknown_block", "fn unknown_block()"),
+        ("active_in_tests", "fn active_in_tests()"),
+        ("tests/test_helper", "#[cfg(feature = \"sim-fakes\")]"),
+        ("tests/test_entry", "#[test]"),
+    ]
+    .into_iter()
+    .map(|(path, item)| {
+        let name = path.rsplit('/').next().unwrap();
+        fn_def(
+            src,
+            &format!("rust-analyzer cargo core 0.1.0 {path}()."),
+            item,
+            name,
+            Kind::Function,
+            &mut symbols,
+        )
+    })
+    .collect();
+    let mut refs: Vec<_> = [
+        ("pick();", "pick"),
+        ("inactive_local();", "inactive_local"),
+        ("active_local();", "active_local"),
+        ("inactive_block();", "inactive_block"),
+        ("active_block();", "active_block"),
+        ("unknown_block();", "unknown_block"),
+        ("active_in_tests();", "active_in_tests"),
+        ("test_helper();", "tests/test_helper"),
+    ]
+    .into_iter()
+    .flat_map(|(needle, item)| {
+        src.match_indices(needle).map(move |(byte, _)| Ref {
+            symbol: format!("rust-analyzer cargo core 0.1.0 {item}().").into(),
+            at: Pos {
+                line: src[..byte].matches('\n').count() as u32,
+                col: src[..byte].rsplit('\n').next().unwrap().len() as u32,
+            },
+        })
+    })
+    .collect();
+    refs.sort_by_key(|r| r.at);
+    let index = Index {
+        symbols,
+        documents: vec![Document {
+            path: "crates/core/src/lib.rs".into(),
+            defs,
+            refs,
+            locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: HashMap::new(),
+        }],
+    };
+    let (atlas, _) = atlas_extract::extract_with_conditions(
+        &Input {
+            index: &index,
+            workspace: &workspace,
+            read: &|p| (p == "crates/core/src/lib.rs").then(|| src.to_string()),
+            repo: Repo {
+                name: "feat-demo".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+            },
+            commit: BaseCommit {
+                sha: "0000000".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Config::default(),
+        },
+        &BuildEnv {
+            target_cfg: Some(TargetCfg::from_rustc_print_cfg("windows\n")),
+            ..BuildEnv::default()
+        },
+    );
+    assert_eq!(
+        atlas.tests.unwrap()[0].entry.as_deref(),
+        Some(&["core::active_in_tests".to_string()][..])
+    );
+    let pairs: Vec<_> = atlas
+        .base
+        .edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("core::run", "core::pick"),
+            ("core::run", "core::active_block"),
+            ("core::run", "core::unknown_block"),
+            ("core::pick", "core::active_local"),
+        ]
+    );
+}

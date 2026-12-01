@@ -459,3 +459,238 @@ fn a_std_trait_calls_back_into_the_implementation_of_the_value_it_gets() {
         ["walk::unknown_total -> walk::make call"]
     );
 }
+
+#[test]
+fn mir_to_string_uses_closure_bodies_and_crate_reexports() {
+    use atlas_extract::conditions::BuildEnv;
+    use atlas_extract::implicit_drop::MirUnit;
+    use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
+    use atlas_extract::{Input, config::Config, try_extract_with_mir};
+    use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
+    use std::fmt::Write as _;
+
+    let app = "\
+pub struct Remote;
+pub fn closures(x: Result<(), origin::Remote>) {
+    let _ = x.map_err(|e| e.to_string());
+    let _ = x.map_err(|e| e.kind().to_string());
+}
+pub fn discarded(x: [origin::Remote; 1]) {
+    let _ = x.into_iter().map(|e| e.to_string());
+}
+pub fn reexported(x: facade::api::Remote) -> String { x.to_string() }
+pub fn ambiguous(x: facade::api::Remote) -> String { x.to_string() }
+";
+    let facade = "pub extern crate origin as api;";
+    let origin = "\
+pub struct Remote;
+pub struct Tag;
+impl std::fmt::Display for Remote {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+}
+impl std::fmt::Display for Tag {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { Ok(()) }
+}
+impl Remote { pub fn kind(&self) -> Tag { Tag } }
+";
+    let at = |src: &str, line: u32, needle: &str| Pos {
+        line,
+        col: src
+            .lines()
+            .nth(line as usize)
+            .unwrap()
+            .find(needle)
+            .unwrap() as u32,
+    };
+    let line_end = |src: &str, line| Pos {
+        line,
+        col: src.lines().nth(line as usize).unwrap().len() as u32,
+    };
+    let mut index = Index::default();
+    for (pkg, src, items) in [
+        (
+            "app",
+            app,
+            &[
+                (0, 0, "Remote", "Remote#", Kind::Type),
+                (1, 4, "closures", "closures().", Kind::Function),
+                (5, 7, "discarded", "discarded().", Kind::Function),
+                (8, 8, "reexported", "reexported().", Kind::Function),
+                (9, 9, "ambiguous", "ambiguous().", Kind::Function),
+            ][..],
+        ),
+        ("facade", facade, &[][..]),
+        (
+            "origin",
+            origin,
+            &[
+                (0, 0, "Remote", "Remote#", Kind::Type),
+                (1, 1, "Tag", "Tag#", Kind::Type),
+                (3, 3, "fmt", "impl#[Remote][Display]fmt().", Kind::Function),
+                (6, 6, "fmt", "impl#[Tag][Display]fmt().", Kind::Function),
+            ][..],
+        ),
+    ] {
+        let defs = items
+            .iter()
+            .map(|&(line, end, needle, path, kind)| {
+                let symbol = Sym::from(format!("rust-analyzer cargo {pkg} 0.1.0 {path}"));
+                index.symbols.insert(
+                    symbol.clone(),
+                    Info {
+                        kind,
+                        doc: None,
+                        sig: None,
+                    },
+                );
+                Def {
+                    at: at(src, line, needle),
+                    symbol,
+                    range: Range {
+                        start: at(src, line, ""),
+                        end: line_end(src, end),
+                    },
+                }
+            })
+            .collect();
+        let to_string = "rust-analyzer cargo alloc std string/impl#[T][ToString]to_string().";
+        let display = "rust-analyzer cargo core std fmt/Display#";
+        let refs: &[(u32, &str, &str)] = if pkg == "app" {
+            &[
+                (2, "to_string", to_string),
+                (3, "to_string", to_string),
+                (6, "to_string", to_string),
+                (
+                    6,
+                    "map(",
+                    "rust-analyzer cargo core std iter/Iterator#map().",
+                ),
+                (8, "to_string", to_string),
+                (9, "to_string", to_string),
+            ]
+        } else if pkg == "origin" {
+            &[(2, "Display", display), (5, "Display", display)]
+        } else {
+            &[]
+        };
+        index.documents.push(Document {
+            path: format!("{pkg}/src/lib.rs"),
+            defs,
+            refs: refs
+                .iter()
+                .map(|&(line, needle, symbol)| Ref {
+                    at: at(src, line, needle),
+                    symbol: Sym::from(symbol),
+                })
+                .collect(),
+            locals: Vec::new(),
+            local_occ: Vec::new(),
+            local_info: Default::default(),
+        });
+    }
+    let workspace = serde_json::from_str(r#"{"packages":[
+        {"name":"app","dir":"app","deps":["facade","origin"],"targets":[{"name":"app","kind":["lib"],"src_path":"app/src/lib.rs"}]},
+        {"name":"facade","dir":"facade","deps":["origin"],"targets":[{"name":"facade","kind":["lib"],"src_path":"facade/src/lib.rs"}]},
+        {"name":"origin","dir":"origin","deps":[],"targets":[{"name":"origin","kind":["lib"],"src_path":"origin/src/lib.rs"}]}
+    ]}"#).unwrap();
+    let config = Config::default();
+    let input = Input {
+        index: &index,
+        workspace: &workspace,
+        read: &|p| match p {
+            "app/src/lib.rs" => Some(app.into()),
+            "facade/src/lib.rs" => Some(facade.into()),
+            "origin/src/lib.rs" => Some(origin.into()),
+            _ => None,
+        },
+        repo: Repo {
+            name: "demo".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &config,
+    };
+    let closure = |owner, n, line| {
+        let col = at(app, line, "|e|").col + 1;
+        let line = line + 1;
+        format!(
+            "{owner}::{{closure#{n}}}(_1: {{closure@app/src/lib.rs:{line}:{col}: {line}:{}}}, _2: origin::Remote)",
+            col + 3
+        )
+    };
+    let mut app_mir = String::new();
+    for (head, receiver) in [
+        ("closures(_1: Result<(), origin::Remote>)".into(), ""),
+        (closure("closures", 0, 2), "origin::Remote"),
+        (closure("closures", 1, 3), "Tag"),
+        ("discarded(_1: [origin::Remote; 1])".into(), ""),
+        (closure("discarded", 0, 6), "origin::Remote"),
+        (
+            "reexported(_1: facade::origin::Remote)".into(),
+            "facade::origin::Remote",
+        ),
+        ("ambiguous(_1: Remote)".into(), "Remote"),
+    ] {
+        writeln!(app_mir, "fn {head} -> () {{").unwrap();
+        if !receiver.is_empty() {
+            writeln!(app_mir, "    bb0: {{\n        _0 = <{receiver} as ToString>::to_string(move _1) -> [return: bb1, unwind continue];\n    }}").unwrap();
+        }
+        app_mir.push_str("    bb1: {\n        return;\n    }\n}\n");
+    }
+    let origin_mir = "\
+fn <impl at origin/src/lib.rs:3:1: 3:35>::fmt(_1: &Remote, _2: &mut Formatter<'_>) -> Result<(), Error> {
+    bb0: {
+        return;
+    }
+}
+fn <impl at origin/src/lib.rs:6:1: 6:32>::fmt(_1: &Tag, _2: &mut Formatter<'_>) -> Result<(), Error> {
+    bb0: {
+        return;
+    }
+}
+";
+    let units = [("app", app_mir), ("origin", origin_mir.into())].map(|(pkg, text)| MirUnit {
+        package: pkg.into(),
+        target_name: pkg.into(),
+        root_file: format!("{pkg}/src/lib.rs"),
+        text,
+    });
+    let (atlas, _) = try_extract_with_mir(&input, &BuildEnv::direct(&config), &units).unwrap();
+    let mut observed: Vec<_> = atlas
+        .base
+        .edges
+        .iter()
+        .filter_map(|edge| {
+            let receiver = edge.via.as_deref()?.strip_prefix("to_string(Display) ")?;
+            assert_eq!(edge.kind, EdgeKind::Call);
+            assert_eq!(edge.conf, Some(Confidence::Inferred));
+            assert_eq!(edge.cond, None);
+            Some((edge.from.as_str(), edge.to.as_str(), receiver))
+        })
+        .collect();
+    observed.sort_unstable();
+    assert_eq!(
+        observed,
+        [
+            (
+                "app::closures",
+                "origin::<Remote as Display>::fmt",
+                "Remote"
+            ),
+            ("app::closures", "origin::<Tag as Display>::fmt", "Tag"),
+            (
+                "app::reexported",
+                "origin::<Remote as Display>::fmt",
+                "Remote"
+            ),
+        ]
+    );
+}

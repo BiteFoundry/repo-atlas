@@ -45,7 +45,7 @@ mod serde_default;
 pub mod source;
 pub mod source_input;
 pub mod statechart;
-mod sugar;
+use implicit_drop::sugar;
 pub mod symbol;
 pub mod syntax;
 mod test_deps;
@@ -1285,6 +1285,23 @@ struct CollectedSites {
     direct_calls: implicit_drop::DirectCalls,
 }
 
+fn site_cfg_context<'a>(
+    package: Option<&workspace::Package>,
+    resolved: Option<&'a workspace::ResolvedFeatures>,
+    target: Option<&'a cfg::TargetCfg>,
+    test: bool,
+) -> cfg::CfgContext<'a> {
+    let features = package.zip(resolved).and_then(|(p, r)| {
+        let features = if test { &r.dev } else { &r.product };
+        features.get(&p.name)
+    });
+    cfg::CfgContext {
+        test,
+        features,
+        target,
+    }
+}
+
 /// Turns each reference inside a function into a call site of the innermost function around it:
 /// `call` or `spawn` edges to the function referred to, and `dyn` edges to the implementations
 /// when it is a workspace trait method. Returns the sites per function and how many call sites
@@ -1320,10 +1337,23 @@ fn reference_sites(
             if skip_doc[di] {
                 return (got, counted);
             }
+            let package = ctx.ws.package_of(&d.path);
+            let product_cfg = site_cfg_context(package, resolved, target_cfg, false);
+            let test_cfg = site_cfg_context(package, resolved, target_cfg, true);
             for r in &d.refs {
                 let Some(from) = ctx.enclosing(di, r.at) else {
                     continue;
                 };
+                let cfg_context = if defs[from].role == Role::Graph {
+                    &product_cfg
+                } else {
+                    &test_cfg
+                };
+                if let Some(syn) = &ctx.syntax[di]
+                    && cfg::CfgExpr::all(syn.cfgs_at(r.at)).eval(cfg_context) == cfg::Tri::False
+                {
+                    continue;
+                }
                 if ctx.in_local_const_init(di, r.at, from) {
                     continue;
                 }
@@ -2310,10 +2340,7 @@ fn count_calls(
         let Some(syn) = ctx.syntax[di].as_ref().filter(|_| !skip_doc[di]) else {
             continue;
         };
-        let pkg_features = ctx
-            .ws
-            .package_of(&d.path)
-            .and_then(|p| resolved.and_then(|r| r.product.get(&p.name)));
+        let cfg_context = site_cfg_context(ctx.ws.package_of(&d.path), resolved, target_cfg, false);
         for call in &syn.calls {
             if !ctx.enclosing(di, call.at).is_some_and(|i| ctx.is_graph(i)) {
                 continue;
@@ -2354,11 +2381,7 @@ fn count_calls(
                     c.no_symbol += 1;
                     let cfgs = syn.cfgs_at(call.at);
                     if !cfgs.is_empty() {
-                        match cfg::CfgExpr::all(cfgs).eval(&cfg::CfgContext {
-                            test: false,
-                            features: pkg_features,
-                            target: target_cfg,
-                        }) {
+                        match cfg::CfgExpr::all(cfgs).eval(&cfg_context) {
                             cfg::Tri::False => no_symbol_inactive_cfg += 1,
                             cfg::Tri::Unknown => no_symbol_unknown_cfg += 1,
                             cfg::Tri::True => {}
@@ -2663,6 +2686,9 @@ impl<'a> Ctx<'a> {
         if c.len() == 1 {
             return Some(c[0]);
         }
+        if let Some(i) = self.resolve_in_scope(c, doc, at) {
+            return Some(i);
+        }
         let here = &self.ix.documents[doc].path;
         c.iter().copied().max_by_key(|&i| {
             (
@@ -2671,6 +2697,35 @@ impl<'a> Ctx<'a> {
                 std::cmp::Reverse(i),
             )
         })
+    }
+
+    /// Break same-file ties by the scope that declares each candidate. Items declared in a
+    /// function are visible throughout that function, including before the declaration.
+    fn resolve_in_scope(&self, candidates: &[usize], doc: usize, at: Pos) -> Option<usize> {
+        use std::cmp::Reverse;
+
+        let local = candidates
+            .iter()
+            .copied()
+            .filter(|&i| self.defs[i].doc == doc);
+        local.clone().nth(1)?;
+        let functions = &self.per_doc[doc];
+        local
+            .filter_map(|i| {
+                let item = self.defs[i].range;
+                let before = functions.partition_point(|&j| self.defs[j].range.start < item.start);
+                let scope = functions[..before]
+                    .iter()
+                    .rev()
+                    .map(|&j| self.defs[j].range)
+                    .find(|r| r.contains(item.start) && item.end <= r.end);
+                if scope.is_some_and(|r| !r.contains(at)) {
+                    return None;
+                }
+                Some((scope.map(|r| (r.start, Reverse(r.end))), Reverse(i)))
+            })
+            .max()
+            .map(|(_, Reverse(i))| i)
     }
 
     /// The candidates the code at `at` can reach when they are in different targets of one

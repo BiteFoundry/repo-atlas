@@ -11,6 +11,7 @@ struct Candidate<'a> {
     def: usize,
     owner: Target,
     path: String,
+    lexical_path: Option<String>,
     self_ty: Option<String>,
     module_end: usize,
     trait_ty: Option<String>,
@@ -71,7 +72,7 @@ fn lexical_path(ctx: &Ctx, i: usize) -> String {
     sym.crate_path()
 }
 
-fn caller(index: &DropIndex, target: Target, f: &ParsedMirFn) -> Option<usize> {
+pub(super) fn caller(index: &DropIndex, target: Target, f: &ParsedMirFn) -> Option<usize> {
     if let Some(def) = index.resolve_caller(target.0, target.1, f, &mut AnalysisStats::default()) {
         return Some(def);
     }
@@ -133,6 +134,9 @@ fn candidates<'a>(
             .or_else(|| impl_of.and_then(|(_, tr)| tr.and_then(path_base)));
         let path = d.sym.crate_path();
         let module_len = path.len() - d.sym.item_path().len();
+        let lexical_path = (impl_of.is_none() && d.sym.owner_type().is_none())
+            .then(|| lexical_path(ctx, i))
+            .filter(|lexical| lexical != &path);
         for &owner in targets {
             let crate_name = index.ctx.ws.packages[owner.0].targets[owner.1]
                 .name
@@ -142,6 +146,7 @@ fn candidates<'a>(
                 owner,
                 module_end: crate_name.len() + module_len,
                 path: format!("{crate_name}::{path}"),
+                lexical_path: lexical_path.as_ref().map(|p| format!("{crate_name}::{p}")),
                 self_ty: self_ty.clone(),
                 trait_ty: trait_ty.clone(),
                 workspace_trait,
@@ -258,7 +263,13 @@ fn resolve(
                 }
                 false
             }
-            (None, _, None) if !c.is_impl => matches_path(&c.path, &base),
+            (None, _, None) if !c.is_impl => {
+                matches_path(&c.path, &base)
+                    || (!owner.is_empty()
+                        && c.lexical_path
+                            .as_deref()
+                            .is_some_and(|p| matches_path(p, &base)))
+            }
             _ => false,
         };
         if matches {
@@ -287,7 +298,11 @@ fn workspace_type(index: &DropIndex, target: Target, ty: &str) -> bool {
 
 // Unnamed bodies inherit their nearest named owner. A named function printed
 // after an impl method or an unnamed segment still gets its own source node.
-fn body_owner(ctx: &Ctx, owners: &HashMap<&MirFnHeader, usize>, head: &str) -> Option<usize> {
+pub(super) fn body_owner(
+    ctx: &Ctx,
+    owners: &HashMap<&MirFnHeader, usize>,
+    head: &str,
+) -> Option<usize> {
     if let Some(header) = parse_fn_header(head) {
         return owners.get(&header).copied();
     }
