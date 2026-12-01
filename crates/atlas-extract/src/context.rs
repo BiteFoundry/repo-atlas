@@ -21,7 +21,7 @@ use crate::adapters;
 use crate::cli_guard;
 use crate::generic::{self, ParamSlot, Solver, Ty};
 use crate::index::{Kind, Pos};
-use crate::process_test;
+use crate::process;
 use crate::symbol::Symbol;
 use crate::syntax::{BindPat, Call, FieldWrite, Shape};
 use crate::{Ctx, Def, EdgeKind, Role, Site};
@@ -170,7 +170,11 @@ fn is_wrapper_call(sym: &str) -> bool {
 
 /// Resolves a field write's target SCIP field symbol (either directly from SCIP at `field_at`,
 /// or via the struct type symbol + field name for shorthand initializers like `Self { tx, rx }`).
-fn resolve_field_write<'a>(ctx: &Ctx<'a>, di: usize, fw: &FieldWrite) -> Option<&'a str> {
+pub(crate) fn resolve_field_write<'a>(
+    ctx: &Ctx<'a>,
+    di: usize,
+    fw: &FieldWrite,
+) -> Option<&'a str> {
     if let Some(sym) = ctx.symbol_at(di, fw.field_at)
         && ctx.ix.kind(sym) == Kind::Field
     {
@@ -955,7 +959,7 @@ pub(crate) fn attach_edge_contexts(
     skip_doc: &[bool],
     out: &[Vec<Site>],
     exec: &crate::callable::ExecEvidence,
-    process_res: &process_test::ProcessTestResult,
+    process_res: &process::ProcessResult,
     solver: &Solver<'_, '_>,
     chan_origins: &ChanOrigins<'_>,
     found: &crate::adapters::Found,

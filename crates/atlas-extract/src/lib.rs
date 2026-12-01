@@ -38,9 +38,8 @@ pub mod implicit_drop;
 pub mod index;
 mod mcp;
 mod par;
-mod process_test;
+mod process;
 mod reach;
-mod self_exec;
 mod serde_default;
 pub mod source;
 pub mod source_input;
@@ -129,6 +128,8 @@ pub struct BuildReport {
     pub unresolved_call_breakdown: UnresolvedCallBreakdown,
     /// where the unresolved calls are: `file:line name`
     pub unresolved_call_sites: Vec<String>,
+    /// Process execution locations with no statically resolved workspace target.
+    pub unresolved_process_sites: Vec<String>,
     pub commands: usize,
     pub tests: usize,
     pub tests_without_entry: usize,
@@ -1497,12 +1498,13 @@ struct SiteInputs<'s, 'a> {
     members: &'s HashSet<&'s str>,
     resolved: Option<&'s workspace::ResolvedFeatures>,
     target_cfg: Option<&'s cfg::TargetCfg>,
+    commands: &'s [config::CommandConfig],
 }
 
 struct CollectedSites {
     outgoing: Vec<Vec<Site>>,
     reference_counts: Vec<u64>,
-    processes: process_test::ProcessTestResult,
+    processes: process::ProcessResult,
     drop_stats: implicit_drop::AnalysisStats,
     direct_calls: implicit_drop::DirectCalls,
     mir_timings: Vec<PhaseTiming>,
@@ -1780,12 +1782,14 @@ fn collect_sites(
         members,
         resolved,
         target_cfg,
+        ..
     } = *input;
-    let processes = process_test::edges(ctx, ctx.defs, members, &outgoing);
-    for (from, site) in &processes.sites {
-        outgoing[*from].push(site.clone());
-    }
-    for (from, site) in self_exec::edges(ctx, ctx.defs, skip_doc, &outgoing, &found.cli_subcommands)
+    let mut processes =
+        process::boundaries(input, &outgoing, &found.cli_subcommands, input.commands);
+    for (from, site) in processes
+        .test_edges
+        .drain(..)
+        .chain(processes.product_edges.drain(..))
     {
         outgoing[from].push(site);
     }
@@ -2003,7 +2007,8 @@ fn append_mir_calls(
 #[allow(clippy::too_many_arguments)]
 fn build_tests(
     ctx: &Ctx,
-    targets: &[Vec<usize>],
+    out: &[Vec<Site>],
+    processes: &process::ProcessResult,
     prod_non_fn_symbols: &HashSet<&str>,
     members: &HashSet<&str>,
     skip_doc: &[bool],
@@ -2030,7 +2035,7 @@ fn build_tests(
             vec![i],
         );
         while let Some(f) = stack.pop() {
-            for &to in &targets[f] {
+            for to in out[f].iter().flat_map(|site| processes.entries(i, site)) {
                 if !seen.insert(to) {
                     continue;
                 }
@@ -2338,6 +2343,7 @@ pub fn extract_with_mir(
         members: &members,
         resolved: resolved.as_ref(),
         target_cfg,
+        commands: &input.config.commands,
     };
     report.timings.push(PhaseTiming::new(
         "extract.prepare",
@@ -2395,6 +2401,18 @@ pub fn extract_with_mir(
         &mut derive_resolver,
         mir,
     );
+    report.unresolved_process_sites = process_res
+        .unresolved
+        .iter()
+        .map(|&(doc, at)| {
+            format!(
+                "{}:{}:{}",
+                ctx.ix.documents[doc].path,
+                at.line + 1,
+                at.col + 1
+            )
+        })
+        .collect();
     report
         .timings
         .push(PhaseTiming::new("extract.sites", start, &[]));
@@ -2460,7 +2478,8 @@ pub fn extract_with_mir(
     let start_tests = Instant::now();
     let tests = build_tests(
         &ctx,
-        &test_targets,
+        &out,
+        &process_res,
         &prod_non_fn_symbols,
         &members,
         &skip_doc,
