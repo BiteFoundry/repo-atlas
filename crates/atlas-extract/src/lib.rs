@@ -1609,7 +1609,7 @@ fn collect_sites(
     found: &mut adapters::Found,
     exec: &callable::ExecEvidence,
     mir: &[implicit_drop::MirUnit],
-    mono: Option<mono_ir::Scan>,
+    mono: Option<(mono_ir::Scan, bool)>,
 ) -> CollectedSites {
     let (
         implicit_drop::MirEdges {
@@ -1624,6 +1624,14 @@ fn collect_sites(
         || extra_sites(input, found, mir, exec, mono.is_some()),
         || reference_sites(input, narrowed, found, exec),
     );
+    let ctx = input.ctx;
+    if let Some((scan, true)) = &mono {
+        extra.retain(|(from, site)| {
+            site.kind != EdgeKind::Dyn
+                || !ctx.is_graph(*from)
+                || scan.may_have_target(&ctx.ids[site.to])
+        });
+    }
     let tables = fnptr::take_sites(&mut extra);
     let (extra, mut registered) = implicit_drop::registered::separate(extra);
     for (from, site) in extra.into_iter().chain(found.extra.drain(..)) {
@@ -1659,12 +1667,12 @@ fn collect_sites(
         outgoing[from].push(site);
     }
     fnptr::append_sites(&mut outgoing, tables);
-    if let Some(scan) = &mono {
+    if let Some((scan, _)) = &mono {
         registered.retain(|(from, site)| !scan.contains_pair(&ctx.ids[*from], &ctx.ids[site.to]));
     }
     implicit_drop::registered::append(registered, &mut outgoing);
     add_mir_sites(&mut outgoing, direct_sites);
-    if let Some(scan) = mono {
+    if let Some((scan, _)) = mono {
         add_mono_sites(ctx, &mut outgoing, scan);
     }
     CollectedSites {
@@ -1697,7 +1705,7 @@ fn mono_sites(
     ir: &mono_ir::Input,
     narrowed: &mut ImplsBySite,
     timings: &mut Vec<PhaseTiming>,
-) -> Option<mono_ir::Scan> {
+) -> Option<(mono_ir::Scan, bool)> {
     let graph: Vec<_> = (0..ctx.defs.len()).filter(|&i| ctx.is_graph(i)).collect();
     let mut index = mono_ir::DebugIndex::new(graph.iter().map(|&i| {
         let def = &ctx.defs[i];
@@ -1724,7 +1732,8 @@ fn mono_sites(
             return None;
         }
     };
-    if ir.complete && scan.mapped_units == ir.files.len() {
+    let complete = ir.complete && scan.mapped_units == ir.files.len();
+    if complete {
         for (&(doc, at), targets) in narrowed {
             let Some(from) = caller(doc, at) else {
                 continue;
@@ -1762,7 +1771,7 @@ fn mono_sites(
             work: BTreeMap::from([("pairs", scan.pairs.len())]),
         },
     ]);
-    Some(scan)
+    Some((scan, complete))
 }
 
 fn add_mono_sites(ctx: &Ctx, outgoing: &mut [Vec<Site>], scan: mono_ir::Scan) {
@@ -2339,17 +2348,20 @@ fn extract_compiler(
         .timings
         .push(PhaseTiming::new("extract.setup", start, &[]));
     report.timings.push(timing);
-    let mono = ir
-        .filter(|ir| !ir.files.is_empty())
-        .and_then(|ir| mono_sites(&ctx, ir, &mut narrowed, &mut report.timings));
-    let exec = callable::ExecEvidence::analyze(
-        &ctx,
-        &members,
-        &skip_doc,
-        &impls,
-        &found,
-        &mut report.timings,
-    );
+    let analyze_calls = |timings: &mut Vec<PhaseTiming>| {
+        callable::ExecEvidence::analyze(&ctx, &members, &skip_doc, &impls, &found, timings)
+    };
+    let (mono, exec) = if let Some(ir) = ir.filter(|ir| !ir.files.is_empty()) {
+        let mut mono_timings = Vec::new();
+        let (mono, exec) = par::both(
+            || mono_sites(&ctx, ir, &mut narrowed, &mut mono_timings),
+            || analyze_calls(&mut report.timings),
+        );
+        report.timings.extend(mono_timings);
+        (mono, exec)
+    } else {
+        (None, analyze_calls(&mut report.timings))
+    };
     let start = Instant::now();
     let CollectedSites {
         outgoing: out,

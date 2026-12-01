@@ -79,6 +79,12 @@ pub struct Scan {
 }
 
 impl Scan {
+    pub(crate) fn may_have_target(&self, id: &str) -> bool {
+        self.vtable_targets.contains(id)
+            || self.mono_targets.contains(id)
+            || self.unresolved_targets.contains(id)
+    }
+
     pub(crate) fn contains_pair(&self, from: &str, to: &str) -> bool {
         self.pairs
             .binary_search_by(|pair| (pair.from.as_str(), pair.to.as_str()).cmp(&(from, to)))
