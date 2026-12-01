@@ -3,6 +3,7 @@
 use pretty_assertions::assert_eq;
 
 mod serde_input;
+use atlas_extract::implicit_drop::MirUnit;
 
 #[test]
 fn functions_serde_attributes_name_are_marked_as_called_by_the_derive() {
@@ -44,7 +45,9 @@ fn container_serde_default_edges_positive_negative_and_diff() {
     };
     use std::collections::HashMap;
 
-    const SRC: &str = r#"#[derive(Deserialize)]
+    const SRC: &str = r#"use serde::Deserialize;
+
+#[derive(Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub retries: u32,
@@ -99,11 +102,12 @@ pub fn load_settings(raw: &str) -> Result<Settings, serde_json::Error> {
     serde_json::from_str(raw)
 }
 
-pub fn decode_generic<T>(raw: &str) -> T {
+pub fn decode_generic<T: serde::de::DeserializeOwned>(raw: &str) -> T {
     serde_json::from_str::<T>(raw).unwrap()
 }
 
 pub mod mod_a {
+    use serde::Deserialize;
     #[derive(Deserialize)]
     #[serde(default)]
     pub struct Item {
@@ -118,6 +122,7 @@ pub mod mod_a {
 }
 
 pub mod mod_b {
+    use serde::Deserialize;
     #[derive(Deserialize)]
     #[serde(default)]
     pub struct Item {
@@ -188,7 +193,8 @@ mod tests {
         let v = serde_json::from_str("{}").unwrap();
         let _u = serde_json::from_str::<_>("{}").unwrap();
         let _s: Settings = serde_json::from_str("{}").map(|_p: Plain| Settings { retries: 0 }).unwrap();
-        let _ = v;
+        let _: serde_json::Value = v;
+        let _: serde_json::Value = _u;
     }
 }
 "#;
@@ -409,25 +415,34 @@ mod tests {
         }],
     };
     let read = |p: &str| (p == "demo/src/lib.rs").then(|| SRC.to_string());
-    let (atlas, _report) = atlas_extract::extract(&Input {
-        index: &index,
-        workspace: &ws,
-        read: &read,
-        repo: Repo {
-            name: "demo".into(),
-            badge: None,
-            example: None,
-            version: None,
-            lang: None,
+    let (atlas, _report) = atlas_extract::extract_with_mir(
+        &Input {
+            index: &index,
+            workspace: &ws,
+            read: &read,
+            repo: Repo {
+                name: "demo".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+            },
+            commit: BaseCommit {
+                sha: "0000000".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Config::default(),
         },
-        commit: BaseCommit {
-            sha: "0000000".into(),
-            title: None,
-            pr: None,
-            merged_at: None,
-        },
-        config: &Config::default(),
-    });
+        &Default::default(),
+        &[MirUnit {
+            package: "demo".into(),
+            target_name: "demo".into(),
+            root_file: "demo/src/lib.rs".into(),
+            text: include_str!("fixtures/serde-1.mir").into(),
+        }],
+    );
 
     // Product function returning `Result<Settings, _>` gets an inferred `call` edge to `Settings::default`.
     let load_edge = atlas
@@ -560,7 +575,9 @@ fn field_level_serde_default_named_callbacks_positive_negative_and_diff() {
     };
     use std::collections::HashMap;
 
-    const SRC: &str = r#"const fn default_review() -> bool {
+    const SRC: &str = r#"use serde::Deserialize;
+
+const fn default_review() -> bool {
     true
 }
 
@@ -608,12 +625,14 @@ mod tests {
 
     #[test]
     fn pos_from_value_missing_field() {
+        let obj = serde_json::json!({"enabled": true});
         let parsed: StatusSnapshot = serde_json::from_value(obj).unwrap();
         assert!(parsed.review);
     }
 
     #[test]
     fn pos_from_value_explicit_field_conservative() {
+        let obj = serde_json::json!({"enabled": true, "review": true});
         let parsed: StatusSnapshot = serde_json::from_value(obj).unwrap();
         assert!(parsed.review);
     }
@@ -829,25 +848,34 @@ mod tests {
         }],
     };
     let read = |p: &str| (p == "demo/src/lib.rs").then(|| SRC.to_string());
-    let (atlas, _report) = atlas_extract::extract(&Input {
-        index: &index,
-        workspace: &ws,
-        read: &read,
-        repo: Repo {
-            name: "demo".into(),
-            badge: None,
-            example: None,
-            version: None,
-            lang: None,
+    let (atlas, _report) = atlas_extract::extract_with_mir(
+        &Input {
+            index: &index,
+            workspace: &ws,
+            read: &read,
+            repo: Repo {
+                name: "demo".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+            },
+            commit: BaseCommit {
+                sha: "0000000".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Config::default(),
         },
-        commit: BaseCommit {
-            sha: "0000000".into(),
-            title: None,
-            pr: None,
-            merged_at: None,
-        },
-        config: &Config::default(),
-    });
+        &Default::default(),
+        &[MirUnit {
+            package: "demo".into(),
+            target_name: "demo".into(),
+            root_file: "demo/src/lib.rs".into(),
+            text: include_str!("fixtures/serde-2.mir").into(),
+        }],
+    );
 
     // Graph function `decode_status` links to `default_review` with field-default `via` label.
     let edge = atlas
@@ -860,7 +888,7 @@ mod tests {
     assert_eq!(edge.conf, Some(Confidence::Inferred));
     assert_eq!(
         edge.via.as_deref(),
-        Some("serde(field default = \"default_review\") StatusSnapshot")
+        Some("serde(Deserialize) StatusSnapshot")
     );
 
     let entry_of = |name: &str| -> Vec<String> {
@@ -956,7 +984,8 @@ fn named_serde_callbacks_follow_concrete_payloads_in_each_direction() {
     use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
     use std::collections::HashMap;
 
-    const SRC: &str = r#"
+    const SRC: &str = r#"use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
+
 #[derive(Serialize)]
 struct Top {
     #[serde(skip_serializing_if = "skip_top")]
@@ -996,7 +1025,7 @@ struct EncodeOnly {
     flag: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct NeverUsed {
     #[serde(skip_serializing_if = "skip_unused")]
     flag: bool,
@@ -1005,11 +1034,12 @@ struct NeverUsed {
 fn skip_top(_: &bool) -> bool { false }
 fn skip_inner(_: &bool) -> bool { false }
 fn default_inner() -> bool { false }
-fn write_flag() {}
-fn read_flag() {}
+fn write_flag<S: Serializer>(v: &bool, s: S) -> Result<S::Ok, S::Error> { v.serialize(s) }
+fn read_flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> { bool::deserialize(d) }
 mod codec {
-    fn serialize() {}
-    fn deserialize() {}
+    use super::*;
+    pub fn serialize<S: Serializer>(v: &bool, s: S) -> Result<S::Ok, S::Error> { v.serialize(s) }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> { bool::deserialize(d) }
 }
 fn skip_decode_only(_: &bool) -> bool { false }
 fn default_decode_only() -> bool { false }
@@ -1022,7 +1052,7 @@ fn to_outer(items: Vec<Option<Box<Inner>>>) {
 }
 fn from_outer(s: &str) { serde_json::from_str::<Outer>(s); }
 fn from_one(s: &str) { serde_json::from_str::<DecodeOnly>(s); }
-fn to_one(val: EncodeOnly) { serde_json::to_writer(sink(), &val); }
+fn to_one(val: EncodeOnly) { serde_json::to_writer(std::io::sink(), &val); }
 fn load<T: DeserializeOwned>(s: &str) { serde_json::from_str::<T>(s); }
 fn save<T: Serialize>(val: T) { serde_json::to_string(&val); }
 "#;
@@ -1199,25 +1229,34 @@ fn save<T: Serialize>(val: T) { serde_json::to_string(&val); }
             ..Default::default()
         }],
     };
-    let (atlas, _) = atlas_extract::extract(&Input {
-        index: &index,
-        workspace: &workspace,
-        read: &|p| (p == "demo/src/lib.rs").then(|| SRC.into()),
-        repo: Repo {
-            name: "demo".into(),
-            badge: None,
-            example: None,
-            version: None,
-            lang: None,
+    let (atlas, _) = atlas_extract::extract_with_mir(
+        &Input {
+            index: &index,
+            workspace: &workspace,
+            read: &|p| (p == "demo/src/lib.rs").then(|| SRC.into()),
+            repo: Repo {
+                name: "demo".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+            },
+            commit: BaseCommit {
+                sha: "0000000".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Config::default(),
         },
-        commit: BaseCommit {
-            sha: "0000000".into(),
-            title: None,
-            pr: None,
-            merged_at: None,
-        },
-        config: &Config::default(),
-    });
+        &Default::default(),
+        &[MirUnit {
+            package: "demo".into(),
+            target_name: "demo".into(),
+            root_file: "demo/src/lib.rs".into(),
+            text: include_str!("fixtures/serde-3.mir").into(),
+        }],
+    );
     let mut callbacks: Vec<_> = atlas
         .base
         .edges
@@ -1240,48 +1279,20 @@ fn save<T: Serialize>(val: T) { serde_json::to_string(&val); }
             (
                 "from_one",
                 "default_decode_only",
-                r#"serde(field default = "default_decode_only") DecodeOnly"#
+                "serde(Deserialize) DecodeOnly"
             ),
             (
                 "from_outer",
                 "codec::deserialize",
-                r#"serde(with = "codec") Inner"#
+                "serde(Deserialize) Outer"
             ),
-            (
-                "from_outer",
-                "default_inner",
-                r#"serde(field default = "default_inner") Inner"#
-            ),
-            (
-                "from_outer",
-                "read_flag",
-                r#"serde(deserialize_with = "read_flag") Inner"#
-            ),
-            (
-                "to_one",
-                "skip_encode_only",
-                r#"serde(skip_serializing_if = "skip_encode_only") EncodeOnly"#
-            ),
-            (
-                "to_outer",
-                "codec::serialize",
-                r#"serde(with = "codec") Inner"#
-            ),
-            (
-                "to_outer",
-                "skip_inner",
-                r#"serde(skip_serializing_if = "skip_inner") Inner"#
-            ),
-            (
-                "to_outer",
-                "write_flag",
-                r#"serde(serialize_with = "write_flag") Inner"#
-            ),
-            (
-                "to_top",
-                "skip_top",
-                r#"serde(skip_serializing_if = "skip_top") Top"#
-            ),
+            ("from_outer", "default_inner", "serde(Deserialize) Outer"),
+            ("from_outer", "read_flag", "serde(Deserialize) Outer"),
+            ("to_one", "skip_encode_only", "serde(Serialize) EncodeOnly"),
+            ("to_outer", "codec::serialize", "serde(Serialize) Outer"),
+            ("to_outer", "skip_inner", "serde(Serialize) Outer"),
+            ("to_outer", "write_flag", "serde(Serialize) Outer"),
+            ("to_top", "skip_top", "serde(Serialize) Top"),
         ]
     );
 }

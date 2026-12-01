@@ -38,7 +38,6 @@ mod mcp;
 mod par;
 mod process;
 mod reach;
-mod serde_default;
 pub mod source;
 pub mod source_input;
 pub mod statechart;
@@ -488,140 +487,6 @@ fn test_module_dir(file: &str, name: &str, path: Option<&str>) -> String {
     } else {
         join(&join(dir, stem), name)
     }
-}
-
-/// Resolves a function path written in a `#[serde(...)]` attribute string in document `di` to a
-/// graph `Def` index.
-pub(crate) fn resolve_serde_fn(
-    ix: &Index,
-    defs: &[Def],
-    by_name: &HashMap<&str, Vec<usize>>,
-    di: usize,
-    path: &str,
-) -> Option<usize> {
-    // the type an inherent or trait method is in (`History<'a>` → `History`), else the module
-    let owner = |i: usize| -> Option<String> {
-        let s = &defs[i].sym;
-        if let Some((ty, _)) = s.impl_of() {
-            let t = symbol::short_type(ty);
-            return Some(t.split('<').next().unwrap_or(t).to_string());
-        }
-        match s.descriptors.iter().rev().nth(1) {
-            Some(symbol::Desc::Namespace(m) | symbol::Desc::Type(m)) => Some(m.clone()),
-            _ => None,
-        }
-    };
-    let segs: Vec<&str> = path.split("::").collect();
-    let (&name, quals) = segs.split_last()?;
-    let cands = by_name.get(name)?;
-    let named = |i: usize| {
-        ix.documents[di]
-            .refs
-            .iter()
-            .any(|r| r.symbol == defs[i].symbol)
-    };
-    let fits: Vec<usize> = cands
-        .iter()
-        .copied()
-        .filter(|&i| match quals.last() {
-            None => {
-                // a free function: no type or impl before its name
-                defs[i].sym.impl_of().is_none()
-                    && !matches!(
-                        defs[i].sym.descriptors.iter().rev().nth(1),
-                        Some(symbol::Desc::Type(_))
-                    )
-                    && (defs[i].doc == di || named(i))
-            }
-            Some(q) => owner(i).as_deref() == Some(*q),
-        })
-        .collect();
-    match fits.as_slice() {
-        [one] => Some(*one),
-        [] => None,
-        many => {
-            let here: Vec<usize> = many
-                .iter()
-                .copied()
-                .filter(|&i| defs[i].doc == di)
-                .collect();
-            let near = if here.is_empty() {
-                many.iter().copied().filter(|&i| named(i)).collect()
-            } else {
-                here
-            };
-            (near.len() == 1).then(|| near[0])
-        }
-    }
-}
-
-/// The graph functions `#[serde(...)]` strings name (`skip_serializing_if = "is_zero"`) plus
-/// `Default::default` impls requested by container-level `#[serde(default)]`, with whether the
-/// derived `Serialize` (true) or `Deserialize` calls them. A path's last segment is the function's
-/// name and the one before it the type or module it is in; a bare name is a free function of the
-/// attribute's file or one that file brings in with `use`. Several candidates keep the ones in the
-/// attribute's file, else the ones it names; still several, or none (std's `Vec::is_empty`,
-/// another crate's module), gives nothing.
-fn serde_called(
-    ix: &Index,
-    defs: &[Def],
-    syntax: &[Option<syntax::Syntax>],
-) -> HashMap<usize, bool> {
-    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut default_by_key: HashMap<TypeKey, Vec<usize>> = HashMap::new();
-    for (i, d) in defs.iter().enumerate() {
-        if d.role == Role::Graph
-            && let Some(m) = d.sym.method()
-        {
-            by_name.entry(m).or_default().push(i);
-            if m == "default"
-                && let Some((ty, Some(tr))) = d.sym.impl_of()
-                && trait_name(tr) == "Default"
-                && let Some(impl_pos) = d
-                    .sym
-                    .descriptors
-                    .iter()
-                    .position(|x| *x == symbol::Desc::Type("impl".into()))
-            {
-                let ty_short = symbol::short_type(ty);
-                let ty_name = ty_short.rsplit("::").next().unwrap_or(ty_short);
-                let key = (
-                    d.sym.package.clone(),
-                    desc_prefix_key(&d.sym.descriptors[..impl_pos]),
-                    ty_name.to_string(),
-                );
-                default_by_key.entry(key).or_default().push(i);
-            }
-        }
-    }
-    let mut out = HashMap::new();
-    for (di, s) in syntax.iter().enumerate() {
-        let Some(s) = s else { continue };
-        for f in &s.serde_fns {
-            if let Some(i) = resolve_serde_fn(ix, defs, &by_name, di, &f.path) {
-                out.entry(i).or_insert(f.ser);
-            }
-        }
-        for ti in &s.type_items {
-            if ti.kind == syntax::TypeItemKind::Struct
-                && ti.serde_default == Some(syntax::SerdeContainerDefault::Trait)
-                && let Some(def) = ix.documents[di]
-                    .defs
-                    .iter()
-                    .find(|d| d.at == ti.at && ix.kind(&d.symbol) == Kind::Type)
-                && let Some(sym) = Symbol::parse(&def.symbol)
-                && let Some((symbol::Desc::Type(ty_name), prefix)) = sym.descriptors.split_last()
-            {
-                let key = (sym.package, desc_prefix_key(prefix), ty_name.clone());
-                if let Some(list) = default_by_key.get(&key) {
-                    for &i in list {
-                        out.entry(i).or_insert(false);
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Whether the call at `(doc, at)` is a method call whose receiver is `self` (`self.m(…)`).
@@ -1502,6 +1367,7 @@ struct CollectedSites {
     processes: process::ProcessResult,
     drop_stats: implicit_drop::AnalysisStats,
     mir_timings: Vec<PhaseTiming>,
+    generated: implicit_drop::generated::Evidence,
 }
 
 fn site_cfg_context<'a>(
@@ -1684,7 +1550,6 @@ fn reference_sites(
 fn extra_sites(
     input: &SiteInputs,
     found: &adapters::Found,
-    derive_resolver: &mut derive_call::Resolver,
     mir: &[implicit_drop::MirUnit],
     exec: &callable::ExecEvidence,
 ) -> implicit_drop::MirEdges {
@@ -1701,14 +1566,6 @@ fn extra_sites(
             let mut out = Vec::new();
             out.extend(callback::edges(ctx, defs, members, skip_doc, &found.skip));
             out.extend(const_init::edges(ctx, defs, members, skip_doc, &found.skip));
-            out.extend(derive_resolver.edges(defs, skip_doc, &found.skip));
-            out.extend(serde_default::edges(
-                ctx,
-                defs,
-                members,
-                skip_doc,
-                &found.skip,
-            ));
             out
         },
     );
@@ -1732,7 +1589,6 @@ fn collect_sites(
     narrowed: &ImplsBySite,
     found: &mut adapters::Found,
     exec: &callable::ExecEvidence,
-    derive_resolver: &mut derive_call::Resolver,
     mir: &[implicit_drop::MirUnit],
 ) -> CollectedSites {
     let (
@@ -1740,17 +1596,15 @@ fn collect_sites(
             sites: mut extra,
             drop_stats,
             direct_sites,
+            generated,
             timings: mir_timings,
         },
         (mut outgoing, reference_counts),
     ) = par::both(
-        || extra_sites(input, found, derive_resolver, mir, exec),
+        || extra_sites(input, found, mir, exec),
         || reference_sites(input, narrowed, found, exec),
     );
     let tables = fnptr::take_sites(&mut extra);
-    let (std_generic, extra): (Vec<_>, Vec<_>) = extra
-        .into_iter()
-        .partition(|(_, site)| implicit_drop::std_generic::is_generic_site(site));
     let (extra, registered) = implicit_drop::registered::separate(extra);
     for (from, site) in extra.into_iter().chain(found.extra.drain(..)) {
         outgoing[from].push(site);
@@ -1784,7 +1638,6 @@ fn collect_sites(
     ) {
         outgoing[from].push(site);
     }
-    implicit_drop::std_generic::append_sites(&mut outgoing, std_generic);
     fnptr::append_sites(&mut outgoing, tables);
     implicit_drop::registered::append(registered, &mut outgoing);
     add_mir_sites(&mut outgoing, direct_sites);
@@ -1794,6 +1647,7 @@ fn collect_sites(
         processes,
         drop_stats,
         mir_timings,
+        generated,
     }
 }
 
@@ -1854,6 +1708,7 @@ fn display_names(defs: &[Def], graph: &[usize]) -> Vec<String> {
 }
 
 /// Builds the function records of the graph functions: summary, doc, hub mark and body hash.
+#[allow(clippy::too_many_arguments)]
 fn build_functions(
     ctx: &Ctx,
     graph: &[usize],
@@ -1862,6 +1717,7 @@ fn build_functions(
     threshold: u64,
     members: &HashSet<&str>,
     report: &mut BuildReport,
+    serde_callbacks: &HashMap<usize, bool>,
 ) -> Vec<Function> {
     let (ix, defs, ids) = (ctx.ix, ctx.defs, ctx.ids);
     let mut functions = Vec::with_capacity(graph.len());
@@ -1897,7 +1753,16 @@ fn build_functions(
             code: d.item.code.clone(),
             hub,
             note: None,
-            lib_trait: ctx.lib_trait(i, members),
+            lib_trait: ctx.impl_lib_trait(i, members).or_else(|| {
+                serde_callbacks.get(&i).map(|&serialize| {
+                    if serialize {
+                        "serde::Serialize"
+                    } else {
+                        "serde::Deserialize"
+                    }
+                    .into()
+                })
+            }),
         });
     }
     functions
@@ -2328,28 +2193,15 @@ pub fn extract_with_mir(
         &[("definitions", defs.len())],
     ));
     let start = Instant::now();
-    // narrowing the trait calls takes longest and needs neither of the other two
-    let ((dyn_sites, solver, narrowed, timing), (chan_origins, mut found, mut derive_resolver)) =
-        par::both(
-            || narrowed_impls(&site_inputs, &impls),
-            || {
-                let chan_origins = context::ChanOrigins::analyze(&ctx, &skip_doc);
-                let found = adapters::find(&ctx, &chan_origins);
-                let mut derive_resolver =
-                    derive_call::Resolver::new(&ctx, &defs, &members, &skip_doc, &derived_types);
-                count_calls(
-                    &ctx,
-                    &skip_doc,
-                    &members,
-                    &derived_types,
-                    resolved.as_ref(),
-                    target_cfg,
-                    &mut derive_resolver,
-                    &mut report,
-                );
-                (chan_origins, found, derive_resolver)
-            },
-        );
+    // Narrowing trait calls runs independently of adapter discovery.
+    let ((dyn_sites, solver, narrowed, timing), (chan_origins, mut found)) = par::both(
+        || narrowed_impls(&site_inputs, &impls),
+        || {
+            let chan_origins = context::ChanOrigins::analyze(&ctx, &skip_doc);
+            let found = adapters::find(&ctx, &chan_origins);
+            (chan_origins, found)
+        },
+    );
     report
         .timings
         .push(PhaseTiming::new("extract.setup", start, &[]));
@@ -2369,13 +2221,17 @@ pub fn extract_with_mir(
         processes: process_res,
         drop_stats,
         mir_timings,
-    } = collect_sites(
-        &site_inputs,
-        &narrowed,
-        &mut found,
-        &exec,
-        &mut derive_resolver,
-        mir,
+        generated,
+    } = collect_sites(&site_inputs, &narrowed, &mut found, &exec, mir);
+    count_calls(
+        &ctx,
+        &skip_doc,
+        &members,
+        &derived_types,
+        resolved.as_ref(),
+        target_cfg,
+        &generated.derives,
+        &mut report,
     );
     report.unresolved_process_sites = process_res
         .unresolved
@@ -2412,6 +2268,7 @@ pub fn extract_with_mir(
         threshold,
         &members,
         &mut report,
+        &generated.serde_callbacks,
     );
     let (mut edges, incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
     let test_targets: Vec<_> = defs
@@ -2587,7 +2444,7 @@ fn count_calls(
     derived_types: &HashMap<TypeKey, HashSet<String>>,
     resolved: Option<&workspace::ResolvedFeatures>,
     target_cfg: Option<&cfg::TargetCfg>,
-    derive_resolver: &mut derive_call::Resolver,
+    derived_mir: &HashMap<(usize, Pos), bool>,
     report: &mut BuildReport,
 ) {
     let defined: HashSet<&str> = ctx
@@ -2606,9 +2463,9 @@ fn count_calls(
         };
         let cfg_context = site_cfg_context(ctx.ws.package_of(&d.path), resolved, target_cfg, false);
         for call in &syn.calls {
-            if !ctx.enclosing(di, call.at).is_some_and(|i| ctx.is_graph(i)) {
+            let Some(from) = ctx.enclosing(di, call.at).filter(|&i| ctx.is_graph(i)) else {
                 continue;
-            }
+            };
             let unresolved = match ctx.symbol_at(di, call.at) {
                 // a constructor: `Some(x)`, `Wrapper(x)`
                 Some(raw) if !raw.ends_with(").") => continue,
@@ -2625,14 +2482,22 @@ fn count_calls(
                         c.no_definition += 1;
                         if is_derived_std_call(raw, derived_types) {
                             c.no_definition_derived += 1;
-                            derive_resolver.record_call(
-                                raw,
-                                di,
-                                &d.path,
-                                call.at.line + 1,
-                                &call.name,
-                                &mut dc,
-                            );
+                            dc.total += 1;
+                            if let Some(&linked) = derived_mir.get(&(from, call.at)) {
+                                dc.resolved += 1;
+                                dc.linked += usize::from(linked);
+                            } else {
+                                dc.unresolved += 1;
+                                *dc.unresolved_reasons
+                                    .entry("missing_mir_body".into())
+                                    .or_default() += 1;
+                                dc.unresolved_sites.push(format!(
+                                    "{}:{} {} (missing_mir_body)",
+                                    d.path,
+                                    call.at.line + 1,
+                                    call.name
+                                ));
+                            }
                         }
                         Some("no definition")
                     }
@@ -2665,7 +2530,6 @@ fn count_calls(
             }
         }
     }
-    derive_call::Resolver::finish_report(&mut dc);
     let raw_no_definition_other = c.no_definition.saturating_sub(c.no_definition_derived);
     let derived_remaining = dc.partial + dc.unresolved;
     let remaining_after_derived = c.no_symbol + raw_no_definition_other + derived_remaining;
@@ -2738,9 +2602,6 @@ pub(crate) struct Ctx<'a> {
     /// per document: the cargo target its code is compiled in, as (package, target) indexes
     targets: Vec<Option<BuildUnit>>,
     module_units: Vec<BTreeMap<BuildUnit, cfg::CfgExpr>>,
-    /// functions `#[serde(...)]` strings name: true for the derived `Serialize`, false for
-    /// `Deserialize`
-    serde_called: HashMap<usize, bool>,
     /// per document: `const`/`static` initializer ranges sorted by `(start, Reverse(end))`
     const_inits: Vec<Vec<Range>>,
 }
@@ -2878,7 +2739,6 @@ impl<'a> Ctx<'a> {
             .iter()
             .map(|d| d.refs.iter().map(|r| (r.at, &*r.symbol)).collect())
             .collect();
-        let serde_called = serde_called(ix, defs, &syntax);
         let const_inits = ix
             .documents
             .iter()
@@ -2938,7 +2798,6 @@ impl<'a> Ctx<'a> {
             texts,
             targets,
             module_units: vec![BTreeMap::new(); ix.documents.len()],
-            serde_called,
             const_inits,
         }
     }
@@ -3137,26 +2996,6 @@ impl<'a> Ctx<'a> {
 
     pub fn symbol_at(&self, doc: usize, at: Pos) -> Option<&'a str> {
         self.refs_at[doc].get(&at).copied()
-    }
-
-    /// For a method in `impl Trait for Type` whose trait is defined outside the workspace: the
-    /// trait's path from its SCIP symbol (`core::fmt::Display`, `serde_core::de::Visitor`). The
-    /// impl block is the innermost one syn finds around the method's name, and the trait is the
-    /// symbol where its name is written there. None for a method of a workspace trait, an inherent
-    /// method, and an impl syn does not see (one a `macro_rules!` or a derive writes). A function a
-    /// `#[serde(...)]` attribute names gets `serde::Serialize` or `serde::Deserialize`: the impl
-    /// the derive writes calls it, and that impl has no symbol to take the path from.
-    pub fn lib_trait(&self, i: usize, members: &HashSet<&str>) -> Option<String> {
-        self.impl_lib_trait(i, members).or_else(|| {
-            self.serde_called.get(&i).map(|&ser| {
-                if ser {
-                    "serde::Serialize"
-                } else {
-                    "serde::Deserialize"
-                }
-                .to_string()
-            })
-        })
     }
 
     fn impl_lib_trait(&self, i: usize, members: &HashSet<&str>) -> Option<String> {

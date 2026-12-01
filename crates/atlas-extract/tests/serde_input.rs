@@ -14,25 +14,34 @@ pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
         Config::from_toml(&std::fs::read_to_string(root.join("atlas.toml")).expect("atlas.toml"))
             .expect("config");
     let read = move |rel: &str| std::fs::read_to_string(root.join(rel)).ok();
-    atlas_extract::extract(&Input {
-        index,
-        workspace,
-        read: &read,
-        repo: Repo {
-            name: "extract-serde".into(),
-            badge: None,
-            example: Some(true),
-            version: None,
-            lang: None,
+    atlas_extract::extract_with_mir(
+        &Input {
+            index,
+            workspace,
+            read: &read,
+            repo: Repo {
+                name: "extract-serde".into(),
+                badge: None,
+                example: Some(true),
+                version: None,
+                lang: None,
+            },
+            commit: BaseCommit {
+                sha: "0000000".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &config,
         },
-        commit: BaseCommit {
-            sha: "0000000".into(),
-            title: None,
-            pr: None,
-            merged_at: None,
-        },
-        config: &config,
-    })
+        &Default::default(),
+        &[atlas_extract::implicit_drop::MirUnit {
+            package: "serde-demo".into(),
+            target_name: "serde-demo".into(),
+            root_file: "crates/serde-demo/src/main.rs".into(),
+            text: include_str!("fixtures/serde-markers.mir").into(),
+        }],
+    )
 }
 
 pub fn load() -> (Index, Workspace) {

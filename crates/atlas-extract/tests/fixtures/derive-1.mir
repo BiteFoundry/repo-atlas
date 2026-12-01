@@ -1,0 +1,197 @@
+// Workspace MIR from Rust 1.99.1 with untrimmed paths and spans.
+// Function headers and call terminators retained; other statements omitted.
+
+fn <impl at crates/app/src/main.rs:5:1: 5:23>::default() -> Inner {
+    bb0: {
+        _1 = inner_default_helper() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:7:9: 7:31
+    }
+}
+
+fn inner_default_helper() -> () {
+}
+
+fn <impl at crates/app/src/main.rs:17:1: 17:26>::default() -> OptInner {
+}
+
+fn <impl at crates/app/src/main.rs:25:1: 25:30>::default() -> PartialInner {
+}
+
+fn <impl at crates/app/src/main.rs:33:1: 33:28>::default() -> NestedLeaf {
+}
+
+fn <impl at crates/app/src/main.rs:41:1: 41:27>::clone(_1: &ManualClone) -> ManualClone {
+}
+
+fn <impl at crates/app/src/main.rs:47:10: 47:19>::eq(_1: &ManualOrd, _2: &ManualOrd) -> bool {
+}
+
+fn <impl at crates/app/src/main.rs:47:21: 47:23>::assert_fields_are_eq(_1: &ManualOrd) -> () {
+}
+
+fn <impl at crates/app/src/main.rs:47:25: 47:35>::partial_cmp(_1: &ManualOrd, _2: &ManualOrd) -> std::option::Option<std::cmp::Ordering> {
+}
+
+fn <impl at crates/app/src/main.rs:50:1: 50:23>::cmp(_1: &ManualOrd, _2: &ManualOrd) -> std::cmp::Ordering {
+}
+
+fn <impl at crates/app/src/main.rs:58:1: 58:36>::hash(_1: &ManualHash, _2: &mut H) -> () {
+}
+
+fn <impl at crates/app/src/main.rs:63:10: 63:17>::default() -> Outer {
+    bb0: {
+        _1 = <Inner as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:65:5: 65:21
+    }
+    bb1: {
+        _2 = <usize as std::default::Default>::default() -> [return: bb2, unwind continue]; // scope 0 at crates/app/src/main.rs:66:5: 66:21
+    }
+}
+
+fn <impl at crates/app/src/main.rs:69:10: 69:17>::default() -> OptOuter {
+    bb0: {
+        _1 = <std::option::Option<OptInner> as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:71:5: 71:32
+    }
+}
+
+fn <impl at crates/app/src/main.rs:74:10: 74:17>::default() -> PartialOuter {
+    bb0: {
+        _1 = <PartialInner as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:76:5: 76:29
+    }
+    bb1: {
+        _2 = <ExtWrap<OptInner> as std::default::Default>::default() -> [return: bb2, unwind continue]; // scope 0 at crates/app/src/main.rs:77:5: 77:35
+    }
+}
+
+fn <impl at crates/app/src/main.rs:80:10: 80:17>::default() -> NestedMid {
+    bb0: {
+        _1 = <NestedLeaf as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:82:5: 82:25
+    }
+}
+
+fn <impl at crates/app/src/main.rs:85:10: 85:17>::default() -> NestedOuter {
+    bb0: {
+        _1 = <NestedMid as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:87:5: 87:23
+    }
+}
+
+fn <impl at crates/app/src/main.rs:90:10: 90:17>::default() -> ExtOnly {
+    bb0: {
+        _1 = <std::option::Option<std::string::String> as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:92:5: 92:29
+    }
+    bb1: {
+        _2 = <std::vec::Vec<u32> as std::default::Default>::default() -> [return: bb2, unwind: bb3]; // scope 0 at crates/app/src/main.rs:93:5: 93:23
+    }
+}
+
+fn <impl at crates/app/src/main.rs:96:10: 96:17>::default() -> Mode {
+}
+
+fn <impl at crates/app/src/main.rs:103:10: 103:15>::clone(_1: &CloneOuter) -> CloneOuter {
+    bb0: {
+        _2 = <ManualClone as std::clone::Clone>::clone(copy _3) -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:105:5: 105:27
+    }
+}
+
+fn <impl at crates/app/src/main.rs:109:10: 109:19>::eq(_1: &OrdOuter, _2: &OrdOuter) -> bool {
+    bb5: {
+        _0 = <&ManualOrd as std::cmp::PartialEq>::eq(move _11, move _12) -> [return: bb6, unwind continue]; // scope 3 at crates/app/src/main.rs:111:9: 111:18
+    }
+}
+
+fn <impl at crates/app/src/main.rs:109:21: 109:23>::assert_fields_are_eq(_1: &OrdOuter) -> () {
+}
+
+fn <impl at crates/app/src/main.rs:109:25: 109:35>::partial_cmp(_1: &OrdOuter, _2: &OrdOuter) -> std::option::Option<std::cmp::Ordering> {
+    bb0: {
+        _3 = <OrdOuter as std::cmp::Ord>::cmp(copy _1, copy _2) -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:109:25: 109:35
+    }
+}
+
+fn <impl at crates/app/src/main.rs:108:10: 108:13>::cmp(_1: &OrdOuter, _2: &OrdOuter) -> std::cmp::Ordering {
+    bb0: {
+        _5 = <isize as std::cmp::Ord>::cmp(copy _6, copy _7) -> [return: bb1, unwind continue]; // scope 2 at crates/app/src/main.rs:108:10: 108:13
+    }
+    bb6: {
+        _0 = <ManualOrd as std::cmp::Ord>::cmp(copy _12, copy _13) -> [return: bb7, unwind continue]; // scope 3 at crates/app/src/main.rs:111:9: 111:18
+    }
+}
+
+fn <impl at crates/app/src/main.rs:115:10: 115:14>::hash(_1: &HashOuter, _2: &mut __H) -> () {
+    bb0: {
+        _0 = <ManualHash as std::hash::Hash>::hash::<__H>(copy _3, copy _2) -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:117:5: 117:26
+    }
+}
+
+fn <impl at crates/app/src/main.rs:120:10: 120:17>::default() -> GenOuter<T> {
+    bb0: {
+        _1 = <T as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:122:5: 122:15
+    }
+}
+
+fn <impl at crates/app/src/main.rs:125:10: 125:19>::eq(_1: &EqOuter, _2: &EqOuter) -> bool {
+}
+
+fn <impl at crates/app/src/main.rs:131:1: 131:31>::default() -> ExtWrap<T> {
+}
+
+fn main() -> () {
+    bb0: {
+        _1 = <Outer as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:136:13: 136:29
+    }
+    bb1: {
+        _2 = <OptOuter as std::default::Default>::default() -> [return: bb2, unwind continue]; // scope 1 at crates/app/src/main.rs:137:13: 137:32
+    }
+    bb2: {
+        _3 = <PartialOuter as std::default::Default>::default() -> [return: bb3, unwind continue]; // scope 2 at crates/app/src/main.rs:138:13: 138:36
+    }
+    bb3: {
+        _4 = <NestedOuter as std::default::Default>::default() -> [return: bb4, unwind continue]; // scope 3 at crates/app/src/main.rs:139:13: 139:35
+    }
+    bb4: {
+        _5 = <ExtOnly as std::default::Default>::default() -> [return: bb5, unwind continue]; // scope 4 at crates/app/src/main.rs:140:13: 140:31
+    }
+    bb6: {
+        _6 = <Mode as std::default::Default>::default() -> [return: bb7, unwind continue]; // scope 5 at crates/app/src/main.rs:141:13: 141:28
+    }
+    bb7: {
+        _8 = <CloneOuter as std::clone::Clone>::clone(move _9) -> [return: bb8, unwind continue]; // scope 7 at crates/app/src/main.rs:143:13: 143:22
+    }
+    bb8: {
+        _12 = <OrdOuter as std::cmp::Ord>::cmp(move _13, copy _14) -> [return: bb9, unwind continue]; // scope 10 at crates/app/src/main.rs:146:13: 146:24
+    }
+    bb9: {
+        _19 = std::hash::DefaultHasher::new() -> [return: bb10, unwind continue]; // scope 12 at crates/app/src/main.rs:148:25: 148:56
+    }
+    bb10: {
+        _16 = <HashOuter as std::hash::Hash>::hash::<std::hash::DefaultHasher>(move _17, copy _18) -> [return: bb11, unwind continue]; // scope 12 at crates/app/src/main.rs:148:13: 148:57
+    }
+    bb11: {
+        _20 = <GenOuter<usize> as std::default::Default>::default() -> [return: bb12, unwind continue]; // scope 13 at crates/app/src/main.rs:149:13: 149:41
+    }
+    bb12: {
+        _23 = <EqOuter as std::cmp::PartialEq>::eq(move _24, copy _25) -> [return: bb13, unwind continue]; // scope 16 at crates/app/src/main.rs:152:13: 152:23
+    }
+    bb13: {
+        _26 = mystery_from(const 1_i32) -> [return: bb14, unwind continue]; // scope 17 at crates/app/src/main.rs:153:13: 153:28
+    }
+}
+
+fn mystery_from(_1: i32) -> () {
+}
+
+fn Mode::Active(_1: OptInner) -> Mode {
+}
+
+fn Mode::Active(_1: OptInner) -> Mode {
+}
+
+fn OrdOuter::One(_1: ManualOrd) -> OrdOuter {
+}
+
+fn OrdOuter::One(_1: ManualOrd) -> OrdOuter {
+}
+
+fn ExtWrap(_1: std::marker::PhantomData<T>) -> ExtWrap<T> {
+}
+
+fn ExtWrap(_1: std::marker::PhantomData<T>) -> ExtWrap<T> {
+}

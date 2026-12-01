@@ -156,28 +156,6 @@ pub struct GenericOwner {
     pub trait_bounds: Vec<(String, TraitBound)>,
 }
 
-/// A function a `#[serde(...)]` attribute names as a string: the code `#[derive(Serialize)]` or
-/// `#[derive(Deserialize)]` writes calls it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SerdeFn {
-    pub key: String,
-    /// the path as written: `is_zero`, `Note::is_blank`, `stamp::serialize` (from `with = "stamp"`)
-    pub path: String,
-    /// the derived `Serialize` calls it (`skip_serializing_if`, `serialize_with`); else
-    /// `Deserialize` (`default`, `deserialize_with`)
-    pub ser: bool,
-}
-
-/// Container-level `#[serde(default)]` or `#[serde(default = "path")]` on a
-/// `#[derive(Deserialize)]` struct.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SerdeContainerDefault {
-    /// `#[serde(default)]` without a path string: calls `<Self as Default>::default()`.
-    Trait,
-    /// `#[serde(default = "path")]`: calls the named function instead of `Default::default()`.
-    Fn(String),
-}
-
 /// An `impl` block's self type and trait.
 #[derive(Debug, Clone)]
 pub struct ImplInfo {
@@ -406,15 +384,12 @@ pub struct ConstItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeItemKind {
     Struct,
-    Enum,
-    Union,
     Alias,
 }
 
 /// A `struct`, `enum`, `union` or `type` alias, for resolving `#[derive(...)]` field calls.
 #[derive(Debug, Clone)]
 pub struct TypeItem {
-    pub serde: SerdeItem,
     /// where the type's name is written
     pub at: Pos,
     pub kind: TypeItemKind,
@@ -422,21 +397,8 @@ pub struct TypeItem {
     pub type_params: Vec<String>,
     /// field types (`struct` fields or every variant's fields in an `enum`)
     pub fields: Vec<TyRaw>,
-    /// for an `enum`: whether a `#[default]` unit variant is present
-    pub default_unit_variant: bool,
-    /// container-level `#[serde(default)]` / `#[serde(default = "…")]` on a `#[derive(Deserialize)]` struct
-    pub serde_default: Option<SerdeContainerDefault>,
-    /// field-level `#[serde(default = "…")]` named callback paths on a `#[derive(Deserialize)]` struct/enum
-    pub serde_field_defaults: Vec<String>,
     /// for a `type Alias = Target;` item: the right-hand side type as written
     pub alias_target: Option<TyRaw>,
-}
-
-/// For each serde direction (deserialize, then serialize), the derived callbacks and fields.
-#[derive(Debug, Clone, Default)]
-pub struct SerdeItem {
-    pub callbacks: [Vec<usize>; 2],
-    pub fields: [Vec<usize>; 2],
 }
 
 /// A named module-level `pub use` re-export (`pub use a::Foo;` or `pub use a::Foo as Bar;`).
@@ -448,45 +410,6 @@ pub struct Reexport {
     pub target_at: Pos,
     /// enclosing inline `mod` names from outermost to innermost
     pub inline_mods: Vec<String>,
-}
-
-/// Expression forms inside formatting macro arguments that can be typed without full inference.
-#[derive(Debug, Clone, PartialEq)]
-pub enum FmtExpr {
-    /// Plain expression shape (`Shape::Local`, `Shape::Field`, `Shape::Named`, `Shape::CallPath`, …).
-    Shape(Shape),
-    /// Non-range indexing expression (`cmds[0]`).
-    Index(Box<FmtExpr>),
-    /// Reference (`&x` / `&mut x`).
-    Ref(Box<FmtExpr>),
-    /// Dereference (`*x`).
-    Deref(Box<FmtExpr>),
-    /// Any other expression (handled conservatively).
-    Other,
-}
-
-/// One argument passed after the format string in a formatting macro call.
-#[derive(Debug, Clone)]
-pub struct FmtArg {
-    /// Named argument key (`cmd` in `format!("{cmd:?}", cmd = expr)`), when written.
-    pub name: Option<String>,
-    /// Parsed argument expression shape.
-    pub expr: FmtExpr,
-}
-
-/// A formatting macro invocation (`format!`, `format_args!`, `write!`, `writeln!`, `print!`,
-/// `println!`, `eprint!`, `eprintln!`) observed in source, including when nested inside another
-/// macro (e.g. `assert!(format!("{:?}", cmds[0]).contains(...))`).
-#[derive(Debug, Clone)]
-pub struct FormatMacro {
-    /// Position of the macro's last path segment (`format`, `write`, …).
-    pub at: Pos,
-    /// Macro name (`format`, `format_args`, `write`, `writeln`, `print`, `println`, `eprint`, `eprintln`).
-    pub name: String,
-    /// Static format string literal.
-    pub fmt_str: String,
-    /// Arguments following the format string (positional and `name = expr`).
-    pub args: Vec<FmtArg>,
 }
 
 /// A `let` statement binding a single identifier, with its optional type annotation and full span.
@@ -759,8 +682,6 @@ pub struct Syntax {
     pub variants: Vec<Variant>,
     /// clap `Parser` and `Args` types
     pub clap_types: Vec<ClapType>,
-    /// functions `#[serde(...)]` attributes name as strings
-    pub serde_fns: Vec<SerdeFn>,
     pub exports: Vec<Export>,
     pub strings: Vec<(Pos, String)>,
     /// `Command::new("name").about("text")`
@@ -819,9 +740,6 @@ pub struct Syntax {
     pub local_aliases: Vec<(Pos, Pos, Option<Pos>)>,
     /// positions of single-ident locals directly awaited (`fut.await`)
     pub local_awaits: Vec<Pos>,
-    /// expected result type of a call from an enclosing `let x: T = …` annotation or function
-    /// return type, sorted by call position
-    pub call_expected_types: Vec<(Pos, TyRaw)>,
     /// local variable bindings (`let`, `if let`, `while let`, local assignment) for value flow
     pub locals: Vec<LocalBind>,
     /// struct field initializers and field assignments for value flow
@@ -829,8 +747,6 @@ pub struct Syntax {
     pub field_types: Vec<(Pos, TyRaw)>,
     /// return and trailing block expressions inside functions: `(pos, shape)`
     pub returns: Vec<(Pos, Shape)>,
-    /// formatting macro calls (`format!`, `println!`, `write!`, …), including nested inside macros
-    pub format_macros: Vec<FormatMacro>,
     /// File include macro candidates, checked against the macro identity in SCIP.
     pub include_inputs: Vec<IncludeInput>,
     /// single-identifier `let` bindings with optional written type and full statement range
@@ -906,7 +822,6 @@ impl Syntax {
             arms,
             variants,
             clap_types,
-            serde_fns,
             exports,
             strings,
             abouts,
@@ -936,12 +851,10 @@ impl Syntax {
             deferred_args,
             local_aliases,
             local_awaits,
-            call_expected_types,
             locals,
             field_writes,
             field_types,
             returns,
-            format_macros,
             include_inputs,
             local_lets,
             lexical_scopes,
@@ -956,7 +869,6 @@ impl Syntax {
         arms.shrink_to_fit();
         variants.shrink_to_fit();
         clap_types.shrink_to_fit();
-        serde_fns.shrink_to_fit();
         exports.shrink_to_fit();
         strings.shrink_to_fit();
         abouts.shrink_to_fit();
@@ -986,12 +898,10 @@ impl Syntax {
         deferred_args.shrink_to_fit();
         local_aliases.shrink_to_fit();
         local_awaits.shrink_to_fit();
-        call_expected_types.shrink_to_fit();
         locals.shrink_to_fit();
         field_writes.shrink_to_fit();
         field_types.shrink_to_fit();
         returns.shrink_to_fit();
-        format_macros.shrink_to_fit();
         include_inputs.shrink_to_fit();
         local_lets.shrink_to_fit();
         lexical_scopes.shrink_to_fit();
@@ -1185,8 +1095,6 @@ struct Walker<'a> {
     else_ifs: HashSet<Pos>,
     /// enclosing `{ ... }` blocks around the code being walked, innermost last
     blocks: Vec<Range>,
-    /// return type of each enclosing function, innermost last
-    fn_outputs: Vec<Option<TyRaw>>,
 }
 
 /// `Command::new(…)`, `clap::Command::new(…)`, `App::new(…)`, `SubCommand::with_name(…)`; not
@@ -1616,286 +1524,6 @@ fn named_type(e: &syn::Expr) -> Option<String> {
     }
 }
 
-/// The functions the `#[serde(...)]` attributes among `attrs` name: `skip_serializing_if`,
-/// `serialize_with`, `deserialize_with`, `default = "…"`, and the `serialize` and `deserialize`
-/// of `with = "module"`. Other keys, and values that are not strings, are passed over.
-fn serde_fns(attrs: &[syn::Attribute], out: &mut Vec<SerdeFn>) {
-    for a in attrs.iter().filter(|a| a.path().is_ident("serde")) {
-        // a malformed attribute only ends the reading of that attribute
-        let _ = a.parse_nested_meta(|meta| {
-            if meta.input.peek(syn::Token![=]) {
-                let value: syn::Expr = meta.value()?.parse()?;
-                let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(s),
-                    ..
-                }) = value
-                else {
-                    return Ok(());
-                };
-                let path = s.value().split_whitespace().collect::<String>();
-                let Some(key) = meta.path.get_ident().map(ToString::to_string) else {
-                    return Ok(());
-                };
-                match key.as_str() {
-                    "skip_serializing_if" | "serialize_with" => {
-                        out.push(SerdeFn {
-                            key,
-                            path,
-                            ser: true,
-                        });
-                    }
-                    "deserialize_with" | "default" => out.push(SerdeFn {
-                        key,
-                        path,
-                        ser: false,
-                    }),
-                    "with" => {
-                        out.push(SerdeFn {
-                            key: key.clone(),
-                            path: format!("{path}::serialize"),
-                            ser: true,
-                        });
-                        out.push(SerdeFn {
-                            key,
-                            path: format!("{path}::deserialize"),
-                            ser: false,
-                        });
-                    }
-                    _ => {}
-                }
-            } else if meta.input.peek(syn::token::Paren) {
-                // `rename(serialize = "a")`, `bound(…)`
-                meta.parse_nested_meta(|inner| {
-                    if inner.input.peek(syn::Token![=]) {
-                        let _: syn::Expr = inner.value()?.parse()?;
-                    }
-                    Ok(())
-                })?;
-            }
-            Ok(())
-        });
-    }
-}
-
-/// Records field and variant delegation separately from callbacks used by the existing libTrait
-/// marker. Custom serializers and skipped members do not delegate to the member's derived impl.
-fn serde_item<'a>(
-    attrs: &[syn::Attribute],
-    variants: impl Iterator<Item = (&'a [syn::Attribute], &'a syn::Fields)>,
-    out: &mut Vec<SerdeFn>,
-) -> SerdeItem {
-    let derives = [
-        has_derive_deserialize(attrs),
-        has_serde_derive(attrs, "Serialize"),
-    ];
-    let mut item = SerdeItem::default();
-    serde_fns(attrs, out);
-    let mut field_index = 0;
-    let mut member = |attrs: &[syn::Attribute], parent: [bool; 2]| {
-        let start = out.len();
-        serde_fns(attrs, out);
-        let mut delegates = parent;
-        for (dir, (skip, custom)) in [
-            ("skip_deserializing", "deserialize_with"),
-            ("skip_serializing", "serialize_with"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let skipped = attrs
-                .iter()
-                .filter(|a| attr_is(a, "serde"))
-                .any(|a| has_flag(a, "skip") || has_flag(a, skip));
-            if parent[dir] && !skipped {
-                item.callbacks[dir].extend((start..out.len()).filter(|&i| {
-                    let f = &out[i];
-                    usize::from(f.ser) == dir && f.key != "default"
-                }));
-            }
-            delegates[dir] &= !skipped
-                && !out[start..]
-                    .iter()
-                    .any(|f| usize::from(f.ser) == dir && (f.key == custom || f.key == "with"));
-        }
-        delegates
-    };
-    for (variant, fields) in variants {
-        let delegates = member(variant, derives);
-        for field in fields {
-            let directions = member(&field.attrs, delegates);
-            for (keep, fields) in directions.into_iter().zip(&mut item.fields) {
-                if keep {
-                    fields.push(field_index);
-                }
-            }
-            field_index += 1;
-        }
-    }
-    item
-}
-
-/// Whether `attrs` derives `serde::Deserialize` (directly or under `#[cfg_attr(..., derive(...))]`).
-fn has_derive_deserialize(attrs: &[syn::Attribute]) -> bool {
-    has_serde_derive(attrs, "Deserialize")
-}
-
-fn has_serde_derive(attrs: &[syn::Attribute], name: &str) -> bool {
-    let mut found = false;
-    for attr in attrs {
-        if attr.path().is_ident("derive") {
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.segments.last().is_some_and(|s| s.ident == name) {
-                    found = true;
-                }
-                Ok(())
-            });
-        } else if attr.path().is_ident("cfg_attr") {
-            let _ = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("derive") {
-                    let _ = meta.parse_nested_meta(|inner| {
-                        if inner.path.segments.last().is_some_and(|s| s.ident == name) {
-                            found = true;
-                        }
-                        Ok(())
-                    });
-                } else if meta.input.peek(syn::token::Paren) {
-                    let content;
-                    let _ = syn::parenthesized!(content in meta.input);
-                    let _: TokenStream = content.parse()?;
-                } else if meta.input.peek(syn::Token![=]) {
-                    let _ = meta.value()?.parse::<syn::Expr>();
-                }
-                Ok(())
-            });
-        }
-        if found {
-            return true;
-        }
-    }
-    false
-}
-
-/// Container-level `#[serde(default)]` or `#[serde(default = "path")]` on a struct that derives
-/// `Deserialize` (including under `#[cfg_attr(..., serde(...))]`).
-fn serde_container_default(attrs: &[syn::Attribute]) -> Option<SerdeContainerDefault> {
-    if !has_derive_deserialize(attrs) {
-        return None;
-    }
-    fn parse_serde_meta(
-        meta: syn::meta::ParseNestedMeta<'_>,
-        out: &mut Option<SerdeContainerDefault>,
-    ) -> syn::Result<()> {
-        if meta.path.is_ident("default") {
-            if meta.input.peek(syn::Token![=]) {
-                let value: syn::Expr = meta.value()?.parse()?;
-                if let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(s),
-                    ..
-                }) = value
-                {
-                    let path = s.value().split_whitespace().collect::<String>();
-                    if !path.is_empty() {
-                        *out = Some(SerdeContainerDefault::Fn(path));
-                    }
-                }
-            } else if out.is_none() {
-                *out = Some(SerdeContainerDefault::Trait);
-            }
-        } else if meta.input.peek(syn::Token![=]) {
-            let _: syn::Expr = meta.value()?.parse()?;
-        } else if meta.input.peek(syn::token::Paren) {
-            let content;
-            let _ = syn::parenthesized!(content in meta.input);
-            let _: TokenStream = content.parse()?;
-        }
-        Ok(())
-    }
-
-    let mut out = None;
-    for a in attrs {
-        if a.path().is_ident("serde") {
-            let _ = a.parse_nested_meta(|meta| parse_serde_meta(meta, &mut out));
-        } else if a.path().is_ident("cfg_attr") {
-            let _ = a.parse_nested_meta(|meta| {
-                if meta.path.is_ident("serde") {
-                    let _ = meta.parse_nested_meta(|inner| parse_serde_meta(inner, &mut out));
-                } else if meta.input.peek(syn::token::Paren) {
-                    let content;
-                    let _ = syn::parenthesized!(content in meta.input);
-                    let _: TokenStream = content.parse()?;
-                } else if meta.input.peek(syn::Token![=]) {
-                    let _ = meta.value()?.parse::<syn::Expr>();
-                }
-                Ok(())
-            });
-        }
-    }
-    out
-}
-
-/// Field-level `#[serde(default = "path")]` named callbacks on a `#[derive(Deserialize)]` struct
-/// or enum (including under `#[cfg_attr(..., serde(...))]`). Bare field-level `#[serde(default)]`
-/// without a path is intentionally excluded.
-fn serde_field_defaults<'a>(
-    item_attrs: &[syn::Attribute],
-    fields: impl Iterator<Item = &'a syn::Field>,
-) -> Vec<String> {
-    if !has_derive_deserialize(item_attrs) {
-        return Vec::new();
-    }
-    fn parse_field_serde_meta(
-        meta: syn::meta::ParseNestedMeta<'_>,
-        out: &mut Vec<String>,
-    ) -> syn::Result<()> {
-        if meta.path.is_ident("default") {
-            if meta.input.peek(syn::Token![=]) {
-                let value: syn::Expr = meta.value()?.parse()?;
-                if let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(s),
-                    ..
-                }) = value
-                {
-                    let path = s.value().split_whitespace().collect::<String>();
-                    if !path.is_empty() && !out.contains(&path) {
-                        out.push(path);
-                    }
-                }
-            }
-        } else if meta.input.peek(syn::Token![=]) {
-            let _: syn::Expr = meta.value()?.parse()?;
-        } else if meta.input.peek(syn::token::Paren) {
-            let content;
-            let _ = syn::parenthesized!(content in meta.input);
-            let _: TokenStream = content.parse()?;
-        }
-        Ok(())
-    }
-
-    let mut out = Vec::new();
-    for f in fields {
-        for a in &f.attrs {
-            if a.path().is_ident("serde") {
-                let _ = a.parse_nested_meta(|meta| parse_field_serde_meta(meta, &mut out));
-            } else if a.path().is_ident("cfg_attr") {
-                let _ = a.parse_nested_meta(|meta| {
-                    if meta.path.is_ident("serde") {
-                        let _ =
-                            meta.parse_nested_meta(|inner| parse_field_serde_meta(inner, &mut out));
-                    } else if meta.input.peek(syn::token::Paren) {
-                        let content;
-                        let _ = syn::parenthesized!(content in meta.input);
-                        let _: TokenStream = content.parse()?;
-                    } else if meta.input.peek(syn::Token![=]) {
-                        let _ = meta.value()?.parse::<syn::Expr>();
-                    }
-                    Ok(())
-                });
-            }
-        }
-    }
-    out
-}
-
 fn expression_macro(name: &str) -> bool {
     is_format_macro_name(name)
         || matches!(
@@ -1929,134 +1557,6 @@ fn is_format_macro_name(name: &str) -> bool {
 
 pub(crate) fn is_log_format_macro_name(name: &str) -> bool {
     matches!(name, "error" | "warn" | "info" | "debug" | "trace")
-}
-
-struct ParsedFmtMacro {
-    fmt_str: String,
-    args: Vec<(Option<String>, syn::Expr)>,
-}
-
-fn parse_format_macro_tokens(name: &str, tokens: TokenStream) -> Option<ParsedFmtMacro> {
-    syn::custom_keyword!(target);
-
-    let has_writer = matches!(name, "write" | "writeln");
-    syn::parse::Parser::parse2(
-        |input: syn::parse::ParseStream<'_>| -> syn::Result<ParsedFmtMacro> {
-            if has_writer {
-                let _: syn::Expr = input.parse()?;
-                let _: syn::Token![,] = input.parse()?;
-            } else if is_log_format_macro_name(name) && input.peek(target) {
-                let _: target = input.parse()?;
-                let _: syn::Token![:] = input.parse()?;
-                let _: syn::Expr = input.parse()?;
-                let _: syn::Token![,] = input.parse()?;
-            }
-            let fmt_lit: syn::LitStr = input.parse()?;
-            let mut args = Vec::new();
-            while !input.is_empty() {
-                let _: syn::Token![,] = input.parse()?;
-                if input.is_empty() {
-                    break;
-                }
-                if input.peek(syn::Ident)
-                    && input.peek2(syn::Token![=])
-                    && !input.peek3(syn::Token![=])
-                {
-                    let ident: syn::Ident = input.parse()?;
-                    let _: syn::Token![=] = input.parse()?;
-                    let expr: syn::Expr = input.parse()?;
-                    args.push((Some(ident.to_string()), expr));
-                } else {
-                    let expr: syn::Expr = input.parse()?;
-                    args.push((None, expr));
-                }
-            }
-            Ok(ParsedFmtMacro {
-                fmt_str: fmt_lit.value(),
-                args,
-            })
-        },
-        tokens,
-    )
-    .ok()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResultShape {
-    Direct,
-    Result,
-    Option,
-}
-
-/// If `e` is a function call whose `Result<T, E>` return value reaches the outside through only
-/// type-preserving `Result`/`Option` operations, returns the called function name's span and how
-/// the outer type wraps `T`.
-fn call_result_shape(e: &syn::Expr) -> Option<(Span, ResultShape)> {
-    match e {
-        syn::Expr::Paren(p) => call_result_shape(&p.expr),
-        syn::Expr::Group(g) => call_result_shape(&g.expr),
-        syn::Expr::Await(a) => call_result_shape(&a.base),
-        syn::Expr::Try(t) => {
-            let (span, shape) = call_result_shape(&t.expr)?;
-            match shape {
-                ResultShape::Result | ResultShape::Option => Some((span, ResultShape::Direct)),
-                ResultShape::Direct => None,
-            }
-        }
-        syn::Expr::Call(c) => {
-            let syn::Expr::Path(p) = &*c.func else {
-                return None;
-            };
-            let last = p.path.segments.last()?;
-            let name = last.ident.to_string();
-            if c.args.len() == 1
-                && (name == "Ok" || name == "Some")
-                && let Some((inner_span, ResultShape::Direct)) = call_result_shape(&c.args[0])
-            {
-                return Some((
-                    inner_span,
-                    if name == "Ok" {
-                        ResultShape::Result
-                    } else {
-                        ResultShape::Option
-                    },
-                ));
-            }
-            Some((last.ident.span(), ResultShape::Result))
-        }
-        syn::Expr::MethodCall(m) => {
-            let method = m.method.to_string();
-            let (span, shape) = call_result_shape(&m.receiver)?;
-            match (method.as_str(), shape) {
-                (
-                    "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default",
-                    ResultShape::Result | ResultShape::Option,
-                ) => Some((span, ResultShape::Direct)),
-                (
-                    "map_err" | "inspect" | "inspect_err" | "context" | "with_context" | "or_else",
-                    ResultShape::Result,
-                ) => Some((span, ResultShape::Result)),
-                ("inspect" | "or_else", ResultShape::Option) => Some((span, ResultShape::Option)),
-                ("ok", ResultShape::Result) => Some((span, ResultShape::Option)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn unwrap_expected_ty(ty: &TyRaw, shape: ResultShape) -> Option<TyRaw> {
-    match shape {
-        ResultShape::Direct => Some(ty.clone()),
-        ResultShape::Result => match ty {
-            TyRaw::Path { name, args, .. } if name == "Result" => args.first().cloned(),
-            _ => None,
-        },
-        ResultShape::Option => match ty {
-            TyRaw::Path { name, args, .. } if name == "Option" => args.first().cloned(),
-            _ => None,
-        },
-    }
 }
 
 fn attr_is(a: &syn::Attribute, name: &str) -> bool {
@@ -2507,33 +2007,6 @@ impl Walker<'_> {
             uses,
             shows,
             returns: returns_value(s),
-        }
-    }
-
-    fn record_expected_call(&mut self, expr: &syn::Expr, expected: &TyRaw) {
-        if let Some((span, shape)) = call_result_shape(expr)
-            && let Some(target) = unwrap_expected_ty(expected, shape)
-            && !matches!(target, TyRaw::Other)
-        {
-            let at = self.pos(span.start());
-            self.out.call_expected_types.push((at, target));
-        }
-    }
-
-    fn visit_local_expected(&mut self, l: &syn::Local) {
-        if let syn::Pat::Type(pt) = &l.pat
-            && let Some(init) = &l.init
-        {
-            let ty = self.ty(&pt.ty);
-            self.record_expected_call(&init.expr, &ty);
-        }
-    }
-
-    fn visit_fn_tail_expected(&mut self, block: &syn::Block, ret: &Option<TyRaw>) {
-        if let Some(ty) = ret
-            && let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last()
-        {
-            self.record_expected_call(expr, ty);
         }
     }
 
@@ -3235,28 +2708,6 @@ impl Walker<'_> {
         last_ident
     }
 
-    fn fmt_expr(&self, e: &syn::Expr) -> FmtExpr {
-        match e {
-            syn::Expr::Paren(p) => self.fmt_expr(&p.expr),
-            syn::Expr::Group(g) => self.fmt_expr(&g.expr),
-            syn::Expr::Reference(r) => FmtExpr::Ref(Box::new(self.fmt_expr(&r.expr))),
-            syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
-                FmtExpr::Deref(Box::new(self.fmt_expr(&u.expr)))
-            }
-            syn::Expr::Index(ix) if !matches!(&*ix.index, syn::Expr::Range(_)) => {
-                FmtExpr::Index(Box::new(self.fmt_expr(&ix.expr)))
-            }
-            _ => {
-                let s = self.shape(e);
-                if s == Shape::Other {
-                    FmtExpr::Other
-                } else {
-                    FmtExpr::Shape(s)
-                }
-            }
-        }
-    }
-
     fn record_macro(&mut self, name_ident: &syn::Ident, tokens: TokenStream, direct: bool) {
         let name = name_ident.to_string();
         if let Some(name) = match name.as_str() {
@@ -3276,28 +2727,7 @@ impl Walker<'_> {
                 path,
                 direct,
             });
-            return;
         }
-        if !is_format_macro_name(&name) {
-            return;
-        }
-        let Some(parsed) = parse_format_macro_tokens(&name, tokens) else {
-            return;
-        };
-        let args = parsed
-            .args
-            .iter()
-            .map(|(arg_name, expr)| FmtArg {
-                name: arg_name.clone(),
-                expr: self.fmt_expr(expr),
-            })
-            .collect();
-        self.out.format_macros.push(FormatMacro {
-            at: self.pos(name_ident.span().start()),
-            name,
-            fmt_str: parsed.fmt_str,
-            args,
-        });
     }
 
     fn scan_tokens_for_macros(&mut self, ts: TokenStream, evaluated: bool) {
@@ -4091,7 +3521,6 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         {
             self.out.let_closure_ranges.push(cl_range);
         }
-        self.visit_local_expected(l);
         let (ident, explicit_ty) = match &l.pat {
             syn::Pat::Ident(i) => (Some(&i.ident), None),
             syn::Pat::Type(t) => match &*t.pat {
@@ -4176,9 +3605,6 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         if self.closures == 0
             && let Some(expr) = &r.expr
         {
-            if let Some(Some(ret)) = self.fn_outputs.last().cloned() {
-                self.record_expected_call(expr, &ret);
-            }
             let at = self.pos(r.span().start());
             let sh = self.shape(expr);
             self.out.returns.push((at, sh));
@@ -4444,38 +3870,6 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.generic_owner(e.span(), &e.generics);
-        let type_params = e
-            .generics
-            .type_params()
-            .map(|p| p.ident.to_string())
-            .collect();
-        let fields = e
-            .variants
-            .iter()
-            .flat_map(|v| v.fields.iter())
-            .map(|f| self.ty(&f.ty))
-            .collect();
-        let default_unit_variant = e.variants.iter().any(|v| {
-            matches!(v.fields, syn::Fields::Unit) && v.attrs.iter().any(|a| attr_is(a, "default"))
-        });
-        let serde_field_defaults =
-            serde_field_defaults(&e.attrs, e.variants.iter().flat_map(|v| v.fields.iter()));
-        let serde = serde_item(
-            &e.attrs,
-            e.variants.iter().map(|v| (v.attrs.as_slice(), &v.fields)),
-            &mut self.out.serde_fns,
-        );
-        self.out.type_items.push(TypeItem {
-            serde,
-            at: self.pos(e.ident.span().start()),
-            kind: TypeItemKind::Enum,
-            type_params,
-            fields,
-            default_unit_variant,
-            serde_default: None,
-            serde_field_defaults,
-            alias_target: None,
-        });
         let sub = e
             .attrs
             .iter()
@@ -4598,19 +3992,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_item(&f.sig.ident, f.span());
         self.exports(&f.attrs, &f.sig.ident, None);
         self.attr_route(&f.attrs, &f.sig.ident);
-        let ret = match &f.sig.output {
-            syn::ReturnType::Default => None,
-            syn::ReturnType::Type(_, t) => Some(self.ty(t)),
-        };
-        self.visit_fn_tail_expected(&f.block, &ret);
-        self.fn_outputs.push(ret);
         let closures = std::mem::take(&mut self.closures);
         let vars = std::mem::take(&mut self.builder_vars);
         self.record_block_tail(&f.block);
         visit::visit_item_fn(self, f);
         self.closures = closures;
         self.builder_vars = vars;
-        self.fn_outputs.pop();
     }
 
     fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
@@ -4694,19 +4081,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_sig(&f.sig, Some(&f.block));
         self.signature(&f.sig.ident, &f.sig);
         self.fn_item(&f.sig.ident, f.span());
-        let ret = match &f.sig.output {
-            syn::ReturnType::Default => None,
-            syn::ReturnType::Type(_, t) => Some(self.ty(t)),
-        };
-        self.visit_fn_tail_expected(&f.block, &ret);
-        self.fn_outputs.push(ret);
         let closures = std::mem::take(&mut self.closures);
         let vars = std::mem::take(&mut self.builder_vars);
         self.record_block_tail(&f.block);
         visit::visit_impl_item_fn(self, f);
         self.closures = closures;
         self.builder_vars = vars;
-        self.fn_outputs.pop();
     }
 
     fn visit_trait_item_fn(&mut self, f: &'ast syn::TraitItemFn) {
@@ -4737,22 +4117,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             .map(|p| p.ident.to_string())
             .collect();
         let fields = s.fields.iter().map(|f| self.ty(&f.ty)).collect();
-        let serde_default = serde_container_default(&s.attrs);
-        let serde_field_defaults = serde_field_defaults(&s.attrs, s.fields.iter());
-        let serde = serde_item(
-            &s.attrs,
-            std::iter::once((&[][..], &s.fields)),
-            &mut self.out.serde_fns,
-        );
         self.out.type_items.push(TypeItem {
-            serde,
             at: self.pos(s.ident.span().start()),
             kind: TypeItemKind::Struct,
             type_params,
             fields,
-            default_unit_variant: false,
-            serde_default,
-            serde_field_defaults,
             alias_target: None,
         });
         let derives = |flag: &str| {
@@ -4797,22 +4166,6 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             self.out.cfg_scopes.push((range, expr));
         }
         self.generic_owner(s.span(), &s.generics);
-        let type_params = s
-            .generics
-            .type_params()
-            .map(|p| p.ident.to_string())
-            .collect();
-        self.out.type_items.push(TypeItem {
-            at: self.pos(s.ident.span().start()),
-            serde: SerdeItem::default(),
-            kind: TypeItemKind::Union,
-            type_params,
-            fields: Vec::new(),
-            default_unit_variant: false,
-            serde_default: None,
-            serde_field_defaults: Vec::new(),
-            alias_target: None,
-        });
         visit::visit_item_union(self, s);
     }
 
@@ -4839,13 +4192,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         let alias_target = Some(self.ty(&t.ty));
         self.out.type_items.push(TypeItem {
             at: self.pos(t.ident.span().start()),
-            serde: SerdeItem::default(),
             kind: TypeItemKind::Alias,
             type_params,
             fields: Vec::new(),
-            default_unit_variant: false,
-            serde_default: None,
-            serde_field_defaults: Vec::new(),
             alias_target,
         });
         visit::visit_item_type(self, t);
@@ -4968,7 +4317,6 @@ pub fn parse(text: &str) -> Option<Syntax> {
         builder_vars: Vec::new(),
         else_ifs: HashSet::new(),
         blocks: Vec::new(),
-        fn_outputs: Vec::new(),
     };
     w.visit_file(&file);
     let mut out = w.out;
@@ -4981,9 +4329,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.strings.sort_by_key(|s| s.0);
     out.generics.sort_by_key(|g| g.range.start);
     out.deferred_args.sort_by_key(|&(at, idx, _)| (at, idx));
-    out.call_expected_types.sort_by_key(|(at, _)| *at);
     out.field_types.sort_by_key(|(at, _)| *at);
-    out.format_macros.sort_by_key(|m| m.at);
     out.include_inputs.sort_by_key(|input| input.at);
     out.local_lets.sort_by_key(|l| l.at);
     out.callable.closures.sort_by_key(|c| c.at);

@@ -22,7 +22,7 @@ struct Candidate<'a> {
     is_impl: bool,
 }
 
-fn path_base(raw: &str) -> Option<String> {
+pub(super) fn path_base(raw: &str) -> Option<String> {
     let (path, _) = parse_mir_type_base_and_args(strip_mir_turbofish(raw).0)?;
     Some(path.segments.join("::"))
 }
@@ -52,7 +52,7 @@ fn trait_arg_key(raw: &str) -> Option<String> {
 
 // Stable MIR can omit intervening modules. Compare ordered path segments and
 // require the last segment to agree. Ambiguity is decided across visible definitions.
-fn matches_path(full: &str, printed: &str) -> bool {
+pub(super) fn matches_path(full: &str, printed: &str) -> bool {
     let mut full = full.rsplit("::");
     let mut printed = printed.rsplit("::");
     full.next() == printed.next() && printed.all(|part| full.any(|s| s == part))
@@ -312,7 +312,7 @@ fn candidates<'a>(
     result
 }
 
-fn qualified(owner: &str) -> Option<(&str, &str)> {
+pub(super) fn qualified(owner: &str) -> Option<(&str, &str)> {
     let inner = owner.strip_prefix('<')?.strip_suffix('>')?;
     let mut depth = 0;
     for (i, c) in inner.char_indices() {
@@ -582,7 +582,7 @@ fn closure_execution(
     exec.closure_execution(from, at)
 }
 
-fn call_operand(term: &str) -> Option<(&str, usize)> {
+pub(super) fn call_operand(term: &str) -> Option<(&str, usize)> {
     let (expression, _) = term.rsplit_once(" -> [")?;
     let (_, expression) = expression.split_once(" = ")?;
     let (_, callee, args) = split_mir_call(expression)?;
@@ -670,13 +670,18 @@ fn resolve_format<'a>(
     }
 }
 
+pub(super) enum NestedBody {
+    Source(usize, bool),
+    Generated(ImplSpan, String),
+}
+
 pub(super) fn direct_calls(
     index: &DropIndex,
     units: &[ParsedUnit],
     raw: &[MirUnit],
     type_paths: &TypePathsByName<'_>,
     exec: &ExecEvidence,
-) -> Vec<(usize, Site)> {
+) -> (Vec<(usize, Site)>, generated::Evidence) {
     let weight = |i: usize| raw[i].text.len();
     let bodies = crate::par::map(units.len(), weight, |i| {
         let (target, _, funcs) = &units[i];
@@ -687,27 +692,47 @@ pub(super) fn direct_calls(
             .filter_map(|f| f.lexical_caller.map(|def| (def, f)))
             .collect();
         let owners = mapped.iter().map(|&(def, f)| (&f.header, def)).collect();
-        let nested = parse_mir_functions_as(&raw.text, |head| {
+        let nested = parse_mir_functions_as(&raw.text, false, |head| {
             if parse_fn_header(head).is_some() {
                 return None;
             }
+            if let Some((span, method)) = generated::serde_helper(head) {
+                return Some(NestedBody::Generated(parse_impl_span(span)?, method.into()));
+            }
             let (_, name) = split_last_mir_segment(head)?;
             let owner = body_owner(index.ctx, &owners, head)?;
-            Some((owner, !name.starts_with('{')))
+            Some(NestedBody::Source(owner, !name.starts_with('{')))
         });
         Some((target, mapped, nested))
     });
     let mut compiled = HashMap::<usize, HashSet<Target>>::new();
-    for (target, mapped, nested) in bodies.iter().flatten() {
+    let mut generated = generated::Bodies::default();
+    let mut generic_sources = HashMap::<_, Vec<_>>::new();
+    for (i, body) in bodies.iter().enumerate() {
+        let Some((target, mapped, nested)) = body else {
+            continue;
+        };
+        generated.add(index, *target, &units[i].2, nested);
+        for &(def, body) in mapped {
+            if let Some(sig) = index.ctx.syntax[index.defs[def].doc]
+                .as_ref()
+                .and_then(|syntax| syntax.fn_sig_at(index.defs[def].at))
+                && !sig.generics.is_empty()
+            {
+                generic_sources
+                    .entry(def)
+                    .or_default()
+                    .push((*target, sig, body));
+            }
+        }
         for i in mapped
             .iter()
             .map(|&(i, _)| i)
             .filter(|&i| index.defs[i].role == Role::Graph)
-            .chain(
-                nested
-                    .iter()
-                    .filter_map(|f| f.header.1.then_some(f.header.0)),
-            )
+            .chain(nested.iter().filter_map(|f| match f.header {
+                NestedBody::Source(from, true) => Some(from),
+                _ => None,
+            }))
         {
             compiled.entry(i).or_default().insert(*target);
         }
@@ -734,8 +759,9 @@ pub(super) fn direct_calls(
         .collect();
     let per_unit = crate::par::map(bodies.len(), weight, |i| {
         let mut sites = Vec::new();
+        let mut evidence = generated::Evidence::default();
         let Some((target, mapped, nested)) = &bodies[i] else {
-            return sites;
+            return (sites, evidence);
         };
         let mut names = NamedCallees::new();
         for (name, candidates) in &by_name {
@@ -754,16 +780,25 @@ pub(super) fn direct_calls(
         let callers = mapped
             .iter()
             .map(|&(from, f)| (from, &f.blocks, ClosureExecution::Confirmed))
-            .chain(nested.iter().map(|f| {
-                let (from, named) = f.header;
+            .chain(nested.iter().filter_map(|f| {
+                let NestedBody::Source(from, named) = f.header else {
+                    return None;
+                };
                 let execution = match (named, f.params.first()) {
                     (false, Some((_, receiver))) => {
                         closure_execution(index.ctx, exec, from, receiver)
                     }
                     _ => ClosureExecution::Confirmed,
                 };
-                (from, &f.blocks, execution)
+                Some((from, &f.blocks, execution))
             }));
+        if let Some(&(source, _)) = mapped.first() {
+            generated.mark_callbacks(
+                *target,
+                |callee, arity| resolve(index, &lookup, *target, source, callee, arity, false),
+                &mut evidence,
+            );
+        }
         let mut ambiguous = HashMap::new();
         for (from, blocks, execution) in callers {
             let inferred = match execution {
@@ -792,8 +827,55 @@ pub(super) fn direct_calls(
                 } else {
                     let Some(to) = resolve(index, &lookup, *target, from, callee, arity, false)
                     else {
+                        if let Some(trace) = generated.trace(
+                            index,
+                            *target,
+                            callee,
+                            arity,
+                            |owner, callee, arity| {
+                                resolve(index, &lookup, owner, from, callee, arity, false)
+                            },
+                        ) {
+                            if let Some(method) = trace.derive {
+                                evidence.record_derive(
+                                    index.ctx,
+                                    from,
+                                    block,
+                                    method,
+                                    !trace.reached.is_empty(),
+                                );
+                            }
+                            let cond = call_condition(index.ctx, from, block);
+                            sites.extend(trace.reached.into_iter().filter(|&to| to != from).map(
+                                |to| {
+                                    (
+                                        from,
+                                        block.id,
+                                        Site {
+                                            to,
+                                            kind: EdgeKind::Call,
+                                            cond: cond.clone(),
+                                            via: Some(trace.via.clone()),
+                                            inferred: true,
+                                        },
+                                    )
+                                },
+                            ));
+                        }
                         continue;
                     };
+                    if generic_sources.contains_key(&to)
+                        && let (_, Some(args)) = strip_mir_turbofish(callee)
+                    {
+                        for &(owner, sig, body) in &generic_sources[&to] {
+                            if index.impl_visible(*target, owner) {
+                                append_generic_bounds(
+                                    index, &lookup, *target, from, to, sig, body, &args, block.id,
+                                    &mut sites,
+                                );
+                            }
+                        }
+                    }
                     let lowered = split_last_mir_segment(callee).is_some_and(|(owner, method)| {
                         qualified(owner).is_some_and(|(_, tr)| {
                             matches!(tr.split("::").next(), Some("std" | "core"))
@@ -822,15 +904,81 @@ pub(super) fn direct_calls(
             }
         }
         sites.sort_by_key(|(from, id, site)| (*from, site.to, *id));
-        sites
+        (sites, evidence)
     });
-    let mut sites: Vec<_> = per_unit
-        .into_iter()
-        .flatten()
-        .map(|(from, _, site)| (from, site))
-        .collect();
+    let mut sites = Vec::new();
+    let mut evidence = generated::Evidence::default();
+    for (unit_sites, unit_evidence) in per_unit {
+        sites.extend(unit_sites.into_iter().map(|(from, _, site)| (from, site)));
+        evidence.extend(unit_evidence);
+    }
     sites.sort_by_key(|(from, site)| (*from, site.to));
-    sites
+    (sites, evidence)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_generic_bounds(
+    index: &DropIndex,
+    lookup: &CalleeLookup<'_, '_>,
+    target: Target,
+    from: usize,
+    generic: usize,
+    sig: &crate::syntax::FnSig,
+    body: &ParsedMirFn,
+    args: &[&str],
+    block: u32,
+    sites: &mut Vec<(usize, u32, Site)>,
+) {
+    let args: Vec<_> = args
+        .iter()
+        .copied()
+        .filter(|arg| !arg.starts_with('\''))
+        .collect();
+    for (site, (callee, arity)) in body
+        .blocks
+        .values()
+        .filter_map(|b| Some((b, call_operand(b.terminator.as_deref()?)?)))
+    {
+        let Some((owner, method)) = split_last_mir_segment(strip_mir_turbofish(callee).0) else {
+            continue;
+        };
+        let Some((param, trait_)) = qualified(owner) else {
+            continue;
+        };
+        if !matches!(
+            trait_.split_once("::").map(|(root, _)| root),
+            Some("std" | "core" | "alloc")
+        ) {
+            continue;
+        }
+        // Implicit coercions already use the direct MIR path. A generic bound
+        // edge requires a method call written in the generic function.
+        if named_call_in_span(index.ctx, generic, site, method).is_none() {
+            continue;
+        }
+        let Some(actual) = sig
+            .generics
+            .iter()
+            .position(|(name, _)| name == param)
+            .and_then(|i| args.get(i))
+        else {
+            continue;
+        };
+        let printed = format!("<{actual} as {trait_}>::{method}");
+        if let Some(to) = resolve(index, lookup, target, from, &printed, arity, false) {
+            sites.push((
+                generic,
+                block,
+                Site {
+                    to,
+                    kind: EdgeKind::Dyn,
+                    cond: None,
+                    via: Some(format!("std bound({}) {actual}", crate::trait_name(trait_))),
+                    inferred: true,
+                },
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

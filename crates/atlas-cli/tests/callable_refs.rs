@@ -1827,6 +1827,10 @@ const STD_GENERIC_SRC: &str = r#"use std::collections::{BTreeMap, HashMap};
 use std::ops::{Bound, RangeBounds};
 
 pub struct Value;
+impl Clone for Value { fn clone(&self) -> Self { Self } }
+#[derive(Clone)]
+pub struct VecClone(Vec<(u8, Value)>);
+pub fn vec_clone(value: &VecClone) -> VecClone { value.clone() }
 impl Default for Value { fn default() -> Self { Self } }
 #[derive(Default)]
 pub struct Derived(Value);
@@ -1844,7 +1848,20 @@ pub fn neg_vec(v: Option<Vec<Value>>) -> Vec<Value> { v.unwrap_or_default() }
 pub fn neg_or(v: Option<Value>) -> Value { v.unwrap_or(Value) }
 pub fn neg_option_take(v: &mut Option<Value>) -> Option<Value> { v.take() }
 pub fn neg_replace(v: &mut Value) -> Value { std::mem::replace(v, Value) }
-pub fn neg_derived(v: Option<Derived>) -> Derived { v.unwrap_or_default() }
+pub fn through_derived(v: Option<Derived>) -> Derived { v.unwrap_or_default() }
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Node {
+    #[serde(default = "flag", skip_serializing_if = "skip_flag")]
+    enabled: bool,
+    next: Option<Box<Node>>,
+}
+fn flag() -> bool { true }
+fn skip_flag(flag: &bool) -> bool { !flag }
+pub fn json_read(raw: &str) -> serde_json::Result<Node> { serde_json::from_str(raw) }
+pub fn json_write(node: &Node) -> serde_json::Result<String> { serde_json::to_string(node) }
+pub fn json_write_tuple(node: &Node) -> serde_json::Result<String> { serde_json::to_string(&(node, true)) }
+pub fn toml_read(raw: &str) -> Result<Node, toml::de::Error> { toml::from_str(raw) }
+
 pub fn existing(v: Option<Value>) -> Value { let _ = Value::default(); v.unwrap_or_default() }
 
 pub struct Span;
@@ -1878,6 +1895,9 @@ fn cli_std_generic_edges_follow_only_compiled_concrete_implementations() {
     let tmp = WorkDir::new("std-generic");
     let ws = tmp.child("ws");
     write_project(&ws, STD_GENERIC_SRC);
+    use std::io::Write as _;
+    std::fs::OpenOptions::new().append(true).open(ws.join("Cargo.toml")).unwrap()
+        .write_all(b"[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\ntoml = \"1\"\n").unwrap();
     let out_json = tmp.child("generic.json");
     let out = run_atlas(
         &[
@@ -1907,22 +1927,43 @@ fn cli_std_generic_edges_follow_only_compiled_concrete_implementations() {
         ("hash", "or_default"),
         ("btree", "or_default"),
         ("take", "take"),
+        ("through_derived", "unwrap_or_default"),
     ] {
         let got: Vec<_> = from_to(from, default).collect();
         assert_eq!(got.len(), 1, "{from} -> {default}");
         assert_eq!(got[0]["kind"], "call");
         assert_eq!(got[0]["conf"], "inferred");
-        assert_eq!(got[0]["via"], format!("{api}(Default) Value"));
+        let payload = if from == "through_derived" {
+            "Derived"
+        } else {
+            "Value"
+        };
+        assert_eq!(got[0]["via"], format!("{api}(Default) {payload}"));
     }
-    for from in [
-        "neg_vec",
-        "neg_or",
-        "neg_option_take",
-        "neg_replace",
-        "neg_derived",
-    ] {
+    for from in ["neg_vec", "neg_or", "neg_option_take", "neg_replace"] {
         assert_eq!(from_to(from, default).count(), 0, "{from}");
     }
+    for (from, to, trait_) in [
+        ("json_read", "flag", "Deserialize"),
+        ("toml_read", "flag", "Deserialize"),
+        ("json_write", "skip_flag", "Serialize"),
+    ] {
+        let got: Vec<_> = from_to(from, to).collect();
+        assert_eq!(got.len(), 1, "{from} -> {to}");
+        assert_eq!(got[0]["kind"], "call");
+        assert_eq!(got[0]["conf"], "inferred");
+        assert_eq!(got[0]["via"], format!("serde({trait_}) Node"));
+    }
+    let via_tuple: Vec<_> = from_to("json_write_tuple", "skip_flag").collect();
+    assert_eq!(via_tuple.len(), 1);
+    assert_eq!(via_tuple[0]["conf"], "inferred");
+    let clone: Vec<_> = from_to("vec_clone", "<Value as Clone>::clone").collect();
+    assert_eq!(clone.len(), 1);
+    assert_eq!(clone[0]["via"], "derive(Clone) VecClone");
+
+    assert_eq!(from_to("json_write", "flag").count(), 0);
+    assert_eq!(from_to("json_read", "skip_flag").count(), 0);
+
     let wrapper = edges
         .iter()
         .filter(|e| {

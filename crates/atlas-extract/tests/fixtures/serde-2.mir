@@ -1,0 +1,260 @@
+// Workspace MIR from Rust 1.99.1 with untrimmed paths and spans.
+// Function headers and call terminators retained; other statements omitted.
+
+fn default_review() -> bool {
+}
+
+fn default_review() -> bool {
+}
+
+fn _::<impl at demo\src\lib.rs:7:10: 7:21>::deserialize(_1: __D) -> std::result::Result<StatusSnapshot, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_struct::<_::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::__Visitor<'_>>(copy _1, const "StatusSnapshot", const _::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::FIELDS, const _::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::__Visitor::<'_> {{ marker: std::marker::PhantomData::<StatusSnapshot>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:7:10: 7:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:7:10: 7:21>::deserialize::<impl at demo\src\lib.rs:7:10: 7:21>::deserialize(_1: __D) -> std::result::Result<_::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::__Field, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_identifier::<_::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::__FieldVisitor>(copy _1, const _::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::__FieldVisitor) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:7:10: 7:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:7:10: 7:21>::deserialize::<impl at demo\src\lib.rs:7:10: 7:21>::visit_seq(_1: _::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<StatusSnapshot, <__A as _::_serde::de::SeqAccess<'_>>::Error> {
+    bb0: {
+        _4 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<bool>(copy _5) -> [return: bb1, unwind: bb18]; // scope 0 at demo\src\lib.rs:7:10: 7:21
+    }
+    bb7: {
+        _16 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<bool>(copy _17) -> [return: bb9, unwind: bb18]; // scope 1 at demo\src\lib.rs:7:10: 7:21
+    }
+    bb13: {
+        _14 = default_review() -> [return: bb22, unwind: bb18]; // scope 1 at demo\src\lib.rs:10:23: 10:39
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:7:10: 7:21>::deserialize::<impl at demo\src\lib.rs:7:10: 7:21>::visit_map(_1: _::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<StatusSnapshot, <__A as _::_serde::de::MapAccess<'_>>::Error> {
+    bb1: {
+        _6 = <__A as _::_serde::de::MapAccess<'_>>::next_key::<_::<impl _::_serde::Deserialize<'de> for StatusSnapshot>::deserialize::__Field>(copy _7) -> [return: bb2, unwind: bb43]; // scope 3 at demo\src\lib.rs:7:10: 7:21
+    }
+    bb9: {
+        _35 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<_::_serde::de::IgnoredAny>(copy _36) -> [return: bb28, unwind: bb43]; // scope 3 at demo\src\lib.rs:7:10: 7:21
+    }
+    bb15: {
+        _19 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<bool>(copy _20) -> [return: bb16, unwind: bb43]; // scope 3 at demo\src\lib.rs:7:10: 7:21
+    }
+    bb23: {
+        _29 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<bool>(copy _30) -> [return: bb24, unwind: bb43]; // scope 3 at demo\src\lib.rs:7:10: 7:21
+    }
+    bb31: {
+        _43 = _::_serde::__private229::de::missing_field::<'_, bool, <__A as _::_serde::de::MapAccess<'_>>::Error>(const "enabled") -> [return: bb33, unwind: bb43]; // scope 2 at demo\src\lib.rs:7:10: 7:21
+    }
+    bb38: {
+        _47 = default_review() -> [return: bb50, unwind: bb43]; // scope 21 at demo\src\lib.rs:10:23: 10:39
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:14:10: 14:21>::deserialize(_1: __D) -> std::result::Result<Combined, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_struct::<_::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::__Visitor<'_>>(copy _1, const "Combined", const _::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::FIELDS, const _::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::__Visitor::<'_> {{ marker: std::marker::PhantomData::<Combined>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:14:10: 14:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:14:10: 14:21>::deserialize::<impl at demo\src\lib.rs:14:10: 14:21>::deserialize(_1: __D) -> std::result::Result<_::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::__Field, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_identifier::<_::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::__FieldVisitor>(copy _1, const _::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::__FieldVisitor) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:14:10: 14:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:14:10: 14:21>::deserialize::<impl at demo\src\lib.rs:14:10: 14:21>::visit_seq(_1: _::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<Combined, <__A as _::_serde::de::SeqAccess<'_>>::Error> {
+    bb0: {
+        _3 = <Combined as std::default::Default>::default() -> [return: bb1, unwind: bb19]; // scope 0 at demo\src\lib.rs:14:10: 14:21
+    }
+    bb1: {
+        _6 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<u32>(copy _7) -> [return: bb2, unwind: bb19]; // scope 1 at demo\src\lib.rs:14:10: 14:21
+    }
+    bb9: {
+        _15 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<bool>(copy _16) -> [return: bb10, unwind: bb19]; // scope 2 at demo\src\lib.rs:14:10: 14:21
+    }
+    bb14: {
+        _13 = default_review() -> [return: bb23, unwind: bb19]; // scope 2 at demo\src\lib.rs:18:23: 18:39
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:14:10: 14:21>::deserialize::<impl at demo\src\lib.rs:14:10: 14:21>::visit_map(_1: _::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<Combined, <__A as _::_serde::de::MapAccess<'_>>::Error> {
+    bb1: {
+        _6 = <__A as _::_serde::de::MapAccess<'_>>::next_key::<_::<impl _::_serde::Deserialize<'de> for Combined>::deserialize::__Field>(copy _7) -> [return: bb2, unwind: bb40]; // scope 3 at demo\src\lib.rs:14:10: 14:21
+    }
+    bb7: {
+        _39 = <Combined as std::default::Default>::default() -> [return: bb31, unwind: bb40]; // scope 2 at demo\src\lib.rs:14:10: 14:21
+    }
+    bb9: {
+        _35 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<_::_serde::de::IgnoredAny>(copy _36) -> [return: bb28, unwind: bb40]; // scope 3 at demo\src\lib.rs:14:10: 14:21
+    }
+    bb15: {
+        _19 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<u32>(copy _20) -> [return: bb16, unwind: bb40]; // scope 3 at demo\src\lib.rs:14:10: 14:21
+    }
+    bb23: {
+        _29 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<bool>(copy _30) -> [return: bb24, unwind: bb40]; // scope 3 at demo\src\lib.rs:14:10: 14:21
+    }
+    bb35: {
+        _43 = default_review() -> [return: bb46, unwind: bb40]; // scope 22 at demo\src\lib.rs:18:23: 18:39
+    }
+}
+
+fn <impl at demo\src\lib.rs:22:1: 22:26>::default() -> Combined {
+}
+
+fn _::<impl at demo\src\lib.rs:28:10: 28:21>::deserialize(_1: __D) -> std::result::Result<Envelope, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_enum::<_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'_>>(copy _1, const "Envelope", const _::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::VARIANTS, const _::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor::<'_> {{ marker: std::marker::PhantomData::<Envelope>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:28:10: 28:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:28:10: 28:21>::deserialize::<impl at demo\src\lib.rs:28:10: 28:21>::deserialize(_1: __D) -> std::result::Result<_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Field, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_identifier::<_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__FieldVisitor>(copy _1, const _::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__FieldVisitor) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:28:10: 28:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:28:10: 28:21>::deserialize::<impl at demo\src\lib.rs:28:10: 28:21>::visit_enum(_1: _::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<Envelope, <__A as _::_serde::de::EnumAccess<'_>>::Error> {
+    bb0: {
+        _3 = <__A as _::_serde::de::EnumAccess<'_>>::variant::<_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Field>(copy _2) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:28:10: 28:21
+    }
+    bb4: {
+        _0 = <<__A as _::_serde::de::EnumAccess<'_>>::Variant as _::_serde::de::VariantAccess<'_>>::struct_variant::<<_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'_>>(copy _5, const <_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::FIELDS, const <_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor::<'_> {{ marker: std::marker::PhantomData::<Envelope>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb5, unwind continue]; // scope 1 at demo\src\lib.rs:28:10: 28:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:28:10: 28:21>::deserialize::<impl at demo\src\lib.rs:28:10: 28:21>::visit_enum::<impl at demo\src\lib.rs:28:10: 28:21>::deserialize(_1: __D) -> std::result::Result<<_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Field, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_identifier::<<_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__FieldVisitor>(copy _1, const <_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__FieldVisitor) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:28:10: 28:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:28:10: 28:21>::deserialize::<impl at demo\src\lib.rs:28:10: 28:21>::visit_enum::<impl at demo\src\lib.rs:28:10: 28:21>::visit_seq(_1: <_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'_>, _2: __A) -> std::result::Result<Envelope, <__A as _::_serde::de::SeqAccess<'_>>::Error> {
+    bb0: {
+        _5 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<bool>(copy _6) -> [return: bb1, unwind: bb11]; // scope 0 at demo\src\lib.rs:28:10: 28:21
+    }
+    bb7: {
+        _3 = default_review() -> [return: bb13, unwind: bb11]; // scope 0 at demo\src\lib.rs:31:27: 31:43
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:28:10: 28:21>::deserialize::<impl at demo\src\lib.rs:28:10: 28:21>::visit_enum::<impl at demo\src\lib.rs:28:10: 28:21>::visit_map(_1: <_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'_>, _2: __A) -> std::result::Result<Envelope, <__A as _::_serde::de::MapAccess<'_>>::Error> {
+    bb1: {
+        _5 = <__A as _::_serde::de::MapAccess<'_>>::next_key::<<_::<impl _::_serde::Deserialize<'de> for Envelope>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Field>(copy _6) -> [return: bb2, unwind: bb27]; // scope 2 at demo\src\lib.rs:28:10: 28:21
+    }
+    bb9: {
+        _24 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<_::_serde::de::IgnoredAny>(copy _25) -> [return: bb19, unwind: bb27]; // scope 2 at demo\src\lib.rs:28:10: 28:21
+    }
+    bb14: {
+        _18 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<bool>(copy _19) -> [return: bb15, unwind: bb27]; // scope 2 at demo\src\lib.rs:28:10: 28:21
+    }
+    bb22: {
+        _28 = default_review() -> [return: bb32, unwind: bb27]; // scope 1 at demo\src\lib.rs:31:27: 31:43
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:36:10: 36:21>::deserialize(_1: __D) -> std::result::Result<UnrelatedPayload, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_struct::<_::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::__Visitor<'_>>(copy _1, const "UnrelatedPayload", const _::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::FIELDS, const _::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::__Visitor::<'_> {{ marker: std::marker::PhantomData::<UnrelatedPayload>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:36:10: 36:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:36:10: 36:21>::deserialize::<impl at demo\src\lib.rs:36:10: 36:21>::deserialize(_1: __D) -> std::result::Result<_::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::__Field, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_identifier::<_::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::__FieldVisitor>(copy _1, const _::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::__FieldVisitor) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:36:10: 36:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:36:10: 36:21>::deserialize::<impl at demo\src\lib.rs:36:10: 36:21>::visit_seq(_1: _::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<UnrelatedPayload, <__A as _::_serde::de::SeqAccess<'_>>::Error> {
+    bb0: {
+        _4 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<bool>(copy _5) -> [return: bb1, unwind: bb11]; // scope 0 at demo\src\lib.rs:36:10: 36:21
+    }
+}
+
+fn _::<impl at demo\src\lib.rs:36:10: 36:21>::deserialize::<impl at demo\src\lib.rs:36:10: 36:21>::visit_map(_1: _::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<UnrelatedPayload, <__A as _::_serde::de::MapAccess<'_>>::Error> {
+    bb1: {
+        _5 = <__A as _::_serde::de::MapAccess<'_>>::next_key::<_::<impl _::_serde::Deserialize<'de> for UnrelatedPayload>::deserialize::__Field>(copy _6) -> [return: bb2, unwind: bb31]; // scope 2 at demo\src\lib.rs:36:10: 36:21
+    }
+    bb9: {
+        _24 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<_::_serde::de::IgnoredAny>(copy _25) -> [return: bb19, unwind: bb31]; // scope 2 at demo\src\lib.rs:36:10: 36:21
+    }
+    bb14: {
+        _18 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<bool>(copy _19) -> [return: bb15, unwind: bb31]; // scope 2 at demo\src\lib.rs:36:10: 36:21
+    }
+    bb22: {
+        _32 = _::_serde::__private229::de::missing_field::<'_, bool, <__A as _::_serde::de::MapAccess<'_>>::Error>(const "review") -> [return: bb24, unwind: bb31]; // scope 1 at demo\src\lib.rs:36:10: 36:21
+    }
+}
+
+fn decode_status(_1: &str) -> std::result::Result<StatusSnapshot, serde_json::Error> {
+    bb0: {
+        _0 = serde_json::from_str::<'_, StatusSnapshot>(copy _1) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:42:5: 42:30
+    }
+}
+
+fn tests::pos_from_value_missing_field() -> () {
+    bb0: {
+        _3 = serde_json::Map::<std::string::String, serde_json::Value>::new() -> [return: bb1, unwind continue]; // scope 0 at C:\Users\user\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_json-1.0.154\src\macros.rs:270:30: 270:48
+    }
+    bb1: {
+        _6 = <&str as std::convert::Into<std::string::String>>::into(move _7) -> [return: bb2, unwind: bb9]; // scope 2 at C:\Users\user\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_json-1.0.154\src\macros.rs:159:32: 159:49
+    }
+    bb2: {
+        _4 = serde_json::Map::<std::string::String, serde_json::Value>::insert(move _5, move _6, move _8) -> [return: bb3, unwind: bb9]; // scope 2 at C:\Users\user\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_json-1.0.154\src\macros.rs:159:17: 159:58
+    }
+    bb4: {
+        _10 = serde_json::from_value::<StatusSnapshot>(copy _1) -> [return: bb5, unwind continue]; // scope 1 at demo\src\lib.rs:52:38: 52:65
+    }
+}
+
+fn tests::pos_from_value_explicit_field_conservative() -> () {
+    bb0: {
+        _3 = serde_json::Map::<std::string::String, serde_json::Value>::new() -> [return: bb1, unwind continue]; // scope 0 at C:\Users\user\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_json-1.0.154\src\macros.rs:270:30: 270:48
+    }
+    bb1: {
+        _6 = <&str as std::convert::Into<std::string::String>>::into(move _7) -> [return: bb2, unwind: bb12]; // scope 2 at C:\Users\user\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_json-1.0.154\src\macros.rs:148:32: 148:49
+    }
+    bb2: {
+        _4 = serde_json::Map::<std::string::String, serde_json::Value>::insert(move _5, move _6, move _8) -> [return: bb3, unwind: bb12]; // scope 2 at C:\Users\user\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_json-1.0.154\src\macros.rs:148:17: 148:58
+    }
+    bb4: {
+        _11 = <&str as std::convert::Into<std::string::String>>::into(move _12) -> [return: bb5, unwind: bb12]; // scope 3 at C:\Users\user\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_json-1.0.154\src\macros.rs:159:32: 159:49
+    }
+    bb5: {
+        _9 = serde_json::Map::<std::string::String, serde_json::Value>::insert(move _10, move _11, move _13) -> [return: bb6, unwind: bb12]; // scope 3 at C:\Users\user\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\serde_json-1.0.154\src\macros.rs:159:17: 159:58
+    }
+    bb7: {
+        _15 = serde_json::from_value::<StatusSnapshot>(copy _1) -> [return: bb8, unwind continue]; // scope 1 at demo\src\lib.rs:59:38: 59:65
+    }
+}
+
+fn tests::pos_macro_turbofish_status() -> () {
+    bb0: {
+        _3 = serde_json::from_str::<'_, StatusSnapshot>(move _4) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:65:17: 65:61
+    }
+}
+
+fn tests::pos_combined_links_container_and_field_defaults() -> () {
+    bb0: {
+        _2 = serde_json::from_str::<'_, Combined>(move _3) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:70:27: 70:53
+    }
+}
+
+fn tests::pos_enum_variant_field_default() -> () {
+    bb0: {
+        _2 = serde_json::from_str::<'_, Envelope>(move _3) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:76:27: 76:53
+    }
+}
+
+fn tests::neg_unrelated_type_does_not_link() -> () {
+    bb0: {
+        _2 = serde_json::from_str::<'_, UnrelatedPayload>(move _3) -> [return: bb1, unwind continue]; // scope 0 at demo\src\lib.rs:82:35: 82:61
+    }
+}
+
+fn main() -> () {
+    bb0: {
+        _0 = tests::test::test_main_static(move _1) -> [return: bb1, unwind continue]; // scope 0 at no-location
+    }
+}

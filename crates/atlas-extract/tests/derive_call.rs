@@ -1,14 +1,17 @@
 //! Regression tests for D6: `#[derive(...)]` calls to `Default`, `Clone`, `Ord` and `Hash`
-//! connect concrete fields to manual workspace trait impls, leave wrappers/generics/non-modeled
-//! derives unresolved with explicit reasons, and report resolution counts separately from the
+//! connect concrete fields to manual workspace trait impls through generated MIR and report
+//! resolution counts separately from the
 //! original SCIP `noDefinitionDerived` diagnosis without mixing `no symbol` calls.
+use atlas_extract::implicit_drop::MirUnit;
 use atlas_extract::index::{Def, Document, Index, Info, Kind, Pos, Range, Ref, Sym};
 use atlas_extract::workspace::{Package, Target, Workspace};
 use atlas_extract::{Input, config::Config};
 use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
 use std::collections::{HashMap, HashSet};
 
-const SRC: &str = r#"pub struct Inner;
+const SRC: &str = r#"use std::hash::Hash;
+
+pub struct Inner;
 
 impl Default for Inner {
     fn default() -> Self {
@@ -52,6 +55,7 @@ impl Clone for ManualClone {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd)]
 pub struct ManualOrd;
 
 impl Ord for ManualOrd {
@@ -113,6 +117,7 @@ pub struct CloneOuter {
 }
 
 #[derive(Ord)]
+#[derive(PartialEq, Eq, PartialOrd)]
 pub enum OrdOuter {
     One(ManualOrd),
     Two,
@@ -133,6 +138,11 @@ pub struct EqOuter {
     pub x: u32,
 }
 
+struct ExtWrap<T>(std::marker::PhantomData<T>);
+impl<T> Default for ExtWrap<T> {
+    fn default() -> Self { Self(std::marker::PhantomData) }
+}
+
 fn main() {
     let _ = Outer::default();
     let _ = OptOuter::default();
@@ -146,13 +156,14 @@ fn main() {
     let o2 = OrdOuter::Two;
     let _ = o1.cmp(&o2);
     let h = HashOuter { field: ManualHash };
-    let _ = h.hash(&mut ());
+    let _ = h.hash(&mut std::hash::DefaultHasher::new());
     let _ = GenOuter::<usize>::default();
     let e1 = EqOuter { x: 1 };
     let e2 = EqOuter { x: 1 };
     let _ = e1.eq(&e2);
     let _ = mystery_from(1);
 }
+fn mystery_from(_: i32) {}
 "#;
 
 fn at(src: &str, needle: &str, n: usize, skip: u32) -> Pos {
@@ -498,7 +509,7 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
             SRC,
             "app",
             "OrdOuter",
-            "#[derive(Ord)]\npub enum OrdOuter",
+            "#[derive(Ord)]\n#[derive(PartialEq, Eq, PartialOrd)]\npub enum OrdOuter",
             "    Two,\n}",
         ),
         type_def(
@@ -684,7 +695,7 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
         },
         Ref {
             symbol: sym("app", "impl#[HashOuter][Hash]hash()."),
-            at: at(SRC, "h.hash(&mut ())", 0, 2),
+            at: at(SRC, "h.hash(&mut std::hash::DefaultHasher::new())", 0, 2),
         },
         Ref {
             symbol: sym("app", "impl#[`GenOuter<T>`][Default]default()."),
@@ -693,6 +704,10 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
         Ref {
             symbol: sym("app", "impl#[EqOuter][PartialEq]eq()."),
             at: at(SRC, "e1.eq(&e2)", 0, 3),
+        },
+        Ref {
+            symbol: "rust-analyzer cargo std 1.0.0 hash/DefaultHasher#new().".into(),
+            at: at(SRC, "DefaultHasher::new()", 0, 15),
         },
         // Intentionally NO ref for `mystery_from(1)` -> counts as `no_symbol`, NOT derived!
     ];
@@ -726,25 +741,34 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
     };
 
     let read = |p: &str| (p == "crates/app/src/main.rs").then(|| SRC.to_string());
-    atlas_extract::extract(&Input {
-        index: &Index { documents, symbols },
-        workspace: &ws,
-        read: &read,
-        repo: Repo {
-            name: "derive-demo".into(),
-            badge: None,
-            example: None,
-            version: None,
-            lang: None,
+    atlas_extract::extract_with_mir(
+        &Input {
+            index: &Index { documents, symbols },
+            workspace: &ws,
+            read: &read,
+            repo: Repo {
+                name: "derive-demo".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+            },
+            commit: BaseCommit {
+                sha: "0000000".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Config::default(),
         },
-        commit: BaseCommit {
-            sha: "0000000".into(),
-            title: None,
-            pr: None,
-            merged_at: None,
-        },
-        config: &Config::default(),
-    })
+        &Default::default(),
+        &[MirUnit {
+            package: "app".into(),
+            target_name: "app".into(),
+            root_file: "crates/app/src/main.rs".into(),
+            text: include_str!("fixtures/derive-1.mir").into(),
+        }],
+    )
 }
 
 #[test]
@@ -772,7 +796,7 @@ fn derived_calls_link_concrete_field_impls_and_report_unresolved_reasons() {
         ),
         (
             "app::<NestedLeaf as Default>::default",
-            "derive(Default) NestedOuter → NestedMid",
+            "derive(Default) NestedOuter",
         ),
         (
             "app::<ManualClone as Clone>::clone",
@@ -823,32 +847,24 @@ fn derived_calls_link_concrete_field_impls_and_report_unresolved_reasons() {
     assert_eq!(dc.total, 11);
     assert_eq!(dc.total, report.call_sites.no_definition_derived);
     assert_eq!(dc.resolved + dc.partial + dc.unresolved, dc.total);
-    // Resolved (8): Outer, OptOuter (std Option::default is NoOp), NestedOuter, ExtOnly, Mode,
-    // CloneOuter, OrdOuter, HashOuter
-    assert_eq!(dc.resolved, 8);
-    // Partial (1): PartialOuter (links PartialInner, unresolved wrapper_type on ExtWrap<OptInner>)
-    assert_eq!(dc.partial, 1);
-    // Unresolved (2): GenOuter (generic_field), EqOuter (unsupported_trait)
-    assert_eq!(dc.unresolved, 2);
-    // Linked (6): Outer, PartialOuter, NestedOuter, CloneOuter, OrdOuter, HashOuter
+    assert_eq!(dc.resolved, 11);
+    assert_eq!(dc.partial, 0);
+    assert_eq!(dc.unresolved, 0);
     assert_eq!(dc.linked, 6);
-
-    assert_eq!(dc.unresolved_reasons.get("wrapper_type"), Some(&1));
-    assert_eq!(dc.unresolved_reasons.get("generic_field"), Some(&1));
-    assert_eq!(dc.unresolved_reasons.get("unsupported_trait"), Some(&1));
-    assert_eq!(dc.unresolved_sites.len(), 3);
+    assert!(dc.unresolved_reasons.is_empty());
+    assert!(dc.unresolved_sites.is_empty());
 
     // Raw vs derived breakdown separates raw SCIP no_definition from post-resolution derived calls.
     let br = &report.unresolved_call_breakdown;
     assert_eq!(br.raw_no_definition, 11);
     assert_eq!(br.raw_no_definition_derived, 11);
     assert_eq!(br.raw_no_definition_other, 0);
-    assert_eq!(br.derived_resolved, 8);
-    assert_eq!(br.derived_remaining, 3);
+    assert_eq!(br.derived_resolved, 11);
+    assert_eq!(br.derived_remaining, 0);
     assert_eq!(br.no_symbol, 1);
     assert_eq!(br.no_symbol_inactive_cfg, 0);
     assert_eq!(br.no_symbol_other, 1);
-    assert_eq!(br.remaining_after_derived, 4);
+    assert_eq!(br.remaining_after_derived, 1);
     assert!(
         dc.unresolved_sites
             .iter()
@@ -868,7 +884,7 @@ fn derived_calls_link_concrete_field_impls_and_report_unresolved_reasons() {
 }
 
 #[test]
-fn derived_calls_disambiguate_modules_and_flag_aliases_and_missing_impls() {
+fn derived_calls_disambiguate_modules_and_follow_compiler_resolved_aliases() {
     let src = r#"mod a {
     pub struct Dup;
 
@@ -891,6 +907,7 @@ mod b {
 
 pub type DupAlias = a::Dup;
 
+#[derive(Default)]
 pub struct MacroGenerated;
 
 #[derive(Default)]
@@ -1132,35 +1149,44 @@ fn main() {
         }],
     };
     let read = |p: &str| (p == "crates/app/src/main.rs").then(|| src.to_string());
-    let (atlas, report) = atlas_extract::extract(&Input {
-        index: &Index {
-            documents: vec![Document {
-                path: "crates/app/src/main.rs".into(),
-                defs,
-                refs,
-                locals: Vec::new(),
-                local_occ: Vec::new(),
-                local_info: HashMap::new(),
-            }],
-            symbols,
+    let (atlas, report) = atlas_extract::extract_with_mir(
+        &Input {
+            index: &Index {
+                documents: vec![Document {
+                    path: "crates/app/src/main.rs".into(),
+                    defs,
+                    refs,
+                    locals: Vec::new(),
+                    local_occ: Vec::new(),
+                    local_info: HashMap::new(),
+                }],
+                symbols,
+            },
+            workspace: &ws,
+            read: &read,
+            repo: Repo {
+                name: "derive-mod-demo".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+            },
+            commit: BaseCommit {
+                sha: "0000000".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Config::default(),
         },
-        workspace: &ws,
-        read: &read,
-        repo: Repo {
-            name: "derive-mod-demo".into(),
-            badge: None,
-            example: None,
-            version: None,
-            lang: None,
-        },
-        commit: BaseCommit {
-            sha: "0000000".into(),
-            title: None,
-            pr: None,
-            merged_at: None,
-        },
-        config: &Config::default(),
-    });
+        &Default::default(),
+        &[MirUnit {
+            package: "app".into(),
+            target_name: "app".into(),
+            root_file: "crates/app/src/main.rs".into(),
+            text: include_str!("fixtures/derive-2.mir").into(),
+        }],
+    );
 
     assert!(
         atlas
@@ -1177,23 +1203,10 @@ fn main() {
             .any(|e| e.to == "app::b::<Dup as Default>::default")
     );
     assert_eq!(report.derived_calls.total, 3);
-    assert_eq!(report.derived_calls.resolved, 1);
+    assert_eq!(report.derived_calls.resolved, 3);
     assert_eq!(report.derived_calls.partial, 0);
-    assert_eq!(report.derived_calls.unresolved, 2);
-    assert_eq!(
-        report
-            .derived_calls
-            .unresolved_reasons
-            .get("type_alias_field"),
-        Some(&1)
-    );
-    assert_eq!(
-        report
-            .derived_calls
-            .unresolved_reasons
-            .get("missing_field_impl"),
-        Some(&1)
-    );
+    assert_eq!(report.derived_calls.unresolved, 0);
+    assert!(report.derived_calls.unresolved_reasons.is_empty());
 }
 
 #[test]
@@ -1217,6 +1230,12 @@ impl Default for Inner {
 pub mod shadow {
     pub struct Option<T>(pub T);
     pub struct Box<T>(pub T);
+    impl Clone for Option<super::Inner> {
+        fn clone(&self) -> Self { Self(super::Inner) }
+    }
+    impl Default for Box<super::Inner> {
+        fn default() -> Self { Self(super::Inner) }
+    }
 }
 
 #[derive(Clone)]
@@ -1291,6 +1310,8 @@ fn main() {
     { definitely_active(); }
     mystery_call();
 }
+fn definitely_active() {}
+fn mystery_call() {}
 "#;
 
     let mut symbols = HashMap::new();
@@ -1459,7 +1480,7 @@ fn main() {
         ),
         {
             let p = at(src, "fn main() {", 0, 0);
-            let end_line = src.lines().count() as u32 - 1;
+            let end_line = at(src, "fn definitely_active", 0, 0).line - 1;
             Def {
                 symbol: sym("app", "main()."),
                 at: Pos {
@@ -1642,35 +1663,44 @@ fn main() {
         }],
     };
     let read = |p: &str| (p == "crates/app/src/main.rs").then(|| src.to_string());
-    let (atlas, report) = atlas_extract::extract(&Input {
-        index: &Index {
-            documents: vec![Document {
-                path: "crates/app/src/main.rs".into(),
-                defs,
-                refs,
-                locals: Vec::new(),
-                local_occ: Vec::new(),
-                local_info: HashMap::new(),
-            }],
-            symbols,
+    let (atlas, report) = atlas_extract::extract_with_mir(
+        &Input {
+            index: &Index {
+                documents: vec![Document {
+                    path: "crates/app/src/main.rs".into(),
+                    defs,
+                    refs,
+                    locals: Vec::new(),
+                    local_occ: Vec::new(),
+                    local_info: HashMap::new(),
+                }],
+                symbols,
+            },
+            workspace: &ws,
+            read: &read,
+            repo: Repo {
+                name: "wrapper-demo".into(),
+                badge: None,
+                example: None,
+                version: None,
+                lang: None,
+            },
+            commit: BaseCommit {
+                sha: "0000000".into(),
+                title: None,
+                pr: None,
+                merged_at: None,
+            },
+            config: &Config::default(),
         },
-        workspace: &ws,
-        read: &read,
-        repo: Repo {
-            name: "wrapper-demo".into(),
-            badge: None,
-            example: None,
-            version: None,
-            lang: None,
-        },
-        commit: BaseCommit {
-            sha: "0000000".into(),
-            title: None,
-            pr: None,
-            merged_at: None,
-        },
-        config: &Config::default(),
-    });
+        &Default::default(),
+        &[MirUnit {
+            package: "app".into(),
+            target_name: "app".into(),
+            root_file: "crates/app/src/main.rs".into(),
+            text: include_str!("fixtures/derive-3.mir").into(),
+        }],
+    );
 
     let has_edge = |from: &str, to: &str| {
         atlas
@@ -1698,7 +1728,7 @@ fn main() {
     ));
 
     // Type-identity controls: workspace `shadow::Option` and `shadow::Box` are NOT treated as
-    // standard library wrappers; they emit NO edge and stay unresolved as `wrapper_type`.
+    // standard library wrappers and emit no inner edge.
     assert!(!has_edge(
         "app::clone_shadow_option",
         "app::<Inner as Clone>::clone"
@@ -1710,11 +1740,11 @@ fn main() {
 
     let dc = &report.derived_calls;
     assert_eq!(dc.total, 6);
-    assert_eq!(dc.resolved, 4); // OptClone, ArcClone, BoxDefault, EmptyDefault
+    assert_eq!(dc.resolved, 6);
     assert_eq!(dc.partial, 0);
-    assert_eq!(dc.unresolved, 2); // ShadowOptClone, ShadowBoxDefault
+    assert_eq!(dc.unresolved, 0);
     assert_eq!(dc.linked, 2); // OptClone, BoxDefault
-    assert_eq!(dc.unresolved_reasons.get("wrapper_type"), Some(&2));
+    assert!(dc.unresolved_reasons.is_empty());
 
     // Raw SCIP vs post-resolution breakdown separates derived resolution and inactive cfg.
     let br = &report.unresolved_call_breakdown;
@@ -1722,11 +1752,11 @@ fn main() {
     assert_eq!(br.raw_no_definition, 6);
     assert_eq!(br.raw_no_definition_derived, 6);
     assert_eq!(br.raw_no_definition_other, 0);
-    assert_eq!(br.derived_resolved, 4);
-    assert_eq!(br.derived_remaining, 2);
+    assert_eq!(br.derived_resolved, 6);
+    assert_eq!(br.derived_remaining, 0);
     assert_eq!(br.no_symbol, 4);
     assert_eq!(br.no_symbol_inactive_cfg, 1);
     assert_eq!(br.no_symbol_unknown_cfg, 1);
     assert_eq!(br.no_symbol_other, 2);
-    assert_eq!(br.remaining_after_derived, 6); // 2 unresolved shadow wrappers + 4 no_symbol
+    assert_eq!(br.remaining_after_derived, 4);
 }

@@ -17,8 +17,7 @@
 //!   closures/async state machines, ambiguous names/scopes, and unrecoverable short paths produce
 //!   no guessed edges.
 
-#[path = "std_generic.rs"]
-pub(crate) mod std_generic;
+pub(crate) mod generated;
 
 use crate::index::{Kind, Pos, Sym};
 use crate::symbol::{Desc, Symbol};
@@ -336,11 +335,12 @@ pub(crate) fn parse_fn_header(head: &str) -> Option<MirFnHeader> {
 
 /// Parses all non-CTFE, non-closure `fn` items from a stable textual MIR unit.
 pub(crate) fn parse_mir_functions(text: &str) -> Vec<ParsedMirFn> {
-    parse_mir_functions_as(text, parse_fn_header)
+    parse_mir_functions_as(text, true, parse_fn_header)
 }
 
 fn parse_mir_functions_as<H>(
     text: &str,
+    retain_flow: bool,
     mut parse_header: impl FnMut(&str) -> Option<H>,
 ) -> Vec<ParsedMirFn<H>> {
     let mut lines = text.lines();
@@ -404,10 +404,14 @@ fn parse_mir_functions_as<H>(
                             code.starts_with('_') && code.contains(" -> [") && code.contains(" = ");
                         (Some(code.to_owned()), span.filter(|_| call))
                     });
-                    let stmts = bb_lines
-                        .drain(..)
-                        .map(|line| mir_line(line).0.to_owned())
-                        .collect();
+                    let stmts = if retain_flow {
+                        bb_lines
+                            .drain(..)
+                            .map(|line| mir_line(line).0.to_owned())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     blocks.insert(
                         bb_id,
                         MirBasicBlock {
@@ -420,6 +424,9 @@ fn parse_mir_functions_as<H>(
                     );
                     cur_bb = None;
                 } else if !t.is_empty() && !t.starts_with("//") {
+                    if !retain_flow {
+                        bb_lines.clear();
+                    }
                     bb_lines.push(t);
                 }
                 continue;
@@ -427,7 +434,7 @@ fn parse_mir_functions_as<H>(
 
             if let Some((bb_id, is_cleanup)) = parse_bb_header(t) {
                 cur_bb = Some((bb_id, is_cleanup, Vec::new()));
-            } else if let Some((id, ty)) = parse_local_decl(mir_line(t).0) {
+            } else if retain_flow && let Some((id, ty)) = parse_local_decl(mir_line(t).0) {
                 locals.insert(id, ty);
             }
         }
@@ -472,8 +479,15 @@ pub(crate) fn call_condition(
     from: usize,
     block: &MirBasicBlock,
 ) -> Option<crate::SiteCond> {
+    let range = call_range(ctx, from, block)?;
+    ctx.cond_at(ctx.defs[from].doc, range.start, from)
+}
+
+fn call_range(ctx: &Ctx, from: usize, block: &MirBasicBlock) -> Option<crate::Range> {
     let span = block.call_span.as_deref()?;
-    let start = span.rsplit_once(": ").map_or(span, |(start, _)| start);
+    let (start, end) = span
+        .rsplit_once(": ")
+        .map_or((span, None), |(start, end)| (start, Some(end)));
     let (path_line, col) = start.rsplit_once(':')?;
     let (path, line) = path_line.rsplit_once(':')?;
     let def = &ctx.defs[from];
@@ -487,10 +501,31 @@ pub(crate) fn call_condition(
         return None;
     }
     let at = mir_pos_to_scip(ctx, def.doc, line, col);
+    let end = end
+        .and_then(|end| {
+            let (line, col) = end.split_once(':')?;
+            Some(mir_pos_to_scip(
+                ctx,
+                def.doc,
+                line.parse().ok()?,
+                col.parse().ok()?,
+            ))
+        })
+        .unwrap_or(at);
     def.range
         .contains(at)
-        .then(|| ctx.cond_at(def.doc, at, from))
-        .flatten()
+        .then_some(crate::Range { start: at, end })
+}
+
+fn named_call_in_span(ctx: &Ctx, from: usize, block: &MirBasicBlock, method: &str) -> Option<Pos> {
+    let range = call_range(ctx, from, block)?;
+    let syntax = ctx.syntax[ctx.defs[from].doc].as_ref()?;
+    let start = syntax.calls.partition_point(|call| call.at < range.start);
+    syntax.calls[start..]
+        .iter()
+        .take_while(|call| call.at < range.end)
+        .find(|call| call.name == method)
+        .map(|call| call.at)
 }
 
 /// Parses `bb12: {` or `bb12 (cleanup): {`.
@@ -3627,6 +3662,7 @@ pub(crate) struct MirEdges {
     pub sites: Vec<(usize, Site)>,
     pub drop_stats: AnalysisStats,
     pub direct_sites: Vec<(usize, Site)>,
+    pub generated: generated::Evidence,
     pub timings: Vec<crate::PhaseTiming>,
 }
 
@@ -3652,6 +3688,7 @@ pub(crate) fn analyze_edges(
             sites: Vec::new(),
             drop_stats: stats,
             direct_sites: Vec::new(),
+            generated: Default::default(),
             timings: ["mir.parse", "mir.map_callers", "mir.drop_flow"]
                 .map(PhaseTiming::empty)
                 .into(),
@@ -3711,16 +3748,10 @@ pub(crate) fn analyze_edges(
             .or_default()
             .push((*pkg, path, entries));
     }
-    let (direct_sites, (mut conversions, generic)) = crate::par::both(
+    let ((direct_sites, generated), mut conversions) = crate::par::both(
         || mir_base::direct_calls(&drop_index, &parsed_units, mir, &type_paths, exec),
-        || {
-            crate::par::both(
-                || crate::convert::mir_edges(ctx, &drop_index, &parsed_units),
-                || std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir),
-            )
-        },
+        || crate::convert::mir_edges(ctx, &drop_index, &parsed_units),
     );
-    conversions.extend(generic);
     conversions.extend(crate::fnptr::mir_edges(ctx, &parsed_units));
     conversions.extend(registered::mir_edges(ctx, &drop_index, &parsed_units));
     timings.push(PhaseTiming::new(
@@ -3878,6 +3909,7 @@ pub(crate) fn analyze_edges(
         sites: out,
         drop_stats: stats,
         direct_sites,
+        generated,
         timings,
     }
 }

@@ -1,0 +1,323 @@
+// Workspace MIR from Rust 1.99.1 with untrimmed paths and spans.
+// Function headers and call terminators retained; other statements omitted.
+
+fn note::_::<impl at crates\serde-demo\src\note.rs:3:10: 3:19>::serialize(_1: &note::Note, _2: __S) -> std::result::Result<<__S as _::_serde::Serializer>::Ok, <__S as _::_serde::Serializer>::Error> {
+    bb0: {
+        _0 = <__S as _::_serde::Serializer>::serialize_newtype_struct::<std::string::String>(copy _2, const "Note", copy _3) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\note.rs:3:10: 3:19
+    }
+}
+
+fn note::_::<impl at crates\serde-demo\src\note.rs:3:21: 3:32>::deserialize(_1: __D) -> std::result::Result<note::Note, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_newtype_struct::<note::_::<impl _::_serde::Deserialize<'de> for note::Note>::deserialize::__Visitor<'_>>(copy _1, const "Note", const note::_::<impl _::_serde::Deserialize<'de> for note::Note>::deserialize::__Visitor::<'_> {{ marker: std::marker::PhantomData::<note::Note>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\note.rs:3:21: 3:32
+    }
+}
+
+fn note::_::<impl at crates\serde-demo\src\note.rs:3:21: 3:32>::deserialize::<impl at crates\serde-demo\src\note.rs:3:21: 3:32>::visit_newtype_struct(_1: note::_::<impl _::_serde::Deserialize<'de> for note::Note>::deserialize::__Visitor<'_>, _2: __E) -> std::result::Result<note::Note, <__E as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _4 = <std::string::String as _::_serde::Deserialize<'_>>::deserialize::<__E>(copy _2) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\note.rs:3:21: 3:32
+    }
+}
+
+fn note::_::<impl at crates\serde-demo\src\note.rs:3:21: 3:32>::deserialize::<impl at crates\serde-demo\src\note.rs:3:21: 3:32>::visit_seq(_1: note::_::<impl _::_serde::Deserialize<'de> for note::Note>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<note::Note, <__A as _::_serde::de::SeqAccess<'_>>::Error> {
+    bb0: {
+        _4 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<std::string::String>(copy _5) -> [return: bb1, unwind: bb11]; // scope 0 at crates\serde-demo\src\note.rs:3:21: 3:32
+    }
+}
+
+fn note::<impl at crates\serde-demo\src\note.rs:3:34: 3:41>::default() -> note::Note {
+    bb0: {
+        _1 = <std::string::String as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\note.rs:4:17: 4:27
+    }
+}
+
+fn note::<impl at crates\serde-demo\src\note.rs:6:1: 6:10>::is_blank(_1: &note::Note) -> bool {
+    bb0: {
+        _3 = <std::string::String as std::ops::Deref>::deref(move _4) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\note.rs:8:9: 8:22
+    }
+    bb1: {
+        _2 = core::str::<impl str>::trim(copy _3) -> [return: bb2, unwind continue]; // scope 0 at crates\serde-demo\src\note.rs:8:9: 8:22
+    }
+    bb2: {
+        _0 = core::str::<impl str>::is_empty(copy _2) -> [return: bb3, unwind continue]; // scope 0 at crates\serde-demo\src\note.rs:8:9: 8:33
+    }
+}
+
+fn note::lenient(_1: D) -> std::result::Result<note::Note, <D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _9 = <std::string::String as _::_serde::Deserialize<'_>>::deserialize::<D>(copy _1) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\note.rs:14:13: 14:35
+    }
+    bb4: {
+        _5 = <std::string::String as std::ops::Deref>::deref(move _6) -> [return: bb6, unwind: bb10]; // scope 0 at crates\serde-demo\src\note.rs:14:13: 14:43
+    }
+    bb6: {
+        _4 = core::str::<impl str>::trim(copy _5) -> [return: bb7, unwind: bb10]; // scope 0 at crates\serde-demo\src\note.rs:14:13: 14:43
+    }
+    bb7: {
+        _3 = <str as std::string::ToString>::to_string(copy _4) -> [return: bb8, unwind: bb10]; // scope 0 at crates\serde-demo\src\note.rs:14:13: 14:55
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:7:10: 7:19>::serialize(_1: &Reply, _2: __S) -> std::result::Result<<__S as _::_serde::Serializer>::Ok, <__S as _::_serde::Serializer>::Error> {
+    bb0: {
+        _13 = is_zero(copy _14) -> [return: bb1, unwind: bb64]; // scope 0 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb6: {
+        _18 = note::Note::is_blank(copy _19) -> [return: bb7, unwind: bb64]; // scope 0 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb11: {
+        _22 = std::vec::Vec::<std::string::String>::is_empty(copy _23) -> [return: bb12, unwind: bb64]; // scope 0 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb16: {
+        _5 = <__S as _::_serde::Serializer>::serialize_struct(move _6, const "Reply", move _7) -> [return: bb17, unwind: bb64]; // scope 0 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb20: {
+        _28 = is_zero(copy _29) -> [return: bb22, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb23: {
+        _37 = <<__S as _::_serde::Serializer>::SerializeStruct as _::_serde::ser::SerializeStruct>::skip_field(copy _38, const "count") -> [return: bb28, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb24: {
+        _31 = <<__S as _::_serde::Serializer>::SerializeStruct as _::_serde::ser::SerializeStruct>::serialize_field::<u32>(copy _32, const "count", copy _33) -> [return: bb25, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb31: {
+        _42 = <<__S as _::_serde::Serializer>::SerializeStruct as _::_serde::ser::SerializeStruct>::serialize_field::<_::<impl _::_serde::Serialize for Reply>::serialize::__SerializeWith<'_>>(copy _43, const "at", copy _44) -> [return: bb32, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb34: {
+        _50 = note::Note::is_blank(copy _51) -> [return: bb36, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb37: {
+        _59 = <<__S as _::_serde::Serializer>::SerializeStruct as _::_serde::ser::SerializeStruct>::skip_field(copy _60, const "note") -> [return: bb42, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb38: {
+        _53 = <<__S as _::_serde::Serializer>::SerializeStruct as _::_serde::ser::SerializeStruct>::serialize_field::<note::Note>(copy _54, const "note", copy _55) -> [return: bb39, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb45: {
+        _63 = std::vec::Vec::<std::string::String>::is_empty(copy _64) -> [return: bb46, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb47: {
+        _72 = <<__S as _::_serde::Serializer>::SerializeStruct as _::_serde::ser::SerializeStruct>::skip_field(copy _73, const "tags") -> [return: bb52, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb48: {
+        _66 = <<__S as _::_serde::Serializer>::SerializeStruct as _::_serde::ser::SerializeStruct>::serialize_field::<std::vec::Vec<std::string::String>>(copy _67, const "tags", copy _68) -> [return: bb49, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+    bb55: {
+        _0 = <<__S as _::_serde::Serializer>::SerializeStruct as _::_serde::ser::SerializeStruct>::end(move _76) -> [return: bb56, unwind: bb62]; // scope 1 at crates\serde-demo\src\main.rs:7:10: 7:19
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:7:10: 7:19>::serialize::<impl at crates\serde-demo\src\main.rs:7:10: 7:19>::serialize(_1: &_::<impl _::_serde::Serialize for Reply>::serialize::__SerializeWith<'_>, _2: __S) -> std::result::Result<<__S as _::_serde::Serializer>::Ok, <__S as _::_serde::Serializer>::Error> {
+    bb0: {
+        _0 = stamp::serialize::<__S>(copy _3, copy _2) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:11:20: 11:27
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize(_1: __D) -> std::result::Result<Reply, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_struct::<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor<'_>>(copy _1, const "Reply", const _::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::FIELDS, const _::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor::<'_> {{ marker: std::marker::PhantomData::<Reply>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize(_1: __D) -> std::result::Result<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Field, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_identifier::<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__FieldVisitor>(copy _1, const _::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__FieldVisitor) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::visit_seq(_1: _::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<Reply, <__A as _::_serde::de::SeqAccess<'_>>::Error> {
+    bb0: {
+        _5 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<u32>(copy _6) -> [return: bb1, unwind: bb35]; // scope 0 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb6: {
+        _3 = start() -> [return: bb38, unwind: bb35]; // scope 0 at crates\serde-demo\src\main.rs:9:56: 9:63
+    }
+    bb8: {
+        _14 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_seq::__DeserializeWith<'_>>(copy _15) -> [return: bb9, unwind: bb35]; // scope 1 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb11: {
+        _12 = std::option::Option::<<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_seq::__DeserializeWith<'_>>::map::<u64, {closure@crates\serde-demo\src\main.rs:7:21: 7:32}>(copy _18, const ZeroSized: {closure@crates\serde-demo\src\main.rs:7:21: 7:32}) -> [return: bb13, unwind: bb35]; // scope 1 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb15: {
+        _26 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<note::Note>(copy _27) -> [return: bb17, unwind: bb35]; // scope 7 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb21: {
+        _24 = <note::Note as std::default::Default>::default() -> [return: bb41, unwind: bb35]; // scope 7 at crates\serde-demo\src\main.rs:13:5: 14:19
+    }
+    bb23: {
+        _35 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<std::vec::Vec<std::string::String>>(copy _36) -> [return: bb24, unwind: bb34]; // scope 13 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb29: {
+        _33 = <std::vec::Vec<std::string::String> as std::default::Default>::default() -> [return: bb42, unwind: bb34]; // scope 13 at crates\serde-demo\src\main.rs:15:5: 17:26
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::visit_seq::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize(_1: __D) -> std::result::Result<<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_seq::__DeserializeWith<'_>, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _4 = stamp::deserialize::<'_, __D>(copy _1) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:11:20: 11:27
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::visit_map(_1: _::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<Reply, <__A as _::_serde::de::MapAccess<'_>>::Error> {
+    bb1: {
+        _8 = <__A as _::_serde::de::MapAccess<'_>>::next_key::<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Field>(copy _9) -> [return: bb2, unwind: bb73]; // scope 5 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb9: {
+        _57 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<_::_serde::de::IgnoredAny>(copy _58) -> [return: bb49, unwind: bb73]; // scope 5 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb17: {
+        _21 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<u32>(copy _22) -> [return: bb18, unwind: bb73]; // scope 5 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb25: {
+        _31 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_map::__DeserializeWith<'_>>(copy _32) -> [return: bb26, unwind: bb73]; // scope 5 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb32: {
+        _41 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<note::Note>(copy _42) -> [return: bb33, unwind: bb73]; // scope 5 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb42: {
+        _51 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<std::vec::Vec<std::string::String>>(copy _52) -> [return: bb43, unwind: bb73]; // scope 5 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb52: {
+        _61 = start() -> [return: bb82, unwind: bb73]; // scope 4 at crates\serde-demo\src\main.rs:9:56: 9:63
+    }
+    bb58: {
+        _67 = <note::Note as std::default::Default>::default() -> [return: bb83, unwind: bb73]; // scope 31 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+    bb61: {
+        _70 = <std::vec::Vec<std::string::String> as std::default::Default>::default() -> [return: bb84, unwind: bb68]; // scope 33 at crates\serde-demo\src\main.rs:7:21: 7:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::visit_map::<impl at crates\serde-demo\src\main.rs:7:21: 7:32>::deserialize(_1: __D) -> std::result::Result<<_::<impl _::_serde::Deserialize<'de> for Reply>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_map::__DeserializeWith<'_>, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _4 = stamp::deserialize::<'_, __D>(copy _1) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:11:20: 11:27
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:10: 20:19>::serialize(_1: &Event, _2: __S) -> std::result::Result<<__S as _::_serde::Serializer>::Ok, <__S as _::_serde::Serializer>::Error> {
+    bb2: {
+        _0 = <__S as _::_serde::Serializer>::serialize_unit_variant(copy _2, const "Event", const 1_u32, const "Closed") -> [return: bb16, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:20:10: 20:19
+    }
+    bb4: {
+        _7 = <__S as _::_serde::Serializer>::serialize_struct_variant(move _8, const "Event", const 0_u32, const "Opened", move _9) -> [return: bb5, unwind: bb21]; // scope 1 at crates\serde-demo\src\main.rs:20:10: 20:19
+    }
+    bb7: {
+        _15 = <<__S as _::_serde::Serializer>::SerializeStructVariant as _::_serde::ser::SerializeStructVariant>::serialize_field::<note::Note>(copy _16, const "note", copy _4) -> [return: bb9, unwind: bb19]; // scope 2 at crates\serde-demo\src\main.rs:20:10: 20:19
+    }
+    bb11: {
+        _0 = <<__S as _::_serde::Serializer>::SerializeStructVariant as _::_serde::ser::SerializeStructVariant>::end(move _19) -> [return: bb14, unwind: bb19]; // scope 2 at crates\serde-demo\src\main.rs:20:10: 20:19
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize(_1: __D) -> std::result::Result<Event, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_enum::<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'_>>(copy _1, const "Event", const _::<impl _::_serde::Deserialize<'de> for Event>::deserialize::VARIANTS, const _::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor::<'_> {{ marker: std::marker::PhantomData::<Event>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize(_1: __D) -> std::result::Result<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Field, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_identifier::<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__FieldVisitor>(copy _1, const _::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__FieldVisitor) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_enum(_1: _::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'_>, _2: __A) -> std::result::Result<Event, <__A as _::_serde::de::EnumAccess<'_>>::Error> {
+    bb0: {
+        _3 = <__A as _::_serde::de::EnumAccess<'_>>::variant::<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Field>(copy _2) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+    bb5: {
+        _9 = <<__A as _::_serde::de::EnumAccess<'_>>::Variant as _::_serde::de::VariantAccess<'_>>::unit_variant(copy _7) -> [return: bb7, unwind continue]; // scope 2 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+    bb6: {
+        _0 = <<__A as _::_serde::de::EnumAccess<'_>>::Variant as _::_serde::de::VariantAccess<'_>>::struct_variant::<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'_>>(copy _6, const <_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::FIELDS, const <_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor::<'_> {{ marker: std::marker::PhantomData::<Event>, lifetime: std::marker::PhantomData::<&()> }}) -> [return: bb12, unwind continue]; // scope 1 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_enum::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize(_1: __D) -> std::result::Result<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Field, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <__D as _::_serde::Deserializer<'_>>::deserialize_identifier::<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__FieldVisitor>(copy _1, const <_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__FieldVisitor) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_enum::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_seq(_1: <_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'_>, _2: __A) -> std::result::Result<Event, <__A as _::_serde::de::SeqAccess<'_>>::Error> {
+    bb0: {
+        _5 = <__A as _::_serde::de::SeqAccess<'_>>::next_element::<<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_seq::__DeserializeWith<'_>>(copy _6) -> [return: bb1, unwind: bb12]; // scope 0 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+    bb4: {
+        _3 = std::option::Option::<<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_seq::__DeserializeWith<'_>>::map::<note::Note, {closure@crates\serde-demo\src\main.rs:20:21: 20:32}>(copy _9, const ZeroSized: {closure@crates\serde-demo\src\main.rs:20:21: 20:32}) -> [return: bb6, unwind: bb12]; // scope 0 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_enum::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_seq::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize(_1: __D) -> std::result::Result<<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_seq::__DeserializeWith<'_>, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _4 = note::lenient::<'_, __D>(copy _1) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:23:36: 23:51
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_enum::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_map(_1: <_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'_>, _2: __A) -> std::result::Result<Event, <__A as _::_serde::de::MapAccess<'_>>::Error> {
+    bb1: {
+        _5 = <__A as _::_serde::de::MapAccess<'_>>::next_key::<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Field>(copy _6) -> [return: bb2, unwind: bb35]; // scope 2 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+    bb9: {
+        _24 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<_::_serde::de::IgnoredAny>(copy _25) -> [return: bb20, unwind: bb35]; // scope 2 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+    bb14: {
+        _18 = <__A as _::_serde::de::MapAccess<'_>>::next_value::<<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_map::__DeserializeWith<'_>>(copy _19) -> [return: bb15, unwind: bb35]; // scope 2 at crates\serde-demo\src\main.rs:20:21: 20:32
+    }
+}
+
+fn _::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_enum::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::visit_map::<impl at crates\serde-demo\src\main.rs:20:21: 20:32>::deserialize(_1: __D) -> std::result::Result<<<_::<impl _::_serde::Deserialize<'de> for Event>::deserialize::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_enum::__Visitor<'de> as _::_serde::de::Visitor<'de>>::visit_map::__DeserializeWith<'_>, <__D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _4 = note::lenient::<'_, __D>(copy _1) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:23:36: 23:51
+    }
+}
+
+fn is_zero(_1: &u32) -> bool {
+}
+
+fn start() -> u32 {
+}
+
+fn unused() -> u32 {
+}
+
+fn stamp::serialize(_1: &u64, _2: S) -> std::result::Result<<S as _::_serde::Serializer>::Ok, <S as _::_serde::Serializer>::Error> {
+    bb0: {
+        _0 = <S as _::_serde::Serializer>::serialize_u64(copy _2, move _3) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:46:9: 46:28
+    }
+}
+
+fn stamp::deserialize(_1: D) -> std::result::Result<u64, <D as _::_serde::Deserializer<'_>>::Error> {
+    bb0: {
+        _0 = <u64 as _::_serde::Deserialize<'_>>::deserialize::<D>(copy _1) -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:50:9: 50:28
+    }
+}
+
+fn main() -> () {
+    bb0: {
+        _2 = <note::Note as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates\serde-demo\src\main.rs:58:15: 58:30
+    }
+    bb1: {
+        _3 = std::vec::Vec::<std::string::String>::new() -> [return: bb2, unwind: bb15]; // scope 0 at crates\serde-demo\src\main.rs:59:15: 59:25
+    }
+    bb5: {
+        _14 = core::fmt::rt::Argument::<'_>::new_display::<u32>(copy _19) -> [return: bb6, unwind: bb13]; // scope 3 at crates\serde-demo\src\main.rs:62:15: 62:17
+    }
+    bb6: {
+        _15 = core::fmt::rt::Argument::<'_>::new_display::<u64>(copy _20) -> [return: bb7, unwind: bb13]; // scope 3 at crates\serde-demo\src\main.rs:62:18: 62:20
+    }
+    bb7: {
+        _16 = core::fmt::rt::Argument::<'_>::new_display::<bool>(copy _21) -> [return: bb8, unwind: bb13]; // scope 3 at crates\serde-demo\src\main.rs:62:21: 62:23
+    }
+    bb8: {
+        _6 = std::fmt::Arguments::<'_>::new::<10, 3>(move _17, copy _18) -> [return: bb9, unwind: bb13]; // scope 5 at C:\Users\user\.rustup\toolchains\1.99.1-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library\std\src\macros.rs:148:28: 148:61
+    }
+    bb9: {
+        _5 = std::io::_print(move _6) -> [return: bb10, unwind: bb13]; // scope 2 at C:\Users\user\.rustup\toolchains\1.99.1-x86_64-pc-windows-msvc\lib/rustlib/src/rust\library\std\src\macros.rs:148:9: 148:62
+    }
+}
+
+fn note::Note(_1: std::string::String) -> note::Note {
+}
+
+fn note::Note(_1: std::string::String) -> note::Note {
+}

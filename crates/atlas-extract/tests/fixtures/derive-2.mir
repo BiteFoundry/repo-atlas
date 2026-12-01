@@ -1,0 +1,41 @@
+// Workspace MIR from Rust 1.99.1 with untrimmed paths and spans.
+// Function headers and call terminators retained; other statements omitted.
+
+fn a::<impl at crates/app/src/main.rs:4:5: 4:25>::default() -> a::Dup {
+}
+
+fn b::<impl at crates/app/src/main.rs:14:5: 14:25>::default() -> b::Dup {
+}
+
+fn <impl at crates/app/src/main.rs:23:10: 23:17>::default() -> MacroGenerated {
+}
+
+fn <impl at crates/app/src/main.rs:26:10: 26:17>::default() -> UseA {
+    bb0: {
+        _1 = <a::Dup as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:28:5: 28:18
+    }
+}
+
+fn <impl at crates/app/src/main.rs:31:10: 31:17>::default() -> UseAlias {
+    bb0: {
+        _1 = <a::Dup as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:33:5: 33:20
+    }
+}
+
+fn <impl at crates/app/src/main.rs:36:10: 36:17>::default() -> UseMissing {
+    bb0: {
+        _1 = <MacroGenerated as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:38:5: 38:26
+    }
+}
+
+fn main() -> () {
+    bb0: {
+        _1 = <UseA as std::default::Default>::default() -> [return: bb1, unwind continue]; // scope 0 at crates/app/src/main.rs:42:13: 42:28
+    }
+    bb1: {
+        _2 = <UseAlias as std::default::Default>::default() -> [return: bb2, unwind continue]; // scope 1 at crates/app/src/main.rs:43:13: 43:32
+    }
+    bb2: {
+        _3 = <UseMissing as std::default::Default>::default() -> [return: bb3, unwind continue]; // scope 2 at crates/app/src/main.rs:44:13: 44:34
+    }
+}

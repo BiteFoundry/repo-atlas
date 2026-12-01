@@ -651,10 +651,17 @@ fn report_splits_dev_crates_requests_const_tests_derived_calls_and_reach() {
     assert_eq!(report.call_sites.no_definition_derived, 3);
     assert_eq!(report.unresolved_calls, 4);
     assert_eq!(report.derived_calls.total, 3);
-    assert_eq!(report.derived_calls.resolved, 3);
+    // This build uses an external SCIP index. The source diagnosis stays visible
+    // alongside the absence of the generated MIR bodies.
+    assert_eq!(report.derived_calls.resolved, 0);
     assert_eq!(report.derived_calls.partial, 0);
-    assert_eq!(report.derived_calls.unresolved, 0);
+    assert_eq!(report.derived_calls.unresolved, 3);
     assert_eq!(report.derived_calls.linked, 0);
+    assert_eq!(
+        report.derived_calls.unresolved_reasons["missing_mir_body"],
+        3
+    );
+    assert_eq!(report.derived_calls.unresolved_sites.len(), 3);
 }
 
 #[test]
