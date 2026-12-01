@@ -3,7 +3,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -38,6 +38,24 @@ impl std::fmt::Display for SourceInput {
             self.head.as_deref().unwrap_or("HEAD 없음")
         )
     }
+}
+
+/// Stage each indexed file under the workspace root before target ownership is known.
+/// A target can load a module via #[path] from outside its package directory.
+pub(crate) fn read_workspace(input: &crate::Input) -> Vec<Option<String>> {
+    input
+        .index
+        .documents
+        .iter()
+        .map(|doc| {
+            let local = Path::new(&doc.path)
+                .components()
+                .all(|c| matches!(c, Component::CurDir | Component::Normal(_)));
+            (local && !input.config.excluded(&doc.path))
+                .then(|| (input.read)(&doc.path))
+                .flatten()
+        })
+        .collect()
 }
 
 pub struct SourceReader<'a> {

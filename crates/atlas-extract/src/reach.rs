@@ -1,14 +1,14 @@
 //! Diagnostics for excluded workspace crates (D4) and test/example reachability of `nowhere`
 //! functions (D3).
-use crate::index::{Pos, Range, Sym};
+use crate::index::{Range, Sym};
 use crate::symbol::{Desc, Symbol};
 use crate::{
-    Ctx, Def, Input, LIB_KINDS, Role, Site, in_test_dir, is_test_attr, path_at, shared_dirs,
-    source, syntax, target_of, trait_key, workspace,
+    Ctx, Def, Input, LIB_KINDS, Role, Site, closest_function, in_test_dir, index_by_symbol,
+    indexed_function, is_test_attr, source, syntax, target_of, through_crate, trait_key, workspace,
+    workspace_trait_method,
 };
 use atlas_engine::{NowhereReach, View};
 use atlas_model::schema::{Atlas, Crate, Test};
-use quote::ToTokens;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -233,12 +233,10 @@ pub(crate) fn excluded_crates(
 /// graph while their source texts are retained for example reachability tracing; helpers shared
 /// with normal targets (`lib`/`bin`/`test`) remain in the normal graph/test pipeline.
 pub(crate) struct ExampleDocs {
-    /// Documents excluded from the public graph (`skip_doc = true`): example-only documents.
-    pub skip_from_graph: Vec<bool>,
     /// Example-only documents whose functions are collected as `ExDef`s.
     pub example_only: Vec<bool>,
-    /// Source texts of `example_only` documents.
-    pub texts: HashMap<usize, String>,
+    /// Source and parsed facts for `example_only` documents.
+    pub sources: HashMap<usize, (String, Option<syntax::Syntax>)>,
     /// Out-of-line `mod` declarations inside example targets that resolve to a normal/shared
     /// document: `(package_name, full_module_path_segments, shared_doc_idx)`.
     pub shared_mod_links: Vec<(String, Vec<String>, usize)>,
@@ -264,23 +262,6 @@ fn is_bench_target(t: &workspace::Target) -> bool {
     t.kind.iter().any(|k| k == "bench")
 }
 
-fn normalize_rel_path(base_dir: &str, rel: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    let rel_norm = rel.replace('\\', "/");
-    for seg in base_dir
-        .split('/')
-        .chain(rel_norm.split('/'))
-        .filter(|s| !s.is_empty() && *s != ".")
-    {
-        if seg == ".." {
-            parts.pop();
-        } else {
-            parts.push(seg);
-        }
-    }
-    parts.join("/")
-}
-
 struct ModDecl {
     /// Candidate file paths `(path, own_dir_is_file_dir)` matching Rust's module layout rules.
     candidates: Vec<(String, bool)>,
@@ -292,130 +273,79 @@ struct ModDecl {
     name: String,
 }
 
-/// Resolves out-of-line `mod name;` declarations in `text` following Rust's module file layout:
-///
-/// - Crate roots (`src_path`), `mod.rs`, and files loaded via `#[path = "..."]` resolve plain
-///   submodules relative to their containing directory (`own_dir_is_file_dir = true`).
-/// - Other non-root `<dir>/<stem>.rs` files resolve plain submodules under `<dir>/<stem>/`, while
-///   top-level `#[path = "..."]` resolves relative to `<dir>/`.
-/// - Inline `mod inner { ... }` pushes `inner/` (or its own `#[path = "..."]`) for both plain
-///   submodules and nested `#[path = "..."]` attributes inside it.
+/// Resolve declarations relative to this target's root and enclosing inline modules.
 fn out_of_line_mods(
     file_path: &str,
-    text: &str,
+    facts: Option<&syntax::Syntax>,
     own_dir_is_file_dir: bool,
     skip_cfg_test: bool,
-) -> Vec<ModDecl> {
-    fn attr_is(a: &syn::Attribute, name: &str) -> bool {
-        a.path().is_ident(name)
-    }
-    fn is_cfg_test_attr(a: &syn::Attribute) -> bool {
-        attr_is(a, "cfg")
-            && a.meta
-                .to_token_stream()
-                .to_string()
-                .split_whitespace()
-                .collect::<String>()
-                == "cfg(test)"
-    }
-    fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
-        attrs
-            .iter()
-            .find(|a| attr_is(a, "path"))
-            .and_then(|a| match &a.meta {
-                syn::Meta::NameValue(nv) => match &nv.value {
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    }) => Some(s.value()),
-                    _ => None,
-                },
-                _ => None,
-            })
-    }
-    fn walk_items(
-        items: &[syn::Item],
-        plain_dir: &str,
-        path_dir: &str,
-        prefix_mods: &[String],
-        in_cfg: bool,
-        skip_cfg_test: bool,
-        out: &mut Vec<ModDecl>,
-    ) {
-        for item in items {
-            let syn::Item::Mod(m) = item else { continue };
-            if skip_cfg_test && m.attrs.iter().any(is_cfg_test_attr) {
-                continue;
-            }
-            let has_cfg = in_cfg || m.attrs.iter().any(|a| attr_is(a, "cfg"));
-            let explicit = path_attr(&m.attrs);
-            let ident = m.ident.to_string();
-            let mut mod_path = prefix_mods.to_vec();
-            mod_path.push(ident.clone());
-            if let Some((_, inner)) = &m.content {
-                let next_dir = match explicit {
-                    Some(rel) => normalize_rel_path(path_dir, &rel),
-                    None => normalize_rel_path(plain_dir, &ident),
-                };
-                walk_items(
-                    inner,
-                    &next_dir,
-                    &next_dir,
-                    &mod_path,
-                    has_cfg,
-                    skip_cfg_test,
-                    out,
-                );
-            } else {
-                let candidates = match explicit {
-                    Some(rel) => vec![(normalize_rel_path(path_dir, &rel), true)],
-                    None => vec![
-                        (normalize_rel_path(plain_dir, &format!("{ident}.rs")), false),
-                        (
-                            normalize_rel_path(plain_dir, &format!("{ident}/mod.rs")),
-                            true,
-                        ),
-                    ],
-                };
-                let name = mod_path.join("::");
-                out.push(ModDecl {
-                    candidates,
-                    mod_path,
-                    has_cfg,
-                    name,
-                });
-            }
-        }
-    }
+) -> impl Iterator<Item = ModDecl> {
+    use crate::normalize_rel_path;
+    use syntax::ModuleGate;
 
     let (file_dir, base) = file_path.rsplit_once('/').unwrap_or(("", file_path));
     let stem = base.strip_suffix(".rs").unwrap_or(base);
-    let top_plain_dir = if own_dir_is_file_dir || stem == "mod" {
+    let plain_dir = if own_dir_is_file_dir || stem == "mod" {
         file_dir.to_string()
     } else {
         normalize_rel_path(file_dir, stem)
     };
-    let mut out = Vec::new();
-    if let Ok(file) = syn::parse_file(text) {
-        walk_items(
-            &file.items,
-            &top_plain_dir,
-            file_dir,
-            &[],
-            false,
-            skip_cfg_test,
-            &mut out,
-        );
-    }
-    proc_macro2::extra::invalidate_current_thread_spans();
-    out
+    facts
+        .into_iter()
+        .flat_map(|s| &s.out_of_line_mods)
+        .filter_map(move |m| {
+            let gate = m.reach_gate?;
+            if skip_cfg_test && gate == ModuleGate::Test {
+                return None;
+            }
+            let mut dir = plain_dir.clone();
+            for (depth, (name, path)) in m.inline_parents.iter().enumerate() {
+                dir = match path {
+                    Some(path) => {
+                        normalize_rel_path(if depth == 0 { file_dir } else { &dir }, path)
+                    }
+                    None => normalize_rel_path(&dir, name),
+                };
+            }
+            let path_dir = if m.inline_parents.is_empty() {
+                file_dir
+            } else {
+                &dir
+            };
+            let candidates = match &m.path {
+                Some(path) => vec![(normalize_rel_path(path_dir, path), true)],
+                None => vec![
+                    (normalize_rel_path(&dir, &format!("{}.rs", m.name)), false),
+                    (
+                        normalize_rel_path(&dir, &format!("{}/mod.rs", m.name)),
+                        true,
+                    ),
+                ],
+            };
+            let mod_path: Vec<_> = m
+                .inline_parents
+                .iter()
+                .map(|(name, _)| name.clone())
+                .chain(std::iter::once(m.name.clone()))
+                .collect();
+            Some(ModDecl {
+                candidates,
+                name: mod_path.join("::"),
+                mod_path,
+                has_cfg: gate != ModuleGate::Always,
+            })
+        })
 }
 
 /// Discovers SCIP documents owned by non-example targets (`lib`, `bin`, `test`, `proc-macro`,
 /// `cdylib`, `staticlib`, …) by walking their Rust module trees plus standard `tests/` and
 /// uncontested `src/` files, so helpers shared with normal modules are never removed from the
 /// public graph or test helpers.
-fn discover_normal_docs(input: &Input, doc_by_path: &HashMap<&str, usize>) -> HashSet<usize> {
+fn discover_normal_docs(
+    input: &Input,
+    doc_by_path: &HashMap<&str, usize>,
+    syntax: &[Option<syntax::Syntax>],
+) -> HashSet<usize> {
     let ix = input.index;
     let ws = input.workspace;
     let mut normal: HashSet<usize> = HashSet::new();
@@ -477,10 +407,7 @@ fn discover_normal_docs(input: &Input, doc_by_path: &HashMap<&str, usize>) -> Ha
 
     while let Some((di, own_dir)) = queue.pop_front() {
         let path = ix.documents[di].path.as_str();
-        let Some(text) = (input.read)(path) else {
-            continue;
-        };
-        for decl in out_of_line_mods(path, &text, own_dir, false) {
+        for decl in out_of_line_mods(path, syntax[di].as_ref(), own_dir, false) {
             for (cand, child_own_dir) in decl.candidates {
                 if let Some(&cand_di) = doc_by_path.get(cand.as_str())
                     && !input.config.excluded(&cand)
@@ -501,11 +428,14 @@ fn discover_normal_docs(input: &Input, doc_by_path: &HashMap<&str, usize>) -> Ha
 /// Finds all SCIP documents belonging to Cargo examples (both standard `examples/` paths and
 /// custom `[[example]] path = ...` targets, plus their nested inline/out-of-line `mod` helper
 /// files), keeping helpers shared with normal targets in the public graph/test pipeline.
-pub(crate) fn find_example_docs(input: &Input) -> ExampleDocs {
+pub(crate) fn find_example_docs(
+    input: &Input,
+    texts: &[Option<String>],
+    syntax: &[Option<syntax::Syntax>],
+) -> ExampleDocs {
     let ix = input.index;
     let ws = input.workspace;
     let mut example_only = vec![false; ix.documents.len()];
-    let mut texts: HashMap<usize, String> = HashMap::new();
     let mut shared_mod_links: Vec<(String, Vec<String>, usize)> = Vec::new();
     let mut missing_submodules: Vec<String> = Vec::new();
     let doc_by_path: HashMap<&str, usize> = ix
@@ -514,7 +444,7 @@ pub(crate) fn find_example_docs(input: &Input) -> ExampleDocs {
         .enumerate()
         .map(|(di, d)| (d.path.as_str(), di))
         .collect();
-    let normal_docs = discover_normal_docs(input, &doc_by_path);
+    let normal_docs = discover_normal_docs(input, &doc_by_path, syntax);
     let example_root_paths: HashSet<&str> = ws
         .packages
         .iter()
@@ -560,14 +490,7 @@ pub(crate) fn find_example_docs(input: &Input) -> ExampleDocs {
 
     while let Some((di, own_dir, file_mod_path)) = queue.pop_front() {
         let path = ix.documents[di].path.as_str();
-        let Some(text) = (input.read)(path) else {
-            continue;
-        };
-        let mods = out_of_line_mods(path, &text, own_dir, true);
-        if example_only[di] {
-            texts.entry(di).or_insert(text);
-        }
-        for decl in mods {
+        for decl in out_of_line_mods(path, syntax[di].as_ref(), own_dir, true) {
             let mut full_mod_path = file_mod_path.clone();
             full_mod_path.extend(decl.mod_path.iter().cloned());
             let mut matched_doc: Option<(usize, String, bool)> = None;
@@ -591,7 +514,7 @@ pub(crate) fn find_example_docs(input: &Input) -> ExampleDocs {
                     if let Some(pkg) = ws.package_of(path) {
                         shared_mod_links.push((pkg.name.clone(), full_mod_path, cand_di));
                     }
-                    if (input.read)(&cand).is_none() {
+                    if texts[cand_di].is_none() {
                         push_missing(
                             &mut missing_submodules,
                             format!("example:{cand} (소스를 읽지 못함)"),
@@ -626,11 +549,9 @@ pub(crate) fn find_example_docs(input: &Input) -> ExampleDocs {
         }
     }
 
-    let skip_from_graph = example_only.clone();
     ExampleDocs {
-        skip_from_graph,
         example_only,
-        texts,
+        sources: HashMap::new(),
         shared_mod_links,
         missing_submodules,
     }
@@ -692,7 +613,6 @@ fn resolve_shared_alias(
     r_symbol: &str,
     links: &[(String, Vec<String>, usize)],
     ctx: &Ctx,
-    defs_in_doc: &HashMap<usize, Vec<usize>>,
 ) -> Option<usize> {
     let r_sym = Symbol::parse(r_symbol)?;
     for (pkg, mod_path, shared_di) in links {
@@ -707,10 +627,7 @@ fn resolve_shared_alias(
             continue;
         }
         let tail = &r_sym.descriptors[mod_path.len()..];
-        let Some(cands) = defs_in_doc.get(shared_di) else {
-            continue;
-        };
-        let mut hits = cands.iter().copied().filter(|&def_i| {
+        let mut hits = ctx.per_doc[*shared_di].iter().copied().filter(|&def_i| {
             let ds = &ctx.defs[def_i].sym.descriptors;
             ds.len() >= tail.len() && &ds[ds.len() - tail.len()..] == tail
         });
@@ -743,10 +660,10 @@ pub(crate) fn collect_example_roots(
 
     let mut example_targets = 0usize;
     let mut missing: Vec<String> = Vec::new();
-    let mut active_roots: Vec<(usize, usize)> = Vec::new();
+    let mut active_roots = Vec::new();
     let mut root_doc_set: HashSet<usize> = HashSet::new();
 
-    for (pkg_idx, pkg) in ws.packages.iter().enumerate() {
+    for pkg in &ws.packages {
         for t in pkg.targets.iter().filter(|t| is_example_target(t)) {
             let doc_opt = doc_by_path.get(t.src_path.as_str()).copied();
             if input.config.excluded(&t.src_path) {
@@ -768,10 +685,10 @@ pub(crate) fn collect_example_roots(
                 }
                 Some(di) => {
                     example_targets += 1;
-                    if example_docs.example_only[di] && !example_docs.texts.contains_key(&di) {
+                    if example_docs.example_only[di] && !example_docs.sources.contains_key(&di) {
                         missing.push(format!("example:{} (소스를 읽지 못함)", t.src_path));
                     } else {
-                        active_roots.push((pkg_idx, di));
+                        active_roots.push(di);
                         root_doc_set.insert(di);
                     }
                 }
@@ -783,7 +700,7 @@ pub(crate) fn collect_example_roots(
     // missing/excluded unconditional submodule of an example target, makes example root collection
     // incomplete.
     for (di, &is_ex) in example_docs.example_only.iter().enumerate() {
-        if is_ex && !example_docs.texts.contains_key(&di) {
+        if is_ex && !example_docs.sources.contains_key(&di) {
             let msg = format!("example:{} (소스를 읽지 못함)", ix.documents[di].path);
             if !missing.contains(&msg) {
                 missing.push(msg);
@@ -813,21 +730,15 @@ pub(crate) fn collect_example_roots(
 
     // Collect function definitions inside all example-only documents (skipping #[test] / #[cfg(test)]).
     let mut ex_defs: Vec<ExDef> = Vec::new();
-    let mut ex_uses: HashMap<usize, Vec<(String, Vec<String>)>> = HashMap::new();
     for (di, &is_ex) in example_docs.example_only.iter().enumerate() {
         if !is_ex {
             continue;
         }
-        let Some(text) = example_docs.texts.get(&di) else {
+        let Some((text, syn)) = example_docs.sources.get(&di) else {
             continue;
         };
         let d = &ix.documents[di];
         let lines: Vec<&str> = text.lines().collect();
-        let syn = syntax::parse(text);
-        proc_macro2::extra::invalidate_current_thread_spans();
-        if let Some(s) = &syn {
-            ex_uses.insert(di, s.uses.clone());
-        }
         let mut cfg_test_mods: Vec<String> = Vec::new();
         for def in &d.defs {
             if ix.kind(&def.symbol) == crate::index::Kind::Module
@@ -839,22 +750,9 @@ pub(crate) fn collect_example_roots(
             }
         }
         for def in &d.defs {
-            let kind = ix.kind(&def.symbol);
-            let written_as_fn = syn.as_ref().is_some_and(|s| s.is_fn_at(def.at));
-            if !kind.is_function() && !written_as_fn {
-                continue;
-            }
-            let Some(sym) = Symbol::parse(&def.symbol) else {
-                continue;
-            };
-            if !members.contains(sym.package.as_str()) {
-                continue;
-            }
-            let range = syn
-                .as_ref()
-                .and_then(|s| s.narrow(def.at, def.range))
-                .unwrap_or(def.range);
-            let Some(item) = source::cut(&lines, range) else {
+            let Some((sym, range, Some(item))) =
+                indexed_function(def, ix.kind(&def.symbol), members, syn.as_ref(), &lines)
+            else {
                 continue;
             };
             if !item.code.trim_end().ends_with('}') {
@@ -878,10 +776,9 @@ pub(crate) fn collect_example_roots(
     }
 
     let mut per_doc: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut ex_by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
+    let ex_by_symbol = index_by_symbol(ex_defs.iter().map(|d| &*d.symbol));
     for (ei, d) in ex_defs.iter().enumerate() {
         per_doc.entry(d.doc).or_default().push(ei);
-        ex_by_symbol.entry(&*d.symbol).or_default().push(ei);
     }
     for v in per_doc.values_mut() {
         v.sort_by_key(|&i| {
@@ -891,22 +788,15 @@ pub(crate) fn collect_example_roots(
             )
         });
     }
-    let enclosing_ex = |doc: usize, at: Pos| -> Option<usize> {
-        let v = per_doc.get(&doc)?;
-        let n = v.partition_point(|&i| ex_defs[i].range.start <= at);
-        v[..n]
-            .iter()
-            .rev()
-            .copied()
-            .find(|&i| ex_defs[i].range.contains(at))
-    };
-
-    let mut ctx_defs_in_doc: HashMap<usize, Vec<usize>> = HashMap::new();
-    if !example_docs.shared_mod_links.is_empty() {
-        for (i, d) in ctx.defs.iter().enumerate() {
-            ctx_defs_in_doc.entry(d.doc).or_default().push(i);
-        }
-    }
+    let ranges: HashMap<_, _> = per_doc
+        .iter()
+        .map(|(&doc, fns)| {
+            (
+                doc,
+                syntax::RangeIndex::new(fns.iter().map(|&i| ex_defs[i].range)),
+            )
+        })
+        .collect();
 
     // Build outgoing references for each example function.
     let mut ex_out: Vec<Vec<ExEdge>> = vec![Vec::new(); ex_defs.len()];
@@ -927,12 +817,10 @@ pub(crate) fn collect_example_roots(
                 .find(|t| t.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str())))
                 .map(|t| t.name.replace('-', "_"))
         });
-        let text = example_docs
-            .texts
-            .get(&di)
-            .map(String::as_str)
-            .unwrap_or("");
-        let uses = ex_uses.get(&di).map_or(&[][..], Vec::as_slice);
+        let Some(((text, syn), ranges)) = example_docs.sources.get(&di).zip(ranges.get(&di)) else {
+            continue;
+        };
+        let lines: Vec<_> = text.lines().collect();
         let shared_links = example_docs.shared_mod_links.as_slice();
         let linkable = pkg_idx.and_then(|pi| {
             pkg_linkable_cache
@@ -942,39 +830,22 @@ pub(crate) fn collect_example_roots(
         });
 
         for r in &d.refs {
-            let Some(from) = enclosing_ex(di, r.at) else {
+            let Some(from) = ranges.find(r.at, |_| true).map(|i| per_doc[&di][i]) else {
                 continue;
             };
-            let through_lib = lib_name.as_deref().is_some_and(|ln| {
-                let line = text.lines().nth(r.at.line as usize).unwrap_or("");
-                path_at(line, r.at.col as usize).is_some_and(|(head, _)| {
-                    let head = uses
-                        .iter()
-                        .find(|(n, _)| n == head)
-                        .and_then(|(_, path)| path.first())
-                        .map_or(head, String::as_str);
-                    head == ln
-                })
+            let through_lib = lib_name.as_deref().is_some_and(|name| {
+                let line = lines.get(r.at.line as usize).copied().unwrap_or("");
+                through_crate(line, r.at, syn.as_ref(), name)
             });
 
             // 1. Check example-local helpers (avoid jumping into a different example target's root file).
             let mut shadowed_by_ex = false;
             if !through_lib && let Some(cands) = ex_by_symbol.get(&*r.symbol) {
-                let pick = cands
-                    .iter()
-                    .copied()
-                    .filter(|&cand| {
-                        cand != from
-                            && (ex_defs[cand].doc == di
-                                || !root_doc_set.contains(&ex_defs[cand].doc))
-                    })
-                    .max_by_key(|&cand| {
-                        (
-                            ex_defs[cand].doc == di,
-                            shared_dirs(&ix.documents[ex_defs[cand].doc].path, &d.path),
-                            std::cmp::Reverse(cand),
-                        )
-                    });
+                let visible = cands.iter().copied().filter(|&cand| {
+                    cand != from
+                        && (ex_defs[cand].doc == di || !root_doc_set.contains(&ex_defs[cand].doc))
+                });
+                let pick = closest_function(ix, di, visible, |i| ex_defs[i].doc);
                 if let Some(target_ei) = pick {
                     ex_out[from].push(ExEdge::Ex(target_ei));
                     shadowed_by_ex = true;
@@ -984,9 +855,9 @@ pub(crate) fn collect_example_roots(
             // 2. Resolve to graph or test-only definitions in `ctx`, with alias fallback for
             //    helpers shared with normal modules under a different `#[path]` module name.
             if !shadowed_by_ex {
-                let resolved = ctx.resolve(&r.symbol, di, r.at).or_else(|| {
-                    resolve_shared_alias(&r.symbol, shared_links, ctx, &ctx_defs_in_doc)
-                });
+                let resolved = ctx
+                    .resolve(&r.symbol, di, r.at)
+                    .or_else(|| resolve_shared_alias(&r.symbol, shared_links, ctx));
                 if let Some(to) = resolved {
                     match ctx.defs[to].role {
                         Role::Graph => ex_out[from].push(ExEdge::Graph(to)),
@@ -997,9 +868,7 @@ pub(crate) fn collect_example_roots(
             }
 
             // 3. Workspace trait method calls inside examples -> linkable graph implementations.
-            if ix.is_trait_method(&r.symbol)
-                && let Some(sym) = Symbol::parse(&r.symbol)
-                && members.contains(sym.package.as_str())
+            if let Some(sym) = workspace_trait_method(ix, &r.symbol, members)
                 && let Some(key) = trait_key(&r.symbol, &sym)
                 && let Some(list) = impls.get(&key)
             {
@@ -1022,7 +891,7 @@ pub(crate) fn collect_example_roots(
     let mut stack_ex: Vec<usize> = Vec::new();
     let mut stack_test_only: Vec<usize> = Vec::new();
 
-    for &(_, root_di) in &active_roots {
+    for &root_di in &active_roots {
         let Some(defs_in_root) = per_doc.get(&root_di) else {
             continue;
         };
@@ -1274,7 +1143,14 @@ mod unix_only;
 #[cfg(test)]
 mod tests;
 "#;
-        let root_mods = out_of_line_mods("crates/pkg/demos/custom.rs", root_src, true, true);
+        let root_syntax = syntax::parse(root_src);
+        let root_mods: Vec<_> = out_of_line_mods(
+            "crates/pkg/demos/custom.rs",
+            root_syntax.as_ref(),
+            true,
+            true,
+        )
+        .collect();
         type RootRow<'a> = (&'a str, Vec<(&'a str, bool)>, bool);
         let summary: Vec<RootRow<'_>> = root_mods
             .iter()
@@ -1345,7 +1221,9 @@ pub mod inner2 {
 #[path = "y.rs"]
 pub mod top_pathed;
 "#;
-        let sub_mods = out_of_line_mods("crates/pkg/demos/sub.rs", sub_src, false, true);
+        let sub_syntax = syntax::parse(sub_src);
+        let sub_mods: Vec<_> =
+            out_of_line_mods("crates/pkg/demos/sub.rs", sub_syntax.as_ref(), false, true).collect();
         let sub_summary: Vec<(&str, Vec<(&str, bool)>)> = sub_mods
             .iter()
             .map(|m| {
@@ -1381,14 +1259,17 @@ pub mod top_pathed;
         );
 
         // File loaded via #[path = "alt/aliased.rs"] (own_dir_is_file_dir = true)
-        let aliased_mods = out_of_line_mods(
+        let aliased_syntax = syntax::parse("pub mod sib;");
+        let aliased = out_of_line_mods(
             "crates/pkg/demos/alt/aliased.rs",
-            "pub mod sib;",
+            aliased_syntax.as_ref(),
             true,
             true,
-        );
+        )
+        .next()
+        .unwrap();
         assert_eq!(
-            aliased_mods[0].candidates,
+            aliased.candidates,
             vec![
                 ("crates/pkg/demos/alt/sib.rs".to_string(), false),
                 ("crates/pkg/demos/alt/sib/mod.rs".to_string(), true),
