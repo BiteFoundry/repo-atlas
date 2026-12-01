@@ -1,0 +1,76 @@
+use atlas_extract::{
+    Input,
+    config::Config,
+    index::Index,
+    workspace::{Package, Target, Workspace},
+};
+use atlas_model::schema::{BaseCommit, EdgeKind, Repo};
+
+#[test]
+fn trait_object_origins_flow_through_fields_and_factory_returns() {
+    let index = Index::from_bytes(include_bytes!("fixtures/dyn_field_flow/index.scip")).unwrap();
+    let workspace = Workspace {
+        packages: vec![Package {
+            name: "dyn-field-fixture".into(),
+            targets: vec![Target {
+                name: "dyn_field_fixture".into(),
+                kind: vec!["lib".into()],
+                src_path: "src/lib.rs".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let (atlas, _) = atlas_extract::extract(&Input {
+        index: &index,
+        workspace: &workspace,
+        read: &|path| {
+            (path == "src/lib.rs")
+                .then(|| include_str!("fixtures/dyn_field_flow/lib.rs.txt").to_owned())
+        },
+        config: &Config::default(),
+        repo: Repo {
+            name: "dyn-field-fixture".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "fixture".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+    });
+    let candidates = |caller| {
+        let mut targets = atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.from == format!("dyn_field_fixture::{caller}") && e.kind == EdgeKind::Dyn)
+            .map(|e| e.to.strip_prefix("dyn_field_fixture::").unwrap())
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        targets
+    };
+    assert_eq!(candidates("Holder::run"), ["<Inner as Operation>::run"]);
+    for caller in ["run_factory", "run_result", "run_option"] {
+        assert_eq!(
+            candidates(caller),
+            ["<Wrapper as Operation>::run"],
+            "{caller}"
+        );
+    }
+    for caller in ["open_entry", "run_unknown"] {
+        assert_eq!(
+            candidates(caller),
+            [
+                "<Inner as Operation>::run",
+                "<Other as Operation>::run",
+                "<Wrapper as Operation>::run"
+            ],
+            "{caller}",
+        );
+    }
+}

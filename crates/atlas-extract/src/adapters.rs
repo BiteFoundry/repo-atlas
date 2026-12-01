@@ -665,7 +665,7 @@ impl<'a> ChanTypes<'a> {
 
 fn shape_field_sym<'a>(ctx: &Ctx<'a>, doc: usize, shape: &crate::syntax::Shape) -> Option<&'a str> {
     use crate::syntax::Shape;
-    match shape {
+    match shape.without_try() {
         Shape::Ref(inner) => shape_field_sym(ctx, doc, inner),
         Shape::Field(_, at) => ctx.symbol_at(doc, *at),
         _ => None,
@@ -688,7 +688,7 @@ fn scip_shape_type(
     shape: &crate::syntax::Shape,
 ) -> Option<crate::syntax::TyRaw> {
     use crate::syntax::Shape;
-    match shape {
+    match shape.without_try() {
         Shape::Ref(inner) => scip_shape_type(ctx, doc, inner),
         Shape::Local(at) => {
             let d = &ctx.ix.documents[doc];
@@ -770,7 +770,7 @@ fn msg_type_from_ty(mut ty: &crate::syntax::TyRaw) -> Option<MsgType> {
 /// The message type an expression names as a struct or enum variant via its SCIP symbol.
 fn scip_named_msg_type(ctx: &Ctx, doc: usize, shape: &crate::syntax::Shape) -> Option<MsgType> {
     use crate::syntax::Shape;
-    let at = match shape {
+    let at = match shape.without_try() {
         Shape::Ref(inner) => return scip_named_msg_type(ctx, doc, inner),
         Shape::Named(p) | Shape::CallPath(p, _) | Shape::Local(p) => *p,
         _ => return None,
@@ -1850,7 +1850,7 @@ fn unwrap_task_local(
     allow_unwind_safe: bool,
 ) -> Option<Pos> {
     use crate::syntax::Shape;
-    match shape {
+    match shape.without_try() {
         Shape::Local(pos) => Some(*pos),
         Shape::CallPath(wrap_at, Some(inner)) => {
             let raw = ctx.symbol_at(doc, *wrap_at)?;
@@ -1898,7 +1898,7 @@ fn deferred_spawn_range(
     if let Some(body) = lookup(c.at, arg_idx) {
         return Some(body);
     }
-    match c.shapes.get(arg_idx)? {
+    match c.shapes.get(arg_idx)?.without_try() {
         Shape::CallPath(inner_at, _) => {
             let raw = ctx.symbol_at(doc, *inner_at)?;
             let sym = Symbol::parse(raw)?;
@@ -3111,7 +3111,7 @@ fn timer_commands(ctx: &Ctx, s: &mut Scan) {
 /// Whether `sh` accesses a channel handle stored in a field of `self` (e.g. `self.rx.try_recv()`).
 fn shape_is_self_field(ctx: &Ctx, doc: usize, mut sh: &crate::syntax::Shape) -> bool {
     loop {
-        match sh {
+        match sh.without_try() {
             crate::syntax::Shape::Ref(inner)
             | crate::syntax::Shape::Deref(inner)
             | crate::syntax::Shape::Cast(inner, _) => sh = inner,
@@ -3134,9 +3134,9 @@ fn shape_is_self_field(ctx: &Ctx, doc: usize, mut sh: &crate::syntax::Shape) -> 
                 sh = recv;
             }
             crate::syntax::Shape::Field(base, _) => {
-                let mut b: &crate::syntax::Shape = base;
+                let mut b = base.without_try();
                 while let crate::syntax::Shape::Ref(i) | crate::syntax::Shape::Deref(i) = b {
-                    b = i;
+                    b = i.without_try();
                 }
                 let crate::syntax::Shape::Local(pos) = b else {
                     return false;

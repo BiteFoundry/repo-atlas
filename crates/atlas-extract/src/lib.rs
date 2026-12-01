@@ -1346,7 +1346,7 @@ fn narrowed_impls<'c, 'a>(
 ) {
     let mut dyn_sites = collect_dyn_sites(input, impls);
     let start = Instant::now();
-    let (solver, per_site) = generic::Solver::solve(input.ctx, input.members, &mut dyn_sites);
+    let (solver, per_site) = generic::Solver::solve(input, &mut dyn_sites);
     let narrowed: ImplsBySite = dyn_sites
         .iter()
         .zip(per_site)

@@ -174,7 +174,7 @@ fn is_log_registration(raw: &str) -> bool {
 
 /// The name of the type a call's value has, when this can tell.
 fn value_type(ctx: &Ctx, defs: &[Def], doc: usize, from: usize, shape: &Shape) -> Option<String> {
-    match shape {
+    match shape.without_try() {
         Shape::Ref(inner) => value_type(ctx, defs, doc, from, inner),
         Shape::Local(pos) => {
             let d = &ctx.ix.documents[doc];

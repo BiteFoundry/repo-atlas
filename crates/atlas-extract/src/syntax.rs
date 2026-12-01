@@ -86,6 +86,8 @@ pub enum Shape {
     Ref(Box<Shape>),
     /// `*x`
     Deref(Box<Shape>),
+    /// `x?`, whose success value can have a different type than `x`.
+    Try(Box<Shape>),
     /// a longer path or a struct literal: where its last segment is written
     Named(Pos),
     /// `f(..)`, `T::new(..)`: where the function's name is written, and the first argument
@@ -99,6 +101,15 @@ pub enum Shape {
     /// a closure expression (`|| { ... }`), identified by its start position
     Closure(Pos),
     Other,
+}
+
+impl Shape {
+    pub(crate) fn without_try(&self) -> &Self {
+        match self {
+            Self::Try(inner) => inner.without_try(),
+            _ => self,
+        }
+    }
 }
 
 /// A 0-arg closure that constructs and returns a `std::process::Command` with constant leading
@@ -2162,7 +2173,7 @@ impl Walker<'_> {
             }
             syn::Expr::Paren(p) => self.shape(&p.expr),
             syn::Expr::Group(g) => self.shape(&g.expr),
-            syn::Expr::Try(t) => self.shape(&t.expr),
+            syn::Expr::Try(t) => Shape::Try(Box::new(self.shape(&t.expr))),
             syn::Expr::Await(a) => self.shape(&a.base),
             syn::Expr::Block(b) if b.label.is_none() && b.block.stmts.len() == 1 => {
                 match b.block.stmts.first() {
@@ -2811,16 +2822,56 @@ impl Walker<'_> {
     }
 
     fn record_block_tail(&mut self, block: &syn::Block) {
+        self.record_return_tails(block);
         if let Some(syn::Stmt::Expr(expr, None)) = block.stmts.last()
             && !matches!(expr, syn::Expr::Return(_))
         {
             let at = self.pos(expr.span().start());
-            let sh = self.shape(expr);
-            self.out.returns.push((at, sh));
             let ce = self.callable_expr(expr);
             if ce != CallableExpr::Other {
                 self.out.callable.returns.push((at, ce));
             }
+        }
+    }
+
+    fn record_return_tails(&mut self, block: &syn::Block) {
+        let mut tails = block.stmts.iter().rev();
+        let Some(syn::Stmt::Expr(last, None)) = tails.next() else {
+            return;
+        };
+        self.record_return_shapes(last);
+        if matches!(last, syn::Expr::Block(b) if !cfg::from_syn_attrs(&b.attrs).is_empty()) {
+            for stmt in tails {
+                let syn::Stmt::Expr(expr @ syn::Expr::Block(b), None) = stmt else {
+                    break;
+                };
+                if cfg::from_syn_attrs(&b.attrs).is_empty() {
+                    break;
+                }
+                self.record_return_shapes(expr);
+            }
+        }
+    }
+
+    fn record_return_shapes(&mut self, expr: &syn::Expr) {
+        match peel_parens(expr) {
+            syn::Expr::Return(_) => {}
+            syn::Expr::Block(b) if b.label.is_none() => self.record_return_tails(&b.block),
+            syn::Expr::If(i) if i.else_branch.is_some() => {
+                self.record_return_tails(&i.then_branch);
+                if let Some((_, branch)) = &i.else_branch {
+                    self.record_return_shapes(branch);
+                }
+            }
+            syn::Expr::Match(m) => {
+                for arm in &m.arms {
+                    self.record_return_shapes(&arm.body);
+                }
+            }
+            _ => self
+                .out
+                .returns
+                .push((self.pos(expr.span().start()), self.shape(expr))),
         }
     }
 
@@ -3541,11 +3592,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 self.builder_vars.push((ident.to_string(), at));
             }
             let lhs = self.pos(ident.span().start());
-            match self.shape(&init.expr) {
-                Shape::Local(rhs) => self.out.local_aliases.push((lhs, rhs, None)),
+            match self.shape(&init.expr).without_try() {
+                Shape::Local(rhs) => self.out.local_aliases.push((lhs, *rhs, None)),
                 Shape::CallPath(wrap, Some(inner)) => {
-                    if let Shape::Local(rhs) = *inner {
-                        self.out.local_aliases.push((lhs, rhs, Some(wrap)));
+                    if let Shape::Local(rhs) = inner.without_try() {
+                        self.out.local_aliases.push((lhs, *rhs, Some(*wrap)));
                     }
                 }
                 _ => {}
@@ -3606,8 +3657,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             && let Some(expr) = &r.expr
         {
             let at = self.pos(r.span().start());
-            let sh = self.shape(expr);
-            self.out.returns.push((at, sh));
+            self.record_return_shapes(expr);
             let ce = self.callable_expr(expr);
             if ce != CallableExpr::Other {
                 self.out.callable.returns.push((at, ce));

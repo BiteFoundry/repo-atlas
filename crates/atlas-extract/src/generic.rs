@@ -21,10 +21,10 @@
 //! inside a macro, a function nothing in the index calls (public API), methods of an
 //! implementation of a trait from outside the workspace (std and libraries call them), more than
 //! [`SET_MAX`] types. So this only removes edges, never adds them.
-use crate::Ctx;
 use crate::index::{Kind, LocalKind, Pos, Range};
 use crate::symbol::{Desc, Symbol};
 use crate::syntax::{BindPat, Call, Shape, TyRaw};
+use crate::{Ctx, SiteInputs, site_cfg_context};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub(crate) type Pid = u32;
@@ -60,6 +60,17 @@ enum ShapeType {
 }
 
 impl ShapeType {
+    fn project(self, f: impl Fn(Ty) -> Option<Ty>) -> Option<Self> {
+        match self {
+            Self::Symbolic(t) => f(t).map(Self::Symbolic),
+            Self::Concrete(ts) => ts
+                .into_iter()
+                .map(f)
+                .collect::<Option<_>>()
+                .map(Self::Concrete),
+        }
+    }
+
     fn map(self, f: impl Fn(Ty) -> Ty) -> Self {
         match self {
             Self::Symbolic(t) => Self::Symbolic(f(t)),
@@ -247,6 +258,37 @@ enum Val {
     Set(BTreeSet<Ty>),
 }
 
+impl Val {
+    fn join_dyn(&mut self, types: Option<BTreeSet<Ty>>) -> bool {
+        let Self::Set(current) = self else {
+            return false;
+        };
+        let Some(types) = types else {
+            *self = Self::Top;
+            return true;
+        };
+        let len = current.len();
+        current.extend(types);
+        if current.len() > SET_MAX
+            || current.iter().any(|t| {
+                matches!(t, Ty::Top | Ty::Opaque) || t.contains_dyn() || t.depth() > DEPTH_MAX
+            })
+        {
+            *self = Self::Top;
+            return true;
+        }
+        current.len() != len
+    }
+}
+
+enum DynSlot<'a> {
+    Field(&'a str),
+    Return(usize),
+    Input(usize, usize),
+}
+
+type DynFlow<'s, 'a> = (DynSlot<'a>, usize, usize, Pos, &'s Shape);
+
 /// A trait method call to narrow: the implementations the trait and method name give.
 #[derive(Clone)]
 pub(crate) struct DynSite {
@@ -318,6 +360,8 @@ struct An<'c, 'a> {
     inst: HashMap<(usize, Pid), Val>,
     /// Concrete types observed for struct fields whose declared type contains `dyn Trait`.
     field_dyn: HashMap<&'a str, Val>,
+    return_dyn: HashMap<usize, Val>,
+    param_dyn: HashMap<(usize, usize), Val>,
     /// after the first fixed point: a parameter with no types yet counts as `Top`
     empty_is_top: bool,
 }
@@ -618,8 +662,15 @@ impl<'c, 'a> An<'c, 'a> {
                     && let Some(fi) = g.and_then(|g| self.fns[g].as_ref())
                     && let Some(idx) = fi.inputs.iter().position(|(ip, _, _)| *ip == Some(def))
                 {
+                    if fi.inputs[idx].1.contains_dyn() && self.local_inits[doc].contains_key(&**sym)
+                    {
+                        return None;
+                    }
                     if let Some(bound) = param_ctx.get(&ParamSlot::DynParam(idx)) {
                         return Some(ShapeType::Concrete(bound.clone()));
+                    }
+                    if fi.inputs[idx].1.contains_dyn() {
+                        return self.dyn_value(self.param_dyn.get(&(g?, idx)));
                     }
                     return leaf(fi.inputs[idx].1.clone());
                 }
@@ -642,22 +693,35 @@ impl<'c, 'a> An<'c, 'a> {
             Shape::Field(base, p) => {
                 let ty = self.field_type(doc, g, base, *p, site);
                 if bindings.is_some() && ty.contains_dyn() {
-                    return match self.field_dyn.get(self.ctx.symbol_at(doc, *p)?) {
-                        Some(Val::Set(set)) if !set.is_empty() => {
-                            Some(ShapeType::Concrete(set.clone()))
-                        }
-                        _ => None,
-                    };
+                    return self.dyn_value(self.field_dyn.get(self.ctx.symbol_at(doc, *p)?));
                 }
                 leaf(ty)
             }
             Shape::Ref(inner) => Some(eval(inner)?.map(|t| Ty::Ref(Box::new(t)))),
             Shape::Deref(inner) => Some(eval(inner)?.map(|t| t.peel().cloned().unwrap_or(t))),
+            Shape::Try(inner) => {
+                let value = eval(inner)?;
+                if bindings.is_none() {
+                    return Some(value);
+                }
+                value.project(|t| receiver_output(t, "unwrap"))
+            }
             Shape::Named(p) => leaf(named(*p)),
             Shape::CallPath(p, arg) => {
                 let Some(sym) = self.ctx.symbol_at(doc, *p) else {
                     return leaf(Ty::Top);
                 };
+                if bindings.is_some() && sym.starts_with("rust-analyzer cargo core ") {
+                    for (variant, wrapper) in
+                        [("/Option#Some#", "Option"), ("/Result#Ok#", "Result")]
+                    {
+                        if sym.ends_with(variant) {
+                            return Some(
+                                eval(arg.as_deref()?)?.map(|t| Ty::Named(wrapper.into(), vec![t])),
+                            );
+                        }
+                    }
+                }
                 if sym.ends_with("]new().") {
                     for w in ["Box", "Arc", "Rc", "Mutex", "RwLock", "RefCell"] {
                         if sym.contains(&format!("impl#[`{w}<T")) {
@@ -674,11 +738,8 @@ impl<'c, 'a> An<'c, 'a> {
                 {
                     return Some(eval(a)?.map(|t| t.strip_refs().clone()));
                 }
-                if let Some(c) = self.ctx.by_symbol.get(sym).and_then(|v| v.first()) {
-                    return leaf(match self.fns[*c].as_ref() {
-                        Some(fi) => fi.output.as_ref().map_or(Ty::Tuple(Vec::new()), Ty::tops),
-                        None => Ty::Top,
-                    });
+                if let Some(c) = self.ctx.resolve(sym, doc, *p) {
+                    return self.call_output(c, bindings.is_some(), leaf);
                 }
                 if sym.ends_with("]default().")
                     && let Some(parsed) = Symbol::parse(sym)
@@ -695,6 +756,19 @@ impl<'c, 'a> An<'c, 'a> {
             }
             Shape::MethodCall(recv, name, at) => {
                 let name = name.as_str();
+                if name == "map_err"
+                    && self.ctx.symbol_at(doc, *at).is_some_and(|sym| {
+                        sym.starts_with("rust-analyzer cargo core ")
+                            && sym.ends_with("result/impl#[`Result<T, E>`]map_err().")
+                    })
+                {
+                    return Some(eval(recv)?.map(|t| match t.strip_refs() {
+                        Ty::Named(name, args) if name == "Result" => {
+                            Ty::Named(name.clone(), args.iter().take(1).cloned().collect())
+                        }
+                        _ => Ty::Top,
+                    }));
+                }
                 let transform: fn(Ty) -> Ty = match name {
                     "clone" => |t: Ty| t.strip_refs().clone(),
                     "as_ref" | "as_mut" | "deref" | "deref_mut" => |t: Ty| {
@@ -716,16 +790,14 @@ impl<'c, 'a> An<'c, 'a> {
                         };
                     }
                     _ => {
-                        return leaf(
-                            self.ctx
-                                .symbol_at(doc, *at)
-                                .and_then(|sym| self.ctx.by_symbol.get(sym))
-                                .and_then(|v| v.first())
-                                .and_then(|c| self.fns[*c].as_ref())
-                                .map_or(Ty::Top, |fi| {
-                                    fi.output.as_ref().map_or(Ty::Tuple(Vec::new()), Ty::tops)
-                                }),
-                        );
+                        let callee = self
+                            .ctx
+                            .symbol_at(doc, *at)
+                            .and_then(|sym| self.ctx.resolve(sym, doc, *at));
+                        return match callee {
+                            Some(c) => self.call_output(c, bindings.is_some(), leaf),
+                            None => leaf(Ty::Top),
+                        };
                     }
                 };
                 Some(eval(recv)?.map(transform))
@@ -753,6 +825,37 @@ impl<'c, 'a> An<'c, 'a> {
                     .collect(),
             )),
             Shape::Tuple(_) | Shape::Closure(_) | Shape::Other => leaf(Ty::Top),
+        }
+    }
+
+    fn dyn_value(&self, value: Option<&Val>) -> Option<ShapeType> {
+        match value {
+            Some(Val::Set(types)) => Some(ShapeType::Concrete(types.clone())),
+            None if !self.empty_is_top => Some(ShapeType::Concrete(BTreeSet::new())),
+            _ => None,
+        }
+    }
+
+    fn call_output(
+        &self,
+        callee: usize,
+        concrete: bool,
+        leaf: impl FnOnce(Ty) -> Option<ShapeType>,
+    ) -> Option<ShapeType> {
+        let Some(info) = &self.fns[callee] else {
+            return leaf(Ty::Top);
+        };
+        match &info.output {
+            Some(ty)
+                if concrete
+                    && ty.contains_dyn()
+                    && self.ctx.is_graph(callee)
+                    && !self.ctx.ix.is_trait_method(&self.ctx.defs[callee].symbol) =>
+            {
+                self.dyn_value(self.return_dyn.get(&callee))
+            }
+            Some(ty) => leaf(ty.tops()),
+            None => leaf(Ty::Tuple(Vec::new())),
         }
     }
 
@@ -942,6 +1045,8 @@ impl<'c, 'a> An<'c, 'a> {
             trait_pats_unnamed: HashMap::new(),
             inst: HashMap::new(),
             field_dyn: HashMap::new(),
+            return_dyn: HashMap::new(),
+            param_dyn: HashMap::new(),
             empty_is_top: false,
         };
         for (di, d) in ix.documents.iter().enumerate() {
@@ -996,7 +1101,6 @@ impl<'c, 'a> An<'c, 'a> {
                 }
             }
         }
-        an.collect_field_dyn();
         an
     }
 
@@ -1042,12 +1146,27 @@ impl<'c, 'a> An<'c, 'a> {
             .map(|(k, _)| &**k)
     }
 
-    /// Populates `field_dyn` for struct fields whose declared type contains `dyn Trait`.
-    fn collect_field_dyn(&mut self) {
-        let mut updates: Vec<(&'a str, Option<BTreeSet<Ty>>)> = Vec::new();
+    /// Locate dyn writes, returns and arguments once. Their values are evaluated in every round.
+    fn collect_dyn_flow(&self, input: &SiteInputs<'_, 'a>) -> Vec<DynFlow<'c, 'a>> {
+        let mut flow = Vec::new();
         for (di, syn) in self.ctx.syntax.iter().enumerate() {
             let Some(syn) = syn else { continue };
+            let doc = &self.ctx.ix.documents[di];
+            let cfg = site_cfg_context(
+                self.ctx.ws.package_of(&doc.path),
+                input.resolved,
+                input.target_cfg,
+                false,
+            );
+            let owner = |at| {
+                self.ctx
+                    .enclosing(di, at)
+                    .filter(|&g| self.ctx.is_graph(g) && syn.cfg_active_at(at, &cfg))
+            };
             for fw in &syn.field_writes {
+                let Some(g) = owner(fw.field_at) else {
+                    continue;
+                };
                 let Some(fsym) = self.resolve_field_write(di, fw) else {
                     continue;
                 };
@@ -1066,36 +1185,96 @@ impl<'c, 'a> An<'c, 'a> {
                 if !fty.contains_dyn() {
                     continue;
                 }
-                let g = self.ctx.enclosing(di, fw.field_at);
-                let val =
-                    self.eval_shape_with_ctx(di, g, &fw.value, fw.field_at, &HashMap::new(), 0);
-                updates.push((fsym, val));
+                flow.push((DynSlot::Field(fsym), di, g, fw.field_at, &fw.value));
             }
-        }
-        for (fsym, val) in updates {
-            let entry = self
-                .field_dyn
-                .entry(fsym)
-                .or_insert_with(|| Val::Set(BTreeSet::new()));
-            match (entry, val) {
-                (Val::Top, _) => {}
-                (e, None) => *e = Val::Top,
-                (Val::Set(s), Some(vs)) => {
-                    for t in vs {
-                        if t == Ty::Top
-                            || t.contains_dyn()
-                            || t.depth() > DEPTH_MAX
-                            || (s.len() >= SET_MAX && !s.contains(&t))
-                        {
-                            *s = BTreeSet::new();
-                            *self.field_dyn.get_mut(fsym).expect("entry") = Val::Top;
-                            break;
-                        }
-                        s.insert(t);
+            for (at, shape) in &syn.returns {
+                if let Some(g) = owner(*at)
+                    && let Some(ty) = self.fns[g].as_ref().and_then(|f| f.output.as_ref())
+                    && ty.contains_dyn()
+                    && !self.empty_return(di, shape, ty)
+                {
+                    flow.push((DynSlot::Return(g), di, g, *at, shape));
+                }
+            }
+            for r in &doc.refs {
+                let Some(f) = self.ctx.resolve(&r.symbol, di, r.at) else {
+                    continue;
+                };
+                let Some(fi) = self.fns[f].as_ref().filter(|fi| {
+                    fi.inputs.iter().any(|(_, t, _)| t.contains_dyn())
+                        && self.ctx.defs[f]
+                            .sym
+                            .impl_of()
+                            .is_none_or(|(_, tr)| tr.is_none())
+                }) else {
+                    continue;
+                };
+                let Some(g) = owner(r.at) else { continue };
+                if syn.use_ranges.iter().any(|u| u.contains(r.at)) {
+                    continue;
+                }
+                let call = syn
+                    .calls
+                    .binary_search_by_key(&r.at, |c| c.at)
+                    .ok()
+                    .map(|i| &syn.calls[i]);
+                for (idx, (_, ty, is_self)) in fi.inputs.iter().enumerate() {
+                    if ty.contains_dyn() {
+                        let sh = call.and_then(|c| {
+                            if c.method && *is_self {
+                                c.recv.as_ref()
+                            } else {
+                                c.shapes.get(idx - usize::from(c.method && fi.inputs[0].2))
+                            }
+                        });
+                        flow.push((
+                            DynSlot::Input(f, idx),
+                            di,
+                            g,
+                            r.at,
+                            sh.unwrap_or(&Shape::Other),
+                        ));
                     }
                 }
             }
         }
+        flow
+    }
+
+    fn empty_return(&self, di: usize, shape: &Shape, output: &Ty) -> bool {
+        let Ty::Named(name, args) = output else {
+            return false;
+        };
+        let (pos, variant) = match (name.as_str(), shape) {
+            ("Option", Shape::Local(pos) | Shape::Named(pos)) => (*pos, "/Option#None#"),
+            ("Result", Shape::CallPath(pos, _)) if !args.get(1).is_some_and(Ty::contains_dyn) => {
+                (*pos, "/Result#Err#")
+            }
+            _ => return false,
+        };
+        self.ctx
+            .symbol_at(di, pos)
+            .is_some_and(|s| s.starts_with("rust-analyzer cargo core ") && s.ends_with(variant))
+    }
+
+    fn propagate_dyn_flow(&mut self, flow: &[DynFlow<'_, 'a>]) -> bool {
+        let mut changed = false;
+        let bindings = HashMap::new();
+        for &(ref slot, di, g, at, sh) in flow {
+            let val = self.eval_shape_with_ctx(di, Some(g), sh, at, &bindings, 0);
+            if val.as_ref().is_some_and(BTreeSet::is_empty) || (val.is_none() && !self.empty_is_top)
+            {
+                continue;
+            }
+            let empty = || Val::Set(BTreeSet::new());
+            let entry = match *slot {
+                DynSlot::Field(sym) => self.field_dyn.entry(sym).or_insert_with(empty),
+                DynSlot::Return(f) => self.return_dyn.entry(f).or_insert_with(empty),
+                DynSlot::Input(f, idx) => self.param_dyn.entry((f, idx)).or_insert_with(empty),
+            };
+            changed |= entry.join_dyn(val);
+        }
+        changed
     }
 
     fn eval_shape_with_ctx(
@@ -1490,12 +1669,13 @@ pub(crate) struct Solver<'c, 'a> {
 impl<'c, 'a> Solver<'c, 'a> {
     /// Solves generic type instantiations and returns `(solver, narrowed_per_site)`.
     pub(crate) fn solve(
-        ctx: &'c Ctx<'a>,
-        members: &'c HashSet<&'c str>,
+        input: &SiteInputs<'c, 'a>,
         sites: &mut [DynSite],
     ) -> (Self, Vec<Option<HashSet<usize>>>) {
+        let SiteInputs { ctx, members, .. } = *input;
         let ix = ctx.ix;
         let mut an = An::new(ctx, members);
+        let flow = an.collect_dyn_flow(input);
 
         // call sites of functions with type parameters
         // each document's calls on their own, on several threads; put together in document order
@@ -1541,6 +1721,7 @@ impl<'c, 'a> Solver<'c, 'a> {
             for (s, pre) in sites.iter().zip(&pres) {
                 changed |= an.bind_site(s, pre.as_ref());
             }
+            changed |= an.propagate_dyn_flow(&flow);
             if !changed {
                 if an.empty_is_top {
                     converged = true;
@@ -1549,19 +1730,44 @@ impl<'c, 'a> Solver<'c, 'a> {
                 an.empty_is_top = true;
             }
         }
+        // Keep direct parameter dispatch on the existing call-context path. Whole-graph input
+        // facts extend it for values flowing across an already-erased argument.
+        let erased_inputs: HashSet<_> = flow
+            .iter()
+            .filter_map(|&(ref slot, di, g, at, sh)| match *slot {
+                DynSlot::Input(f, idx) if an.type_of(di, Some(g), sh, at).contains_dyn() => {
+                    Some((f, idx))
+                }
+                _ => None,
+            })
+            .collect();
+        an.param_dyn.retain(|slot, _| erased_inputs.contains(slot));
+        let solved = Self { an, converged };
         let narrowed = if !converged {
             vec![None; sites.len()]
         } else {
             sites
                 .iter()
                 .zip(&pres)
-                .map(|(s, pre)| match pre.as_ref().map(|p| an.select(s, p)) {
-                    Some(Sel::Some(v)) => Some(v.into_iter().map(|(f, _)| f).collect()),
-                    _ => None,
-                })
+                .map(
+                    |(s, pre)| match pre.as_ref().map(|p| solved.an.select(s, p)) {
+                        Some(Sel::Some(v)) => Some(v.into_iter().map(|(f, _)| f).collect()),
+                        _ if pre.as_ref().is_some_and(|p| {
+                            !p.exact
+                                && (p.self_ty.contains_dyn() || p.self_ty == Ty::Top)
+                                && p.g.is_some_and(|g| ctx.is_graph(g))
+                        }) =>
+                        {
+                            solved
+                                .select_for_site(s, &HashMap::new())
+                                .map(|(allowed, _)| allowed)
+                        }
+                        _ => None,
+                    },
+                )
                 .collect()
         };
-        (Self { an, converged }, narrowed)
+        (solved, narrowed)
     }
 
     /// Whether `callee` has any parameter that can carry a concrete `dyn Trait` or generic type.
@@ -1976,10 +2182,6 @@ impl<'c, 'a> Solver<'c, 'a> {
 
 /// For each site, the implementations it can reach (`None`: all of `impls`).
 #[allow(dead_code)]
-pub(crate) fn narrow(
-    ctx: &Ctx,
-    members: &HashSet<&str>,
-    sites: &[DynSite],
-) -> Vec<Option<HashSet<usize>>> {
-    Solver::solve(ctx, members, &mut sites.to_vec()).1
+pub(crate) fn narrow(input: &SiteInputs<'_, '_>, sites: &[DynSite]) -> Vec<Option<HashSet<usize>>> {
+    Solver::solve(input, &mut sites.to_vec()).1
 }

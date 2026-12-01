@@ -1,0 +1,99 @@
+use std::{collections::HashMap, sync::Arc};
+
+pub trait Operation {
+    fn run(&self);
+}
+
+struct Inner;
+struct Wrapper(Inner);
+struct Other;
+
+impl Wrapper {
+    fn new(inner: Inner) -> Self {
+        Self(inner)
+    }
+}
+impl Operation for Inner {
+    fn run(&self) {}
+}
+impl Operation for Wrapper {
+    fn run(&self) {
+        self.0.run();
+    }
+}
+impl Operation for Other {
+    fn run(&self) {}
+}
+
+pub struct Holder {
+    ops: Arc<dyn Operation>,
+}
+impl Holder {
+    fn new(ops: Arc<dyn Operation>) -> Self {
+        Self { ops }
+    }
+    pub fn run(&self) {
+        self.ops.run();
+    }
+}
+pub fn build() -> Holder {
+    Holder::new(Arc::new(Inner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replaces_the_operation() {
+        Holder::new(Arc::new(Other)).run();
+        Holder {
+            ops: Arc::new(Other),
+        }
+        .run();
+    }
+}
+
+fn make() -> Box<dyn Operation> {
+    Box::new(Wrapper::new(Inner))
+}
+pub fn run_factory() {
+    make().run();
+}
+
+fn fallible(ok: bool) -> Result<Box<dyn Operation>, ()> {
+    if !ok {
+        return Err(());
+    }
+    Ok(make())
+}
+fn forward_result(ok: bool) -> Result<Box<dyn Operation>, ()> {
+    let op = fallible(ok).map_err(|()| ())?;
+    Ok(op)
+}
+pub fn run_result(ok: bool) {
+    forward_result(ok).unwrap().run();
+}
+fn maybe(ok: bool) -> Option<Arc<dyn Operation>> {
+    if ok {
+        Some(Arc::new(Wrapper::new(Inner)))
+    } else {
+        None
+    }
+}
+pub fn run_option(ok: bool) {
+    maybe(ok).unwrap().run();
+}
+
+pub fn open_entry(op: Arc<dyn Operation>) {
+    op.run();
+}
+pub fn run_unknown(map: &HashMap<u8, Arc<dyn Operation>>, key: u8) {
+    fn selected(map: &HashMap<u8, Arc<dyn Operation>>, key: u8) -> Arc<dyn Operation> {
+        if key == 0 {
+            Arc::new(Inner)
+        } else {
+            map.get(&key).unwrap().clone()
+        }
+    }
+    selected(map, key).run();
+}

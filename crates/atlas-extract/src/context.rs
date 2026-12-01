@@ -550,7 +550,7 @@ impl<'a> ChanOrigins<'a> {
         if depth > 10 || self.ctors.is_empty() {
             return None;
         }
-        match sh {
+        match sh.without_try() {
             Shape::Ref(inner) | Shape::Deref(inner) | Shape::Cast(inner, _) => self
                 .eval_chan_owners(
                     ctx,
@@ -742,7 +742,7 @@ impl<'a> ChanOrigins<'a> {
             }
         };
         let d = &ctx.ix.documents[doc];
-        match sh {
+        match sh.without_try() {
             Shape::Local(p) => {
                 let i = d.local_occ.partition_point(|(q, _, _)| q < p);
                 let Some((_, sym, _)) = d.local_occ.get(i).filter(|(q, _, _)| q == p) else {
@@ -897,7 +897,7 @@ impl<'a> ChanOrigins<'a> {
                 }
                 unknown()
             }
-            Shape::Named(_) | Shape::Closure(_) | Shape::Other => unknown(),
+            Shape::Named(_) | Shape::Closure(_) | Shape::Try(_) | Shape::Other => unknown(),
         }
     }
 }
