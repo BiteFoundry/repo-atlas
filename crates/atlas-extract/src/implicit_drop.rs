@@ -19,6 +19,8 @@
 
 #[path = "std_generic.rs"]
 pub(crate) mod std_generic;
+#[path = "sugar.rs"]
+pub(crate) mod sugar;
 
 use crate::index::{Kind, Pos, Sym};
 use crate::symbol::{Desc, Symbol};
@@ -3648,7 +3650,7 @@ pub(crate) fn analyze_edges(
     let drop_index = DropIndex::build(ctx, defs, members, skip_doc, &parsed_units);
     let direct_calls = mir_base::direct_calls(&drop_index, &parsed_units, mir, exec);
     let mut conversions = crate::convert::mir_edges(ctx, &drop_index, &parsed_units);
-    conversions.extend(crate::sugar::mir_edges(ctx, &drop_index, &parsed_units));
+    conversions.extend(sugar::mir_edges(ctx, &drop_index, &parsed_units, mir, exec));
     conversions.extend(std_generic::mir_edges(ctx, &drop_index, &parsed_units, mir));
     conversions.extend(crate::fnptr::mir_edges(ctx, &drop_index, &parsed_units));
     conversions.extend(registered::mir_edges(ctx, &drop_index, &parsed_units));

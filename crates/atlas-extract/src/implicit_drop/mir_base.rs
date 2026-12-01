@@ -72,7 +72,7 @@ fn lexical_path(ctx: &Ctx, i: usize) -> String {
     sym.crate_path()
 }
 
-fn caller(index: &DropIndex, target: Target, f: &ParsedMirFn) -> Option<usize> {
+pub(super) fn caller(index: &DropIndex, target: Target, f: &ParsedMirFn) -> Option<usize> {
     if let Some(def) = index.resolve_caller(target.0, target.1, f, &mut AnalysisStats::default()) {
         return Some(def);
     }
@@ -298,7 +298,11 @@ fn workspace_type(index: &DropIndex, target: Target, ty: &str) -> bool {
 
 // Unnamed bodies inherit their nearest named owner. A named function printed
 // after an impl method or an unnamed segment still gets its own source node.
-fn body_owner(ctx: &Ctx, owners: &HashMap<&MirFnHeader, usize>, head: &str) -> Option<usize> {
+pub(super) fn body_owner(
+    ctx: &Ctx,
+    owners: &HashMap<&MirFnHeader, usize>,
+    head: &str,
+) -> Option<usize> {
     if let Some(header) = parse_fn_header(head) {
         return owners.get(&header).copied();
     }

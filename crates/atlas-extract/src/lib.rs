@@ -45,7 +45,7 @@ mod serde_default;
 pub mod source;
 pub mod source_input;
 pub mod statechart;
-mod sugar;
+use implicit_drop::sugar;
 pub mod symbol;
 pub mod syntax;
 mod test_deps;
