@@ -127,6 +127,10 @@ pub struct CommandConfig {
     pub label: String,
     pub root: String,
     pub desc: Option<String>,
+    /// Cargo binary name, paired with argv to identify a process entry.
+    pub bin: Option<String>,
+    /// Exact arguments after the executable name.
+    pub argv: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
