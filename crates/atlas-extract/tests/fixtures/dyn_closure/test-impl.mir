@@ -1,0 +1,13 @@
+fn <impl at src/lib.rs:17:1: 17:29>::run(_1: &Product, _2: &dyn std::ops::Fn()) -> () {
+    debug self => _1;                    // in scope 0 at src/lib.rs:18:12: 18:17
+    debug callback => _2;                // in scope 0 at src/lib.rs:18:19: 18:27
+    let mut _0: ();                      // return place in scope 0 at src/lib.rs:18:39: 18:39
+
+    bb0: {
+        _0 = <dyn std::ops::Fn() as std::ops::Fn<()>>::call(copy _2, const ()) -> [return: bb1, unwind continue]; // scope 0 at src/lib.rs:18:42: 18:52
+    }
+
+    bb1: {
+        return;                          // scope 0 at src/lib.rs:18:54: 18:54
+    }
+}
