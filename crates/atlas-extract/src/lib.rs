@@ -733,41 +733,34 @@ pub fn try_extract_with_mir(
 
 /// What the SCIP documents' source files gave: their text (none for files the graph leaves out)
 /// and which documents those are.
-struct Sources {
-    texts: Vec<Option<String>>,
-    skip_doc: Vec<bool>,
-}
-
-/// Reads every document's source, except files outside the workspace, benches, examples,
-/// `build.rs` and excluded paths; fills the file counts of the report.
-fn read_sources(
+fn skip_graph_documents(
     input: &Input,
-    example_docs: &reach::ExampleDocs,
+    examples: &reach::ExampleDocs,
     report: &mut BuildReport,
-) -> Sources {
-    let ix = input.index;
-    let ws = input.workspace;
-    let mut texts: Vec<Option<String>> = Vec::with_capacity(ix.documents.len());
-    let mut skip_doc = vec![false; ix.documents.len()];
+) -> Vec<bool> {
     let mut matched = 0;
-    for (di, d) in ix.documents.iter().enumerate() {
-        let in_ws = ws.package_of(&d.path).is_some();
-        matched += usize::from(in_ws);
-        let inner = ws.in_package(&d.path);
-        let outside = !in_ws
-            || example_docs.skip_from_graph[di]
-            || ["benches/", "examples/"]
-                .iter()
-                .any(|p| inner.starts_with(p))
-            || inner == "build.rs"
-            || input.config.excluded(&d.path);
-        skip_doc[di] = outside;
-        texts.push(if outside { None } else { (input.read)(&d.path) });
-    }
-    report.index_documents = ix.documents.len();
+    let skip: Vec<_> = input
+        .index
+        .documents
+        .iter()
+        .enumerate()
+        .map(|(di, d)| {
+            let in_ws = input.workspace.package_of(&d.path).is_some();
+            matched += usize::from(in_ws);
+            let inner = input.workspace.in_package(&d.path);
+            !in_ws
+                || examples.example_only[di]
+                || ["benches/", "examples/"]
+                    .iter()
+                    .any(|p| inner.starts_with(p))
+                || inner == "build.rs"
+                || input.config.excluded(&d.path)
+        })
+        .collect();
+    report.index_documents = skip.len();
     report.matched_documents = matched;
-    report.files = skip_doc.iter().filter(|s| !**s).count();
-    Sources { texts, skip_doc }
+    report.files = skip.iter().filter(|&&s| !s).count();
+    skip
 }
 
 /// Module symbols carrying `#[cfg(...)]` attributes, which everything under them inherits.
@@ -994,15 +987,9 @@ fn doc_cfgs(ix: &Index, ws: &Workspace, syntax: &[Option<syntax::Syntax>]) -> Do
     DocModules { cfgs, units }
 }
 
-/// Parses each readable source; files that do not parse are listed in the report.
-fn parse_sources(
-    ix: &Index,
-    texts: &[Option<String>],
-    report: &mut BuildReport,
-) -> Vec<Option<syntax::Syntax>> {
-    // on several threads; each file's spans die with its tree, so proc-macro2's copy of the text
-    // (kept per thread for span locations) is let go after each file
-    let syntax = par::map(
+/// Parses each readable source on several threads, releasing span storage after each file.
+fn parse_sources(texts: &[Option<String>]) -> Vec<Option<syntax::Syntax>> {
+    par::map(
         texts.len(),
         |di| texts[di].as_ref().map_or(0, String::len),
         |di| {
@@ -1010,13 +997,7 @@ fn parse_sources(
             proc_macro2::extra::invalidate_current_thread_spans();
             s
         },
-    );
-    for (di, (t, s)) in texts.iter().zip(&syntax).enumerate() {
-        if t.is_some() && s.is_none() {
-            report.unparsed.push(ix.documents[di].path.clone());
-        }
-    }
-    syntax
+    )
 }
 
 // files of out-of-line test modules (`#[cfg(test)] mod tests;`) and the modules under them
@@ -1060,6 +1041,27 @@ struct DocDefs<'a> {
     derived: Vec<(TypeKey, Vec<String>)>,
     unreadable: Vec<String>,
     trait_declarations: usize,
+}
+
+/// The SCIP function (including attribute-macro rewrites) and its narrowed source item.
+fn indexed_function(
+    def: &index::Def,
+    kind: Kind,
+    members: &HashSet<&str>,
+    syn: Option<&syntax::Syntax>,
+    lines: &[&str],
+) -> Option<(Symbol, Range, Option<source::Item>)> {
+    if !kind.is_function() && !syn.is_some_and(|s| s.is_fn_at(def.at)) {
+        return None;
+    }
+    let sym = Symbol::parse(&def.symbol)?;
+    if !members.contains(sym.package.as_str()) {
+        return None;
+    }
+    let range = syn
+        .and_then(|s| s.narrow(def.at, def.range))
+        .unwrap_or(def.range);
+    Some((sym, range, source::cut(lines, range)))
 }
 
 /// Collects the functions of the workspace packages with their role (graph, test or test-only),
@@ -1204,21 +1206,11 @@ fn collect_defs<'a>(
                         }
                     }
                 }
-                // a function an attribute macro turns into a type keeps its body (actix-web's #[get])
-                let written_as_fn = || syn.is_some_and(|s| s.is_fn_at(def.at));
-                if !kind.is_function() && !written_as_fn() {
-                    continue;
-                }
-                let Some(sym) = Symbol::parse(&def.symbol) else {
+                let Some((sym, range, item)) = indexed_function(def, kind, members, syn, &lines)
+                else {
                     continue;
                 };
-                if !members.contains(sym.package.as_str()) {
-                    continue;
-                }
-                let range = syn
-                    .and_then(|s| s.narrow(def.at, def.range))
-                    .unwrap_or(def.range);
-                let Some(item) = source::cut(&lines, range) else {
+                let Some(item) = item else {
                     out.unreadable
                         .push(format!("{}:{}", d.path, def.at.line + 1));
                     continue;
@@ -1350,10 +1342,10 @@ fn assign_ids(ix: &Index, defs: &[Def]) -> Vec<String> {
 }
 
 /// Definition indexes by symbol.
-fn index_by_symbol(defs: &[Def]) -> HashMap<&str, Vec<usize>> {
+fn index_by_symbol<'a>(symbols: impl Iterator<Item = &'a str>) -> HashMap<&'a str, Vec<usize>> {
     let mut by_symbol: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, d) in defs.iter().enumerate() {
-        by_symbol.entry(&*d.symbol).or_default().push(i);
+    for (i, symbol) in symbols.enumerate() {
+        by_symbol.entry(symbol).or_default().push(i);
     }
     by_symbol
 }
@@ -1399,6 +1391,13 @@ fn trait_impls<'a>(ctx: &Ctx<'a>, members: &HashSet<&str>) -> TraitImpls<'a> {
     impls
 }
 
+fn workspace_trait_method(ix: &Index, raw: &str, members: &HashSet<&str>) -> Option<Symbol> {
+    if !ix.is_trait_method(raw) {
+        return None;
+    }
+    Symbol::parse(raw).filter(|sym| members.contains(sym.package.as_str()))
+}
+
 /// Collects workspace trait method calls for narrowing, edge emission and specialization.
 fn collect_dyn_sites(input: &SiteInputs, impls: &TraitImpls<'_>) -> Vec<generic::DynSite> {
     let SiteInputs {
@@ -1417,9 +1416,7 @@ fn collect_dyn_sites(input: &SiteInputs, impls: &TraitImpls<'_>) -> Vec<generic:
             continue;
         }
         for r in &d.refs {
-            if ix.is_trait_method(&r.symbol)
-                && let Some(sym) = Symbol::parse(&r.symbol)
-                && members.contains(sym.package.as_str())
+            if let Some(sym) = workspace_trait_method(ix, &r.symbol, members)
                 && let (Some(tr), Some(key)) = (sym.owner_type(), trait_key(&r.symbol, &sym))
                 && let Some(list) = impls.get(&key)
                 && let Some(from) = ctx.enclosing(di, r.at)
@@ -2292,12 +2289,23 @@ pub fn extract_with_mir(
     ));
 
     // 1. definitions in workspace files
-    let example_docs = reach::find_example_docs(input);
-    let Sources { texts, skip_doc } = read_sources(input, &example_docs, &mut report);
-    let (cfg_modules, syntax) = par::both(
-        || cfg_module_symbols(ix, &texts),
-        || parse_sources(ix, &texts, &mut report),
-    );
+    let mut texts = source_input::read_workspace(input);
+    let mut syntax = parse_sources(&texts);
+    let mut example_docs = reach::find_example_docs(input, &texts, &syntax);
+    let skip_doc = skip_graph_documents(input, &example_docs, &mut report);
+    for (di, &skip) in skip_doc.iter().enumerate() {
+        if skip {
+            let (text, facts) = (texts[di].take(), syntax[di].take());
+            if example_docs.example_only[di]
+                && let Some(text) = text
+            {
+                example_docs.sources.insert(di, (text, facts));
+            }
+        } else if texts[di].is_some() && syntax[di].is_none() {
+            report.unparsed.push(ix.documents[di].path.clone());
+        }
+    }
+    let cfg_modules = cfg_module_symbols(ix, &texts);
     let test_dirs = test_module_dirs(ix, &syntax);
     let modules = doc_cfgs(ix, ws, &syntax);
     let doc_cfg_list = &modules.cfgs;
@@ -2339,7 +2347,7 @@ pub fn extract_with_mir(
 
     // 2. ids: the symbol's path; a path several files define in the graph gets the file appended
     let ids = assign_ids(ix, &defs);
-    let by_symbol = index_by_symbol(&defs);
+    let by_symbol = index_by_symbol(defs.iter().map(|d| &*d.symbol));
 
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx {
@@ -2840,6 +2848,32 @@ fn path_at(line: &str, col: usize) -> Option<(&str, &str)> {
     Some((head, name))
 }
 
+fn through_crate(line: &str, at: Pos, syntax: Option<&syntax::Syntax>, crate_name: &str) -> bool {
+    path_at(line, at.col as usize).is_some_and(|(head, _)| {
+        let head = syntax
+            .and_then(|s| s.uses.iter().find(|(n, _)| n == head))
+            .and_then(|(_, path)| path.first())
+            .map_or(head, String::as_str);
+        head == crate_name
+    })
+}
+
+fn closest_function(
+    ix: &Index,
+    doc: usize,
+    candidates: impl Iterator<Item = usize>,
+    doc_of: impl Fn(usize) -> usize,
+) -> Option<usize> {
+    candidates.max_by_key(|&i| {
+        let target = doc_of(i);
+        (
+            target == doc,
+            shared_dirs(&ix.documents[target].path, &ix.documents[doc].path),
+            std::cmp::Reverse(i),
+        )
+    })
+}
+
 impl<'a> Ctx<'a> {
     fn new(
         ix: &'a Index,
@@ -3015,14 +3049,7 @@ impl<'a> Ctx<'a> {
         if let Some(i) = self.resolve_in_scope(c, doc, at) {
             return Some(i);
         }
-        let here = &self.ix.documents[doc].path;
-        c.iter().copied().max_by_key(|&i| {
-            (
-                self.defs[i].doc == doc,
-                shared_dirs(&self.ix.documents[self.defs[i].doc].path, here),
-                std::cmp::Reverse(i),
-            )
-        })
+        closest_function(self.ix, doc, c.iter().copied(), |i| self.defs[i].doc)
     }
 
     /// Break same-file ties by the scope that declares each candidate. Items declared in a
@@ -3090,15 +3117,7 @@ impl<'a> Ctx<'a> {
         }
         let lib_name = p.targets[lib].name.replace('-', "_");
         let line = self.line(doc, at.line).unwrap_or("");
-        let through_lib = path_at(line, at.col as usize).is_some_and(|(head, _)| {
-            // `use uv::main as uv_main;` … `uv_main(…)`
-            let head = self.syntax[doc]
-                .as_ref()
-                .and_then(|s| s.uses.iter().find(|(n, _)| n == head))
-                .and_then(|(_, path)| path.first())
-                .map_or(head, String::as_str);
-            head == lib_name
-        });
+        let through_lib = through_crate(line, at, self.syntax[doc].as_ref(), &lib_name);
         let caller = self.enclosing(doc, at);
         let itself = own.iter().any(|&i| Some(i) == caller);
         Some(if through_lib || itself { in_lib } else { own })

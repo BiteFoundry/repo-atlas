@@ -54,6 +54,48 @@ pub(crate) enum Ty {
     Opaque,
 }
 
+enum ShapeType {
+    Symbolic(Ty),
+    Concrete(BTreeSet<Ty>),
+}
+
+impl ShapeType {
+    fn map(self, f: impl Fn(Ty) -> Ty) -> Self {
+        match self {
+            Self::Symbolic(t) => Self::Symbolic(f(t)),
+            Self::Concrete(ts) => Self::Concrete(ts.into_iter().map(f).collect()),
+        }
+    }
+
+    fn symbolic(self) -> Ty {
+        match self {
+            Self::Symbolic(t) => t,
+            Self::Concrete(_) => unreachable!("evaluated without bindings"),
+        }
+    }
+}
+
+fn receiver_output(ty: Ty, method: &str) -> Option<Ty> {
+    let mut ty = ty.strip_refs();
+    if !matches!(method, "unwrap" | "expect") {
+        while let Some(next) = ty.peel() {
+            ty = next.strip_refs();
+        }
+    }
+    let Ty::Named(name, args) = ty else {
+        return None;
+    };
+    let first = args.first()?;
+    Some(match (method, name.as_str()) {
+        ("unwrap" | "expect", "Result" | "Option") => first.clone(),
+        ("borrow" | "borrow_mut", "RefCell") => Ty::Ref(Box::new(first.clone())),
+        ("lock" | "read" | "write" | "try_lock" | "try_read" | "try_write", "Mutex" | "RwLock") => {
+            Ty::Named("Result".to_string(), vec![first.clone()])
+        }
+        _ => return None,
+    })
+}
+
 /// Most types kept for one parameter; more is `Top`.
 const SET_MAX: usize = 24;
 /// Deepest type kept; deeper is `Top`.
@@ -527,52 +569,116 @@ impl<'c, 'a> An<'c, 'a> {
 
     /// An expression's type in the code of `g`, with `g`'s type parameters in it.
     fn type_of(&self, doc: usize, g: Option<usize>, s: &Shape, site: Pos) -> Ty {
-        let d = &self.ctx.ix.documents[doc];
+        self.eval_shape(doc, g, s, site, None, 0)
+            .map_or(Ty::Top, ShapeType::symbolic)
+    }
+
+    /// With bindings, expand leaves and follow dynamic local and field origins to concrete types.
+    fn eval_shape(
+        &self,
+        doc: usize,
+        g: Option<usize>,
+        s: &Shape,
+        site: Pos,
+        bindings: Option<&HashMap<ParamSlot, BTreeSet<Ty>>>,
+        depth: usize,
+    ) -> Option<ShapeType> {
+        if bindings.is_some() && depth > 8 {
+            return None;
+        }
+        let leaf = |ty: Ty| match bindings {
+            None => Some(ShapeType::Symbolic(ty)),
+            Some(bindings) => {
+                let expanded = self.expand_with_ctx(&ty, g, bindings)?;
+                if expanded.is_empty()
+                    || expanded
+                        .iter()
+                        .any(|t| matches!(t, Ty::Top | Ty::Opaque) || t.contains_dyn())
+                {
+                    return None;
+                }
+                Some(ShapeType::Concrete(expanded.into_iter().collect()))
+            }
+        };
+        let eval = |shape| self.eval_shape(doc, g, shape, site, bindings, depth + 1);
+        let named = |p| {
+            self.ctx
+                .symbol_at(doc, p)
+                .map_or(Ty::Top, |x| self.named_of(x))
+        };
         match s {
             Shape::Local(p) => {
-                let i = d.local_occ.partition_point(|(q, _, _)| q < p);
-                match d.local_occ.get(i).filter(|(q, _, _)| q == p) {
-                    Some((_, sym, _)) => self.local_type(doc, g, sym),
-                    None => self
-                        .ctx
-                        .symbol_at(doc, *p)
-                        .map_or(Ty::Top, |x| self.named_of(x)),
+                let locals = &self.ctx.ix.documents[doc].local_occ;
+                let i = locals.partition_point(|(q, _, _)| q < p);
+                let Some((_, sym, _)) = locals.get(i).filter(|(q, _, _)| q == p) else {
+                    return leaf(named(*p));
+                };
+                if let Some(param_ctx) = bindings
+                    && let Some(&def) = self.local_defs[doc].get(&**sym)
+                    && let Some(fi) = g.and_then(|g| self.fns[g].as_ref())
+                    && let Some(idx) = fi.inputs.iter().position(|(ip, _, _)| *ip == Some(def))
+                {
+                    if let Some(bound) = param_ctx.get(&ParamSlot::DynParam(idx)) {
+                        return Some(ShapeType::Concrete(bound.clone()));
+                    }
+                    return leaf(fi.inputs[idx].1.clone());
                 }
+                let ty = self.local_type(doc, g, sym);
+                if bindings.is_none() || (!ty.contains_dyn() && ty != Ty::Top) {
+                    return leaf(ty);
+                }
+                let mut out = BTreeSet::new();
+                for init in self.local_inits[doc].get(&**sym)? {
+                    let ShapeType::Concrete(vals) = eval(init)? else {
+                        unreachable!("evaluated with bindings");
+                    };
+                    out.extend(vals);
+                    if out.len() > SET_MAX {
+                        return None;
+                    }
+                }
+                (!out.is_empty()).then_some(ShapeType::Concrete(out))
             }
-            Shape::Field(base, p) => self.field_type(doc, g, base, *p, site),
-            Shape::Ref(s) => Ty::Ref(Box::new(self.type_of(doc, g, s, site))),
-            Shape::Deref(s) => {
-                let t = self.type_of(doc, g, s, site);
-                t.peel().cloned().unwrap_or(t)
+            Shape::Field(base, p) => {
+                let ty = self.field_type(doc, g, base, *p, site);
+                if bindings.is_some() && ty.contains_dyn() {
+                    return match self.field_dyn.get(self.ctx.symbol_at(doc, *p)?) {
+                        Some(Val::Set(set)) if !set.is_empty() => {
+                            Some(ShapeType::Concrete(set.clone()))
+                        }
+                        _ => None,
+                    };
+                }
+                leaf(ty)
             }
-            Shape::Named(p) => self
-                .ctx
-                .symbol_at(doc, *p)
-                .map_or(Ty::Top, |x| self.named_of(x)),
+            Shape::Ref(inner) => Some(eval(inner)?.map(|t| Ty::Ref(Box::new(t)))),
+            Shape::Deref(inner) => Some(eval(inner)?.map(|t| t.peel().cloned().unwrap_or(t))),
+            Shape::Named(p) => leaf(named(*p)),
             Shape::CallPath(p, arg) => {
                 let Some(sym) = self.ctx.symbol_at(doc, *p) else {
-                    return Ty::Top;
+                    return leaf(Ty::Top);
                 };
                 if sym.ends_with("]new().") {
                     for w in ["Box", "Arc", "Rc", "Mutex", "RwLock", "RefCell"] {
                         if sym.contains(&format!("impl#[`{w}<T")) {
-                            let inner = arg
-                                .as_ref()
-                                .map_or(Ty::Top, |a| self.type_of(doc, g, a, site));
-                            return Ty::Named(w.to_string(), vec![inner]);
+                            let inner = match arg.as_deref() {
+                                Some(a) => eval(a)?,
+                                None => leaf(Ty::Top)?,
+                            };
+                            return Some(inner.map(|t| Ty::Named(w.to_string(), vec![t])));
                         }
                     }
                 }
                 if sym.ends_with("]clone().")
-                    && let Some(a) = arg.as_ref()
+                    && let Some(a) = arg.as_deref()
                 {
-                    return self.type_of(doc, g, a, site).strip_refs().clone();
+                    return Some(eval(a)?.map(|t| t.strip_refs().clone()));
                 }
                 if let Some(c) = self.ctx.by_symbol.get(sym).and_then(|v| v.first()) {
-                    return match self.fns[*c].as_ref() {
+                    return leaf(match self.fns[*c].as_ref() {
                         Some(fi) => fi.output.as_ref().map_or(Ty::Tuple(Vec::new()), Ty::tops),
                         None => Ty::Top,
-                    };
+                    });
                 }
                 if sym.ends_with("]default().")
                     && let Some(parsed) = Symbol::parse(sym)
@@ -582,86 +688,71 @@ impl<'c, 'a> An<'c, 'a> {
                     let name = short.split('<').next().unwrap_or(short);
                     let name = name.rsplit("::").next().unwrap_or(name);
                     if !name.is_empty() {
-                        return Ty::Named(name.to_string(), Vec::new());
+                        return leaf(Ty::Named(name.to_string(), Vec::new()));
                     }
                 }
-                self.named_of(sym)
+                leaf(self.named_of(sym))
             }
-            Shape::MethodCall(recv, name, at) => match name.as_str() {
-                "clone" => self.type_of(doc, g, recv, site).strip_refs().clone(),
-                "as_ref" | "as_mut" | "deref" | "deref_mut" => {
-                    let rt = self.type_of(doc, g, recv, site);
-                    let inner = rt.strip_refs();
-                    let peeled = inner.peel_smart().unwrap_or(inner).clone();
-                    Ty::Ref(Box::new(peeled))
-                }
-                "lock" | "read" | "write" | "try_lock" | "try_read" | "try_write" => {
-                    let rt = self.type_of(doc, g, recv, site);
-                    let mut cur = rt.strip_refs();
-                    while let Some(next) = cur.peel() {
-                        cur = next.strip_refs();
+            Shape::MethodCall(recv, name, at) => {
+                let name = name.as_str();
+                let transform: fn(Ty) -> Ty = match name {
+                    "clone" => |t: Ty| t.strip_refs().clone(),
+                    "as_ref" | "as_mut" | "deref" | "deref_mut" => |t: Ty| {
+                        let t = t.strip_refs();
+                        Ty::Ref(Box::new(t.peel_smart().unwrap_or(t).clone()))
+                    },
+                    "lock" | "read" | "write" | "try_lock" | "try_read" | "try_write"
+                    | "borrow" | "borrow_mut" | "unwrap" | "expect" => {
+                        return match eval(recv)? {
+                            ShapeType::Symbolic(t) => {
+                                leaf(receiver_output(t, name).unwrap_or(Ty::Top))
+                            }
+                            ShapeType::Concrete(ts) if ts.is_empty() => None,
+                            ShapeType::Concrete(ts) => ts
+                                .into_iter()
+                                .map(|t| receiver_output(t, name))
+                                .collect::<Option<_>>()
+                                .map(ShapeType::Concrete),
+                        };
                     }
-                    match cur {
-                        Ty::Named(n, a) if matches!(n.as_str(), "Mutex" | "RwLock") => {
-                            a.first().map_or(Ty::Top, |t| {
-                                Ty::Named("Result".to_string(), vec![t.clone()])
-                            })
-                        }
-                        _ => Ty::Top,
+                    _ => {
+                        return leaf(
+                            self.ctx
+                                .symbol_at(doc, *at)
+                                .and_then(|sym| self.ctx.by_symbol.get(sym))
+                                .and_then(|v| v.first())
+                                .and_then(|c| self.fns[*c].as_ref())
+                                .map_or(Ty::Top, |fi| {
+                                    fi.output.as_ref().map_or(Ty::Tuple(Vec::new()), Ty::tops)
+                                }),
+                        );
                     }
-                }
-                "borrow" | "borrow_mut" => {
-                    let rt = self.type_of(doc, g, recv, site);
-                    let mut cur = rt.strip_refs();
-                    while let Some(next) = cur.peel() {
-                        cur = next.strip_refs();
-                    }
-                    match cur {
-                        Ty::Named(n, a) if n == "RefCell" => {
-                            a.first().map_or(Ty::Top, |t| Ty::Ref(Box::new(t.clone())))
-                        }
-                        _ => Ty::Top,
-                    }
-                }
-                "unwrap" | "expect" => {
-                    let rt = self.type_of(doc, g, recv, site);
-                    match rt.strip_refs() {
-                        Ty::Named(n, a) if matches!(n.as_str(), "Result" | "Option") => {
-                            a.first().cloned().unwrap_or(Ty::Top)
-                        }
-                        _ => Ty::Top,
-                    }
-                }
-                _ => self
-                    .ctx
-                    .symbol_at(doc, *at)
-                    .and_then(|sym| self.ctx.by_symbol.get(sym))
-                    .and_then(|v| v.first())
-                    .and_then(|c| self.fns[*c].as_ref())
-                    .map_or(Ty::Top, |fi| {
-                        fi.output.as_ref().map_or(Ty::Tuple(Vec::new()), Ty::tops)
-                    }),
-            },
+                };
+                Some(eval(recv)?.map(transform))
+            }
             Shape::Cast(inner, t) => {
                 let self_ty = g
                     .and_then(|g| self.fns[g].as_ref())
                     .and_then(|f| f.self_ty.as_ref());
                 let cast_ty = self.resolve(t, doc, site, self_ty, &HashMap::new(), 0);
                 if cast_ty.contains_dyn() {
+                    if bindings.is_some() {
+                        return eval(inner);
+                    }
                     let it = self.type_of(doc, g, inner, site);
-                    if !matches!(it, Ty::Top) && !it.contains_dyn() {
-                        return it;
+                    if it != Ty::Top && !it.contains_dyn() {
+                        return leaf(it);
                     }
                 }
-                cast_ty
+                leaf(cast_ty)
             }
-            Shape::Tuple(elems) => Ty::Tuple(
+            Shape::Tuple(elems) if bindings.is_none() => leaf(Ty::Tuple(
                 elems
                     .iter()
                     .map(|e| self.type_of(doc, g, e, site))
                     .collect(),
-            ),
-            Shape::Closure(_) | Shape::Other => Ty::Top,
+            )),
+            Shape::Tuple(_) | Shape::Closure(_) | Shape::Other => leaf(Ty::Top),
         }
     }
 
@@ -1007,229 +1098,18 @@ impl<'c, 'a> An<'c, 'a> {
         }
     }
 
-    /// Evaluates concrete types of `s` inside function `g`, substituting `g`'s parameter context
-    /// (`param_ctx`) and following `dyn` local initializers and `dyn` struct fields.
-    /// Returns `None` for `Top` / unknown concrete type.
     fn eval_shape_with_ctx(
         &self,
         doc: usize,
         g: Option<usize>,
         s: &Shape,
         site: Pos,
-        param_ctx: &HashMap<ParamSlot, BTreeSet<Ty>>,
+        bindings: &HashMap<ParamSlot, BTreeSet<Ty>>,
         depth: usize,
     ) -> Option<BTreeSet<Ty>> {
-        if depth > 8 {
-            return None;
-        }
-        let expand_one = |ty: &Ty| -> Option<BTreeSet<Ty>> {
-            let expanded = self.expand_with_ctx(ty, g, param_ctx)?;
-            let mut out = BTreeSet::new();
-            for x in expanded {
-                if matches!(x, Ty::Top | Ty::Opaque) || x.contains_dyn() {
-                    return None;
-                }
-                out.insert(x);
-            }
-            (!out.is_empty()).then_some(out)
-        };
-        let d = &self.ctx.ix.documents[doc];
-        match s {
-            Shape::Local(p) => {
-                let i = d.local_occ.partition_point(|(q, _, _)| q < p);
-                match d.local_occ.get(i).filter(|(q, _, _)| q == p) {
-                    Some((_, sym, _)) => {
-                        if let Some(&def) = self.local_defs[doc].get(&**sym)
-                            && let Some(fi) = g.and_then(|g| self.fns[g].as_ref())
-                            && let Some(idx) =
-                                fi.inputs.iter().position(|(ip, _, _)| *ip == Some(def))
-                        {
-                            if let Some(bound) = param_ctx.get(&ParamSlot::DynParam(idx)) {
-                                return Some(bound.clone());
-                            }
-                            return expand_one(&fi.inputs[idx].1);
-                        }
-                        let ty = self.local_type(doc, g, sym);
-                        if !ty.contains_dyn() && !matches!(ty, Ty::Top) {
-                            return expand_one(&ty);
-                        }
-                        // Local declared as `dyn Trait` (or unannotated): trace its initializer(s).
-                        let inits = self.local_inits[doc].get(&**sym)?;
-                        if inits.is_empty() {
-                            return None;
-                        }
-                        let mut out = BTreeSet::new();
-                        for init in inits {
-                            let vals =
-                                self.eval_shape_with_ctx(doc, g, init, site, param_ctx, depth + 1)?;
-                            out.extend(vals);
-                            if out.len() > SET_MAX {
-                                return None;
-                            }
-                        }
-                        (!out.is_empty()).then_some(out)
-                    }
-                    None => {
-                        let t = self
-                            .ctx
-                            .symbol_at(doc, *p)
-                            .map_or(Ty::Top, |x| self.named_of(x));
-                        expand_one(&t)
-                    }
-                }
-            }
-            Shape::Field(base, p) => {
-                let fty = self.field_type(doc, g, base, *p, site);
-                if fty.contains_dyn() {
-                    let fsym = self.ctx.symbol_at(doc, *p)?;
-                    return match self.field_dyn.get(fsym) {
-                        Some(Val::Set(set)) if !set.is_empty() => Some(set.clone()),
-                        _ => None,
-                    };
-                }
-                expand_one(&fty)
-            }
-            Shape::Ref(inner) => {
-                let vals = self.eval_shape_with_ctx(doc, g, inner, site, param_ctx, depth + 1)?;
-                Some(vals.into_iter().map(|t| Ty::Ref(Box::new(t))).collect())
-            }
-            Shape::Deref(inner) => {
-                let vals = self.eval_shape_with_ctx(doc, g, inner, site, param_ctx, depth + 1)?;
-                Some(
-                    vals.into_iter()
-                        .map(|t| t.peel().cloned().unwrap_or(t))
-                        .collect(),
-                )
-            }
-            Shape::Named(p) => {
-                let t = self
-                    .ctx
-                    .symbol_at(doc, *p)
-                    .map_or(Ty::Top, |x| self.named_of(x));
-                expand_one(&t)
-            }
-            Shape::CallPath(p, arg) => {
-                let sym = self.ctx.symbol_at(doc, *p)?;
-                if sym.ends_with("]new().") {
-                    for w in ["Box", "Arc", "Rc", "Mutex", "RwLock", "RefCell"] {
-                        if sym.contains(&format!("impl#[`{w}<T")) {
-                            let inner = self.eval_shape_with_ctx(
-                                doc,
-                                g,
-                                arg.as_deref()?,
-                                site,
-                                param_ctx,
-                                depth + 1,
-                            )?;
-                            return Some(
-                                inner
-                                    .into_iter()
-                                    .map(|t| Ty::Named(w.to_string(), vec![t]))
-                                    .collect(),
-                            );
-                        }
-                    }
-                }
-                if sym.ends_with("]clone().")
-                    && let Some(a) = arg.as_deref()
-                {
-                    let inner = self.eval_shape_with_ctx(doc, g, a, site, param_ctx, depth + 1)?;
-                    return Some(inner.into_iter().map(|t| t.strip_refs().clone()).collect());
-                }
-                let t = self.type_of(doc, g, s, site);
-                expand_one(&t)
-            }
-            Shape::MethodCall(recv, name, _) => match name.as_str() {
-                "clone" => {
-                    let inner =
-                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
-                    Some(inner.into_iter().map(|t| t.strip_refs().clone()).collect())
-                }
-                "as_ref" | "as_mut" | "deref" | "deref_mut" => {
-                    let inner =
-                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
-                    Some(
-                        inner
-                            .into_iter()
-                            .map(|t| {
-                                let s = t.strip_refs();
-                                Ty::Ref(Box::new(s.peel_smart().unwrap_or(s).clone()))
-                            })
-                            .collect(),
-                    )
-                }
-                "lock" | "read" | "write" | "try_lock" | "try_read" | "try_write" => {
-                    let inner =
-                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
-                    let mut out = BTreeSet::new();
-                    for t in inner {
-                        let mut cur = t.strip_refs();
-                        while let Some(next) = cur.peel() {
-                            cur = next.strip_refs();
-                        }
-                        if let Ty::Named(n, a) = cur
-                            && matches!(n.as_str(), "Mutex" | "RwLock")
-                            && let Some(first) = a.first()
-                        {
-                            out.insert(Ty::Named("Result".to_string(), vec![first.clone()]));
-                        } else {
-                            return None;
-                        }
-                    }
-                    (!out.is_empty()).then_some(out)
-                }
-                "borrow" | "borrow_mut" => {
-                    let inner =
-                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
-                    let mut out = BTreeSet::new();
-                    for t in inner {
-                        let mut cur = t.strip_refs();
-                        while let Some(next) = cur.peel() {
-                            cur = next.strip_refs();
-                        }
-                        if let Ty::Named(n, a) = cur
-                            && n == "RefCell"
-                            && let Some(first) = a.first()
-                        {
-                            out.insert(Ty::Ref(Box::new(first.clone())));
-                        } else {
-                            return None;
-                        }
-                    }
-                    (!out.is_empty()).then_some(out)
-                }
-                "unwrap" | "expect" => {
-                    let inner =
-                        self.eval_shape_with_ctx(doc, g, recv, site, param_ctx, depth + 1)?;
-                    let mut out = BTreeSet::new();
-                    for t in inner {
-                        if let Ty::Named(n, a) = t.strip_refs()
-                            && matches!(n.as_str(), "Result" | "Option")
-                            && let Some(first) = a.first()
-                        {
-                            out.insert(first.clone());
-                        } else {
-                            return None;
-                        }
-                    }
-                    (!out.is_empty()).then_some(out)
-                }
-                _ => {
-                    let t = self.type_of(doc, g, s, site);
-                    expand_one(&t)
-                }
-            },
-            Shape::Cast(inner, t) => {
-                let self_ty = g
-                    .and_then(|g| self.fns[g].as_ref())
-                    .and_then(|f| f.self_ty.as_ref());
-                let cast_ty = self.resolve(t, doc, site, self_ty, &HashMap::new(), 0);
-                if cast_ty.contains_dyn() {
-                    return self.eval_shape_with_ctx(doc, g, inner, site, param_ctx, depth + 1);
-                }
-                expand_one(&cast_ty)
-            }
-            Shape::Tuple(_) | Shape::Closure(_) | Shape::Other => None,
+        match self.eval_shape(doc, g, s, site, Some(bindings), depth)? {
+            ShapeType::Concrete(ts) => Some(ts),
+            ShapeType::Symbolic(_) => unreachable!("evaluated with bindings"),
         }
     }
 

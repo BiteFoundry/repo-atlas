@@ -280,11 +280,20 @@ fn serde_keys(attrs: &[syn::Attribute]) -> Vec<(String, String)> {
     out
 }
 
-/// The variants of `#[serde(tag = "method")]` enums that stand for `tools/call` and `tools/list`
-/// (docs/BUILD-GUIDE.md 2.2): an arm that names one is read like an arm on that method string.
-fn tagged_methods(ctx: &Ctx) -> Vec<MethodVariant> {
+#[derive(Debug, Default)]
+pub(crate) struct AstFacts {
+    tagged: Vec<(Pos, String, String, &'static str)>,
+    tools: Vec<ToolFn>,
+    routes: Vec<ManualRoute>,
+    types: Vec<TypeRoute>,
+    impls: Vec<ToolImpl>,
+}
+
+pub(crate) fn ast_facts(file: &syn::File, text: &str, lines: &[&str]) -> AstFacts {
+    use syn::visit::Visit as _;
+
     struct V<'t> {
-        lines: Vec<&'t str>,
+        lines: &'t [&'t str],
         out: Vec<(Pos, String, String, &'static str)>,
     }
     impl<'ast> syn::visit::Visit<'ast> for V<'_> {
@@ -303,7 +312,7 @@ fn tagged_methods(ctx: &Ctx) -> Vec<MethodVariant> {
                             _ => None,
                         });
                     if let Some(method) = method {
-                        let at = span_pos(&self.lines, v.ident.span().start());
+                        let at = span_pos(self.lines, v.ident.span().start());
                         self.out
                             .push((at, e.ident.to_string(), v.ident.to_string(), method));
                     }
@@ -312,32 +321,59 @@ fn tagged_methods(ctx: &Ctx) -> Vec<MethodVariant> {
             syn::visit::visit_item_enum(self, e);
         }
     }
-    let mut out = Vec::new();
-    for doc in 0..ctx.ix.documents.len() {
-        let Some(text) = ctx
-            .text(doc)
-            .filter(|t| t.contains("tag = \"method\"") && t.contains("\"tools/"))
-        else {
-            continue;
-        };
-        let Ok(file) = syn::parse_file(text) else {
-            continue;
-        };
+    let mut facts = AstFacts::default();
+    if text.contains("tag = \"method\"") && text.contains("\"tools/") {
         let mut v = V {
-            lines: text.lines().collect(),
+            lines,
             out: Vec::new(),
         };
-        syn::visit::Visit::visit_file(&mut v, &file);
+        v.visit_file(file);
+        facts.tagged = v.out;
+    }
+    if text.contains("tool_router") {
+        let mut v = Rmcp {
+            lines,
+            out: Vec::new(),
+        };
+        v.visit_file(file);
+        facts.tools = v.out;
+    }
+    const MARKS: [&str; 4] = ["ToolRoute", "with_route", "_tool::<", "ToolBase"];
+    if MARKS.iter().any(|m| text.contains(m)) {
+        let mut v = Manual {
+            lines,
+            lets: Vec::new(),
+            routes: Vec::new(),
+            types: Vec::new(),
+            impls: Vec::new(),
+        };
+        v.visit_file(file);
+        facts.routes = v.routes;
+        facts.types = v.types;
+        facts.impls = v.impls;
+    }
+    facts
+}
+
+/// The variants of #[serde(tag = "method")] enums standing for tools/call and tools/list.
+fn tagged_methods(ctx: &Ctx) -> Vec<MethodVariant> {
+    let mut out = Vec::new();
+    for (doc, syn) in ctx
+        .syntax
+        .iter()
+        .enumerate()
+        .filter_map(|(doc, s)| Some((doc, s.as_ref()?)))
+    {
         let defs = &ctx.ix.documents[doc].defs;
-        for (at, enum_name, name, method) in v.out {
+        for (at, enum_name, name, method) in &syn.mcp.tagged {
             let symbol = defs
                 .iter()
-                .find(|d| d.at == at)
+                .find(|d| d.at == *at)
                 .map(|d| d.symbol.to_string());
             out.push(MethodVariant {
                 symbol,
-                enum_name,
-                name,
+                enum_name: enum_name.clone(),
+                name: name.clone(),
                 method,
             });
         }
@@ -516,6 +552,7 @@ fn attr_name(a: &syn::Attribute) -> String {
 }
 
 /// A tool method of an rmcp `#[tool_router]` impl: `#[tool(name = "x", description = "…")]`.
+#[derive(Debug)]
 struct ToolFn {
     /// where the method's name is written
     at: Pos,
@@ -526,13 +563,13 @@ struct ToolFn {
 }
 
 struct Rmcp<'t> {
-    lines: Vec<&'t str>,
+    lines: &'t [&'t str],
     out: Vec<ToolFn>,
 }
 
 impl Rmcp<'_> {
     fn pos(&self, lc: proc_macro2::LineColumn) -> Pos {
-        span_pos(&self.lines, lc)
+        span_pos(self.lines, lc)
     }
 }
 
@@ -613,20 +650,14 @@ impl<'ast> syn::visit::Visit<'ast> for Rmcp<'_> {
 }
 
 fn rmcp(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
-    for doc in 0..ctx.ix.documents.len() {
-        let Some(text) = ctx.text(doc).filter(|t| t.contains("tool_router")) else {
-            continue;
-        };
-        let Ok(file) = syn::parse_file(text) else {
-            continue;
-        };
-        let mut v = Rmcp {
-            lines: text.lines().collect(),
-            out: Vec::new(),
-        };
-        syn::visit::Visit::visit_file(&mut v, &file);
+    for (doc, syn) in ctx
+        .syntax
+        .iter()
+        .enumerate()
+        .filter_map(|(doc, s)| Some((doc, s.as_ref()?)))
+    {
         let path = &ctx.ix.documents[doc].path;
-        for t in v.out {
+        for t in &syn.mcp.tools {
             // a method outside the graph (test code) is not an entry point
             let Some(root) = ctx.def_at(doc, t.at) else {
                 continue;
@@ -642,7 +673,7 @@ fn rmcp(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
             push(
                 ctx,
                 f,
-                t.name,
+                t.name.clone(),
                 root,
                 desc,
                 format!("{path}:{}", t.attr_line + 1),
@@ -653,6 +684,7 @@ fn rmcp(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
 
 /// A tool route written by hand: `ToolRoute::new_dyn(Tool::new("x", "…", schema), |c| …)`,
 /// `with_route((tool, Self::x))`, `with_route(Self::x.name("x").description("…"))`.
+#[derive(Debug)]
 struct ManualRoute {
     /// where the route is made: the name of `new`, `new_dyn` or `with_route`
     at: Pos,
@@ -665,6 +697,7 @@ struct ManualRoute {
 }
 
 /// A tool registered by its type: `with_async_tool::<T>()`, `with_sync_tool::<T>()`.
+#[derive(Debug)]
 struct TypeRoute {
     /// where `with_async_tool` is written
     at: Pos,
@@ -675,6 +708,7 @@ struct TypeRoute {
 
 /// `impl ToolBase for T` (the literals of `name()` and `description()`) or
 /// `impl AsyncTool<S> for T` (where `invoke` is written).
+#[derive(Debug)]
 struct ToolImpl {
     ty_at: Pos,
     ty: String,
@@ -684,7 +718,7 @@ struct ToolImpl {
 }
 
 struct Manual<'ast, 't> {
-    lines: Vec<&'t str>,
+    lines: &'t [&'t str],
     /// per function being visited: the `let` names seen so far and what they are set to
     lets: Vec<HashMap<String, Vec<(Pos, &'ast syn::Expr)>>>,
     routes: Vec<ManualRoute>,
@@ -759,7 +793,7 @@ fn type_last(t: &syn::Type) -> Option<&syn::Ident> {
 
 impl<'ast> Manual<'ast, '_> {
     fn pos(&self, lc: proc_macro2::LineColumn) -> Pos {
-        span_pos(&self.lines, lc)
+        span_pos(self.lines, lc)
     }
 
     fn range(&self, e: &impl syn::spanned::Spanned) -> Range {
@@ -971,31 +1005,18 @@ struct HandTool {
 /// Tools added to an rmcp `ToolRouter` by hand (docs/BUILD-GUIDE.md 2.2). A route counts where it
 /// is made, outside tests; its name has to be a literal.
 fn manual(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
-    const MARKS: [&str; 4] = ["ToolRoute", "with_route", "_tool::<", "ToolBase"];
-    let mut routes: Vec<(usize, ManualRoute)> = Vec::new();
-    let mut types: Vec<(usize, TypeRoute)> = Vec::new();
-    let mut impls: Vec<(usize, ToolImpl)> = Vec::new();
-    for doc in 0..ctx.ix.documents.len() {
-        let Some(text) = ctx
-            .text(doc)
-            .filter(|t| MARKS.iter().any(|m| t.contains(m)))
-        else {
-            continue;
-        };
-        let Ok(file) = syn::parse_file(text) else {
-            continue;
-        };
-        let mut v = Manual {
-            lines: text.lines().collect(),
-            lets: Vec::new(),
-            routes: Vec::new(),
-            types: Vec::new(),
-            impls: Vec::new(),
-        };
-        syn::visit::Visit::visit_file(&mut v, &file);
-        routes.extend(v.routes.into_iter().map(|r| (doc, r)));
-        types.extend(v.types.into_iter().map(|t| (doc, t)));
-        impls.extend(v.impls.into_iter().map(|i| (doc, i)));
+    let mut routes = Vec::new();
+    let mut types = Vec::new();
+    let mut impls = Vec::new();
+    for (doc, syn) in ctx
+        .syntax
+        .iter()
+        .enumerate()
+        .filter_map(|(doc, s)| Some((doc, s.as_ref()?)))
+    {
+        routes.extend(syn.mcp.routes.iter().map(|r| (doc, r)));
+        types.extend(syn.mcp.types.iter().map(|t| (doc, t)));
+        impls.extend(syn.mcp.impls.iter().map(|i| (doc, i)));
     }
     let in_graph = |doc: usize, at: Pos| ctx.enclosing(doc, at).is_some_and(|i| ctx.is_graph(i));
     // by (doc, where), so that they come in source order
@@ -1018,7 +1039,7 @@ fn manual(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
         };
         let file = &ctx.ix.documents[doc].path;
         let reg = format!("{file}:{}", r.at.line + 1);
-        let (name, desc) = (r.name, r.desc);
+        let (name, desc) = (r.name.clone(), r.desc.clone());
         out.push((
             (doc, r.at),
             HandTool {
@@ -1035,7 +1056,7 @@ fn manual(ctx: &Ctx, f: &mut Found, seen: &mut HashSet<String>) {
         }
         // the impls of the same type: by its SCIP symbol, by name when either has none
         let sym = ctx.symbol_at(doc, t.ty_at);
-        let same: Vec<&(usize, ToolImpl)> = impls
+        let same: Vec<_> = impls
             .iter()
             .filter(|(d, i)| match (sym, ctx.symbol_at(*d, i.ty_at)) {
                 (Some(a), Some(b)) => a == b,

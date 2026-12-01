@@ -510,6 +510,15 @@ pub struct OutOfLineMod {
     pub inline_parents: Vec<(String, Option<String>)>,
     /// `#[cfg(...)]` predicates gating this declaration (conjoined with `all`).
     pub cfgs: Vec<CfgExpr>,
+    pub(crate) reach_gate: Option<ModuleGate>,
+}
+
+/// The cfg attributes relevant to walking cargo target module trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ModuleGate {
+    Always,
+    Conditional,
+    Test,
 }
 
 /// A candidate file read from expression syntax or a macro token tree.
@@ -740,6 +749,7 @@ impl RangeIndex {
 
 #[derive(Debug, Default)]
 pub struct Syntax {
+    pub(crate) mcp: crate::mcp::AstFacts,
     pub calls: Vec<Call>,
     pub conds: Vec<Cond>,
     pub(crate) cond_ranges: RangeIndex,
@@ -1163,6 +1173,7 @@ struct Walker<'a> {
     inline_mod_stack: Vec<(String, Option<String>)>,
     /// enclosing `#[cfg(...)]` predicates around the current inline module/item
     inline_cfg_stack: Vec<CfgExpr>,
+    module_gate: ModuleGate,
     /// how many closures and `async` blocks are around the code being walked, in this function
     closures: usize,
     /// [`Syntax::builders`] by where their `Command::new` is
@@ -4388,6 +4399,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                     .collect::<String>()
                     == "cfg(test)"
         });
+        let gate = self.module_gate.max(if cfg_test {
+            ModuleGate::Test
+        } else if m.attrs.iter().any(|a| attr_is(a, "cfg")) {
+            ModuleGate::Conditional
+        } else {
+            ModuleGate::Always
+        });
         if m.content.is_none() {
             if cfg_test && self.inline_mods == 0 {
                 self.out.test_mods.push((m.ident.to_string(), path.clone()));
@@ -4399,6 +4417,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 path,
                 inline_parents: self.inline_mod_stack.clone(),
                 cfgs: combined,
+                reach_gate: self.blocks.is_empty().then_some(gate),
             });
             return;
         }
@@ -4410,7 +4429,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.inline_cfg_stack.extend(mod_cfgs);
         self.inline_mod_stack.push((m.ident.to_string(), path));
         self.inline_mods += 1;
+        let parent_gate = std::mem::replace(&mut self.module_gate, gate);
         visit::visit_item_mod(self, m);
+        self.module_gate = parent_gate;
         self.inline_mods -= 1;
         self.inline_mod_stack.pop();
         self.inline_cfg_stack
@@ -4928,9 +4949,12 @@ fn first_str(t: &TokenTree) -> Option<String> {
 pub fn parse(text: &str) -> Option<Syntax> {
     let file = syn::parse_file(text).ok()?;
     let file_cfgs = cfg::from_syn_attrs(&file.attrs);
+    let lines: Vec<_> = text.lines().collect();
+    let mcp = crate::mcp::ast_facts(&file, text, &lines);
     let mut w = Walker {
-        lines: text.lines().collect(),
+        lines,
         out: Syntax {
+            mcp,
             file_cfgs,
             ..Syntax::default()
         },
@@ -4938,6 +4962,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
         inline_mods: 0,
         inline_mod_stack: Vec::new(),
         inline_cfg_stack: Vec::new(),
+        module_gate: ModuleGate::Always,
         closures: 0,
         builder_at: HashMap::new(),
         builder_vars: Vec::new(),

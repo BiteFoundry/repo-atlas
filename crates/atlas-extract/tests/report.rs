@@ -1609,6 +1609,7 @@ fn main() {
 }
 "#;
     const SUB: &str = r#"pub mod inner2 {
+    #[path = "../../../../../shared/leaf.rs"]
     pub mod leaf;
 }
 "#;
@@ -1731,7 +1732,7 @@ fn main() {
             make_doc("crates/pkg/demos/child.rs", decoy_defs, decoy_refs),
             make_doc("crates/pkg/demos/custom.rs", custom_defs, custom_refs),
             make_doc("crates/pkg/demos/sub.rs", Vec::new(), Vec::new()),
-            make_doc("crates/pkg/demos/sub/inner2/leaf.rs", leaf_defs, leaf_refs),
+            make_doc("shared/leaf.rs", leaf_defs, leaf_refs),
             make_doc("crates/pkg/shared/helper.rs", shared_defs, shared_refs),
             make_doc("crates/pkg/src/lib.rs", lib_defs, Vec::new()),
         ];
@@ -1770,7 +1771,9 @@ fn main() {
             ],
         };
 
+        let read_paths = std::cell::RefCell::new(std::collections::HashSet::new());
         let read = |p: &str| {
+            assert!(read_paths.borrow_mut().insert(p.to_owned()), "reread {p}");
             Some(
                 match p {
                     "crates/app/src/main.rs" => BIN,
@@ -1779,7 +1782,7 @@ fn main() {
                     "crates/pkg/demos/custom.rs" => CUSTOM_EX,
                     "crates/pkg/demos/inner/child.rs" => INNER_CHILD,
                     "crates/pkg/demos/sub.rs" => SUB,
-                    "crates/pkg/demos/sub/inner2/leaf.rs" => SUB_INNER2_LEAF,
+                    "shared/leaf.rs" => SUB_INNER2_LEAF,
                     "crates/pkg/demos/child.rs" => WRONG_LEVEL_DECOY,
                     _ => return None,
                 }
@@ -1815,7 +1818,7 @@ fn main() {
         "crates/pkg/demos/custom.rs",
         "crates/pkg/demos/inner/child.rs",
         "crates/pkg/demos/sub.rs",
-        "crates/pkg/demos/sub/inner2/leaf.rs",
+        "shared/leaf.rs",
     ] {
         assert!(
             !fn_files.contains(&ex_file),
