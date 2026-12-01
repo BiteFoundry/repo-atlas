@@ -1282,6 +1282,7 @@ struct CollectedSites {
     reference_counts: Vec<u64>,
     processes: process_test::ProcessTestResult,
     drop_stats: implicit_drop::AnalysisStats,
+    direct_calls: implicit_drop::DirectCalls,
 }
 
 /// Turns each reference inside a function into a call site of the innermost function around it:
@@ -1475,7 +1476,8 @@ fn extra_sites(
     found: &adapters::Found,
     derive_resolver: &mut derive_call::Resolver,
     mir: &[implicit_drop::MirUnit],
-) -> (Vec<(usize, Site)>, implicit_drop::AnalysisStats) {
+    exec: &callable::ExecEvidence,
+) -> implicit_drop::MirEdges {
     let SiteInputs {
         ctx,
         skip_doc,
@@ -1510,16 +1512,17 @@ fn extra_sites(
         &found.skip,
     ));
     out.extend(fmt_macro::edges(ctx, defs, members, skip_doc, &found.skip));
-    let (mir_sites, stats) = implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir);
+    let mut analysis = implicit_drop::analyze_edges(ctx, defs, members, skip_doc, mir, exec);
     let existing: HashSet<_> = out
         .iter()
         .map(|(from, site)| (*from, site.to, site.kind))
         .collect();
-    out.extend(mir_sites.into_iter().filter(|(from, site)| {
+    out.extend(analysis.sites.into_iter().filter(|(from, site)| {
         site.via.as_deref() == Some("implicit Drop")
             || !existing.contains(&(*from, site.to, site.kind))
     }));
-    (out, stats)
+    analysis.sites = out;
+    analysis
 }
 
 /// Reference and implicit sites can be found independently. Process analysis reads their
@@ -1534,8 +1537,15 @@ fn collect_sites(
     derive_resolver: &mut derive_call::Resolver,
     mir: &[implicit_drop::MirUnit],
 ) -> CollectedSites {
-    let ((mut extra, drop_stats), (mut outgoing, reference_counts)) = par::both(
-        || extra_sites(input, found, derive_resolver, mir),
+    let (
+        implicit_drop::MirEdges {
+            sites: mut extra,
+            drop_stats,
+            direct_calls,
+        },
+        (mut outgoing, reference_counts),
+    ) = par::both(
+        || extra_sites(input, found, derive_resolver, mir, exec),
         || reference_sites(input, impls, narrowed, found, exec),
     );
     let tables = fnptr::take_sites(&mut extra);
@@ -1582,6 +1592,7 @@ fn collect_sites(
         reference_counts,
         processes,
         drop_stats,
+        direct_calls,
     }
 }
 
@@ -1728,6 +1739,44 @@ fn build_edges(
         }
     }
     (edges, incoming)
+}
+
+fn append_mir_calls(
+    edges: &mut Vec<Edge>,
+    incoming: &mut [usize],
+    ids: &[String],
+    direct_calls: implicit_drop::DirectCalls,
+    report: &mut BuildReport,
+) {
+    if direct_calls.is_empty() {
+        return;
+    }
+    let existing: HashSet<_> = edges
+        .iter()
+        .map(|edge| (edge.from.as_str(), edge.to.as_str()))
+        .collect();
+    let mut added = Vec::new();
+    for ((from, to), inferred) in direct_calls {
+        if existing.contains(&(ids[from].as_str(), ids[to].as_str())) {
+            continue;
+        }
+        incoming[to] += 1;
+        report.inferred_edges += usize::from(inferred);
+        *report
+            .edges
+            .entry(EdgeKind::Call.as_str().to_string())
+            .or_default() += 1;
+        added.push(Edge {
+            from: ids[from].clone(),
+            to: ids[to].clone(),
+            kind: EdgeKind::Call,
+            cond: None,
+            via: Some("MIR call".into()),
+            conf: inferred.then_some(Confidence::Inferred),
+            ctx: None,
+        });
+    }
+    edges.extend(added);
 }
 
 /// Builds the test records: what each test reaches through test-only helpers is its entry,
@@ -1988,7 +2037,7 @@ pub fn extract_with_conditions(input: &Input, env: &conditions::BuildEnv) -> (At
 }
 
 /// Like [`extract_with_conditions`], additionally incorporating compiler-emitted stable MIR units
-/// (`rustc --emit=mir`) for implicit `Drop::drop` call edges.
+/// (`rustc --emit=mir`) for direct calls and implicit `Drop::drop` call edges.
 pub fn extract_with_mir(
     input: &Input,
     env: &conditions::BuildEnv,
@@ -2086,6 +2135,7 @@ pub fn extract_with_mir(
         reference_counts: sites,
         processes: process_res,
         drop_stats,
+        direct_calls,
     } = collect_sites(
         &SiteInputs {
             ctx: &ctx,
@@ -2121,7 +2171,7 @@ pub fn extract_with_mir(
         &members,
         &mut report,
     );
-    let (mut edges, incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
+    let (mut edges, mut incoming) = build_edges(&defs, &ids, &graph, &out, &mut report);
     let test_entry_ctxs = context::attach_edge_contexts(
         &ctx,
         &defs,
@@ -2137,6 +2187,7 @@ pub fn extract_with_mir(
         &dyn_sites,
         &mut edges,
     );
+    append_mir_calls(&mut edges, &mut incoming, &ids, direct_calls, &mut report);
     report.adapters = found.report;
     let tests = build_tests(
         &ctx,
