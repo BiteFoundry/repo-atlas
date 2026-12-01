@@ -272,12 +272,14 @@ fn without_columns(atlas: &Atlas) -> Atlas {
             files: files.clone(),
             delta: delta.as_ref().map(|d| {
                 let Delta {
+                    test_coverage,
                     functions,
                     edges,
                     commands,
                     tests,
                 } = d;
                 Delta {
+                    test_coverage: test_coverage.clone(),
                     functions: functions.as_ref().map(|fx| FunctionDelta {
                         added: None,
                         modified: None,
@@ -302,6 +304,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         index: index.clone(),
         crates: crates.clone(),
         base: Base {
+            test_coverage: base.test_coverage.clone(),
             commit: base.commit.clone(),
             functions: Vec::new(),
             edges: Vec::new(),

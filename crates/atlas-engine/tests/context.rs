@@ -72,6 +72,7 @@ fn test_entry(name: &str, entry: &[&str]) -> Test {
         entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
         deps: None,
         entry_ctx: None,
+        unresolved: None,
         input_files: None,
         since: None,
     }
@@ -99,6 +100,7 @@ fn base_atlas(
             name: "app".into(),
         }],
         base: Base {
+            test_coverage: None,
             commit: BaseCommit {
                 sha: "0000001".into(),
                 title: Some("init".into()),
@@ -208,6 +210,7 @@ fn shared_pipeline_atlas() -> Atlas {
             merged_at: None,
             files: None,
             delta: Some(Delta {
+                test_coverage: None,
                 functions: Some(FunctionDelta {
                     added: None,
                     modified: Some(vec![mod_inline]),
@@ -225,6 +228,7 @@ fn shared_pipeline_atlas() -> Atlas {
             merged_at: None,
             files: None,
             delta: Some(Delta {
+                test_coverage: None,
                 functions: Some(FunctionDelta {
                     added: None,
                     modified: Some(vec![mod_bg]),
@@ -634,6 +638,7 @@ fn test_entry_with_ctx(name: &str, entry: &[&str], entry_ctx: &[(&str, &[&str])]
                 })
                 .collect(),
         ),
+        unresolved: None,
         input_files: None,
         since: None,
     }
@@ -650,6 +655,7 @@ fn commit_modifying(sha: &str, fn_id: &str) -> Commit {
         merged_at: None,
         files: None,
         delta: Some(Delta {
+            test_coverage: None,
             tests: None,
             functions: Some(FunctionDelta {
                 added: None,

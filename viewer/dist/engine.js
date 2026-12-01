@@ -1586,6 +1586,7 @@
         rules: r.rules,
         verdict: r.verdict,
         hubCrates: r.hubCrates,
+        packageScope: r.packageScope,
         testCommand: r.testCommand
       };
     }

@@ -680,45 +680,59 @@ fn included_path(source_file: &str, literal: &str) -> Option<String> {
 }
 
 /// A resolved symbol distinguishes built-ins from user macros. If an external index
-/// omits the symbol, retain an unqualified call in the AST conservatively. Tokens
-/// inside another macro need positive resolution (e.g. stringify! never reads them).
+/// omits the symbol, retain calls in expression syntax and known expression macros.
+/// Other macro tokens need positive resolution (e.g. stringify! never reads them).
 pub(super) fn test_input_files(
     ctx: &Ctx,
-    index: usize,
-    read: &dyn Fn(&str) -> Option<String>,
-    exists: &mut HashMap<String, bool>,
-) -> Option<Vec<String>> {
-    let def = &ctx.defs[index];
-    let syntax = ctx.syntax[def.doc].as_ref()?;
-    let source_file = &ctx.ix.documents[def.doc].path;
+    functions: impl IntoIterator<Item = usize>,
+    unresolved: &mut Vec<String>,
+) -> Vec<String> {
     let mut files = Vec::new();
-    let start = syntax
-        .include_strs
-        .partition_point(|input| input.at < def.range.start);
-    for input in syntax.include_strs[start..]
-        .iter()
-        .take_while(|input| def.range.contains(input.at))
-    {
-        if input.at <= def.at || ctx.enclosing(def.doc, input.at) != Some(index) {
+    for index in functions {
+        let def = &ctx.defs[index];
+        let source_file = &ctx.ix.documents[def.doc].path;
+        let Some(syntax) = &ctx.syntax[def.doc] else {
+            unresolved.push(format!("{source_file}: test source uncollected"));
             continue;
-        }
-        let builtin = match ctx.symbol_at(def.doc, input.at) {
-            Some(symbol) => {
-                symbol.starts_with("rust-analyzer cargo core ")
-                    && symbol.ends_with(" macros/builtin/include_str!")
-            }
-            None => input.direct,
         };
-        if builtin
-            && let Some(path) = included_path(source_file, &input.path)
-            && *exists
-                .entry(path.clone())
-                .or_insert_with(|| read(&path).is_some())
+        let start = syntax
+            .include_inputs
+            .partition_point(|input| input.at < def.range.start);
+        for input in syntax.include_inputs[start..]
+            .iter()
+            .take_while(|input| def.range.contains(input.at))
         {
-            files.push(path);
+            if input.at <= def.at || ctx.enclosing(def.doc, input.at) != Some(index) {
+                continue;
+            }
+            let builtin = match ctx.symbol_at(def.doc, input.at) {
+                Some(symbol) => {
+                    let suffix = symbol
+                        .rsplit_once(" macros/builtin/")
+                        .map(|(_, suffix)| suffix);
+                    symbol.starts_with("rust-analyzer cargo core ")
+                        && suffix.and_then(|s| s.strip_suffix('!')) == Some(input.name)
+                }
+                None => input.direct,
+            };
+            if builtin {
+                if let Some(path) = input
+                    .path
+                    .as_deref()
+                    .and_then(|p| included_path(source_file, p))
+                {
+                    files.push(path);
+                } else {
+                    unresolved.push(format!(
+                        "{source_file}:{}: {}! path",
+                        input.at.line + 1,
+                        input.name
+                    ));
+                }
+            }
         }
     }
     files.sort_unstable();
     files.dedup();
-    Some(files)
+    files
 }

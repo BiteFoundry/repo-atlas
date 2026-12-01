@@ -18,7 +18,6 @@
 //!    without context-dependent shared paths emit zero `ctx` annotations.
 
 use crate::adapters;
-use crate::cli_guard;
 use crate::generic::{self, ParamSlot, Solver, Ty};
 use crate::index::{Kind, Pos};
 use crate::process_test;
@@ -899,29 +898,18 @@ impl<'a> ChanOrigins<'a> {
     }
 }
 
-/// CLI argv early-return guard context for one binary `main` function: the subset of its outgoing
-/// graph edge indices reachable under a resolved static argv.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct CliCtx {
-    allowed_edges: BTreeSet<usize>,
-}
-
 /// Abstract call context for one graph function: known channel origins and owner struct types per
-/// parameter, known concrete types per `dyn`/generic parameter, and optional CLI argv guard mode.
+/// parameter and known concrete types per `dyn`/generic parameter.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 struct FnContext {
     chans: BTreeMap<usize, BTreeSet<u32>>,
     chan_owners: BTreeMap<usize, BTreeSet<Ty>>,
     types: BTreeMap<ParamSlot, BTreeSet<Ty>>,
-    cli: Option<CliCtx>,
 }
 
 impl FnContext {
     fn is_empty(&self) -> bool {
-        self.chans.is_empty()
-            && self.chan_owners.is_empty()
-            && self.types.is_empty()
-            && self.cli.is_none()
+        self.chans.is_empty() && self.chan_owners.is_empty() && self.types.is_empty()
     }
 }
 
@@ -930,8 +918,6 @@ impl FnContext {
 struct EdgeSources<'a> {
     /// Direct non-trait call/spawn sites from `from` to `to`: `(doc, call_ref)`.
     direct_calls: Vec<(usize, &'a Call)>,
-    /// Source positions inside `from` producing this edge (used by CLI guard reachability).
-    ref_positions: Vec<Pos>,
     /// Whether `from -> to` has an unconditional non-trait, non-channel edge (e.g. direct call,
     /// callback, try conversion, HTTP/gRPC, derive call, middleware).
     has_unconditional: bool,
@@ -987,7 +973,7 @@ pub(crate) fn attach_edge_contexts(
         })
         .collect();
 
-    // 1. Index every graph edge's underlying call/trait/channel sites and source positions,
+    // 1. Index every graph edge's underlying call/trait/channel sites,
     //    and index test/test-only direct calls for test context seeding.
     let mut sources: Vec<EdgeSources<'_>> =
         (0..edges.len()).map(|_| EdgeSources::default()).collect();
@@ -1001,7 +987,6 @@ pub(crate) fn attach_edge_contexts(
     for (ci, cs) in chan_sites.iter().enumerate() {
         if let Some(&ei) = edge_by_kind.get(&(cs.from, cs.to, EdgeKind::Chan)) {
             sources[ei].chan_sites.push(ci);
-            sources[ei].ref_positions.push(cs.at);
         }
     }
 
@@ -1058,12 +1043,10 @@ pub(crate) fn attach_edge_contexts(
                     && let Some(&ei) = edge_by_kind.get(&(from, def_to, direct_kind))
                 {
                     sources[ei].trait_sites.push((ds_idx, true));
-                    sources[ei].ref_positions.push(r.at);
                 }
                 for &imp in &dyn_sites[ds_idx].impls {
                     if let Some(&ei) = edge_by_kind.get(&(from, imp, EdgeKind::Dyn)) {
                         sources[ei].trait_sites.push((ds_idx, false));
-                        sources[ei].ref_positions.push(r.at);
                     }
                 }
                 continue;
@@ -1075,7 +1058,6 @@ pub(crate) fn attach_edge_contexts(
                 && let Some(&ei) = edge_by_kind.get(&(from, to, direct_kind))
             {
                 sources[ei].has_unconditional = true;
-                sources[ei].ref_positions.push(r.at);
                 if let Some(call) = syn.and_then(|s| {
                     let k = s.calls.partition_point(|c| c.at < r.at);
                     s.calls.get(k).filter(|c| c.at == r.at)
@@ -1088,7 +1070,6 @@ pub(crate) fn attach_edge_contexts(
 
     // Mark any test/test-only -> callee pair with an inferred non-process site or an uncovered
     // direct site as unconditional (conservative).
-    let mut test_direct_edges: HashSet<(usize, usize)> = HashSet::new();
     for (from, sites) in out.iter().enumerate() {
         if defs[from].role == Role::Graph {
             continue;
@@ -1109,9 +1090,6 @@ pub(crate) fn attach_edge_contexts(
             }
         }
         for (to, (has_direct, has_other_inferred)) in by_to {
-            if has_direct {
-                test_direct_edges.insert((from, to));
-            }
             if has_other_inferred || (has_direct && !test_calls.contains_key(&(from, to))) {
                 test_unconditional.insert((from, to));
             }
@@ -1180,7 +1158,6 @@ pub(crate) fn attach_edge_contexts(
                 chans: ch.into_iter().collect(),
                 chan_owners: owners.into_iter().collect(),
                 types: ty.into_iter().collect(),
-                cli: None,
             };
             let item = (!fc.is_empty()).then_some(fc);
             if !results.contains(&item) {
@@ -1261,7 +1238,6 @@ pub(crate) fn attach_edge_contexts(
                         chans: BTreeMap::new(),
                         chan_owners: BTreeMap::new(),
                         types: ty.into_iter().collect(),
-                        cli: None,
                     });
                     if !results.contains(&target) {
                         results.push(target);
@@ -1294,7 +1270,6 @@ pub(crate) fn attach_edge_contexts(
                         chans: BTreeMap::new(),
                         chan_owners: BTreeMap::new(),
                         types,
-                        cli: None,
                     });
                     if !results.contains(&target) {
                         results.push(target);
@@ -1413,103 +1388,6 @@ pub(crate) fn attach_edge_contexts(
         }
     }
 
-    // 2c. Seed CLI argv early-return guard contexts on binary `main` functions executed by tests.
-    let mut test_cli_ctxs: HashMap<(usize, usize), Option<Vec<CliCtx>>> = HashMap::new();
-    let mut cli_fallthrough: HashMap<usize, CliCtx> = HashMap::new();
-    if !process_res.test_argvs.is_empty() {
-        let mut main_defs: Vec<usize> = process_res
-            .test_argvs
-            .iter()
-            .filter_map(|(&(_, main_def), argvs)| argvs.as_ref().map(|_| main_def))
-            .collect();
-        main_defs.sort_unstable();
-        main_defs.dedup();
-
-        let allowed_for_ranges =
-            |main_def: usize, ranges: &[crate::index::Range]| -> Option<CliCtx> {
-                let outs = out_edges.get(&main_def)?;
-                let mut allowed = BTreeSet::new();
-                for &(ei, _) in outs {
-                    let positions = &sources[ei].ref_positions;
-                    if positions.is_empty()
-                        || positions
-                            .iter()
-                            .any(|pos| ranges.iter().any(|r| r.contains(*pos)))
-                    {
-                        allowed.insert(ei);
-                    }
-                }
-                (allowed.len() < outs.len()).then_some(CliCtx {
-                    allowed_edges: allowed,
-                })
-            };
-
-        let mut models: HashMap<usize, cli_guard::MainCliModel> = HashMap::new();
-        for main_def in main_defs {
-            if let Some(model) = cli_guard::MainCliModel::analyze(ctx, main_def) {
-                models.insert(main_def, model);
-            }
-        }
-
-        let mut cli_seeded_mains: HashSet<usize> = HashSet::new();
-        let mut sorted_pairs: Vec<(usize, usize)> =
-            process_res.test_argvs.keys().copied().collect();
-        sorted_pairs.sort_unstable();
-        for (test_def, main_def) in sorted_pairs {
-            let Some(model) = models.get(&main_def) else {
-                continue;
-            };
-            let Some(Some(argvs)) = process_res.test_argvs.get(&(test_def, main_def)) else {
-                test_cli_ctxs.insert((test_def, main_def), None);
-                continue;
-            };
-            let mut per_test: Vec<CliCtx> = Vec::new();
-            let mut any_unknown = false;
-            for argv in argvs {
-                if let Some(ranges) = model.reachable_ranges_for(argv)
-                    && let Some(cli_ctx) = allowed_for_ranges(main_def, &ranges)
-                {
-                    if !per_test.contains(&cli_ctx) {
-                        per_test.push(cli_ctx);
-                    }
-                } else {
-                    any_unknown = true;
-                    break;
-                }
-            }
-            if any_unknown || per_test.is_empty() {
-                test_cli_ctxs.insert((test_def, main_def), None);
-            } else {
-                for cc in &per_test {
-                    let fc = FnContext {
-                        cli: Some(cc.clone()),
-                        ..FnContext::default()
-                    };
-                    register_ctx(main_def, fc, &mut fn_contexts, &mut collapsed, &mut queue);
-                }
-                cli_seeded_mains.insert(main_def);
-                test_cli_ctxs.insert((test_def, main_def), Some(per_test));
-            }
-        }
-
-        // Register a fallthrough context for each CLI-guarded `main` so edges with downstream
-        // contexts (`base_targets != [None]`) still emit at least one `from: Some(_)` rule and
-        // therefore block early-exit contexts rather than degrading into a wildcard rule.
-        for main_def in cli_seeded_mains {
-            if let Some(model) = models.get(&main_def)
-                && let Some(ranges) = model.fallthrough_ranges()
-                && let Some(ft_ctx) = allowed_for_ranges(main_def, &ranges)
-            {
-                let fc = FnContext {
-                    cli: Some(ft_ctx.clone()),
-                    ..FnContext::default()
-                };
-                register_ctx(main_def, fc, &mut fn_contexts, &mut collapsed, &mut queue);
-                cli_fallthrough.insert(main_def, ft_ctx);
-            }
-        }
-    }
-
     // Propagate contexts transitively (terminates because each function has <= CTX_MAX contexts).
     while let Some((u, cidx)) = queue.pop_front() {
         if collapsed.contains(&u) {
@@ -1522,11 +1400,6 @@ pub(crate) fn attach_edge_contexts(
             continue;
         };
         for &(ei, v) in outs {
-            if let Some(cli) = &fc.cli
-                && !cli.allowed_edges.contains(&ei)
-            {
-                continue;
-            }
             for next_fc in eval_call_targets(u, v, ei, Some(&fc)).into_iter().flatten() {
                 register_ctx(v, next_fc, &mut fn_contexts, &mut collapsed, &mut queue);
             }
@@ -1540,11 +1413,6 @@ pub(crate) fn attach_edge_contexts(
 
     // 3. Evaluate per-context edge permissions and transitions.
     let edge_allowed_in = |u: usize, ei: usize, fc: &FnContext| -> bool {
-        if let Some(cli) = &fc.cli
-            && !cli.allowed_edges.contains(&ei)
-        {
-            return false;
-        }
         let src = &sources[ei];
         if src.has_unconditional {
             return true;
@@ -1661,42 +1529,6 @@ pub(crate) fn attach_edge_contexts(
             if useful.insert(pred) {
                 queue.push_back(pred);
             }
-        }
-    }
-
-    // Keep CLI fallthrough context alive when a CLI-guarded `main` has another useful context and
-    // an outgoing edge with a useful downstream target (`base_targets != [None]`) so the emitted
-    // `Edge.ctx` retains `from: Some(_)` and blocks early-exit contexts.
-    for (&main_def, ft_ctx) in &cli_fallthrough {
-        let Some(ft_cidx) = lookup_ctx_idx(
-            main_def,
-            Some(FnContext {
-                cli: Some(ft_ctx.clone()),
-                ..FnContext::default()
-            }),
-        ) else {
-            continue;
-        };
-        if useful.contains(&(main_def, ft_cidx)) {
-            continue;
-        }
-        let has_other_useful = fn_contexts
-            .get(&main_def)
-            .is_some_and(|l| (0..l.len()).any(|c| c != ft_cidx && useful.contains(&(main_def, c))));
-        if !has_other_useful {
-            continue;
-        }
-        let needs_ft = out_edges.get(&main_def).is_some_and(|outs| {
-            outs.iter().any(|&(ei, v)| {
-                ft_ctx.allowed_edges.contains(&ei)
-                    && base_trans[ei]
-                        .iter()
-                        .flatten()
-                        .any(|&tv| useful.contains(&(v, tv)))
-            })
-        });
-        if needs_ft {
-            useful.insert((main_def, ft_cidx));
         }
     }
 
@@ -1882,31 +1714,9 @@ pub(crate) fn attach_edge_contexts(
                         if !useful_by_fn.contains_key(&to) {
                             continue;
                         }
-                        let is_proc = process_res.exec_sites.contains(&(f, to));
-                        if is_proc {
-                            match test_cli_ctxs.get(&(t, to)) {
-                                Some(Some(cli_list)) if !cli_list.is_empty() => {
-                                    for cc in cli_list {
-                                        let lbl = lookup_ctx_idx(
-                                            to,
-                                            Some(FnContext {
-                                                cli: Some(cc.clone()),
-                                                ..FnContext::default()
-                                            }),
-                                        )
-                                        .and_then(|cidx| label_of.get(&(to, cidx)).cloned());
-                                        add_entry(to, lbl);
-                                    }
-                                }
-                                _ => add_entry(to, None),
-                            }
-                            if !test_direct_edges.contains(&(f, to))
-                                && !test_unconditional.contains(&(f, to))
-                            {
-                                continue;
-                            }
-                        }
-                        if test_unconditional.contains(&(f, to)) {
+                        if process_res.exec_sites.contains(&(f, to))
+                            || test_unconditional.contains(&(f, to))
+                        {
                             add_entry(to, None);
                         } else if let Some(calls) = test_calls.get(&(f, to)) {
                             for target_fc in eval_direct_calls(f, to, calls, fc_opt.as_ref()) {

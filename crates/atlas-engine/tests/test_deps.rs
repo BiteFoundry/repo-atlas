@@ -54,6 +54,7 @@ fn test_rec(
         entry_ctx: None,
         entry: Some(entry.iter().map(|s| (*s).to_string()).collect()),
         deps: (!deps.is_empty()).then_some(deps),
+        unresolved: None,
         input_files: None,
         since: since.map(String::from),
     }
@@ -120,6 +121,7 @@ fn commit_scoped_test_history_preserves_historical_entries_and_same_name_identit
             },
         ],
         base: Base {
+            test_coverage: None,
             commit: BaseCommit {
                 sha: "aaaa111".into(),
                 title: Some("A initial".into()),
@@ -147,6 +149,7 @@ fn commit_scoped_test_history_preserves_historical_entries_and_same_name_identit
                 merged_at: None,
                 files: None,
                 delta: Some(Delta {
+                    test_coverage: None,
                     functions: Some(FunctionDelta {
                         added: None,
                         modified: Some(vec![fa_v2]),
@@ -164,6 +167,7 @@ fn commit_scoped_test_history_preserves_historical_entries_and_same_name_identit
                 merged_at: None,
                 files: None,
                 delta: Some(Delta {
+                    test_coverage: None,
                     functions: None,
                     edges: None,
                     commands: None,
@@ -375,6 +379,7 @@ fn non_graph_dep_changes_select_only_dependent_tests_and_emit_typed_reasons() {
             name: "core".into(),
         }],
         base: Base {
+            test_coverage: None,
             commit: BaseCommit {
                 sha: "1111111".into(),
                 title: Some("base".into()),
@@ -407,6 +412,7 @@ fn non_graph_dep_changes_select_only_dependent_tests_and_emit_typed_reasons() {
             merged_at: None,
             files: None,
             delta: Some(Delta {
+                test_coverage: None,
                 functions: None,
                 edges: None,
                 commands: None,
@@ -515,4 +521,175 @@ fn non_graph_dep_changes_select_only_dependent_tests_and_emit_typed_reasons() {
             }
         })
     );
+}
+
+fn covered_diff_atlas(path: &str) -> Atlas {
+    Atlas::from_value(serde_json::json!({
+        "schema": SCHEMA,
+        "repo": {"name": "coverage"},
+        "crates": [{"id": "alpha", "name": "alpha"}],
+        "base": {
+            "commit": {"sha": "aaaa111"},
+            "functions": [func("alpha::a", "alpha", "fn a() { old(); }")],
+            "edges": [], "commands": [],
+            "testCoverage": [
+                {"name": "alpha", "dir": "crates/alpha", "deps": []},
+                {"name": "beta", "dir": "crates/beta", "deps": ["alpha"]},
+                {"name": "gamma", "dir": "crates/gamma", "deps": []}
+            ],
+            "tests": [
+                {"id": "alpha::test:suite::reader", "name": "reader", "crate": "alpha",
+                 "inputFiles": ["crates/alpha/fixture.txt"], "entry": ["alpha::a"], "deps": [
+                    dep("alpha::HELPER", TestDepKind::Helper, "fn helper() {}")]},
+                {"id": "alpha::test:suite::peer", "name": "peer", "crate": "alpha",
+                 "inputFiles": [], "entry": [], "deps": []},
+                {"id": "alpha::test:separate::unrelated", "name": "unrelated", "crate": "alpha",
+                 "inputFiles": [], "entry": [], "deps": []},
+                {"id": "beta::lib:beta::downstream", "name": "downstream", "crate": "beta",
+                 "inputFiles": [], "entry": [], "deps": []},
+                {"id": "gamma::lib:gamma::outside", "name": "outside", "crate": "gamma",
+                 "inputFiles": [], "entry": [], "deps": []}
+            ]
+        },
+        "commits": [{
+            "sha": "bbbb222",
+            "files": [{"path": path, "add": 0, "del": 1}],
+            "delta": {"functions": (path == "crates/alpha/src/lib.rs").then(||
+                serde_json::json!({"modified": [func("alpha::a", "alpha", "fn a() { new(); }")]}))}
+        }]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn test_selection_is_monotonic_when_evidence_is_removed() {
+    use std::collections::BTreeSet;
+    let selected = |atlas: &Atlas| {
+        Engine::new(atlas)
+            .unwrap()
+            .diff(0, 1)
+            .tests
+            .into_iter()
+            .map(|t| t.name)
+            .collect::<BTreeSet<_>>()
+    };
+    let change_test = |atlas: &mut Atlas, test: Test| {
+        atlas.commits.as_mut().unwrap()[0]
+            .delta
+            .as_mut()
+            .unwrap()
+            .tests = Some(TestDelta {
+            added: None,
+            modified: Some(vec![test]),
+            removed: None,
+        });
+    };
+    let input_case = covered_diff_atlas("crates/alpha/fixture.txt");
+    let entry_case = covered_diff_atlas("crates/alpha/src/lib.rs");
+    let mut dep_case = covered_diff_atlas("crates/alpha/src/lib.rs");
+    dep_case.commits.as_mut().unwrap()[0]
+        .delta
+        .as_mut()
+        .unwrap()
+        .functions = None;
+    let mut head = dep_case.base.tests.as_ref().unwrap()[0].clone();
+    head.deps.as_mut().unwrap()[0].hash = atlas_model::hash::body_hash("fn helper() { newer() }");
+    change_test(&mut dep_case, head.clone());
+
+    let missing_inputs: fn(&mut Test) = |t| t.input_files = None;
+    for (mut atlas, head, erase) in [
+        (input_case.clone(), None, missing_inputs),
+        (entry_case, None, |t: &mut Test| t.entry = None),
+        (dep_case, Some(head), |t: &mut Test| t.deps = None),
+        (input_case.clone(), None, |t: &mut Test| {
+            t.unresolved = Some(vec!["dynamic include path".into()]);
+        }),
+    ] {
+        let initial = selected(&atlas);
+        assert_eq!(initial, BTreeSet::from(["reader".into()]));
+        let mut head = head.unwrap_or_else(|| atlas.base.tests.as_ref().unwrap()[0].clone());
+        erase(&mut head);
+        change_test(&mut atlas, head);
+        let engine = Engine::new(&atlas).unwrap();
+        let diff = engine.diff(0, 1);
+        assert!(initial.is_subset(&selected(&atlas)));
+        assert_eq!(
+            selected(&atlas),
+            BTreeSet::from(["reader".into(), "peer".into()])
+        );
+        assert!(
+            diff.nextest()
+                .contains("(package(=alpha) & kind(test) & binary(=suite))")
+        );
+        assert_eq!(engine.verdicts()[1], Some(diff.verdict));
+    }
+
+    // The actual removal of an input can leave a complete (empty) list on the head test.
+    let mut atlas = input_case.clone();
+    let mut head = atlas.base.tests.as_ref().unwrap()[0].clone();
+    head.input_files = Some(vec![]);
+    change_test(&mut atlas, head);
+    let diff = Engine::new(&atlas).unwrap().diff(0, 1);
+    assert_eq!(diff.tests.len(), 1);
+    assert_eq!(
+        diff.tests[0].reason,
+        Reason::InputFile {
+            path: "crates/alpha/fixture.txt".into()
+        }
+    );
+
+    // Less identity evidence escalates the same gap from a binary to its package and the workspace.
+    let mut atlas = input_case;
+    atlas.base.tests.as_mut().unwrap()[0].unresolved = Some(vec!["dynamic input".into()]);
+    let binary = selected(&atlas);
+    atlas.base.tests.as_mut().unwrap()[0].id = None;
+    let package = selected(&atlas);
+    assert!(binary.is_subset(&package));
+    assert!(package.contains("downstream") && !package.contains("outside"));
+    atlas.base.tests.as_mut().unwrap()[0].krate = None;
+    let full = selected(&atlas);
+    assert!(package.is_subset(&full) && full.contains("outside"));
+}
+
+#[test]
+fn unowned_files_widen_commands_to_packages_and_then_the_workspace() {
+    let mut atlas = covered_diff_atlas("crates/alpha/unowned.txt");
+    let engine = Engine::new(&atlas).unwrap();
+    let diff = engine.diff(0, 1);
+    assert_eq!(diff.verdict, atlas_engine::Verdict::Widen);
+    assert!(diff.nextest().contains("rdeps(alpha)"));
+    assert!(diff.tests.iter().any(|t| t.name == "downstream"));
+    assert_eq!(
+        diff.skipped
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        ["outside"]
+    );
+    assert_eq!(
+        golden::diff(&diff)["rules"][4]["evidence"]["packages"],
+        serde_json::json!(["alpha"])
+    );
+
+    atlas.repo.lang = Some("cpp".into());
+    let diff = Engine::new(&atlas).unwrap().diff(0, 1);
+    assert!(diff.skipped.is_empty());
+    assert_eq!(diff.ctest(), "ctest --output-on-failure");
+
+    // CTest widens the known binary by enumerating its registered tests.
+    let mut atlas = covered_diff_atlas("crates/alpha/fixture.txt");
+    atlas.repo.lang = Some("cpp".into());
+    atlas.base.tests.as_mut().unwrap()[0].unresolved = Some(vec!["opaque input".into()]);
+    let diff = Engine::new(&atlas).unwrap().diff(0, 1);
+    assert_eq!(
+        diff.ctest(),
+        "ctest --output-on-failure \\\n  -R '^(reader|peer|unrelated)$'"
+    );
+    assert_eq!(diff.skipped.len(), 2);
+
+    let atlas = covered_diff_atlas("shared/unowned.txt");
+    let diff = Engine::new(&atlas).unwrap().diff(0, 1);
+    assert_eq!(diff.verdict, atlas_engine::Verdict::Full);
+    assert!(diff.skipped.is_empty());
+    assert_eq!(diff.nextest(), "cargo nextest run --workspace");
 }

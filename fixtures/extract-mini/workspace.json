@@ -14,7 +14,8 @@
       ],
       "deps": [
         "shop-core"
-      ]
+      ],
+      "dev_deps": []
     },
     {
       "name": "shop-cli",
@@ -30,7 +31,8 @@
       ],
       "deps": [
         "shop-core"
-      ]
+      ],
+      "dev_deps": []
     },
     {
       "name": "shop-core",
@@ -58,7 +60,8 @@
           "src_path": "crates/shop-core/tests/store.rs"
         }
       ],
-      "deps": []
+      "deps": [],
+      "dev_deps": []
     }
   ]
 }

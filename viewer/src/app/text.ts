@@ -3,7 +3,7 @@ import { ctx, snap, type Fn, type Rule, type Reason, type EdgeV, type Diff, type
 
 export const DLABEL: Record<'add' | 'mod' | 'del', string> = { add: '추가', mod: '수정', del: '삭제' };
 export const dlabel = (d: string): string => DLABEL[d as keyof typeof DLABEL];
-export const RULE_LABEL: Record<Rule['id'], string> = { deps: '의존성 또는 빌드 파일 변경', coupling: '데이터로 결합된 코드 변경', hub: '공통 유틸 변경', dyn: 'dyn 구현체를 거치는 경로' };
+export const RULE_LABEL: Record<Rule['id'], string> = { deps: '의존성 또는 빌드 파일 변경', coupling: '데이터로 결합된 코드 변경', hub: '공통 유틸 변경', coverage: '테스트 의존성 분석 공백', dyn: 'dyn 구현체를 거치는 경로' };
 export const VERDICT: Record<Diff['verdict'], [string, string]> = {
   select: ['선택 실행', '영향받는 테스트만 돌려도 됩니다'],
   widen: ['선택 범위 넓힘', '선택한 테스트에 규칙이 요구하는 범위를 더해 돌립니다'],
@@ -32,9 +32,10 @@ const groupOf = (id: string) => {
   if (!g) throw new Error('coupling ' + id + ' not in the data');
   return g;
 };
-type Ev = { paths: string[]; groups: string[]; fns: string[]; crates: string[] };
+type Ev = { gaps: string[]; packages: string[]; paths: string[]; groups: string[]; fns: string[]; crates: string[] };
 export function ruleDetail(r: Rule): string {
   const ev = r.evidence as Partial<Ev>, { COUPLINGS, POLICY } = ctx(), F = snap().F;
+  if (r.id === 'coverage') return [...(ev.gaps || []), ...(ev.paths || []), ...(ev.packages || [])].join(', ');
   if (r.id === 'deps') return r.hit ? (ev.paths || []).join(', ') + ' 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다.' : (POLICY.fullRunLabel || '전체 실행 대상 파일') + ' 변경 없음';
   if (r.id === 'coupling') return r.hit ? (ev.groups || []).map(id => groupOf(id).label + ': ' + groupOf(id).note).join(' ') + ' 결합된 쪽에 닿는 테스트를 함께 고른다.'
     : (COUPLINGS.length ? '등록된 데이터 결합(' + COUPLINGS.map(g => g.label).join(', ') + ')에 닿는 변경 없음' : '등록된 데이터 결합 없음');
@@ -43,6 +44,7 @@ export function ruleDetail(r: Rule): string {
 }
 export function reasonText(r: Reason): string {
   const F = snap().F;
+  if (r.kind === 'coverage') return '분석 공백으로 확대된 실행 범위';
   if (r.kind === 'new') return '이 비교에서 추가된 테스트';
   if (r.kind === 'dep') return ({ const: '상수 변경', type: '타입 스키마 변경', helper: '테스트 헬퍼 변경' })[r.depKind] + ' · ' + r.id;
   if (r.kind === 'inputFile') return '입력 파일 변경: ' + r.path;

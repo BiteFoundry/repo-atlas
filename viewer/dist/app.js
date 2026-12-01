@@ -1,6 +1,6 @@
 "use strict";
 (() => {
-  // ../../atlas-include-1796005282451/viewer/node_modules/solid-js/dist/solid.js
+  // node_modules/solid-js/dist/solid.js
   var sharedConfig = {
     context: void 0,
     registry: void 0,
@@ -703,7 +703,7 @@
     return createMemo(mapArray(() => props.each, props.children, fallback || void 0));
   }
 
-  // ../../atlas-include-1796005282451/viewer/node_modules/solid-js/web/dist/web.js
+  // node_modules/solid-js/web/dist/web.js
   var booleans = [
     "allowfullscreen",
     "async",
@@ -1108,7 +1108,7 @@
   // src/app/text.ts
   var DLABEL = { add: "추가", mod: "수정", del: "삭제" };
   var dlabel = (d) => DLABEL[d];
-  var RULE_LABEL = { deps: "의존성 또는 빌드 파일 변경", coupling: "데이터로 결합된 코드 변경", hub: "공통 유틸 변경", dyn: "dyn 구현체를 거치는 경로" };
+  var RULE_LABEL = { deps: "의존성 또는 빌드 파일 변경", coupling: "데이터로 결합된 코드 변경", hub: "공통 유틸 변경", coverage: "테스트 의존성 분석 공백", dyn: "dyn 구현체를 거치는 경로" };
   var VERDICT = {
     select: ["선택 실행", "영향받는 테스트만 돌려도 됩니다"],
     widen: ["선택 범위 넓힘", "선택한 테스트에 규칙이 요구하는 범위를 더해 돌립니다"],
@@ -1138,6 +1138,7 @@
   };
   function ruleDetail(r) {
     const ev = r.evidence, { COUPLINGS, POLICY } = ctx(), F = snap().F;
+    if (r.id === "coverage") return [...ev.gaps || [], ...ev.paths || [], ...ev.packages || []].join(", ");
     if (r.id === "deps") return r.hit ? (ev.paths || []).join(", ") + " 변경. 함수 diff에 드러나지 않는 동작 변화가 있을 수 있다." : (POLICY.fullRunLabel || "전체 실행 대상 파일") + " 변경 없음";
     if (r.id === "coupling") return r.hit ? (ev.groups || []).map((id) => groupOf(id).label + ": " + groupOf(id).note).join(" ") + " 결합된 쪽에 닿는 테스트를 함께 고른다." : COUPLINGS.length ? "등록된 데이터 결합(" + COUPLINGS.map((g) => g.label).join(", ") + ")에 닿는 변경 없음" : "등록된 데이터 결합 없음";
     if (r.id === "hub") return r.hit ? (ev.fns || []).map((id) => F[id].name).join(", ") + " 변경. 호출 지점이 많아 " + (ev.crates || []).join(", ") + "에 의존하는 " + unit() + " 전체 테스트로 넓힌다." : "공통 유틸로 표시된 함수 변경 없음";
@@ -1145,6 +1146,7 @@
   }
   function reasonText(r) {
     const F = snap().F;
+    if (r.kind === "coverage") return "분석 공백으로 확대된 실행 범위";
     if (r.kind === "new") return "이 비교에서 추가된 테스트";
     if (r.kind === "dep") return { const: "상수 변경", type: "타입 스키마 변경", helper: "테스트 헬퍼 변경" }[r.depKind] + " · " + r.id;
     if (r.kind === "inputFile") return "입력 파일 변경: " + r.path;
@@ -4180,7 +4182,7 @@
         })());
         insert(_el$173, total, null);
         insert(_el$173, (() => {
-          var _c$16 = memo(() => !!(D.verdict === "widen" && D.hubCrates.length));
+          var _c$16 = memo(() => !!(D.verdict === "widen" && D.packageScope.length));
           return () => _c$16() ? " + " + unit() + " 범위" : "";
         })(), null);
         createRenderEffect(() => className(_el$148, "verdict v-" + D.verdict));

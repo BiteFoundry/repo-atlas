@@ -77,6 +77,7 @@ fn rule_label(id: RuleId) -> &'static str {
     match id {
         RuleId::Deps => "의존성 또는 빌드 파일 변경",
         RuleId::Coupling => "데이터로 결합된 코드 변경",
+        RuleId::Coverage => "테스트 의존성 분석 공백",
         RuleId::Hub => "공통 유틸 변경",
         RuleId::Dyn => "dyn 구현체를 거치는 경로",
     }
@@ -165,6 +166,7 @@ pub fn text(engine: &Engine<'_>, d: &Diff<'_>, base: &Snapshot<'_>, head: &Snaps
     let _ = writeln!(s, "\n다시 돌릴 테스트 {} / {total}", d.tests.len());
     for t in &d.tests {
         let why = match &t.reason {
+            Reason::Coverage => "분석 공백으로 확대된 실행 범위".into(),
             Reason::New => "이 비교에서 추가된 테스트".to_string(),
             Reason::Call { function, d } => {
                 format!(
