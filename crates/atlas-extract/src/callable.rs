@@ -31,7 +31,7 @@ use crate::syntax::{
     BindPat, CallArgs, CallableBind, CallableExpr, CallableFieldAssign, CallableFieldWrite,
     ClosureInfo, IndirectCall, MacroClosure, Syntax,
 };
-use crate::{Ctx, PhaseTiming, trait_name};
+use crate::{Ctx, PhaseTiming, trait_key};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
@@ -146,11 +146,11 @@ pub(crate) struct ExecEvidence {
 }
 
 impl ExecEvidence {
-    pub(crate) fn analyze(
-        ctx: &Ctx<'_>,
+    pub(crate) fn analyze<'a>(
+        ctx: &Ctx<'a>,
         members: &HashSet<&str>,
         skip_doc: &[bool],
-        impls: &crate::TraitImpls<'_>,
+        impls: &crate::TraitImpls<'a>,
         found: &adapters::Found,
         timings: &mut Vec<PhaseTiming>,
     ) -> Self {
@@ -267,9 +267,9 @@ struct WorkspaceParamSummary<'a> {
     passthrough_params: HashMap<usize, usize>,
     /// Workspace `Def` index -> whether `FnSig::inputs[0]` is `self`.
     has_self: Vec<bool>,
-    /// Workspace trait `(trait_name, method_name)` -> parameter indices (in `FnSig::inputs`)
+    /// Workspace trait `(trait_symbol, method_name)` -> parameter indices (in `FnSig::inputs`)
     /// that at least one implementation executes (or whose trait signature declares callable).
-    trait_exec_params: HashMap<(String, String), HashSet<usize>>,
+    trait_exec_params: HashMap<(&'a str, &'a str), HashSet<usize>>,
     /// SCIP field symbols that are read and executed somewhere in the workspace
     /// (e.g. `SessionDeps::make_meter`).
     executed_fields: HashSet<&'a str>,
@@ -1137,9 +1137,8 @@ fn macro_callee_executes(
     }
     if ctx.ix.is_trait_method(raw)
         && let Some(sym) = Symbol::parse(raw)
-        && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
+        && let Some(key) = trait_key(raw, &sym)
     {
-        let key = (trait_name(tr).to_string(), m.to_string());
         if ws
             .trait_exec_params
             .get(&key)
@@ -1147,7 +1146,7 @@ fn macro_callee_executes(
         {
             return (true, false);
         }
-        if let Some(list) = crate::trait_key(raw, &sym).and_then(|key| impls.get(&key))
+        if let Some(list) = impls.get(&key)
             && list
                 .iter()
                 .any(|imp| ws.exec_params.get(imp).is_some_and(|s| !s.is_empty()))
@@ -1236,9 +1235,8 @@ fn call_executes_arg(
         // 3. Workspace trait method call.
         if ctx.ix.is_trait_method(raw)
             && let Some(sym) = Symbol::parse(raw)
-            && let (Some(tr), Some(m)) = (sym.owner_type(), sym.method())
+            && let Some(key) = trait_key(raw, &sym)
         {
-            let key = (trait_name(tr).to_string(), m.to_string());
             if let Some(ps) = ws.trait_exec_params.get(&key) {
                 let p_idx = call_arg_to_param(ca.method, true, arg_idx);
                 if ps.contains(&p_idx) || (!ca.method && ps.contains(&arg_idx)) {
@@ -1610,7 +1608,7 @@ fn sig_returns_callback_factory(sig: &str) -> bool {
 fn analyze_workspace_params<'a>(
     ctx: &'a Ctx<'a>,
     skip_doc: &[bool],
-    impls: &crate::TraitImpls<'_>,
+    impls: &crate::TraitImpls<'a>,
     found: &adapters::Found,
     facts: &[DocumentFacts<'_>],
     facts_visited: &mut usize,
@@ -1694,7 +1692,7 @@ fn analyze_workspace_params<'a>(
     let mut runner_exec_args: HashMap<(usize, usize), HashSet<usize>> = HashMap::new();
     let mut local_exec_args = HashSet::new();
     let mut passthrough_params: HashMap<usize, usize> = HashMap::new();
-    let mut trait_exec_params: HashMap<(String, String), HashSet<usize>> = HashMap::new();
+    let mut trait_exec_params: HashMap<(&'a str, &'a str), HashSet<usize>> = HashMap::new();
     let mut executed_fields: HashSet<&'a str> = HashSet::new();
     let mut return_executed_fns: HashSet<usize> = HashSet::new();
 
@@ -1826,10 +1824,7 @@ fn analyze_workspace_params<'a>(
                 for arg_idx in 0..non_self {
                     if sig_param_is_callable(raw_sig, imp_has_self, arg_idx) {
                         let p_idx = call_arg_to_param(imp_has_self, imp_has_self, arg_idx);
-                        trait_exec_params
-                            .entry((tr.to_string(), m.to_string()))
-                            .or_default()
-                            .insert(p_idx);
+                        trait_exec_params.entry((tr, m)).or_default().insert(p_idx);
                     }
                 }
             }
@@ -2418,9 +2413,7 @@ fn analyze_workspace_params<'a>(
         for (&(tr, m), list) in impls {
             for &imp in list {
                 if let Some(ps) = exec_params.get(&imp) {
-                    let entry = trait_exec_params
-                        .entry((tr.to_string(), m.to_string()))
-                        .or_default();
+                    let entry = trait_exec_params.entry((tr, m)).or_default();
                     for &p in ps {
                         changed |= entry.insert(p);
                     }

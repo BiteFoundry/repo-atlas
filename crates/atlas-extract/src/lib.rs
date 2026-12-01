@@ -771,8 +771,11 @@ fn read_sources(
 }
 
 /// Module symbols carrying `#[cfg(...)]` attributes, which everything under them inherits.
-fn cfg_module_symbols(ix: &Index, texts: &[Option<String>]) -> Vec<(String, cfg::CfgExpr)> {
-    let mut out = Vec::new();
+fn cfg_module_symbols<'a>(
+    ix: &'a Index,
+    texts: &[Option<String>],
+) -> HashMap<&'a str, Vec<cfg::CfgExpr>> {
+    let mut out = HashMap::<&str, Vec<_>>::new();
     for (di, d) in ix.documents.iter().enumerate() {
         let Some(text) = &texts[di] else { continue };
         let lines: Vec<&str> = text.lines().collect();
@@ -783,7 +786,7 @@ fn cfg_module_symbols(ix: &Index, texts: &[Option<String>]) -> Vec<(String, cfg:
             {
                 let cfgs = cfg::parse_attrs_str(&it.attrs);
                 if !cfgs.is_empty() {
-                    out.push((def.symbol.to_string(), cfg::CfgExpr::all(cfgs)));
+                    out.entry(&def.symbol).or_default().extend(cfgs);
                 }
             }
         }
@@ -1067,7 +1070,7 @@ fn collect_defs<'a>(
     members: &HashSet<&str>,
     texts: &[Option<String>],
     syntax: &[Option<syntax::Syntax>],
-    cfg_modules: &[(String, cfg::CfgExpr)],
+    cfg_modules: &HashMap<&str, Vec<cfg::CfgExpr>>,
     modules: &DocModules,
     test_dirs: &[String],
     resolved: Option<&workspace::ResolvedFeatures>,
@@ -1134,11 +1137,13 @@ fn collect_defs<'a>(
                     parts.extend(s.cfgs_at(at));
                 }
                 parts.extend(cfg::parse_attrs_str(attrs));
-                for (mod_sym, mod_cfg) in cfg_modules {
-                    if symbol.starts_with(mod_sym.as_str()) {
-                        parts.push(mod_cfg.clone());
-                    }
-                }
+                parts.extend(
+                    symbol
+                        .match_indices('/')
+                        .filter_map(|(end, _)| cfg_modules.get(&symbol[..=end]))
+                        .flatten()
+                        .cloned(),
+                );
                 cfg::CfgExpr::all(parts)
             };
             for def in &d.defs {
@@ -1473,15 +1478,12 @@ fn narrowed_impls<'c, 'a>(
     let narrowed: ImplsBySite = dyn_sites
         .iter()
         .zip(per_site)
-        .map(|(s, a)| {
-            (
-                (s.doc, s.at),
-                s.impls
-                    .iter()
-                    .copied()
-                    .filter(|i| a.as_ref().is_none_or(|a| a.contains(i)))
-                    .collect(),
-            )
+        .map(|(s, allowed)| {
+            let mut impls = s.impls.clone();
+            if let Some(allowed) = allowed {
+                impls.retain(|i| allowed.contains(i));
+            }
+            ((s.doc, s.at), impls)
         })
         .collect();
     let timing = PhaseTiming::new("generic.solve", start, &[("dynamicSites", dyn_sites.len())]);
@@ -1569,7 +1571,7 @@ fn reference_sites(
                     &test_cfg
                 };
                 if let Some(syn) = &ctx.syntax[di]
-                    && cfg::CfgExpr::all(syn.cfgs_at(r.at)).eval(cfg_context) == cfg::Tri::False
+                    && !syn.cfg_active_at(r.at, cfg_context)
                     && !narrowed.contains_key(&(di, r.at))
                 {
                     continue;
@@ -2799,10 +2801,8 @@ impl<'a> Ctx<'a> {
             .documents
             .iter()
             .map(|d| {
-                let p = ws
-                    .packages
-                    .iter()
-                    .position(|p| ws.package_of(&d.path).is_some_and(|q| std::ptr::eq(p, q)))?;
+                let pkg = ws.package_of(&d.path)?;
+                let p = ws.packages.iter().position(|p| std::ptr::eq(p, pkg))?;
                 Some((p, target_of(&ws.packages[p], &d.path)?))
             })
             .collect();
@@ -3057,12 +3057,10 @@ impl<'a> Ctx<'a> {
 
     pub fn target_of_doc(&self, doc: usize) -> Option<BuildUnit> {
         let units = &self.module_units[doc];
-        if units.is_empty() {
-            self.targets[doc]
-        } else if units.len() == 1 {
-            units.keys().next().copied()
-        } else {
-            None
+        match units.len() {
+            0 => self.targets[doc],
+            1 => units.keys().next().copied(),
+            _ => None,
         }
     }
 

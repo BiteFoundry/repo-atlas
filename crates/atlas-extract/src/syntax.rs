@@ -878,6 +878,15 @@ impl Syntax {
         out
     }
 
+    pub(crate) fn cfg_active_at(&self, at: Pos, ctx: &cfg::CfgContext<'_>) -> bool {
+        let inactive = |pred: &CfgExpr| pred.eval(ctx) == cfg::Tri::False;
+        !self.file_cfgs.iter().any(inactive)
+            && self
+                .cfg_ranges
+                .find(at, |i| inactive(&self.cfg_scopes[i].1))
+                .is_none()
+    }
+
     /// Lets go of the room the lists grew into past their length: every parsed file is kept
     /// until the extraction ends.
     fn shrink(&mut self) {
