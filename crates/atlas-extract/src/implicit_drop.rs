@@ -404,8 +404,7 @@ fn parse_mir_functions_as<H>(
                 if t == "}" {
                     let (terminator, span) = bb_lines.pop().map_or((None, None), |line| {
                         let (code, span) = mir_line(line);
-                        let call =
-                            code.starts_with('_') && code.contains(" -> [") && code.contains(" = ");
+                        let call = assigned_call_parts(code).is_some();
                         (Some(code), span.filter(|_| call))
                     });
                     let stmts = if retain_flow {
@@ -850,6 +849,10 @@ struct CachedCall<'a> {
     alternate: OnceLock<Box<CachedCall<'a>>>,
 }
 
+fn assigned_call_parts(terminator: &str) -> Option<(&str, &str)> {
+    terminator.rsplit_once(" -> [")?.0.split_once(" = ")
+}
+
 impl<'a> MirBasicBlock<'a> {
     pub(crate) fn call_before(&self, before: &'a str) -> Option<(Option<u32>, &MirCall<'a>)> {
         let (lhs, rhs) = mir_call_rhs(before);
@@ -884,7 +887,7 @@ impl<'a> MirBasicBlock<'a> {
     }
 
     fn assigned_call(&self) -> Option<(Option<u32>, &MirCall<'a>)> {
-        let (lhs, rhs) = self.terminator?.rsplit_once(" -> [")?.0.split_once(" = ")?;
+        let (lhs, rhs) = assigned_call_parts(self.terminator?)?;
         Some((parse_local_id(lhs), self.call_before(rhs)?.1))
     }
 }
@@ -4404,6 +4407,32 @@ pub(crate) fn analyze_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_coroutine_call_retains_its_source_span() {
+        let span = "src/lib.rs:6:14: 6:30";
+        for (term, is_call) in [
+            (
+                "(((*_3) as variant#2).0: T) = <T as Default>::default() -> [return: bb1]",
+                true,
+            ),
+            ("drop(((*_3) as variant#2).0) -> [return: bb1]", false),
+            ("switchInt(copy _4) -> [0: bb1, otherwise: bb2]", false),
+        ] {
+            let mir = format!(
+                "fn f() -> () {{\n    bb0: {{\n        {term}; // scope 0 at {span}\n    }}\n}}"
+            );
+            let functions = parse_mir_functions(&mir);
+            let block = &functions[0].blocks[&0];
+            assert_eq!(block.call_span.as_deref(), is_call.then_some(span));
+            assert_eq!(
+                block
+                    .assigned_call()
+                    .map(|(dest, call)| (dest, call.callee)),
+                is_call.then_some((None, "<T as Default>::default"))
+            );
+        }
+    }
 
     #[test]
     fn drop_snapshots_cover_normal_and_unwind_sites_and_prune_dead_blocks() {

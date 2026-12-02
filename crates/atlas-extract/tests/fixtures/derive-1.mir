@@ -178,6 +178,18 @@ fn main() -> () {
 fn mystery_from(_1: i32) -> () {
 }
 
+fn keep_mode() -> {async fn body of keep_mode()} {
+}
+
+fn keep_mode::{closure#0}(_1: std::pin::Pin<&mut {async fn body of keep_mode()}>, _2: &mut std::task::Context<'_>) -> std::task::Poll<Mode> {
+    bb0: {
+        switchInt(move _14) -> [0: bb14, 1: bb13, 2: bb12, 3: bb11, otherwise: bb7]; // scope 0 at crates/app/src/main.rs:157:30: 161:2
+    }
+    bb14: {
+        (((*_15) as variant#3).0: Mode) = <Mode as std::default::Default>::default() -> [return: bb1, unwind: bb10]; // scope 0 at crates/app/src/main.rs:158:16: 158:31
+    }
+}
+
 fn Mode::Active(_1: OptInner) -> Mode {
 }
 
