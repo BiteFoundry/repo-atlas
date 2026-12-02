@@ -19,6 +19,7 @@ struct Candidate<'a> {
     module_end: usize,
     trait_ty: Option<String>,
     workspace_trait: Option<&'a str>,
+    workspace_from_arg: bool,
     is_impl: bool,
 }
 
@@ -247,6 +248,16 @@ fn candidates<'a>(
         let trait_ty = trait_def
             .map(|sym| sym.path())
             .or_else(|| impl_of.and_then(|(_, tr)| tr.and_then(path_base)));
+        let workspace_from_arg = trait_ty.as_deref() == Some("core::convert::From")
+            && info.is_some_and(|im| match im.trait_args.as_slice() {
+                [TyRaw::Path { at, .. }] => ctx.symbol_at(d.doc, *at).is_some_and(|sym| {
+                    index.type_def_count.contains_key(&TypeId {
+                        sym: sym.into(),
+                        local_scope: None,
+                    })
+                }),
+                _ => false,
+            });
         let path = d.sym.crate_path();
         let module_len = path.len() - d.sym.item_path().len();
         let lexical_path = (impl_of.is_none() && d.sym.owner_type().is_none())
@@ -305,6 +316,7 @@ fn candidates<'a>(
                 facades,
                 trait_ty: trait_ty.clone(),
                 workspace_trait,
+                workspace_from_arg,
                 is_impl: impl_of.is_some(),
             });
         }
@@ -443,6 +455,20 @@ fn resolve(
                 || c.trait_ty.as_deref().is_none_or(|tr| {
                     !(tr.starts_with("core::fmt::") || tr.starts_with("std::fmt::"))
                 }))
+        {
+            continue;
+        }
+        // The receiver alone cannot distinguish From<u8> from From<Local>.
+        // Keep shortened nominal paths and re-exports eligible.
+        if c.workspace_from_arg
+            && let Some((_, tr)) = written
+            && let Some((_, args)) = parse_mir_type_base_and_args(tr)
+            && let [arg] = args.as_slice()
+            && ((arg.bytes().all(|c| c.is_ascii_alphanumeric()) && path_base(arg).is_none())
+                || arg
+                    .split_once("::")
+                    .is_some_and(|(root, _)| matches!(root, "std" | "core" | "alloc")))
+            && !workspace_type(index, lookup.types, target, arg)
         {
             continue;
         }

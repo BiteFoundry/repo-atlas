@@ -13,7 +13,7 @@
 //!    `base.edges`, guarded by `Edge.ctx` so each caller context only follows its own
 //!    implementations and genuinely inherited default methods.
 //! 3. **Binary closures**: a binary main carries its linked packages to shared functions that
-//!    can reach a dynamic dispatch whose implementations differ by binary.
+//!    can reach a call into an unlinked package or a binary-specific dynamic dispatch.
 //! 4. **Bounded specialization & pruning**: channel/type contexts are capped per function
 //!    and binary closure (`CTX_MAX`), including under direct or mutual recursion.
 //!    Contexts that do not differentiate any reachable edge are pruned completely so graphs
@@ -962,7 +962,7 @@ pub(crate) fn attach_edge_contexts(
     chan_origins: &ChanOrigins<'_>,
     found: &crate::adapters::Found,
     dyn_sites: &[generic::DynSite],
-    edges: &mut [Edge],
+    edges: &mut Vec<Edge>,
     test_targets: &[Vec<usize>],
     timings: &mut [crate::PhaseTiming; 3],
 ) -> HashMap<(usize, usize), Vec<String>> {
@@ -975,6 +975,47 @@ pub(crate) fn attach_edge_contexts(
         return HashMap::new();
     }
     let id_to_def: HashMap<&str, usize> = graph.iter().map(|&i| (ids[i].as_str(), i)).collect();
+    let has_dyn = edges.iter().any(|e| e.kind == EdgeKind::Dyn);
+    let closures = ctx.ws.binary_closures();
+    let main_cids: BTreeMap<usize, Option<u16>> = graph
+        .iter()
+        .copied()
+        .filter_map(|u| {
+            let d = &defs[u];
+            if !d.symbol.ends_with(" main().") {
+                return None;
+            }
+            let key = (
+                d.sym.package.as_str(),
+                ctx.ix.documents[d.doc].path.as_str(),
+            );
+            if let Some(c) = &closures {
+                return Some((u, Some(*c.bin_src.get(&key)?)));
+            }
+            if !has_dyn {
+                return None;
+            }
+            let pkg = ctx.ws.packages.iter().find(|p| p.name == key.0)?;
+            pkg.targets
+                .iter()
+                .any(|t| t.src_path == key.1 && t.kind.iter().any(|k| k == "bin"))
+                .then_some((u, None))
+        })
+        .collect();
+    if let Some(c) = &closures {
+        edges.retain(|edge| {
+            let cid = id_to_def
+                .get(edge.from.as_str())
+                .and_then(|u| main_cids.get(u));
+            match (cid, id_to_def.get(edge.to.as_str())) {
+                (Some(Some(cid)), Some(&v)) => {
+                    is_process_boundary(edge)
+                        || c.linked[usize::from(*cid)].contains(defs[v].sym.package.as_str())
+                }
+                _ => true,
+            }
+        });
+    }
     let chan_sites = &found.chan_sites;
     let edge_by_kind: HashMap<(usize, usize, EdgeKind), usize> = edges
         .iter()
@@ -1304,48 +1345,27 @@ pub(crate) fn attach_edge_contexts(
     // Discover the part of the graph that needs binary provenance before creating contexts.
     // A program is a binary main's linked package set (when Cargo metadata tells them apart)
     // and the `dyn` impls whose concrete type that main never makes.
-    let binary = edges
-        .iter()
-        .any(|e| e.kind == EdgeKind::Dyn)
+    let binary = (!main_cids.is_empty())
         .then(|| {
-            let closures = ctx.ws.binary_closures();
-            let main_cids: BTreeMap<usize, Option<u16>> = graph
-                .iter()
-                .copied()
-                .filter_map(|u| {
-                    let d = &defs[u];
-                    if !d.symbol.ends_with(" main().") {
-                        return None;
-                    }
-                    let key = (
-                        d.sym.package.as_str(),
-                        ctx.ix.documents[d.doc].path.as_str(),
-                    );
-                    let pkg = ctx.ws.packages.iter().find(|p| p.name == key.0)?;
-                    pkg.targets
-                        .iter()
-                        .find(|t| t.src_path == key.1 && t.kind.iter().any(|k| k == "bin"))?;
-                    match &closures {
-                        Some(c) => Some((u, Some(*c.bin_src.get(&key)?))),
-                        None => Some((u, None)),
-                    }
-                })
-                .collect();
             let linked = closures.map(|c| c.linked).unwrap_or_default();
-            let unmade = unmade_impls(
-                ctx,
-                defs,
-                edges,
-                &id_to_def,
-                &out_edges,
-                |main, pkg| {
-                    main_cids[&main].is_none_or(|cid| linked[usize::from(cid)].contains(pkg))
-                },
-                main_cids.keys().copied(),
-            );
+            let mut unmade = if has_dyn {
+                unmade_impls(
+                    ctx,
+                    defs,
+                    edges,
+                    &id_to_def,
+                    &out_edges,
+                    |main, pkg| {
+                        main_cids[&main].is_none_or(|cid| linked[usize::from(cid)].contains(pkg))
+                    },
+                    main_cids.keys().copied(),
+                )
+            } else {
+                HashMap::new()
+            };
             let of_main: Vec<_> = main_cids
                 .iter()
-                .map(|(&u, &cid)| (u, (cid, unmade[&u].clone())))
+                .map(|(&u, &cid)| (u, (cid, unmade.remove(&u).unwrap_or_default())))
                 .collect();
             let mut programs: Vec<_> = of_main.iter().map(|(_, p)| p.clone()).collect();
             programs.sort();
@@ -1356,15 +1376,20 @@ pub(crate) fn attach_edge_contexts(
                 mains.insert(*u, u16::try_from(pid).ok()?);
             }
             let mut reaches: HashSet<_> = edge_by_kind
-                .keys()
-                .filter(|&&(_, v, kind)| {
-                    kind == EdgeKind::Dyn
-                        && (linked
+                .iter()
+                .filter(|&(&(u, v, kind), &ei)| {
+                    let src = defs[u].sym.package.as_str();
+                    let dst = defs[v].sym.package.as_str();
+                    (!is_process_boundary(&edges[ei])
+                        && src != dst
+                        && linked
                             .iter()
-                            .any(|set| !set.contains(defs[v].sym.package.as_str()))
-                            || programs.iter().any(|(_, unmade)| unmade.contains(&v)))
+                            .any(|set| set.contains(src) && !set.contains(dst)))
+                        || (kind == EdgeKind::Dyn
+                            && (linked.iter().any(|set| !set.contains(dst))
+                                || programs.iter().any(|(_, unmade)| unmade.contains(&v))))
                 })
-                .map(|&(u, _, _)| u)
+                .map(|(&(u, _, _), _)| u)
                 .collect();
             if reaches.is_empty() {
                 return None;
@@ -2115,4 +2140,150 @@ fn unmade_impls<'a>(
         out.insert(main, unmade);
     }
     out
+}
+
+// Cargo test executables supply bin: edges. Inject the same edge kind between product mains.
+#[test]
+fn binary_spawn_resets_program_before_entering_the_child_main() {
+    use crate::index::{Document, Index, Range};
+    use crate::workspace::{Package, Target, Workspace};
+    let mut ix = Index::default();
+    let mut defs = Vec::new();
+    let mut ws = Workspace {
+        packages: Vec::new(),
+    };
+    let mut texts = Vec::new();
+    for (pkg, name, kind, deps) in [
+        ("small", "main", "bin", vec!["shared"]),
+        ("full", "main", "bin", vec!["shared", "lock"]),
+        ("shared", "visit", "lib", vec![]),
+        ("lock", "custom", "lib", vec![]),
+    ] {
+        let path = format!("{pkg}/src/{kind}.rs");
+        ws.packages.push(Package {
+            name: pkg.into(),
+            dir: pkg.into(),
+            targets: vec![Target {
+                name: pkg.into(),
+                kind: vec![kind.into()],
+                src_path: path.clone(),
+                ..Default::default()
+            }],
+            deps: Some(deps.into_iter().map(String::from).collect()),
+            ..Default::default()
+        });
+        let symbol = format!("rust-analyzer cargo {pkg} 0.1.0 {name}().");
+        let text = format!("fn {name}() {{}}");
+        let range = Range {
+            start: Pos { line: 0, col: 0 },
+            end: Pos {
+                line: 0,
+                col: text.len() as u32,
+            },
+        };
+        defs.push(Def {
+            sym: Symbol::parse(&symbol).unwrap(),
+            symbol: symbol.into(),
+            doc: ix.documents.len(),
+            at: Pos { line: 0, col: 3 },
+            range,
+            item: crate::source::Item {
+                line: 1,
+                code: text.clone(),
+                attrs: String::new(),
+            },
+            role: Role::Graph,
+            integration: false,
+            cfg: crate::cfg::CfgExpr::True,
+        });
+        ix.documents.push(Document {
+            path,
+            defs: vec![],
+            refs: vec![],
+            locals: vec![],
+            local_occ: vec![],
+            local_info: Default::default(),
+        });
+        texts.push(Some(text));
+    }
+    let ids: Vec<_> = defs.iter().map(|d| d.sym.path()).collect();
+    let by_symbol = crate::index_by_symbol(defs.iter().map(|d| &*d.symbol));
+    let ctx = Ctx::new(
+        &ix,
+        &ws,
+        &defs,
+        &ids,
+        &by_symbol,
+        crate::parse_sources(&texts),
+        &texts,
+    );
+    let members = ws.packages.iter().map(|p| p.name.as_str()).collect();
+    let skip = [false; 4];
+    let input = crate::SiteInputs {
+        ctx: &ctx,
+        skip_doc: &skip,
+        members: &members,
+        resolved: None,
+        target_cfg: None,
+        commands: &[],
+    };
+    let origins = ChanOrigins::analyze(&ctx, &skip);
+    let found = adapters::find(&ctx, &origins);
+    let exec = crate::callable::ExecEvidence::analyze(
+        &ctx,
+        &members,
+        &skip,
+        &Default::default(),
+        &found,
+        &mut vec![],
+    );
+    let (solver, _) = Solver::solve(&input, &mut []);
+    let mut edges: Vec<_> = [
+        (0, 2, EdgeKind::Call, None),
+        (0, 1, EdgeKind::Spawn, Some("bin:full")),
+        (2, 1, EdgeKind::Spawn, Some("bin:full")),
+        (1, 2, EdgeKind::Call, None),
+        (2, 3, EdgeKind::Call, Some("mono")),
+    ]
+    .into_iter()
+    .map(|(from, to, kind, via): (usize, usize, _, _)| Edge {
+        from: ids[from].clone(),
+        to: ids[to].clone(),
+        kind,
+        via: via.map(String::from),
+        ctx: None,
+        cond: None,
+        conf: None,
+    })
+    .collect();
+    attach_edge_contexts(
+        &ctx,
+        &defs,
+        &ids,
+        &[0, 1, 2, 3],
+        &skip,
+        &[vec![], vec![], vec![], vec![]],
+        &exec,
+        &Default::default(),
+        &solver,
+        &origins,
+        &found,
+        &[],
+        &mut edges,
+        &[vec![], vec![], vec![], vec![]],
+        &mut Default::default(),
+    );
+    let edge = |u: usize, v: usize| {
+        edges
+            .iter()
+            .find(|e| e.from == ids[u] && e.to == ids[v])
+            .unwrap()
+    };
+    let parent = edge(0, 2).step_ctx(None)[0];
+    assert!(parent.is_some());
+    assert!(edge(2, 3).step_ctx(parent).is_empty());
+    assert_eq!(edge(0, 1).step_ctx(None), [None]);
+    assert_eq!(edge(2, 1).step_ctx(parent), [None]);
+    let child = edge(1, 2).step_ctx(None)[0];
+    assert!(!edge(2, 3).step_ctx(child).is_empty());
 }
