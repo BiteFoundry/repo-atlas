@@ -1,14 +1,19 @@
 #![forbid(unsafe_code)]
 
+mod entries;
+mod parse;
+mod resolve;
+
+use atlas_extract::config::Config;
 use atlas_model::{
     Atlas,
-    schema::{Base, BaseCommit, Repo},
+    schema::{Base, BaseCommit, Crate, Repo},
 };
-use oxc_allocator::Allocator;
-use oxc_parser::Parser;
-use oxc_span::SourceType;
 use serde::Serialize;
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+};
 
 pub struct Options {
     pub dir: PathBuf,
@@ -48,33 +53,75 @@ pub struct TauriInvoke {
 }
 
 pub fn build(options: &Options) -> anyhow::Result<Built> {
-    let allocator = Allocator::default();
-    let _ = Parser::new(&allocator, "", SourceType::ts()).parse();
+    let config = Config {
+        exclude: options.exclude.clone(),
+        ..Config::default()
+    };
+    let project = parse::Project::load(&options.dir, &options.repo.name, &config)?;
+    let mut graph = resolve::extract(&project);
+    let packages = project
+        .modules
+        .iter()
+        .map(|m| &m.package)
+        .collect::<BTreeSet<_>>();
+    let crates = packages
+        .into_iter()
+        .map(|name| Crate {
+            id: name.clone(),
+            name: name.clone(),
+        })
+        .collect();
+    if graph.entries.commands.is_empty() {
+        for m in &project.modules {
+            let id = format!("{}::<module>", m.id);
+            if project.entries.contains(&m.id)
+                || (project.entries.is_empty() && graph.functions.contains_key(&id))
+            {
+                graph
+                    .functions
+                    .entry(id.clone())
+                    .or_insert_with(|| m.function(&id, &m.ast, 0));
+                graph.entries.command(m, 0, ("TS", "ENTRY", &m.id), &id);
+            }
+        }
+    }
+    graph
+        .entries
+        .export
+        .functions
+        .extend(graph.functions.keys().map(|id| (id.clone(), id.clone())));
     Ok(Built {
         atlas: Atlas {
             schema: atlas_model::SCHEMA.into(),
             repo: Repo {
-                lang: Some("typescript".into()),
+                lang: Some(
+                    if project.typescript {
+                        "typescript"
+                    } else {
+                        "javascript"
+                    }
+                    .into(),
+                ),
                 ..options.repo.clone()
             },
-            crates: Vec::new(),
+            crates,
             index: None,
             base: Base {
                 commit: options.commit.clone(),
-                functions: Vec::new(),
-                edges: Vec::new(),
-                commands: Vec::new(),
+                functions: graph.functions.into_values().collect(),
+                edges: graph.edges.into_values().collect(),
+                commands: graph.entries.commands,
                 test_coverage: None,
                 tests: None,
             },
-            tests: None,
+            tests: (!graph.entries.tests.is_empty()).then_some(graph.entries.tests),
             commits: None,
             couplings: None,
             policy: None,
             ui: None,
             statechart: None,
         },
-        export: TsExport::default(),
-        files: 0,
+        export: graph.entries.export,
+        files: project.modules.len(),
     })
 }

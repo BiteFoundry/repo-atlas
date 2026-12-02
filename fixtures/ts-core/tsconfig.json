@@ -1,0 +1,4 @@
+{
+  // Keep aliases in JSONC so the extractor exercises comments and trailing commas.
+  "compilerOptions": { "baseUrl": "./src", "paths": { "@/*": ["*"], }, },
+}
