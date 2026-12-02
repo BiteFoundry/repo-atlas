@@ -417,13 +417,21 @@ fn operation(line: &str) -> Option<(&str, &str)> {
     matches!(op, "call" | "invoke").then_some((op, args))
 }
 
+fn strip_verbatim(path: &str) -> &str {
+    path.strip_prefix("//?/")
+        .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+        .unwrap_or(path)
+}
+
 fn relative_file(fields: &str, root: &str) -> Option<String> {
     let file = text(fields, "filename: ")?.replace('\\', "/");
+    let file = strip_verbatim(&file);
     let directory = text(fields, ", directory: ")
         .unwrap_or_default()
         .replace('\\', "/");
+    let directory = strip_verbatim(&directory);
     let absolute = if file.starts_with('/') || file.as_bytes().get(1) == Some(&b':') {
-        file
+        file.to_owned()
     } else if directory.is_empty() {
         return Some(file.trim_start_matches("./").into());
     } else {
@@ -443,7 +451,7 @@ pub fn parse_unit_ir<R: BufRead>(mut reader: R, root: &Path, lang: Lang) -> io::
     let root = std::path::absolute(root)?
         .to_string_lossy()
         .replace('\\', "/");
-    let root = format!("{}/", root.trim_end_matches('/'));
+    let root = format!("{}/", strip_verbatim(&root).trim_end_matches('/'));
     let mut unit = UnitIr::default();
     let meta = &mut unit.metadata;
     let cpp = lang == Lang::Cpp;

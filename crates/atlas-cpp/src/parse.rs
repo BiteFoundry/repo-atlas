@@ -171,6 +171,10 @@ pub struct Def {
     /// implicit scope-exit destructors for automatic-storage objects in this body
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implicit_dtors: Vec<ImplicitDtor>,
+    /// destructors of automatic locals whose construction provably always throws, so `-O0` IR
+    /// cleanup does not resurrect dead destructors
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_dtors: Vec<String>,
     /// specialized template receiver bindings observed at call sites in this body
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub template_bindings: Vec<TemplateBinding>,
@@ -273,6 +277,7 @@ impl Tu {
             d.overrides.shrink_to_fit();
             d.calls.shrink_to_fit();
             d.implicit_dtors.shrink_to_fit();
+            d.dead_dtors.shrink_to_fit();
             d.template_bindings.shrink_to_fit();
         }
         self.virtuals.shrink_to_fit();
@@ -833,7 +838,8 @@ impl<'tu> Walker<'_, 'tu> {
         }
         self.calls(e, &mut calls, &mut template_bindings);
         let mut implicit_dtors = Vec::new();
-        self.collect_implicit_dtors(e, &mut implicit_dtors);
+        let mut dead_dtors = Vec::new();
+        self.collect_implicit_dtors(e, &mut implicit_dtors, &mut dead_dtors);
         let key = crate::cli::FnRef {
             usr: usr.0.clone(),
             file: file.clone(),
@@ -866,6 +872,7 @@ impl<'tu> Walker<'_, 'tu> {
             overrides: overridden(&e),
             calls,
             implicit_dtors,
+            dead_dtors,
             template_bindings,
         });
     }
@@ -1390,7 +1397,12 @@ impl<'tu> Walker<'_, 'tu> {
 
     /// Collects implicit scope-exit destructors for automatic-storage local objects (and by-value
     /// parameters) in `e` whose construction can complete.
-    fn collect_implicit_dtors(&mut self, e: Entity, out: &mut Vec<ImplicitDtor>) {
+    fn collect_implicit_dtors(
+        &mut self,
+        e: Entity,
+        out: &mut Vec<ImplicitDtor>,
+        dead: &mut Vec<String>,
+    ) {
         let Some(body) = function_body(&e) else {
             return;
         };
@@ -1417,19 +1429,23 @@ impl<'tu> Walker<'_, 'tu> {
             EntityVisitResult::Recurse
         });
         for var in vars {
-            if local_init_always_throws(&var) {
-                continue;
-            }
-            if let Some(usr) = var
+            let Some(usr) = var
                 .get_type()
                 .and_then(owned_value_class)
                 .and_then(|c| self.user_destructor(c))
-            {
-                out.push(ImplicitDtor {
-                    usr,
-                    at: at_of(&var),
-                });
+            else {
+                continue;
+            };
+            if local_init_always_throws(&var) {
+                if !dead.contains(&usr) {
+                    dead.push(usr);
+                }
+                continue;
             }
+            out.push(ImplicitDtor {
+                usr,
+                at: at_of(&var),
+            });
         }
     }
 

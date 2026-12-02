@@ -1102,6 +1102,11 @@ impl Gather {
                         m.implicit_dtors.push((dtor, ui));
                     }
                 }
+                for usr in d.dead_dtors {
+                    if !m.def.dead_dtors.contains(&usr) {
+                        m.def.dead_dtors.push(usr);
+                    }
+                }
                 for tb in template_bindings {
                     let kept = self.kept_bindings.entry((i, tb.at)).or_default();
                     if !kept.iter().any(|&k| {
@@ -1881,11 +1886,15 @@ fn merge_mono_ir(
         contract_units(&units, &index, Lang::Cpp)
     });
     if let Some(scan) = &scan {
-        for (from, sites) in out.iter_mut().enumerate() {
+        for (from_idx, sites) in out.iter_mut().enumerate() {
             sites.retain(|site| {
-                let from = p.ids[from].as_str();
+                let from = p.ids[from_idx].as_str();
                 let to = p.ids[site.to].as_str();
-                if site.kind == EdgeKind::Call && site.inferred && site.via.is_none() {
+                if site.kind == EdgeKind::Call
+                    && site.inferred
+                    && site.via.is_none()
+                    && !p.merged[from_idx].def.template
+                {
                     return !scan.defined_ids.contains(from) || scan.contains_pair(from, to);
                 }
                 if site.kind == EdgeKind::Dyn
@@ -1924,9 +1933,18 @@ fn merge_mono_ir(
         .flat_map(|(from, sites)| sites.iter().map(move |site| (from, site.to)))
         .collect();
     // The direct evidence wins for a missing pair reachable through both kinds of path.
+    // Suppress `-O0` cleanup destructors for automatic locals whose constructor provably throws.
     for direct in [true, false] {
         for pair in scan.pairs.iter().filter(|pair| pair.direct == direct) {
             let (from, to) = (ids[pair.from.as_str()], ids[pair.to.as_str()]);
+            if p.merged[to].def.kind == FnKind::Destructor
+                && p.merged[from]
+                    .def
+                    .dead_dtors
+                    .contains(&p.merged[to].def.usr)
+            {
+                continue;
+            }
             if existing.insert((from, to)) {
                 out[from].push(Site {
                     to,

@@ -263,15 +263,14 @@ int main() {
         assert!(reaches(&built.atlas, caller, guard_dtor));
     }
 
-    // 2. Borrowed references/pointers, no-destructor types, static locals, and heap new/delete:
-    // 0 automatic scope-exit destructor edges.
+    // 2. Borrowed references/pointers, no-destructor types, and static locals:
+    // 0 destructor edges.
     for caller in [
         "dtor-fixture::borrowed_ref",
         "dtor-fixture::borrowed_const_ref",
         "dtor-fixture::borrowed_ptr",
         "dtor-fixture::no_dtor",
         "dtor-fixture::static_local",
-        "dtor-fixture::heap_only",
     ] {
         assert!(
             find_edge(edges, caller, guard_dtor).is_none(),
@@ -281,6 +280,14 @@ int main() {
             !reaches(&built.atlas, caller, guard_dtor),
             "{caller} must not reach Guard::~Guard"
         );
+    }
+
+    // `delete p` in `heap_only` is not an automatic scope-exit destructor (`implicit dtor`);
+    // when Clang Mono-IR is available it is recorded as a direct call edge.
+    if let Some(e) = find_edge(edges, "dtor-fixture::heap_only", guard_dtor) {
+        assert_eq!(e.kind, EdgeKind::Call);
+        assert_eq!(e.conf, None);
+        assert_eq!(e.via, None);
     }
 
     // 3. Explicit destructor call: direct, non-inferred call edge, count == 1.
@@ -431,8 +438,12 @@ fn cpp_precise_fixture_emits_scoped_guard_dtor_without_cmake() {
     assert_eq!(e.conf, Some(Confidence::Inferred));
     assert_eq!(e.via.as_deref(), Some("implicit dtor"));
     assert_eq!(e.cond, None);
-    assert!(
-        find_edge(&built.atlas.base.edges, &drop_fn, &guard_dtor).is_none(),
-        "precise::drop(Guard*) must not emit an automatic scope destructor edge"
-    );
+    if let Some(e) = find_edge(&built.atlas.base.edges, &drop_fn, &guard_dtor) {
+        assert_eq!(e.kind, EdgeKind::Call);
+        assert_eq!(e.conf, None);
+        assert_eq!(
+            e.via, None,
+            "precise::drop(Guard*) must not emit an automatic scope destructor edge"
+        );
+    }
 }

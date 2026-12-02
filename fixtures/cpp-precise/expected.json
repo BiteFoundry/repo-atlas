@@ -326,6 +326,16 @@
       "note": "friend 함수 본문의 호출"
     },
     {
+      "from": "precise::Text<Char>::Text(const Char *, int)",
+      "to": "precise::View<Char>::View(const Char *, int)",
+      "kind": "call",
+      "at": [
+        "include/precise/text.h:26"
+      ],
+      "stage": "C3",
+      "note": "의존 기반 클래스 초기화 View<Char>(p, n): Clang Mono-IR이 직접 호출로 복구"
+    },
+    {
       "from": "precise::Text<Char>::length() const",
       "to": "precise::View<Char>::size() const",
       "kind": "call",
@@ -679,6 +689,38 @@
       "stage": "C3",
       "conf": "inferred",
       "note": "지역 Guard가 생성되면 스코프를 벗어날 때 소멸한다."
+    },
+    {
+      "from": "precise::drop(Guard *)",
+      "to": "precise::Guard::~Guard()",
+      "kind": "call",
+      "at": [
+        "src/scope.cpp:29"
+      ],
+      "stage": "C3",
+      "note": "delete가 실행하는 직접 소멸자 호출(Mono-IR)"
+    },
+    {
+      "from": "precise::use_envs(Env *)",
+      "to": "precise::Env::~Env()",
+      "kind": "call",
+      "at": [
+        "src/env.cpp:20"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "지역 MemEnv가 스코프를 벗어날 때 상속된 Env::~Env()를 호출한다(Mono-IR)"
+    },
+    {
+      "from": "run_envs() @src/precise.cpp",
+      "to": "precise::Env::~Env()",
+      "kind": "call",
+      "at": [
+        "src/precise.cpp:10"
+      ],
+      "stage": "C3",
+      "conf": "inferred",
+      "note": "지역 DiskEnv/Wrapper가 스코프를 벗어날 때 상속된 Env::~Env()를 호출한다(Mono-IR)"
     }
   ],
   "commands": [
@@ -741,18 +783,7 @@
       "to": "precise::Wrapper::Remove(const char *)",
       "kind": "dyn",
       "why": "같음"
-    },
-    {
-      "from": "precise::drop(Guard *)",
-      "to": "precise::Guard::~Guard()",
-      "kind": "call",
-      "why": "delete의 소멸자 호출. 엣지가 아님(C3-2)"
     }
   ],
-  "outOfScope": [
-    {
-      "what": "Text<Char>::Text의 기반 클래스 초기화 View<Char>(p, n)",
-      "why": "의존 기반 클래스의 초기화는 libclang에서 호출 식으로 나오지 않아 엣지가 없음. 정답에서도 셈하지 않음"
-    }
-  ]
+  "outOfScope": []
 }
