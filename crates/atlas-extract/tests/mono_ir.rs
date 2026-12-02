@@ -1,5 +1,7 @@
-use atlas_extract::mono_ir::{DebugIndex, Scan, scan_ir_files};
-use std::{env, fs};
+use atlas_extract::mono_ir::{
+    DebugIndex, Lang, Scan, contract_units, parse_unit_ir, scan_ir_files,
+};
+use std::{env, fs, path::Path};
 
 fn scan(test: &str, parts: &[&str]) -> Scan {
     let index = DebugIndex::new([
@@ -148,6 +150,84 @@ define void @drop_glue() !dbg !3 {
     let json = serde_json::to_value(result).unwrap();
     assert_eq!(json["pairs"][0]["direct"], false);
     assert_eq!(json["pairs"][1]["direct"], true);
+}
+
+#[test]
+fn cpp_unit_round_trip_omits_self_pairs_and_keeps_only_compiled_definition_ids() {
+    let root = std::path::absolute(".").unwrap();
+    let root_text = root.to_string_lossy().replace('\\', "/");
+    let input = r#"
+define void @recursive() !dbg !1 {
+  call void @recursive()
+  call void @external()
+  ret void
+}
+define void @external() {
+  call void @recursive()
+  ret void
+}
+define void @"??_GA@@"() !dbg !2 {
+  call void @"??1A@@"()
+  ret void
+}
+define void @"??1A@@"() !dbg !2 {
+  call void @recursive()
+  ret void
+}
+!1 = distinct !DISubprogram(name: "recursive", file: !10, line: 10)
+!2 = distinct !DISubprogram(name: "~A", file: !10, line: 20)
+!3 = !DISubprogram(name: "declaration", file: !10, line: 30)
+!10 = !DIFile(filename: "src/test.cc", directory: "$ROOT")
+!11 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus, file: !10)
+"#
+    .replace("$ROOT", &root_text);
+    let unit = parse_unit_ir(input.as_bytes(), &root, Lang::Cpp).unwrap();
+    let json = serde_json::to_string(&unit).unwrap();
+    assert!(!json.contains(&root_text));
+    let unit = serde_json::from_str(&json).unwrap();
+    let index = DebugIndex::new_cpp([
+        ("src/test.cc", 10, "recursive", "recursive", ""),
+        ("src/test.cc", 20, "dtor", "A::~A()", ""),
+        ("src/test.cc", 30, "declaration", "declaration", ""),
+    ]);
+    let scan = contract_units(&[unit], &index, Lang::Cpp);
+    assert_eq!(scan.defined_ids, ["recursive".into(), "dtor".into()].into());
+    assert_eq!(scan.pairs.len(), 1);
+    let pair = &scan.pairs[0];
+    assert_eq!(
+        (&*pair.from, &*pair.to, pair.direct),
+        ("dtor", "recursive", true)
+    );
+    assert_eq!(pair.sample_ir_chain[0].file, Path::new("src/test.cc"));
+}
+
+#[test]
+fn cpp_separate_programs_keep_same_named_definitions_apart() {
+    let index = DebugIndex::new_cpp([
+        ("a.cc", 1, "A:main", "main", ""),
+        ("a.cc", 2, "A:leaf", "leaf", ""),
+        ("b.cc", 1, "B:main", "main", ""),
+        ("b.cc", 2, "B:leaf", "leaf", ""),
+    ]);
+    let ir = r#"
+define void @main() !dbg !1 {
+  call void @leaf()
+  ret void
+}
+define internal void @leaf() !dbg !2 {
+  ret void
+}
+!1 = !DISubprogram(name: "main", file: !10, line: 1)
+!2 = !DISubprogram(name: "leaf", file: !10, line: 2)
+!10 = !DIFile(filename: "$FILE", directory: "$ROOT")
+"#;
+    let result = scan_with_index(
+        "separate-programs",
+        &[&ir.replace("$FILE", "a.cc"), &ir.replace("$FILE", "b.cc")],
+        &index,
+    );
+    let pairs: Vec<_> = result.pairs.iter().map(|p| (&*p.from, &*p.to)).collect();
+    assert_eq!(pairs, [("A:main", "A:leaf"), ("B:main", "B:leaf")]);
 }
 
 #[test]

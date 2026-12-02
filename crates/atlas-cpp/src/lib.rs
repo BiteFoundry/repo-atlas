@@ -1834,6 +1834,95 @@ fn display_names(p: &Placed) -> Vec<String> {
     names
 }
 
+fn merge_mono_ir(
+    tus: &mut [Tu],
+    p: &Placed,
+    codes: &[String],
+    names: &[String],
+    c2: &tests_api::Found,
+    out: &mut [Vec<Site>],
+    indirect: &[indirect::Found],
+) {
+    use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units};
+
+    let units: Vec<_> = tus.iter_mut().filter_map(|tu| tu.ir.take()).collect();
+    let scan = (!units.is_empty()).then(|| {
+        let index = DebugIndex::new_cpp(
+            p.merged
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| c2.graph(i))
+                .map(|(i, m)| {
+                    (
+                        m.def.file.as_str(),
+                        m.def.start.line,
+                        p.ids[i].as_str(),
+                        names[i].as_str(),
+                        codes[i].as_str(),
+                    )
+                }),
+        );
+        contract_units(&units, &index, Lang::Cpp)
+    });
+    if let Some(scan) = &scan {
+        for (from, sites) in out.iter_mut().enumerate() {
+            sites.retain(|site| {
+                let from = p.ids[from].as_str();
+                let to = p.ids[site.to].as_str();
+                if site.kind == EdgeKind::Call && site.inferred && site.via.is_none() {
+                    return !scan.defined_ids.contains(from) || scan.contains_pair(from, to);
+                }
+                if site.kind == EdgeKind::Dyn
+                    && site.via.is_none()
+                    && !scan.vtable_targets.is_empty()
+                {
+                    return scan.vtable_targets.contains(to)
+                        || scan.mono_targets.contains(to)
+                        || scan.defined_ids.contains(to);
+                }
+                true
+            });
+        }
+    }
+    // Preserve existing AST and indirect call kinds before filling gaps from Mono-IR.
+    for e in indirect {
+        out[e.from].push(Site {
+            to: e.to,
+            kind: e.kind,
+            inferred: e.inferred,
+            via: e.via.clone(),
+        });
+    }
+    let Some(scan) = scan else {
+        return;
+    };
+    let ids: HashMap<_, _> = p
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let mut existing: HashSet<_> = out
+        .iter()
+        .enumerate()
+        .flat_map(|(from, sites)| sites.iter().map(move |site| (from, site.to)))
+        .collect();
+    // The direct evidence wins for a missing pair reachable through both kinds of path.
+    for direct in [true, false] {
+        for pair in scan.pairs.iter().filter(|pair| pair.direct == direct) {
+            let (from, to) = (ids[pair.from.as_str()], ids[pair.to.as_str()]);
+            if existing.insert((from, to)) {
+                out[from].push(Site {
+                    to,
+                    kind: EdgeKind::Call,
+                    inferred: !direct,
+                    via: (!direct).then(|| "mono".to_string()),
+                });
+            }
+        }
+    }
+}
+
 /// The graph functions' records, with their code moved in; summaries, templates, hubs and files
 /// counted in the report.
 fn function_records(
@@ -2059,7 +2148,7 @@ fn assemble(
         unresolved_at,
         mut merged,
         bases,
-        tus,
+        mut tus,
         unit_targets,
         ..
     } = gathered;
@@ -2113,14 +2202,10 @@ fn assemble(
         },
     );
     laps.lap("indirect");
-    for e in &ind.edges {
-        out[e.from].push(Site {
-            to: e.to,
-            kind: e.kind,
-            inferred: e.inferred,
-            via: e.via.clone(),
-        });
-    }
+    let names = display_names(&placed);
+    laps.lap("names");
+    merge_mono_ir(&mut tus, &placed, &codes, &names, &c2, &mut out, &ind.edges);
+    laps.lap("mono_ir");
     let mut edges = edge_list(&out, &edge_ctxs, &ids, &c2, &mut report);
     let adj: Vec<Vec<usize>> = out
         .iter()
@@ -2131,8 +2216,6 @@ fn assemble(
     laps.lap("edge_list_tests");
     // 5. hubs and names
     report.hub_threshold = hub_threshold(&call_sites);
-    let names = display_names(&placed);
-    laps.lap("names");
     // 6. records
     let functions = function_records(&placed, codes, &names, &call_sites, &c2, &mut report);
     laps.lap("records");

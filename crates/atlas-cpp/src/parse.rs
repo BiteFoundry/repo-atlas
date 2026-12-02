@@ -1,11 +1,14 @@
 //! One translation unit through libclang: the function definitions in repository files, the calls
 //! in their bodies and the virtual methods they override. What a worker process sends back.
+use atlas_extract::mono_ir::{self, Lang, UnitIr};
 use clang::{
     Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage, StorageClass, TemplateArgument,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// A translation unit to parse: the source file and the compiler arguments of its compile
 /// command, as `compile_commands.json` has them.
@@ -223,6 +226,9 @@ pub struct Tu {
     pub sites: Sites,
     /// C (not C++) by the language clang parsed it in
     pub c: bool,
+    /// Compiled definitions and call evidence, with checkout-relative debug paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir: Option<UnitIr>,
     /// routes, gRPC services and client requests (C2-4)
     #[serde(default, skip_serializing_if = "crate::http::TuHttp::is_empty")]
     pub http: crate::http::TuHttp,
@@ -399,6 +405,7 @@ impl Parser {
             virtuals: Vec::new(),
             sites: Sites::default(),
             c: false,
+            ir: None,
             http: Default::default(),
             cli: crate::cli::Facts::default(),
             tests_api: Default::default(),
@@ -465,8 +472,59 @@ impl Parser {
         prof.lap("tests_api");
         drop(parsed);
         prof.lap("dispose");
+        tu.ir = emit_ir(unit, scope, &args, tu.c);
+        prof.lap("mono_ir");
         prof.finish(&tu);
         tu
+    }
+}
+
+fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], c: bool) -> Option<UnitIr> {
+    let driver = format!(
+        "{}{}",
+        if c { "clang" } else { "clang++" },
+        std::env::consts::EXE_SUFFIX
+    );
+    let beside_libclang = std::env::var_os("LIBCLANG_PATH")
+        .map(PathBuf::from)
+        .or_else(crate::libclang::extra_dir)
+        .and_then(|dir| {
+            let dir = if dir.is_file() { dir.parent()? } else { &dir };
+            let sibling_bin = dir.join("../bin");
+            [dir, sibling_bin.as_path()]
+                .into_iter()
+                .map(|dir| dir.join(&driver))
+                .find(|path| path.is_file())
+        });
+    let mut clang = Command::new(beside_libclang.unwrap_or_else(|| PathBuf::from(driver)))
+        .current_dir(&unit.dir)
+        .args(args)
+        .args([
+            "-S",
+            "-emit-llvm",
+            "-gline-tables-only",
+            "-O0",
+            "-w",
+            "-Wno-error",
+            "-o",
+            "-",
+        ])
+        .arg(&unit.file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = clang.stdout.take().unwrap();
+    let ir = mono_ir::parse_unit_ir(
+        BufReader::with_capacity(256 * 1024, stdout),
+        &scope.root,
+        Lang::Cpp,
+    );
+    if clang.wait().ok()?.success() {
+        ir.ok()
+    } else {
+        None
     }
 }
 
@@ -836,6 +894,9 @@ impl<'tu> Walker<'_, 'tu> {
                         _ => {}
                     }
                 }
+                if !candidates.is_empty() {
+                    filter_overloads(&mut candidates, &c, callee.as_ref());
+                }
                 let mut usrs = Vec::new();
                 for d in &candidates {
                     let d = origin(*d);
@@ -1145,7 +1206,7 @@ impl<'tu> Walker<'_, 'tu> {
             if !self.in_repo(&bound.class) {
                 continue;
             }
-            let mut list = members(bound.class, &tmc.method, tmc.nargs, 0);
+            let mut list = members(bound.class, &tmc.method, Some(tmc.nargs), 0);
             let constant = tmc.constant || bound.constant;
             if constant && list.iter().any(|k| k.is_const_method()) {
                 list.retain(|k| k.is_const_method());
@@ -1670,16 +1731,6 @@ impl<'tu> Walker<'_, 'tu> {
         callee: Option<&Entity<'tu>>,
         around: &Entity<'tu>,
     ) -> Dependent<'tu> {
-        // libclang counts the arguments of a call, not of a dependent construction
-        // (`Action<F>(p)`): those are the expressions after the type
-        let nargs = c.get_arguments().map_or_else(
-            || {
-                let kids = c.get_children();
-                let skip = usize::from(callee.is_some_and(|k| k.is_expression()));
-                kids.iter().skip(skip).filter(|k| k.is_expression()).count()
-            },
-            |a| a.len(),
-        );
         // an operator on operands of builtin types (`node_ != nullptr` with a `Node*`): no
         // function. On a class or a parameter's type it stays unknown: which `operator==`
         // runs depends on the instantiation
@@ -1714,20 +1765,9 @@ impl<'tu> Walker<'_, 'tu> {
         }
         // a member call: `x.f(…)`, `p->f(…)`, `f(…)` on this
         if let Some(callee) = callee.filter(|k| k.get_kind() == EntityKind::MemberRefExpr) {
-            if let Some(list) = callee
-                .get_reference()
-                .filter(|r| r.get_kind() == EntityKind::OverloadedDeclRef)
-                .and_then(|r| r.get_overloaded_declarations())
-                .filter(|l| !l.is_empty())
-            {
-                return Dependent::Candidates(list);
-            }
-            let Some(name) = member_name(callee) else {
-                return Dependent::Unknown;
-            };
             // a const object (`const view<Char>& s`, `this` in a const method) only takes const
             // methods
-            let (class, constant) = match callee.get_children().first() {
+            let (class, constant) = match member_base(callee) {
                 Some(base) => {
                     let Some(t) = base.get_type() else {
                         return Dependent::Unknown;
@@ -1747,9 +1787,16 @@ impl<'tu> Walker<'_, 'tu> {
             if !self.in_repo(&class) {
                 return Dependent::Outside;
             }
-            let mut list = members(class, &name, nargs, 0);
-            if constant && list.iter().any(|k| k.is_const_method()) {
-                list.retain(|k| k.is_const_method());
+            let mut list = callee
+                .get_reference()
+                .filter(|r| r.get_kind() == EntityKind::OverloadedDeclRef)
+                .and_then(|r| r.get_overloaded_declarations())
+                .filter(|list| !list.is_empty())
+                .unwrap_or_else(|| {
+                    member_name(callee).map_or_else(Vec::new, |name| members(class, &name, None, 0))
+                });
+            if constant {
+                list.retain(|k| k.is_const_method() || k.is_static_method());
             }
             return if list.is_empty() {
                 Dependent::Unknown
@@ -1787,7 +1834,6 @@ impl<'tu> Walker<'_, 'tu> {
         let list: Vec<Entity> = all
             .into_iter()
             .filter(|k| !k.is_copy_constructor() && !k.is_move_constructor())
-            .filter(|k| takes(k, nargs))
             .collect();
         if list.is_empty() {
             Dependent::Unknown
@@ -1866,11 +1912,18 @@ fn is_type_param(mut t: clang::Type) -> bool {
     false
 }
 
+fn member_base<'tu>(callee: &Entity<'tu>) -> Option<Entity<'tu>> {
+    callee
+        .get_children()
+        .into_iter()
+        .find(Entity::is_expression)
+}
+
 /// The member a dependent member expression names (`s.size`, `p->template get<T>`): libclang
 /// gives it no name, so it is read from the tokens after the object's.
 fn member_name(callee: &Entity) -> Option<String> {
     let all = callee.get_range()?.tokenize();
-    let skip = match callee.get_children().first() {
+    let skip = match member_base(callee) {
         Some(base) => base.get_range()?.tokenize().len(),
         None => 0,
     };
@@ -1895,7 +1948,12 @@ fn member_name(callee: &Entity) -> Option<String> {
 
 /// The methods named `name` that take `nargs` arguments in `class`, else in its bases (a name
 /// found in the class hides the bases').
-fn members<'tu>(class: Entity<'tu>, name: &str, nargs: usize, depth: usize) -> Vec<Entity<'tu>> {
+fn members<'tu>(
+    class: Entity<'tu>,
+    name: &str,
+    nargs: Option<usize>,
+    depth: usize,
+) -> Vec<Entity<'tu>> {
     if depth > TYPE_DEPTH {
         return Vec::new();
     }
@@ -1913,7 +1971,10 @@ fn members<'tu>(class: Entity<'tu>, name: &str, nargs: usize, depth: usize) -> V
         }
     }
     if !named.is_empty() {
-        return named.into_iter().filter(|k| takes(k, nargs)).collect();
+        return named
+            .into_iter()
+            .filter(|k| nargs.is_none_or(|n| takes(k, n)))
+            .collect();
     }
     let mut out = Vec::new();
     for b in bases {
@@ -1937,28 +1998,294 @@ fn constructors(class: Entity) -> Vec<Entity> {
         .collect()
 }
 
-/// Whether function `f` can take `n` arguments: between its parameters without and with
-/// defaults, or any number for `...` and parameter packs.
+fn parameters<'tu>(f: &Entity<'tu>) -> Vec<Entity<'tu>> {
+    f.get_arguments().unwrap_or_else(|| {
+        f.get_children()
+            .into_iter()
+            .filter(|k| k.get_kind() == EntityKind::ParmDecl)
+            .collect()
+    })
+}
+
+fn parameter_pack(p: &Entity) -> bool {
+    p.get_type()
+        .is_some_and(|t| t.get_display_name().ends_with("..."))
+}
+
+/// Required and fixed parameters, plus a C vararg or template parameter pack.
+fn arity(f: &Entity, params: &[Entity]) -> (usize, usize) {
+    let mut min = 0;
+    let mut max = 0;
+    let mut variadic = f.is_variadic();
+    for p in params {
+        if parameter_pack(p) {
+            variadic = true;
+        } else {
+            max += 1;
+            let default = p.get_children().iter().any(|k| k.is_expression())
+                && p.get_range()
+                    .is_some_and(|r| r.tokenize().iter().any(|t| t.get_spelling() == "="));
+            min += usize::from(!default);
+        }
+    }
+    (min, if variadic { usize::MAX } else { max })
+}
+
 fn takes(f: &Entity, n: usize) -> bool {
-    let params: Vec<Entity> = f
+    let (min, max) = arity(f, &parameters(f));
+    (min..=max).contains(&n)
+}
+
+fn filter_overloads<'tu>(
+    candidates: &mut Vec<Entity<'tu>>,
+    call: &Entity<'tu>,
+    callee: Option<&Entity<'tu>>,
+) {
+    let args = call.get_arguments().unwrap_or_else(|| {
+        let skip = usize::from(callee.is_some_and(|k| k.is_expression()));
+        call.get_children()
+            .into_iter()
+            .skip(skip)
+            .filter(Entity::is_expression)
+            .collect()
+    });
+    let fixed = args
+        .iter()
+        .filter(|arg| arg.get_kind() != EntityKind::PackExpansionExpr)
+        .count();
+    let explicit_template_args = callee
+        .and_then(|e| e.get_range())
+        .is_some_and(|r| r.tokenize().iter().any(|t| t.get_spelling() == "<"));
+    let typed: Vec<_> = args.iter().map(argument_type).collect();
+    candidates.retain(|f| {
+        let params = parameters(f);
+        let (min, max) = arity(f, &params);
+        fixed <= max
+            && (fixed < args.len() || fixed >= min)
+            && args
+                .iter()
+                .zip(&params)
+                .zip(&typed)
+                .take_while(|((arg, param), _)| {
+                    arg.get_kind() != EntityKind::PackExpansionExpr && !parameter_pack(param)
+                })
+                .all(|((_, param), actual)| {
+                    actual.is_none_or(|actual| {
+                        argument_can_bind(actual, param, f, explicit_template_args)
+                    })
+                })
+    });
+    if let [Some(actual)] = typed.as_slice() {
+        // Prefer a viable one-argument overload for a class's own nested type over
+        // an overload for an enclosing template parameter.
+        let matches: HashSet<_> = candidates
+            .iter()
+            .filter_map(|f| {
+                let [param]: [Entity<'_>; 1] = parameters(f).try_into().ok()?;
+                let owner = f.get_semantic_parent()?;
+                let expected = referent(param.get_type()?);
+                nested_argument_matches(actual.ty, expected, owner).then_some(owner)
+            })
+            .collect();
+        if !matches.is_empty() {
+            candidates.retain(|f| {
+                f.get_kind() != EntityKind::Method
+                    || !f
+                        .get_semantic_parent()
+                        .is_some_and(|owner| matches.contains(&owner))
+                    || !parameters(f)
+                        .first()
+                        .and_then(Entity::get_type)
+                        .map(referent)
+                        .is_some_and(|t| {
+                            t.get_kind() == clang::TypeKind::Unexposed
+                                && t.get_declaration().is_none()
+                        })
+            });
+        }
+    }
+}
+
+fn referent(t: clang::Type<'_>) -> clang::Type<'_> {
+    match t.get_kind() {
+        clang::TypeKind::LValueReference | clang::TypeKind::RValueReference => {
+            t.get_pointee_type().unwrap_or(t)
+        }
+        _ => t,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ArgumentType<'tu> {
+    ty: clang::Type<'tu>,
+    constant: bool,
+}
+
+/// Recovers a dependent auto initialized by a named value or a zero-argument member.
+fn auto_initializer(e: Entity<'_>) -> Option<Entity<'_>> {
+    e.get_reference()
+        .filter(|d| d.get_kind() == EntityKind::VarDecl)?
         .get_children()
         .into_iter()
-        .filter(|k| k.get_kind() == EntityKind::ParmDecl)
-        .collect();
-    if f.is_variadic()
-        || params.iter().any(|p| {
-            p.get_range()
-                .is_some_and(|r| r.tokenize().iter().any(|t| t.get_spelling() == "..."))
-        })
+        .find(Entity::is_expression)
+}
+
+fn member_result(call: Entity<'_>) -> Option<(clang::Type<'_>, clang::Type<'_>)> {
+    let callee = call.get_children().into_iter().next()?;
+    if call.get_kind() != EntityKind::CallExpr || call_nargs(&call, Some(&callee)) != 0 {
+        return None;
+    }
+    let receiver = member_base(&callee)?.get_type()?;
+    let class = class_of(receiver)?;
+    let name = member_name(&callee)?;
+    let mut overloads = members(class, &name, Some(0), 0);
+    let constant = is_const_object(receiver);
+    if constant || overloads.iter().any(|m| !m.is_const_method()) {
+        overloads.retain(|m| m.is_const_method() == constant);
+    }
+    let [method] = overloads.as_slice() else {
+        return None;
+    };
+    Some((method.get_result_type()?, referent(receiver)))
+}
+
+fn argument_type<'tu>(e: &Entity<'tu>) -> Option<ArgumentType<'tu>> {
+    use clang::TypeKind as K;
+    let mut ty = referent(e.get_type()?);
+    if ty.get_kind() == K::Auto && ty.get_canonical_type().get_kind() == K::Auto {
+        let init = auto_initializer(*e)?;
+        ty = init.get_type()?;
+        if ty.get_kind() == K::Dependent {
+            ty = member_result(init)?.0;
+        }
+    }
+    // libclang leaves *it dependent even when it is a const T* from a class template.
+    if e.get_kind() == EntityKind::UnaryOperator
+        && ty.get_kind() == K::Dependent
+        && e.get_range()?.tokenize().first()?.get_spelling() == "*"
     {
+        let operand = *e.get_children().first()?;
+        let init = auto_initializer(operand)?;
+        let (result, receiver) = member_result(init)?;
+        let pointee = result.get_canonical_type().get_pointee_type()?;
+        let constant = pointee.is_const_qualified();
+        let ty = class_of(receiver)
+            .and_then(|class| {
+                let name = unqualified(pointee);
+                class_type_bindings(class, receiver)
+                    .find_map(|(param, arg)| (unqualified(param) == name).then_some(arg))
+            })
+            .unwrap_or(pointee);
+        return Some(ArgumentType { ty, constant });
+    }
+    Some(ArgumentType {
+        ty,
+        constant: ty.is_const_qualified(),
+    })
+}
+
+fn class_type_bindings<'tu>(
+    class: Entity<'tu>,
+    ty: clang::Type<'tu>,
+) -> impl Iterator<Item = (clang::Type<'tu>, clang::Type<'tu>)> {
+    class
+        .get_children()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.get_kind(),
+                EntityKind::TemplateTypeParameter
+                    | EntityKind::NonTypeTemplateParameter
+                    | EntityKind::TemplateTemplateParameter
+            )
+        })
+        .zip(ty.get_template_argument_types().unwrap_or_default())
+        .filter_map(|(param, arg)| Some((param.get_type()?, arg?)))
+}
+
+fn unqualified(ty: clang::Type) -> String {
+    let name = ty.get_canonical_type().get_display_name();
+    match name.strip_prefix("const ") {
+        Some(name) => name.to_owned(),
+        None => name,
+    }
+}
+
+fn nested_argument_matches(actual: clang::Type, expected: clang::Type, owner: Entity) -> bool {
+    let nested_here =
+        |ty: clang::Type| ty.get_declaration().and_then(|d| d.get_semantic_parent()) == Some(owner);
+    if !nested_here(actual) || !nested_here(expected) {
+        return false;
+    }
+    let expected = unqualified(expected);
+    if unqualified(actual) == expected {
         return true;
     }
-    // a parameter with a default value has the value's expression under it
-    let required = params
-        .iter()
-        .filter(|p| !p.get_children().iter().any(|k| k.is_expression()))
-        .count();
-    (required..=params.len()).contains(&n)
+    let actual = actual.get_canonical_type();
+    class_of(actual).is_some_and(|class| {
+        class.get_children().iter().any(|m| {
+            (m.get_kind() == EntityKind::ConversionFunction
+                || m.get_template_kind() == Some(EntityKind::ConversionFunction))
+                && m.get_result_type().is_some_and(|t| {
+                    let name = class_type_bindings(class, actual)
+                        .fold(unqualified(t), |name, (param, arg)| {
+                            name.replace(&unqualified(param), &unqualified(arg))
+                        });
+                    name == expected
+                })
+        })
+    })
+}
+
+fn argument_can_bind(
+    actual: ArgumentType,
+    param: &Entity,
+    f: &Entity,
+    explicit_template_args: bool,
+) -> bool {
+    use clang::TypeKind as K;
+    let Some(param_type) = param.get_type() else {
+        return true;
+    };
+    let expected = referent(param_type);
+    // A class without bases or conversion members cannot supply a pointer argument.
+    if expected.get_kind() == K::Pointer
+        && let Some(class) = class_of(actual.ty)
+        && let Some(class) = class.get_template().or_else(|| class.get_definition())
+    {
+        let can_convert = class.get_children().into_iter().any(|m| {
+            matches!(
+                m.get_kind(),
+                EntityKind::ConversionFunction | EntityKind::BaseSpecifier
+            ) || (m.get_kind() == EntityKind::FunctionTemplate
+                && m.get_template_kind() == Some(EntityKind::ConversionFunction))
+        });
+        if !can_convert {
+            return false;
+        }
+    }
+
+    let deduced = |ty: clang::Type| {
+        let name = unqualified(ty);
+        f.get_children().iter().any(|p| {
+            p.get_kind() == EntityKind::TemplateTypeParameter
+                && p.get_type().is_some_and(|t| unqualified(t) == name)
+        })
+    };
+    // A scalar cannot deduce a template parameter from a class specialization.
+    if !explicit_template_args
+        && is_builtin_operand(actual.ty)
+        && let Some(args) = expected.get_template_argument_types()
+        && args.into_iter().flatten().any(deduced)
+    {
+        return false;
+    }
+
+    !(param_type.get_kind() == K::RValueReference
+        && !expected.is_const_qualified()
+        && actual.constant
+        && unqualified(actual.ty) == unqualified(expected)
+        && !deduced(expected))
 }
 
 /// An operand a builtin operator takes: a pointer, `nullptr`, an enum or an arithmetic type.
