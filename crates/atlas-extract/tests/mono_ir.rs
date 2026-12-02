@@ -348,3 +348,51 @@ define void @other() !dbg !4 {
     assert_eq!(result.unresolved_targets.len(), 2);
     assert!(!result.mono_targets.contains("test::drop_glue"));
 }
+
+#[test]
+fn closure_calls_belong_to_the_innermost_source_function() {
+    let index = DebugIndex::new([
+        (
+            "src/lib.rs",
+            1,
+            "owner",
+            "fn owner() {\n fn inner() {\n  measure(|| leaf());\n }\n}",
+        ),
+        (
+            "src/lib.rs",
+            2,
+            "inner",
+            "fn inner() {\n measure(|| leaf());\n}",
+        ),
+        ("src/lib.rs", 6, "measure", ""),
+        ("src/lib.rs", 7, "leaf", ""),
+        ("src/lib.rs", 8, "async_leaf", ""),
+    ]);
+    let result = scan_with_index(
+        "closure-owner",
+        &[r#"
+define void @measure() !dbg !1 {
+  call void @closure()
+  call void @async_leaf(), !dbg !20
+}
+define void @closure() !dbg !2 {
+  call void @leaf()
+}
+define void @leaf() !dbg !3 {
+}
+define void @async_leaf() !dbg !4 {
+}
+!4 = !DISubprogram(name: "async_leaf", file: !10, line: 8)
+!5 = !DISubprogram(name: "async_fn$0", file: !10, line: 3)
+!20 = !DILocation(line: 3, scope: !5, inlinedAt: !21)
+!21 = !DILocation(line: 6, scope: !1)
+!1 = !DISubprogram(name: "measure<{closure_env#0}>", file: !10, line: 6)
+!2 = !DISubprogram(name: "{closure#0}", file: !10, line: 3)
+!3 = !DISubprogram(name: "leaf", file: !10, line: 7)
+!10 = !DIFile(filename: "src/lib.rs", directory: "$ROOT")
+"#],
+        &index,
+    );
+    let pairs: Vec<_> = result.pairs.iter().map(|p| (&*p.from, &*p.to)).collect();
+    assert_eq!(pairs, [("inner", "async_leaf"), ("inner", "leaf")]);
+}
