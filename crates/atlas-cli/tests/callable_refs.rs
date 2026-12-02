@@ -1112,7 +1112,7 @@ fn spawn_scoped_connects_closures_with_expected_kinds() {
         (
             "caller_local_cl_spawn_scoped",
             "cb_local_cl_spawn_scoped",
-            "call",
+            "spawn",
         ),
         ("caller_both_like", "cb_both_a", "spawn"),
         ("caller_both_like", "cb_both_b", "call"),
