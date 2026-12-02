@@ -232,6 +232,31 @@ pub fn wrapper_entry() -> Option<ExitCode> {
     })
 }
 
+/// If Cargo composed `RUSTC_WORKSPACE_WRAPPER` over an outer `RUSTC_WRAPPER`
+/// (e.g. `sccache`), unwrap the inner `rustc` so special `--emit=mir` / `-Z`
+/// invocations bypass the cache wrapper while external deps keep hitting it.
+fn direct_rustc<'a>(prog: &'a OsStr, args: &'a [OsString]) -> (&'a OsStr, &'a [OsString]) {
+    if let Some((first, rest)) = args.split_first()
+        && Path::new(first)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("rustc"))
+    {
+        return (first.as_os_str(), rest);
+    }
+    (prog, args)
+}
+
+fn direct_rustc_str<'a>(prog: &'a str, args: &'a [String]) -> (&'a str, &'a [String]) {
+    if let Some((first, rest)) = args.split_first()
+        && Path::new(first)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("rustc"))
+    {
+        return (first.as_str(), rest);
+    }
+    (prog, args)
+}
+
 fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
     let mut argv = std::env::args_os().skip(1);
     let rustc = argv
@@ -245,6 +270,7 @@ fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
         && std::env::var_os("CARGO_CRATE_NAME").as_deref()
             != Some(OsStr::new("build_script_build"));
     let mut cmd = Command::new(&rustc);
+    let mut unwrapped = false;
     if product
         && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
         && let Some(emit) = args.iter_mut().find(|arg| {
@@ -254,15 +280,26 @@ fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
         })
     {
         emit.push(",llvm-ir");
+        let (real_rustc, real_args) = direct_rustc(&rustc, &args);
+        if real_rustc != rustc.as_os_str() {
+            cmd = Command::new(real_rustc);
+            args = real_args.to_vec();
+            unwrapped = true;
+        }
+        let target_rustc = if unwrapped {
+            cmd.get_program().to_os_string()
+        } else {
+            rustc.clone()
+        };
         // Keep Cargo's workspace-wrapper identity: changing it changes -Cmetadata,
         // symbol names, IR bytes and evidence paths. Dispatch selected products to
         // the versioned emitter after Cargo has constructed the original rustc args.
         if let Some(wrapper) = std::env::var_os(COMBINED_WRAPPER)
-            && rustc.to_str().is_some()
+            && target_rustc.to_str().is_some()
             && args.iter().all(|a| a.to_str().is_some())
         {
             cmd = Command::new(wrapper);
-            cmd.arg(&rustc);
+            cmd.arg(&target_rustc);
         }
         args.extend(
             [
@@ -274,14 +311,21 @@ fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
             .map(OsString::from),
         );
     }
-    if cmd.get_program() == rustc {
+    if cmd.get_program() == rustc
+        || unwrapped
+            && cmd.get_program()
+                != std::env::var_os(COMBINED_WRAPPER)
+                    .as_deref()
+                    .unwrap_or_default()
+    {
         cmd.env_remove(WRAPPER_DIR).env_remove(COMBINED_WRAPPER);
     }
     let result = cmd.args(&args).env_remove(MONO_WRAPPER).status();
     if result.is_err() && cmd.get_program() != rustc {
         // A read-only/noexec cache may allow installation but reject execution.
-        return Ok(Command::new(rustc)
-            .args(args)
+        let (fallback, fallback_args) = direct_rustc(&rustc, &args);
+        return Ok(Command::new(fallback)
+            .args(fallback_args)
             .env_remove(MONO_WRAPPER)
             .env_remove(WRAPPER_DIR)
             .env_remove(COMBINED_WRAPPER)
@@ -391,7 +435,7 @@ fn run_combined_wrapper(plan: &Path) -> anyhow::Result<std::process::ExitStatus>
     let rustc = argv
         .next()
         .ok_or_else(|| anyhow::anyhow!("missing rustc executable"))?;
-    let mut args: Vec<_> = argv.collect();
+    let args: Vec<_> = argv.collect();
     let mut legacy = Command::new(&rustc);
     legacy
         .args(&args)
@@ -416,11 +460,13 @@ fn run_combined_wrapper(plan: &Path) -> anyhow::Result<std::process::ExitStatus>
                 .filter(|a| a.ends_with(".rs"))
                 .any(|a| std::path::absolute(a).is_ok_and(|p| p == u.target.src_path))
     });
-    let mut cmd = Command::new(rustc);
+    let (real_rustc, real_args) = direct_rustc_str(&rustc, &args);
+    let mut cmd = Command::new(real_rustc);
     cmd.env_remove(COMBINED_WRAPPER).env_remove(WRAPPER_DIR);
     let Some(unit) = unit else {
         return Ok(legacy.status()?);
     };
+    let mut args = real_args.to_vec();
     let name = value("--crate-name").unwrap();
     let suffix = args
         .iter()
@@ -519,7 +565,10 @@ fn run_wrapper(dir: &Path) -> anyhow::Result<std::process::ExitStatus> {
             // Cargo check supplies metadata-only dependencies. The MIR pretty-printer
             // writes the same bodies before rustc enters codegen.
             let dest = dir.join(format!("{}.mir", target.index));
-            let mir = cmd
+            let (real_rustc, real_args) = direct_rustc(cmd.get_program(), &args);
+            let mir = Command::new(real_rustc)
+                .args(real_args)
+                .env_remove(WRAPPER_DIR)
                 .env("RUSTC_BOOTSTRAP", "1")
                 .args([
                     "-Zunpretty=mir",
@@ -529,7 +578,6 @@ fn run_wrapper(dir: &Path) -> anyhow::Result<std::process::ExitStatus> {
                 .stdout(std::fs::File::create(&dest)?)
                 .status();
             if !mir.is_ok_and(|exit| exit.success()) {
-                drop(cmd);
                 std::fs::remove_file(dest)?;
             }
         }
@@ -647,7 +695,7 @@ struct ArtifactTarget {
 }
 
 impl CargoArtifact {
-    fn llvm_ir(&self) -> Option<PathBuf> {
+    fn llvm_ir(&self, build_dirs: Option<&(PathBuf, PathBuf)>) -> Option<PathBuf> {
         if let Some(meta) = self
             .filenames
             .iter()
@@ -664,8 +712,51 @@ impl CargoArtifact {
             .as_ref()
             .or_else(|| self.filenames.first())?;
         let name = self.target.name.replace('-', "_");
-        Some(linked.parent()?.join("deps").join(format!("{name}.ll")))
+        let default = linked.parent()?.join("deps").join(format!("{name}.ll"));
+        if default.is_file() {
+            return Some(default);
+        }
+        if let Some((target_dir, build_dir)) = build_dirs
+            && let Ok(rel) = linked.parent()?.strip_prefix(target_dir)
+        {
+            let candidate = build_dir.join(rel).join("deps").join(format!("{name}.ll"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        Some(default)
     }
+}
+
+fn dev_debuginfo_compatible(value: &serde_json::Value) -> bool {
+    matches!(value.as_u64(), Some(1 | 2))
+        || matches!(
+            value.as_str(),
+            Some("line-tables-only" | "limited" | "full")
+        )
+}
+
+fn cargo_build_dirs(
+    (cargo, prefix): &(String, Vec<String>),
+    dir: &Path,
+) -> Option<(PathBuf, PathBuf)> {
+    #[derive(serde::Deserialize)]
+    struct Meta {
+        target_directory: PathBuf,
+        build_directory: Option<PathBuf>,
+    }
+    let out = Command::new(cargo)
+        .args(prefix)
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let meta: Meta = serde_json::from_slice(&out.stdout).ok()?;
+    let build_dir = meta.build_directory?;
+    (build_dir != meta.target_directory).then_some((meta.target_directory, build_dir))
 }
 
 pub struct Compiler<'a> {
@@ -713,9 +804,6 @@ impl Compiler<'_> {
             roots: Vec<usize>,
         }
         let graph: Graph = serde_json::from_slice(&out.stdout).ok()?;
-        if graph.units.iter().any(|u| u.profile["opt_level"] != "0") {
-            return None;
-        }
         let root = std::path::absolute(self.dir).ok()?;
         let mut units = Vec::new();
         for target in targets {
@@ -729,7 +817,8 @@ impl Compiler<'_> {
             if candidates.next().is_some()
                 || !graph.roots.contains(&idx)
                 || unit.profile["name"] != "dev"
-                || unit.profile["debuginfo"] != 2
+                || unit.profile["opt_level"] != "0"
+                || !dev_debuginfo_compatible(&unit.profile["debuginfo"])
                 || unit.profile["debug_assertions"] != true
                 || unit.profile["overflow_checks"] != true
                 || unit.profile["panic"] != "unwind"
@@ -847,14 +936,26 @@ impl Compiler<'_> {
             .split(|&b| b == b'\n')
             .filter_map(|line| serde_json::from_slice::<CargoArtifact>(line).ok())
             .collect();
+        let mut build_dirs: Option<Option<(PathBuf, PathBuf)>> = None;
         let mut verified = Vec::with_capacity(targets.len());
         for target in targets {
             let source = ir.workspace.join(&target.root_file);
             let mut found = records
                 .iter()
                 .filter(|r| r.target.matches(target, &source))
-                .filter_map(|r| Some((r, r.llvm_ir()?)))
-                .filter(|(_, path)| path.is_file());
+                .filter_map(|r| {
+                    let path = r.llvm_ir(None)?;
+                    if path.is_file() {
+                        return Some((r, path));
+                    }
+                    let dirs = build_dirs
+                        .get_or_insert_with(|| {
+                            cargo_build_dirs(&(cargo.clone(), prefix.clone()), self.dir)
+                        })
+                        .as_ref();
+                    let path = r.llvm_ir(dirs)?;
+                    path.is_file().then_some((r, path))
+                });
             let mut text = None;
             if let (Some((record, file)), None) = (found.next(), found.next()) {
                 text = plan.and_then(|plan| record.verified_mir(plan, &file));
@@ -1426,6 +1527,93 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
                 .reason
                 .as_deref()
                 .is_some_and(|r| r.contains("multi-target"))
+        );
+    }
+
+    #[test]
+    fn direct_rustc_unwraps_outer_cache_wrapper() {
+        let args: Vec<OsString> = ["rustc.exe", "--crate-name", "foo"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let (prog, rest) = direct_rustc(OsStr::new("sccache.exe"), &args);
+        assert_eq!(prog, OsStr::new("rustc.exe"));
+        assert_eq!(rest, &args[1..]);
+
+        let plain: Vec<OsString> = ["--crate-name", "foo"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let (prog, rest) = direct_rustc(OsStr::new("rustc.exe"), &plain);
+        assert_eq!(prog, OsStr::new("rustc.exe"));
+        assert_eq!(rest, plain.as_slice());
+    }
+
+    #[test]
+    fn line_tables_and_dep_opt_level_keep_single_pass_and_build_dir_finds_bin_ir() {
+        let temp = TempDirGuard::new("atlas-build-env-compat").unwrap();
+        let root = temp.path();
+        fs::write(
+            root.join("Cargo.toml"),
+            concat!(
+                "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n",
+                "[workspace]\n",
+                "[profile.dev]\ndebug='line-tables-only'\n",
+                "[profile.dev.package.'*']\nopt-level=2\ndebug=false\n",
+            ),
+        )
+        .unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn leaf() -> usize { 1 }\n").unwrap();
+        fs::write(
+            root.join("src/main.rs"),
+            "fn main() { let _ = sample::leaf(); }\n",
+        )
+        .unwrap();
+        let build_dir = root.join("custom-build-dir");
+        fs::create_dir(root.join(".cargo")).unwrap();
+        fs::write(
+            root.join(".cargo/config.toml"),
+            format!(
+                "[build]\nbuild-dir = \"{}\"\n",
+                build_dir.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let workspace = Workspace::load(root).unwrap();
+        let config = Config::default();
+        let features = Features::default();
+        let compiler = Compiler {
+            dir: root,
+            workspace: &workspace,
+            config: &config,
+            features: &features,
+            target_dir: None,
+        };
+        let host = crate::scip_cache::rustc_for_ra(root, "rust-analyzer", &["-vV"])
+            .unwrap()
+            .lines()
+            .find_map(|s| s.strip_prefix("host: "))
+            .unwrap()
+            .to_owned();
+        let env = BuildEnv {
+            index_source: IndexSource::RustAnalyzer,
+            target_triple: Some(host),
+            ..Default::default()
+        };
+        let collected = compiler.collect(&env, Some("rust-analyzer"), true);
+        assert_eq!(collected.times[0].0, "MIR + LLVM IR");
+        assert_eq!(collected.mir.0.len(), 2);
+        let ir = collected.ir.expect("LLVM IR collected under build-dir");
+        assert!(
+            ir.complete,
+            "expected complete IR for lib+bin under build-dir"
+        );
+        assert_eq!(ir.files.len(), 2);
+        assert!(
+            ir.files.iter().all(|p| p.starts_with(&build_dir)),
+            "expected IR files inside custom build-dir: {:?}",
+            ir.files
         );
     }
 }
