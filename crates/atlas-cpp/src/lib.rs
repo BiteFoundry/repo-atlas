@@ -27,6 +27,7 @@ pub mod libclang;
 pub mod parse;
 pub mod paths;
 pub mod poly;
+mod sfinae;
 pub mod tables;
 pub mod tests_api;
 pub mod vendored;

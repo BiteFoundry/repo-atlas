@@ -1,5 +1,6 @@
 //! One translation unit through libclang: the function definitions in repository files, the calls
 //! in their bodies and the virtual methods they override. What a worker process sends back.
+use crate::sfinae;
 use atlas_extract::mono_ir::{self, Lang, UnitIr};
 use clang::{
     Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage, StorageClass, TemplateArgument,
@@ -1353,7 +1354,7 @@ impl<'tu> Walker<'_, 'tu> {
             }
             // Case 2: dependent call forwarding a template type parameter to another repo template
             // function (`inner(h)`).
-            let Some(candidates) = callee.as_ref().and_then(overload_set) else {
+            let Some(mut candidates) = callee.as_ref().and_then(overload_set) else {
                 continue;
             };
             let args = c.get_arguments().unwrap_or_default();
@@ -1368,6 +1369,7 @@ impl<'tu> Walker<'_, 'tu> {
             if arg_sources.iter().all(Option::is_none) {
                 continue;
             }
+            filter_overloads(&mut candidates, &c, callee.as_ref());
             for cand in candidates {
                 let cand = origin(cand);
                 if cand.get_kind() == EntityKind::FunctionTemplate
@@ -2090,27 +2092,25 @@ fn filter_overloads<'tu>(
         .iter()
         .filter(|arg| arg.get_kind() != EntityKind::PackExpansionExpr)
         .count();
-    let explicit_template_args = callee
-        .and_then(|e| e.get_range())
-        .is_some_and(|r| r.tokenize().iter().any(|t| t.get_spelling() == "<"));
+    let callee_tokens = callee.map(sfinae::tokens).unwrap_or_default();
+    let explicit = explicit_argument_count(&callee_tokens);
     let typed: Vec<_> = args.iter().map(argument_type).collect();
+    let first_pack = args
+        .iter()
+        .position(|arg| arg.get_kind() == EntityKind::PackExpansionExpr);
     candidates.retain(|f| {
         let params = parameters(f);
         let (min, max) = arity(f, &params);
+        let inputs = params
+            .iter()
+            .zip(&typed[..first_pack.unwrap_or(typed.len())])
+            .take_while(|(param, _)| !parameter_pack(param));
         fixed <= max
             && (fixed < args.len() || fixed >= min)
-            && args
-                .iter()
-                .zip(&params)
-                .zip(&typed)
-                .take_while(|((arg, param), _)| {
-                    arg.get_kind() != EntityKind::PackExpansionExpr && !parameter_pack(param)
-                })
-                .all(|((_, param), actual)| {
-                    actual.is_none_or(|actual| {
-                        argument_can_bind(actual, param, f, explicit_template_args)
-                    })
-                })
+            && inputs.clone().all(|(param, actual)| {
+                actual.is_none_or(|actual| argument_can_bind(actual, param, f, explicit.is_some()))
+            })
+            && constraints_allow(f, inputs, explicit.unwrap_or(0))
     });
     if let [Some(actual)] = typed.as_slice() {
         // Prefer a viable one-argument overload for a class's own nested type over
@@ -2143,6 +2143,193 @@ fn filter_overloads<'tu>(
     }
 }
 
+fn explicit_argument_count(words: &[String]) -> Option<usize> {
+    let open = words.iter().position(|w| w == "<")?;
+    let (end, args) = words[open + 1..].split_last()?;
+    let countable = end == ">"
+        && !args
+            .iter()
+            .any(|w| matches!(w.as_str(), "<" | ">" | ">>" | "..."));
+    Some(if countable {
+        usize::from(!args.is_empty()) + args.iter().filter(|w| w.as_str() == ",").count()
+    } else {
+        usize::MAX
+    })
+}
+
+fn constraints_allow<'a, 'tu: 'a>(
+    f: &Entity<'tu>,
+    inputs: impl Iterator<Item = (&'a Entity<'tu>, &'a Option<ArgumentType<'tu>>)>,
+    explicit: usize,
+) -> bool {
+    if f.get_kind() != EntityKind::FunctionTemplate {
+        return true;
+    }
+    use EntityKind as E;
+    use clang::TypeKind as K;
+    let template_params: Vec<_> = f
+        .get_children()
+        .into_iter()
+        .filter(|p| {
+            matches!(
+                p.get_kind(),
+                E::TemplateTypeParameter
+                    | E::NonTypeTemplateParameter
+                    | E::TemplateTemplateParameter
+            )
+        })
+        .collect();
+    let deduced = &template_params[explicit.min(template_params.len())..];
+    let bindings: Vec<_> = inputs
+        .filter_map(|(p, actual)| {
+            let ty = p.get_type()?.get_canonical_type();
+            if ty.get_kind() == K::RValueReference {
+                return None;
+            }
+            let expected = referent(ty);
+            let tp = deduced.iter().find(|tp| {
+                tp.get_kind() == E::TemplateTypeParameter
+                    && tp
+                        .get_type()
+                        .is_some_and(|t| unqualified(t) == unqualified(expected))
+            })?;
+            let actual = actual.as_ref()?;
+            let facts = sfinae::TypeFacts::from_type(
+                actual.ty,
+                actual.expr,
+                ty.get_kind() == K::LValueReference && !expected.is_const_qualified(),
+            );
+            Some((*tp, facts))
+        })
+        .collect();
+    template_params
+        .iter()
+        .filter_map(sfinae::enable_if)
+        .all(|expr| {
+            sfinae::evaluate(expr, &bindings, deduced, &detection_fails) != sfinae::Tribool::False
+        })
+}
+
+fn detection_fails(primary: Entity) -> bool {
+    use EntityKind as E;
+    if primary.get_kind() != E::ClassTemplate
+        || !primary.get_children().iter().any(|c| {
+            c.get_kind() == E::BaseSpecifier
+                && c.get_reference().is_some_and(|r| {
+                    r.get_name().as_deref() == Some("false_type") && sfinae::std_decl(r)
+                })
+        })
+    {
+        return false;
+    }
+    let Some(scope) = primary.get_lexical_parent() else {
+        return false;
+    };
+    let mut specializations = scope
+        .get_children()
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c.get_kind(),
+                E::ClassTemplatePartialSpecialization | E::StructDecl | E::ClassDecl
+            ) && c
+                .get_template()
+                .is_some_and(|t| t.get_canonical_entity() == primary.get_canonical_entity())
+        })
+        .peekable();
+    specializations.peek().is_some() && specializations.all(detected_call_fails)
+}
+
+fn detected_call_fails(specialization: Entity) -> bool {
+    use EntityKind as E;
+    let children = specialization.get_children();
+    let [tp, trait_arg, ..] = children.as_slice() else {
+        return false;
+    };
+    if tp.get_kind() != E::TemplateTypeParameter
+        || trait_arg.get_reference() != Some(*tp)
+        || !sfinae::tokens(&specialization)
+            .windows(4)
+            .any(|w| w == ["void_t", "<", "decltype", "("])
+    {
+        return false;
+    }
+    let Some(call) = children.iter().find(|c| c.get_kind() == E::CallExpr) else {
+        return false;
+    };
+    let children = call.get_children();
+    let [callee, declval] = children.as_slice() else {
+        return false;
+    };
+    let declval_children = declval.get_children();
+    let [declval_callee] = declval_children.as_slice() else {
+        return false;
+    };
+    if declval.get_kind() != E::CallExpr
+        || !standard_call(declval_callee, &["declval"])
+        || !declval_callee
+            .get_children()
+            .iter()
+            .any(|c| c.get_kind() == E::TypeRef && c.get_reference() == Some(*tp))
+    {
+        return false;
+    }
+    let overloads = referenced_overloads(callee);
+    !overloads.is_empty() && overloads.iter().all(scalar_cannot_call)
+}
+
+fn scalar_cannot_call(f: &Entity) -> bool {
+    use EntityKind as E;
+    let params = parameters(f);
+    let (min, max) = arity(f, &params);
+    if !(min..=max).contains(&1) {
+        return true;
+    }
+    let Some(expected) = params.first().and_then(Entity::get_type).map(referent) else {
+        return false;
+    };
+    let expected = expected.get_canonical_type();
+    if expected.get_kind() == clang::TypeKind::Pointer {
+        return true;
+    }
+    let children = f.get_children();
+    let template_types = children
+        .iter()
+        .filter(|c| c.get_kind() == E::TemplateTypeParameter)
+        .filter_map(Entity::get_type);
+    template_types.into_iter().any(|t| {
+        let name = unqualified(t);
+        if class_of(expected).is_some() && contains_type_parameter(expected, &name) {
+            return true;
+        }
+        if unqualified(expected) != name {
+            return false;
+        }
+        let member = format!("{name}::");
+        f.get_type()
+            .into_iter()
+            .chain(
+                children
+                    .iter()
+                    .filter(|c| c.get_kind() == E::NonTypeTemplateParameter)
+                    .filter_map(Entity::get_type),
+            )
+            .any(|t| t.get_canonical_type().get_display_name().contains(&member))
+    })
+}
+
+fn referenced_overloads<'tu>(callee: &Entity<'tu>) -> Vec<Entity<'tu>> {
+    overload_set(callee).unwrap_or_else(|| callee.get_reference().into_iter().collect())
+}
+
+fn standard_call(callee: &Entity, names: &[&str]) -> bool {
+    let overloads = referenced_overloads(callee);
+    !overloads.is_empty()
+        && overloads.into_iter().all(|d| {
+            d.get_name().is_some_and(|n| names.contains(&n.as_str())) && sfinae::std_decl(d)
+        })
+}
+
 fn referent(t: clang::Type<'_>) -> clang::Type<'_> {
     match t.get_kind() {
         clang::TypeKind::LValueReference | clang::TypeKind::RValueReference => {
@@ -2156,6 +2343,7 @@ fn referent(t: clang::Type<'_>) -> clang::Type<'_> {
 struct ArgumentType<'tu> {
     ty: clang::Type<'tu>,
     constant: bool,
+    expr: Entity<'tu>,
 }
 
 /// Recovers a dependent auto initialized by a named value or a zero-argument member.
@@ -2196,6 +2384,14 @@ fn argument_type<'tu>(e: &Entity<'tu>) -> Option<ArgumentType<'tu>> {
             ty = member_result(init)?.0;
         }
     }
+    if ty.get_kind() == K::Dependent
+        && e.get_kind() == EntityKind::CallExpr
+        && let [callee, operand] = e.get_children().as_slice()
+        && standard_call(callee, &["move", "forward"])
+    {
+        return argument_type(operand);
+    }
+    let mut constant = ty.is_const_qualified();
     // libclang leaves *it dependent even when it is a const T* from a class template.
     if e.get_kind() == EntityKind::UnaryOperator
         && ty.get_kind() == K::Dependent
@@ -2205,19 +2401,19 @@ fn argument_type<'tu>(e: &Entity<'tu>) -> Option<ArgumentType<'tu>> {
         let init = auto_initializer(operand)?;
         let (result, receiver) = member_result(init)?;
         let pointee = result.get_canonical_type().get_pointee_type()?;
-        let constant = pointee.is_const_qualified();
-        let ty = class_of(receiver)
+        constant = pointee.is_const_qualified();
+        ty = class_of(receiver)
             .and_then(|class| {
                 let name = unqualified(pointee);
                 class_type_bindings(class, receiver)
                     .find_map(|(param, arg)| (unqualified(param) == name).then_some(arg))
             })
             .unwrap_or(pointee);
-        return Some(ArgumentType { ty, constant });
     }
     Some(ArgumentType {
         ty,
-        constant: ty.is_const_qualified(),
+        constant,
+        expr: *e,
     })
 }
 
@@ -2285,6 +2481,9 @@ fn argument_can_bind(
         return true;
     };
     let expected = referent(param_type);
+    if recursive_binding(actual.ty, expected) {
+        return false;
+    }
     // A class without bases or conversion members cannot supply a pointer argument.
     if expected.get_kind() == K::Pointer
         && let Some(class) = class_of(actual.ty)
@@ -2323,6 +2522,73 @@ fn argument_can_bind(
         && actual.constant
         && unqualified(actual.ty) == unqualified(expected)
         && !deduced(expected))
+}
+
+fn contains_type_parameter(ty: clang::Type, parameter: &str) -> bool {
+    let ty = ty.get_canonical_type();
+    unqualified(ty) == parameter
+        || ty
+            .get_pointee_type()
+            .is_some_and(|t| contains_type_parameter(t, parameter))
+        || ty.get_template_argument_types().is_some_and(|args| {
+            args.into_iter()
+                .flatten()
+                .any(|t| contains_type_parameter(t, parameter))
+        })
+}
+
+fn recursive_binding(actual: clang::Type, expected: clang::Type) -> bool {
+    use EntityKind as E;
+    let parameter = unqualified(actual);
+    let expected = expected.get_canonical_type();
+    if !parameter
+        .strip_prefix("type-parameter-")
+        .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit() || c == b'-'))
+        || !contains_type_parameter(expected, &parameter)
+    {
+        return false;
+    }
+    let Some(class) = expected
+        .get_declaration()
+        .filter(|c| c.get_kind() == E::ClassTemplate)
+        .and_then(|c| c.get_definition())
+    else {
+        return false;
+    };
+    !class.get_children().into_iter().any(|ctor| {
+        if (ctor.get_kind() != E::Constructor && ctor.get_template_kind() != Some(E::Constructor))
+            || ctor.is_copy_constructor()
+            || ctor.is_move_constructor()
+            || !takes(&ctor, 1)
+        {
+            return false;
+        }
+        let Some(input) = parameters(&ctor)
+            .first()
+            .and_then(Entity::get_type)
+            .map(referent)
+        else {
+            return false;
+        };
+        let name = unqualified(input);
+        let accepts = class_type_bindings(class, expected)
+            .any(|(p, a)| unqualified(p) == name && unqualified(a) == parameter)
+            || ctor.get_children().iter().any(|c| {
+                c.get_kind() == E::TemplateTypeParameter
+                    && c.get_type().is_some_and(|t| unqualified(t) == name)
+            });
+        accepts
+            && !ctor.get_children().iter().any(|p| {
+                matches!(
+                    p.get_kind(),
+                    E::TemplateTypeParameter | E::NonTypeTemplateParameter
+                ) && sfinae::enable_if(p).is_some()
+            })
+            && !sfinae::tokens(&ctor)
+                .iter()
+                .take_while(|w| w.as_str() != "{")
+                .any(|w| w == "explicit" || w == "requires")
+    })
 }
 
 /// An operand a builtin operator takes: a pointer, `nullptr`, an enum or an arithmetic type.
