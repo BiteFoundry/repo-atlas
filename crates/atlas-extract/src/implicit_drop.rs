@@ -1246,6 +1246,391 @@ fn is_infallible_option_method(callee: &str) -> bool {
     })
 }
 
+/// Extracts the base type path from a MIR parameter type like `&'a mut sub::Foo<T>`.
+fn strip_receiver_ty(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(rest) = s.strip_prefix('&') {
+        s = rest.trim_start();
+        if let Some(after_lt) = s.strip_prefix('\'') {
+            let end = after_lt
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(after_lt.len());
+            s = after_lt[end..].trim_start();
+        }
+        if let Some(after_mut) = s.strip_prefix("mut ") {
+            s = after_mut.trim_start();
+        }
+    }
+    strip_mir_generics(s)
+}
+
+fn find_matching_angle(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_as(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' | b'(' | b'[' => depth += 1,
+            b'>' | b')' | b']' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 && s[i..].starts_with(" as ") => {
+                return Some((&s[..i], &s[i + 4..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_mir_generics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("::::", "::")
+        .trim_matches(':')
+        .trim()
+        .to_string()
+}
+
+fn qualify_crate_path(path: &str, crate_name: Option<&str>) -> String {
+    let path = path.trim_start_matches("::");
+    let Some(c) = crate_name else {
+        return path.to_string();
+    };
+    if path.is_empty()
+        || path == c
+        || path
+            .strip_prefix(c)
+            .is_some_and(|rest| rest.starts_with("::"))
+        || matches!(
+            path.split("::").next(),
+            Some("std" | "core" | "alloc" | "proc_macro")
+        )
+    {
+        path.to_string()
+    } else {
+        format!("{c}::{path}")
+    }
+}
+
+/// Parses a MIR call callee into either a `<Ty as Clone>::clone` type path or a normal path key.
+enum ParsedCalleeKind {
+    CloneTy(String),
+    Path(String),
+}
+
+fn parse_mir_callee_kind(callee: &str) -> Option<ParsedCalleeKind> {
+    let s = callee.trim();
+    let s = s.strip_prefix("const ").unwrap_or(s).trim();
+    if s.starts_with('<') {
+        let close = find_matching_angle(s)?;
+        let inner = s[1..close].trim();
+        let tail = s[close + 1..].trim().strip_prefix("::")?;
+        let method = mir_turbofish(tail).0.trim();
+        if method.is_empty() {
+            return None;
+        }
+        if let Some((ty, trait_part)) = split_top_level_as(inner) {
+            let trait_last = mir_turbofish(trait_part.trim())
+                .0
+                .rsplit("::")
+                .next()
+                .unwrap_or("");
+            if trait_last == "Clone" && method == "clone" {
+                let ty_base = strip_mir_generics(ty.trim());
+                return (!ty_base.is_empty()).then_some(ParsedCalleeKind::CloneTy(ty_base));
+            }
+            return None;
+        }
+        let ty_base = strip_mir_generics(inner.strip_prefix("impl ").unwrap_or(inner).trim());
+        return (!ty_base.is_empty())
+            .then(|| ParsedCalleeKind::Path(format!("{ty_base}::{method}")));
+    }
+    let path = strip_mir_generics(s);
+    (!path.is_empty()).then_some(ParsedCalleeKind::Path(path))
+}
+
+fn is_std_arc_or_rc_clone(path: &str) -> bool {
+    matches!(
+        path,
+        "std::sync::Arc::clone"
+            | "alloc::sync::Arc::clone"
+            | "Arc::clone"
+            | "std::rc::Rc::clone"
+            | "alloc::rc::Rc::clone"
+            | "Rc::clone"
+    )
+}
+
+fn is_infallible_clone_callee_standalone(callee: &str) -> bool {
+    match parse_mir_callee_kind(callee) {
+        Some(ParsedCalleeKind::CloneTy(_)) => true,
+        Some(ParsedCalleeKind::Path(p)) => is_std_arc_or_rc_clone(&p),
+        None => false,
+    }
+}
+
+/// Keys describing one parsed workspace MIR function for nounwind lookup.
+struct MirFnIdentity {
+    /// Inherent or free-function key (`crate::mod::Ty::method` or `crate::mod::func`).
+    path_key: String,
+    /// `(prev_seg_or_empty, last_seg)` tail for matching omitted intermediate modules.
+    path_tail: (String, String),
+    /// When `method == "clone"` on `&Ty`, `(ty_last_seg, full_ty_qual)`.
+    clone_ty: Option<(String, String)>,
+}
+
+fn mir_fn_identity(func: &ParsedMirFn<'_>, crate_name: Option<&str>) -> Option<MirFnIdentity> {
+    match &func.header {
+        MirFnHeader::PathFn { segments } => {
+            let last = segments.last()?.clone();
+            let prev = segments
+                .len()
+                .checked_sub(2)
+                .map(|i| segments[i].clone())
+                .unwrap_or_default();
+            let path_key = qualify_crate_path(&segments.join("::"), crate_name);
+            Some(MirFnIdentity {
+                path_key,
+                path_tail: (prev, last),
+                clone_ty: None,
+            })
+        }
+        MirFnHeader::ImplMethod {
+            module_prefix,
+            method,
+            ..
+        } => {
+            let (_, first_ty) = func.params.first()?;
+            let ty_base = strip_receiver_ty(first_ty);
+            if ty_base.is_empty() {
+                return None;
+            }
+            let ty_last = ty_base.rsplit("::").next().unwrap_or(&ty_base).to_string();
+            let full_ty = if !module_prefix.is_empty() && !ty_base.contains("::") {
+                format!("{}::{ty_base}", module_prefix.join("::"))
+            } else {
+                ty_base
+            };
+            let full_ty_qual = qualify_crate_path(&full_ty, crate_name);
+            let clone_ty = (method == "clone"
+                && func.params.len() == 1
+                && first_ty.trim_start().starts_with('&'))
+            .then(|| (ty_last.clone(), full_ty_qual.clone()));
+            Some(MirFnIdentity {
+                path_key: format!("{full_ty_qual}::{method}"),
+                path_tail: (ty_last, method.clone()),
+                clone_ty,
+            })
+        }
+    }
+}
+
+struct NounwindSummary {
+    nounwind_paths: FxHashSet<String>,
+    by_tail: FxHashMap<(String, String), Vec<(String, bool)>>,
+    clones_by_ty: FxHashMap<String, Vec<(String, bool)>>,
+}
+
+impl NounwindSummary {
+    fn is_infallible(&self, callee: &str, caller_crate: Option<&str>) -> bool {
+        if is_infallible_vec_method(callee) || is_infallible_option_method(callee) {
+            return true;
+        }
+        match parse_mir_callee_kind(callee) {
+            Some(ParsedCalleeKind::CloneTy(ty_base)) => {
+                if matches!(ty_base.split("::").next(), Some("std" | "core" | "alloc")) {
+                    return true;
+                }
+                let ty_last = ty_base.rsplit("::").next().unwrap_or(&ty_base);
+                let Some(entries) = self.clones_by_ty.get(ty_last) else {
+                    return true;
+                };
+                let ty_qual = qualify_crate_path(&ty_base, caller_crate);
+                let mut matched_any = false;
+                for (full_ty, is_nw) in entries {
+                    if mir_base::matches_path(full_ty, &ty_qual)
+                        || mir_base::matches_path(full_ty, &ty_base)
+                    {
+                        matched_any = true;
+                        if !*is_nw {
+                            return false;
+                        }
+                    }
+                }
+                let _ = matched_any;
+                true
+            }
+            Some(ParsedCalleeKind::Path(path)) => {
+                if is_std_arc_or_rc_clone(&path) {
+                    return true;
+                }
+                let qual = qualify_crate_path(&path, caller_crate);
+                if self.nounwind_paths.contains(&qual) || self.nounwind_paths.contains(&path) {
+                    return true;
+                }
+                let mut parts = path.rsplit("::");
+                let Some(last) = parts.next() else {
+                    return false;
+                };
+                let prev = parts.next().unwrap_or("");
+                let Some(entries) = self.by_tail.get(&(prev.to_string(), last.to_string())) else {
+                    return false;
+                };
+                let mut matched_any = false;
+                for (full_key, is_nw) in entries {
+                    if mir_base::matches_path(full_key, &qual)
+                        || mir_base::matches_path(full_key, &path)
+                    {
+                        matched_any = true;
+                        if !*is_nw {
+                            return false;
+                        }
+                    }
+                }
+                matched_any
+            }
+            None => false,
+        }
+    }
+}
+
+/// Bottom-up fixed point over parsed workspace MIR: marks workspace functions (getters,
+/// `#[derive(Clone)]`, etc.) whose normal blocks have no `assert`, `drop`, indirect call, or
+/// fallible callee as `nounwind`.
+fn compute_nounwind_summary<'a>(
+    units: impl IntoIterator<Item = (Option<&'a str>, &'a [ParsedMirFn<'a>])>,
+) -> NounwindSummary {
+    let mut summary = NounwindSummary {
+        nounwind_paths: FxHashSet::default(),
+        by_tail: FxHashMap::default(),
+        clones_by_ty: FxHashMap::default(),
+    };
+    struct Candidate<'a> {
+        id: MirFnIdentity,
+        crate_name: Option<&'a str>,
+        callees: Vec<&'a str>,
+        tail_idx: usize,
+        clone_idx: Option<usize>,
+    }
+    let mut candidates: Vec<Candidate<'a>> = Vec::new();
+    for (cname, fns) in units {
+        for func in fns {
+            let Some(id) = mir_fn_identity(func, cname) else {
+                continue;
+            };
+            let tail_vec = summary.by_tail.entry(id.path_tail.clone()).or_default();
+            let tail_idx = tail_vec.len();
+            tail_vec.push((id.path_key.clone(), false));
+            let clone_idx = id.clone_ty.as_ref().map(|(ty_last, full_ty)| {
+                let cv = summary.clones_by_ty.entry(ty_last.clone()).or_default();
+                let idx = cv.len();
+                cv.push((full_ty.clone(), false));
+                idx
+            });
+
+            let mut may_unwind = false;
+            let mut callees = Vec::new();
+            for bb in func.blocks.values() {
+                if bb.is_cleanup {
+                    continue;
+                }
+                let Some(term) = bb.terminator.map(str::trim) else {
+                    continue;
+                };
+                if term.starts_with("goto -> ")
+                    || term.starts_with("switchInt(")
+                    || term.starts_with("falseEdge")
+                    || term.starts_with("falseUnwind")
+                    || term == "return;"
+                    || term == "unreachable;"
+                {
+                    continue;
+                }
+                if term.starts_with("assert(")
+                    || term.starts_with("drop(")
+                    || term == "resume;"
+                    || term.starts_with("terminate(")
+                {
+                    may_unwind = true;
+                    break;
+                }
+                if let Some((before_arrow, _)) = term.rsplit_once("->") {
+                    let (_, rhs) = mir_call_rhs(before_arrow);
+                    if let Some(MirCall { callee, .. }) = bb.call_rhs(rhs) {
+                        callees.push(*callee);
+                    } else {
+                        may_unwind = true;
+                        break;
+                    }
+                } else {
+                    may_unwind = true;
+                    break;
+                }
+            }
+            if !may_unwind {
+                candidates.push(Candidate {
+                    id,
+                    crate_name: cname,
+                    callees,
+                    tail_idx,
+                    clone_idx,
+                });
+            }
+        }
+    }
+    for _ in 0..8 {
+        let mut changed = false;
+        for cand in &candidates {
+            if summary.nounwind_paths.contains(&cand.id.path_key) {
+                continue;
+            }
+            if cand
+                .callees
+                .iter()
+                .all(|callee| summary.is_infallible(callee, cand.crate_name))
+            {
+                summary.nounwind_paths.insert(cand.id.path_key.clone());
+                if let Some(vec) = summary.by_tail.get_mut(&cand.id.path_tail) {
+                    vec[cand.tail_idx].1 = true;
+                }
+                if let (Some((ty_last, _)), Some(cidx)) = (&cand.id.clone_ty, cand.clone_idx)
+                    && let Some(vec) = summary.clones_by_ty.get_mut(ty_last)
+                {
+                    vec[cidx].1 = true;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    summary
+}
+
 /// Parses `&mut _N` into `Some(N)`.
 fn parse_mut_ref_local(rhs: &str) -> Option<u32> {
     let rest = rhs.trim().strip_prefix("&mut ")?.trim();
@@ -1423,7 +1808,16 @@ impl DropFlowState {
 
 /// Runs forward CFG reachability with sound boolean drop-flag constant propagation and MIR-evidenced
 /// `Vec` live-contents tracking on `func`.
+#[cfg(test)]
 pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
+    analyze_fn_drops_with(func, None, None)
+}
+
+fn analyze_fn_drops_with(
+    func: &ParsedMirFn,
+    nounwind: Option<&NounwindSummary>,
+    caller_crate: Option<&str>,
+) -> FnDropAnalysis {
     let mut out = FnDropAnalysis::default();
 
     // Collect every basic block that executes a local `drop(_N)` or typed projection `drop((p: T))`.
@@ -2003,7 +2397,13 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                 }
             }
             let infallible_call = parsed_call.is_some_and(|MirCall { callee, .. }| {
-                is_infallible_vec_method(callee) || is_infallible_option_method(callee)
+                if let Some(nw) = nounwind {
+                    nw.is_infallible(callee, caller_crate)
+                } else {
+                    is_infallible_vec_method(callee)
+                        || is_infallible_option_method(callee)
+                        || is_infallible_clone_callee_standalone(callee)
+                }
             });
             for (label, tgt) in parse_labeled_targets(after_arrow) {
                 if label == "unwind" && infallible_call {
@@ -3862,11 +4262,24 @@ pub(crate) fn analyze_edges(
         }
     };
 
+    let crate_names: Vec<String> = mir
+        .iter()
+        .map(|u| u.target_name.replace('-', "_"))
+        .collect();
+    let nounwind = has_drops.then(|| {
+        compute_nounwind_summary(
+            parsed_units
+                .iter()
+                .zip(crate_names.iter())
+                .map(|(unit, cname)| (Some(cname.as_str()), unit.2.as_slice())),
+        )
+    });
     let analyses = crate::par::map(if has_drops { mir.len() } else { 0 }, weight, |i| {
+        let cname = Some(crate_names[i].as_str());
         parsed_units[i]
             .2
             .iter()
-            .map(analyze_fn_drops)
+            .map(|f| analyze_fn_drops_with(f, nounwind.as_ref(), cname))
             .collect::<Vec<_>>()
     });
     for ((target_key, _, fns), analyses) in parsed_units.iter().zip(analyses) {
@@ -6639,5 +7052,131 @@ fn vec_push_then_panic_unwind_only() -> () {
             a_panic.live[0].proven_vec_elems,
             vec![("sub::Guard".to_string(), DropPathKind::UnwindOnly)]
         );
+    }
+
+    #[test]
+    fn prunes_unwind_drop_across_infallible_clone_and_nounwind_getters_but_keeps_panicking_clone() {
+        let mir = r#"
+fn connect::<impl at src/connect.rs:10:10: 10:15>::clone(_1: &connect::Peer) -> connect::Peer {
+    let mut _0: connect::Peer;
+    let mut _2: std::string::String;
+    let _3: &std::string::String;
+    bb0: {
+        _3 = &((*_1).0: std::string::String);
+        _2 = <std::string::String as Clone>::clone(move _3) -> [return: bb1, unwind continue];
+    }
+    bb1: {
+        _0 = connect::Peer { name: move _2 };
+        return;
+    }
+}
+
+fn connect::<impl at src/connect.rs:20:1: 20:20>::host(_1: &connect::ReadyClient) -> &connect::Peer {
+    let mut _0: &connect::Peer;
+    bb0: {
+        _0 = &((*_1).0: connect::Peer);
+        return;
+    }
+}
+
+fn connect::<impl at src/connect.rs:30:1: 30:22>::clone(_1: &connect::BadClone) -> connect::BadClone {
+    let mut _0: connect::BadClone;
+    let _2: !;
+    bb0: {
+        _2 = core::panicking::panic(const "boom") -> unwind continue;
+    }
+}
+
+fn connect::move_after_arc_clone(_1: connect::Guard) -> () {
+    let mut _0: ();
+    let _2: std::sync::Arc<u32>;
+    let _3: &std::sync::Arc<u32>;
+    let _4: std::option::Option<connect::Guard>;
+    bb0: {
+        _3 = &(_1.0: std::sync::Arc<u32>);
+        _2 = <std::sync::Arc<u32> as Clone>::clone(move _3) -> [return: bb1, unwind: bb3];
+    }
+    bb1: {
+        _4 = Option::<connect::Guard>::Some(move _1);
+        return;
+    }
+    bb3 (cleanup): {
+        drop(_1) -> [return: bb4, unwind terminate(cleanup)];
+    }
+    bb4 (cleanup): {
+        resume;
+    }
+}
+
+fn connect::move_after_getter_and_derived_clone(_1: connect::ReadyClient) -> () {
+    let mut _0: ();
+    let _2: &connect::Peer;
+    let _3: &connect::ReadyClient;
+    let _4: connect::Peer;
+    let _5: std::option::Option<connect::ReadyClient>;
+    bb0: {
+        _3 = &_1;
+        _2 = connect::ReadyClient::host(move _3) -> [return: bb1, unwind: bb4];
+    }
+    bb1: {
+        _4 = <connect::Peer as Clone>::clone(move _2) -> [return: bb2, unwind: bb4];
+    }
+    bb2: {
+        _5 = Option::<connect::ReadyClient>::Some(move _1);
+        return;
+    }
+    bb4 (cleanup): {
+        drop(_1) -> [return: bb5, unwind terminate(cleanup)];
+    }
+    bb5 (cleanup): {
+        resume;
+    }
+}
+
+fn connect::move_after_panicking_clone(_1: connect::Guard, _2: &connect::BadClone) -> () {
+    let mut _0: ();
+    let _3: connect::BadClone;
+    let _4: std::option::Option<connect::Guard>;
+    bb0: {
+        _3 = <connect::BadClone as Clone>::clone(_2) -> [return: bb1, unwind: bb3];
+    }
+    bb1: {
+        _4 = Option::<connect::Guard>::Some(move _1);
+        return;
+    }
+    bb3 (cleanup): {
+        drop(_1) -> [return: bb4, unwind terminate(cleanup)];
+    }
+    bb4 (cleanup): {
+        resume;
+    }
+}
+"#;
+        let fns = parse_mir_functions(mir);
+        assert_eq!(fns.len(), 6);
+        let summary = compute_nounwind_summary([(Some("app"), fns.as_slice())]);
+
+        let a_arc = analyze_fn_drops_with(&fns[3], Some(&summary), Some("app"));
+        assert!(
+            a_arc.live.is_empty(),
+            "Arc::clone before move must not leave a spurious unwind drop: {:?}",
+            a_arc.live
+        );
+
+        let a_getter = analyze_fn_drops_with(&fns[4], Some(&summary), Some("app"));
+        assert!(
+            a_getter.live.is_empty(),
+            "nounwind getter + derived Clone before move must not leave a spurious unwind drop: {:?}",
+            a_getter.live
+        );
+
+        let a_bad = analyze_fn_drops_with(&fns[5], Some(&summary), Some("app"));
+        assert_eq!(
+            a_bad.live.len(),
+            1,
+            "manual panicking Clone before move must preserve its unwind drop: {:?}",
+            a_bad.live
+        );
+        assert_eq!(a_bad.live[0].path_kind, DropPathKind::UnwindOnly);
     }
 }

@@ -294,3 +294,97 @@ fn dyn_impls_follow_the_binaries_that_make_their_types() {
         assert_eq!(kinds, [EdgeKind::Dyn], "{imp}");
     }
 }
+
+#[test]
+fn dyn_impls_propagate_through_constructed_containers_only() {
+    const SHARED: &str = r#"pub trait Runtime: Send + Sync {
+    fn run(&self) -> u32;
+}
+
+pub struct OnlyInA;
+#[derive(Default)]
+pub struct InnerA;
+pub struct OnlyInB;
+
+impl Runtime for OnlyInA {
+    fn run(&self) -> u32 { 1 }
+}
+impl Runtime for InnerA {
+    fn run(&self) -> u32 { 2 }
+}
+impl Runtime for OnlyInB {
+    fn run(&self) -> u32 { 3 }
+}
+
+#[derive(Default)]
+pub struct WrapperA {
+    pub inner: InnerA,
+}
+
+pub struct HolderB {
+    pub rt: std::sync::Arc<OnlyInB>,
+}
+
+pub fn make_a() -> std::sync::Arc<dyn Runtime> {
+    std::sync::Arc::new(OnlyInA)
+}
+
+pub fn make_wrapped_a() -> std::sync::Arc<dyn Runtime> {
+    let w = WrapperA::default();
+    std::sync::Arc::new(w.inner)
+}
+
+pub fn make_holder_b() -> HolderB {
+    HolderB {
+        rt: std::sync::Arc::new(OnlyInB),
+    }
+}
+
+pub fn dispatch(rt: &dyn Runtime) -> u32 {
+    rt.run()
+}
+"#;
+    const APP_A: &str = r#"fn main() {
+    let a = shared::make_a();
+    let w = shared::make_wrapped_a();
+    println!("{}", shared::dispatch(&*a) + shared::dispatch(&*w));
+}
+"#;
+    const APP_B: &str = r#"fn main() {
+    let h = shared::make_holder_b();
+    println!("{}", shared::dispatch(&*h.rt));
+}
+"#;
+    let files = [
+        ("Cargo.toml", DYN_WORKSPACE_TOML),
+        (
+            "apps/Cargo.toml",
+            "[package]\nname = \"apps\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nshared = { path = \"../shared\" }\n",
+        ),
+        ("apps/src/lib.rs", ""),
+        ("apps/src/bin/bin_a.rs", APP_A),
+        ("apps/src/bin/bin_b.rs", APP_B),
+        (
+            "shared/Cargo.toml",
+            "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("shared/src/lib.rs", SHARED),
+    ];
+    let atlas = build("dyn-container", &files);
+    let history = History::new(&atlas);
+    let snap = history.snapshot(0);
+    let graph = Graph::new(&snap);
+    let node = |id: &str| graph.node(id).unwrap_or_else(|| panic!("no function {id}"));
+    let [a, inner_a, b] = [
+        "shared::<OnlyInA as Runtime>::run",
+        "shared::<InnerA as Runtime>::run",
+        "shared::<OnlyInB as Runtime>::run",
+    ];
+    let all = [a, inner_a, b];
+    let reached = |from: &str| -> Vec<&str> {
+        let reach = graph.bfs(node(from));
+        all.into_iter().filter(|i| reach.has(node(i))).collect()
+    };
+    assert_eq!(reached("apps::main@apps/src/bin/bin_a.rs"), [a, inner_a]);
+    assert_eq!(reached("apps::main@apps/src/bin/bin_b.rs"), [b]);
+}
