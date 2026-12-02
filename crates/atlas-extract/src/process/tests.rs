@@ -3,6 +3,14 @@ use crate::syntax::parse;
 
 #[test]
 fn scip_symbol_predicates_accept_only_evidenced_symbols() {
+    let parsed = |raw: &'static str| ProcessSymbol::parse(raw).unwrap();
+    let is_current_exe_sym = |raw| parsed(raw).current_exe();
+    let is_command_method_sym = |raw, name: &str| parsed(raw).command_method(name);
+    let is_command_stdio_sym = |raw, name: &str| parsed(raw).command_stdio(name);
+    let is_command_exec_sym = |raw, name: &str| parsed(raw).command_exec(name);
+    let is_wrapper_call_sym = |raw| parsed(raw).wrapper_call();
+    let is_passthrough_method_sym = |raw, name: &str| parsed(raw).passthrough_method(name);
+
     assert!(is_current_exe_sym(
         "rust-analyzer cargo std 1.99.1 env/current_exe()."
     ));
