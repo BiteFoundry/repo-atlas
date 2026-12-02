@@ -184,8 +184,15 @@ fn main() {
         Some(true),
     );
     check("sugar_app::while_next", next, Some(false));
-    for caller in ["for_std", "for_filter", "for_forwarded"] {
-        check(&format!("sugar_app::{caller}"), next, None);
+    check("sugar_app::for_std", next, None);
+    for caller in ["for_filter", "for_forwarded"] {
+        let from = format!("sugar_app::{caller}");
+        check(&from, next, Some(true));
+        let edge = edges
+            .iter()
+            .find(|e| e["from"] == from && e["to"] == next)
+            .unwrap();
+        assert_eq!(edge["via"], "mono", "{from} -> {next}");
     }
     let shared = "sugar_types::<Wrapper as Deref>::deref";
     let mutable = "sugar_types::<Wrapper as DerefMut>::deref_mut";
