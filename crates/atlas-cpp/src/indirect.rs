@@ -400,7 +400,7 @@ fn is_expr(e: &Entity) -> bool {
 }
 
 /// The outermost named namespace is `std` (inline and `__` namespaces skipped): the entity's name.
-fn std_name(e: &Entity) -> Option<String> {
+pub(crate) fn std_name(e: &Entity) -> Option<String> {
     let mut p = e.get_semantic_parent();
     let mut top = None;
     while let Some(x) = p {
@@ -435,7 +435,7 @@ fn record_of<'tu>(t: Type<'tu>) -> Option<Entity<'tu>> {
 }
 
 /// The standard class a type is (`vector`, `function`, `thread`), through references.
-fn std_class(t: Type) -> Option<String> {
+pub(crate) fn std_class(t: Type) -> Option<String> {
     let d = record_of(t)?;
     std_name(&origin(d)).or_else(|| std_name(&d))
 }
@@ -569,7 +569,7 @@ fn at_of(e: &Entity) -> At {
 /// The tokens of an expression as written in the file. The range is rebuilt from file offsets:
 /// clang lexes a range of macro locations from the macro's definition onward (thousands of
 /// tokens for each expression that uses a macro in lz4).
-fn tokens(e: &Entity) -> Vec<String> {
+pub(crate) fn tokens(e: &Entity) -> Vec<String> {
     let Some(r) = e.get_range() else {
         return Vec::new();
     };
@@ -591,7 +591,7 @@ fn tokens(e: &Entity) -> Vec<String> {
 }
 
 /// The operator of a binary expression: the first token after its left operand.
-fn binop(e: &Entity) -> Option<String> {
+pub(crate) fn binop(e: &Entity) -> Option<String> {
     let kids = e.get_children();
     let n = tokens(kids.first()?).len();
     tokens(e).into_iter().nth(n)
@@ -691,7 +691,7 @@ fn callable(t: Type) -> bool {
 }
 
 /// The parts of a call: the method's object (when it has one) and the arguments.
-fn call_parts<'tu>(c: &Entity<'tu>) -> (Option<Entity<'tu>>, Vec<Entity<'tu>>) {
+pub(crate) fn call_parts<'tu>(c: &Entity<'tu>) -> (Option<Entity<'tu>>, Vec<Entity<'tu>>) {
     let kids = c.get_children();
     let args = c.get_arguments().unwrap_or_default();
     let r = c.get_reference();
@@ -2023,6 +2023,7 @@ impl Collect<'_> {
                         dynamic: false,
                         inferred: false,
                         at: at_of(&x),
+                        recv_slot: None,
                     });
                 }
                 EntityVisitResult::Recurse
