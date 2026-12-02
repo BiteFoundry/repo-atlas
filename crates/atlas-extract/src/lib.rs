@@ -1785,7 +1785,7 @@ fn collect_sites(
     implicit_drop::registered::append(registered, &mut outgoing);
     add_mir_sites(&mut outgoing, direct_sites);
     if let Some((scan, _)) = mono {
-        add_mono_sites(ctx, &mut outgoing, scan);
+        add_mono_sites(ctx, &mut outgoing, scan, exec);
     }
     CollectedSites {
         outgoing,
@@ -1886,7 +1886,24 @@ fn mono_sites(
     Some((scan, complete))
 }
 
-fn add_mono_sites(ctx: &Ctx, outgoing: &mut [Vec<Site>], scan: mono_ir::Scan) {
+fn add_mono_sites(
+    ctx: &Ctx,
+    outgoing: &mut [Vec<Site>],
+    scan: mono_ir::Scan,
+    exec: &callable::ExecEvidence,
+) {
+    let confirmed = |outgoing: &[Vec<Site>], from: usize, to: usize| {
+        outgoing[from]
+            .iter()
+            .any(|site| matches!(site.kind, EdgeKind::Call | EdgeKind::Spawn) && site.to == to)
+    };
+    // A named function passed to a higher-order function already has an edge from its caller.
+    let attributed: HashSet<_> = exec
+        .hof_fn_args()
+        .iter()
+        .filter(|&&(caller, _, target)| confirmed(outgoing, caller, target))
+        .map(|&(_, hof, target)| (hof, target))
+        .collect();
     let by_id: HashMap<_, _> = ctx
         .ids
         .iter()
@@ -1896,10 +1913,7 @@ fn add_mono_sites(ctx: &Ctx, outgoing: &mut [Vec<Site>], scan: mono_ir::Scan) {
         .collect();
     for pair in scan.pairs {
         let (from, to) = (by_id[pair.from.as_str()], by_id[pair.to.as_str()]);
-        if !outgoing[from]
-            .iter()
-            .any(|site| site.kind == EdgeKind::Call && site.to == to)
-        {
+        if !attributed.contains(&(from, to)) && !confirmed(outgoing, from, to) {
             outgoing[from].push(Site {
                 to,
                 kind: EdgeKind::Call,

@@ -164,6 +164,9 @@ pub(crate) struct ExecEvidence {
     inferred_refs: Vec<HashMap<Pos, String>>,
     /// Per document: whether AST syntax was available (`false` falls back to legacy non-self).
     has_syntax: Vec<bool>,
+    /// `(caller, hof, target)`: `caller` passes the named function `target` into a parameter
+    /// that the workspace function `hof` executes.
+    hof_fn_args: Vec<(usize, usize, usize)>,
 }
 
 impl ExecEvidence {
@@ -220,9 +223,11 @@ impl ExecEvidence {
         let mut spawn_refs = Vec::with_capacity(doc_count);
         let mut inferred_refs = Vec::with_capacity(doc_count);
         let mut closures = HashMap::new();
+        let mut hof_fn_args = Vec::new();
         let mut facts_visited = 0;
         for evidence in per_doc {
             facts_visited += evidence.facts_visited;
+            hof_fn_args.extend(evidence.hof_fn_args);
             active_refs.push(evidence.active_refs);
             spawn_refs.push(evidence.spawn_refs);
             inferred_refs.push(evidence.inferred_refs);
@@ -245,7 +250,13 @@ impl ExecEvidence {
             spawn_refs,
             inferred_refs,
             has_syntax,
+            hof_fn_args,
         }
+    }
+
+    /// `(caller, hof, target)` for named functions passed into executed `hof` parameters.
+    pub(crate) fn hof_fn_args(&self) -> &[(usize, usize, usize)] {
+        &self.hof_fn_args
     }
 
     /// Whether the reference at `(doc, at)` has execution evidence.
@@ -2869,6 +2880,7 @@ struct DocumentEvidence {
     spawn_refs: HashSet<Pos>,
     inferred_refs: HashMap<Pos, String>,
     closures: Vec<(usize, Range, ClosureExecution)>,
+    hof_fn_args: HashSet<(usize, usize, usize)>,
 }
 
 /// Runs per-function execution evidence analysis for one document.
@@ -3273,6 +3285,7 @@ fn analyze_document(
                         *arg_idx,
                         Some(members),
                     );
+                    let confirmed = matches!(arg_exec, ArgExec::Confirmed { .. });
                     let (arg_spawn, arg_inf) = match arg_exec {
                         ArgExec::None if ws.local_exec_args.contains(&(doc, ca.at, *arg_idx)) => {
                             (false, None)
@@ -3293,6 +3306,21 @@ fn analyze_document(
                         &ws.passthrough_params,
                         0,
                     );
+                    if confirmed
+                        && let Some(hof) = ctx
+                            .symbol_at(doc, ca.at)
+                            .and_then(|raw| ctx.resolve(raw, doc, ca.at))
+                    {
+                        for val in &vals {
+                            if let CallableVal::FnRef(pos) = *val
+                                && let Some(target) = ctx
+                                    .symbol_at(doc, pos)
+                                    .and_then(|raw| ctx.resolve(raw, doc, pos))
+                            {
+                                evidence.hof_fn_args.insert((from, hof, target));
+                            }
+                        }
+                    }
                     let via = arg_inf.as_deref().or(base_inf.as_deref());
                     // Mark `spawn_refs` only for direct spawn calls or already-spawned
                     // contexts so we preserve `adapters::spawn_wrappers` boundaries cleanly.
