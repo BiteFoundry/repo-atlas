@@ -238,6 +238,11 @@ fn loop_wait(ctx: &Ctx, doc: usize, range: Range) -> Option<Wait> {
             && ["time/", "thread/", "task/"]
                 .iter()
                 .any(|p| r.symbol.contains(p))
+            && !ctx.syntax[doc]
+                .as_ref()?
+                .bounded_sleep_loops
+                .iter()
+                .any(|l| l.contains(r.at) && range.start <= l.start)
             && !backoff_sleep(ctx, doc, r.at, range)
         {
             wait = Some(Wait::Sleep(r.at));
@@ -666,7 +671,7 @@ impl<'a> ChanTypes<'a> {
 fn shape_field_sym<'a>(ctx: &Ctx<'a>, doc: usize, shape: &crate::syntax::Shape) -> Option<&'a str> {
     use crate::syntax::Shape;
     match shape.without_try() {
-        Shape::Ref(inner) => shape_field_sym(ctx, doc, inner),
+        Shape::Ref(inner) | Shape::Deref(inner) => shape_field_sym(ctx, doc, inner),
         Shape::Field(_, at) => ctx.symbol_at(doc, *at),
         _ => None,
     }
@@ -689,7 +694,7 @@ fn scip_shape_type(
 ) -> Option<crate::syntax::TyRaw> {
     use crate::syntax::Shape;
     match shape.without_try() {
-        Shape::Ref(inner) => scip_shape_type(ctx, doc, inner),
+        Shape::Ref(inner) | Shape::Deref(inner) => scip_shape_type(ctx, doc, inner),
         Shape::Local(at) => {
             let d = &ctx.ix.documents[doc];
             let i = d.local_occ.partition_point(|(q, _, _)| q < at);
@@ -1372,6 +1377,8 @@ struct Scan {
     // actix-web: (doc, range, path) of `route(path, …)` arguments and `resource(path)` chains
     leaves: Vec<(usize, Range, String)>,
     actix: Vec<ActixReg>,
+    // Workspace methods that pass their message parameter to a channel field.
+    send_wrappers: HashMap<usize, bool>,
     // gRPC client calls: (doc, from, at, module, service, method)
     rpc_calls: Vec<(usize, usize, Pos, String, String, String)>,
     // spawn calls: (doc, where the name is written, arguments)
@@ -1424,6 +1431,7 @@ pub(crate) fn find(ctx: &Ctx, chan_origins: &crate::context::ChanOrigins) -> Fou
         wraps: Vec::new(),
         layers: Vec::new(),
         sends: Vec::new(),
+        send_wrappers: HashMap::new(),
         recv_typed: Vec::new(),
         receivers: Vec::new(),
         requests: Vec::new(),
@@ -2153,10 +2161,71 @@ fn spawn_wrappers(ctx: &Ctx, s: &mut Scan) {
     }
 }
 
+/// Does this workspace method forward its sole message parameter to a channel on `self`?
+fn forwards_channel_send(ctx: &Ctx, callee: usize) -> bool {
+    let doc = ctx.doc_of(callee);
+    let Some(syn) = &ctx.syntax[doc] else {
+        return false;
+    };
+    let Some(sig) = syn.fn_sig_at(ctx.defs[callee].at) else {
+        return false;
+    };
+    let [receiver, message] = sig.inputs.as_slice() else {
+        return false;
+    };
+    // Only substitute the receiver's first type argument when the wrapper really forwards it.
+    let Some(owner) = syn.impls.iter().find(|i| i.range.contains(sig.at)) else {
+        return false;
+    };
+    let crate::syntax::TyRaw::Path { args, .. } = &owner.self_ty else {
+        return false;
+    };
+    if !matches!((args.as_slice(), &message.ty),
+        ([crate::syntax::TyRaw::Path { name: arg, .. }], crate::syntax::TyRaw::Path { name, .. }) if arg == name)
+    {
+        return false;
+    }
+    let Some(param) = message.at.and_then(|at| local_sym_at(ctx, doc, at)) else {
+        return false;
+    };
+    let range = ctx.range(callee);
+    let first = syn.calls.partition_point(|c| c.at < range.start);
+    receiver.is_self
+        && syn.calls[first..]
+            .iter()
+            .take_while(|c| range.contains(c.at))
+            .any(|c| {
+                let Some(crate::syntax::Shape::Local(at)) = c.shapes.first() else {
+                    return false;
+                };
+                SEND_NAMES.contains(&c.name.as_str())
+                    && local_sym_at(ctx, doc, *at) == Some(param)
+                    && !syn
+                        .callable
+                        .closures
+                        .iter()
+                        .any(|cl| cl.body.contains(c.at))
+                    && c.recv
+                        .as_ref()
+                        .is_some_and(|r| shape_is_self_field(ctx, doc, r))
+                    && ctx.symbol_at(doc, c.at).is_some_and(|raw| {
+                        Symbol::parse(raw).is_some_and(|sym| is_channel(raw, &sym))
+                    })
+            })
+}
+
 /// A channel send: noted with the type of the message it sends.
 fn channel_send(ctx: &Ctx, s: &mut Scan, cs: &CallCtx) -> bool {
     let (doc, c, name) = (cs.doc, cs.c, cs.name);
-    if is_channel(cs.raw, cs.sym) && SEND_NAMES.contains(&name) {
+    if SEND_NAMES.contains(&name)
+        && (is_channel(cs.raw, cs.sym)
+            || (c.method
+                && ctx.resolve(cs.raw, doc, c.at).is_some_and(|callee| {
+                    *s.send_wrappers
+                        .entry(callee)
+                        .or_insert_with(|| forwards_channel_send(ctx, callee))
+                })))
+    {
         if let Some(from) = ctx.enclosing(doc, c.at).filter(|&i| ctx.is_graph(i)) {
             match send_msg_type(ctx, doc, c) {
                 Some(MsgType::Named {
