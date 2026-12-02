@@ -832,8 +832,9 @@ fn snapshot(
         commit,
         config,
     };
-    let (atlas, mut report) =
+    let (mut atlas, mut report) =
         atlas_extract::try_extract_with_compiler(&input, &build_env, &mir_units, mono_ir.as_ref())?;
+    crate::merge::build_and_merge_ts(&mut atlas, dir, &config.exclude)?;
     report.implicit_drop_mir = Some(mir_report);
     report.source_input = Some(source.finish());
     times.push(("추출", t.elapsed().as_secs_f64()));

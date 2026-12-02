@@ -115,6 +115,7 @@ dependencies = [
  "atlas-pack",
  "atlas-py",
  "atlas-tcl",
+ "atlas-ts",
  "atlas-tui",
  "base64",
  "clap",
