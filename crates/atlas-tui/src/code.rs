@@ -62,12 +62,24 @@ static RX_JS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("highlight pattern")
 });
 
+static RX_GO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(//.*|/\*.*?(?:\*/|$)|^\s*\*(?:[\s/].*)?$)|",
+        r#"("(?:\\.|[^"\\])*")|('(?:\\.|[^'\\])*'|`[^`]*`)|()|"#,
+        r"\b(break|case|chan|const|continue|default|defer|else|fallthrough|for|func|go|goto|if|import|interface|map|package|range|return|select|struct|switch|type|var|true|false|nil|iota)\b|",
+        r"\b([A-Z][A-Za-z0-9_]*)\b|()|\b(0[xXoObB][0-9a-fA-F_]+|\d[\d_]*(?:\.\d+)?)\b"
+    ))
+    .expect("highlight pattern")
+});
+
 /// One line of code as styled spans.
 pub fn spans(lang: Lang, line: &str, base: Style) -> Vec<Span<'static>> {
     let (rx, style): (&Regex, fn(usize) -> Style) = if lang.is_c_family() {
         (&RX_C, style_c)
     } else if lang.is_js_family() {
         (&RX_JS, style)
+    } else if lang == Lang::Go {
+        (&RX_GO, style)
     } else {
         (&RX, style)
     };
@@ -115,6 +127,7 @@ pub fn file_badge(lang: Lang, path: &str) -> Option<&'static str> {
         "tsx" => "TSX",
         "js" | "mjs" | "cjs" => "JS",
         "jsx" => "JSX",
+        "go" => "Go",
         _ => return None,
     })
 }

@@ -467,7 +467,7 @@
     "repo": {
      "name": "mini",
      "version": "0.1.0",
-     "lang": "go"
+     "lang": "cobol"
     },
     "crates": [
      {

@@ -33,7 +33,7 @@ add('ok', () => {});
 // errors
 add('schema_mismatch', d => { d.schema = 'repo-atlas/2'; }, ['schema_mismatch']);
 add('repo_name_missing', d => { delete d.repo.name; }, ['repo_name_missing']);
-add('repo_lang_invalid', d => { d.repo.lang = 'go'; }, ['repo_lang_invalid']);
+add('repo_lang_invalid', d => { d.repo.lang = 'cobol'; }, ['repo_lang_invalid']);
 add('repo.lang cpp', d => { d.repo.lang = 'cpp'; }, []);
 add('field_type_invalid (repo.lang)', d => { d.repo.lang = 3; }, ['field_type_invalid']);
 add('crate_duplicate', d => { d.crates.push({ id: 'a', name: 'mini-a2' }); }, ['crate_duplicate']);

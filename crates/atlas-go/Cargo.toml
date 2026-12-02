@@ -1,0 +1,22 @@
+[package]
+name = "atlas-go"
+description = "Static Go extractor for repo-atlas using tree-sitter-go"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+atlas-extract.workspace = true
+atlas-model.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+
+[dev-dependencies]
+pretty_assertions.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

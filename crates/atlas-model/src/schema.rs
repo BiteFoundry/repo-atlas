@@ -102,6 +102,7 @@ pub enum Lang {
     Tcl,
     TypeScript,
     JavaScript,
+    Go,
 }
 
 impl Lang {
@@ -127,6 +128,7 @@ impl Repo {
             Some("tcl") => Lang::Tcl,
             Some("typescript") => Lang::TypeScript,
             Some("javascript") => Lang::JavaScript,
+            Some("go") => Lang::Go,
             _ => Lang::Rust,
         }
     }

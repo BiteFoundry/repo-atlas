@@ -960,6 +960,7 @@ impl<'a> App<'a> {
             Lang::Rust => "crate",
             Lang::C | Lang::Cpp => "타깃",
             Lang::Python | Lang::Tcl | Lang::TypeScript | Lang::JavaScript => "모듈",
+            Lang::Go => "패키지",
         }
     }
 
@@ -973,6 +974,7 @@ impl<'a> App<'a> {
             Lang::Tcl => "Tcl",
             Lang::TypeScript => "TypeScript",
             Lang::JavaScript => "JavaScript",
+            Lang::Go => "Go",
         }
     }
 
