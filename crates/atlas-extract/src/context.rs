@@ -1302,20 +1302,69 @@ pub(crate) fn attach_edge_contexts(
         };
 
     // Discover the part of the graph that needs binary provenance before creating contexts.
+    // A program is a binary main's linked package set (when Cargo metadata tells them apart)
+    // and the `dyn` impls whose concrete type that main never makes.
     let binary = edges
         .iter()
         .any(|e| e.kind == EdgeKind::Dyn)
-        .then(|| ctx.ws.binary_closures())
-        .flatten()
-        .and_then(|binary| {
+        .then(|| {
+            let closures = ctx.ws.binary_closures();
+            let main_cids: BTreeMap<usize, Option<u16>> = graph
+                .iter()
+                .copied()
+                .filter_map(|u| {
+                    let d = &defs[u];
+                    if !d.symbol.ends_with(" main().") {
+                        return None;
+                    }
+                    let key = (
+                        d.sym.package.as_str(),
+                        ctx.ix.documents[d.doc].path.as_str(),
+                    );
+                    let pkg = ctx.ws.packages.iter().find(|p| p.name == key.0)?;
+                    pkg.targets
+                        .iter()
+                        .find(|t| t.src_path == key.1 && t.kind.iter().any(|k| k == "bin"))?;
+                    match &closures {
+                        Some(c) => Some((u, Some(*c.bin_src.get(&key)?))),
+                        None => Some((u, None)),
+                    }
+                })
+                .collect();
+            let linked = closures.map(|c| c.linked).unwrap_or_default();
+            let unmade = unmade_impls(
+                ctx,
+                defs,
+                edges,
+                &id_to_def,
+                &out_edges,
+                |main, v| {
+                    main_cids[&main].is_none_or(|cid| {
+                        linked[usize::from(cid)].contains(defs[v].sym.package.as_str())
+                    })
+                },
+                main_cids.keys().copied(),
+            );
+            let of_main: Vec<_> = main_cids
+                .iter()
+                .map(|(&u, &cid)| (u, (cid, unmade[&u].clone())))
+                .collect();
+            let mut programs: Vec<_> = of_main.iter().map(|(_, p)| p.clone()).collect();
+            programs.sort();
+            programs.dedup();
+            let mut mains = HashMap::new();
+            for (u, program) in &of_main {
+                let pid = programs.binary_search(program).ok()?;
+                mains.insert(*u, u16::try_from(pid).ok()?);
+            }
             let mut reaches: HashSet<_> = edge_by_kind
                 .keys()
                 .filter(|&&(_, v, kind)| {
                     kind == EdgeKind::Dyn
-                        && binary
-                            .linked
+                        && (linked
                             .iter()
                             .any(|set| !set.contains(defs[v].sym.package.as_str()))
+                            || programs.iter().any(|(_, unmade)| unmade.contains(&v)))
                 })
                 .map(|&(u, _, _)| u)
                 .collect();
@@ -1334,40 +1383,26 @@ pub(crate) fn attach_edge_contexts(
                     }
                 }
             }
-            let mains: HashMap<_, _> = graph
-                .iter()
-                .copied()
-                .filter_map(|u| {
-                    let d = &defs[u];
-                    if !d.symbol.ends_with(" main().") {
-                        return None;
-                    }
-                    let src = (
-                        d.sym.package.as_str(),
-                        ctx.ix.documents[d.doc].path.as_str(),
-                    );
-                    Some((u, *binary.bin_src.get(&src)?))
-                })
-                .collect();
-            Some((binary.linked, reaches, mains))
-        });
+            Some((programs, linked, reaches, mains))
+        })
+        .flatten();
 
     let eval_call_targets = |u, v: usize, ei: usize, fc: Option<&FnContext>| {
         let mut closure = None;
         let current = fc.and_then(|c| c.closure);
-        if let Some((linked, reaches, mains)) = &binary
-            && let Some(cid) = current.or_else(|| mains.get(&u).copied())
+        if let Some((programs, linked, reaches, mains)) = &binary
+            && let Some(pid) = current.or_else(|| mains.get(&u).copied())
         {
             let edge = &edges[ei];
-            let process_boundary = edge.kind == EdgeKind::Net
-                || (edge.kind == EdgeKind::Spawn
-                    && edge.via.as_deref().is_some_and(|s| s.starts_with("bin:")));
-            if !process_boundary {
-                let in_program = linked[usize::from(cid)].contains(defs[v].sym.package.as_str());
+            if !is_process_boundary(edge) {
+                let (cid, unmade) = &programs[usize::from(pid)];
+                let in_program = cid.is_none_or(|cid| {
+                    linked[usize::from(cid)].contains(defs[v].sym.package.as_str())
+                }) && !(edge.kind == EdgeKind::Dyn && unmade.contains(&v));
                 if current.is_some() && !in_program {
                     return Vec::new();
                 }
-                closure = (in_program && reaches.contains(&v)).then_some(cid);
+                closure = (in_program && reaches.contains(&v)).then_some(pid);
             }
         }
         let mut targets = eval_bindings(u, v, ei, fc);
@@ -1856,4 +1891,125 @@ pub(crate) fn attach_edge_contexts(
         &[("entryStates", entry_states)],
     );
     test_entry_ctxs
+}
+
+/// A net edge or a spawn of another binary leaves the current program.
+fn is_process_boundary(edge: &Edge) -> bool {
+    edge.kind == EdgeKind::Net
+        || (edge.kind == EdgeKind::Spawn
+            && edge.via.as_deref().is_some_and(|s| s.starts_with("bin:")))
+}
+
+/// The names of the types a symbol's descriptors pass through (`… a/A#new().` → `A`).
+fn named_types(symbol: &str) -> impl Iterator<Item = &str> {
+    symbol.match_indices('#').filter_map(move |(i, _)| {
+        let start = symbol[..i]
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map_or(0, |j| j + 1);
+        (start < i).then(|| &symbol[start..i])
+    })
+}
+
+/// E4: per binary main, the `dyn` impl methods whose concrete type that main never makes. A
+/// type is made by the functions that name it; a main makes it when it reaches one of them
+/// without dispatching to the type itself. A type no function names (macro, serde or external
+/// construction), or one named in a `const`/`static` initializer or in another type's
+/// definition, is never excluded.
+fn unmade_impls(
+    ctx: &Ctx<'_>,
+    defs: &[Def],
+    edges: &[Edge],
+    id_to_def: &HashMap<&str, usize>,
+    out_edges: &HashMap<usize, Vec<(usize, usize)>>,
+    in_program: impl Fn(usize, usize) -> bool,
+    mains: impl Iterator<Item = usize>,
+) -> HashMap<usize, BTreeSet<usize>> {
+    let mut impl_ty: HashMap<usize, &str> = HashMap::new();
+    for e in edges.iter().filter(|e| e.kind == EdgeKind::Dyn) {
+        if let Some(&v) = id_to_def.get(e.to.as_str())
+            && let Some((ty, _)) = defs[v].sym.impl_of()
+            && let Some(name) = ty
+                .split('<')
+                .next()
+                .and_then(|head| {
+                    head.rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                })
+                .filter(|name| !name.is_empty())
+        {
+            impl_ty.insert(v, name);
+        }
+    }
+    let wanted: HashSet<&str> = impl_ty.values().copied().collect();
+    let mut kept = HashSet::new();
+    let mut makers: HashMap<usize, Vec<&str>> = HashMap::new();
+    for (di, d) in ctx.ix.documents.iter().enumerate() {
+        for r in &d.refs {
+            for name in named_types(&r.symbol).filter_map(|n| wanted.get(n).copied()) {
+                let in_init = ctx.const_inits[di].iter().any(|init| init.contains(r.at));
+                match ctx.enclosing(di, r.at) {
+                    Some(f) if !in_init => makers.entry(f).or_default().push(name),
+                    Some(_) => {
+                        kept.insert(name);
+                    }
+                    None => {
+                        let in_other_type = || {
+                            d.defs.iter().any(|def| {
+                                def.range.contains(r.at)
+                                    && matches!(
+                                        ctx.ix.kind(&def.symbol),
+                                        Kind::Type | Kind::Field | Kind::Variant
+                                    )
+                                    && !named_types(&def.symbol).any(|n| n == name)
+                            })
+                        };
+                        if in_init || in_other_type() {
+                            kept.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let named: HashSet<&str> = makers.values().flatten().copied().collect();
+    impl_ty.retain(|_, name| named.contains(name) && !kept.contains(name));
+
+    let mut out = HashMap::new();
+    for main in mains {
+        let mut made = HashSet::new();
+        let mut waiting: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut seen = HashSet::from([main]);
+        let mut stack = vec![main];
+        while let Some(u) = stack.pop() {
+            for &name in makers.get(&u).into_iter().flatten() {
+                if made.insert(name) {
+                    let ready = waiting.remove(name).into_iter().flatten();
+                    stack.extend(ready.filter(|&v| seen.insert(v)));
+                }
+            }
+            for &(ei, v) in out_edges.get(&u).into_iter().flatten() {
+                let e = &edges[ei];
+                if is_process_boundary(e) || !in_program(main, v) {
+                    continue;
+                }
+                match impl_ty.get(&v) {
+                    Some(&name) if e.kind == EdgeKind::Dyn && !made.contains(name) => {
+                        waiting.entry(name).or_default().push(v);
+                    }
+                    _ => {
+                        if seen.insert(v) {
+                            stack.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        let unmade = impl_ty
+            .iter()
+            .filter(|(_, name)| !made.contains(*name))
+            .map(|(&v, _)| v)
+            .collect();
+        out.insert(main, unmade);
+    }
+    out
 }
