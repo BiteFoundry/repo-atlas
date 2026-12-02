@@ -100,12 +100,19 @@ pub enum Lang {
     Cpp,
     Python,
     Tcl,
+    TypeScript,
+    JavaScript,
 }
 
 impl Lang {
     /// C and C++ data: CMake targets in `crates`, C/C++ code bodies.
     pub fn is_c_family(self) -> bool {
         matches!(self, Lang::C | Lang::Cpp)
+    }
+
+    /// TypeScript and JavaScript data.
+    pub fn is_js_family(self) -> bool {
+        matches!(self, Lang::TypeScript | Lang::JavaScript)
     }
 }
 
@@ -118,6 +125,8 @@ impl Repo {
             Some("cpp") => Lang::Cpp,
             Some("python") => Lang::Python,
             Some("tcl") => Lang::Tcl,
+            Some("typescript") => Lang::TypeScript,
+            Some("javascript") => Lang::JavaScript,
             _ => Lang::Rust,
         }
     }

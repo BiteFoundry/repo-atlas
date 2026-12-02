@@ -959,7 +959,7 @@ impl<'a> App<'a> {
         match self.lang {
             Lang::Rust => "crate",
             Lang::C | Lang::Cpp => "타깃",
-            Lang::Python | Lang::Tcl => "모듈",
+            Lang::Python | Lang::Tcl | Lang::TypeScript | Lang::JavaScript => "모듈",
         }
     }
 
@@ -971,6 +971,8 @@ impl<'a> App<'a> {
             Lang::Cpp => "C++",
             Lang::Python => "Python",
             Lang::Tcl => "Tcl",
+            Lang::TypeScript => "TypeScript",
+            Lang::JavaScript => "JavaScript",
         }
     }
 

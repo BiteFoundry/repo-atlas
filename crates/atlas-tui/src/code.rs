@@ -52,10 +52,22 @@ fn style_c(group: usize) -> Style {
     })
 }
 
+static RX_JS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(//.*|/\*.*?(?:\*/|$)|^\s*\*(?:[\s/].*)?$)|",
+        r#"("(?:\\.|[^"\\])*")|('(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(@[A-Za-z_][A-Za-z0-9_]*)|"#,
+        r"\b(async|await|break|case|catch|class|const|continue|default|delete|do|else|enum|export|extends|false|finally|for|from|function|if|implements|import|in|instanceof|interface|let|new|null|of|private|protected|public|readonly|return|static|super|switch|this|throw|true|try|type|typeof|undefined|var|void|while|yield)\b|",
+        r"\b([A-Z][A-Za-z0-9_]*)\b|()|\b(0[xX][0-9a-fA-F_]+|\d[\d_]*(?:\.\d+)?)\b"
+    ))
+    .expect("highlight pattern")
+});
+
 /// One line of code as styled spans.
 pub fn spans(lang: Lang, line: &str, base: Style) -> Vec<Span<'static>> {
     let (rx, style): (&Regex, fn(usize) -> Style) = if lang.is_c_family() {
         (&RX_C, style_c)
+    } else if lang.is_js_family() {
+        (&RX_JS, style)
     } else {
         (&RX, style)
     };
@@ -99,6 +111,10 @@ pub fn file_badge(lang: Lang, path: &str) -> Option<&'static str> {
         "py" | "pyi" => "Python",
         "tcl" | "itcl" => "Tcl",
         "tk" => "Tk",
+        "ts" | "mts" | "cts" => "TS",
+        "tsx" => "TSX",
+        "js" | "mjs" | "cjs" => "JS",
+        "jsx" => "JSX",
         _ => return None,
     })
 }
