@@ -96,6 +96,8 @@ pub struct Call {
     pub at: At,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recv_slot: Option<crate::poly::Origin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending: Vec<crate::tpl_inst::PendingConstraint>,
 }
 
 /// An automatic-storage object's scope-exit destructor candidate.
@@ -250,6 +252,8 @@ pub struct Tu {
     pub indirect: crate::indirect::Facts,
     #[serde(default, skip_serializing_if = "crate::poly::Facts::is_empty")]
     pub poly: crate::poly::Facts,
+    #[serde(default, skip_serializing_if = "crate::tpl_inst::Facts::is_empty")]
+    pub tpl_inst: crate::tpl_inst::Facts,
     /// every file the unit read: the source file, the files of `-include` and what they include,
     /// as clang names them; what the parse cache checks (C3-1, `cache.rs`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -421,6 +425,7 @@ impl Parser {
             tests_api: Default::default(),
             indirect: Default::default(),
             poly: Default::default(),
+            tpl_inst: Default::default(),
             includes: Vec::new(),
             missing_include: false,
             vendored: Vec::new(),
@@ -742,6 +747,12 @@ impl<'tu> Walker<'_, 'tu> {
         self.file_of(e).is_some()
     }
 
+    fn collect_tpl_inst(&mut self, e: Entity<'tu>) {
+        let mut facts = std::mem::take(&mut self.tu.tpl_inst);
+        facts.collect(e, &mut |primary| self.in_repo(primary));
+        self.tu.tpl_inst = facts;
+    }
+
     fn walk_decls(&mut self, parent: Entity<'tu>) {
         for e in parent.get_children() {
             let k = e.get_kind();
@@ -750,6 +761,13 @@ impl<'tu> Walker<'_, 'tu> {
                 && self.in_repo(&e)
             {
                 self.poly.variable(e, parent);
+                e.visit_children(|child, _| {
+                    self.collect_tpl_inst(child);
+                    EntityVisitResult::Recurse
+                });
+            }
+            if !self.tu.c && self.in_repo(&e) {
+                self.collect_tpl_inst(e);
             }
             if !is_container(k) && !is_function(k) {
                 continue;
@@ -780,6 +798,15 @@ impl<'tu> Walker<'_, 'tu> {
         let Some(file) = self.file_of(&e) else { return };
         if crate::vendored::of(&e, &self.tu.vendored) {
             return;
+        }
+        if !self.tu.c {
+            for p in e
+                .get_children()
+                .into_iter()
+                .filter(|c| c.get_kind() == EntityKind::ParmDecl)
+            {
+                self.collect_tpl_inst(p);
+            }
         }
         if e.is_virtual_method() && !e.is_definition() {
             if let Some(usr) = e.get_usr() {
@@ -887,6 +914,9 @@ impl<'tu> Walker<'_, 'tu> {
     ) {
         let mut found: Vec<Entity> = Vec::new();
         e.visit_children(|c, _| {
+            if !self.tu.c {
+                self.collect_tpl_inst(c);
+            }
             if c.get_kind() == EntityKind::CallExpr {
                 found.push(c);
             }
@@ -922,25 +952,26 @@ impl<'tu> Walker<'_, 'tu> {
                 if !candidates.is_empty() {
                     filter_overloads(&mut candidates, &c, callee.as_ref());
                 }
-                let mut usrs = Vec::new();
+                let mut accepted = Vec::new();
                 for d in &candidates {
                     let d = origin(*d);
                     if is_function(d.get_kind())
                         && self.in_repo(&d)
                         && let Some(u) = d.get_usr()
                     {
-                        usrs.push(u.0);
+                        accepted.push((u.0, d));
                     }
                 }
-                if !usrs.is_empty() {
+                if !accepted.is_empty() {
                     self.tu.sites.dependent += 1;
-                    for usr in usrs {
+                    for (usr, candidate) in accepted {
                         out.push(Call {
                             usr,
                             dynamic: false,
                             inferred: true,
                             at,
                             recv_slot: None,
+                            pending: crate::tpl_inst::constraints(e, c, candidate),
                         });
                     }
                     continue;
@@ -1001,6 +1032,7 @@ impl<'tu> Walker<'_, 'tu> {
                         inferred: false,
                         at,
                         recv_slot: self.poly.receiver(c, r, e),
+                        pending: Vec::new(),
                     });
                 }
                 continue;
@@ -1017,6 +1049,7 @@ impl<'tu> Walker<'_, 'tu> {
                 inferred: false,
                 at,
                 recv_slot: dynamic.then(|| self.poly.receiver(c, r, e)).flatten(),
+                pending: Vec::new(),
             });
         }
     }
@@ -1653,7 +1686,7 @@ fn call_nargs(c: &Entity, callee: Option<&Entity>) -> usize {
 }
 
 /// The template type parameter name peeled from a dependent type (`const Handler&` -> `"Handler"`).
-fn peel_type_param_name(mut t: clang::Type) -> Option<String> {
+pub(crate) fn peel_type_param_name(mut t: clang::Type) -> Option<String> {
     use clang::TypeKind as K;
     for _ in 0..TYPE_DEPTH {
         match t.get_kind() {
@@ -1896,7 +1929,7 @@ fn is_class(k: EntityKind) -> bool {
 /// The class (or class template) a type names: through pointers, references, typedefs and
 /// `Elaborated` types. A specialization of a class template that is still dependent names the
 /// template.
-fn class_of<'tu>(mut t: clang::Type<'tu>) -> Option<Entity<'tu>> {
+pub(crate) fn class_of<'tu>(mut t: clang::Type<'tu>) -> Option<Entity<'tu>> {
     for _ in 0..TYPE_DEPTH {
         use clang::TypeKind as K;
         if matches!(
@@ -1951,7 +1984,7 @@ fn is_type_param(mut t: clang::Type) -> bool {
     false
 }
 
-fn member_base<'tu>(callee: &Entity<'tu>) -> Option<Entity<'tu>> {
+pub(crate) fn member_base<'tu>(callee: &Entity<'tu>) -> Option<Entity<'tu>> {
     callee
         .get_children()
         .into_iter()
@@ -1960,7 +1993,7 @@ fn member_base<'tu>(callee: &Entity<'tu>) -> Option<Entity<'tu>> {
 
 /// The member a dependent member expression names (`s.size`, `p->template get<T>`): libclang
 /// gives it no name, so it is read from the tokens after the object's.
-fn member_name(callee: &Entity) -> Option<String> {
+pub(crate) fn member_name(callee: &Entity) -> Option<String> {
     let all = callee.get_range()?.tokenize();
     let skip = match member_base(callee) {
         Some(base) => base.get_range()?.tokenize().len(),

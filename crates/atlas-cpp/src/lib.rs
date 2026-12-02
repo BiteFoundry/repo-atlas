@@ -30,6 +30,7 @@ pub mod poly;
 mod sfinae;
 pub mod tables;
 pub mod tests_api;
+mod tpl_inst;
 pub mod vendored;
 
 use anyhow::{Context, bail};
@@ -1090,7 +1091,9 @@ impl Gather {
                     let kept = self.kept_calls.entry((i, c.at)).or_default();
                     if !kept.iter().any(|&k| {
                         let prev = &m.calls[k].0;
-                        prev.usr == c.usr && prev.recv_slot == c.recv_slot
+                        prev.usr == c.usr
+                            && prev.recv_slot == c.recv_slot
+                            && prev.pending == c.pending
                     }) {
                         kept.push(m.calls.len());
                         m.calls.push((c, ui));
@@ -1385,6 +1388,7 @@ fn direct_sites(
         out
     };
     let origins = poly::Origins::solve(tus, by_usr.keys().copied(), &all_overrides);
+    let template_args = tpl_inst::merged(tus.iter().map(|tu| &tu.tpl_inst));
     // the definition a call names: one of several of the same USR in the caller's target, else
     // in the caller's file, else the first
     let pick = |usr: &str, from: usize, unit: usize| -> Option<usize> {
@@ -1406,6 +1410,9 @@ fn direct_sites(
     let mut call_sites = vec![0u64; merged.len()];
     for (from, m) in merged.iter().enumerate() {
         for (c, unit) in &m.calls {
+            if c.inferred && c.pending.iter().any(|p| template_args.excludes(p)) {
+                continue;
+            }
             // a virtual call reaches the called method's own definition only when the object's
             // class does not override it: one more `dyn` among the overrides (C3-2)
             let overrides = if c.dynamic {

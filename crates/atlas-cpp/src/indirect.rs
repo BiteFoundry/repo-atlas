@@ -2024,6 +2024,7 @@ impl Collect<'_> {
                         inferred: false,
                         at: at_of(&x),
                         recv_slot: None,
+                        pending: Vec::new(),
                     });
                 }
                 EntityVisitResult::Recurse
