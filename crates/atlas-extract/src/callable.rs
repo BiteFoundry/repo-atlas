@@ -193,6 +193,11 @@ impl ExecEvidence {
         let mut facts_visited = 0;
         let ws_summary =
             analyze_workspace_params(ctx, skip_doc, impls, found, &facts, &mut facts_visited);
+        #[cfg(test)]
+        assert_eq!(
+            ws_summary,
+            analyze_workspace_params_full_scan(ctx, skip_doc, impls, found, &facts, &mut 0)
+        );
         timings.push(PhaseTiming::new(
             "callable.summary",
             start,
@@ -279,6 +284,7 @@ impl ExecEvidence {
 
 /// Workspace-level summary of which function / trait-method parameters, struct fields, and
 /// returned callables are executed or forwarded.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct WorkspaceParamSummary<'a> {
     /// Workspace `Def` index -> parameter indices (in `FnSig::inputs`) that are executed.
     exec_params: HashMap<usize, HashSet<usize>>,
@@ -491,11 +497,11 @@ fn passthrough_call_arg(
     doc: usize,
     syn: &Syntax,
     at: Pos,
-    passthrough_params: &HashMap<usize, usize>,
+    passthrough_params: &impl Fn(usize) -> Option<usize>,
 ) -> Option<usize> {
     if let Some(raw) = ctx.symbol_at(doc, at) {
         if let Some(callee) = ctx.resolve(raw, doc, at) {
-            return passthrough_params.get(&callee).copied();
+            return passthrough_params(callee);
         }
         if let Some(sym) = Symbol::parse(raw) {
             let pkg = sym.package.as_str();
@@ -1354,7 +1360,7 @@ fn eval_param_expr<'a>(
     local_vals: &HashMap<LocalKey<'a>, BTreeSet<ParamVal>>,
     local_tuple_vals: &HashMap<(LocalKey<'a>, usize), BTreeSet<ParamVal>>,
     closure_idx_by_at: &HashMap<Pos, usize>,
-    passthrough_params: &HashMap<usize, usize>,
+    passthrough_params: &impl Fn(usize) -> Option<usize>,
     depth: usize,
 ) -> BTreeSet<ParamVal> {
     if depth > 12 {
@@ -1443,7 +1449,7 @@ fn eval_returned_param_expr<'a>(
     expr: &CallableExpr,
     local_vals: &HashMap<LocalKey<'a>, BTreeSet<ParamVal>>,
     closure_idx_by_at: &HashMap<Pos, usize>,
-    passthrough_params: &HashMap<usize, usize>,
+    passthrough_params: &impl Fn(usize) -> Option<usize>,
     depth: usize,
 ) -> BTreeSet<ParamVal> {
     if depth > 12 {
@@ -1555,8 +1561,9 @@ fn eval_origin_expr<'a>(
                 && let Some(callee) = ctx.resolve(raw, doc, *at)
             {
                 let mut out = BTreeSet::from([OriginTag::CallRet(callee)]);
-                if let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
-                    && let Some(a) = args.get(p_arg)
+                if let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, &|f| {
+                    passthrough_params.get(&f).copied()
+                }) && let Some(a) = args.get(p_arg)
                 {
                     out.extend(eval_origin_expr(
                         ctx,
@@ -1570,7 +1577,8 @@ fn eval_origin_expr<'a>(
                 }
                 return out;
             }
-            if let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+            if let Some(p_arg) =
+                passthrough_call_arg(ctx, doc, syn, *at, &|f| passthrough_params.get(&f).copied())
                 && let Some(a) = args.get(p_arg)
             {
                 return eval_origin_expr(ctx, doc, syn, a, locals, passthrough_params, depth + 1);
@@ -1632,27 +1640,24 @@ fn sig_returns_callback_factory(sig: &str) -> bool {
     ty_contains_callable_syntax(ret)
 }
 
-/// Computes which parameters of workspace functions and workspace trait methods are executed or
-/// returned unchanged.
-fn analyze_workspace_params<'a>(
+struct FnBody<'a> {
+    def_idx: usize,
+    doc: usize,
+    range: Range,
+    closures: Vec<ClosureInfo>,
+    closure_by_at: HashMap<Pos, usize>,
+    analyze_params: bool,
+    param_count: usize,
+    param_syms: Vec<(usize, LocalKey<'a>)>,
+}
+
+fn seed_workspace_params<'a>(
     ctx: &'a Ctx<'a>,
     skip_doc: &[bool],
     impls: &crate::TraitImpls<'a>,
-    found: &adapters::Found,
     facts: &[DocumentFacts<'_>],
     facts_visited: &mut usize,
-) -> WorkspaceParamSummary<'a> {
-    struct FnBody<'a> {
-        def_idx: usize,
-        doc: usize,
-        range: Range,
-        closures: Vec<ClosureInfo>,
-        closure_by_at: HashMap<Pos, usize>,
-        analyze_params: bool,
-        param_count: usize,
-        param_syms: Vec<(usize, LocalKey<'a>)>,
-    }
-
+) -> (Vec<FnBody<'a>>, WorkspaceParamSummary<'a>) {
     let empty = FnFacts::default();
     let mut has_self = vec![false; ctx.defs.len()];
     let mut bodies: Vec<FnBody<'_>> = Vec::new();
@@ -1715,13 +1720,8 @@ fn analyze_workspace_params<'a>(
         });
     }
 
-    let mut exec_params: HashMap<usize, HashSet<usize>> = HashMap::new();
-    // (callee, runner parameter) -> argument indices executed by an observed runner.
-    let mut runner_exec_args: HashMap<(usize, usize), HashSet<usize>> = HashMap::new();
-    let mut local_exec_args = HashSet::new();
     let mut passthrough_params: HashMap<usize, usize> = HashMap::new();
     let mut trait_exec_params: HashMap<(&'a str, &'a str), HashSet<usize>> = HashMap::new();
-    let mut executed_fields: HashSet<&'a str> = HashSet::new();
     let mut return_executed_fns: HashSet<usize> = HashSet::new();
 
     // Seed `return_executed_fns` for workspace functions that explicitly return a callback
@@ -1788,7 +1788,7 @@ fn analyze_workspace_params<'a>(
                         &local_vals,
                         &empty_tuples,
                         &body.closure_by_at,
-                        &passthrough_params,
+                        &|f| passthrough_params.get(&f).copied(),
                         0,
                     );
                     if !vals.is_empty() {
@@ -1859,6 +1859,69 @@ fn analyze_workspace_params<'a>(
         }
     }
 
+    (
+        bodies,
+        WorkspaceParamSummary {
+            exec_params: HashMap::new(),
+            local_exec_args: HashSet::new(),
+            passthrough_params,
+            has_self,
+            trait_exec_params,
+            executed_fields: HashSet::new(),
+            return_executed_fns,
+        },
+    )
+}
+
+/// The keys read from the round-start snapshot. A factory return and a runner slot
+/// are consumed only by their owning body, so they can wake that definition directly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum SummaryRead<'a> {
+    Function(usize),
+    Trait(usize),
+    Field(&'a str),
+    Passthrough(usize),
+}
+
+#[derive(Default)]
+struct Consumers<'a>(HashMap<SummaryRead<'a>, HashSet<usize>>);
+
+impl<'a> Consumers<'a> {
+    fn record(&mut self, key: SummaryRead<'a>, body: usize) {
+        self.0.entry(key).or_default().insert(body);
+    }
+
+    fn wake(&self, key: SummaryRead<'a>, pending: &mut [bool]) {
+        if let Some(bodies) = self.0.get(&key) {
+            for &body in bodies {
+                pending[body] = true;
+            }
+        }
+    }
+}
+
+/// Computes which parameters of workspace functions and workspace trait methods are executed or
+/// returned unchanged.
+fn analyze_workspace_params<'a>(
+    ctx: &'a Ctx<'a>,
+    skip_doc: &[bool],
+    impls: &crate::TraitImpls<'a>,
+    found: &adapters::Found,
+    facts: &[DocumentFacts<'_>],
+    facts_visited: &mut usize,
+) -> WorkspaceParamSummary<'a> {
+    let (bodies, seed) = seed_workspace_params(ctx, skip_doc, impls, facts, facts_visited);
+    let WorkspaceParamSummary {
+        mut exec_params,
+        mut local_exec_args,
+        mut passthrough_params,
+        has_self,
+        mut trait_exec_params,
+        mut executed_fields,
+        mut return_executed_fns,
+    } = seed;
+    let mut runner_exec_args: HashMap<(usize, usize), HashSet<usize>> = HashMap::new();
+    let empty = FnFacts::default();
     // Fixed-point propagation of `exec_params` and `trait_exec_params` across workspace calls
     // (capped at 32 iterations to cover deep chains like RTT's 8-hop `make_source` forwarding).
     let mut origin_version = None;
@@ -1869,7 +1932,12 @@ fn analyze_workspace_params<'a>(
     }
     let mut origin_uses = HashMap::<usize, Vec<_>>::new();
     let mut param_values = HashMap::new();
-    for _ in 0..32 {
+    let trait_ids: HashMap<_, _> = impls.keys().copied().zip(0..).collect();
+    let mut consumers = Consumers::default();
+    let mut pending = vec![true; has_self.len()];
+    let mut next = vec![false; has_self.len()];
+    for round in 0..32 {
+        let mut changed_keys = HashSet::new();
         let mut changed = false;
         let snapshot_ws = WorkspaceParamSummary {
             exec_params: exec_params.clone(),
@@ -2021,6 +2089,9 @@ fn analyze_workspace_params<'a>(
             }
         }
         for body in &bodies {
+            if !pending[body.def_idx] {
+                continue;
+            }
             let uses = origin_uses.get(&body.def_idx);
             if !body.analyze_params && uses.is_none() {
                 continue;
@@ -2030,6 +2101,18 @@ fn analyze_workspace_params<'a>(
             let Some(syn) = ctx.syntax[body.doc].as_ref() else {
                 continue;
             };
+            // A removed passthrough can affect a nested argument or cached local binding.
+            let pass_reads = std::cell::RefCell::new(Vec::new());
+            let lookup_pass = |callee| {
+                let arg = snapshot_ws.passthrough_params.get(&callee).copied()?;
+                pass_reads.borrow_mut().push(callee);
+                Some(arg)
+            };
+            if round == 0 {
+                for &(field, _, _) in &facts.field_writes {
+                    consumers.record(SummaryRead::Field(field), body.def_idx);
+                }
+            }
             let first_closure_slot = body.param_count;
             let (local_vals, local_tuple_vals, closure_param_slots) =
                 &*param_values.entry(body.def_idx).or_insert_with(|| {
@@ -2078,7 +2161,7 @@ fn analyze_workspace_params<'a>(
                                                         &local_vals,
                                                         &local_tuple_vals,
                                                         &body.closure_by_at,
-                                                        &snapshot_ws.passthrough_params,
+                                                        &lookup_pass,
                                                         0,
                                                     );
                                                     if !vals.is_empty() {
@@ -2101,7 +2184,7 @@ fn analyze_workspace_params<'a>(
                                                 &local_vals,
                                                 &local_tuple_vals,
                                                 &body.closure_by_at,
-                                                &snapshot_ws.passthrough_params,
+                                                &lookup_pass,
                                                 0,
                                             );
                                             if !vals.is_empty() {
@@ -2131,7 +2214,7 @@ fn analyze_workspace_params<'a>(
                                                 &local_vals,
                                                 &local_tuple_vals,
                                                 &body.closure_by_at,
-                                                &snapshot_ws.passthrough_params,
+                                                &lookup_pass,
                                                 0,
                                             );
                                             if !vals.is_empty() {
@@ -2234,7 +2317,7 @@ fn analyze_workspace_params<'a>(
                         local_vals,
                         local_tuple_vals,
                         &body.closure_by_at,
-                        &snapshot_ws.passthrough_params,
+                        &lookup_pass,
                         0,
                     );
                     apply_param_vals(
@@ -2269,7 +2352,7 @@ fn analyze_workspace_params<'a>(
                             local_vals,
                             local_tuple_vals,
                             &body.closure_by_at,
-                            &snapshot_ws.passthrough_params,
+                            &lookup_pass,
                             0,
                         );
                         apply_param_vals(
@@ -2304,7 +2387,7 @@ fn analyze_workspace_params<'a>(
                                 local_vals,
                                 local_tuple_vals,
                                 &body.closure_by_at,
-                                &snapshot_ws.passthrough_params,
+                                &lookup_pass,
                                 0,
                             );
                             apply_param_vals(
@@ -2331,7 +2414,7 @@ fn analyze_workspace_params<'a>(
                             ret_expr,
                             local_vals,
                             &body.closure_by_at,
-                            &snapshot_ws.passthrough_params,
+                            &lookup_pass,
                             0,
                         );
                         apply_param_vals(
@@ -2360,7 +2443,7 @@ fn analyze_workspace_params<'a>(
                                 local_vals,
                                 local_tuple_vals,
                                 &body.closure_by_at,
-                                &snapshot_ws.passthrough_params,
+                                &lookup_pass,
                                 0,
                             );
                             apply_param_vals(
@@ -2380,6 +2463,17 @@ fn analyze_workspace_params<'a>(
 
             // A stored field or a factory return becomes live only at an executed use site.
             for (at, usage, origins) in uses.into_iter().flatten() {
+                // Origin propagation is document-wide. A local can depend on a passthrough
+                // in another body; eval_origin_expr carries its CallRet tag with the payload.
+                if origins_changed {
+                    for origin in origins {
+                        if let OriginTag::CallRet(f) = origin
+                            && snapshot_ws.passthrough_params.contains_key(f)
+                        {
+                            consumers.record(SummaryRead::Passthrough(*f), body.def_idx);
+                        }
+                    }
+                }
                 if !is_live(*at, &active_closures) {
                     continue;
                 }
@@ -2404,11 +2498,19 @@ fn analyze_workspace_params<'a>(
                 if executed {
                     for origin in origins {
                         match origin {
-                            OriginTag::Field(f) => changed |= executed_fields.insert(*f),
+                            OriginTag::Field(f) => {
+                                if executed_fields.insert(*f) {
+                                    changed = true;
+                                    changed_keys.insert(SummaryRead::Field(f));
+                                }
+                            }
                             OriginTag::CallRet(f)
                                 if !snapshot_ws.passthrough_params.contains_key(f) =>
                             {
-                                changed |= return_executed_fns.insert(*f);
+                                if return_executed_fns.insert(*f) {
+                                    changed = true;
+                                    next[*f] = true;
+                                }
                             }
                             OriginTag::CallRet(_) => {}
                         }
@@ -2428,15 +2530,28 @@ fn analyze_workspace_params<'a>(
                 .iter()
                 .take_while(|c| body.range.contains(c.at))
             {
-                if ctx.enclosing(body.doc, ca.at) != Some(body.def_idx)
-                    || !is_live(ca.at, &active_closures)
-                {
+                if ctx.enclosing(body.doc, ca.at) != Some(body.def_idx) {
                     continue;
                 }
-                if let Some(raw) = ctx.symbol_at(body.doc, ca.at) {
-                    let Some(callee) = ctx.resolve(raw, body.doc, ca.at) else {
-                        continue;
-                    };
+                let raw = ctx.symbol_at(body.doc, ca.at);
+                let callee = raw.and_then(|raw| ctx.resolve(raw, body.doc, ca.at));
+                if round == 0 {
+                    if let Some(callee) = callee {
+                        consumers.record(SummaryRead::Function(callee), body.def_idx);
+                    }
+                    if let Some(raw) = raw
+                        && ctx.ix.is_trait_method(raw)
+                        && let Some(sym) = Symbol::parse(raw)
+                        && let Some(key) = trait_key(raw, &sym)
+                        && let Some(&id) = trait_ids.get(&key)
+                    {
+                        consumers.record(SummaryRead::Trait(id), body.def_idx);
+                    }
+                }
+                if !is_live(ca.at, &active_closures) {
+                    continue;
+                }
+                if let Some(callee) = callee {
                     for (arg_idx, arg_expr) in &ca.args {
                         let idx = call_arg_to_param(ca.method, has_self[callee], *arg_idx);
                         let actuals = eval_param_expr(
@@ -2448,24 +2563,36 @@ fn analyze_workspace_params<'a>(
                             local_vals,
                             local_tuple_vals,
                             &body.closure_by_at,
-                            &snapshot_ws.passthrough_params,
+                            &lookup_pass,
                             0,
                         );
                         for actual in actuals {
                             let executed = match actual {
                                 ParamVal::Closure(k) => closure_exec_args.get(&k),
-                                ParamVal::Function(f) => snapshot_ws.exec_params.get(&f),
+                                ParamVal::Function(f) => {
+                                    consumers.record(SummaryRead::Function(f), body.def_idx);
+                                    snapshot_ws.exec_params.get(&f)
+                                }
                                 ParamVal::Param(p) => runner_exec_args.get(&(body.def_idx, p)),
                             };
                             if let Some(args) = executed.cloned() {
                                 let entry = runner_exec_args.entry((callee, idx)).or_default();
                                 for arg in args {
-                                    changed |= entry.insert(arg);
+                                    if entry.insert(arg) {
+                                        changed = true;
+                                        // Runner effects are visible immediately, in definition order.
+                                        if callee > body.def_idx {
+                                            pending[callee] = true;
+                                        } else {
+                                            next[callee] = true;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                } else if !ca.method
+                } else if raw.is_none()
+                    && !ca.method
                     && let Some(key) = local_key_at(ctx, body.doc, ca.at)
                     && let Some(runners) = local_vals.get(&key)
                 {
@@ -2479,6 +2606,9 @@ fn analyze_workspace_params<'a>(
                 }
             }
 
+            for callee in pass_reads.into_inner() {
+                consumers.record(SummaryRead::Passthrough(callee), body.def_idx);
+            }
             if !found_params.is_empty() {
                 // If a function executes its parameter, it is not a dormant passthrough.
                 if let Some(&pass_arg) = passthrough_params.get(&body.def_idx) {
@@ -2486,11 +2616,15 @@ fn analyze_workspace_params<'a>(
                         call_arg_to_param(has_self[body.def_idx], has_self[body.def_idx], pass_arg);
                     if found_params.contains(&pass_p) {
                         passthrough_params.remove(&body.def_idx);
+                        changed_keys.insert(SummaryRead::Passthrough(body.def_idx));
                     }
                 }
                 let entry = exec_params.entry(body.def_idx).or_default();
                 for p in found_params {
-                    changed |= entry.insert(p);
+                    if entry.insert(p) {
+                        changed = true;
+                        changed_keys.insert(SummaryRead::Function(body.def_idx));
+                    }
                 }
             }
         }
@@ -2501,7 +2635,10 @@ fn analyze_workspace_params<'a>(
                 if let Some(ps) = exec_params.get(&imp) {
                     let entry = trait_exec_params.entry((tr, m)).or_default();
                     for &p in ps {
-                        changed |= entry.insert(p);
+                        if entry.insert(p) {
+                            changed = true;
+                            changed_keys.insert(SummaryRead::Trait(trait_ids[&(tr, m)]));
+                        }
                     }
                 }
             }
@@ -2510,6 +2647,11 @@ fn analyze_workspace_params<'a>(
         if !changed {
             break;
         }
+        for key in changed_keys {
+            consumers.wake(key, &mut next);
+        }
+        std::mem::swap(&mut pending, &mut next);
+        next.fill(false);
     }
 
     WorkspaceParamSummary {
@@ -2522,6 +2664,9 @@ fn analyze_workspace_params<'a>(
         return_executed_fns,
     }
 }
+
+#[cfg(test)]
+include!("../tests/parity/full_scan.rs");
 
 /// Evaluates a [`CallableExpr`] into tracked [`CallableVal`]s inside one function.
 #[allow(clippy::too_many_arguments)]
@@ -2563,7 +2708,7 @@ fn eval_callable_expr<'a>(
                 .cloned()
                 .unwrap_or_default(),
             CallableExpr::Call { at, args } => {
-                passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+                passthrough_call_arg(ctx, doc, syn, *at, &|f| passthrough_params.get(&f).copied())
                     .and_then(|p_arg| args.get(p_arg))
                     .map(|a| rec(a, Some(slot)))
                     .unwrap_or_default()
@@ -2597,7 +2742,7 @@ fn eval_callable_expr<'a>(
             .map(|k| BTreeSet::from([CallableVal::Closure(k)]))
             .unwrap_or_default(),
         CallableExpr::Call { at, args } => {
-            passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+            passthrough_call_arg(ctx, doc, syn, *at, &|f| passthrough_params.get(&f).copied())
                 .and_then(|p_arg| args.get(p_arg))
                 .map(|a| rec(a, None))
                 .unwrap_or_default()
@@ -2667,7 +2812,8 @@ fn eval_returned_callable_expr<'a>(
             out
         }
         CallableExpr::Call { at, args } => {
-            if let Some(p_arg) = passthrough_call_arg(ctx, doc, syn, *at, passthrough_params)
+            if let Some(p_arg) =
+                passthrough_call_arg(ctx, doc, syn, *at, &|f| passthrough_params.get(&f).copied())
                 && let Some(a) = args.get(p_arg)
             {
                 return eval_returned_callable_expr(
@@ -3375,6 +3521,10 @@ fn analyze_document(
 
     evidence
 }
+
+#[cfg(test)]
+#[path = "../tests/parity/rounds.rs"]
+mod rounds;
 
 #[cfg(test)]
 mod tests {

@@ -2084,12 +2084,23 @@ fn build_tests(
 ) -> Vec<Test> {
     let (ix, defs, ids) = (ctx.ix, ctx.defs, ctx.ids);
     let dep_index = test_deps::TestDepIndex::build(ctx, defs, members, skip_doc);
-    let mut tests = Vec::new();
+    let mut test_ids = Vec::new();
     let mut seen_test_ids: HashMap<String, usize> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
         if d.role != Role::Test {
             continue;
         }
+        let mut id = test_deps::test_id(ctx, d);
+        let n = seen_test_ids.entry(id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            id = format!("{id}#{n}");
+        }
+        test_ids.push((i, id));
+    }
+    let compute = |index: usize| {
+        let i = test_ids[index].0;
+        let d = &defs[i];
         // what the test reaches through test-only helpers
         let mut entry_ctx = Vec::new();
         let (mut entry, mut entry_defs, mut helper_defs, mut seen, mut stack) = (
@@ -2125,9 +2136,9 @@ fn build_tests(
                 }
             }
         }
-        if entry.is_empty() {
-            report.tests_without_entry += 1;
-            let refs_const_or_type = seen.iter().any(|&f| {
+        let without_entry = entry.is_empty();
+        let const_only = without_entry
+            && seen.iter().any(|&f| {
                 let doc = defs[f].doc;
                 let range = defs[f].range;
                 let refs = &ix.documents[doc].refs;
@@ -2137,16 +2148,6 @@ fn build_tests(
                     .take_while(|r| range.contains(r.at))
                     .any(|r| prod_non_fn_symbols.contains(&*r.symbol))
             });
-            if refs_const_or_type {
-                report.tests_const_only += 1;
-            }
-        }
-        let mut id = test_deps::test_id(ctx, d);
-        let n = seen_test_ids.entry(id.clone()).or_default();
-        *n += 1;
-        if *n > 1 {
-            id = format!("{id}#{n}");
-        }
         let deps = dep_index.deps_for_test(ctx, defs, &helper_defs, &seen, &entry_defs);
         let mut unresolved = Vec::new();
         if process_gaps.contains(&i) {
@@ -2159,8 +2160,8 @@ fn build_tests(
         );
         unresolved.sort_unstable();
         unresolved.dedup();
-        tests.push(Test {
-            id: Some(id),
+        let test = Test {
+            id: None,
             name: d.sym.crate_path(),
             krate: Some(d.sym.package.clone()),
             kind: Some(if d.integration { "통합" } else { "단위" }.into()),
@@ -2171,10 +2172,49 @@ fn build_tests(
             input_files: Some(input_files),
             unresolved: (!unresolved.is_empty()).then_some(unresolved),
             since: None,
-        });
+        };
+        (test, without_entry, const_only)
+    };
+    let rows = par::map(test_ids.len(), |k| out[test_ids[k].0].len(), compute);
+    #[cfg(test)]
+    let mut serial_report = report.clone();
+    let tests: Vec<_> = rows
+        .into_iter()
+        .zip(test_ids)
+        .map(|((mut test, without_entry, const_only), (_, id))| {
+            test.id = Some(id);
+            report.tests_without_entry += usize::from(without_entry);
+            report.tests_const_only += usize::from(const_only);
+            test
+        })
+        .collect();
+    #[cfg(test)]
+    {
+        let expected = build_tests_serial(
+            ctx,
+            out,
+            processes,
+            prod_non_fn_symbols,
+            members,
+            skip_doc,
+            test_entry_ctxs,
+            process_gaps,
+            &mut serial_report,
+        );
+        assert_eq!(tests, expected);
+        assert_eq!(
+            (report.tests_without_entry, report.tests_const_only),
+            (
+                serial_report.tests_without_entry,
+                serial_report.tests_const_only
+            )
+        );
     }
     tests
 }
+
+#[cfg(test)]
+include!("../tests/parity/serial_tests.rs");
 
 /// Joins the commands the adapters found, the binaries' `main` functions and the configured ones,
 /// dropping repeated ids.
@@ -3668,3 +3708,9 @@ mod tests {
         assert!(edges[2..].iter().all(|e| e.cond.is_none()));
     }
 }
+
+#[cfg(test)]
+extern crate self as atlas_extract;
+#[cfg(test)]
+#[path = "../tests/parity/mod.rs"]
+mod parity;

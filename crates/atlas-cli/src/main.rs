@@ -354,6 +354,16 @@ fn json_value_pretty(v: &Value) -> String {
     atlas_engine::golden::to_text(v).trim_end().to_string()
 }
 
+fn write_json_value(mut writer: impl Write, value: &Value) -> std::io::Result<()> {
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    serde::Serialize::serialize(
+        value,
+        &mut serde_json::Serializer::with_formatter(&mut writer, formatter),
+    )?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
 /// [`json_value_pretty`] and a newline, as a data file has it, without copying the text again (a
 /// large C++ repository's data is tens of MB).
 fn json_value_file(v: &Value) -> String {
@@ -981,8 +991,9 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let chart_report = chart::report(&built.atlas)?;
     let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
     let checked = validate(&data);
-    let text = json_value_pretty(&data) + "\n";
-    std::fs::write(&out, text).with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    std::fs::File::create(&out)
+        .and_then(|file| write_json_value(std::io::BufWriter::new(file), &data))
+        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
     if let Some(path) = report {
         let r = match (&chart_report, &built.atlas.index, &built.rust_analyzer) {
             (None, None, None) => serde_json::to_string_pretty(&built.report),
@@ -1132,6 +1143,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_value_matches_golden_bytes() {
+        let value = serde_json::json!({"z": ["\n\"\\한글", {}], "a": []});
+        let mut bytes = Vec::new();
+        write_json_value(&mut bytes, &value).unwrap();
+        assert_eq!(bytes, (json_value_pretty(&value) + "\n").as_bytes());
+    }
 
     #[test]
     fn language_aliases_select_the_expected_extractor() {

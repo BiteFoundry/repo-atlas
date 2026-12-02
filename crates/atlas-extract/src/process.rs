@@ -41,6 +41,7 @@ impl ProcessResult {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 enum Rule {
     #[default]
     CargoBinExe,
@@ -104,6 +105,7 @@ impl<T: Clone + PartialEq> Literal<T> {
 }
 
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Local {
     flow: Flows,
     arg: Literal<String>,
@@ -118,12 +120,14 @@ struct Input {
     args: Argvs,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Call {
     callee: usize,
     args: Vec<Local>,
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 struct Body {
     calls: Vec<Call>,
     returns: Flows,
@@ -157,66 +161,70 @@ fn append_args(base: Argvs, args: Argvs) -> Argvs {
     (!result.is_empty()).then_some(result)
 }
 
-fn is_current_exe_sym(raw: &str) -> bool {
-    Symbol::parse(raw).is_some_and(|s| {
-        s.package == "std"
-            && matches!(
-                s.descriptors.as_slice(),
-                [Desc::Namespace(ns), Desc::Method(m, _)] if ns == "env" && m == "current_exe"
-            )
-    })
+struct ProcessSymbol<'a> {
+    raw: &'a str,
+    symbol: Symbol,
 }
 
-fn is_command_method_sym(raw: &str, name: &str) -> bool {
-    Symbol::parse(raw).is_some_and(|s| {
+impl<'a> ProcessSymbol<'a> {
+    fn parse(raw: &'a str) -> Option<Self> {
+        Some(Self {
+            raw,
+            symbol: Symbol::parse(raw)?,
+        })
+    }
+
+    fn current_exe(&self) -> bool {
+        self.symbol.package == "std"
+            && matches!(self.symbol.descriptors.as_slice(),
+            [Desc::Namespace(ns), Desc::Method(m, _)] if ns == "env" && m == "current_exe")
+    }
+
+    fn command_method(&self, name: &str) -> bool {
+        let s = &self.symbol;
         s.package == "std"
             && s.impl_of() == Some(("Command", None))
             && s.method() == Some(name)
             && matches!(s.descriptors.first(), Some(Desc::Namespace(n)) if n == "process")
-    })
-}
+    }
 
-fn is_command_exec_sym(raw: &str, name: &str) -> bool {
-    is_exec(name) && is_command_method_sym(raw, name)
+    fn command_exec(&self, name: &str) -> bool {
+        is_exec(name) && self.command_method(name)
+    }
+
+    fn command_stdio(&self, name: &str) -> bool {
+        matches!(name, "stdin" | "stdout" | "stderr") && self.command_method(name)
+    }
+
+    fn wrapper_call(&self) -> bool {
+        matches!(self.symbol.package.as_str(), "core" | "std") && self.raw.ends_with("Option#Some#")
+    }
+
+    fn passthrough_method(&self, name: &str) -> bool {
+        let s = &self.symbol;
+        if s.method() != Some(name) {
+            return false;
+        }
+        match s.package.as_str() {
+            "core" | "std" => {
+                name == "filter"
+                    && matches!(s.descriptors.first(), Some(Desc::Namespace(n)) if n == "option")
+                    && s.impl_of()
+                        .is_some_and(|(ty, tr)| tr.is_none() && ty.starts_with("Option<"))
+            }
+            "anyhow" => {
+                matches!(name, "context" | "with_context")
+                    && (self.raw.contains("Context#")
+                        || s.impl_of()
+                            .is_some_and(|(_, tr)| tr.is_some_and(|t| t.starts_with("Context<"))))
+            }
+            _ => false,
+        }
+    }
 }
 
 fn is_exec(name: &str) -> bool {
     matches!(name, "spawn" | "status" | "output")
-}
-
-fn is_command_stdio_sym(raw: &str, name: &str) -> bool {
-    matches!(name, "stdin" | "stdout" | "stderr") && is_command_method_sym(raw, name)
-}
-
-fn is_wrapper_call_sym(raw: &str) -> bool {
-    let Some(s) = Symbol::parse(raw) else {
-        return false;
-    };
-    matches!(s.package.as_str(), "core" | "std") && raw.ends_with("Option#Some#")
-}
-
-fn is_passthrough_method_sym(raw: &str, name: &str) -> bool {
-    let Some(s) = Symbol::parse(raw) else {
-        return false;
-    };
-    if s.method() != Some(name) {
-        return false;
-    }
-    match s.package.as_str() {
-        "core" | "std" => {
-            name == "filter"
-                && matches!(s.descriptors.first(), Some(Desc::Namespace(n)) if n == "option")
-                && s.impl_of()
-                    .is_some_and(|(ty, tr)| tr.is_none() && ty.starts_with("Option<"))
-        }
-        "anyhow" => {
-            matches!(name, "context" | "with_context")
-                && (raw.contains("Context#")
-                    || s.impl_of()
-                        .is_some_and(|(_, tr)| tr.is_some_and(|t| t.starts_with("Context<"))))
-        }
-        _ => false,
-    }
 }
 
 fn words(path: &syn::Path) -> Vec<String> {
@@ -595,11 +603,11 @@ impl Lower<'_, '_> {
         let args: Vec<_> = m.args.iter().map(|a| self.local(a)).collect();
         let name = m.method.to_string();
         let at = self.pos(m.method.span());
-        let symbol = self.symbol(at);
-        let verified = symbol.is_some_and(|s| is_command_exec_sym(s, &name));
-        let external = symbol
-            .and_then(Symbol::parse)
-            .is_none_or(|s| !self.facts.members.contains(s.package.as_str()));
+        let parsed = self.symbol(at).and_then(ProcessSymbol::parse);
+        let symbol = parsed.as_ref();
+        let verified = symbol.is_some_and(|s| s.command_exec(&name));
+        let external =
+            symbol.is_none_or(|s| !self.facts.members.contains(s.symbol.package.as_str()));
         let product = self.body.rule == Rule::CurrentExe;
         if is_exec(&name) && m.args.is_empty() && (verified || (!product && external)) {
             let latent = product
@@ -614,20 +622,18 @@ impl Lower<'_, '_> {
         if let Some(callee) = self.callee(at) {
             return self.call(callee, std::iter::once(recv).chain(args).collect());
         }
-        let std_command = symbol.is_some_and(|s| is_command_method_sym(s, &name));
         if product
             && symbol.is_some_and(|s| {
-                is_passthrough_method_sym(s, &name)
-                    || is_command_stdio_sym(s, &name)
-                    || Symbol::parse(s).is_some_and(|s| {
-                        matches!(s.package.as_str(), "core" | "std")
-                            && matches!(name.as_str(), "unwrap" | "expect")
-                    })
+                s.passthrough_method(&name)
+                    || s.command_stdio(&name)
+                    || (matches!(s.symbol.package.as_str(), "core" | "std")
+                        && matches!(name.as_str(), "unwrap" | "expect"))
             })
         {
             return recv.flow;
         }
-        if (product && !std_command) || (!product && !external) {
+        if (product && !symbol.is_some_and(|s| s.command_method(&name))) || (!product && !external)
+        {
             return vec![];
         }
         let step = match (name.as_str(), args.as_slice()) {
@@ -677,8 +683,9 @@ impl Lower<'_, '_> {
         };
         let at = self.pos(last.ident.span());
         let sym = self.symbol(at);
+        let parsed = std::cell::LazyCell::new(|| sym.and_then(ProcessSymbol::parse));
         let path = words(&p.path);
-        if product && sym.is_some_and(is_current_exe_sym) {
+        if product && parsed.as_ref().is_some_and(ProcessSymbol::current_exe) {
             return vec![Flow::Exe(Origin::CurrentExe(self.function))];
         }
         if let [arg] = args.as_slice() {
@@ -688,7 +695,7 @@ impl Lower<'_, '_> {
                         && (path == ["Command", "new"]
                             || path == ["std", "process", "Command", "new"])
                 },
-                |s| is_command_method_sym(s, "new"),
+                |_| parsed.as_ref().is_some_and(|s| s.command_method("new")),
             );
             if is_command {
                 let flow = if arg.flow.is_empty() && matches!(arg.arg, Literal::Known(_)) {
@@ -710,7 +717,7 @@ impl Lower<'_, '_> {
         }
         if let Some(arg) = args.into_iter().next() {
             if product {
-                if sym.is_some_and(is_wrapper_call_sym) {
+                if parsed.as_ref().is_some_and(ProcessSymbol::wrapper_call) {
                     return arg.flow;
                 }
             } else {
@@ -935,10 +942,12 @@ impl Lower<'_, '_> {
                 .and_then(|s| s.cmd_factories.iter().find(|f| f.at == self.pos(c.span())))
                 .is_some_and(|f| {
                     self.symbol(f.cmd_new_at)
-                        .is_some_and(|s| is_command_method_sym(s, "new"))
+                        .and_then(ProcessSymbol::parse)
+                        .is_some_and(|s| s.command_method("new"))
                         && f.method_ats.iter().all(|(at, name)| {
                             self.symbol(*at)
-                                .is_some_and(|s| is_command_method_sym(s, name))
+                                .and_then(ProcessSymbol::parse)
+                                .is_some_and(|s| s.command_method(name))
                         })
                 });
         let returns = std::mem::take(&mut self.body.returns);
@@ -1289,11 +1298,16 @@ fn collect_facts<'a, 'b>(input: &crate::SiteInputs<'b, 'a>, out: &[Vec<Site>]) -
             continue;
         };
         if doc.refs.iter().any(|r| {
-            r.symbol.ends_with("current_exe().") && is_current_exe_sym(&r.symbol)
-                || r.symbol.contains("Command]")
-                    && ["new", "spawn", "status", "output"]
-                        .into_iter()
-                        .any(|n| is_command_method_sym(&r.symbol, n))
+            if r.symbol.ends_with("current_exe().") {
+                ProcessSymbol::parse(&r.symbol).is_some_and(|s| s.current_exe())
+            } else {
+                r.symbol.contains("Command]")
+                    && ProcessSymbol::parse(&r.symbol).is_some_and(|s| {
+                        ["new", "spawn", "status", "output"]
+                            .into_iter()
+                            .any(|n| s.command_method(n))
+                    })
+            }
         }) {
             product_docs.insert(di);
             test_docs.insert(di);
@@ -1391,11 +1405,15 @@ fn lower_bodies(facts: &Facts<'_, '_>) -> HashMap<usize, Body> {
         })
         .collect();
     let docs: BTreeSet<_> = positions.keys().map(|&(doc, _)| doc).collect();
-    let mut result = HashMap::new();
-    for doc in docs {
-        let Some(text) = ctx.text(doc) else { continue };
+    let docs: Vec<_> = docs.into_iter().collect();
+    let lower_doc = |index: usize| {
+        let doc = docs[index];
+        let mut result = Vec::new();
+        let Some(text) = ctx.text(doc) else {
+            return result;
+        };
         let Ok(file) = syn::parse_file(text) else {
-            continue;
+            return result;
         };
         let lines: Vec<_> = text.lines().collect();
         let mut bodies = Bodies::default();
@@ -1435,11 +1453,22 @@ fn lower_bodies(facts: &Facts<'_, '_>) -> HashMap<usize, Body> {
             }
             let tail = lower.block(block);
             extend(&mut lower.body.returns, tail);
-            result.insert(function, lower.body);
+            result.push((function, lower.body));
         }
         drop(file);
         proc_macro2::extra::invalidate_current_thread_spans();
-    }
+        result
+    };
+    let result: HashMap<_, _> = crate::par::map(
+        docs.len(),
+        |i| ctx.ix.documents[docs[i]].refs.len(),
+        lower_doc,
+    )
+    .into_iter()
+    .flatten()
+    .collect();
+    #[cfg(test)]
+    assert_eq!(result, (0..docs.len()).flat_map(lower_doc).collect());
     result
 }
 
