@@ -3,12 +3,12 @@
 //! commit of a history or in the next run.
 //!
 //! - key: the cache format, this program (a hash of its executable) and libclang's version, the
-//!   scope's excluded and generated paths, the unit's path in the repository, its compile command
+//!   scope's public and generated paths, the unit's path in the repository, its compile command
 //!   and the content of its source file. Paths in the checkout and in the CMake build folder are
 //!   written as placeholders, so another checkout of the same commit (a history worktree) hits
 //! - an entry holds up to [`VARIANTS`] results of the key, each with the files the parse read
 //!   (`Tu::includes`, system headers too) and their content hashes. A result is used only when
-//!   every one of those files still has that content
+//!   those hashes and the exclusion status of its checkout dependencies still match
 //! - a unit with an `#include` clang did not find is not stored: a file of that name added later
 //!   would change it
 //!
@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Bumped when the entry layout or the meaning of a key changes.
-const FORMAT: &str = "repo-atlas-cpp-cache/7";
+const FORMAT: &str = "repo-atlas-cpp-cache/8";
 /// Results kept per key (one source file with the headers of several commits).
 pub const VARIANTS: usize = 16;
 /// Placeholders for the checkout and the build folder in keys and stored results. A control
@@ -65,6 +65,7 @@ struct Entry {
 struct Variant {
     /// (file with placeholders, content hash), sorted
     deps: Vec<(String, String)>,
+    excluded_deps: Vec<(String, bool)>,
     /// the `Tu` as JSON with placeholders, without `includes`
     tu: String,
 }
@@ -203,7 +204,6 @@ impl Session<'_> {
             h.update([0u8]);
         };
         put(&self.cache.salt);
-        put(&self.scope.exclude.join("\n"));
         put(&self.scope.generated.join("\n"));
         // the public paths decide which header-only copies count as vendored (C3-5, vendored.rs)
         put(&self.scope.public.join("\n"));
@@ -232,9 +232,12 @@ impl Session<'_> {
     pub fn get(&mut self, key: &Key) -> Option<Tu> {
         let entry = Self::read(&key.path)?;
         let found = entry.variants.iter().find(|v| {
-            v.deps
+            v.excluded_deps
                 .iter()
-                .all(|(p, h)| self.hash(&self.concrete(p)).as_deref() == Some(h.as_str()))
+                .all(|(rel, excluded)| self.scope.excluded(rel) == *excluded)
+                && v.deps
+                    .iter()
+                    .all(|(p, h)| self.hash(&self.concrete(p)).as_deref() == Some(h.as_str()))
         })?;
         let tu: Tu = serde_json::from_str(&self.json_concrete(&found.tu)).ok()?;
         self.stats.hits += 1;
@@ -261,6 +264,16 @@ impl Session<'_> {
             };
             deps.push((self.generic(&p.to_string_lossy()), h));
         }
+        let mut excluded_deps: Vec<_> = std::iter::once(&unit.file)
+            .chain(&tu.includes)
+            .filter_map(|p| crate::paths::relative_to(&self.scope.root, p))
+            .map(|rel| {
+                let excluded = self.scope.excluded(&rel);
+                (rel, excluded)
+            })
+            .collect();
+        excluded_deps.sort_unstable();
+        excluded_deps.dedup();
         deps.sort();
         deps.dedup();
         // the result without `includes` (not written when empty), without copying it
@@ -274,11 +287,14 @@ impl Session<'_> {
         let mut entry = Self::read(&key.path).unwrap_or(Entry {
             variants: Vec::new(),
         });
-        entry.variants.retain(|v| v.deps != deps);
+        entry
+            .variants
+            .retain(|v| v.deps != deps || v.excluded_deps != excluded_deps);
         entry.variants.insert(
             0,
             Variant {
                 deps,
+                excluded_deps,
                 tu: self.json_generic(&text),
             },
         );
@@ -335,6 +351,29 @@ impl<'a> InOrder<'a> {
     }
 }
 
+pub(crate) fn progress(total: usize) -> impl FnMut(bool) {
+    let start = std::time::Instant::now();
+    let mut last = start;
+    let (mut done, mut hits) = (0usize, 0usize);
+    move |cached| {
+        done += 1;
+        hits += usize::from(cached);
+        if total >= 2
+            && (done == total
+                || done.is_multiple_of(total.div_ceil(10))
+                || last.elapsed().as_secs() >= 5)
+        {
+            let _ = writeln!(
+                std::io::stderr(),
+                "[cpp] 파싱 {done}/{total} (캐시 {hits}, {:.1}s)",
+                start.elapsed().as_secs_f64()
+            );
+            let _ = std::io::stderr().flush();
+            last = std::time::Instant::now();
+        }
+    }
+}
+
 /// The results of `units`, handed to `take` one at a time in their order (17-12): what
 /// `session` has, as it is read, and the rest from `parse` (given the units the cache lacks, in
 /// order). `parse` hands each result to its [`Done`] as soon as the unit is parsed, and the result
@@ -345,6 +384,7 @@ pub fn parse(
     take: Done,
     parse: impl FnOnce(&[Unit], Done) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    let mut progress = progress(units.len());
     let mut order = InOrder::new(take);
     let mut keys: Vec<Option<Key>> = Vec::with_capacity(units.len());
     let mut misses: Vec<Unit> = Vec::new();
@@ -353,7 +393,10 @@ pub fn parse(
     for (i, u) in units.iter().enumerate() {
         let key = session.key(u);
         match key.as_ref().and_then(|k| session.get(k)) {
-            Some(tu) => order.put(i, tu),
+            Some(tu) => {
+                progress(true);
+                order.put(i, tu);
+            }
             None => {
                 misses.push(u.clone());
                 missed.push(i);
@@ -371,6 +414,7 @@ pub fn parse(
                     session.stats.not_stored += 1;
                 }
             }
+            progress(false);
             order.put(i, tu);
         })?;
     }
