@@ -723,8 +723,10 @@ pub struct Syntax {
     pub trait_impls: Vec<TraitImpl>,
     /// every `impl` block
     pub impl_blocks: Vec<Range>,
-    /// every `loop` and `while` expression (a `while` with its condition)
+    /// Every loop expression, including its condition or iterator.
     pub loops: Vec<Range>,
+    /// Loops with an iteration bound or a deadline exit.
+    pub(crate) bounded_sleep_loops: Vec<Range>,
     /// `Duration::from_secs(600)` and the like with a literal amount: the expression and its
     /// length in milliseconds
     pub durations: Vec<(Range, u64)>,
@@ -1171,8 +1173,15 @@ pub(crate) fn clip(s: String) -> String {
     if s.chars().count() <= LABEL_MAX {
         return s;
     }
-    let mut t: String = s.chars().take(LABEL_MAX - 1).collect();
-    t.push('…');
+    let suffix = if s.ends_with(" 아님]") {
+        "… 아님]"
+    } else if s.starts_with('[') && s.ends_with(']') {
+        "…]"
+    } else {
+        "…"
+    };
+    let mut t: String = s.chars().take(LABEL_MAX - suffix.chars().count()).collect();
+    t.push_str(suffix);
     t
 }
 
@@ -1545,6 +1554,81 @@ fn named_type(e: &syn::Expr) -> Option<String> {
         syn::Expr::Paren(p) => named_type(&p.expr),
         _ => None,
     }
+}
+
+fn deadline_condition(expr: &syn::Expr) -> bool {
+    fn clock(expr: &syn::Expr) -> bool {
+        match peel_parens(expr) {
+            syn::Expr::Path(p) => p
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "deadline"),
+            syn::Expr::Field(f) => matches!(&f.member, syn::Member::Named(id) if id == "deadline"),
+            syn::Expr::Call(c) => matches!(&*c.func, syn::Expr::Path(p)
+                if p.path.segments.iter().rev().take(2).map(|s| &s.ident).eq(["now", "Instant"])),
+            syn::Expr::MethodCall(m) => {
+                matches!(m.method.to_string().as_str(), "elapsed" | "duration_since")
+                    || clock(&m.receiver)
+            }
+            _ => false,
+        }
+    }
+    let syn::Expr::Binary(b) = peel_parens(expr) else {
+        return false;
+    };
+    match b.op {
+        syn::BinOp::And(_) | syn::BinOp::Or(_) => {
+            deadline_condition(&b.left) || deadline_condition(&b.right)
+        }
+        syn::BinOp::Lt(_)
+        | syn::BinOp::Le(_)
+        | syn::BinOp::Gt(_)
+        | syn::BinOp::Ge(_)
+        | syn::BinOp::Eq(_)
+        | syn::BinOp::Ne(_) => clock(&b.left) || clock(&b.right),
+        _ => false,
+    }
+}
+
+fn has_deadline_exit(block: &syn::Block) -> bool {
+    struct Exits(bool);
+    impl<'ast> Visit<'ast> for Exits {
+        fn visit_expr_if(&mut self, e: &'ast syn::ExprIf) {
+            let exits = |s: &syn::Stmt| {
+                matches!(
+                    s,
+                    syn::Stmt::Expr(syn::Expr::Break(_) | syn::Expr::Return(_), _)
+                )
+            };
+            if deadline_condition(&e.cond)
+                && (e.then_branch.stmts.iter().any(exits)
+                    || matches!(e.else_branch.as_ref().map(|(_, e)| &**e), Some(syn::Expr::Block(b)) if b.block.stmts.iter().any(exits)))
+            {
+                self.0 = true;
+            } else {
+                visit::visit_expr_if(self, e);
+            }
+        }
+        fn visit_expr(&mut self, e: &'ast syn::Expr) {
+            if !self.0
+                && !matches!(
+                    e,
+                    syn::Expr::Loop(_)
+                        | syn::Expr::While(_)
+                        | syn::Expr::ForLoop(_)
+                        | syn::Expr::Async(_)
+                        | syn::Expr::Closure(_)
+                )
+            {
+                visit::visit_expr(self, e);
+            }
+        }
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut exits = Exits(false);
+    exits.visit_block(block);
+    exits.0
 }
 
 fn expression_macro(name: &str) -> bool {
@@ -3539,6 +3623,8 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_expr_for_loop(&mut self, e: &'ast syn::ExprForLoop) {
         let range = self.range(e.span());
+        self.out.loops.push(range);
+        self.out.bounded_sleep_loops.push(range);
         self.out.lexical_scopes.push(range);
         if let Some(pat) = self.callable_bind_pat(&e.pat) {
             let init = self.callable_expr(&e.expr);
@@ -3554,6 +3640,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
 
     fn visit_expr_loop(&mut self, e: &'ast syn::ExprLoop) {
         let r = self.range(e.span());
+        if has_deadline_exit(&e.body) {
+            self.out.bounded_sleep_loops.push(r);
+        }
         self.out.loops.push(r);
         self.out.lexical_scopes.push(r);
         for expr in cfg::from_syn_attrs(&e.attrs) {
@@ -3565,6 +3654,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     fn visit_expr_while(&mut self, e: &'ast syn::ExprWhile) {
         self.record_let_cond(&e.cond);
         let r = self.range(e.span());
+        if deadline_condition(&e.cond) || has_deadline_exit(&e.body) {
+            self.out.bounded_sleep_loops.push(r);
+        }
         self.out.loops.push(r);
         self.out.lexical_scopes.push(r);
         for expr in cfg::from_syn_attrs(&e.attrs) {
@@ -3591,11 +3683,22 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             let sh = self.shape(&init.expr);
             self.out.locals.push(LocalBind { pat, init: sh });
         }
-        if let Some(init) = &l.init
-            && let Some(pat) = self.callable_bind_pat(&l.pat)
-        {
-            let ce = self.callable_expr(&init.expr);
-            if ce != CallableExpr::Other {
+        if let Some(init) = &l.init {
+            let ce = if let syn::Expr::Async(task) = peel_parens(&init.expr) {
+                let range = self.range(task.span());
+                self.out.callable.closures.push(ClosureInfo {
+                    at: range.start,
+                    range,
+                    body: self.range(task.block.span()),
+                    params: Vec::new(),
+                });
+                CallableExpr::Closure(range.start)
+            } else {
+                self.callable_expr(&init.expr)
+            };
+            if ce != CallableExpr::Other
+                && let Some(pat) = self.callable_bind_pat(&l.pat)
+            {
                 self.out.callable.binds.push(CallableBind { pat, init: ce });
             }
         }
@@ -4526,6 +4629,26 @@ mod tests {
         let a = s.fn_items[0];
         assert_eq!(s.narrow(a.0, a.1), None);
         assert!(s.is_fn_at(Pos { line: 1, col: 9 }) && !s.is_fn_at(Pos { line: 0, col: 2 }));
+    }
+
+    #[test]
+    fn clipped_condition_preserves_negation_and_delimiters() {
+        let long = "요".repeat(LABEL_MAX);
+        for (input, suffix) in [
+            (format!("[{long} 아님]"), "… 아님]"),
+            (format!("[{long}]"), "…]"),
+            (format!("{long}!"), "…"),
+        ] {
+            let clipped = clip(input.clone());
+            assert_eq!(clipped.chars().count(), LABEL_MAX);
+            assert!(clipped.ends_with(suffix));
+            assert!(input.starts_with(clipped.strip_suffix(suffix).unwrap()));
+        }
+        let exact = format!(
+            "[{} 아님]",
+            "한".repeat(LABEL_MAX - "[ 아님]".chars().count())
+        );
+        assert_eq!(clip(exact.clone()), exact);
     }
 
     #[test]

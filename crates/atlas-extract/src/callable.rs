@@ -28,8 +28,8 @@ use crate::index::{Pos, Range};
 use crate::par;
 use crate::symbol::Symbol;
 use crate::syntax::{
-    BindPat, CallArgs, CallableBind, CallableExpr, CallableFieldAssign, CallableFieldWrite,
-    ClosureInfo, IndirectCall, MacroClosure, Syntax,
+    BindPat, CallArgs, CallableBind, CallableExpr, CallableFieldAssign, ClosureInfo, IndirectCall,
+    MacroClosure, Syntax,
 };
 use crate::{Ctx, PhaseTiming, trait_key};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -42,9 +42,10 @@ struct FnFacts<'a> {
     binds: Vec<&'a CallableBind>,
     receiver_binds: Vec<&'a CallableBind>,
     indirect_calls: Vec<&'a IndirectCall>,
-    field_writes: Vec<&'a CallableFieldWrite>,
+    // Local call heads inside macros and local futures polled by `.await`.
+    local_calls: Vec<Pos>,
+    field_writes: Vec<(&'a str, Pos, &'a CallableExpr)>,
     field_assigns: Vec<&'a CallableFieldAssign>,
-    field_effects: Vec<&'a CallableFieldAssign>,
     returns: Vec<&'a (Pos, CallableExpr)>,
     macro_callbacks: Vec<&'a (Pos, Pos)>,
 }
@@ -75,9 +76,28 @@ fn document_facts<'a>(
     bucket!(closures, closures, at);
     bucket!(macro_closures, macro_closures, range.start);
     bucket!(indirect_calls, indirect_calls, at);
-    bucket!(field_writes, field_writes, field_at);
+    for &at in c.macro_call_heads.iter().chain(&syn.local_awaits) {
+        if let Some(owner) = ctx.enclosing(doc, at) {
+            facts.entry(owner).or_default().local_calls.push(at);
+        }
+    }
     bucket!(field_assigns, field_assigns, base_at);
-    bucket!(field_assigns, field_effects, field_at);
+    for (at, value) in c
+        .field_writes
+        .iter()
+        .map(|f| (f.field_at, &f.value))
+        .chain(c.field_assigns.iter().map(|f| (f.field_at, &f.value)))
+    {
+        if let Some(owner) = ctx.enclosing(doc, at)
+            && let Some(sym) = ctx.symbol_at(doc, at)
+        {
+            facts
+                .entry(owner)
+                .or_default()
+                .field_writes
+                .push((sym, at, value));
+        }
+    }
     bucket!(returns, returns, 0);
     bucket!(macro_callback_refs, macro_callbacks, 0);
     for (binds, receiver) in [(c.binds.as_slice(), false), (receiver_binds, true)] {
@@ -481,6 +501,13 @@ fn passthrough_call_arg(
             let pkg = sym.package.as_str();
             let method = sym.method().unwrap_or("");
             if matches!(pkg, "core" | "std" | "alloc") {
+                if method == "clone"
+                    && call_at(syn, at)
+                        .and_then(|c| c.qual.as_ref())
+                        .is_some_and(|q| matches!(q.name.as_str(), "Arc" | "Rc"))
+                {
+                    return Some(0);
+                }
                 if matches!(method, "black_box" | "identity") {
                     return Some(0);
                 }
@@ -515,6 +542,7 @@ fn passthrough_call_arg(
     let call = call_at(syn, at)?;
     let qual = call.qual.as_ref().map(|q| q.name.as_str());
     match (qual, call.name.as_str()) {
+        (Some("Arc" | "Rc"), "clone") => Some(0),
         (_, "black_box" | "identity" | "Some" | "Ok" | "AssertUnwindSafe") => Some(0),
         (
             Some(
@@ -1620,6 +1648,7 @@ fn analyze_workspace_params<'a>(
         range: Range,
         closures: Vec<ClosureInfo>,
         closure_by_at: HashMap<Pos, usize>,
+        analyze_params: bool,
         param_count: usize,
         param_syms: Vec<(usize, LocalKey<'a>)>,
     }
@@ -1654,18 +1683,15 @@ fn analyze_workspace_params<'a>(
         let range = def.range;
         let calls = &syn.callable.call_args;
         let call_start = calls.partition_point(|c| c.at < range.start);
-        if param_syms.is_empty()
-            && !calls[call_start..]
+        let facts = facts[doc].by_fn.get(&i).unwrap_or(&empty);
+        let analyze_params = !param_syms.is_empty()
+            || calls[call_start..]
                 .iter()
                 .take_while(|c| range.contains(c.at))
                 .any(|c| {
                     ctx.symbol_at(doc, c.at)
                         .is_some_and(|raw| ctx.resolve(raw, doc, c.at).is_some())
-                })
-        {
-            continue;
-        }
-        let facts = facts[doc].by_fn.get(&i).unwrap_or(&empty);
+                });
         *facts_visited += facts.closures.len();
         let closures = facts
             .closures
@@ -1683,6 +1709,7 @@ fn analyze_workspace_params<'a>(
             range,
             closures,
             closure_by_at,
+            analyze_params,
             param_count: sig.inputs.len(),
             param_syms,
         });
@@ -1730,7 +1757,7 @@ fn analyze_workspace_params<'a>(
     }
 
     // Seed passthrough functions (`fn pass_only<F>(job: F) -> F { job }`).
-    for body in &bodies {
+    for body in bodies.iter().filter(|b| !b.param_syms.is_empty()) {
         let doc_facts = &facts[body.doc];
         let facts = doc_facts.by_fn.get(&body.def_idx).unwrap_or(&empty);
         let Some(syn) = ctx.syntax[body.doc].as_ref() else {
@@ -1835,8 +1862,12 @@ fn analyze_workspace_params<'a>(
     // Fixed-point propagation of `exec_params` and `trait_exec_params` across workspace calls
     // (capped at 32 iterations to cover deep chains like RTT's 8-hop `make_source` forwarding).
     let mut origin_version = None;
-    let mut direct_origins = BTreeSet::new();
-    let mut arg_origins = Vec::new();
+    enum OriginUse<'a> {
+        Call,
+        Argument(&'a CallArgs, usize),
+        Field(&'a str),
+    }
+    let mut origin_uses = HashMap::<usize, Vec<_>>::new();
     let mut param_values = HashMap::new();
     for _ in 0..32 {
         let mut changed = false;
@@ -1854,8 +1885,7 @@ fn analyze_workspace_params<'a>(
         let origins_changed = origin_version != Some(snapshot_ws.passthrough_params.len());
         let docs = if origins_changed {
             origin_version = Some(snapshot_ws.passthrough_params.len());
-            direct_origins.clear();
-            arg_origins.clear();
+            origin_uses.clear();
             param_values.clear();
             &ctx.syntax[..]
         } else {
@@ -1869,6 +1899,24 @@ fn analyze_workspace_params<'a>(
                 continue;
             };
             let mut origin_locals: HashMap<LocalKey<'_>, BTreeSet<OriginTag<'_>>> = HashMap::new();
+            // Struct/variant patterns bind the callable stored in the corresponding field.
+            for bind in &syn.locals {
+                if let BindPat::Destructure(fields) = &bind.pat {
+                    for (projection, pat) in fields {
+                        if let (crate::syntax::BindProjection::Field(at), BindPat::Single(local)) =
+                            (projection, pat)
+                            && let Some(sym) = ctx.symbol_at(di, *at)
+                            && ctx.ix.kind(sym) == crate::index::Kind::Field
+                            && let Some(key) = local_key_at(ctx, di, *local)
+                        {
+                            origin_locals
+                                .entry(key)
+                                .or_default()
+                                .insert(OriginTag::Field(sym));
+                        }
+                    }
+                }
+            }
             for _ in 0..4 {
                 let mut ochanged = false;
                 for b in &syn.callable.binds {
@@ -1911,6 +1959,16 @@ fn analyze_workspace_params<'a>(
                     break;
                 }
             }
+            let mut record = |at, usage, tags: BTreeSet<_>| {
+                if !tags.is_empty()
+                    && let Some(owner) = ctx.enclosing(di, at)
+                {
+                    origin_uses
+                        .entry(owner)
+                        .or_default()
+                        .push((at, usage, tags));
+                }
+            };
             for c in &syn.calls {
                 if !c.method
                     && c.qual.is_none()
@@ -1918,7 +1976,21 @@ fn analyze_workspace_params<'a>(
                     && let Some(k) = local_key_at(ctx, di, c.at)
                     && let Some(tags) = origin_locals.get(&k)
                 {
-                    direct_origins.extend(tags.iter().cloned());
+                    record(c.at, OriginUse::Call, tags.clone());
+                }
+            }
+            for f in facts[di].by_fn.values() {
+                for &(field, at, value) in &f.field_writes {
+                    let tags = eval_origin_expr(
+                        ctx,
+                        di,
+                        syn,
+                        value,
+                        &origin_locals,
+                        &snapshot_ws.passthrough_params,
+                        0,
+                    );
+                    record(at, OriginUse::Field(field), tags);
                 }
             }
             for ic in &syn.callable.indirect_calls {
@@ -1931,7 +2003,7 @@ fn analyze_workspace_params<'a>(
                     &snapshot_ws.passthrough_params,
                     0,
                 );
-                direct_origins.extend(tags);
+                record(ic.at, OriginUse::Call, tags);
             }
             for ca in &syn.callable.call_args {
                 for (arg_idx, arg_expr) in &ca.args {
@@ -1944,43 +2016,15 @@ fn analyze_workspace_params<'a>(
                         &snapshot_ws.passthrough_params,
                         0,
                     );
-                    if !tags.is_empty() {
-                        arg_origins.push((di, syn, ca, *arg_idx, tags));
-                    }
+                    record(ca.at, OriginUse::Argument(ca, *arg_idx), tags);
                 }
             }
         }
-        let mut mark_origin = |t: &OriginTag<'a>| match t {
-            OriginTag::Field(f) => {
-                changed |= executed_fields.insert(*f);
-            }
-            OriginTag::CallRet(callee) => {
-                if !snapshot_ws.passthrough_params.contains_key(callee) {
-                    changed |= return_executed_fns.insert(*callee);
-                }
-            }
-        };
-        direct_origins.iter().for_each(&mut mark_origin);
-        for (di, syn, ca, idx, tags) in &arg_origins {
-            if matches!(
-                call_executes_arg(
-                    ctx,
-                    *di,
-                    syn,
-                    found,
-                    &snapshot_ws,
-                    &facts[*di].discarded_lazy,
-                    ca,
-                    *idx,
-                    None
-                ),
-                ArgExec::Confirmed { .. }
-            ) {
-                tags.iter().for_each(&mut mark_origin);
-            }
-        }
-
         for body in &bodies {
+            let uses = origin_uses.get(&body.def_idx);
+            if !body.analyze_params && uses.is_none() {
+                continue;
+            }
             let doc_facts = &facts[body.doc];
             let facts = doc_facts.by_fn.get(&body.def_idx).unwrap_or(&empty);
             let Some(syn) = ctx.syntax[body.doc].as_ref() else {
@@ -2148,19 +2192,22 @@ fn analyze_workspace_params<'a>(
                 let mut inner_changed = false;
 
                 // 1. Direct calls to local/parameter variables (`param()`).
-                for c in syn.calls[call_start..]
+                let calls = syn.calls[call_start..]
                     .iter()
                     .take_while(|c| body.range.contains(c.at))
-                {
-                    if ctx.enclosing(body.doc, c.at) != Some(body.def_idx)
-                        || !is_live(c.at, &active_closures)
-                    {
-                        continue;
-                    }
-                    if !c.method
-                        && c.qual.is_none()
-                        && ctx.symbol_at(body.doc, c.at).is_none()
-                        && let Some(lsym) = local_key_at(ctx, body.doc, c.at)
+                    .filter(|c| !c.method && c.qual.is_none())
+                    .map(|c| c.at);
+                let local_calls = facts.local_calls.iter().copied().filter(|p| {
+                    !facts
+                        .macro_closures
+                        .iter()
+                        .any(|mc| mc.range.contains(*p) && !mc.immediately_called)
+                });
+                for at in calls.chain(local_calls) {
+                    if ctx.enclosing(body.doc, at) == Some(body.def_idx)
+                        && is_live(at, &active_closures)
+                        && ctx.symbol_at(body.doc, at).is_none()
+                        && let Some(lsym) = local_key_at(ctx, body.doc, at)
                         && let Some(vals) = local_vals.get(&lsym)
                     {
                         apply_param_vals(
@@ -2298,19 +2345,17 @@ fn analyze_workspace_params<'a>(
 
                 // 5. Writes to struct fields that are executed elsewhere in the workspace.
                 if !snapshot_ws.executed_fields.is_empty() {
-                    for fw in &facts.field_writes {
+                    for &(fsym, at, value) in &facts.field_writes {
                         *facts_visited += 1;
-                        if !is_live(fw.field_at, &active_closures) {
+                        if !is_live(at, &active_closures) {
                             continue;
                         }
-                        if let Some(fsym) = ctx.symbol_at(body.doc, fw.field_at)
-                            && snapshot_ws.executed_fields.contains(fsym)
-                        {
+                        if snapshot_ws.executed_fields.contains(fsym) {
                             let vals = eval_param_expr(
                                 ctx,
                                 body.doc,
                                 syn,
-                                &fw.value,
+                                value,
                                 None,
                                 local_vals,
                                 local_tuple_vals,
@@ -2330,6 +2375,44 @@ fn analyze_workspace_params<'a>(
 
                 if !inner_changed {
                     break;
+                }
+            }
+
+            // A stored field or a factory return becomes live only at an executed use site.
+            for (at, usage, origins) in uses.into_iter().flatten() {
+                if !is_live(*at, &active_closures) {
+                    continue;
+                }
+                let executed = match usage {
+                    OriginUse::Call => true,
+                    OriginUse::Field(f) => snapshot_ws.executed_fields.contains(f),
+                    OriginUse::Argument(ca, i) => matches!(
+                        call_executes_arg(
+                            ctx,
+                            body.doc,
+                            syn,
+                            found,
+                            &snapshot_ws,
+                            &doc_facts.discarded_lazy,
+                            ca,
+                            *i,
+                            None
+                        ),
+                        ArgExec::Confirmed { .. }
+                    ),
+                };
+                if executed {
+                    for origin in origins {
+                        match origin {
+                            OriginTag::Field(f) => changed |= executed_fields.insert(*f),
+                            OriginTag::CallRet(f)
+                                if !snapshot_ws.passthrough_params.contains_key(f) =>
+                            {
+                                changed |= return_executed_fns.insert(*f);
+                            }
+                            OriginTag::CallRet(_) => {}
+                        }
+                    }
                 }
             }
 
@@ -2951,15 +3034,8 @@ fn analyze_document(
                     apply_callable_vals(vals.clone(), sp, inf.as_deref(), &mut st, &mut changed);
                 }
             }
-            let mhead_start = syn
-                .callable
-                .macro_call_heads
-                .partition_point(|&p| p < range.start);
-            for &at in syn.callable.macro_call_heads[mhead_start..]
-                .iter()
-                .take_while(|&&p| range.contains(p))
-            {
-                if ctx.enclosing(doc, at) != Some(from) || !is_live(at, &st) {
+            for &at in &facts.local_calls {
+                if !is_live(at, &st) {
                     continue;
                 }
                 if ctx.symbol_at(doc, at).is_none()
@@ -3182,19 +3258,17 @@ fn analyze_document(
 
             // 2g. Struct field writes / assignments to fields executed elsewhere in the workspace.
             if !ws.executed_fields.is_empty() {
-                for fw in &facts.field_writes {
+                for &(fsym, at, value) in &facts.field_writes {
                     evidence.facts_visited += 1;
-                    if !is_live(fw.field_at, &st) {
+                    if !is_live(at, &st) {
                         continue;
                     }
-                    if let Some(fsym) = ctx.symbol_at(doc, fw.field_at)
-                        && ws.executed_fields.contains(fsym)
-                    {
+                    if ws.executed_fields.contains(fsym) {
                         let vals = eval_callable_expr(
                             ctx,
                             doc,
                             syn,
-                            &fw.value,
+                            value,
                             None,
                             &local_vals,
                             &local_field_vals,
@@ -3202,33 +3276,8 @@ fn analyze_document(
                             &ws.passthrough_params,
                             0,
                         );
-                        let sp = is_spawn_ctx(fw.field_at, &st);
-                        let inf = inferred_ctx(fw.field_at, &st);
-                        apply_callable_vals(vals, sp, inf.as_deref(), &mut st, &mut changed);
-                    }
-                }
-                for fa in &facts.field_effects {
-                    evidence.facts_visited += 1;
-                    if !is_live(fa.field_at, &st) {
-                        continue;
-                    }
-                    if let Some(fsym) = ctx.symbol_at(doc, fa.field_at)
-                        && ws.executed_fields.contains(fsym)
-                    {
-                        let vals = eval_callable_expr(
-                            ctx,
-                            doc,
-                            syn,
-                            &fa.value,
-                            None,
-                            &local_vals,
-                            &local_field_vals,
-                            &closure_by_at,
-                            &ws.passthrough_params,
-                            0,
-                        );
-                        let sp = is_spawn_ctx(fa.field_at, &st);
-                        let inf = inferred_ctx(fa.field_at, &st);
+                        let sp = is_spawn_ctx(at, &st);
+                        let inf = inferred_ctx(at, &st);
                         apply_callable_vals(vals, sp, inf.as_deref(), &mut st, &mut changed);
                     }
                 }
