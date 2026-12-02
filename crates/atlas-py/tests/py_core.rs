@@ -11,8 +11,12 @@ fn fixture() -> PathBuf {
 }
 
 fn extract(exclude: Vec<String>) -> Built {
+    extract_at(fixture(), exclude)
+}
+
+fn extract_at(dir: PathBuf, exclude: Vec<String>) -> Built {
     build(&Options {
-        dir: fixture(),
+        dir,
         repo: Repo {
             name: "py-core".into(),
             lang: None,
@@ -408,4 +412,44 @@ fn exact_construction_does_not_dispatch_to_overrides() {
             && edge.to == "sample.wave_lazy::__getattr__"
             && edge.via.as_deref() == Some("py getattr")
     }));
+}
+
+#[test]
+fn builds_readable_functions_from_mixed_input() {
+    let dir = std::env::temp_dir().join(format!("atlas-py-mixed-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("valid.py"), b"def valid(): pass\n").unwrap();
+    std::fs::write(dir.join("legacy.py"), b"# \x80\xff\ndef legacy(): pass\n").unwrap();
+    std::fs::write(dir.join("broken.py"), b"def broken(:\n").unwrap();
+    #[cfg(windows)]
+    let locked = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(dir.join("locked.py"))
+            .unwrap()
+    };
+    let built = extract_at(dir.clone(), vec![]);
+    #[cfg(windows)]
+    drop(locked);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(built.files, 2);
+    assert!(
+        built
+            .atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.id == "valid::valid")
+    );
+    assert!(
+        built
+            .atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.id == "legacy::legacy")
+    );
 }

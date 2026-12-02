@@ -22,7 +22,13 @@ pub(crate) fn discover(root: &Path, config: &Config) -> anyhow::Result<Vec<Modul
     ) -> anyhow::Result<()> {
         let path = root.join(dir);
         for entry in fs::read_dir(&path).with_context(|| format!("reading {}", path.display()))? {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    eprintln!("WARN: {} 항목 건너뜀: {err}", path.display());
+                    continue;
+                }
+            };
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let rel = format!("{dir}{name}");
@@ -38,9 +44,17 @@ pub(crate) fn discover(root: &Path, config: &Config) -> anyhow::Result<Vec<Modul
             if config.excluded(&rel) || skipped.contains(&name.as_ref()) {
                 continue;
             }
-            let kind = entry.file_type()?;
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(err) => {
+                    eprintln!("WARN: {rel} 건너뜀: {err}");
+                    continue;
+                }
+            };
             if kind.is_dir() {
-                walk(root, &format!("{rel}/"), config, files)?;
+                if let Err(err) = walk(root, &format!("{rel}/"), config, files) {
+                    eprintln!("WARN: {rel} 건너뜀: {err:#}");
+                }
             } else if kind.is_file() && rel.ends_with(".py") {
                 files.push(rel);
             }
@@ -57,9 +71,9 @@ pub(crate) fn discover(root: &Path, config: &Config) -> anyhow::Result<Vec<Modul
             .is_some_and(|(_, tail)| tail == "__init__.py")
     });
     let src_prefix = if src_layout { "src/" } else { "" };
-    files
+    Ok(files
         .into_iter()
-        .map(|file| {
+        .filter_map(|file| {
             let path = file.strip_prefix(src_prefix).unwrap_or(&file);
             let is_package = path == "__init__.py" || path.ends_with("/__init__.py");
             let stem = path.strip_suffix(".py").expect("Python path");
@@ -67,16 +81,19 @@ pub(crate) fn discover(root: &Path, config: &Config) -> anyhow::Result<Vec<Modul
                 .strip_suffix("/__init__")
                 .unwrap_or(stem)
                 .replace('/', ".");
-            let source =
-                fs::read_to_string(root.join(&file)).with_context(|| format!("reading {file}"))?;
+            let bytes = fs::read(root.join(&file))
+                .inspect_err(|err| eprintln!("WARN: {file} 읽기 건너뜀: {err}"))
+                .ok()?;
+            let source = String::from_utf8_lossy(&bytes).into_owned();
             let ast = ruff_python_parser::parse_module(&source)
-                .with_context(|| format!("parsing {file}"))?
+                .inspect_err(|err| eprintln!("WARN: {file} 파싱 건너뜀: {err}"))
+                .ok()?
                 .into_syntax();
             let lines = source
                 .match_indices('\n')
                 .map(|(offset, _)| offset + 1)
                 .collect();
-            Ok(Module {
+            Some(Module {
                 name,
                 file,
                 source,
@@ -85,7 +102,7 @@ pub(crate) fn discover(root: &Path, config: &Config) -> anyhow::Result<Vec<Modul
                 lines,
             })
         })
-        .collect()
+        .collect())
 }
 
 impl Module {

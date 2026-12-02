@@ -11,8 +11,12 @@ fn fixture() -> PathBuf {
 }
 
 fn extract(exclude: &[&str]) -> Built {
+    extract_at(fixture(), exclude)
+}
+
+fn extract_at(dir: PathBuf, exclude: &[&str]) -> Built {
     build(&Options {
-        dir: fixture(),
+        dir,
         repo: Repo {
             name: "tcl-ui".into(),
             badge: None,
@@ -339,4 +343,44 @@ fn runtime_trace_has_full_proc_pair_recall() {
         assert!(found, "missing Tcl runtime pair {from} -> {to}");
     }
     println!("{0}/{0} executed Tcl proc pairs recalled", pairs.len());
+}
+
+#[test]
+fn builds_readable_functions_from_mixed_input() {
+    let dir = std::env::temp_dir().join(format!("atlas-tcl-mixed-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("valid.tcl"), b"proc valid {} {}\n").unwrap();
+    std::fs::write(dir.join("legacy.tk"), b"# \x80\xff\nproc legacy {} {}\n").unwrap();
+    std::fs::write(dir.join("incomplete.tcl"), b"set unfinished {\n").unwrap();
+    #[cfg(windows)]
+    let locked = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(dir.join("locked.tcl"))
+            .unwrap()
+    };
+    let built = extract_at(dir.clone(), &[]);
+    #[cfg(windows)]
+    drop(locked);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(built.files, 3);
+    assert!(
+        built
+            .atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.id == "tcl::valid")
+    );
+    assert!(
+        built
+            .atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.id == "tcl::legacy")
+    );
 }
