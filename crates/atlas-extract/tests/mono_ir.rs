@@ -445,7 +445,8 @@ define internal void @"caller name"() !dbg !4 {
             "file":"",
             "definitions":[{"symbol":"caller name","local":true,"debug":4,"calls":calls}],
             "ssa":1,
-            "vtable": if lang == Lang::Cpp { vec!["itanium","msvc"] } else { vec!["rust_slot"] },
+            "vtable": if lang == Lang::Cpp { vec!["itanium","msvc"] } else { vec![] },
+            "rust_tables": if lang == Lang::Rust { serde_json::json!({"vtable.0":["rust_slot"]}) } else { serde_json::json!({}) },
             "metadata":{"files":{},"unit":null,"subprograms":[[4,5,2,"caller"]],
                         "scopes":{},"locations":{"8":{"scope":4,"parent":null,"line":3}}}
         }))
@@ -461,4 +462,48 @@ define internal void @"caller name"() !dbg !4 {
             }
         }
     }
+}
+
+#[test]
+fn forwarded_vtable_operands_belong_to_their_compilation_unit() {
+    let module = r#"
+@vtable.0 = private constant { ptr, ptr } { ptr @drop_glue, ptr @METHOD }
+define void @SOURCE() !dbg !1 {
+  call void @attach()
+}
+define internal void @attach() !dbg !2 {
+  invoke void @sink(ptr align 8 @vtable.0)
+    to label %ok unwind label %cleanup
+}
+define void @METHOD() !dbg !3 {
+}
+define void @drop_glue() !dbg !4 {
+}
+!1 = distinct !DISubprogram(name: "SOURCE", file: !10, line: LINE1)
+!2 = distinct !DISubprogram(name: "attach<T>", file: !11, line: 8)
+!3 = distinct !DISubprogram(name: "METHOD", file: !10, line: LINE2)
+!4 = distinct !DISubprogram(name: "drop_glue", file: !10, line: 50)
+!10 = !DIFile(filename: "src/lib.rs", directory: "$ROOT")
+!11 = !DIFile(filename: "/dep/api.rs", directory: "")
+"#;
+    let first = module
+        .replace("SOURCE", "caller")
+        .replace("METHOD", "next")
+        .replace("LINE1", "10")
+        .replace("LINE2", "20");
+    let second = module
+        .replace("SOURCE", "other")
+        .replace("METHOD", "add_parents")
+        .replace("LINE1", "40")
+        .replace("LINE2", "30");
+    let result = scan("vtable-registration", &[&first, &second]);
+    assert_eq!(
+        result.registrations,
+        [
+            ("test::caller".into(), "test::Walk::next".into()),
+            ("test::other".into(), "test::add_parents".into()),
+        ]
+        .into_iter()
+        .collect()
+    );
 }

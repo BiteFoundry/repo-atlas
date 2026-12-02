@@ -388,3 +388,181 @@ pub fn dispatch(rt: &dyn Runtime) -> u32 {
     assert_eq!(reached("apps::main@apps/src/bin/bin_a.rs"), [a, inner_a]);
     assert_eq!(reached("apps::main@apps/src/bin/bin_b.rs"), [b]);
 }
+
+#[test]
+fn registered_callbacks_follow_only_concrete_consumers() {
+    let atlas = build(
+        "registration",
+        &[
+            (
+                "../hooks/Cargo.toml",
+                "[package]\nname='packaged-hooks'\nversion='0.1.0'\nedition='2024'\n[lib]\nname='hook_runtime'\n[workspace]\n[dependencies]\nasync-trait='0.1'",
+            ),
+            (
+                "../hooks/src/lib.rs",
+                r#"use std::sync::Arc;
+#[async_trait::async_trait]
+pub trait Listener { async fn notify(&self) -> u8; }
+pub struct Queue(Vec<Arc<dyn Listener>>);
+impl Queue {
+    pub fn empty() -> Self { Self(Vec::new()) }
+    pub fn attach<T: Listener + 'static>(&mut self, t: T) { self.store(Arc::new(t)); }
+    pub fn store(&mut self, t: Arc<dyn Listener>) { self.0.push(t); }
+    pub fn ignore<T: Listener>(&mut self, t: T) { drop(t); }
+}"#,
+            ),
+            (
+                "Cargo.toml",
+                "[package]\nname='client'\nversion='0.1.0'\nedition='2024'\n[workspace]\n[dependencies]\nasync-trait='0.1'\nplug={package='packaged-hooks',path='../hooks'}\nclap={version='4.6',features=['derive']}",
+            ),
+            (
+                "src/main.rs",
+                r#"use std::sync::Arc;
+use plug::{Listener, Queue};
+struct A(String);
+struct B;
+struct C;
+#[async_trait::async_trait]
+impl Listener for A {
+    async fn notify(&self) -> u8 { helper() }
+}
+#[async_trait::async_trait]
+impl Listener for B {
+    async fn notify(&self) -> u8 { 2 }
+}
+#[async_trait::async_trait]
+impl Listener for C {
+    async fn notify(&self) -> u8 { 3 }
+}
+fn helper() -> u8 { 1 }
+fn add_a(q: &mut Queue) { q.attach(A(String::new())); q.attach(A(String::new())); }
+fn add_b(q: &mut Queue) { q.attach(B); }
+fn erase(q: &mut Queue, a: Arc<A>) { q.store(a as Arc<dyn Listener>); }
+fn forward(q: &mut Queue, t: Arc<dyn Listener>) { q.store(t); }
+fn discard(q: &mut Queue) { q.ignore(C); }
+use clap::{Args, CommandFactory, Parser, Subcommand};
+mod first { pub fn check(x: &str) -> Result<String,String> { Ok(x.into()) } }
+mod second { pub fn check(x: &str) -> Result<String,String> { Ok(x.into()) } }
+fn global(x: &str) -> Result<String,String> { Ok(x.into()) }
+fn opt_default() -> String { String::new() }
+#[derive(Clone)]
+struct Concrete;
+impl clap::builder::TypedValueParser for Concrete {
+    type Value = String;
+    fn parse_ref(&self, _: &clap::Command, _: Option<&clap::Arg>, v: &std::ffi::OsStr) -> Result<String,clap::Error> { Ok(v.to_string_lossy().into_owned()) }
+}
+#[derive(Args)]
+struct Globals { #[arg(long, global=true, value_parser=global)] common: Option<String> }
+#[derive(Args)]
+struct Named { #[arg(value_parser=first::check)] name: String }
+#[derive(Subcommand)]
+enum Actions {
+    Left(Named),
+    Right { #[arg(value_parser=second::check)] num: String }
+}
+#[derive(Parser)]
+struct Cli { #[command(flatten)] opts: Globals, #[command(subcommand)] cmd: Actions }
+#[derive(Parser)]
+struct Small { #[command(flatten)] opts: Globals, #[arg(value_parser=second::check)] text: String }
+#[derive(Parser)]
+struct Unused { #[arg(value_parser=opt_unused)] text: String }
+fn opt_unused(x: &str) -> Result<String,String> { Ok(x.into()) }
+#[derive(Parser)]
+struct Controls {
+    #[arg(long,value_parser=clap::builder::BoolishValueParser::new())] flag: bool,
+    #[arg(long,default_value_t=opt_default())] fallback: String,
+    #[arg(long,value_parser=Concrete)] value: String,
+}
+fn product() { let _ = Cli::parse(); }
+fn small() { let _ = Small::try_parse(); }
+fn metadata() { let _ = Cli::command(); }
+fn controls() { let _ = Controls::parse_from(["app"]); }
+#[test]
+fn parse_test() { let _ = Cli::try_parse_from(std::env::args_os()); }
+#[test]
+fn small_test() { let _ = Small::try_parse_from(["app","hi"]); }
+fn main() {
+    let mut q = Queue::empty();
+    add_a(&mut q); add_b(&mut q); discard(&mut q);
+    erase(&mut q, Arc::new(A(String::new()))); forward(&mut q, Arc::new(B));
+    product(); small(); metadata(); controls();
+}"#,
+            ),
+        ],
+    );
+    let handler = |ty: &str| format!("client::<{ty} as Listener>::notify");
+    for (caller, expected) in [
+        ("add_a", "A"),
+        ("add_b", "B"),
+        ("erase", "A"),
+        ("discard", ""),
+        ("forward", ""),
+    ] {
+        for ty in ["A", "B", "C"] {
+            let found = edges(&atlas, &format!("client::{caller}"), &handler(ty));
+            assert_eq!(
+                found.len(),
+                usize::from(ty == expected),
+                "{caller} -> {ty}: {found:?}"
+            );
+            if let Some(e) = found.first() {
+                assert_eq!(e.kind, EdgeKind::Dyn);
+                assert!(e.conf.is_some());
+                let via = if caller == "erase" {
+                    "unsize as "
+                } else {
+                    "vtable as "
+                };
+                assert!(
+                    e.via.as_deref().is_some_and(|s| s.starts_with(via)),
+                    "{e:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(edges(&atlas, &handler("A"), "client::helper").len(), 1);
+    let callbacks = |caller: &str| {
+        atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| {
+                e.from == format!("client::{caller}")
+                    && e.via.as_deref() == Some("clap value_parser")
+            })
+            .map(|e| {
+                assert!(e.conf.is_some());
+                e.to.as_str()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let all = [
+        "client::first::check",
+        "client::global",
+        "client::second::check",
+    ];
+    assert_eq!(callbacks("product"), all.into_iter().collect());
+    assert_eq!(callbacks("small"), all[1..].iter().copied().collect());
+    assert!(callbacks("metadata").is_empty());
+    for target in all {
+        assert!(edges(&atlas, "client::metadata", target).is_empty());
+    }
+    assert!(edges(&atlas, "client::small", "client::first::check").is_empty());
+    assert!(edges(&atlas, "client::product", "client::opt_unused").is_empty());
+    assert!(callbacks("controls").is_empty());
+    for (name, want) in [("parse_test", all.as_slice()), ("small_test", &all[1..])] {
+        let t = atlas
+            .tests
+            .iter()
+            .flatten()
+            .find(|t| t.name == name)
+            .unwrap();
+        for id in all {
+            assert_eq!(
+                t.entry.iter().flatten().any(|s| s == id),
+                want.contains(&id),
+                "{name} -> {id}"
+            );
+        }
+    }
+}

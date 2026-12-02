@@ -1786,7 +1786,7 @@ fn collect_sites(
     implicit_drop::registered::append(registered, &mut outgoing);
     add_mir_sites(&mut outgoing, direct_sites);
     if let Some((scan, _)) = mono {
-        add_mono_sites(ctx, &mut outgoing, scan, exec);
+        add_mono_sites(ctx, &mut outgoing, scan, exec, members);
     }
     CollectedSites {
         outgoing,
@@ -1830,6 +1830,7 @@ fn mono_sites(
         )
     }));
     let by_def: HashMap<_, _> = graph.iter().enumerate().map(|(n, &i)| (i, n)).collect();
+    index.track_impl_headers(ctx, &by_def);
     let caller = |doc, at| by_def.get(&ctx.enclosing(doc, at)?).copied();
     if ir.complete {
         index.track_trait_lines(
@@ -1892,6 +1893,7 @@ fn add_mono_sites(
     outgoing: &mut [Vec<Site>],
     scan: mono_ir::Scan,
     exec: &callable::ExecEvidence,
+    members: &HashSet<&str>,
 ) {
     let confirmed = |outgoing: &[Vec<Site>], from: usize, to: usize| {
         outgoing[from]
@@ -1924,6 +1926,21 @@ fn add_mono_sites(
             });
         }
     }
+    let registered = scan.registrations.into_iter().filter_map(|(from, to)| {
+        let (from, to) = (by_id[from.as_str()], by_id[to.as_str()]);
+        let trait_path = ctx.impl_lib_trait(to, members)?;
+        let def = &ctx.defs[to];
+        ctx.syntax[def.doc].as_ref()?.fn_sig_at(def.at)?;
+        let site = Site {
+            to,
+            kind: EdgeKind::Dyn,
+            cond: None,
+            via: Some(format!("vtable as {trait_path}")),
+            inferred: true,
+        };
+        Some((from, site))
+    });
+    implicit_drop::registered::append(registered.collect(), outgoing);
 }
 
 /// The number of call sites at which a function counts as a hub.
@@ -2484,6 +2501,7 @@ fn extract_compiler(
 
     // 3. adapters, then references → calls by the innermost function around them
     let ctx = Ctx {
+        compiler_workspace: ir.map(|input| (input.workspace.as_path(), &feat_req)),
         module_units: modules.units,
         ..Ctx::new(ix, ws, &defs, &ids, &by_symbol, syntax, &texts)
     };
@@ -2901,6 +2919,7 @@ pub(crate) struct Site {
 pub(crate) struct Ctx<'a> {
     pub ix: &'a Index,
     pub ws: &'a Workspace,
+    compiler_workspace: Option<(&'a std::path::Path, &'a workspace::FeatureRequest)>,
     defs: &'a [Def],
     pub ids: &'a [String],
     by_symbol: &'a HashMap<&'a str, Vec<usize>>,
@@ -3114,6 +3133,7 @@ impl<'a> Ctx<'a> {
             targets,
             module_units: vec![BTreeMap::new(); ix.documents.len()],
             const_inits,
+            compiler_workspace: None,
         }
     }
 

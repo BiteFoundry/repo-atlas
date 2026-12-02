@@ -359,6 +359,13 @@ pub struct ClapType {
     pub flats: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ClapFields {
+    pub owner: Pos,
+    pub children: Vec<Pos>,
+    pub parsers: Vec<(Pos, Pos)>,
+}
+
 /// A function with a route attribute: `#[get("/items/{id}")]`, `#[route("/x", method = "PUT")]`.
 #[derive(Debug, Clone)]
 pub struct AttrRoute {
@@ -710,6 +717,7 @@ pub struct Syntax {
     pub variants: Vec<Variant>,
     /// clap `Parser` and `Args` types
     pub clap_types: Vec<ClapType>,
+    pub(crate) clap_fields: Vec<ClapFields>,
     pub exports: Vec<Export>,
     pub strings: Vec<(Pos, String)>,
     /// `Command::new("name").about("text")`
@@ -859,6 +867,7 @@ impl Syntax {
             arms,
             variants,
             clap_types,
+            clap_fields,
             exports,
             strings,
             abouts,
@@ -906,6 +915,7 @@ impl Syntax {
         arms.shrink_to_fit();
         variants.shrink_to_fit();
         clap_types.shrink_to_fit();
+        clap_fields.shrink_to_fit();
         exports.shrink_to_fit();
         strings.shrink_to_fit();
         abouts.shrink_to_fit();
@@ -1270,6 +1280,10 @@ fn renamed(ident: &str, style: Option<&str>) -> String {
 /// The type a clap field holds: the last path segment, with `Box`, `Option`, `Arc` and `Rc`
 /// taken off (`Option<Box<cli::SitesCmd>>` → `SitesCmd`).
 fn held_type(t: &syn::Type) -> Option<String> {
+    held_ident(t).map(ToString::to_string)
+}
+
+fn held_ident(t: &syn::Type) -> Option<&syn::Ident> {
     let syn::Type::Path(p) = t else {
         return None;
     };
@@ -1279,9 +1293,9 @@ fn held_type(t: &syn::Type) -> Option<String> {
         && let syn::PathArguments::AngleBracketed(a) = &last.arguments
         && let Some(syn::GenericArgument::Type(inner)) = a.args.first()
     {
-        return held_type(inner);
+        return held_ident(inner);
     }
-    Some(name)
+    Some(&last.ident)
 }
 
 /// `#[command(…)]` or `#[clap(…)]`
@@ -3216,6 +3230,51 @@ impl Walker<'_> {
         self.out.fn_items.push((self.pos(ident.span().start()), r));
     }
 
+    fn clap_fields(&mut self, owner: &syn::Ident, fields: &syn::Fields, tuple_variant: bool) {
+        let mut children = Vec::new();
+        let mut parsers = Vec::new();
+        for field in fields {
+            if (tuple_variant
+                || field
+                    .attrs
+                    .iter()
+                    .any(|a| clap_attr(a) && (has_flag(a, "flatten") || has_flag(a, "subcommand"))))
+                && let Some(child) = held_ident(&field.ty)
+            {
+                children.push(self.pos(child.span().start()));
+            }
+            for attr in field
+                .attrs
+                .iter()
+                .filter(|a| attr_is(a, "arg") || attr_is(a, "clap"))
+            {
+                if let Ok(items) = attr.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                ) {
+                    for item in items {
+                        if let syn::Meta::NameValue(kv) = item
+                            && kv.path.is_ident("value_parser")
+                            && let syn::Expr::Path(p) = kv.value
+                            && let Some(last) = p.path.segments.last()
+                        {
+                            parsers.push((
+                                self.pos(kv.path.span().start()),
+                                self.pos(last.ident.span().start()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !children.is_empty() || !parsers.is_empty() {
+            self.out.clap_fields.push(ClapFields {
+                owner: self.pos(owner.span().start()),
+                children,
+                parsers,
+            });
+        }
+    }
+
     /// `#[get("/path")]` and `#[route("/path", method = "GET", method = "POST")]`.
     fn attr_route(&mut self, attrs: &[syn::Attribute], ident: &syn::Ident) {
         for a in attrs {
@@ -4156,6 +4215,11 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 let flatten = v.attrs.iter().any(|a| {
                     (attr_is(a, "command") || attr_is(a, "clap")) && has_flag(a, "flatten")
                 });
+                self.clap_fields(
+                    &e.ident,
+                    &v.fields,
+                    matches!(&v.fields, syn::Fields::Unnamed(f) if f.unnamed.len() == 1),
+                );
                 let holds = match &v.fields {
                     syn::Fields::Unnamed(f) if f.unnamed.len() == 1 => {
                         held_type(&f.unnamed[0].ty).into_iter().collect()
@@ -4385,6 +4449,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         };
         let (parser, args) = (derives("Parser"), derives("Args"));
         if parser || args {
+            self.clap_fields(&s.ident, &s.fields, false);
             let marked = |flag: &str| -> Vec<String> {
                 s.fields
                     .iter()

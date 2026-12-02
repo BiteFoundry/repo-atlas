@@ -3085,8 +3085,94 @@ fn cli_commands(ctx: &Ctx, f: &mut Found, picks: &[Pick], ids: &HashMap<usize, S
     }
 }
 
+/// Resolve containment by type symbol so module-qualified and imported names share an identity.
+fn clap_parser_sites(ctx: &Ctx, f: &mut Found) {
+    let mut children = HashMap::<&str, Vec<&str>>::new();
+    let mut callbacks = HashMap::<&str, Vec<usize>>::new();
+    let documents = ctx
+        .syntax
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| Some((i, s.as_ref()?)));
+    for (doc, syn) in documents.clone() {
+        if syn.clap_fields.is_empty() {
+            continue;
+        }
+        let owners: HashMap<_, _> = ctx.ix.documents[doc]
+            .defs
+            .iter()
+            .filter(|d| ctx.ix.kind(&d.symbol) == crate::index::Kind::Type)
+            .map(|d| (d.at, d.symbol.as_ref()))
+            .collect();
+        let symbol_at = |&at: &Pos| ctx.symbol_at(doc, at);
+        for fields in &syn.clap_fields {
+            let Some(&owner) = owners.get(&fields.owner) else {
+                continue;
+            };
+            let nested = fields.children.iter().filter_map(symbol_at);
+            children.entry(owner).or_default().extend(nested);
+            for &(key, path) in &fields.parsers {
+                if let Some(api) = ctx.symbol_at(doc, key).and_then(Symbol::parse)
+                    && matches!(api.package.as_str(), "clap" | "clap_builder")
+                    && api.impl_of() == Some(("Arg", None))
+                    && api.method() == Some("value_parser")
+                    && let Some(symbol) = ctx.symbol_at(doc, path)
+                    && let Some(to) = ctx.resolve(symbol, doc, path)
+                {
+                    callbacks.entry(owner).or_default().push(to);
+                }
+            }
+        }
+    }
+    if callbacks.is_empty() {
+        return;
+    }
+    for (doc, syn) in documents {
+        for call in &syn.calls {
+            if !matches!(
+                call.name.as_str(),
+                "parse" | "parse_from" | "try_parse" | "try_parse_from"
+            ) {
+                continue;
+            }
+            if let Some(qual) = &call.qual
+                && let Some(api) = ctx.symbol_at(doc, call.at).and_then(Symbol::parse)
+                && matches!(api.package.as_str(), "clap" | "clap_builder")
+                && api.owner_type() == Some("Parser")
+                && api.method() == Some(call.name.as_str())
+                && let Some(from) = ctx.enclosing(doc, call.at)
+            {
+                let at = match &qual.qself {
+                    Some(crate::syntax::TyRaw::Path { at, .. }) => *at,
+                    _ => qual.at,
+                };
+                let mut pending: Vec<_> = ctx.symbol_at(doc, at).into_iter().collect();
+                let mut seen = HashSet::new();
+                let mut targets = std::collections::BTreeSet::new();
+                while let Some(owner) = pending.pop() {
+                    if seen.insert(owner) {
+                        pending.extend(children.get(owner).into_iter().flatten().copied());
+                        targets.extend(callbacks.get(owner).into_iter().flatten().copied());
+                    }
+                }
+                for to in targets {
+                    let site = Site {
+                        to,
+                        kind: EdgeKind::Call,
+                        cond: ctx.cond_at(doc, call.at, from),
+                        via: Some("clap value_parser".into()),
+                        inferred: true,
+                    };
+                    f.extra.push((from, site));
+                }
+            }
+        }
+    }
+}
+
 /// Stage 7: clap subcommand matches (builder) and Subcommand enum variants (derive).
 fn clap_commands(ctx: &Ctx, f: &mut Found) {
+    clap_parser_sites(ctx, f);
     let tables = clap_tables(ctx);
     let tree = clap_tree(&tables.variants, &tables.types);
     let builder = crate::clap_builder::find(ctx, &tables.abouts);
