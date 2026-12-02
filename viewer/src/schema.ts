@@ -19,7 +19,7 @@ export interface Policy { fullRunPaths: string[]; fullRunLabel?: string }
 export interface Atlas {
   schema: 'repo-atlas/1';
   /** lang: absent for Rust data (DATA-SCHEMA 2장) */
-  repo: { name: string; badge?: string; example?: boolean; version?: string; lang?: 'rust' | 'c' | 'cpp' };
+  repo: { name: string; badge?: string; example?: boolean; version?: string; lang?: 'rust' | 'c' | 'cpp' | 'python' | 'tcl' };
   crates: { id: string; name: string }[];
   base: { testCoverage?: TestPackage[]; commit: Commit; functions: Function[]; edges: Edge[]; commands: Command[] };
   commits?: Commit[];

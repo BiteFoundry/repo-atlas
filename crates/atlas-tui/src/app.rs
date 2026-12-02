@@ -954,12 +954,12 @@ impl<'a> App<'a> {
         self.view().snapshot.functions.get(id).copied()
     }
 
-    /// What the data's `crates` are: crates in Rust data, (CMake) targets in C and C++ data.
+    /// What the data's `crates` are: crates in Rust data, targets in C/C++, modules in Tcl/Python.
     pub fn unit(&self) -> &'static str {
-        if self.lang.is_c_family() {
-            "타깃"
-        } else {
-            "crate"
+        match self.lang {
+            Lang::Rust => "crate",
+            Lang::C | Lang::Cpp => "타깃",
+            Lang::Python | Lang::Tcl => "모듈",
         }
     }
 
@@ -969,6 +969,8 @@ impl<'a> App<'a> {
             Lang::Rust => "Rust",
             Lang::C => "C",
             Lang::Cpp => "C++",
+            Lang::Python => "Python",
+            Lang::Tcl => "Tcl",
         }
     }
 

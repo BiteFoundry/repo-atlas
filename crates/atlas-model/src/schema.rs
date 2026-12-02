@@ -84,8 +84,8 @@ record!(Repo {
     pub example: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// The source language (`rust`, `c`, `cpp`); absent for Rust data, so Rust data is written as
-    /// before. Read it with [`Repo::lang`].
+    /// The source language (`rust`, `c`, `cpp`, `python`, `tcl`); absent for Rust data, so Rust
+    /// data is written as before. Read it with [`Repo::lang`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
 });
@@ -98,6 +98,8 @@ pub enum Lang {
     Rust,
     C,
     Cpp,
+    Python,
+    Tcl,
 }
 
 impl Lang {
@@ -114,6 +116,8 @@ impl Repo {
         match self.lang.as_deref() {
             Some("c") => Lang::C,
             Some("cpp") => Lang::Cpp,
+            Some("python") => Lang::Python,
+            Some("tcl") => Lang::Tcl,
             _ => Lang::Rust,
         }
     }

@@ -84,19 +84,21 @@ pub fn spans(lang: Lang, line: &str, base: Style) -> Vec<Span<'static>> {
     out
 }
 
-/// What kind of C or C++ file a path is, for a badge beside it; None for anything else and for
-/// Rust data.
+/// What kind of file a path is, for a badge beside it; None for Rust data and unknown files.
 pub fn file_badge(lang: Lang, path: &str) -> Option<&'static str> {
-    if !lang.is_c_family() {
+    if lang == Lang::Rust {
         return None;
     }
     let ext = path.rsplit_once('.')?.1;
     Some(match ext {
-        "c" => "C",
-        "cc" | "cpp" | "cxx" | "c++" | "C" => "C++",
+        "c" if lang.is_c_family() => "C",
+        "cc" | "cpp" | "cxx" | "c++" | "C" if lang.is_c_family() => "C++",
         "h" if lang == Lang::C => "C 헤더",
-        "h" => "헤더",
-        "hpp" | "hh" | "hxx" | "h++" | "H" | "ipp" | "tpp" => "C++ 헤더",
+        "h" if lang == Lang::Cpp => "헤더",
+        "hpp" | "hh" | "hxx" | "h++" | "H" | "ipp" | "tpp" if lang.is_c_family() => "C++ 헤더",
+        "py" | "pyi" => "Python",
+        "tcl" | "itcl" => "Tcl",
+        "tk" => "Tk",
         _ => return None,
     })
 }
