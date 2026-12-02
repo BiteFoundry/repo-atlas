@@ -5,8 +5,11 @@ use atlas_extract::config::Config;
 use atlas_extract::implicit_drop::MirUnit;
 use atlas_extract::workspace::{FeatureRequest, ResolvedFeatures, Workspace};
 use atlas_extract::{ImplicitDropMirReport, MirCollectionStatus, MirTargetFailure};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -203,6 +206,7 @@ fn concise_error(text: &str) -> String {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WrapperTarget {
+    index: usize,
     package: String,
     crate_name: String,
     kind: MirTargetKind,
@@ -212,6 +216,10 @@ struct WrapperTarget {
 pub fn wrapper_entry() -> Option<ExitCode> {
     let result = if std::env::var_os(MONO_WRAPPER).is_some() {
         run_mono_wrapper()
+    } else if std::env::var_os(COMBINED_WRAPPER).is_some()
+        && std::env::var_os(WRAPPER_DIR).is_some()
+    {
+        run_combined_wrapper(&PathBuf::from(std::env::var_os(WRAPPER_DIR)?))
     } else {
         run_wrapper(&PathBuf::from(std::env::var_os(WRAPPER_DIR)?))
     };
@@ -236,6 +244,7 @@ fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
         .any(|a| a[0] == "--crate-type" && (a[1] == "bin" || LIB_KINDS.iter().any(|k| a[1] == *k)))
         && std::env::var_os("CARGO_CRATE_NAME").as_deref()
             != Some(OsStr::new("build_script_build"));
+    let mut cmd = Command::new(&rustc);
     if product
         && std::env::var_os("CARGO_PRIMARY_PACKAGE").is_some()
         && let Some(emit) = args.iter_mut().find(|arg| {
@@ -245,8 +254,16 @@ fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
         })
     {
         emit.push(",llvm-ir");
-        // A profile can explicitly request multiple CGUs, which produces separate,
-        // differently named .ll files. Use the same single module layout as the oracle.
+        // Keep Cargo's workspace-wrapper identity: changing it changes -Cmetadata,
+        // symbol names, IR bytes and evidence paths. Dispatch selected products to
+        // the versioned emitter after Cargo has constructed the original rustc args.
+        if let Some(wrapper) = std::env::var_os(COMBINED_WRAPPER)
+            && rustc.to_str().is_some()
+            && args.iter().all(|a| a.to_str().is_some())
+        {
+            cmd = Command::new(wrapper);
+            cmd.arg(&rustc);
+        }
         args.extend(
             [
                 "-Copt-level=0",
@@ -254,13 +271,248 @@ fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
                 "-Csymbol-mangling-version=v0",
                 "-Ccodegen-units=1",
             ]
-            .map(std::ffi::OsString::from),
+            .map(OsString::from),
         );
     }
-    Ok(Command::new(rustc)
-        .args(args)
-        .env_remove(MONO_WRAPPER)
-        .status()?)
+    if cmd.get_program() == rustc {
+        cmd.env_remove(WRAPPER_DIR).env_remove(COMBINED_WRAPPER);
+    }
+    let result = cmd.args(&args).env_remove(MONO_WRAPPER).status();
+    if result.is_err() && cmd.get_program() != rustc {
+        // A read-only/noexec cache may allow installation but reject execution.
+        return Ok(Command::new(rustc)
+            .args(args)
+            .env_remove(MONO_WRAPPER)
+            .env_remove(WRAPPER_DIR)
+            .env_remove(COMBINED_WRAPPER)
+            .status()?);
+    }
+    Ok(result?)
+}
+
+const COMBINED_WRAPPER: &str = "REPO_ATLAS_MIR_IR_WRAPPER";
+// Bump when the emitter flags or sidecar contract changes.
+const MIR_FORMAT: &str = "atlas-mir-v1";
+
+fn cli_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(test)]
+    let exe = exe
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!("repo-atlas{}", std::env::consts::EXE_SUFFIX));
+    Ok(exe)
+}
+
+fn fixed_wrapper(exe: &Path) -> anyhow::Result<PathBuf> {
+    // The installed CLI may live in a read-only system directory. Use Cargo's
+    // per-user directory and replace the wrapper atomically after an upgrade.
+    let home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
+        .ok_or_else(|| anyhow::anyhow!("missing Cargo home"))?;
+    let id = Sha256::digest(exe.as_os_str().as_encoded_bytes());
+    let installation: String = id[..12].iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::path::absolute(home)?
+        .join("repo-atlas")
+        .join(installation);
+    fs::create_dir_all(&dir)?;
+    let wrapper = dir.join(format!("{MIR_FORMAT}{}", std::env::consts::EXE_SUFFIX));
+    let meta = exe.metadata()?;
+    let modified = meta.modified()?;
+    if wrapper
+        .metadata()
+        .is_ok_and(|m| m.len() == meta.len() && m.modified().ok() == Some(modified))
+    {
+        return Ok(wrapper);
+    }
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let tmp = dir.join(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let install = || -> anyhow::Result<()> {
+        if fs::hard_link(exe, &tmp).is_err() {
+            fs::copy(exe, &tmp)?;
+            fs::File::options()
+                .write(true)
+                .open(&tmp)?
+                .set_modified(modified)?;
+        }
+        fs::rename(&tmp, &wrapper)?;
+        Ok(())
+    };
+    if let Err(err) = install() {
+        let _ = fs::remove_file(tmp);
+        return Err(err);
+    }
+    Ok(wrapper)
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+struct PlannedUnit {
+    pkg_id: String,
+    target: ArtifactTarget,
+    platform: Option<String>,
+    profile: serde_json::Value,
+    features: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+struct UnitPlan {
+    triple: String,
+    units: Vec<PlannedUnit>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Emission {
+    unit: PlannedUnit,
+    triple: String,
+    rustc_args: Vec<String>,
+    mir: PathBuf,
+    size: u64,
+    ir_modified: std::time::SystemTime,
+}
+
+// Hash the invocation as well as its output. This detects corruption of fields
+// which Cargo does not repeat in a fresh compiler-artifact message.
+fn emission_digest(emission: &Emission, bytes: &[u8]) -> anyhow::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(emission)?);
+    hash.update(bytes);
+    Ok(hash.finalize().into())
+}
+
+fn contains_srcloc(ir: &Path) -> anyhow::Result<bool> {
+    use std::io::Read;
+    const TAG: &str = "!srcloc";
+    let search = regex::bytes::Regex::new(TAG)?;
+    let mut file = fs::File::open(ir)?;
+    let mut buf = vec![0; 64 * 1024];
+    let mut carry = 0;
+    loop {
+        let n = file.read(&mut buf[carry..])?;
+        if n == 0 {
+            return Ok(false);
+        }
+        let end = carry + n;
+        if search.is_match(&buf[..end]) {
+            return Ok(true);
+        }
+        carry = end.min(TAG.len() - 1);
+        buf.copy_within(end - carry..end, 0);
+    }
+}
+
+fn run_combined_wrapper(plan: &Path) -> anyhow::Result<std::process::ExitStatus> {
+    let mut argv = std::env::args().skip(1);
+    let rustc = argv
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("missing rustc executable"))?;
+    let mut args: Vec<_> = argv.collect();
+    let mut legacy = Command::new(&rustc);
+    legacy
+        .args(&args)
+        .env_remove(COMBINED_WRAPPER)
+        .env_remove(WRAPPER_DIR);
+    let Some(plan) = fs::read(plan)
+        .ok()
+        .and_then(|p| serde_json::from_slice::<UnitPlan>(&p).ok())
+    else {
+        return Ok(legacy.status()?);
+    };
+    let value = |flag: &str| {
+        args.windows(2)
+            .find(|a| a[0] == flag)
+            .map(|a| a[1].as_str())
+    };
+    let unit = plan.units.into_iter().find(|u| {
+        value("--crate-name") == Some(&u.target.name.replace('-', "_"))
+            && value("--target") == u.platform.as_deref()
+            && args
+                .iter()
+                .filter(|a| a.ends_with(".rs"))
+                .any(|a| std::path::absolute(a).is_ok_and(|p| p == u.target.src_path))
+    });
+    let mut cmd = Command::new(rustc);
+    cmd.env_remove(COMBINED_WRAPPER).env_remove(WRAPPER_DIR);
+    let Some(unit) = unit else {
+        return Ok(legacy.status()?);
+    };
+    let name = value("--crate-name").unwrap();
+    let suffix = args
+        .iter()
+        .find_map(|a| a.strip_prefix("extra-filename="))
+        .unwrap_or("");
+    let mir = Path::new(value("--out-dir").ok_or_else(|| anyhow::anyhow!("missing --out-dir"))?)
+        .join(format!("{name}{suffix}.mir"));
+    match fs::remove_file(mir.with_extension(MIR_FORMAT)) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Ok(legacy.status()?),
+    }
+    let mut original = Command::new(cmd.get_program());
+    original
+        .args(args.iter().map(|a| {
+            if a.starts_with("--emit=") {
+                "--emit=llvm-ir"
+            } else {
+                a
+            }
+        }))
+        .env_remove(COMBINED_WRAPPER)
+        .env_remove(WRAPPER_DIR);
+    args.iter_mut()
+        .find(|a| a.starts_with("--emit="))
+        .unwrap()
+        .push_str(",mir");
+    args.extend([
+        "-Zmir-include-spans=yes".into(),
+        "-Ztrim-diagnostic-paths=no".into(),
+    ]);
+    let modified = || mir.metadata().and_then(|m| m.modified()).ok();
+    let before = modified();
+    let status = cmd.env("RUSTC_BOOTSTRAP", "1").args(&args).status()?;
+    if !status.success() {
+        // A link failure comes after MIR emission. If the extra emission itself
+        // failed, preserve the original LLVM build and recover MIR via check.
+        return if before == modified() {
+            Ok(legacy.status()?)
+        } else {
+            Ok(status)
+        };
+    }
+    // Printing MIR can load extra source files before LLVM computes !srcloc
+    // cookies for inline asm (including std's bin startup). Re-emit only that
+    // LLVM module with the oracle flags. The product has already linked.
+    match contains_srcloc(&mir.with_extension("ll")) {
+        Ok(false) => (),
+        Ok(true) if original.status()?.success() => (),
+        _ => return Ok(legacy.status()?),
+    }
+    let publish = || -> anyhow::Result<()> {
+        let bytes = fs::read(&mir)?;
+        let emission = Emission {
+            unit,
+            triple: plan.triple,
+            rustc_args: args,
+            ir_modified: mir.with_extension("ll").metadata()?.modified()?,
+            mir: mir.clone(),
+            size: bytes.len() as u64,
+        };
+        let digest = emission_digest(&emission, &bytes)?;
+        let tmp = mir.with_extension(format!("{MIR_FORMAT}-{}.tmp", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec(&(emission, digest))?)?;
+        fs::rename(tmp, mir.with_extension(MIR_FORMAT))?;
+        Ok(())
+    };
+    if let Err(err) = publish() {
+        eprintln!("MIR sidecar: {err}");
+    }
+    Ok(status)
 }
 
 fn run_wrapper(dir: &Path) -> anyhow::Result<std::process::ExitStatus> {
@@ -291,7 +543,7 @@ fn run_wrapper(dir: &Path) -> anyhow::Result<std::process::ExitStatus> {
     {
         let targets: Vec<WrapperTarget> =
             serde_json::from_slice(&std::fs::read(dir.join("targets.json"))?)?;
-        if let Some((idx, _)) = targets.iter().enumerate().find(|(_, target)| {
+        if let Some(target) = targets.iter().find(|target| {
             package == OsStr::new(&target.package)
                 && name == OsStr::new(&target.crate_name)
                 && values("--crate-type").any(|value| match target.kind {
@@ -306,7 +558,7 @@ fn run_wrapper(dir: &Path) -> anyhow::Result<std::process::ExitStatus> {
             // --emit=mir enters codegen and needs optimized MIR from dependencies.
             // Cargo check supplies metadata-only dependencies. The MIR pretty-printer
             // writes the same bodies before rustc enters codegen.
-            let dest = dir.join(format!("{idx}.mir"));
+            let dest = dir.join(format!("{}.mir", target.index));
             let mir = cmd
                 .env("RUSTC_BOOTSTRAP", "1")
                 .args([
@@ -334,11 +586,15 @@ fn emit_workspace_mir(
     workspace: &Workspace,
     targets: &[MirTarget],
     run_dir: &Path,
+    verified: &[Option<String>],
 ) -> anyhow::Result<std::process::Output> {
     let root = std::path::absolute(dir)?;
     let requested: Vec<_> = targets
         .iter()
-        .map(|t| WrapperTarget {
+        .enumerate()
+        .filter(|(i, _)| verified[*i].is_none())
+        .map(|(index, t)| WrapperTarget {
+            index,
             package: t.package.clone(),
             crate_name: t.target_name.replace('-', "_"),
             kind: t.kind,
@@ -352,7 +608,7 @@ fn emit_workspace_mir(
 
     // Cargo keys workspace artifacts by the wrapper path. A fresh wrapper
     // path re-emits this run's MIR while ordinary dependencies stay cached.
-    let exe = std::env::current_exe()?;
+    let exe = cli_exe()?;
     let wrapper = run_dir.join(format!("mir-wrapper{}", std::env::consts::EXE_SUFFIX));
     if std::fs::hard_link(&exe, &wrapper).is_err() {
         std::fs::copy(&exe, &wrapper)?;
@@ -415,12 +671,15 @@ fn product_args(
 
 #[derive(serde::Deserialize)]
 struct CargoArtifact {
+    package_id: String,
+    profile: serde_json::Value,
+    features: Vec<String>,
     target: ArtifactTarget,
     filenames: Vec<PathBuf>,
     executable: Option<PathBuf>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
 struct ArtifactTarget {
     name: String,
     kind: Vec<String>,
@@ -449,77 +708,250 @@ impl CargoArtifact {
     }
 }
 
-/// Link product targets in the regular Cargo target directory so warm builds can reuse codegen
-/// as well as dependencies. Cargo reports fresh artifacts too, allowing their IR to be reused.
-pub fn collect_mono_ir(
-    dir: &Path,
-    workspace: &Workspace,
-    config: &Config,
-    features: &Features,
-    build_env: &BuildEnv,
-    used_ra: Option<&str>,
-    target_dir: Option<&Path>,
-) -> anyhow::Result<atlas_extract::mono_ir::Input> {
-    let mut ir = atlas_extract::mono_ir::Input {
-        workspace: std::path::absolute(dir)?,
-        ..Default::default()
-    };
-    if build_env.index_source == IndexSource::ExternalScip || build_env.target_multi.is_some() {
-        return Ok(ir);
-    }
-    let Some((cargo, prefix)) = used_ra.and_then(cargo_for_ra) else {
-        return Ok(ir);
-    };
-    let req = FeatureRequest::from_index_config(config.index.as_ref());
-    let resolved = workspace.resolve_features(
-        &req,
-        build_env.target_cfg.as_ref(),
-        build_env.target_triple.as_deref(),
-    );
-    let targets = select_product_targets(workspace, config, resolved.as_ref());
-    if targets.is_empty() {
-        return Ok(ir);
-    }
-    let mut cmd = Command::new(cargo);
-    cmd.args(prefix)
-        .args(["build", "--message-format=json-render-diagnostics"]);
-    product_args(&mut cmd, dir, target_dir, features, workspace, &targets);
-    let out = cmd
-        .env("RUSTC_WORKSPACE_WRAPPER", std::env::current_exe()?)
-        .env(MONO_WRAPPER, "1")
-        .output()?;
-    let records: Vec<_> = out
-        .stdout
-        .split(|&byte| byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<CargoArtifact>(line).ok())
-        .collect();
-    for target in &targets {
-        let source = ir.workspace.join(&target.root_file);
-        let mut found = records
-            .iter()
-            .filter(|record| {
-                record.target.name == target.target_name
-                    && record.target.src_path == source
-                    && record.target.kind.iter().any(|k| match target.kind {
-                        MirTargetKind::Bin => k == "bin",
-                        MirTargetKind::Lib => LIB_KINDS.contains(&k.as_str()),
-                    })
-            })
-            .filter_map(CargoArtifact::llvm_ir)
-            .filter(|file| file.is_file());
-        if let (Some(file), None) = (found.next(), found.next()) {
-            ir.files.push(file);
+pub struct Compiler<'a> {
+    pub dir: &'a Path,
+    pub workspace: &'a Workspace,
+    pub config: &'a Config,
+    pub features: &'a Features,
+    pub target_dir: Option<&'a Path>,
+}
+
+pub struct Collected {
+    pub mir: (Vec<MirUnit>, ImplicitDropMirReport),
+    pub ir: Option<atlas_extract::mono_ir::Input>,
+    pub times: Vec<(&'static str, f64)>,
+}
+
+impl Compiler<'_> {
+    fn plan(
+        &self,
+        (cargo, prefix): &(String, Vec<String>),
+        targets: &[MirTarget],
+        env: &BuildEnv,
+    ) -> Option<UnitPlan> {
+        let triple = env.target_triple.clone()?;
+        // Let Cargo resolve workspace, per-package, config and environment profile
+        // overrides, including quoted/dotted TOML keys. This does not run rustc.
+        let mut cmd = Command::new(cargo);
+        cmd.args(prefix)
+            .args(["build", "--unit-graph", "-Zunstable-options"]);
+        product_args(
+            &mut cmd,
+            self.dir,
+            self.target_dir,
+            self.features,
+            self.workspace,
+            targets,
+        );
+        let out = cmd.env("RUSTC_BOOTSTRAP", "1").output().ok()?;
+        if !out.status.success() {
+            return None;
         }
+        #[derive(serde::Deserialize)]
+        struct Graph {
+            units: Vec<PlannedUnit>,
+            roots: Vec<usize>,
+        }
+        let graph: Graph = serde_json::from_slice(&out.stdout).ok()?;
+        if graph.units.iter().any(|u| u.profile["opt_level"] != "0") {
+            return None;
+        }
+        let root = std::path::absolute(self.dir).ok()?;
+        let mut units = Vec::new();
+        for target in targets {
+            let source = root.join(&target.root_file);
+            let mut candidates = graph
+                .units
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| u.target.matches(target, &source));
+            let (idx, unit) = candidates.next()?;
+            if candidates.next().is_some()
+                || !graph.roots.contains(&idx)
+                || unit.profile["name"] != "dev"
+                || unit.profile["debuginfo"] != 2
+                || unit.profile["debug_assertions"] != true
+                || unit.profile["overflow_checks"] != true
+                || unit.profile["panic"] != "unwind"
+                || unit.profile["lto"] != "false"
+                || !unit.profile["codegen_units"].is_null()
+            {
+                return None;
+            }
+        }
+        for (idx, unit) in graph.units.into_iter().enumerate() {
+            if graph.roots.contains(&idx) {
+                units.push(unit);
+            }
+        }
+        Some(UnitPlan { triple, units })
     }
-    ir.files.sort();
-    ir.files.dedup();
-    ir.complete = out.status.success() && ir.files.len() == targets.len();
-    if !ir.complete {
-        let error = concise_error(&String::from_utf8_lossy(&out.stderr));
-        eprintln!("LLVM IR {}/{}: {error}", ir.files.len(), targets.len());
+
+    pub fn collect(&self, env: &BuildEnv, ra: Option<&str>, default_flags: bool) -> Collected {
+        use std::time::Instant;
+        let start = Instant::now();
+        let empty_ir = || {
+            Some(atlas_extract::mono_ir::Input {
+                workspace: std::path::absolute(self.dir).ok()?,
+                ..Default::default()
+            })
+        };
+        let cargo = match collection_cargo(env, ra) {
+            Ok(cargo) => cargo,
+            Err(reason) => {
+                return Collected {
+                    mir: unavailable(reason),
+                    ir: empty_ir(),
+                    times: vec![],
+                };
+            }
+        };
+        let req = FeatureRequest::from_index_config(self.config.index.as_ref());
+        let resolved = self.workspace.resolve_features(
+            &req,
+            env.target_cfg.as_ref(),
+            env.target_triple.as_deref(),
+        );
+        let targets = select_product_targets(self.workspace, self.config, resolved.as_ref());
+        let mut times = Vec::new();
+        if default_flags
+            && env.index_source == IndexSource::RustAnalyzer
+            && !targets.is_empty()
+            && let Some(plan) = self.plan(&cargo, &targets, env)
+            && let Ok((ir, verified)) = self.collect_mono_ir(&targets, &cargo, Some(&plan))
+        {
+            let mir = self.collect_mir(&targets, &cargo, verified);
+            times.push(("MIR + LLVM IR", start.elapsed().as_secs_f64()));
+            return Collected {
+                mir,
+                ir: Some(ir),
+                times,
+            };
+        }
+
+        let mir = self.collect_mir(&targets, &cargo, vec![None; targets.len()]);
+        times.push(("MIR", start.elapsed().as_secs_f64()));
+        let start = Instant::now();
+        let ir = if targets.is_empty() {
+            empty_ir()
+        } else {
+            let ir = self
+                .collect_mono_ir(&targets, &cargo, None)
+                .inspect_err(|err| eprintln!("LLVM IR: {err}"))
+                .ok()
+                .map(|(ir, _)| ir);
+            if ir.is_some() {
+                times.push(("LLVM IR", start.elapsed().as_secs_f64()));
+            }
+            ir
+        };
+        Collected { mir, ir, times }
     }
-    ir.expected_targets = targets.len();
-    Ok(ir)
+
+    fn collect_mono_ir(
+        &self,
+        targets: &[MirTarget],
+        (cargo, prefix): &(String, Vec<String>),
+        plan: Option<&UnitPlan>,
+    ) -> anyhow::Result<(atlas_extract::mono_ir::Input, Vec<Option<String>>)> {
+        let mut ir = atlas_extract::mono_ir::Input {
+            workspace: std::path::absolute(self.dir)?,
+            ..Default::default()
+        };
+        let mut cmd = Command::new(cargo);
+        cmd.args(prefix)
+            .args(["build", "--message-format=json-render-diagnostics"]);
+        product_args(
+            &mut cmd,
+            self.dir,
+            self.target_dir,
+            self.features,
+            self.workspace,
+            targets,
+        );
+        let exe = cli_exe()?;
+        let run;
+        if let Some(plan) = plan {
+            run = TempDirGuard::new("repo-atlas-unit-plan")?;
+            let path = run.path().join("units.json");
+            fs::write(&path, serde_json::to_vec(plan)?)?;
+            cmd.env(COMBINED_WRAPPER, fixed_wrapper(&exe)?)
+                .env(WRAPPER_DIR, path);
+        }
+        let out = cmd
+            .env("RUSTC_WORKSPACE_WRAPPER", exe)
+            .env(MONO_WRAPPER, "1")
+            .output()?;
+        let records: Vec<_> = out
+            .stdout
+            .split(|&b| b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<CargoArtifact>(line).ok())
+            .collect();
+        let mut verified = Vec::with_capacity(targets.len());
+        for target in targets {
+            let source = ir.workspace.join(&target.root_file);
+            let mut found = records
+                .iter()
+                .filter(|r| r.target.matches(target, &source))
+                .filter_map(|r| Some((r, r.llvm_ir()?)))
+                .filter(|(_, path)| path.is_file());
+            let mut text = None;
+            if let (Some((record, file)), None) = (found.next(), found.next()) {
+                text = plan.and_then(|plan| record.verified_mir(plan, &file));
+                ir.files.push(file);
+            }
+            verified.push(text);
+        }
+        ir.files.sort();
+        ir.files.dedup();
+        ir.complete = out.status.success() && ir.files.len() == targets.len();
+        if !ir.complete {
+            let error = concise_error(&String::from_utf8_lossy(&out.stderr));
+            eprintln!("LLVM IR {}/{}: {error}", ir.files.len(), targets.len());
+        }
+        ir.expected_targets = targets.len();
+        Ok((ir, verified))
+    }
+}
+
+impl ArtifactTarget {
+    fn matches(&self, target: &MirTarget, source: &Path) -> bool {
+        self.name == target.target_name
+            && self.src_path == source
+            && self.kind.iter().any(|k| match target.kind {
+                MirTargetKind::Bin => k == "bin",
+                MirTargetKind::Lib => LIB_KINDS.contains(&k.as_str()),
+            })
+    }
+}
+
+impl CargoArtifact {
+    fn verified_mir(&self, plan: &UnitPlan, ir: &Path) -> Option<String> {
+        let (emission, digest): (Emission, [u8; 32]) =
+            serde_json::from_slice(&fs::read(ir.with_extension(MIR_FORMAT)).ok()?).ok()?;
+        let unit = &emission.unit;
+        if unit.target != self.target
+            || unit.pkg_id != self.package_id
+            || unit.features != self.features
+            || !plan.units.contains(unit)
+            || plan.triple != emission.triple
+            || !self.profile.as_object()?.iter().all(|(k, v)| {
+                if k == "test" {
+                    v.as_bool() == Some(false)
+                } else {
+                    unit.profile.get(k) == Some(v)
+                }
+            })
+            || emission.mir != ir.with_extension("mir")
+            || emission.ir_modified != ir.metadata().ok()?.modified().ok()?
+        {
+            return None;
+        }
+        let text = fs::read_to_string(&emission.mir).ok()?;
+        (text.len() as u64 == emission.size
+            && emission_digest(&emission, text.as_bytes()).ok()? == digest)
+            .then_some(text)
+    }
 }
 
 fn unavailable(reason: impl Into<String>) -> (Vec<MirUnit>, ImplicitDropMirReport) {
@@ -537,166 +969,125 @@ fn unavailable(reason: impl Into<String>) -> (Vec<MirUnit>, ImplicitDropMirRepor
     )
 }
 
-/// Collects span-aware `--emit=mir` units for active workspace product library/binary targets in `dir`.
-///
-/// Never aborts the build: returns collected units plus an [`ImplicitDropMirReport`] describing
-/// complete, partial, failed, or unavailable coverage.
-pub fn collect_mir(
-    dir: &Path,
-    workspace: &Workspace,
-    config: &Config,
-    features: &Features,
-    build_env: &BuildEnv,
-    used_ra: Option<&str>,
-    target_dir: Option<&Path>,
-) -> (Vec<MirUnit>, ImplicitDropMirReport) {
-    if build_env.index_source == IndexSource::ExternalScip {
-        return unavailable("external-scip: 외부 --scip 입력은 컴파일러 MIR을 수집하지 않음");
+fn collection_cargo(env: &BuildEnv, ra: Option<&str>) -> Result<(String, Vec<String>), String> {
+    if env.index_source == IndexSource::ExternalScip {
+        return Err("external-scip: 외부 --scip 입력은 컴파일러 MIR을 수집하지 않음".into());
     }
-    if let Some(multi) = &build_env.target_multi {
-        return unavailable(format!(
+    if let Some(multi) = &env.target_multi {
+        return Err(format!(
             "multi-target: .cargo/config.toml에 복수 target이 설정되어 단일 target으로 MIR을 수집할 수 없음 ({})",
             multi.join(", ")
         ));
     }
-    let Some(ra) = used_ra else {
-        return unavailable(
-            "rust-analyzer 명령 정보가 없어 대응하는 cargo 툴체인을 확인할 수 없음",
-        );
-    };
-    let Some((cargo_prog, cargo_prefix)) = cargo_for_ra(ra) else {
-        return unavailable(format!(
-            "custom-rust-analyzer: 사용자 지정 --rust-analyzer 명령({ra})에 대응하는 cargo/rustc 툴체인을 확인할 수 없음"
-        ));
-    };
+    let ra = ra.ok_or("rust-analyzer 명령 정보가 없어 대응하는 cargo 툴체인을 확인할 수 없음")?;
+    cargo_for_ra(ra).ok_or_else(|| format!("custom-rust-analyzer: 사용자 지정 --rust-analyzer 명령({ra})에 대응하는 cargo/rustc 툴체인을 확인할 수 없음"))
+}
 
-    let req = FeatureRequest::from_index_config(config.index.as_ref());
-    let resolved = workspace.resolve_features(
-        &req,
-        build_env.target_cfg.as_ref(),
-        build_env.target_triple.as_deref(),
-    );
-    let targets = select_product_targets(workspace, config, resolved.as_ref());
-    if targets.is_empty() {
-        return (
-            Vec::new(),
-            ImplicitDropMirReport {
-                status: MirCollectionStatus::Complete,
-                reason: None,
-                targets_expected: 0,
-                targets_collected: 0,
-                collected_targets: Vec::new(),
-                targets_failed: Vec::new(),
-                total_bytes: 0,
-            },
-        );
-    }
-
-    let Ok(run_dir) = TempDirGuard::new("repo-atlas-mir") else {
-        let targets_failed = targets
-            .iter()
-            .map(|t| MirTargetFailure {
-                package: t.package.clone(),
-                target_name: t.target_name.clone(),
-                kind: t.kind.as_str().into(),
-                root_file: t.root_file.clone(),
-                error: "MIR 임시 폴더를 만들지 못함".into(),
-            })
-            .collect();
-        return (
-            Vec::new(),
-            ImplicitDropMirReport {
-                status: MirCollectionStatus::Failed,
-                reason: Some("MIR 임시 폴더를 만들지 못함".into()),
-                targets_expected: targets.len(),
-                targets_collected: 0,
-                collected_targets: Vec::new(),
-                targets_failed,
-                total_bytes: 0,
-            },
-        );
-    };
-
-    let mut cmd = Command::new(cargo_prog);
-    cmd.args(cargo_prefix);
-    let batch_error = match emit_workspace_mir(
-        dir,
-        cmd,
-        target_dir,
-        features,
-        workspace,
-        &targets,
-        run_dir.path(),
-    ) {
-        Ok(out) if out.status.success() => None,
-        Ok(out) => Some(concise_error(&String::from_utf8_lossy(&out.stderr))),
-        Err(err) => Some(format!("cargo check 실행 실패: {err}")),
-    };
-    let mut units = Vec::with_capacity(targets.len());
-    let mut collected_targets = Vec::with_capacity(targets.len());
-    let mut targets_failed = Vec::new();
-    let mut total_bytes: u64 = 0;
-
-    for (idx, target) in targets.iter().enumerate() {
-        let dest = run_dir.path().join(format!("{idx}.mir"));
-        match std::fs::read_to_string(&dest) {
-            Ok(text) => {
-                total_bytes += text.len() as u64;
-                collected_targets.push(target.label());
-                units.push(MirUnit {
-                    package: target.package.clone(),
-                    target_name: target.target_name.clone(),
-                    root_file: target.root_file.clone(),
-                    text,
-                });
-            }
-            Err(err) => {
-                let error = batch_error
-                    .clone()
-                    .unwrap_or_else(|| format!("MIR 파일 읽기 실패: {err}"));
-                targets_failed.push(MirTargetFailure {
-                    package: target.package.clone(),
-                    target_name: target.target_name.clone(),
-                    kind: target.kind.as_str().into(),
-                    root_file: target.root_file.clone(),
-                    error,
-                });
+impl Compiler<'_> {
+    fn collect_mir(
+        &self,
+        targets: &[MirTarget],
+        (cargo, prefix): &(String, Vec<String>),
+        mut verified: Vec<Option<String>>,
+    ) -> (Vec<MirUnit>, ImplicitDropMirReport) {
+        let mut run_dir = None;
+        let mut batch_error = None;
+        if verified.iter().any(Option::is_none) {
+            match TempDirGuard::new("repo-atlas-mir") {
+                Ok(dir) => {
+                    let mut cmd = Command::new(cargo);
+                    cmd.args(prefix);
+                    batch_error = match emit_workspace_mir(
+                        self.dir,
+                        cmd,
+                        self.target_dir,
+                        self.features,
+                        self.workspace,
+                        targets,
+                        dir.path(),
+                        &verified,
+                    ) {
+                        Ok(out) if out.status.success() => None,
+                        Ok(out) => Some(concise_error(&String::from_utf8_lossy(&out.stderr))),
+                        Err(err) => Some(format!("cargo check 실행 실패: {err}")),
+                    };
+                    run_dir = Some(dir);
+                }
+                Err(_) => batch_error = Some("MIR 임시 폴더를 만들지 못함".into()),
             }
         }
-    }
+        let mut units = Vec::with_capacity(targets.len());
+        let mut collected_targets = Vec::with_capacity(targets.len());
+        let mut targets_failed = Vec::new();
+        let mut total_bytes: u64 = 0;
 
-    let expected = targets.len();
-    let collected = units.len();
-    let (status, reason) = if targets_failed.is_empty() {
-        (MirCollectionStatus::Complete, None)
-    } else if collected > 0 {
+        for (idx, target) in targets.iter().enumerate() {
+            let text = verified[idx].take().map_or_else(
+                || {
+                    let path = run_dir.as_ref().ok_or(std::io::ErrorKind::NotFound)?.path();
+                    fs::read_to_string(path.join(format!("{idx}.mir")))
+                },
+                Ok,
+            );
+            match text {
+                Ok(text) => {
+                    total_bytes += text.len() as u64;
+                    collected_targets.push(target.label());
+                    units.push(MirUnit {
+                        package: target.package.clone(),
+                        target_name: target.target_name.clone(),
+                        root_file: target.root_file.clone(),
+                        text,
+                    });
+                }
+                Err(err) => {
+                    let error = batch_error
+                        .clone()
+                        .unwrap_or_else(|| format!("MIR 파일 읽기 실패: {err}"));
+                    targets_failed.push(MirTargetFailure {
+                        package: target.package.clone(),
+                        target_name: target.target_name.clone(),
+                        kind: target.kind.as_str().into(),
+                        root_file: target.root_file.clone(),
+                        error,
+                    });
+                }
+            }
+        }
+
+        let expected = targets.len();
+        let collected = units.len();
+        let (status, reason) = if targets_failed.is_empty() {
+            (MirCollectionStatus::Complete, None)
+        } else if collected > 0 {
+            (
+                MirCollectionStatus::Partial,
+                Some(format!(
+                    "일부 타깃({}/{expected})의 MIR 생성에 실패함",
+                    targets_failed.len()
+                )),
+            )
+        } else {
+            let first_err = targets_failed
+                .first()
+                .map(|f| f.error.clone())
+                .unwrap_or_else(|| format!("모든 타깃({expected}개)의 MIR 생성에 실패함"));
+            (MirCollectionStatus::Failed, Some(first_err))
+        };
+
         (
-            MirCollectionStatus::Partial,
-            Some(format!(
-                "일부 타깃({}/{expected})의 MIR 생성에 실패함",
-                targets_failed.len()
-            )),
+            units,
+            ImplicitDropMirReport {
+                status,
+                reason,
+                targets_expected: expected,
+                targets_collected: collected,
+                collected_targets,
+                targets_failed,
+                total_bytes,
+            },
         )
-    } else {
-        let first_err = targets_failed
-            .first()
-            .map(|f| f.error.clone())
-            .unwrap_or_else(|| format!("모든 타깃({expected}개)의 MIR 생성에 실패함"));
-        (MirCollectionStatus::Failed, Some(first_err))
-    };
-
-    (
-        units,
-        ImplicitDropMirReport {
-            status,
-            reason,
-            targets_expected: expected,
-            targets_collected: collected,
-            collected_targets,
-            targets_failed,
-            total_bytes,
-        },
-    )
+    }
 }
 
 #[cfg(test)]
@@ -756,6 +1147,138 @@ mod tests {
             optional_feature: !req.is_empty(),
             required_features: req.iter().map(|s| (*s).into()).collect(),
         }
+    }
+
+    #[test]
+    fn single_pass_matches_separate_and_recovers_missing_mir() {
+        let temp = TempDirGuard::new("atlas-compiler-test").unwrap();
+        let root = temp.path();
+        let manifest = "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n[workspace]\n";
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            r#"
+pub struct Guard(pub String);
+impl Drop for Guard { fn drop(&mut self) { self.0.clear(); } }
+pub trait Run { fn run(&self) -> usize; }
+impl Run for Guard { fn run(&self) -> usize { self.0.len() } }
+pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
+"#,
+        )
+        .unwrap();
+        let main = "fn main() { let g = sample::Guard(String::new()); println!(\"{}\", sample::dispatch(&g, |n| n + 1)); }";
+        fs::write(root.join("src/main.rs"), main).unwrap();
+        let workspace = Workspace::load(root).unwrap();
+        let config = Config::default();
+        let features = Features::default();
+        let target = root.join("target");
+        let compiler = Compiler {
+            dir: root,
+            workspace: &workspace,
+            config: &config,
+            features: &features,
+            target_dir: Some(&target),
+        };
+        let host = crate::scip_cache::rustc_for_ra(root, "rust-analyzer", &["-vV"])
+            .unwrap()
+            .lines()
+            .find_map(|s| s.strip_prefix("host: "))
+            .unwrap()
+            .to_owned();
+        let env = BuildEnv {
+            index_source: IndexSource::RustAnalyzer,
+            target_triple: Some(host),
+            ..Default::default()
+        };
+        let collect = |combined| compiler.collect(&env, Some("rust-analyzer"), combined);
+        let separate = collect(false);
+        let mir = |col: &Collected| col.mir.0.iter().map(|u| u.text.clone()).collect::<Vec<_>>();
+        let llvm = |col: &Collected| {
+            col.ir
+                .as_ref()
+                .unwrap()
+                .files
+                .iter()
+                .map(|p| fs::read(p).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let expected = mir(&separate);
+        let expected_ir = llvm(&separate);
+        let warm_separate = collect(false);
+        assert_eq!(expected.len(), 2);
+        assert_eq!(expected_ir.len(), 2);
+        fs::remove_dir_all(&target).unwrap();
+        let combined = collect(true);
+        assert_eq!(combined.times[0].0, "MIR + LLVM IR");
+        let warm_combined = collect(true);
+        eprintln!(
+            "compiler fixture cold separate {:?}, combined {:?}; warm separate {:?}, combined {:?}",
+            separate.times, combined.times, warm_separate.times, warm_combined.times
+        );
+        assert_eq!(mir(&warm_combined), expected);
+        assert_eq!(mir(&combined), expected);
+        let files = &combined.ir.as_ref().unwrap().files;
+        assert_eq!(files.len(), 2);
+        for (path, expected) in files.iter().zip(expected_ir) {
+            assert!(
+                fs::read(path).unwrap() == expected,
+                "LLVM bytes differ: {path:?}"
+            );
+        }
+        let targets = select_product_targets(&workspace, &config, None);
+        let plan = compiler
+            .plan(&cargo_for_ra("rust-analyzer").unwrap(), &targets, &env)
+            .unwrap();
+        let warm = || {
+            compiler
+                .collect_mono_ir(
+                    &targets,
+                    &cargo_for_ra("rust-analyzer").unwrap(),
+                    Some(&plan),
+                )
+                .unwrap()
+                .1
+        };
+        assert_eq!(
+            warm(),
+            expected.iter().cloned().map(Some).collect::<Vec<_>>()
+        );
+        // A complete, checksummed sidecar from a different unit is still a miss.
+        fs::copy(
+            files[1].with_extension(MIR_FORMAT),
+            files[0].with_extension(MIR_FORMAT),
+        )
+        .unwrap();
+        let mismatched = warm();
+        assert!(mismatched.iter().any(Option::is_none));
+        assert!(mismatched.iter().any(Option::is_some));
+        assert_eq!(mir(&collect(true)), expected);
+        fs::remove_file(files[0].with_extension(MIR_FORMAT)).unwrap();
+        fs::write(files[1].with_extension("mir"), "corrupt").unwrap();
+        assert_eq!(warm(), [None, None]);
+        assert_eq!(mir(&collect(true)), expected);
+        fs::write(files[1].with_extension(MIR_FORMAT), "{").unwrap();
+        assert_eq!(mir(&collect(true)), expected);
+
+        fs::write(
+            root.join("Cargo.toml"),
+            format!("{manifest}\n[profile.dev.package.sample]\nopt-level=3\n"),
+        )
+        .unwrap();
+        let optimized = collect(true);
+        assert_eq!(optimized.times[0].0, "MIR");
+        assert_eq!(mir(&optimized), mir(&collect(false)));
+
+        fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        fs::write(root.join("build.rs"),
+            r#"fn main() { println!("cargo:rustc-link-arg-bin=sample=atlas_missing_native_library.a"); }"#).unwrap();
+        let partial = collect(true);
+        assert_eq!(partial.times[0].0, "MIR + LLVM IR");
+        assert_eq!(partial.mir.1.targets_collected, 2);
+        assert!(!partial.ir.as_ref().unwrap().complete);
+        assert_eq!(partial.ir.as_ref().unwrap().files.len(), 1);
+        assert_eq!(mir(&partial), mir(&collect(false)));
     }
 
     #[test]
@@ -848,11 +1371,18 @@ mod tests {
         let cfg = Config::default();
         let feats = Features::default();
 
+        let compiler = Compiler {
+            dir: Path::new("."),
+            workspace: &ws,
+            config: &cfg,
+            features: &feats,
+            target_dir: None,
+        };
         let scip_env = BuildEnv {
             index_source: IndexSource::ExternalScip,
             ..BuildEnv::default()
         };
-        let (units, rep) = collect_mir(Path::new("."), &ws, &cfg, &feats, &scip_env, None, None);
+        let (units, rep) = compiler.collect(&scip_env, None, true).mir;
         assert!(units.is_empty());
         assert_eq!(rep.status, MirCollectionStatus::Unavailable);
         assert!(
@@ -865,15 +1395,9 @@ mod tests {
             index_source: IndexSource::RustAnalyzer,
             ..BuildEnv::default()
         };
-        let (_, rep_custom) = collect_mir(
-            Path::new("."),
-            &ws,
-            &cfg,
-            &feats,
-            &custom_env,
-            Some("cmd /C fake-ra.cmd"),
-            None,
-        );
+        let (_, rep_custom) = compiler
+            .collect(&custom_env, Some("cmd /C fake-ra.cmd"), true)
+            .mir;
         assert_eq!(rep_custom.status, MirCollectionStatus::Unavailable);
         assert!(
             rep_custom
@@ -887,15 +1411,9 @@ mod tests {
             target_multi: Some(vec!["a".into(), "b".into()]),
             ..BuildEnv::default()
         };
-        let (_, rep_multi) = collect_mir(
-            Path::new("."),
-            &ws,
-            &cfg,
-            &feats,
-            &multi_env,
-            Some("rust-analyzer"),
-            None,
-        );
+        let (_, rep_multi) = compiler
+            .collect(&multi_env, Some("rust-analyzer"), true)
+            .mir;
         assert_eq!(rep_multi.status, MirCollectionStatus::Unavailable);
         assert!(
             rep_multi

@@ -320,6 +320,88 @@ mod tests {
     use super::*;
 
     #[test]
+    fn build_script_environment_changes_scip_under_the_same_key() {
+        use std::fs;
+        // Run Source::read in each real environment without mutating process-global env.
+        const CHILD: &str = "ATLAS_SCOUT_KEY_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            assert!(Cache::from_env().is_none());
+            let source = Source::read(Path::new("."), &["scout"]).unwrap();
+            let key = source.key("rust-analyzer", "test-version", "").unwrap();
+            fs::write(path, key).unwrap();
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("atlas-scout-env-{}", std::process::id()));
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname='scout'\nversion='0.1.0'\nedition='2024'\n[workspace]\n",
+        )
+        .unwrap();
+        fs::write(repo.join(".gitignore"), "/target\n").unwrap();
+        fs::write(repo.join("build.rs"), r#"fn main() {
+            println!("cargo:rerun-if-env-changed=SCOUT_SWITCH");
+            if std::env::var("SCOUT_SWITCH").as_deref() == Ok("1") { println!("cargo:rustc-cfg=switched"); }
+        }"#).unwrap();
+        fs::write(
+            repo.join("src/lib.rs"),
+            "#[cfg(switched)] pub fn enabled() {}\n#[cfg(not(switched))] pub fn disabled() {}\n",
+        )
+        .unwrap();
+        let run = |cmd: &mut Command| {
+            let out = cmd.current_dir(&repo).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        run(Command::new("cargo").arg("generate-lockfile"));
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@localhost",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            run(Command::new("git").args(args));
+        }
+        let key = root.join("key");
+        let scip = root.join("index.scip");
+        let snapshot = |switch| {
+            run(Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "scip_cache::tests::build_script_environment_changes_scip_under_the_same_key",
+                ])
+                .env_remove(ENV)
+                .env(CHILD, &key)
+                .env("SCOUT_SWITCH", switch));
+            run(Command::new("rust-analyzer")
+                .args(["scip", ".", "--output"])
+                .arg(&scip)
+                .env("SCOUT_SWITCH", switch));
+            (fs::read(&key).unwrap(), fs::read(&scip).unwrap())
+        };
+        let (off_key, off) = snapshot("0");
+        let (on_key, on) = snapshot("1");
+        assert_eq!(off_key, on_key);
+        assert!(off.windows(9).any(|w| w == b"disabled("));
+        assert!(on.windows(8).any(|w| w == b"enabled("));
+        assert!(!off.windows(8).any(|w| w == b"enabled("));
+        assert!(!on.windows(9).any(|w| w == b"disabled("));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn path_packages_outside_the_workspace_are_found() {
         let lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"serde\",\n]\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"00\"\n";
         assert!(!outside_path_package(lock, &["app"]));

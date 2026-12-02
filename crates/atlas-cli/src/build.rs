@@ -651,10 +651,11 @@ fn index_cached(
     target_dir: Option<&Path>,
     features: &Features,
     members: &[&str],
+    resolved: Option<&(String, String)>,
 ) -> anyhow::Result<IndexedScip> {
     let cached = crate::scip_cache::Cache::from_env().and_then(|cache| {
         let source = crate::scip_cache::Source::read(dir, members)?;
-        let (ra, version) = resolve_ra(dir, explicit_ra)?;
+        let (ra, version) = resolved.cloned().or_else(|| resolve_ra(dir, explicit_ra))?;
         let settings = if features.is_default() {
             String::new()
         } else {
@@ -750,6 +751,103 @@ fn repo_name(o: &Options) -> anyhow::Result<String> {
     })
 }
 
+// Cargo resolves hierarchical config, includes, and target-specific tables for us.
+fn cargo_settings(dir: &Path, ra: &str) -> Option<serde_json::Value> {
+    let (cargo, prefix) = crate::mir::cargo_for_ra(ra)?;
+    let output = std::process::Command::new(cargo)
+        .args(prefix)
+        .args(["-Zunstable-options", "config", "get", "--format=json"])
+        .env("RUSTC_BOOTSTRAP", "1")
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&output.stdout).ok())
+        .flatten()
+}
+
+fn compatible_flags(settings: &serde_json::Value) -> bool {
+    let conflicts = |flags: &str| {
+        let words = flags.split(|c: char| c.is_whitespace() || c == '\x1f');
+        if words.clone().any(|word| word.starts_with('@')) {
+            return true;
+        }
+        let flags = words
+            .collect::<String>()
+            .replace("--codegen=", "-C")
+            .replace("--codegen", "-C")
+            .replace('_', "-");
+        [
+            "-Zmir",
+            "-Zdump-mir",
+            "-Zunpretty",
+            "-Ztrim-diagnostic-paths",
+            "-Copt-level",
+            "--emit",
+        ]
+        .iter()
+        .any(|option| flags.contains(option))
+    };
+    let custom = |flags: &serde_json::Value| match flags {
+        serde_json::Value::String(s) => conflicts(s),
+        serde_json::Value::Array(a) => conflicts(
+            &a.iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => false,
+    };
+    !custom(&settings["build"]["rustflags"])
+        && !settings["target"]
+            .as_object()
+            .is_some_and(|targets| targets.values().any(|v| custom(&v["rustflags"])))
+        && !std::env::vars_os().any(|(k, v)| {
+            k.to_str().is_some_and(|k| {
+                k == "RUSTFLAGS"
+                    || k == "CARGO_ENCODED_RUSTFLAGS"
+                    || k == "CARGO_BUILD_RUSTFLAGS"
+                    || k.starts_with("CARGO_TARGET_") && k.ends_with("_RUSTFLAGS")
+            }) && conflicts(&v.to_string_lossy())
+        })
+}
+
+fn single_job_requested() -> bool {
+    use clap::Parser;
+    matches!(crate::Cli::try_parse(), Ok(crate::Cli { command: crate::Command::Build(args) }) if args.jobs == Some(1))
+}
+
+fn overlap_budget(jobs: Option<i64>, cpus: usize) -> bool {
+    cpus > 1
+        && match jobs {
+            Some(n) if n < 0 => (cpus as i64).saturating_add(n) > 1,
+            Some(n) => n > 1,
+            None => true,
+        }
+}
+
+fn same_compiler(probe: &BuildEnv, actual: &BuildEnv) -> bool {
+    probe.rust_analyzer_command == actual.rust_analyzer_command
+        && probe.rust_analyzer_version == actual.rust_analyzer_version
+        && probe.target_cfg == actual.target_cfg
+        && probe.target_triple == actual.target_triple
+        && probe.target_multi == actual.target_multi
+        && probe.index_source == actual.index_source
+}
+
+fn finish_compiler<T>(
+    speculative: Option<(BuildEnv, T)>,
+    actual: &BuildEnv,
+    collect: impl FnOnce() -> T,
+) -> T {
+    speculative
+        .filter(|(probe, _)| same_compiler(probe, actual))
+        .map(|(_, output)| output)
+        .unwrap_or_else(collect)
+}
+
 /// One snapshot of the checkout at `dir`.
 #[allow(clippy::too_many_arguments)]
 fn snapshot(
@@ -761,58 +859,85 @@ fn snapshot(
     commit: BaseCommit,
     times: &mut Vec<(&'static str, f64)>,
     target_dir: Option<&Path>,
+    allow_overlap: bool,
 ) -> anyhow::Result<(Atlas, BuildReport, Option<String>)> {
     let t = Instant::now();
     let workspace =
         Workspace::load(dir).with_context(|| format!("{} 의 cargo workspace", dir.display()))?;
     let features = Features::of(config);
     check_features(dir, &features)?;
-    let (bytes, indexed) = match scip {
-        Some(b) => (b, None),
-        None => {
-            let members: Vec<&str> = workspace.packages.iter().map(|p| p.name.as_str()).collect();
-            let mut idx = index_cached(
+    let explicit_ra = ra_override.or(o.rust_analyzer.as_deref());
+    let compiler = crate::mir::Compiler {
+        dir,
+        workspace: &workspace,
+        config,
+        features: &features,
+        target_dir,
+    };
+    let (bytes, build_env, collected) = if let Some(bytes) = scip {
+        let env = probe_build_env(dir, o, config, None);
+        let collected = compiler.collect(&env, None, false);
+        (bytes, env, collected)
+    } else {
+        let members: Vec<_> = workspace.packages.iter().map(|p| p.name.as_str()).collect();
+        let resolved = explicit_ra
+            .is_none_or(is_standard_ra_cmd)
+            .then(|| resolve_ra(dir, explicit_ra))
+            .flatten()
+            .filter(|(ra, ver)| is_standard_ra_cmd(ra) && ver.starts_with("rust-analyzer "));
+        let settings = resolved
+            .as_ref()
+            .and_then(|(ra, _)| cargo_settings(dir, ra));
+        let default_flags = settings.as_ref().is_some_and(compatible_flags);
+        let jobs = std::env::var("CARGO_BUILD_JOBS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .or_else(|| settings.as_ref()?.pointer("/build/jobs")?.as_i64());
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let candidate = resolved
+            .as_ref()
+            .filter(|_| allow_overlap && settings.is_some() && overlap_budget(jobs, cpus));
+        std::thread::scope(|scope| -> anyhow::Result<_> {
+            let worker = candidate.map(|(ra, ver)| {
+                scope.spawn(|| {
+                    let probe = probe_build_env(
+                        dir,
+                        o,
+                        config,
+                        Some(&IndexedScip {
+                            bytes: vec![],
+                            ra: ra.clone(),
+                            version: Some(ver.trim().into()),
+                            cache_hit: false,
+                        }),
+                    );
+                    let output = compiler.collect(&probe, Some(ra), default_flags);
+                    (probe, output)
+                })
+            });
+            let indexed = index_cached(
                 dir,
-                ra_override.or(o.rust_analyzer.as_deref()),
+                explicit_ra,
                 target_dir,
                 &features,
                 &members,
+                resolved.as_ref(),
             )?;
             times.push(("색인", t.elapsed().as_secs_f64()));
-            let b = std::mem::take(&mut idx.bytes);
-            (b, Some(idx))
-        }
+            let speculative = worker.map(|w| w.join().expect("compiler collector"));
+            let env = probe_build_env(dir, o, config, Some(&indexed));
+            let collected = finish_compiler(speculative, &env, || {
+                let flags =
+                    default_flags && resolved.as_ref().is_some_and(|(ra, _)| ra == &indexed.ra);
+                compiler.collect(&env, Some(&indexed.ra), flags)
+            });
+            Ok((indexed.bytes, env, collected))
+        })?
     };
-    let build_env = probe_build_env(dir, o, config, indexed.as_ref());
-    let used_ra = indexed.map(|i| i.ra);
-    let t_mir = Instant::now();
-    let (mir_units, mir_report) = crate::mir::collect_mir(
-        dir,
-        &workspace,
-        config,
-        &features,
-        &build_env,
-        used_ra.as_deref(),
-        target_dir,
-    );
-    if mir_report.status != atlas_extract::MirCollectionStatus::Unavailable {
-        times.push(("MIR", t_mir.elapsed().as_secs_f64()));
-    }
-    let t_ir = Instant::now();
-    let mono_ir = crate::mir::collect_mono_ir(
-        dir,
-        &workspace,
-        config,
-        &features,
-        &build_env,
-        used_ra.as_deref(),
-        target_dir,
-    )
-    .inspect_err(|err| eprintln!("LLVM IR: {err}"))
-    .ok();
-    if mono_ir.as_ref().is_some_and(|ir| ir.expected_targets != 0) {
-        times.push(("LLVM IR", t_ir.elapsed().as_secs_f64()));
-    }
+    let used_ra = build_env.rust_analyzer_command.clone();
+    let (mir_units, mir_report) = collected.mir;
+    let mono_ir = collected.ir;
+    times.extend(collected.times);
     let t = Instant::now();
     let index = Index::from_bytes(&bytes)?;
     drop(bytes);
@@ -960,6 +1085,7 @@ fn walk_chunk(
             commit.clone(),
             &mut times,
             target_dir,
+            shas.len() == total && !single_job_requested(),
         )
         .with_context(|| format!("커밋 {sha}"))?;
         if ra.is_some() {
@@ -1125,8 +1251,17 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
             pr: None,
             merged_at: None,
         });
-        let (mut atlas, report, rust_analyzer) =
-            snapshot(&o.dir, scip, o, None, &config, commit, &mut times, None)?;
+        let (mut atlas, report, rust_analyzer) = snapshot(
+            &o.dir,
+            scip,
+            o,
+            None,
+            &config,
+            commit,
+            &mut times,
+            None,
+            !single_job_requested(),
+        )?;
         atlas.index = features.settings();
         return Ok(Outcome::Built(Box::new(Built {
             atlas,
@@ -1448,6 +1583,36 @@ mod tests {
     fn f(list: &[&str], all: bool, no_default: bool) -> Features {
         let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
         Features::new(&list, all, no_default)
+    }
+
+    #[test]
+    fn speculative_collection_requires_the_final_toolchain_and_cfg() {
+        let probe = BuildEnv {
+            index_source: IndexSource::RustAnalyzer,
+            rust_analyzer_command: Some(DEFAULT_RA.into()),
+            target_cfg: Some(TargetCfg::from_rustc_print_cfg("unix")),
+            ..Default::default()
+        };
+        let mut actual = probe.clone();
+        actual.scip_cache_hit = Some(true);
+        assert_eq!(
+            finish_compiler(Some((probe.clone(), 1)), &actual, || panic!(
+                "unexpected rerun"
+            )),
+            1
+        );
+        actual.target_cfg = Some(TargetCfg::from_rustc_print_cfg("windows"));
+        assert_eq!(finish_compiler(Some((probe.clone(), 1)), &actual, || 2), 2);
+        actual = probe.clone();
+        actual.rust_analyzer_command = Some("rustup run another rust-analyzer".into());
+        assert_eq!(finish_compiler(Some((probe.clone(), 1)), &actual, || 2), 2);
+        assert_eq!(finish_compiler(None, &actual, || 2), 2);
+        assert!(!overlap_budget(Some(1), 8));
+        assert!(!overlap_budget(None, 1));
+        assert!(overlap_budget(Some(2), 8));
+        assert!(!compatible_flags(
+            &serde_json::json!({"target":{"cfg(unix)":{"rustflags":["-Z", "mir-opt-level=0"]}}})
+        ));
     }
 
     #[test]
