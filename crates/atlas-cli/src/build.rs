@@ -482,7 +482,7 @@ fn ra_version(dir: &Path, ra: &str) -> Result<Option<String>, ()> {
 
 /// The command [`index_with_rust_analyzer`] would index `dir` with, found with `--version`
 /// instead of indexing, and its version. None when that cannot be told without indexing.
-fn resolve_ra(dir: &Path, explicit_ra: Option<&str>) -> Option<(String, String)> {
+pub(crate) fn resolve_ra(dir: &Path, explicit_ra: Option<&str>) -> Option<(String, String)> {
     if let Some(ra) = explicit_ra {
         return ra_version(dir, ra).ok()?.map(|v| (ra.to_string(), v));
     }

@@ -386,27 +386,6 @@ fn emission_digest(emission: &Emission, bytes: &[u8]) -> anyhow::Result<[u8; 32]
     Ok(hash.finalize().into())
 }
 
-fn contains_srcloc(ir: &Path) -> anyhow::Result<bool> {
-    use std::io::Read;
-    const TAG: &str = "!srcloc";
-    let search = regex::bytes::Regex::new(TAG)?;
-    let mut file = fs::File::open(ir)?;
-    let mut buf = vec![0; 64 * 1024];
-    let mut carry = 0;
-    loop {
-        let n = file.read(&mut buf[carry..])?;
-        if n == 0 {
-            return Ok(false);
-        }
-        let end = carry + n;
-        if search.is_match(&buf[..end]) {
-            return Ok(true);
-        }
-        carry = end.min(TAG.len() - 1);
-        buf.copy_within(end - carry..end, 0);
-    }
-}
-
 fn run_combined_wrapper(plan: &Path) -> anyhow::Result<std::process::ExitStatus> {
     let mut argv = std::env::args().skip(1);
     let rustc = argv
@@ -454,17 +433,6 @@ fn run_combined_wrapper(plan: &Path) -> anyhow::Result<std::process::ExitStatus>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         Err(_) => return Ok(legacy.status()?),
     }
-    let mut original = Command::new(cmd.get_program());
-    original
-        .args(args.iter().map(|a| {
-            if a.starts_with("--emit=") {
-                "--emit=llvm-ir"
-            } else {
-                a
-            }
-        }))
-        .env_remove(COMBINED_WRAPPER)
-        .env_remove(WRAPPER_DIR);
     args.iter_mut()
         .find(|a| a.starts_with("--emit="))
         .unwrap()
@@ -484,14 +452,6 @@ fn run_combined_wrapper(plan: &Path) -> anyhow::Result<std::process::ExitStatus>
         } else {
             Ok(status)
         };
-    }
-    // Printing MIR can load extra source files before LLVM computes !srcloc
-    // cookies for inline asm (including std's bin startup). Re-emit only that
-    // LLVM module with the oracle flags. The product has already linked.
-    match contains_srcloc(&mir.with_extension("ll")) {
-        Ok(false) => (),
-        Ok(true) if original.status()?.success() => (),
-        _ => return Ok(legacy.status()?),
     }
     let publish = || -> anyhow::Result<()> {
         let bytes = fs::read(&mir)?;
@@ -1220,10 +1180,56 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
         assert_eq!(mir(&combined), expected);
         let files = &combined.ir.as_ref().unwrap().files;
         assert_eq!(files.len(), 2);
+        let normalize_srcloc = |raw: &[u8]| -> Vec<u8> {
+            let text = String::from_utf8_lossy(raw);
+            let mut srcloc_ids = std::collections::HashSet::new();
+            for part in text.split("!srcloc !").skip(1) {
+                let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() {
+                    srcloc_ids.insert(digits);
+                }
+            }
+            let mut out = String::with_capacity(text.len());
+            for line in text.split_inclusive('\n') {
+                if let Some((lhs, rhs)) = line.split_once(" = !{i64 ")
+                    && let Some(id) = lhs.strip_prefix('!')
+                    && srcloc_ids.contains(id)
+                    && rhs.trim_end().ends_with('}')
+                {
+                    let eol = if line.ends_with("\r\n") {
+                        "\r\n"
+                    } else if line.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    out.push_str(lhs);
+                    out.push_str(" = !{i64 <srcloc>}");
+                    out.push_str(eol);
+                } else {
+                    out.push_str(line);
+                }
+            }
+            out.into_bytes()
+        };
         for (path, expected) in files.iter().zip(expected_ir) {
+            let actual = fs::read(path).unwrap();
+            let actual_unit = atlas_extract::mono_ir::parse_unit_ir(
+                std::io::BufReader::new(actual.as_slice()),
+                root,
+                atlas_extract::mono_ir::Lang::Rust,
+            )
+            .unwrap();
+            let expected_unit = atlas_extract::mono_ir::parse_unit_ir(
+                std::io::BufReader::new(expected.as_slice()),
+                root,
+                atlas_extract::mono_ir::Lang::Rust,
+            )
+            .unwrap();
+            assert_eq!(actual_unit, expected_unit, "UnitIr differs: {path:?}");
             assert!(
-                fs::read(path).unwrap() == expected,
-                "LLVM bytes differ: {path:?}"
+                normalize_srcloc(&actual) == normalize_srcloc(&expected),
+                "LLVM bytes differ beyond !srcloc cookies: {path:?}"
             );
         }
         let targets = select_product_targets(&workspace, &config, None);

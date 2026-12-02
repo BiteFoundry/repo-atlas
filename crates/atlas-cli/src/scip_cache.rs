@@ -374,6 +374,9 @@ mod tests {
         ] {
             run(Command::new("git").args(args));
         }
+        let (ra_cmd, _) = crate::build::resolve_ra(&repo, None)
+            .expect("a working rust-analyzer toolchain must be installed");
+        let ra_parts: Vec<&str> = ra_cmd.split_whitespace().collect();
         let key = root.join("key");
         let scip = root.join("index.scip");
         let snapshot = |switch| {
@@ -385,7 +388,8 @@ mod tests {
                 .env_remove(ENV)
                 .env(CHILD, &key)
                 .env("SCOUT_SWITCH", switch));
-            run(Command::new("rust-analyzer")
+            run(Command::new(ra_parts[0])
+                .args(&ra_parts[1..])
                 .args(["scip", ".", "--output"])
                 .arg(&scip)
                 .env("SCOUT_SWITCH", switch));
