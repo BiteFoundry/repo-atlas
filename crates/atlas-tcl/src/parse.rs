@@ -15,6 +15,7 @@ pub(crate) struct Word<'a> {
     pub var: Option<&'a str>,
     pub subs: Vec<Call<'a>>,
     pub bracket: bool,
+    pub quoted: bool,
 }
 pub(crate) struct Call<'a> {
     pub code: Text<'a>,
@@ -41,6 +42,24 @@ impl<'a> Text<'a> {
             }
         }
         words
+    }
+
+    pub fn expr_subs(mut self) -> Vec<Call<'a>> {
+        let mut subs = Vec::new();
+        while let Some(ch) = self.peek() {
+            match ch {
+                '{' => {
+                    self.word(None, true);
+                }
+                '"' => subs.extend(self.word(None, false).subs),
+                '[' => self.substitution(&mut subs),
+                '$' => {
+                    self.variable(&mut subs);
+                }
+                _ => self.escape_or_bump(),
+            }
+        }
+        subs
     }
 
     fn peek(&self) -> Option<char> {
@@ -153,6 +172,7 @@ impl<'a> Text<'a> {
             var: None,
             subs: Vec::new(),
             bracket: false,
+            quoted: delimiter == Some('"'),
         };
         let mut value = String::new();
         let mut dynamic = false;
