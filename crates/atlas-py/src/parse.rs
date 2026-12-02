@@ -113,8 +113,9 @@ impl Module {
             .map(str::trim)
             .take_while(|line| !line.is_empty())
             .collect();
+        let id = self.id(name);
         Function {
-            id: self.id(name),
+            id: id.clone(),
             name: name.into(),
             krate: self.package().into(),
             file: self.file.clone(),
@@ -123,7 +124,7 @@ impl Module {
             doc: (paragraph.len() > 1).then(|| paragraph.join("\n")),
             hash: body_hash(code),
             code: code.into(),
-            symbol: None,
+            symbol: Some(id),
             keywords: None,
             hub: None,
             note: None,

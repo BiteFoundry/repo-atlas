@@ -434,6 +434,13 @@ impl<'a, 'g> Flow<'a, 'g> {
     fn assign(&mut self, target: &Expr, value: Value) {
         match target {
             Expr::Name(name) => {
+                if self.index.classes.contains_key(self.from) && !matches!(value, Value::Unknown) {
+                    self.graph
+                        .fields
+                        .entry(self.from.into())
+                        .or_default()
+                        .insert(name.id.to_string(), value.clone());
+                }
                 let value = match &value {
                     Value::Known(id) if self.index.defs.contains_key(id) => {
                         Value::Var(Box::new(value))
@@ -515,16 +522,15 @@ impl<'a, 'g> Flow<'a, 'g> {
             self.emit(&self.value(&call.func), offset, EdgeKind::Call, None);
         }
         if let Expr::Attribute(attr) = call.func.as_ref()
-            && let Some(class) = self.class
-            && matches!(attr.value.as_ref(), Expr::Name(name) if Some(name.id.as_str()) == self.receiver)
+            && let Value::Instance(class) = self.value(&attr.value)
         {
             let method = attr.attr.as_str();
-            let base = self.index.method(self.index.lineage(class), method);
+            let base = self.index.method(self.index.lineage(&class), method);
             let descendants = self
                 .index
                 .mros
                 .values()
-                .filter(|mro| mro.iter().any(|id| id == class));
+                .filter(|mro| mro.iter().any(|id| id == &class));
             for target in descendants.filter_map(|mro| self.index.method(mro, method)) {
                 if Some(&target) != base.as_ref() {
                     self.graph
@@ -532,6 +538,17 @@ impl<'a, 'g> Flow<'a, 'g> {
                 }
             }
         }
+    }
+
+    fn iter_elem_type(&self, expr: &Expr) -> Value {
+        if let Expr::Call(call) = expr
+            && let Value::Known(id) = self.value(&call.func).bare()
+            && let Some((module, def)) = self.index.defs.get(id)
+            && let Some(Expr::Subscript(sub)) = def.returns.as_deref()
+        {
+            return self.instance(&self.index.annotation(module, &sub.slice));
+        }
+        Value::Unknown
     }
 }
 
@@ -576,6 +593,43 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
                     .unwrap_or_else(annotation);
                 self.assign(&assign.target, value);
             }
+            Stmt::With(stmt_with) => {
+                for item in &stmt_with.items {
+                    self.visit_expr(&item.context_expr);
+                    let val = self.value(&item.context_expr);
+                    let mut bound = val.clone();
+                    if let Value::Instance(class) = &val {
+                        let mro = self.index.lineage(class);
+                        if let Some(enter) = self.index.method(mro, "__enter__") {
+                            self.graph.edge(self.from, &enter, EdgeKind::Call, None);
+                            if let Some((m, def)) = self.index.defs.get(&enter)
+                                && let Some(ret) = def.returns.as_deref()
+                            {
+                                let ret_val = self.instance(&self.index.annotation(m, ret));
+                                if !matches!(ret_val, Value::Unknown) {
+                                    bound = ret_val;
+                                }
+                            }
+                        }
+                        if let Some(exit) = self.index.method(mro, "__exit__") {
+                            self.graph.edge(self.from, &exit, EdgeKind::Call, None);
+                        }
+                    }
+                    if let Some(opt) = &item.optional_vars {
+                        self.assign(opt, bound);
+                    }
+                }
+                self.visit_body(&stmt_with.body);
+            }
+            Stmt::For(stmt_for) => {
+                self.visit_expr(&stmt_for.iter);
+                let elem = self.iter_elem_type(&stmt_for.iter);
+                if !matches!(elem, Value::Unknown) {
+                    self.assign(&stmt_for.target, elem);
+                }
+                self.visit_body(&stmt_for.body);
+                self.visit_body(&stmt_for.orelse);
+            }
             Stmt::If(stmt_if)
                 if self.from.ends_with("::<module>") && entries::is_main(&stmt_if.test) =>
             {
@@ -588,6 +642,16 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
     }
 
     fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Attribute(_) = expr
+            && let Value::Known(id) = self.value(expr).bare()
+            && let Some((_, def)) = self.index.defs.get(id)
+            && def
+                .decorator_list
+                .iter()
+                .any(|d| path(&d.expression).as_deref() == Some("property"))
+        {
+            self.graph.edge(self.from, id, EdgeKind::Call, None);
+        }
         if let Expr::Call(call) = expr {
             self.executed = true;
             self.call(call);

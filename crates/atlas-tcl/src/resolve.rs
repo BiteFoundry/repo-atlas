@@ -152,7 +152,7 @@ impl Graph {
             summary: summary.filter(|s| !s.is_empty()).map(str::to_owned),
             code: code.raw.into(),
             hash: body_hash(code.raw),
-            symbol: None,
+            symbol: Some(id.clone()),
             keywords: None,
             doc: None,
             hub: None,
@@ -307,6 +307,11 @@ impl Graph {
         let Some((name, first_arg)) = target else {
             self.walk(&calls, Scope { ns: "", ..scope }, &mut Vars::new());
             return;
+        };
+        let label = if label.trim().is_empty() {
+            normalized(&name).to_string()
+        } else {
+            label
         };
         let Some(root) = self.lookup("", &name) else {
             if !builtin(normalized(&name)) {
