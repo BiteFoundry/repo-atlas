@@ -87,7 +87,7 @@ struct BuildArgs {
     /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)나 C/C++ 저장소 폴더. --data를 쓰면 없음
     #[arg(required_unless_present = "data")]
     dir: Option<PathBuf>,
-    /// 언어. 기본은 저장소의 설정 파일과 소스 확장자로 고름
+    /// 언어 (rust/rs, cpp/c/c++/cxx, go/golang, python/py, ts/js/typescript/javascript, tcl/tk). 기본은 저장소의 설정 파일과 소스 확장자로 고름
     #[arg(long, value_enum)]
     lang: Option<Lang>,
     /// C/C++: 컴파일 명령 파일 (JSON compilation database). 없으면 폴더의 compile_commands.json, build/compile_commands.json을 찾고, 그것도 없으면 CMakeLists.txt를 cmake로 configure만 함
@@ -151,13 +151,17 @@ struct BuildArgs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Lang {
+    #[value(aliases = ["rs"])]
     Rust,
+    #[value(aliases = ["c", "c++", "cxx"])]
     Cpp,
     #[value(aliases = ["golang"])]
     Go,
+    #[value(aliases = ["py"])]
     Python,
     #[value(aliases = ["typescript", "js", "javascript"])]
     Ts,
+    #[value(aliases = ["tk"])]
     Tcl,
 }
 
@@ -547,6 +551,9 @@ fn build_cpp(
                     cmake_build: None,
                 },
             )?;
+            let bridge_start = std::time::Instant::now();
+            let ran_bridge =
+                !b.tcl.is_empty() || !b.py.is_empty() || merge::can_bridge_ts(&b.atlas);
             if !b.tcl.is_empty() {
                 let tcl = atlas_tcl::build(&atlas_tcl::Options {
                     dir: dir.to_path_buf(),
@@ -554,7 +561,8 @@ fn build_cpp(
                     commit: options.commit.clone(),
                     exclude: config.exclude.clone(),
                 })?;
-                merge::merge_tcl(&mut b, tcl);
+                merge::merge_tcl(&mut b, &tcl);
+                merge::ensure_cpp_tcl_commands(&mut b, &tcl.export);
             }
             if !b.py.is_empty() {
                 let py = atlas_py::build(&atlas_py::Options {
@@ -566,6 +574,10 @@ fn build_cpp(
                 merge::merge_py(&mut b, py);
             }
             merge::build_and_merge_ts(&mut b.atlas, dir, &config.exclude)?;
+            if ran_bridge {
+                b.times
+                    .push(("브리지", bridge_start.elapsed().as_secs_f64()));
+            }
             let t = atlas_cpp::text(&b);
             (b, t)
         }
@@ -1122,10 +1134,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn typescript_and_javascript_flags_select_ts() {
-        for alias in ["ts", "typescript", "js", "javascript"] {
+    fn language_aliases_select_the_expected_extractor() {
+        for (alias, expected) in [
+            ("rs", Lang::Rust),
+            ("c", Lang::Cpp),
+            ("c++", Lang::Cpp),
+            ("cxx", Lang::Cpp),
+            ("golang", Lang::Go),
+            ("py", Lang::Python),
+            ("tk", Lang::Tcl),
+            ("ts", Lang::Ts),
+            ("typescript", Lang::Ts),
+            ("js", Lang::Ts),
+            ("javascript", Lang::Ts),
+        ] {
             let cli = Cli::try_parse_from(["repo-atlas", "build", ".", "--lang", alias]).unwrap();
-            assert!(matches!(cli.command, Command::Build(args) if args.lang == Some(Lang::Ts)));
+            assert!(
+                matches!(cli.command, Command::Build(args) if args.lang == Some(expected)),
+                "{alias}"
+            );
         }
     }
 

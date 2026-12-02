@@ -23,6 +23,44 @@ fn write(root: &Path, rel: &str, body: &str) {
     std::fs::write(path, body).expect("write");
 }
 
+fn build_cpp(dir: &Path, src: &str) -> Atlas {
+    let root = std::fs::canonicalize(dir).expect("canon");
+    let src = root.join(src);
+    let inc = format!("-I{}", root.join("include").display());
+    let cc = json!([{
+        "directory": root.display().to_string(),
+        "file": src.display().to_string(),
+        "arguments": ["clang++", "-std=c++17", inc, "-c", src.display().to_string()]
+    }]);
+    let cc_path = root.join("compile_commands.json");
+    std::fs::write(&cc_path, cc.to_string()).expect("write cc");
+
+    let out = root.join("atlas-data.json");
+    let output = Command::new(bin())
+        .args([
+            "build",
+            root.to_str().unwrap(),
+            "--compile-commands",
+            cc_path.to_str().unwrap(),
+            "--no-cache",
+            "--jobs",
+            "1",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run repo-atlas");
+    assert!(
+        output.status.success(),
+        "repo-atlas failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let text = std::fs::read_to_string(&out).expect("read out");
+    Atlas::from_json(&text).expect("parse atlas")
+}
+
 #[test]
 fn standalone_tcl_build_validates() {
     let dir = temp_dir("tcl-standalone");
@@ -135,41 +173,20 @@ button .b2 -text "Save" -command {store write}
 "#,
     );
 
-    let root = std::fs::canonicalize(&dir).expect("canon");
-    let src = root.join("src/engine.cpp");
-    let inc = format!("-I{}", root.join("include").display());
-    let cc = json!([{
-        "directory": root.display().to_string(),
-        "file": src.display().to_string(),
-        "arguments": ["clang++", "-std=c++17", inc, "-c", src.display().to_string()]
-    }]);
-    let cc_path = root.join("compile_commands.json");
-    std::fs::write(&cc_path, cc.to_string()).expect("write cc");
-
-    let out = root.join("atlas-data.json");
-    let output = Command::new(bin())
-        .args([
-            "build",
-            root.to_str().unwrap(),
-            "--compile-commands",
-            cc_path.to_str().unwrap(),
-            "--no-cache",
-            "--jobs",
-            "1",
-            "--out",
-            out.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run repo-atlas");
-    assert!(
-        output.status.success(),
-        "repo-atlas failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    write(
+        &dir,
+        "unrelated.tcl",
+        "proc separate {} {return 1}\nbutton .b -text Unrelated -command separate\n",
     );
-
-    let text = std::fs::read_to_string(&out).expect("read out");
-    let atlas = Atlas::from_json(&text).expect("parse atlas");
+    let atlas = build_cpp(&dir, "src/engine.cpp");
+    assert!(
+        !atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.file == "unrelated.tcl")
+    );
+    assert!(!atlas.base.commands.iter().any(|c| c.label == "Unrelated"));
     let edges = &atlas.base.edges;
     let has_edge = |from: &str, to_sub: &str, via: &str| {
         edges.iter().any(|e| {
@@ -232,5 +249,84 @@ button .b2 -text "Save" -command {store write}
         atlas.base.commands
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tcl_extension_without_main_uses_the_registered_handler() {
+    if atlas_cpp::libclang_available().is_err() {
+        eprintln!("SKIP: libclang unavailable");
+        return;
+    }
+    let dir = temp_dir("cpp-tcl-extension");
+    let src = "src/extension.cpp";
+    write(
+        &dir,
+        src,
+        r#"struct Tcl_Interp;
+struct Tcl_Obj;
+typedef int (*Handler)(void*, Tcl_Interp*, int, Tcl_Obj* const[]);
+void Tcl_CreateObjCommand(Tcl_Interp*, const char*, Handler, void*, void*);
+static int run_cmd(void*, Tcl_Interp*, int, Tcl_Obj* const[]) { return 0; }
+int App_Init(Tcl_Interp* interp) {
+    Tcl_CreateObjCommand(interp, "run", run_cmd, nullptr, nullptr);
+    return 0;
+}"#,
+    );
+    write(&dir, "run.tcl", "run\n");
+    write(&dir, "other.tcl", "puts unrelated\n");
+    let atlas = build_cpp(&dir, src);
+    assert_eq!(atlas.base.commands.len(), 1);
+    let cmd = &atlas.base.commands[0];
+    assert_eq!(
+        (&*cmd.group, &*cmd.verb, &*cmd.label),
+        ("Tcl", "CMD", "run")
+    );
+    assert!(cmd.root.contains("run_cmd"));
+    assert!(
+        atlas
+            .base
+            .edges
+            .iter()
+            .any(|e| e.from == "tcl::run.tcl::<init>" && e.to == cmd.root)
+    );
+    let result = Command::new(bin())
+        .arg("validate")
+        .arg(dir.join("atlas-data.json"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn eval_file_fallback_only_exposes_the_connected_script() {
+    if atlas_cpp::libclang_available().is_err() {
+        eprintln!("SKIP: libclang unavailable");
+        return;
+    }
+    let dir = temp_dir("cpp-tcl-eval-file");
+    let src = "src/eval.cpp";
+    write(
+        &dir,
+        src,
+        r#"struct Tcl_Interp;
+int Tcl_EvalFile(Tcl_Interp*, const char*);
+int App_Init(Tcl_Interp* interp) { return Tcl_EvalFile(interp, "startup.tcl"); }
+"#,
+    );
+    write(&dir, "startup.tcl", "puts ready\n");
+    write(&dir, "other.tcl", "puts unrelated\n");
+    let atlas = build_cpp(&dir, src);
+    assert_eq!(atlas.base.commands.len(), 1);
+    let cmd = &atlas.base.commands[0];
+    assert_eq!(
+        (&*cmd.verb, &*cmd.root),
+        ("SCRIPT", "tcl::startup.tcl::<init>")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
