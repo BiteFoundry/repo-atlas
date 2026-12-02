@@ -115,6 +115,14 @@ pub fn clipped_if_else(
     }
 }
 
+pub fn clipped_else(shared_long_condition_prefix_exceeding_sixty_characters_00_else: bool) -> u8 {
+    if shared_long_condition_prefix_exceeding_sixty_characters_00_else {
+        0
+    } else {
+        sink()
+    }
+}
+
 pub fn same_clipped_twice(
     shared_long_condition_prefix_exceeding_sixty_characters_00_same: bool,
 ) -> u8 {
@@ -228,6 +236,7 @@ fn main() {
     assert_eq!(different_clipped_left_first(false, true), 1);
     assert_eq!(different_clipped_right_first(false, true), 1);
     assert_eq!(clipped_if_else(false), 1);
+    assert_eq!(clipped_else(false), 1);
     assert_eq!(same_clipped_twice(true), 2);
     assert_eq!(different_long_scrutinee_matches(None, Some(1)), 1);
 }

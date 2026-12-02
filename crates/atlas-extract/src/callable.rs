@@ -352,6 +352,11 @@ fn local_key_at<'a>(ctx: &'a Ctx<'a>, doc: usize, at: Pos) -> Option<LocalKey<'a
     if let Some(sym) = local_sym_at(ctx, doc, at) {
         return Some(LocalKey::Sym(sym));
     }
+    if let Some(bind) = local_closure_bind(ctx, doc, at)
+        && let Some(sym) = local_sym_at(ctx, doc, bind)
+    {
+        return Some(LocalKey::Sym(sym));
+    }
     if ctx.ix.documents[doc].local_occ.is_empty()
         && ctx.symbol_at(doc, at).is_none()
         && let Some(name) = ident_at(ctx, doc, at)
@@ -387,10 +392,19 @@ fn is_direct_call_head(syn: &Syntax, at: Pos, raw_sym: &str) -> bool {
     false
 }
 
+/// The binding of the local closure a bare call argument names, which rust-analyzer can index as
+/// a same-named function in a cfg-inactive statement.
+fn local_closure_bind(ctx: &Ctx<'_>, doc: usize, at: Pos) -> Option<Pos> {
+    ctx.syntax[doc].as_ref()?.local_closure_bind(at)
+}
+
 fn is_fn_ref(ctx: &Ctx<'_>, doc: usize, at: Pos) -> bool {
     let Some(raw) = ctx.symbol_at(doc, at) else {
         return false;
     };
+    if local_closure_bind(ctx, doc, at).is_some() {
+        return false;
+    }
     ctx.resolve(raw, doc, at).is_some() || ctx.ix.is_trait_method(raw)
 }
 

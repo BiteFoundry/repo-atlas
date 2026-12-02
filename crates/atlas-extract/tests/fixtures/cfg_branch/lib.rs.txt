@@ -1,0 +1,51 @@
+use std::sync::Arc;
+
+pub trait Peer {
+    fn op(&self);
+}
+
+pub struct A;
+pub struct B;
+
+impl Peer for A {
+    fn op(&self) {}
+}
+impl Peer for B {
+    fn op(&self) {}
+}
+
+fn platform() -> Arc<dyn Peer> {
+    if cfg!(target_os = "linux") {
+        Arc::new(A)
+    } else {
+        Arc::new(B)
+    }
+}
+
+fn platform_path() -> Arc<dyn Peer> {
+    if core::cfg!(not(target_os = "linux")) {
+        Arc::new(B)
+    } else {
+        Arc::new(A)
+    }
+}
+
+fn fallback() -> Arc<dyn Peer> {
+    Arc::new(B)
+}
+
+fn pick(primary: bool) -> Arc<dyn Peer> {
+    if primary { platform() } else { fallback() }
+}
+
+pub fn run_platform() {
+    platform().op();
+}
+
+pub fn run_platform_path() {
+    platform_path().op();
+}
+
+pub fn run_either(primary: bool) {
+    pick(primary).op();
+}
