@@ -5,6 +5,7 @@
 mod build;
 mod chart;
 mod diff;
+mod merge;
 mod mir;
 mod scip_cache;
 
@@ -152,10 +153,12 @@ struct BuildArgs {
 enum Lang {
     Rust,
     Cpp,
+    Tcl,
 }
 
 /// The language of the repository in `dir` when `--lang` is not given: Rust with a
-/// `Cargo.toml`, C/C++ without one when there are compile commands or a `CMakeLists.txt`.
+/// `Cargo.toml`, C/C++ without one when there are compile commands or a `CMakeLists.txt`,
+/// else Tcl when `.tcl`/`.tk` files are present.
 fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
     if dir.join("Cargo.toml").is_file() {
         return Lang::Rust;
@@ -168,7 +171,26 @@ fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
         ]
         .iter()
         .any(|f| dir.join(f).is_file());
-    if cpp { Lang::Cpp } else { Lang::Rust }
+    if cpp {
+        return Lang::Cpp;
+    }
+    if has_ext(dir, &["tcl", "tk"]) {
+        return Lang::Tcl;
+    }
+    Lang::Rust
+}
+
+fn has_ext(dir: &Path, exts: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| exts.contains(&ext))
+    })
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -500,13 +522,22 @@ fn build_cpp(
     }
     let (mut built, summary) = match range {
         None => {
-            let b = atlas_cpp::build_with(
+            let mut b = atlas_cpp::build_with(
                 &options,
                 &atlas_cpp::Extra {
                     cache: cache.as_ref(),
                     cmake_build: None,
                 },
             )?;
+            if !b.tcl.is_empty() {
+                let tcl = atlas_tcl::build(&atlas_tcl::Options {
+                    dir: dir.to_path_buf(),
+                    repo: options.repo.clone(),
+                    commit: options.commit.clone(),
+                    exclude: config.exclude.clone(),
+                })?;
+                merge::merge_tcl(&mut b, tcl);
+            }
             let t = atlas_cpp::text(&b);
             (b, t)
         }
@@ -569,6 +600,82 @@ fn build_cpp(
         s.push_str(&chart::text(c));
     }
     s.push_str(&text_report(&checked));
+    stdout.write_all(s.as_bytes()).context("출력 실패")?;
+    if checked.ok() {
+        Ok(())
+    } else {
+        Err(Failure::Data)
+    }
+}
+
+fn load_config(
+    dir: &Path,
+    config_path: Option<&Path>,
+) -> anyhow::Result<atlas_extract::config::Config> {
+    let path = match config_path {
+        Some(p) => p.to_path_buf(),
+        None => dir.join("atlas.toml"),
+    };
+    if path.exists() {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("{} 읽기 실패", path.display()))?;
+        atlas_extract::config::Config::from_toml(&text).context("설정")
+    } else {
+        Ok(atlas_extract::config::Config::default())
+    }
+}
+
+fn build_tcl(
+    dir: &Path,
+    out: &Path,
+    name: Option<String>,
+    config_path: Option<&Path>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let config = load_config(dir, config_path)?;
+    let name = name
+        .or_else(|| config.repo.name.clone())
+        .or_else(|| {
+            std::path::absolute(dir)
+                .ok()
+                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| "tcl".into());
+    let commit = atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| {
+        atlas_model::schema::BaseCommit {
+            sha: "worktree".into(),
+            title: Some("커밋되지 않은 작업 트리".into()),
+            pr: None,
+            merged_at: None,
+        }
+    });
+    let mut built = atlas_tcl::build(&atlas_tcl::Options {
+        dir: dir.to_path_buf(),
+        repo: atlas_model::schema::Repo {
+            name,
+            badge: config.repo.badge.clone(),
+            example: None,
+            version: config.repo.version.clone(),
+            lang: Some("tcl".into()),
+        },
+        commit,
+        exclude: config.exclude,
+    })?;
+    merge::ensure_tcl_commands(&mut built.atlas, &built.export);
+    let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
+    let checked = validate(&data);
+    std::fs::write(out, json_value_file(&data))
+        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    let s = format!(
+        "{}\nTcl 파일 {}개, 함수 {}개, 엣지 {}개, 커맨드 {}개\n{}",
+        shown.display(),
+        built.files,
+        built.atlas.base.functions.len(),
+        built.atlas.base.edges.len(),
+        built.atlas.base.commands.len(),
+        text_report(&checked)
+    );
     stdout.write_all(s.as_bytes()).context("출력 실패")?;
     if checked.ok() {
         Ok(())
@@ -674,6 +781,10 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
             },
             stdout,
         );
+    }
+    if lang == Lang::Tcl {
+        let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
+        return build_tcl(&dir, &out, name, config.as_deref(), stdout);
     }
     if compile_commands.is_some() {
         return Err(Failure::Other(anyhow::anyhow!(
