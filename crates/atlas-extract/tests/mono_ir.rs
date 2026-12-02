@@ -396,3 +396,69 @@ define void @async_leaf() !dbg !4 {
     let pairs: Vec<_> = result.pairs.iter().map(|p| (&*p.from, &*p.to)).collect();
     assert_eq!(pairs, [("inner", "async_leaf"), ("inner", "leaf")]);
 }
+
+#[test]
+fn streaming_boundaries_preserve_complete_rust_and_cpp_units() {
+    use std::io::BufReader;
+    let mut bytes = br#"@vtable.0 = constant { ptr @rust_slot, ptr @alloc_1 }
+@_ZTV1A = constant [2 x ptr] [ptr @_ZTI1A, ptr @itanium]
+@storage = private constant [2 x ptr] [ptr @"??_R4A@@", ptr @msvc]
+@"??_7A@@6B@" = alias ptr, ptr @storage
+define internal void @"caller name"() !dbg !4 {
+  call void "#
+        .to_vec();
+    bytes.extend(std::iter::repeat_n(b' ', 300_000));
+    bytes.extend_from_slice(b"@long(), !dbg !42\n  call void @bad\xff()\n");
+    bytes.extend_from_slice("  \u{2003}musttail call void @unicode()\n".as_bytes());
+    bytes.extend_from_slice(
+        br#"  %"x=y" = notail call i32 @"quoted target"()
+  %p = tail call i32 %cb()
+  invoke void @pending()
+"#,
+    );
+    bytes.extend_from_slice(b"  ; invalid \xff\n    to label %ok unwind label %err, !dbg !8\n  \x0bcall void @vertical_tab()\n");
+    bytes.extend_from_slice(
+        br#"  invoke void @cleared()
+  %i = add i32 1, 2
+    to label %ok unwind label %err, !dbg !9
+  call void @llvm.ignored()
+}
+!4 = distinct !DISubprogram(name: "caller", file: !5, line: 2)
+!8 = !DILocation(line: 3, scope: !4)"#,
+    );
+    // The original parser numbers physical lines, including ignored and invalid ones.
+    let calls = serde_json::json!([
+        {"symbol":"long","line":6,"debug":42},
+        {"symbol":"unicode","line":8,"debug":null},
+        {"symbol":"quoted target","line":9,"debug":null},
+        {"symbol":null,"line":10,"debug":null},
+        {"symbol":"pending","line":11,"debug":8},
+        {"symbol":"vertical_tab","line":14,"debug":null},
+        {"symbol":"cleared","line":15,"debug":null}
+    ]);
+    let crlf: Vec<_> = bytes
+        .split(|&b| b == b'\n')
+        .collect::<Vec<_>>()
+        .join(b"\r\n".as_slice());
+    for lang in [Lang::Rust, Lang::Cpp] {
+        let expected = serde_json::from_value(serde_json::json!({
+            "file":"",
+            "definitions":[{"symbol":"caller name","local":true,"debug":4,"calls":calls}],
+            "ssa":1,
+            "vtable": if lang == Lang::Cpp { vec!["itanium","msvc"] } else { vec!["rust_slot"] },
+            "metadata":{"files":{},"unit":null,"subprograms":[[4,5,2,"caller"]],
+                        "scopes":{},"locations":{"8":{"scope":4,"parent":null,"line":3}}}
+        }))
+        .unwrap();
+        for input in [&bytes, &crlf] {
+            for width in [1, 2, 7, 4096, 262144] {
+                let reader = BufReader::with_capacity(width, input.as_slice());
+                assert_eq!(
+                    parse_unit_ir(reader, Path::new("."), lang).unwrap(),
+                    expected,
+                    "{lang:?}, width {width}"
+                );
+            }
+        }
+    }
+}

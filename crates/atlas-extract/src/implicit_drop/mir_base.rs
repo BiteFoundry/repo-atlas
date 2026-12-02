@@ -23,7 +23,7 @@ struct Candidate<'a> {
 }
 
 pub(super) fn path_base(raw: &str) -> Option<String> {
-    let (path, _) = parse_mir_type_base_and_args(strip_mir_turbofish(raw).0)?;
+    let (path, _) = parse_mir_type_base_and_args(mir_turbofish(raw).0)?;
     Some(path.segments.join("::"))
 }
 
@@ -341,22 +341,55 @@ struct CalleeLookup<'a, 'c> {
     trait_refs: &'a [HashSet<&'c str>],
 }
 
+pub(super) struct CalleePath<'a> {
+    raw: &'a str,
+    base: &'a str,
+    normalized: std::borrow::Cow<'a, str>,
+}
+
+impl<'a> CalleePath<'a> {
+    pub(super) fn printed(raw: &'a str) -> Self {
+        let base = mir_turbofish(raw).0;
+        let normalized = if base.contains("r#") {
+            base.replace("r#", "").into()
+        } else {
+            std::borrow::Cow::Borrowed(base)
+        };
+        Self {
+            raw,
+            base,
+            normalized,
+        }
+    }
+}
+
+impl<'a> From<&'a MirCall<'_>> for CalleePath<'a> {
+    fn from(call: &'a MirCall) -> Self {
+        Self {
+            raw: call.callee,
+            base: call.base,
+            normalized: call.normalized.as_deref().unwrap_or(call.base).into(),
+        }
+    }
+}
+
 fn resolve(
     index: &DropIndex,
     lookup: &CalleeLookup<'_, '_>,
     target: Target,
     from: usize,
-    callee: &str,
+    path: CalleePath<'_>,
     args: usize,
     formatting: bool,
 ) -> Option<usize> {
+    let callee = path.raw;
     if callee.starts_with("copy ")
         || callee.starts_with("move ")
         || parse_local_id(callee).is_some()
     {
         return None;
     }
-    let base = strip_mir_turbofish(callee).0;
+    let base = path.base;
     let (owner, name) = split_last_mir_segment(base).unwrap_or(("", base));
     let name = name.strip_prefix("r#").unwrap_or(name);
     let exact = lookup.names.get(&(name, Some(args)));
@@ -391,7 +424,7 @@ fn resolve(
         return None;
     }
 
-    let base = base.replace("r#", "");
+    let base = path.normalized;
     let mut matched = BTreeMap::new();
     let mut reexported = BTreeMap::new();
     let mut defaults = BTreeSet::new();
@@ -588,17 +621,6 @@ fn closure_execution(
     exec.closure_execution(from, at)
 }
 
-pub(super) fn call_operand(term: &str) -> Option<(&str, usize)> {
-    let (_, callee, args) = call_parts(term)?;
-    Some((callee, args.len()))
-}
-
-fn call_parts(term: &str) -> Option<(Option<u32>, &str, Vec<&str>)> {
-    let (lhs, rhs) = term.rsplit_once(" -> [")?.0.split_once(" = ")?;
-    let (_, callee, args) = split_mir_call(rhs)?;
-    Some((parse_local_id(lhs), callee, args))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Callback<'a> {
     Param(Target, usize, u32),
@@ -630,16 +652,14 @@ fn operand_place(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-fn callback_passthrough(callee: &str) -> bool {
-    split_last_mir_segment(strip_mir_turbofish(callee).0).is_some_and(|(owner, method)| {
-        match strip_mir_turbofish(owner).0 {
-            "std::boxed::Box" | "alloc::boxed::Box" | "Box" => method == "new",
-            "std::option::Option" => matches!(method, "take" | "ok_or_else" | "ok_or"),
-            _ => {
-                method == "branch"
-                    && owner.starts_with("<std::result::Result<")
-                    && owner.ends_with(" as std::ops::Try>")
-            }
+fn callback_passthrough(base: &str) -> bool {
+    split_last_mir_segment(base).is_some_and(|(owner, method)| match mir_turbofish(owner).0 {
+        "std::boxed::Box" | "alloc::boxed::Box" | "Box" => method == "new",
+        "std::option::Option" => matches!(method, "take" | "ok_or_else" | "ok_or"),
+        _ => {
+            method == "branch"
+                && owner.starts_with("<std::result::Result<")
+                && owner.ends_with(" as std::ops::Try>")
         }
     })
 }
@@ -754,7 +774,7 @@ fn callback_rules<'a, H>(
         && !f
             .blocks
             .values()
-            .filter_map(|b| b.terminator.as_deref())
+            .filter_map(|b| b.terminator)
             .any(callback_type)
     {
         return;
@@ -771,15 +791,16 @@ fn callback_rules<'a, H>(
         }) {
             define(id, rhs);
         }
-        if let Some((dest, callee, args)) = b.terminator.as_deref().and_then(call_parts) {
+        if let Some((dest, call)) = b.assigned_call() {
             if let Some(id) = dest {
-                let rhs = args
+                let rhs = call
+                    .args
                     .first()
                     .copied()
-                    .filter(|_| callback_passthrough(callee));
+                    .filter(|_| callback_passthrough(call.base));
                 define(id, rhs.unwrap_or(""));
             }
-            calls.push((callee, args));
+            calls.push(call);
         }
     }
     let entered = body.map(|key| Callback::Closure(target, key));
@@ -804,23 +825,25 @@ fn callback_rules<'a, H>(
             }
         }
     }
-    for (callee, args) in calls {
-        let arity = args.len();
-        let mut args = args
-            .into_iter()
+    for call in calls {
+        let arity = call.args.len();
+        let mut args = call
+            .args
+            .iter()
+            .copied()
             .enumerate()
             .filter_map(|(i, arg)| Some((i, origin(arg)?)))
             .peekable();
         let Some(&(first, src)) = args.peek() else {
             continue;
         };
-        if callback_invoke(callee) {
+        if callback_invoke(call.callee) {
             if first == 0 {
                 record(src, None, false);
             }
             continue;
         }
-        let base = strip_mir_turbofish(callee).0;
+        let base = call.base;
         let (owner, method) = split_last_mir_segment(base).unwrap_or(("", base));
         let dynamic = qualified(owner).and_then(|(ty, tr)| {
             ty.strip_prefix("dyn ")?;
@@ -828,7 +851,7 @@ fn callback_rules<'a, H>(
         });
         let candidates = lookup.names.get(&(method, Some(arity)));
         let resolved = (dynamic.is_none() && candidates.is_some())
-            .then(|| resolve(index, lookup, target, from, callee, arity, false))
+            .then(|| resolve(index, lookup, target, from, call.into(), arity, false))
             .flatten();
         let targets: Vec<_> = candidates
             .into_iter()
@@ -868,7 +891,11 @@ fn callback_rules<'a, H>(
     }
 }
 
-fn format_argument(callee: &str) -> Option<(&str, &'static str)> {
+fn format_argument<'a>(
+    callee: &str,
+    base: &str,
+    args: Option<&[&'a str]>,
+) -> Option<(&'a str, &'static str)> {
     if !callee.starts_with("core::fmt::rt::Argument::")
         && !callee.starts_with("std::fmt::rt::Argument::")
         && !callee.starts_with("tracing::field::")
@@ -876,10 +903,9 @@ fn format_argument(callee: &str) -> Option<(&str, &'static str)> {
     {
         return None;
     }
-    let (base, args) = strip_mir_turbofish(callee);
-    let [ty] = args?.try_into().ok()?;
+    let &[ty] = args? else { return None };
     let (owner, method) = split_last_mir_segment(base)?;
-    let trait_ = match (strip_mir_turbofish(owner).0, method) {
+    let trait_ = match (mir_turbofish(owner).0, method) {
         ("tracing::field" | "tracing_core::field", "display") => "Display",
         ("tracing::field" | "tracing_core::field", "debug") => "Debug",
         ("core::fmt::rt::Argument" | "std::fmt::rt::Argument", method) => match method {
@@ -938,7 +964,15 @@ fn resolve_format<'a>(
             return None;
         }
         let callee = format!("<{ty} as core::fmt::{trait_}>::fmt");
-        if let Some(to) = resolve(index, lookup, target, from, &callee, 2, true) {
+        if let Some(to) = resolve(
+            index,
+            lookup,
+            target,
+            from,
+            CalleePath::printed(&callee),
+            2,
+            true,
+        ) {
             return Some(to);
         }
         let (borrow, inner) = receiver_borrow(ty);
@@ -954,14 +988,14 @@ pub(super) enum NestedBody {
     Generated(ImplSpan, String),
 }
 
-fn closure_key(f: &ParsedMirFn<NestedBody>) -> Option<&str> {
+fn closure_key<'a>(f: &'a ParsedMirFn<NestedBody>) -> Option<&'a str> {
     f.params.first().and_then(|(_, ty)| closure_type(ty))
 }
 
-pub(super) fn direct_calls(
+pub(super) fn direct_calls<'mir>(
     index: &DropIndex,
-    units: &[ParsedUnit],
-    raw: &[MirUnit],
+    units: &[ParsedUnit<'mir>],
+    raw: &'mir [MirUnit],
     type_paths: &TypePathsByName<'_>,
     exec: &ExecEvidence,
 ) -> (Vec<(usize, Site)>, generated::Evidence) {
@@ -1128,11 +1162,13 @@ pub(super) fn direct_calls(
                 ClosureExecution::Dormant | ClosureExecution::Inferred => true,
                 ClosureExecution::Confirmed => false,
             };
-            for (block, (callee, arity)) in blocks
+            for (block, (_, call)) in blocks
                 .values()
-                .filter_map(|b| Some((b, call_operand(b.terminator.as_deref()?)?)))
+                .filter_map(|b| Some((b, b.assigned_call()?)))
             {
-                let formatting = format_argument(callee)
+                let callee = call.callee;
+                let arity = call.args.len();
+                let formatting = format_argument(callee, call.base, call.generics.as_deref())
                     .map(|(ty, tr)| (ty, tr, "fmt"))
                     .or_else(|| {
                         to_string_receiver(index.ctx, from, callee)
@@ -1147,17 +1183,13 @@ pub(super) fn direct_calls(
                     let ty = index.defs[to].sym.impl_of().map_or(ty, |(ty, _)| ty);
                     (to, format!("{bridge}({trait_}) {ty}"), true)
                 } else {
-                    let Some(to) = resolve(index, lookup, *target, from, callee, arity, false)
+                    let Some(to) = resolve(index, lookup, *target, from, call.into(), arity, false)
                     else {
-                        if let Some(trace) = generated.trace(
-                            index,
-                            *target,
-                            callee,
-                            arity,
-                            |owner, callee, arity| {
+                        if let Some(trace) =
+                            generated.trace(index, *target, call, |owner, callee, arity| {
                                 resolve(index, lookup, owner, from, callee, arity, false)
-                            },
-                        ) {
+                            })
+                        {
                             if let Some(method) = trace.derive {
                                 evidence.record_derive(
                                     index.ctx,
@@ -1187,12 +1219,12 @@ pub(super) fn direct_calls(
                         continue;
                     };
                     if generic_sources.contains_key(&to)
-                        && let (_, Some(args)) = strip_mir_turbofish(callee)
+                        && let Some(args) = &call.generics
                     {
                         for &(owner, sig, body) in &generic_sources[&to] {
                             if index.impl_visible(*target, owner) {
                                 append_generic_bounds(
-                                    index, lookup, *target, from, to, sig, body, &args, block.id,
+                                    index, lookup, *target, from, to, sig, body, args, block.id,
                                     &mut sites,
                                 );
                             }
@@ -1261,12 +1293,12 @@ fn append_generic_bounds(
         .copied()
         .filter(|arg| !arg.starts_with('\''))
         .collect();
-    for (site, (callee, arity)) in body
+    for (site, (_, call)) in body
         .blocks
         .values()
-        .filter_map(|b| Some((b, call_operand(b.terminator.as_deref()?)?)))
+        .filter_map(|b| Some((b, b.assigned_call()?)))
     {
-        let Some((owner, method)) = split_last_mir_segment(strip_mir_turbofish(callee).0) else {
+        let Some((owner, method)) = split_last_mir_segment(call.base) else {
             continue;
         };
         let Some((param, trait_)) = qualified(owner) else {
@@ -1292,7 +1324,15 @@ fn append_generic_bounds(
             continue;
         };
         let printed = format!("<{actual} as {trait_}>::{method}");
-        if let Some(to) = resolve(index, lookup, target, from, &printed, arity, false) {
+        if let Some(to) = resolve(
+            index,
+            lookup,
+            target,
+            from,
+            CalleePath::printed(&printed),
+            call.args.len(),
+            false,
+        ) {
             sites.push((
                 generic,
                 block,
@@ -1310,7 +1350,10 @@ fn append_generic_bounds(
 
 #[cfg(test)]
 mod tests {
-    use super::format_argument;
+    fn format_argument(callee: &str) -> Option<(&str, &'static str)> {
+        let (base, args) = super::strip_mir_turbofish(callee);
+        super::format_argument(callee, base, args.as_deref())
+    }
 
     #[test]
     fn formatting_constructors_identify_the_compiler_selected_trait() {

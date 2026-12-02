@@ -23,7 +23,9 @@ use crate::index::{Kind, Pos, Sym};
 use crate::symbol::{Desc, Symbol};
 use crate::syntax::{ImplInfo, TyRaw, TypeItemKind};
 use crate::{Ctx, Def, EdgeKind, LIB_KINDS, Role, Site, module_dir};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 mod mir_base;
 pub(crate) mod registered;
@@ -90,11 +92,12 @@ pub(crate) enum MirFnHeader {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct MirBasicBlock {
+pub(crate) struct MirBasicBlock<'mir> {
     pub id: u32,
     pub is_cleanup: bool,
     pub stmts: Vec<String>,
-    pub terminator: Option<String>,
+    pub terminator: Option<&'mir str>,
+    calls: OnceLock<Box<CachedCall<'mir>>>,
     pub call_span: Option<String>,
 }
 
@@ -105,7 +108,7 @@ enum CallerError {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ParsedMirFn<H = MirFnHeader> {
+pub(crate) struct ParsedMirFn<'mir, H = MirFnHeader> {
     pub header: H,
     pub caller: Option<usize>,
     caller_error: Option<CallerError>,
@@ -116,7 +119,7 @@ pub(crate) struct ParsedMirFn<H = MirFnHeader> {
     pub return_ty: Option<String>,
     /// Local declarations `let [mut] _N: <ty>;` (including inside `scope` blocks).
     pub locals: HashMap<u32, String>,
-    pub blocks: HashMap<u32, MirBasicBlock>,
+    pub blocks: HashMap<u32, MirBasicBlock<'mir>>,
 }
 
 /// One live local/parameter drop found by CFG + drop-flag analysis of a [`ParsedMirFn`].
@@ -334,7 +337,7 @@ pub(crate) fn parse_fn_header(head: &str) -> Option<MirFnHeader> {
 }
 
 /// Parses all non-CTFE, non-closure `fn` items from a stable textual MIR unit.
-pub(crate) fn parse_mir_functions(text: &str) -> Vec<ParsedMirFn> {
+pub(crate) fn parse_mir_functions(text: &str) -> Vec<ParsedMirFn<'_>> {
     parse_mir_functions_as(text, true, parse_fn_header)
 }
 
@@ -342,7 +345,7 @@ fn parse_mir_functions_as<H>(
     text: &str,
     retain_flow: bool,
     mut parse_header: impl FnMut(&str) -> Option<H>,
-) -> Vec<ParsedMirFn<H>> {
+) -> Vec<ParsedMirFn<'_, H>> {
     let mut lines = text.lines();
     let mut out = Vec::new();
     let mut next_is_ctfe = false;
@@ -403,7 +406,7 @@ fn parse_mir_functions_as<H>(
                         let (code, span) = mir_line(line);
                         let call =
                             code.starts_with('_') && code.contains(" -> [") && code.contains(" = ");
-                        (Some(code.to_owned()), span.filter(|_| call))
+                        (Some(code), span.filter(|_| call))
                     });
                     let stmts = if retain_flow {
                         bb_lines
@@ -420,6 +423,7 @@ fn parse_mir_functions_as<H>(
                             is_cleanup,
                             stmts,
                             terminator,
+                            calls: Default::default(),
                             call_span: span.map(str::to_owned),
                         },
                     );
@@ -668,7 +672,7 @@ impl BoolVal {
 }
 
 /// Returns true if `line` takes the address of `_id` (`&_id`, `&mut _id`, `&raw const _id`, `&raw mut _id`).
-fn line_takes_addr_of_local(line: &str, out: &mut HashSet<u32>) {
+fn line_takes_addr_of_local(line: &str, out: &mut FxHashSet<u32>) {
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -797,24 +801,92 @@ fn parse_mir_array_len(s: &str) -> Option<usize> {
     parse_mir_array_type(s).map(|(_, len)| len)
 }
 
-/// Splits a MIR call expression before `->` (`[_lhs = ]callee(arg0, arg1, ...)`) into
-/// `(lhs_local, callee, args)`.
-pub(crate) fn split_mir_call(before_arrow: &str) -> Option<(Option<u32>, &str, Vec<&str>)> {
-    let s = before_arrow.trim();
-    let (lhs, call_part) = if let Some((l, r)) = s.split_once('=')
-        && let Some(id) = parse_local_id(l.trim())
+fn mir_call_rhs(s: &str) -> (Option<u32>, &str) {
+    let s = s.trim();
+    if let Some((lhs, rhs)) = s.split_once('=')
+        && let Some(id) = parse_local_id(lhs.trim())
     {
-        (Some(id), r.trim())
+        (Some(id), rhs.trim())
     } else {
         (None, s)
-    };
-    let (open, close) = find_param_parens(call_part)?;
-    if !call_part[close + 1..].trim().is_empty() {
+    }
+}
+
+fn mir_call_body(rhs: &str) -> Option<(&str, Vec<&str>)> {
+    let (open, close) = find_param_parens(rhs)?;
+    if !rhs[close + 1..].trim().is_empty() {
         return None;
     }
-    let callee = call_part[..open].trim();
-    let args = split_top_level_commas(&call_part[open + 1..close]);
+    Some((
+        rhs[..open].trim(),
+        split_top_level_commas(&rhs[open + 1..close]),
+    ))
+}
+
+// Also used for expressions inside statements, outside a call terminator.
+pub(crate) fn split_mir_call(before_arrow: &str) -> Option<(Option<u32>, &str, Vec<&str>)> {
+    let (lhs, rhs) = mir_call_rhs(before_arrow);
+    let (callee, args) = mir_call_body(rhs)?;
     Some((lhs, callee, args))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MirCall<'a> {
+    pub callee: &'a str,
+    pub base: &'a str,
+    normalized: Option<String>,
+    pub generics: Option<Vec<&'a str>>,
+    pub args: Vec<&'a str>,
+}
+
+// Direct calls strip the assignment even for a projection lvalue. Drop and
+// fnptr analysis strip only local assignments and accept different arrows.
+// Usually all consumers select the same source slice. Keep distinct parses
+// only when a consumer actually asks for another spelling in this block.
+#[derive(Clone, Debug)]
+struct CachedCall<'a> {
+    rhs: &'a str,
+    parsed: Option<MirCall<'a>>,
+    alternate: OnceLock<Box<CachedCall<'a>>>,
+}
+
+impl<'a> MirBasicBlock<'a> {
+    pub(crate) fn call_before(&self, before: &'a str) -> Option<(Option<u32>, &MirCall<'a>)> {
+        let (lhs, rhs) = mir_call_rhs(before);
+        Some((lhs, self.call_rhs(rhs)?))
+    }
+
+    fn call_rhs(&self, rhs: &'a str) -> Option<&MirCall<'a>> {
+        let mut slot = &self.calls;
+        loop {
+            let cached = slot.get_or_init(|| {
+                let parsed = mir_call_body(rhs).map(|(callee, args)| {
+                    let (base, generics) = strip_mir_turbofish(callee);
+                    MirCall {
+                        callee,
+                        base,
+                        normalized: base.contains("r#").then(|| base.replace("r#", "")),
+                        generics,
+                        args,
+                    }
+                });
+                Box::new(CachedCall {
+                    rhs,
+                    parsed,
+                    alternate: OnceLock::new(),
+                })
+            });
+            if std::ptr::eq(cached.rhs, rhs) {
+                return cached.parsed.as_ref();
+            }
+            slot = &cached.alternate;
+        }
+    }
+
+    fn assigned_call(&self) -> Option<(Option<u32>, &MirCall<'a>)> {
+        let (lhs, rhs) = self.terminator?.rsplit_once(" -> [")?.0.split_once(" = ")?;
+        Some((parse_local_id(lhs), self.call_before(rhs)?.1))
+    }
 }
 
 /// Splits a MIR path into `(prefix_without_method, method_name)` at the last top-level `::`.
@@ -860,6 +932,11 @@ pub(crate) fn split_last_mir_segment(path: &str) -> Option<(&str, &str)> {
 
 /// Strips a trailing `::<...>` turbofish from a MIR path, returning `(base, turbofish_args)`.
 pub(crate) fn strip_mir_turbofish(path: &str) -> (&str, Option<Vec<&str>>) {
+    let (base, args) = mir_turbofish(path);
+    (base, args.map(split_top_level_commas))
+}
+
+fn mir_turbofish(path: &str) -> (&str, Option<&str>) {
     let s = path.trim();
     if !s.ends_with('>') {
         return (s, None);
@@ -892,13 +969,12 @@ pub(crate) fn strip_mir_turbofish(path: &str) -> (&str, Option<Vec<&str>>) {
     let Some(base) = s[..open].strip_suffix("::") else {
         return (s, None);
     };
-    let args = split_top_level_commas(&s[open + 1..s.len() - 1]);
-    (base.trim(), Some(args))
+    (base.trim(), Some(&s[open + 1..s.len() - 1]))
 }
 
 /// Returns true if `path` names `std::vec::Vec`, `alloc::vec::Vec`, or `Vec`.
 fn is_std_vec_base_path(path: &str) -> bool {
-    let base = strip_mir_turbofish(path).0;
+    let base = mir_turbofish(path).0;
     matches!(base, "Vec" | "std::vec::Vec" | "alloc::vec::Vec")
 }
 
@@ -933,20 +1009,17 @@ fn parse_mut_ref_vec_elem(raw: &str) -> Option<&str> {
 /// - `Some(true)` if MIR proves the constructed `Vec` has at least one live element (`N > 0`)
 /// - `Some(false)` if MIR proves the constructed `Vec` is empty (`N == 0`, `new`, `with_capacity`, `default`)
 /// - `None` for any other call (treated conservatively as not proven live).
-fn classify_vec_ctor_call(
-    callee: &str,
-    args: &[&str],
-    locals: &HashMap<u32, String>,
-) -> Option<bool> {
-    let (fn_base, turbo) = strip_mir_turbofish(callee);
+fn classify_vec_ctor_call(call: &MirCall, locals: &HashMap<u32, String>) -> Option<bool> {
+    let callee = call.callee;
     // 1. `vec![a, b, ...]` in Rust 1.99+: `std::boxed::box_assume_init_into_vec_unsafe::<T, N>(...)`.
     if matches!(
-        fn_base,
+        call.base,
         "std::boxed::box_assume_init_into_vec_unsafe"
             | "alloc::boxed::box_assume_init_into_vec_unsafe"
             | "box_assume_init_into_vec_unsafe"
     ) {
-        let count = turbo
+        let count = call
+            .generics
             .as_ref()
             .and_then(|t| t.last())
             .and_then(|n| parse_mir_const_usize(n))?;
@@ -955,10 +1028,10 @@ fn classify_vec_ctor_call(
 
     // 2. `vec![elem; N]`: `std::vec::from_elem::<T>(val, const N_usize)`.
     if matches!(
-        fn_base,
+        call.base,
         "std::vec::from_elem" | "alloc::vec::from_elem" | "from_elem"
     ) {
-        let count = args.get(1).and_then(|a| parse_mir_const_usize(a))?;
+        let count = call.args.get(1).and_then(|a| parse_mir_const_usize(a))?;
         return Some(count > 0);
     }
 
@@ -1010,7 +1083,7 @@ fn classify_vec_ctor_call(
     // 5. `std::slice::<impl [T]>::into_vec(box_arr)` when input local is `Box<[T; N]>`.
     if callee.ends_with("::into_vec")
         && callee.contains("slice::")
-        && let Some(arg0) = args.first()
+        && let Some(arg0) = call.args.first()
         && let Some(arg_id) = parse_copy_or_move_local(arg0)
         && let Some(arg_ty) = locals.get(&arg_id)
         && let Some((box_base, box_args)) = parse_mir_type_base_and_args(arg_ty)
@@ -1065,7 +1138,7 @@ fn is_infallible_vec_method(callee: &str) -> bool {
 }
 
 fn is_std_option_base_path(path: &str) -> bool {
-    let base = strip_mir_turbofish(path).0;
+    let base = mir_turbofish(path).0;
     matches!(
         base,
         "Option" | "std::option::Option" | "core::option::Option"
@@ -1073,7 +1146,7 @@ fn is_std_option_base_path(path: &str) -> bool {
 }
 
 fn is_std_result_base_path(path: &str) -> bool {
-    let base = strip_mir_turbofish(path).0;
+    let base = mir_turbofish(path).0;
     matches!(
         base,
         "Result" | "std::result::Result" | "core::result::Result"
@@ -1363,7 +1436,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
     let mut all_local_drops: Vec<(u32, bool, u32)> = Vec::new();
     let mut all_proj_drops: Vec<ProjDropSite> = Vec::new();
     for bb in func.blocks.values() {
-        if let Some(term) = &bb.terminator {
+        if let Some(term) = bb.terminator {
             if let Some(local) = parse_local_drop_terminator(term) {
                 all_local_drops.push((bb.id, bb.is_cleanup, local));
             } else if let Some((ty, variant_guard)) = parse_typed_projection_drop_terminator(term) {
@@ -1381,13 +1454,13 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
     }
 
     // Track non-address-taken `bool` locals (never parameters).
-    let param_ids: HashSet<u32> = func.params.iter().map(|(id, _)| *id).collect();
-    let mut addr_taken = HashSet::new();
+    let param_ids: FxHashSet<u32> = func.params.iter().map(|(id, _)| *id).collect();
+    let mut addr_taken = FxHashSet::default();
     for bb in func.blocks.values() {
         for stmt in &bb.stmts {
             line_takes_addr_of_local(stmt, &mut addr_taken);
         }
-        if let Some(term) = &bb.terminator {
+        if let Some(term) = bb.terminator {
             line_takes_addr_of_local(term, &mut addr_taken);
         }
     }
@@ -1400,7 +1473,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         .map(|(id, _)| *id)
         .collect();
     tracked_ids.sort_unstable();
-    let tracked_idx: HashMap<u32, usize> = tracked_ids
+    let tracked_idx: FxHashMap<u32, usize> = tracked_ids
         .iter()
         .enumerate()
         .map(|(idx, &id)| (id, idx))
@@ -1431,7 +1504,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         .map(|(id, _)| *id)
         .collect();
     tracked_vec_ids.sort_unstable();
-    let tracked_vec_idx: HashMap<u32, usize> = tracked_vec_ids
+    let tracked_vec_idx: FxHashMap<u32, usize> = tracked_vec_ids
         .iter()
         .enumerate()
         .map(|(idx, &id)| (id, idx))
@@ -1449,7 +1522,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         .map(|(id, _)| *id)
         .collect();
     tracked_ref_ids.sort_unstable();
-    let tracked_ref_idx: HashMap<u32, usize> = tracked_ref_ids
+    let tracked_ref_idx: FxHashMap<u32, usize> = tracked_ref_ids
         .iter()
         .enumerate()
         .map(|(idx, &id)| (id, idx))
@@ -1457,7 +1530,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
 
     // Pre-scan for struct locals that may hold a proven-live `Vec` (either initialized via an
     // aggregate referencing a tracked `Vec`, or mutated via `&mut (_owner.k: Vec<Elem>)`).
-    let mut struct_vec_set: HashSet<u32> = HashSet::new();
+    let mut struct_vec_set: FxHashSet<u32> = FxHashSet::default();
     if !tracked_vec_ids.is_empty() || !tracked_ref_ids.is_empty() {
         for bb in func.blocks.values() {
             for stmt in &bb.stmts {
@@ -1533,7 +1606,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         .map(|(id, _)| *id)
         .collect();
     tracked_enum_ids.sort_unstable();
-    let tracked_enum_idx: HashMap<u32, usize> = tracked_enum_ids
+    let tracked_enum_idx: FxHashMap<u32, usize> = tracked_enum_ids
         .iter()
         .enumerate()
         .map(|(idx, &id)| (id, idx))
@@ -1550,7 +1623,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         .map(|(id, _)| *id)
         .collect();
     tracked_enum_ref_ids.sort_unstable();
-    let tracked_enum_ref_idx: HashMap<u32, usize> = tracked_enum_ref_ids
+    let tracked_enum_ref_idx: FxHashMap<u32, usize> = tracked_enum_ref_ids
         .iter()
         .enumerate()
         .map(|(idx, &id)| (id, idx))
@@ -1570,7 +1643,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
 
     let mut struct_vec_ids: Vec<u32> = struct_vec_set.into_iter().collect();
     struct_vec_ids.sort_unstable();
-    let struct_vec_idx: HashMap<u32, usize> = struct_vec_ids
+    let struct_vec_idx: FxHashMap<u32, usize> = struct_vec_ids
         .iter()
         .enumerate()
         .map(|(idx, &id)| (id, idx))
@@ -1584,8 +1657,8 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
         enum_wraps: vec![0; tracked_enum_ids.len()],
         enum_refs: vec![LocalRefTarget::Unknown; tracked_enum_ref_ids.len()],
     };
-    let mut in_state: HashMap<u32, DropFlowState> = HashMap::new();
-    let mut pre_term_state: HashMap<u32, DropFlowState> = HashMap::new();
+    let mut in_state: FxHashMap<u32, DropFlowState> = FxHashMap::default();
+    let mut pre_term_state: FxHashMap<u32, DropFlowState> = FxHashMap::default();
     in_state.insert(0, init_state);
     let mut worklist: Vec<u32> = vec![0];
 
@@ -1787,14 +1860,14 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
             }
         }
 
-        // Snapshot post-statement state right before the block's terminator (`drop(_N)`).
-        pre_term_state.insert(bb_id, st.clone());
-
         // Terminator transfer.
-        let Some(term) = &bb.terminator else {
+        let Some(term) = bb.terminator else {
             continue;
         };
         let term = term.trim();
+        if term.starts_with("drop(") {
+            pre_term_state.insert(bb_id, st.clone());
+        }
         let mut edges: Vec<(u32, DropFlowState)> = Vec::new();
 
         if let Some(rest) = term.strip_prefix("goto -> ") {
@@ -1908,15 +1981,13 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
             // No successors.
         } else if let Some((before_arrow, after_arrow)) = term.rsplit_once("->") {
             // Call, drop, assert, yield, inline asm.
-            let ret_lhs_id = before_arrow
-                .split_once('=')
-                .and_then(|(lhs, _)| parse_local_id(lhs.trim()));
+            let (ret_lhs_id, rhs) = mir_call_rhs(before_arrow);
             let ret_lhs_bool = ret_lhs_id.and_then(|id| tracked_idx.get(&id).copied());
-            let parsed_call = split_mir_call(before_arrow);
+            let parsed_call = bb.call_rhs(rhs);
             // Any `Vec` or struct local moved as a call argument transfers ownership to the callee
             // before the call body executes (on both return and unwind paths).
             let mut post_move_st = st.clone();
-            if let Some((_, _, args)) = &parsed_call {
+            if let Some(MirCall { args, .. }) = parsed_call {
                 for arg in args {
                     if let Some(moved_id) = parse_move_local(arg) {
                         if let Some(&vidx) = tracked_vec_idx.get(&moved_id) {
@@ -1931,7 +2002,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                     }
                 }
             }
-            let infallible_call = parsed_call.as_ref().is_some_and(|(_, callee, _)| {
+            let infallible_call = parsed_call.is_some_and(|MirCall { callee, .. }| {
                 is_infallible_vec_method(callee) || is_infallible_option_method(callee)
             });
             for (label, tgt) in parse_labeled_targets(after_arrow) {
@@ -1945,7 +2016,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                     }
                     let mut transferred_enum: Option<u8> = None;
                     let mut transferred_struct_vec: u64 = 0;
-                    if let Some((_, callee, args)) = &parsed_call {
+                    if let Some(MirCall { callee, args, .. }) = parsed_call {
                         let opt_op = classify_option_mut_callee(callee);
                         if matches!(opt_op, OptionMutOp::Take | OptionMutOp::Replace)
                             && let Some(arg0) = args.first()
@@ -1963,10 +2034,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                     if let Some(lhs_id) = ret_lhs_id {
                         if let Some(&vidx) = tracked_vec_idx.get(&lhs_id) {
                             let is_live = parsed_call
-                                .as_ref()
-                                .and_then(|(_, callee, args)| {
-                                    classify_vec_ctor_call(callee, args, &func.locals)
-                                })
+                                .and_then(|call| classify_vec_ctor_call(call, &func.locals))
                                 .unwrap_or(false);
                             nst.vecs[vidx] = is_live;
                         }
@@ -1983,7 +2051,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                             nst.enum_refs[eridx] = LocalRefTarget::Unknown;
                         }
                     }
-                    if let Some((_, callee, args)) = &parsed_call {
+                    if let Some(MirCall { callee, args, .. }) = parsed_call {
                         let opt_op = classify_option_mut_callee(callee);
                         for (aidx, arg) in args.iter().enumerate() {
                             let Some(arg_id) = parse_copy_or_move_local(arg) else {
@@ -2022,7 +2090,7 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
                     }
                     // Apply `&mut Vec` method effects on the normal return edge only (not on
                     // unwind, so e.g. an OOM unwind during `Vec::push` on an empty Vec stays empty).
-                    if let Some((_, callee, args)) = &parsed_call {
+                    if let Some(MirCall { callee, args, .. }) = parsed_call {
                         let op = classify_vec_mut_callee(callee);
                         if op != VecMutOp::Preserve {
                             // If `arg0` is a `&mut Vec` ref local, apply `op` to its target; if any
@@ -2088,15 +2156,16 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
     }
 
     // Aggregate live vs dead local drops.
-    let param_map: HashMap<u32, &str> = func
+    let param_map: FxHashMap<u32, &str> = func
         .params
         .iter()
         .map(|(id, ty)| (*id, ty.as_str()))
         .collect();
-    let mut live_by_local: HashMap<u32, (bool, bool)> = HashMap::new();
-    let mut live_vecs_by_local: HashMap<u32, HashMap<usize, (bool, bool)>> = HashMap::new();
-    let mut live_enums_by_local: HashMap<u32, [(bool, bool); 2]> = HashMap::new();
-    let mut dead_set: HashSet<u32> = HashSet::new();
+    let mut live_by_local: FxHashMap<u32, (bool, bool)> = FxHashMap::default();
+    let mut live_vecs_by_local: FxHashMap<u32, FxHashMap<usize, (bool, bool)>> =
+        FxHashMap::default();
+    let mut live_enums_by_local: FxHashMap<u32, [(bool, bool); 2]> = FxHashMap::default();
+    let mut dead_set: FxHashSet<u32> = FxHashSet::default();
 
     for (bb_id, is_cleanup, local) in all_local_drops {
         if let Some(st) = pre_term_state.get(&bb_id) {
@@ -2576,7 +2645,7 @@ const MAX_FIELD_DEPTH: usize = 16;
 
 pub(crate) type WorkspaceTypePaths = HashMap<(usize, String), Vec<(Option<usize>, TypeId)>>;
 type TypePathsByName<'a> = HashMap<&'a str, Vec<(usize, &'a str, &'a [(Option<usize>, TypeId)])>>;
-pub(crate) type ParsedUnit = (Option<(usize, usize)>, bool, Vec<ParsedMirFn>);
+pub(crate) type ParsedUnit<'mir> = (Option<(usize, usize)>, bool, Vec<ParsedMirFn<'mir>>);
 
 struct StructDefInfo {
     doc: usize,
@@ -3922,6 +3991,151 @@ pub(crate) fn analyze_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_snapshots_cover_normal_and_unwind_sites_and_prune_dead_blocks() {
+        let mir = r#"
+fn sample(_1: Guard, _2: Pair) -> () {
+    let _3: Unreachable;
+    bb0: {
+        _0 = may_unwind() -> [return: bb1, unwind: bb4];
+    }
+    bb1: {
+        drop(_1) -> [return: bb2, unwind continue];
+    }
+    bb2: {
+        drop((_2.0: Inner)) -> [return: bb3, unwind continue];
+    }
+    bb3: {
+        return;
+    }
+    bb4 (cleanup): {
+        drop((_2.0: Inner)) -> [return: bb5, unwind terminate(cleanup)];
+    }
+    bb5 (cleanup): {
+        drop(_1) -> [return: bb6, unwind terminate(cleanup)];
+    }
+    bb6 (cleanup): {
+        resume;
+    }
+    bb7: {
+        drop(_3) -> [return: bb3, unwind continue];
+    }
+}
+"#;
+        assert_eq!(
+            analyze_fn_drops(&parse_mir_functions(mir)[0]),
+            FnDropAnalysis {
+                live: vec![LiveLocalDrop {
+                    local: 1,
+                    is_param: true,
+                    ty: "Guard".into(),
+                    path_kind: DropPathKind::NormalAndUnwind,
+                    proven_vec_elems: vec![],
+                    proven_enum_inners: vec![]
+                }],
+                live_projections: vec![LiveProjectionDrop {
+                    ty: "Inner".into(),
+                    path_kind: DropPathKind::NormalAndUnwind
+                }],
+                dead_drops: vec![3],
+            }
+        );
+    }
+
+    #[test]
+    fn shared_operands_agree_with_mir_call_grammar() {
+        fn check(block: &MirBasicBlock) {
+            let Some(term) = block.terminator else { return };
+            let spaced = term.rsplit_once(" -> ").map(|(s, _)| s);
+            let assigned = term
+                .rsplit_once(" -> [")
+                .and_then(|(s, _)| s.split_once(" = "));
+            for before in [
+                term.rsplit_once("->").map(|(s, _)| s),
+                spaced,
+                assigned.map(|(_, rhs)| rhs),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let expected = split_mir_call(before);
+                let actual = block.call_before(before);
+                assert_eq!(
+                    actual.map(|(lhs, c)| (lhs, c.callee, c.args.clone())),
+                    expected,
+                    "{term}"
+                );
+                if let Some((_, call)) = actual {
+                    assert_eq!(
+                        (call.base, call.generics.clone()),
+                        strip_mir_turbofish(call.callee),
+                        "{term}"
+                    );
+                    assert_eq!(
+                        call.normalized.as_deref().unwrap_or(call.base),
+                        call.base.replace("r#", "")
+                    );
+                    assert!(std::ptr::eq(call, block.call_before(before).unwrap().1));
+                }
+            }
+            let expected = assigned.and_then(|(lhs, rhs)| {
+                let (_, callee, args) = split_mir_call(rhs)?;
+                Some((parse_local_id(lhs), callee, args.len()))
+            });
+            assert_eq!(
+                block
+                    .assigned_call()
+                    .map(|(lhs, c)| (lhs, c.callee, c.args.len())),
+                expected,
+                "{term}"
+            );
+        }
+
+        for term in [
+            "_1 = r#mod::r#type::<fn((u8, u8)) -> u8, Vec<(A, B)>>(copy _2, nested((1,2)), [3,4]) -> [return: bb1]",
+            "_1 = foo::<>() -> [return: bb0]",
+            "(_2.0: u8) = Foo::f(move _3) -> [return: bb1]",
+            "_1 = _2 = nested(x) -> [return: bb1]",
+            "_4=copy _2(move _1)->[return: bb1]",
+            "drop((_1.0: T)) -> [return: bb1]",
+            "goto -> bb1",
+            "return;",
+            "_1 = foo(a -> [return: bb0]",
+            "_1 = foo() trailing -> [return: bb0]",
+            "_1 = foo() -> [odd -> tail]",
+            "_1 = foo() -> [odd->tail]",
+            "_1 = () -> [return: bb0]",
+        ] {
+            let body = format!("fn test() -> () {{\n    bb0: {{\n        {term}\n    }}\n}}");
+            check(&parse_mir_functions(&body)[0].blocks[&0]);
+        }
+        let mir = "fn f() -> () {\n    bb0: {\n        _7 = r#mod::r#type::<fn(u8) -> u8, (A, B)>(copy _2, nested((1, 2))) -> [return: bb1];\n    }\n}";
+        let functions = parse_mir_functions(mir);
+        let block = &functions[0].blocks[&0];
+        let (dest, call) = block.assigned_call().unwrap();
+        assert_eq!(dest, Some(7));
+        assert_eq!(call.normalized.as_deref(), Some("mod::type"));
+        assert_eq!(
+            call.generics.as_deref(),
+            Some(["fn(u8) -> u8", "(A, B)"].as_slice())
+        );
+        assert_eq!(call.args, ["copy _2", "nested((1, 2))"]);
+        let before = block.terminator.unwrap().rsplit_once("->").unwrap().0;
+        assert!(std::ptr::eq(call, block.call_before(before).unwrap().1));
+
+        for fixture in [
+            include_str!("../tests/fixtures/fmt_macro.mir"),
+            include_str!("../tests/fixtures/convert.mir"),
+            include_str!("../tests/fixtures/serde-1.mir"),
+        ] {
+            for body in parse_mir_functions(fixture) {
+                for block in body.blocks.values() {
+                    check(block);
+                }
+            }
+        }
+    }
 
     /// A MIR aggregate line can carry a non-ASCII string constant; scanning it for
     /// `move _N` / `copy _N` operands must not slice inside a multi-byte character.

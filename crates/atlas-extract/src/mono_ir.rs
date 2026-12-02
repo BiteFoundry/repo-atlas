@@ -481,8 +481,66 @@ fn relative_file(fields: &str, root: &str) -> Option<String> {
     under_root.then(|| absolute[root.len()..].trim_start_matches("./").into())
 }
 
+// Pending invokes always use the text parser: only a valid UTF-8 line clears pending.
+fn possible_call(bytes: &[u8]) -> bool {
+    let line = bytes.trim_ascii_start();
+    let op = if let Some(local) = line.strip_prefix(b"%") {
+        // The text parser uses the first literal " = ", even inside a quoted name.
+        let Some(eq) = memchr::memchr(b'=', local) else {
+            return false;
+        };
+        if eq == 0 || local[eq - 1] != b' ' || local.get(eq + 1) != Some(&b' ') {
+            return true;
+        }
+        &local[eq + 2..]
+    } else {
+        line
+    };
+    match op.first() {
+        Some(b'c') => op.starts_with(b"call "),
+        Some(b'i') => op.starts_with(b"invoke "),
+        Some(b't') => op.starts_with(b"tail "),
+        Some(b'm') => op.starts_with(b"musttail "),
+        Some(b'n') => op.starts_with(b"notail "),
+        // str::trim_start also recognizes vertical tab and Unicode whitespace.
+        Some(b) => *b == 0x0b || !b.is_ascii(),
+        None => false,
+    }
+}
+
+fn scan_lines(mut reader: impl BufRead, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
+    let mut partial = Vec::new();
+    loop {
+        let buf = match reader.fill_buf() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if buf.is_empty() {
+            if !partial.is_empty() {
+                visit(&partial);
+            }
+            return Ok(());
+        }
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', buf) {
+            let line = &buf[start..=end];
+            if partial.is_empty() {
+                visit(line);
+            } else {
+                partial.extend_from_slice(line);
+                visit(&partial);
+                partial.clear();
+            }
+            start = end + 1;
+        }
+        partial.extend_from_slice(&buf[start..]);
+        let consumed = buf.len();
+        reader.consume(consumed);
+    }
+}
+
 /// Reads one LLVM IR stream and stores workspace debug paths relative to root.
-pub fn parse_unit_ir<R: BufRead>(mut reader: R, root: &Path, lang: Lang) -> io::Result<UnitIr> {
+pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Result<UnitIr> {
     let root = std::path::absolute(root)?
         .to_string_lossy()
         .replace('\\', "/");
@@ -493,12 +551,11 @@ pub fn parse_unit_ir<R: BufRead>(mut reader: R, root: &Path, lang: Lang) -> io::
     let mut vtable_storage = HashMap::new();
     let mut vtable_aliases = Vec::new();
     let (mut body, mut pending) = (false, false);
-    let mut bytes = Vec::new();
     let mut line_no = 0;
-    while reader.read_until(b'\n', &mut bytes)? != 0 {
+    scan_lines(reader, |bytes| {
         line_no += 1;
         if bytes.starts_with(b"define ") {
-            if let Ok(line) = str::from_utf8(&bytes)
+            if let Ok(line) = str::from_utf8(bytes)
                 && let Some((prefix, decl)) = line.split_once('@')
                 && let Some((symbol, rest)) = ident(decl)
             {
@@ -515,8 +572,9 @@ pub fn parse_unit_ir<R: BufRead>(mut reader: R, root: &Path, lang: Lang) -> io::
         } else if body {
             if bytes.starts_with(b"}") {
                 body = false;
-            } else if (pending || bytes.starts_with(b"  ") || bytes.starts_with(b"\t"))
-                && let Ok(line) = str::from_utf8(&bytes)
+            } else if (pending
+                || (bytes.starts_with(b"  ") || bytes.starts_with(b"\t")) && possible_call(bytes))
+                && let Ok(line) = str::from_utf8(bytes)
             {
                 let calls = &mut unit.definitions.last_mut().unwrap().calls;
                 if pending && line.trim_start().starts_with("to label ") {
@@ -542,7 +600,7 @@ pub fn parse_unit_ir<R: BufRead>(mut reader: R, root: &Path, lang: Lang) -> io::
                 }
             }
         } else if (bytes.starts_with(b"@vtable.") || cpp && bytes.starts_with(b"@"))
-            && let Ok(line) = str::from_utf8(&bytes)
+            && let Ok(line) = str::from_utf8(bytes)
         {
             if !cpp && line.starts_with("@vtable.") {
                 unit.vtable.extend(
@@ -574,7 +632,7 @@ pub fn parse_unit_ir<R: BufRead>(mut reader: R, root: &Path, lang: Lang) -> io::
                 }
             }
         } else if bytes.starts_with(b"!")
-            && let Ok(line) = str::from_utf8(&bytes)
+            && let Ok(line) = str::from_utf8(bytes)
             && let Some(id) = number(&line[1..])
             && let Some((_, metadata)) = line.split_once(" = ")
             && let Some((kind, fields)) = metadata.trim_start_matches("distinct ").split_once('(')
@@ -630,8 +688,7 @@ pub fn parse_unit_ir<R: BufRead>(mut reader: R, root: &Path, lang: Lang) -> io::
                 _ => (),
             }
         }
-        bytes.clear();
-    }
+    })?;
     for alias in vtable_aliases {
         if let Some(slots) = vtable_storage.remove(&alias) {
             unit.vtable.extend(slots);

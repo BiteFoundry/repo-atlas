@@ -1,7 +1,7 @@
 //! Conversions through standard-library forwarding calls in MIR.
 use crate::implicit_drop::{
-    DropIndex, MirFnHeader, ParsedMirFn, ParsedUnit, call_condition, innermost_impl,
-    split_mir_call, split_top_level_commas,
+    DropIndex, MirBasicBlock, MirFnHeader, ParsedMirFn, ParsedUnit, call_condition, innermost_impl,
+    split_top_level_commas,
 };
 use crate::{Ctx, EdgeKind, Site};
 
@@ -27,12 +27,16 @@ fn result_args(ty: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn mir_call<'a>(ctx: &Ctx, from: usize, term: &'a str) -> Option<(Conversion<'a>, bool)> {
-    let (call, _) = term.rsplit_once(" -> ")?;
+fn mir_call<'a>(
+    ctx: &Ctx,
+    from: usize,
+    block: &MirBasicBlock<'a>,
+) -> Option<(Conversion<'a>, bool)> {
+    let (call, _) = block.terminator?.rsplit_once(" -> ")?;
     if !call.contains(" = <") {
         return None;
     }
-    let (_, callee, _) = split_mir_call(call)?;
+    let callee = block.call_before(call)?.1.callee;
     let (types, method) = callee.strip_prefix('<')?.rsplit_once(">::")?;
     let (receiver, trait_ty) = types.split_once(" as ")?;
     match method {
@@ -167,7 +171,7 @@ pub(crate) fn mir_edges(
             let mut calls: Vec<_> = f
                 .blocks
                 .values()
-                .filter_map(|b| Some((b, mir_call(ctx, from, b.terminator.as_deref()?)?)))
+                .filter_map(|b| Some((b, mir_call(ctx, from, b)?)))
                 .collect();
             if calls.is_empty() {
                 continue;

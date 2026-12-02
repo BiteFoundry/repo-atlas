@@ -164,6 +164,7 @@ dependencies = [
  "atlas-engine",
  "atlas-model",
  "indexmap",
+ "memchr",
  "pretty_assertions",
  "proc-macro2",
  "protobuf",
