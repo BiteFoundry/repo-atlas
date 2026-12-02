@@ -186,6 +186,27 @@ fn has_root_target(p: &Package) -> bool {
     })
 }
 
+pub(crate) struct BinaryClosures<'a> {
+    pub linked: Vec<HashSet<&'a str>>,
+    pub bin_src: HashMap<(&'a str, &'a str), u16>,
+}
+
+fn normal_closure<'a>(
+    deps: &HashMap<&str, &'a [String]>,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> HashSet<&'a str> {
+    let mut seen: HashSet<_> = roots.into_iter().collect();
+    let mut stack: Vec<_> = seen.iter().copied().collect();
+    while let Some(n) = stack.pop() {
+        for d in deps.get(n).into_iter().flat_map(|v| v.iter()) {
+            if seen.insert(d.as_str()) {
+                stack.push(d);
+            }
+        }
+    }
+    seen
+}
+
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
@@ -311,27 +332,42 @@ impl Workspace {
     /// Packages with a `bin`, `cdylib` or `staticlib` target, and every workspace package they
     /// reach through normal dependencies. `None` when dependencies are not known.
     fn linked_from_roots(&self) -> Option<std::collections::HashSet<&str>> {
-        use std::collections::{HashMap, HashSet};
-        let deps: HashMap<&str, &Vec<String>> = self
-            .packages
+        let deps = self.normal_deps()?;
+        let roots = self.packages.iter().filter(|p| has_root_target(p));
+        Some(normal_closure(&deps, roots.map(|p| p.name.as_str())))
+    }
+
+    fn normal_deps(&self) -> Option<HashMap<&str, &[String]>> {
+        self.packages
             .iter()
-            .map(|p| Some((p.name.as_str(), p.deps.as_ref()?)))
-            .collect::<Option<_>>()?;
-        let mut seen: HashSet<&str> = self
-            .packages
-            .iter()
-            .filter(|p| has_root_target(p))
-            .map(|p| p.name.as_str())
-            .collect();
-        let mut stack: Vec<&str> = seen.iter().copied().collect();
-        while let Some(n) = stack.pop() {
-            for d in deps.get(n).into_iter().flat_map(|v| v.iter()) {
-                if seen.insert(d.as_str()) {
-                    stack.push(d.as_str());
-                }
+            .map(|p| Some((p.name.as_str(), p.deps.as_deref()?)))
+            .collect()
+    }
+
+    /// Distinct sets of workspace packages linked by product roots. Only a binary main
+    /// seeds propagation; a library root can also be called inside another binary.
+    pub(crate) fn binary_closures(&self) -> Option<BinaryClosures<'_>> {
+        let roots = self.packages.iter().filter(|p| has_root_target(p));
+        roots.clone().nth(1)?;
+        let deps = self.normal_deps()?;
+        let mut linked = Vec::new();
+        let mut bin_src = HashMap::new();
+        for p in roots {
+            let set = normal_closure(&deps, [p.name.as_str()]);
+            let idx = linked.iter().position(|s| *s == set).unwrap_or_else(|| {
+                linked.push(set);
+                linked.len() - 1
+            });
+            let cid = u16::try_from(idx).ok()?;
+            for t in p
+                .targets
+                .iter()
+                .filter(|t| t.kind.iter().any(|k| k == "bin"))
+            {
+                bin_src.insert((p.name.as_str(), t.src_path.as_str()), cid);
             }
         }
-        Some(seen)
+        (linked.len() > 1).then_some(BinaryClosures { linked, bin_src })
     }
 
     /// Workspace library crates (no `bin`, `cdylib` or `staticlib` target) that are only used
@@ -412,23 +448,11 @@ impl Workspace {
         &self,
     ) -> Option<std::collections::HashMap<&str, std::collections::HashSet<&str>>> {
         use std::collections::{HashMap, HashSet};
-        let deps: HashMap<&str, &Vec<String>> = self
-            .packages
-            .iter()
-            .map(|p| Some((p.name.as_str(), p.deps.as_ref()?)))
-            .collect::<Option<_>>()?;
+        let deps = self.normal_deps()?;
         let mut out: HashMap<&str, HashSet<&str>> = HashMap::new();
         for p in &self.packages {
             // everything this package's program holds
-            let mut seen: HashSet<&str> = HashSet::from([p.name.as_str()]);
-            let mut stack = vec![p.name.as_str()];
-            while let Some(n) = stack.pop() {
-                for d in deps.get(n).into_iter().flat_map(|v| v.iter()) {
-                    if seen.insert(d.as_str()) {
-                        stack.push(d.as_str());
-                    }
-                }
-            }
+            let seen = normal_closure(&deps, [p.name.as_str()]);
             for &a in &seen {
                 out.entry(a).or_default().extend(seen.iter().copied());
             }
