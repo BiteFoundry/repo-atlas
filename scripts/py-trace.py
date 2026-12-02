@@ -25,7 +25,10 @@ def main() -> None:
     def frame_name(frame) -> str | None:
         if frame is None:
             return None
-        fn = os.path.realpath(frame.f_code.co_filename)
+        raw = frame.f_code.co_filename
+        if raw.startswith("<"):
+            return None
+        fn = os.path.realpath(raw)
         if fn == self_file or not fn.startswith(root + os.sep):
             return None
         rel = os.path.relpath(fn, root).replace("\\", "/")

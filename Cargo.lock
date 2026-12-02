@@ -113,6 +113,7 @@ dependencies = [
  "atlas-extract",
  "atlas-model",
  "atlas-pack",
+ "atlas-py",
  "atlas-tcl",
  "atlas-tui",
  "base64",

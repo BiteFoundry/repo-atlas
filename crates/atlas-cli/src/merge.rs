@@ -1,4 +1,4 @@
-//! Cross-language graph merging (C/C++ <-> Tcl/Tk; extended for Python in Phase 2).
+//! Cross-language graph merging (C/C++ <-> Tcl/Tk and C/C++ <-> Python).
 use atlas_model::schema::{Command, Confidence, Edge, EdgeKind};
 use std::collections::{HashMap, HashSet};
 
@@ -221,4 +221,244 @@ fn match_script<'a>(raw: &str, scripts: &'a HashMap<String, String>) -> Option<&
         .filter(|(k, _)| k.ends_with(&suffix) || k.as_str() == norm);
     let first = found.next()?.1.as_str();
     found.next().is_none().then_some(first)
+}
+
+/// Ensures standalone Python graphs without explicit CLI/HTTP/UI commands still expose module
+/// entry points so `atlas_model::validate` (`cmd_none`) succeeds.
+pub fn ensure_py_commands(atlas: &mut atlas_model::Atlas) {
+    if !atlas.base.commands.is_empty() {
+        return;
+    }
+    let mut entries: Vec<_> = atlas
+        .base
+        .functions
+        .iter()
+        .filter(|f| f.id.ends_with("::<module>"))
+        .map(|f| (f.file.clone(), f.id.clone()))
+        .collect();
+    if entries.is_empty() {
+        entries = atlas
+            .base
+            .functions
+            .iter()
+            .take(1)
+            .map(|f| (f.file.clone(), f.id.clone()))
+            .collect();
+    }
+    entries.sort();
+    for (file, id) in entries {
+        atlas.base.commands.push(Command {
+            id: format!("py:{file}"),
+            group: "Python".into(),
+            verb: "MOD".into(),
+            label: file.clone(),
+            root: id,
+            desc: None,
+            reg: Some(format!("{file}:1")),
+        });
+    }
+}
+
+/// Merges a Python graph into a C/C++ build and resolves bidirectional C/C++ <-> Python edges.
+pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
+    if py.files == 0 {
+        return;
+    }
+    let has_bridge = !cpp.py.bindings.is_empty()
+        || !cpp.py.embeds.is_empty()
+        || !py.export.ctypes_calls.is_empty();
+    if !has_bridge {
+        return;
+    }
+
+    let atlas = &mut cpp.atlas;
+    let mut existing_crates: HashSet<String> = atlas.crates.iter().map(|c| c.id.clone()).collect();
+    for c in py.atlas.crates {
+        if existing_crates.insert(c.id.clone()) {
+            atlas.crates.push(c);
+        }
+    }
+    let py_base = py.atlas.base;
+    let mut existing_fns: HashSet<String> =
+        atlas.base.functions.iter().map(|f| f.id.clone()).collect();
+    for f in py_base.functions {
+        if existing_fns.insert(f.id.clone()) {
+            atlas.base.functions.push(f);
+        }
+    }
+    let mut existing_edges: HashSet<(String, String, EdgeKind)> = atlas
+        .base
+        .edges
+        .iter()
+        .map(|e| (e.from.clone(), e.to.clone(), e.kind))
+        .collect();
+    let mut push_edge = |edges: &mut Vec<Edge>, edge: Edge| {
+        if existing_edges.insert((edge.from.clone(), edge.to.clone(), edge.kind)) {
+            edges.push(edge);
+        }
+    };
+    for e in py_base.edges {
+        push_edge(&mut atlas.base.edges, e);
+    }
+    let mut existing_cmds: HashSet<String> =
+        atlas.base.commands.iter().map(|c| c.id.clone()).collect();
+    for cmd in py_base.commands {
+        if existing_cmds.insert(cmd.id.clone()) {
+            atlas.base.commands.push(cmd);
+        }
+    }
+    if let Some(tests) = py.atlas.tests {
+        let dest = atlas.tests.get_or_insert_with(Vec::new);
+        let mut seen: HashSet<String> = dest.iter().map(|t| t.name.clone()).collect();
+        for t in tests {
+            if seen.insert(t.name.clone()) {
+                dest.push(t);
+            }
+        }
+    }
+
+    // Index CPython / pybind11 bindings by (module, class_name, py_name).
+    let mut bindings: HashMap<(&str, Option<&str>, &str), Vec<&atlas_cpp::py_bridge::PyBinding>> =
+        HashMap::new();
+    for b in &cpp.py.bindings {
+        bindings
+            .entry((
+                b.module.as_str(),
+                b.class_name.as_deref(),
+                b.py_name.as_str(),
+            ))
+            .or_default()
+            .push(b);
+    }
+    let mut exports_by_sym: HashMap<&str, Vec<&str>> = HashMap::new();
+    for ex in &cpp.py.c_exports {
+        exports_by_sym
+            .entry(ex.symbol.as_str())
+            .or_default()
+            .push(ex.target_id.as_str());
+    }
+
+    let resolve_binding =
+        |module: &str, class_name: Option<&str>, attr: &str| -> Vec<(String, String, bool)> {
+            let mut found = Vec::new();
+            let direct = bindings.get(&(module, class_name, attr));
+            let ctor = (class_name.is_none())
+                .then(|| bindings.get(&(module, Some(attr), "__init__")))
+                .flatten();
+            let list: Vec<&atlas_cpp::py_bridge::PyBinding> = direct
+                .into_iter()
+                .flatten()
+                .chain(ctor.into_iter().flatten())
+                .copied()
+                .collect();
+            let ambiguous =
+                list.len() > 1 || list.iter().map(|b| b.target_ids.len()).sum::<usize>() > 1;
+            for b in list {
+                for target in &b.target_ids {
+                    found.push((target.clone(), b.via.clone(), ambiguous));
+                }
+            }
+            found
+        };
+
+    // 1. Python -> C/C++ CPython & pybind11 calls.
+    for call in &py.export.external_calls {
+        for (to, via, inferred) in
+            resolve_binding(&call.module, call.class_name.as_deref(), &call.attr)
+        {
+            if existing_fns.contains(&to) {
+                push_edge(
+                    &mut atlas.base.edges,
+                    Edge {
+                        from: call.from_id.clone(),
+                        to,
+                        kind: EdgeKind::Call,
+                        cond: None,
+                        via: Some(via),
+                        conf: inferred.then_some(Confidence::Inferred),
+                        ctx: None,
+                    },
+                );
+            }
+        }
+    }
+
+    // 2. Python -> C/C++ ctypes calls.
+    for call in &py.export.ctypes_calls {
+        if let Some(targets) = exports_by_sym.get(call.symbol.as_str()) {
+            for &to in targets {
+                if existing_fns.contains(to) {
+                    push_edge(
+                        &mut atlas.base.edges,
+                        Edge {
+                            from: call.from_id.clone(),
+                            to: to.to_string(),
+                            kind: EdgeKind::Call,
+                            cond: None,
+                            via: Some("ctypes".into()),
+                            conf: Some(Confidence::Inferred),
+                            ctx: None,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Python UI -> C/C++ bindings.
+    for ui in &py.export.unresolved_ui_commands {
+        for (idx, (root, _, _)) in resolve_binding(&ui.module, None, &ui.attr)
+            .into_iter()
+            .enumerate()
+        {
+            if !existing_fns.contains(&root) {
+                continue;
+            }
+            let id = if idx == 0 {
+                ui.id.clone()
+            } else {
+                format!("{}#{}", ui.id, idx + 1)
+            };
+            if existing_cmds.insert(id.clone()) {
+                atlas.base.commands.push(Command {
+                    id,
+                    group: ui.group.clone(),
+                    verb: ui.verb.clone(),
+                    label: ui.label.clone(),
+                    root,
+                    desc: None,
+                    reg: Some(ui.reg.clone()),
+                });
+            }
+        }
+    }
+
+    // 4. C/C++ embedded Python calls -> Python functions.
+    for embed in &cpp.py.embeds {
+        if !existing_fns.contains(&embed.caller_id) {
+            continue;
+        }
+        let key_colon = format!("{}::{}", embed.module, embed.attr);
+        let key_dot = format!("{}.{}", embed.module, embed.attr);
+        if let Some(to) = py
+            .export
+            .functions
+            .get(&key_colon)
+            .or_else(|| py.export.functions.get(&key_dot))
+            && existing_fns.contains(to)
+        {
+            push_edge(
+                &mut atlas.base.edges,
+                Edge {
+                    from: embed.caller_id.clone(),
+                    to: to.clone(),
+                    kind: EdgeKind::Call,
+                    cond: None,
+                    via: Some("py embed".into()),
+                    conf: Some(Confidence::Inferred),
+                    ctx: None,
+                },
+            );
+        }
+    }
 }

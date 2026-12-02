@@ -153,12 +153,13 @@ struct BuildArgs {
 enum Lang {
     Rust,
     Cpp,
+    Python,
     Tcl,
 }
 
 /// The language of the repository in `dir` when `--lang` is not given: Rust with a
 /// `Cargo.toml`, C/C++ without one when there are compile commands or a `CMakeLists.txt`,
-/// else Tcl when `.tcl`/`.tk` files are present.
+/// Python with `pyproject.toml`/`setup.py`/`.py`, else Tcl when `.tcl`/`.tk` files are present.
 fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
     if dir.join("Cargo.toml").is_file() {
         return Lang::Rust;
@@ -173,6 +174,12 @@ fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
         .any(|f| dir.join(f).is_file());
     if cpp {
         return Lang::Cpp;
+    }
+    if dir.join("pyproject.toml").is_file()
+        || dir.join("setup.py").is_file()
+        || has_ext(dir, &["py"])
+    {
+        return Lang::Python;
     }
     if has_ext(dir, &["tcl", "tk"]) {
         return Lang::Tcl;
@@ -538,6 +545,15 @@ fn build_cpp(
                 })?;
                 merge::merge_tcl(&mut b, tcl);
             }
+            if !b.py.is_empty() {
+                let py = atlas_py::build(&atlas_py::Options {
+                    dir: dir.to_path_buf(),
+                    repo: options.repo.clone(),
+                    commit: options.commit.clone(),
+                    exclude: config.exclude.clone(),
+                })?;
+                merge::merge_py(&mut b, py);
+            }
             let t = atlas_cpp::text(&b);
             (b, t)
         }
@@ -684,6 +700,65 @@ fn build_tcl(
     }
 }
 
+fn build_python(
+    dir: &Path,
+    out: &Path,
+    name: Option<String>,
+    config_path: Option<&Path>,
+    stdout: &mut impl Write,
+) -> Result<(), Failure> {
+    let config = load_config(dir, config_path)?;
+    let name = name
+        .or_else(|| config.repo.name.clone())
+        .or_else(|| {
+            std::path::absolute(dir)
+                .ok()
+                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| "python".into());
+    let commit = atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| {
+        atlas_model::schema::BaseCommit {
+            sha: "worktree".into(),
+            title: Some("커밋되지 않은 작업 트리".into()),
+            pr: None,
+            merged_at: None,
+        }
+    });
+    let mut built = atlas_py::build(&atlas_py::Options {
+        dir: dir.to_path_buf(),
+        repo: atlas_model::schema::Repo {
+            name,
+            badge: config.repo.badge.clone(),
+            example: None,
+            version: config.repo.version.clone(),
+            lang: Some("python".into()),
+        },
+        commit,
+        exclude: config.exclude,
+    })?;
+    merge::ensure_py_commands(&mut built.atlas);
+    let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
+    let checked = validate(&data);
+    std::fs::write(out, json_value_file(&data))
+        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+    let s = format!(
+        "{}\nPython 파일 {}개, 함수 {}개, 엣지 {}개, 커맨드 {}개\n{}",
+        shown.display(),
+        built.files,
+        built.atlas.base.functions.len(),
+        built.atlas.base.edges.len(),
+        built.atlas.base.commands.len(),
+        text_report(&checked)
+    );
+    stdout.write_all(s.as_bytes()).context("출력 실패")?;
+    if checked.ok() {
+        Ok(())
+    } else {
+        Err(Failure::Data)
+    }
+}
+
 fn run(cli: Cli) -> Result<(), Failure> {
     let mut stdout = std::io::stdout().lock();
     match cli.command {
@@ -781,6 +856,10 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
             },
             stdout,
         );
+    }
+    if lang == Lang::Python {
+        let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
+        return build_python(&dir, &out, name, config.as_deref(), stdout);
     }
     if lang == Lang::Tcl {
         let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
