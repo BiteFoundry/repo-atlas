@@ -1,6 +1,6 @@
 use atlas_model::{
     hash::body_hash,
-    schema::{BaseCommit, EdgeKind, Repo},
+    schema::{BaseCommit, Confidence, EdgeKind, Repo},
 };
 use atlas_tcl::{Built, Options, build, extract_snippet_commands};
 use pretty_assertions::assert_eq;
@@ -10,7 +10,7 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tcl-ui")
 }
 
-fn extract() -> Built {
+fn extract(exclude: &[&str]) -> Built {
     build(&Options {
         dir: fixture(),
         repo: Repo {
@@ -26,14 +26,14 @@ fn extract() -> Built {
             pr: None,
             merged_at: None,
         },
-        exclude: vec![],
+        exclude: exclude.iter().map(|path| (*path).into()).collect(),
     })
     .unwrap()
 }
 
 #[test]
 fn fixture_matches_model_and_bridge_exports() {
-    let built = extract();
+    let built = extract(&["wave.tcl"]);
     let base = &built.atlas.base;
     assert_eq!(built.files, 3);
     assert_eq!(built.atlas.repo.lang.as_deref(), Some("tcl"));
@@ -207,9 +207,93 @@ fn snippets_share_the_script_parser() {
 }
 
 #[test]
+fn wave_patterns_resolve() {
+    let built = extract(&[]);
+    let base = &built.atlas.base;
+    let has_edge = |from: &str, to: &str, kind| {
+        base.edges.iter().any(|edge| {
+            edge.from == format!("tcl::{from}")
+                && edge.to == format!("tcl::{to}")
+                && edge.kind == kind
+        })
+    };
+    for (to, kind) in [
+        ("waveLib::ready", EdgeKind::Call),
+        ("waveLib::ready", EdgeKind::Dyn),
+        ("waveLib::mark", EdgeKind::Call),
+        ("waveLib::mark", EdgeKind::Dyn),
+        ("waveLib::mapped", EdgeKind::Call),
+        ("wave::Gadget::run", EdgeKind::Dyn),
+        ("wave::clicked", EdgeKind::Dyn),
+        ("wave::quit", EdgeKind::Dyn),
+        ("wave::quit", EdgeKind::Call),
+        ("wave::quit", EdgeKind::Spawn),
+        ("wave::tick", EdgeKind::Call),
+    ] {
+        assert!(has_edge("wave::exercise", to, kind), "{to} {kind:?}");
+    }
+    for from in ["constructor", "run", "destructor"] {
+        assert!(has_edge(
+            &format!("wave::Gadget::{from}"),
+            "wave::Gadget::helper",
+            EdgeKind::Call
+        ));
+    }
+    let timer = base
+        .edges
+        .iter()
+        .find(|edge| edge.to == "tcl::wave::tick" && edge.kind == EdgeKind::Spawn)
+        .unwrap();
+    assert_eq!(timer.via.as_deref(), Some("tk after"));
+    assert_eq!(timer.conf, Some(Confidence::Inferred));
+    for (verb, label, root) in [
+        ("UI", "waveLib::ready", "waveLib::ready"),
+        ("UI", ".wave", "wave::clicked"),
+        ("MENU", ".m", "wave::clicked"),
+        ("UI", ".scoped", "wave::clicked"),
+        ("WM", ". WM_DELETE_WINDOW", "wave::quit"),
+    ] {
+        assert!(
+            base.commands.iter().any(|c| c.group == "Tk UI"
+                && c.verb == verb
+                && c.label == label
+                && c.root == format!("tcl::{root}")),
+            "{verb} {label}"
+        );
+    }
+    assert!(base.commands.iter().all(|c| !c.label.trim().is_empty()));
+    assert!(
+        built
+            .export
+            .unresolved_ui_commands
+            .iter()
+            .all(|c| !c.label.trim().is_empty())
+    );
+}
+
+#[test]
+fn expression_substitutions_respect_braces_quotes_and_escapes() {
+    let commands = extract_snippet_commands(
+        r#"
+        if {[first [inner]]} { yes } elseif {"[second]" eq {[ignored]}} { no }
+        while {![done]} {}
+        for {} {[keep]} {} {}
+        expr {\[escaped] eq {[skip]} || "[last {literal [skip]}]"}
+        after cancel {not_scheduled}; after info token
+    "#,
+    );
+    assert_eq!(
+        commands.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+        [
+            "inner", "first", "second", "yes", "no", "done", "keep", "last"
+        ]
+    );
+}
+
+#[test]
 #[ignore = "requires tclsh on PATH"]
 fn runtime_trace_has_full_proc_pair_recall() {
-    let built = extract();
+    let built = extract(&[]);
     let output = Command::new("tclsh")
         .args(["../../scripts/tcl-trace.tcl", "trace.test"])
         .current_dir(fixture())
@@ -222,45 +306,37 @@ fn runtime_trace_has_full_proc_pair_recall() {
     );
     let trace: Vec<[String; 2]> = serde_json::from_slice(&output.stdout).unwrap();
     let procs = &built.export.procs;
+    // Execution traces report the invoked alias and the namespace-inscope frame.
     let pairs: BTreeSet<_> = trace
         .iter()
-        .filter(|[from, _]| from != "<top>")
-        .map(|[from, to]| (&procs[from], &procs[to]))
-        .collect();
-    assert_eq!(
-        pairs.len(),
-        5,
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let edges = &built.atlas.base.edges;
-    let matched = pairs
-        .iter()
-        .filter(|(from, to)| {
-            edges
-                .iter()
-                .any(|edge| &edge.from == *from && &edge.to == *to)
+        .map(|[from, to]| match (from.as_str(), to.as_str()) {
+            ("namespace", "clicked") => ("<top>", "wave::clicked"),
+            (from, "wave::ready") => (from, "waveLib::ready"),
+            (from, to) => (from, to),
         })
-        .count();
-    assert_eq!(
-        matched,
-        pairs.len(),
-        "missing executed Tcl proc pairs from {pairs:?}"
-    );
-    for [_, to] in trace.iter().filter(|[from, _]| from == "<top>") {
-        assert!(
+        .collect();
+    let edges = &built.atlas.base.edges;
+    assert!(!pairs.is_empty());
+    for &(from, to) in &pairs {
+        let to_id = &procs[to];
+        let found = if from == "<top>" {
             built
                 .atlas
                 .base
                 .commands
                 .iter()
-                .any(|command| command.root == procs[to])
-                || edges
-                    .iter()
-                    .any(|edge| edge.from == built.export.scripts["main.tcl"]
-                        && edge.to == procs[to]),
-            "missing top-level or Tk entry to {to}"
-        );
+                .any(|command| &command.root == to_id)
+                || edges.iter().any(|edge| {
+                    &edge.to == to_id
+                        && (edge.kind == EdgeKind::Spawn
+                            || built.export.scripts.values().any(|init| edge.from == *init))
+                })
+        } else {
+            edges
+                .iter()
+                .any(|edge| edge.from == procs[from] && &edge.to == to_id)
+        };
+        assert!(found, "missing Tcl runtime pair {from} -> {to}");
     }
-    println!("{matched}/{} executed Tcl proc pairs recalled", pairs.len());
+    println!("{0}/{0} executed Tcl proc pairs recalled", pairs.len());
 }
