@@ -244,6 +244,8 @@ pub struct Tu {
     /// what the CLI commands are made from (C2-3)
     #[serde(default, skip_serializing_if = "crate::cli::Facts::is_empty")]
     pub cli: crate::cli::Facts,
+    #[serde(default, skip_serializing_if = "crate::tcl_bridge::Facts::is_empty")]
+    pub tcl: crate::tcl_bridge::Facts,
     /// tests, API and signal handlers (C2-2)
     #[serde(default)]
     pub tests_api: crate::tests_api::Facts,
@@ -290,6 +292,7 @@ impl Tu {
             v.overrides.shrink_to_fit();
         }
         self.sites.unresolved_at.shrink_to_fit();
+        self.tcl.shrink();
         self.vendored.shrink_to_fit();
     }
 }
@@ -422,6 +425,7 @@ impl Parser {
             ir: None,
             http: Default::default(),
             cli: crate::cli::Facts::default(),
+            tcl: Default::default(),
             tests_api: Default::default(),
             indirect: Default::default(),
             poly: Default::default(),
@@ -486,6 +490,7 @@ impl Parser {
         tu.indirect = crate::indirect::collect(root, scope, &mut tu.defs);
         prof.lap("indirect");
         tu.tests_api = crate::tests_api::scan(root, scope, tu.c);
+        tu.tcl = crate::tcl_bridge::collect(root, scope);
         (tu.includes, tu.missing_include) = includes(&parsed, unit, &args);
         prof.lap("tests_api");
         drop(parsed);
@@ -681,7 +686,7 @@ struct BoundClass<'tu> {
     constant: bool,
 }
 
-fn is_function(k: EntityKind) -> bool {
+pub(crate) fn is_function(k: EntityKind) -> bool {
     matches!(
         k,
         EntityKind::FunctionDecl
@@ -693,7 +698,7 @@ fn is_function(k: EntityKind) -> bool {
     )
 }
 
-fn is_container(k: EntityKind) -> bool {
+pub(crate) fn is_container(k: EntityKind) -> bool {
     matches!(
         k,
         EntityKind::Namespace
