@@ -1,15 +1,15 @@
 //! Forward calls through compiler-generated impls and their local helper bodies.
-use super::mir_base::{call_operand, matches_path, path_base, qualified};
+use super::mir_base::{CalleePath, matches_path, path_base, qualified};
 use super::*;
 use std::collections::BTreeSet;
 
 type Target = (usize, usize);
-type Call<'a> = (&'a str, usize);
+type Call<'a> = &'a MirCall<'a>;
 
-fn calls<H>(body: &ParsedMirFn<H>) -> impl Iterator<Item = Call<'_>> {
+fn calls<'a, H>(body: &'a ParsedMirFn<H>) -> impl Iterator<Item = Call<'a>> {
     body.blocks
         .values()
-        .filter_map(|block| call_operand(block.terminator.as_deref()?))
+        .filter_map(|block| Some(block.assigned_call()?.1))
 }
 
 #[derive(Default)]
@@ -158,8 +158,8 @@ impl<'a> Bodies<'a> {
                         .flatten(),
                 );
             }
-            body_calls.sort_unstable();
-            body_calls.dedup();
+            body_calls.sort_unstable_by_key(|c| (c.callee, c.args.len()));
+            body_calls.dedup_by_key(|c| (c.callee, c.args.len()));
             self.by_call
                 .entry((trait_, method))
                 .or_default()
@@ -196,14 +196,14 @@ impl<'a> Bodies<'a> {
     pub(super) fn mark_callbacks(
         &self,
         target: Target,
-        mut resolve: impl FnMut(&str, usize) -> Option<usize>,
+        mut resolve: impl FnMut(CalleePath<'_>, usize) -> Option<usize>,
         evidence: &mut Evidence,
     ) {
         for body in self.values.iter().filter(|body| {
             body.owner == target && matches!(body.trait_, "Serialize" | "Deserialize")
         }) {
-            for &(callee, arity) in &body.calls {
-                if let Some(def) = resolve(callee, arity) {
+            for &call in &body.calls {
+                if let Some(def) = resolve(call.into(), call.args.len()) {
                     evidence.mark_serde(def, body.trait_ == "Serialize");
                 }
             }
@@ -214,11 +214,10 @@ impl<'a> Bodies<'a> {
         &self,
         index: &DropIndex,
         target: Target,
-        callee: &'c str,
-        arity: usize,
-        mut resolve: impl FnMut(Target, &str, usize) -> Option<usize>,
+        operand: &MirCall<'c>,
+        mut resolve: impl FnMut(Target, CalleePath<'_>, usize) -> Option<usize>,
     ) -> Option<Trace<'c>> {
-        let call = dispatch(callee, arity)?;
+        let call = dispatch(operand)?;
         let root = self.matching(index, target, call);
         if root.is_none() && call.via.is_empty() {
             return None;
@@ -236,10 +235,10 @@ impl<'a> Bodies<'a> {
                 let body = &self.values[id];
                 let (_, formal) = parse_mir_type_base_and_args(body.ty)?;
                 let (_, actual) = parse_mir_type_base_and_args(receiver(call.ty))?;
-                for &(callee, arity) in &body.calls {
-                    if let Some(to) = resolve(body.owner, callee, arity) {
+                for &operand in &body.calls {
+                    if let Some(to) = resolve(body.owner, operand.into(), operand.args.len()) {
                         reached.insert(to);
-                    } else if let Some(child) = dispatch(callee, arity) {
+                    } else if let Some(child) = dispatch(operand) {
                         let ty = formal
                             .iter()
                             .position(|param| *param == child.ty)
@@ -250,7 +249,9 @@ impl<'a> Bodies<'a> {
                         pending.push((body.owner, child, self.matching(index, body.owner, child)));
                     }
                 }
-            } else if let Some(to) = resolve(target, &call.callee(), call.arity) {
+            } else if let Some(to) =
+                resolve(target, CalleePath::printed(&call.callee()), call.arity)
+            {
                 reached.insert(to);
             } else {
                 for ty in forwarded_types(call) {
@@ -317,10 +318,16 @@ impl Dispatch<'_> {
     }
 }
 
-fn dispatch(callee: &str, arity: usize) -> Option<Dispatch<'_>> {
-    let (base, args) = strip_mir_turbofish(callee);
+fn dispatch<'a>(operand: &MirCall<'a>) -> Option<Dispatch<'a>> {
+    let base = operand.base;
+    let args = operand.generics.as_deref();
+    let arity = operand.args.len();
     let (owner, method) = split_last_mir_segment(base)?;
-    let mut args = args.into_iter().flatten().filter(|a| !a.starts_with('\''));
+    let mut args = args
+        .into_iter()
+        .flatten()
+        .copied()
+        .filter(|a| !a.starts_with('\''));
     let default = |ty, via| Dispatch {
         ty,
         trait_: "Default",

@@ -2,8 +2,8 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::implicit_drop::{
-    MirFnHeader, ParsedMirFn, ParsedUnit, parse_bb_id, parse_labeled_targets,
-    split_last_mir_segment, split_mir_call, split_top_level_commas, strip_mir_turbofish,
+    MirBasicBlock, MirCall, MirFnHeader, ParsedMirFn, ParsedUnit, parse_bb_id,
+    parse_labeled_targets, split_last_mir_segment, split_top_level_commas, strip_mir_turbofish,
 };
 use crate::{Ctx, EdgeKind, Role, Site};
 
@@ -217,8 +217,9 @@ fn map_type(ty: &str) -> bool {
     matches!(std_name(ty), "BTreeMap" | "HashMap")
 }
 
-fn forward<'a>(callee: &str, input: Items<'a>) -> Items<'a> {
-    let (base, args) = strip_mir_turbofish(callee);
+fn forward<'a>(call: &MirCall, input: Items<'a>) -> Items<'a> {
+    let base = call.base;
+    let args = &call.generics;
     if matches!(
         base,
         "std::boxed::box_assume_init_into_vec_unsafe"
@@ -269,13 +270,15 @@ fn forward<'a>(callee: &str, input: Items<'a>) -> Items<'a> {
     }
 }
 
-fn call<'a>(state: &mut State<'a>, term: &'a str, executed: &mut BTreeSet<&'a str>) {
-    let Some((lhs, _)) = term.rsplit_once(" -> ") else {
+fn call<'a>(state: &mut State<'a>, block: &'a MirBasicBlock, executed: &mut BTreeSet<&'a str>) {
+    let Some((lhs, _)) = block.terminator.and_then(|term| term.rsplit_once(" -> ")) else {
         return;
     };
-    let Some((dest, callee, args)) = split_mir_call(lhs) else {
+    let Some((dest, call)) = block.call_before(lhs) else {
         return;
     };
+    let callee = call.callee;
+    let args = &call.args;
     let item = |arg| items(state, operand(state, arg));
     if let Some(id) = local(copied(callee))
         && let Some(value) = state.get(&id)
@@ -286,7 +289,7 @@ fn call<'a>(state: &mut State<'a>, term: &'a str, executed: &mut BTreeSet<&'a st
                 .filter_map(|(s, name)| (s == Shape::Loaded).then_some(name)),
         );
     }
-    let (name, _) = strip_mir_turbofish(callee);
+    let name = call.base;
     let mut result = match args.as_slice() {
         [arg, count]
             if matches!(
@@ -296,7 +299,7 @@ fn call<'a>(state: &mut State<'a>, term: &'a str, executed: &mut BTreeSet<&'a st
         {
             transform(item(arg), stored)
         }
-        [arg, ..] => forward(callee, item(arg)),
+        [arg, ..] => forward(call, item(arg)),
         [] => Items::new(),
     };
     if let Some((ty, method)) = split_last_mir_segment(name)
@@ -329,7 +332,7 @@ fn call<'a>(state: &mut State<'a>, term: &'a str, executed: &mut BTreeSet<&'a st
     }
 }
 
-fn executed_items(f: &ParsedMirFn) -> BTreeSet<&str> {
+fn executed_items<'a>(f: &'a ParsedMirFn) -> BTreeSet<&'a str> {
     if !f
         .blocks
         .values()
@@ -348,10 +351,10 @@ fn executed_items(f: &ParsedMirFn) -> BTreeSet<&str> {
         for stmt in &block.stmts {
             statement(&mut state, stmt);
         }
-        let Some(term) = &block.terminator else {
+        let Some(term) = block.terminator else {
             continue;
         };
-        call(&mut state, term, &mut executed);
+        call(&mut state, block, &mut executed);
         let Some((_, rest)) = term.rsplit_once(" -> ") else {
             continue;
         };
