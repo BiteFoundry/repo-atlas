@@ -434,6 +434,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
     let checkout = wt.path().join(&prefix);
     let mut snapshots: Vec<(BaseCommit, Atlas)> = Vec::with_capacity(total);
     let mut report = BuildReport::default();
+    let mut tcl = crate::tcl_bridge::ResolvedTclBridge::default();
     let mut times = Vec::new();
     let mut notes = Vec::with_capacity(total);
     for (i, sha) in shas.iter().enumerate() {
@@ -485,6 +486,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
         });
         times.extend(b.times);
         report = b.report;
+        tcl = b.tcl;
         snapshots.push((commit, b.atlas));
     }
     drop(wt);
@@ -529,6 +531,7 @@ pub fn build_history(h: &HistoryOptions) -> anyhow::Result<Outcome> {
     Ok(Outcome::Built(Box::new(HistoryBuilt {
         built: Built {
             atlas,
+            tcl,
             report,
             times: summed(times),
         },

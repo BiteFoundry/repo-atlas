@@ -29,6 +29,7 @@ pub mod paths;
 pub mod poly;
 mod sfinae;
 pub mod tables;
+pub mod tcl_bridge;
 pub mod tests_api;
 mod tpl_inst;
 pub mod vendored;
@@ -695,6 +696,8 @@ fn select_units(
 
 pub struct Built {
     pub atlas: Atlas,
+    /// Tcl bridge facts for the built snapshot (the tip for a history build).
+    pub tcl: tcl_bridge::ResolvedTclBridge,
     pub report: BuildReport,
     /// (step, seconds)
     pub times: Vec<(&'static str, f64)>,
@@ -850,7 +853,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let t = Instant::now();
     let source = atlas_extract::source_input::SourceReader::new(&root);
     let read = |rel: &str| source.read(rel);
-    let (atlas, mut report) = assemble(o, &scope, &targets, &project, &units, gathered, &read);
+    let (atlas, tcl, mut report) = assemble(o, &scope, &targets, &project, &units, gathered, &read);
     report.compile_commands = cc.display().to_string();
     report.source_input = Some(source.finish());
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
@@ -861,6 +864,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     times.push(("합치기", t.elapsed().as_secs_f64()));
     Ok(Built {
         atlas,
+        tcl,
         report,
         times,
     })
@@ -2180,7 +2184,7 @@ fn assemble(
     units: &[(String, Unit)],
     gathered: Gather,
     read: &dyn Fn(&str) -> Option<String>,
-) -> (Atlas, BuildReport) {
+) -> (Atlas, tcl_bridge::ResolvedTclBridge, BuildReport) {
     let mut laps = Laps::new("assemble");
     let top = o.repo.name.clone();
     // 1. definitions: merged as the units came (`Gather`)
@@ -2260,6 +2264,9 @@ fn assemble(
     report.hub_threshold = hub_threshold(&call_sites);
     // 6. records
     let functions = function_records(&placed, codes, &names, &call_sites, &c2, &mut report);
+    let tcl = tcl_bridge::resolve(&tus, &functions, |unit| {
+        unit_targets[unit].map(|target| targets.list[target].name.as_str())
+    });
     laps.lap("records");
     // 7. commands
     let commands = build_commands(
@@ -2315,7 +2322,7 @@ fn assemble(
     let u = atlas_engine::View::new(history.snapshot(0)).unreached();
     report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
     laps.lap("unreached");
-    (atlas, report)
+    (atlas, tcl, report)
 }
 
 /// The report as lines for people.

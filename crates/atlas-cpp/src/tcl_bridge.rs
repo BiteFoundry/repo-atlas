@@ -1,0 +1,573 @@
+//! Tcl registrations, subcommand dispatch and outbound scripts from the C/C++ AST.
+use crate::parse::{Scope, Tu, is_container, is_function, origin};
+use crate::tables::{self, string_value, strip};
+use atlas_model::schema::Function;
+use clang::{Entity, EntityKind as K, EntityVisitResult as Visit, EvaluationResult, TypeKind};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Facts {
+    pub registrations: Vec<RawReg>,
+    pub subcommands: Vec<RawSubcmd>,
+    pub swig_targets: Vec<RawSwig>,
+    pub evals: Vec<RawEval>,
+}
+
+impl Facts {
+    pub fn is_empty(&self) -> bool {
+        self.registrations.is_empty()
+            && self.subcommands.is_empty()
+            && self.swig_targets.is_empty()
+            && self.evals.is_empty()
+    }
+
+    pub(crate) fn shrink(&mut self) {
+        self.registrations.shrink_to_fit();
+        self.subcommands.shrink_to_fit();
+        for subcommand in &mut self.subcommands {
+            subcommand.target_usrs.shrink_to_fit();
+        }
+        self.swig_targets.shrink_to_fit();
+        self.evals.shrink_to_fit();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawReg {
+    pub tcl_name: String,
+    pub handler_usr: String,
+    pub registrar_usr: Option<String>,
+    pub file: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawSubcmd {
+    pub handler_usr: String,
+    pub subcmd_name: String,
+    pub target_usrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawSwig {
+    pub wrapper_usr: String,
+    pub target_usr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawEval {
+    pub caller_usr: String,
+    pub is_file: bool,
+    pub text: String,
+    pub file: String,
+    pub line: u32,
+}
+
+/// Bridge facts whose references use the same IDs as the assembled Atlas.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ResolvedTclBridge {
+    pub commands: Vec<TclCommand>,
+    pub subcommands: Vec<TclSubcommand>,
+    pub evals: Vec<TclEval>,
+}
+
+impl ResolvedTclBridge {
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.subcommands.is_empty() && self.evals.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct TclCommand {
+    pub tcl_name: String,
+    pub handler_id: String,
+    pub swig_target_id: Option<String>,
+    pub registrar_id: Option<String>,
+    pub reg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TclSubcommand {
+    pub tcl_name: String,
+    pub subcmd_name: String,
+    pub target_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct TclEval {
+    pub caller_id: String,
+    pub is_file: bool,
+    pub text: String,
+    pub loc: String,
+}
+
+/// Read the AST of the already parsed unit, keeping facts in repository files.
+pub(crate) fn collect(root: Entity, scope: &Scope) -> Facts {
+    let mut reader = Reader {
+        scope,
+        files: HashMap::new(),
+        facts: Facts::default(),
+    };
+    root.visit_children(|e, _| {
+        if is_container(e.get_kind()) {
+            return Visit::Recurse;
+        }
+        if is_function(e.get_kind()) && e.is_definition() && reader.file_of(&e).is_some() {
+            reader.function(e);
+        }
+        Visit::Continue
+    });
+    reader.facts
+}
+
+struct Reader<'a> {
+    scope: &'a Scope,
+    files: HashMap<PathBuf, Option<String>>,
+    facts: Facts,
+}
+
+impl Reader<'_> {
+    fn file_of(&mut self, e: &Entity) -> Option<String> {
+        let path = e.get_location()?.get_expansion_location().file?.get_path();
+        self.files
+            .entry(path)
+            .or_insert_with_key(|path| self.scope.shown(&crate::paths::canonical(path)))
+            .clone()
+    }
+
+    fn target(&mut self, e: Entity) -> Option<String> {
+        let callee = origin(e.get_reference()?);
+        if !is_function(callee.get_kind()) || callee.get_name()?.starts_with("Tcl_") {
+            return None;
+        }
+        self.file_of(&callee)?;
+        Some(callee.get_usr()?.0)
+    }
+
+    fn function(&mut self, function: Entity) {
+        let Some(usr) = origin(function).get_usr().map(|u| u.0) else {
+            return;
+        };
+        let mut body = Body {
+            reader: self,
+            usr: &usr,
+            loops: Vec::new(),
+            indices: HashMap::new(),
+            swig_calls: function
+                .get_name()
+                .is_some_and(|name| name.starts_with("_wrap_"))
+                .then(BTreeSet::new),
+        };
+        body.walk(function);
+        if let Some(targets) = body.swig_calls
+            && targets.len() == 1
+            && let Some(target_usr) = targets.into_iter().next()
+        {
+            self.facts.swig_targets.push(RawSwig {
+                wrapper_usr: usr,
+                target_usr,
+            });
+        }
+    }
+}
+
+struct Body<'a, 'scope, 'tu> {
+    reader: &'a mut Reader<'scope>,
+    usr: &'a str,
+    loops: Vec<Entity<'tu>>,
+    indices: HashMap<Entity<'tu>, Vec<Option<String>>>,
+    swig_calls: Option<BTreeSet<String>>,
+}
+
+impl<'tu> Body<'_, '_, 'tu> {
+    fn walk(&mut self, parent: Entity<'tu>) {
+        parent.visit_children(|e, _| {
+            match e.get_kind() {
+                K::ForStmt | K::ForRangeStmt | K::WhileStmt | K::DoStmt => {
+                    self.loops.push(e);
+                    self.walk(e);
+                    self.loops.pop();
+                    return Visit::Continue;
+                }
+                K::CallExpr => self.call(e),
+                K::SwitchStmt => self.switch(e),
+                K::LambdaExpr => return Visit::Continue,
+                _ if e.is_declaration()
+                    && (is_container(e.get_kind()) || is_function(e.get_kind())) =>
+                {
+                    return Visit::Continue;
+                }
+                _ => {}
+            }
+            Visit::Recurse
+        });
+    }
+
+    fn call(&mut self, call: Entity<'tu>) {
+        let name = call.get_reference().and_then(|r| r.get_name());
+        match name.as_deref() {
+            Some("Tcl_CreateObjCommand" | "Tcl_CreateCommand") => {
+                if let Some(args) = call.get_arguments()
+                    && let [_, name, handler, ..] = args.as_slice()
+                {
+                    self.register(call, *name, *handler);
+                }
+            }
+            Some("Tcl_GetIndexFromObj") => {
+                if let Some(args) = call.get_arguments()
+                    && let [_, _, table, _, _, index] = args.as_slice()
+                    && strip(*index).get_kind() == K::UnaryOperator
+                    && let Some(index) = operand(*index).and_then(var_ref)
+                    && let Some(names) = var_ref(*table).and_then(string_table)
+                {
+                    self.indices.insert(index.get_canonical_entity(), names);
+                }
+            }
+            Some(api @ ("Tcl_Eval" | "Tcl_EvalEx" | "Tcl_GlobalEval" | "Tcl_EvalFile")) => {
+                if let Some(text) = call.get_arguments().and_then(|a| literal_arg(*a.get(1)?))
+                    && let Some((file, line)) = self.location(call)
+                {
+                    self.reader.facts.evals.push(RawEval {
+                        caller_usr: self.usr.to_owned(),
+                        is_file: api == "Tcl_EvalFile",
+                        text,
+                        file,
+                        line,
+                    });
+                }
+            }
+            _ => {
+                if let Some(targets) = &mut self.swig_calls
+                    && let Some(target) = self.reader.target(call)
+                {
+                    targets.insert(target);
+                }
+            }
+        }
+    }
+
+    fn location(&mut self, call: Entity<'tu>) -> Option<(String, u32)> {
+        Some((
+            self.reader.file_of(&call)?,
+            call.get_location()?.get_expansion_location().line,
+        ))
+    }
+
+    fn register(&mut self, call: Entity<'tu>, name: Entity<'tu>, handler: Entity<'tu>) {
+        let Some((file, line)) = self.location(call) else {
+            return;
+        };
+        let make = |name: String, handler_usr| RawReg {
+            tcl_name: name.trim_start_matches("::").to_owned(),
+            handler_usr,
+            registrar_usr: Some(self.usr.to_owned()),
+            file: file.clone(),
+            line,
+        };
+        if let Some(name) = literal_arg(name)
+            && let Some(handler) = handler_ref(handler)
+        {
+            self.reader.facts.registrations.push(make(name, handler));
+        } else if let Some(table) = self.loop_table(name, handler)
+            && let Some(table) = tables::table_of(table, &mut |e| self.reader.file_of(e))
+        {
+            self.reader
+                .facts
+                .registrations
+                .extend(table.entries.into_iter().map(|e| make(e.name, e.func)));
+        }
+    }
+
+    /// Both operands must read fields of the same table row in an enclosing loop.
+    fn loop_table(&self, name: Entity<'tu>, handler: Entity<'tu>) -> Option<Entity<'tu>> {
+        let name = member_base(name)?;
+        let handler = member_base(handler)?;
+        if self.loops.is_empty() || expression_tokens(name)? != expression_tokens(handler)? {
+            return None;
+        }
+        if name.get_kind() == K::ArraySubscriptExpr {
+            return operand(name).and_then(var_ref);
+        }
+        let row = var_ref(name)?;
+        for loop_expr in self
+            .loops
+            .iter()
+            .rev()
+            .filter(|e| e.get_kind() == K::ForRangeStmt)
+        {
+            let children = loop_expr.get_children();
+            if let [binding, range, _] = children.as_slice()
+                && *binding == row
+            {
+                return var_ref(*range);
+            }
+        }
+        // Sentinel loops commonly initialize a pointer to the table and advance it.
+        initializer(row).and_then(var_ref)
+    }
+
+    fn switch(&mut self, switch: Entity<'tu>) {
+        let children = switch.get_children();
+        let [.., cond, body] = children.as_slice() else {
+            return;
+        };
+        let Some(names) =
+            var_ref(*cond).and_then(|idx| self.indices.get(&idx.get_canonical_entity()))
+        else {
+            return;
+        };
+        let statements = if body.get_kind() == K::CompoundStmt {
+            body.get_children()
+        } else {
+            vec![*body]
+        };
+        let mut labels = Vec::new();
+        let mut targets = BTreeMap::<_, BTreeSet<_>>::new();
+        for mut stmt in statements {
+            if matches!(stmt.get_kind(), K::CaseStmt | K::DefaultStmt) {
+                labels.clear();
+                // Clang nests consecutive labels, then puts later statements beside the case.
+                loop {
+                    let kids = stmt.get_children();
+                    match (stmt.get_kind(), kids.as_slice()) {
+                        (K::CaseStmt, [value, next]) => {
+                            if let Some(name) = case_index(*value)
+                                .and_then(|i| names.get(i))
+                                .and_then(Option::as_deref)
+                            {
+                                labels.push(name);
+                            }
+                            stmt = *next;
+                        }
+                        (K::DefaultStmt, [next]) => stmt = *next,
+                        _ => break,
+                    }
+                }
+            }
+            if !labels.is_empty() {
+                let mut add = |e: Entity| {
+                    if e.get_kind() == K::CallExpr
+                        && let Some(target) = self.reader.target(e)
+                    {
+                        for &label in &labels {
+                            targets.entry(label).or_default().insert(target.clone());
+                        }
+                    }
+                };
+                add(stmt);
+                if stmt.get_kind() != K::LambdaExpr {
+                    stmt.visit_children(|e, _| {
+                        if e.get_kind() == K::LambdaExpr {
+                            return Visit::Continue;
+                        }
+                        add(e);
+                        Visit::Recurse
+                    });
+                }
+            }
+        }
+        self.reader
+            .facts
+            .subcommands
+            .extend(targets.into_iter().map(|(name, targets)| RawSubcmd {
+                handler_usr: self.usr.to_owned(),
+                subcmd_name: name.to_owned(),
+                target_usrs: targets.into_iter().collect(),
+            }));
+    }
+}
+
+fn operand(e: Entity) -> Option<Entity> {
+    strip(e).get_child(0).map(strip)
+}
+
+fn var_ref(e: Entity) -> Option<Entity> {
+    let e = strip(e);
+    let var = e.get_reference()?;
+    (e.get_kind() == K::DeclRefExpr && var.get_kind() == K::VarDecl).then_some(var)
+}
+
+fn initializer(var: Entity) -> Option<Entity> {
+    var.get_definition()
+        .unwrap_or(var)
+        .get_children()
+        .into_iter()
+        .last()
+        .map(strip)
+}
+
+fn member_base(e: Entity) -> Option<Entity> {
+    let e = strip(e);
+    (e.get_kind() == K::MemberRefExpr)
+        .then(|| operand(e))
+        .flatten()
+}
+
+fn expression_tokens(e: Entity) -> Option<Vec<String>> {
+    let tokens: Vec<_> = e
+        .get_range()?
+        .tokenize()
+        .iter()
+        .map(|t| t.get_spelling())
+        .collect();
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+fn handler_ref(e: Entity) -> Option<String> {
+    let mut e = strip(e);
+    if e.get_kind() == K::UnaryOperator {
+        e = operand(e)?;
+    }
+    let handler = origin(e.get_reference()?);
+    is_function(handler.get_kind())
+        .then(|| handler.get_usr().map(|u| u.0))
+        .flatten()
+}
+
+fn literal_arg(e: Entity) -> Option<String> {
+    let e = strip(e);
+    string_value(&e).or_else(|| {
+        let var = var_ref(e)?;
+        let pointee = var.get_type()?.get_canonical_type().get_pointee_type()?;
+        if !pointee.is_const_qualified() {
+            return None;
+        }
+        string_value(&initializer(var)?)
+    })
+}
+
+fn string_table(var: Entity) -> Option<Vec<Option<String>>> {
+    if !matches!(
+        var.get_type()?.get_canonical_type().get_kind(),
+        TypeKind::ConstantArray | TypeKind::IncompleteArray
+    ) {
+        return None;
+    }
+    let init = initializer(var)?;
+    (init.get_kind() == K::InitListExpr).then(|| {
+        // Keep the slots of nonliteral entries so the index still matches the C array.
+        init.get_children()
+            .into_iter()
+            .map(|e| string_value(&strip(e)))
+            .collect()
+    })
+}
+
+fn case_index(e: Entity) -> Option<usize> {
+    match e.evaluate()? {
+        EvaluationResult::UnsignedInteger(n) => n.try_into().ok(),
+        EvaluationResult::SignedInteger(n) => n.try_into().ok(),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve<'a>(
+    tus: &[Tu],
+    functions: &'a [Function],
+    unit_target: impl Fn(usize) -> Option<&'a str>,
+) -> ResolvedTclBridge {
+    if tus.iter().all(|tu| tu.tcl.is_empty()) {
+        return ResolvedTclBridge::default();
+    }
+    let mut by_usr = HashMap::<_, Vec<_>>::new();
+    for f in functions {
+        if let Some(usr) = f.symbol.as_deref() {
+            by_usr.entry(usr).or_default().push(f);
+        }
+    }
+    let find = |usr: &str, target: Option<&str>, file: Option<&str>| -> Option<&Function> {
+        by_usr.get(usr)?.iter().copied().min_by_key(|f| {
+            (
+                target.is_some_and(|t| t != f.krate),
+                file.is_some_and(|p| p != f.file),
+            )
+        })
+    };
+    let mut wrappers = HashMap::<_, BTreeSet<_>>::new();
+    let mut dispatch = HashMap::<_, BTreeMap<_, BTreeSet<_>>>::new();
+    for (unit, tu) in tus.iter().enumerate() {
+        let target = unit_target(unit);
+        for swig in &tu.tcl.swig_targets {
+            if let Some(wrapper) = find(&swig.wrapper_usr, target, None)
+                && let Some(callee) = find(&swig.target_usr, Some(&wrapper.krate), None)
+            {
+                wrappers.entry(&wrapper.id).or_default().insert(&callee.id);
+            }
+        }
+        for sub in &tu.tcl.subcommands {
+            if let Some(handler) = find(&sub.handler_usr, target, None) {
+                dispatch
+                    .entry(&handler.id)
+                    .or_default()
+                    .entry(&sub.subcmd_name)
+                    .or_default()
+                    .extend(
+                        sub.target_usrs
+                            .iter()
+                            .filter_map(|usr| find(usr, Some(&handler.krate), None).map(|f| &f.id)),
+                    );
+            }
+        }
+    }
+    let mut out = ResolvedTclBridge::default();
+    let mut subcommands = BTreeMap::<_, BTreeSet<_>>::new();
+    for (unit, tu) in tus.iter().enumerate() {
+        let target = unit_target(unit);
+        for reg in &tu.tcl.registrations {
+            let registrar = reg
+                .registrar_usr
+                .as_deref()
+                .and_then(|usr| find(usr, target, Some(&reg.file)));
+            let target = registrar.map(|f| f.krate.as_str()).or(target);
+            let Some(handler) = find(&reg.handler_usr, target, Some(&reg.file)) else {
+                continue;
+            };
+            let swig_target_id = wrappers
+                .get(&handler.id)
+                .filter(|ids| ids.len() == 1)
+                .and_then(|ids| ids.first().map(|id| (*id).clone()));
+            out.commands.push(TclCommand {
+                tcl_name: reg.tcl_name.clone(),
+                handler_id: handler.id.clone(),
+                swig_target_id,
+                registrar_id: registrar.map(|f| f.id.clone()),
+                reg: format!("{}:{}", reg.file, reg.line),
+            });
+            if let Some(cases) = dispatch.get(&handler.id) {
+                for (name, ids) in cases {
+                    if !ids.is_empty() {
+                        subcommands
+                            .entry((&reg.tcl_name, *name))
+                            .or_default()
+                            .extend(ids.iter().copied());
+                    }
+                }
+            }
+        }
+        for eval in &tu.tcl.evals {
+            if let Some(caller) = find(&eval.caller_usr, target, Some(&eval.file)) {
+                out.evals.push(TclEval {
+                    caller_id: caller.id.clone(),
+                    is_file: eval.is_file,
+                    text: eval.text.clone(),
+                    loc: format!("{}:{}", eval.file, eval.line),
+                });
+            }
+        }
+    }
+    out.subcommands = subcommands
+        .into_iter()
+        .map(|((name, sub), ids)| TclSubcommand {
+            tcl_name: name.clone(),
+            subcmd_name: sub.clone(),
+            target_ids: ids.into_iter().cloned().collect(),
+        })
+        .collect();
+    out.commands.sort_unstable();
+    out.commands.dedup();
+    out.evals.sort_unstable();
+    out.evals.dedup();
+    out
+}
