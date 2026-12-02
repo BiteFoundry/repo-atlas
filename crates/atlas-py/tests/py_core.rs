@@ -10,7 +10,7 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/py-core")
 }
 
-fn extract() -> Built {
+fn extract(exclude: Vec<String>) -> Built {
     build(&Options {
         dir: fixture(),
         repo: Repo {
@@ -26,14 +26,14 @@ fn extract() -> Built {
             pr: None,
             merged_at: None,
         },
-        exclude: vec![],
+        exclude,
     })
     .unwrap()
 }
 
 #[test]
 fn fixture_matches_model_and_bridge_exports() {
-    let built = extract();
+    let built = extract(vec!["src/sample/wave".into()]);
     let report = atlas_model::validate(&serde_json::to_value(&built.atlas).unwrap());
     assert!(report.ok(), "{report:#?}");
     assert_eq!(built.files, 8);
@@ -311,7 +311,7 @@ fn fixture_matches_model_and_bridge_exports() {
 #[test]
 #[ignore = "requires python on PATH"]
 fn runtime_trace_has_full_workspace_pair_recall() {
-    let built = extract();
+    let built = extract(Vec::new());
     let output = Command::new("python")
         .args([
             "scripts/py-trace.py",
@@ -348,7 +348,7 @@ fn runtime_trace_has_full_workspace_pair_recall() {
         .into_iter()
         .map(|edge| (functions[&edge.from].clone(), functions[&edge.to].clone()))
         .collect::<BTreeSet<_>>();
-    assert_eq!(pairs.len(), 22);
+    assert_eq!(pairs.len(), 83);
     let missing: Vec<_> = pairs.difference(&extracted).collect();
     assert!(
         missing.is_empty(),
@@ -359,4 +359,53 @@ fn runtime_trace_has_full_workspace_pair_recall() {
         pairs.len() - missing.len(),
         pairs.len()
     );
+}
+
+#[test]
+fn exact_construction_does_not_dispatch_to_overrides() {
+    let built = extract(Vec::new());
+    let has_edge = |from: &str, to: &str, kind: &str, via: Option<&str>| {
+        built.atlas.base.edges.iter().any(|edge| {
+            edge.from == format!("sample.wave::{from}")
+                && edge.to == format!("sample.wave::{to}")
+                && edge.kind.as_str() == kind
+                && edge.via.as_deref() == via
+        })
+    };
+    for method in ["run", "__call__"] {
+        assert!(has_edge(
+            "exact_dispatch",
+            &format!("Sub.{method}"),
+            "call",
+            None
+        ));
+        assert!(!has_edge(
+            "exact_dispatch",
+            &format!("Child.{method}"),
+            "dyn",
+            Some("py dyn")
+        ));
+    }
+    assert!(!has_edge(
+        "exact_dispatch",
+        "Sibling.run",
+        "dyn",
+        Some("py dyn")
+    ));
+    assert!(has_edge(
+        "callable_action",
+        "Child.__call__",
+        "dyn",
+        Some("py dyn")
+    ));
+    assert!(has_edge("narrow", "Sibling.run", "dyn", Some("py dyn")));
+    assert!(has_edge("narrow", "Child.__call__", "dyn", Some("py dyn")));
+    assert!(!built.atlas.base.edges.iter().any(|edge| {
+        edge.from == "sample.wave::static_attribute" && edge.via.as_deref() == Some("py getattr")
+    }));
+    assert!(built.atlas.base.edges.iter().any(|edge| {
+        edge.from == "sample.wave_imports::<module>"
+            && edge.to == "sample.wave_lazy::__getattr__"
+            && edge.via.as_deref() == Some("py getattr")
+    }));
 }

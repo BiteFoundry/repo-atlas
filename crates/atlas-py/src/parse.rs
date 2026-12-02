@@ -152,7 +152,6 @@ impl Module {
         };
         names
             .iter()
-            .filter(|alias| alias.name.as_str() != "*")
             .map(|alias| {
                 let path = alias.name.as_str();
                 let root = path.split('.').next().unwrap_or(path);
@@ -170,6 +169,7 @@ impl Module {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Import {
     pub name: String,
     pub module: String,
