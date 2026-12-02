@@ -1557,8 +1557,9 @@ fn reference_sites(
                     &test_cfg
                 };
                 if let Some(syn) = &ctx.syntax[di]
-                    && !syn.cfg_active_at(r.at, cfg_context)
-                    && implementations.is_none()
+                    && ((!syn.cfg_active_at(r.at, cfg_context) && implementations.is_none())
+                        // the argument names a local closure, whose body is what runs
+                        || syn.local_closure_bind(r.at).is_some())
                 {
                     continue;
                 }

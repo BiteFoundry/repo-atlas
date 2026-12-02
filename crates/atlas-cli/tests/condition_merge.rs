@@ -4,7 +4,8 @@
 //! `repo-atlas validate`, and `repo-atlas pack` against every condition folding case:
 //! single, repeated identical, differing (both orders), mixed conditional/unconditional,
 //! unconditional, multi-arm match, single clipped, differing clipped (both orders),
-//! clipped `if`/`else`, repeated identical clipped, and differing long-scrutinee matches.
+//! clipped `if`/`else`, clipped `else` only, repeated identical clipped, and differing
+//! long-scrutinee matches.
 
 use pretty_assertions::assert_eq;
 use serde_json::Value;
@@ -203,7 +204,8 @@ fn condition_merge_fixture_runtime_and_public_cli() {
         matches[0]
     };
 
-    let clipped = "[shared_long_condition_prefix_exceeding_sixty_characters_00…";
+    let clipped = "[shared_long_condition_prefix_exceeding_sixty_characters_0…]";
+    let clipped_else = "[shared_long_condition_prefix_exceeding_sixty_character… 아님]";
     let expected: &[(&str, Option<&str>)] = &[
         ("shared_outer", Some("[outer]")),
         ("nested_else", Some("[outer] && [inner 아님]")),
@@ -220,6 +222,7 @@ fn condition_merge_fixture_runtime_and_public_cli() {
         ("different_clipped_left_first", None),
         ("different_clipped_right_first", None),
         ("clipped_if_else", None),
+        ("clipped_else", Some(clipped_else)),
         ("same_clipped_twice", Some(clipped)),
         ("different_long_scrutinee_matches", None),
     ];

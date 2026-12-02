@@ -600,6 +600,9 @@ pub struct CallableSyntax {
     /// `None` for `;`-terminated expression statements and `let _ = …;`, or `Some(ident_pos)`
     /// for `let x = …;` (discarded when `x` is never referenced after definition).
     pub discarded_method_roots: Vec<(Pos, Option<Pos>)>,
+    /// `(arg_pos, bind_pos)`: a bare identifier call argument naming a `let name = |…| …;`
+    /// closure bound earlier in an enclosing block of the same function, sorted.
+    pub local_closure_args: Vec<(Pos, Pos)>,
 }
 
 impl CallableSyntax {
@@ -617,6 +620,7 @@ impl CallableSyntax {
             macro_callback_refs,
             macro_closures,
             discarded_method_roots,
+            local_closure_args,
         } = self;
         closures.shrink_to_fit();
         binds.shrink_to_fit();
@@ -630,6 +634,7 @@ impl CallableSyntax {
         macro_callback_refs.shrink_to_fit();
         macro_closures.shrink_to_fit();
         discarded_method_roots.shrink_to_fit();
+        local_closure_args.shrink_to_fit();
     }
 }
 
@@ -827,6 +832,13 @@ impl Syntax {
                 .map(|i| self.cfg_scopes[i].1.clone()),
         );
         out
+    }
+
+    /// Where the local closure named by the bare call argument at `at` is bound.
+    pub(crate) fn local_closure_bind(&self, at: Pos) -> Option<Pos> {
+        let args = &self.callable.local_closure_args;
+        let i = args.binary_search_by_key(&at, |&(arg, _)| arg).ok()?;
+        Some(args[i].1)
     }
 
     pub(crate) fn cfg_active_at(&self, at: Pos, ctx: &cfg::CfgContext<'_>) -> bool {
@@ -1120,6 +1132,9 @@ struct Walker<'a> {
     else_ifs: HashSet<Pos>,
     /// enclosing `{ ... }` blocks around the code being walked, innermost last
     blocks: Vec<Range>,
+    /// names bound in the enclosing blocks of this function, latest last: where a
+    /// `let name = |…| …;` binds its name and the closure body, `None` for any other binding
+    local_names: Vec<(String, Option<(Pos, Range)>)>,
 }
 
 /// `Command::new(…)`, `clap::Command::new(…)`, `App::new(…)`, `SubCommand::with_name(…)`; not
@@ -2215,6 +2230,13 @@ impl Walker<'_> {
         for (idx, arg) in args.iter().enumerate() {
             if let Some(body) = deferred_body(arg) {
                 self.out.deferred_args.push((at, idx, self.range(body)));
+            } else if let Some(name) = plain_ident(arg)
+                && let Some((_, Some((bind, body)))) =
+                    self.local_names.iter().rfind(|(n, _)| *n == name)
+            {
+                self.out.deferred_args.push((at, idx, *body));
+                let arg_at = self.pos(arg.span().start());
+                self.out.callable.local_closure_args.push((arg_at, *bind));
             }
         }
         let arg_type = args.first().and_then(|e| named_type(e));
@@ -3666,6 +3688,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 
     fn visit_pat_ident(&mut self, i: &'ast syn::PatIdent) {
+        self.local_names.push((i.ident.to_string(), None));
         if i.mutability.is_some() {
             self.out.mut_bindings.push(self.pos(i.ident.span().start()));
         }
@@ -3744,6 +3767,14 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             }
         }
         visit::visit_local(self, l);
+        if let syn::Pat::Ident(i) = &l.pat
+            && i.subpat.is_none()
+            && let Some(init) = l.init.as_ref().filter(|init| init.diverge.is_none())
+            && let syn::Expr::Closure(c) = peel_parens(&init.expr)
+        {
+            let bind = (self.pos(i.ident.span().start()), self.range(c.body.span()));
+            self.local_names.push((i.ident.to_string(), Some(bind)));
+        }
     }
 
     fn visit_field(&mut self, field: &'ast syn::Field) {
@@ -3872,6 +3903,14 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         }
         self.record_let_cond(&e.cond);
         self.sub_ifs(e);
+        if let Some(pred) = builtin_cfg_macro(&e.cond) {
+            if let Some((_, other)) = &e.else_branch {
+                let not = CfgExpr::Not(Box::new(pred.clone()));
+                self.out.cfg_scopes.push((self.range(other.span()), not));
+            }
+            let then = self.range(e.then_branch.span());
+            self.out.cfg_scopes.push((then, pred));
+        }
         let cond = one_line(&self.text(e.cond.span()));
         let then = self.range(e.then_branch.span());
         self.out
@@ -4191,10 +4230,12 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.attr_route(&f.attrs, &f.sig.ident);
         let closures = std::mem::take(&mut self.closures);
         let vars = std::mem::take(&mut self.builder_vars);
+        let names = std::mem::take(&mut self.local_names);
         self.record_block_tail(&f.block);
         visit::visit_item_fn(self, f);
         self.closures = closures;
         self.builder_vars = vars;
+        self.local_names = names;
     }
 
     fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
@@ -4280,8 +4321,10 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_item(&f.sig.ident, f.span());
         let closures = std::mem::take(&mut self.closures);
         let vars = std::mem::take(&mut self.builder_vars);
+        let names = std::mem::take(&mut self.local_names);
         self.record_block_tail(&f.block);
         visit::visit_impl_item_fn(self, f);
+        self.local_names = names;
         self.closures = closures;
         self.builder_vars = vars;
     }
@@ -4295,11 +4338,13 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         self.fn_sig(&f.sig, f.default.as_ref());
         self.signature(&f.sig.ident, &f.sig);
         let closures = std::mem::take(&mut self.closures);
+        let names = std::mem::take(&mut self.local_names);
         if let Some(block) = &f.default {
             self.record_block_tail(block);
         }
         visit::visit_trait_item_fn(self, f);
         self.closures = closures;
+        self.local_names = names;
     }
 
     fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
@@ -4419,7 +4464,9 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 self.record_discarded_method_root(expr, None);
             }
         }
+        let names = self.local_names.len();
         visit::visit_block(self, b);
+        self.local_names.truncate(names);
         self.blocks.pop();
     }
 
@@ -4478,6 +4525,20 @@ impl<'ast> Visit<'ast> for Walker<'_> {
     }
 }
 
+/// The predicate of a condition that is the built-in `cfg!(…)` (also `core::cfg!`, `std::cfg!`).
+fn builtin_cfg_macro(e: &syn::Expr) -> Option<CfgExpr> {
+    let syn::Expr::Macro(m) = peel_parens(e) else {
+        return None;
+    };
+    let path: Vec<_> = m.mac.path.segments.iter().map(|s| &s.ident).collect();
+    let builtin = match path[..] {
+        [name] => name == "cfg",
+        [krate, name] => (krate == "core" || krate == "std") && name == "cfg",
+        _ => false,
+    };
+    builtin.then(|| cfg::parse_cfg_tokens(m.mac.tokens.clone()))
+}
+
 /// The body span of a deferred closure or `async` block expression, peeling parentheses, groups
 /// and a block whose tail expression is such a closure or `async` block.
 fn deferred_body(e: &syn::Expr) -> Option<Span> {
@@ -4527,6 +4588,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
         builder_vars: Vec::new(),
         else_ifs: HashSet::new(),
         blocks: Vec::new(),
+        local_names: Vec::new(),
     };
     w.visit_file(&file);
     let mut out = w.out;
@@ -4544,6 +4606,7 @@ pub fn parse(text: &str) -> Option<Syntax> {
     out.local_lets.sort_by_key(|l| l.at);
     out.callable.closures.sort_by_key(|c| c.at);
     out.callable.call_args.sort_by_key(|c| c.at);
+    out.callable.local_closure_args.sort_unstable();
     out.callable.macro_call_heads.sort_unstable();
     out.callable.macro_call_heads.dedup();
     out.callable.operator_calls.sort_unstable();

@@ -1,0 +1,29 @@
+use std::thread;
+
+pub fn spawn<F: FnOnce(u32, u32) + Send + 'static>(f: F) -> thread::JoinHandle<()> {
+    thread::spawn(move || f(0, 0))
+}
+
+pub fn body() {}
+
+pub fn admit(_: u64, _: u64, _: u64, _: u64) {}
+
+pub fn front() {
+    let admit = move |_: u32, _: u32| body();
+    #[cfg(not(test))]
+    let _a = spawn(admit);
+    #[cfg(test)]
+    let _a = spawn(admit);
+}
+
+pub fn front_product_only() {
+    let admit = move |_: u32, _: u32| body();
+    #[cfg(not(test))]
+    let _a = spawn(admit);
+    #[cfg(test)]
+    let _ = admit;
+}
+
+pub fn direct() {
+    admit(1, 2, 3, 4);
+}
