@@ -137,3 +137,52 @@ fn no_matching_bridges_leave_entire_backend_intact() {
     merge::merge_ts(&mut atlas, ts);
     assert_eq!(atlas, before);
 }
+
+#[test]
+fn mixed_python_fastapi_and_typescript_http_bridge_e2e() {
+    let dir = std::env::temp_dir().join(format!("atlas-cli-py-ts-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("server")).unwrap();
+    std::fs::create_dir_all(dir.join("web")).unwrap();
+    std::fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("server/app.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.get(\"/api/items/{item_id}\")\ndef get_item(item_id: str):\n    return {\"id\": item_id}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("web/client.ts"),
+        "export async function loadItem(id: string) {\n  return fetch(`/api/items/${id}`);\n}\n",
+    )
+    .unwrap();
+    let out = dir.join("atlas.json");
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+        .args([
+            "build",
+            dir.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run repo-atlas");
+    assert!(status.success(), "repo-atlas mixed py+ts build failed");
+    let text = std::fs::read_to_string(&out).unwrap();
+    let atlas = Atlas::from_json(&text).unwrap();
+    assert_eq!(atlas.repo.lang.as_deref(), Some("python"));
+    assert!(
+        atlas.base.edges.iter().any(|e| {
+            e.from == "web/client::loadItem"
+                && e.to == "server.app::get_item"
+                && e.kind == EdgeKind::Net
+                && e.via.as_deref() == Some("http")
+        }),
+        "expected HTTP Net edge from TS fetch to FastAPI handler; got: {:?}",
+        atlas.base.edges
+    );
+    check_valid(&atlas);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -20,6 +20,7 @@ impl Entries {
         (group, verb, label): (&str, &str, &str),
         root: &str,
     ) {
+        let label = if label.trim().is_empty() { verb } else { label };
         self.commands.push(Command {
             id: format!("ts:{}:{offset}:{verb}", m.file),
             group: group.into(),
@@ -56,7 +57,14 @@ impl Entries {
             "render" | "createRoot" => {
                 Some((("Web UI", "MOUNT", operation), handler(0).unwrap_or(from)))
             }
-            "addEventListener" => Some((("Web UI", "EVENT", literal), handler(1).unwrap_or(from))),
+            "addEventListener" => Some((
+                (
+                    "Web UI",
+                    "EVENT",
+                    if literal.is_empty() { "event" } else { literal },
+                ),
+                handler(1).unwrap_or(from),
+            )),
             _ if receiver == "app" && !method.is_empty() && literal.starts_with('/') => {
                 handler(1).map(|root| (("HTTP API", method, literal), root))
             }

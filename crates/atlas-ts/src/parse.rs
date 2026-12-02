@@ -211,9 +211,61 @@ fn parse(source: &str, kind: SourceType) -> anyhow::Result<(Node, BTreeMap<usize
         }
     }
     let json = parsed.program.to_estree_json(true, false);
-    let mut deserializer = serde_json::Deserializer::from_str(&json);
+    let node =
+        deserialize_estree(&json).or_else(|_| deserialize_estree(&sanitize_surrogates(&json)))?;
+    Ok((node, docs))
+}
+
+fn deserialize_estree(json: &str) -> Result<Node, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(json);
     deserializer.disable_recursion_limit();
-    Ok((Node::deserialize(&mut deserializer)?, docs))
+    Node::deserialize(&mut deserializer)
+}
+
+/// Replace unpaired UTF-16 surrogate escapes (`\uD800`..`\uDFFF`) emitted from JS string literals
+/// with `\uFFFD` so `serde_json` accepts valid ESTree JSON.
+fn sanitize_surrogates(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let hex4 = |p: usize| -> Option<u16> {
+        let s = input.get(p..p + 4)?;
+        u16::from_str_radix(s, 16).ok()
+    };
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            if b[i + 1] == b'u'
+                && let Some(code) = hex4(i + 2)
+            {
+                if (0xD800..=0xDBFF).contains(&code) {
+                    if b.get(i + 6..i + 8) == Some(b"\\u")
+                        && let Some(low) = hex4(i + 8)
+                        && (0xDC00..=0xDFFF).contains(&low)
+                    {
+                        out.push_str(&input[i..i + 12]);
+                        i += 12;
+                        continue;
+                    }
+                    out.push_str("\\uFFFD");
+                    i += 6;
+                    continue;
+                }
+                if (0xDC00..=0xDFFF).contains(&code) {
+                    out.push_str("\\uFFFD");
+                    i += 6;
+                    continue;
+                }
+            }
+            let ch_len = input[i + 1..].chars().next().map_or(0, char::len_utf8);
+            out.push_str(&input[i..i + 1 + ch_len]);
+            i += 1 + ch_len;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 impl Module {

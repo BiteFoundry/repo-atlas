@@ -53,6 +53,32 @@ function instrument(code, modId, filePath) {
       i += 2;
       continue;
     }
+    if (ch === "/") {
+      const prev = tokens[tokens.length - 1];
+      const regexAllowed =
+        !prev ||
+        prev.t === "arrow" ||
+        (prev.t === "p" && !")]}+-".includes(prev.v)) ||
+        (prev.t === "id" && ["return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "await", "yield", "else"].includes(prev.v));
+      if (regexAllowed) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < n && code[j] !== "\n") {
+          if (code[j] === "\\") { j += 2; continue; }
+          if (code[j] === "[") inClass = true;
+          else if (code[j] === "]") inClass = false;
+          else if (code[j] === "/" && !inClass) { closed = true; j++; break; }
+          j++;
+        }
+        if (closed) {
+          while (j < n && /[a-z]/i.test(code[j])) j++;
+          tokens.push({ t: "str", v: "", s: i, e: j });
+          i = j;
+          continue;
+        }
+      }
+    }
     if (ch === "'" || ch === '"' || ch === "`") {
       const q = ch;
       i++;
@@ -263,6 +289,28 @@ globalThis.__atlasHit = function __atlasHit(callee) {
 };
 
 module.registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file://")) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const base = path.resolve(parentDir, specifier);
+      const candidates = [
+        base,
+        `${base}.ts`,
+        `${base}.mts`,
+        `${base}.js`,
+        `${base}.mjs`,
+        path.join(base, "index.ts"),
+        path.join(base, "index.js"),
+      ];
+      if (base.endsWith(".js")) candidates.unshift(base.slice(0, -3) + ".ts");
+      for (const c of candidates) {
+        if (fs.existsSync(c) && fs.statSync(c).isFile()) {
+          return { url: pathToFileURL(c).href, shortCircuit: true };
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
   load(url, context, nextLoad) {
     if (!url.startsWith("file://")) return nextLoad(url, context);
     let fp;

@@ -110,6 +110,73 @@ fn new_sub_does_not_fan_out() {
 }
 
 #[test]
+fn tuple_hook_does_not_leak_caller_arguments() {
+    let dir = std::env::temp_dir().join(format!("atlas-ts-tuple-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.tsx"),
+        r#"
+function useState<T>(initial: T | (() => T)): [T, (v: T) => void] {
+  const resolve = () => (typeof initial === "function" ? (initial as () => T)() : initial);
+  const setState = (_v: T) => {};
+  return [resolve(), setState];
+}
+function initA() { return 1; }
+function Box(_p: { value: unknown }) { return null; }
+export function appA() {
+  const [v] = useState(initA);
+  return <Box value={v} />;
+}
+export function appB() {
+  const [v, setV] = useState(0);
+  setV(2);
+  return <Box value={v} />;
+}
+window.addEventListener("load", appB);
+"#,
+    )
+    .unwrap();
+    let built = build(&Options {
+        dir: dir.clone(),
+        repo: Repo {
+            name: "tuple".into(),
+            lang: None,
+            badge: None,
+            example: None,
+            version: None,
+        },
+        commit: BaseCommit {
+            sha: "test".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        exclude: vec![],
+    })
+    .unwrap();
+    let report = atlas_model::validate(&serde_json::to_value(&built.atlas).unwrap());
+    assert!(report.ok(), "{report:#?}");
+    let app_b_targets: Vec<_> = built
+        .atlas
+        .base
+        .edges
+        .iter()
+        .filter(|e| e.from == "app::appB")
+        .map(|e| e.to.as_str())
+        .collect();
+    assert!(
+        app_b_targets.contains(&"app::useState.<locals>.setState"),
+        "expected setter edge, got {app_b_targets:?}"
+    );
+    assert!(
+        !app_b_targets.contains(&"app::initA"),
+        "caller A argument leaked into appB: {app_b_targets:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 #[ignore = "requires Node 24"]
 fn runtime_trace_has_full_workspace_pair_recall() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");

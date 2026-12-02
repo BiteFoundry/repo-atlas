@@ -20,9 +20,11 @@ pub(crate) enum Value {
     },
     Union(Vec<Value>),
     Seq(Box<Value>),
+    Tuple(Vec<Value>),
     Mapping(Box<Value>),
     Obj(Env),
     Var(Box<Value>),
+    Param(Box<Value>),
 }
 
 use Value::*;
@@ -30,8 +32,33 @@ use Value::*;
 impl Value {
     pub fn bare(&self) -> &Self {
         match self {
-            Var(value) => value.bare(),
+            Var(value) | Param(value) => value.bare(),
             value => value,
+        }
+    }
+
+    fn strip_param(self) -> Self {
+        match self {
+            Param(_) => Unknown,
+            Var(v) => match v.strip_param() {
+                Unknown => Unknown,
+                other => Var(Box::new(other)),
+            },
+            Tuple(vs) => Tuple(vs.into_iter().map(Value::strip_param).collect()),
+            Union(vs) => union(vs.into_iter().map(Value::strip_param)),
+            Seq(v) => match v.strip_param() {
+                Unknown => Unknown,
+                other => Seq(Box::new(other)),
+            },
+            Mapping(v) => match v.strip_param() {
+                Unknown => Unknown,
+                other => Mapping(Box::new(other)),
+            },
+            Obj(props) => Obj(props
+                .into_iter()
+                .map(|(k, v)| (k, v.strip_param()))
+                .collect()),
+            other => other,
         }
     }
 
@@ -47,9 +74,18 @@ impl Value {
 fn union(values: impl IntoIterator<Item = Value>) -> Value {
     let mut result = Vec::new();
     for value in values {
+        let is_param = matches!(value, Param(_))
+            || matches!(&value, Var(inner) if matches!(inner.as_ref(), Param(_)));
         for part in value.alternatives() {
-            if *part != Unknown && !result.contains(part) {
-                result.push(part.clone());
+            if *part.bare() != Unknown {
+                let item = if is_param && !matches!(part, Param(_)) {
+                    Param(Box::new(part.clone()))
+                } else {
+                    part.clone()
+                };
+                if !result.contains(&item) {
+                    result.push(item);
+                }
             }
         }
     }
@@ -84,6 +120,7 @@ pub(crate) struct Graph<'a> {
     classes: BTreeMap<String, (&'a Module, &'a Node)>,
     owners: HashMap<String, String>,
     methods: HashMap<(String, String, bool), String>,
+    getters: HashSet<String>,
     bases: HashMap<String, Vec<String>>,
     derived: HashMap<String, Vec<String>>,
     fields: HashMap<(String, String), Value>,
@@ -248,6 +285,9 @@ impl<'a> Index<'_, 'a> {
                     key.push_str(".set");
                 }
                 let id = format!("{owner}.{key}");
+                if n["kind"] == "get" {
+                    self.graph.getters.insert(id.clone());
+                }
                 self.graph
                     .methods
                     .insert((owner.into(), key, n["static"] == true), id.clone());
@@ -394,6 +434,13 @@ impl Graph<'_> {
             Obj(props) if key.is_empty() => union(props.values().cloned()),
             Obj(props) => props.get(key).cloned().unwrap_or_default(),
             Seq(value) | Mapping(value) => *value.clone(),
+            Tuple(values) if key.is_empty() => union(values.iter().cloned()),
+            Tuple(values) => key
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| values.get(i))
+                .cloned()
+                .unwrap_or_default(),
             Union(values) => union(values.iter().map(|v| self.property(v, key))),
             _ => Unknown,
         }
@@ -463,7 +510,16 @@ impl Flow<'_, '_> {
                     class: class.clone(),
                     exact: true,
                 }),
-            "MemberExpression" | "JSXMemberExpression" => property(&node["object"], member(node)),
+            "MemberExpression" | "JSXMemberExpression" => {
+                let val = property(&node["object"], member(node));
+                if let Known(id) = val.bare()
+                    && self.graph.getters.contains(id)
+                {
+                    self.graph.returns.get(id).cloned().unwrap_or(Unknown)
+                } else {
+                    val
+                }
+            }
             "TSQualifiedName" => property(&node["left"], name(&node["right"])),
             "JSXElement" => value(&node["openingElement"]["name"]),
             "AwaitExpression" => value(&node["argument"]),
@@ -481,7 +537,15 @@ impl Flow<'_, '_> {
             "ConditionalExpression" => {
                 union([value(&node["consequent"]), value(&node["alternate"])])
             }
-            "ArrayExpression" => Seq(Box::new(union(items(&node["elements"]).map(value)))),
+            "LogicalExpression" => union([value(&node["left"]), value(&node["right"])]),
+            "ArrayExpression" => {
+                let elems: Vec<_> = items(&node["elements"]).map(value).collect();
+                if matches!(elems.len(), 2..=4) {
+                    Tuple(elems)
+                } else {
+                    Seq(Box::new(union(elems)))
+                }
+            }
             "ObjectExpression" => Obj(items(&node["properties"])
                 .map(|p| (name(&p["key"]).into(), value(&p["value"])))
                 .collect()),
@@ -550,7 +614,7 @@ impl Flow<'_, '_> {
         if construct || kind(callee) == "Super" {
             return value
                 .alternatives()
-                .filter_map(|v| match v {
+                .filter_map(|v| match v.bare() {
                     Known(class) | Instance { class, .. } => {
                         self.graph.method(class, "constructor", false)
                     }
@@ -568,10 +632,10 @@ impl Flow<'_, '_> {
         };
         let mut targets = Vec::new();
         for part in value.alternatives() {
-            if let Known(id) = part {
+            if let Known(id) = part.bare() {
                 targets.push((id.clone(), via));
             }
-            if let Module(module) = part
+            if let Module(module) = part.bare()
                 && let Known(id) = self
                     .graph
                     .lookup(module, "default", true, &mut HashSet::new())
@@ -583,7 +647,7 @@ impl Flow<'_, '_> {
             if let Instance {
                 class,
                 exact: false,
-            } = part
+            } = part.bare()
             {
                 let children = lineage(&self.graph.derived, class);
                 for method in children
@@ -620,7 +684,7 @@ impl Flow<'_, '_> {
 
     fn callback(&mut self, value: &Value, kind: EdgeKind, via: &'static str) {
         for part in value.alternatives() {
-            if let Known(id) = part {
+            if let Known(id) = part.bare() {
                 self.edge(id, kind, via);
             }
         }
@@ -640,7 +704,15 @@ impl Flow<'_, '_> {
                     .map(|(k, v)| (k.clone(), v.clone())),
             );
             for (i, p) in items(&node["params"]).enumerate() {
-                let ty = self.ty(env, &p["typeAnnotation"]);
+                let left = if kind(p) == "AssignmentPattern" {
+                    &p["left"]
+                } else {
+                    p
+                };
+                let mut ty = self.ty(env, &left["typeAnnotation"]);
+                if ty == Unknown && kind(p) == "AssignmentPattern" {
+                    ty = self.value(env, &p["right"]);
+                }
                 let arg = self
                     .graph
                     .args
@@ -649,10 +721,12 @@ impl Flow<'_, '_> {
                     .unwrap_or_default();
                 let value = if ty != Unknown {
                     ty
+                } else if arg == Unknown {
+                    Unknown
                 } else if matches!(arg.bare(), Known(_)) {
-                    Var(Box::new(arg))
+                    Var(Box::new(Param(Box::new(arg))))
                 } else {
-                    arg
+                    Param(Box::new(arg))
                 };
                 self.bind(&mut scope, p, value);
             }
@@ -672,7 +746,7 @@ impl Flow<'_, '_> {
             let body = &node["body"];
             flow.visit(body, &mut scope);
             if !self.emit && node["expression"] == true {
-                let result = self.value(&scope, body);
+                let result = self.value(&scope, body).strip_param();
                 record(&mut self.graph.returns, id.clone(), result);
             }
             if !self.emit && ty != Unknown {
@@ -711,6 +785,18 @@ impl Flow<'_, '_> {
                 return;
             }
             "CallExpression" | "NewExpression" => self.call(node, env),
+            "MemberExpression" if self.emit => {
+                let val = self
+                    .graph
+                    .property(&self.value(env, &node["object"]), member(node));
+                for part in val.alternatives() {
+                    if let Known(id) = part.bare()
+                        && self.graph.getters.contains(id)
+                    {
+                        self.edge(id, EdgeKind::Call, "");
+                    }
+                }
+            }
             "ClassDeclaration" | "ClassExpression" => {
                 if let Some(class) = self.definition(node).map(str::to_owned) {
                     for member in items(&node["body"]["body"]) {
@@ -782,7 +868,7 @@ impl Flow<'_, '_> {
             }
             "AssignmentExpression" => self.assign(env, &node["left"], &node["right"]),
             "ReturnStatement" if !self.emit => {
-                let value = self.value(env, &node["argument"]);
+                let value = self.value(env, &node["argument"]).strip_param();
                 record(&mut self.graph.returns, self.from.into(), value);
             }
             "ExportDefaultDeclaration" if !routine(&node["declaration"]) => {
@@ -811,8 +897,12 @@ impl Flow<'_, '_> {
                 }
             }
             "ArrayPattern" => {
-                for p in items(&pattern["elements"]) {
-                    self.bind(env, p, self.graph.property(&value, ""));
+                for (i, p) in items(&pattern["elements"]).enumerate() {
+                    let elem = union(value.alternatives().map(|v| match v.bare() {
+                        Tuple(items) => items.get(i).cloned().unwrap_or(Unknown),
+                        other => self.graph.property(other, ""),
+                    }));
+                    self.bind(env, p, elem);
                 }
             }
             "AssignmentPattern" => self.bind(env, &pattern["left"], value),
