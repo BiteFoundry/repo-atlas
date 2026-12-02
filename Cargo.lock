@@ -111,6 +111,7 @@ dependencies = [
  "atlas-cpp",
  "atlas-engine",
  "atlas-extract",
+ "atlas-go",
  "atlas-model",
  "atlas-pack",
  "atlas-py",

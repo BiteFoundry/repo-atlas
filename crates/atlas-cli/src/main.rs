@@ -153,6 +153,8 @@ struct BuildArgs {
 enum Lang {
     Rust,
     Cpp,
+    #[value(aliases = ["golang"])]
+    Go,
     Python,
     #[value(aliases = ["typescript", "js", "javascript"])]
     Ts,
@@ -174,6 +176,9 @@ fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
         .any(|f| dir.join(f).is_file());
     if cpp {
         return Lang::Cpp;
+    }
+    if dir.join("go.mod").is_file() || dir.join("go.work").is_file() || has_ext(dir, &["go"]) {
+        return Lang::Go;
     }
     if dir.join("pyproject.toml").is_file()
         || dir.join("setup.py").is_file()
@@ -716,10 +721,10 @@ fn build_python_or_ts(
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let config = load_config(dir, config_path)?;
-    let (display, language) = if lang == Lang::Ts {
-        ("TS/JS", "typescript")
-    } else {
-        ("Python", "python")
+    let (display, language) = match lang {
+        Lang::Ts => ("TS/JS", "typescript"),
+        Lang::Go => ("Go", "go"),
+        _ => ("Python", "python"),
     };
     let name = name
         .or_else(|| config.repo.name.clone())
@@ -744,25 +749,39 @@ fn build_python_or_ts(
         version: config.repo.version,
         lang: Some(language.into()),
     };
-    let (atlas, files) = if lang == Lang::Ts {
-        let mut built = atlas_ts::build(&atlas_ts::Options {
-            dir: dir.to_path_buf(),
-            repo,
-            commit,
-            exclude: config.exclude,
-        })?;
-        merge::ensure_ts_commands(&mut built.atlas);
-        (built.atlas, built.files)
-    } else {
-        let mut built = atlas_py::build(&atlas_py::Options {
-            dir: dir.to_path_buf(),
-            repo,
-            commit,
-            exclude: config.exclude.clone(),
-        })?;
-        merge::ensure_py_commands(&mut built.atlas);
-        merge::build_and_merge_ts(&mut built.atlas, dir, &config.exclude)?;
-        (built.atlas, built.files)
+    let (atlas, files) = match lang {
+        Lang::Ts => {
+            let mut built = atlas_ts::build(&atlas_ts::Options {
+                dir: dir.to_path_buf(),
+                repo,
+                commit,
+                exclude: config.exclude,
+            })?;
+            merge::ensure_ts_commands(&mut built.atlas);
+            (built.atlas, built.files)
+        }
+        Lang::Go => {
+            let mut built = atlas_go::build(&atlas_go::Options {
+                dir: dir.to_path_buf(),
+                repo,
+                commit,
+                exclude: config.exclude.clone(),
+            })?;
+            merge::ensure_go_commands(&mut built.atlas);
+            merge::build_and_merge_ts(&mut built.atlas, dir, &config.exclude)?;
+            (built.atlas, built.files)
+        }
+        _ => {
+            let mut built = atlas_py::build(&atlas_py::Options {
+                dir: dir.to_path_buf(),
+                repo,
+                commit,
+                exclude: config.exclude.clone(),
+            })?;
+            merge::ensure_py_commands(&mut built.atlas);
+            merge::build_and_merge_ts(&mut built.atlas, dir, &config.exclude)?;
+            (built.atlas, built.files)
+        }
     };
     let data = serde_json::to_value(&atlas).context("데이터 직렬화")?;
     let checked = validate(&data);
@@ -883,7 +902,7 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
             stdout,
         );
     }
-    if matches!(lang, Lang::Python | Lang::Ts) {
+    if matches!(lang, Lang::Python | Lang::Ts | Lang::Go) {
         let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
         return build_python_or_ts(lang, &dir, &out, name, config.as_deref(), stdout);
     }
@@ -1111,6 +1130,14 @@ mod tests {
     }
 
     #[test]
+    fn go_flags_select_go() {
+        for alias in ["go", "golang"] {
+            let cli = Cli::try_parse_from(["repo-atlas", "build", ".", "--lang", alias]).unwrap();
+            assert!(matches!(cli.command, Command::Build(args) if args.lang == Some(Lang::Go)));
+        }
+    }
+
+    #[test]
     fn detect_typescript_preserves_backend_priority() {
         let dir = std::env::temp_dir().join(format!("atlas-detect-ts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1125,6 +1152,7 @@ mod tests {
             ("script.tcl", Lang::Tcl),
             ("app.ts", Lang::Ts),
             ("pyproject.toml", Lang::Python),
+            ("go.mod", Lang::Go),
             ("CMakeLists.txt", Lang::Cpp),
             ("Cargo.toml", Lang::Rust),
         ];

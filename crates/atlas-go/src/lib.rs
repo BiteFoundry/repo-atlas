@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod entries;
+mod parse;
+mod resolve;
+
+use atlas_extract::config::Config;
 use atlas_model::{
     Atlas,
-    schema::{Base, BaseCommit, Repo},
+    schema::{Base, BaseCommit, Crate, Repo},
 };
 use serde::Serialize;
 use std::{collections::HashMap, path::PathBuf};
@@ -26,8 +31,25 @@ pub struct GoExport {
 }
 
 pub fn build(options: &Options) -> anyhow::Result<Built> {
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&tree_sitter_go::LANGUAGE.into())?;
+    let config = Config {
+        exclude: options.exclude.clone(),
+        ..Config::default()
+    };
+    let project = parse::Project::load(&options.dir, &config)?;
+    let mut graph = resolve::extract(&project);
+    let crates: Vec<Crate> = parse::packages(&project)
+        .into_keys()
+        .map(|id| Crate {
+            name: id.clone(),
+            id,
+        })
+        .collect();
+    graph
+        .entries
+        .export
+        .functions
+        .extend(graph.functions.keys().map(|id| (id.clone(), id.clone())));
+    let tests = (!graph.entries.tests.is_empty()).then_some(graph.entries.tests);
     Ok(Built {
         atlas: Atlas {
             schema: atlas_model::SCHEMA.into(),
@@ -36,23 +58,23 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
                 ..options.repo.clone()
             },
             index: None,
-            crates: Vec::new(),
+            crates,
             base: Base {
                 test_coverage: None,
                 commit: options.commit.clone(),
-                functions: Vec::new(),
-                edges: Vec::new(),
-                commands: Vec::new(),
+                functions: graph.functions.into_values().collect(),
+                edges: graph.edges.into_values().collect(),
+                commands: graph.entries.commands,
                 tests: None,
             },
             commits: None,
-            tests: None,
+            tests,
             couplings: None,
             policy: None,
             ui: None,
             statechart: None,
         },
-        export: GoExport::default(),
-        files: 0,
+        export: graph.entries.export,
+        files: project.files.len(),
     })
 }

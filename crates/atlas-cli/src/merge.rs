@@ -234,6 +234,45 @@ pub fn ensure_ts_commands(atlas: &mut Atlas) {
     ensure_module_commands(atlas, "ts", "TS", "ENTRY");
 }
 
+/// Ensures standalone Go library graphs without `main`/HTTP/CLI registrations still expose
+/// package entry points so `atlas_model::validate` (`cmd_none`) succeeds.
+pub fn ensure_go_commands(atlas: &mut Atlas) {
+    if !atlas.base.commands.is_empty() {
+        return;
+    }
+    let mut by_pkg: HashMap<&str, (&str, &str, bool)> = HashMap::new();
+    for f in &atlas.base.functions {
+        let exported = f
+            .name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase())
+            && !f.name.contains('.')
+            && !f.file.ends_with("_test.go");
+        by_pkg
+            .entry(&f.krate)
+            .and_modify(|cur| {
+                if exported && !cur.2 {
+                    *cur = (&f.id, &f.file, true);
+                }
+            })
+            .or_insert((&f.id, &f.file, exported));
+    }
+    let mut pkgs: Vec<_> = by_pkg.into_iter().collect();
+    pkgs.sort_by_key(|(pkg, _)| *pkg);
+    for (pkg, (id, file, _)) in pkgs {
+        atlas.base.commands.push(Command {
+            id: format!("go:pkg:{pkg}"),
+            group: "Go".into(),
+            verb: "PKG".into(),
+            label: pkg.into(),
+            root: id.into(),
+            desc: None,
+            reg: Some(format!("{file}:1")),
+        });
+    }
+}
+
 fn ensure_module_commands(atlas: &mut Atlas, prefix: &str, group: &str, verb: &str) {
     if !atlas.base.commands.is_empty() {
         return;

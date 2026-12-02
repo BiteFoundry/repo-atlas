@@ -19,6 +19,7 @@ atlas-cpp.workspace = true
 atlas-py.workspace = true
 atlas-tcl.workspace = true
 atlas-ts.workspace = true
+atlas-go.workspace = true
 atlas-tui.workspace = true
 atlas-pack = { workspace = true, features = ["clap"] }
 serde.workspace = true
