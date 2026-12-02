@@ -1,0 +1,362 @@
+use atlas_model::{
+    hash::body_hash,
+    schema::{BaseCommit, Confidence, Repo},
+};
+use atlas_py::{Built, Options, build};
+use pretty_assertions::assert_eq;
+use std::{collections::BTreeSet, path::PathBuf, process::Command};
+
+fn fixture() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/py-core")
+}
+
+fn extract() -> Built {
+    build(&Options {
+        dir: fixture(),
+        repo: Repo {
+            name: "py-core".into(),
+            lang: None,
+            badge: None,
+            example: Some(true),
+            version: None,
+        },
+        commit: BaseCommit {
+            sha: "fixture".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        exclude: vec![],
+    })
+    .unwrap()
+}
+
+#[test]
+fn fixture_matches_model_and_bridge_exports() {
+    let built = extract();
+    let report = atlas_model::validate(&serde_json::to_value(&built.atlas).unwrap());
+    assert!(report.ok(), "{report:#?}");
+    assert_eq!(built.files, 8);
+    assert_eq!(built.atlas.repo.lang.as_deref(), Some("python"));
+    assert_eq!(
+        built
+            .atlas
+            .crates
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        ["run", "sample"]
+    );
+
+    let base = &built.atlas.base;
+    fn short(id: &str) -> &str {
+        id.strip_prefix("sample.core::").unwrap_or(id)
+    }
+    let expected = [
+        "Helper",
+        "Helper.work",
+        "Root",
+        "Root.invoke",
+        "Root.work",
+        "Left",
+        "Right",
+        "Right.work",
+        "Worker",
+        "Worker.__init__",
+        "Worker.classify",
+        "Worker.construct",
+        "Worker.ready",
+        "Worker.run",
+        "Worker.via_super",
+        "<module>",
+        "helper",
+        "alternate",
+        "typed",
+        "factory",
+        "launch",
+        "callbacks",
+        "task",
+        "spawn",
+        "test_launch",
+        "run::<module>",
+        "sample.registrations::<module>",
+        "sample.registrations::cli",
+        "sample.registrations::refresh",
+        "sample.registrations::route",
+        "sample.registrations::register",
+        "sample.registrations::native",
+        "sample.registrations::native_package",
+        "sample.registrations::unresolved",
+    ];
+    assert_eq!(
+        base.functions
+            .iter()
+            .map(|f| short(&f.id))
+            .collect::<BTreeSet<_>>(),
+        expected.into_iter().collect()
+    );
+    let helper = base
+        .functions
+        .iter()
+        .find(|f| f.id == "sample.core::helper")
+        .unwrap();
+    assert_eq!(helper.file, "src/sample/core.py");
+    assert_eq!(helper.line, 5);
+    assert_eq!(
+        helper.summary.as_deref(),
+        Some("Return the supplied value.")
+    );
+    assert_eq!(
+        helper.doc.as_deref(),
+        Some("Return the supplied value.\nThe input is returned unchanged.")
+    );
+    assert!(helper.code.starts_with("def helper("));
+    assert_eq!(helper.hash, body_hash(&helper.code));
+
+    let expected = [
+        ("run::<module>", "callbacks", "call", ""),
+        ("run::<module>", "launch", "call", ""),
+        ("run::<module>", "test_launch", "call", ""),
+        ("<module>", "Helper", "call", ""),
+        ("<module>", "Left", "call", ""),
+        ("<module>", "Right", "call", ""),
+        ("<module>", "Root", "call", ""),
+        ("<module>", "Worker", "call", ""),
+        ("Helper.work", "helper", "call", ""),
+        ("Right.work", "helper", "call", ""),
+        ("Root.invoke", "Root.work", "call", ""),
+        ("Root.invoke", "Right.work", "dyn", "py dyn"),
+        ("Root.work", "alternate", "call", ""),
+        ("Worker.classify", "Worker.construct", "call", ""),
+        ("Worker.construct", "Worker.__init__", "call", ""),
+        ("Worker.ready", "Helper.work", "call", ""),
+        ("Worker.run", "Helper.work", "call", ""),
+        ("Worker.run", "Worker.via_super", "call", ""),
+        ("Worker.via_super", "Root.invoke", "call", ""),
+        ("callbacks", "helper", "call", "py callback"),
+        ("callbacks", "helper", "spawn", "py spawn"),
+        ("launch", "Worker.__init__", "call", ""),
+        ("launch", "Worker.run", "call", ""),
+        ("launch", "alternate", "dyn", "py dict"),
+        ("launch", "factory", "call", ""),
+        ("launch", "helper", "dyn", "py var"),
+        ("launch", "typed", "call", ""),
+        ("spawn", "task", "spawn", "py spawn"),
+        ("task", "helper", "call", ""),
+        ("test_launch", "launch", "call", ""),
+        ("typed", "Helper.work", "call", ""),
+        ("sample.registrations::cli", "helper", "call", ""),
+        ("sample.registrations::refresh", "helper", "call", ""),
+        ("sample.registrations::route", "helper", "call", ""),
+    ];
+    assert_eq!(
+        base.edges
+            .iter()
+            .map(|edge| {
+                let via = edge.via.as_deref().unwrap_or_default();
+                assert_eq!(edge.conf, (!via.is_empty()).then_some(Confidence::Inferred));
+                (short(&edge.from), short(&edge.to), edge.kind.as_str(), via)
+            })
+            .collect::<BTreeSet<_>>(),
+        expected.into_iter().collect()
+    );
+
+    let commands = [
+        ("CLI", "MAIN", "run", "run::<module>", "run.py:9"),
+        (
+            "CLI",
+            "CLI",
+            "cli",
+            "sample.registrations::cli",
+            "src/sample/registrations.py:14",
+        ),
+        (
+            "CLI",
+            "CLI",
+            "refresh",
+            "sample.registrations::refresh",
+            "src/sample/registrations.py:18",
+        ),
+        (
+            "HTTP API",
+            "POST",
+            "/refresh",
+            "sample.registrations::route",
+            "src/sample/registrations.py:22",
+        ),
+        (
+            "Py UI",
+            "UI",
+            "Run",
+            "sample.core::helper",
+            "src/sample/registrations.py:28",
+        ),
+        (
+            "Py UI",
+            "UI",
+            "<Return>",
+            "sample.core::helper",
+            "src/sample/registrations.py:28",
+        ),
+        (
+            "Py UI",
+            "SIGNAL",
+            "button.clicked",
+            "sample.core::helper",
+            "src/sample/registrations.py:31",
+        ),
+    ];
+    assert_eq!(
+        base.commands
+            .iter()
+            .map(|cmd| (
+                cmd.group.as_str(),
+                cmd.verb.as_str(),
+                cmd.label.as_str(),
+                cmd.root.as_str(),
+                cmd.reg.as_deref().unwrap(),
+            ))
+            .collect::<BTreeSet<_>>(),
+        commands.into_iter().collect()
+    );
+    let [test] = built.atlas.tests.as_deref().unwrap() else {
+        panic!("one pytest test expected")
+    };
+    assert_eq!(test.framework.as_deref(), Some("pytest"));
+    assert_eq!(test.entry.as_deref().unwrap(), ["sample.core::test_launch"]);
+
+    let export = &built.export;
+    assert_eq!(
+        export.functions["sample.core::Worker.run"],
+        "sample.core::Worker.run"
+    );
+    assert_eq!(
+        export.functions["sample.core.Worker.run"],
+        "sample.core::Worker.run"
+    );
+    let [ui] = export.unresolved_ui_commands.as_slice() else {
+        panic!("{:?}", export.unresolved_ui_commands)
+    };
+    assert_eq!(
+        (
+            &*ui.group,
+            &*ui.verb,
+            &*ui.label,
+            &*ui.module,
+            &*ui.attr,
+            &*ui.reg
+        ),
+        (
+            "Py UI",
+            "UI",
+            "Native",
+            "extension",
+            "callback",
+            "src/sample/registrations.py:29"
+        )
+    );
+    let [ctypes] = export.ctypes_calls.as_slice() else {
+        panic!("{:?}", export.ctypes_calls)
+    };
+    assert_eq!(
+        (
+            &*ctypes.from_id,
+            &*ctypes.symbol,
+            &*ctypes.file,
+            ctypes.line
+        ),
+        (
+            "sample.registrations::native",
+            "c_step",
+            "src/sample/registrations.py",
+            35
+        )
+    );
+    let external = export
+        .external_calls
+        .iter()
+        .filter(|call| call.module.starts_with("extension") || call.module == "sample._native")
+        .map(|call| {
+            (
+                &*call.from_id,
+                &*call.module,
+                &*call.attr,
+                call.class_name.as_deref(),
+                &*call.file,
+                call.line,
+            )
+        })
+        .collect::<Vec<_>>();
+    let native = "sample.registrations::native";
+    let file = "src/sample/registrations.py";
+    assert_eq!(
+        external,
+        [
+            (native, "extension", "reset", None, file, 36),
+            (native, "extension.api", "Counter", None, file, 37),
+            (native, "extension.api", "bump", Some("Counter"), file, 38),
+            (native, "extension.api", "reset", None, file, 39),
+            (
+                "sample.registrations::native_package",
+                "sample._native",
+                "step",
+                None,
+                file,
+                49
+            ),
+        ]
+    );
+}
+
+#[test]
+#[ignore = "requires python on PATH"]
+fn runtime_trace_has_full_workspace_pair_recall() {
+    let built = extract();
+    let output = Command::new("python")
+        .args([
+            "scripts/py-trace.py",
+            "fixtures/py-core",
+            "fixtures/py-core/run.py",
+        ])
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let trace: Vec<[String; 2]> = serde_json::from_slice(&output.stdout).unwrap();
+    let pairs: BTreeSet<_> = trace
+        .iter()
+        .filter(|[from, to]| from != "<top>" && !to.starts_with("c:"))
+        .map(|[from, to]| (from.clone(), to.clone()))
+        .collect();
+
+    let functions = built
+        .atlas
+        .base
+        .functions
+        .into_iter()
+        .map(|f| (f.id, format!("{}::{}", f.file, f.name)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let extracted = built
+        .atlas
+        .base
+        .edges
+        .into_iter()
+        .map(|edge| (functions[&edge.from].clone(), functions[&edge.to].clone()))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(pairs.len(), 22);
+    let missing: Vec<_> = pairs.difference(&extracted).collect();
+    assert!(
+        missing.is_empty(),
+        "missing executed workspace pairs: {missing:?}"
+    );
+    println!(
+        "{}/{} executed workspace pairs recalled",
+        pairs.len() - missing.len(),
+        pairs.len()
+    );
+}
