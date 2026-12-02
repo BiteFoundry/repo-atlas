@@ -33,6 +33,12 @@ fn rustc(compiler: OsString, mut args: Vec<OsString>) -> io::Result<i32> {
 #[derive(Deserialize)]
 struct Atlas {
     base: Base,
+    repo: Option<Repo>,
+}
+
+#[derive(Deserialize)]
+struct Repo {
+    lang: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +49,8 @@ struct Base {
 #[derive(Deserialize)]
 struct Function {
     id: String,
+    #[serde(default)]
+    name: String,
     file: String,
     line: u32,
     #[serde(default)]
@@ -92,13 +100,25 @@ fn main() -> Result<()> {
     let input = fs::read(&atlas).with_context(|| atlas.display().to_string())?;
     let atlas: Atlas =
         serde_json::from_slice(input.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&input))?;
-    let index = DebugIndex::new(
-        atlas
-            .base
-            .functions
-            .iter()
-            .map(|f| (f.file.as_str(), f.line, f.id.as_str(), f.code.as_str())),
-    );
+    let functions = atlas.base.functions.iter();
+    let index = if matches!(
+        atlas.repo.and_then(|r| r.lang).as_deref(),
+        Some("c" | "cpp")
+    ) {
+        DebugIndex::new_cpp(functions.map(|f| {
+            (
+                f.file.as_str(),
+                f.line,
+                f.id.as_str(),
+                f.name.as_str(),
+                f.code.as_str(),
+            )
+        }))
+    } else {
+        DebugIndex::new(
+            functions.map(|f| (f.file.as_str(), f.line, f.id.as_str(), f.code.as_str())),
+        )
+    };
     let mut files = Vec::new();
     ir_files(&ir_dir, &mut files).with_context(|| ir_dir.display().to_string())?;
     if files.is_empty() {

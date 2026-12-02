@@ -1,6 +1,7 @@
-//! Workspace LLVM IR evidence for monomorphized Rust calls and vtable entries.
+//! Workspace LLVM IR evidence for calls and vtable entries.
 
 use serde::Serialize;
+use serde::ser::SerializeStruct;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
@@ -18,8 +19,16 @@ pub struct Input {
     pub expected_targets: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lang {
+    #[default]
+    Rust,
+    Cpp,
+}
+
 /// Exact Atlas source keys. Keep all IDs at a shared key so projection can detect ambiguity.
 pub struct DebugIndex {
+    lang: Lang,
     files: HashMap<String, HashMap<DebugKey, Vec<usize>>>,
     ids: Vec<String>,
     trait_lines: HashSet<CallLine>,
@@ -28,6 +37,7 @@ pub struct DebugIndex {
 impl DebugIndex {
     pub fn new<'a>(functions: impl IntoIterator<Item = (&'a str, u32, &'a str, &'a str)>) -> Self {
         let mut index = Self {
+            lang: Lang::Rust,
             files: HashMap::new(),
             ids: Vec::new(),
             trait_lines: HashSet::new(),
@@ -55,8 +65,70 @@ impl DebugIndex {
         index
     }
 
+    pub fn new_cpp<'a>(
+        functions: impl IntoIterator<Item = (&'a str, u32, &'a str, &'a str, &'a str)>,
+    ) -> Self {
+        let mut index = Self {
+            lang: Lang::Cpp,
+            files: HashMap::new(),
+            ids: Vec::new(),
+            trait_lines: HashSet::new(),
+        };
+        let mut ids = HashMap::new();
+        let mut headers = HashMap::<String, HashMap<DebugKey, Vec<usize>>>::new();
+        for (file, line, id, name, code) in functions {
+            let i = *ids.entry(id).or_insert_with(|| {
+                index.ids.push(id.into());
+                index.ids.len() - 1
+            });
+            let name = cpp_short_name(name);
+            let file = file.replace('\\', "/");
+            let keys = index.files.entry(file.clone()).or_default();
+            insert_key(keys, (line, name.into()), i);
+            let header = code.split_once('{').map_or(code, |(header, _)| header);
+            if let Some((signature, _)) = header.split_once('(')
+                && let Some(spelling) = signature
+                    .trim_end()
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                && !spelling.is_empty()
+                && name
+                    .strip_suffix(spelling)
+                    .is_some_and(|prefix| prefix.ends_with('_'))
+            {
+                // A TU can compile a C header with an optional macro namespace prefix.
+                insert_key(
+                    headers.entry(file.clone()).or_default(),
+                    (line, spelling.into()),
+                    i,
+                );
+            }
+            // Atlas records the extent start. Clang can point at the name or opening brace.
+            if let Some((_, later)) = header.split_once('\n') {
+                let keys = headers.entry(file).or_default();
+                for offset in 1..=later.split('\n').count() as u32 {
+                    insert_key(keys, (line + offset, name.into()), i);
+                }
+            }
+        }
+        for (file, aliases) in headers {
+            let exact = index.files.entry(file).or_default();
+            for (key, ids) in aliases {
+                exact.entry(key).or_insert(ids);
+            }
+        }
+        index
+    }
+
     pub(crate) fn track_trait_lines(&mut self, lines: impl IntoIterator<Item = CallLine>) {
         self.trait_lines.extend(lines);
+    }
+}
+
+fn insert_key(keys: &mut HashMap<DebugKey, Vec<usize>>, key: DebugKey, id: usize) {
+    let ids = keys.entry(key).or_default();
+    if !ids.contains(&id) {
+        ids.push(id);
     }
 }
 
@@ -72,6 +144,10 @@ pub struct Scan {
     pub ir_bytes: u64,
     pub parse_ms: f64,
     pub contract_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_definitions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmapped_workspace_definitions: Option<usize>,
     #[serde(skip)]
     pub(crate) mapped_units: usize,
     #[serde(skip)]
@@ -98,12 +174,27 @@ pub(crate) struct TraitCalls {
     pub(crate) dynamic: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug)]
 pub struct Pair {
     pub from: String,
     pub to: String,
     pub sample_ir_chain: Vec<Step>,
+    pub direct: bool,
+    lang: Lang,
+}
+
+impl Serialize for Pair {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let cpp = self.lang == Lang::Cpp;
+        let mut s = serializer.serialize_struct("Pair", 3 + usize::from(cpp))?;
+        s.serialize_field("from", &self.from)?;
+        s.serialize_field("to", &self.to)?;
+        s.serialize_field("sampleIrChain", &self.sample_ir_chain)?;
+        if cpp {
+            s.serialize_field("direct", &self.direct)?;
+        }
+        s.end()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +222,8 @@ struct Module {
     ambiguous: usize,
     ssa: usize,
     workspace_unit: bool,
+    workspace_definitions: usize,
+    unmapped_workspace_definitions: usize,
 }
 
 struct Definition {
@@ -223,6 +316,41 @@ fn drop_glue(symbol: &str) -> bool {
         || symbol.starts_with("core::ptr::drop_glue")
 }
 
+fn cpp_short_name(name: &str) -> &str {
+    let short = name.split(['(', '<']).next().unwrap();
+    let scope = if short.starts_with("operator") {
+        0
+    } else {
+        short
+            .find("::operator")
+            .or_else(|| short.rfind("::"))
+            .map_or(0, |i| i + 2)
+    };
+    let name = &name[scope..];
+    if let Some(op) = name.strip_prefix("operator") {
+        let token = ["()", "<=>", "<<=", "<<", "<=", "<"]
+            .into_iter()
+            .find(|token| op.starts_with(token));
+        if let Some(token) = token {
+            return &name[.."operator".len() + token.len()];
+        }
+    }
+    name.split(['(', '<']).next().unwrap().trim_end()
+}
+
+fn vtable_slots(line: &str) -> impl Iterator<Item = &str> {
+    line.split("ptr @")
+        .skip(1)
+        .filter_map(|slot| ident(slot).map(|(symbol, _)| symbol))
+}
+
+fn cpp_vtable_method(symbol: &str) -> bool {
+    !["_ZTI", "_ZTS", "??_R", "alloc_"]
+        .iter()
+        .any(|prefix| symbol.starts_with(prefix))
+        && !matches!(symbol, "__cxa_pure_virtual" | "_purecall")
+}
+
 fn ident(s: &str) -> Option<(&str, &str)> {
     if let Some(quoted) = s.strip_prefix('"') {
         return quoted.split_once('"');
@@ -294,6 +422,9 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
     let mut module = Module::default();
     let mut meta = Metadata::default();
     let mut subprograms = Vec::new();
+    let cpp = index.lang == Lang::Cpp;
+    let mut vtable_storage = HashMap::new();
+    let mut vtable_aliases = Vec::new();
     let (mut body, mut pending) = (false, false);
     let mut bytes = Vec::new();
     let mut line_no = 0;
@@ -347,15 +478,36 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
                     });
                 }
             }
-        } else if bytes.starts_with(b"@vtable.")
+        } else if (bytes.starts_with(b"@vtable.") || cpp && bytes.starts_with(b"@"))
             && let Ok(line) = str::from_utf8(&bytes)
         {
-            for slot in line.split("ptr @").skip(1) {
-                if let Some((symbol, _)) = ident(slot)
-                    && !symbol.starts_with("alloc_")
-                    && !drop_glue(symbol)
-                {
-                    module.vtable.insert(symbol.into());
+            if !cpp && line.starts_with("@vtable.") {
+                module.vtable.extend(
+                    vtable_slots(line)
+                        .filter(|s| !s.starts_with("alloc_") && !drop_glue(s))
+                        .map(str::to_owned),
+                );
+            } else if cpp && let Some((symbol, rhs)) = line[1..].split_once(" = ") {
+                let symbol = symbol.trim_matches('"');
+                if symbol.starts_with("??_7") || symbol.starts_with("_ZTV") {
+                    if rhs.contains("alias ") {
+                        vtable_aliases.extend(vtable_slots(rhs).take(1).map(str::to_owned));
+                    } else {
+                        module.vtable.extend(
+                            vtable_slots(rhs)
+                                .filter(|s| cpp_vtable_method(s))
+                                .map(str::to_owned),
+                        );
+                    }
+                } else if rhs.contains("ptr @\"??_R4") {
+                    // With MSVC RTTI the named vftable is an alias past the RTTI pointer.
+                    vtable_storage.insert(
+                        symbol.to_owned(),
+                        vtable_slots(rhs)
+                            .filter(|s| cpp_vtable_method(s))
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>(),
+                    );
                 }
             }
         } else if bytes.starts_with(b"!")
@@ -379,11 +531,14 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
                 "!DICompileUnit" => meta.unit = file_id(),
                 "!DISubprogram" => {
                     let name = text(fields, "name: ").unwrap_or_default();
-                    let name = name
-                        .split('<')
-                        .next()
-                        .unwrap_or(&name)
-                        .trim_end_matches("::");
+                    let name = if cpp {
+                        cpp_short_name(&name)
+                    } else {
+                        name.split('<')
+                            .next()
+                            .unwrap_or(&name)
+                            .trim_end_matches("::")
+                    };
                     let line = field(fields, ", line: ").and_then(number).unwrap_or(0);
                     subprograms.push((
                         id,
@@ -414,6 +569,11 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
         }
         bytes.clear();
     }
+    for alias in vtable_aliases {
+        if let Some(slots) = vtable_storage.remove(&alias) {
+            module.vtable.extend(slots);
+        }
+    }
 
     // A linked dependency can be present in a reused Cargo tree. Use its compile unit,
     // not a workspace filename in one of its inlined frames, to select modules.
@@ -424,13 +584,29 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
         return Ok(Module::default());
     }
     module.workspace_unit = meta.unit.is_some();
+    let mut workspace_debug = HashSet::new();
+    let symbols: HashMap<_, _> = module
+        .definitions
+        .iter()
+        .filter(|_| cpp)
+        .filter_map(|d| d.debug.map(|id| (id, d.symbol.as_str())))
+        .collect();
     for (id, file, line, name) in subprograms {
-        let frame = if drop_glue(&name) {
+        let file = file.and_then(|file| meta.files.get(&file));
+        if cpp && file.is_some() {
+            workspace_debug.insert(id);
+        }
+        let frame = if !cpp && drop_glue(&name) {
             Frame::Drop
         } else if let Some(ids) = file
-            .and_then(|file| meta.files.get(&file))
             .and_then(|file| index.files.get(file))
-            .and_then(|keys| keys.get(&(line, name)))
+            .and_then(|keys| {
+                keys.get(&(line, name)).or_else(|| {
+                    // C debug names can retain the source spelling after macro renaming.
+                    let symbol = symbols.get(&id)?;
+                    keys.get(&(line, (*symbol).into()))
+                })
+            })
         {
             if let [only] = ids.as_slice() {
                 module.mono.insert(*only);
@@ -448,7 +624,7 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
 
     let mut frames = Vec::new();
     for definition in &mut module.definitions {
-        definition.frame = if drop_glue(&definition.symbol) {
+        definition.frame = if !cpp && drop_glue(&definition.symbol) {
             Frame::Drop
         } else {
             definition
@@ -457,8 +633,16 @@ fn read_module(path: &Path, root: &str, index: &DebugIndex) -> io::Result<Module
                 .copied()
                 .unwrap_or_default()
         };
+        if definition
+            .debug
+            .is_some_and(|id| workspace_debug.contains(&id))
+        {
+            module.workspace_definitions += 1;
+            module.unmapped_workspace_definitions +=
+                usize::from(!matches!(definition.frame, Frame::Workspace(_)));
+        }
         for call in &mut definition.calls {
-            if call.symbol.as_deref().is_some_and(drop_glue) {
+            if !cpp && call.symbol.as_deref().is_some_and(drop_glue) {
                 call.boundary = Frame::Drop;
                 continue;
             }
@@ -609,7 +793,7 @@ fn graph<'a>(
     (nodes, vtable)
 }
 
-fn contract(nodes: &[Node<'_>]) -> BTreeMap<(usize, usize), Vec<Arc>> {
+fn contract(nodes: &[Node<'_>], lang: Lang) -> BTreeMap<(usize, usize, bool), Vec<Arc>> {
     let mut pairs = BTreeMap::new();
     for (start, node) in nodes.iter().enumerate() {
         let Frame::Workspace(from) = node.frame else {
@@ -635,10 +819,11 @@ fn contract(nodes: &[Node<'_>]) -> BTreeMap<(usize, usize), Vec<Arc>> {
                         _ => continue,
                     },
                 };
-                if current == start && !arc.mediated {
+                let direct = current == start && !arc.mediated;
+                if direct && lang == Lang::Rust {
                     continue;
                 }
-                pairs.entry((from, to)).or_insert_with(|| {
+                pairs.entry((from, to, direct)).or_insert_with(|| {
                     let mut chain = vec![arc];
                     let mut i = current;
                     while i != start {
@@ -682,11 +867,13 @@ pub fn scan_ir_files(workspace: &Path, files: &[PathBuf], index: &DebugIndex) ->
     let mut trait_calls = HashMap::new();
     let (nodes, vtable) = graph(&modules, &mut trait_calls);
     let id = |i: usize| index.ids[i].clone();
-    let mut pairs: Vec<_> = contract(&nodes)
+    let mut pairs: Vec<_> = contract(&nodes, index.lang)
         .into_iter()
-        .map(|((from, to), chain)| Pair {
+        .map(|((from, to, direct), chain)| Pair {
             from: id(from),
             to: id(to),
+            direct,
+            lang: index.lang,
             sample_ir_chain: chain
                 .into_iter()
                 .map(|arc| Step {
@@ -700,7 +887,7 @@ pub fn scan_ir_files(workspace: &Path, files: &[PathBuf], index: &DebugIndex) ->
                 .collect(),
         })
         .collect();
-    pairs.sort_unstable_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
+    pairs.sort_unstable_by(|a, b| (&a.from, &a.to, a.direct).cmp(&(&b.from, &b.to, b.direct)));
     Ok(Scan {
         pairs,
         mono_targets: modules
@@ -719,6 +906,14 @@ pub fn scan_ir_files(workspace: &Path, files: &[PathBuf], index: &DebugIndex) ->
         ir_bytes: sizes.iter().sum(),
         parse_ms,
         contract_ms: start.elapsed().as_secs_f64() * 1000.0,
+        workspace_definitions: (index.lang == Lang::Cpp)
+            .then(|| modules.iter().map(|m| m.workspace_definitions).sum()),
+        unmapped_workspace_definitions: (index.lang == Lang::Cpp).then(|| {
+            modules
+                .iter()
+                .map(|m| m.unmapped_workspace_definitions)
+                .sum()
+        }),
         mapped_units: modules.iter().filter(|m| m.workspace_unit).count(),
         trait_calls,
     })

@@ -2,18 +2,6 @@ use atlas_extract::mono_ir::{DebugIndex, Scan, scan_ir_files};
 use std::{env, fs};
 
 fn scan(test: &str, parts: &[&str]) -> Scan {
-    let dir = env::temp_dir().join(format!("atlas-mono-ir-{}-{test}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let files: Vec<_> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, part)| {
-            let file = dir.join(format!("{i}.ll"));
-            let root = dir.to_string_lossy().replace('\\', "/");
-            fs::write(&file, part.replace("$ROOT", &root)).unwrap();
-            file
-        })
-        .collect();
     let index = DebugIndex::new([
         ("src/lib.rs", 10, "test::caller", ""),
         (
@@ -28,9 +16,138 @@ fn scan(test: &str, parts: &[&str]) -> Scan {
         ("src/lib.rs", 60, "test::Left::collision", ""),
         ("src/lib.rs", 60, "test::Right::collision", ""),
     ]);
-    let result = scan_ir_files(&dir, &files, &index).unwrap();
+    scan_with_index(test, parts, &index)
+}
+
+fn scan_with_index(test: &str, parts: &[&str], index: &DebugIndex) -> Scan {
+    let dir = env::temp_dir().join(format!("atlas-mono-ir-{}-{test}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let files: Vec<_> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let file = dir.join(format!("{i}.ll"));
+            let root = dir.to_string_lossy().replace('\\', "/");
+            fs::write(&file, part.replace("$ROOT", &root)).unwrap();
+            file
+        })
+        .collect();
+    let result = scan_ir_files(&dir, &files, index).unwrap();
     fs::remove_dir_all(dir).unwrap();
     result
+}
+
+#[test]
+fn cpp_vtables_cover_both_abis_and_ignore_non_methods() {
+    let index = DebugIndex::new_cpp([
+        ("src/test.cc", 1, "msvc", "A::method(int)", ""),
+        ("src/test.cc", 2, "itanium", "A::~A()", ""),
+        ("src/test.cc", 3, "stub", "stub", ""),
+        ("src/test.cc", 4, "alias", "A::other", ""),
+        ("src/test.cc", 5, "macro", "prefix_func", "void func() {}"),
+    ]);
+    let result = scan_with_index(
+        "cpp-vtables",
+        &[r#"
+@"??_7A@@6B@" = constant [2 x ptr] [ptr @"?method@A@@", ptr @_purecall]
+@??_7A2 = constant [1 x ptr] [ptr @func]
+@_ZTV1A = constant [4 x ptr] [ptr @_ZTI1A, ptr @_ZTS1A, ptr @_ZN1AD2Ev, ptr @__cxa_pure_virtual]
+@anon.foo.0 = private constant [3 x ptr] [ptr @"??_R4A@@", ptr @"?other@A@@", ptr @alloc_x]
+@"??_7Alias@@6B@" = alias ptr, getelementptr inbounds ([3 x ptr], ptr @anon.foo.0, i32 0, i32 1)
+define void @"?method@A@@"() !dbg !1 {
+  ret void
+}
+define void @_ZN1AD2Ev() !dbg !2 {
+  ret void
+}
+define void @_purecall() !dbg !3 {
+  ret void
+}
+define void @"?other@A@@"() !dbg !4 {
+  ret void
+}
+define void @func() !dbg !5 {
+  ret void
+}
+!1 = distinct !DISubprogram(name: "method", file: !10, line: 1)
+!2 = distinct !DISubprogram(name: "~A", file: !10, line: 2)
+!3 = distinct !DISubprogram(name: "stub", file: !10, line: 3)
+!4 = distinct !DISubprogram(name: "other", file: !10, line: 4)
+!5 = distinct !DISubprogram(name: "func", file: !10, line: 5)
+!10 = !DIFile(filename: "src/test.cc", directory: "$ROOT")
+"#],
+        &index,
+    );
+    assert_eq!(
+        result.vtable_targets.into_iter().collect::<Vec<_>>(),
+        ["alias", "itanium", "macro", "msvc"]
+    );
+}
+
+#[test]
+fn cpp_retains_both_pair_kinds_and_the_first_inlined_workspace_boundary() {
+    let template = (
+        "src/test.cc",
+        20,
+        "next",
+        "N::next(int)",
+        "template <typename T>\nint next(T value)\n{ return value; }",
+    );
+    let index = DebugIndex::new_cpp([
+        ("src/test.cc", 10, "caller", "N::caller", ""),
+        template,
+        template,
+        ("src/test.cc", 30, "drop", "drop_glue", ""),
+    ]);
+    let result = scan_with_index(
+        "cpp-calls",
+        &[r#"
+define void @caller() !dbg !1 {
+  call void @next_int()
+  call void @next_long()
+  call void @external()
+  call void @drop_glue(), !dbg !30
+  ret void
+}
+define void @external() !dbg !4 {
+  call void @next_int()
+  ret void
+}
+define void @next_int() !dbg !2 {
+  ret void
+}
+define void @next_long() !dbg !5 {
+  ret void
+}
+define void @drop_glue() !dbg !3 {
+  ret void
+}
+!1 = distinct !DISubprogram(name: "caller", file: !10, line: 10)
+!2 = distinct !DISubprogram(name: "next<std::string>", file: !10, line: 21)
+!3 = distinct !DISubprogram(name: "rename_before_expansion", file: !10, line: 30)
+!4 = distinct !DISubprogram(name: "external", file: !11, line: 4)
+!5 = distinct !DISubprogram(name: "next<long>", file: !10, line: 22)
+!10 = !DIFile(filename: "src/test.cc", directory: "$ROOT")
+!11 = !DIFile(filename: "/stl/algorithm", directory: "")
+!30 = !DILocation(line: 30, scope: !2, inlinedAt: !31)
+!31 = !DILocation(line: 4, scope: !4, inlinedAt: !32)
+!32 = !DILocation(line: 12, scope: !1)
+"#],
+        &index,
+    );
+    assert_eq!(result.ambiguous_debug_map, 0);
+    assert_eq!(result.unmapped_workspace_definitions, Some(0));
+    let kinds: Vec<_> = result
+        .pairs
+        .iter()
+        .map(|p| (p.from.as_str(), p.to.as_str(), p.direct))
+        .collect();
+    assert_eq!(kinds, [("caller", "next", false), ("caller", "next", true)]);
+    assert!(result.mono_targets.contains("drop"));
+    assert_eq!(result.pairs[0].sample_ir_chain[0].symbol, "next");
+    let json = serde_json::to_value(result).unwrap();
+    assert_eq!(json["pairs"][0]["direct"], false);
+    assert_eq!(json["pairs"][1]["direct"], true);
 }
 
 #[test]
