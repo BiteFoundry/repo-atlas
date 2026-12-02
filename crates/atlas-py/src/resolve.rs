@@ -333,7 +333,8 @@ impl Index<'_> {
                     }
                     ("tuple" | "Tuple", args) => Value::Tuple(args.iter().map(resolve).collect()),
                     ("type" | "Type", [arg]) => self.named_type(module, arg),
-                    _ => Value::Unknown,
+                    ("Callable", _) => Value::Unknown,
+                    _ => self.instance(&self.named_type(module, &sub.value), false),
                 };
             }
             _ => {}
@@ -344,7 +345,10 @@ impl Index<'_> {
         {
             return self.annotation(module, &parsed.syntax().body, class);
         }
-        if matches!(path(expr).as_deref(), Some("Self" | "typing.Self")) {
+        if path(expr)
+            .as_deref()
+            .is_some_and(|name| name == "Self" || name.ends_with(".Self"))
+        {
             return class.map_or(Value::Unknown, |class| Value::Instance {
                 class: class.into(),
                 exact: false,
@@ -370,6 +374,9 @@ impl Index<'_> {
     }
 
     fn named_type(&self, module: &Module, expr: &Expr) -> Value {
+        if let Expr::Subscript(sub) = expr {
+            return self.named_type(module, &sub.value);
+        }
         let Some(name) = path(expr).or_else(|| literal(expr).map(str::to_owned)) else {
             return Value::Unknown;
         };
@@ -698,14 +705,22 @@ impl<'a, 'g> Flow<'a, 'g> {
     }
 
     fn returns(&self, id: &str) -> Value {
+        let inferred = self.inference.returns.get(id).cloned().unwrap_or_default();
         if let Some((module, def)) = self.index.defs.get(id)
             && let Some(expr) = &def.returns
         {
-            self.index
-                .annotation(module, expr, self.enclosing_class(id))
-        } else {
-            self.inference.returns.get(id).cloned().unwrap_or_default()
+            let value = self
+                .index
+                .annotation(module, expr, self.enclosing_class(id));
+            if value != Value::Unknown {
+                return if inferred != Value::Unknown {
+                    Value::union([value, inferred])
+                } else {
+                    value
+                };
+            }
         }
+        inferred
     }
 
     fn attribute(&self, expr: &ast::ExprAttribute) -> Value {
@@ -742,7 +757,10 @@ impl<'a, 'g> Flow<'a, 'g> {
             decorated_as(
                 def,
                 &["property", "cached_property", "functools.cached_property"],
-            )
+            ) || def
+                .decorator_list
+                .iter()
+                .any(|dec| path(&dec.expression).is_some_and(|name| name.ends_with(".setter")))
         })
     }
 
@@ -769,6 +787,32 @@ impl<'a, 'g> Flow<'a, 'g> {
                 .unwrap_or_else(|| self.index.global(&self.module.name, name.id.as_str())),
             Expr::Attribute(attr) => self.property_result(self.attribute(attr)),
             Expr::Call(call) => {
+                if let Some(name) = path(&call.func) {
+                    let short = name.rsplit('.').next().unwrap_or(name.as_str());
+                    if short == "enumerate"
+                        && let Some(arg) = call.arguments.args.first()
+                    {
+                        return Value::Seq(Box::new(Value::Tuple(vec![
+                            Value::Unknown,
+                            self.value(arg).element(),
+                        ])));
+                    }
+                    if short == "cast"
+                        && let [_, val] = call.arguments.args.as_ref()
+                    {
+                        return self.value(val);
+                    }
+                    if short == "type"
+                        && let [arg] = call.arguments.args.as_ref()
+                    {
+                        return Value::union(self.value(arg).alternatives().iter().filter_map(
+                            |v| match v {
+                                Value::Instance { class, .. } => Some(Value::Known(class.clone())),
+                                _ => None,
+                            },
+                        ));
+                    }
+                }
                 if let Expr::Attribute(attr) = call.func.as_ref()
                     && let Value::Mapping(key, value) = self.value(&attr.value)
                 {
@@ -776,6 +820,7 @@ impl<'a, 'g> Flow<'a, 'g> {
                         "items" => Value::Seq(Box::new(Value::Tuple(vec![*key, *value]))),
                         "values" => Value::Seq(value),
                         "keys" => Value::Seq(key),
+                        "get" | "pop" => *value,
                         _ => Value::Unknown,
                     };
                 }
@@ -1084,19 +1129,23 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
                 }
             }
             Stmt::Return(stmt_return) if self.collect => {
-                if let Some(expr) = &stmt_return.value
-                    && self
-                        .index
-                        .defs
-                        .get(self.from)
-                        .is_some_and(|(_, def)| def.returns.is_none())
-                {
+                if let Some(expr) = &stmt_return.value {
                     let value = self.value(expr).polymorphic();
-                    self.inference
-                        .returns
-                        .entry(self.from.into())
-                        .or_default()
-                        .merge(value);
+                    let local_fn =
+                        matches!(value.bare(), Value::Known(id) if id.contains(".<locals>."));
+                    if local_fn
+                        || self.index.defs.get(self.from).is_some_and(|(module, def)| {
+                            def.returns.as_deref().is_none_or(|ret| {
+                                self.index.annotation(module, ret, self.class) == Value::Unknown
+                            })
+                        })
+                    {
+                        self.inference
+                            .returns
+                            .entry(self.from.into())
+                            .or_default()
+                            .merge(value);
+                    }
                 }
                 visitor::walk_stmt(self, stmt);
             }
@@ -1152,7 +1201,10 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
                 };
                 let value = assign.value.as_deref().map(|expr| self.value(expr));
                 let value = value
-                    .filter(|value| !matches!(value, Value::Unknown))
+                    .filter(|value| {
+                        !matches!(value, Value::Unknown)
+                            && !matches!(value, Value::Dict(entries) if entries.is_empty())
+                    })
                     .unwrap_or_else(annotation);
                 self.assign(&assign.target, value);
             }
@@ -1231,7 +1283,7 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         if let Expr::Attribute(attr) = expr
-            && attr.ctx == ast::ExprContext::Load
+            && matches!(attr.ctx, ast::ExprContext::Load | ast::ExprContext::Store)
         {
             self.read_attribute(&self.attribute(attr));
         }
