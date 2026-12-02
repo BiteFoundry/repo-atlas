@@ -90,6 +90,8 @@ pub struct Call {
     /// taken, not what an instantiation picks
     pub inferred: bool,
     pub at: At,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_slot: Option<crate::poly::Origin>,
 }
 
 /// An automatic-storage object's scope-exit destructor candidate.
@@ -235,6 +237,8 @@ pub struct Tu {
     /// what C2-1 reads for indirect edges
     #[serde(default)]
     pub indirect: crate::indirect::Facts,
+    #[serde(default, skip_serializing_if = "crate::poly::Facts::is_empty")]
+    pub poly: crate::poly::Facts,
     /// every file the unit read: the source file, the files of `-include` and what they include,
     /// as clang names them; what the parse cache checks (C3-1, `cache.rs`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -403,6 +407,7 @@ impl Parser {
             cli: crate::cli::Facts::default(),
             tests_api: Default::default(),
             indirect: Default::default(),
+            poly: Default::default(),
             includes: Vec::new(),
             missing_include: false,
             vendored: Vec::new(),
@@ -446,20 +451,22 @@ impl Parser {
         }
         prof.lap("diagnostics");
         let root = parsed.get_entity();
+        tu.c = is_c(&unit.file, &args);
         tu.vendored = crate::vendored::libraries(root, scope);
         let mut w = Walker {
             scope,
             files: HashMap::new(),
             tu: &mut tu,
             template_infos: HashMap::new(),
+            poly: crate::poly::Collect::default(),
         };
         w.walk_decls(root);
+        w.tu.poly = w.poly.facts;
         prof.lap("walk");
         tu.http = crate::http::collect(root, scope);
         prof.lap("http");
         tu.indirect = crate::indirect::collect(root, scope, &mut tu.defs);
         prof.lap("indirect");
-        tu.c = is_c(&unit.file, &args);
         tu.tests_api = crate::tests_api::scan(root, scope, tu.c);
         (tu.includes, tu.missing_include) = includes(&parsed, unit, &args);
         prof.lap("tests_api");
@@ -563,6 +570,7 @@ struct Walker<'a, 'tu> {
     tu: &'a mut Tu,
     /// cached template receiver/forwarding metadata per primary template USR
     template_infos: HashMap<String, TemplateInfo<'tu>>,
+    poly: crate::poly::Collect<'tu>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,7 +648,7 @@ fn has_body(e: &Entity) -> bool {
 
 /// The entity a use names, mapped to its template: a function template specialization to the
 /// template, a member of a class template specialization to the template's member.
-fn origin<'tu>(mut e: Entity<'tu>) -> Entity<'tu> {
+pub(crate) fn origin<'tu>(mut e: Entity<'tu>) -> Entity<'tu> {
     for _ in 0..8 {
         match e.get_template() {
             Some(t) if t != e => e = t,
@@ -673,6 +681,12 @@ impl<'tu> Walker<'_, 'tu> {
     fn walk_decls(&mut self, parent: Entity<'tu>) {
         for e in parent.get_children() {
             let k = e.get_kind();
+            if !self.tu.c
+                && matches!(k, EntityKind::FieldDecl | EntityKind::VarDecl)
+                && self.in_repo(&e)
+            {
+                self.poly.variable(e, parent);
+            }
             if !is_container(k) && !is_function(k) {
                 continue;
             }
@@ -756,6 +770,9 @@ impl<'tu> Walker<'_, 'tu> {
             );
         let mut calls = Vec::new();
         let mut template_bindings = Vec::new();
+        if !self.tu.c {
+            self.poly.function(e);
+        }
         self.calls(e, &mut calls, &mut template_bindings);
         let mut implicit_dtors = Vec::new();
         self.collect_implicit_dtors(e, &mut implicit_dtors);
@@ -854,6 +871,7 @@ impl<'tu> Walker<'_, 'tu> {
                             dynamic: false,
                             inferred: true,
                             at,
+                            recv_slot: None,
                         });
                     }
                     continue;
@@ -913,6 +931,7 @@ impl<'tu> Walker<'_, 'tu> {
                         dynamic: true,
                         inferred: false,
                         at,
+                        recv_slot: self.poly.receiver(c, r, e),
                     });
                 }
                 continue;
@@ -922,11 +941,13 @@ impl<'tu> Walker<'_, 'tu> {
             if r_spec != r {
                 self.resolve_template_specialization(&c, r_spec, r, &usr.0, at, template_bindings);
             }
+            let dynamic = c.is_dynamic_call() && !on_value_object(&c);
             out.push(Call {
                 usr: usr.0,
-                dynamic: c.is_dynamic_call() && !on_value_object(&c),
+                dynamic,
                 inferred: false,
                 at,
+                recv_slot: dynamic.then(|| self.poly.receiver(c, r, e)).flatten(),
             });
         }
     }

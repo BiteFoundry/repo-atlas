@@ -26,6 +26,7 @@ pub mod indirect;
 pub mod libclang;
 pub mod parse;
 pub mod paths;
+pub mod poly;
 pub mod tables;
 pub mod tests_api;
 pub mod vendored;
@@ -1086,7 +1087,10 @@ impl Gather {
                 m.units.push(ui);
                 for c in calls {
                     let kept = self.kept_calls.entry((i, c.at)).or_default();
-                    if !kept.iter().any(|&k| m.calls[k].0.usr == c.usr) {
+                    if !kept.iter().any(|&k| {
+                        let prev = &m.calls[k].0;
+                        prev.usr == c.usr && prev.recv_slot == c.recv_slot
+                    }) {
                         kept.push(m.calls.len());
                         m.calls.push((c, ui));
                     }
@@ -1337,6 +1341,7 @@ fn direct_sites(
     p: &Placed,
     bases: &HashMap<String, Vec<String>>,
     c2: &tests_api::Found,
+    tus: &[Tu],
 ) -> (
     Vec<Vec<Site>>,
     Vec<u64>,
@@ -1373,6 +1378,7 @@ fn direct_sites(
         out.sort_unstable();
         out
     };
+    let origins = poly::Origins::solve(tus, by_usr.keys().copied(), &all_overrides);
     // the definition a call names: one of several of the same USR in the caller's target, else
     // in the caller's file, else the first
     let pick = |usr: &str, from: usize, unit: usize| -> Option<usize> {
@@ -1401,8 +1407,15 @@ fn direct_sites(
             } else {
                 Vec::new()
             };
+            let narrowed = c
+                .recv_slot
+                .as_ref()
+                .and_then(|recv| origins.targets(recv, &c.usr, &overrides, &all_overrides));
             if let Some(to) = pick(&c.usr, from, *unit)
                 && to != from
+                && narrowed
+                    .as_ref()
+                    .is_none_or(|set| set.contains(c.usr.as_str()))
             {
                 let dynamic = !overrides.is_empty();
                 out[from].push(Site {
@@ -1422,6 +1435,9 @@ fn direct_sites(
             }
             if c.dynamic {
                 for o in overrides {
+                    if narrowed.as_ref().is_some_and(|set| !set.contains(o)) {
+                        continue;
+                    }
                     if let Some(to) = pick(o, from, *unit)
                         && to != from
                     {
@@ -2098,7 +2114,7 @@ fn assemble(
     };
     laps.lap("ids");
     // 4. edges; indirect edges after the direct ones: a pair keeps its first kind
-    let (mut out, call_sites, edge_ctxs) = direct_sites(&placed, &bases, &c2);
+    let (mut out, call_sites, edge_ctxs) = direct_sites(&placed, &bases, &c2, &tus);
     laps.lap("edges");
     let ind = indirect::resolve(
         &tus,
