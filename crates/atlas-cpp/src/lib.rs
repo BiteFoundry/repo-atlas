@@ -843,8 +843,10 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
             Some(session.stats)
         }
         None => {
+            let mut progress = cache::progress(plain.len());
             let mut order = cache::InOrder::new(&mut gather);
             parse_all(&scope, &plain, jobs, o.worker, &mut |i, tu| {
+                progress(false);
                 order.put(i, tu)
             })?;
             None
@@ -1213,9 +1215,7 @@ fn cut_code(merged: &mut Vec<Merged>, read: &dyn Fn(&str) -> Option<String>) -> 
     codes
 }
 
-/// Each merged function's target: the CMake target listing its file; a header goes to the
-/// target, among those of the units that include it, whose sources share the most folders with
-/// it.
+/// Give each function its file's target or, for a header, the nearest source target.
 fn function_targets(
     targets: &Targets,
     scope: &Scope,
@@ -1249,7 +1249,7 @@ fn function_targets(
             }
         }
     }
-    let mut nearness: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut header_owner = HashMap::new();
     merged
         .iter()
         .map(|m| {
@@ -1260,25 +1260,24 @@ fn function_targets(
             if !targets.from_cmake {
                 return targets.index_of(&top_folder(f, top)).unwrap_or(0);
             }
-            let mut best: Option<(usize, usize)> = None;
-            for t in m
-                .units
-                .iter()
-                .filter_map(|&u| unit_targets[u])
-                .chain(header_targets[f.as_str()].iter().copied())
-            {
-                let near = *nearness.entry((t, f.as_str())).or_insert_with(|| {
-                    rel_sources[t]
+            *header_owner.entry(f.as_str()).or_insert_with(|| {
+                let nearest = rel_sources
+                    .iter()
+                    .enumerate()
+                    .map(|(t, sources)| {
+                        let near = sources.iter().map(|s| shared_dirs(s, f)).max().unwrap_or(0);
+                        (near, std::cmp::Reverse(&targets.list[t].name), t)
+                    })
+                    .max();
+                match nearest {
+                    Some((near, _, t)) if near > 0 => t,
+                    _ => header_targets[f.as_str()]
                         .iter()
-                        .map(|s| shared_dirs(s, f))
-                        .max()
-                        .unwrap_or(0)
-                });
-                if best.is_none_or(|(_, n)| near > n) {
-                    best = Some((t, near));
+                        .copied()
+                        .min_by_key(|&t| &targets.list[t].name)
+                        .unwrap_or(0),
                 }
-            }
-            best.map_or(0, |(t, _)| t)
+            })
         })
         .collect()
 }
@@ -1360,6 +1359,7 @@ fn direct_sites(
     bases: &HashMap<String, Vec<String>>,
     c2: &tests_api::Found,
     tus: &[Tu],
+    base_cleanups: &mut Vec<(usize, Site)>,
 ) -> (
     Vec<Vec<Site>>,
     Vec<u64>,
@@ -1381,7 +1381,7 @@ fn direct_sites(
         v.sort_unstable();
         v.dedup();
     }
-    let all_overrides = |usr: &str| -> Vec<&str> {
+    let collect_overrides = |usr: &str| -> Vec<&str> {
         let mut out: Vec<&str> = Vec::new();
         let mut stack = vec![usr];
         let mut seen = HashSet::from([usr]);
@@ -1396,6 +1396,11 @@ fn direct_sites(
         out.sort_unstable();
         out
     };
+    let descendants: HashMap<_, _> = overriders
+        .keys()
+        .map(|&usr| (usr, collect_overrides(usr)))
+        .collect();
+    let all_overrides = |usr: &str| descendants.get(usr).map_or(&[][..], Vec::as_slice);
     let origins = poly::Origins::solve(tus, by_usr.keys().copied(), &all_overrides);
     let template_args = tpl_inst::merged(tus.iter().map(|tu| &tu.tpl_inst));
     // the definition a call names: one of several of the same USR in the caller's target, else
@@ -1427,12 +1432,12 @@ fn direct_sites(
             let overrides = if c.dynamic {
                 all_overrides(&c.usr)
             } else {
-                Vec::new()
+                &[]
             };
             let narrowed = c
                 .recv_slot
                 .as_ref()
-                .and_then(|recv| origins.targets(recv, &c.usr, &overrides, &all_overrides));
+                .and_then(|recv| origins.targets(recv, &c.usr, overrides, &all_overrides));
             if let Some(to) = pick(&c.usr, from, *unit)
                 && to != from
                 && narrowed
@@ -1456,7 +1461,7 @@ fn direct_sites(
                 }
             }
             if c.dynamic {
-                for o in overrides {
+                for &o in overrides {
                     if narrowed.as_ref().is_some_and(|set| !set.contains(o)) {
                         continue;
                     }
@@ -1478,12 +1483,17 @@ fn direct_sites(
             if let Some(to) = pick(&dtor.usr, from, *unit)
                 && to != from
             {
-                out[from].push(Site {
+                let site = Site {
                     to,
                     kind: EdgeKind::Call,
                     inferred: true,
                     via: Some("implicit dtor".to_string()),
-                });
+                };
+                if dtor.base_cleanup {
+                    base_cleanups.push((from, site));
+                } else {
+                    out[from].push(site);
+                }
             }
         }
     }
@@ -1498,7 +1508,7 @@ fn direct_sites(
 fn resolve_template_contexts<'b>(
     p: &Placed,
     pick: &dyn Fn(&str, usize, usize) -> Option<usize>,
-    all_overrides: &dyn Fn(&str) -> Vec<&'b str>,
+    all_overrides: &dyn Fn(&str) -> &'b [&'b str],
     c2: &tests_api::Found,
     out: &mut [Vec<Site>],
 ) -> HashMap<(usize, usize), Vec<EdgeContext>> {
@@ -1519,7 +1529,7 @@ fn resolve_template_contexts<'b>(
                 let overrides = if t.dynamic {
                     all_overrides(&t.usr)
                 } else {
-                    Vec::new()
+                    &[]
                 };
                 if let Some(to) = pick(&t.usr, owner, unit)
                     && to != owner
@@ -1528,7 +1538,7 @@ fn resolve_template_contexts<'b>(
                     resolved.push((to, !overrides.is_empty()));
                 }
                 if t.dynamic {
-                    for o in overrides {
+                    for &o in overrides {
                         if let Some(to) = pick(o, owner, unit)
                             && to != owner
                             && c2.graph(to)
@@ -1914,14 +1924,6 @@ fn merge_mono_ir(
                 {
                     return !scan.defined_ids.contains(from) || scan.contains_pair(from, to);
                 }
-                if site.kind == EdgeKind::Dyn
-                    && site.via.is_none()
-                    && !scan.vtable_targets.is_empty()
-                {
-                    return scan.vtable_targets.contains(to)
-                        || scan.mono_targets.contains(to)
-                        || scan.defined_ids.contains(to);
-                }
                 true
             });
         }
@@ -2243,7 +2245,9 @@ fn assemble(
     };
     laps.lap("ids");
     // 4. edges; indirect edges after the direct ones: a pair keeps its first kind
-    let (mut out, call_sites, edge_ctxs) = direct_sites(&placed, &bases, &c2, &tus);
+    let mut base_cleanups = Vec::new();
+    let (mut out, call_sites, edge_ctxs) =
+        direct_sites(&placed, &bases, &c2, &tus, &mut base_cleanups);
     laps.lap("edges");
     let ind = indirect::resolve(
         &tus,
@@ -2261,6 +2265,12 @@ fn assemble(
     let names = display_names(&placed);
     laps.lap("names");
     merge_mono_ir(&mut tus, &placed, &codes, &names, &c2, &mut out, &ind.edges);
+    // Partial IR may lack the base destructor definition. Keep compiler evidence first.
+    for (from, site) in base_cleanups {
+        if !out[from].iter().any(|existing| existing.to == site.to) {
+            out[from].push(site);
+        }
+    }
     laps.lap("mono_ir");
     let mut edges = edge_list(&out, &edge_ctxs, &ids, &c2, &mut report);
     let adj: Vec<Vec<usize>> = out

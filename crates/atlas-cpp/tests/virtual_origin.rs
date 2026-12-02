@@ -11,7 +11,7 @@ fn virtual_receivers_follow_concrete_origins() {
     std::fs::write(
         dir.join("include/origins.h"),
         r#"
-struct Base { virtual int m() = 0; };
+struct Base { virtual int m() = 0; int via_this() { return this->m(); } };
 struct A : Base { int m() override; };
 struct B : Base { int m() override; };
 struct C : B {};
@@ -52,6 +52,29 @@ int smart() {
     std::shared_ptr<Base> q = std::make_shared<A>();
     return p->m() + q.get()->m();
 }
+Base* outer_return() {
+    auto other = [] { return NewB(); };
+    return NewA();
+}
+int after_lambda() { return outer_return()->m(); }
+int direct_smart() {
+    std::unique_ptr<Base> p(new A());
+    return p->m();
+}
+struct Maker { virtual Base* make() = 0; };
+struct MakeA : Maker { Base* make() override { return NewA(); } };
+int via_return(Maker* maker) { return maker->make()->m(); }
+void assign_out(Base*& p) { p = NewB(); }
+int via_out() {
+    Base* p = nullptr;
+    assign_out(p);
+    return p->m();
+}
+struct Holder {
+    Base* ptr = nullptr;
+    void assign() { [this] { ptr = NewB(); }(); }
+    int invoke() { return ptr->m(); }
+};
 int public_api(Base* p) { return p->m(); }
 int caller() { return public_api(NewA()); }
 extern "C" int c_api(Base* p) { return p->m(); }
@@ -117,6 +140,12 @@ int out_param() {
         ("inherited", &["B::m"][..]),
         ("stack", &["A::m"][..]),
         ("smart", &["A::m"][..]),
+        ("after_lambda", &["A::m"][..]),
+        ("via_return", &["A::m", "MakeA::make"][..]),
+        ("via_out", &["B::m"][..]),
+        ("direct_smart", &["A::m"][..]),
+        ("Holder::invoke", &["B::m"][..]),
+        ("Base::via_this", &["A::m", "B::m"][..]),
         ("public_api", &["A::m", "B::m"][..]),
         ("c_api", &["A::m", "B::m"][..]),
         ("uncalled", &["A::m", "B::m"][..]),

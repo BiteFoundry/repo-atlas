@@ -5,7 +5,7 @@ use clang::{
     Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, Type, TypeKind as T,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 const SET_MAX: usize = 24;
 const THIS: usize = usize::MAX;
@@ -238,6 +238,7 @@ impl<'tu> Collect<'tu> {
                 Some((Shape::Elements, _)) => Origin::Empty,
                 _ => Origin::Top,
             },
+            // libclang exposes CXXConstructExpr (including direct initialization) as CallExpr.
             E::CallExpr => self.call_value(e, owner),
             _ => Origin::Top,
         }
@@ -348,13 +349,22 @@ impl<'tu> Collect<'tu> {
                 self.flow(to, pair[1], f);
             }
         }
-        f.visit_children(|e, _| {
+        self.body(f, f, ret.then_some(u.as_str()));
+    }
+
+    fn body(&mut self, root: Entity<'tu>, f: Entity<'tu>, return_usr: Option<&str>) {
+        root.visit_children(|e, _| {
             match e.get_kind() {
                 E::VarDecl => self.variable(e, f),
-                E::ReturnStmt if ret => {
-                    if let Some(value) = children(e).next() {
-                        self.flow(Slot::Return(u.clone()), value, f);
-                    }
+                E::ReturnStmt
+                    if let Some(u) = return_usr
+                        && let Some(value) = children(e).next() =>
+                {
+                    self.flow(Slot::Return(u.to_owned()), value, f);
+                }
+                E::LambdaExpr => {
+                    self.body(e, f, None);
+                    return Visit::Continue;
                 }
                 E::BinaryOperator if let [lhs, rhs] = e.get_children().as_slice() => {
                     if let Some(to) = self.writable(*lhs, f)
@@ -364,7 +374,7 @@ impl<'tu> Collect<'tu> {
                     }
                 }
                 E::CallExpr => self.call(e, f),
-                E::LambdaExpr | E::ClassDecl | E::StructDecl => return Visit::Continue,
+                E::ClassDecl | E::StructDecl => return Visit::Continue,
                 _ => {}
             }
             Visit::Recurse
@@ -487,10 +497,10 @@ impl<'a> Val<'a> {
 }
 
 impl<'a> Origins<'a> {
-    pub(crate) fn solve(
+    pub(crate) fn solve<'o>(
         tus: &'a [Tu],
         defined: impl Iterator<Item = &'a str>,
-        overrides: &impl Fn(&str) -> Vec<&'a str>,
+        overrides: &impl Fn(&str) -> &'o [&'o str],
     ) -> Self {
         let mut out = Self {
             defined: defined.collect(),
@@ -507,19 +517,54 @@ impl<'a> Origins<'a> {
         for Flow(to, _) in &flows {
             out.values.insert(to, Val::Set(BTreeSet::new()));
         }
-        loop {
-            let mut changed = false;
-            for Flow(to, from) in &flows {
-                let value = out.eval(from, overrides);
-                changed |= out
-                    .values
-                    .get_mut(to)
-                    .expect("flow destination")
-                    .extend(value);
+        let flows: Vec<&Flow> = flows.into_iter().collect();
+        let mut readers: HashMap<Slot, Vec<usize>> = HashMap::new();
+        for (i, Flow(_, from)) in flows.iter().enumerate() {
+            out.source_slots(from, overrides, |slot| {
+                readers.entry(slot.clone()).or_default().push(i)
+            });
+        }
+        let mut queue: VecDeque<_> = (0..flows.len()).collect();
+        let mut queued = vec![true; flows.len()];
+        while let Some(i) = queue.pop_front() {
+            queued[i] = false;
+            let Flow(to, from) = flows[i];
+            let value = out.eval(from, overrides);
+            if out
+                .values
+                .get_mut(to)
+                .expect("flow destination")
+                .extend(value)
+            {
+                for &j in readers.get(to).into_iter().flatten() {
+                    if !queued[j] {
+                        queue.push_back(j);
+                        queued[j] = true;
+                    }
+                }
             }
-            if !changed {
-                return out;
+        }
+        out
+    }
+
+    fn source_slots<'o>(
+        &self,
+        from: &Origin,
+        overrides: &impl Fn(&str) -> &'o [&'o str],
+        mut visit: impl FnMut(&Slot),
+    ) {
+        match from {
+            Origin::Slot(slot) => visit(slot),
+            Origin::Out { usr, index } => visit(&Slot::Param(usr.clone(), *index)),
+            Origin::Ret { usr, dynamic } => {
+                let candidates = if *dynamic { overrides(usr) } else { &[] };
+                for method in std::iter::once(usr.as_str()).chain(candidates.iter().copied()) {
+                    if !(*dynamic && self.methods.get(method).is_some_and(|m| m.pure)) {
+                        visit(&Slot::Return(method.to_string()));
+                    }
+                }
             }
+            _ => {}
         }
     }
 
@@ -527,36 +572,29 @@ impl<'a> Origins<'a> {
         self.values.get(slot).cloned().unwrap_or(Val::Top)
     }
 
-    fn eval(&self, from: &'a Origin, overrides: &impl Fn(&str) -> Vec<&'a str>) -> Val<'a> {
+    fn eval<'o>(&self, from: &'a Origin, overrides: &impl Fn(&str) -> &'o [&'o str]) -> Val<'a> {
         match from {
             Origin::Top => Val::Top,
             Origin::Empty => Val::Set(BTreeSet::new()),
             Origin::Concrete(class) => Val::Set(BTreeSet::from([class.as_str()])),
             Origin::Slot(slot) => self.value(slot),
-            Origin::Out { usr, index } if self.defined.contains(usr.as_str()) => {
-                self.value(&Slot::Param(usr.clone(), *index))
-            }
-            Origin::Out { .. } => Val::Top,
-            Origin::Ret { usr, dynamic } => {
+            Origin::Out { usr, .. } if !self.defined.contains(usr.as_str()) => Val::Top,
+            _ => {
                 let mut value = Val::Set(BTreeSet::new());
-                let candidates = dynamic.then(|| overrides(usr)).unwrap_or_default();
-                for method in std::iter::once(usr.as_str()).chain(candidates) {
-                    if *dynamic && self.methods.get(method).is_some_and(|m| m.pure) {
-                        continue;
-                    }
-                    value.extend(self.value(&Slot::Return(method.to_string())));
-                }
+                self.source_slots(from, overrides, |slot| {
+                    value.extend(self.value(slot));
+                });
                 value
             }
         }
     }
 
-    pub(crate) fn targets(
+    pub(crate) fn targets<'o>(
         &self,
         recv: &'a Origin,
         method: &'a str,
         children: &[&'a str],
-        overrides: &impl Fn(&str) -> Vec<&'a str>,
+        overrides: &impl Fn(&str) -> &'o [&'o str],
     ) -> Option<BTreeSet<&'a str>> {
         if children.is_empty() {
             return None;
@@ -592,6 +630,44 @@ impl<'a> Origins<'a> {
                     .filter(|u| !overrides(u).iter().any(|o| matches.contains(o))),
             );
         }
-        (!targets.is_empty()).then_some(targets)
+        (!targets.is_empty()
+            && targets
+                .iter()
+                .all(|u| self.defined.contains(u) && !self.methods.get(u).is_some_and(|m| m.pure)))
+        .then_some(targets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_abstract_or_undefined_final_method_keeps_the_override_candidates() {
+        let recv = Origin::Concrete("Base".into());
+        let parents = vec!["Base".into()];
+        let concrete = Method {
+            class: "Child".into(),
+            pure: false,
+        };
+        for (pure, defined) in [(true, true), (false, false), (false, true)] {
+            let base = Method {
+                class: "Base".into(),
+                pure,
+            };
+            let origins = Origins {
+                bases: HashMap::from([("Base", &[][..]), ("Child", parents.as_slice())]),
+                methods: HashMap::from([("run", &base), ("override", &concrete)]),
+                defined: ["override"]
+                    .into_iter()
+                    .chain(defined.then_some("run"))
+                    .collect(),
+                ..Origins::default()
+            };
+            let got = origins.targets(&recv, "run", &["override"], &|u| {
+                if u == "run" { &["override"] } else { &[] }
+            });
+            assert_eq!(got, (!pure && defined).then(|| BTreeSet::from(["run"])));
+        }
     }
 }

@@ -46,10 +46,14 @@ impl Scope {
     /// Windows paths also match in another case or form (`\\?\`, `/`): [`crate::paths::relative`].
     pub fn relative(&self, canonical: &Path) -> Option<String> {
         let rel = crate::paths::relative_to(&self.root, canonical)?;
-        if rel.is_empty() || self.exclude.iter().any(|p| rel.starts_with(p.as_str())) {
+        if rel.is_empty() || self.excluded(&rel) {
             return None;
         }
         Some(rel)
+    }
+
+    pub(crate) fn excluded(&self, rel: &str) -> bool {
+        self.exclude.iter().any(|p| rel.starts_with(p.as_str()))
     }
 
     /// A file (relative to the root) among [`Scope::public`].
@@ -103,6 +107,8 @@ pub struct Call {
 /// An automatic-storage object's scope-exit destructor candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplicitDtor {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) base_cleanup: bool,
     /// the destructor's USR (normalized via `origin`)
     pub usr: String,
     pub at: At,
@@ -221,7 +227,7 @@ pub struct Sites {
 }
 
 /// The result of one translation unit.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tu {
     /// the source file, relative to the root (or absolute when outside)
     pub file: String,
@@ -273,6 +279,19 @@ pub struct Tu {
 }
 
 impl Tu {
+    fn needs_ir(&self, scope: &Scope) -> bool {
+        !self.missing_include
+            && self.error_count == 0
+            && (self.sites.unresolved > 0
+                || self.sites.dependent > 0
+                || self.sites.indirect > 0
+                || self
+                    .includes
+                    .iter()
+                    .filter_map(|p| crate::paths::relative_to(&scope.root, p))
+                    .any(|rel| scope.excluded(&rel)))
+    }
+
     /// Lets go of what this module's lists hold beyond their items (a list read from JSON grows
     /// by doubling, one made here by pushing) and of [`Tu::includes`], which only the parse
     /// cache reads (a result from the cache has none). The main process keeps every unit's
@@ -399,6 +418,8 @@ fn absolute(dir: &Path, p: &str) -> String {
 /// libclang loaded in this process, kept for every unit it parses.
 pub struct Parser {
     clang: Clang,
+    c_driver: Option<PathBuf>,
+    cpp_driver: Option<PathBuf>,
 }
 
 impl Parser {
@@ -407,6 +428,8 @@ impl Parser {
     pub fn new() -> Result<Self, String> {
         Ok(Self {
             clang: Clang::new()?,
+            c_driver: driver("clang"),
+            cpp_driver: driver("clang++"),
         })
     }
 
@@ -418,25 +441,7 @@ impl Parser {
             .unwrap_or_else(|| unit.file.to_string_lossy().into_owned());
         let mut tu = Tu {
             file: shown,
-            failed: None,
-            error_count: 0,
-            errors: Vec::new(),
-            defs: Vec::new(),
-            virtuals: Vec::new(),
-            sites: Sites::default(),
-            c: false,
-            ir: None,
-            http: Default::default(),
-            cli: crate::cli::Facts::default(),
-            tcl: Default::default(),
-            py: Default::default(),
-            tests_api: Default::default(),
-            indirect: Default::default(),
-            poly: Default::default(),
-            tpl_inst: Default::default(),
-            includes: Vec::new(),
-            missing_include: false,
-            vendored: Vec::new(),
+            ..Tu::default()
         };
         let args = clang_args(unit);
         // relative paths in the arguments and #include are relative to the command's folder;
@@ -500,19 +505,22 @@ impl Parser {
         prof.lap("tests_api");
         drop(parsed);
         prof.lap("dispose");
-        tu.ir = emit_ir(unit, scope, &args, tu.c);
+        if tu.needs_ir(scope) {
+            let driver = if tu.c {
+                &self.c_driver
+            } else {
+                &self.cpp_driver
+            };
+            tu.ir = driver.as_ref().and_then(|d| emit_ir(unit, scope, &args, d));
+        }
         prof.lap("mono_ir");
         prof.finish(&tu);
         tu
     }
 }
 
-fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], c: bool) -> Option<UnitIr> {
-    let driver = format!(
-        "{}{}",
-        if c { "clang" } else { "clang++" },
-        std::env::consts::EXE_SUFFIX
-    );
+fn driver(name: &str) -> Option<PathBuf> {
+    let driver = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let beside_libclang = std::env::var_os("LIBCLANG_PATH")
         .map(PathBuf::from)
         .or_else(crate::libclang::extra_dir)
@@ -524,13 +532,26 @@ fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], c: bool) -> Option<UnitI
                 .map(|dir| dir.join(&driver))
                 .find(|path| path.is_file())
         });
-    let mut clang = Command::new(beside_libclang.unwrap_or_else(|| PathBuf::from(driver)))
+    beside_libclang
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .map(|dir| dir.join(&driver))
+                .find(|p| p.is_file())
+        })
+        .and_then(|p| std::path::absolute(p).ok())
+}
+
+fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], driver: &Path) -> Option<UnitIr> {
+    let mut clang = Command::new(driver)
         .current_dir(&unit.dir)
         .args(args)
         .args([
             "-S",
             "-emit-llvm",
             "-gline-tables-only",
+            // Keep complete-object constructors/destructors visible to the IR call graph.
+            "-Xclang",
+            "-mno-constructor-aliases",
             "-O0",
             "-w",
             "-Wno-error",
@@ -922,17 +943,25 @@ impl<'tu> Walker<'_, 'tu> {
         out: &mut Vec<Call>,
         template_bindings: &mut Vec<TemplateBinding>,
     ) {
-        let mut found: Vec<Entity> = Vec::new();
+        let mut found = Vec::new();
         e.visit_children(|c, _| {
             if !self.tu.c {
                 self.collect_tpl_inst(c);
             }
             if c.get_kind() == EntityKind::CallExpr {
-                found.push(c);
+                found.push((c, c.get_reference()));
+            } else if c.get_kind() == EntityKind::DeleteExpr
+                && let Some(class) = c.get_children().iter().find_map(|arg| {
+                    owned_value_class(arg.get_type()?.get_canonical_type().get_pointee_type()?)
+                })
+                && let Some(dtor) = find_destructor(class.get_definition().unwrap_or(class))
+                && !dtor.is_virtual_method()
+            {
+                found.push((c, Some(dtor)));
             }
             EntityVisitResult::Recurse
         });
-        for c in found {
+        for (c, reference) in found {
             let sites = &mut self.tu.sites;
             sites.total += 1;
             let at = c.get_location().map(|l| l.get_expansion_location()).map_or(
@@ -942,7 +971,7 @@ impl<'tu> Walker<'_, 'tu> {
                     col: l.column,
                 },
             );
-            let Some(r) = c.get_reference() else {
+            let Some(r) = reference else {
                 let callee = c.get_children().into_iter().next();
                 let mut candidates = callee.as_ref().and_then(overload_set).unwrap_or_default();
                 // C3-2: a member call or a construction in a template, looked up in the class
@@ -1452,21 +1481,11 @@ impl<'tu> Walker<'_, 'tu> {
             return;
         };
         // By-value parameters are automatic objects already constructed by the caller.
-        for child in e.get_children() {
-            if child.get_kind() == EntityKind::ParmDecl
-                && let Some(usr) = child
-                    .get_type()
-                    .and_then(owned_value_class)
-                    .and_then(|c| self.user_destructor(c))
-            {
-                out.push(ImplicitDtor {
-                    usr,
-                    at: at_of(&child),
-                });
-            }
-        }
-        // Local automatic-storage `VarDecl`s in the function body.
-        let mut vars = Vec::new();
+        let mut vars: Vec<_> = e
+            .get_children()
+            .into_iter()
+            .filter(|child| child.get_kind() == EntityKind::ParmDecl)
+            .collect();
         body.visit_children(|c, _| {
             if is_automatic_var(&c) {
                 vars.push(c);
@@ -1474,23 +1493,41 @@ impl<'tu> Walker<'_, 'tu> {
             EntityVisitResult::Recurse
         });
         for var in vars {
-            let Some(usr) = var
-                .get_type()
-                .and_then(owned_value_class)
-                .and_then(|c| self.user_destructor(c))
-            else {
+            let Some(class) = var.get_type().and_then(owned_value_class) else {
                 continue;
             };
-            if local_init_always_throws(&var) {
-                if !dead.contains(&usr) {
-                    dead.push(usr);
-                }
-                continue;
-            }
-            out.push(ImplicitDtor {
-                usr,
-                at: at_of(&var),
+            let throws = std::cell::LazyCell::new(|| {
+                var.get_kind() == EntityKind::VarDecl && local_init_always_throws(&var)
             });
+            let mut stack = vec![class];
+            let mut seen = HashSet::new();
+            while let Some(owner) = stack.pop() {
+                if !seen.insert(owner) {
+                    continue;
+                }
+                if let Some(usr) = self.user_destructor(owner) {
+                    if !*throws {
+                        out.push(ImplicitDtor {
+                            usr,
+                            at: at_of(&var),
+                            base_cleanup: owner != class,
+                        });
+                    } else if owner == class && !dead.contains(&usr) {
+                        dead.push(usr);
+                    }
+                } else if self.in_repo(&owner) {
+                    // An implicit derived destructor runs each base subobject's destructor.
+                    stack.extend(
+                        owner
+                            .get_definition()
+                            .unwrap_or(owner)
+                            .get_children()
+                            .into_iter()
+                            .filter(|e| e.get_kind() == EntityKind::BaseSpecifier)
+                            .filter_map(|e| class_of(e.get_type()?)),
+                    );
+                }
+            }
         }
     }
 
@@ -2847,6 +2884,46 @@ mod tests {
             dir: PathBuf::from("."),
             args: args.iter().map(|s| (*s).to_string()).collect(),
         }
+    }
+
+    #[test]
+    fn ir_is_only_needed_for_clean_units_with_evidence_to_resolve() {
+        let scope = Scope {
+            root: PathBuf::from("/repo"),
+            exclude: vec!["vendor/".into()],
+            generated: vec![],
+            public: vec![],
+        };
+        let mut tu = Tu {
+            includes: vec!["/repo/main.cpp".into(), "/external/vendor/x.h".into()],
+            ..Tu::default()
+        };
+        assert!(!tu.needs_ir(&scope));
+        for sites in [
+            Sites {
+                unresolved: 1,
+                ..Sites::default()
+            },
+            Sites {
+                dependent: 1,
+                ..Sites::default()
+            },
+            Sites {
+                indirect: 1,
+                ..Sites::default()
+            },
+        ] {
+            tu.sites = sites;
+            assert!(tu.needs_ir(&scope));
+        }
+        tu.sites = Sites::default();
+        tu.includes.push("/repo/vendor/adapter.hpp".into());
+        assert!(tu.needs_ir(&scope));
+        tu.missing_include = true;
+        assert!(!tu.needs_ir(&scope));
+        tu.missing_include = false;
+        tu.error_count = 1;
+        assert!(!tu.needs_ir(&scope));
     }
 
     #[test]
