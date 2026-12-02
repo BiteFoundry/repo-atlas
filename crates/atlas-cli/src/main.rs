@@ -87,7 +87,7 @@ struct BuildArgs {
     /// cargo workspace 폴더 (cargo check --all-targets가 통과하는 상태)나 C/C++ 저장소 폴더. --data를 쓰면 없음
     #[arg(required_unless_present = "data")]
     dir: Option<PathBuf>,
-    /// 언어. 기본은 폴더를 보고 고름: Cargo.toml이 있으면 rust, 없고 compile_commands.json(폴더나 build/)이나 CMakeLists.txt가 있으면 cpp
+    /// 언어. 기본은 저장소의 설정 파일과 소스 확장자로 고름
     #[arg(long, value_enum)]
     lang: Option<Lang>,
     /// C/C++: 컴파일 명령 파일 (JSON compilation database). 없으면 폴더의 compile_commands.json, build/compile_commands.json을 찾고, 그것도 없으면 CMakeLists.txt를 cmake로 configure만 함
@@ -149,17 +149,17 @@ struct BuildArgs {
     no_cache: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Lang {
     Rust,
     Cpp,
     Python,
+    #[value(aliases = ["typescript", "js", "javascript"])]
+    Ts,
     Tcl,
 }
 
-/// The language of the repository in `dir` when `--lang` is not given: Rust with a
-/// `Cargo.toml`, C/C++ without one when there are compile commands or a `CMakeLists.txt`,
-/// Python with `pyproject.toml`/`setup.py`/`.py`, else Tcl when `.tcl`/`.tk` files are present.
+/// The language of the repository in `dir` when `--lang` is not given.
 fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
     if dir.join("Cargo.toml").is_file() {
         return Lang::Rust;
@@ -180,6 +180,12 @@ fn detect_lang(dir: &Path, compile_commands: bool) -> Lang {
         || has_ext(dir, &["py"])
     {
         return Lang::Python;
+    }
+    if dir.join("tsconfig.json").is_file()
+        || dir.join("package.json").is_file()
+        || has_ext(dir, &["ts", "tsx", "js", "jsx"])
+    {
+        return Lang::Ts;
     }
     if has_ext(dir, &["tcl", "tk"]) {
         return Lang::Tcl;
@@ -554,6 +560,7 @@ fn build_cpp(
                 })?;
                 merge::merge_py(&mut b, py);
             }
+            merge::build_and_merge_ts(&mut b.atlas, dir, &config.exclude)?;
             let t = atlas_cpp::text(&b);
             (b, t)
         }
@@ -700,7 +707,8 @@ fn build_tcl(
     }
 }
 
-fn build_python(
+fn build_python_or_ts(
+    lang: Lang,
     dir: &Path,
     out: &Path,
     name: Option<String>,
@@ -708,6 +716,11 @@ fn build_python(
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     let config = load_config(dir, config_path)?;
+    let (display, language) = if lang == Lang::Ts {
+        ("TS/JS", "typescript")
+    } else {
+        ("Python", "python")
+    };
     let name = name
         .or_else(|| config.repo.name.clone())
         .or_else(|| {
@@ -715,7 +728,7 @@ fn build_python(
                 .ok()
                 .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
         })
-        .unwrap_or_else(|| "python".into());
+        .unwrap_or_else(|| language.into());
     let commit = atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| {
         atlas_model::schema::BaseCommit {
             sha: "worktree".into(),
@@ -724,31 +737,44 @@ fn build_python(
             merged_at: None,
         }
     });
-    let mut built = atlas_py::build(&atlas_py::Options {
-        dir: dir.to_path_buf(),
-        repo: atlas_model::schema::Repo {
-            name,
-            badge: config.repo.badge.clone(),
-            example: None,
-            version: config.repo.version.clone(),
-            lang: Some("python".into()),
-        },
-        commit,
-        exclude: config.exclude,
-    })?;
-    merge::ensure_py_commands(&mut built.atlas);
-    let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
+    let repo = atlas_model::schema::Repo {
+        name,
+        badge: config.repo.badge,
+        example: None,
+        version: config.repo.version,
+        lang: Some(language.into()),
+    };
+    let (atlas, files) = if lang == Lang::Ts {
+        let mut built = atlas_ts::build(&atlas_ts::Options {
+            dir: dir.to_path_buf(),
+            repo,
+            commit,
+            exclude: config.exclude,
+        })?;
+        merge::ensure_ts_commands(&mut built.atlas);
+        (built.atlas, built.files)
+    } else {
+        let mut built = atlas_py::build(&atlas_py::Options {
+            dir: dir.to_path_buf(),
+            repo,
+            commit,
+            exclude: config.exclude.clone(),
+        })?;
+        merge::ensure_py_commands(&mut built.atlas);
+        merge::build_and_merge_ts(&mut built.atlas, dir, &config.exclude)?;
+        (built.atlas, built.files)
+    };
+    let data = serde_json::to_value(&atlas).context("데이터 직렬화")?;
     let checked = validate(&data);
     std::fs::write(out, json_value_file(&data))
         .with_context(|| format!("{} 쓰기 실패", out.display()))?;
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let s = format!(
-        "{}\nPython 파일 {}개, 함수 {}개, 엣지 {}개, 커맨드 {}개\n{}",
+        "{}\n{display} 파일 {files}개, 함수 {}개, 엣지 {}개, 커맨드 {}개\n{}",
         shown.display(),
-        built.files,
-        built.atlas.base.functions.len(),
-        built.atlas.base.edges.len(),
-        built.atlas.base.commands.len(),
+        atlas.base.functions.len(),
+        atlas.base.edges.len(),
+        atlas.base.commands.len(),
         text_report(&checked)
     );
     stdout.write_all(s.as_bytes()).context("출력 실패")?;
@@ -857,9 +883,9 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
             stdout,
         );
     }
-    if lang == Lang::Python {
+    if matches!(lang, Lang::Python | Lang::Ts) {
         let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
-        return build_python(&dir, &out, name, config.as_deref(), stdout);
+        return build_python_or_ts(lang, &dir, &out, name, config.as_deref(), stdout);
     }
     if lang == Lang::Tcl {
         let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
@@ -1069,5 +1095,46 @@ fn main() -> ExitCode {
             eprintln!("repo-atlas: {e:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typescript_and_javascript_flags_select_ts() {
+        for alias in ["ts", "typescript", "js", "javascript"] {
+            let cli = Cli::try_parse_from(["repo-atlas", "build", ".", "--lang", alias]).unwrap();
+            assert!(matches!(cli.command, Command::Build(args) if args.lang == Some(Lang::Ts)));
+        }
+    }
+
+    #[test]
+    fn detect_typescript_preserves_backend_priority() {
+        let dir = std::env::temp_dir().join(format!("atlas-detect-ts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let markers = ["tsconfig.json", "package.json", "app.ts", "app.js"];
+        for name in markers {
+            let file = dir.join(name);
+            std::fs::write(&file, "").unwrap();
+            assert_eq!(detect_lang(&dir, false), Lang::Ts, "{name}");
+            std::fs::remove_file(file).unwrap();
+        }
+        let priority = [
+            ("script.tcl", Lang::Tcl),
+            ("app.ts", Lang::Ts),
+            ("pyproject.toml", Lang::Python),
+            ("CMakeLists.txt", Lang::Cpp),
+            ("Cargo.toml", Lang::Rust),
+        ];
+        for (name, expected) in priority {
+            std::fs::write(dir.join(name), "").unwrap();
+            assert_eq!(detect_lang(&dir, false), expected);
+        }
+        for (name, _) in priority {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 }

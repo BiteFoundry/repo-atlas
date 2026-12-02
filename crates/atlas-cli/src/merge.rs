@@ -1,6 +1,7 @@
-//! Cross-language graph merging (C/C++ <-> Tcl/Tk and C/C++ <-> Python).
-use atlas_model::schema::{Command, Confidence, Edge, EdgeKind};
+//! Cross-language graph merging for native, Python, Tcl/Tk, and TS/JS code.
+use atlas_model::schema::{Atlas, Command, Confidence, Edge, EdgeKind, Lang};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// Ensures standalone Tcl graphs without Tk registrations still have script-entry commands so
 /// `atlas_model::validate` (`cmd_none`) succeeds.
@@ -226,6 +227,14 @@ fn match_script<'a>(raw: &str, scripts: &'a HashMap<String, String>) -> Option<&
 /// Ensures standalone Python graphs without explicit CLI/HTTP/UI commands still expose module
 /// entry points so `atlas_model::validate` (`cmd_none`) succeeds.
 pub fn ensure_py_commands(atlas: &mut atlas_model::Atlas) {
+    ensure_module_commands(atlas, "py", "Python", "MOD");
+}
+
+pub fn ensure_ts_commands(atlas: &mut Atlas) {
+    ensure_module_commands(atlas, "ts", "TS", "ENTRY");
+}
+
+fn ensure_module_commands(atlas: &mut Atlas, prefix: &str, group: &str, verb: &str) {
     if !atlas.base.commands.is_empty() {
         return;
     }
@@ -248,14 +257,137 @@ pub fn ensure_py_commands(atlas: &mut atlas_model::Atlas) {
     entries.sort();
     for (file, id) in entries {
         atlas.base.commands.push(Command {
-            id: format!("py:{file}"),
-            group: "Python".into(),
-            verb: "MOD".into(),
+            id: format!("{prefix}:{file}"),
+            group: group.into(),
+            verb: verb.into(),
             label: file.clone(),
             root: id,
             desc: None,
             reg: Some(format!("{file}:1")),
         });
+    }
+}
+
+pub(crate) fn build_and_merge_ts(
+    backend: &mut Atlas,
+    dir: &Path,
+    exclude: &[String],
+) -> anyhow::Result<()> {
+    let ts = atlas_ts::build(&atlas_ts::Options {
+        dir: dir.to_path_buf(),
+        repo: backend.repo.clone(),
+        commit: backend.base.commit.clone(),
+        exclude: exclude.to_vec(),
+    })?;
+    merge_ts(backend, ts);
+    Ok(())
+}
+
+fn normalized_route(path: &str) -> String {
+    let path = path.split('?').next().unwrap_or(path);
+    let path = match path.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |slash| &rest[slash..]),
+        None => path,
+    };
+    path.trim_end_matches('/')
+        .split('/')
+        .map(|segment| {
+            if segment.starts_with([':', '{', '<']) || segment.starts_with("${") {
+                "*"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn known_http_method(method: &str) -> bool {
+    [
+        "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE",
+    ]
+    .iter()
+    .any(|known| method.eq_ignore_ascii_case(known))
+}
+
+fn inferred_bridge(from: &str, to: &str, kind: EdgeKind, via: &str) -> Edge {
+    Edge {
+        from: from.into(),
+        to: to.into(),
+        kind,
+        via: Some(via.into()),
+        conf: Some(Confidence::Inferred),
+        cond: None,
+        ctx: None,
+    }
+}
+
+fn extend_unique<T, K: Eq + std::hash::Hash>(
+    dest: &mut Vec<T>,
+    source: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> K,
+) {
+    let mut seen: HashSet<_> = dest.iter().map(&key).collect();
+    dest.extend(source.into_iter().filter(|item| seen.insert(key(item))));
+}
+
+/// Merge a TS/JS graph only when it connects to the backend through HTTP or Tauri IPC.
+pub fn merge_ts(backend: &mut Atlas, ts: atlas_ts::Built) {
+    if ts.files == 0 {
+        return;
+    }
+    let mut routes: HashMap<_, Vec<_>> = HashMap::new();
+    let commands = backend.base.commands.iter();
+    for cmd in commands.filter(|cmd| cmd.group == "HTTP API") {
+        let path = normalized_route(&cmd.label);
+        routes.entry(path).or_default().push(cmd);
+    }
+    let mut bridges = Vec::new();
+    for call in &ts.export.http_calls {
+        let path = normalized_route(&call.path);
+        for cmd in routes.get(&path).into_iter().flatten() {
+            if call.method.eq_ignore_ascii_case(&cmd.verb)
+                || !known_http_method(&call.method)
+                || !known_http_method(&cmd.verb)
+            {
+                let edge = inferred_bridge(&call.from_id, &cmd.root, EdgeKind::Net, "http");
+                bridges.push(edge);
+            }
+        }
+    }
+    if backend.repo.lang() == Lang::Rust {
+        for invoke in &ts.export.tauri_invokes {
+            let targets: Vec<_> = backend
+                .base
+                .functions
+                .iter()
+                .filter(|f| f.id.rsplit("::").next() == Some(invoke.command.as_str()))
+                .take(5)
+                .collect();
+            if targets.len() <= 4 {
+                bridges.extend(targets.iter().map(|f| {
+                    inferred_bridge(&invoke.from_id, &f.id, EdgeKind::Call, "tauri invoke")
+                }));
+            }
+        }
+    }
+    if bridges.is_empty() {
+        return;
+    }
+
+    extend_unique(&mut backend.crates, ts.atlas.crates, |c| c.id.clone());
+    let base = &mut backend.base;
+    let ts_base = ts.atlas.base;
+    extend_unique(&mut base.functions, ts_base.functions, |f| f.id.clone());
+    extend_unique(&mut base.commands, ts_base.commands, |c| c.id.clone());
+    extend_unique(
+        &mut base.edges,
+        ts_base.edges.into_iter().chain(bridges),
+        |e| (e.from.clone(), e.to.clone(), e.kind),
+    );
+    if let Some(tests) = ts.atlas.tests {
+        let dest = backend.tests.get_or_insert_with(Vec::new);
+        extend_unique(dest, tests, |t| t.name.clone());
     }
 }
 
