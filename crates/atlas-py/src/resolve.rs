@@ -9,14 +9,22 @@ use ruff_python_ast::{
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) enum Value {
     #[default]
     Unknown,
     Known(String),
     Module(String),
     External(String, String),
-    Instance(String),
+    Instance {
+        class: String,
+        exact: bool,
+    },
+    Union(Vec<Value>),
+    Seq(Box<Value>),
+    Tuple(Vec<Value>),
+    Mapping(Box<Value>, Box<Value>),
+    Getattr(String),
     Foreign(String, String),
     Native,
     CSymbol(String),
@@ -25,6 +33,72 @@ pub(crate) enum Value {
 }
 
 impl Value {
+    fn union(values: impl IntoIterator<Item = Self>) -> Self {
+        let mut members = values.into_iter().flat_map(|value| match value {
+            Self::Unknown => Vec::new(),
+            Self::Union(values) => values,
+            value => vec![value],
+        });
+        let Some(first) = members.next() else {
+            return Self::Unknown;
+        };
+        let Some(second) = members.next() else {
+            return first;
+        };
+        let mut unique = Vec::new();
+        for member in [first, second]
+            .into_iter()
+            .chain(members)
+            .map(Self::polymorphic)
+        {
+            if !unique.contains(&member) {
+                unique.push(member);
+            }
+        }
+        if unique.len() == 1 {
+            unique.pop().unwrap()
+        } else {
+            Self::Union(unique)
+        }
+    }
+
+    fn alternatives(&self) -> &[Self] {
+        match self.bare() {
+            Self::Union(values) => values,
+            value => std::slice::from_ref(value),
+        }
+    }
+
+    fn polymorphic(self) -> Self {
+        match self {
+            Self::Instance { class, .. } => Self::Instance {
+                class,
+                exact: false,
+            },
+            Self::Seq(value) => Self::Seq(Box::new(value.polymorphic())),
+            Self::Tuple(values) => Self::Tuple(values.into_iter().map(Self::polymorphic).collect()),
+            Self::Mapping(key, value) => {
+                Self::Mapping(Box::new(key.polymorphic()), Box::new(value.polymorphic()))
+            }
+            value => value,
+        }
+    }
+
+    fn merge(&mut self, value: Self) {
+        if *self != value {
+            *self = Self::union([std::mem::take(self), value]);
+        }
+    }
+
+    fn element(&self) -> Self {
+        match self.bare() {
+            Self::Seq(value) | Self::Mapping(value, _) => *value.clone(),
+            Self::Tuple(values) => Self::union(values.iter().cloned()),
+            Self::Union(values) => Self::union(values.iter().map(Self::element)),
+            _ => Self::Unknown,
+        }
+    }
+
     pub(crate) fn bare(&self) -> &Self {
         match self {
             Self::Var(value) => value,
@@ -41,19 +115,98 @@ struct Index<'a> {
     classes: Defs<'a, ast::StmtClassDef>,
     defs: Defs<'a, ast::StmtFunctionDef>,
     modules: HashSet<&'a str>,
-    imports: HashMap<&'a str, HashMap<String, Import>>,
+    imports: HashMap<&'a str, Vec<Import>>,
+    exports: HashMap<&'a str, Vec<&'a str>>,
     globals: HashMap<&'a str, Vars>,
     mros: BTreeMap<String, Vec<String>>,
 }
 
-impl Index<'_> {
-    fn imported(&self, import: &Import, seen: &mut HashSet<String>) -> Value {
-        match &import.attr {
-            Some(attr) => self
-                .member(&import.module, attr, seen)
-                .unwrap_or_else(|| Value::External(import.module.clone(), attr.clone())),
-            None => Value::Module(import.module.clone()),
+struct Definitions<'a, 'i> {
+    module: &'a Module,
+    index: &'i mut Index<'a>,
+    prefix: String,
+}
+
+impl<'a> Visitor<'a> for Definitions<'a, '_> {
+    fn visit_expr(&mut self, _: &'a Expr) {}
+
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::FunctionDef(def) => {
+                let qual = format!("{}{}", self.prefix, def.name);
+                self.index.defs.insert(self.module.id(&qual), (self.module, def));
+                let prefix = std::mem::replace(&mut self.prefix, format!("{qual}.<locals>."));
+                self.visit_body(&def.body);
+                self.prefix = prefix;
+            }
+            Stmt::ClassDef(class) => {
+                let qual = format!("{}{}", self.prefix, class.name);
+                self.index.classes.insert(self.module.id(&qual), (self.module, class));
+                let prefix = std::mem::replace(&mut self.prefix, format!("{qual}."));
+                self.visit_body(&class.body);
+                self.prefix = prefix;
+            }
+            Stmt::Import(_) | Stmt::ImportFrom(_) if self.prefix.is_empty() => {
+                self.index.imports.entry(&self.module.name).or_default().extend(self.module.imports(stmt));
+            }
+            Stmt::Assign(assign) if self.prefix.is_empty()
+                && assign.targets.iter().any(|target| matches!(target, Expr::Name(name) if name.id.as_str() == "__all__")) =>
+            {
+                if let Some(names) = match assign.value.as_ref() {
+                    Expr::List(list) => Some(&list.elts),
+                    Expr::Tuple(tuple) => Some(&tuple.elts),
+                    _ => None,
+                }.and_then(|elts| elts.iter().map(literal).collect::<Option<Vec<_>>>()) {
+                    self.index.exports.insert(&self.module.name, names);
+                }
+            }
+            _ => visitor::walk_stmt(self, stmt),
         }
+    }
+}
+
+impl Index<'_> {
+    fn exported_names(&self, module: &str, seen: &mut HashSet<String>) -> Vec<String> {
+        if !seen.insert(module.into()) {
+            return Vec::new();
+        }
+        if let Some(names) = self.exports.get(module) {
+            return names.iter().map(|name| (*name).into()).collect();
+        }
+        let prefix = format!("{module}::");
+        let mut names = self
+            .defs
+            .keys()
+            .chain(self.classes.keys())
+            .filter_map(|id| id.strip_prefix(&prefix))
+            .filter(|name| !name.contains('.'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for import in self.imports.get(module).into_iter().flatten() {
+            if import.name == "*" {
+                names.extend(self.exported_names(&import.module, seen));
+            } else {
+                names.push(import.name.clone());
+            }
+        }
+        names.retain(|name| !name.starts_with('_'));
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    fn expand(&self, import: Import) -> Vec<Import> {
+        if import.name != "*" {
+            return vec![import];
+        }
+        self.exported_names(&import.module, &mut HashSet::new())
+            .into_iter()
+            .map(|name| Import {
+                attr: Some(name.clone()),
+                module: import.module.clone(),
+                name,
+            })
+            .collect()
     }
 
     fn member(&self, module: &str, attr: &str, seen: &mut HashSet<String>) -> Option<Value> {
@@ -64,10 +217,18 @@ impl Index<'_> {
         if let Some(value) = self.globals.get(module).and_then(|vars| vars.get(attr)) {
             return Some(value.clone());
         }
-        if let Some(import) = self.imports.get(module).and_then(|names| names.get(attr))
-            && (import.module != module || import.attr.as_deref() != Some(attr))
+        let imported = self.imports.get(module).and_then(|imports| {
+            let import = imports.iter().rev().find(|import| import.name == attr)?;
+            match &import.attr {
+                Some(name) => self.member(&import.module, name, seen),
+                None => Some(Value::Module(import.module.clone())),
+            }
+        });
+        if imported
+            .as_ref()
+            .is_some_and(|value| *value != Value::Unknown)
         {
-            return Some(self.imported(import, seen));
+            return imported;
         }
         if self.defs.contains_key(&id) || self.classes.contains_key(&id) {
             return Some(Value::Known(id));
@@ -76,7 +237,9 @@ impl Index<'_> {
         if self.modules.contains(child.as_str()) {
             return Some(Value::Module(child));
         }
-        (!self.modules.contains(module)).then(|| Value::External(module.into(), attr.into()))
+        imported.or_else(|| {
+            (!self.modules.contains(module)).then(|| Value::External(module.into(), attr.into()))
+        })
     }
 
     fn global(&self, module: &str, name: &str) -> Value {
@@ -95,7 +258,12 @@ impl Index<'_> {
                 Value::Foreign(module.clone(), format!("{class}.{attr}"))
             }
             Value::Native => Value::CSymbol(attr.into()),
-            Value::Known(class) | Value::Instance(class) => self
+            Value::Union(values) => Value::union(
+                values
+                    .iter()
+                    .map(|value| self.attribute(value, attr, fields)),
+            ),
+            Value::Known(class) | Value::Instance { class, .. } => self
                 .lineage(class)
                 .iter()
                 .find_map(|base| {
@@ -112,8 +280,19 @@ impl Index<'_> {
     }
 
     fn global_member(&self, module: &str, attr: &str) -> Value {
-        self.member(module, attr, &mut HashSet::new())
-            .unwrap_or_else(|| Value::External(module.into(), attr.into()))
+        let value = self.member(module, attr, &mut HashSet::new());
+        if matches!(value, None | Some(Value::Unknown))
+            && !self
+                .globals
+                .get(module)
+                .is_some_and(|vars| vars.contains_key(attr))
+        {
+            let hook = format!("{module}::__getattr__");
+            if self.defs.contains_key(&hook) {
+                return Value::Getattr(hook);
+            }
+        }
+        value.unwrap_or_else(|| Value::External(module.into(), attr.into()))
     }
 
     fn lineage(&self, class: &str) -> &[String] {
@@ -127,7 +306,70 @@ impl Index<'_> {
             .find(|id| self.defs.contains_key(id))
     }
 
-    fn annotation(&self, module: &Module, expr: &Expr) -> Value {
+    fn annotation(&self, module: &Module, expr: &Expr, class: Option<&str>) -> Value {
+        let resolve = |expr| self.annotation(module, expr, class);
+        match expr {
+            Expr::BinOp(bin) if bin.op == ast::Operator::BitOr => {
+                return Value::union([resolve(&bin.left), resolve(&bin.right)]);
+            }
+            Expr::Subscript(sub) => {
+                let name = path(&sub.value).unwrap_or_default();
+                let args = match sub.slice.as_ref() {
+                    Expr::Tuple(tuple) => tuple.elts.as_slice(),
+                    arg => std::slice::from_ref(arg),
+                };
+                return match (name.rsplit('.').next().unwrap_or_default(), args) {
+                    ("Optional", [arg]) => resolve(arg),
+                    ("Union", args) => Value::union(args.iter().map(resolve)),
+                    (
+                        "list" | "List" | "Sequence" | "Iterable" | "set" | "Set" | "Iterator",
+                        [arg],
+                    ) => Value::Seq(Box::new(resolve(arg))),
+                    ("dict" | "Dict" | "Mapping", [key, value]) => {
+                        Value::Mapping(Box::new(resolve(key)), Box::new(resolve(value)))
+                    }
+                    ("tuple" | "Tuple", [arg, Expr::EllipsisLiteral(_)]) => {
+                        Value::Seq(Box::new(resolve(arg)))
+                    }
+                    ("tuple" | "Tuple", args) => Value::Tuple(args.iter().map(resolve).collect()),
+                    ("type" | "Type", [arg]) => self.named_type(module, arg),
+                    _ => Value::Unknown,
+                };
+            }
+            _ => {}
+        }
+        if let Some(parsed) =
+            literal(expr).and_then(|text| ruff_python_parser::parse_expression(text).ok())
+            && !matches!(parsed.syntax().body.as_ref(), Expr::StringLiteral(_))
+        {
+            return self.annotation(module, &parsed.syntax().body, class);
+        }
+        if matches!(path(expr).as_deref(), Some("Self" | "typing.Self")) {
+            return class.map_or(Value::Unknown, |class| Value::Instance {
+                class: class.into(),
+                exact: false,
+            });
+        }
+        self.instance(&self.named_type(module, expr), false)
+    }
+
+    fn instance(&self, value: &Value, exact: bool) -> Value {
+        match value.bare() {
+            Value::Known(class) if self.classes.contains_key(class) => Value::Instance {
+                class: class.clone(),
+                exact,
+            },
+            Value::External(module, loader)
+                if module == "ctypes" && matches!(loader.as_str(), "CDLL" | "WinDLL" | "PyDLL") =>
+            {
+                Value::Native
+            }
+            Value::External(module, class) => Value::Foreign(module.clone(), class.clone()),
+            _ => Value::Unknown,
+        }
+    }
+
+    fn named_type(&self, module: &Module, expr: &Expr) -> Value {
         let Some(name) = path(expr).or_else(|| literal(expr).map(str::to_owned)) else {
             return Value::Unknown;
         };
@@ -182,6 +424,13 @@ fn mro(
 }
 
 #[derive(Default)]
+struct Inference {
+    args: HashMap<String, Vars>,
+    returns: Vars,
+    closures: HashMap<String, Vars>,
+}
+
+#[derive(Default)]
 pub(crate) struct Graph {
     pub functions: BTreeMap<String, Function>,
     pub edges: BTreeMap<(String, String, &'static str), Edge>,
@@ -223,30 +472,27 @@ pub(crate) fn extract(modules: &[Module]) -> Graph {
             index.modules.insert(name);
             prefix = name.rsplit_once('.').map(|(parent, _)| parent);
         }
-        let body = &module.ast.body;
-        let imports = body.iter().flat_map(|stmt| module.imports(stmt));
-        index
-            .imports
-            .insert(&module.name, imports.map(|i| (i.name.clone(), i)).collect());
-        let defs = &mut index.defs;
-        for stmt in body {
-            match stmt {
-                Stmt::FunctionDef(def) => {
-                    defs.insert(module.id(&def.name), (module, def));
-                }
-                Stmt::ClassDef(class) => {
-                    let id = module.id(&class.name);
-                    index.classes.insert(id.clone(), (module, class));
-                    for stmt in &class.body {
-                        if let Stmt::FunctionDef(def) = stmt {
-                            defs.insert(format!("{id}.{}", def.name), (module, def));
-                        }
-                    }
-                }
-                _ => {}
-            }
+        Definitions {
+            module,
+            index: &mut index,
+            prefix: String::new(),
         }
+        .visit_body(&module.ast.body);
     }
+    index.imports = index
+        .imports
+        .iter()
+        .map(|(&module, imports)| {
+            (
+                module,
+                imports
+                    .iter()
+                    .cloned()
+                    .flat_map(|import| index.expand(import))
+                    .collect(),
+            )
+        })
+        .collect();
     let bases = index
         .classes
         .iter()
@@ -255,7 +501,7 @@ pub(crate) fn extract(modules: &[Module]) -> Graph {
                 .arguments
                 .iter()
                 .flat_map(|args| &args.args)
-                .filter_map(|expr| match index.annotation(module, expr) {
+                .filter_map(|expr| match index.named_type(module, expr) {
                     Value::Known(id) if index.classes.contains_key(&id) => Some(id),
                     _ => None,
                 })
@@ -268,9 +514,17 @@ pub(crate) fn extract(modules: &[Module]) -> Graph {
     }
 
     let mut graph = Graph::default();
-    for (module, class) in index.classes.values() {
+    let mut inference = Inference::default();
+    walk(&mut index, modules, &mut graph, &mut inference, true);
+    // Keep type facts from the first walk. All exported edges come from the second.
+    let mut graph = Graph {
+        fields: graph.fields,
+        ..Graph::default()
+    };
+    for (id, (module, class)) in &index.classes {
+        let (_, qual) = id.split_once("::").expect("qualified Python class");
         graph.define(module.function(
-            class.name.as_str(),
+            qual,
             class.range.start().into(),
             class.range.end().into(),
             &class.body,
@@ -291,9 +545,20 @@ pub(crate) fn extract(modules: &[Module]) -> Graph {
             graph.tests.push(entries::pytest(id, def.name.as_str()));
         }
     }
+    walk(&mut index, modules, &mut graph, &mut inference, false);
+    graph
+}
+
+fn walk<'a>(
+    index: &mut Index<'a>,
+    modules: &'a [Module],
+    graph: &mut Graph,
+    inference: &mut Inference,
+    collect: bool,
+) {
     for module in modules {
         let id = module.id("<module>");
-        let mut flow = Flow::new(&index, &mut graph, module, &id);
+        let mut flow = Flow::new(index, graph, inference, collect, module, &id);
         flow.visit_body(&module.ast.body);
         let executed = flow.executed;
         index.globals.insert(&module.name, flow.vars);
@@ -302,22 +567,37 @@ pub(crate) fn extract(modules: &[Module]) -> Graph {
         }
     }
     for (id, (module, class)) in &index.classes {
-        let mut flow = Flow::new(&index, &mut graph, module, id);
+        let mut flow = Flow::new(index, graph, inference, collect, module, id);
         flow.visit_body(&class.body);
     }
     for constructors in [true, false] {
         for (id, (module, def)) in &index.defs {
-            if (def.name.as_str() == "__init__") == constructors {
-                Flow::new(&index, &mut graph, module, id).function(def);
+            let method = !id.contains(".<locals>.")
+                && id
+                    .rsplit_once('.')
+                    .is_some_and(|(class, _)| index.classes.contains_key(class));
+            if (method && initializer(def.name.as_str())) == constructors {
+                Flow::new(index, graph, inference, collect, module, id).function(def);
             }
         }
     }
-    graph
+}
+
+fn initializer(name: &str) -> bool {
+    matches!(name, "__init__" | "__post_init__")
+}
+
+fn decorated_as(def: &ast::StmtFunctionDef, names: &[&str]) -> bool {
+    def.decorator_list
+        .iter()
+        .any(|dec| path(&dec.expression).is_some_and(|name| names.contains(&name.as_str())))
 }
 
 pub(crate) struct Flow<'a, 'g> {
     index: &'g Index<'a>,
     pub(crate) graph: &'g mut Graph,
+    inference: &'g mut Inference,
+    collect: bool,
     pub(crate) module: &'a Module,
     pub(crate) from: &'g str,
     vars: Vars,
@@ -327,10 +607,19 @@ pub(crate) struct Flow<'a, 'g> {
 }
 
 impl<'a, 'g> Flow<'a, 'g> {
-    fn new(index: &'g Index<'a>, graph: &'g mut Graph, module: &'a Module, from: &'g str) -> Self {
+    fn new(
+        index: &'g Index<'a>,
+        graph: &'g mut Graph,
+        inference: &'g mut Inference,
+        collect: bool,
+        module: &'a Module,
+        from: &'g str,
+    ) -> Self {
         Self {
             index,
             graph,
+            inference,
+            collect,
             module,
             from,
             vars: Vars::new(),
@@ -340,47 +629,134 @@ impl<'a, 'g> Flow<'a, 'g> {
         }
     }
 
-    fn function(&mut self, def: &'a ast::StmtFunctionDef) {
-        self.class = self
-            .from
+    fn enclosing_class<'id>(&self, id: &'id str) -> Option<&'id str> {
+        let outer = id.split(".<locals>.").next().unwrap_or(id);
+        outer
             .rsplit_once('.')
             .map(|(class, _)| class)
-            .filter(|class| self.index.classes.contains_key(*class));
-        let params = &def.parameters;
-        for param in params.iter() {
-            let param = param.as_parameter();
-            let value = param
-                .annotation
-                .as_deref()
-                .map(|expr| self.instance(&self.index.annotation(self.module, expr)))
-                .unwrap_or_default();
-            self.vars.insert(param.name.to_string(), value);
-        }
-        let first = params.posonlyargs.first().or_else(|| params.args.first());
+            .filter(|class| self.index.classes.contains_key(*class))
+    }
+
+    fn function(&mut self, def: &'a ast::StmtFunctionDef) {
+        self.class = self.enclosing_class(self.from);
+        let outer = self.from.split(".<locals>.").next().unwrap_or(self.from);
         if let Some(class) = self.class
-            && !def
-                .decorator_list
-                .iter()
-                .any(|dec| path(&dec.expression).as_deref() == Some("staticmethod"))
-            && let Some(param) = first
+            && let Some((_, method)) = self.index.defs.get(outer)
+            && !decorated_as(method, &["staticmethod"])
+            && let Some(first) = method
+                .parameters
+                .posonlyargs
+                .first()
+                .or_else(|| method.parameters.args.first())
         {
-            let name = param.parameter.name.as_str();
+            let name = first.parameter.name.as_str();
             self.receiver = Some(name);
-            self.vars.insert(name.into(), Value::Instance(class.into()));
+            if outer == self.from {
+                let value = if decorated_as(method, &["classmethod"]) {
+                    Value::Known(class.into())
+                } else {
+                    Value::Instance {
+                        class: class.into(),
+                        exact: false,
+                    }
+                };
+                self.vars.insert(name.into(), value);
+            }
+        }
+        if let Some(vars) = self.inference.closures.get(self.from) {
+            self.vars.clone_from(vars);
+        }
+        for param in def.parameters.iter() {
+            let param = param.as_parameter();
+            if outer == self.from && Some(param.name.as_str()) == self.receiver {
+                continue;
+            }
+            let value = param.annotation.as_deref().map_or_else(
+                || {
+                    self.inference
+                        .args
+                        .get(self.from)
+                        .and_then(|args| args.get(param.name.as_str()))
+                        .cloned()
+                        .unwrap_or_default()
+                },
+                |expr| self.index.annotation(self.module, expr, self.class),
+            );
+            self.vars.insert(param.name.to_string(), value);
         }
         self.visit_body(&def.body);
     }
 
-    fn instance(&self, value: &Value) -> Value {
-        match value.bare() {
-            Value::Known(id) if self.index.classes.contains_key(id) => Value::Instance(id.clone()),
-            Value::External(module, loader)
-                if module == "ctypes" && matches!(loader.as_str(), "CDLL" | "WinDLL" | "PyDLL") =>
-            {
-                Value::Native
+    fn definition_id(&self, name: &ast::Identifier) -> String {
+        if self.index.defs.contains_key(self.from) {
+            format!("{}.<locals>.{name}", self.from)
+        } else if self.index.classes.contains_key(self.from) {
+            format!("{}.{name}", self.from)
+        } else {
+            self.module.id(name)
+        }
+    }
+
+    fn returns(&self, id: &str) -> Value {
+        if let Some((module, def)) = self.index.defs.get(id)
+            && let Some(expr) = &def.returns
+        {
+            self.index
+                .annotation(module, expr, self.enclosing_class(id))
+        } else {
+            self.inference.returns.get(id).cloned().unwrap_or_default()
+        }
+    }
+
+    fn attribute(&self, expr: &ast::ExprAttribute) -> Value {
+        if let Expr::Call(call) = expr.value.as_ref()
+            && path(&call.func).as_deref() == Some("super")
+            && let Some(class) = self.class
+        {
+            return self
+                .index
+                .method(&self.index.lineage(class)[1..], expr.attr.as_str())
+                .map(Value::Known)
+                .unwrap_or_default();
+        }
+        self.index.attribute(
+            &self.value(&expr.value),
+            expr.attr.as_str(),
+            &self.graph.fields,
+        )
+    }
+
+    fn property_result(&self, value: Value) -> Value {
+        match value {
+            Value::Known(id) if self.is_property(&id) => self.returns(&id),
+            Value::Getattr(id) => self.returns(&id),
+            Value::Union(values) => {
+                Value::union(values.into_iter().map(|value| self.property_result(value)))
             }
-            Value::External(module, class) => Value::Foreign(module.clone(), class.clone()),
-            _ => Value::Unknown,
+            value => value,
+        }
+    }
+
+    fn is_property(&self, id: &str) -> bool {
+        self.index.defs.get(id).is_some_and(|(_, def)| {
+            decorated_as(
+                def,
+                &["property", "cached_property", "functools.cached_property"],
+            )
+        })
+    }
+
+    fn call_result(&self, value: &Value) -> Value {
+        match value.bare() {
+            Value::Known(id) if self.index.defs.contains_key(id) => self.returns(id),
+            Value::Instance { class, .. } => self
+                .index
+                .method(self.index.lineage(class), "__call__")
+                .map_or(Value::Unknown, |id| self.returns(&id)),
+            Value::Union(values) => {
+                Value::union(values.iter().map(|value| self.call_result(value)))
+            }
+            value => self.index.instance(value, true),
         }
     }
 
@@ -391,34 +767,32 @@ impl<'a, 'g> Flow<'a, 'g> {
                 .get(name.id.as_str())
                 .cloned()
                 .unwrap_or_else(|| self.index.global(&self.module.name, name.id.as_str())),
-            Expr::Attribute(attr) => {
-                if let Expr::Call(call) = attr.value.as_ref()
-                    && path(&call.func).as_deref() == Some("super")
-                    && let Some(class) = self.class
-                {
-                    let bases = &self.index.lineage(class)[1..];
-                    return self
-                        .index
-                        .method(bases, attr.attr.as_str())
-                        .map(Value::Known)
-                        .unwrap_or_default();
-                }
-                self.index.attribute(
-                    &self.value(&attr.value),
-                    attr.attr.as_str(),
-                    &self.graph.fields,
-                )
-            }
+            Expr::Attribute(attr) => self.property_result(self.attribute(attr)),
             Expr::Call(call) => {
-                let value = self.value(&call.func);
-                if let Value::Known(id) = value.bare()
-                    && let Some((module, def)) = self.index.defs.get(id)
-                    && let Some(returns) = def.returns.as_deref()
+                if let Expr::Attribute(attr) = call.func.as_ref()
+                    && let Value::Mapping(key, value) = self.value(&attr.value)
                 {
-                    return self.instance(&self.index.annotation(module, returns));
+                    return match attr.attr.as_str() {
+                        "items" => Value::Seq(Box::new(Value::Tuple(vec![*key, *value]))),
+                        "values" => Value::Seq(value),
+                        "keys" => Value::Seq(key),
+                        _ => Value::Unknown,
+                    };
                 }
-                self.instance(&value)
+                self.call_result(&self.value(&call.func))
             }
+            Expr::Subscript(sub) => match self.value(&sub.value) {
+                Value::Mapping(_, value) => *value,
+                Value::Dict(values) => literal(&sub.slice)
+                    .and_then(|key| values.get(key).cloned())
+                    .unwrap_or_default(),
+                value => value.element(),
+            },
+            Expr::Tuple(tuple) => {
+                Value::Tuple(tuple.elts.iter().map(|expr| self.value(expr)).collect())
+            }
+            Expr::List(list) => self.sequence(&list.elts),
+            Expr::Set(set) => self.sequence(&set.elts),
             Expr::Dict(dict) => Value::Dict(
                 dict.items
                     .iter()
@@ -428,6 +802,15 @@ impl<'a, 'g> Flow<'a, 'g> {
                     .collect(),
             ),
             _ => Value::Unknown,
+        }
+    }
+
+    fn sequence(&self, items: &[Expr]) -> Value {
+        let elem = Value::union(items.iter().map(|expr| self.value(expr)));
+        if elem == Value::Unknown {
+            Value::Unknown
+        } else {
+            Value::Seq(Box::new(elem))
         }
     }
 
@@ -450,18 +833,42 @@ impl<'a, 'g> Flow<'a, 'g> {
                 };
                 self.vars.insert(name.id.to_string(), value);
             }
-            Expr::Attribute(attr) if self.from.ends_with(".__init__") => {
+            Expr::Attribute(attr) if value != Value::Unknown => {
                 if let (Some(class), Some(receiver)) = (self.class, self.receiver)
                     && matches!(attr.value.as_ref(), Expr::Name(name) if name.id.as_str() == receiver)
                 {
-                    self.graph
+                    let field = self
+                        .graph
                         .fields
                         .entry(class.into())
                         .or_default()
-                        .insert(attr.attr.to_string(), value);
+                        .entry(attr.attr.to_string());
+                    if self
+                        .from
+                        .rsplit_once('.')
+                        .is_some_and(|(_, name)| initializer(name))
+                    {
+                        field.insert_entry(value);
+                    } else {
+                        field.or_insert(value);
+                    }
                 }
             }
+            Expr::Tuple(tuple) => self.unpack(&tuple.elts, value),
+            Expr::List(list) => self.unpack(&list.elts, value),
             _ => {}
+        }
+    }
+
+    fn unpack(&mut self, targets: &[Expr], value: Value) {
+        if let Value::Tuple(values) = value {
+            for (target, value) in targets.iter().zip(values) {
+                self.assign(target, value);
+            }
+        } else if let Value::Seq(elem) = value {
+            for target in targets {
+                self.assign(target, (*elem).clone());
+            }
         }
     }
 
@@ -486,8 +893,21 @@ impl<'a, 'g> Flow<'a, 'g> {
         };
         match value.bare() {
             Value::Known(id) if self.index.classes.contains_key(id) => {
-                if let Some(init) = self.index.method(self.index.lineage(id), "__init__") {
-                    self.graph.edge(self.from, &init, kind, via);
+                for method in ["__new__", "__init__"] {
+                    if let Some(target) = self.index.method(self.index.lineage(id), method) {
+                        self.graph.edge(self.from, &target, kind, via);
+                    }
+                }
+            }
+            Value::Instance { class, exact } => {
+                if let Some(target) = self.index.method(self.index.lineage(class), "__call__") {
+                    self.graph.edge(self.from, &target, kind, via);
+                }
+                self.overrides(class, *exact, "__call__");
+            }
+            Value::Union(values) => {
+                for value in values {
+                    self.emit(value, offset, kind, via);
                 }
             }
             Value::Known(id) => self.graph.edge(self.from, id, kind, via),
@@ -519,36 +939,124 @@ impl<'a, 'g> Flow<'a, 'g> {
                 }
             }
         } else {
-            self.emit(&self.value(&call.func), offset, EdgeKind::Call, None);
+            let target = self.value(&call.func);
+            self.emit(&target, offset, EdgeKind::Call, None);
+            if self.collect {
+                let args = call
+                    .arguments
+                    .args
+                    .iter()
+                    .map(|arg| self.value(arg))
+                    .collect::<Vec<_>>();
+                let bound = matches!(call.func.as_ref(), Expr::Attribute(attr)
+                    if matches!(self.value(&attr.value).bare(), Value::Instance { .. } | Value::Union(_))
+                        || matches!(attr.value.as_ref(), Expr::Call(call) if path(&call.func).as_deref() == Some("super")));
+                self.collect_args(target.bare(), &args, bound);
+            }
         }
-        if let Expr::Attribute(attr) = call.func.as_ref()
-            && let Value::Instance(class) = self.value(&attr.value)
-        {
-            let method = attr.attr.as_str();
-            let base = self.index.method(self.index.lineage(&class), method);
-            let descendants = self
-                .index
-                .mros
-                .values()
-                .filter(|mro| mro.iter().any(|id| id == &class));
-            for target in descendants.filter_map(|mro| self.index.method(mro, method)) {
-                if Some(&target) != base.as_ref() {
-                    self.graph
-                        .edge(self.from, &target, EdgeKind::Dyn, Some("py dyn"));
+        if let Expr::Attribute(attr) = call.func.as_ref() {
+            let receiver = self.value(&attr.value);
+            for value in receiver.alternatives() {
+                if let Value::Instance { class, exact } = value {
+                    self.overrides(class, *exact, attr.attr.as_str());
                 }
             }
         }
     }
 
-    fn iter_elem_type(&self, expr: &Expr) -> Value {
-        if let Expr::Call(call) = expr
-            && let Value::Known(id) = self.value(&call.func).bare()
-            && let Some((module, def)) = self.index.defs.get(id)
-            && let Some(Expr::Subscript(sub)) = def.returns.as_deref()
-        {
-            return self.instance(&self.index.annotation(module, &sub.slice));
+    fn overrides(&mut self, class: &str, exact: bool, name: &str) {
+        if exact {
+            return;
         }
-        Value::Unknown
+        let base = self.index.method(self.index.lineage(class), name);
+        for mro in self
+            .index
+            .mros
+            .values()
+            .filter(|mro| mro.iter().skip(1).any(|id| id == class))
+        {
+            if let Some(target) = self.index.method(mro, name)
+                && Some(&target) != base.as_ref()
+            {
+                self.graph
+                    .edge(self.from, &target, EdgeKind::Dyn, Some("py dyn"));
+            }
+        }
+    }
+
+    fn collect_args(&mut self, target: &Value, args: &[Value], bound: bool) {
+        match target {
+            Value::Known(id) if self.index.classes.contains_key(id) => {
+                for name in ["__new__", "__init__"] {
+                    if let Some(method) = self.index.method(self.index.lineage(id), name) {
+                        self.collect_args(&Value::Known(method), args, true);
+                    }
+                }
+            }
+            Value::Known(id) => {
+                if let Some((_, def)) = self.index.defs.get(id) {
+                    let skip = decorated_as(def, &["classmethod"])
+                        || (bound && !decorated_as(def, &["staticmethod"]));
+                    let params = def
+                        .parameters
+                        .posonlyargs
+                        .iter()
+                        .chain(&def.parameters.args)
+                        .skip(usize::from(skip));
+                    let values = self.inference.args.entry(id.clone()).or_default();
+                    for (param, arg) in params.zip(args) {
+                        if param.parameter.annotation.is_none() && *arg != Value::Unknown {
+                            values
+                                .entry(param.parameter.name.to_string())
+                                .or_default()
+                                .merge(arg.bare().clone());
+                        }
+                    }
+                }
+            }
+            Value::Instance { class, .. } => {
+                if let Some(method) = self.index.method(self.index.lineage(class), "__call__") {
+                    self.collect_args(&Value::Known(method), args, true);
+                }
+            }
+            Value::Union(values) => {
+                for value in values {
+                    self.collect_args(value.bare(), args, bound);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn narrow_type(&self, expr: &Expr) -> Value {
+        if let Expr::Tuple(tuple) = expr {
+            Value::union(tuple.elts.iter().map(|expr| self.narrow_type(expr)))
+        } else {
+            self.index.instance(&self.value(expr), false)
+        }
+    }
+
+    fn scoped_binding(&mut self, name: &str, value: Value, body: &'a [Stmt]) {
+        let old = self.vars.insert(name.into(), value);
+        self.visit_body(body);
+        self.vars.remove(name);
+        self.vars.extend(old.map(|old| (name.into(), old)));
+    }
+
+    fn read_attribute(&mut self, value: &Value) {
+        for value in value.alternatives() {
+            match value {
+                Value::Known(id) if self.is_property(id) => {
+                    self.graph.edge(self.from, id, EdgeKind::Call, None)
+                }
+                Value::Getattr(id) => {
+                    self.executed = true;
+                    self.graph
+                        .edge(self.from, id, EdgeKind::Dyn, Some("py getattr"));
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -558,10 +1066,43 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
             Stmt::FunctionDef(def) => {
                 entries::decorated(self, def);
                 self.visit_parameters(&def.parameters);
+                for decorator in &def.decorator_list {
+                    if let expr @ Expr::Call(_) = &decorator.expression {
+                        self.emit(
+                            &self.value(expr),
+                            decorator.range.start().into(),
+                            EdgeKind::Call,
+                            Some("decorator"),
+                        );
+                    }
+                }
+                if self.index.defs.contains_key(self.from) {
+                    let id = self.definition_id(&def.name);
+                    self.vars
+                        .insert(def.name.to_string(), Value::Known(id.clone()));
+                    self.inference.closures.insert(id, self.vars.clone());
+                }
+            }
+            Stmt::Return(stmt_return) if self.collect => {
+                if let Some(expr) = &stmt_return.value
+                    && self
+                        .index
+                        .defs
+                        .get(self.from)
+                        .is_some_and(|(_, def)| def.returns.is_none())
+                {
+                    let value = self.value(expr).polymorphic();
+                    self.inference
+                        .returns
+                        .entry(self.from.into())
+                        .or_default()
+                        .merge(value);
+                }
+                visitor::walk_stmt(self, stmt);
             }
             Stmt::ClassDef(class) => {
                 self.executed = true;
-                let id = self.module.id(&class.name);
+                let id = self.definition_id(&class.name);
                 if self.index.classes.contains_key(&id) {
                     self.graph.edge(self.from, &id, EdgeKind::Call, None);
                 }
@@ -571,8 +1112,20 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
             }
             Stmt::Import(_) | Stmt::ImportFrom(_) => {
                 for import in self.module.imports(stmt) {
-                    let value = self.index.imported(&import, &mut HashSet::new());
-                    self.vars.insert(import.name, value);
+                    let wildcard = import.name == "*";
+                    for import in self.index.expand(import) {
+                        let mut value = match &import.attr {
+                            Some(attr) => self.index.global_member(&import.module, attr),
+                            None => Value::Module(import.module),
+                        };
+                        if let Value::Getattr(id) = &value {
+                            self.read_attribute(&value);
+                            value = self.returns(id);
+                        } else if wildcard && value == Value::Unknown {
+                            continue;
+                        }
+                        self.vars.insert(import.name, value);
+                    }
                 }
             }
             Stmt::Assign(assign) => {
@@ -585,8 +1138,18 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
             }
             Stmt::AnnAssign(assign) => {
                 visitor::walk_stmt(self, stmt);
-                let annotation =
-                    || self.instance(&self.index.annotation(self.module, &assign.annotation));
+                let annotation = || {
+                    self.index.annotation(
+                        self.module,
+                        &assign.annotation,
+                        self.class.or_else(|| {
+                            self.index
+                                .classes
+                                .contains_key(self.from)
+                                .then_some(self.from)
+                        }),
+                    )
+                };
                 let value = assign.value.as_deref().map(|expr| self.value(expr));
                 let value = value
                     .filter(|value| !matches!(value, Value::Unknown))
@@ -598,17 +1161,13 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
                     self.visit_expr(&item.context_expr);
                     let val = self.value(&item.context_expr);
                     let mut bound = val.clone();
-                    if let Value::Instance(class) = &val {
+                    if let Value::Instance { class, .. } = &val {
                         let mro = self.index.lineage(class);
                         if let Some(enter) = self.index.method(mro, "__enter__") {
                             self.graph.edge(self.from, &enter, EdgeKind::Call, None);
-                            if let Some((m, def)) = self.index.defs.get(&enter)
-                                && let Some(ret) = def.returns.as_deref()
-                            {
-                                let ret_val = self.instance(&self.index.annotation(m, ret));
-                                if !matches!(ret_val, Value::Unknown) {
-                                    bound = ret_val;
-                                }
+                            let ret = self.returns(&enter);
+                            if ret != Value::Unknown {
+                                bound = ret;
                             }
                         }
                         if let Some(exit) = self.index.method(mro, "__exit__") {
@@ -623,34 +1182,58 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
             }
             Stmt::For(stmt_for) => {
                 self.visit_expr(&stmt_for.iter);
-                let elem = self.iter_elem_type(&stmt_for.iter);
+                let elem = self.value(&stmt_for.iter).element();
                 if !matches!(elem, Value::Unknown) {
                     self.assign(&stmt_for.target, elem);
                 }
                 self.visit_body(&stmt_for.body);
                 self.visit_body(&stmt_for.orelse);
             }
-            Stmt::If(stmt_if)
-                if self.from.ends_with("::<module>") && entries::is_main(&stmt_if.test) =>
-            {
-                self.executed = true;
-                entries::main_command(self, stmt_if);
-                visitor::walk_stmt(self, stmt);
+            Stmt::If(stmt_if) => {
+                if self.from.ends_with("::<module>") && entries::is_main(&stmt_if.test) {
+                    self.executed = true;
+                    entries::main_command(self, stmt_if);
+                }
+                self.visit_expr(&stmt_if.test);
+                if let Expr::Call(call) = stmt_if.test.as_ref()
+                    && path(&call.func).as_deref() == Some("isinstance")
+                    && let [Expr::Name(name), types] = call.arguments.args.as_ref()
+                {
+                    let original = self.value(&call.arguments.args[0]);
+                    let value = if matches!(original, Value::Instance { exact: true, .. }) {
+                        original
+                    } else {
+                        self.narrow_type(types)
+                    };
+                    self.scoped_binding(name.id.as_str(), value, &stmt_if.body);
+                } else {
+                    self.visit_body(&stmt_if.body);
+                }
+                for clause in &stmt_if.elif_else_clauses {
+                    self.visit_elif_else_clause(clause);
+                }
             }
             _ => visitor::walk_stmt(self, stmt),
         }
     }
 
+    fn visit_except_handler(&mut self, handler: &'a ast::ExceptHandler) {
+        let ast::ExceptHandler::ExceptHandler(handler) = handler;
+        if let Some(expr) = &handler.type_ {
+            self.visit_expr(expr);
+            if let Some(name) = &handler.name {
+                self.scoped_binding(name.as_str(), self.narrow_type(expr), &handler.body);
+                return;
+            }
+        }
+        self.visit_body(&handler.body);
+    }
+
     fn visit_expr(&mut self, expr: &'a Expr) {
-        if let Expr::Attribute(_) = expr
-            && let Value::Known(id) = self.value(expr).bare()
-            && let Some((_, def)) = self.index.defs.get(id)
-            && def
-                .decorator_list
-                .iter()
-                .any(|d| path(&d.expression).as_deref() == Some("property"))
+        if let Expr::Attribute(attr) = expr
+            && attr.ctx == ast::ExprContext::Load
         {
-            self.graph.edge(self.from, id, EdgeKind::Call, None);
+            self.read_attribute(&self.attribute(attr));
         }
         if let Expr::Call(call) = expr {
             self.executed = true;

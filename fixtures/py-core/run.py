@@ -10,3 +10,6 @@ if __name__ == "__main__":
     sub.bridge.start("ok")
     callbacks()
     test_launch()
+    from sample.wave import exercise
+
+    exercise()
