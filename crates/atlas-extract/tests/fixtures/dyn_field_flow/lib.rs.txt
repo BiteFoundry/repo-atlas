@@ -25,6 +25,100 @@ impl Operation for Other {
     fn run(&self) {}
 }
 
+struct Allocated {
+    operation: Arc<dyn Operation>,
+}
+
+impl Allocated {
+    fn new(operation: Arc<dyn Operation>) -> Self {
+        Self { operation }
+    }
+
+    fn operation(&self) -> &Arc<dyn Operation> {
+        &self.operation
+    }
+}
+
+struct Container {
+    allocated: Arc<Allocated>,
+}
+
+impl Container {
+    fn open(allocated: Arc<Allocated>) -> Result<Self, ()> {
+        Ok(Self { allocated })
+    }
+}
+
+struct Projection {
+    container: Container,
+}
+
+impl Projection {
+    fn allocated(&self) -> Arc<Allocated> {
+        self.container.allocated.clone()
+    }
+}
+
+pub fn run_literal() {
+    let live = Allocated { operation: Arc::new(Inner) };
+    let _offline = Allocated { operation: Arc::new(Other) };
+    live.operation.run();
+}
+
+pub fn run_constructor() -> Result<(), ()> {
+    let live = Container::open(Arc::new(Allocated::new(Arc::new(Inner)))).map_err(|()| ())?;
+    let _offline = Container::open(Arc::new(Allocated::new(Arc::new(Other)))).unwrap();
+    let projection = Projection { container: live };
+    projection.allocated().operation().run();
+    Ok(())
+}
+
+trait Worker {
+    fn work(&self);
+}
+
+struct Dispatch {
+    projection: Projection,
+}
+
+impl Worker for Dispatch {
+    fn work(&self) {
+        self.dispatch();
+    }
+}
+
+impl Dispatch {
+    fn dispatch(&self) {
+        run_forwarded(&self.projection);
+    }
+}
+
+fn run_forwarded(projection: &Projection) {
+    projection.allocated().operation().run();
+}
+
+pub fn run_worker() -> Result<(), ()> {
+    let allocated = Arc::new(Allocated::new(Arc::new(Inner)));
+    let container = Container::open(allocated)?;
+    let worker: Box<dyn Worker> = Box::new(Dispatch {
+        projection: Projection { container },
+    });
+    worker.work();
+    Ok(())
+}
+
+struct Reassigned {
+    operation: Box<dyn Operation>,
+}
+
+pub fn run_reassigned() {
+    let mut live = Reassigned { operation: Box::new(Inner) };
+    let offline = Reassigned { operation: Box::new(Other) };
+    live.operation.run();
+    live.operation = Box::new(Wrapper::new(Inner));
+    drop(offline);
+}
+
 pub struct Holder {
     ops: Arc<dyn Operation>,
 }

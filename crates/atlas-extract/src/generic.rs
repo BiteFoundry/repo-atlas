@@ -23,7 +23,7 @@
 //! [`SET_MAX`] types. So this only removes edges, never adds them.
 use crate::index::{Kind, LocalKind, Pos, Range};
 use crate::symbol::{Desc, Symbol};
-use crate::syntax::{BindPat, BindProjection, Call, Shape, TyRaw};
+use crate::syntax::{BindPat, BindProjection, Call, FieldWrite, Shape, TyRaw, TypeItemKind};
 use crate::{Ctx, SiteInputs, site_cfg_context};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -113,6 +113,19 @@ const SET_MAX: usize = 24;
 const DEPTH_MAX: usize = 6;
 
 impl Ty {
+    fn holder_name(&self) -> Option<&str> {
+        match self {
+            Ty::Ref(inner) => inner.holder_name(),
+            Ty::Named(name, args)
+                if matches!(name.as_str(), "Arc" | "Box" | "Rc" | "Option" | "Result") =>
+            {
+                args.first()?.holder_name()
+            }
+            Ty::Named(name, _) => Some(name),
+            _ => None,
+        }
+    }
+
     fn params(&self, out: &mut Vec<Pid>) {
         match self {
             Ty::Param(p) => {
@@ -253,27 +266,23 @@ fn matches(p: &Ty, a: &Ty) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum Val {
+enum Val<T = Ty> {
     Top,
-    Set(BTreeSet<Ty>),
+    Set(BTreeSet<T>),
 }
 
-impl Val {
-    fn join_dyn(&mut self, types: Option<BTreeSet<Ty>>) -> bool {
+impl<T: Ord> Val<T> {
+    fn join(&mut self, values: Option<BTreeSet<T>>, invalid: impl Fn(&T) -> bool) -> bool {
         let Self::Set(current) = self else {
             return false;
         };
-        let Some(types) = types else {
+        let Some(values) = values else {
             *self = Self::Top;
             return true;
         };
         let len = current.len();
-        current.extend(types);
-        if current.len() > SET_MAX
-            || current.iter().any(|t| {
-                matches!(t, Ty::Top | Ty::Opaque) || t.contains_dyn() || t.depth() > DEPTH_MAX
-            })
-        {
+        current.extend(values);
+        if current.len() > SET_MAX || current.iter().any(invalid) {
             *self = Self::Top;
             return true;
         }
@@ -281,8 +290,12 @@ impl Val {
     }
 }
 
+type Site = (usize, Pos);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum DynSlot<'a> {
     Field(&'a str),
+    InstField(Site, &'a str),
     VariantField(&'a str, usize),
     ClosureParam(usize, Pos, usize),
     Return(usize),
@@ -291,9 +304,37 @@ enum DynSlot<'a> {
 
 type DynFlow<'s, 'a> = (DynSlot<'a>, usize, usize, Pos, &'s Shape);
 type LocalOrigin<'s> = (&'s Shape, Vec<BindProjection>);
+type LiteralWrite<'s, 'a> = (&'a str, Pos, &'s Shape);
+type LocatedWrite<'s, 'a> = (usize, usize, &'a str, &'s FieldWrite);
+
+#[derive(Default)]
+struct Instances<'a> {
+    literals: HashSet<Site>,
+    constructors: HashMap<usize, Site>,
+    getters: HashMap<usize, Vec<&'a str>>,
+    holder_fields: HashSet<&'a str>,
+    tracked_dyn: HashSet<&'a str>,
+    reassigned: HashSet<&'a str>,
+    sites: HashMap<DynSlot<'a>, Val<Site>>,
+    dyn_fields: HashMap<(Site, &'a str), Val>,
+}
 
 fn core_variant(sym: &str, suffix: &str) -> bool {
     sym.starts_with("rust-analyzer cargo core ") && sym.ends_with(suffix)
+}
+
+fn site_union<I: IntoIterator, T: Ord>(
+    inputs: I,
+    values: impl Fn(I::Item) -> Option<BTreeSet<T>>,
+) -> Option<BTreeSet<T>> {
+    let mut out = BTreeSet::new();
+    for input in inputs {
+        out.extend(values(input)?);
+        if out.len() > SET_MAX {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// A trait method call to narrow: the implementations the trait and method name give.
@@ -367,6 +408,7 @@ struct An<'c, 'a> {
     inst: HashMap<(usize, Pid), Val>,
     /// Concrete types observed for struct fields whose declared type contains `dyn Trait`.
     field_dyn: HashMap<&'a str, Val>,
+    instances: Instances<'a>,
     variant_dyn: HashMap<(&'a str, usize), Val>,
     closure_param_dyn: HashMap<(usize, Pos, usize), Val>,
     closure_params: HashMap<(usize, Pos), (Pos, usize)>,
@@ -732,7 +774,14 @@ impl<'c, 'a> An<'c, 'a> {
             Shape::Field(base, p) => {
                 let ty = self.field_type(doc, g, base, *p, site);
                 if bindings.is_some() && ty.contains_dyn() {
-                    return self.dyn_value(self.field_dyn.get(self.ctx.symbol_at(doc, *p)?));
+                    let field = self.ctx.symbol_at(doc, *p)?;
+                    let sites = self
+                        .instances
+                        .tracked_dyn
+                        .contains(field)
+                        .then(|| self.shape_sites(doc, g, base, 0))
+                        .flatten();
+                    return self.instance_dyn(field, sites);
                 }
                 leaf(ty)
             }
@@ -863,6 +912,22 @@ impl<'c, 'a> An<'c, 'a> {
                             .symbol_at(doc, *at)
                             .and_then(|sym| self.ctx.resolve(sym, doc, *at));
                         return match callee {
+                            Some(c)
+                                if bindings.is_some()
+                                    && let Some(path) = self.instances.getters.get(&c)
+                                    && self.fns[c]
+                                        .as_ref()
+                                        .and_then(|f| f.output.as_ref())
+                                        .is_some_and(Ty::contains_dyn) =>
+                            {
+                                let (&field, prefix) = path.split_last()?;
+                                let sites = prefix
+                                    .iter()
+                                    .fold(self.shape_sites(doc, g, recv, 0), |sites, &field| {
+                                        self.field_sites(field, sites)
+                                    });
+                                self.instance_dyn(field, sites)
+                            }
                             Some(c) => self.call_output(c, bindings.is_some(), leaf),
                             None => leaf(Ty::Top),
                         };
@@ -983,6 +1048,175 @@ impl<'c, 'a> An<'c, 'a> {
             Some(Val::Set(types)) => Some(ShapeType::Concrete(types.clone())),
             None if !self.empty_is_top => Some(ShapeType::Concrete(BTreeSet::new())),
             _ => None,
+        }
+    }
+
+    fn instance_dyn(&self, field: &str, sites: Option<BTreeSet<Site>>) -> Option<ShapeType> {
+        if !self.instances.reassigned.contains(field)
+            && let Some(sites) = sites
+            && let Some(types) = site_union(sites, |site| {
+                match self.instances.dyn_fields.get(&(site, field))? {
+                    Val::Set(types) if !types.is_empty() || !self.empty_is_top => {
+                        Some(types.clone())
+                    }
+                    _ => None,
+                }
+            })
+        {
+            return Some(ShapeType::Concrete(types));
+        }
+        self.dyn_value(self.field_dyn.get(field))
+    }
+
+    fn site_fact(&self, slot: DynSlot<'a>) -> Option<BTreeSet<Site>> {
+        match self.instances.sites.get(&slot)? {
+            Val::Set(sites) => Some(sites.clone()),
+            Val::Top => None,
+        }
+    }
+
+    fn field_sites(&self, field: &'a str, base: Option<BTreeSet<Site>>) -> Option<BTreeSet<Site>> {
+        if !self.instances.holder_fields.contains(field) {
+            return None;
+        }
+        if !self.instances.reassigned.contains(field)
+            && let Some(base) = base
+            && let Some(sites) =
+                site_union(base, |site| self.site_fact(DynSlot::InstField(site, field)))
+        {
+            return Some(sites);
+        }
+        self.site_fact(DynSlot::Field(field))
+    }
+
+    /// Wrappers that keep the origin of their payload in the instance analysis.
+    fn site_inner<'s>(&self, doc: usize, shape: &'s Shape) -> Option<&'s Shape> {
+        match shape {
+            Shape::Ref(inner) | Shape::Deref(inner) | Shape::Try(inner) => Some(inner),
+            Shape::CallPath(at, Some(inner)) => {
+                let sym = self.ctx.symbol_at(doc, *at)?;
+                let wrapper = ["Box", "Arc", "Rc"]
+                    .iter()
+                    .any(|w| sym.ends_with("]new().") && sym.contains(&format!("impl#[`{w}<T")));
+                (wrapper
+                    || core_variant(sym, "/Option#Some#")
+                    || core_variant(sym, "/Result#Ok#")
+                    || sym.ends_with("]clone()."))
+                .then_some(inner)
+            }
+            Shape::MethodCall(recv, name, at) => {
+                let sym = self.ctx.symbol_at(doc, *at)?;
+                let core = sym.starts_with("rust-analyzer cargo core ");
+                (sym.ends_with("/Clone#clone().")
+                    || (name == "clone"
+                        && sym.starts_with("rust-analyzer cargo alloc ")
+                        && sym.ends_with("]clone()."))
+                    || (core
+                        && (sym.contains("`Result<T, E>`") || sym.contains("`Option<T>`"))
+                        && matches!(name.as_str(), "unwrap" | "expect" | "map_err" | "as_ref")))
+                .then_some(recv)
+            }
+            _ => None,
+        }
+    }
+
+    fn shape_sites(
+        &self,
+        doc: usize,
+        g: Option<usize>,
+        shape: &Shape,
+        depth: usize,
+    ) -> Option<BTreeSet<Site>> {
+        if depth > 8 {
+            return None;
+        }
+        let eval = |shape| self.shape_sites(doc, g, shape, depth + 1);
+        if let Some(inner) = self.site_inner(doc, shape) {
+            return eval(inner);
+        }
+        match shape {
+            Shape::Named(at) if self.instances.literals.contains(&(doc, *at)) => {
+                Some(BTreeSet::from([(doc, *at)]))
+            }
+            Shape::Local(at) => {
+                let sym = self.local_occ(doc, *at)?;
+                if let Some(origins) = self.local_inits[doc].get(sym) {
+                    return site_union(origins, |(shape, path)| {
+                        path.iter().try_fold(eval(shape), |sites, p| match *p {
+                            BindProjection::Field(at) => {
+                                Some(self.field_sites(self.ctx.symbol_at(doc, at)?, sites))
+                            }
+                            BindProjection::Variant(at, 0)
+                                if self.ctx.symbol_at(doc, at).is_some_and(|sym| {
+                                    core_variant(sym, "/Option#Some#")
+                                        || core_variant(sym, "/Result#Ok#")
+                                }) =>
+                            {
+                                Some(sites)
+                            }
+                            _ => None,
+                        })?
+                    });
+                }
+                let g = g?;
+                let idx = self.input_at(doc, g, *at)?;
+                self.site_fact(DynSlot::Input(g, idx))
+            }
+            Shape::Field(base, at) => self.field_sites(self.ctx.symbol_at(doc, *at)?, eval(base)),
+            Shape::CallPath(at, arg) => self.site_call(doc, *at, arg.as_deref(), eval),
+            Shape::MethodCall(recv, _, at) => self.site_call(doc, *at, Some(recv), eval),
+            Shape::Alternatives(arms) => site_union(arms, eval),
+            _ => None,
+        }
+    }
+
+    fn site_call<'s>(
+        &self,
+        doc: usize,
+        at: Pos,
+        recv: Option<&'s Shape>,
+        eval: impl FnOnce(&'s Shape) -> Option<BTreeSet<Site>>,
+    ) -> Option<BTreeSet<Site>> {
+        let callee = self.ctx.resolve(self.ctx.symbol_at(doc, at)?, doc, at)?;
+        if self.instances.constructors.contains_key(&callee) {
+            return Some(BTreeSet::from([(doc, at)]));
+        }
+        if let Some(path) = self.instances.getters.get(&callee) {
+            return path
+                .iter()
+                .fold(eval(recv?), |sites, &field| self.field_sites(field, sites));
+        }
+        self.site_fact(DynSlot::Return(callee))
+    }
+
+    fn input_at(&self, doc: usize, g: usize, at: Pos) -> Option<usize> {
+        let sym = self.local_occ(doc, at)?;
+        if self.local_inits[doc].contains_key(sym) {
+            return None;
+        }
+        let def = self.local_defs[doc].get(sym)?;
+        self.fns[g]
+            .as_ref()?
+            .inputs
+            .iter()
+            .position(|(pos, _, _)| pos.as_ref() == Some(def))
+    }
+
+    fn getter_path(
+        &self,
+        doc: usize,
+        g: usize,
+        shape: &Shape,
+        path: &mut Vec<&'a str>,
+    ) -> Option<()> {
+        match shape {
+            Shape::Local(at) if self.input_at(doc, g, *at) == Some(0) => Some(()),
+            Shape::Field(base, at) => {
+                self.getter_path(doc, g, base, path)?;
+                path.push(self.ctx.symbol_at(doc, *at)?);
+                Some(())
+            }
+            _ => self.getter_path(doc, g, self.site_inner(doc, shape)?, path),
         }
     }
 
@@ -1263,6 +1497,7 @@ impl<'c, 'a> An<'c, 'a> {
             trait_pats_unnamed: HashMap::new(),
             inst: HashMap::new(),
             field_dyn: HashMap::new(),
+            instances: Instances::default(),
             variant_dyn: HashMap::new(),
             closure_param_dyn: HashMap::new(),
             closure_params: HashMap::new(),
@@ -1358,7 +1593,7 @@ impl<'c, 'a> An<'c, 'a> {
 
     /// Resolves a field write's target SCIP field symbol (either directly from SCIP at `field_at`,
     /// or via the struct type symbol + field name for shorthand initializers like `Self { spawner }`).
-    fn resolve_field_write(&self, di: usize, fw: &crate::syntax::FieldWrite) -> Option<&'a str> {
+    fn resolve_field_write(&self, di: usize, fw: &FieldWrite) -> Option<&'a str> {
         if let Some(sym) = self.ctx.symbol_at(di, fw.field_at)
             && self.ctx.ix.kind(sym) == Kind::Field
         {
@@ -1398,8 +1633,318 @@ impl<'c, 'a> An<'c, 'a> {
             .map(|(k, _)| &**k)
     }
 
+    fn collect_holder_fields(&mut self) -> HashSet<String> {
+        let none = HashMap::new();
+        let mut structs = Vec::new();
+        for (di, syn) in self.ctx.syntax.iter().enumerate() {
+            let Some(syn) = syn.as_ref().filter(|s| !s.type_items.is_empty()) else {
+                continue;
+            };
+            let definitions: HashMap<_, _> = self.ctx.ix.documents[di]
+                .defs
+                .iter()
+                .filter(|d| matches!(self.ctx.ix.kind(&d.symbol), Kind::Type | Kind::Field))
+                .map(|d| (d.at, &*d.symbol))
+                .collect();
+            for item in &syn.type_items {
+                if item.kind != TypeItemKind::Struct {
+                    continue;
+                }
+                let Some(&sym) = definitions.get(&item.at) else {
+                    continue;
+                };
+                let Ty::Named(name, _) = self.named_of(sym) else {
+                    continue;
+                };
+                let fields: Vec<_> = item
+                    .fields
+                    .iter()
+                    .zip(&item.field_ats)
+                    .map(|(t, &at)| {
+                        (
+                            definitions.get(&at).copied(),
+                            self.resolve(t, di, at, None, &none, 0),
+                        )
+                    })
+                    .collect();
+                structs.push((name, fields));
+            }
+        }
+        let mut holders: HashSet<_> = structs
+            .iter()
+            .filter(|(_, fs)| fs.iter().any(|(_, ty)| ty.contains_dyn()))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for _ in 0..3 {
+            let enclosing: Vec<_> = structs
+                .iter()
+                .filter(|(_, fs)| {
+                    fs.iter()
+                        .any(|(_, t)| t.holder_name().is_some_and(|n| holders.contains(n)))
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            holders.extend(enclosing);
+        }
+        for (name, fields) in structs {
+            if holders.contains(&name) {
+                for (sym, ty) in fields {
+                    if let Some(sym) = sym.filter(|sym| self.ctx.ix.kind(sym) == Kind::Field) {
+                        if ty.contains_dyn() {
+                            self.instances.tracked_dyn.insert(sym);
+                        } else if ty.holder_name().is_some_and(|n| holders.contains(n)) {
+                            self.instances.holder_fields.insert(sym);
+                        }
+                    }
+                }
+            }
+        }
+        holders
+    }
+
+    fn collect_instance_flow(
+        &mut self,
+        input: &SiteInputs<'_, 'a>,
+        holders: &HashSet<String>,
+        field_writes: &[LocatedWrite<'c, 'a>],
+        dyn_flow: &mut Vec<DynFlow<'c, 'a>>,
+    ) {
+        if holders.is_empty() {
+            return;
+        }
+        let is_holder = |ty: &Ty| ty.holder_name().is_some_and(|n| holders.contains(n));
+        let mut flow = Vec::new();
+        let mut writes = HashMap::<Site, Vec<LiteralWrite<'c, 'a>>>::new();
+        let mut returns = HashMap::<usize, Vec<&Shape>>::new();
+        for &(di, g, field, fw) in field_writes {
+            let dyn_field = self.instances.tracked_dyn.contains(field);
+            if !dyn_field {
+                flow.push((DynSlot::Field(field), di, g, fw.field_at, &fw.value));
+            }
+            if let Some(at) = fw.struct_at {
+                let site = (di, at);
+                writes
+                    .entry(site)
+                    .or_default()
+                    .push((field, fw.field_at, &fw.value));
+                let dest = if dyn_field { &mut *dyn_flow } else { &mut flow };
+                dest.push((
+                    DynSlot::InstField(site, field),
+                    di,
+                    g,
+                    fw.field_at,
+                    &fw.value,
+                ));
+            } else {
+                self.instances.reassigned.insert(field);
+            }
+        }
+        for (di, syn) in self.ctx.syntax.iter().enumerate() {
+            let Some(syn) = syn else { continue };
+            let doc = &self.ctx.ix.documents[di];
+            let cfg = site_cfg_context(
+                self.ctx.ws.package_of(&doc.path),
+                input.resolved,
+                input.target_cfg,
+                false,
+            );
+            let owner = |at| {
+                self.ctx
+                    .enclosing(di, at)
+                    .filter(|&g| self.ctx.is_graph(g) && syn.cfg_active_at(at, &cfg))
+            };
+            for (at, shape) in &syn.returns {
+                if let Some(g) = owner(*at)
+                    && let Some(ty) = self.fns[g].as_ref().and_then(|f| f.output.as_ref())
+                    && (is_holder(ty) || ty.contains_dyn())
+                    && !self.empty_return(di, shape, ty)
+                {
+                    returns.entry(g).or_default().push(shape);
+                    if is_holder(ty) {
+                        flow.push((DynSlot::Return(g), di, g, *at, shape));
+                    }
+                }
+            }
+        }
+        self.instances.literals.extend(writes.keys().copied());
+        for (g, shapes) in returns {
+            let &[mut shape] = shapes.as_slice() else {
+                continue;
+            };
+            let di = self.ctx.defs[g].doc;
+            let fi = self.fns[g].as_ref().unwrap();
+            if fi.inputs.first().is_some_and(|i| i.2) {
+                let mut path = Vec::new();
+                if self.getter_path(di, g, shape, &mut path).is_some()
+                    && let Some((&last, prefix)) = path.split_last()
+                    && (self.instances.holder_fields.contains(last)
+                        || self.instances.tracked_dyn.contains(last))
+                    && prefix
+                        .iter()
+                        .all(|field| self.instances.holder_fields.contains(field))
+                {
+                    self.instances.getters.insert(g, path);
+                }
+            }
+            if fi.output.as_ref().is_some_and(is_holder) {
+                while let Some(inner) = self.site_inner(di, shape) {
+                    shape = inner;
+                }
+                if let Shape::Named(at) = *shape
+                    && writes.contains_key(&(di, at))
+                {
+                    self.instances.constructors.insert(g, (di, at));
+                }
+            }
+        }
+        let callers: HashSet<_> = self
+            .ctx
+            .defs
+            .iter()
+            .enumerate()
+            .filter_map(|(g, def)| {
+                let fi = self.fns[g].as_ref()?;
+                (self.instances.constructors.contains_key(&g)
+                    || fi.inputs.iter().any(|(_, ty, _)| is_holder(ty)))
+                .then_some(&*def.symbol)
+            })
+            .collect();
+        for (di, doc) in self.ctx.ix.documents.iter().enumerate() {
+            let Some(syn) = &self.ctx.syntax[di] else {
+                continue;
+            };
+            let cfg = site_cfg_context(
+                self.ctx.ws.package_of(&doc.path),
+                input.resolved,
+                input.target_cfg,
+                false,
+            );
+            for r in &doc.refs {
+                if !callers.contains(&*r.symbol) {
+                    continue;
+                }
+                let Some(callee) = self.ctx.resolve(&r.symbol, di, r.at) else {
+                    continue;
+                };
+                let Some(fi) = self.fns[callee].as_ref() else {
+                    continue;
+                };
+                let ctor = self.instances.constructors.get(&callee);
+                if (ctor.is_none() && !fi.inputs.iter().any(|(_, ty, _)| is_holder(ty)))
+                    || !syn.cfg_active_at(r.at, &cfg)
+                    || syn.use_ranges.iter().any(|u| u.contains(r.at))
+                {
+                    continue;
+                }
+                let Some(g) = self
+                    .ctx
+                    .enclosing(di, r.at)
+                    .filter(|&g| self.ctx.is_graph(g))
+                else {
+                    continue;
+                };
+                let call = syn
+                    .calls
+                    .binary_search_by_key(&r.at, |c| c.at)
+                    .ok()
+                    .map(|i| &syn.calls[i]);
+                let arg = |idx: usize| {
+                    let c = call?;
+                    if c.method && fi.inputs.first().is_some_and(|i| i.2) {
+                        idx.checked_sub(1)
+                            .map_or(c.recv.as_ref(), |i| c.shapes.get(i))
+                    } else {
+                        c.shapes.get(idx)
+                    }
+                };
+                for (idx, (_, ty, _)) in fi.inputs.iter().enumerate() {
+                    if is_holder(ty) {
+                        flow.push((
+                            DynSlot::Input(callee, idx),
+                            di,
+                            g,
+                            r.at,
+                            arg(idx).unwrap_or(&Shape::Other),
+                        ));
+                    }
+                }
+                if let Some(site) = ctor.filter(|_| call.is_some()) {
+                    for &(field, at, sh) in &writes[site] {
+                        let (origin_doc, origin_fn, origin_at, origin) = match sh {
+                            Shape::Local(pos)
+                                if let Some(idx) = self.input_at(site.0, callee, *pos) =>
+                            {
+                                (di, g, r.at, arg(idx).unwrap_or(&Shape::Other))
+                            }
+                            _ => (site.0, callee, at, sh),
+                        };
+                        let dest = if self.instances.tracked_dyn.contains(field) {
+                            &mut *dyn_flow
+                        } else {
+                            &mut flow
+                        };
+                        dest.push((
+                            DynSlot::InstField((di, r.at), field),
+                            origin_doc,
+                            origin_fn,
+                            origin_at,
+                            origin,
+                        ));
+                    }
+                }
+            }
+        }
+        for &(slot, ..) in &flow {
+            self.instances
+                .sites
+                .entry(slot)
+                .or_insert_with(|| Val::Set(BTreeSet::new()));
+        }
+        for &(slot, ..) in dyn_flow.iter() {
+            if let DynSlot::InstField(site, field) = slot {
+                self.instances
+                    .dyn_fields
+                    .entry((site, field))
+                    .or_insert_with(|| Val::Set(BTreeSet::new()));
+            }
+        }
+        self.solve_instance_flow(&flow);
+    }
+
+    fn solve_instance_flow(&mut self, flow: &[DynFlow<'_, 'a>]) {
+        // Every tracked slot starts empty. An unresolved expression is already unknown,
+        // so field reads can use their field-wide facts while origins are still propagating.
+        loop {
+            let mut changed = false;
+            for &(slot, di, g, _, shape) in flow {
+                if matches!(self.instances.sites[&slot], Val::Top) {
+                    continue;
+                }
+                let sites = self.shape_sites(di, Some(g), shape, 0);
+                changed |= self
+                    .instances
+                    .sites
+                    .get_mut(&slot)
+                    .unwrap()
+                    .join(sites, |_| false);
+            }
+            if !changed {
+                break;
+            }
+        }
+        for value in self.instances.sites.values_mut() {
+            if matches!(value, Val::Set(sites) if sites.is_empty()) {
+                *value = Val::Top;
+            }
+        }
+    }
+
     /// Locate dyn writes, returns and arguments once. Their values are evaluated in every round.
-    fn collect_dyn_flow(&self, input: &SiteInputs<'_, 'a>) -> Vec<DynFlow<'c, 'a>> {
+    fn collect_dyn_flow(
+        &self,
+        input: &SiteInputs<'_, 'a>,
+        holder_writes: &mut Vec<LocatedWrite<'c, 'a>>,
+    ) -> Vec<DynFlow<'c, 'a>> {
         let mut flow = Vec::new();
         let variants: HashSet<_> = self
             .local_inits
@@ -1482,6 +2027,11 @@ impl<'c, 'a> An<'c, 'a> {
                 let Some(fsym) = self.resolve_field_write(di, fw) else {
                     continue;
                 };
+                if self.instances.tracked_dyn.contains(fsym)
+                    || self.instances.holder_fields.contains(fsym)
+                {
+                    holder_writes.push((di, g, fsym, fw));
+                }
                 let Some(info) = self.ctx.ix.symbols.get(fsym) else {
                     continue;
                 };
@@ -1629,15 +2179,20 @@ impl<'c, 'a> An<'c, 'a> {
     fn propagate_dyn_flow(&mut self, flow: &[DynFlow<'_, 'a>]) -> bool {
         let mut changed = false;
         let bindings = HashMap::new();
-        for &(ref slot, di, g, at, sh) in flow {
+        for &(slot, di, g, at, sh) in flow {
             let val = self.eval_shape_with_ctx(di, Some(g), sh, at, &bindings, 0);
             if val.as_ref().is_some_and(BTreeSet::is_empty) || (val.is_none() && !self.empty_is_top)
             {
                 continue;
             }
             let empty = || Val::Set(BTreeSet::new());
-            let entry = match *slot {
+            let entry = match slot {
                 DynSlot::Field(sym) => self.field_dyn.entry(sym).or_insert_with(empty),
+                DynSlot::InstField(site, sym) => self
+                    .instances
+                    .dyn_fields
+                    .entry((site, sym))
+                    .or_insert_with(empty),
                 DynSlot::VariantField(sym, i) => {
                     self.variant_dyn.entry((sym, i)).or_insert_with(empty)
                 }
@@ -1648,7 +2203,9 @@ impl<'c, 'a> An<'c, 'a> {
                 DynSlot::Return(f) => self.return_dyn.entry(f).or_insert_with(empty),
                 DynSlot::Input(f, idx) => self.param_dyn.entry((f, idx)).or_insert_with(empty),
             };
-            changed |= entry.join_dyn(val);
+            changed |= entry.join(val, |t| {
+                matches!(t, Ty::Top | Ty::Opaque) || t.contains_dyn() || t.depth() > DEPTH_MAX
+            });
         }
         changed
     }
@@ -2051,7 +2608,10 @@ impl<'c, 'a> Solver<'c, 'a> {
         let SiteInputs { ctx, members, .. } = *input;
         let ix = ctx.ix;
         let mut an = An::new(ctx, members);
-        let flow = an.collect_dyn_flow(input);
+        let holders = an.collect_holder_fields();
+        let mut holder_writes = Vec::new();
+        let mut flow = an.collect_dyn_flow(input, &mut holder_writes);
+        an.collect_instance_flow(input, &holders, &holder_writes, &mut flow);
 
         // call sites of functions with type parameters
         // each document's calls on their own, on several threads; put together in document order

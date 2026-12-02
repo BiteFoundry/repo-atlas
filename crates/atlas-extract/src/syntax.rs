@@ -419,6 +419,7 @@ pub struct TypeItem {
     pub type_params: Vec<String>,
     /// field types (`struct` fields or every variant's fields in an `enum`)
     pub fields: Vec<TyRaw>,
+    pub field_ats: Vec<Pos>,
     /// for a `type Alias = Target;` item: the right-hand side type as written
     pub alias_target: Option<TyRaw>,
 }
@@ -4215,6 +4216,18 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             kind: TypeItemKind::Struct,
             type_params,
             fields,
+            field_ats: s
+                .fields
+                .iter()
+                .map(|f| {
+                    self.pos(
+                        f.ident
+                            .as_ref()
+                            .map_or_else(|| f.span(), |i| i.span())
+                            .start(),
+                    )
+                })
+                .collect(),
             alias_target: None,
         });
         let derives = |flag: &str| {
@@ -4288,6 +4301,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
             kind: TypeItemKind::Alias,
             type_params,
             fields: Vec::new(),
+            field_ats: Vec::new(),
             alias_target,
         });
         visit::visit_item_type(self, t);

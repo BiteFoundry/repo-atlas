@@ -59,6 +59,21 @@ fn trait_object_origins_flow_through_fields_and_factory_returns() {
         targets
     };
     assert_eq!(candidates("Holder::run"), ["<Inner as Operation>::run"]);
+    for caller in ["run_literal", "run_constructor", "run_forwarded"] {
+        assert_eq!(
+            candidates(caller),
+            ["<Inner as Operation>::run"],
+            "{caller}"
+        );
+    }
+    assert_eq!(
+        candidates("run_reassigned"),
+        [
+            "<Inner as Operation>::run",
+            "<Other as Operation>::run",
+            "<Wrapper as Operation>::run",
+        ],
+    );
     for caller in ["run_factory", "run_result", "run_option"] {
         assert_eq!(
             candidates(caller),
