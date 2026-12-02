@@ -290,6 +290,34 @@ fn d2_and_d5_default_explicit_config_and_external_scip() {
     );
     let def_atlas = read_json(&def_out);
     let def_report = read_json(&def_rep);
+    // The serialized, uncached collector sees exactly the same graph and MIR coverage.
+    let serial_out = tmp("serial-atlas.json");
+    let serial_rep = tmp("serial-report.json");
+    let serial = run_atlas(
+        &[
+            "build",
+            ws_dir.to_str().unwrap(),
+            "--jobs",
+            "1",
+            "--rust-analyzer",
+            &ra,
+            "--out",
+            serial_out.to_str().unwrap(),
+            "--report",
+            serial_rep.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(serial.status.success(), "{}", text(&serial.stderr));
+    assert_eq!(
+        std::fs::read(serial_out).unwrap(),
+        std::fs::read(&def_out).unwrap()
+    );
+    assert_eq!(
+        read_json(&serial_rep)["implicitDropMir"],
+        def_report["implicitDropMir"]
+    );
+
     let check_mono = |report: &Value| {
         let phases = report["timings"].as_array().unwrap();
         let parse = phases
