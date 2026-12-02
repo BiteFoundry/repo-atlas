@@ -1088,13 +1088,13 @@ impl<'a, 'g> Flow<'a, 'g> {
         self.vars.extend(old.map(|old| (name.into(), old)));
     }
 
-    fn read_attribute(&mut self, value: &Value) {
+    fn read_attribute(&mut self, value: &Value, load: bool) {
         for value in value.alternatives() {
             match value {
                 Value::Known(id) if self.is_property(id) => {
                     self.graph.edge(self.from, id, EdgeKind::Call, None)
                 }
-                Value::Getattr(id) => {
+                Value::Getattr(id) if load => {
                     self.executed = true;
                     self.graph
                         .edge(self.from, id, EdgeKind::Dyn, Some("py getattr"));
@@ -1168,7 +1168,7 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
                             None => Value::Module(import.module),
                         };
                         if let Value::Getattr(id) = &value {
-                            self.read_attribute(&value);
+                            self.read_attribute(&value, true);
                             value = self.returns(id);
                         } else if wildcard && value == Value::Unknown {
                             continue;
@@ -1285,7 +1285,10 @@ impl<'a> Visitor<'a> for Flow<'a, '_> {
         if let Expr::Attribute(attr) = expr
             && matches!(attr.ctx, ast::ExprContext::Load | ast::ExprContext::Store)
         {
-            self.read_attribute(&self.attribute(attr));
+            self.read_attribute(
+                &self.attribute(attr),
+                matches!(attr.ctx, ast::ExprContext::Load),
+            );
         }
         if let Expr::Call(call) = expr {
             self.executed = true;
