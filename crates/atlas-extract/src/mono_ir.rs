@@ -30,6 +30,7 @@ pub enum Lang {
 pub struct DebugIndex {
     lang: Lang,
     files: HashMap<String, HashMap<DebugKey, Vec<usize>>>,
+    ranges: HashMap<String, Vec<(u32, u32, usize)>>,
     ids: Vec<String>,
     trait_lines: HashSet<CallLine>,
 }
@@ -39,14 +40,22 @@ impl DebugIndex {
         let mut index = Self {
             lang: Lang::Rust,
             files: HashMap::new(),
+            ranges: HashMap::new(),
             ids: Vec::new(),
             trait_lines: HashSet::new(),
         };
         for (file, line, id, code) in functions {
             let name = id.rsplit("::").next().unwrap_or(id);
             let name = name.trim_start_matches("r#");
-            let file = index.files.entry(file.replace('\\', "/")).or_default();
+            let path = file.replace('\\', "/");
             let i = index.ids.len();
+            let end = line + code.lines().count().saturating_sub(1) as u32;
+            index
+                .ranges
+                .entry(path.clone())
+                .or_default()
+                .push((line, end, i));
+            let file = index.files.entry(path).or_default();
             index.ids.push(id.into());
             file.entry((line, name.into())).or_default().push(i);
             // Atlas includes outer attributes in the source range. LLVM records the fn token.
@@ -71,6 +80,7 @@ impl DebugIndex {
         let mut index = Self {
             lang: Lang::Cpp,
             files: HashMap::new(),
+            ranges: HashMap::new(),
             ids: Vec::new(),
             trait_lines: HashSet::new(),
         };
@@ -211,6 +221,7 @@ enum Frame {
     #[default]
     External,
     Workspace(usize),
+    Closure(usize),
     Boundary,
     Drop,
 }
@@ -259,6 +270,7 @@ struct Definition<'a> {
 struct Call<'a> {
     raw: &'a RawCall,
     boundary: Frame,
+    inline_closure: Option<usize>,
     inlined_external: bool,
     trait_line: Option<u32>,
 }
@@ -335,6 +347,29 @@ fn drop_glue(symbol: &str) -> bool {
         || matches!(symbol, "drop_in_place" | "drop_glue")
         || symbol.starts_with("core::ptr::drop_in_place")
         || symbol.starts_with("core::ptr::drop_glue")
+}
+
+fn rust_closure_name(name: &str) -> bool {
+    let short = name
+        .rsplit("::")
+        .next()
+        .unwrap_or(name)
+        .trim_matches(['{', '}']);
+    short == "closure"
+        || [
+            "closure",
+            "closure_env",
+            "async_block",
+            "async_block_env",
+            "async_fn",
+            "async_fn_env",
+        ]
+        .iter()
+        .any(|prefix| {
+            short
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(['#', '$']))
+        })
 }
 
 fn cpp_short_name(name: &str) -> &str {
@@ -627,7 +662,6 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
     let symbols: HashMap<_, _> = unit
         .definitions
         .iter()
-        .filter(|_| cpp)
         .filter_map(|d| d.debug.map(|id| (id, d.symbol.as_str())))
         .collect();
     for (id, file, line, name) in &meta.subprograms {
@@ -642,7 +676,7 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
             .and_then(|keys| {
                 keys.get(&(*line, name.clone())).or_else(|| {
                     // C debug names can retain the source spelling after macro renaming.
-                    let symbol = symbols.get(id)?;
+                    let symbol = symbols.get(id).filter(|_| cpp)?;
                     keys.get(&(*line, (*symbol).into()))
                 })
             })
@@ -655,6 +689,17 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
                 module.unresolved.extend(ids);
                 Frame::Boundary
             }
+        } else if !cpp
+            && (rust_closure_name(name) || symbols.get(id).is_some_and(|s| s.starts_with("_RNC")))
+            && let Some(&(_, _, owner)) =
+                file.and_then(|f| index.ranges.get(f)).and_then(|ranges| {
+                    ranges
+                        .iter()
+                        .filter(|&&(start, end, _)| start <= *line && *line <= end)
+                        .min_by_key(|&&(start, end, _)| end - start)
+                })
+        {
+            Frame::Closure(owner)
         } else {
             Frame::External
         };
@@ -688,6 +733,7 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
             let mut call = Call {
                 raw,
                 boundary: Frame::External,
+                inline_closure: None,
                 inlined_external: false,
                 trait_line: None,
             };
@@ -705,7 +751,7 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
                         scope = outer;
                     }
                     frames.push(subprograms.get(&scope).copied().unwrap_or_default());
-                } else if let Frame::Workspace(from) = definition.frame
+                } else if let Frame::Workspace(from) | Frame::Closure(from) = definition.frame
                     && index.trait_lines.contains(&(from, line))
                 {
                     call.trait_line = Some(line);
@@ -714,7 +760,9 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
             }
             for frame in frames.drain(..).rev() {
                 match frame {
-                    Frame::Workspace(_) if frame == definition.frame => (),
+                    Frame::Workspace(_)
+                        if frame == definition.frame && call.inline_closure.is_none() => {}
+                    Frame::Closure(owner) => call.inline_closure = Some(owner),
                     Frame::External => call.inlined_external = true,
                     _ => {
                         call.boundary = frame;
@@ -804,6 +852,7 @@ fn graph<'a>(
     }
 
     let mut vtable = HashSet::new();
+    let mut inline_closures = HashMap::new();
     for (m, module) in modules.iter().enumerate() {
         for symbol in &units[m].vtable {
             if let Some(&i) = keys.get(&key(m, symbol.as_str()))
@@ -816,7 +865,8 @@ fn graph<'a>(
             let i = keys[&key(m, def.raw.symbol.as_str())];
             let mut seen = HashSet::new();
             for call in &def.calls {
-                if let Frame::Workspace(from) = def.frame
+                if call.inline_closure.is_none()
+                    && let Frame::Workspace(from) | Frame::Closure(from) = def.frame
                     && let Some(line) = call.trait_line
                 {
                     let calls = trait_calls.entry((from, line)).or_default();
@@ -837,7 +887,7 @@ fn graph<'a>(
                 }
                 let to = match call.boundary {
                     Frame::Workspace(id) => Target::Boundary(id),
-                    Frame::Drop | Frame::Boundary => continue,
+                    Frame::Drop | Frame::Boundary | Frame::Closure(_) => continue,
                     Frame::External => {
                         let Some(&target) = call
                             .raw
@@ -853,8 +903,19 @@ fn graph<'a>(
                         Target::Node(target)
                     }
                 };
-                if seen.insert((to, call.inlined_external)) {
-                    nodes[i].calls.push(Arc {
+                // An inlined closure may have no standalone definition in this module.
+                let source = call.inline_closure.map_or(i, |owner| {
+                    *inline_closures.entry(owner).or_insert_with(|| {
+                        nodes.push(Node {
+                            symbol: &def.raw.symbol,
+                            frame: Frame::Closure(owner),
+                            calls: Vec::new(),
+                        });
+                        nodes.len() - 1
+                    })
+                });
+                if seen.insert((source, to, call.inlined_external)) {
+                    nodes[source].calls.push(Arc {
                         to,
                         mediated: call.inlined_external,
                         module: m,
@@ -870,7 +931,7 @@ fn graph<'a>(
 fn contract(nodes: &[Node<'_>], lang: Lang) -> BTreeMap<(usize, usize, bool), Vec<Arc>> {
     let mut pairs = BTreeMap::new();
     for (start, node) in nodes.iter().enumerate() {
-        let Frame::Workspace(from) = node.frame else {
+        let (Frame::Workspace(from) | Frame::Closure(from)) = node.frame else {
             continue;
         };
         let mut pending = VecDeque::from([start]);
@@ -881,7 +942,8 @@ fn contract(nodes: &[Node<'_>], lang: Lang) -> BTreeMap<(usize, usize, bool), Ve
                     Target::Boundary(id) => id,
                     Target::Node(next) => match nodes[next].frame {
                         Frame::Workspace(id) => id,
-                        Frame::External => {
+                        Frame::Closure(owner) if owner != from => continue,
+                        Frame::External | Frame::Closure(_) => {
                             if let std::collections::hash_map::Entry::Vacant(entry) =
                                 parents.entry(next)
                             {
@@ -893,8 +955,9 @@ fn contract(nodes: &[Node<'_>], lang: Lang) -> BTreeMap<(usize, usize, bool), Ve
                         _ => continue,
                     },
                 };
-                let direct = current == start && !arc.mediated;
-                if (lang == Lang::Cpp && from == to) || (lang == Lang::Rust && direct) {
+                let direct =
+                    current == start && !arc.mediated && matches!(node.frame, Frame::Workspace(_));
+                if from == to || (lang == Lang::Rust && direct) {
                     continue;
                 }
                 pairs.entry((from, to, direct)).or_insert_with(|| {

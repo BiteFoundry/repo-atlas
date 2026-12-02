@@ -12,6 +12,14 @@ pub fn dir() -> PathBuf {
 }
 
 pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
+    build_with_ir(index, workspace, None)
+}
+
+pub fn build_with_ir(
+    index: &Index,
+    workspace: &Workspace,
+    ir: Option<&atlas_extract::mono_ir::Input>,
+) -> (Atlas, BuildReport) {
     let root = dir();
     let config =
         Config::from_toml(&std::fs::read_to_string(root.join("atlas.toml")).expect("atlas.toml"))
@@ -42,7 +50,7 @@ pub fn build(index: &Index, workspace: &Workspace) -> (Atlas, BuildReport) {
         root_file: "crates/gen-demo/src/main.rs".into(),
         text: include_str!("fixtures/convert.mir").into(),
     };
-    atlas_extract::extract_with_mir(&input, &BuildEnv::default(), &[mir])
+    atlas_extract::try_extract_with_compiler(&input, &BuildEnv::default(), &[mir], ir).unwrap()
 }
 
 pub fn load() -> (Index, Workspace) {

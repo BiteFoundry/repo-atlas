@@ -80,13 +80,10 @@ fn defaulted_trait_method_reaches_default_by_call_and_overrides_by_dyn() {
             "dynamic_label -> Shape::label call",
         ]
     );
-    // generic `S` is only `Square`: default impl (`call`) plus Square's override (`dyn?`), not Circle
+    // Square is the only receiver and overrides both defaulted methods.
     assert_eq!(
         from(&e, "generic_label"),
-        [
-            "generic_label -> <Square as Shape>::label dyn?",
-            "generic_label -> Shape::label call",
-        ]
+        ["generic_label -> <Square as Shape>::label dyn?"]
     );
     // generic `S` is only `Unused` (no override): only the default impl (`call`), no `dyn` edges
     assert_eq!(
@@ -96,10 +93,7 @@ fn defaulted_trait_method_reaches_default_by_call_and_overrides_by_dyn() {
     // defaulted associated function (no `self`): narrowed to Square's override
     assert_eq!(
         from(&e, "scaled"),
-        [
-            "scaled -> <Square as Scale>::factor dyn?",
-            "scaled -> Scale::factor call",
-        ]
+        ["scaled -> <Square as Scale>::factor dyn?"]
     );
     // inside `Shape::summary` (default impl), `self.label()` excludes `Square` (which overrides
     // `summary`) and keeps `Circle` (which only overrides `label`)
@@ -692,5 +686,59 @@ fn <impl at origin/src/lib.rs:6:1: 6:32>::fmt(_1: &Tag, _2: &mut Formatter<'_>) 
                 "Remote"
             ),
         ]
+    );
+}
+
+#[test]
+fn observed_generic_call_excludes_another_vtable_target() {
+    let (index, workspace) = generic_input::load();
+    let file = std::env::temp_dir().join(format!("atlas-generic-vtable-{}.ll", std::process::id()));
+    let src = "crates/gen-demo/src";
+    let ir = format!(
+        r#"
+@vtable.0 = private constant [1 x ptr] [ptr @circle]
+define void @total() !dbg !1 {{
+  call void @square(), !dbg !11
+}}
+define void @dynamic() !dbg !2 {{
+  call void %method(), !dbg !12
+}}
+define void @square() !dbg !3 {{
+}}
+define void @circle() !dbg !4 {{
+}}
+!1 = !DISubprogram(name: "total", file: !5, line: 22)
+!2 = !DISubprogram(name: "dynamic", file: !5, line: 32)
+!3 = !DISubprogram(name: "area", file: !6, line: 32)
+!4 = !DISubprogram(name: "area", file: !6, line: 50)
+!5 = !DIFile(filename: "{src}/main.rs", directory: "")
+!6 = !DIFile(filename: "{src}/shapes.rs", directory: "")
+!7 = distinct !DICompileUnit(language: DW_LANG_Rust, file: !5)
+!11 = !DILocation(line: 23, scope: !1)
+!12 = !DILocation(line: 33, scope: !2)
+"#
+    );
+    std::fs::write(&file, ir).unwrap();
+    let input = atlas_extract::mono_ir::Input {
+        workspace: generic_input::dir(),
+        files: vec![file.clone()],
+        complete: true,
+        expected_targets: 1,
+    };
+    let (atlas, _) = generic_input::build_with_ir(&index, &workspace, Some(&input));
+    std::fs::remove_file(file).unwrap();
+    let targets = |name: &str| {
+        atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.from == format!("gen_demo::{name}") && e.kind.as_str() == "dyn")
+            .map(|e| e.to.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(targets("dynamic").len(), 2);
+    assert_eq!(
+        targets("total"),
+        ["gen_demo::shapes::<Square as Shape>::area"]
     );
 }
