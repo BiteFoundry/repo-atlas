@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/atlas-model", "crates/atlas-engine", "crates/atlas-layout", "crates/atlas-wasm", "crates/atlas-extract", "crates/atlas-cli", "crates/atlas-tui", "crates/atlas-pack", "crates/atlas-cpp"]
+members = ["crates/atlas-model", "crates/atlas-engine", "crates/atlas-layout", "crates/atlas-wasm", "crates/atlas-extract", "crates/atlas-cli", "crates/atlas-tui", "crates/atlas-pack", "crates/atlas-cpp", "crates/atlas-tcl"]
 # the desktop app is its own workspace (desktop/Cargo.toml) so its many crates stay out of this lock file
 exclude = ["desktop"]
 
@@ -15,6 +15,7 @@ atlas-model = { path = "crates/atlas-model" }
 atlas-engine = { path = "crates/atlas-engine" }
 atlas-extract = { path = "crates/atlas-extract" }
 atlas-cpp = { path = "crates/atlas-cpp" }
+atlas-tcl = { path = "crates/atlas-tcl" }
 atlas-layout = { path = "crates/atlas-layout" }
 atlas-tui = { path = "crates/atlas-tui" }
 atlas-pack = { path = "crates/atlas-pack" }

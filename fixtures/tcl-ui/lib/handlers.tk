@@ -1,0 +1,18 @@
+namespace eval ::ui {
+    # Runs the selected action.
+    proc run {} {
+        set cb ::ui::save
+        $cb
+        set cb [list ::ui::open recent]
+        eval $cb
+        {*}$cb
+        native open
+    }
+    proc save {} { status }
+    proc open {kind} { ::status }
+    proc on_click {x} { ::ui::run }
+    proc register {} {
+        set action [list ::ui::open toolbar]
+        button .var -command $action
+    }
+}

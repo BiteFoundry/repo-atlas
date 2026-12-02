@@ -191,6 +191,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlas-tcl"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "atlas-extract",
+ "atlas-model",
+ "indexmap",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "atlas-tui"
 version = "0.2.0"
 dependencies = [

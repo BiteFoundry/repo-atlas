@@ -1,0 +1,17 @@
+# Tk doubles collect registration scripts so this fixture runs without a display.
+proc ::__atlas_widget {widget args} {
+    set index [lsearch -exact $args -command]
+    if {$index >= 0} {
+        lappend ::callbacks [lindex $args [expr {$index + 1}]]
+    }
+}
+proc ::__atlas_bind {tag event script} {
+    lappend ::callbacks [string map {%x 42} $script]
+}
+interp alias {} button {} ::__atlas_widget
+interp alias {} menu {} interp alias {} .m {} ::__atlas_widget
+interp alias {} bind {} ::__atlas_bind
+interp alias {} native {} list
+
+source main.tcl
+foreach callback $::callbacks { uplevel #0 $callback }

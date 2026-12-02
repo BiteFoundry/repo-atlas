@@ -1,0 +1,125 @@
+#![forbid(unsafe_code)]
+mod parse;
+mod resolve;
+
+use anyhow::Context;
+use atlas_extract::config::Config;
+use atlas_model::{
+    Atlas,
+    schema::{Base, BaseCommit, Crate, Repo},
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+};
+type Scripts = BTreeMap<String, String>;
+
+pub struct Options {
+    pub dir: PathBuf,
+    pub repo: Repo,
+    pub commit: BaseCommit,
+    pub exclude: Vec<String>,
+}
+pub struct Built {
+    pub atlas: Atlas,
+    pub export: TclExport,
+    pub files: usize,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct TclExport {
+    pub procs: HashMap<String, String>,
+    pub scripts: HashMap<String, String>,
+    pub unresolved_calls: Vec<UnresolvedCall>,
+    pub unresolved_ui_commands: Vec<UnresolvedUiCommand>,
+}
+#[derive(Debug, Serialize)]
+pub struct UnresolvedCall {
+    pub from_id: String,
+    pub cmd_name: String,
+    pub first_arg: Option<String>,
+    pub file: String,
+    pub line: u32,
+}
+#[derive(Debug, Serialize)]
+pub struct UnresolvedUiCommand {
+    pub id: String,
+    pub group: String,
+    pub verb: String,
+    pub label: String,
+    pub cmd_name: String,
+    pub first_arg: Option<String>,
+    pub reg: String,
+}
+
+pub fn build(options: &Options) -> anyhow::Result<Built> {
+    let config = Config {
+        exclude: options.exclude.clone(),
+        ..Config::default()
+    };
+    let mut files = BTreeMap::new();
+    read_scripts(&options.dir, Path::new(""), &config, &mut files)?;
+    let graph = resolve::extract(&files);
+    let krate = Crate {
+        id: "tcl".into(),
+        name: "Tcl".into(),
+    };
+    let repo = Repo {
+        lang: Some("tcl".into()),
+        ..options.repo.clone()
+    };
+    Ok(Built {
+        atlas: Atlas {
+            schema: atlas_model::SCHEMA.into(),
+            repo,
+            index: None,
+            crates: vec![krate],
+            base: Base {
+                test_coverage: None,
+                commit: options.commit.clone(),
+                functions: graph.functions.into_values().collect(),
+                edges: graph.edges.into_values().collect(),
+                commands: graph.commands,
+                tests: None,
+            },
+            commits: None,
+            tests: None,
+            policy: None,
+            couplings: None,
+            ui: None,
+            statechart: None,
+        },
+        export: graph.export,
+        files: files.len(),
+    })
+}
+
+pub use resolve::extract_snippet_commands;
+
+fn read_scripts(
+    root: &Path,
+    dir: &Path,
+    config: &Config,
+    files: &mut Scripts,
+) -> anyhow::Result<()> {
+    let path = root.join(dir);
+    for entry in fs::read_dir(&path).with_context(|| format!("reading {}", path.display()))? {
+        let entry = entry?;
+        let file = dir.join(entry.file_name());
+        let rel = file.to_string_lossy().replace('\\', "/");
+        if entry.file_name() == ".git" || config.excluded(&rel) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            read_scripts(root, &file, config, files)?;
+        } else if kind.is_file() && (rel.ends_with(".tcl") || rel.ends_with(".tk")) {
+            let text =
+                fs::read_to_string(entry.path()).with_context(|| format!("reading {rel}"))?;
+            files.insert(rel, text);
+        }
+    }
+    Ok(())
+}
