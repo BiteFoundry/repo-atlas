@@ -1,7 +1,28 @@
 //! Cross-language graph merging for native, Python, Tcl/Tk, and TS/JS code.
-use atlas_model::schema::{Atlas, Command, Confidence, Edge, EdgeKind, Lang};
+use atlas_model::schema::{Atlas, Command, Confidence, Edge, EdgeKind, Function, Lang};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+/// Prefer native command registrations for extensions without an existing entry point.
+pub fn ensure_cpp_tcl_commands(cpp: &mut atlas_cpp::Built, export: &atlas_tcl::TclExport) {
+    if cpp.atlas.base.commands.is_empty() {
+        let functions = function_ids(&cpp.atlas.base.functions);
+        let commands = cpp.tcl.commands.iter().filter_map(|cmd| {
+            let root = cmd.swig_target_id.as_ref().unwrap_or(&cmd.handler_id);
+            functions.contains(root.as_str()).then(|| Command {
+                id: format!("tcl:cmd:{}:{}", cmd.tcl_name, cmd.reg),
+                group: "Tcl".into(),
+                verb: "CMD".into(),
+                label: cmd.tcl_name.clone(),
+                root: root.clone(),
+                desc: None,
+                reg: Some(cmd.reg.clone()),
+            })
+        });
+        extend_unique(&mut cpp.atlas.base.commands, commands, |c| c.id.clone());
+        ensure_tcl_commands(&mut cpp.atlas, export);
+    }
+}
 
 /// Ensures standalone Tcl graphs without Tk registrations still have script-entry commands so
 /// `atlas_model::validate` (`cmd_none`) succeeds.
@@ -11,7 +32,11 @@ pub fn ensure_tcl_commands(atlas: &mut atlas_model::Atlas, export: &atlas_tcl::T
     }
     let mut scripts: Vec<_> = export.scripts.iter().collect();
     scripts.sort_by(|a, b| a.0.cmp(b.0));
-    for (rel, id) in scripts {
+    let functions = function_ids(&atlas.base.functions);
+    for (rel, id) in scripts
+        .into_iter()
+        .filter(|(_, id)| functions.contains(id.as_str()))
+    {
         atlas.base.commands.push(Command {
             id: format!("tcl:{rel}"),
             group: "Tcl".into(),
@@ -25,46 +50,14 @@ pub fn ensure_tcl_commands(atlas: &mut atlas_model::Atlas, export: &atlas_tcl::T
 }
 
 /// Merges a Tcl/Tk graph into a C/C++ build and resolves bidirectional C/C++ <-> Tcl edges.
-pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: atlas_tcl::Built) {
+pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
     if tcl.files == 0 {
         return;
     }
-    let atlas = &mut cpp.atlas;
-    let mut existing_crates: HashSet<String> = atlas.crates.iter().map(|c| c.id.clone()).collect();
-    for c in tcl.atlas.crates {
-        if existing_crates.insert(c.id.clone()) {
-            atlas.crates.push(c);
-        }
-    }
-    let tcl_base = tcl.atlas.base;
-    let mut existing_fns: HashSet<String> =
-        atlas.base.functions.iter().map(|f| f.id.clone()).collect();
-    for f in tcl_base.functions {
-        if existing_fns.insert(f.id.clone()) {
-            atlas.base.functions.push(f);
-        }
-    }
-    let mut existing_edges: HashSet<(String, String, EdgeKind)> = atlas
-        .base
-        .edges
-        .iter()
-        .map(|e| (e.from.clone(), e.to.clone(), e.kind))
-        .collect();
-    let mut push_edge = |edges: &mut Vec<Edge>, edge: Edge| {
-        if existing_edges.insert((edge.from.clone(), edge.to.clone(), edge.kind)) {
-            edges.push(edge);
-        }
-    };
-    for e in tcl_base.edges {
-        push_edge(&mut atlas.base.edges, e);
-    }
-    let mut existing_cmds: HashSet<String> =
-        atlas.base.commands.iter().map(|c| c.id.clone()).collect();
-    for cmd in tcl_base.commands {
-        if existing_cmds.insert(cmd.id.clone()) {
-            atlas.base.commands.push(cmd);
-        }
-    }
+    let existing_fns = function_ids(&cpp.atlas.base.functions);
+    let mut bridges = BridgeEdges::new(&tcl.atlas);
+    let mut commands = Vec::new();
+    let mut existing_cmds = HashSet::new();
 
     // Index C/C++ Tcl command registrations and subcommands.
     let mut cmds_by_name: HashMap<&str, Vec<&atlas_cpp::tcl_bridge::TclCommand>> = HashMap::new();
@@ -108,9 +101,9 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: atlas_tcl::Built) {
     // 1. Tcl -> C/C++ command & subcommand & SWIG edges.
     for call in &tcl.export.unresolved_calls {
         for (to, via, inferred) in resolve_c_targets(&call.cmd_name, call.first_arg.as_deref()) {
-            if existing_fns.contains(&to) {
-                push_edge(
-                    &mut atlas.base.edges,
+            if existing_fns.contains(to.as_str()) {
+                bridges.push(
+                    &call.from_id,
                     Edge {
                         from: call.from_id.clone(),
                         to,
@@ -129,7 +122,7 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: atlas_tcl::Built) {
     for ui in &tcl.export.unresolved_ui_commands {
         let targets = resolve_c_targets(&ui.cmd_name, ui.first_arg.as_deref());
         for (idx, (root, _, _)) in targets.into_iter().enumerate() {
-            if !existing_fns.contains(&root) {
+            if !existing_fns.contains(root.as_str()) {
                 continue;
             }
             let id = if idx == 0 {
@@ -138,7 +131,7 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: atlas_tcl::Built) {
                 format!("{}#{}", ui.id, idx + 1)
             };
             if existing_cmds.insert(id.clone()) {
-                atlas.base.commands.push(Command {
+                commands.push(Command {
                     id,
                     group: ui.group.clone(),
                     verb: ui.verb.clone(),
@@ -153,13 +146,13 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: atlas_tcl::Built) {
 
     // 3. C/C++ Tcl_Eval* / Tcl_EvalFile -> Tcl procs & scripts.
     for eval in &cpp.tcl.evals {
-        if !existing_fns.contains(&eval.caller_id) {
+        if !existing_fns.contains(eval.caller_id.as_str()) {
             continue;
         }
         if eval.is_file {
             if let Some(script_id) = match_script(&eval.text, &tcl.export.scripts) {
-                push_edge(
-                    &mut atlas.base.edges,
+                bridges.push(
+                    script_id,
                     Edge {
                         from: eval.caller_id.clone(),
                         to: script_id.to_string(),
@@ -176,8 +169,8 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: atlas_tcl::Built) {
         for (cmd, first_arg) in atlas_tcl::extract_snippet_commands(&eval.text) {
             let norm = cmd.trim_start_matches(':');
             if let Some(proc_id) = tcl.export.procs.get(norm) {
-                push_edge(
-                    &mut atlas.base.edges,
+                bridges.push(
+                    proc_id,
                     Edge {
                         from: eval.caller_id.clone(),
                         to: proc_id.clone(),
@@ -190,24 +183,15 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: atlas_tcl::Built) {
                 );
             } else {
                 for (to, via, _) in resolve_c_targets(norm, first_arg.as_deref()) {
-                    if existing_fns.contains(&to) && to != eval.caller_id {
-                        push_edge(
-                            &mut atlas.base.edges,
-                            Edge {
-                                from: eval.caller_id.clone(),
-                                to,
-                                kind: EdgeKind::Call,
-                                cond: None,
-                                via: Some(via.into()),
-                                conf: Some(Confidence::Inferred),
-                                ctx: None,
-                            },
-                        );
+                    if existing_fns.contains(to.as_str()) && to != eval.caller_id {
+                        let edge = inferred_bridge(&eval.caller_id, &to, EdgeKind::Call, via);
+                        bridges.edges.push(edge);
                     }
                 }
             }
         }
     }
+    merge_connected(&mut cpp.atlas, &tcl.atlas, bridges.edges, commands);
 }
 
 fn match_script<'a>(raw: &str, scripts: &'a HashMap<String, String>) -> Option<&'a str> {
@@ -307,11 +291,18 @@ fn ensure_module_commands(atlas: &mut Atlas, prefix: &str, group: &str, verb: &s
     }
 }
 
+pub(crate) fn can_bridge_ts(backend: &Atlas) -> bool {
+    backend.repo.lang() == Lang::Rust || backend.base.commands.iter().any(|c| c.group == "HTTP API")
+}
+
 pub(crate) fn build_and_merge_ts(
     backend: &mut Atlas,
     dir: &Path,
     exclude: &[String],
 ) -> anyhow::Result<()> {
+    if !can_bridge_ts(backend) {
+        return Ok(());
+    }
     let ts = atlas_ts::build(&atlas_ts::Options {
         dir: dir.to_path_buf(),
         repo: backend.repo.clone(),
@@ -359,6 +350,102 @@ fn inferred_bridge(from: &str, to: &str, kind: EdgeKind, via: &str) -> Edge {
         cond: None,
         ctx: None,
     }
+}
+
+fn function_ids(functions: &[Function]) -> HashSet<&str> {
+    functions.iter().map(|f| f.id.as_str()).collect()
+}
+
+struct BridgeEdges<'a> {
+    script_ids: HashSet<&'a str>,
+    edges: Vec<Edge>,
+}
+
+impl<'a> BridgeEdges<'a> {
+    fn new(script: &'a Atlas) -> Self {
+        Self {
+            script_ids: function_ids(&script.base.functions),
+            edges: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, script_id: &str, edge: Edge) {
+        if self.script_ids.contains(script_id) {
+            self.edges.push(edge);
+        }
+    }
+}
+
+/// Follow script callers and callees from matched endpoints and UI registration sites.
+fn merge_connected(
+    backend: &mut Atlas,
+    script: &Atlas,
+    bridges: Vec<Edge>,
+    commands: Vec<Command>,
+) {
+    if bridges.is_empty() && commands.is_empty() {
+        return;
+    }
+    let snapshot = atlas_model::History::new(script).snapshot(0);
+    let graph = atlas_engine::Graph::new(&snapshot);
+    let mut pending: Vec<_> = bridges
+        .iter()
+        .flat_map(|e| [&e.from, &e.to])
+        .filter_map(|id| graph.node(id))
+        .collect();
+    let registrations = commands.iter().filter_map(|cmd| {
+        let (file, line) = cmd.reg.as_ref()?.rsplit_once(':')?;
+        Some((file, line.parse::<u32>().ok()?))
+    });
+    let mut by_file: HashMap<_, Vec<_>> = registrations
+        .clone()
+        .map(|(file, _)| (file, Vec::new()))
+        .collect();
+    for f in &script.base.functions {
+        if let Some(scopes) = by_file.get_mut(f.file.as_str()) {
+            scopes.push((f, f.code.lines().count()));
+        }
+    }
+    for (file, line) in registrations {
+        if let Some(owner) = ui_owner(&by_file[file], line) {
+            pending.extend(graph.node(&owner.id));
+        }
+    }
+    let mut connected = HashSet::new();
+    while let Some(node) = pending.pop() {
+        if graph.is_function(node) && connected.insert(graph.id(node)) {
+            pending.extend(graph.adjacent(node));
+        }
+    }
+    let source = &script.base;
+    let base = &mut backend.base;
+    let has = |id: &str| connected.contains(id);
+    let functions = source.functions.iter().filter(|f| has(&f.id));
+    let crates: HashSet<_> = functions.clone().map(|f| &f.krate).collect();
+    let crates = script.crates.iter().filter(|c| crates.contains(&c.id));
+    let edges = source.edges.iter().filter(|e| has(&e.from) && has(&e.to));
+    let entries = source.commands.iter().filter(|c| has(&c.root));
+    extend_unique(&mut backend.crates, crates.cloned(), |c| c.id.clone());
+    extend_unique(&mut base.functions, functions.cloned(), |f| f.id.clone());
+    extend_unique(&mut base.edges, edges.cloned().chain(bridges), |e| {
+        (e.from.clone(), e.to.clone(), e.kind)
+    });
+    extend_unique(&mut base.commands, entries.cloned().chain(commands), |c| {
+        c.id.clone()
+    });
+}
+
+/// UI exports provide a registration location. Prefer its innermost enclosing function.
+fn ui_owner<'a>(scopes: &[(&'a Function, usize)], line: u32) -> Option<&'a Function> {
+    scopes
+        .iter()
+        .copied()
+        .filter(|(f, span)| {
+            line.checked_sub(f.line)
+                .is_some_and(|offset| (offset as usize) < *span)
+        })
+        .min_by_key(|(f, span)| (*span, f.name == "<module>" || f.name.ends_with("::<init>")))
+        .map(|(f, _)| f)
 }
 
 fn extend_unique<T, K: Eq + std::hash::Hash>(
@@ -442,51 +529,10 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
         return;
     }
 
-    let atlas = &mut cpp.atlas;
-    let mut existing_crates: HashSet<String> = atlas.crates.iter().map(|c| c.id.clone()).collect();
-    for c in py.atlas.crates {
-        if existing_crates.insert(c.id.clone()) {
-            atlas.crates.push(c);
-        }
-    }
-    let py_base = py.atlas.base;
-    let mut existing_fns: HashSet<String> =
-        atlas.base.functions.iter().map(|f| f.id.clone()).collect();
-    for f in py_base.functions {
-        if existing_fns.insert(f.id.clone()) {
-            atlas.base.functions.push(f);
-        }
-    }
-    let mut existing_edges: HashSet<(String, String, EdgeKind)> = atlas
-        .base
-        .edges
-        .iter()
-        .map(|e| (e.from.clone(), e.to.clone(), e.kind))
-        .collect();
-    let mut push_edge = |edges: &mut Vec<Edge>, edge: Edge| {
-        if existing_edges.insert((edge.from.clone(), edge.to.clone(), edge.kind)) {
-            edges.push(edge);
-        }
-    };
-    for e in py_base.edges {
-        push_edge(&mut atlas.base.edges, e);
-    }
-    let mut existing_cmds: HashSet<String> =
-        atlas.base.commands.iter().map(|c| c.id.clone()).collect();
-    for cmd in py_base.commands {
-        if existing_cmds.insert(cmd.id.clone()) {
-            atlas.base.commands.push(cmd);
-        }
-    }
-    if let Some(tests) = py.atlas.tests {
-        let dest = atlas.tests.get_or_insert_with(Vec::new);
-        let mut seen: HashSet<String> = dest.iter().map(|t| t.name.clone()).collect();
-        for t in tests {
-            if seen.insert(t.name.clone()) {
-                dest.push(t);
-            }
-        }
-    }
+    let existing_fns = function_ids(&cpp.atlas.base.functions);
+    let mut bridges = BridgeEdges::new(&py.atlas);
+    let mut commands = Vec::new();
+    let mut existing_cmds = HashSet::new();
 
     // Index CPython / pybind11 bindings by (module, class_name, py_name).
     let mut bindings: HashMap<(&str, Option<&str>, &str), Vec<&atlas_cpp::py_bridge::PyBinding>> =
@@ -537,9 +583,9 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
         for (to, via, inferred) in
             resolve_binding(&call.module, call.class_name.as_deref(), &call.attr)
         {
-            if existing_fns.contains(&to) {
-                push_edge(
-                    &mut atlas.base.edges,
+            if existing_fns.contains(to.as_str()) {
+                bridges.push(
+                    &call.from_id,
                     Edge {
                         from: call.from_id.clone(),
                         to,
@@ -559,8 +605,8 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
         if let Some(targets) = exports_by_sym.get(call.symbol.as_str()) {
             for &to in targets {
                 if existing_fns.contains(to) {
-                    push_edge(
-                        &mut atlas.base.edges,
+                    bridges.push(
+                        &call.from_id,
                         Edge {
                             from: call.from_id.clone(),
                             to: to.to_string(),
@@ -582,7 +628,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
             .into_iter()
             .enumerate()
         {
-            if !existing_fns.contains(&root) {
+            if !existing_fns.contains(root.as_str()) {
                 continue;
             }
             let id = if idx == 0 {
@@ -591,7 +637,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
                 format!("{}#{}", ui.id, idx + 1)
             };
             if existing_cmds.insert(id.clone()) {
-                atlas.base.commands.push(Command {
+                commands.push(Command {
                     id,
                     group: ui.group.clone(),
                     verb: ui.verb.clone(),
@@ -606,7 +652,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
 
     // 4. C/C++ embedded Python calls -> Python functions.
     for embed in &cpp.py.embeds {
-        if !existing_fns.contains(&embed.caller_id) {
+        if !existing_fns.contains(embed.caller_id.as_str()) {
             continue;
         }
         let key_colon = format!("{}::{}", embed.module, embed.attr);
@@ -616,10 +662,9 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
             .functions
             .get(&key_colon)
             .or_else(|| py.export.functions.get(&key_dot))
-            && existing_fns.contains(to)
         {
-            push_edge(
-                &mut atlas.base.edges,
+            bridges.push(
+                to,
                 Edge {
                     from: embed.caller_id.clone(),
                     to: to.clone(),
@@ -632,4 +677,5 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
             );
         }
     }
+    merge_connected(&mut cpp.atlas, &py.atlas, bridges.edges, commands);
 }

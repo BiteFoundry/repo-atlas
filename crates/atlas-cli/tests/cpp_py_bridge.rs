@@ -23,6 +23,47 @@ fn write(root: &Path, rel: &str, body: &str) {
     std::fs::write(path, body).expect("write");
 }
 
+fn build_cpp(dir: &Path, src: &str) -> (Atlas, String) {
+    let root = std::fs::canonicalize(dir).expect("canon");
+    let src = root.join(src);
+    let inc = format!("-I{}", root.join("include").display());
+    let cc = json!([{
+        "directory": root.display().to_string(),
+        "file": src.display().to_string(),
+        "arguments": ["clang++", "-std=c++17", inc, "-c", src.display().to_string()]
+    }]);
+    let cc_path = root.join("compile_commands.json");
+    std::fs::write(&cc_path, cc.to_string()).expect("write cc");
+
+    let out = root.join("atlas-data.json");
+    let output = Command::new(bin())
+        .args([
+            "build",
+            root.to_str().unwrap(),
+            "--compile-commands",
+            cc_path.to_str().unwrap(),
+            "--no-cache",
+            "--jobs",
+            "1",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run repo-atlas");
+    assert!(
+        output.status.success(),
+        "repo-atlas failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let text = std::fs::read_to_string(&out).expect("read out");
+    (
+        Atlas::from_json(&text).expect("parse atlas"),
+        String::from_utf8(output.stdout).unwrap(),
+    )
+}
+
 #[test]
 fn standalone_python_build_validates() {
     let dir = temp_dir("py-standalone");
@@ -167,7 +208,11 @@ import pbmod
 
 lib = ctypes.CDLL("libnative.so")
 
+def helper():
+    return 0
+
 def run_all():
+    helper()
     cmod.fast_hash()
     s = pbmod.Solver()
     s.solve()
@@ -181,41 +226,48 @@ if __name__ == "__main__":
 "#,
     );
 
-    let root = std::fs::canonicalize(&dir).expect("canon");
-    let src = root.join("src/native.cpp");
-    let inc = format!("-I{}", root.join("include").display());
-    let cc = json!([{
-        "directory": root.display().to_string(),
-        "file": src.display().to_string(),
-        "arguments": ["clang++", "-std=c++17", inc, "-c", src.display().to_string()]
-    }]);
-    let cc_path = root.join("compile_commands.json");
-    std::fs::write(&cc_path, cc.to_string()).expect("write cc");
+    write(&dir, "scripts/unrelated.py", UNRELATED_PY);
+    write(
+        &dir,
+        "app/widget.py",
+        r#"import cmod
+import tkinter as tk
 
-    let out = root.join("atlas-data.json");
-    let output = Command::new(bin())
-        .args([
-            "build",
-            root.to_str().unwrap(),
-            "--compile-commands",
-            cc_path.to_str().unwrap(),
-            "--no-cache",
-            "--jobs",
-            "1",
-            "--out",
-            out.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run repo-atlas");
-    assert!(
-        output.status.success(),
-        "repo-atlas failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+def install():
+    tk.Button(command=cmod.fast_hash)
+
+def unrelated():
+    return 0
+"#,
     );
-
-    let text = std::fs::read_to_string(&out).expect("read out");
-    let atlas = Atlas::from_json(&text).expect("parse atlas");
+    let (atlas, summary) = build_cpp(&dir, "src/native.cpp");
+    assert!(summary.contains("브리지 "));
+    assert!(
+        atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.id == "app.widget::install")
+    );
+    assert!(
+        !atlas
+            .base
+            .functions
+            .iter()
+            .any(|f| f.id == "app.widget::unrelated" || f.file == "scripts/unrelated.py")
+    );
+    assert!(!atlas.base.commands.iter().any(|c| {
+        c.reg
+            .as_deref()
+            .is_some_and(|r| r.starts_with("scripts/unrelated.py:"))
+    }));
+    assert!(!atlas.crates.iter().any(|c| c.id == "scripts"));
+    for id in ["app.main::<module>", "app.main::helper"] {
+        assert!(
+            atlas.base.functions.iter().any(|f| f.id == id),
+            "missing {id}"
+        );
+    }
     let edges = &atlas.base.edges;
     let has_edge = |from_sub: &str, to_sub: &str, via: &str| {
         edges.iter().any(|e| {
@@ -261,5 +313,43 @@ if __name__ == "__main__":
         atlas.base.commands
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const UNRELATED_PY: &str = r#"from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/unrelated")
+def unrelated():
+    return 0
+
+if __name__ == "__main__":
+    unrelated()
+"#;
+
+#[test]
+fn unmatched_ctypes_leaves_cpp_atlas_intact_and_skips_ts_scan() {
+    if atlas_cpp::libclang_available().is_err() {
+        eprintln!("SKIP: libclang unavailable");
+        return;
+    }
+    let dir = temp_dir("cpp-py-unmatched");
+    let src = "src/native.cpp";
+    write(
+        &dir,
+        src,
+        r#"extern "C" int exported() { return 1; }
+int main() { return exported(); }"#,
+    );
+    let (before, _) = build_cpp(&dir, src);
+    write(&dir, "scripts/unrelated.py", UNRELATED_PY);
+    write(
+        &dir,
+        "user.py",
+        "import ctypes\nlib = ctypes.CDLL('native')\nlib.missing()\n",
+    );
+    std::fs::write(dir.join("invalid.ts"), [0xff]).unwrap();
+    let (after, _) = build_cpp(&dir, src);
+    assert_eq!(before, after);
     let _ = std::fs::remove_dir_all(&dir);
 }
