@@ -164,6 +164,12 @@ fn main() {
     let _ = mystery_from(1);
 }
 fn mystery_from(_: i32) {}
+
+async fn keep_mode() -> Mode {
+    let mode = Mode::default();
+    std::future::pending::<()>().await;
+    mode
+}
 "#;
 
 fn at(src: &str, needle: &str, n: usize, skip: u32) -> Pos {
@@ -324,6 +330,7 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
     add_sym(sym("app", "impl#[ManualOrd][Ord]cmp()."), Kind::Method);
     add_sym(sym("app", "impl#[ManualHash][Hash]hash()."), Kind::Method);
     add_sym(sym("app", "main()."), Kind::Function);
+    add_sym(sym("app", "keep_mode()."), Kind::Function);
 
     // Derived impl symbols (no definitions in SCIP!)
     let derived_syms = [
@@ -534,6 +541,7 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
             "    pub x: u32,\n}",
         ),
         fn_def(SRC, "app", "main().", "fn main() {", 3),
+        fn_def(SRC, "app", "keep_mode().", "async fn keep_mode()", 9),
     ];
     defs.sort_by_key(|d| (d.range.start, d.at));
 
@@ -684,6 +692,14 @@ fn build() -> (atlas_model::Atlas, atlas_extract::BuildReport) {
         Ref {
             symbol: sym("app", "impl#[Mode][Default]default()."),
             at: at(SRC, "Mode::default()", 0, 6),
+        },
+        Ref {
+            symbol: sym("app", "impl#[Mode][Default]default()."),
+            at: at(SRC, "Mode::default()", 1, 6),
+        },
+        Ref {
+            symbol: "rust-analyzer cargo core 1.0.0 future/pending().".into(),
+            at: at(SRC, "pending::<()>()", 0, 0),
         },
         Ref {
             symbol: sym("app", "impl#[CloneOuter][Clone]clone()."),
@@ -840,14 +856,14 @@ fn derived_calls_link_concrete_field_impls_and_report_unresolved_reasons() {
     // 4. Original SCIP diagnosis stays intact and separate from derivedCalls resolution;
     // `mystery_from` stays in `no_symbol` and never enters `no_definition_derived` or `derived_calls`.
     assert_eq!(report.call_sites.no_symbol, 1);
-    assert_eq!(report.call_sites.no_definition, 11);
-    assert_eq!(report.call_sites.no_definition_derived, 11);
+    assert_eq!(report.call_sites.no_definition, 12);
+    assert_eq!(report.call_sites.no_definition_derived, 12);
 
     let dc = &report.derived_calls;
-    assert_eq!(dc.total, 11);
+    assert_eq!(dc.total, 12);
     assert_eq!(dc.total, report.call_sites.no_definition_derived);
     assert_eq!(dc.resolved + dc.partial + dc.unresolved, dc.total);
-    assert_eq!(dc.resolved, 11);
+    assert_eq!(dc.resolved, 12);
     assert_eq!(dc.partial, 0);
     assert_eq!(dc.unresolved, 0);
     assert_eq!(dc.linked, 6);
@@ -856,10 +872,10 @@ fn derived_calls_link_concrete_field_impls_and_report_unresolved_reasons() {
 
     // Raw vs derived breakdown separates raw SCIP no_definition from post-resolution derived calls.
     let br = &report.unresolved_call_breakdown;
-    assert_eq!(br.raw_no_definition, 11);
-    assert_eq!(br.raw_no_definition_derived, 11);
+    assert_eq!(br.raw_no_definition, 12);
+    assert_eq!(br.raw_no_definition_derived, 12);
     assert_eq!(br.raw_no_definition_other, 0);
-    assert_eq!(br.derived_resolved, 11);
+    assert_eq!(br.derived_resolved, 12);
     assert_eq!(br.derived_remaining, 0);
     assert_eq!(br.no_symbol, 1);
     assert_eq!(br.no_symbol_inactive_cfg, 0);

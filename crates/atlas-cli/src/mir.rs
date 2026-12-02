@@ -336,7 +336,7 @@ fn run_mono_wrapper() -> anyhow::Result<std::process::ExitStatus> {
 
 const COMBINED_WRAPPER: &str = "REPO_ATLAS_MIR_IR_WRAPPER";
 // Bump when the emitter flags or sidecar contract changes.
-const MIR_FORMAT: &str = "atlas-mir-v1";
+const MIR_FORMAT: &str = "atlas-mir-v2";
 
 fn cli_exe() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
@@ -396,9 +396,10 @@ fn fixed_wrapper(exe: &Path) -> anyhow::Result<PathBuf> {
     Ok(wrapper)
 }
 
-#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 struct PlannedUnit {
     pkg_id: String,
+    mode: String,
     target: ArtifactTarget,
     platform: Option<String>,
     profile: serde_json::Value,
@@ -430,6 +431,42 @@ fn emission_digest(emission: &Emission, bytes: &[u8]) -> anyhow::Result<[u8; 32]
     Ok(hash.finalize().into())
 }
 
+fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|a| a[0] == flag)
+        .map(|a| a[1].as_str())
+}
+
+impl PlannedUnit {
+    fn matches_invocation(&self, args: &[String]) -> bool {
+        arg_value(args, "--crate-name") == Some(&self.target.name.replace('-', "_"))
+            && arg_value(args, "--target") == self.platform.as_deref()
+            && args
+                .windows(2)
+                .any(|a| a[0] == "--crate-type" && self.target.kind.contains(&a[1]))
+            && args
+                .iter()
+                .filter(|a| a.ends_with(".rs"))
+                .any(|a| std::path::absolute(a).is_ok_and(|p| p == self.target.src_path))
+    }
+}
+
+fn invocation_mir(args: &[String]) -> Option<PathBuf> {
+    let name = arg_value(args, "--crate-name")?;
+    let suffix = args
+        .windows(2)
+        .rev()
+        .find_map(|a| {
+            if a[0] == "-C" {
+                a[1].strip_prefix("extra-filename=")
+            } else {
+                a[1].strip_prefix("-Cextra-filename=")
+            }
+        })
+        .unwrap_or("");
+    Some(Path::new(arg_value(args, "--out-dir")?).join(format!("{name}{suffix}.mir")))
+}
+
 fn run_combined_wrapper(plan: &Path) -> anyhow::Result<std::process::ExitStatus> {
     let mut argv = std::env::args().skip(1);
     let rustc = argv
@@ -447,33 +484,19 @@ fn run_combined_wrapper(plan: &Path) -> anyhow::Result<std::process::ExitStatus>
     else {
         return Ok(legacy.status()?);
     };
-    let value = |flag: &str| {
-        args.windows(2)
-            .find(|a| a[0] == flag)
-            .map(|a| a[1].as_str())
-    };
-    let unit = plan.units.into_iter().find(|u| {
-        value("--crate-name") == Some(&u.target.name.replace('-', "_"))
-            && value("--target") == u.platform.as_deref()
-            && args
-                .iter()
-                .filter(|a| a.ends_with(".rs"))
-                .any(|a| std::path::absolute(a).is_ok_and(|p| p == u.target.src_path))
-    });
     let (real_rustc, real_args) = direct_rustc_str(&rustc, &args);
+    // Both roles of a workspace lib may emit. Cargo's promoted artifact selects the product.
+    let mut units = plan
+        .units
+        .into_iter()
+        .filter(|u| u.matches_invocation(real_args));
     let mut cmd = Command::new(real_rustc);
     cmd.env_remove(COMBINED_WRAPPER).env_remove(WRAPPER_DIR);
-    let Some(unit) = unit else {
+    let (Some(unit), None) = (units.next(), units.next()) else {
         return Ok(legacy.status()?);
     };
     let mut args = real_args.to_vec();
-    let name = value("--crate-name").unwrap();
-    let suffix = args
-        .iter()
-        .find_map(|a| a.strip_prefix("extra-filename="))
-        .unwrap_or("");
-    let mir = Path::new(value("--out-dir").ok_or_else(|| anyhow::anyhow!("missing --out-dir"))?)
-        .join(format!("{name}{suffix}.mir"));
+    let mir = invocation_mir(&args).ok_or_else(|| anyhow::anyhow!("missing rustc output path"))?;
     match fs::remove_file(mir.with_extension(MIR_FORMAT)) {
         Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -687,7 +710,7 @@ struct CargoArtifact {
     executable: Option<PathBuf>,
 }
 
-#[derive(serde::Deserialize, serde::Serialize, PartialEq)]
+#[derive(Clone, serde::Deserialize, serde::Serialize, PartialEq)]
 struct ArtifactTarget {
     name: String,
     kind: Vec<String>,
@@ -695,12 +718,23 @@ struct ArtifactTarget {
 }
 
 impl CargoArtifact {
-    fn llvm_ir(&self, build_dirs: Option<&(PathBuf, PathBuf)>) -> Option<PathBuf> {
-        if let Some(meta) = self
-            .filenames
+    fn rmeta(&self) -> Option<&PathBuf> {
+        self.filenames
             .iter()
             .find(|file| file.extension().is_some_and(|ext| ext == "rmeta"))
-        {
+    }
+
+    fn promoted_rlib(&self, (target_dir, build_dir): &(PathBuf, PathBuf)) -> Option<PathBuf> {
+        // Cargo leaves rmeta in build/<profile>/deps, including for explicit targets.
+        let deps = self.rmeta()?.parent()?;
+        let profile = deps.parent()?.strip_prefix(build_dir).ok()?;
+        let name = self.target.name.replace('-', "_");
+        (deps.ends_with("deps") && profile.ends_with("debug"))
+            .then(|| target_dir.join(profile).join(format!("lib{name}.rlib")))
+    }
+
+    fn llvm_ir(&self, build_dirs: Option<&(PathBuf, PathBuf)>) -> Option<PathBuf> {
+        if let Some(meta) = self.rmeta() {
             let stem = meta.file_stem()?.to_str()?;
             return Some(
                 meta.with_file_name(format!("{}.ll", stem.strip_prefix("lib").unwrap_or(stem))),
@@ -739,13 +773,18 @@ fn dev_debuginfo_compatible(value: &serde_json::Value) -> bool {
 fn cargo_build_dirs(
     (cargo, prefix): &(String, Vec<String>),
     dir: &Path,
+    target_dir: Option<&Path>,
 ) -> Option<(PathBuf, PathBuf)> {
     #[derive(serde::Deserialize)]
     struct Meta {
         target_directory: PathBuf,
         build_directory: Option<PathBuf>,
     }
-    let out = Command::new(cargo)
+    let mut cmd = Command::new(cargo);
+    if let Some(td) = target_dir {
+        cmd.env("CARGO_TARGET_DIR", td);
+    }
+    let out = cmd
         .args(prefix)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .current_dir(dir)
@@ -755,8 +794,10 @@ fn cargo_build_dirs(
         return None;
     }
     let meta: Meta = serde_json::from_slice(&out.stdout).ok()?;
-    let build_dir = meta.build_directory?;
-    (build_dir != meta.target_directory).then_some((meta.target_directory, build_dir))
+    let build_dir = meta
+        .build_directory
+        .unwrap_or_else(|| meta.target_directory.clone());
+    Some((meta.target_directory, build_dir))
 }
 
 pub struct Compiler<'a> {
@@ -804,18 +845,21 @@ impl Compiler<'_> {
             roots: Vec<usize>,
         }
         let graph: Graph = serde_json::from_slice(&out.stdout).ok()?;
+        let roots = graph
+            .roots
+            .iter()
+            .map(|&idx| graph.units.get(idx))
+            .collect::<Option<Vec<_>>>()?;
         let root = std::path::absolute(self.dir).ok()?;
         let mut units = Vec::new();
         for target in targets {
             let source = root.join(&target.root_file);
-            let mut candidates = graph
-                .units
+            let mut candidates = roots
                 .iter()
-                .enumerate()
-                .filter(|(_, u)| u.target.matches(target, &source));
-            let (idx, unit) = candidates.next()?;
+                .copied()
+                .filter(|u| u.mode == "build" && u.target.matches(target, &source));
+            let unit = candidates.next()?;
             if candidates.next().is_some()
-                || !graph.roots.contains(&idx)
                 || unit.profile["name"] != "dev"
                 || unit.profile["opt_level"] != "0"
                 || !dev_debuginfo_compatible(&unit.profile["debuginfo"])
@@ -827,11 +871,7 @@ impl Compiler<'_> {
             {
                 return None;
             }
-        }
-        for (idx, unit) in graph.units.into_iter().enumerate() {
-            if graph.roots.contains(&idx) {
-                units.push(unit);
-            }
+            units.push(unit.clone());
         }
         Some(UnitPlan { triple, units })
     }
@@ -900,15 +940,15 @@ impl Compiler<'_> {
     fn collect_mono_ir(
         &self,
         targets: &[MirTarget],
-        (cargo, prefix): &(String, Vec<String>),
+        cargo: &(String, Vec<String>),
         plan: Option<&UnitPlan>,
     ) -> anyhow::Result<(atlas_extract::mono_ir::Input, Vec<Option<String>>)> {
         let mut ir = atlas_extract::mono_ir::Input {
             workspace: std::path::absolute(self.dir)?,
             ..Default::default()
         };
-        let mut cmd = Command::new(cargo);
-        cmd.args(prefix)
+        let mut cmd = Command::new(&cargo.0);
+        cmd.args(&cargo.1)
             .args(["build", "--message-format=json-render-diagnostics"]);
         product_args(
             &mut cmd,
@@ -936,28 +976,14 @@ impl Compiler<'_> {
             .split(|&b| b == b'\n')
             .filter_map(|line| serde_json::from_slice::<CargoArtifact>(line).ok())
             .collect();
-        let mut build_dirs: Option<Option<(PathBuf, PathBuf)>> = None;
+        let build_dirs = cargo_build_dirs(cargo, self.dir, self.target_dir);
         let mut verified = Vec::with_capacity(targets.len());
         for target in targets {
             let source = ir.workspace.join(&target.root_file);
-            let mut found = records
-                .iter()
-                .filter(|r| r.target.matches(target, &source))
-                .filter_map(|r| {
-                    let path = r.llvm_ir(None)?;
-                    if path.is_file() {
-                        return Some((r, path));
-                    }
-                    let dirs = build_dirs
-                        .get_or_insert_with(|| {
-                            cargo_build_dirs(&(cargo.clone(), prefix.clone()), self.dir)
-                        })
-                        .as_ref();
-                    let path = r.llvm_ir(dirs)?;
-                    path.is_file().then_some((r, path))
-                });
             let mut text = None;
-            if let (Some((record, file)), None) = (found.next(), found.next()) {
+            if let Some(record) = root_record(&records, target, &source, build_dirs.as_ref())
+                && let Some(file) = record.llvm_ir(build_dirs.as_ref()).filter(|p| p.is_file())
+            {
                 text = plan.and_then(|plan| record.verified_mir(plan, &file));
                 ir.files.push(file);
             }
@@ -986,6 +1012,27 @@ impl ArtifactTarget {
     }
 }
 
+fn root_record<'a>(
+    records: &'a [CargoArtifact],
+    target: &MirTarget,
+    source: &Path,
+    build_dirs: Option<&(PathBuf, PathBuf)>,
+) -> Option<&'a CargoArtifact> {
+    let mut matches = records
+        .iter()
+        .filter(|r| r.target.matches(target, source))
+        .filter(|r| {
+            if !r.target.kind.iter().any(|k| k == "lib" || k == "rlib") {
+                return true;
+            }
+            build_dirs
+                .and_then(|dirs| r.promoted_rlib(dirs))
+                .is_some_and(|p| r.filenames.contains(&p))
+        });
+    let record = matches.next()?;
+    matches.next().is_none().then_some(record)
+}
+
 impl CargoArtifact {
     fn verified_mir(&self, plan: &UnitPlan, ir: &Path) -> Option<String> {
         let (emission, digest): (Emission, [u8; 32]) =
@@ -1004,6 +1051,9 @@ impl CargoArtifact {
                 }
             })
             || emission.mir != ir.with_extension("mir")
+            || arg_value(&emission.rustc_args, "--crate-name")?
+                != self.target.name.replace('-', "_")
+            || invocation_mir(&emission.rustc_args)? != emission.mir
             || emission.ir_modified != ir.metadata().ok()?.modified().ok()?
         {
             return None;
@@ -1211,16 +1261,90 @@ mod tests {
     }
 
     #[test]
+    fn promoted_rlib_selects_the_product_in_either_record_order() {
+        let dirs = (PathBuf::from("target"), PathBuf::from("build"));
+        let target = MirTarget {
+            package: "sample".into(),
+            target_name: "sample".into(),
+            kind: MirTargetKind::Lib,
+            root_file: "src/lib.rs".into(),
+        };
+        let source = Path::new(&target.root_file);
+        let record = |linked: &str, stem: &str| CargoArtifact {
+            package_id: "sample".into(),
+            profile: serde_json::Value::Null,
+            features: vec![],
+            target: ArtifactTarget {
+                name: "sample".into(),
+                kind: vec!["rlib".into(), "cdylib".into()],
+                src_path: source.into(),
+            },
+            filenames: vec![
+                linked.into(),
+                format!("build/triple/debug/deps/libsample-{stem}.rmeta").into(),
+            ],
+            executable: None,
+        };
+        let product = || record("target/triple/debug/libsample.rlib", "product");
+        let host = || record("build/triple/debug/deps/libsample-host.rlib", "host");
+        let select = |rows: &[CargoArtifact]| {
+            root_record(rows, &target, source, Some(&dirs)).and_then(|r| r.llvm_ir(Some(&dirs)))
+        };
+        for rows in [[host(), product()], [product(), host()]] {
+            assert_eq!(
+                select(&rows).unwrap(),
+                Path::new("build/triple/debug/deps/sample-product.ll")
+            );
+        }
+        assert!(select(&[host()]).is_none());
+        assert!(select(&[product(), product()]).is_none());
+        assert!(select(&[record("target/debug/libsample.rlib", "wrong-triple")]).is_none());
+        let mut others = [product(), host()];
+        for other in &mut others {
+            other.target.kind = vec!["dylib".into()];
+        }
+        assert!(select(&others).is_none());
+    }
+
+    #[test]
     fn single_pass_matches_separate_and_recovers_missing_mir() {
         let temp = TempDirGuard::new("atlas-compiler-test").unwrap();
         let root = temp.path();
-        let manifest = "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n[workspace]\n";
+        let manifest = "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n\
+            [workspace]\nresolver='2'\nmembers=['consumer']\nexclude=['leaf']\n\
+            [dependencies]\nleaf={path='leaf'}\n";
         fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        fs::create_dir_all(root.join("leaf/src")).unwrap();
+        fs::write(
+            root.join("leaf/Cargo.toml"),
+            "[package]\nname='leaf'\nversion='0.1.0'\nedition='2024'\n[features]\nproduct=[]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("leaf/src/lib.rs"),
+            "pub const VALUE: u32 = if cfg!(feature=\"product\") { 71379 } else { 43557 };",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("consumer/src")).unwrap();
+        fs::write(
+            root.join("consumer/Cargo.toml"),
+            "[package]\nname='consumer'\nversion='0.1.0'\nedition='2024'\n\
+             [[bin]]\nname='sample'\npath='src/main.rs'\n\
+             [dependencies]\nsample={path='..'}\nleaf={path='../leaf',features=['product']}\n\
+             [build-dependencies]\nsample={path='..'}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("consumer/build.rs"),
+            "fn main() { assert_eq!(sample::value(), 43557); }",
+        )
+        .unwrap();
         fs::create_dir(root.join("src")).unwrap();
         fs::write(
             root.join("src/lib.rs"),
             r#"
 pub struct Guard(pub String);
+pub fn value() -> u32 { leaf::VALUE }
 impl Drop for Guard { fn drop(&mut self) { self.0.clear(); } }
 pub trait Run { fn run(&self) -> usize; }
 impl Run for Guard { fn run(&self) -> usize { self.0.len() } }
@@ -1229,11 +1353,11 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
         )
         .unwrap();
         let main = "fn main() { let g = sample::Guard(String::new()); println!(\"{}\", sample::dispatch(&g, |n| n + 1)); }";
-        fs::write(root.join("src/main.rs"), main).unwrap();
+        fs::write(root.join("consumer/src/main.rs"), main).unwrap();
         let workspace = Workspace::load(root).unwrap();
         let config = Config::default();
         let features = Features::default();
-        let target = root.join("target");
+        let target = root.join("custom-target");
         let compiler = Compiler {
             dir: root,
             workspace: &workspace,
@@ -1266,20 +1390,76 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
         };
         let expected = mir(&separate);
         let expected_ir = llvm(&separate);
+        assert!(separate.ir.as_ref().unwrap().complete);
         let warm_separate = collect(false);
+        assert_eq!(mir(&warm_separate), expected);
+        assert!(llvm(&warm_separate) == expected_ir);
         assert_eq!(expected.len(), 2);
         assert_eq!(expected_ir.len(), 2);
         fs::remove_dir_all(&target).unwrap();
-        let combined = collect(true);
-        assert_eq!(combined.times[0].0, "MIR + LLVM IR");
+        let cargo = cargo_for_ra("rust-analyzer").unwrap();
+        let targets = select_product_targets(&workspace, &config, None);
+        let plan = compiler.plan(&cargo, &targets, &env).unwrap();
+        assert_eq!(
+            plan.units
+                .iter()
+                .filter(|u| u.target.kind == ["lib"])
+                .count(),
+            1
+        );
+        let graph = Command::new(&cargo.0)
+            .args(&cargo.1)
+            .args([
+                "build",
+                "--workspace",
+                "--lib",
+                "--bins",
+                "--unit-graph",
+                "-Zunstable-options",
+            ])
+            .env("RUSTC_BOOTSTRAP", "1")
+            .current_dir(root)
+            .output()
+            .unwrap();
+        let graph: serde_json::Value = serde_json::from_slice(&graph.stdout).unwrap();
+        let units: Vec<_> = graph["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u["target"]["name"] == "sample" && u["target"]["kind"][0] == "lib")
+            .collect();
+        assert_eq!(units.len(), 2);
+        assert_eq!(
+            units
+                .iter()
+                .filter(|(idx, _)| graph["roots"].as_array().unwrap().contains(&(*idx).into()))
+                .count(),
+            1
+        );
+        assert_eq!(units[0].1["profile"], units[1].1["profile"]);
+        assert_eq!(units[0].1["features"], units[1].1["features"]);
+        assert_ne!(units[0].1["dependencies"], units[1].1["dependencies"]);
+        let cold_start = std::time::Instant::now();
+        let (cold_ir, cold_mir) = compiler
+            .collect_mono_ir(&targets, &cargo, Some(&plan))
+            .unwrap();
+        assert!(cold_ir.complete);
+        let cold_time = cold_start.elapsed();
+        assert_eq!(
+            cold_mir,
+            expected.iter().cloned().map(Some).collect::<Vec<_>>()
+        );
         let warm_combined = collect(true);
+        assert_eq!(warm_combined.times[0].0, "MIR + LLVM IR");
         eprintln!(
-            "compiler fixture cold separate {:?}, combined {:?}; warm separate {:?}, combined {:?}",
-            separate.times, combined.times, warm_separate.times, warm_combined.times
+            "compiler fixture cold separate {:?}, combined build {cold_time:?}; warm separate {:?}, combined {:?}",
+            separate.times, warm_separate.times, warm_combined.times
         );
         assert_eq!(mir(&warm_combined), expected);
-        assert_eq!(mir(&combined), expected);
-        let files = &combined.ir.as_ref().unwrap().files;
+        assert!(warm_combined.ir.as_ref().unwrap().complete);
+        let files = &warm_combined.ir.as_ref().unwrap().files;
+        assert_eq!(files, &cold_ir.files);
         assert_eq!(files.len(), 2);
         let normalize_srcloc = |raw: &[u8]| -> Vec<u8> {
             let text = String::from_utf8_lossy(raw);
@@ -1333,17 +1513,9 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
                 "LLVM bytes differ beyond !srcloc cookies: {path:?}"
             );
         }
-        let targets = select_product_targets(&workspace, &config, None);
-        let plan = compiler
-            .plan(&cargo_for_ra("rust-analyzer").unwrap(), &targets, &env)
-            .unwrap();
         let warm = || {
             compiler
-                .collect_mono_ir(
-                    &targets,
-                    &cargo_for_ra("rust-analyzer").unwrap(),
-                    Some(&plan),
-                )
+                .collect_mono_ir(&targets, &cargo, Some(&plan))
                 .unwrap()
                 .1
         };
@@ -1351,6 +1523,55 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
             warm(),
             expected.iter().cloned().map(Some).collect::<Vec<_>>()
         );
+        let root_ir = files
+            .iter()
+            .find(|p| fs::read_to_string(p).unwrap().contains("ret i32 71379"))
+            .unwrap();
+        let host_ir = fs::read_dir(root_ir.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|p| {
+                p.extension() == Some(OsStr::new("ll"))
+                    && fs::read_to_string(p).unwrap().contains("ret i32 43557")
+            })
+            .unwrap();
+        assert_ne!(root_ir, &host_ir);
+        let sidecar = |ir: &Path| -> (Emission, [u8; 32]) {
+            serde_json::from_slice(&fs::read(ir.with_extension(MIR_FORMAT)).unwrap()).unwrap()
+        };
+        let (product, _) = sidecar(root_ir);
+        let (sibling, _) = sidecar(&host_ir);
+        assert!(product.unit == sibling.unit);
+        let saved = fs::read(root_ir.with_extension(MIR_FORMAT)).unwrap();
+        fs::copy(
+            host_ir.with_extension(MIR_FORMAT),
+            root_ir.with_extension(MIR_FORMAT),
+        )
+        .unwrap();
+        assert_eq!(warm().iter().filter(|u| u.is_none()).count(), 1);
+        // Even a correctly checksummed sidecar must agree with the invocation's output stem.
+        let mixed = Emission {
+            rustc_args: sibling.rustc_args,
+            ..product
+        };
+        let digest = emission_digest(&mixed, &fs::read(&mixed.mir).unwrap()).unwrap();
+        fs::write(
+            root_ir.with_extension(MIR_FORMAT),
+            serde_json::to_vec(&(mixed, digest)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(warm().iter().filter(|u| u.is_none()).count(), 1);
+        fs::write(root_ir.with_extension(MIR_FORMAT), saved).unwrap();
+        fs::rename(root_ir, root_ir.with_extension("saved")).unwrap();
+        assert!(host_ir.is_file());
+        for mode in [Some(&plan), None] {
+            let (ir, _) = compiler.collect_mono_ir(&targets, &cargo, mode).unwrap();
+            assert!(!ir.complete);
+            assert_eq!(ir.files.len(), 1);
+            assert!(!ir.files.contains(&host_ir));
+        }
+        fs::rename(root_ir.with_extension("saved"), root_ir).unwrap();
         // A complete, checksummed sidecar from a different unit is still a miss.
         fs::copy(
             files[1].with_extension(MIR_FORMAT),
@@ -1378,7 +1599,7 @@ pub fn dispatch(g: &dyn Run, f: fn(usize)->usize) -> usize { f(g.run()) }
         assert_eq!(mir(&optimized), mir(&collect(false)));
 
         fs::write(root.join("Cargo.toml"), manifest).unwrap();
-        fs::write(root.join("build.rs"),
+        fs::write(root.join("consumer/build.rs"),
             r#"fn main() { println!("cargo:rustc-link-arg-bin=sample=atlas_missing_native_library.a"); }"#).unwrap();
         let partial = collect(true);
         assert_eq!(partial.times[0].0, "MIR + LLVM IR");
