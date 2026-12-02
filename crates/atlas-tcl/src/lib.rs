@@ -106,19 +106,36 @@ fn read_scripts(
 ) -> anyhow::Result<()> {
     let path = root.join(dir);
     for entry in fs::read_dir(&path).with_context(|| format!("reading {}", path.display()))? {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("WARN: {} 항목 건너뜀: {err}", path.display());
+                continue;
+            }
+        };
         let file = dir.join(entry.file_name());
         let rel = file.to_string_lossy().replace('\\', "/");
         if entry.file_name() == ".git" || config.excluded(&rel) {
             continue;
         }
-        let kind = entry.file_type()?;
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(err) => {
+                eprintln!("WARN: {rel} 건너뜀: {err}");
+                continue;
+            }
+        };
         if kind.is_dir() {
-            read_scripts(root, &file, config, files)?;
+            if let Err(err) = read_scripts(root, &file, config, files) {
+                eprintln!("WARN: {rel} 건너뜀: {err:#}");
+            }
         } else if kind.is_file() && (rel.ends_with(".tcl") || rel.ends_with(".tk")) {
-            let text =
-                fs::read_to_string(entry.path()).with_context(|| format!("reading {rel}"))?;
-            files.insert(rel, text);
+            match fs::read(entry.path()) {
+                Ok(bytes) => {
+                    files.insert(rel, String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Err(err) => eprintln!("WARN: {rel} 읽기 건너뜀: {err}"),
+            }
         }
     }
     Ok(())

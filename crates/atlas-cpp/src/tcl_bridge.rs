@@ -13,6 +13,10 @@ pub struct Facts {
     pub subcommands: Vec<RawSubcmd>,
     pub swig_targets: Vec<RawSwig>,
     pub evals: Vec<RawEval>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrappers: Vec<RawWrapper>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wrapper_calls: Vec<RawWrapperCall>,
 }
 
 impl Facts {
@@ -21,6 +25,8 @@ impl Facts {
             && self.subcommands.is_empty()
             && self.swig_targets.is_empty()
             && self.evals.is_empty()
+            && self.wrappers.is_empty()
+            && self.wrapper_calls.is_empty()
     }
 
     pub(crate) fn shrink(&mut self) {
@@ -31,7 +37,37 @@ impl Facts {
         }
         self.swig_targets.shrink_to_fit();
         self.evals.shrink_to_fit();
+        self.wrappers.shrink_to_fit();
+        self.wrapper_calls.shrink_to_fit();
+        for call in &mut self.wrapper_calls {
+            call.literals.shrink_to_fit();
+            call.handlers.shrink_to_fit();
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RawWrapper {
+    Direct {
+        usr: String,
+        name_param: usize,
+        handler_param: usize,
+    },
+    Forward {
+        usr: String,
+        callee_usr: String,
+        params: Vec<Option<usize>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawWrapperCall {
+    pub callee_usr: String,
+    pub registrar_usr: String,
+    pub literals: Vec<(usize, String)>,
+    pub handlers: Vec<(usize, String)>,
+    pub file: String,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,6 +189,7 @@ impl Reader<'_> {
         let mut body = Body {
             reader: self,
             usr: &usr,
+            params: function.get_arguments().unwrap_or_default(),
             loops: Vec::new(),
             indices: HashMap::new(),
             swig_calls: function
@@ -176,6 +213,7 @@ impl Reader<'_> {
 struct Body<'a, 'scope, 'tu> {
     reader: &'a mut Reader<'scope>,
     usr: &'a str,
+    params: Vec<Entity<'tu>>,
     loops: Vec<Entity<'tu>>,
     indices: HashMap<Entity<'tu>, Vec<Option<String>>>,
     swig_calls: Option<BTreeSet<String>>,
@@ -212,7 +250,17 @@ impl<'tu> Body<'_, '_, 'tu> {
                 if let Some(args) = call.get_arguments()
                     && let [_, name, handler, ..] = args.as_slice()
                 {
-                    self.register(call, *name, *handler);
+                    if let (Some(name_param), Some(handler_param)) =
+                        (self.param(*name), self.param(*handler))
+                    {
+                        self.reader.facts.wrappers.push(RawWrapper::Direct {
+                            usr: self.usr.to_owned(),
+                            name_param,
+                            handler_param,
+                        });
+                    } else {
+                        self.register(call, *name, *handler);
+                    }
                 }
             }
             Some("Tcl_GetIndexFromObj") => {
@@ -239,12 +287,62 @@ impl<'tu> Body<'_, '_, 'tu> {
                 }
             }
             _ => {
-                if let Some(targets) = &mut self.swig_calls
-                    && let Some(target) = self.reader.target(call)
-                {
-                    targets.insert(target);
+                if let Some(target) = self.reader.target(call) {
+                    if let Some(targets) = &mut self.swig_calls {
+                        targets.insert(target.clone());
+                    }
+                    if let Some(args) = call.get_arguments()
+                        && args.len() >= 2
+                    {
+                        self.wrapper_call(call, &args, target);
+                    }
                 }
             }
+        }
+    }
+
+    fn param(&self, arg: Entity<'tu>) -> Option<usize> {
+        let arg = strip(arg);
+        if arg.get_kind() != K::DeclRefExpr {
+            return None;
+        }
+        let decl = arg.get_reference()?;
+        self.params.iter().position(|param| *param == decl)
+    }
+
+    fn wrapper_call(&mut self, call: Entity<'tu>, args: &[Entity<'tu>], callee_usr: String) {
+        let params: Vec<_> = args.iter().map(|arg| self.param(*arg)).collect();
+        if params.iter().flatten().nth(1).is_some() {
+            self.reader.facts.wrappers.push(RawWrapper::Forward {
+                usr: self.usr.to_owned(),
+                callee_usr: callee_usr.clone(),
+                params,
+            });
+        }
+        let literals: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| Some((i, literal_arg(*arg)?)))
+            .collect();
+        if literals.is_empty() {
+            return;
+        }
+        let handlers: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| Some((i, handler_ref(*arg)?)))
+            .collect();
+        if !handlers.is_empty()
+            && let Some((file, line)) = self.location(call)
+        {
+            self.reader.facts.wrapper_calls.push(RawWrapperCall {
+                callee_usr,
+                registrar_usr: self.usr.to_owned(),
+                literals,
+                handlers,
+                file,
+                line,
+            });
         }
     }
 
@@ -420,6 +518,9 @@ fn handler_ref(e: Entity) -> Option<String> {
     if e.get_kind() == K::UnaryOperator {
         e = operand(e)?;
     }
+    if !matches!(e.get_kind(), K::DeclRefExpr | K::MemberRefExpr) {
+        return None;
+    }
     let handler = origin(e.get_reference()?);
     is_function(handler.get_kind())
         .then(|| handler.get_usr().map(|u| u.0))
@@ -461,6 +562,40 @@ fn case_index(e: Entity) -> Option<usize> {
         EvaluationResult::SignedInteger(n) => n.try_into().ok(),
         _ => None,
     }
+}
+
+/// Propagate each new signature through the callers that forward its two arguments.
+fn wrapper_signatures(tus: &[Tu]) -> HashMap<&str, BTreeSet<(usize, usize)>> {
+    let mut callers = HashMap::<_, Vec<_>>::new();
+    let mut pending = Vec::new();
+    for wrapper in tus.iter().flat_map(|tu| &tu.tcl.wrappers) {
+        match wrapper {
+            RawWrapper::Direct {
+                usr,
+                name_param,
+                handler_param,
+            } => pending.push((usr.as_str(), *name_param, *handler_param)),
+            RawWrapper::Forward {
+                usr,
+                callee_usr,
+                params,
+            } => callers
+                .entry(callee_usr.as_str())
+                .or_default()
+                .push((usr.as_str(), params)),
+        }
+    }
+    let mut seen = HashMap::<_, BTreeSet<_>>::new();
+    while let Some((usr, name, handler)) = pending.pop() {
+        if seen.entry(usr).or_default().insert((name, handler)) {
+            for &(caller, args) in callers.get(usr).into_iter().flatten() {
+                if let (Some(Some(n)), Some(Some(h))) = (args.get(name), args.get(handler)) {
+                    pending.push((caller, *n, *h));
+                }
+            }
+        }
+    }
+    seen
 }
 
 pub(crate) fn resolve<'a>(
@@ -511,11 +646,32 @@ pub(crate) fn resolve<'a>(
             }
         }
     }
+    let signatures = wrapper_signatures(tus);
     let mut out = ResolvedTclBridge::default();
     let mut subcommands = BTreeMap::<_, BTreeSet<_>>::new();
     for (unit, tu) in tus.iter().enumerate() {
         let target = unit_target(unit);
-        for reg in &tu.tcl.registrations {
+        let mut expanded = Vec::new();
+        for call in &tu.tcl.wrapper_calls {
+            for (name, handler) in signatures
+                .get(call.callee_usr.as_str())
+                .into_iter()
+                .flatten()
+            {
+                if let Some((_, literal)) = call.literals.iter().find(|(i, _)| i == name)
+                    && let Some((_, handler_usr)) = call.handlers.iter().find(|(i, _)| i == handler)
+                {
+                    expanded.push(RawReg {
+                        tcl_name: literal.trim_start_matches("::").to_owned(),
+                        handler_usr: handler_usr.clone(),
+                        registrar_usr: Some(call.registrar_usr.clone()),
+                        file: call.file.clone(),
+                        line: call.line,
+                    });
+                }
+            }
+        }
+        for reg in tu.tcl.registrations.iter().chain(&expanded) {
             let registrar = reg
                 .registrar_usr
                 .as_deref()
@@ -539,7 +695,7 @@ pub(crate) fn resolve<'a>(
                 for (name, ids) in cases {
                     if !ids.is_empty() {
                         subcommands
-                            .entry((&reg.tcl_name, *name))
+                            .entry((reg.tcl_name.clone(), *name))
                             .or_default()
                             .extend(ids.iter().copied());
                     }
@@ -560,7 +716,7 @@ pub(crate) fn resolve<'a>(
     out.subcommands = subcommands
         .into_iter()
         .map(|((name, sub), ids)| TclSubcommand {
-            tcl_name: name.clone(),
+            tcl_name: name,
             subcmd_name: sub.clone(),
             target_ids: ids.into_iter().cloned().collect(),
         })
