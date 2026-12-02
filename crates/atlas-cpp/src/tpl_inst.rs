@@ -1,0 +1,526 @@
+//! Concrete class template arguments and the predicates of dependent overloads.
+use crate::parse::{class_of, member_base, member_name, origin, peel_type_param_name};
+use clang::{Entity, EntityKind as E, EntityVisitResult, Type, TypeKind as K};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facts(BTreeSet<(String, usize, ConcreteArg)>);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+struct ConcreteArg {
+    spelling: String,
+    class: ArgClass,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+enum ArgClass {
+    Integral,
+    Floating,
+    Bool,
+    Enum,
+    Pointer,
+    Class,
+    Unknown,
+}
+
+impl Facts {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn collect<'tu>(&mut self, e: Entity<'tu>, in_repo: &mut impl FnMut(&Entity<'tu>) -> bool) {
+        let ty = match e.get_kind() {
+            E::TypeAliasDecl | E::TypedefDecl => e.get_typedef_underlying_type(),
+            E::ClassDecl
+            | E::StructDecl
+            | E::UnionDecl
+            | E::VarDecl
+            | E::FieldDecl
+            | E::ParmDecl
+            | E::CallExpr => e.get_type(),
+            _ => return,
+        };
+        let receiver = (e.get_kind() == E::CallExpr)
+            .then(|| e.get_reference()?.get_semantic_parent()?.get_type())
+            .flatten();
+        let mut types: Vec<_> = ty.into_iter().chain(receiver).collect();
+        let mut seen = Vec::new();
+        while let Some(t) = types.pop() {
+            let t = t.get_canonical_type();
+            if seen.contains(&t) {
+                continue;
+            }
+            seen.push(t);
+            types.extend(t.get_pointee_type().or_else(|| t.get_element_type()));
+            let Some(args) = t.get_template_argument_types() else {
+                continue;
+            };
+            if let Some(primary) = t
+                .get_declaration()
+                .and_then(|d| d.get_template())
+                .map(origin)
+                && primary.get_kind() == E::ClassTemplate
+                && in_repo(&primary)
+                && let Some(usr) = primary.get_usr()
+            {
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some(t) = arg.and_then(concrete_arg) {
+                        self.0.insert((usr.0.clone(), i, t));
+                    }
+                }
+            }
+            types.extend(args.into_iter().flatten());
+        }
+    }
+}
+
+fn concrete_arg(t: Type<'_>) -> Option<ConcreteArg> {
+    use ArgClass::*;
+    let t = t.get_canonical_type();
+    let kind = t.get_kind();
+    let name = t.get_display_name();
+    if matches!(kind, K::Dependent | K::Unexposed) || name.contains("type-parameter-") {
+        return None;
+    }
+    let class = match kind {
+        _ if t.is_volatile_qualified() => Unknown,
+        K::Bool => Bool,
+        _ if t.is_integer() || name == "char8_t" => Integral,
+        K::Float | K::Double | K::LongDouble | K::Float16 | K::Float128 | K::Half => Floating,
+        K::Enum => Enum,
+        K::Pointer => Pointer,
+        K::Record => Class,
+        _ if name == "char8_t" => Integral,
+        _ => Unknown,
+    };
+    let spelling = if t.is_const_qualified() {
+        name.trim_start_matches("const ").trim_end_matches(" const")
+    } else {
+        &name
+    };
+    Some(ConcreteArg {
+        spelling: type_name(spelling),
+        class,
+    })
+}
+
+type Bindings<'a> = HashMap<(&'a str, usize), HashSet<&'a ConcreteArg>>;
+
+pub fn merged<'a>(facts: impl Iterator<Item = &'a Facts>) -> Observed<'a> {
+    let mut by_param = Bindings::new();
+    for (usr, i, arg) in facts.flat_map(|f| &f.0) {
+        by_param.entry((usr, *i)).or_default().insert(arg);
+    }
+    Observed(by_param)
+}
+
+pub struct Observed<'a>(Bindings<'a>);
+
+impl Observed<'_> {
+    pub fn excludes(&self, constraint: &PendingConstraint) -> bool {
+        self.0
+            .get(&(constraint.class_usr.as_str(), constraint.param_index))
+            .is_some_and(|args| {
+                args.iter()
+                    .all(|arg| constraint.pred.eval(arg) == Some(false))
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingConstraint {
+    class_usr: String,
+    param_index: usize,
+    pred: Pred,
+}
+
+fn type_params(e: Entity<'_>) -> impl Iterator<Item = (usize, String)> {
+    e.get_children()
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c.get_kind(),
+                E::TemplateTypeParameter
+                    | E::NonTypeTemplateParameter
+                    | E::TemplateTemplateParameter
+            )
+        })
+        .enumerate()
+        .filter(|(_, p)| p.get_kind() == E::TemplateTypeParameter)
+        .filter_map(|(i, p)| Some((i, p.get_name()?)))
+}
+
+pub fn constraints<'tu>(
+    around: Entity<'tu>,
+    call: Entity<'tu>,
+    candidate: Entity<'tu>,
+) -> Vec<PendingConstraint> {
+    let Some((class, usr)) = around.get_semantic_parent().and_then(|p| {
+        (p.get_kind() == E::ClassTemplate && candidate.get_kind() == E::FunctionTemplate)
+            .then_some((p, p.get_usr()?))
+    }) else {
+        return Vec::new();
+    };
+    let mut children = call.get_children().into_iter();
+    if children.next().is_some_and(|e| tokens(e).contains('<')) {
+        // Explicit arguments can supply a different U than deduction would.
+        return Vec::new();
+    }
+    let args = call
+        .get_arguments()
+        .unwrap_or_else(|| children.filter(Entity::is_expression).collect());
+    let params = candidate
+        .get_children()
+        .into_iter()
+        .filter(|c| c.get_kind() == E::ParmDecl);
+    let cls_params: HashMap<_, _> = type_params(class).map(|(i, n)| (n, i)).collect();
+    let fn_params: HashSet<_> = type_params(candidate).map(|(_, n)| n).collect();
+    args.into_iter()
+        .zip(params)
+        .filter_map(|(arg, parm)| {
+            let name = deduced_name(parm.get_type()?)?;
+            if !fn_params.contains(&name) {
+                return None;
+            }
+            let bound = arg_type_param(arg)?;
+            let &param_index = cls_params.get(&bound)?;
+            let pred = enable_pred(candidate, &name)?;
+            Some(PendingConstraint {
+                class_usr: usr.0.clone(),
+                param_index,
+                pred,
+            })
+        })
+        .collect()
+}
+
+// Only a plain value or const lvalue reference gives the unqualified bound type.
+fn deduced_name(mut t: Type<'_>) -> Option<String> {
+    if t.get_kind() == K::LValueReference {
+        t = t.get_pointee_type().filter(Type::is_const_qualified)?;
+    }
+    if matches!(t.get_kind(), K::Unexposed | K::Dependent) {
+        return peel_type_param_name(t);
+    }
+    None
+}
+
+fn arg_type_param(e: Entity<'_>) -> Option<String> {
+    if let Some(name) = e.get_type().and_then(deduced_name) {
+        return Some(name);
+    }
+    if e.get_kind() != E::MemberRefExpr {
+        return None;
+    }
+    let base = member_base(&e)?.get_type()?;
+    let name = member_name(&e)?;
+    let class = class_of(base)?;
+    let class = class.get_definition().unwrap_or(class);
+    let field = class
+        .get_children()
+        .into_iter()
+        .find(|c| c.get_kind() == E::FieldDecl && c.get_name().as_deref() == Some(&name))?;
+    let field_param = deduced_name(field.get_type()?)?;
+    let (index, _) = type_params(class).find(|(_, n)| *n == field_param)?;
+    let base = base.get_pointee_type().unwrap_or(base);
+    let args = base
+        .get_template_argument_types()
+        .or_else(|| base.get_canonical_type().get_template_argument_types())?;
+    deduced_name((*args.get(index)?)?)
+}
+
+fn tokens(e: Entity<'_>) -> String {
+    e.get_range().map_or_else(String::new, |r| {
+        r.tokenize().iter().map(|t| t.get_spelling()).collect()
+    })
+}
+
+fn enable_pred(candidate: Entity<'_>, param: &str) -> Option<Pred> {
+    // Stop at the body. A function may carry enable_if in its return type or in a parameter.
+    let extent = candidate.get_range()?;
+    let children = candidate.get_children();
+    // A named type parameter can be deduced without using its default.
+    if children.iter().any(|p| {
+        p.get_kind() == E::TemplateTypeParameter
+            && p.get_name().is_some_and(|n| !n.is_empty())
+            && tokens(*p).contains("std::enable_if")
+    }) {
+        return None;
+    }
+    let end = children
+        .into_iter()
+        .find(Entity::is_statement)
+        .and_then(|c| c.get_range())
+        .map_or(extent.get_end(), |r| r.get_start());
+    let header: String = clang::source::SourceRange::new(extent.get_start(), end)
+        .tokenize()
+        .iter()
+        .map(|t| t.get_spelling())
+        .collect();
+    let (_, tail) = header.split_once("std::enable_if")?;
+    let (alias, tail) = tail.strip_prefix("_t").map_or((false, tail), |s| (true, s));
+    let tail = tail.strip_prefix('<')?;
+    let close = top_level(tail, ">")?;
+    if !alias && !tail[close + 1..].starts_with("::type") {
+        return None;
+    }
+    let condition = &tail[..close];
+    let condition = &condition[..top_level(condition, ",").unwrap_or(condition.len())];
+    let mut types = HashMap::new();
+    candidate.visit_children(|c, _| {
+        if c.is_statement() {
+            return EntityVisitResult::Continue;
+        }
+        if c.get_kind() == E::TypeRef
+            && let Some(t) = c.get_type().filter(|t| concrete_arg(*t).is_some())
+        {
+            types.insert(
+                tokens(c),
+                type_name(&t.get_canonical_type().get_display_name()),
+            );
+        }
+        EntityVisitResult::Recurse
+    });
+    Some(Pred::parse(condition, param, &types))
+}
+
+fn top_level(s: &str, needle: &str) -> Option<usize> {
+    let (mut angle, mut paren) = (0, 0);
+    for (i, ch) in s.char_indices() {
+        if angle == 0 && paren == 0 && s[i..].starts_with(needle) {
+            return Some(i);
+        }
+        match ch {
+            '<' => angle += 1,
+            '>' => angle -= 1,
+            '(' => paren += 1,
+            ')' => paren -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Pred {
+    Constant(bool),
+    Not(Box<Pred>),
+    And(Box<Pred>, Box<Pred>),
+    Or(Box<Pred>, Box<Pred>),
+    Kind(ArgClass),
+    Arithmetic,
+    Fundamental,
+    Same(String),
+    Unknown,
+}
+
+impl Pred {
+    fn parse(s: &str, param: &str, types: &HashMap<String, String>) -> Self {
+        if ["?", ",", "="].iter().any(|op| top_level(s, op).is_some()) {
+            return Self::Unknown;
+        }
+        for (op, join) in [("||", Self::Or as fn(_, _) -> _), ("&&", Self::And)] {
+            if let Some(i) = top_level(s, op) {
+                let left = Box::new(Self::parse(&s[..i], param, types));
+                let right = Box::new(Self::parse(&s[i + 2..], param, types));
+                return join(left, right);
+            }
+        }
+        if let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            return Self::parse(inner, param, types);
+        }
+        if let Some(inner) = s.strip_prefix('!') {
+            return Self::Not(Box::new(Self::parse(inner, param, types)));
+        }
+        match s {
+            "true" => return Self::Constant(true),
+            "false" => return Self::Constant(false),
+            _ => {}
+        }
+        let Some((name, args)) = s.strip_prefix("std::").and_then(|s| s.split_once('<')) else {
+            return Self::Unknown;
+        };
+        let args = if let Some(name) = name.strip_suffix("_v") {
+            (name, args.strip_suffix('>'))
+        } else {
+            (name, args.strip_suffix(">::value"))
+        };
+        if let ("is_same", Some(args)) = args
+            && let Some(i) = top_level(args, ",")
+        {
+            let (a, b) = (&args[..i], &args[i + 1..]);
+            return match (a == param, b == param) {
+                (true, true) => Self::Constant(true),
+                (true, false) => same(b, types),
+                (false, true) => same(a, types),
+                _ => Self::Unknown,
+            };
+        }
+        if args.1 != Some(param) {
+            return Self::Unknown;
+        }
+        match args.0 {
+            "is_integral" => Self::Kind(ArgClass::Integral),
+            "is_floating_point" => Self::Kind(ArgClass::Floating),
+            "is_arithmetic" => Self::Arithmetic,
+            "is_fundamental" => Self::Fundamental,
+            "is_enum" => Self::Kind(ArgClass::Enum),
+            "is_pointer" => Self::Kind(ArgClass::Pointer),
+            _ => Self::Unknown,
+        }
+    }
+
+    // None is Unknown. A known false conjunct or true disjunct decides the result.
+    fn eval(&self, a: &ConcreteArg) -> Option<bool> {
+        use ArgClass::*;
+        let void_or_null =
+            ["void", "std::nullptr_t", "decltype(nullptr)"].contains(&a.spelling.as_str());
+        Some(match self {
+            Self::Constant(b) => *b,
+            Self::Not(p) => !p.eval(a)?,
+            Self::And(l, r) | Self::Or(l, r) => {
+                let decisive = matches!(self, Self::Or(_, _));
+                let (l, r) = (l.eval(a), r.eval(a));
+                return if [l, r].contains(&Some(decisive)) {
+                    Some(decisive)
+                } else {
+                    Some(l? & r?)
+                };
+            }
+            Self::Unknown => return None,
+            Self::Fundamental if void_or_null => true,
+            _ if a.class == Unknown => return None,
+            Self::Same(other) => a.spelling == *other,
+            Self::Arithmetic | Self::Fundamental => matches!(a.class, Integral | Bool | Floating),
+            Self::Kind(k) => a.class == *k || (*k == Integral && a.class == Bool),
+        })
+    }
+}
+
+fn same(s: &str, types: &HashMap<String, String>) -> Pred {
+    if let Some(t) = types.get(s) {
+        return Pred::Same(t.clone());
+    }
+    let name = type_name(s);
+    match name.as_str() {
+        "std::string" | "bool" | "char" | "signedchar" | "unsignedchar" | "wchar_t" | "char8_t"
+        | "char16_t" | "char32_t" | "short" | "unsignedshort" | "int" | "unsignedint" | "long"
+        | "unsignedlong" | "longlong" | "unsignedlonglong" | "float" | "double" | "longdouble"
+        | "void" => Pred::Same(name),
+        _ => Pred::Unknown,
+    }
+}
+
+fn type_name(s: &str) -> String {
+    let s = s
+        .replace("class ", "")
+        .replace("struct ", "")
+        .replace("enum ", "")
+        .replace("std::__1::", "std::")
+        .replace("std::__cxx11::", "std::");
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    match compact.as_str() {
+        "std::basic_string<char>"
+        | "std::basic_string<char,std::char_traits<char>,std::allocator<char>>" => {
+            "std::string".into()
+        }
+        "signed" | "signedint" => "int".into(),
+        "unsigned" => "unsignedint".into(),
+        "shortint" | "signedshort" | "signedshortint" => "short".into(),
+        "unsignedshortint" => "unsignedshort".into(),
+        "longint" | "signedlong" | "signedlongint" => "long".into(),
+        "unsignedlongint" => "unsignedlong".into(),
+        "longlongint" | "signedlonglong" | "signedlonglongint" => "longlong".into(),
+        "unsignedlonglongint" => "unsignedlonglong".into(),
+        _ => compact,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval(s: &str, spelling: &str, class: ArgClass) -> Option<bool> {
+        let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        Pred::parse(&s, "U", &HashMap::new()).eval(&ConcreteArg {
+            spelling: type_name(spelling),
+            class,
+        })
+    }
+
+    #[test]
+    fn three_valued_traits_respect_precedence_and_grouping() {
+        use ArgClass::*;
+        let integral = "std::is_integral_v<U>";
+        let pointer = "std::is_pointer<U>::value";
+        assert_eq!(eval(integral, "bool", Bool), Some(true));
+        assert_eq!(eval(pointer, "int *", Pointer), Some(true));
+        assert_eq!(eval("std::is_enum_v<U>", "E", Enum), Some(true));
+        assert_eq!(
+            eval("std::is_floating_point_v<U>", "float", Floating),
+            Some(true)
+        );
+        assert_eq!(eval("std::is_arithmetic_v<U>", "bool", Bool), Some(true));
+        assert_eq!(
+            eval("std::is_fundamental_v<U>", "void", Unknown),
+            Some(true)
+        );
+        assert_eq!(
+            eval("std::is_fundamental_v<U>", "int *", Pointer),
+            Some(false)
+        );
+        assert_eq!(
+            eval(
+                &format!("{integral} || {pointer} && opaque<U>()"),
+                "int",
+                Integral
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            eval(&format!("!({integral} || opaque<U>())"), "T", Class),
+            None
+        );
+        assert_eq!(
+            eval(&format!("opaque<U>() && {integral}"), "T", Class),
+            Some(false)
+        );
+        assert_eq!(
+            eval(
+                &format!("{integral} && opaque<U>() ? true : true"),
+                "T",
+                Class
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn canonical_names_match_the_standard_string_alias() {
+        assert_eq!(
+            eval(
+                "std::is_same<U,std::string>::value",
+                "class std::basic_string<char>",
+                ArgClass::Class
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            eval(
+                "std::is_same_v<std::string,U>",
+                "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>>",
+                ArgClass::Class
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            eval(
+                "std::is_same_v<std::string,U>",
+                "struct Key",
+                ArgClass::Class
+            ),
+            Some(false)
+        );
+    }
+}
