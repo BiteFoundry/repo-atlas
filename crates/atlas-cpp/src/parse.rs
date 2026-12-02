@@ -246,6 +246,8 @@ pub struct Tu {
     pub cli: crate::cli::Facts,
     #[serde(default, skip_serializing_if = "crate::tcl_bridge::Facts::is_empty")]
     pub tcl: crate::tcl_bridge::Facts,
+    #[serde(default, skip_serializing_if = "crate::py_bridge::Facts::is_empty")]
+    pub py: crate::py_bridge::Facts,
     /// tests, API and signal handlers (C2-2)
     #[serde(default)]
     pub tests_api: crate::tests_api::Facts,
@@ -293,6 +295,7 @@ impl Tu {
         }
         self.sites.unresolved_at.shrink_to_fit();
         self.tcl.shrink();
+        self.py.shrink();
         self.vendored.shrink_to_fit();
     }
 }
@@ -426,6 +429,7 @@ impl Parser {
             http: Default::default(),
             cli: crate::cli::Facts::default(),
             tcl: Default::default(),
+            py: Default::default(),
             tests_api: Default::default(),
             indirect: Default::default(),
             poly: Default::default(),
@@ -491,6 +495,7 @@ impl Parser {
         prof.lap("indirect");
         tu.tests_api = crate::tests_api::scan(root, scope, tu.c);
         tu.tcl = crate::tcl_bridge::collect(root, scope);
+        tu.py = crate::py_bridge::collect(root, scope);
         (tu.includes, tu.missing_include) = includes(&parsed, unit, &args);
         prof.lap("tests_api");
         drop(parsed);

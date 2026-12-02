@@ -27,6 +27,7 @@ pub mod libclang;
 pub mod parse;
 pub mod paths;
 pub mod poly;
+pub mod py_bridge;
 mod sfinae;
 pub mod tables;
 pub mod tcl_bridge;
@@ -698,6 +699,8 @@ pub struct Built {
     pub atlas: Atlas,
     /// Tcl bridge facts for the built snapshot (the tip for a history build).
     pub tcl: tcl_bridge::ResolvedTclBridge,
+    /// Python bridge facts for the built snapshot (the tip for a history build).
+    pub py: py_bridge::ResolvedPyBridge,
     pub report: BuildReport,
     /// (step, seconds)
     pub times: Vec<(&'static str, f64)>,
@@ -853,7 +856,8 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let t = Instant::now();
     let source = atlas_extract::source_input::SourceReader::new(&root);
     let read = |rel: &str| source.read(rel);
-    let (atlas, tcl, mut report) = assemble(o, &scope, &targets, &project, &units, gathered, &read);
+    let (atlas, tcl, py, mut report) =
+        assemble(o, &scope, &targets, &project, &units, gathered, &read);
     report.compile_commands = cc.display().to_string();
     report.source_input = Some(source.finish());
     report.cmake_build_dir = cmake_build.map(|b| b.display().to_string());
@@ -865,6 +869,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     Ok(Built {
         atlas,
         tcl,
+        py,
         report,
         times,
     })
@@ -2184,7 +2189,12 @@ fn assemble(
     units: &[(String, Unit)],
     gathered: Gather,
     read: &dyn Fn(&str) -> Option<String>,
-) -> (Atlas, tcl_bridge::ResolvedTclBridge, BuildReport) {
+) -> (
+    Atlas,
+    tcl_bridge::ResolvedTclBridge,
+    py_bridge::ResolvedPyBridge,
+    BuildReport,
+) {
     let mut laps = Laps::new("assemble");
     let top = o.repo.name.clone();
     // 1. definitions: merged as the units came (`Gather`)
@@ -2264,9 +2274,10 @@ fn assemble(
     report.hub_threshold = hub_threshold(&call_sites);
     // 6. records
     let functions = function_records(&placed, codes, &names, &call_sites, &c2, &mut report);
-    let tcl = tcl_bridge::resolve(&tus, &functions, |unit| {
-        unit_targets[unit].map(|target| targets.list[target].name.as_str())
-    });
+    let unit_target =
+        |unit: usize| unit_targets[unit].map(|target| targets.list[target].name.as_str());
+    let tcl = tcl_bridge::resolve(&tus, &functions, unit_target);
+    let py = py_bridge::resolve(&tus, &functions, unit_target);
     laps.lap("records");
     // 7. commands
     let commands = build_commands(
@@ -2322,7 +2333,7 @@ fn assemble(
     let u = atlas_engine::View::new(history.snapshot(0)).unreached();
     report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
     laps.lap("unreached");
-    (atlas, tcl, report)
+    (atlas, tcl, py, report)
 }
 
 /// The report as lines for people.
