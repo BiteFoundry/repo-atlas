@@ -176,21 +176,51 @@ fn source_type(
     Some(sym)
 }
 
-fn matches_trait(principal: &str, trait_: &Symbol) -> bool {
+/// MIR spells the defining library target even when Cargo gives the dependency another alias.
+fn dependency_roots(
+    (root, req): (&std::path::Path, &crate::workspace::FeatureRequest),
+) -> Option<std::collections::HashSet<(String, String)>> {
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.current_dir(root)
+        .args(["metadata", "--format-version=1", "--offline", "--locked"])
+        .args(req.all_features.then_some("--all-features"))
+        .args(req.no_default_features.then_some("--no-default-features"));
+    if !req.features.is_empty() {
+        cmd.arg("--features").arg(req.features.join(","));
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let metadata = crate::Workspace::from_metadata(std::str::from_utf8(&out.stdout).ok()?).ok()?;
+    let mut roots = std::collections::HashSet::new();
+    for pkg in metadata.packages {
+        for target in pkg.targets {
+            let is_lib = target
+                .kind
+                .iter()
+                .any(|k| crate::LIB_KINDS.contains(&k.as_str()));
+            if is_lib {
+                roots.insert((pkg.name.clone(), target.name.replace('-', "_")));
+            }
+        }
+    }
+    Some(roots)
+}
+
+fn matches_trait(principal: &str, trait_: &Symbol, renamed: impl FnOnce(&str) -> bool) -> bool {
     let Some((root, path)) = principal.split_once("::") else {
         return false;
     };
     let std = |p| matches!(p, "core" | "alloc" | "std");
     let std_reexport = std(root) && std(trait_.package.as_str());
-    if !std_reexport && root != trait_.package.replace('-', "_") {
-        return false;
-    }
     let name = trait_.crate_path();
-    name == path
+    let path_matches = name == path
         || (!path.contains("::") && name.rsplit("::").next() == Some(path))
         || (std_reexport
             && matches!(trait_.descriptors.last(), Some(Desc::Type(ty)) if path.rsplit("::").next() == Some(ty))
-            && name.split("::").next() == path.split("::").next())
+            && name.split("::").next() == path.split("::").next());
+    path_matches && (std_reexport || root == trait_.package.replace('-', "_") || renamed(root))
 }
 
 pub(super) fn mir_edges(ctx: &Ctx<'_>, index: &DropIndex<'_>, units: &[ParsedUnit]) -> Sites {
@@ -204,6 +234,11 @@ pub(super) fn mir_edges(ctx: &Ctx<'_>, index: &DropIndex<'_>, units: &[ParsedUni
     if methods.is_empty() {
         return Vec::new();
     }
+    let aliases = std::cell::LazyCell::new(|| {
+        ctx.compiler_workspace
+            .and_then(dependency_roots)
+            .unwrap_or_default()
+    });
     let mut out = Vec::new();
     for (target, _, fns) in units {
         let Some(target) = *target else { continue };
@@ -227,7 +262,9 @@ pub(super) fn mir_edges(ctx: &Ctx<'_>, index: &DropIndex<'_>, units: &[ParsedUni
                 let mut matching = methods.iter().filter(|m| {
                     m.ty == ty.as_ref()
                         && index.impl_visible(target, m.owner)
-                        && matches_trait(&trait_path, &m.trait_)
+                        && matches_trait(&trait_path, &m.trait_, |root| {
+                            aliases.contains(&(m.trait_.package.clone(), root.into()))
+                        })
                 });
                 let Some(first) = matching.next() else {
                     continue;

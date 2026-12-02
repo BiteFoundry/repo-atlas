@@ -130,6 +130,24 @@ impl DebugIndex {
         index
     }
 
+    /// Attribute macros can give a handwritten trait method the debug location of its impl header.
+    pub(crate) fn track_impl_headers(&mut self, ctx: &crate::Ctx, by_def: &HashMap<usize, usize>) {
+        for (doc, syntax) in ctx.syntax.iter().enumerate() {
+            let Some(keys) = self.files.get_mut(&ctx.ix.documents[doc].path) else {
+                continue;
+            };
+            for im in syntax.iter().flat_map(|s| &s.trait_impls) {
+                for (at, name, _) in &im.methods {
+                    if let Some(id) = ctx.def_at(doc, *at).and_then(|i| by_def.get(&i)) {
+                        for line in im.range.start.line..=im.trait_at.line {
+                            insert_key(keys, (line + 1, name.clone()), *id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn track_trait_lines(&mut self, lines: impl IntoIterator<Item = CallLine>) {
         self.trait_lines.extend(lines);
     }
@@ -148,6 +166,8 @@ pub struct Scan {
     pub pairs: Vec<Pair>,
     #[serde(skip)]
     pub defined_ids: HashSet<String>,
+    #[serde(skip)]
+    pub registrations: BTreeSet<(String, String)>,
     pub vtable_targets: BTreeSet<String>,
     pub mono_targets: BTreeSet<String>,
     pub unresolved_targets: BTreeSet<String>,
@@ -232,6 +252,12 @@ pub struct UnitIr {
     file: PathBuf,
     definitions: Vec<RawDefinition>,
     vtable: HashSet<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    rust_tables: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    table_args: HashMap<usize, Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    generic_subprograms: HashMap<u32, u32>,
     metadata: Metadata,
     ssa: usize,
 }
@@ -253,6 +279,8 @@ struct RawCall {
 
 #[derive(Default)]
 struct Module<'a> {
+    /// External generic body, forwarding callee, and concrete vtable slot in this unit.
+    forwarded: Vec<(&'a str, &'a str, &'a str)>,
     definitions: Vec<Definition<'a>>,
     mono: HashSet<usize>,
     unresolved: HashSet<usize>,
@@ -592,6 +620,17 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
                     unit.ssa += usize::from(sigil == b'%');
                     let loc = debug(line);
                     pending = op == "invoke" && loc.is_none();
+                    if !cpp && args.contains(" @vtable.") {
+                        let operands = args.split(';').next().unwrap();
+                        for (i, _) in operands.match_indices(" @vtable.") {
+                            if let Some((table, rest)) = ident(&operands[i + 2..])
+                                && rest.starts_with([',', ')'])
+                            {
+                                let tables = unit.table_args.entry(line_no).or_default();
+                                tables.push(table.into());
+                            }
+                        }
+                    }
                     calls.push(RawCall {
                         symbol: (sigil == b'@').then(|| symbol.into()),
                         debug: loc,
@@ -603,11 +642,12 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
             && let Ok(line) = str::from_utf8(bytes)
         {
             if !cpp && line.starts_with("@vtable.") {
-                unit.vtable.extend(
-                    vtable_slots(line)
-                        .filter(|s| !s.starts_with("alloc_") && !drop_glue(s))
-                        .map(str::to_owned),
-                );
+                if let Some((name, rhs)) = line[1..].split_once(" = ") {
+                    let slots =
+                        vtable_slots(rhs).filter(|s| !s.starts_with("alloc_") && !drop_glue(s));
+                    unit.rust_tables
+                        .insert(name.into(), slots.map(str::to_owned).collect());
+                }
             } else if cpp && let Some((symbol, rhs)) = line[1..].split_once(" = ") {
                 let symbol = symbol.trim_matches('"');
                 if symbol.starts_with("??_7") || symbol.starts_with("_ZTV") {
@@ -652,6 +692,12 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
                 "!DICompileUnit" => meta.unit = file_id(),
                 "!DISubprogram" => {
                     let name = text(fields, "name: ").unwrap_or_default();
+                    if !cpp
+                        && name.contains('<')
+                        && let Some(file) = file_id()
+                    {
+                        unit.generic_subprograms.insert(id, file);
+                    }
                     let name = if cpp {
                         cpp_short_name(&name)
                     } else {
@@ -778,6 +824,14 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
             module.unmapped_workspace_definitions +=
                 usize::from(!matches!(frame, Frame::Workspace(_)));
         }
+        let generic_file = raw.debug.and_then(|id| unit.generic_subprograms.get(&id));
+        let external_generic = frame == Frame::External
+            && generic_file.is_some_and(|file| {
+                !meta
+                    .files
+                    .get(file)
+                    .is_some_and(|path| index.files.contains_key(path))
+            });
         let mut definition = Definition {
             raw,
             frame,
@@ -827,6 +881,21 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
                     }
                 }
             }
+            if external_generic
+                && call.boundary == Frame::External
+                && call.inline_closure.is_none()
+                && let Some(callee) = raw.symbol.as_deref()
+                && let Some(tables) = unit.table_args.get(&raw.line)
+            {
+                let slots = tables
+                    .iter()
+                    .filter_map(|t| unit.rust_tables.get(t))
+                    .flatten();
+                let body = definition.raw.symbol.as_str();
+                module
+                    .forwarded
+                    .extend(slots.map(|slot| (body, callee, slot.as_str())));
+            }
             definition.calls.push(call);
         }
         module.definitions.push(definition);
@@ -859,6 +928,7 @@ fn graph<'a>(
     modules: &[Module<'a>],
     lang: Lang,
     trait_calls: &mut HashMap<CallLine, TraitCalls>,
+    registrations: &mut BTreeSet<(usize, usize)>,
 ) -> (Vec<Node<'a>>, HashSet<usize>) {
     let mut keys = HashMap::new();
     let mut nodes: Vec<Node<'_>> = Vec::new();
@@ -911,10 +981,23 @@ fn graph<'a>(
     let mut vtable = HashSet::new();
     let mut inline_closures = HashMap::new();
     for (m, module) in modules.iter().enumerate() {
-        for symbol in &units[m].vtable {
-            if let Some(&i) = keys.get(&key(m, symbol.as_str()))
-                && let Frame::Workspace(id) = nodes[i].frame
+        let unit = &units[m];
+        let mut forwarded = HashMap::<&str, HashSet<usize>>::new();
+        let frame = |s| {
+            keys.get(&key(m, s))
+                .map(|&i| nodes[i].frame)
+                .unwrap_or_default()
+        };
+        for &(body, callee, slot) in &module.forwarded {
+            if frame(callee) == Frame::External
+                && let Frame::Workspace(to) = frame(slot)
             {
+                forwarded.entry(body).or_default().insert(to);
+            }
+        }
+        let rust_slots = unit.rust_tables.values().flatten();
+        for symbol in unit.vtable.iter().chain(rust_slots) {
+            if let Frame::Workspace(id) = frame(symbol) {
                 vtable.insert(id);
             }
         }
@@ -922,6 +1005,17 @@ fn graph<'a>(
             let i = keys[&key(m, def.raw.symbol.as_str())];
             let mut seen = HashSet::new();
             for call in &def.calls {
+                if let Frame::Workspace(owner) | Frame::Closure(owner) = def.frame
+                    && call.boundary == Frame::External
+                    && let Some(targets) = call.raw.symbol.as_deref().and_then(|s| forwarded.get(s))
+                {
+                    let from = call.inline_closure.unwrap_or(owner);
+                    for &to in targets {
+                        if from != to {
+                            registrations.insert((from, to));
+                        }
+                    }
+                }
                 if call.inline_closure.is_none()
                     && let Frame::Workspace(from) | Frame::Closure(from) = def.frame
                     && let Some(line) = call.trait_line
@@ -1073,7 +1167,8 @@ pub fn contract_units(units: &[UnitIr], index: &DebugIndex, lang: Lang) -> Scan 
         .map(|unit| project_unit(unit, index, lang))
         .collect();
     let mut trait_calls = HashMap::new();
-    let (nodes, vtable) = graph(units, &modules, lang, &mut trait_calls);
+    let mut registrations = BTreeSet::new();
+    let (nodes, vtable) = graph(units, &modules, lang, &mut trait_calls, &mut registrations);
     let id = |i: usize| index.ids[i].clone();
     let mut pairs: Vec<_> = contract(&nodes, lang)
         .into_iter()
@@ -1098,6 +1193,10 @@ pub fn contract_units(units: &[UnitIr], index: &DebugIndex, lang: Lang) -> Scan 
     pairs.sort_unstable_by(|a, b| (&a.from, &a.to, a.direct).cmp(&(&b.from, &b.to, b.direct)));
     Scan {
         pairs,
+        registrations: registrations
+            .into_iter()
+            .map(|(from, to)| (id(from), id(to)))
+            .collect(),
         defined_ids: modules
             .iter()
             .flat_map(|m| &m.definitions)
