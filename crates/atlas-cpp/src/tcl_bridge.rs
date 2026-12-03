@@ -1,5 +1,5 @@
 //! Tcl registrations, subcommand dispatch and outbound scripts from the C/C++ AST.
-use crate::parse::{Scope, Tu, is_container, is_function, origin};
+use crate::parse::{Scope, Tu, is_container, is_function, origin, visit_decls};
 use crate::tables::{self, string_value, strip};
 use atlas_model::schema::Function;
 use clang::{Entity, EntityKind as K, EntityVisitResult as Visit, EvaluationResult, TypeKind};
@@ -140,20 +140,16 @@ pub struct TclEval {
 }
 
 /// Read the AST of the already parsed unit, keeping facts in repository files.
-pub(crate) fn collect(root: Entity, scope: &Scope) -> Facts {
+pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
     let mut reader = Reader {
         scope,
         files: HashMap::new(),
         facts: Facts::default(),
     };
-    root.visit_children(|e, _| {
-        if is_container(e.get_kind()) {
-            return Visit::Recurse;
-        }
+    visit_decls(children, |e| {
         if is_function(e.get_kind()) && e.is_definition() && reader.file_of(&e).is_some() {
             reader.function(e);
         }
-        Visit::Continue
     });
     reader.facts
 }

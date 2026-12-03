@@ -141,6 +141,10 @@ struct Scanner<'a> {
 
 /// The C2-2 facts of a parsed unit. `c_unit`: the unit is C.
 pub fn scan(root: Entity, scope: &Scope, c_unit: bool) -> Facts {
+    scan_children(&root.get_children(), scope, c_unit)
+}
+
+pub(crate) fn scan_children(children: &[Entity], scope: &Scope, c_unit: bool) -> Facts {
     let mut s = Scanner {
         scope,
         c_unit,
@@ -148,7 +152,7 @@ pub fn scan(root: Entity, scope: &Scope, c_unit: bool) -> Facts {
         texts: HashMap::new(),
         out: Facts::default(),
     };
-    s.decls(root);
+    s.decls(children);
     s.out
 }
 
@@ -246,8 +250,8 @@ impl Scanner<'_> {
         false
     }
 
-    fn decls(&mut self, parent: Entity) {
-        for e in parent.get_children() {
+    fn decls(&mut self, children: &[Entity]) {
+        for &e in children {
             let k = e.get_kind();
             match e.get_location() {
                 Some(l) if l.is_in_system_header() && self.file_of(&e).is_none() => continue,
@@ -261,13 +265,13 @@ impl Scanner<'_> {
             } else if is_class(k) {
                 if self.file_of(&e).is_some() {
                     self.class(e);
-                    self.decls(e);
+                    self.decls(&e.get_children());
                 }
             } else if matches!(
                 k,
                 EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl
             ) {
-                self.decls(e);
+                self.decls(&e.get_children());
             }
         }
     }

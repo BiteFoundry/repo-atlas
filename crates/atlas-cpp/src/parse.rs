@@ -486,8 +486,25 @@ impl Parser {
         }
         prof.lap("diagnostics");
         let root = parsed.get_entity();
+        let mut decls = Vec::new();
+        let mut directives = HashMap::new();
+        for child in root.get_children() {
+            match child.get_kind() {
+                EntityKind::InclusionDirective => {
+                    if let Some(source) = child
+                        .get_location()
+                        .and_then(|l| l.get_expansion_location().file)
+                    {
+                        let targets: &mut Vec<_> = directives.entry(source.get_path()).or_default();
+                        targets.push(child.get_file().map(|f| f.get_path()));
+                    }
+                }
+                EntityKind::MacroDefinition | EntityKind::MacroExpansion => {}
+                _ => decls.push(child),
+            }
+        }
         tu.c = is_c(&unit.file, &args);
-        tu.vendored = crate::vendored::libraries(root, scope);
+        tu.vendored = crate::vendored::libraries_in(&decls, scope);
         let mut w = Walker {
             scope,
             files: HashMap::new(),
@@ -495,17 +512,17 @@ impl Parser {
             template_infos: HashMap::new(),
             poly: crate::poly::Collect::default(),
         };
-        w.walk_decls(root);
+        w.walk_decls(root, &decls);
         w.tu.poly = w.poly.facts;
         prof.lap("walk");
-        tu.http = crate::http::collect(root, scope);
+        tu.http = crate::http::collect_children(&decls, scope, &tu.vendored);
         prof.lap("http");
-        tu.indirect = crate::indirect::collect(root, scope, &mut tu.defs);
+        tu.indirect = crate::indirect::collect_children(&decls, scope, &mut tu.defs);
         prof.lap("indirect");
-        tu.tests_api = crate::tests_api::scan(root, scope, tu.c);
-        tu.tcl = crate::tcl_bridge::collect(root, scope);
-        tu.py = crate::py_bridge::collect(root, scope);
-        (tu.includes, tu.missing_include) = includes(&parsed, unit, &args);
+        tu.tests_api = crate::tests_api::scan_children(&decls, scope, tu.c);
+        tu.tcl = crate::tcl_bridge::collect(&decls, scope);
+        tu.py = crate::py_bridge::collect(&decls, scope);
+        (tu.includes, tu.missing_include) = includes(&parsed, unit, &args, directives);
         prof.lap("tests_api");
         drop(parsed);
         prof.lap("dispose");
@@ -650,7 +667,12 @@ impl Profile {
 /// The files `parsed` read, starting from the source file and the `-include` and `-imacros`
 /// files of `args`, through each file's `#include` directives; and whether a directive named a
 /// file clang did not find.
-fn includes(parsed: &clang::TranslationUnit, unit: &Unit, args: &[String]) -> (Vec<PathBuf>, bool) {
+fn includes(
+    parsed: &clang::TranslationUnit,
+    unit: &Unit,
+    args: &[String],
+    mut directives: HashMap<PathBuf, Vec<Option<PathBuf>>>,
+) -> (Vec<PathBuf>, bool) {
     let mut roots = vec![unit.file.clone()];
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -660,29 +682,26 @@ fn includes(parsed: &clang::TranslationUnit, unit: &Unit, args: &[String]) -> (V
             roots.push(absolute(&unit.dir, f).into());
         }
     }
-    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut seen = HashSet::new();
     let mut missing = false;
-    let mut stack: Vec<clang::source::File> = Vec::new();
+    let mut stack = Vec::new();
     for r in roots {
         match parsed.get_file(&r) {
-            Some(f) => stack.push(f),
+            Some(f) => stack.push(f.get_path()),
             None => missing = true,
         }
     }
-    while let Some(f) = stack.pop() {
-        let path = f.get_path();
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        out.push(path);
-        for d in f.get_includes() {
-            match d.get_file() {
-                Some(g) => stack.push(g),
+    while let Some(path) = stack.pop() {
+        let targets = directives.remove(&path).unwrap_or_default();
+        seen.insert(path);
+        for target in targets {
+            match target {
+                Some(path) => stack.push(path),
                 None => missing = true,
             }
         }
     }
+    let mut out: Vec<_> = seen.into_iter().collect();
     out.sort();
     (out, missing)
 }
@@ -764,6 +783,23 @@ pub(crate) fn is_container(k: EntityKind) -> bool {
     )
 }
 
+/// Visit declarations inside nested containers in libclang's traversal order.
+pub(crate) fn visit_decls<'tu>(children: &[Entity<'tu>], mut visit: impl FnMut(Entity<'tu>)) {
+    let mut enter = |e: Entity<'tu>| {
+        if is_container(e.get_kind()) {
+            EntityVisitResult::Recurse
+        } else {
+            visit(e);
+            EntityVisitResult::Continue
+        }
+    };
+    for &e in children {
+        if enter(e) == EntityVisitResult::Recurse {
+            e.visit_children(|child, _| enter(child));
+        }
+    }
+}
+
 fn has_body(e: &Entity) -> bool {
     e.get_children()
         .iter()
@@ -808,8 +844,8 @@ impl<'tu> Walker<'_, 'tu> {
         self.tu.tpl_inst = facts;
     }
 
-    fn walk_decls(&mut self, parent: Entity<'tu>) {
-        for e in parent.get_children() {
+    fn walk_decls(&mut self, parent: Entity<'tu>, children: &[Entity<'tu>]) {
+        for &e in children {
             let k = e.get_kind();
             if !self.tu.c
                 && matches!(k, EntityKind::FieldDecl | EntityKind::VarDecl)
@@ -848,7 +884,7 @@ impl<'tu> Walker<'_, 'tu> {
                 EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl
             );
             if open || self.in_repo(&e) {
-                self.walk_decls(e);
+                self.walk_decls(e, &e.get_children());
             }
         }
     }

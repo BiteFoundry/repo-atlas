@@ -389,7 +389,7 @@ struct Reader<'s> {
     files: HashMap<PathBuf, Option<String>>,
     out: TuHttp,
     /// header-only libraries kept in the repository (`vendored.rs`): library code, not handlers
-    libs: Vec<String>,
+    libs: &'s [String],
     /// route tables read, with the verb they were read under
     seen_tables: HashSet<(String, Option<String>)>,
 }
@@ -397,14 +397,20 @@ struct Reader<'s> {
 /// Reads one unit (its root entity). Cheap for units that use none of the frameworks: only
 /// calls in repository functions are looked at.
 pub fn collect(root: Entity, scope: &Scope) -> TuHttp {
+    let children = root.get_children();
+    let libs = crate::vendored::libraries_in(&children, scope);
+    collect_children(&children, scope, &libs)
+}
+
+pub(crate) fn collect_children(children: &[Entity], scope: &Scope, libs: &[String]) -> TuHttp {
     let mut r = Reader {
         scope,
         files: HashMap::new(),
         out: TuHttp::default(),
-        libs: crate::vendored::libraries(root, scope),
+        libs,
         seen_tables: HashSet::new(),
     };
-    r.decls(root);
+    r.decls(children);
     r.out
 }
 
@@ -444,24 +450,24 @@ impl Reader<'_> {
         is_function(r.get_kind())
             && !is_lambda_call(r)
             && self.file_of(&origin(*r)).is_some()
-            && !crate::vendored::of(&origin(*r), &self.libs)
+            && !crate::vendored::of(&origin(*r), self.libs)
     }
 
-    fn decls(&mut self, parent: Entity) {
-        for e in parent.get_children() {
+    fn decls(&mut self, children: &[Entity]) {
+        for &e in children {
             match e.get_location() {
                 Some(l) if l.is_in_system_header() => continue,
                 None => continue,
                 _ => {}
             }
             match e.get_kind() {
-                EntityKind::Namespace if crate::vendored::of(&e, &self.libs) => {}
+                EntityKind::Namespace if crate::vendored::of(&e, self.libs) => {}
                 EntityKind::Namespace
                     if e.get_name().is_some_and(|n| self.libs.contains(&n))
                         && e.get_semantic_parent()
                             .is_some_and(|p| p.get_kind() == EntityKind::TranslationUnit) => {}
                 EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl => {
-                    self.decls(e)
+                    self.decls(&e.get_children())
                 }
                 EntityKind::ClassDecl
                 | EntityKind::StructDecl
@@ -469,7 +475,7 @@ impl Reader<'_> {
                 | EntityKind::ClassTemplatePartialSpecialization => {
                     if self.file_of(&e).is_some() {
                         self.class(e);
-                        self.decls(e);
+                        self.decls(&e.get_children());
                     }
                 }
                 EntityKind::VarDecl => {

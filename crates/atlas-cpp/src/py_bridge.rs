@@ -1,5 +1,5 @@
 //! CPython registrations, pybind11 bindings, C exports and embedded Python calls.
-use crate::parse::{Scope, Tu, is_container, is_function, member_base, origin};
+use crate::parse::{Scope, Tu, is_container, is_function, member_base, origin, visit_decls};
 use crate::tables::{string_value, strip, table_of};
 use atlas_model::schema::Function;
 use clang::{Entity, EntityKind as K, EntityVisitResult as Visit, Linkage, Type, Visibility};
@@ -107,7 +107,7 @@ pub struct PyEmbed {
     pub loc: String,
 }
 
-pub(crate) fn collect(root: Entity, scope: &Scope) -> Facts {
+pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
     let mut reader = Reader {
         scope,
         files: HashMap::new(),
@@ -115,16 +115,12 @@ pub(crate) fn collect(root: Entity, scope: &Scope) -> Facts {
         modules: Vec::new(),
         types: Vec::new(),
     };
-    root.visit_children(|e, _| {
-        if is_container(e.get_kind()) {
-            return Visit::Recurse;
-        }
+    visit_decls(children, |e| {
         if is_function(e.get_kind()) && e.is_definition() && reader.file_of(e).is_some() {
             reader.function(e);
         } else if e.get_kind() == K::VarDecl {
             reader.cpython_decl(e);
         }
-        Visit::Continue
     });
     reader.finish()
 }

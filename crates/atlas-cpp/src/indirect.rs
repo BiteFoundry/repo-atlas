@@ -276,13 +276,17 @@ const NOT_CALLBACK: [&str; 7] = [
 
 /// Facts of one parsed unit. The calls in a lambda a thread starts leave `defs` for the site.
 pub fn collect(root: Entity, scope: &Scope, defs: &mut [Def]) -> Facts {
+    collect_children(&root.get_children(), scope, defs)
+}
+
+pub(crate) fn collect_children(children: &[Entity], scope: &Scope, defs: &mut [Def]) -> Facts {
     let mut c = Collect {
         scope,
         files: HashMap::new(),
         out: Facts::default(),
         fs: None,
     };
-    c.decls(root);
+    c.decls(children);
     // the calls of spawned lambdas are spawn edges, not call edges
     let mut by_key: HashMap<(&str, &str, u32), usize> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
@@ -863,8 +867,8 @@ impl Collect<'_> {
         self.file_of(e).is_some()
     }
 
-    fn decls(&mut self, parent: Entity) {
-        for e in parent.get_children() {
+    fn decls(&mut self, children: &[Entity]) {
+        for &e in children {
             let k = e.get_kind();
             match e.get_location() {
                 Some(l) if l.is_in_system_header() => continue,
@@ -901,7 +905,7 @@ impl Collect<'_> {
                     EntityKind::Namespace | EntityKind::LinkageSpec | EntityKind::UnexposedDecl
                 );
                 if open || self.in_repo(&e) {
-                    self.decls(e);
+                    self.decls(&e.get_children());
                 }
             }
         }

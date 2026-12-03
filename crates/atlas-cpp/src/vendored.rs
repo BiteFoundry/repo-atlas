@@ -40,8 +40,12 @@ fn is_class(k: EntityKind) -> bool {
 /// The libraries (their namespace names) a translation unit has a vendored copy of. `root` is
 /// the unit's entity.
 pub fn libraries(root: Entity, scope: &Scope) -> Vec<String> {
+    libraries_in(&root.get_children(), scope)
+}
+
+pub(crate) fn libraries_in(children: &[Entity], scope: &Scope) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for ns in root.get_children() {
+    for ns in children {
         if ns.get_kind() != EntityKind::Namespace {
             continue;
         }
