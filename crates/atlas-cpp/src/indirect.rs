@@ -35,6 +35,8 @@ pub enum Val {
     Ret { usr: String, dynamic: bool },
     /// Explicit null pointer literal (`NULL`, `nullptr`, `0`) for a callable slot.
     Null,
+    /// A lambda whose body calls no repository function: a call of it has no edge to draw.
+    Leaf,
 }
 
 /// Values that go into a slot.
@@ -86,6 +88,9 @@ pub struct Site {
     pub name: Option<String>,
     /// a `std::function` or bind object, not a function pointer
     pub callback: bool,
+    /// A function pointer call's arguments by position, for the parameters of what it calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    args: Vec<(usize, Vec<Val>)>,
     /// the call as written, for the report
     pub what: String,
 }
@@ -664,6 +669,18 @@ fn fnish(t: Type, depth: u8) -> bool {
     }
 }
 
+fn is_void_ptr(t: Type) -> bool {
+    let t = t.get_canonical_type();
+    t.get_kind() == TypeKind::Pointer
+        && t.get_pointee_type()
+            .is_some_and(|p| p.get_canonical_type().get_kind() == TypeKind::Void)
+}
+
+/// A slot that can carry a function: a callable one, or a `void *` payload cast back to call.
+fn carries(t: Type) -> bool {
+    fnish(t, 0) || is_void_ptr(t)
+}
+
 /// A type's name without qualifiers, namespaces and template arguments (`task_t`, `string`).
 fn short_type(t: Type) -> Option<String> {
     let mut s = t.get_display_name();
@@ -1116,7 +1133,7 @@ impl Collect<'_> {
                 && f.get_kind() == EntityKind::FieldDecl
                 && let Some(init) = kids.get(i + 1)
                 && self.in_repo(&f)
-                && f.get_type().is_some_and(|t| fnish(t, 0))
+                && f.get_type().is_some_and(carries)
             {
                 let from = self.eval(*init);
                 self.flow(format!("v:{}", usr_of(&f)), from, None, None);
@@ -1223,9 +1240,9 @@ impl Collect<'_> {
         let table = array.then(|| v.get_name()).flatten();
         if init.get_kind() == EntityKind::InitListExpr {
             self.init_list(&key, t, init, table.as_deref(), 0);
-        } else if fnish(t, 0) {
+        } else if carries(t) {
             let mut from = self.eval(init);
-            if from.is_empty() && is_null_literal(init) {
+            if from.is_empty() && fnish(t, 0) && is_null_literal(init) {
                 from.push(Val::Null);
             }
             self.write_value(key, from, init);
@@ -1368,7 +1385,7 @@ impl Collect<'_> {
                         }
                     }
                     EntityKind::VarDecl => {
-                        if r.get_type().is_some_and(|t| fnish(t, 0)) {
+                        if r.get_type().is_some_and(carries) {
                             out.push(Val::Slot(format!("v:{}", usr_of(&r))));
                         } else if let Some(init) = r.get_children().into_iter().rev().find(is_expr)
                             && strip(init).get_kind() == EntityKind::LambdaExpr
@@ -1378,7 +1395,7 @@ impl Collect<'_> {
                         }
                     }
                     EntityKind::ParmDecl => {
-                        if r.get_type().is_some_and(|t| fnish(t, 0))
+                        if r.get_type().is_some_and(carries)
                             && let Some(k) = param_key(&r)
                         {
                             out.push(Val::Slot(k));
@@ -1386,7 +1403,7 @@ impl Collect<'_> {
                     }
                     EntityKind::FieldDecl => {
                         if self.in_repo(&r) {
-                            if r.get_type().is_some_and(|t| fnish(t, 0)) {
+                            if r.get_type().is_some_and(carries) {
                                 let field = format!("v:{}", usr_of(&r));
                                 out.push(match self.field_object(e) {
                                     Some(object) => Val::Member { object, field },
@@ -1446,10 +1463,13 @@ impl Collect<'_> {
             // A lambda stands for the repository functions its body calls (as in the call graph,
             // not copies and moves).
             EntityKind::LambdaExpr => {
+                let (before, mut unknown) = (out.len(), false);
                 e.visit_children(|x, _| match x.get_kind() {
                     EntityKind::LambdaExpr => EntityVisitResult::Continue,
                     EntityKind::CallExpr => {
-                        if let Some(r) = x.get_reference()
+                        let r = x.get_reference();
+                        unknown |= r.is_none();
+                        if let Some(r) = r
                             && is_function(r.get_kind())
                             && !r.is_copy_constructor()
                             && !r.is_move_constructor()
@@ -1461,6 +1481,10 @@ impl Collect<'_> {
                     }
                     _ => EntityVisitResult::Recurse,
                 });
+                // Only calls clang names: a dependent call may still reach the repository.
+                if out.len() == before && !unknown {
+                    out.push(Val::Leaf);
+                }
             }
             _ => {}
         }
@@ -1579,7 +1603,7 @@ impl Collect<'_> {
                 let Some(r) = e.get_reference() else {
                     return Vec::new();
                 };
-                let fits = r.get_type().is_some_and(|t| fnish(t, 0));
+                let fits = r.get_type().is_some_and(carries);
                 match r.get_kind() {
                     EntityKind::VarDecl if fits => vec![format!("v:{}", usr_of(&r))],
                     EntityKind::ParmDecl if fits => param_key(&r).into_iter().collect(),
@@ -2361,6 +2385,7 @@ impl Collect<'_> {
             elem: None,
             name: None,
             callback: false,
+            args: Vec::new(),
             what: written(c),
         });
     }
@@ -2381,10 +2406,15 @@ impl Collect<'_> {
                 EntityKind::BinaryOperator => {
                     matches!(binop(&callee).as_deref(), Some(".*" | "->*"))
                 }
-                EntityKind::DeclRefExpr => callee.get_reference().is_some_and(|r| {
-                    matches!(r.get_kind(), EntityKind::VarDecl | EntityKind::ParmDecl)
-                        && r.get_type().is_some_and(callable)
-                }),
+                // `((fn_t)payload)(…)`: a `void *` slot cast to a function pointer
+                EntityKind::DeclRefExpr | EntityKind::MemberRefExpr => {
+                    callee.get_reference().is_some_and(|r| {
+                        let t = r.get_type();
+                        matches!(r.get_kind(), EntityKind::VarDecl | EntityKind::ParmDecl)
+                            && t.is_some_and(callable)
+                            || t.is_some_and(is_void_ptr)
+                    })
+                }
                 _ => false,
             };
         if indirect {
@@ -2540,6 +2570,15 @@ impl Collect<'_> {
                 .get_type()
                 .and_then(std_class)
                 .is_some_and(|n| FN_OBJECTS.contains(&n.as_str()));
+        // A function object can be a lambda or a bind, whose parameters are not these positions.
+        let mut args = Vec::new();
+        let actuals = c.get_arguments().filter(|_| !callback).unwrap_or_default();
+        for (i, a) in actuals.into_iter().enumerate() {
+            let vals = self.eval(a);
+            if !vals.is_empty() {
+                args.push((i, vals));
+            }
+        }
         self.out.sites.push(Site {
             owner,
             at,
@@ -2553,6 +2592,7 @@ impl Collect<'_> {
             elem,
             name,
             callback,
+            args,
             what: written(c),
         });
     }
@@ -2596,6 +2636,7 @@ impl Collect<'_> {
                 elem: None,
                 name: None,
                 callback: false,
+                args: Vec::new(),
                 what: written(c),
             });
             return;
@@ -2614,6 +2655,7 @@ impl Collect<'_> {
             elem: None,
             name: None,
             callback: false,
+            args: Vec::new(),
             what: written(c),
         });
     }
@@ -3000,23 +3042,13 @@ fn flows(
                         }
                     }
                     _ if !first => {}
-                    Val::Slot(k) | Val::Member { field: k, .. } => {
-                        for t in &to {
-                            next.entry(k.clone()).or_default().push(t.clone());
-                        }
-                    }
-                    Val::Ret { usr, dynamic } => {
-                        let mut ks = vec![format!("r:{usr}")];
-                        if *dynamic {
-                            ks.extend(ix.overrides(usr).into_iter().map(|o| format!("r:{o}")));
-                        }
-                        for k in ks {
+                    _ => {
+                        for k in sources(ix, v) {
                             for t in &to {
                                 next.entry(k.clone()).or_default().push(t.clone());
                             }
                         }
                     }
-                    Val::Null => {}
                 }
             }
         }
@@ -3028,9 +3060,31 @@ fn flows(
     (held, next)
 }
 
-/// Slots flow into slots, to a fixed point.
-fn fixpoint(held: &mut HashMap<String, Held>, next: &HashMap<String, Vec<String>>) {
-    let mut work: Vec<String> = held.keys().cloned().collect();
+/// The pseudo slot leaf lambdas flow from.
+const LEAF: &str = "leaf:";
+
+/// The slots a value reads: a slot, a pooled field, a return value (and its overrides').
+fn sources(ix: &Index, v: &Val) -> Vec<String> {
+    match v {
+        Val::Slot(k) | Val::Member { field: k, .. } => vec![k.clone()],
+        Val::Ret { usr, dynamic } => {
+            let mut ks = vec![format!("r:{usr}")];
+            if *dynamic {
+                ks.extend(ix.overrides(usr).into_iter().map(|o| format!("r:{o}")));
+            }
+            ks
+        }
+        Val::Leaf => vec![LEAF.to_string()],
+        Val::Fn { .. } | Val::Null => Vec::new(),
+    }
+}
+
+/// Slots flow into slots, from the slots in `work`, to a fixed point.
+fn fixpoint(
+    held: &mut HashMap<String, Held>,
+    next: &HashMap<String, Vec<String>>,
+    mut work: Vec<String>,
+) {
     work.sort();
     while let Some(k) = work.pop() {
         let Some(src) = held.get(&k).cloned() else {
@@ -3061,23 +3115,63 @@ fn held_of(
             .into_iter()
             .map(|i| (i, None, true))
             .collect(),
-        Val::Slot(k) | Val::Member { field: k, .. } => held
-            .get(k)
-            .into_iter()
-            .flatten()
+        _ => sources(ix, v)
+            .iter()
+            .flat_map(|k| held.get(k).into_iter().flatten())
             .map(|(i, t)| (*i, t.clone(), false))
             .collect(),
-        Val::Ret { usr, dynamic } => {
-            let mut ks = vec![format!("r:{usr}")];
-            if *dynamic {
-                ks.extend(ix.overrides(usr).into_iter().map(|o| format!("r:{o}")));
+    }
+}
+
+/// A function pointer call's arguments go into the parameters of the functions it reaches; what
+/// they reach in turn can widen other calls, to a fixed point.
+fn bind_args(
+    tus: &[crate::parse::Tu],
+    ix: &Index,
+    held: &mut HashMap<String, Held>,
+    next: &mut HashMap<String, Vec<String>>,
+) {
+    loop {
+        let mut work = Vec::new();
+        for (unit, tu) in tus.iter().enumerate() {
+            for s in tu.indirect.sites.iter().filter(|s| !s.args.is_empty()) {
+                let Some(from) = ix.owner(&s.owner) else {
+                    continue;
+                };
+                let called: BTreeSet<usize> = s
+                    .from
+                    .iter()
+                    .flat_map(|v| held_of(ix, held, v, from, unit))
+                    .map(|r| r.0)
+                    .collect();
+                for (t, (i, vals)) in called
+                    .into_iter()
+                    .flat_map(|t| s.args.iter().map(move |a| (t, a)))
+                {
+                    let to = format!("p:{}#{i}", ix.g.defs[t].0);
+                    for v in vals {
+                        if let Val::Fn { usr, def } = v {
+                            for f in ix.function(usr, def, Some(from), unit) {
+                                if held.entry(to.clone()).or_default().insert((f, None)) {
+                                    work.push(to.clone());
+                                }
+                            }
+                        }
+                        for k in sources(ix, v) {
+                            let n = next.entry(k.clone()).or_default();
+                            if !n.contains(&to) {
+                                n.push(to.clone());
+                                work.push(k);
+                            }
+                        }
+                    }
+                }
             }
-            ks.iter()
-                .flat_map(|k| held.get(k).into_iter().flatten())
-                .map(|(i, t)| (*i, t.clone(), false))
-                .collect()
         }
-        Val::Null => Vec::new(),
+        if work.is_empty() {
+            return;
+        }
+        fixpoint(held, next, work);
     }
 }
 
@@ -3429,6 +3523,7 @@ fn site_edges(
     tus: &[crate::parse::Tu],
     ix: &Index,
     held: &mut HashMap<String, Held>,
+    leafy: &HashSet<String>,
     report: &mut Report,
 ) -> (Vec<Found>, Vec<Timer>, Vec<String>) {
     let launchers: HashSet<_> = tus.iter().flat_map(|t| &t.indirect.launchers).collect();
@@ -3509,7 +3604,12 @@ fn site_edges(
             t
         };
         if targets.is_empty() {
-            if s.kind != SiteKind::Call && !(s.lambda && s.moved.is_empty()) {
+            let leaf = !s.from.is_empty()
+                && s.from.iter().all(|v| match v {
+                    Val::Slot(k) | Val::Member { field: k, .. } => leafy.contains(k),
+                    v => *v == Val::Leaf,
+                });
+            if s.kind != SiteKind::Call && !(s.lambda && s.moved.is_empty()) && !leaf {
                 report.unresolved += 1;
                 unresolved_at.push(format!("{}:{} {}", s.owner.file, s.at.line, s.what));
             }
@@ -3564,13 +3664,25 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
     let mut report = Report::default();
 
     // 1. slots: functions go in, slots flow into slots, to a fixed point
-    let (mut held, next) = flows(tus, &ix);
+    let (mut held, mut next) = flows(tus, &ix);
     laps.lap("flows");
-    fixpoint(&mut held, &next);
+    let work = held.keys().cloned().collect();
+    fixpoint(&mut held, &next, work);
+    bind_args(tus, &ix, &mut held, &mut next);
+    // the slots a leaf lambda reaches: a call through them has nothing to draw
+    let (mut leafy, mut work) = (HashSet::new(), vec![LEAF.to_string()]);
+    while let Some(k) = work.pop() {
+        for t in next.get(&k).into_iter().flatten() {
+            if leafy.insert(t.clone()) {
+                work.push(t.clone());
+            }
+        }
+    }
 
     laps.lap("fixpoint");
     // 2. sites, each once, in function and source order
-    let (mut edges, timers, mut unresolved_at) = site_edges(tus, &ix, &mut held, &mut report);
+    let (mut edges, timers, mut unresolved_at) =
+        site_edges(tus, &ix, &mut held, &leafy, &mut report);
     // 17-2: a set beside the list, which keeps its order
     let mut listed: HashSet<String> = unresolved_at.iter().cloned().collect();
     for tu in tus {
