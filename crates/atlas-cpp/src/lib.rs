@@ -1477,15 +1477,19 @@ fn direct_sites(
             } else {
                 &[]
             };
-            let narrowed = c
-                .recv_slot
-                .as_ref()
-                .and_then(|recv| origins.targets(recv, &c.usr, overrides, &all_overrides));
+            let receiver = c.recv_slot.as_ref();
+            let narrowed = receiver
+                .and_then(|r| origins.targets(&r.origin, &c.usr, overrides, &all_overrides));
+            let static_class = receiver.and_then(|r| r.recv_class.as_deref());
+            let admits = |target: &str| {
+                narrowed.as_ref().is_none_or(|s| s.contains(target))
+                    && (overrides.is_empty()
+                        || static_class
+                            .is_none_or(|c| origins.compatible(c, target, all_overrides(target))))
+            };
             if let Some(to) = pick(&c.usr, from, *unit)
                 && to != from
-                && narrowed
-                    .as_ref()
-                    .is_none_or(|set| set.contains(c.usr.as_str()))
+                && admits(&c.usr)
             {
                 let dynamic = !overrides.is_empty();
                 out[from].push(Site {
@@ -1506,7 +1510,7 @@ fn direct_sites(
             }
             if c.dynamic {
                 for &o in overrides {
-                    if narrowed.as_ref().is_some_and(|set| !set.contains(o)) {
+                    if !admits(o) {
                         continue;
                     }
                     if let Some(to) = pick(o, from, *unit)

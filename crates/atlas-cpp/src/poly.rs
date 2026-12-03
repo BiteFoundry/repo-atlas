@@ -1,6 +1,6 @@
 //! Flow-insensitive concrete receivers for ordinary C++ virtual calls.
 use crate::indirect::{binop, call_parts, std_class, std_name, tokens};
-use crate::parse::{Tu, origin};
+use crate::parse::{Receiver, Tu, origin};
 use clang::{
     Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, Type, TypeKind as T,
 };
@@ -117,13 +117,22 @@ impl<'tu> Collect<'tu> {
             return class.clone();
         }
         let key = usr(e)?;
+        // A recursive template base (Layer<N-1>) can point back to its primary cursor.
+        self.classes.insert(e, None);
         let children = e.get_children();
-        let bases: Vec<_> = children
+        let mut bases: Vec<_> = children
             .iter()
             .filter(|e| e.get_kind() == E::BaseSpecifier)
             .filter_map(|e| e.get_type()?.get_canonical_type().get_declaration())
             .filter_map(|base| self.class(base))
             .collect();
+        // libclang omits members of implicit class template instantiations. Keep the
+        // specialization's identity and link it to the template that declares its methods.
+        if children.is_empty()
+            && let Some(primary) = e.get_template()
+        {
+            bases.extend(self.class(primary));
+        }
         let mut methods = children
             .into_iter()
             .filter(|e| e.is_virtual_method())
@@ -393,20 +402,31 @@ impl<'tu> Collect<'tu> {
         c: Entity<'tu>,
         method: Entity<'tu>,
         owner: Entity<'tu>,
-    ) -> Option<Origin> {
+    ) -> Option<Receiver> {
         self.class(method.get_semantic_parent()?)?;
-        let recv = match call_parts(&c).0 {
-            Some(obj) => self.expr(obj, owner),
-            None if c
-                .get_children()
-                .first()
-                .is_some_and(|e| e.get_kind() == E::MemberRefExpr) =>
-            {
-                Origin::Slot(Self::this(owner)?)
-            }
-            None => return None,
+        let obj = if c.get_kind() == E::DeleteExpr {
+            children(c).next()
+        } else {
+            call_parts(&c).0
         };
-        (recv != Origin::Top).then_some(recv)
+        let (origin, recv_class) = if let Some(mut obj) = obj {
+            while obj.get_kind() == E::UnexposedExpr {
+                let Some(inner) = children(obj).next() else {
+                    break;
+                };
+                obj = inner;
+            }
+            (
+                self.expr(obj, owner),
+                obj.get_type().and_then(|t| self.typed(t)).map(|(_, c)| c),
+            )
+        } else {
+            (
+                Origin::Slot(Self::this(owner)?),
+                self.class(owner.get_semantic_parent()?),
+            )
+        };
+        Some(Receiver { origin, recv_class })
     }
 
     pub(crate) fn function(&mut self, f: Entity<'tu>) {
@@ -621,6 +641,7 @@ impl<'tu> Collect<'tu> {
 pub(crate) struct Origins<'a> {
     values: HashMap<&'a Slot, Val<'a>>,
     bases: HashMap<&'a str, &'a [String]>,
+    ancestors: HashMap<&'a str, HashSet<&'a str>>,
     methods: HashMap<&'a str, &'a Method>,
     defined: HashSet<&'a str>,
 }
@@ -664,6 +685,18 @@ impl<'a> Origins<'a> {
                 .extend(t.poly.bases.iter().map(|(u, b)| (u.as_str(), b.as_slice())));
             out.methods
                 .extend(t.poly.methods.iter().map(|(u, m)| (u.as_str(), m)));
+        }
+        for &class in out.bases.keys() {
+            let mut ancestors = HashSet::new();
+            let mut stack = vec![class];
+            while let Some(c) = stack.pop() {
+                if ancestors.insert(c)
+                    && let Some(bases) = out.bases.get(c)
+                {
+                    stack.extend(bases.iter().map(String::as_str));
+                }
+            }
+            out.ancestors.insert(class, ancestors);
         }
         for Flow(to, _) in &flows {
             out.values.insert(to, Val::Set(BTreeSet::new()));
@@ -745,6 +778,23 @@ impl<'a> Origins<'a> {
         }
     }
 
+    pub(crate) fn compatible(&self, class: &str, method: &str, overrides: &[&str]) -> bool {
+        let (Some(ancestors), Some(m)) = (self.ancestors.get(class), self.methods.get(method))
+        else {
+            return true;
+        };
+        let owner = m.class.as_str();
+        self.ancestors
+            .get(owner)
+            .is_some_and(|bases| bases.contains(class))
+            || (ancestors.contains(owner)
+                && !overrides.iter().any(|o| {
+                    self.methods
+                        .get(o)
+                        .is_some_and(|m| ancestors.contains(m.class.as_str()))
+                }))
+    }
+
     pub(crate) fn targets<'o>(
         &self,
         recv: &'a Origin,
@@ -824,10 +874,13 @@ pub(super) fn receiver_blocks<'a>(
     let overrides = |u: &str| descendants.get(u).map_or(&[][..], Vec::as_slice);
     let mut helpers: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
-        if d.calls
-            .iter()
-            .any(|(c, _)| c.dynamic && matches!(c.recv_slot, Some(Origin::Slot(Slot::Param(..)))))
-        {
+        if d.calls.iter().any(|(c, _)| {
+            c.dynamic
+                && matches!(
+                    c.recv_slot.as_ref().map(|r| &r.origin),
+                    Some(Origin::Slot(Slot::Param(..)))
+                )
+        }) {
             helpers.entry(&d.def.usr).or_default().push(i);
         }
     }
@@ -874,7 +927,7 @@ pub(super) fn receiver_blocks<'a>(
             let mut admitted = BTreeSet::new();
             for (c, _) in &defs[to].calls {
                 let children = overrides(&c.usr);
-                let narrowed = match &c.recv_slot {
+                let narrowed = match c.recv_slot.as_ref().map(|r| &r.origin) {
                     Some(Origin::Slot(Slot::Param(u, i)))
                         if u == &defs[to].def.usr && c.dynamic =>
                     {

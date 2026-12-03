@@ -15,6 +15,11 @@ struct Base { virtual int m() = 0; int via_this() { return this->m(); } };
 struct A : Base { int m() override; };
 struct B : Base { int m() override; };
 struct C : B {};
+struct Named { virtual int name() { return 0; } virtual ~Named() {} };
+struct Table : Named { ~Table() override {} };
+struct Block final : Table { int name() override { return 1; } ~Block() override {} };
+struct Plain : Table { int name() override { return 2; } ~Plain() override {} };
+struct Merge : Named { int name() override { return 3; } ~Merge() override {} };
 Base* NewA();
 Base* NewB();
 int public_api(Base* p);
@@ -61,6 +66,32 @@ int direct_smart() {
     std::unique_ptr<Base> p(new A());
     return p->m();
 }
+int names(std::shared_ptr<Table> t) { return t->name(); }
+struct SubBlock : Plain {};
+int inherited_override(SubBlock& s) { return s.name(); }
+template<class Key> struct IteratorBase { virtual int seek() = 0; };
+using Iterator = IteratorBase<int>;
+struct FinalIterator final : Iterator { int seek() override { return 1; } };
+struct OtherIterator : Iterator { int seek() override { return 2; } };
+struct DefaultRoot { virtual ~DefaultRoot() = default; };
+struct Resource final : DefaultRoot { ~Resource() override {} };
+void destroy_default(DefaultRoot* p) { delete p; }
+template<int N> struct Layer : Layer<N-1> {};
+template<> struct Layer<0> { virtual int id() { return 0; } };
+int layered(Layer<2>* p) { return p->id(); }
+struct Reader {
+    Table* make() const { return new Block; }
+    Iterator* NewIterator() const { return new FinalIterator; }
+    int seek() { std::unique_ptr<Iterator> iter{NewIterator()}; return iter->seek(); }
+};
+int shared_seek(Reader& r) { std::shared_ptr<Iterator> it{r.NewIterator()}; return it.get()->seek(); }
+Table* outside();
+Table* mixed_factory(bool b) { if (b) return new Block; return outside(); }
+int shared_mixed(bool b) { std::shared_ptr<Table> it{mixed_factory(b)}; return it.get()->name(); }
+void destroy_array(Table* p) { delete[] p; }
+void destroy_table(Table* p) { delete p; }
+void destroy_block(Block* p) { delete p; }
+void destroy_known(Reader& r) { Table* p = r.make(); delete p; }
 struct Maker { virtual Base* make() = 0; };
 struct MakeA : Maker { Base* make() override { return NewA(); } };
 int via_return(Maker* maker) { return maker->make()->m(); }
@@ -135,6 +166,19 @@ int out_param() {
     );
     let edges = &built.atlas.base.edges;
     for (caller, want) in [
+        ("shared_seek", &["FinalIterator::seek"][..]),
+        ("Reader::seek", &["FinalIterator::seek"][..]),
+        ("names", &["Named::name", "Block::name", "Plain::name"][..]),
+        (
+            "shared_mixed",
+            &["Named::name", "Block::name", "Plain::name"][..],
+        ),
+        (
+            "destroy_table",
+            &["Table::~Table", "Block::~Block", "Plain::~Plain"][..],
+        ),
+        ("destroy_default", &["Resource::~Resource"][..]),
+        ("destroy_known", &["Block::~Block"][..]),
         ("factory", &["A::m"][..]),
         ("Wrapper::run", &["A::m"][..]),
         ("inherited", &["B::m"][..]),
@@ -158,5 +202,35 @@ int out_param() {
             .filter_map(|e| e.to.split_once("::").map(|(_, name)| name))
             .collect();
         assert_eq!(got, want.iter().copied().collect(), "{caller}");
+    }
+    for (caller, target) in [
+        ("destroy_block", "Block::~Block"),
+        ("destroy_array", "Table::~Table"),
+        ("layered", "Layer::id"),
+        ("inherited_override", "Plain::name"),
+    ] {
+        let got: Vec<_> = edges
+            .iter()
+            .filter(|e| e.from.ends_with(&format!("::{caller}")))
+            .map(|e| e.to.split_once("::").unwrap().1)
+            .collect();
+        assert_eq!(got, [target], "{caller}");
+    }
+}
+
+#[test]
+fn receiver_facts_round_trip_on_the_call() {
+    let mut site =
+        json!({"usr": "name", "dynamic": true, "inferred": false, "at": {"line": 1, "col": 1}});
+    for fact in [
+        json!({}),
+        json!({"recv_slot": "Top"}),
+        json!({"recv_class": "Table"}),
+    ] {
+        site.as_object_mut()
+            .unwrap()
+            .extend(fact.as_object().unwrap().clone());
+        let call: atlas_cpp::parse::Call = serde_json::from_value(site.clone()).unwrap();
+        assert_eq!(serde_json::to_value(call).unwrap(), site);
     }
 }

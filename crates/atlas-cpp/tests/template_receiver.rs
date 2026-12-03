@@ -739,3 +739,56 @@ int main() {
         (Some(Confidence::Inferred), Some("implicit dtor"), None)
     );
 }
+
+#[test]
+fn dependent_negation_and_typed_lambda_shards() {
+    let dir = temp("lambda-shards");
+    let src = r#"
+#include <functional>
+enum class Flags { yes };
+bool operator!(Flags f) { return f == Flags::yes; }
+#define CHECK(x) (!!(x))
+template<class T> struct Entry;
+template<class T> struct Entry { bool ok() const { return true; } };
+template<class T> struct Guard {
+    T* ptr;
+    bool checked(Entry<T>* e) { return CHECK(ptr && e) && CHECK(e->ok()) && CHECK(e != nullptr); }
+    bool empty() { return !ptr; }
+    bool unknown(T t) { return !t; }
+};
+struct Lru { void resize(int) {} };
+template<class Table> struct Clock { void resize(int) {} };
+template<class Shard> struct Cache {
+    virtual void resize(int n) { each([=](Shard* s) { s->resize(n); }); }
+    void each(const std::function<void(Shard*)>& fn) {}
+    void each(const std::function<void(const Shard*)>& fn) const {}
+};
+struct LruCache : Cache<Lru> {};
+template<class T> struct ClockCache : Cache<Clock<T>> {};
+int main() { return 0; }
+"#;
+    let built = build_fixture(&dir, "shards", &[("main.cpp", src)]);
+    let edges = &built.atlas.base.edges;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(find_edge(edges, "shards::Guard::checked", "shards::operator!").is_none());
+    assert!(find_edge(edges, "shards::Guard::empty", "shards::operator!").is_none());
+    assert!(find_edge(edges, "shards::Guard::unknown", "shards::operator!").is_some());
+    let targets: Vec<_> = edges
+        .iter()
+        .filter(|e| e.from == "shards::Cache::resize")
+        .map(|e| e.to.as_str())
+        .collect();
+    assert!(targets.contains(&"shards::Lru::resize"), "{targets:?}");
+    assert!(targets.contains(&"shards::Clock::resize"), "{targets:?}");
+    assert_eq!(
+        targets.iter().filter(|t| t.contains("::each")).count(),
+        1,
+        "{targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|t| t.contains("::each") && !t.ends_with(" const")),
+        "{targets:?}"
+    );
+}
