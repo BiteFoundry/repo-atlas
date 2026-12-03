@@ -162,24 +162,65 @@ pub(crate) fn prepare(units: &[Unit]) -> GroupPch<'_> {
             groups.entry((&u.dir, args)).or_default().push(i);
         }
     }
-    for ((cwd, args), indices) in groups.into_iter().filter(|(_, indices)| indices.len() >= 2) {
-        prepare_group(&mut result, cwd, &args, &indices, &cxx);
+    let groups: Vec<_> = groups
+        .into_iter()
+        .filter(|(_, indices)| indices.len() >= 2)
+        .collect();
+    if groups.is_empty() {
+        return result;
+    }
+    let Some(dir) = result.directory().map(Path::to_path_buf) else {
+        return result;
+    };
+    // the groups build at once, a run of them per core; their PCHs apply in the groups' order
+    let per = groups
+        .len()
+        .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()));
+    let built: Vec<Built> = std::thread::scope(|s| {
+        let runs: Vec<_> = groups
+            .chunks(per)
+            .map(|run| {
+                s.spawn(|| {
+                    run.iter()
+                        .flat_map(|((cwd, args), indices)| {
+                            prepare_group(units, &dir, cwd, args, indices, &cxx)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .flat_map(|run| run.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    for (matches, resource, pch, deps) in built {
+        for i in matches {
+            let args = &mut result.units.to_mut()[i].args;
+            args.extend(resource.iter().map(|p| format!("-resource-dir={p}")));
+            args.extend(["-include-pch".into(), pch.to_string_lossy().into_owned()]);
+            result.deps.insert(i, deps.clone());
+        }
     }
     result
 }
 
+/// A group's PCH: the units it serves, its `-resource-dir`, its path and its system inputs.
+type Built = (Vec<usize>, Option<String>, PathBuf, Arc<[PathBuf]>);
+
 fn prepare_group(
-    result: &mut GroupPch<'_>,
+    units: &[Unit],
+    dir: &Path,
     cwd: &Path,
     args: &[String],
     indices: &[usize],
     cxx: &Path,
-) {
+) -> Vec<Built> {
+    let mut built = Vec::new();
     let dirs = search_dirs(args, cwd);
     let mut cache = BTreeMap::new();
     let mut eligible: Vec<_> = indices
         .iter()
-        .filter_map(|&i| Some((i, candidates(&result.units[i].file, &dirs, &mut cache)?)))
+        .filter_map(|&i| Some((i, candidates(&units[i].file, &dirs, &mut cache)?)))
         .collect();
     for pass in 0..2 {
         let mut counts = BTreeMap::new();
@@ -206,7 +247,6 @@ fn prepare_group(
         if matches.is_empty() {
             break;
         }
-        let Some(dir) = result.directory() else { break };
         let hpp = dir.join(format!("group_{}_{pass}.hpp", indices[0]));
         let pch = hpp.with_extension("pch");
         let text = headers
@@ -216,21 +256,35 @@ fn prepare_group(
         if fs::write(&hpp, text).is_err() {
             break;
         }
-        let compiled = Command::new(cxx)
-            .current_dir(cwd)
-            .args(args)
-            .args(["-MMD", "-MP", "-MF"])
-            .arg(hpp.with_extension("d"))
-            .args(["-Xclang", "-detailed-preprocessing-record"])
-            .args(["-x", "c++-header"])
-            .arg(&hpp)
-            .args(["-Wno-error", "-o"])
-            .arg(&pch)
-            .output();
+        // the templates the headers use are instantiated once, in the PCH, where the compiler can
+        const INSTANTIATE: &str = "-fpch-instantiate-templates";
+        let compile = |instantiate: bool| {
+            Command::new(cxx)
+                .current_dir(cwd)
+                .args(args)
+                .args(instantiate.then_some(INSTANTIATE))
+                .args(["-MMD", "-MP", "-MF"])
+                .arg(hpp.with_extension("d"))
+                .args(["-Xclang", "-detailed-preprocessing-record"])
+                .args(["-x", "c++-header"])
+                .arg(&hpp)
+                .args(["-Wno-error", "-o"])
+                .arg(&pch)
+                .output()
+        };
+        let compiled = match compile(true) {
+            // a compiler without the flag names it in its error
+            Ok(out)
+                if !out.status.success()
+                    && String::from_utf8_lossy(&out.stderr).contains(INSTANTIATE) =>
+            {
+                compile(false)
+            }
+            other => other,
+        };
         // -MP exposes project headers. The PCH input table includes nested system headers
         // skipped by libclang's per-TU inclusion walk.
-        if let Ok(out) = compiled
-            && out.status.success()
+        if compiled.is_ok_and(|out| out.status.success())
             && fs::read_to_string(hpp.with_extension("d"))
                 .is_ok_and(|d| !d.lines().any(|l| l.ends_with(':')))
             && let Ok(info) = Command::new(cxx)
@@ -244,21 +298,18 @@ fn prepare_group(
             let resource = fields
                 .clone()
                 .find(|l| l.starts_with("Resource dir"))
-                .and_then(|l| l.split('\'').nth(1));
+                .and_then(|l| l.split('\'').nth(1))
+                .map(str::to_owned);
             let inputs = fields.filter_map(|l| l.strip_prefix("Input file: "));
             let deps: Arc<[PathBuf]> = inputs
                 .filter_map(|p| p.strip_suffix(" [System]"))
                 .map(PathBuf::from)
                 .collect();
-            for &i in &matches {
-                let args = &mut result.units.to_mut()[i].args;
-                args.extend(resource.map(|p| format!("-resource-dir={p}")));
-                args.extend(["-include-pch".into(), pch.to_string_lossy().into_owned()]);
-                result.deps.insert(i, deps.clone());
-            }
             eligible.retain(|(i, _)| matches.binary_search(i).is_err());
+            built.push((matches, resource, pch, deps));
         } else {
             break;
         }
     }
+    built
 }

@@ -1629,7 +1629,8 @@ impl<'tu> Walker<'_, 'tu> {
     }
 
     /// Collects implicit scope-exit destructors for automatic-storage local objects (and by-value
-    /// parameters) in `e` whose construction can complete.
+    /// parameters) in `e` whose construction can complete, and, when `e` is a destructor, those
+    /// of its class's base and member subobjects.
     fn collect_implicit_dtors(
         &mut self,
         e: Entity,
@@ -1657,50 +1658,55 @@ impl<'tu> Walker<'_, 'tu> {
             }
             EntityVisitResult::Recurse
         });
-        // a `std::unique_ptr<T>` / `std::shared_ptr<T>` owns a `T` only when deleting a `T*`
-        // cannot run a subclass's destructor
-        let owned = vars.into_iter().filter_map(|var| {
-            let t = var.get_type()?;
-            let class = match smart_pointee(t) {
-                Some(class) => exact_delete(class).then_some(class)?,
-                None => owned_value_class(t)?,
-            };
-            Some((class, var))
-        });
+        let owned = vars
+            .into_iter()
+            .filter_map(|var| Some((owned_class(var.get_type()?)?, var)));
         for (class, var) in owned.chain(handed) {
             let throws = std::cell::LazyCell::new(|| {
                 var.get_kind() == EntityKind::VarDecl && local_init_always_throws(&var)
             });
-            let mut stack = vec![class];
-            let mut seen = HashSet::new();
-            while let Some(owner) = stack.pop() {
-                if !seen.insert(owner) {
-                    continue;
-                }
-                if let Some(usr) = self.user_destructor(owner) {
-                    if !*throws {
-                        out.push(ImplicitDtor {
-                            usr,
-                            at: at_of(&var),
-                            base_cleanup: owner != class,
-                        });
-                    } else if owner == class && !dead.contains(&usr) {
-                        dead.push(usr);
-                    }
-                } else if self.in_repo(&owner) {
-                    // An implicit derived destructor runs each base subobject's destructor.
-                    stack.extend(
-                        owner
-                            .get_definition()
-                            .unwrap_or(owner)
-                            .get_children()
-                            .into_iter()
-                            .filter(|e| e.get_kind() == EntityKind::BaseSpecifier)
-                            .filter_map(|e| class_of(e.get_type()?)),
-                    );
+            for (owner, usr) in self.destructors_run(vec![class]) {
+                if !*throws {
+                    out.push(ImplicitDtor {
+                        usr,
+                        at: at_of(&var),
+                        base_cleanup: owner != class,
+                    });
+                } else if owner == class && !dead.contains(&usr) {
+                    dead.push(usr);
                 }
             }
         }
+        // after a destructor's body, its class's bases and members are destroyed
+        if e.get_kind() == EntityKind::Destructor
+            && let Some(class) = e.get_semantic_parent()
+        {
+            for (_, usr) in self.destructors_run(subobjects(class)) {
+                out.push(ImplicitDtor {
+                    usr,
+                    at: at_of(&e),
+                    base_cleanup: true,
+                });
+            }
+        }
+    }
+
+    /// The user-declared destructors destroying objects of the classes in `stack` runs, with the
+    /// class each belongs to: a class's own, else (an implicit one) its bases' and members'.
+    fn destructors_run<'e>(&mut self, mut stack: Vec<Entity<'e>>) -> Vec<(Entity<'e>, String)> {
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        while let Some(owner) = stack.pop() {
+            if !seen.insert(owner) {
+                continue;
+            }
+            if let Some(usr) = self.user_destructor(owner) {
+                found.push((owner, usr));
+            } else if self.in_repo(&owner) {
+                stack.extend(subobjects(owner));
+            }
+        }
+        found
     }
 
     /// Finds the user-declared (non-defaulted, non-deleted) destructor declared directly on
@@ -1847,6 +1853,28 @@ fn smart_pointee<'tu>(t: clang::Type<'tu>) -> Option<Entity<'tu>> {
         return None;
     }
     owned_value_class(t.get_template_argument_types()?.into_iter().next()??)
+}
+
+/// The class whose destructor destroying a `t` runs: `t`'s own, or the one a
+/// `std::unique_ptr<T>` / `std::shared_ptr<T>` owns when deleting a `T*` cannot run a subclass's.
+fn owned_class(t: clang::Type) -> Option<Entity> {
+    match smart_pointee(t) {
+        Some(class) => exact_delete(class).then_some(class),
+        None => owned_value_class(t),
+    }
+}
+
+/// The classes of the base and member subobjects of a `class` object ([`owned_class`]).
+fn subobjects(class: Entity) -> Vec<Entity> {
+    let def = class.get_definition().unwrap_or(class);
+    def.get_children()
+        .into_iter()
+        .filter_map(|k| match k.get_kind() {
+            EntityKind::BaseSpecifier => class_of(k.get_type()?),
+            EntityKind::FieldDecl => owned_class(k.get_type()?),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Deleting a `T*` runs `T`'s own destructor: `T` is final, or no destructor of it or its bases
@@ -2098,6 +2126,21 @@ enum Dependent<'tu> {
 
 const TYPE_DEPTH: usize = 8;
 
+/// A standard container's methods that give an iterator.
+const ITERATORS: [&str; 11] = [
+    "begin",
+    "end",
+    "cbegin",
+    "cend",
+    "rbegin",
+    "rend",
+    "crbegin",
+    "crend",
+    "find",
+    "lower_bound",
+    "upper_bound",
+];
+
 impl<'tu> Walker<'_, 'tu> {
     fn lambda_methods(&self, callee: &Entity<'tu>, ty: clang::Type) -> Dependent<'tu> {
         let Some(classes) = lambda_receiver_param(callee).and_then(|p| self.base_arguments.get(&p))
@@ -2120,9 +2163,15 @@ impl<'tu> Walker<'_, 'tu> {
     }
 
     /// A member call on an object declared `auto` in a template: the type its initializer names
-    /// (`auto* p = static_cast<std::shared_ptr<T>*>(a)`). A class of a system header is outside;
-    /// anything else, the repository's own templates included, stays unknown.
-    fn auto_object(&mut self, base: Entity<'tu>, mut t: clang::Type<'tu>) -> Dependent<'tu> {
+    /// (`auto* p = static_cast<std::shared_ptr<T>*>(a)`), copied through `auto b = a`. A class of
+    /// a system header is outside; anything else, the repository's own templates included, stays
+    /// unknown. An iterator a standard container gives (`auto it = items_.begin()`) points to
+    /// the container's element: a repository class's members are looked up.
+    fn auto_object(
+        &mut self,
+        base: Entity<'tu>,
+        mut t: clang::Type<'tu>,
+    ) -> Result<(Entity<'tu>, bool), Dependent<'tu>> {
         use clang::TypeKind as K;
         // only pointers and references are taken off: an undeduced `auto`'s pointee is itself
         for _ in 0..TYPE_DEPTH {
@@ -2131,20 +2180,78 @@ impl<'tu> Walker<'_, 'tu> {
                 _ => break,
             }
         }
-        let class = base
+        let is_auto = |v: &Entity| {
+            v.get_kind() == EntityKind::VarDecl
+                && v.get_type().is_some_and(|t| t.get_kind() == K::Auto)
+        };
+        let mut var = base
             .get_reference()
-            .filter(|v| t.get_kind() == K::Auto && v.get_kind() == EntityKind::VarDecl)
-            .and_then(|v| v.get_children().into_iter().rfind(Entity::is_expression))
-            .and_then(|init| class_of(init.get_type()?));
-        match class {
+            .filter(|v| t.get_kind() == K::Auto && v.get_kind() == EntityKind::VarDecl);
+        let mut init = None;
+        for _ in 0..TYPE_DEPTH {
+            init = var.and_then(|v| v.get_children().into_iter().rfind(Entity::is_expression));
+            var = init.and_then(|i| i.get_reference()).filter(is_auto);
+            if var.is_none() {
+                break;
+            }
+        }
+        let init = init.ok_or(Dependent::Unknown)?;
+        match init.get_type().and_then(class_of) {
             Some(d)
                 if d.get_location().is_some_and(|l| l.is_in_system_header())
                     && !self.in_repo(&d) =>
             {
-                Dependent::Outside
+                Err(Dependent::Outside)
             }
-            _ => Dependent::Unknown,
+            Some(_) => Err(Dependent::Unknown),
+            None => self.element(init).unwrap_or(Err(Dependent::Unknown)),
         }
+    }
+
+    /// The element an iterator from a standard container's `begin()` / `find(…)` call points to
+    /// (`std::set<Interval<T>>` → `Interval`, const in a set or through a const container). A
+    /// map's is a `std::pair`, outside.
+    fn element(
+        &mut self,
+        call: Entity<'tu>,
+    ) -> Option<Result<(Entity<'tu>, bool), Dependent<'tu>>> {
+        use clang::TypeKind as K;
+        let callee = call.get_children().into_iter().next()?;
+        let name = member_name(&callee).filter(|_| {
+            call.get_kind() == EntityKind::CallExpr
+                && callee.get_kind() == EntityKind::MemberRefExpr
+        })?;
+        if !ITERATORS.contains(&name.as_str()) {
+            return None;
+        }
+        let mut ct = member_base(&callee)?.get_type()?;
+        for _ in 0..TYPE_DEPTH {
+            match (ct.get_kind(), ct.get_pointee_type()) {
+                (K::Pointer | K::LValueReference | K::RValueReference, Some(p)) => ct = p,
+                _ => break,
+            }
+        }
+        let container = class_of(ct)?;
+        if !container.get_location()?.is_in_system_header() || self.in_repo(&container) {
+            return None;
+        }
+        let set = match crate::indirect::std_name(&container)?.as_str() {
+            "map" | "multimap" | "unordered_map" | "unordered_multimap" => {
+                return Some(Err(Dependent::Outside));
+            }
+            "set" | "multiset" | "unordered_set" | "unordered_multiset" => true,
+            "vector" | "deque" | "list" | "forward_list" | "array" => false,
+            _ => return None,
+        };
+        let elem = class_of(ct.get_template_argument_types()?.first().copied()??)?;
+        Some(if self.in_repo(&elem) {
+            Ok((
+                elem,
+                set || name.starts_with('c') || ct.is_const_qualified(),
+            ))
+        } else {
+            Err(Dependent::Outside)
+        })
     }
 
     /// The functions a dependent call `c` in function `around` can mean, by the types written:
@@ -2200,7 +2307,13 @@ impl<'tu> Walker<'_, 'tu> {
                     match class_of(t) {
                         Some(d) => (d, is_const_object(t)),
                         None if is_type_param(t) => return self.lambda_methods(callee, t),
-                        None => return self.auto_object(base, t),
+                        None => match dependent_field(base, around) {
+                            Some(found) => found,
+                            None => match self.auto_object(base, t) {
+                                Ok(found) => found,
+                                Err(d) => return d,
+                            },
+                        },
                     }
                 }
                 // implicit `this`: the class of the method around the call
@@ -2252,7 +2365,7 @@ impl<'tu> Walker<'_, 'tu> {
             return Dependent::Conversion;
         }
         let Some(class) = class_of(t) else {
-            return if is_type_param(t) {
+            return if is_type_param(t) || alias_conversion(&kids, t) {
                 Dependent::Conversion
             } else {
                 Dependent::Unknown
@@ -2344,6 +2457,65 @@ fn is_type_param(mut t: clang::Type) -> bool {
         }
     }
     false
+}
+
+/// `U{1}`, `U(b)` with `using U = typename T::U`: a type nothing written says, made from one
+/// builtin value, is a conversion as a type parameter's is.
+fn alias_conversion(kids: &[Entity], t: clang::Type) -> bool {
+    let mut args: Vec<Entity> = kids.iter().filter(|k| k.is_expression()).copied().collect();
+    if let [list] = args[..]
+        && list.get_kind() == EntityKind::InitListExpr
+    {
+        args = list.get_children();
+    }
+    !kids.first().is_some_and(Entity::is_expression)
+        && is_type_param(t.get_canonical_type())
+        && matches!(args[..], [arg] if arg.get_type().is_some_and(is_builtin_operand))
+}
+
+/// The class of the field a dependent expression names: `RelaxedAtomic<T>::v_` or `Base::v_` in
+/// the class written, `this->v_` in the object's class, either or their bases declaring it.
+fn dependent_field<'tu>(base: Entity<'tu>, around: &Entity<'tu>) -> Option<(Entity<'tu>, bool)> {
+    let (class, name) = match base.get_kind() {
+        _ if base.get_reference().is_some() => return None,
+        EntityKind::DeclRefExpr => (
+            base.get_children()
+                .into_iter()
+                .find_map(|k| match k.get_kind() {
+                    EntityKind::TemplateRef => k.get_reference().filter(|r| is_class(r.get_kind())),
+                    EntityKind::TypeRef => class_of(k.get_type()?),
+                    _ => None,
+                })?,
+            base.get_range()?.tokenize().last()?.get_spelling(),
+        ),
+        EntityKind::MemberRefExpr => (
+            match member_base(&base) {
+                Some(object) => class_of(object.get_type()?)?,
+                None => around
+                    .get_semantic_parent()
+                    .filter(|p| is_class(p.get_kind()))?,
+            },
+            member_name(&base)?,
+        ),
+        _ => return None,
+    };
+    let t = field(class, &name, 0)?.get_type()?;
+    Some((class_of(t)?, is_const_object(t)))
+}
+
+/// The data member named `name` of `class`, else of its bases.
+fn field<'tu>(class: Entity<'tu>, name: &str, depth: usize) -> Option<Entity<'tu>> {
+    let all = class_members(class);
+    let own = all.iter().find(|k| {
+        matches!(k.get_kind(), EntityKind::FieldDecl | EntityKind::VarDecl)
+            && k.get_name().as_deref() == Some(name)
+    });
+    own.copied().or_else(|| {
+        (depth < TYPE_DEPTH).then_some(())?;
+        all.iter()
+            .filter(|k| k.get_kind() == EntityKind::BaseSpecifier)
+            .find_map(|b| field(class_of(b.get_type()?)?, name, depth + 1))
+    })
 }
 
 pub(crate) fn member_base<'tu>(callee: &Entity<'tu>) -> Option<Entity<'tu>> {

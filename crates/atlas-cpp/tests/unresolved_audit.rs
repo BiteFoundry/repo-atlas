@@ -228,3 +228,127 @@ fn build(root: &Path, db: std::path::PathBuf) -> atlas_cpp::Built {
     })
     .unwrap()
 }
+
+const CLUSTERS: &str = r#"#include <atomic>
+#include <set>
+#include <string>
+#include <vector>
+
+template <typename T> struct Item {
+    bool check() const { return true; }
+    void touch() {}
+};
+
+template <typename T> struct Items {
+    std::set<Item<T>> set_;
+    std::vector<Item<T>> vec_;
+    std::vector<std::basic_string<T>> names_;
+    int count() {
+        int n = 0;
+        for (auto it = set_.begin(); it != set_.end(); ++it) {
+            n += it->check();
+        }
+        auto first = set_.begin();
+        auto copy = first;
+        n += copy->check();
+        auto v = vec_.begin();
+        v->touch();
+        auto name = names_.begin();
+        return n + int(name->size());
+    }
+};
+
+template <typename T> class RelaxedAtomic {
+ public:
+    T LoadRelaxed() const { return v_.load(std::memory_order_relaxed); }
+ protected:
+    std::atomic<T> v_;
+};
+
+template <typename T> class Atomic : public RelaxedAtomic<T> {
+ public:
+    using Base = RelaxedAtomic<T>;
+    void Store(T d) { RelaxedAtomic<T>::v_.store(d, std::memory_order_release); }
+    T Load() const { return Base::v_.load(std::memory_order_acquire); }
+    T Swap(T d) { return this->v_.exchange(d); }
+};
+
+struct Counter {
+    int bump() { return 1; }
+};
+template <typename T> struct Holder {
+    Counter c_;
+};
+template <typename T> struct Child : Holder<T> {
+    int run() { return Holder<T>::c_.bump(); }
+};
+
+template <typename B> struct Bits {
+    using U = typename B::U;
+    using W = typename B::W;
+    static U Get(bool b, int v) { return U{1} | U{b} | U{!b} | U(v); }
+    static W Wrap(const W& w) { return W{w}; }
+};
+
+int main() { return 0; }
+"#;
+
+#[test]
+fn container_iterators_dependent_base_fields_and_alias_inits_are_not_unresolved() {
+    if !Command::new("clang++")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        eprintln!("SKIP: clang++ is unavailable");
+        return;
+    }
+    let root = env::temp_dir().join(format!("atlas-cpp-clusters-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let root = atlas_cpp::paths::simplify(fs::canonicalize(&root).unwrap());
+    let file = root.join("main.cpp");
+    fs::write(&file, CLUSTERS).unwrap();
+    let db = root.join("compile_commands.json");
+    fs::write(
+        &db,
+        json!([{
+            "directory": root,
+            "file": file,
+            "arguments": ["clang++", "-std=c++17", "-c", file],
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let built = build(&root, db);
+    let _ = fs::remove_dir_all(&root);
+    let report = &built.report;
+    assert_eq!(report.units_with_errors, 0, "{:?}", report.errors);
+    // an iterator of a set or a vector of a repository class reaches its members, through a
+    // copy too; a vector of a standard class's is outside; a field of a dependent base,
+    // qualified or through `this`, is of its declared class; a dependent alias made from one
+    // builtin value is a conversion, from a class value it stays unresolved
+    assert_eq!(
+        report.unresolved_call_sites,
+        ["main.cpp:59 W{w}"],
+        "{:?}",
+        report.call_sites
+    );
+    let edges = &built.atlas.base.edges;
+    let calls = |from: &str, to: &str| {
+        edges
+            .iter()
+            .filter(|e| e.from.ends_with(from) && e.to.ends_with(to))
+            .count()
+    };
+    assert_eq!(calls("Items::count", "Item::check"), 1, "{edges:?}");
+    assert_eq!(calls("Items::count", "Item::touch"), 1, "{edges:?}");
+    assert_eq!(calls("Child::run", "Counter::bump"), 1, "{edges:?}");
+    // the four `U` made from a builtin value and `int(name->size())`
+    let s = &report.call_sites;
+    assert_eq!(
+        (s.dependent, s.unresolved, s.conversions),
+        (4, 1, 5),
+        "{s:?}"
+    );
+}

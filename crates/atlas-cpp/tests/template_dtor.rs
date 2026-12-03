@@ -245,3 +245,74 @@ fn grandchild_override_through_class_template_narrows_to_exact_targets() {
         "open_int leaked double specialization: {open:?}"
     );
 }
+
+const MEMBERS: &str = r#"#include <memory>
+extern "C" int puts(const char*);
+
+struct Mutex {
+    ~Mutex() { puts("mutex"); }
+};
+struct Owned final {
+    ~Owned() { puts("owned"); }
+};
+struct Iface {
+    virtual ~Iface() { puts("iface"); }
+};
+struct Borrowed {
+    ~Borrowed() { puts("borrowed"); }
+};
+struct Plain {
+    ~Plain() { puts("plain"); }
+};
+// no destructor of its own: its members' and its base's run
+struct Holder : Plain {
+    Mutex mu_;
+    Mutex locks_[2];
+    std::unique_ptr<Owned> owned_;
+    std::unique_ptr<Iface> iface_;
+    Borrowed* raw_ = nullptr;
+    static Borrowed shared_;
+};
+// its own destructor's body runs first, then its members' and its base's
+struct Outer : Plain {
+    Mutex mu_;
+    std::unique_ptr<Owned> owned_;
+    Holder holder_;
+    Borrowed* raw_ = nullptr;
+    ~Outer() { puts("outer"); }
+};
+struct Late {
+    Mutex mu_;
+    ~Late();
+};
+Late::~Late() { puts("late"); }
+
+void local_holder() { Holder h; }
+
+int main() { return 0; }
+"#;
+
+#[test]
+fn destroying_a_class_runs_its_members_destructors() {
+    let edges = build("members", MEMBERS);
+    let dtors = |from: &str| -> BTreeSet<String> {
+        targets(&edges, from, None)
+            .into_iter()
+            .filter(|t| t.contains("::~"))
+            .collect()
+    };
+    let set = |list: &[&str]| -> BTreeSet<String> { list.iter().map(|s| s.to_string()).collect() };
+    // an implicit destructor: value, array and exactly-deleted `unique_ptr` members, the base;
+    // not a raw pointer's, a static member's or a `unique_ptr<Iface>`'s (a subclass may run)
+    assert_eq!(
+        dtors("local_holder"),
+        set(&["Mutex::~Mutex", "Owned::~Owned", "Plain::~Plain"])
+    );
+    // a user-written destructor, in the class or out of it, and through a member whose
+    // destructor is implicit
+    assert_eq!(
+        dtors("Outer::~Outer"),
+        set(&["Mutex::~Mutex", "Owned::~Owned", "Plain::~Plain"])
+    );
+    assert_eq!(dtors("Late::~Late"), set(&["Mutex::~Mutex"]));
+}
