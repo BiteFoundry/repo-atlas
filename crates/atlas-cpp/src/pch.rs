@@ -24,6 +24,9 @@ impl GroupPch<'_> {
         if let Some(deps) = self.deps.get(&i) {
             paths.retain(|p| !p.starts_with(self.dir.as_ref().unwrap()));
             paths.extend_from_slice(deps);
+            // Stable sort keeps libclang's spelling when module-file-info normalizes separators.
+            paths.sort();
+            paths.dedup();
         }
     }
     fn directory(&mut self) -> Option<&Path> {
@@ -160,12 +163,25 @@ pub(crate) fn prepare(units: &[Unit]) -> GroupPch<'_> {
         }
     }
     for ((cwd, args), indices) in groups.into_iter().filter(|(_, indices)| indices.len() >= 2) {
-        let dirs = search_dirs(&args, cwd);
-        let mut cache = BTreeMap::new();
-        let eligible: Vec<_> = indices
-            .iter()
-            .filter_map(|&i| Some((i, candidates(&units[i].file, &dirs, &mut cache)?)))
-            .collect();
+        prepare_group(&mut result, cwd, &args, &indices, &cxx);
+    }
+    result
+}
+
+fn prepare_group(
+    result: &mut GroupPch<'_>,
+    cwd: &Path,
+    args: &[String],
+    indices: &[usize],
+    cxx: &Path,
+) {
+    let dirs = search_dirs(args, cwd);
+    let mut cache = BTreeMap::new();
+    let mut eligible: Vec<_> = indices
+        .iter()
+        .filter_map(|&i| Some((i, candidates(&result.units[i].file, &dirs, &mut cache)?)))
+        .collect();
+    for pass in 0..2 {
         let mut counts = BTreeMap::new();
         for h in eligible.iter().flat_map(|(_, headers)| headers) {
             *counts.entry(h).or_insert(0usize) += 1;
@@ -188,21 +204,21 @@ pub(crate) fn prepare(units: &[Unit]) -> GroupPch<'_> {
             }
         }
         if matches.is_empty() {
-            continue;
+            break;
         }
         let Some(dir) = result.directory() else { break };
-        let hpp = dir.join(format!("group_{}.hpp", indices[0]));
+        let hpp = dir.join(format!("group_{}_{pass}.hpp", indices[0]));
         let pch = hpp.with_extension("pch");
         let text = headers
             .into_iter()
             .map(|h| format!("#include <{h}>\n"))
             .collect::<String>();
         if fs::write(&hpp, text).is_err() {
-            continue;
+            break;
         }
-        let compiled = Command::new(&cxx)
+        let compiled = Command::new(cxx)
             .current_dir(cwd)
-            .args(&args)
+            .args(args)
             .args(["-MMD", "-MP", "-MF"])
             .arg(hpp.with_extension("d"))
             .args(["-Xclang", "-detailed-preprocessing-record"])
@@ -217,7 +233,7 @@ pub(crate) fn prepare(units: &[Unit]) -> GroupPch<'_> {
             && out.status.success()
             && fs::read_to_string(hpp.with_extension("d"))
                 .is_ok_and(|d| !d.lines().any(|l| l.ends_with(':')))
-            && let Ok(info) = Command::new(&cxx)
+            && let Ok(info) = Command::new(cxx)
                 .arg("-module-file-info")
                 .arg(&pch)
                 .output()
@@ -234,13 +250,15 @@ pub(crate) fn prepare(units: &[Unit]) -> GroupPch<'_> {
                 .filter_map(|p| p.strip_suffix(" [System]"))
                 .map(PathBuf::from)
                 .collect();
-            for i in matches {
+            for &i in &matches {
                 let args = &mut result.units.to_mut()[i].args;
                 args.extend(resource.map(|p| format!("-resource-dir={p}")));
                 args.extend(["-include-pch".into(), pch.to_string_lossy().into_owned()]);
                 result.deps.insert(i, deps.clone());
             }
+            eligible.retain(|(i, _)| matches.binary_search(i).is_err());
+        } else {
+            break;
         }
     }
-    result
 }

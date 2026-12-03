@@ -4,8 +4,8 @@ use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
-fn dependencies(cache: &Cache) -> BTreeMap<String, Value> {
-    let mut deps = BTreeMap::new();
+fn cache_variants(cache: &Cache) -> BTreeMap<String, Value> {
+    let mut variants = BTreeMap::new();
     for bucket in fs::read_dir(cache.dir()).unwrap() {
         for entry in fs::read_dir(bucket.unwrap().path()).unwrap() {
             let file = fs::File::open(entry.unwrap().path()).unwrap();
@@ -14,15 +14,14 @@ fn dependencies(cache: &Cache) -> BTreeMap<String, Value> {
                 .read_to_string(&mut data)
                 .unwrap();
             let entry: Value = serde_json::from_str(&data).unwrap();
-            let variant = &entry["variants"][0];
+            let mut variant = entry["variants"][0].clone();
             let tu: Value = serde_json::from_str(variant["tu"].as_str().unwrap()).unwrap();
-            deps.insert(
-                tu["file"].as_str().unwrap().to_owned(),
-                variant["deps"].clone(),
-            );
+            let unit = tu["file"].as_str().unwrap().to_owned();
+            variant["tu"] = tu;
+            variants.insert(unit, variant);
         }
     }
-    deps
+    variants
 }
 
 #[test]
@@ -35,7 +34,10 @@ fn shared_pch_preserves_graph_ir_and_cache_dependencies() {
         "two.cc",
         "guard.cc",
         "minority.cc",
+        "second.cc",
+        "unmatched.cc",
         "plain.c",
+        "peer.c",
         "fast1.cc",
         "fast2.cc",
     ];
@@ -47,13 +49,34 @@ fn shared_pch_preserves_graph_ir_and_cache_dependencies() {
         format!("#ifndef SHARED_HPP\n#define SHARED_HPP\n{shared}#endif // SHARED_HPP\n"),
     )
     .unwrap();
+    fs::write(
+        dir.join("platform.h"),
+        r#"#ifdef _WIN32
+#ifdef FD_SETSIZE
+static int injected(void) { return 1; }
+#define chosen injected
+#else
+static int ordinary(void) { return 0; }
+#define chosen ordinary
+#endif
+#include <winsock2.h>
+#include <windows.h>
+#else
+static int chosen(void) { return 0; }
+#endif
+"#,
+    )
+    .unwrap();
     for (file, source) in files.iter().zip([
         format!("{shared}#include \"adapter.hpp\"\nint leaf(int n) {{ return n+1; }}\nint main() {{ return adapter<leaf>(2); }}\n"),
         "#include \"own.hpp\"\nint one(int (*f)(int)) { return f(1); }\n".into(),
         "#include \"own.hpp\"\nint two(int (*f)(int)) { return f(2); }\n".into(),
         format!("#define TEST_GUARD 1\n{shared}int guarded(int (*f)(int)) {{ return f(TEST_GUARD); }}\n"),
         "#include <cstddef>\n#ifdef assert\nint injected() { return 0; }\n#endif\nint minority(int (*f)(int)) { return f(3); }\n".into(),
-        "int plain(int (*f)(int)) { return f(4); }\n".into(),
+        "#include <cstddef>\nint second(int (*f)(int)) { return f(7); }\n".into(),
+        "#include <limits>\nint unmatched(int (*f)(int)) { return f(8); }\n".into(),
+        "#include \"platform.h\"\nint plain(int (*f)(int)) { return f(chosen()); }\n".into(),
+        "#include \"platform.h\"\nint peer(void) { return chosen(); }\n".into(),
         format!("{shared}int fast1(int (*f)(int)) {{ return f(5); }}\n"),
         format!("{shared}int fast2(int (*f)(int)) {{ return f(6); }}\n"),
     ]) {
@@ -99,15 +122,15 @@ fn shared_pch_preserves_graph_ir_and_cache_dependencies() {
                 let mut args = vec![if cpp { "clang++" } else { "clang" }];
                 if cpp {
                     args.extend(["-std=c++17", "-g", "-iquote", "inc"]);
-                    if with_resource_dir {
-                        args.extend(["-resource-dir", resources]);
-                    }
                     if file.starts_with("fast") {
                         args.push("-O2");
                     }
-                    if explicit_language {
-                        args.extend(["-x", "c++"]);
-                    }
+                }
+                if with_resource_dir {
+                    args.extend(["-resource-dir", resources]);
+                }
+                if explicit_language {
+                    args.extend(["-x", if cpp { "c++" } else { "c" }]);
                 }
                 args.extend(["-gen-cdb-fragment-path", log.to_str().unwrap(), "-c", file]);
                 json!({"directory": dir, "file": file, "arguments": args})
@@ -168,20 +191,26 @@ fn shared_pch_preserves_graph_ir_and_cache_dependencies() {
             consumers.insert((file.to_owned(), ir), pch);
         }
     }
-    assert_eq!(generated.len(), 1);
-    assert!(!Path::new(&generated[0]).exists());
-    for (i, file) in files.iter().enumerate() {
+    generated.sort();
+    assert_eq!(generated.len(), 2);
+    assert!(generated.iter().all(|pch| !Path::new(pch).exists()));
+    for file in &files {
+        let expected = match *file {
+            "main.cc" | "one.cc" | "two.cc" => Some(&generated[0]),
+            "minority.cc" | "second.cc" => Some(&generated[1]),
+            _ => None,
+        };
         assert_eq!(
             consumers[&(file.to_string(), false)].as_ref(),
-            (i < 3).then_some(&generated[0]),
+            expected,
             "{file}, IR false"
         );
-        if *file == "plain.c" {
+        if file.ends_with(".c") {
             assert!(!consumers.contains_key(&(file.to_string(), true)));
         } else {
             assert_eq!(
                 consumers[&(file.to_string(), true)].as_ref(),
-                (i < 3).then_some(&generated[0]),
+                expected,
                 "{file}, IR true"
             );
         }
@@ -191,12 +220,11 @@ fn shared_pch_preserves_graph_ir_and_cache_dependencies() {
     for actual in [&cold, &warm] {
         assert_eq!(json!(actual.atlas), json!(baseline.atlas));
     }
-    let actual = dependencies(&cache);
-    for (unit, expected) in dependencies(&plain_cache) {
-        let deps = actual[&unit].as_array().unwrap();
-        for entry in expected.as_array().unwrap() {
-            assert!(deps.contains(entry), "{unit} lost {entry}");
-        }
+    let actual = cache_variants(&cache);
+    let plain = cache_variants(&plain_cache);
+    assert_eq!(actual.len(), plain.len());
+    for (unit, expected) in plain {
+        assert!(actual[&unit] == expected, "{unit} cache variant differs");
     }
     write_db(true, false, &dir.join("default-baseline"));
     let plain = atlas_cpp::build(&options).unwrap();
