@@ -32,6 +32,8 @@ pub enum Val {
     Member { object: String, field: String },
     /// the value a call of a repository function returns (and its overrides' when dynamic)
     Ret { usr: String, dynamic: bool },
+    /// Explicit null pointer literal (`NULL`, `nullptr`, `0`) for a callable slot.
+    Null,
 }
 
 /// Values that go into a slot.
@@ -373,6 +375,19 @@ fn canonical(p: &Path) -> PathBuf {
 }
 
 /// Through implicit conversions, parentheses and casts.
+fn is_null_literal(e: Entity) -> bool {
+    let s = strip(e);
+    s.get_kind() == EntityKind::NullPtrLiteralExpr
+        || (s.get_kind() == EntityKind::IntegerLiteral
+            && matches!(
+                s.evaluate(),
+                Some(
+                    clang::EvaluationResult::SignedInteger(0)
+                        | clang::EvaluationResult::UnsignedInteger(0)
+                )
+            ))
+}
+
 fn strip(mut e: Entity) -> Entity {
     for _ in 0..32 {
         match e.get_kind() {
@@ -1316,7 +1331,10 @@ impl Collect<'_> {
             EntityKind::VarDecl if t.get_kind() == TypeKind::Record => Some(format!("v:{usr}")),
             EntityKind::VarDecl => self.fs.as_ref()?.aliases.get(&usr)?.clone(),
             EntityKind::FieldDecl if t.get_kind() == TypeKind::Record => {
-                Some(format!("{}|{usr}", self.field_object(e)?))
+                match self.field_object(e) {
+                    Some(base) => Some(format!("{base}|{usr}")),
+                    None => Some(format!("f:{usr}")),
+                }
             }
             _ => None,
         }
@@ -1617,7 +1635,10 @@ impl Collect<'_> {
         }
         let to = self.lhs(l);
         if !to.is_empty() {
-            let from = self.eval(r);
+            let mut from = self.eval(r);
+            if from.is_empty() && r.get_type().is_some_and(|t| fnish(t, 0)) && is_null_literal(r) {
+                from.push(Val::Null);
+            }
             for k in to {
                 if lhs.get_kind() == EntityKind::MemberRefExpr
                     && let Some(fs) = &self.fs
@@ -1773,7 +1794,10 @@ impl Collect<'_> {
         let dynamic = c.is_dynamic_call();
         let mut actuals = Vec::new();
         for (i, a) in k.args.iter().enumerate() {
-            let from = self.eval(*a);
+            let mut from = self.eval(*a);
+            if from.is_empty() && a.get_type().is_some_and(|t| fnish(t, 0)) && is_null_literal(*a) {
+                from.push(Val::Null);
+            }
             let object = self.object(*a);
             if object.is_some() || !from.is_empty() {
                 actuals.push((i, object, from.clone()));
@@ -2577,6 +2601,7 @@ fn flows(
                             }
                         }
                     }
+                    Val::Null => {}
                 }
             }
         }
@@ -2637,6 +2662,7 @@ fn held_of(
                 .map(|(i, t)| (*i, t.clone(), false))
                 .collect()
         }
+        Val::Null => Vec::new(),
     }
 }
 
@@ -2686,10 +2712,17 @@ impl<'a> Bindings<'a> {
                     for (caller, u, obj, v) in b.expand(f, unit, Some(object), Some(val)) {
                         if let (Some(obj), Some(v)) = (obj, v) {
                             let targets = held_of(ix, held, &v, caller, u);
-                            if !targets.is_empty() {
+                            if !targets.is_empty() || matches!(v, Val::Null) {
+                                let items: Vec<_> =
+                                    targets.into_iter().map(|(i, t, _)| (i, t)).collect();
+                                if let Some((_, last)) = obj.rsplit_once('|') {
+                                    held.entry(format!("f:{last}|{field}"))
+                                        .or_default()
+                                        .extend(items.iter().cloned());
+                                }
                                 held.entry(format!("{obj}|{field}"))
                                     .or_default()
-                                    .extend(targets.into_iter().map(|(i, t, _)| (i, t)));
+                                    .extend(items);
                             }
                         }
                     }
@@ -2744,13 +2777,15 @@ impl<'a> Bindings<'a> {
                 let arg = |i| call.actuals.iter().find(|a| a.0 == i);
                 let obj = match receiver {
                     None => object.clone(),
-                    Some(i) => arg(i).and_then(|a| a.1.clone()).map(|obj| {
-                        if path.is_empty() {
-                            obj
-                        } else {
-                            format!("{obj}|{path}")
+                    Some(i) => match arg(i).and_then(|a| a.1.clone()) {
+                        Some(obj) if path.is_empty() => Some(obj),
+                        Some(obj) => Some(format!("{obj}|{path}")),
+                        None if !path.is_empty() => {
+                            let last = path.rsplit_once('|').map_or(path, |(_, last)| last);
+                            Some(format!("f:{last}"))
                         }
-                    }),
+                        None => None,
+                    },
                 };
                 let next = if call.in_lambda { &mut out } else { &mut work };
                 if let Some(i) = callback {
@@ -2776,11 +2811,18 @@ impl<'a> Bindings<'a> {
         let mut out = Vec::new();
         for (caller, unit, _, v) in self.expand(f, u, None, Some(v)) {
             let Some(v) = v else { continue };
-            let before = out.len();
+            let mut resolved = false;
             let mut unknown = BTreeSet::new();
             if let Val::Member { object, field } = &v {
                 for (consumer, _, obj, _) in self.expand(caller, unit, Some(object), None) {
-                    if let Some(targets) = obj.and_then(|obj| held.get(&format!("{obj}|{field}"))) {
+                    let targets = obj.as_deref().and_then(|obj| {
+                        held.get(&format!("{obj}|{field}")).or_else(|| {
+                            obj.rsplit_once('|')
+                                .and_then(|(_, last)| held.get(&format!("f:{last}|{field}")))
+                        })
+                    });
+                    if let Some(targets) = targets {
+                        resolved = true;
                         out.extend(targets.iter().map(|(t, _)| (consumer, *t)));
                     } else {
                         unknown.insert(consumer);
@@ -2789,7 +2831,7 @@ impl<'a> Bindings<'a> {
             }
             // Keep an unbound worker's edge at the worker. In a mixed set of callers,
             // limit pooled targets to the callers whose receiver is unknown.
-            if out.len() == before {
+            if !resolved {
                 unknown = BTreeSet::from([caller]);
             }
             for source in unknown {

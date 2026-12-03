@@ -329,3 +329,79 @@ int main(int n,char **v) { name=v[1]; help(); find_doc(v[1]); return dispatch(n,
     assert_eq!(cmds, [("clone", "clone_cmd"), ("init", "init")]);
     assert!(b.report.adapters.command_collisions.is_empty());
 }
+
+#[test]
+fn heap_struct_fields_and_null_init_stay_isolated() {
+    let b = fixture(
+        "heap_vec",
+        &[(
+            "vec.c",
+            r#"
+typedef int (*cmp_fn)(int, int);
+typedef struct { cmp_fn cmp; } vec;
+typedef struct { vec hunks; vec paths; vec empty_vec; } bag;
+bag *alloc_bag(void);
+static int hunk_cmp(int a, int b) { return a - b; }
+static int path_cmp(int a, int b) { return b - a; }
+static int fallback_cmp(int a, int b) { return a == b; }
+static int bsearch_like(cmp_fn cmp) { return cmp(1, 2); }
+static void vec_init(vec *v, cmp_fn cmp) { v->cmp = cmp; }
+static int vec_search(vec *v) { return bsearch_like(v->cmp ? v->cmp : fallback_cmp); }
+static void init_bag(void) {
+    bag *b = alloc_bag();
+    vec_init(&b->hunks, hunk_cmp);
+    vec_init(&b->paths, path_cmp);
+    vec_init(&b->empty_vec, (cmp_fn)0);
+}
+static int use_hunks(bag *b) { return vec_search(&b->hunks); }
+static int use_paths(bag *b) { return vec_search(&b->paths); }
+static int use_empty(bag *b) { return vec_search(&b->empty_vec); }
+static int run_hunks(void) { bag *b = alloc_bag(); return use_hunks(b); }
+static int run_paths(void) { bag *b = alloc_bag(); return use_paths(b); }
+static int run_empty(void) { bag *b = alloc_bag(); return use_empty(b); }
+int main(void) {
+    init_bag();
+    return run_hunks() + run_paths() + run_empty();
+}
+"#,
+        )],
+        false,
+    );
+    let dyn_of = |name: &str| {
+        let mut out: Vec<_> = b
+            .atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.kind == atlas_model::schema::EdgeKind::Dyn)
+            .filter(|e| {
+                b.atlas
+                    .base
+                    .functions
+                    .iter()
+                    .find(|f| f.id == e.from)
+                    .is_some_and(|f| f.name == name)
+            })
+            .filter_map(|e| {
+                b.atlas
+                    .base
+                    .functions
+                    .iter()
+                    .find(|f| f.id == e.to)
+                    .map(|f| f.name.as_str())
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    assert_eq!(dyn_of("run_hunks"), ["hunk_cmp"]);
+    assert_eq!(dyn_of("run_paths"), ["path_cmp"]);
+    assert!(
+        dyn_of("run_empty").is_empty(),
+        "got {:?}",
+        dyn_of("run_empty")
+    );
+    assert_eq!(dyn_of("vec_search"), ["fallback_cmp"]);
+    assert!(dyn_of("bsearch_like").is_empty());
+}
