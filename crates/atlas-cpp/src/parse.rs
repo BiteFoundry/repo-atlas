@@ -2022,6 +2022,34 @@ impl<'tu> Walker<'_, 'tu> {
         Dependent::Lambda(targets)
     }
 
+    /// A member call on an object declared `auto` in a template: the type its initializer names
+    /// (`auto* p = static_cast<std::shared_ptr<T>*>(a)`). A class of a system header is outside;
+    /// anything else, the repository's own templates included, stays unknown.
+    fn auto_object(&mut self, base: Entity<'tu>, mut t: clang::Type<'tu>) -> Dependent<'tu> {
+        use clang::TypeKind as K;
+        // only pointers and references are taken off: an undeduced `auto`'s pointee is itself
+        for _ in 0..TYPE_DEPTH {
+            match (t.get_kind(), t.get_pointee_type()) {
+                (K::Pointer | K::LValueReference | K::RValueReference, Some(p)) => t = p,
+                _ => break,
+            }
+        }
+        let class = base
+            .get_reference()
+            .filter(|v| t.get_kind() == K::Auto && v.get_kind() == EntityKind::VarDecl)
+            .and_then(|v| v.get_children().into_iter().rfind(Entity::is_expression))
+            .and_then(|init| class_of(init.get_type()?));
+        match class {
+            Some(d)
+                if d.get_location().is_some_and(|l| l.is_in_system_header())
+                    && !self.in_repo(&d) =>
+            {
+                Dependent::Outside
+            }
+            _ => Dependent::Unknown,
+        }
+    }
+
     /// The functions a dependent call `c` in function `around` can mean, by the types written:
     /// `s.size()` on a `basic_string_view<Char>` names that template's `size` methods,
     /// `view<Char>(p, n)` its constructors.
@@ -2075,7 +2103,7 @@ impl<'tu> Walker<'_, 'tu> {
                     match class_of(t) {
                         Some(d) => (d, is_const_object(t)),
                         None if is_type_param(t) => return self.lambda_methods(callee, t),
-                        None => return Dependent::Unknown,
+                        None => return self.auto_object(base, t),
                     }
                 }
                 // implicit `this`: the class of the method around the call

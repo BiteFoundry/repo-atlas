@@ -1203,8 +1203,14 @@ impl Gather {
     }
 }
 
-/// The call-site counts and the first unresolved places in the report.
-fn report_sites(report: &mut BuildReport, sites: &Sites, unresolved_at: IndexSet<String>) {
+/// The call-site counts and the first unresolved places in the report; a place whose line the
+/// compiled IR resolved to a repository function (`recovered`) is counted but not listed.
+fn report_sites(
+    report: &mut BuildReport,
+    sites: &Sites,
+    unresolved_at: IndexSet<String>,
+    recovered: &HashSet<(&str, u32)>,
+) {
     report.call_sites = CallSites {
         total: sites.total,
         repo: sites.repo,
@@ -1217,7 +1223,19 @@ fn report_sites(report: &mut BuildReport, sites: &Sites, unresolved_at: IndexSet
         unresolved_type_param: sites.type_param,
     };
     report.unresolved_call_ratio = ratio(sites.unresolved, sites.total);
-    report.unresolved_call_sites = unresolved_at.into_iter().take(UNRESOLVED_KEPT).collect();
+    report.unresolved_call_sites = unresolved_at
+        .into_iter()
+        .filter(|u| label_at(u).is_none_or(|at| !recovered.contains(&at)))
+        .take(UNRESOLVED_KEPT)
+        .collect();
+}
+
+/// The `file:line` an unresolved place's `file:line name` starts with.
+fn label_at(label: &str) -> Option<(&str, u32)> {
+    label.match_indices(' ').find_map(|(i, _)| {
+        let (file, line) = label[..i].rsplit_once(':')?;
+        Some((file, line.parse().ok()?))
+    })
 }
 
 /// Sorts the merged functions by file and start and gives each its code; functions whose text
@@ -1945,17 +1963,40 @@ fn display_names(p: &Placed) -> Vec<String> {
     names
 }
 
-fn merge_mono_ir(
+/// Fills the edges from the compiled IR; returns the unresolved places (`file`, `line`) whose
+/// line the IR resolved to a repository function.
+#[allow(clippy::too_many_arguments)]
+fn merge_mono_ir<'a>(
     tus: &mut [Tu],
-    p: &Placed,
+    p: &Placed<'a>,
     codes: &[String],
     names: &[String],
     c2: &tests_api::Found,
     out: &mut [Vec<Site>],
     indirect: &[indirect::Found],
-) {
+    unresolved_at: &IndexSet<String>,
+) -> HashSet<(&'a str, u32)> {
     use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units};
 
+    // each unresolved place in the graph functions around it: (index id, function, line)
+    let mut by_file = HashMap::<&str, Vec<(usize, usize)>>::new();
+    for (id, i) in (0..p.merged.len()).filter(|&i| c2.graph(i)).enumerate() {
+        by_file
+            .entry(&p.merged[i].def.file)
+            .or_default()
+            .push((id, i));
+    }
+    let places: Vec<(usize, usize, u32)> = unresolved_at
+        .iter()
+        .filter_map(|u| label_at(u))
+        .flat_map(|(file, line)| {
+            let around = by_file.get(file).map_or(&[][..], Vec::as_slice);
+            around.iter().filter_map(move |&(id, i)| {
+                let d = &p.merged[i].def;
+                (d.start.line <= line && line <= d.end.line).then_some((id, i, line))
+            })
+        })
+        .collect();
     let debug: Vec<_> = tus
         .iter()
         .map(|tu| tu.ir.as_ref().is_some_and(|ir| ir.has_body_debug()))
@@ -1991,6 +2032,7 @@ fn merge_mono_ir(
                     .map(|s| (id, s.line)),
             );
         }
+        index.track_trait_lines(places.iter().map(|&(id, _, line)| (id, line)));
         contract_units(&units, &index, Lang::Cpp)
     });
     let dead_dtor = |scan: &atlas_extract::mono_ir::Scan, from: usize, to: usize| {
@@ -2030,8 +2072,18 @@ fn merge_mono_ir(
         });
     }
     let Some(scan) = scan else {
-        return;
+        return HashSet::new();
     };
+    let recovered = places
+        .into_iter()
+        .filter(|&(_, i, line)| {
+            let lines = scan.call_sites.get(&p.ids[i]);
+            lines
+                .and_then(|l| l.get(&line))
+                .is_some_and(|s| !s.targets.is_empty())
+        })
+        .map(|(_, i, line)| (p.merged[i].def.file.as_str(), line))
+        .collect();
     let ids: HashMap<_, _> = p
         .ids
         .iter()
@@ -2068,6 +2120,7 @@ fn merge_mono_ir(
             }
         }
     }
+    recovered
 }
 
 /// The graph functions' records, with their code moved in; summaries, templates, hubs and files
@@ -2326,7 +2379,6 @@ fn assemble(
         && report.units_with_errors == 0;
     let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
     report.lang = lang.into();
-    report_sites(&mut report, &sites, unresolved_at);
     let codes = cut_code(&mut merged, read);
     laps.lap("code");
     // 2. targets
@@ -2374,7 +2426,17 @@ fn assemble(
     laps.lap("indirect");
     let names = display_names(&placed);
     laps.lap("names");
-    merge_mono_ir(&mut tus, &placed, &codes, &names, &c2, &mut out, &ind.edges);
+    let recovered = merge_mono_ir(
+        &mut tus,
+        &placed,
+        &codes,
+        &names,
+        &c2,
+        &mut out,
+        &ind.edges,
+        &unresolved_at,
+    );
+    report_sites(&mut report, &sites, unresolved_at, &recovered);
     // Partial IR may lack the base destructor definition. Keep compiler evidence first.
     for (from, site) in base_cleanups {
         if !out[from].iter().any(|existing| existing.to == site.to) {
@@ -2578,6 +2640,14 @@ mod tests {
             Some("Reads it.".into())
         );
         assert_eq!(doc_comment("//"), None);
+    }
+
+    #[test]
+    fn unresolved_labels_name_their_place() {
+        assert_eq!(label_at("a/b.h:82 T::kName"), Some(("a/b.h", 82)));
+        assert_eq!(label_at("my dir/b.h:7 new Foo"), Some(("my dir/b.h", 7)));
+        assert_eq!(label_at("C:/x/b.h:103 103:7"), Some(("C:/x/b.h", 103)));
+        assert_eq!(label_at(":5 f"), Some(("", 5)));
     }
 
     #[test]
