@@ -742,12 +742,20 @@ impl<'tu> Collect<'tu> {
 
     fn call(&mut self, c: Entity<'tu>, owner: Entity<'tu>) {
         let Some(r) = c.get_reference() else { return };
-        let (obj, args) = call_parts(&c);
+        let (obj, mut args) = call_parts(&c);
         if let Some(name) = std_name(&r) {
+            // A defaulted argument is not written at the call: `p.reset()` stores null.
+            args.retain(|a| a.get_range().is_some());
             if let Some(obj) = obj
                 && let Some((shape, _)) = obj.get_type().and_then(|t| self.typed(t))
                 && let Some(to) = self.write_slot(obj, owner)
             {
+                // `out->reset(x)` writes the handle `out` points to, as `*out = x` does.
+                let (shape, to) = match (shape, to) {
+                    (Shape::Elements, Slot::Param(u, i)) => (Shape::Handle, Slot::Written(u, i)),
+                    (Shape::Elements, to) => (Shape::Handle, to),
+                    pair => pair,
+                };
                 match (shape, name.as_str()) {
                     (Shape::Vector, "push_back" | "emplace_back")
                     | (Shape::Handle, "operator=" | "reset")

@@ -76,13 +76,14 @@ pub(super) fn apply(
         |u, stack: &mut Vec<_>| stack.extend(contents.get(u).into_iter().flatten().copied());
     expand(&mut universe, witnessed, children);
 
-    let mut independent = HashSet::new();
+    let mut direct = HashSet::new();
+    let mut callbacks = HashSet::new();
     for (u, list) in sites.iter().enumerate() {
         for s in list {
-            if (s.kind == EdgeKind::Call && !s.inferred)
-                || (s.kind == EdgeKind::Dyn && s.via.is_some())
-            {
-                independent.insert((u, s.to));
+            if s.kind == EdgeKind::Call && !s.inferred {
+                direct.insert((u, s.to));
+            } else if s.kind == EdgeKind::Dyn && s.via.is_some() {
+                callbacks.insert((u, s.to));
             }
         }
     }
@@ -92,15 +93,16 @@ pub(super) fn apply(
     let mut classes = Vec::new();
     let mut ordinary = Vec::new();
     for (e, &(u, v)) in edges.iter().zip(&pairs) {
-        let virtual_edge =
-            e.kind == EdgeKind::Dyn && e.via.is_none() && !independent.contains(&(u, v));
+        let dispatch = e.kind == EdgeKind::Dyn && !direct.contains(&(u, v));
+        // Incoming receivers bind the callee's own virtual calls, not a callback to the same target.
+        let virtual_edge = dispatch && e.via.is_none() && !callbacks.contains(&(u, v));
         ordinary.push(virtual_edge);
         let class = methods.get(&p.merged[v].def.usr).map(|m| &m.class);
-        classes.push(
-            class.filter(|c| {
-                virtual_edge && (universe.contains(c) || concrete.contains(c.as_str()))
-            }),
-        );
+        // A callback may bind a root's method on an outside object (`std::bind(&C::f, get())`);
+        // a concrete subclass's method still runs only on an object the program makes.
+        classes.push(class.filter(|c| {
+            (virtual_edge && universe.contains(c)) || (dispatch && concrete.contains(c.as_str()))
+        }));
     }
     // Both the maker fixed point and the final traversal must follow the same receiver paths.
     let entries = |i: usize, caller: Option<usize>, template: Option<&str>| {

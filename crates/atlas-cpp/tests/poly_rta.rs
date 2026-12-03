@@ -257,3 +257,132 @@ int main() {
     assert!(view.graph.bfs(node("use")).has(node("StringSink::put")));
     assert!(view.graph.bfs(node("use_root")).has(node("LonelyRoot::id")));
 }
+
+fn dyn_targets(atlas: &Atlas, caller: &str) -> BTreeSet<String> {
+    atlas
+        .base
+        .edges
+        .iter()
+        .filter(|e| e.from.ends_with(&format!("::{caller}")) && e.kind == EdgeKind::Dyn)
+        .filter_map(|e| e.to.split_once("::").map(|(_, name)| name.to_owned()))
+        .collect()
+}
+
+#[test]
+fn out_parameter_resets_narrow_the_callers_handle() {
+    let atlas = build(
+        "out-reset",
+        &[
+            (
+                "iter.h",
+                r#"#pragma once
+#include <memory>
+struct Base { virtual ~Base() {} virtual int f() = 0; };
+struct Leaf final : Base { int f() override; };
+struct Other final : Base { int f() override; };
+struct Block { Base* NewIter(); };
+Base* outside();
+void make_out(std::unique_ptr<Base>* out);
+void read_meta(std::unique_ptr<Block>* block, std::unique_ptr<Base>* iter);
+void shared_out(std::shared_ptr<Base>* out);
+void swap_out(std::unique_ptr<Base>* out);
+int verify(Base* it);
+"#,
+            ),
+            (
+                "lib.cpp",
+                r#"#include "iter.h"
+int Leaf::f() { return 1; } int Other::f() { return 2; }
+Base* Block::NewIter() { return new Leaf(); }
+void make_out(std::unique_ptr<Base>* out) { out->reset(); out->reset(new Leaf()); }
+void read_meta(std::unique_ptr<Block>* block, std::unique_ptr<Base>* iter) {
+    block->reset(new Block());
+    iter->reset(block->get()->NewIter());
+}
+void shared_out(std::shared_ptr<Base>* out) { out->operator=(std::make_shared<Leaf>()); }
+void swap_out(std::unique_ptr<Base>* out) { std::unique_ptr<Base> o(outside()); out->swap(o); }
+int verify(Base* it) { return it->f(); }
+"#,
+            ),
+            (
+                "callers.cpp",
+                r#"#include "iter.h"
+int direct() { std::unique_ptr<Base> p; make_out(&p); return p->f(); }
+int shared() { std::shared_ptr<Base> p; shared_out(&p); return p->f(); }
+int checksum() {
+    std::unique_ptr<Block> b; std::unique_ptr<Base> it; read_meta(&b, &it); return verify(it.get());
+}
+int swapped() { std::unique_ptr<Base> p; swap_out(&p); return p->f(); }
+int main() { return direct() + shared() + checksum() + swapped(); }
+"#,
+            ),
+        ],
+    );
+    let leaf = BTreeSet::from(["Leaf::f".to_owned()]);
+    for caller in ["direct", "shared", "verify"] {
+        assert_eq!(dyn_targets(&atlas, caller), leaf, "{caller}");
+    }
+    // Any other mutation through the pointer still writes an unknown handle.
+    assert_eq!(
+        dyn_targets(&atlas, "swapped"),
+        BTreeSet::from(["Leaf::f".to_owned(), "Other::f".to_owned()])
+    );
+}
+
+#[test]
+fn programs_deny_unmade_subclasses_a_callback_reaches() {
+    let atlas = build(
+        "callback-rta",
+        &[
+            (
+                "fs.h",
+                r#"#pragma once
+#include <functional>
+struct FS { virtual ~FS() {} virtual int size() = 0; };
+struct LiveFS : FS { int size() override; };
+struct DeadFS : FS { int size() override; };
+int run(const std::function<int()>& cb);
+int run_fp(int (*cb)());
+int plain_cb();
+int backup(FS* fs);
+FS* outside_fs();
+"#,
+            ),
+            (
+                "lib.cpp",
+                r#"#include "fs.h"
+int LiveFS::size() { return 1; } int DeadFS::size() { return 2; }
+int run(const std::function<int()>& cb) { return cb(); }
+int run_fp(int (*cb)()) { return cb(); }
+int plain_cb() { return 3; }
+int backup(FS* fs) { return run([fs]() { return fs->size(); }) + run_fp(plain_cb); }
+"#,
+            ),
+            (
+                "app.cpp",
+                r#"#include "fs.h"
+int main() { LiveFS live; return backup(outside_fs()); }
+"#,
+            ),
+        ],
+    );
+    let history = History::new(&atlas);
+    let view = View::new(history.snapshot(0));
+    let node = |name: &str| {
+        let f = atlas
+            .base
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing function {name}"));
+        view.graph.node(&f.id).unwrap()
+    };
+    let program = view.shortest("bin:app").unwrap();
+    assert!(!program.has(node("DeadFS::size")));
+    // A made subclass and a plain function pointer stay reachable through their callbacks.
+    for kept in ["LiveFS::size", "plain_cb"] {
+        assert!(program.has(node(kept)), "bin:app -> {kept}");
+    }
+    // Library callers keep every override.
+    assert!(view.graph.bfs(node("backup")).has(node("DeadFS::size")));
+}
