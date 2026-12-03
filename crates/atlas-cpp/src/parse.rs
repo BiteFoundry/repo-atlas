@@ -822,6 +822,10 @@ impl<'tu> Walker<'_, 'tu> {
                 });
             }
             if !self.tu.c && self.in_repo(&e) {
+                if matches!(k, EntityKind::ClassDecl | EntityKind::StructDecl) && e.is_definition()
+                {
+                    self.poly.record(e);
+                }
                 self.collect_tpl_inst(e);
             }
             if !is_container(k) && !is_function(k) {

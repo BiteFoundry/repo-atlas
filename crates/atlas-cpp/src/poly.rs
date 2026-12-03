@@ -16,6 +16,7 @@ pub enum Slot {
     Field(String),
     Param(String, usize),
     Return(String),
+    Written(String, usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -24,7 +25,9 @@ pub enum Origin {
     Concrete(String),
     Ret { usr: String, dynamic: bool },
     Out { usr: String, index: usize },
+    Written { usr: String, index: usize },
     Empty,
+    OpenEntry,
     Top,
 }
 
@@ -34,19 +37,30 @@ struct Flow(Slot, Origin);
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Facts {
     flows: Vec<Flow>,
+    #[serde(default)]
+    // Empty owner denotes a namespace-scope initializer in this TU.
+    pub(super) makers: HashMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub(super) contains: HashMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    bindings: HashMap<String, Vec<Flow>>,
     bases: HashMap<String, Vec<String>>,
-    methods: HashMap<String, Method>,
+    pub(super) methods: HashMap<String, Method>,
 }
 
 impl Facts {
+    pub(super) fn made_in(&self, owner: &str) -> impl Iterator<Item = &String> {
+        self.makers.get(owner).into_iter().flatten()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.flows.is_empty() && self.bases.is_empty() && self.methods.is_empty()
+        self == &Self::default()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Method {
-    class: String,
+pub(super) struct Method {
+    pub(super) class: String,
     pure: bool,
 }
 
@@ -117,6 +131,11 @@ impl<'tu> Collect<'tu> {
         let class = (!bases.is_empty() || methods.peek().is_some()).then_some(key);
         self.classes.insert(e, class.clone());
         if let Some(key) = &class {
+            self.facts
+                .contains
+                .entry(key.clone())
+                .or_default()
+                .extend(bases.iter().cloned());
             self.facts.bases.insert(key.clone(), bases);
             for m in methods {
                 if let Some(u) = usr(origin(m)) {
@@ -131,6 +150,79 @@ impl<'tu> Collect<'tu> {
             }
         }
         class
+    }
+
+    pub(crate) fn record(&mut self, e: Entity<'tu>) {
+        self.class(e);
+        let Some(outer) = usr(e) else { return };
+        let fields = e
+            .get_children()
+            .into_iter()
+            .filter(|c| matches!(c.get_kind(), E::FieldDecl | E::BaseSpecifier))
+            .filter_map(|c| Self::object(c.get_type()?, true));
+        let mut fields = fields.peekable();
+        if fields.peek().is_some() {
+            self.facts.contains.entry(outer).or_default().extend(fields);
+        }
+    }
+
+    fn object(t: Type, field: bool) -> Option<String> {
+        let t = t.get_canonical_type();
+        if let Some(elem) = t.get_element_type() {
+            return Self::object(elem, field);
+        }
+        if t.get_kind() != T::Record {
+            return None;
+        }
+        if field
+            && std_class(t).is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "unique_ptr"
+                        | "shared_ptr"
+                        | "vector"
+                        | "array"
+                        | "optional"
+                        | "deque"
+                        | "list"
+                )
+            })
+        {
+            return Self::object(t.get_template_argument_types()?.into_iter().next()??, true);
+        }
+        usr(t.get_declaration()?)
+    }
+
+    fn maker(&mut self, e: Entity<'tu>, owner: &str) {
+        let ty = match e.get_kind() {
+            E::VarDecl if e.is_definition() => e.get_type(),
+            E::NewExpr => e.get_type().and_then(|t| t.get_pointee_type()),
+            E::CallExpr => e.get_reference().and_then(|r| {
+                if r.get_kind() == E::Constructor {
+                    e.get_type()
+                } else if std_name(&r).is_some_and(|s| {
+                    matches!(
+                        s.as_str(),
+                        "make_unique" | "make_shared" | "allocate_shared"
+                    )
+                }) {
+                    e.get_type()?
+                        .get_template_argument_types()?
+                        .into_iter()
+                        .next()?
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        if let Some(class) = ty.and_then(|t| Self::object(t, false)) {
+            self.facts
+                .makers
+                .entry(owner.into())
+                .or_default()
+                .insert(class);
+        }
     }
 
     fn typed(&mut self, ty: Type<'tu>) -> Option<(Shape, String)> {
@@ -188,6 +280,16 @@ impl<'tu> Collect<'tu> {
     }
 
     pub(crate) fn variable(&mut self, var: Entity<'tu>, owner: Entity<'tu>) {
+        if var.get_kind() == E::VarDecl
+            && !crate::parse::is_function(owner.get_kind())
+            && var.is_definition()
+        {
+            self.maker(var, "");
+            var.visit_children(|e, _| {
+                self.maker(e, "");
+                Visit::Recurse
+            });
+        }
         if let Some((shape, _)) = var.get_type().and_then(|t| self.typed(t))
             && shape != Shape::Value
             && let Some(to) = Self::slot(var)
@@ -215,6 +317,7 @@ impl<'tu> Collect<'tu> {
             }
             E::ArraySubscriptExpr => inner(self),
             E::NullPtrLiteralExpr => Origin::Empty,
+            E::InitListExpr if children(e).next().is_none() => Origin::Empty,
             E::ThisExpr => Self::this(owner).map_or(Origin::Top, Origin::Slot),
             E::DeclRefExpr | E::MemberRefExpr => {
                 let Some(d) = e.get_reference() else {
@@ -254,7 +357,7 @@ impl<'tu> Collect<'tu> {
         if let Some(name) = std_name(&r) {
             let (obj, args) = call_parts(&e);
             return match name.as_str() {
-                "make_unique" | "make_shared" => self
+                "make_unique" | "make_shared" | "allocate_shared" => self
                     .typed(ty)
                     .map_or(Origin::Top, |(_, class)| Origin::Concrete(class)),
                 "move" | "forward" => args
@@ -324,12 +427,12 @@ impl<'tu> Collect<'tu> {
                 {
                     self.facts
                         .flows
-                        .push(Flow(Slot::Param(u.clone(), i), Origin::Top));
+                        .push(Flow(Slot::Param(u.clone(), i), Origin::OpenEntry));
                 }
             }
             self.facts
                 .flows
-                .push(Flow(Slot::Param(u.clone(), THIS), Origin::Top));
+                .push(Flow(Slot::Param(u.clone(), THIS), Origin::OpenEntry));
         }
         let ret = f
             .get_result_type()
@@ -353,7 +456,9 @@ impl<'tu> Collect<'tu> {
     }
 
     fn body(&mut self, root: Entity<'tu>, f: Entity<'tu>, return_usr: Option<&str>) {
+        let owner = usr(origin(f)).unwrap_or_default();
         root.visit_children(|e, _| {
+            self.maker(e, &owner);
             match e.get_kind() {
                 E::VarDecl => self.variable(e, f),
                 E::ReturnStmt
@@ -367,14 +472,17 @@ impl<'tu> Collect<'tu> {
                     return Visit::Continue;
                 }
                 E::BinaryOperator if let [lhs, rhs] = e.get_children().as_slice() => {
-                    if let Some(to) = self.writable(*lhs, f)
+                    if let Some(to) = self.write_slot(*lhs, f)
                         && binop(&e).as_deref() == Some("=")
                     {
                         self.flow(to, *rhs, f);
                     }
                 }
                 E::CallExpr => self.call(e, f),
-                E::ClassDecl | E::StructDecl => return Visit::Continue,
+                E::ClassDecl | E::StructDecl => {
+                    self.record(e);
+                    return Visit::Continue;
+                }
                 _ => {}
             }
             Visit::Recurse
@@ -388,13 +496,37 @@ impl<'tu> Collect<'tu> {
         }
     }
 
+    // A write through a formal changes its pointee, independently of the incoming handle.
+    fn write_slot(&mut self, e: Entity<'tu>, owner: Entity<'tu>) -> Option<Slot> {
+        if matches!(e.get_kind(), E::ParenExpr | E::UnexposedExpr) {
+            return self.write_slot(children(e).next()?, owner);
+        }
+        let slot = self.writable(e, owner)?;
+        if let Slot::Param(u, i) = &slot
+            && e.get_kind() == E::UnaryOperator
+            && tokens(&e).first().is_some_and(|t| t == "*")
+        {
+            return Some(Slot::Written(u.clone(), *i));
+        }
+        Some(slot)
+    }
+
+    fn bind(&mut self, owner: Entity, slot: Slot, from: Origin) {
+        let flow = Flow(slot, from);
+        if let Some(caller) = usr(origin(owner)) {
+            self.facts.bindings.entry(caller).or_default().push(flow);
+        } else {
+            self.facts.flows.push(flow);
+        }
+    }
+
     fn call(&mut self, c: Entity<'tu>, owner: Entity<'tu>) {
         let Some(r) = c.get_reference() else { return };
         let (obj, args) = call_parts(&c);
         if let Some(name) = std_name(&r) {
             if let Some(obj) = obj
                 && let Some((shape, _)) = obj.get_type().and_then(|t| self.typed(t))
-                && let Some(to) = self.writable(obj, owner)
+                && let Some(to) = self.write_slot(obj, owner)
             {
                 match (shape, name.as_str()) {
                     (Shape::Vector, "push_back" | "emplace_back")
@@ -425,9 +557,7 @@ impl<'tu> Collect<'tu> {
                 || Self::this(owner).map_or(Origin::Top, Origin::Slot),
                 |obj| self.expr(obj, owner),
             );
-            self.facts
-                .flows
-                .push(Flow(Slot::Param(u.clone(), THIS), from));
+            self.bind(owner, Slot::Param(u.clone(), THIS), from);
         }
         for (i, (p, arg)) in r
             .get_arguments()
@@ -454,15 +584,35 @@ impl<'tu> Collect<'tu> {
                             && self.typed(p).is_some_and(|(s, _)| s == Shape::Handle)))
             }) && let Some(actual) = self.writable(arg, owner)
             {
-                self.facts.flows.push(Flow(
-                    actual,
+                let written = t.get_kind() == T::Pointer
+                    && t.get_pointee_type()
+                        .and_then(|p| self.typed(p))
+                        .is_some_and(|(s, _)| s == Shape::Handle);
+                let source = if written {
+                    Origin::Written {
+                        usr: u.clone(),
+                        index: i,
+                    }
+                } else {
                     Origin::Out {
                         usr: u.clone(),
                         index: i,
-                    },
-                ));
+                    }
+                };
+                let actual = match actual {
+                    Slot::Param(caller, j)
+                        if written
+                            && arg.get_type().is_some_and(|a| a.get_canonical_type() == t)
+                            && !tokens(&arg).first().is_some_and(|t| t == "&") =>
+                    {
+                        Slot::Written(caller, j)
+                    }
+                    slot => slot,
+                };
+                self.facts.flows.push(Flow(actual, source));
             }
-            self.flow(to, arg, owner);
+            let from = self.expr(arg, owner);
+            self.bind(owner, to, from);
         }
     }
 }
@@ -509,6 +659,7 @@ impl<'a> Origins<'a> {
         let mut flows = HashSet::new();
         for t in tus {
             flows.extend(&t.poly.flows);
+            flows.extend(t.poly.bindings.values().flatten());
             out.bases
                 .extend(t.poly.bases.iter().map(|(u, b)| (u.as_str(), b.as_slice())));
             out.methods
@@ -555,6 +706,7 @@ impl<'a> Origins<'a> {
     ) {
         match from {
             Origin::Slot(slot) => visit(slot),
+            Origin::Written { usr, index } => visit(&Slot::Written(usr.clone(), *index)),
             Origin::Out { usr, index } => visit(&Slot::Param(usr.clone(), *index)),
             Origin::Ret { usr, dynamic } => {
                 let candidates = if *dynamic { overrides(usr) } else { &[] };
@@ -574,11 +726,15 @@ impl<'a> Origins<'a> {
 
     fn eval<'o>(&self, from: &'a Origin, overrides: &impl Fn(&str) -> &'o [&'o str]) -> Val<'a> {
         match from {
-            Origin::Top => Val::Top,
+            Origin::Top | Origin::OpenEntry => Val::Top,
             Origin::Empty => Val::Set(BTreeSet::new()),
             Origin::Concrete(class) => Val::Set(BTreeSet::from([class.as_str()])),
             Origin::Slot(slot) => self.value(slot),
-            Origin::Out { usr, .. } if !self.defined.contains(usr.as_str()) => Val::Top,
+            Origin::Out { usr, .. } | Origin::Written { usr, .. }
+                if !self.defined.contains(usr.as_str()) =>
+            {
+                Val::Top
+            }
             _ => {
                 let mut value = Val::Set(BTreeSet::new());
                 self.source_slots(from, overrides, |slot| {
@@ -596,10 +752,20 @@ impl<'a> Origins<'a> {
         children: &[&'a str],
         overrides: &impl Fn(&str) -> &'o [&'o str],
     ) -> Option<BTreeSet<&'a str>> {
+        self.class_targets(self.eval(recv, overrides), method, children, overrides)
+    }
+
+    fn class_targets<'o>(
+        &self,
+        value: Val<'a>,
+        method: &'a str,
+        children: &[&'a str],
+        overrides: &impl Fn(&str) -> &'o [&'o str],
+    ) -> Option<BTreeSet<&'a str>> {
         if children.is_empty() {
             return None;
         }
-        let Val::Set(classes) = self.eval(recv, overrides) else {
+        let Val::Set(classes) = value else {
             return None;
         };
         let mut targets = BTreeSet::new();
@@ -636,6 +802,108 @@ impl<'a> Origins<'a> {
                 .all(|u| self.defined.contains(u) && !self.methods.get(u).is_some_and(|m| m.pure)))
         .then_some(targets)
     }
+}
+
+/// For each direct entry, the virtual destinations excluded by all supporting sites in its callee.
+pub(super) fn receiver_blocks<'a>(
+    tus: &'a [Tu],
+    defs: &'a [crate::Merged],
+    bases: &'a HashMap<String, Vec<String>>,
+) -> HashMap<(usize, usize), BTreeSet<String>> {
+    let mut descendants: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (method, parents) in bases {
+        let mut pending = parents.iter().collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+        while let Some(base) = pending.pop() {
+            if seen.insert(base) {
+                descendants.entry(base).or_default().push(method);
+                pending.extend(bases.get(base).into_iter().flatten());
+            }
+        }
+    }
+    let overrides = |u: &str| descendants.get(u).map_or(&[][..], Vec::as_slice);
+    let mut helpers: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, d) in defs.iter().enumerate() {
+        if d.calls
+            .iter()
+            .any(|(c, _)| c.dynamic && matches!(c.recv_slot, Some(Origin::Slot(Slot::Param(..)))))
+        {
+            helpers.entry(&d.def.usr).or_default().push(i);
+        }
+    }
+    let mut blocked = HashMap::new();
+    if helpers.is_empty() {
+        return blocked;
+    }
+    let origins = Origins::solve(tus, defs.iter().map(|d| d.def.usr.as_str()), &overrides);
+    // An incoming binding cannot replace explicit writes in the callee.
+    let written: HashSet<_> = tus
+        .iter()
+        .flat_map(|t| &t.poly.flows)
+        .filter(|f| f.1 != Origin::OpenEntry)
+        .map(|f| &f.0)
+        .collect();
+    for (from, d) in defs.iter().enumerate() {
+        let mut entries: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
+        for &unit in &d.units {
+            for flow in tus[unit]
+                .poly
+                .bindings
+                .get(&d.def.usr)
+                .into_iter()
+                .flatten()
+            {
+                let Slot::Param(callee, i) = &flow.0 else {
+                    continue;
+                };
+                if written.contains(&flow.0) {
+                    continue;
+                }
+                for &to in helpers.get(callee.as_str()).into_iter().flatten() {
+                    entries
+                        .entry(to)
+                        .or_default()
+                        .entry(*i)
+                        .or_insert_with(|| Val::Set(BTreeSet::new()))
+                        .extend(origins.eval(&flow.1, &overrides));
+                }
+            }
+        }
+        for (to, slots) in entries {
+            let mut excluded = BTreeSet::new();
+            let mut admitted = BTreeSet::new();
+            for (c, _) in &defs[to].calls {
+                let children = overrides(&c.usr);
+                let narrowed = match &c.recv_slot {
+                    Some(Origin::Slot(Slot::Param(u, i)))
+                        if u == &defs[to].def.usr && c.dynamic =>
+                    {
+                        slots.get(i).and_then(|v| {
+                            origins.class_targets(v.clone(), &c.usr, children, &overrides)
+                        })
+                    }
+                    _ => None,
+                };
+                for target in std::iter::once(c.usr.as_str())
+                    .chain(children.iter().copied().filter(|_| c.dynamic))
+                {
+                    if narrowed.as_ref().is_some_and(|ts| !ts.contains(target)) {
+                        excluded.insert(target);
+                    } else {
+                        admitted.insert(target);
+                    }
+                }
+            }
+            excluded.retain(|u| !admitted.contains(u));
+            if !excluded.is_empty() {
+                blocked.insert(
+                    (from, to),
+                    excluded.into_iter().map(str::to_owned).collect(),
+                );
+            }
+        }
+    }
+    blocked
 }
 
 #[cfg(test)]
