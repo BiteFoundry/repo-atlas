@@ -1091,6 +1091,20 @@ impl<'tu> Walker<'_, 'tu> {
                     sites.indirect += 1;
                     continue;
                 }
+                // an operator on pointers and numbers (`vect_ == other.vect_` with `T* vect_`) is
+                // the builtin one, whatever `operator==` its name finds
+                if callee
+                    .and_then(|k| k.get_reference()?.get_name())
+                    .and_then(|n| n.strip_prefix("operator").map(str::to_string))
+                    .is_some_and(|op| {
+                        !op.is_empty() && op.chars().all(|ch| "+-*/%^&|~!=<>".contains(ch))
+                    })
+                    && c.get_arguments()
+                        .is_some_and(|args| !args.is_empty() && args.iter().all(scalar_operand))
+                {
+                    sites.conversions += 1;
+                    continue;
+                }
                 let mut candidates = callee.as_ref().and_then(overload_set).unwrap_or_default();
                 // C3-2: a member call or a construction in a template, looked up in the class
                 // its object's type names
@@ -1633,16 +1647,29 @@ impl<'tu> Walker<'_, 'tu> {
             .into_iter()
             .filter(|child| child.get_kind() == EntityKind::ParmDecl)
             .collect();
+        // objects handed to a smart pointer's deleter, their exact class known
+        let mut handed = Vec::new();
         body.visit_children(|c, _| {
             if is_automatic_var(&c) {
                 vars.push(c);
+            } else if c.get_kind() == EntityKind::CallExpr
+                && let Some(class) = handed_class(&c)
+            {
+                handed.push((class, c));
             }
             EntityVisitResult::Recurse
         });
-        for var in vars {
-            let Some(class) = var.get_type().and_then(owned_value_class) else {
-                continue;
+        // a `std::unique_ptr<T>` / `std::shared_ptr<T>` owns a `T` only when deleting a `T*`
+        // cannot run a subclass's destructor
+        let owned = vars.into_iter().filter_map(|var| {
+            let t = var.get_type()?;
+            let class = match smart_pointee(t) {
+                Some(class) => exact_delete(class).then_some(class)?,
+                None => owned_value_class(t)?,
             };
+            Some((class, var))
+        });
+        for (class, var) in owned.chain(handed) {
             let throws = std::cell::LazyCell::new(|| {
                 var.get_kind() == EntityKind::VarDecl && local_init_always_throws(&var)
             });
@@ -1808,6 +1835,78 @@ fn is_deleted_decl(e: &Entity) -> bool {
         .map(|t| t.get_spelling())
         .collect();
     tokens.windows(2).any(|w| w[0] == "=" && w[1] == "delete")
+}
+
+/// The class a `std::unique_ptr<T>` / `std::shared_ptr<T>` value (not a reference) owns.
+fn smart_pointee<'tu>(t: clang::Type<'tu>) -> Option<Entity<'tu>> {
+    let t = t.get_canonical_type();
+    if t.get_kind() != clang::TypeKind::Record
+        || !matches!(
+            crate::indirect::std_class(t).as_deref(),
+            Some("unique_ptr" | "shared_ptr")
+        )
+    {
+        return None;
+    }
+    owned_value_class(t.get_template_argument_types()?.into_iter().next()??)
+}
+
+/// Deleting a `T*` runs `T`'s own destructor: `T` is final, or no destructor of it or its bases
+/// is virtual.
+fn exact_delete(class: Entity) -> bool {
+    fn virtual_dtor(class: Entity, depth: usize) -> bool {
+        depth <= TYPE_DEPTH
+            && class_members(class)
+                .into_iter()
+                .any(|m| match m.get_kind() {
+                    EntityKind::Destructor => m.is_virtual_method(),
+                    EntityKind::BaseSpecifier => m
+                        .get_type()
+                        .and_then(class_of)
+                        .is_some_and(|b| virtual_dtor(b, depth + 1)),
+                    _ => false,
+                })
+    }
+    class_members(class)
+        .iter()
+        .any(|a| a.get_kind() == EntityKind::FinalAttr)
+        || !virtual_dtor(class, 0)
+}
+
+/// The class of the object a call gives a smart pointer to destroy, its type written:
+/// `std::make_shared<T>(…)`, `std::unique_ptr<B>(new T(…))`, `p.reset(new T(…))`.
+fn handed_class<'tu>(c: &Entity<'tu>) -> Option<Entity<'tu>> {
+    let r = c.get_reference()?;
+    let name = r.get_name()?;
+    if matches!(
+        name.as_str(),
+        "make_shared" | "make_unique" | "allocate_shared"
+    ) {
+        crate::indirect::std_name(&r)?;
+        return smart_pointee(c.get_type()?);
+    }
+    if r.get_kind() != EntityKind::Constructor && name != "reset"
+        || !matches!(
+            crate::indirect::std_class(r.get_semantic_parent()?.get_type()?).as_deref(),
+            Some("unique_ptr" | "shared_ptr")
+        )
+    {
+        return None;
+    }
+    c.get_arguments()?.into_iter().find_map(|mut a| {
+        for _ in 0..TYPE_DEPTH {
+            match a.get_kind() {
+                EntityKind::NewExpr => {
+                    return owned_value_class(a.get_type()?.get_pointee_type()?);
+                }
+                EntityKind::UnexposedExpr | EntityKind::ParenExpr => {
+                    a = a.get_children().into_iter().find(Entity::is_expression)?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    })
 }
 
 /// The concrete class owned by value by type `t` (unwrapping typedefs, elaborated types, and
@@ -3193,11 +3292,77 @@ fn arg_types(e: &Entity) -> Vec<String> {
 }
 
 fn overridden(e: &Entity) -> Vec<String> {
-    e.get_overridden_methods()
+    let mut out: Vec<String> = e
+        .get_overridden_methods()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|m| origin(m).get_usr().map(|u| u.0))
-        .collect()
+        .collect();
+    // A class template's method over a dependent base (`BlockIter<T> : Base<T>`): libclang
+    // names nothing it overrides, so the bases' virtual methods of the same slot are looked up.
+    if out.is_empty()
+        && let Some(class) = e.get_semantic_parent().filter(|p| {
+            matches!(
+                p.get_kind(),
+                EntityKind::ClassTemplate | EntityKind::ClassTemplatePartialSpecialization
+            )
+        })
+        && virtual_like(e)
+    {
+        template_overrides(e, class, 0, &mut out);
+    }
+    out
+}
+
+/// `virtual`, or `override` / `final` (in a template over a dependent base clang does not know
+/// it is virtual).
+fn virtual_like(e: &Entity) -> bool {
+    e.is_virtual_method()
+        || [*e, e.get_canonical_entity()]
+            .into_iter()
+            .flat_map(|d| d.get_children())
+            .any(|a| {
+                matches!(
+                    a.get_kind(),
+                    EntityKind::OverrideAttr | EntityKind::FinalAttr
+                )
+            })
+}
+
+/// The nearest bases' virtual methods with `e`'s name, arity and constness (any virtual
+/// destructor for a destructor).
+fn template_overrides(e: &Entity, class: Entity, depth: usize, out: &mut Vec<String>) {
+    if depth > TYPE_DEPTH {
+        return;
+    }
+    let bases = class_members(class)
+        .into_iter()
+        .filter(|b| b.get_kind() == EntityKind::BaseSpecifier)
+        .filter_map(|b| class_of(b.get_type()?));
+    for base in bases {
+        let same: Vec<_> = class_members(base)
+            .into_iter()
+            .filter(|m| {
+                m.get_kind() == e.get_kind()
+                    && virtual_like(m)
+                    && (e.get_kind() == EntityKind::Destructor
+                        || m.get_name() == e.get_name()
+                            && m.get_arguments().map(|a| a.len())
+                                == e.get_arguments().map(|a| a.len())
+                            && m.is_const_method() == e.is_const_method())
+            })
+            .collect();
+        if same.is_empty() {
+            template_overrides(e, base, depth + 1, out);
+        }
+        for m in same {
+            if let Some(u) = origin(m).get_usr()
+                && !out.contains(&u.0)
+            {
+                out.push(u.0);
+            }
+        }
+    }
 }
 
 /// The named namespaces and classes around `e`, outermost first, and how many of them are

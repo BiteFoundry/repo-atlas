@@ -939,8 +939,9 @@ struct Gather {
     report: BuildReport,
     /// the call sites' counts (their places are in `unresolved_at`)
     sites: Sites,
-    /// the unresolved calls' places, each once, in the order first seen (C3-3)
-    unresolved_at: IndexSet<String>,
+    /// the unresolved calls' places, each once, in the order first seen (C3-3), and how many
+    /// unresolved calls each stands for across the units
+    unresolved_at: IndexMap<String, usize>,
     /// definitions merged by (USR, file, line): one function seen by several units is one, and
     /// two programs' functions of the same name (each `main`) stay two
     merged: Vec<Merged>,
@@ -1120,7 +1121,7 @@ impl Gather {
         // C3-3: a set that keeps the order, so that a large repository's tens of thousands of
         // unresolved calls are not compared with each other
         for u in std::mem::take(&mut s.unresolved_at) {
-            self.unresolved_at.insert(u);
+            *self.unresolved_at.entry(u).or_default() += 1;
         }
     }
 
@@ -1203,28 +1204,35 @@ impl Gather {
     }
 }
 
-/// The call-site counts and the first unresolved places in the report; a place whose line the
-/// compiled IR resolved to a repository function (`recovered`) is counted but not listed.
+/// The call-site counts and the first unresolved places in the report; the calls at a place
+/// whose line the compiled IR resolved to a repository function (`recovered`) count as
+/// dependent, and the place is not listed.
 fn report_sites(
     report: &mut BuildReport,
     sites: &Sites,
-    unresolved_at: IndexSet<String>,
+    unresolved_at: IndexMap<String, usize>,
     recovered: &HashSet<(&str, u32)>,
 ) {
+    let resolved: usize = unresolved_at
+        .iter()
+        .filter(|(u, _)| label_at(u).is_some_and(|at| recovered.contains(&at)))
+        .map(|(_, n)| n)
+        .sum();
+    let unresolved = sites.unresolved.saturating_sub(resolved);
     report.call_sites = CallSites {
         total: sites.total,
         repo: sites.repo,
         external: sites.external,
         indirect: sites.indirect,
-        dependent: sites.dependent,
-        unresolved: sites.unresolved,
+        dependent: sites.dependent + (sites.unresolved - unresolved),
+        unresolved,
         copies: sites.copies,
         conversions: sites.conversions,
         unresolved_type_param: sites.type_param,
     };
-    report.unresolved_call_ratio = ratio(sites.unresolved, sites.total);
+    report.unresolved_call_ratio = ratio(unresolved, sites.total);
     report.unresolved_call_sites = unresolved_at
-        .into_iter()
+        .into_keys()
         .filter(|u| label_at(u).is_none_or(|at| !recovered.contains(&at)))
         .take(UNRESOLVED_KEPT)
         .collect();
@@ -1296,14 +1304,15 @@ fn function_targets(
     };
     // Some compiler modes expose a header's template body only in the unit that instantiates
     // it. Other definitions in that header still identify its including targets.
-    let mut header_targets: HashMap<&str, Vec<usize>> = HashMap::new();
+    // header → including target → its units that read the header
+    let mut header_targets: HashMap<&str, HashMap<usize, HashSet<usize>>> = HashMap::new();
     if targets.from_cmake {
         for m in merged {
             if !targets.by_file.contains_key(&m.def.file) {
                 let owners = header_targets.entry(&m.def.file).or_default();
-                for t in m.units.iter().filter_map(|&u| unit_targets[u]) {
-                    if !owners.contains(&t) {
-                        owners.push(t);
+                for &u in &m.units {
+                    if let Some(t) = unit_targets[u] {
+                        owners.entry(t).or_default().insert(u);
                     }
                 }
             }
@@ -1332,11 +1341,15 @@ fn function_targets(
                     .max();
                 match nearest {
                     Some((near, _, t)) if near > 0 => t,
+                    // a header no target's sources are near (`include/<lib>/*.h`): a library
+                    // before a program, then the target more of whose units read it
                     _ => header_targets[f.as_str()]
                         .iter()
-                        .copied()
-                        .min_by_key(|&t| &targets.list[t].name)
-                        .unwrap_or(0),
+                        .min_by_key(|&(&t, units)| {
+                            let t = &targets.list[t];
+                            (t.executable, std::cmp::Reverse(units.len()), &t.name)
+                        })
+                        .map_or(0, |(&t, _)| t),
                 }
             })
         })
@@ -1974,7 +1987,7 @@ fn merge_mono_ir<'a>(
     c2: &tests_api::Found,
     out: &mut [Vec<Site>],
     indirect: &[indirect::Found],
-    unresolved_at: &IndexSet<String>,
+    unresolved_at: &IndexMap<String, usize>,
 ) -> HashSet<(&'a str, u32)> {
     use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units};
 
@@ -1987,7 +2000,7 @@ fn merge_mono_ir<'a>(
             .push((id, i));
     }
     let places: Vec<(usize, usize, u32)> = unresolved_at
-        .iter()
+        .keys()
         .filter_map(|u| label_at(u))
         .flat_map(|(file, line)| {
             let around = by_file.get(file).map_or(&[][..], Vec::as_slice);
@@ -2663,6 +2676,67 @@ mod tests {
             Some("int g() { return 1; }")
         );
         assert_eq!(cut(src, at(9, 1), at(9, 2)), None);
+    }
+
+    #[test]
+    fn a_header_near_no_sources_goes_to_the_library_most_units_read() {
+        let root = std::env::temp_dir();
+        let target = |name: &str, executable, source: &str| compdb::Target {
+            name: name.into(),
+            executable,
+            sources: vec![root.join(source)],
+            ..Default::default()
+        };
+        let targets = Targets {
+            list: vec![
+                target("a_bin", true, "tools/a.cc"),
+                target("y_lib", false, "util/y.cc"),
+                target("z_lib", false, "src/z.cc"),
+            ],
+            from_cmake: true,
+            from: "cmake",
+            by_file: [("tools/a.cc", 0), ("util/y.cc", 1), ("src/z.cc", 2)]
+                .into_iter()
+                .map(|(f, t)| (f.to_string(), vec![t]))
+                .collect(),
+        };
+        let at = parse::At { line: 1, col: 1 };
+        let def = Def {
+            usr: "c:@F@f#".into(),
+            kind: FnKind::Function,
+            template: false,
+            scope: Vec::new(),
+            namespaces: 0,
+            name: "f".into(),
+            params: "()".into(),
+            file: "include/pub.h".into(),
+            start: at,
+            end: at,
+            internal: false,
+            comment: None,
+            overrides: Vec::new(),
+            calls: Vec::new(),
+            implicit_dtors: Vec::new(),
+            dead_dtors: Vec::new(),
+            template_bindings: Vec::new(),
+        };
+        // read by the program's unit, the first library's one and two of the second library's
+        let merged = [Merged {
+            def,
+            units: vec![0, 1, 2, 3],
+            calls: Vec::new(),
+            implicit_dtors: Vec::new(),
+            template_bindings: Vec::new(),
+        }];
+        let scope = Scope {
+            root: root.clone(),
+            exclude: Vec::new(),
+            generated: Vec::new(),
+            public: Vec::new(),
+        };
+        let units = [Some(0), Some(1), Some(2), Some(2)];
+        let got = function_targets(&targets, &scope, &merged, &units, "top");
+        assert_eq!(targets.list[got[0]].name, "z_lib");
     }
 
     #[test]
