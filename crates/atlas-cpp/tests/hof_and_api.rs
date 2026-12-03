@@ -590,3 +590,155 @@ void unrelated(void) { struct Vec x; init(&x,other); }
         assert_eq!(targets(&b, caller, "dyn"), ["a", "b", "other"], "{caller}");
     }
 }
+
+#[test]
+fn field_dispatch_follows_forwarded_receivers_to_their_callers() {
+    let b = fixture(
+        "pqueue",
+        &[
+            (
+                "include/api.h",
+                "struct vector; int api_push(struct vector *);",
+            ),
+            (
+                "pqueue.c",
+                r#"
+#include "api.h"
+typedef int (*cmp_fn)(const void *, const void *);
+struct vector { cmp_fn _cmp; };
+typedef struct vector vector;
+typedef vector pqueue;
+struct walk { pqueue iterator_time; };
+struct walk *alloc_walk(void);
+void external_mutator(pqueue *);
+int time_cmp(const void *a, const void *b) { return a < b; }
+int gen_cmp(const void *a, const void *b) { return a > b; }
+int queue_cmp(const void *a, const void *b) { return a == b; }
+int name_cmp(const void *a, const void *b) { return a != b; }
+int vector_init(vector *v, cmp_fn cmp) { v->_cmp = cmp; return 0; }
+int pqueue_init(pqueue *pq, cmp_fn cmp) { return vector_init(pq, cmp); }
+static int pqueue_up(pqueue *pq) { return pq->_cmp(0, 0); }
+int pqueue_insert(pqueue *pq) { return pqueue_up(pq) + pq->_cmp(0, 0); }
+static int finish(pqueue *list) { return pqueue_insert(list); }
+static int sift(pqueue *pq, int n) { return n ? sift(pq, n - 1) : pq->_cmp(0, 0); }
+static int heap_push(pqueue *pq) { return pq->_cmp(0, 0); }
+int api_push(struct vector *pq) { return heap_push(pq); }
+static int heap_pop(pqueue *pq) { return pq->_cmp(0, 0); }
+static int pop_fwd(pqueue *pq) { return heap_pop(pq); }
+int describe(void) { pqueue list; pqueue_init(&list, time_cmp); return finish(&list) + heap_push(&list); }
+int graph(void) { pqueue pq; pqueue_init(&pq, gen_cmp); return pqueue_insert(&pq) + sift(&pq, 2); }
+int enqueue(struct walk *w) { return pqueue_insert(&w->iterator_time); }
+int revwalk(void) { struct walk *w = alloc_walk(); pqueue_init(&w->iterator_time, queue_cmp); return enqueue(w); }
+int mutated(void) { pqueue q; pqueue_init(&q, time_cmp); external_mutator(&q); return pop_fwd(&q); }
+int api_user(void) { pqueue q; pqueue_init(&q, gen_cmp); return api_push(&q); }
+int topo(int by_time) { pqueue q; cmp_fn c = 0; if (by_time) c = time_cmp; pqueue_init(&q, c); return pqueue_insert(&q); }
+int names(void) { vector v; vector_init(&v, name_cmp); return 0; }
+"#,
+            ),
+        ],
+        false,
+    );
+    for f in ["pqueue_up", "pqueue_insert"] {
+        assert_eq!(
+            targets(&b, f, "dyn"),
+            ["gen_cmp", "queue_cmp", "time_cmp"],
+            "{f}"
+        );
+    }
+    assert_eq!(targets(&b, "sift", "dyn"), ["gen_cmp"]);
+    // An open forwarder or an opaque record keeps every comparator.
+    for f in ["heap_push", "heap_pop"] {
+        assert_eq!(
+            targets(&b, f, "dyn"),
+            ["gen_cmp", "name_cmp", "queue_cmp", "time_cmp"],
+            "{f}"
+        );
+    }
+}
+
+#[test]
+fn member_pointer_to_pure_virtual_reaches_its_overrides() {
+    let b = fixture(
+        "pure",
+        &[(
+            "shards.cpp",
+            r#"
+struct Shard { virtual ~Shard() = default; virtual int usage() const = 0; virtual int pinned() const = 0; };
+struct Lru : Shard { int usage() const override { return 1; } int pinned() const override { return 2; } };
+struct Clock : Shard { int usage() const override { return 3; } int pinned() const override { return 4; } };
+int sum(const Shard& s, int (Shard::*fn)() const) { return (s.*fn)(); }
+int total_usage(const Shard& s) { return sum(s, &Shard::usage); }
+int total_pinned(const Shard& s) { return sum(s, &Shard::pinned); }
+"#,
+        )],
+        false,
+    );
+    assert_eq!(
+        targets(&b, "total_usage", "dyn"),
+        ["Clock::usage", "Lru::usage"]
+    );
+    assert_eq!(
+        targets(&b, "total_pinned", "dyn"),
+        ["Clock::pinned", "Lru::pinned"]
+    );
+}
+
+#[test]
+fn lambdas_stored_into_function_fields_reach_their_callees() {
+    let b = fixture(
+        "lambda",
+        &[(
+            "blob.cpp",
+            r#"
+#include <functional>
+#include <utility>
+struct Versions { long NewFileNumber() { return 7; } long Last() { return 8; } };
+long Unused() { return 9; }
+struct Tag { Tag() = default; Tag(const Tag&) {} };
+Tag tag;
+struct Builder {
+  Builder(Versions* versions)
+      : Builder([versions]() { auto later = [] { return Unused(); }; Tag copy = tag; return versions->NewFileNumber(); }, 0) {}
+  Builder(std::function<long()> gen, int) : gen_(std::move(gen)) {}
+  long Add() { return gen_(); }
+  std::function<long()> gen_;
+};
+using Callback = std::function<bool(int)>;
+struct Cache {
+  void SetEvictionCallback(Callback&& fn) { cb_ = std::move(fn); }
+  Callback cb_;
+};
+struct Shard {
+  explicit Shard(const Callback* cb) : cb_(*cb) {}
+  bool Evict(int k) { return cb_(k); }
+  const Callback& cb_;
+};
+Shard* MakeShard(Cache* c) { return new Shard(&c->cb_); }
+struct Adapter {
+  Cache* target_;
+  bool EvictionHandler(int k) { return k > 0; }
+  void Install() { target_->SetEvictionCallback([this](int k) { return EvictionHandler(k); }); }
+};
+using Provider = std::function<long(int)>;
+struct Transformer {
+  Transformer(const Provider& p) : p_(p) {}
+  long Run() { return p_(1); }
+  const Provider& p_;
+};
+long Settings(int) { return 1; }
+long Transform(const Provider& p) { Transformer t(p); return t.Run(); }
+long Write() { auto provider = [&](int id) { return Settings(id); }; return Transform(provider); }
+"#,
+        )],
+        false,
+    );
+    assert_eq!(
+        targets(&b, "Builder::Add", "dyn"),
+        ["Versions::NewFileNumber"]
+    );
+    assert_eq!(
+        targets(&b, "Shard::Evict", "dyn"),
+        ["Adapter::EvictionHandler"]
+    );
+    assert_eq!(targets(&b, "Transformer::Run", "dyn"), ["Settings"]);
+}

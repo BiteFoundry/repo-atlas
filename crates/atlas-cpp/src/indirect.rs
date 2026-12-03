@@ -1224,7 +1224,10 @@ impl Collect<'_> {
         if init.get_kind() == EntityKind::InitListExpr {
             self.init_list(&key, t, init, table.as_deref(), 0);
         } else if fnish(t, 0) {
-            let from = self.eval(init);
+            let mut from = self.eval(init);
+            if from.is_empty() && is_null_literal(init) {
+                from.push(Val::Null);
+            }
             self.write_value(key, from, init);
         }
         if init.get_kind() != EntityKind::InitListExpr
@@ -1367,6 +1370,11 @@ impl Collect<'_> {
                     EntityKind::VarDecl => {
                         if r.get_type().is_some_and(|t| fnish(t, 0)) {
                             out.push(Val::Slot(format!("v:{}", usr_of(&r))));
+                        } else if let Some(init) = r.get_children().into_iter().rev().find(is_expr)
+                            && strip(init).get_kind() == EntityKind::LambdaExpr
+                        {
+                            // `auto f = [..] { .. };`: a closure type holds only its own lambda
+                            self.eval_into(init, out, depth + 1);
                         }
                     }
                     EntityKind::ParmDecl => {
@@ -1435,6 +1443,25 @@ impl Collect<'_> {
                 }
             }
             EntityKind::CallExpr => self.eval_call(e, out, depth),
+            // A lambda stands for the repository functions its body calls (as in the call graph,
+            // not copies and moves).
+            EntityKind::LambdaExpr => {
+                e.visit_children(|x, _| match x.get_kind() {
+                    EntityKind::LambdaExpr => EntityVisitResult::Continue,
+                    EntityKind::CallExpr => {
+                        if let Some(r) = x.get_reference()
+                            && is_function(r.get_kind())
+                            && !r.is_copy_constructor()
+                            && !r.is_move_constructor()
+                            && let Some(v) = self.fn_val(r)
+                        {
+                            out.push(v);
+                        }
+                        EntityVisitResult::Recurse
+                    }
+                    _ => EntityVisitResult::Recurse,
+                });
+            }
             _ => {}
         }
     }
@@ -2866,22 +2893,23 @@ impl<'a> Index<'a> {
             .copied()
     }
 
+    /// A function value's definition. A pure virtual method has none: its overrides.
     fn function(
         &self,
         usr: &str,
         def: &Option<(String, u32)>,
         from: Option<usize>,
         unit: usize,
-    ) -> Option<usize> {
+    ) -> Vec<usize> {
         if let Some((f, l)) = def {
             if let Some(&i) = self.exact.get(&(usr, f.as_str(), *l)) {
-                return Some(i);
+                return vec![i];
             }
             if let Some(&i) = self.by_file.get(&(usr, f.as_str())) {
-                return Some(i);
+                return vec![i];
             }
         }
-        self.pick(usr, from, unit)
+        self.targets(usr, !self.by_usr.contains_key(usr), from, unit)
     }
 
     fn overrides(&self, usr: &str) -> Vec<&'a str> {
@@ -2958,7 +2986,7 @@ fn flows(
             for v in &f.from {
                 match v {
                     Val::Fn { usr, def } => {
-                        if let Some(i) = ix.function(usr, def, None, unit) {
+                        for i in ix.function(usr, def, None, unit) {
                             for t in &to {
                                 match held.get_mut(t.as_str()) {
                                     Some(h) => {
@@ -3030,8 +3058,8 @@ fn held_of(
     match v {
         Val::Fn { usr, def } => ix
             .function(usr, def, Some(from), unit)
-            .map(|i| (i, None, true))
             .into_iter()
+            .map(|i| (i, None, true))
             .collect(),
         Val::Slot(k) | Val::Member { field: k, .. } => held
             .get(k)
@@ -3061,6 +3089,8 @@ struct Bindings<'a> {
     open: HashSet<&'a str>,
     opaque: HashSet<String>,
     nullable: HashSet<String>,
+    /// Local callable → `Some(may be null)` while every value written to it is a function or null.
+    locals: HashMap<&'a str, Option<bool>>,
 }
 
 fn formal(slot: &str) -> Option<usize> {
@@ -3105,6 +3135,15 @@ impl<'a> Bindings<'a> {
                 if !flow.local {
                     continue;
                 }
+                let known = !flow.from.is_empty()
+                    && flow
+                        .from
+                        .iter()
+                        .all(|v| matches!(v, Val::Fn { .. } | Val::Null));
+                let local = b.locals.entry(&flow.to).or_insert(Some(false));
+                *local = local
+                    .filter(|_| known)
+                    .map(|null| null || flow.from.contains(&Val::Null));
                 let alias = b.aliases.entry(&flow.to).or_insert(Some(flow));
                 if alias
                     .is_some_and(|f| f.from != flow.from || f.field_default != flow.field_default)
@@ -3248,6 +3287,12 @@ impl<'a> Bindings<'a> {
             Some(Val::Null) => {
                 self.nullable.insert(key.to_owned());
             }
+            // A local holding only functions or null: its functions are already held.
+            Some(Val::Slot(k)) if let Some(&Some(null)) = self.locals.get(k.as_str()) => {
+                if null {
+                    self.nullable.insert(key.to_owned());
+                }
+            }
             _ => {
                 self.opaque.insert(key.to_owned());
             }
@@ -3261,7 +3306,8 @@ impl<'a> Bindings<'a> {
         }
     }
 
-    /// Narrow a direct C field invocation only if every call supplies a known receiver.
+    /// Narrow a direct C field invocation only if every call supplies a known receiver, up through
+    /// callers that pass their own parameter on.
     /// Keep the edges at the invocation, including its explicit default when a store was null.
     fn field_dispatch(
         &self,
@@ -3296,18 +3342,34 @@ impl<'a> Bindings<'a> {
         }
         let narrow = || {
             let mut reach = Vec::new();
-            for &(_, _, call) in self.incoming.get(&f)? {
-                let obj = call.actuals.iter().find(|a| a.0 == i)?.1.as_deref()?;
-                let key = Self::field_key(obj, field);
-                if self.opaque.contains(&key) || self.opaque.contains(&Self::field_key(obj, "")) {
-                    return None;
-                }
-                let targets = held.get(&key)?;
-                reach.extend(targets.iter().map(|(i, t)| (*i, t.clone(), false)));
-                if self.nullable.contains(&key)
-                    && let Some(default) = fallback
-                {
-                    reach.extend(held_of(ix, held, default, f, u));
+            let mut work = vec![(f, i)];
+            let mut visited = HashSet::from([(f, i)]);
+            while let Some((g, j)) = work.pop() {
+                for &(caller, _, call) in self.incoming.get(&g)? {
+                    let obj = call.actuals.iter().find(|a| a.0 == j)?.1.as_deref()?;
+                    // A caller passing its own parameter on: the record comes from its callers.
+                    let usr = ix.g.defs[caller].0;
+                    if let Some(k) = formal(obj).filter(|_| obj.starts_with(&format!("p:{usr}#"))) {
+                        if self.open.contains(usr) {
+                            return None;
+                        }
+                        if visited.insert((caller, k)) {
+                            work.push((caller, k));
+                        }
+                        continue;
+                    }
+                    let key = Self::field_key(obj, field);
+                    if self.opaque.contains(&key) || self.opaque.contains(&Self::field_key(obj, ""))
+                    {
+                        return None;
+                    }
+                    let targets = held.get(&key)?;
+                    reach.extend(targets.iter().map(|(i, t)| (*i, t.clone(), false)));
+                    if self.nullable.contains(&key)
+                        && let Some(default) = fallback
+                    {
+                        reach.extend(held_of(ix, held, default, f, u));
+                    }
                 }
             }
             Some(reach)
