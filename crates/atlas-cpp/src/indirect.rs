@@ -984,6 +984,23 @@ pub(crate) fn call_parts<'tu>(c: &Entity<'tu>) -> (Option<Entity<'tu>>, Vec<Enti
     (None, args)
 }
 
+/// The elements of a pair or tuple made in place: `{a, b}`, `std::pair(a, b)`, `std::make_tuple(a, b)`.
+fn elements(e: Entity) -> Option<Vec<Entity>> {
+    let c = strip(e);
+    let r = c
+        .get_reference()
+        .filter(|_| c.get_kind() == EntityKind::CallExpr)?;
+    let made = if r.get_kind() == EntityKind::Constructor {
+        let class = r.get_semantic_parent()?;
+        std_name(&origin(class)).filter(|_| !r.is_copy_constructor() && !r.is_move_constructor())
+    } else {
+        std_name(&r).and_then(|n| n.strip_prefix("make_").map(str::to_string))
+    };
+    matches!(made.as_deref(), Some("pair" | "tuple"))
+        .then(|| c.get_arguments())
+        .flatten()
+}
+
 /// The name of a dependent member call (`items_.push_back(x)` in a template) and its object.
 fn dependent_member<'tu>(c: &Entity<'tu>) -> Option<(String, Entity<'tu>, Vec<Entity<'tu>>)> {
     let kids = c.get_children();
@@ -1384,7 +1401,8 @@ impl Collect<'_> {
                             out.push(v);
                         }
                     }
-                    EntityKind::VarDecl => {
+                    // a structured binding is an unexposed declaration
+                    EntityKind::VarDecl | EntityKind::UnexposedDecl => {
                         if r.get_type().is_some_and(carries) {
                             out.push(Val::Slot(format!("v:{}", usr_of(&r))));
                         } else if let Some(init) = r.get_children().into_iter().rev().find(is_expr)
@@ -1717,7 +1735,9 @@ impl Collect<'_> {
             EntityKind::DeclRefExpr | EntityKind::MemberRefExpr => {
                 let r = e.get_reference()?;
                 match r.get_kind() {
-                    EntityKind::VarDecl | EntityKind::ParmDecl => r.get_name(),
+                    EntityKind::VarDecl | EntityKind::ParmDecl | EntityKind::UnexposedDecl => {
+                        r.get_name()
+                    }
                     EntityKind::FieldDecl => Some(field_name(&r)),
                     _ => None,
                 }
@@ -1912,6 +1932,35 @@ impl Collect<'_> {
                 }
                 return;
             }
+            // `auto [a, b] = f();`: element k of the pair or tuple into binding k
+            EntityKind::UnexposedDecl => {
+                let kids = e.get_children();
+                if let Some((init, binds)) = kids.split_last()
+                    && !binds.is_empty()
+                    && binds
+                        .iter()
+                        .all(|b| b.get_kind() == EntityKind::UnexposedDecl)
+                {
+                    let items = elements(*init);
+                    let whole = self.eval(*init);
+                    for (k, b) in binds.iter().enumerate() {
+                        if !b.get_type().is_some_and(carries) {
+                            continue;
+                        }
+                        let from = match &items {
+                            Some(items) => items.get(k).map_or_else(Vec::new, |x| self.eval(*x)),
+                            None => whole
+                                .iter()
+                                .map(|v| match v {
+                                    Val::Ret { usr, .. } => Val::Slot(format!("r:{usr}#{k}")),
+                                    v => v.clone(),
+                                })
+                                .collect(),
+                        };
+                        self.flow(format!("v:{}", usr_of(b)), from, None, None);
+                    }
+                }
+            }
             EntityKind::ForRangeStmt => {
                 let kids = e.get_children();
                 if let (Some(v), Some(range)) = (kids.first(), kids.get(1))
@@ -1939,6 +1988,11 @@ impl Collect<'_> {
                     && fs.lambda == 0
                 {
                     let key = format!("r:{}", fs.usr);
+                    // a pair or tuple returned: each element in its own slot too, for bindings
+                    for (k, item) in elements(v).into_iter().flatten().enumerate() {
+                        let from = self.eval(item);
+                        self.flow(format!("{key}#{k}"), from, None, None);
+                    }
                     let from = self.eval(v);
                     self.flow(key, from, None, None);
                     let s = strip(v);
@@ -2326,6 +2380,50 @@ impl Collect<'_> {
             && self.in_repo(&record)
         {
             self.possible_spawn(Some(&owner), args, c, origin(record));
+        }
+        // `std::make_shared<T>(a, f)` constructs T: the arguments go into T's constructor
+        let made = std_name(&k.o).filter(|n| {
+            matches!(
+                n.as_str(),
+                "make_shared" | "make_unique" | "allocate_shared"
+            )
+        });
+        if let Some(made) = made
+            && let Some(record) = c
+                .get_type()
+                .and_then(|t| t.get_template_argument_types())
+                .and_then(|t| t.into_iter().next().flatten())
+                .and_then(record_of)
+            && self.in_repo(&record)
+        {
+            // `allocate_shared` takes the allocator first
+            let args = &args[usize::from(made == "allocate_shared")..];
+            let record = origin(record);
+            let ctor = record
+                .get_definition()
+                .unwrap_or(record)
+                .get_children()
+                .into_iter()
+                .find(|x| {
+                    x.get_kind() == EntityKind::Constructor
+                        && !x.is_copy_constructor()
+                        && !x.is_move_constructor()
+                        && x.get_arguments().is_some_and(|p| p.len() == args.len())
+                });
+            if let Some(ctor) = ctor {
+                let call = NamedCall {
+                    c: *c,
+                    r: ctor,
+                    o: origin(ctor),
+                    kind: EntityKind::Constructor,
+                    name: ctor.get_name().unwrap_or_default(),
+                    obj: None,
+                    args: args.to_vec(),
+                    at,
+                };
+                self.repo_call(&call, Some(owner));
+                return;
+            }
         }
         if std_name(&k.o).as_deref() == Some("async") {
             // `std::async(policy, f, …)`: only `deferred` runs on this thread, at `get()`
@@ -3185,6 +3283,8 @@ struct Bindings<'a> {
     nullable: HashSet<String>,
     /// Local callable → `Some(may be null)` while every value written to it is a function or null.
     locals: HashMap<&'a str, Option<bool>>,
+    /// Field → `Some(parameters)` while every value written to it is one parameter.
+    fed: HashMap<&'a str, Option<Vec<&'a str>>>,
 }
 
 fn formal(slot: &str) -> Option<usize> {
@@ -3207,6 +3307,13 @@ impl<'a> Bindings<'a> {
                     .map(|d| d.usr.as_str()),
             );
             for flow in &tu.indirect.flows {
+                if flow.to.contains("@FI@") {
+                    let fed = b.fed.entry(&flow.to).or_insert(Some(Vec::new()));
+                    match (fed.as_mut(), flow.from.as_slice()) {
+                        (Some(params), [Val::Slot(p)]) if p.starts_with("p:") => params.push(p),
+                        _ => *fed = None,
+                    }
+                }
                 if let Some((obj, field)) = flow.to.rsplit_once('|')
                     && field.starts_with("v:")
                 {
@@ -3471,6 +3578,31 @@ impl<'a> Bindings<'a> {
         Some(narrow().unwrap_or_else(|| held_of(ix, held, v, f, u)))
     }
 
+    /// A destructor calling its own field that only its constructors set, each from a parameter
+    /// (a scope guard, `Defer d([&] { … })`): those parameters.
+    fn guarded(&self, ix: &Index, f: usize, v: &Val) -> Option<Vec<&'a str>> {
+        let Val::Slot(field) = v else { return None };
+        let (class, name) = ix.g.defs[f].0.split_once("@F@~")?;
+        let name = name.split('#').next()?;
+        let ctor = format!("p:{class}@F@{name}");
+        if !field
+            .strip_prefix("v:")?
+            .strip_prefix(class)?
+            .starts_with("@FI@")
+        {
+            return None;
+        }
+        let mut params = self.fed.get(field.as_str())?.clone()?;
+        dedup(&mut params);
+        params
+            .iter()
+            .all(|p| {
+                p.strip_prefix(&ctor)
+                    .is_some_and(|r| r.starts_with(['#', '<']))
+            })
+            .then_some(params)
+    }
+
     fn attributed(
         &self,
         ix: &Index,
@@ -3480,7 +3612,28 @@ impl<'a> Bindings<'a> {
         v: &Val,
     ) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
-        for (caller, unit, _, v) in self.expand(f, u, None, Some(v)) {
+        // A scope guard's destructor runs what each constructor call passed: start from the
+        // constructors' parameters. Without a caller the targets stay at the destructor.
+        let guarded = self.guarded(ix, f, v);
+        let starts: Vec<(usize, Val)> = match &guarded {
+            Some(params) => params
+                .iter()
+                .filter_map(|p| Some((p.strip_prefix("p:")?.rsplit_once('#')?.0, p)))
+                .flat_map(|(ctor, p)| {
+                    let defs = ix.by_usr.get(ctor).into_iter().flatten();
+                    defs.map(|&c| (c, Val::Slot(p.to_string())))
+                })
+                .collect(),
+            None => vec![(f, v.clone())],
+        };
+        let expanded = starts.iter().flat_map(|(start, v)| {
+            self.expand(*start, u, None, Some(v))
+                .into_iter()
+                .map(move |(caller, unit, obj, v)| {
+                    (if caller == *start { f } else { caller }, unit, obj, v)
+                })
+        });
+        for (caller, unit, _, v) in expanded {
             let Some(v) = v else { continue };
             let mut resolved = false;
             let mut unknown = BTreeSet::new();
@@ -3512,6 +3665,12 @@ impl<'a> Bindings<'a> {
                         .map(|r| (source, r.0)),
                 );
             }
+        }
+        // what no constructor call is known to pass stays at the destructor
+        if guarded.is_some() {
+            let passed: HashSet<usize> = out.iter().map(|p| p.1).collect();
+            let pooled = held_of(ix, held, v, f, u).into_iter().map(|r| r.0);
+            out.extend(pooled.filter(|t| !passed.contains(t)).map(|t| (f, t)));
         }
         out
     }
