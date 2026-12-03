@@ -58,6 +58,8 @@ pub struct Facts {
     #[serde(default)]
     bindings: HashMap<String, Vec<Flow>>,
     bases: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    specs: HashMap<String, String>,
     pub(super) methods: HashMap<String, Method>,
 }
 
@@ -163,24 +165,45 @@ impl<'tu> Collect<'tu> {
         let mut bases: Vec<_> = children
             .iter()
             .filter(|e| e.get_kind() == E::BaseSpecifier)
-            .filter_map(|e| e.get_type()?.get_canonical_type().get_declaration())
+            .filter_map(|e| {
+                e.get_type().and_then(|t| {
+                    t.get_canonical_type()
+                        .get_declaration()
+                        .or_else(|| t.get_declaration())
+                })
+            })
             .filter_map(|base| self.class(base))
             .collect();
         // libclang omits members of implicit class template instantiations. Keep the
         // specialization's identity and link it to the template that declares its methods.
+        let primary = e.get_template().and_then(|p| self.class(p));
         if children.is_empty()
-            && let Some(primary) = e.get_template()
+            && let Some(p) = &primary
         {
-            bases.extend(self.class(primary));
+            bases.push(p.clone());
         }
         let exact = children.iter().any(|c| c.get_kind() == E::FinalAttr);
+        let template = matches!(
+            e.get_kind(),
+            E::ClassTemplate | E::ClassTemplatePartialSpecialization
+        );
         let mut methods = children
             .into_iter()
-            .filter(|e| e.is_virtual_method())
+            .filter(|m| {
+                m.is_virtual_method()
+                    || (template
+                        && matches!(m.get_kind(), E::Method | E::Destructor)
+                        && m.get_children()
+                            .iter()
+                            .any(|c| matches!(c.get_kind(), E::OverrideAttr | E::FinalAttr)))
+            })
             .peekable();
         let class = (!bases.is_empty() || methods.peek().is_some()).then_some(key);
         self.classes.insert(e, class.clone());
         if let Some(key) = &class {
+            if let Some(p) = primary {
+                self.facts.specs.insert(key.clone(), p);
+            }
             // Only a public header's class gains subclasses elsewhere. A specialization's
             // subclasses through a template (`D<T> : B<T>`) record only the primary as a base.
             if exact
@@ -818,6 +841,8 @@ impl<'tu> Collect<'tu> {
 pub(crate) struct Origins<'a> {
     values: HashMap<&'a Slot, Val<'a>>,
     bases: HashMap<&'a str, &'a [String]>,
+    specs: HashMap<&'a str, &'a str>,
+    by_primary: HashMap<&'a str, Vec<&'a str>>,
     ancestors: HashMap<&'a str, HashSet<&'a str>>,
     methods: HashMap<&'a str, &'a Method>,
     defined: HashSet<&'a str>,
@@ -861,8 +886,13 @@ impl<'a> Origins<'a> {
             flows.extend(t.poly.bindings.values().flatten());
             out.bases
                 .extend(t.poly.bases.iter().map(|(u, b)| (u.as_str(), b.as_slice())));
+            out.specs
+                .extend(t.poly.specs.iter().map(|(s, p)| (s.as_str(), p.as_str())));
             out.methods
                 .extend(t.poly.methods.iter().map(|(u, m)| (u.as_str(), m)));
+        }
+        for (&spec, &primary) in &out.specs {
+            out.by_primary.entry(primary).or_default().push(spec);
         }
         for &class in out.bases.keys() {
             let mut ancestors = HashSet::new();
@@ -978,9 +1008,16 @@ impl<'a> Origins<'a> {
             return true;
         };
         let owner = m.class.as_str();
-        self.ancestors
-            .get(owner)
-            .is_some_and(|bases| bases.contains(class))
+        let owner_derives = self.ancestors.get(owner).is_some_and(|bases| {
+            bases.contains(class)
+                || self.specs.get(class).is_some_and(|&primary| {
+                    bases.contains(primary)
+                        && !self.by_primary.get(primary).is_some_and(|sibs| {
+                            sibs.iter().any(|&s| s != class && bases.contains(s))
+                        })
+                })
+        });
+        owner_derives
             || (ancestors.contains(owner)
                 && !overrides.iter().any(|o| {
                     self.methods

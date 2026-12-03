@@ -174,3 +174,74 @@ fn smart_pointers_run_the_destructor_of_the_class_written() {
         assert_eq!(dtors(from), set(want), "{from}");
     }
 }
+
+const GRANDCHILD: &str = r#"#include <memory>
+
+template <class T> struct Base {
+    virtual ~Base() {}
+    virtual bool Valid() const = 0;
+    virtual int Value() const = 0;
+};
+
+template <class T> struct Mid : public Base<T> {
+    bool Valid() const override { return true; }
+    int Value() const override { return 1; }
+};
+
+struct Leaf final : public Mid<int> {
+    int Value() const override { return 2; }
+};
+
+struct OtherInt : public Base<int> {
+    bool Valid() const override { return false; }
+    int Value() const override { return 3; }
+};
+
+struct OtherDouble : public Base<double> {
+    bool Valid() const override { return false; }
+    int Value() const override { return 4; }
+};
+
+template <class Iter> Iter* make_iter() { return new Iter(); }
+
+int narrowed() {
+    std::unique_ptr<Base<int>> it;
+    it.reset(make_iter<Leaf>());
+    return it->Valid() ? it->Value() : 0;
+}
+
+int open_int(Base<int>* b) {
+    return b->Valid() ? b->Value() : 0;
+}
+
+int main() {
+    Leaf l;
+    OtherInt oi;
+    OtherDouble od;
+    return narrowed() + l.Value() + oi.Value() + od.Value();
+}
+"#;
+
+#[test]
+fn grandchild_override_through_class_template_narrows_to_exact_targets() {
+    let edges = build("grandchild", GRANDCHILD);
+    let narrowed = targets(&edges, "narrowed", Some(EdgeKind::Dyn));
+    assert_eq!(
+        narrowed,
+        BTreeSet::from(["Leaf::Value".to_string(), "Mid::Valid".to_string()]),
+        "narrowed should hit only Mid::Valid and Leaf::Value, not siblings: {narrowed:?}"
+    );
+    let open = targets(&edges, "open_int", Some(EdgeKind::Dyn));
+    for want in [
+        "Mid::Valid",
+        "OtherInt::Valid",
+        "Leaf::Value",
+        "OtherInt::Value",
+    ] {
+        assert!(open.contains(want), "open_int missing {want}: {open:?}");
+    }
+    assert!(
+        !open.contains("OtherDouble::Valid") && !open.contains("OtherDouble::Value"),
+        "open_int leaked double specialization: {open:?}"
+    );
+}
