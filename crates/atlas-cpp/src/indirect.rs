@@ -4,9 +4,9 @@
 //! variable guards (`chan`), and functions handed to a function outside the repository (`call`).
 //!
 //! A worker collects [`Facts`] from each translation unit ([`collect`]); [`resolve`] joins them
-//! over the merged functions. The value flow is flow-insensitive and field-based: a slot is a
-//! variable, a field (whatever the object), a parameter or a return value, and an array or a
-//! container is one slot with its elements.
+//! over the merged functions. Synchronous callback calls follow the supplying call and named
+//! record instance. Calls on unknown receivers use the field's pooled values. Arrays and
+//! containers share a slot with their elements.
 use crate::parse::{At, Call, Def, Scope};
 use atlas_model::schema::{Command, EdgeKind};
 use clang::{Entity, EntityKind, EntityVisitResult, Type, TypeKind};
@@ -15,12 +15,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The function a fact belongs to: the merge key of its definition (USR, file, start line).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Owner {
-    pub usr: String,
-    pub file: String,
-    pub line: u32,
-}
+pub type Owner = crate::cli::FnRef;
 
 /// What an expression can hold.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,6 +28,8 @@ pub enum Val {
     /// a slot: `v:{usr}` a variable or a field, `p:{function usr}#{index}` a parameter,
     /// `r:{function usr}` a return value
     Slot(String),
+    /// A callable field accessed through a named record or record parameter.
+    Member { object: String, field: String },
     /// the value a call of a repository function returns (and its overrides' when dynamic)
     Ret { usr: String, dynamic: bool },
 }
@@ -40,6 +37,8 @@ pub enum Val {
 /// Values that go into a slot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Flow {
+    #[serde(default)]
+    pub local: bool,
     pub to: String,
     pub from: Vec<Val>,
     /// the array variable whose initializer this is: its functions are a table
@@ -67,6 +66,8 @@ pub struct Site {
     pub from: Vec<Val>,
     /// a lambda a thread starts: the calls in its body (taken from the function's calls)
     pub moved: Vec<Call>,
+    #[serde(default)]
+    in_lambda: bool,
     /// a lambda a thread starts
     pub lambda: bool,
     /// the lambda's own loop waits on a sleep
@@ -89,6 +90,11 @@ pub struct CallFact {
     pub dynamic: bool,
     /// every argument is a parameter of the caller
     pub fwd: bool,
+    /// Callable and record arguments, paired at this particular call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    actuals: Vec<(usize, Option<String>, Vec<Val>)>,
+    #[serde(default)]
+    in_lambda: bool,
     /// the object's slot, for a method
     pub obj: Option<String>,
     /// the first template argument of the object's class (`BlockingQueue<Job>` → `Job`)
@@ -126,6 +132,10 @@ pub struct Queues {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Facts {
     pub flows: Vec<Flow>,
+    #[serde(default)]
+    stores: Vec<(Owner, String, String, Vec<Val>)>,
+    #[serde(default)]
+    pub(crate) table_defs: Vec<crate::tables::Table>,
     pub sites: Vec<Site>,
     pub calls: Vec<CallFact>,
     pub queues: Vec<(Owner, Queues)>,
@@ -301,6 +311,8 @@ pub fn collect(root: Entity, scope: &Scope, defs: &mut [Def]) -> Facts {
 struct Fs {
     owner: Owner,
     usr: String,
+    locals: HashSet<String>,
+    aliases: HashMap<String, Option<String>>,
     /// local variable → the container it is an element of (range `for`, `x = c.front()`)
     elem_of: HashMap<String, String>,
     /// local pointer → the queue it points into (`slot = &pool->ring[i]`)
@@ -792,6 +804,13 @@ impl Collect<'_> {
             } else if k == EntityKind::VarDecl {
                 if self.in_repo(&e) {
                     self.fs = None;
+                    if e.is_definition()
+                        && e.get_linkage() == Some(clang::Linkage::External)
+                        && crate::tables::record_array(e)
+                        && let Some(t) = crate::tables::table_of(e, &mut |x| self.file_of(x))
+                    {
+                        self.out.table_defs.push(t);
+                    }
                     self.var(e, None);
                 }
             } else if is_container(k) {
@@ -830,6 +849,8 @@ impl Collect<'_> {
         self.fs = Some(Fs {
             owner: owner.clone(),
             usr: origin(e).get_usr().map_or(usr.0, |u| u.0),
+            locals: HashSet::new(),
+            aliases: HashMap::new(),
             elem_of: HashMap::new(),
             ptr_of: HashMap::new(),
             taken: HashSet::new(),
@@ -877,6 +898,7 @@ impl Collect<'_> {
     ) {
         if !from.is_empty() {
             self.out.flows.push(Flow {
+                local: self.fs.as_ref().is_some_and(|fs| fs.locals.contains(&to)),
                 to,
                 from,
                 table,
@@ -888,10 +910,20 @@ impl Collect<'_> {
     /// A variable's initializer into its slot; arrays and aggregates by element and field.
     fn var(&mut self, v: Entity, init: Option<Entity>) {
         let Some(t) = v.get_type() else { return };
+        let key = format!("v:{}", usr_of(&v));
+        if let Some(fs) = self.fs.as_mut()
+            && callable(t)
+            && !matches!(
+                v.get_storage_class(),
+                Some(clang::StorageClass::Static | clang::StorageClass::Extern)
+            )
+        {
+            fs.locals.insert(key.clone());
+        }
         let init = init.or_else(|| v.get_children().into_iter().rev().find(is_expr));
         let Some(init) = init else { return };
-        let key = format!("v:{}", usr_of(&v));
         let init = strip(init);
+        self.record_alias(v, init);
         // locals that are an element of a container or point into a queue
         if self.fs.as_ref().is_some_and(|f| f.lambda == 0) {
             if let Some(x) = self.elem_container(init) {
@@ -970,6 +1002,8 @@ impl Collect<'_> {
                     return;
                 }
                 let fields: Vec<Entity> = d
+                    .get_definition()
+                    .unwrap_or(d)
                     .get_children()
                     .into_iter()
                     .filter(|f| f.get_kind() == EntityKind::FieldDecl)
@@ -998,9 +1032,17 @@ impl Collect<'_> {
                         k
                     };
                     if k.get_kind() == EntityKind::InitListExpr {
-                        self.init_list(&fkey, ft, k, table, depth + 1);
+                        let nested = if ft.get_canonical_type().get_kind() == TypeKind::Record {
+                            format!("{key}|{}", usr_of(&f))
+                        } else {
+                            fkey
+                        };
+                        self.init_list(&nested, ft, k, table, depth + 1);
                     } else if fnish(ft, 0) {
                         let from = self.eval(k);
+                        if table.is_none() {
+                            self.flow(format!("{key}|{fkey}"), from.clone(), None, None);
+                        }
                         self.flow(fkey, from, table.map(str::to_string), None);
                     }
                 }
@@ -1060,7 +1102,11 @@ impl Collect<'_> {
                     EntityKind::FieldDecl => {
                         if self.in_repo(&r) {
                             if r.get_type().is_some_and(|t| fnish(t, 0)) {
-                                out.push(Val::Slot(format!("v:{}", usr_of(&r))));
+                                let field = format!("v:{}", usr_of(&r));
+                                out.push(match self.field_object(e) {
+                                    Some(object) => Val::Member { object, field },
+                                    None => Val::Slot(field),
+                                });
                             }
                         } else if let Some(b) = e.get_children().into_iter().find(is_expr) {
                             // `it->second`, `p.first`: what the object holds
@@ -1228,6 +1274,51 @@ impl Collect<'_> {
                 }
             }
             _ => Vec::new(),
+        }
+    }
+
+    fn record_alias(&mut self, var: Entity, rhs: Entity) {
+        if var.get_kind() == EntityKind::VarDecl
+            && var.get_type().is_some_and(|t| {
+                matches!(
+                    t.get_canonical_type().get_kind(),
+                    TypeKind::Pointer | TypeKind::LValueReference
+                ) && record_of(t).is_some()
+            })
+        {
+            let object = self.object(rhs);
+            let Some(fs) = &mut self.fs else { return };
+            fs.aliases
+                .entry(usr_of(&var))
+                .and_modify(|old| {
+                    if *old != object {
+                        *old = None;
+                    }
+                })
+                .or_insert(object);
+        }
+    }
+
+    fn field_object(&self, e: Entity) -> Option<String> {
+        self.object(e.get_children().into_iter().find(is_expr)?)
+    }
+
+    fn object(&self, e: Entity) -> Option<String> {
+        let e = strip(e);
+        if e.get_kind() == EntityKind::UnaryOperator {
+            return self.field_object(e);
+        }
+        let r = e.get_reference()?;
+        let t = r.get_type()?.get_canonical_type();
+        let usr = usr_of(&r);
+        match r.get_kind() {
+            EntityKind::ParmDecl if record_of(t).is_some() => param_key(&r),
+            EntityKind::VarDecl if t.get_kind() == TypeKind::Record => Some(format!("v:{usr}")),
+            EntityKind::VarDecl => self.fs.as_ref()?.aliases.get(&usr)?.clone(),
+            EntityKind::FieldDecl if t.get_kind() == TypeKind::Record => {
+                Some(format!("{}|{usr}", self.field_object(e)?))
+            }
+            _ => None,
         }
     }
 
@@ -1518,10 +1609,25 @@ impl Collect<'_> {
     }
 
     fn assign(&mut self, l: Entity, r: Entity) {
+        let lhs = strip(l);
+        if lhs.get_kind() == EntityKind::DeclRefExpr
+            && let Some(var) = lhs.get_reference()
+        {
+            self.record_alias(var, r);
+        }
         let to = self.lhs(l);
         if !to.is_empty() {
             let from = self.eval(r);
             for k in to {
+                if lhs.get_kind() == EntityKind::MemberRefExpr
+                    && let Some(fs) = &self.fs
+                    && let Some(obj) = self.field_object(lhs)
+                    && !from.is_empty()
+                {
+                    self.out
+                        .stores
+                        .push((fs.owner.clone(), obj, k.clone(), from.clone()));
+                }
                 self.flow(k, from.clone(), None, None);
             }
         }
@@ -1625,9 +1731,11 @@ impl Collect<'_> {
         let inside = self.in_repo(&o);
         // a standard function object called: `f(x)`, `later()`
         if !inside && name == "operator()" && kind == EntityKind::Method {
-            let class = r.get_semantic_parent().map(origin);
-            if let (Some(obj), Some(_), Some(owner)) =
-                (obj, class.and_then(|p| std_name(&p)), owner)
+            if let (Some(obj), Some(owner)) = (obj, owner)
+                && strip(obj)
+                    .get_type()
+                    .and_then(std_class)
+                    .is_some_and(|class| FN_OBJECTS.contains(&class.as_str()))
             {
                 self.site(owner, at, SiteKind::Dyn, obj, true, &c);
             }
@@ -1663,8 +1771,13 @@ impl Collect<'_> {
         }
         let usr = k.o.get_usr().map(|u| u.0).unwrap_or_default();
         let dynamic = c.is_dynamic_call();
+        let mut actuals = Vec::new();
         for (i, a) in k.args.iter().enumerate() {
             let from = self.eval(*a);
+            let object = self.object(*a);
+            if object.is_some() || !from.is_empty() {
+                actuals.push((i, object, from.clone()));
+            }
             self.flow(
                 format!("p:{usr}#{i}"),
                 from,
@@ -1681,6 +1794,8 @@ impl Collect<'_> {
             usr,
             dynamic,
             fwd,
+            actuals,
+            in_lambda: self.fs.as_ref().is_some_and(|fs| fs.lambda > 0),
             obj: objp,
             obj_t,
         });
@@ -1814,6 +1929,7 @@ impl Collect<'_> {
             at,
             kind: SiteKind::Call,
             from: fns,
+            in_lambda: self.fs.as_ref().is_some_and(|fs| fs.lambda > 0),
             moved: Vec::new(),
             lambda: false,
             inline_timer: false,
@@ -2002,6 +2118,7 @@ impl Collect<'_> {
             at,
             kind,
             from,
+            in_lambda: self.fs.as_ref().is_some_and(|fs| fs.lambda > 0),
             moved: Vec::new(),
             lambda: false,
             inline_timer: false,
@@ -2035,6 +2152,7 @@ impl Collect<'_> {
                 at,
                 kind,
                 from: Vec::new(),
+                in_lambda: false,
                 moved,
                 lambda: true,
                 inline_timer,
@@ -2051,6 +2169,7 @@ impl Collect<'_> {
             at,
             kind,
             from,
+            in_lambda: self.fs.as_ref().is_some_and(|fs| fs.lambda > 0),
             moved: Vec::new(),
             lambda: false,
             inline_timer: false,
@@ -2441,8 +2560,8 @@ fn flows(
                             }
                         }
                     }
-                    Val::Slot(_) | Val::Ret { .. } if !first => {}
-                    Val::Slot(k) => {
+                    _ if !first => {}
+                    Val::Slot(k) | Val::Member { field: k, .. } => {
                         for t in &to {
                             next.entry(k.clone()).or_default().push(t.clone());
                         }
@@ -2502,7 +2621,7 @@ fn held_of(
             .map(|i| (i, None, true))
             .into_iter()
             .collect(),
-        Val::Slot(k) => held
+        Val::Slot(k) | Val::Member { field: k, .. } => held
             .get(k)
             .into_iter()
             .flatten()
@@ -2521,14 +2640,179 @@ fn held_of(
     }
 }
 
+/// Resolve a setter's receiver and callback against the same call, including forwarding wrappers.
+#[derive(Default)]
+struct Bindings<'a> {
+    incoming: HashMap<usize, Vec<(usize, usize, &'a CallFact)>>,
+    aliases: HashMap<&'a str, Option<&'a Val>>,
+}
+
+fn formal(slot: &str) -> Option<usize> {
+    slot.strip_prefix("p:")?.rsplit_once('#')?.1.parse().ok()
+}
+
+type Bound = (usize, usize, Option<String>, Option<Val>);
+
+impl<'a> Bindings<'a> {
+    fn new(tus: &'a [crate::parse::Tu], ix: &Index, held: &mut HashMap<String, Held>) -> Self {
+        let mut b = Self::default();
+        for (unit, tu) in tus.iter().enumerate() {
+            for flow in tu.indirect.flows.iter().filter(|f| f.local) {
+                let one = match flow.from.as_slice() {
+                    [v] => Some(v),
+                    _ => None,
+                };
+                let alias = b.aliases.entry(&flow.to).or_insert(one);
+                if *alias != one {
+                    *alias = None;
+                }
+            }
+            for call in &tu.indirect.calls {
+                let Some(caller) = ix.owner(&call.owner) else {
+                    continue;
+                };
+                for target in ix.targets(&call.usr, call.dynamic, Some(caller), unit) {
+                    b.incoming
+                        .entry(target)
+                        .or_default()
+                        .push((caller, unit, call));
+                }
+            }
+        }
+        for (unit, tu) in tus.iter().enumerate() {
+            for (owner, object, field, vals) in &tu.indirect.stores {
+                let Some(f) = ix.owner(owner) else { continue };
+                for val in vals {
+                    for (caller, u, obj, v) in b.expand(f, unit, Some(object), Some(val)) {
+                        if let (Some(obj), Some(v)) = (obj, v) {
+                            let targets = held_of(ix, held, &v, caller, u);
+                            if !targets.is_empty() {
+                                held.entry(format!("{obj}|{field}"))
+                                    .or_default()
+                                    .extend(targets.into_iter().map(|(i, t, _)| (i, t)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    fn origin<'v>(&'v self, mut v: &'v Val) -> &'v Val {
+        let mut seen = HashSet::new();
+        while let Val::Slot(k) = v
+            && let Some(Some(next)) = self.aliases.get(k.as_str())
+            && seen.insert(k)
+        {
+            v = next;
+        }
+        v
+    }
+
+    fn expand(
+        &self,
+        f: usize,
+        unit: usize,
+        object: Option<&str>,
+        value: Option<&Val>,
+    ) -> Vec<Bound> {
+        let mut work = vec![(f, unit, object.map(str::to_owned), value.cloned())];
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        while let Some((f, u, object, value)) = work.pop() {
+            let value = value.as_ref().map(|v| self.origin(v).clone());
+            if !seen.insert((f, u, object.clone(), value.clone())) {
+                continue;
+            }
+            let obj = object.as_deref().unwrap_or_default();
+            let (root, path) = obj.split_once('|').unwrap_or((obj, ""));
+            let receiver = formal(root);
+            let callback = match &value {
+                Some(Val::Slot(k)) => formal(k),
+                _ => None,
+            };
+            let incoming = self
+                .incoming
+                .get(&f)
+                .filter(|_| receiver.is_some() || callback.is_some());
+            let Some(calls) = incoming else {
+                out.push((f, u, object, value));
+                continue;
+            };
+            for &(caller, unit, call) in calls {
+                let arg = |i| call.actuals.iter().find(|a| a.0 == i);
+                let obj = match receiver {
+                    None => object.clone(),
+                    Some(i) => arg(i).and_then(|a| a.1.clone()).map(|obj| {
+                        if path.is_empty() {
+                            obj
+                        } else {
+                            format!("{obj}|{path}")
+                        }
+                    }),
+                };
+                let next = if call.in_lambda { &mut out } else { &mut work };
+                if let Some(i) = callback {
+                    for actual in arg(i).into_iter().flat_map(|a| &a.2) {
+                        next.push((caller, unit, obj.clone(), Some(actual.clone())));
+                    }
+                } else {
+                    next.push((caller, unit, obj, value.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn attributed(
+        &self,
+        ix: &Index,
+        held: &HashMap<String, Held>,
+        f: usize,
+        u: usize,
+        v: &Val,
+    ) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (caller, unit, _, v) in self.expand(f, u, None, Some(v)) {
+            let Some(v) = v else { continue };
+            let before = out.len();
+            let mut unknown = BTreeSet::new();
+            if let Val::Member { object, field } = &v {
+                for (consumer, _, obj, _) in self.expand(caller, unit, Some(object), None) {
+                    if let Some(targets) = obj.and_then(|obj| held.get(&format!("{obj}|{field}"))) {
+                        out.extend(targets.iter().map(|(t, _)| (consumer, *t)));
+                    } else {
+                        unknown.insert(consumer);
+                    }
+                }
+            }
+            // Keep an unbound worker's edge at the worker. In a mixed set of callers,
+            // limit pooled targets to the callers whose receiver is unknown.
+            if out.len() == before {
+                unknown = BTreeSet::from([caller]);
+            }
+            for source in unknown {
+                out.extend(
+                    held_of(ix, held, &v, caller, unit)
+                        .into_iter()
+                        .map(|r| (source, r.0)),
+                );
+            }
+        }
+        out
+    }
+}
+
 /// The edges and timers of the sites, each once, in function and source order; the sites that
 /// reach nothing are counted and listed.
 fn site_edges(
     tus: &[crate::parse::Tu],
     ix: &Index,
-    held: &HashMap<String, Held>,
+    held: &mut HashMap<String, Held>,
     report: &mut Report,
 ) -> (Vec<Found>, Vec<Timer>, Vec<String>) {
+    let bindings = Bindings::new(tus, ix, held);
     let mut sites: Vec<(usize, usize, &Site)> = Vec::new();
     let mut seen = HashSet::new();
     for (unit, tu) in tus.iter().enumerate() {
@@ -2592,7 +2876,17 @@ fn site_edges(
             report.sites_with_targets += 1;
         }
         let via = (s.kind == SiteKind::Dyn).then(|| via(s, &reach)).flatten();
-        for t in targets {
+        let mut pairs = Vec::new();
+        if s.kind == SiteKind::Dyn && !s.in_lambda {
+            for v in &s.from {
+                pairs.extend(bindings.attributed(ix, held, *from, *unit, v));
+            }
+        }
+        if pairs.is_empty() {
+            pairs.extend(targets.into_iter().map(|t| (*from, t)));
+        }
+        dedup(&mut pairs);
+        for (source, t) in pairs.into_iter().filter(|(src, t)| src != t) {
             let direct = reach.iter().filter(|r| r.0 == t).all(|r| r.2);
             let (kind, inferred) = match s.kind {
                 SiteKind::Dyn => (EdgeKind::Dyn, true),
@@ -2600,7 +2894,7 @@ fn site_edges(
                 SiteKind::Call => (EdgeKind::Call, false),
             };
             edges.push(Found {
-                from: *from,
+                from: source,
                 to: t,
                 kind,
                 via: via.clone(),
@@ -2633,7 +2927,7 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
 
     laps.lap("fixpoint");
     // 2. sites, each once, in function and source order
-    let (mut edges, timers, mut unresolved_at) = site_edges(tus, &ix, &held, &mut report);
+    let (mut edges, timers, mut unresolved_at) = site_edges(tus, &ix, &mut held, &mut report);
     // 17-2: a set beside the list, which keeps its order
     let mut listed: HashSet<String> = unresolved_at.iter().cloned().collect();
     for tu in tus {
