@@ -1096,11 +1096,9 @@ impl<'tu> Walker<'_, 'tu> {
                 if callee
                     .and_then(|k| k.get_reference()?.get_name())
                     .and_then(|n| n.strip_prefix("operator").map(str::to_string))
-                    .is_some_and(|op| {
-                        !op.is_empty() && op.chars().all(|ch| "+-*/%^&|~!=<>".contains(ch))
-                    })
+                    .is_some_and(|op| op.chars().all(|ch| "+-*/%^&|~!=<>".contains(ch)))
                     && c.get_arguments()
-                        .is_some_and(|args| !args.is_empty() && args.iter().all(scalar_operand))
+                        .is_some_and(|args| args.iter().all(scalar_operand))
                 {
                     sites.conversions += 1;
                     continue;
