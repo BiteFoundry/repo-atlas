@@ -4,6 +4,29 @@ use atlas_model::schema::{BaseCommit, Confidence, EdgeKind, Repo};
 use serde_json::json;
 use std::{env, fs, path::Path, process::Command};
 
+fn options<'a>(root: &Path, db: std::path::PathBuf, config: &'a Config) -> Options<'a> {
+    Options {
+        dir: root.into(),
+        compile_commands: Some(db),
+        worker: None,
+        jobs: 1,
+        repo: Repo {
+            name: "mono-ir".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config,
+    }
+}
+
 #[test]
 fn cached_ir_promotes_a_call_through_an_excluded_header_and_filters_template_overloads() {
     if !Command::new("clang++")
@@ -69,26 +92,7 @@ int invoke_any(Root* p) { return p->run(); }
         )
         .unwrap();
         atlas_cpp::build_with(
-            &Options {
-                dir: root.into(),
-                compile_commands: Some(db),
-                worker: None,
-                jobs: 1,
-                repo: Repo {
-                    name: "mono-ir".into(),
-                    badge: None,
-                    example: None,
-                    version: None,
-                    lang: None,
-                },
-                commit: BaseCommit {
-                    sha: "0000000".into(),
-                    title: None,
-                    pr: None,
-                    merged_at: None,
-                },
-                config,
-            },
+            &options(root, db, config),
             &Extra {
                 cache: Some(&cache),
                 cmake_build: None,
@@ -177,4 +181,237 @@ int invoke_any(Root* p) { return p->run(); }
         .map(|edge| edge.to.as_str())
         .collect();
     assert_eq!(targets, [id_at(6)]);
+}
+
+#[test]
+fn resource_selection_and_ir_outcomes_survive_cache() {
+    let dir = env::temp_dir().join(format!("atlas-cpp-ir-outcomes-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("compile_commands.json");
+    let config = Config::default();
+    let options = options(&dir, db.clone(), &config);
+    let cache = Cache::open(&dir.join("cache")).unwrap();
+    let build = || {
+        atlas_cpp::build_with(
+            &options,
+            &Extra {
+                cache: Some(&cache),
+                cmake_build: None,
+            },
+        )
+        .unwrap()
+        .report
+    };
+    let entry = |name: &str, source: &str, flags: &[&str]| {
+        fs::write(dir.join(name), source).unwrap();
+        let mut args = vec!["clang", "-c"];
+        args.extend_from_slice(flags);
+        args.push(name);
+        json!({"directory":dir,"file":name,"arguments":args})
+    };
+    let plain = entry("plain.c", "int plain(void) { return 1; }", &[]);
+    let resource = entry("app.RC", "1 ICON \"x.ico\"", &[]);
+    fs::write(&db, json!([plain, resource]).to_string()).unwrap();
+    let r = build();
+    assert_eq!(
+        (r.translation_units, r.skipped_units, r.failed_units.len()),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        (r.units_with_ir, r.targets_collected, r.ir_complete),
+        (0, 0, true)
+    );
+    let forced = entry(
+        "forced.rc",
+        "int invoke(int (*f)(void)) { return f(); }",
+        &["-x", "c"],
+    );
+    fs::write(&db, json!([plain, forced, resource]).to_string()).unwrap();
+    let r = build();
+    assert_eq!(
+        (
+            r.translation_units,
+            r.skipped_units,
+            r.units_with_ir,
+            r.targets_collected,
+            r.ir_complete
+        ),
+        (2, 1, 1, 1, true),
+        "{r:?}"
+    );
+    let bad = entry(
+        "bad.c",
+        "int bad(int (*f)(void)) { return f(); }",
+        &[
+            "-Xclang",
+            "-mlink-builtin-bitcode",
+            "-Xclang",
+            "missing-atlas.bc",
+        ],
+    );
+    fs::write(&db, json!([plain, forced, bad, resource]).to_string()).unwrap();
+    for pass in 0..2 {
+        let r = build();
+        assert_eq!(
+            (
+                r.units_with_errors,
+                r.units_with_ir,
+                r.targets_collected,
+                r.ir_complete
+            ),
+            (0, 1, 1, false),
+            "{r:?}"
+        );
+        assert_eq!(r.ir_errors.len(), 1);
+        assert!(
+            r.ir_errors[0].contains("bad.c") && r.ir_errors[0].contains("missing-atlas.bc"),
+            "{:?}",
+            r.ir_errors
+        );
+        if pass == 1 {
+            assert_eq!(r.cache.unwrap().hits, 3);
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn specialization_sites_and_pointer_classification() {
+    let dir = env::temp_dir().join(format!("atlas-cpp-ir-sites-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = r#"typedef unsigned long long uint64_t;
+struct R { void (*fn)(int); virtual int run() { return 0; } };
+struct A : R { int run() override { return 1; } };
+struct B : R { int run() override { return 2; } };
+template<class T> uint64_t convert(T x,R record) { (*record.fn)(x); return uint64_t{x}; }
+int member(R* r, int (R::*m)()) { return (r->*m)(); }
+int left(int v) { return v; }
+int right(double v) { return int(v); }
+int discarded(long v) { return int(v); }
+template<class T> int pick(T x) {
+    if constexpr(sizeof(T)==sizeof(int)) return left(x); else if constexpr(sizeof(T)==sizeof(double)) return right(x); else return discarded(x);
+}
+int mixed(R *r) { return left(1) + r->run(); }
+template<class T> int unknown(T t) { return (t.missing)(); }
+int main() { A a; B b; return pick(1) + pick(1.0) + mixed(&a) + mixed(&b); }
+"#;
+    fs::write(dir.join("sites.cpp"), source).unwrap();
+    let db = dir.join("compile_commands.json");
+    fs::write(&db,json!([{"directory":dir,"file":"sites.cpp","arguments":["clang++","-std=c++17","-c","sites.cpp"]}]).to_string()).unwrap();
+    let config = Config::default();
+    let options = options(&dir, db, &config);
+    let built = atlas_cpp::build(&options).unwrap();
+    let report = &built.report;
+    assert_eq!(
+        (report.units_with_ir, report.units_with_errors),
+        (1, 0),
+        "{report:?}"
+    );
+    assert_eq!(
+        (report.call_sites.indirect, report.call_sites.conversions),
+        (2, 1),
+        "{report:?}"
+    );
+    assert!(!report.unresolved_call_sites.is_empty());
+    assert!(report.unresolved_call_sites.iter().all(|s| {
+        s.split_once(' ')
+            .is_some_and(|(_, name)| !name.trim().is_empty())
+    }));
+    let edge = |from: &str, to: &str| {
+        built
+            .atlas
+            .base
+            .edges
+            .iter()
+            .any(|e| e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    assert!(edge("::pick", "::left") && edge("::pick", "::right"));
+    assert!(!edge("::pick", "::discarded"));
+    assert!(edge("::mixed", "::left") && edge("::mixed", "A::run") && edge("::mixed", "B::run"));
+    // With one specialization lacking debug information, both the ordinary
+    // direct call and the source-possible discarded candidate must survive.
+    fs::write(dir.join("sites.cpp"),format!("{source}\ntemplate<> __attribute__((nodebug)) int pick<char>(char x) {{return discarded(x);}}\n")).unwrap();
+    let partial = atlas_cpp::build(&options).unwrap();
+    assert_eq!(
+        (
+            partial.report.units_with_ir,
+            partial.report.units_with_errors
+        ),
+        (1, 0)
+    );
+    assert!(
+        partial
+            .atlas
+            .base
+            .edges
+            .iter()
+            .any(|e| e.from.ends_with("::pick(T)") && e.to.ends_with("::discarded"))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn scan_preserves_vtable_owners_and_mediated_site_evidence() {
+    use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units, parse_unit_ir};
+    let source = r#"
+@_ZTV1A = constant [1 x ptr] [ptr @one]
+@storage = constant [2 x ptr] [ptr @"??_R4B@@", ptr @two]
+@"??_7B@@6B@" = alias ptr, ptr @storage
+define void @first() !dbg !1 {
+  call void @wrap(), !dbg !4
+}
+define void @second() !dbg !1 {
+  call void @two(), !dbg !4
+}
+define void @wrap() !dbg !5 {
+  call void @one()
+}
+define void @one() !dbg !2 {
+}
+define void @two() !dbg !3 {
+}
+!1 = distinct !DISubprogram(name: "caller", file: !10, line: 1)
+!2 = distinct !DISubprogram(name: "one", file: !10, line: 2)
+!3 = distinct !DISubprogram(name: "two", file: !10, line: 3)
+!4 = !DILocation(line: 8, scope: !1)
+!5 = distinct !DISubprogram(name: "wrap", file: !11, line: 1)
+!10 = !DIFile(filename: "sites.cc", directory: "")
+!11 = !DIFile(filename: "adapter.h", directory: "")
+"#;
+    let mut index = DebugIndex::new_cpp([
+        ("sites.cc", 1, "caller", "caller", ""),
+        ("sites.cc", 2, "one", "one", ""),
+        ("sites.cc", 3, "two", "two", ""),
+    ]);
+    index.track_trait_lines([(0, 8)]);
+    let scan = |ir: &str| {
+        contract_units(
+            &[parse_unit_ir(ir.as_bytes(), Path::new("."), Lang::Cpp).unwrap()],
+            &index,
+            Lang::Cpp,
+        )
+    };
+    let result = scan(source);
+    assert_eq!(result.vtable_owners["_ZTV1A"], ["one".to_owned()].into());
+    assert_eq!(
+        result.vtable_owners["??_7B@@6B@"],
+        ["two".to_owned()].into()
+    );
+    assert_eq!(
+        result.call_sites["caller"][&8].targets,
+        ["one".to_owned(), "two".to_owned()].into()
+    );
+    for partial in [
+        source.replace("@one()\n}", "%cb()\n}"),
+        source.replace("@two(), !dbg !4", "@two()"),
+        source.replace("!DILocation(line: 8", "!DILocation(line: 0"),
+    ] {
+        assert!(
+            scan(&partial)
+                .call_sites
+                .get("caller")
+                .and_then(|sites| sites.get(&8))
+                .is_none_or(|s| s.incomplete)
+        );
+    }
 }

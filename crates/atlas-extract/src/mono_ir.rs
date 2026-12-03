@@ -148,7 +148,8 @@ impl DebugIndex {
         }
     }
 
-    pub(crate) fn track_trait_lines(&mut self, lines: impl IntoIterator<Item = CallLine>) {
+    /// Track source calls by the ordinal of their function in this debug index.
+    pub fn track_trait_lines(&mut self, lines: impl IntoIterator<Item = CallLine>) {
         self.trait_lines.extend(lines);
     }
 }
@@ -169,6 +170,14 @@ pub struct Scan {
     #[serde(skip)]
     pub registrations: BTreeSet<(String, String)>,
     pub vtable_targets: BTreeSet<String>,
+    /// ABI vtable symbol (including MSVC aliases) to its projected method IDs.
+    #[serde(skip)]
+    pub vtable_owners: BTreeMap<String, BTreeSet<String>>,
+    #[serde(skip)]
+    pub dead_nrvo: HashMap<String, HashSet<String>>,
+    /// Mapped targets and remaining uncertainty for each requested C++ call line.
+    #[serde(skip)]
+    pub call_sites: HashMap<String, HashMap<u32, CppCallSite>>,
     pub mono_targets: BTreeSet<String>,
     pub unresolved_targets: BTreeSet<String>,
     pub ambiguous_debug_map: usize,
@@ -253,6 +262,10 @@ pub struct UnitIr {
     definitions: Vec<RawDefinition>,
     vtable: HashSet<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    cpp_tables: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    dead_cleanups: HashSet<usize>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     rust_tables: HashMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     table_args: HashMap<usize, Vec<String>>,
@@ -260,6 +273,18 @@ pub struct UnitIr {
     generic_subprograms: HashMap<u32, u32>,
     metadata: Metadata,
     ssa: usize,
+}
+
+impl UnitIr {
+    /// A body without its subprogram can be an unaccounted-for specialization.
+    pub fn has_body_debug(&self) -> bool {
+        let subprograms: HashSet<_> = self.metadata.subprograms.iter().map(|s| s.0).collect();
+        !self.metadata.files.is_empty()
+            && self
+                .definitions
+                .iter()
+                .all(|d| d.debug.is_some_and(|sp| subprograms.contains(&sp)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -316,6 +341,8 @@ struct Metadata {
     unit: Option<u32>,
     subprograms: Vec<(u32, Option<u32>, u32, String)>,
     scopes: HashMap<u32, u32>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    scope_files: HashMap<u32, u32>,
     locations: HashMap<u32, Location>,
 }
 
@@ -567,6 +594,90 @@ fn scan_lines(mut reader: impl BufRead, mut visit: impl FnMut(&[u8])) -> io::Res
     }
 }
 
+/// For a register return, follow the final load back to Clang's named return
+/// alloca, optionally through the GEP used to coerce a small aggregate.
+fn returns_named_alloca(body: &str) -> Option<bool> {
+    let mut tail = body.lines().rev().map(str::trim).filter(|s| !s.is_empty());
+    let value = tail
+        .next()?
+        .strip_prefix("ret ")?
+        .split(',')
+        .next()?
+        .split_whitespace()
+        .last()?;
+    let (result, load) = tail.next()?.split_once(" = load ")?;
+    let ptr = load.split_once(", ptr ")?.1.split(',').next()?;
+    Some(
+        value == result
+            && (ptr == "%retval"
+                || tail
+                    .next()?
+                    .split_once(" = getelementptr ")
+                    .is_some_and(|(p, g)| p == ptr && g.contains(", ptr %retval,"))),
+    )
+}
+
+/// Clang -O0 writes true immediately before loading its NRVO flag. The false
+/// successor must have no other entry, and the cleanup must use the return slot.
+fn nrvo_cleanup(header: &str, body: &str, first: usize) -> Option<usize> {
+    let slot = if header.is_empty() {
+        returns_named_alloca(body)?.then_some("%retval")?
+    } else {
+        let param = header.split_once(" sret(")?.1.split_once(')')?.1;
+        param.split([',', ')']).next()?.split_whitespace().last()?
+    };
+    // Match adjacent instructions in the guard block. The store therefore
+    // dominates the load for every incoming path, even after an invoke.
+    static GUARD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?m)^\s*store i1 true, ptr (%[-.$\w]+),[^\n]*\n",
+            r"\s*(%[-.$\w]+) = load i1, ptr (%[-.$\w]+),[^\n]*\n",
+            r"\s*br i1 (%[-.$\w]+), label (%[-.$\w]+), label %([-.$\w]+)[^\n]*\n",
+            r"\s*([-.$\w]+):[^\n]*\n\s*([^\r\n]+)",
+        ))
+        .unwrap()
+    });
+    for c in GUARD.captures_iter(body) {
+        let (flag, cleanup) = (&c[1], &c[6]);
+        if flag != &c[3] || c[2] != c[4] || c[5][1..] == *cleanup || cleanup != &c[7] {
+            continue;
+        }
+        let instruction = c.get(8)?;
+        let (_, args) = operation(instruction.as_str())?;
+        let (b'@', symbol) = callee(args)? else {
+            continue;
+        };
+        let (_, arg) = args.split_once(symbol)?;
+        if !(symbol.starts_with("??1")
+            || symbol.starts_with("_Z") && (symbol.contains("D1E") || symbol.contains("D2E")))
+            || !arg.split(',').next()?.contains(&format!(" {slot})"))
+        {
+            continue;
+        }
+        let cleanup = format!("%{cleanup}");
+        // Exactly four uses of the address: allocation, initialization, store and load.
+        let operands = body
+            .lines()
+            .map(|l| l.split(';').next().unwrap())
+            .flat_map(|l| l.split(|c: char| !c.is_ascii_alphanumeric() && !"%$._-".contains(c)));
+        if body
+            .lines()
+            .any(|l| l.trim_start().starts_with(&format!("{flag} = alloca i1,")))
+            && body.lines().any(|l| {
+                l.trim_start()
+                    .starts_with(&format!("store i1 false, ptr {flag},"))
+            })
+            && operands.clone().filter(|&word| word == flag).count() == 4
+            && operands.filter(|&word| word == cleanup).count() == 1
+        {
+            return Some(
+                first + memchr::memchr_iter(b'\n', &body.as_bytes()[..instruction.start()]).count(),
+            );
+        }
+    }
+    None
+}
+
 /// Reads one LLVM IR stream and stores workspace debug paths relative to root.
 pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Result<UnitIr> {
     let root = std::path::absolute(root)?
@@ -576,9 +687,12 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
     let mut unit = UnitIr::default();
     let meta = &mut unit.metadata;
     let cpp = lang == Lang::Cpp;
-    let mut vtable_storage = HashMap::new();
+    let mut vtable_storage = HashMap::<String, _>::new();
     let mut vtable_aliases = Vec::new();
     let (mut body, mut pending) = (false, false);
+    let mut return_slot = None;
+    let mut entry = 0;
+    let mut cleanup_body = String::new();
     let mut line_no = 0;
     scan_lines(reader, |bytes| {
         line_no += 1;
@@ -595,10 +709,30 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
                     debug: debug(rest),
                     calls: Vec::new(),
                 });
+                return_slot =
+                    (cpp && rest.contains(" sret(")).then(|| (rest.to_owned(), line_no + 1));
+                entry = line_no + 1;
+                cleanup_body.clear();
                 body = true;
             }
         } else if body {
+            if cpp && line_no == entry && return_slot.is_none() {
+                if bytes.starts_with(b"entry:") {
+                    entry += 1;
+                } else if bytes.trim_ascii_start().starts_with(b"%retval = alloca ") {
+                    return_slot = Some((String::new(), line_no));
+                }
+            }
+            if return_slot.is_some() && !bytes.starts_with(b"}") {
+                cleanup_body.push_str(&String::from_utf8_lossy(bytes));
+            }
             if bytes.starts_with(b"}") {
+                if let Some((header, first)) = return_slot.take()
+                    && cleanup_body.contains("store i1 true,")
+                    && let Some(dead) = nrvo_cleanup(&header, &cleanup_body, first)
+                {
+                    unit.dead_cleanups.insert(dead);
+                }
                 body = false;
             } else if (pending
                 || (bytes.starts_with(b"  ") || bytes.starts_with(b"\t")) && possible_call(bytes))
@@ -650,25 +784,23 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
                 }
             } else if cpp && let Some((symbol, rhs)) = line[1..].split_once(" = ") {
                 let symbol = symbol.trim_matches('"');
+                let slots = || {
+                    vtable_slots(rhs)
+                        .filter(|s| cpp_vtable_method(s))
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                };
                 if symbol.starts_with("??_7") || symbol.starts_with("_ZTV") {
                     if rhs.contains("alias ") {
-                        vtable_aliases.extend(vtable_slots(rhs).take(1).map(str::to_owned));
+                        if let Some(storage) = vtable_slots(rhs).next() {
+                            vtable_aliases.push((symbol.to_owned(), storage.to_owned()));
+                        }
                     } else {
-                        unit.vtable.extend(
-                            vtable_slots(rhs)
-                                .filter(|s| cpp_vtable_method(s))
-                                .map(str::to_owned),
-                        );
+                        unit.cpp_tables.insert(symbol.into(), slots());
                     }
                 } else if rhs.contains("ptr @\"??_R4") {
                     // With MSVC RTTI the named vftable is an alias past the RTTI pointer.
-                    vtable_storage.insert(
-                        symbol.to_owned(),
-                        vtable_slots(rhs)
-                            .filter(|s| cpp_vtable_method(s))
-                            .map(str::to_owned)
-                            .collect::<Vec<_>>(),
-                    );
+                    vtable_storage.insert(symbol.into(), slots());
                 }
             }
         } else if bytes.starts_with(b"!")
@@ -717,6 +849,9 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
                 "!DILexicalBlock" | "!DILexicalBlockFile" => {
                     if let Some(parent) = scope() {
                         meta.scopes.insert(id, parent);
+                        if cpp && let Some(file) = file_id() {
+                            meta.scope_files.insert(id, file);
+                        }
                     }
                 }
                 "!DILocation" => {
@@ -735,11 +870,13 @@ pub fn parse_unit_ir<R: BufRead>(reader: R, root: &Path, lang: Lang) -> io::Resu
             }
         }
     })?;
-    for alias in vtable_aliases {
-        if let Some(slots) = vtable_storage.remove(&alias) {
-            unit.vtable.extend(slots);
+    for (alias, storage) in vtable_aliases {
+        if let Some(slots) = vtable_storage.get(&storage) {
+            unit.cpp_tables.insert(alias, slots.clone());
         }
     }
+    unit.vtable
+        .extend(unit.cpp_tables.values().flatten().cloned());
 
     // A linked dependency can be present in a reused Cargo tree. Use its compile unit,
     // not a workspace filename in one of its inlined frames, to select modules.
@@ -762,12 +899,17 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
     let cpp = lang == Lang::Cpp;
     let mut subprograms = HashMap::new();
     let mut workspace_debug = HashSet::new();
+    let mut unmatched = HashMap::<&str, HashSet<&str>>::new();
+    let mut cpp_files = HashMap::new();
     let symbols: HashMap<_, _> = unit
         .definitions
         .iter()
         .filter_map(|d| d.debug.map(|id| (id, d.symbol.as_str())))
         .collect();
     for (id, file, line, name) in &meta.subprograms {
+        if cpp && let Some(file) = file {
+            cpp_files.insert(*id, *file);
+        }
         let file = file.and_then(|file| meta.files.get(&file));
         if cpp && file.is_some() {
             workspace_debug.insert(*id);
@@ -806,11 +948,28 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
         } else {
             Frame::External
         };
+        if cpp
+            && frame == Frame::External
+            && symbols.contains_key(id)
+            && let Some(file) = file.filter(|f| index.files.contains_key(*f))
+        {
+            unmatched.entry(file).or_default().insert(name);
+        }
         subprograms.insert(*id, frame);
+    }
+    // A specialization whose debug name matches but whose position failed to
+    // project cannot supply negative evidence for that source function.
+    for (file, names) in unmatched {
+        for ((_, name), ids) in &index.files[file] {
+            if names.contains(name.as_str()) {
+                module.unresolved.extend(ids);
+            }
+        }
     }
 
     let mut frames = Vec::new();
     for raw in &unit.definitions {
+        let body_file = raw.debug.and_then(|id| cpp_files.get(&id));
         let frame = if !cpp && drop_glue(&raw.symbol) {
             Frame::Drop
         } else {
@@ -862,10 +1021,24 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
                         scope = outer;
                     }
                     frames.push(subprograms.get(&scope).copied().unwrap_or_default());
-                } else if let Frame::Workspace(from) | Frame::Closure(from) = definition.frame
-                    && index.trait_lines.contains(&(from, line))
-                {
-                    call.trait_line = Some(line);
+                } else if let Frame::Workspace(from) | Frame::Closure(from) = definition.frame {
+                    if cpp {
+                        while let Some(&outer) = meta.scopes.get(&scope) {
+                            if meta
+                                .scope_files
+                                .get(&scope)
+                                .is_some_and(|f| Some(f) != body_file)
+                            {
+                                break;
+                            }
+                            scope = outer;
+                        }
+                        if line != 0 && Some(scope) == definition.raw.debug {
+                            call.trait_line = Some(line);
+                        }
+                    } else if index.trait_lines.contains(&(from, line)) {
+                        call.trait_line = Some(line);
+                    }
                 }
                 location = parent;
             }
@@ -921,15 +1094,65 @@ struct Node<'a> {
     symbol: &'a str,
     frame: Frame,
     calls: Vec<Arc>,
+    incomplete: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct CppCallSite {
+    pub targets: HashSet<String>,
+    pub indirect_ssa: bool,
+    pub incomplete: bool,
+    bodies: usize,
+}
+
+#[derive(Default)]
+struct CppEvidence {
+    owners: BTreeMap<String, BTreeSet<String>>,
+    sites: HashMap<usize, HashMap<u32, CppCallSite>>,
+    bodies: HashMap<usize, usize>,
+    dead: HashMap<usize, HashSet<usize>>,
+}
+
+/// Follow a named adapter until the first workspace functions. Any unknown
+/// leaf or indirect instruction makes this path unsuitable for narrowing.
+fn site_targets(
+    target: usize,
+    nodes: &[Node<'_>],
+    index: &DebugIndex,
+    targets: &mut HashSet<String>,
+) -> bool {
+    let mut complete = true;
+    let mut queue = vec![target];
+    let mut seen = HashSet::new();
+    while let Some(i) = queue.pop() {
+        if let Frame::Workspace(id) = nodes[i].frame {
+            targets.insert(index.ids[id].clone());
+            continue;
+        }
+        complete &= !nodes[i].incomplete && nodes[i].frame == Frame::External;
+        if seen.insert(i) {
+            for arc in &nodes[i].calls {
+                match arc.to {
+                    Target::Node(to) => queue.push(to),
+                    Target::Boundary(id) => {
+                        targets.insert(index.ids[id].clone());
+                    }
+                }
+            }
+        }
+    }
+    complete
 }
 
 fn graph<'a>(
     units: &'a [UnitIr],
     modules: &[Module<'a>],
+    index: &DebugIndex,
     lang: Lang,
     trait_calls: &mut HashMap<CallLine, TraitCalls>,
     registrations: &mut BTreeSet<(usize, usize)>,
-) -> (Vec<Node<'a>>, HashSet<usize>) {
+) -> (Vec<Node<'a>>, HashSet<usize>, CppEvidence) {
+    let mut cpp = CppEvidence::default();
     let mut keys = HashMap::new();
     let mut nodes: Vec<Node<'_>> = Vec::new();
     // A compilation database can describe several executables, each defining main or
@@ -968,6 +1191,7 @@ fn graph<'a>(
                         symbol: &def.raw.symbol,
                         frame: def.frame,
                         calls: Vec::new(),
+                        incomplete: false,
                     });
                     nodes.len() - 1
                 });
@@ -995,6 +1219,13 @@ fn graph<'a>(
                 forwarded.entry(body).or_default().insert(to);
             }
         }
+        for (owner, slots) in &unit.cpp_tables {
+            let targets = cpp.owners.entry(owner.clone()).or_default();
+            targets.extend(slots.iter().filter_map(|s| match frame(s) {
+                Frame::Workspace(id) => Some(index.ids[id].clone()),
+                _ => None,
+            }));
+        }
         let rust_slots = unit.rust_tables.values().flatten();
         for symbol in unit.vtable.iter().chain(rust_slots) {
             if let Frame::Workspace(id) = frame(symbol) {
@@ -1016,7 +1247,8 @@ fn graph<'a>(
                         }
                     }
                 }
-                if call.inline_closure.is_none()
+                if lang == Lang::Rust
+                    && call.inline_closure.is_none()
                     && let Frame::Workspace(from) | Frame::Closure(from) = def.frame
                     && let Some(line) = call.trait_line
                 {
@@ -1038,7 +1270,10 @@ fn graph<'a>(
                 }
                 let to = match call.boundary {
                     Frame::Workspace(id) => Target::Boundary(id),
-                    Frame::Drop | Frame::Boundary | Frame::Closure(_) => continue,
+                    Frame::Drop | Frame::Boundary | Frame::Closure(_) => {
+                        nodes[i].incomplete = true;
+                        continue;
+                    }
                     Frame::External => {
                         let Some(&target) = call
                             .raw
@@ -1046,9 +1281,11 @@ fn graph<'a>(
                             .as_deref()
                             .and_then(|s| keys.get(&key(m, s)))
                         else {
+                            nodes[i].incomplete = true;
                             continue;
                         };
                         if matches!(nodes[target].frame, Frame::Drop | Frame::Boundary) {
+                            nodes[i].incomplete = true;
                             continue;
                         }
                         Target::Node(target)
@@ -1061,6 +1298,7 @@ fn graph<'a>(
                             symbol: &def.raw.symbol,
                             frame: Frame::Closure(owner),
                             calls: Vec::new(),
+                            incomplete: false,
                         });
                         nodes.len() - 1
                     })
@@ -1076,7 +1314,65 @@ fn graph<'a>(
             }
         }
     }
-    (nodes, vtable)
+    if lang == Lang::Cpp {
+        for (m, module) in modules.iter().enumerate() {
+            for def in &module.definitions {
+                let Frame::Workspace(from) = nodes[keys[&key(m, &def.raw.symbol)]].frame else {
+                    continue;
+                };
+                *cpp.bodies.entry(from).or_default() += 1;
+                let sites = cpp.sites.entry(from).or_default();
+                let mapped = def.frame == Frame::Workspace(from)
+                    && def.calls.iter().all(|c| c.trait_line.is_some());
+                let mut seen = HashSet::new();
+                let mut dead = HashSet::new();
+                let mut live = HashSet::new();
+                for call in &def.calls {
+                    let target = call
+                        .raw
+                        .symbol
+                        .as_deref()
+                        .and_then(|s| keys.get(&key(m, s)))
+                        .copied();
+                    if let Frame::Workspace(id) = call.boundary {
+                        live.insert(id);
+                    }
+                    if let Some(Frame::Workspace(id)) = target.map(|i| nodes[i].frame) {
+                        if units[m].dead_cleanups.contains(&call.raw.line) {
+                            dead.insert(id);
+                        } else {
+                            live.insert(id);
+                        }
+                    }
+                    let Some(line) = call
+                        .trait_line
+                        .filter(|&line| index.trait_lines.contains(&(from, line)))
+                    else {
+                        continue;
+                    };
+                    let site = sites.entry(line).or_default();
+                    site.bodies += usize::from(mapped && seen.insert(line));
+                    site.indirect_ssa |= call.raw.symbol.is_none();
+                    match call.boundary {
+                        Frame::Workspace(id) => {
+                            site.targets.insert(index.ids[id].clone());
+                        }
+                        Frame::External => {
+                            site.incomplete |= !target
+                                .is_some_and(|i| site_targets(i, &nodes, index, &mut site.targets))
+                        }
+                        _ => site.incomplete = true,
+                    }
+                }
+                dead.retain(|id| !live.contains(id));
+                cpp.dead
+                    .entry(from)
+                    .and_modify(|old| old.retain(|id| dead.contains(id)))
+                    .or_insert(dead);
+            }
+        }
+    }
+    (nodes, vtable, cpp)
 }
 
 fn contract(nodes: &[Node<'_>], lang: Lang) -> BTreeMap<(usize, usize, bool), Vec<Arc>> {
@@ -1168,9 +1464,32 @@ pub fn contract_units(units: &[UnitIr], index: &DebugIndex, lang: Lang) -> Scan 
         .collect();
     let mut trait_calls = HashMap::new();
     let mut registrations = BTreeSet::new();
-    let (nodes, vtable) = graph(units, &modules, lang, &mut trait_calls, &mut registrations);
+    let (nodes, vtable, mut cpp) = graph(
+        units,
+        &modules,
+        index,
+        lang,
+        &mut trait_calls,
+        &mut registrations,
+    );
     let id = |i: usize| index.ids[i].clone();
-    let mut pairs: Vec<_> = contract(&nodes, lang)
+    let unresolved: HashSet<_> = modules
+        .iter()
+        .flat_map(|m| m.unresolved.iter().copied())
+        .collect();
+    for (from, sites) in &mut cpp.sites {
+        for site in sites.values_mut() {
+            site.incomplete |= site.indirect_ssa
+                || site.targets.is_empty()
+                || site.bodies != cpp.bodies[from]
+                || unresolved.contains(from);
+        }
+    }
+    let paths = contract(&nodes, lang);
+    for (&from, dead) in &mut cpp.dead {
+        dead.retain(|&to| !unresolved.contains(&from) && !paths.contains_key(&(from, to, false)));
+    }
+    let mut pairs: Vec<_> = paths
         .into_iter()
         .map(|((from, to, direct), chain)| Pair {
             from: id(from),
@@ -1210,12 +1529,21 @@ pub fn contract_units(units: &[UnitIr], index: &DebugIndex, lang: Lang) -> Scan 
             .flat_map(|m| m.mono.iter().copied())
             .map(id)
             .collect(),
-        vtable_targets: vtable.into_iter().map(id).collect(),
-        unresolved_targets: modules
-            .iter()
-            .flat_map(|m| m.unresolved.iter().copied())
-            .map(id)
+        vtable_owners: cpp.owners,
+        call_sites: cpp
+            .sites
+            .into_iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(from, s)| (id(from), s))
             .collect(),
+        dead_nrvo: cpp
+            .dead
+            .into_iter()
+            .filter(|(_, targets)| !targets.is_empty())
+            .map(|(from, targets)| (id(from), targets.into_iter().map(id).collect()))
+            .collect(),
+        vtable_targets: vtable.into_iter().map(id).collect(),
+        unresolved_targets: unresolved.into_iter().map(id).collect(),
         ambiguous_debug_map: modules.iter().map(|m| m.ambiguous).sum(),
         indirect_ssa_calls: units.iter().map(|u| u.ssa).sum(),
         ir_bytes: 0,

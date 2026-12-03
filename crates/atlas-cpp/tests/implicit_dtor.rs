@@ -447,3 +447,100 @@ fn cpp_precise_fixture_emits_scoped_guard_dtor_without_cmake() {
         );
     }
 }
+
+#[test]
+fn nrvo_return_slot_preserves_competing_objects_and_exception_cleanups() {
+    let dir = temp("nrvo");
+    let built = build_fixture(
+        &dir,
+        &[(
+            "nrvo.cpp",
+            r#"
+extern void observe();
+extern void drop() noexcept;
+struct G { G() {} ~G() { drop(); } };
+G plain() { G result; return result; }
+G competing() { G result; G extra; return result; }
+G exceptional() { G result; observe(); return result; }
+G param(G moved) { G result; return result; }
+int call(int (*cb)()) { return cb(); }
+int main() { plain(); competing(); exceptional(); param(G{}); }
+"#,
+        )],
+    );
+    assert_eq!(
+        built.report.units_with_ir, 1,
+        "{:?}",
+        built.report.ir_errors
+    );
+    for (name, live) in [
+        ("plain", false),
+        ("competing", true),
+        ("exceptional", true),
+        ("param", true),
+    ] {
+        let from = format!("dtor-fixture::{name}");
+        assert_eq!(
+            find_edge(&built.atlas.base.edges, &from, "dtor-fixture::G::~G").is_some(),
+            live,
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn named_register_return_requires_private_flag_and_unique_cleanup_entry() {
+    use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units, parse_unit_ir};
+    let ir = r#"define i32 @make() !dbg !1 {
+entry:
+  %retval = alloca %struct.G, align 4
+  %nrvo = alloca i1, align 1
+  store i1 false, ptr %nrvo, align 1
+  store i1 true, ptr %nrvo, align 1
+  %v = load i1, ptr %nrvo, align 1
+  br i1 %v, label %done, label %cleanup
+
+cleanup: ; preds = %entry
+  call void @_ZN1GD1Ev(ptr %retval)
+  br label %done
+
+done:
+  %p = getelementptr inbounds %struct.G, ptr %retval, i32 0, i32 0
+  %r = load i32, ptr %p, align 4
+  ret i32 %r
+}
+define void @_ZN1GD1Ev(ptr %this) !dbg !2 {
+  ret void
+}
+!1 = distinct !DISubprogram(name: "make", file: !10, line: 1)
+!2 = distinct !DISubprogram(name: "~G", file: !10, line: 2)
+!10 = !DIFile(filename: "a.cc", directory: "")
+"#;
+    let ix = DebugIndex::new_cpp([
+        ("a.cc", 1, "make", "make", ""),
+        ("a.cc", 2, "dtor", "G::~G", ""),
+    ]);
+    let dead = |source: &str| {
+        let unit = parse_unit_ir(source.as_bytes(), Path::new("."), Lang::Cpp).unwrap();
+        contract_units(&[unit], &ix, Lang::Cpp)
+            .dead_nrvo
+            .get("make")
+            .is_some_and(|set| set.contains("dtor"))
+    };
+    assert!(dead(ir));
+    for different in [
+        ir.replace(
+            "store i1 true,",
+            "call void @escape(ptr %nrvo)\n  store i1 true,",
+        ),
+        ir.replace(
+            "store i1 true,",
+            "br i1 %other, label %set, label %cleanup\nset:\n  store i1 true,",
+        ),
+        ir.replace("ret i32 %r", "ret i32 0"),
+        ir.replace("store i1 true,", "store i1 false,"),
+    ] {
+        assert!(!dead(&different));
+    }
+}

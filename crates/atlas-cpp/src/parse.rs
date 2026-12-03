@@ -244,6 +244,9 @@ pub struct Tu {
     /// Compiled definitions and call evidence, with checkout-relative debug paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ir: Option<UnitIr>,
+    /// A qualified unit has either IR or the driver/read error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ir_error: Option<String>,
     /// routes, gRPC services and client requests (C2-4)
     #[serde(default, skip_serializing_if = "crate::http::TuHttp::is_empty")]
     pub http: crate::http::TuHttp,
@@ -511,7 +514,15 @@ impl Parser {
             } else {
                 &self.cpp_driver
             };
-            tu.ir = driver.as_ref().and_then(|d| emit_ir(unit, scope, &args, d));
+            let name = if tu.c { "clang" } else { "clang++" };
+            match driver
+                .as_ref()
+                .ok_or_else(|| format!("{name} driver missing"))
+                .and_then(|d| emit_ir(unit, scope, &args, d).map_err(|e| format!("{name}: {e}")))
+            {
+                Ok(ir) => tu.ir = Some(ir),
+                Err(reason) => tu.ir_error = Some(reason),
+            }
         }
         prof.lap("mono_ir");
         prof.finish(&tu);
@@ -541,7 +552,7 @@ fn driver(name: &str) -> Option<PathBuf> {
         .and_then(|p| std::path::absolute(p).ok())
 }
 
-fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], driver: &Path) -> Option<UnitIr> {
+fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], driver: &Path) -> std::io::Result<UnitIr> {
     let mut clang = Command::new(driver)
         .current_dir(&unit.dir)
         .args(args)
@@ -561,20 +572,33 @@ fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], driver: &Path) -> Option
         .arg(&unit.file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped())
+        .spawn()?;
     let stdout = clang.stdout.take().unwrap();
-    let ir = mono_ir::parse_unit_ir(
-        BufReader::with_capacity(256 * 1024, stdout),
-        &scope.root,
-        Lang::Cpp,
-    );
-    if clang.wait().ok()?.success() {
-        ir.ok()
-    } else {
-        None
-    }
+    std::thread::scope(|s| {
+        let ir = s.spawn(move || {
+            mono_ir::parse_unit_ir(
+                BufReader::with_capacity(256 * 1024, stdout),
+                &scope.root,
+                Lang::Cpp,
+            )
+        });
+        let output = clang.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr
+                .lines()
+                .find(|l| l.contains("error:"))
+                .or_else(|| stderr.lines().next())
+                .unwrap_or("");
+            return Err(std::io::Error::other(format!(
+                "{} {}",
+                output.status,
+                reason.chars().take(320).collect::<String>()
+            )));
+        }
+        ir.join().expect("IR reader")
+    })
 }
 
 /// Per-unit phase times on stderr when `ATLAS_CPP_PROFILE` is set (C3-3): one line per unit,
@@ -973,6 +997,10 @@ impl<'tu> Walker<'_, 'tu> {
             );
             let Some(r) = reference else {
                 let callee = c.get_children().into_iter().next();
+                if callee.as_ref().is_some_and(pointer_callee) {
+                    sites.indirect += 1;
+                    continue;
+                }
                 let mut candidates = callee.as_ref().and_then(overload_set).unwrap_or_default();
                 // C3-2: a member call or a construction in a template, looked up in the class
                 // its object's type names
@@ -1030,7 +1058,7 @@ impl<'tu> Walker<'_, 'tu> {
                     .and_then(|l| l.get_expansion_location().file)
                     .and_then(|f| self.scope.relative(&canonical(&f.get_path())))
                     .unwrap_or_default();
-                let name = called_name(&c).unwrap_or_default();
+                let name = called_name(&c).unwrap_or_else(|| format!("{}:{}", at.line, at.col));
                 self.tu
                     .sites
                     .unresolved_at
@@ -1927,6 +1955,15 @@ impl<'tu> Walker<'_, 'tu> {
         let Some(t) = c.get_type() else {
             return Dependent::Unknown;
         };
+        if is_builtin_operand(t)
+            && kids.iter().take_while(|k| !k.is_expression()).any(|k| {
+                k.get_kind() == EntityKind::TypeRef
+                    && k.get_type()
+                        .is_some_and(|ty| ty.get_canonical_type() == t.get_canonical_type())
+            })
+        {
+            return Dependent::Conversion;
+        }
         if t.get_kind() == clang::TypeKind::Dependent {
             return Dependent::Unknown;
         }
@@ -2785,6 +2822,30 @@ fn overload_set<'tu>(callee: &Entity<'tu>) -> Option<Vec<Entity<'tu>>> {
     found
 }
 
+fn pointer_callee(c: &Entity) -> bool {
+    use clang::TypeKind as K;
+    let Some(t) = c.get_type().map(|t| t.get_canonical_type()) else {
+        return false;
+    };
+    if matches!(t.get_kind(), K::Pointer | K::MemberPointer) {
+        return t.get_pointee_type().is_some_and(|p| {
+            matches!(p.get_kind(), K::FunctionPrototype | K::FunctionNoPrototype)
+        });
+    }
+    c.get_kind() == EntityKind::ParenExpr
+        && (matches!(t.get_kind(), K::FunctionPrototype | K::FunctionNoPrototype)
+            && c.get_children()
+                .iter()
+                .any(|k| k.get_kind() == EntityKind::UnaryOperator)
+            || c.get_children().iter().any(|k| {
+                k.get_kind() == EntityKind::BinaryOperator
+                    && k.get_children()
+                        .last()
+                        .and_then(Entity::get_type)
+                        .is_some_and(|rhs| rhs.get_canonical_type().get_kind() == K::MemberPointer)
+            }))
+}
+
 /// The call as written up to its first `(` (`f`, `x.f`, `new T`), for the report.
 fn called_name(c: &Entity) -> Option<String> {
     let tokens = c.get_range()?.tokenize();
@@ -2801,6 +2862,16 @@ fn called_name(c: &Entity) -> Option<String> {
             s.push(' ');
         }
         s.push_str(w);
+    }
+    if s.is_empty() {
+        s = tokens
+            .iter()
+            .take(8)
+            .map(|t| t.get_spelling())
+            .collect::<String>()
+            .chars()
+            .take(80)
+            .collect();
     }
     (!s.is_empty()).then_some(s)
 }

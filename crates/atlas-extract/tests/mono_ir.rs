@@ -446,6 +446,7 @@ define internal void @"caller name"() !dbg !4 {
             "definitions":[{"symbol":"caller name","local":true,"debug":4,"calls":calls}],
             "ssa":1,
             "vtable": if lang == Lang::Cpp { vec!["itanium","msvc"] } else { vec![] },
+            "cpp_tables": if lang == Lang::Cpp { serde_json::json!({"_ZTV1A":["itanium"],"??_7A@@6B@":["msvc"]}) } else { serde_json::json!({}) },
             "rust_tables": if lang == Lang::Rust { serde_json::json!({"vtable.0":["rust_slot"]}) } else { serde_json::json!({}) },
             "metadata":{"files":{},"unit":null,"subprograms":[[4,5,2,"caller"]],
                         "scopes":{},"locations":{"8":{"scope":4,"parent":null,"line":3}}}

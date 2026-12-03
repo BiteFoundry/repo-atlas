@@ -95,6 +95,14 @@ pub struct BuildReport {
     pub failed_units: Vec<String>,
     /// units with error diagnostics (their functions are still read)
     pub units_with_errors: usize,
+    pub units_with_ir: usize,
+    /// Distinct selected targets with a successful IR unit.
+    pub targets_collected: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ir_errors: Vec<String>,
+    /// Every eligible unit succeeded (including a clean build with no eligible units).
+    /// AST failures or errors leave eligibility unknown and make this false.
+    pub ir_complete: bool,
     /// the first error messages, `unit: file:line: message`
     pub errors: Vec<String>,
     /// files with at least one function
@@ -688,6 +696,25 @@ fn select_units(
     let mut out: Vec<(String, Unit)> = all
         .into_iter()
         .filter(|u| build.as_ref().is_none_or(|b| !paths::within(&u.file, b)))
+        .filter(|u| {
+            if !u
+                .file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("rc"))
+            {
+                return true;
+            }
+            let language = u.args.iter().enumerate().rev().find_map(|(i, arg)| {
+                match arg.strip_prefix("-x")? {
+                    "" => u.args.get(i + 1).map(String::as_str),
+                    lang => Some(lang),
+                }
+            });
+            matches!(
+                language,
+                Some("c" | "c++" | "c-header" | "c++-header" | "cpp-output" | "c++-cpp-output")
+            )
+        })
         .filter_map(|u| scope.relative(&u.file).map(|r| (r, u)))
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1344,6 +1371,7 @@ struct Placed<'a> {
 
 /// One edge out of a function before the edge list: where it goes and how.
 struct Site {
+    line: u32,
     to: usize,
     kind: EdgeKind,
     inferred: bool,
@@ -1446,6 +1474,7 @@ fn direct_sites(
             {
                 let dynamic = !overrides.is_empty();
                 out[from].push(Site {
+                    line: c.at.line,
                     to,
                     kind: if dynamic {
                         EdgeKind::Dyn
@@ -1469,6 +1498,7 @@ fn direct_sites(
                         && to != from
                     {
                         out[from].push(Site {
+                            line: c.at.line,
                             to,
                             kind: EdgeKind::Dyn,
                             inferred: true,
@@ -1484,6 +1514,7 @@ fn direct_sites(
                 && to != from
             {
                 let site = Site {
+                    line: 0,
                     to,
                     kind: EdgeKind::Call,
                     inferred: true,
@@ -1624,6 +1655,7 @@ fn resolve_template_contexts<'b>(
         for &(to, is_dyn) in targets {
             if emitted_targets.insert((tpl, to)) {
                 out[tpl].push(Site {
+                    line: 0,
                     to,
                     kind: if is_dyn {
                         EdgeKind::Dyn
@@ -1640,6 +1672,7 @@ fn resolve_template_contexts<'b>(
         for &(st, _) in nexts {
             if !out[sf].iter().any(|s| s.to == st) {
                 out[sf].push(Site {
+                    line: 0,
                     to: st,
                     kind: EdgeKind::Call,
                     inferred: true,
@@ -1893,9 +1926,14 @@ fn merge_mono_ir(
 ) {
     use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units};
 
+    let debug: Vec<_> = tus
+        .iter()
+        .map(|tu| tu.ir.as_ref().is_some_and(|ir| ir.has_body_debug()))
+        .collect();
+    let covered = |from: usize| p.merged[from].units.iter().all(|&i| debug[i]);
     let units: Vec<_> = tus.iter_mut().filter_map(|tu| tu.ir.take()).collect();
     let scan = (!units.is_empty()).then(|| {
-        let index = DebugIndex::new_cpp(
+        let mut index = DebugIndex::new_cpp(
             p.merged
                 .iter()
                 .enumerate()
@@ -1910,27 +1948,51 @@ fn merge_mono_ir(
                     )
                 }),
         );
+        for (id, (_, sites)) in out
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| c2.graph(*i))
+            .enumerate()
+        {
+            index.track_trait_lines(
+                sites
+                    .iter()
+                    .filter(|s| s.inferred && s.line != 0)
+                    .map(|s| (id, s.line)),
+            );
+        }
         contract_units(&units, &index, Lang::Cpp)
     });
+    let dead_dtor = |scan: &atlas_extract::mono_ir::Scan, from: usize, to: usize| {
+        scan.dead_nrvo
+            .get(&p.ids[from])
+            .is_some_and(|targets| targets.contains(&p.ids[to]))
+            && covered(from)
+    };
     if let Some(scan) = &scan {
-        for (from_idx, sites) in out.iter_mut().enumerate() {
+        for (from, sites) in out.iter_mut().enumerate() {
+            if !covered(from) {
+                continue;
+            }
+            let lines = scan.call_sites.get(&p.ids[from]);
             sites.retain(|site| {
-                let from = p.ids[from_idx].as_str();
-                let to = p.ids[site.to].as_str();
-                if site.kind == EdgeKind::Call
-                    && site.inferred
-                    && site.via.is_none()
-                    && !p.merged[from_idx].def.template
-                {
-                    return !scan.defined_ids.contains(from) || scan.contains_pair(from, to);
+                let to = &p.ids[site.to];
+                if site.via.as_deref() == Some("implicit dtor") {
+                    return !dead_dtor(scan, from, site.to);
                 }
-                true
+                !site.inferred
+                    || site.via.is_some()
+                    || !scan.defined_ids.contains(to)
+                    || lines
+                        .and_then(|l| l.get(&site.line))
+                        .is_none_or(|s| s.incomplete || s.targets.contains(to))
             });
         }
     }
     // Preserve existing AST and indirect call kinds before filling gaps from Mono-IR.
     for e in indirect {
         out[e.from].push(Site {
+            line: 0,
             to: e.to,
             kind: e.kind,
             inferred: e.inferred,
@@ -1957,15 +2019,17 @@ fn merge_mono_ir(
         for pair in scan.pairs.iter().filter(|pair| pair.direct == direct) {
             let (from, to) = (ids[pair.from.as_str()], ids[pair.to.as_str()]);
             if p.merged[to].def.kind == FnKind::Destructor
-                && p.merged[from]
+                && (p.merged[from]
                     .def
                     .dead_dtors
                     .contains(&p.merged[to].def.usr)
+                    || dead_dtor(&scan, from, to))
             {
                 continue;
             }
             if existing.insert((from, to)) {
                 out[from].push(Site {
+                    line: 0,
                     to,
                     kind: EdgeKind::Call,
                     inferred: !direct,
@@ -2215,6 +2279,21 @@ fn assemble(
         targets_from: targets.from.into(),
         ..report
     };
+    let mut collected = HashSet::<usize>::new();
+    for (tu, target) in tus.iter().zip(&unit_targets) {
+        if tu.ir.is_some() {
+            report.units_with_ir += 1;
+            collected.extend(target);
+        } else if let Some(err) = &tu.ir_error
+            && report.ir_errors.len() < ERRORS_KEPT
+        {
+            report.ir_errors.push(format!("{}: {err}", tu.file));
+        }
+    }
+    report.targets_collected = collected.len();
+    report.ir_complete = report.ir_errors.is_empty()
+        && report.failed_units.is_empty()
+        && report.units_with_errors == 0;
     let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
     report.lang = lang.into();
     report_sites(&mut report, &sites, unresolved_at);
@@ -2352,7 +2431,7 @@ pub fn text(b: &Built) -> String {
     let edges: Vec<String> = r.edges.iter().map(|(k, v)| format!("{k} {v}")).collect();
     let c = &r.call_sites;
     let mut s = format!(
-        "{} 번역 단위 {} (저장소 밖이나 제외 {}, 프로세스 {}), 타깃 {} ({}), 컴파일 명령 {}\n",
+        "{} 번역 단위 {} (건너뜀 {}, 프로세스 {}), 타깃 {} ({}), 컴파일 명령 {}\n",
         if r.lang == "c" { "C" } else { "C/C++" },
         r.translation_units,
         r.skipped_units,
@@ -2365,6 +2444,15 @@ pub fn text(b: &Built) -> String {
         },
         r.compile_commands
     );
+    if r.units_with_ir > 0 || !r.ir_complete {
+        s.push_str(&format!(
+            "IR 번역 단위 {}, 타깃 {}, 수집 완료 {}\n",
+            r.units_with_ir, r.targets_collected, r.ir_complete
+        ));
+        if let Some(err) = r.ir_errors.first() {
+            s.push_str(&format!("{err}\n"));
+        }
+    }
     if let Some(note) = &r.targets_note {
         s.push_str(&format!("타깃: {note}\n"));
     }
