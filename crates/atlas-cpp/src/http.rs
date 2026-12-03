@@ -15,7 +15,7 @@ use atlas_model::schema::{Command, Confidence, Edge, EdgeKind, Function};
 use clang::{Entity, EntityKind, EntityVisitResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// A function as one unit sees it: its USR and, when the unit has its definition, the file of it.
 /// A USR alone does not tell two programs' `main` apart.
@@ -394,10 +394,6 @@ struct Reader<'s> {
     seen_tables: HashSet<(String, Option<String>)>,
 }
 
-fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
 /// Reads one unit (its root entity). Cheap for units that use none of the frameworks: only
 /// calls in repository functions are looked at.
 pub fn collect(root: Entity, scope: &Scope) -> TuHttp {
@@ -424,7 +420,7 @@ impl Reader<'_> {
         if let Some(r) = self.files.get(&path) {
             return r.clone();
         }
-        let r = self.scope.relative(&canonical(&path));
+        let r = self.scope.relative(&crate::paths::canonical(&path));
         self.files.insert(path, r.clone());
         r
     }

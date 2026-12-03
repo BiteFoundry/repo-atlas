@@ -2,16 +2,25 @@
 //! Unix way, so that the files and ids of the data are the same on every OS (C3-4): relative to the
 //! repository, with `/`. Plain string work, so the Windows forms are tested on any OS.
 //!
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// `std::fs::canonicalize`, without the `\\?\` prefix Windows puts on the result when the plain
 /// form means the same file (`\\?\C:\x` is `C:\x`, `\\?\UNC\srv\share\x` is `\\srv\share\x`).
 /// libclang and CMake write the plain form. Unbuilt files still need stable comparison keys.
 pub fn canonical(p: &Path) -> PathBuf {
-    match std::fs::canonicalize(p) {
+    static PATHS: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let mut paths = PATHS.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(path) = paths.get(p) {
+        return path.clone();
+    }
+    let path = match std::fs::canonicalize(p) {
         Ok(c) => simplify(c),
         Err(_) => lexical(p),
-    }
+    };
+    paths.insert(p.to_owned(), path.clone());
+    path
 }
 
 /// Collapse native path components when a generated file cannot be canonicalized.

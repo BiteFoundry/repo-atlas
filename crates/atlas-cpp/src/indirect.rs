@@ -11,8 +11,9 @@ use crate::parse::{At, Call, Def, Scope};
 use atlas_model::schema::{Command, EdgeKind};
 use clang::{Entity, EntityKind, EntityVisitResult, Type, TypeKind};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The function a fact belongs to: the merge key of its definition (USR, file, start line).
 pub type Owner = crate::cli::FnRef;
@@ -370,10 +371,6 @@ fn origin(mut e: Entity) -> Entity {
     e
 }
 
-fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
 /// Through implicit conversions, parentheses and casts.
 fn is_null_literal(e: Entity) -> bool {
     let s = strip(e);
@@ -617,10 +614,80 @@ pub(crate) fn tokens(e: &Entity) -> Vec<String> {
     }
 }
 
-/// The operator of a binary expression: the first token after its left operand.
+thread_local! {
+    static FILE_BYTES: RefCell<HashMap<PathBuf, Option<Vec<u8>>>> = RefCell::default();
+}
+
+// A worker reuses its parser across units. In-process builds can edit the same files between jobs.
+impl Drop for crate::parse::Parser {
+    fn drop(&mut self) {
+        FILE_BYTES.with_borrow_mut(HashMap::clear);
+    }
+}
+
+fn operator(gap: &[u8]) -> Option<String> {
+    // C splices physical lines before recognizing comments and operators.
+    let joined;
+    let mut gap = if gap.contains(&b'\\') {
+        joined = gap
+            .split_inclusive(|&c| c == b'\n')
+            .flat_map(|line| {
+                line.strip_suffix(b"\\\r\n")
+                    .or_else(|| line.strip_suffix(b"\\\n"))
+                    .unwrap_or(line)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        &joined
+    } else {
+        gap
+    };
+    loop {
+        gap = gap.trim_ascii_start();
+        if let Some(rest) = gap.strip_prefix(b")") {
+            gap = rest;
+        } else if let Some(rest) = gap.strip_prefix(b"//") {
+            gap = &rest[rest.iter().position(|&c| c == b'\n' || c == b'\r')?..];
+        } else if let Some(rest) = gap.strip_prefix(b"/*") {
+            gap = &rest[rest.windows(2).position(|s| s == b"*/")? + 2..];
+        } else {
+            break;
+        }
+    }
+    // Longest match first. Word tokens include C++ alternatives and macro names.
+    let first = *gap.first()?;
+    let len = if first.is_ascii_punctuation() && first != b'_' {
+        const OPS: &[&str] = &[
+            "<<=", ">>=", "<=>", "->*", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=",
+            "%=", "&=", "|=", "^=", "<<", ">>", ".*",
+        ];
+        OPS.iter()
+            .find(|op| gap.starts_with(op.as_bytes()))
+            .map_or(1, |op| op.len())
+    } else {
+        gap.iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == b'_')
+            .count()
+    };
+    (len > 0).then(|| String::from_utf8(gap[..len].to_vec()).unwrap())
+}
+
+/// Read only the gap between operands. A macro can put the operands in reverse source order.
 pub(crate) fn binop(e: &Entity) -> Option<String> {
     let kids = e.get_children();
-    let n = tokens(kids.first()?).len();
+    let lhs = kids.first()?;
+    let a = lhs.get_range()?.get_end().get_file_location();
+    let b = kids.get(1)?.get_range()?.get_start().get_file_location();
+    if a.file == b.file && a.offset <= b.offset {
+        let path = a.file?.get_path();
+        return FILE_BYTES.with_borrow_mut(|files| {
+            let bytes = files
+                .entry(path)
+                .or_insert_with_key(|p| std::fs::read(p).ok());
+            operator(bytes.as_ref()?.get(a.offset as usize..b.offset as usize)?)
+        });
+    }
+    let n = tokens(lhs).len();
     tokens(e).into_iter().nth(n)
 }
 
@@ -787,7 +854,7 @@ impl Collect<'_> {
         if let Some(r) = self.files.get(&path) {
             return r.clone();
         }
-        let r = self.scope.relative(&canonical(&path));
+        let r = self.scope.relative(&crate::paths::canonical(&path));
         self.files.insert(path, r.clone());
         r
     }
@@ -3290,6 +3357,45 @@ pub fn commands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operators_between_operands() {
+        for op in "= == != <= >= && || <<= >>= += -= *= /= %= &= |= ^= << >> <=> ->* .* + - * / % < > & | ^ , and".split_whitespace() {
+            assert_eq!(operator(op.as_bytes()).as_deref(), Some(op));
+        }
+        assert_eq!(operator(b") = ").as_deref(), Some("="));
+        assert_eq!(operator(b" /* = */ == (").as_deref(), Some("=="));
+        assert_eq!(operator(b" // =\r\n = ").as_deref(), Some("="));
+        assert_eq!(operator(b"// =\\\n =\n =\\\r\n=").as_deref(), Some("=="));
+    }
+
+    #[test]
+    fn macro_operands_in_reverse_source_order_use_token_fallback() {
+        let _guard = crate::lock();
+        let clang = clang::Clang::new().unwrap();
+        let index = clang::Index::new(&clang, false, false);
+        let src = "#define STORE(x) x = b\nvoid f(int a, int b) { STORE(a); }\n";
+        let tu = index
+            .parser("macro.c")
+            .unsaved(&[clang::Unsaved::new("macro.c", src)])
+            .parse()
+            .unwrap();
+        let mut seen = false;
+        tu.get_entity().visit_children(|e, _| {
+            if e.get_kind() == EntityKind::BinaryOperator {
+                let kids = e.get_children();
+                let end = kids[0].get_range().unwrap().get_end().get_file_location();
+                let start = kids[1].get_range().unwrap().get_start().get_file_location();
+                assert!(end.offset > start.offset);
+                let spelled = tokens(&e).into_iter().nth(tokens(&kids[0]).len());
+                assert!(spelled.is_some());
+                assert_eq!(binop(&e), spelled);
+                seen = true;
+            }
+            EntityVisitResult::Recurse
+        });
+        assert!(seen);
+    }
 
     #[test]
     fn periods() {

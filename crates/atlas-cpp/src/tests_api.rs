@@ -202,7 +202,7 @@ impl Scanner<'_> {
         let rel = match self.files.get(&path) {
             Some(r) => r.clone(),
             None => {
-                let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let canon = crate::paths::canonical(&path);
                 let r = self.scope.relative(&canon);
                 self.files.insert(path, r.clone());
                 r

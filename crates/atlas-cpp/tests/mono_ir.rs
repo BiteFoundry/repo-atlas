@@ -184,11 +184,59 @@ int invoke_any(Root* p) { return p->run(); }
 }
 
 #[test]
+fn pure_c_pointer_assignment_resolves_without_ir() {
+    let dir = env::temp_dir().join(format!("atlas-cpp-pointer-ir-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("compile_commands.json");
+    fs::write(
+        &db,
+        json!([{"directory":dir,"file":"main.c","arguments":["clang","-c","main.c"]}]).to_string(),
+    )
+    .unwrap();
+    let path = dir.join("main.c");
+    let source = "void leaf(void) {}\nint main(void) { void (*p)(void); (p) = leaf; p(); }\n";
+    fs::write(&path, source).unwrap();
+    let config = Config::default();
+    let options = options(&dir, db, &config);
+    let built = atlas_cpp::build(&options).unwrap();
+    let r = built.report;
+    assert_eq!(
+        (
+            r.call_sites.indirect,
+            r.call_sites.unresolved,
+            r.call_sites.dependent
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!((r.units_with_ir, r.ir_complete), (0, true), "{r:?}");
+    let edges = &built.atlas.base.edges;
+    assert_eq!(edges.len(), 1, "{edges:?}");
+    assert!(
+        edges[0].from.ends_with("::main") && edges[0].to.ends_with("::leaf"),
+        "{edges:?}"
+    );
+    assert_eq!(
+        (edges[0].kind, edges[0].conf, edges[0].via.as_deref()),
+        (
+            EdgeKind::Dyn,
+            Some(Confidence::Inferred),
+            Some("p 함수 포인터")
+        )
+    );
+    // The next in-process build sees the edit at the same byte offsets.
+    fs::write(path, source.replace("= leaf", "==leaf")).unwrap();
+    let edited = atlas_cpp::build(&options).unwrap();
+    assert!(edited.atlas.base.edges.is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn resource_selection_and_ir_outcomes_survive_cache() {
     let dir = env::temp_dir().join(format!("atlas-cpp-ir-outcomes-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db = dir.join("compile_commands.json");
-    let config = Config::default();
+    fs::write(dir.join("adapter.h"), "").unwrap();
+    let config = Config::from_toml("[cpp]\nexclude = ['adapter.h']\n").unwrap();
     let options = options(&dir, db.clone(), &config);
     let cache = Cache::open(&dir.join("cache")).unwrap();
     let build = || {
@@ -223,7 +271,7 @@ fn resource_selection_and_ir_outcomes_survive_cache() {
     );
     let forced = entry(
         "forced.rc",
-        "int invoke(int (*f)(void)) { return f(); }",
+        "#include \"adapter.h\"\nint invoke(int (*f)(void)) { return f(); }",
         &["-x", "c"],
     );
     fs::write(&db, json!([plain, forced, resource]).to_string()).unwrap();
@@ -241,7 +289,7 @@ fn resource_selection_and_ir_outcomes_survive_cache() {
     );
     let bad = entry(
         "bad.c",
-        "int bad(int (*f)(void)) { return f(); }",
+        "#include \"adapter.h\"\nint bad(int (*f)(void)) { return f(); }",
         &[
             "-Xclang",
             "-mlink-builtin-bitcode",

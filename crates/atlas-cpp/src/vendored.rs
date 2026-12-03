@@ -19,10 +19,6 @@ const MARKERS: [(&str, &str, &str); 4] = [
     ("httplib", "Server", "set_mount_point"),
 ];
 
-fn canonical(p: &std::path::Path) -> std::path::PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
-}
-
 /// Whether `e` has a body written in a repository file that is not a public header.
 fn defined_in_repo(e: &Entity, scope: &Scope) -> bool {
     let Some(d) = e.get_definition() else {
@@ -30,7 +26,7 @@ fn defined_in_repo(e: &Entity, scope: &Scope) -> bool {
     };
     d.get_location()
         .and_then(|l| l.get_expansion_location().file)
-        .and_then(|f| scope.relative(&canonical(&f.get_path())))
+        .and_then(|f| scope.relative(&crate::paths::canonical(&f.get_path())))
         .is_some_and(|r| !scope.is_public(&r))
 }
 

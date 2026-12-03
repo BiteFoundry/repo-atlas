@@ -1,6 +1,6 @@
 //! One translation unit through libclang: the function definitions in repository files, the calls
 //! in their bodies and the virtual methods they override. What a worker process sends back.
-use crate::sfinae;
+use crate::{paths::canonical, sfinae};
 use atlas_extract::mono_ir::{self, Lang, UnitIr};
 use clang::{
     Clang, Entity, EntityKind, EntityVisitResult, Index, Linkage, StorageClass, TemplateArgument,
@@ -287,7 +287,7 @@ impl Tu {
             && self.error_count == 0
             && (self.sites.unresolved > 0
                 || self.sites.dependent > 0
-                || self.sites.indirect > 0
+                || (!self.c && self.sites.indirect > 0)
                 || self
                     .includes
                     .iter()
@@ -451,6 +451,7 @@ impl Parser {
         // libclang reads them against the process's, so the unit is parsed by absolute paths
         let parsed = index
             .parser(&unit.file)
+            .ignore_non_errors_from_included_files(true)
             .arguments(&args)
             .keep_going(true)
             .detailed_preprocessing_record(true)
@@ -681,10 +682,6 @@ fn includes(parsed: &clang::TranslationUnit, unit: &Unit, args: &[String]) -> (V
     }
     out.sort();
     (out, missing)
-}
-
-fn canonical(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 struct Walker<'a, 'tu> {
