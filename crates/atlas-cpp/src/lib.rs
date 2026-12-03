@@ -27,6 +27,7 @@ pub mod indirect;
 pub mod libclang;
 pub mod parse;
 pub mod paths;
+mod pch;
 pub mod poly;
 pub mod py_bridge;
 mod sfinae;
@@ -353,6 +354,12 @@ fn parse_all(
     done: cache::Done,
 ) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let pch = pch::prepare(units);
+    let units = pch.units.as_ref();
+    let done: cache::Done = &mut |i, mut tu| {
+        pch.includes(i, &mut tu.includes);
+        done(i, tu);
+    };
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
         return parse_here(scope, units, done);

@@ -531,7 +531,7 @@ impl Parser {
     }
 }
 
-fn driver(name: &str) -> Option<PathBuf> {
+pub(crate) fn driver(name: &str) -> Option<PathBuf> {
     let driver = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let beside_libclang = std::env::var_os("LIBCLANG_PATH")
         .map(PathBuf::from)
@@ -554,9 +554,12 @@ fn driver(name: &str) -> Option<PathBuf> {
 }
 
 fn emit_ir(unit: &Unit, scope: &Scope, args: &[String], driver: &Path) -> std::io::Result<UnitIr> {
-    let mut clang = Command::new(driver)
-        .current_dir(&unit.dir)
-        .args(args)
+    let mut cmd = Command::new(driver);
+    cmd.current_dir(&unit.dir).args(args);
+    if args.iter().any(|a| a == "-include-pch") {
+        cmd.args(["-Xclang", "-detailed-preprocessing-record"]);
+    }
+    let mut clang = cmd
         .args([
             "-S",
             "-emit-llvm",
