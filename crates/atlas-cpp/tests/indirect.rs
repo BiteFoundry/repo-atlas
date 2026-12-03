@@ -131,6 +131,30 @@ fn indirect_edges_match_the_answer() {
             (s(e, "kind"), shown(e["via"].as_str()), conf),
         );
     }
+    // G2 attributes these synchronous calls to the function supplying the callable.
+    for (helper, caller, callback) in [
+        (
+            "ind::fp::apply(int (*)(int), int)",
+            "ind::fp::run_fnptr()",
+            "ind::fp::twice(int)",
+        ),
+        (
+            "ind::fp::apply(int (*)(int), int)",
+            "ind::fp::run_fnptr()",
+            "ind::fp::triple(int)",
+        ),
+        (
+            "ind::cb::apply_fn(const std::function<int (int)> &, int)",
+            "ind::cb::run_callbacks()",
+            "ind::cb::scale(int, int) @src/callbacks.cpp",
+        ),
+    ] {
+        let edge = want.remove(&(helper.into(), callback.into())).unwrap();
+        assert!(
+            want.insert((caller.into(), callback.into()), edge)
+                .is_none()
+        );
+    }
     assert_eq!(got, want);
     for n in exp["notEdges"].as_array().expect("notEdges") {
         let g = got.get(&(s(n, "from"), s(n, "to")));

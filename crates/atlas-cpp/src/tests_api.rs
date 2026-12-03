@@ -721,14 +721,25 @@ impl Project {
                 artifacts,
             });
         }
-        let rel = |p: &str| {
+        let rel = |p: &str, kind: &str| {
             let p = Path::new(p);
             let p = if p.is_absolute() {
                 p.to_path_buf()
             } else {
                 source.join(p)
             };
-            scope.relative(&std::fs::canonicalize(&p).unwrap_or(p))
+            scope
+                .relative(&std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone()))
+                .or_else(|| {
+                    let sub = crate::paths::relative_to(&build_root, &p)?;
+                    let source = scope.root.join(sub);
+                    match kind {
+                        "file" if source.is_file() => (),
+                        "directory" if source.is_dir() => (),
+                        _ => return None,
+                    }
+                    scope.relative(&std::fs::canonicalize(source).ok()?)
+                })
         };
         for d in config["directories"].as_array().into_iter().flatten() {
             let Some(d) = d["jsonFile"].as_str().and_then(|f| read(&reply.join(f))) else {
@@ -742,7 +753,7 @@ impl Project {
                         .as_str()
                         .or_else(|| path["from"].as_str())
                         .unwrap_or("");
-                    let Some(r) = rel(from) else { continue };
+                    let Some(r) = rel(from, kind) else { continue };
                     match kind {
                         "file" => {
                             self.installed_files.insert(r);

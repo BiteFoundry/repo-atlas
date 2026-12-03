@@ -125,6 +125,8 @@ pub struct WordCall {
 /// A loop over a table that compares an element's string with a word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lookup {
+    #[serde(default)]
+    external: bool,
     pub func: FnRef,
     pub table: String,
     pub word: Word,
@@ -207,6 +209,8 @@ pub struct Facts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lookups: Vec<Lookup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dispatches: Vec<(FnRef, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli11: Vec<Cli11>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fn_calls: Vec<FnCalls>,
@@ -223,6 +227,7 @@ impl Facts {
             && self.tables.is_empty()
             && self.uses.is_empty()
             && self.lookups.is_empty()
+            && self.dispatches.is_empty()
             && self.cli11.is_empty()
             && self.app_passes.is_empty()
             && self.app_rets.is_empty()
@@ -238,6 +243,7 @@ impl Facts {
         }
         self.uses.append(&mut o.uses);
         self.lookups.append(&mut o.lookups);
+        self.dispatches.append(&mut o.dispatches);
         self.cli11.append(&mut o.cli11);
         self.fn_calls.append(&mut o.fn_calls);
         self.app_passes.append(&mut o.app_passes);
@@ -433,14 +439,14 @@ fn literal(e: &Entity) -> Option<String> {
 }
 
 /// The other side of a whole-word comparison.
-enum Other {
+enum Other<'tu> {
     Lit(String),
     /// a member (`t->name`, `kApplets[i].name`): a table's string when in a loop over a table
-    Field,
+    Field(Entity<'tu>),
 }
 
 /// `a` and `b` compared: the word side and the other.
-fn sides<'tu>(a: Entity<'tu>, b: Entity<'tu>) -> Option<(Entity<'tu>, Other)> {
+fn sides<'tu>(a: Entity<'tu>, b: Entity<'tu>) -> Option<(Entity<'tu>, Other<'tu>)> {
     if let Some(s) = literal(&a) {
         return Some((b, Other::Lit(s)));
     }
@@ -449,10 +455,10 @@ fn sides<'tu>(a: Entity<'tu>, b: Entity<'tu>) -> Option<(Entity<'tu>, Other)> {
     }
     let field = |e: &Entity| unwrap(*e).get_kind() == EntityKind::MemberRefExpr;
     if field(&a) {
-        return Some((b, Other::Field));
+        return Some((b, Other::Field(unwrap(a))));
     }
     if field(&b) {
-        return Some((a, Other::Field));
+        return Some((a, Other::Field(unwrap(b))));
     }
     None
 }
@@ -470,7 +476,7 @@ fn compare_call<'tu>(e: &Entity<'tu>) -> Option<(Entity<'tu>, Entity<'tu>)> {
 
 /// A comparison of a whole string: `strcmp(w, "x") == 0`, `!strcmp(w, "x")`, `w == "x"` on
 /// `std::string` or `std::string_view`, `w.compare("x") == 0`.
-fn comparison<'tu>(e: Entity<'tu>) -> Option<(Entity<'tu>, Other)> {
+fn comparison<'tu>(e: Entity<'tu>) -> Option<(Entity<'tu>, Other<'tu>)> {
     let e = tables::strip(e);
     match e.get_kind() {
         EntityKind::BinaryOperator => {
@@ -530,7 +536,7 @@ fn comparison<'tu>(e: Entity<'tu>) -> Option<(Entity<'tu>, Other)> {
 }
 
 /// The comparisons in a condition, through `&&`, `||` and parentheses.
-fn comparisons<'tu>(cond: Entity<'tu>, out: &mut Vec<(Entity<'tu>, Other)>) {
+fn comparisons<'tu>(cond: Entity<'tu>, out: &mut Vec<(Entity<'tu>, Other<'tu>)>) {
     let c = tables::strip(cond);
     if let Some(x) = comparison(c) {
         out.push(x);
@@ -689,6 +695,8 @@ struct Scan<'a, 'tu> {
     /// the block the statement being walked sits in
     block: At,
     seen_tables: HashSet<String>,
+    row_sources: HashMap<Entity<'tu>, Entity<'tu>>,
+    returned_tables: HashSet<String>,
     // cxxopts
     program: Option<String>,
     positional: Vec<String>,
@@ -737,6 +745,8 @@ pub(crate) fn scan(
         guarded: false,
         block: start_of(&body),
         seen_tables: HashSet::new(),
+        row_sources: HashMap::new(),
+        returned_tables: HashSet::new(),
         program: None,
         positional: Vec::new(),
         nodes: Vec::new(),
@@ -760,6 +770,9 @@ pub(crate) fn scan(
         }
     }
     s.node(body);
+    s.out
+        .lookups
+        .retain(|l| !l.external || s.returned_tables.contains(&l.table));
     s.finish_cli11();
     if !s.out.branches.is_empty() {
         let calls = s.repo_calls(body);
@@ -1027,6 +1040,12 @@ impl<'tu> Scan<'_, 'tu> {
             EntityKind::VarDecl => self.var(e),
             EntityKind::DeclRefExpr => self.reference(e),
             EntityKind::ReturnStmt => {
+                if let Some(src) = e.get_children().first().and_then(|x| self.row_source(*x))
+                    && src.get_kind() == EntityKind::VarDecl
+                    && let Some(usr) = src.get_canonical_entity().get_usr()
+                {
+                    self.returned_tables.insert(usr.0);
+                }
                 self.app_return(e);
                 for c in e.get_children() {
                     self.node(c);
@@ -1072,6 +1091,9 @@ impl<'tu> Scan<'_, 'tu> {
         let init = e.get_children().into_iter().rfind(|c| {
             c.get_kind() != EntityKind::TypeRef && c.get_kind() != EntityKind::NamespaceRef
         });
+        if let Some(src) = init.and_then(|i| self.row_source(i)) {
+            self.row_sources.insert(e, src);
+        }
         let bare = ty.trim_start_matches("const ").trim();
         if bare == "CLI::App" {
             let mut strings = Vec::new();
@@ -1120,16 +1142,18 @@ impl<'tu> Scan<'_, 'tu> {
         if r.get_kind() != EntityKind::VarDecl {
             return;
         }
-        let Some(usr) = r.get_usr().map(|u| u.0) else {
+        let Some(usr) = r.get_canonical_entity().get_usr().map(|u| u.0) else {
             return;
         };
         if !self.seen_tables.contains(&usr) {
             self.seen_tables.insert(usr.clone());
-            match tables::table_of(r, &mut *self.file_of) {
-                Some(t) => self.out.tables.push(t),
-                None => return,
+            if let Some(t) = tables::table_of(r, &mut *self.file_of) {
+                self.out.tables.push(t);
             }
-        } else if !self.out.tables.iter().any(|t| t.usr == usr) {
+        }
+        if !self.out.tables.iter().any(|t| t.usr == usr)
+            && !(tables::record_array(r) && r.get_definition().is_none() && self.in_repo(&r))
+        {
             return;
         }
         let iterates = !self.loops.is_empty();
@@ -1148,8 +1172,60 @@ impl<'tu> Scan<'_, 'tu> {
         }
     }
 
+    /// Peel address-taking, subscripts and pointer offsets to find the array or parameter.
+    fn base(mut e: Entity<'tu>) -> Option<Entity<'tu>> {
+        loop {
+            e = tables::strip(e);
+            match e.get_kind() {
+                EntityKind::UnaryOperator | EntityKind::ArraySubscriptExpr => (),
+                EntityKind::BinaryOperator if matches!(op_of(&e).as_deref(), Some("+" | "-")) => (),
+                _ => return e.get_reference(),
+            }
+            e = *e.get_children().first()?;
+        }
+    }
+
+    fn row_source(&self, e: Entity<'tu>) -> Option<Entity<'tu>> {
+        let r = Self::base(e)?;
+        self.row_sources
+            .get(&r)
+            .copied()
+            .or_else(|| (is_fn(r.get_kind()) || tables::record_array(r)).then_some(r))
+    }
+
+    /// A handler invoked on the result of a lookup with the command arguments.
+    fn dispatch_lookup(&self, call: Entity<'tu>) -> Option<String> {
+        use clang::TypeKind::{CharS, CharU, Int};
+        let args = args_of(&call);
+        let [count, words, ..] = args.as_slice() else {
+            return None;
+        };
+        let param_type = |e| {
+            Self::base(e)
+                .filter(|r| r.get_kind() == EntityKind::ParmDecl)?
+                .get_type()
+                .map(|t| t.get_canonical_type())
+        };
+        let words = param_type(*words)?;
+        let word = words
+            .get_pointee_type()
+            .or_else(|| words.get_element_type())?;
+        if param_type(*count)?.get_kind() != Int
+            || !matches!(word.get_pointee_type()?.get_kind(), CharS | CharU)
+        {
+            return None;
+        }
+        self.row_source(receiver(&call)?)?.get_usr().map(|u| u.0)
+    }
+
     fn call(&mut self, e: Entity<'tu>) {
         let Some(r) = e.get_reference() else { return };
+        if r.get_kind() == EntityKind::FieldDecl {
+            if let Some(lookup) = self.dispatch_lookup(e) {
+                self.out.dispatches.push((self.func.clone(), lookup));
+            }
+            return;
+        }
         let n = name_of(&r);
         if matches!(n.as_str(), "getopt_long" | "getopt_long_only") {
             self.long_options(&e);
@@ -1396,12 +1472,15 @@ impl<'tu> Scan<'_, 'tu> {
         {
             return;
         }
-        let Some(w) = self.local_word(rhs) else {
-            return;
-        };
-        let is_assign = at.get_kind() == EntityKind::CallExpr || op_of(at).as_deref() == Some("=");
-        if is_assign {
-            self.locals.insert(var, w);
+        if at.get_kind() == EntityKind::CallExpr || op_of(at).as_deref() == Some("=") {
+            if let Some(src) = self.row_source(rhs) {
+                self.row_sources.insert(var, src);
+            } else {
+                self.row_sources.remove(&var);
+            }
+            if let Some(w) = self.local_word(rhs) {
+                self.locals.insert(var, w);
+            }
         }
     }
 
@@ -1438,6 +1517,7 @@ impl<'tu> Scan<'_, 'tu> {
         }
         let Some(w) = self.word_of(key) else { return };
         let l = Lookup {
+            external: false,
             func: self.func.clone(),
             table: usr,
             word: w,
@@ -1546,6 +1626,7 @@ impl<'tu> Scan<'_, 'tu> {
         let Some(cond) = cond else { return };
         let (block, top_end) = top.unwrap_or((self.block, end_of(&e)));
         let mut found = Vec::new();
+        self.node(cond);
         comparisons(cond, &mut found);
         let mut word: Option<Word> = None;
         let mut literals = Vec::new();
@@ -1575,10 +1656,20 @@ impl<'tu> Scan<'_, 'tu> {
                         }
                     }
                 }
-                Other::Field => {
+                Other::Field(field) => {
+                    let source = field
+                        .get_children()
+                        .first()
+                        .and_then(|obj| self.row_source(*obj))
+                        .and_then(|r| r.get_canonical_entity().get_usr());
                     if let Some(t) = self.loops.iter().rev().find(|l| !l.is_empty()) {
                         for table in t.clone() {
+                            let external = !self.out.tables.iter().any(|t| t.usr == table);
+                            if external && source.as_ref().is_none_or(|u| u.0 != table) {
+                                continue;
+                            }
                             let l = Lookup {
+                                external,
                                 func: self.func.clone(),
                                 table,
                                 word: w.clone(),
@@ -1615,7 +1706,6 @@ impl<'tu> Scan<'_, 'tu> {
             }
         }
         let pick = self.cli11_pick(cond);
-        self.node(cond);
         let saved = (self.branch, self.guarded);
         let ctx_len = self.argv_ctx.len();
         if let Some(then) = then {
@@ -1824,6 +1914,7 @@ struct Seen<'a> {
     lookups: Vec<(&'a Lookup, usize)>,
     cli11: Vec<(&'a Cli11, usize)>,
     fn_calls: HashMap<usize, &'a FnCalls>,
+    dispatched_by: HashMap<usize, BTreeSet<String>>,
 }
 
 impl<'a> Seen<'a> {
@@ -1873,7 +1964,44 @@ impl<'a> Seen<'a> {
                 }
             }
         }
+        let mut dispatched_by = HashMap::<usize, BTreeSet<String>>::new();
+        if lookups.iter().any(|(l, _)| l.external) {
+            let mut calls_from = HashMap::<usize, Vec<usize>>::new();
+            let mut dispatches = HashMap::<usize, Vec<usize>>::new();
+            for tu in tus {
+                for (owner, lookup) in &tu.cli.dispatches {
+                    if let Some(f) = ix.function(owner)
+                        && let Some(to) = ix.resolve(lookup, Some(f))
+                    {
+                        dispatches.entry(f).or_default().push(to);
+                    }
+                }
+                for c in &tu.indirect.calls {
+                    if let Some(f) = ix.function(&c.owner)
+                        && let Some(to) = ix.resolve(&c.usr, Some(f))
+                    {
+                        calls_from.entry(f).or_default().push(to);
+                    }
+                }
+            }
+            for (main, bin) in ix.g.bins {
+                let mut work = vec![*main];
+                let mut seen = HashSet::new();
+                while let Some(f) = work.pop() {
+                    if seen.insert(f) {
+                        work.extend(calls_from.get(&f).into_iter().flatten());
+                        for lookup in dispatches.get(&f).into_iter().flatten() {
+                            dispatched_by
+                                .entry(*lookup)
+                                .or_default()
+                                .insert(bin.clone());
+                        }
+                    }
+                }
+            }
+        }
         Self {
+            dispatched_by,
             branches,
             calls,
             lookups,
@@ -2067,7 +2195,21 @@ fn table_cands(
         let Some(t) = tables.iter().find(|t| t.usr == l.table) else {
             continue;
         };
-        for p in known.word_paths(ix, *f, &l.word) {
+        let paths = if l.external {
+            seen.dispatched_by
+                .get(f)
+                .into_iter()
+                .flatten()
+                .map(|bin| Path {
+                    words: vec![bin.clone()],
+                    option: false,
+                    direct: true,
+                })
+                .collect()
+        } else {
+            known.word_paths(ix, *f, &l.word)
+        };
+        for p in paths {
             if p.words.len() >= PATH_WORDS {
                 continue;
             }

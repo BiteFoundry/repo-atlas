@@ -4,8 +4,8 @@
 //! (`std::map<std::string, Handler> kCommands = {{"push", push}}`). Elements a macro writes (an
 //! X-macro list, a `.def` file included in the initializer) are read from what the macro expands
 //! to; an element's place is where its expansion is (the `.def` file's line, the line that uses the
-//! list macro). A table is found from the repository functions that use it, so a table nothing uses
-//! is not seen.
+//! list macro). Externally linked record arrays can be defined in a different translation unit
+//! from the functions that use them. Their variable USR joins the definition and uses.
 //!
 //! The parse step records each table and each function that uses it ([`Table`], [`Use`]);
 //! [`resolve`] puts them together against the graph's functions. The CLI commands (`cli.rs`) use
@@ -53,6 +53,12 @@ pub struct Use {
     pub func: FnRef,
     /// it names the table inside a loop (`for (t = kTools; t->name; ++t)`, `for (e : kEntries)`)
     pub iterates: bool,
+}
+
+pub(crate) fn record_array(var: Entity) -> bool {
+    var.get_type()
+        .and_then(|t| t.get_canonical_type().get_element_type())
+        .is_some_and(|e| e.get_canonical_type().get_kind() == TypeKind::Record)
 }
 
 /// The table `var` (an array variable) defines, when its initializer holds at least one element
@@ -122,7 +128,7 @@ pub(crate) fn table_of(
     }
     let loc = def.get_location()?.get_expansion_location();
     Some(Table {
-        usr: def.get_usr()?.0,
+        usr: def.get_canonical_entity().get_usr()?.0,
         name: def.get_name().unwrap_or_default(),
         file,
         line: loc.line,
@@ -257,7 +263,7 @@ pub(crate) fn resolve(
     let mut by_key: HashMap<(String, String, u32), usize> = HashMap::new();
     let mut raw: Vec<&Table> = Vec::new();
     for tu in tus {
-        for t in &tu.cli.tables {
+        for t in tu.cli.tables.iter().chain(&tu.indirect.table_defs) {
             let key = (t.usr.clone(), t.file.clone(), t.line);
             if by_key.contains_key(&key) {
                 continue;
