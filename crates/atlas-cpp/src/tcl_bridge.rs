@@ -147,7 +147,7 @@ pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
         facts: Facts::default(),
     };
     visit_decls(children, |e| {
-        if is_function(e.get_kind()) && e.is_definition() && reader.file_of(&e).is_some() {
+        if is_function(e.get_kind()) && e.is_definition() && reader.file_ref(&e).is_some() {
             reader.function(e);
         }
     });
@@ -162,11 +162,15 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn file_of(&mut self, e: &Entity) -> Option<String> {
+        self.file_ref(e).map(str::to_owned)
+    }
+
+    fn file_ref(&mut self, e: &Entity) -> Option<&str> {
         let path = e.get_location()?.get_expansion_location().file?.get_path();
         self.files
             .entry(path)
             .or_insert_with_key(|path| self.scope.shown(&crate::paths::canonical(path)))
-            .clone()
+            .as_deref()
     }
 
     fn target(&mut self, e: Entity) -> Option<String> {
@@ -174,7 +178,7 @@ impl Reader<'_> {
         if !is_function(callee.get_kind()) || callee.get_name()?.starts_with("Tcl_") {
             return None;
         }
-        self.file_of(&callee)?;
+        self.file_ref(&callee)?;
         Some(callee.get_usr()?.0)
     }
 
@@ -283,15 +287,19 @@ impl<'tu> Body<'_, '_, 'tu> {
                 }
             }
             _ => {
-                if let Some(target) = self.reader.target(call) {
-                    if let Some(targets) = &mut self.swig_calls {
-                        targets.insert(target.clone());
-                    }
-                    if let Some(args) = call.get_arguments()
-                        && args.len() >= 2
-                    {
-                        self.wrapper_call(call, &args, target);
-                    }
+                let target = if let Some(targets) = &mut self.swig_calls {
+                    let Some(target) = self.reader.target(call) else {
+                        return;
+                    };
+                    targets.insert(target.clone());
+                    Some(target)
+                } else {
+                    None
+                };
+                if let Some(args) = call.get_arguments()
+                    && args.len() >= 2
+                {
+                    self.wrapper_call(call, &args, target);
                 }
             }
         }
@@ -306,28 +314,37 @@ impl<'tu> Body<'_, '_, 'tu> {
         self.params.iter().position(|param| *param == decl)
     }
 
-    fn wrapper_call(&mut self, call: Entity<'tu>, args: &[Entity<'tu>], callee_usr: String) {
+    /// `target` is the callee when already looked up; otherwise it is looked up only when the
+    /// call forwards parameters or passes a literal with a handler.
+    fn wrapper_call(&mut self, call: Entity<'tu>, args: &[Entity<'tu>], target: Option<String>) {
         let params: Vec<_> = args.iter().map(|arg| self.param(*arg)).collect();
-        if params.iter().flatten().nth(1).is_some() {
+        let forward = params.iter().flatten().nth(1).is_some();
+        let literals: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| Some((i, literal_arg(*arg)?)))
+            .collect();
+        let handlers: Vec<_> = if literals.is_empty() {
+            Vec::new()
+        } else {
+            args.iter()
+                .enumerate()
+                .filter_map(|(i, arg)| Some((i, handler_ref(*arg)?)))
+                .collect()
+        };
+        if !forward && handlers.is_empty() {
+            return;
+        }
+        let Some(callee_usr) = target.or_else(|| self.reader.target(call)) else {
+            return;
+        };
+        if forward {
             self.reader.facts.wrappers.push(RawWrapper::Forward {
                 usr: self.usr.to_owned(),
                 callee_usr: callee_usr.clone(),
                 params,
             });
         }
-        let literals: Vec<_> = args
-            .iter()
-            .enumerate()
-            .filter_map(|(i, arg)| Some((i, literal_arg(*arg)?)))
-            .collect();
-        if literals.is_empty() {
-            return;
-        }
-        let handlers: Vec<_> = args
-            .iter()
-            .enumerate()
-            .filter_map(|(i, arg)| Some((i, handler_ref(*arg)?)))
-            .collect();
         if !handlers.is_empty()
             && let Some((file, line)) = self.location(call)
         {
@@ -403,6 +420,9 @@ impl<'tu> Body<'_, '_, 'tu> {
     }
 
     fn switch(&mut self, switch: Entity<'tu>) {
+        if self.indices.is_empty() {
+            return;
+        }
         let children = switch.get_children();
         let [.., cond, body] = children.as_slice() else {
             return;

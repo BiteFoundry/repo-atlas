@@ -616,7 +616,23 @@ impl Reader<'_> {
                 continue;
             }
             let name = r.get_name().unwrap_or_default();
-            let class = class_of(&r).unwrap_or_default();
+            // only the framework calls below depend on the callee's class
+            let framework = HTTPLIB_VERBS.contains(&name.as_str())
+                || matches!(
+                    name.as_str(),
+                    "Blueprint"
+                        | "set_error_handler"
+                        | "set_mount_point"
+                        | "operator()"
+                        | "register_blueprint"
+                        | "registerHandler"
+                        | "registerMethod"
+                        | "target"
+                );
+            let class = framework
+                .then(|| class_of(&r))
+                .flatten()
+                .unwrap_or_default();
             match (class.as_str(), name.as_str()) {
                 ("crow::Blueprint", "Blueprint") if f.get_kind() == EntityKind::Constructor => {
                     self.blueprint_base(&c, &f);

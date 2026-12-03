@@ -537,10 +537,13 @@ impl Parser {
         tu.indirect = crate::indirect::collect_children(&decls, scope, &mut tu.defs);
         prof.lap("indirect");
         tu.tests_api = crate::tests_api::scan_children(&decls, scope, tu.c);
-        tu.tcl = crate::tcl_bridge::collect(&decls, scope);
-        tu.py = crate::py_bridge::collect(&decls, scope);
-        (tu.includes, tu.missing_include) = includes(&parsed, unit, &args, directives);
         prof.lap("tests_api");
+        tu.tcl = crate::tcl_bridge::collect(&decls, scope);
+        prof.lap("tcl");
+        tu.py = crate::py_bridge::collect(&decls, scope);
+        prof.lap("py");
+        (tu.includes, tu.missing_include) = includes(&parsed, unit, &args, directives);
+        prof.lap("includes");
         drop(parsed);
         prof.lap("dispose");
         if tu.needs_ir(scope) {
@@ -841,19 +844,19 @@ impl<'tu> Walker<'_, 'tu> {
     /// repository file counts even when an `-isystem` path reaches it (CMake gives test targets
     /// the repository root that way).
     fn file_of(&mut self, e: &Entity) -> Option<String> {
-        let loc = e.get_location()?;
-        let file = loc.get_expansion_location().file?;
-        let path = file.get_path();
-        if let Some(r) = self.files.get(&path) {
-            return r.clone();
-        }
-        let r = self.scope.shown(&canonical(&path));
-        self.files.insert(path, r.clone());
-        r
+        self.file_ref(e).map(str::to_owned)
+    }
+
+    fn file_ref(&mut self, e: &Entity) -> Option<&str> {
+        let path = e.get_location()?.get_expansion_location().file?.get_path();
+        self.files
+            .entry(path)
+            .or_insert_with_key(|path| self.scope.shown(&canonical(path)))
+            .as_deref()
     }
 
     fn in_repo(&mut self, e: &Entity) -> bool {
-        self.file_of(e).is_some()
+        self.file_ref(e).is_some()
     }
 
     fn collect_tpl_inst(&mut self, e: Entity<'tu>) {
@@ -1003,7 +1006,9 @@ impl<'tu> Walker<'_, 'tu> {
         self.calls(e, &mut calls, &mut template_bindings);
         let mut implicit_dtors = Vec::new();
         let mut dead_dtors = Vec::new();
-        self.collect_implicit_dtors(e, &mut implicit_dtors, &mut dead_dtors);
+        if !self.tu.c {
+            self.collect_implicit_dtors(e, &mut implicit_dtors, &mut dead_dtors);
+        }
         let key = crate::cli::FnRef {
             usr: usr.0.clone(),
             file: file.clone(),

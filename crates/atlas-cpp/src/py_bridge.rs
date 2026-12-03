@@ -116,7 +116,7 @@ pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
         types: Vec::new(),
     };
     visit_decls(children, |e| {
-        if is_function(e.get_kind()) && e.is_definition() && reader.file_of(e).is_some() {
+        if is_function(e.get_kind()) && e.is_definition() && reader.file_ref(e).is_some() {
             reader.function(e);
         } else if e.get_kind() == K::VarDecl {
             reader.cpython_decl(e);
@@ -136,10 +136,10 @@ struct Reader<'scope, 'tu> {
 impl<'tu> Reader<'_, 'tu> {
     fn cpython_decl(&mut self, var: Entity<'tu>) {
         match var.get_type().map(|ty| ty.get_display_name()).as_deref() {
-            Some("PyModuleDef" | "struct PyModuleDef") if self.file_of(var).is_some() => {
+            Some("PyModuleDef" | "struct PyModuleDef") if self.file_ref(var).is_some() => {
                 self.modules.push(var)
             }
-            Some("PyTypeObject" | "struct _typeobject") if self.file_of(var).is_some() => {
+            Some("PyTypeObject" | "struct _typeobject") if self.file_ref(var).is_some() => {
                 self.types.push(var)
             }
             _ => {}
@@ -172,11 +172,15 @@ impl<'tu> Reader<'_, 'tu> {
     }
 
     fn file_of(&mut self, e: Entity) -> Option<String> {
+        self.file_ref(e).map(str::to_owned)
+    }
+
+    fn file_ref(&mut self, e: Entity) -> Option<&str> {
         let path = e.get_location()?.get_expansion_location().file?.get_path();
         self.files
             .entry(path)
             .or_insert_with_key(|p| self.scope.shown(&crate::paths::canonical(p)))
-            .clone()
+            .as_deref()
     }
 
     fn methods(&mut self, module: &str, class: Option<&str>, methods: Entity) {

@@ -1142,6 +1142,14 @@ impl<'tu> Scan<'_, 'tu> {
         if r.get_kind() != EntityKind::VarDecl {
             return;
         }
+        // An arithmetic or enum variable is neither a table nor a record array.
+        if r.get_type().is_some_and(|t| {
+            use clang::TypeKind::{Double, Enum, Float, LongDouble};
+            let t = t.get_canonical_type();
+            t.is_integer() || matches!(t.get_kind(), Float | Double | LongDouble | Enum)
+        }) {
+            return;
+        }
         let Some(usr) = r.get_canonical_entity().get_usr().map(|u| u.0) else {
             return;
         };
