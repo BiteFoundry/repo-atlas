@@ -272,6 +272,8 @@ pub struct Tu {
     /// what C2-1 reads for indirect edges
     #[serde(default)]
     pub indirect: crate::indirect::Facts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_ptr: Vec<crate::member_ptr::Fact>,
     #[serde(default, skip_serializing_if = "crate::poly::Facts::is_empty")]
     pub poly: crate::poly::Facts,
     #[serde(default, skip_serializing_if = "crate::tpl_inst::Facts::is_empty")]
@@ -874,6 +876,7 @@ impl<'tu> Walker<'_, 'tu> {
             {
                 self.poly.variable(e, parent);
                 e.visit_children(|child, _| {
+                    crate::member_ptr::row(child, &mut self.tu.member_ptr);
                     self.collect_tpl_inst(child);
                     EntityVisitResult::Recurse
                 });
@@ -1048,6 +1051,7 @@ impl<'tu> Walker<'_, 'tu> {
         let mut found = Vec::new();
         e.visit_children(|c, _| {
             if !self.tu.c {
+                crate::member_ptr::row(c, &mut self.tu.member_ptr);
                 self.collect_tpl_inst(c);
             }
             if c.get_kind() == EntityKind::CallExpr {
@@ -1078,7 +1082,12 @@ impl<'tu> Walker<'_, 'tu> {
                 let children = c.get_children();
                 // In operator syntax libclang can put the overload reference after the operand.
                 let callee = operator_callee(&children, &c).or_else(|| children.first().copied());
-                if callee.as_ref().is_some_and(pointer_callee) {
+                let dispatch = children
+                    .first()
+                    .copied()
+                    .and_then(|op| crate::member_ptr::dispatch(e, c, op, at));
+                if dispatch.is_some() || callee.as_ref().is_some_and(pointer_callee) {
+                    self.tu.member_ptr.extend(dispatch);
                     sites.indirect += 1;
                     continue;
                 }

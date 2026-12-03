@@ -25,6 +25,7 @@ pub mod history;
 pub mod http;
 pub mod indirect;
 pub mod libclang;
+mod member_ptr;
 pub mod parse;
 pub mod paths;
 mod pch;
@@ -2357,6 +2358,7 @@ fn assemble(
     let (mut out, call_sites, edge_ctxs) =
         direct_sites(&placed, &bases, &c2, &tus, &mut base_cleanups);
     laps.lap("edges");
+    member_ptr::bind(&mut tus);
     let ind = indirect::resolve(
         &tus,
         &indirect::Graph {
