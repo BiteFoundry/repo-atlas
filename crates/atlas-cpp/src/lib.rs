@@ -20,6 +20,7 @@
 pub mod cache;
 pub mod cli;
 pub mod compdb;
+mod context;
 pub mod history;
 pub mod http;
 pub mod indirect;
@@ -622,17 +623,23 @@ struct Targets {
     from_cmake: bool,
     /// for the report: `cmake`, `cmake-configure` or `folders`
     from: &'static str,
-    /// relative source path → target index
-    by_file: HashMap<String, usize>,
+    /// Relative source path → compiling targets, in display preference order.
+    by_file: HashMap<String, Vec<usize>>,
 }
 
 impl Targets {
-    fn from_cmake(list: Vec<compdb::Target>, scope: &Scope) -> Self {
+    fn from_cmake(mut list: Vec<compdb::Target>, scope: &Scope) -> Self {
+        // Interface sources are usage requirements. Their consumers own the compiled definitions.
+        list.sort_by_key(|t| t.kind == "INTERFACE_LIBRARY");
         let mut by_file = HashMap::new();
-        for (i, t) in list.iter().enumerate() {
+        for (i, t) in list
+            .iter()
+            .enumerate()
+            .take_while(|(_, t)| t.kind != "INTERFACE_LIBRARY")
+        {
             for s in &t.sources {
                 if let Some(r) = scope.relative(s) {
-                    by_file.entry(r).or_insert(i);
+                    by_file.entry(r).or_insert_with(Vec::new).push(i);
                 }
             }
         }
@@ -654,7 +661,7 @@ impl Targets {
             .map(|name| compdb::Target {
                 name,
                 executable: false,
-                sources: Vec::new(),
+                ..Default::default()
             })
             .collect();
         Self {
@@ -882,7 +889,7 @@ fn unit_target(targets: &Targets, rel: &str, top: &str) -> Option<usize> {
     targets
         .by_file
         .get(rel)
-        .copied()
+        .and_then(|ts| ts.first().copied())
         .or_else(|| targets.index_of(&top_folder(rel, top)))
 }
 
@@ -1254,7 +1261,7 @@ fn function_targets(
         .iter()
         .map(|m| {
             let f = &m.def.file;
-            if let Some(&t) = targets.by_file.get(f) {
+            if let Some(&t) = targets.by_file.get(f).and_then(|ts| ts.first()) {
                 return t;
             }
             if !targets.from_cmake {
@@ -1264,6 +1271,7 @@ fn function_targets(
                 let nearest = rel_sources
                     .iter()
                     .enumerate()
+                    .filter(|(t, _)| targets.list[*t].kind != "INTERFACE_LIBRARY")
                     .map(|(t, sources)| {
                         let near = sources.iter().map(|s| shared_dirs(s, f)).max().unwrap_or(0);
                         (near, std::cmp::Reverse(&targets.list[t].name), t)
@@ -2277,7 +2285,6 @@ fn assemble(
         .iter()
         .map(|l| l.iter().map(|s| s.to).collect())
         .collect();
-    drop(out);
     let tests = c2.tests(&adj, &ids, targets);
     laps.lap("edge_list_tests");
     // 5. hubs and names
@@ -2301,6 +2308,16 @@ fn assemble(
             ind,
         },
         &mut edges,
+        &mut report,
+    );
+    context::apply(
+        &placed,
+        units,
+        &tus,
+        &bases,
+        &commands,
+        &mut edges,
+        &out,
         &mut report,
     );
     let used: HashSet<&str> = functions.iter().map(|f| f.krate.as_str()).collect();

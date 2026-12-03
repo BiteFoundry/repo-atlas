@@ -593,10 +593,14 @@ fn ninja_found() -> bool {
 }
 
 /// A CMake target: an executable or a library, with its source files (canonical paths).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Target {
     pub name: String,
     pub executable: bool,
+    pub id: String,
+    pub kind: String,
+    pub artifacts: Vec<String>,
+    pub links: Vec<String>,
     pub sources: Vec<PathBuf>,
 }
 
@@ -634,6 +638,7 @@ pub fn file_api_targets(build: &Path) -> anyhow::Result<Option<Vec<Target>>> {
         return Ok(None);
     };
     let mut out = Vec::new();
+    let mut replies = Vec::new();
     for t in config["targets"].as_array().into_iter().flatten() {
         let Some(file) = t["jsonFile"].as_str() else {
             continue;
@@ -641,7 +646,7 @@ pub fn file_api_targets(build: &Path) -> anyhow::Result<Option<Vec<Target>>> {
         let t = read(&reply.join(file))?;
         let kind = t["type"].as_str().unwrap_or("");
         let executable = kind == "EXECUTABLE";
-        if !executable && !kind.ends_with("_LIBRARY") || kind == "INTERFACE_LIBRARY" {
+        if !executable && !kind.ends_with("_LIBRARY") {
             continue;
         }
         let sources = t["sources"]
@@ -662,8 +667,70 @@ pub fn file_api_targets(build: &Path) -> anyhow::Result<Option<Vec<Target>>> {
         out.push(Target {
             name: t["name"].as_str().unwrap_or("").to_string(),
             executable,
+            id: t["id"].as_str().unwrap_or_default().into(),
+            kind: kind.into(),
+            artifacts: t["artifacts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["path"].as_str().map(str::to_owned))
+                .collect(),
+            links: Vec::new(),
             sources,
         });
+        replies.push(t);
+    }
+    let by_id: std::collections::HashMap<_, _> = out.iter().map(|t| (t.id.as_str(), t)).collect();
+    let links = replies
+        .iter()
+        .map(|t| {
+            let libs: Vec<_> = t["link"]["commandFragments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|f| f["role"] == "libraries")
+                .filter_map(|f| f["fragment"].as_str())
+                .flat_map(|fragment| split_command(&fragment.replace('\\', "/")))
+                .collect();
+            let graph = &t["backtraceGraph"];
+            t["dependencies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|dep| {
+                    let target = by_id.get(dep["id"].as_str()?)?;
+                    let frame = |i: u64| &graph["nodes"][i as usize];
+                    let command = std::iter::successors(dep["backtrace"].as_u64(), |&i| {
+                        frame(i)["parent"].as_u64().filter(|&p| p != i)
+                    })
+                    .take(graph["nodes"].as_array().map_or(0, Vec::len))
+                    .find_map(|i| {
+                        let cmd = frame(i)["command"].as_u64()?;
+                        graph["commands"][cmd as usize]
+                            .as_str()
+                            .filter(|&c| matches!(c, "add_dependencies" | "target_link_libraries"))
+                    });
+                    if command == Some("add_dependencies") {
+                        return None;
+                    }
+                    (command == Some("target_link_libraries")
+                        || target.kind == "OBJECT_LIBRARY"
+                        || target.kind == "INTERFACE_LIBRARY"
+                        || libs.iter().any(|lib| {
+                            lib == &target.name
+                                || lib.strip_prefix("-l") == Some(&target.name)
+                                || target.artifacts.iter().any(|a| {
+                                    Path::new(lib).ends_with(a)
+                                        || (!lib.contains('/') && Path::new(a).ends_with(lib))
+                                })
+                        }))
+                    .then(|| target.id.clone())
+                })
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    for (target, links) in out.iter_mut().zip(links) {
+        target.links = links;
     }
     Ok(Some(out))
 }
