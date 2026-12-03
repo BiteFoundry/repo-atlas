@@ -596,7 +596,7 @@ impl Graph {
                     self.record(scope, target, line, kind);
                 }
                 if name == "source"
-                    && let Some(to) = self.source(&w[w.len() - 1])
+                    && let Some(to) = self.source(scope.file, &w[w.len() - 1])
                 {
                     self.edge(scope.from, &to, kind);
                 }
@@ -661,7 +661,7 @@ impl Graph {
         }
     }
 
-    fn source(&self, word: &Word<'_>) -> Option<String> {
+    fn source(&self, file: &str, word: &Word<'_>) -> Option<String> {
         let scripts = &self.export.scripts;
         if let Some(path) = word.literal() {
             return scripts.get(path.trim_start_matches("./")).cloned();
@@ -670,13 +670,35 @@ impl Graph {
         if arg(words, 0) != Some("file") || arg(words, 1) != Some("join") {
             return None;
         }
-        let path = words.get(2..)?.last()?.literal()?;
-        let suffix = format!("/{path}");
-        let mut matches = scripts
-            .iter()
-            .filter(|(file, _)| file.as_str() == path || file.ends_with(&suffix));
-        let (_, to) = matches.next()?;
-        matches.next().is_none().then(|| to.clone())
+        let mut parts = &words[2..];
+        let mut path = std::path::PathBuf::new();
+        if let Some(base) = parts.first().and_then(substituted_words) {
+            let [cmd, dirname, script] = base else {
+                return None;
+            };
+            let [info, sub] = substituted_words(script)? else {
+                return None;
+            };
+            if [cmd, dirname, info, sub].map(Word::literal)
+                != ["file", "dirname", "info", "script"].map(Some)
+            {
+                return None;
+            }
+            path.push(std::path::Path::new(file).parent()?);
+            parts = &parts[1..];
+        }
+        for part in parts {
+            for component in std::path::Path::new(part.literal()?).components() {
+                use std::path::Component;
+                match component {
+                    Component::CurDir => {}
+                    Component::Normal(name) => path.push(name),
+                    Component::ParentDir if path.pop() => {}
+                    _ => return None,
+                }
+            }
+        }
+        scripts.get(&path.to_str()?.replace('\\', "/")).cloned()
     }
 
     fn ui(&mut self, scope: Scope<'_>, site: Registration<'_, '_>, vars: &Vars) {

@@ -1356,14 +1356,12 @@ fn parse_mir_callee_kind(callee: &str) -> Option<ParsedCalleeKind> {
             return None;
         }
         if let Some((ty, trait_part)) = split_top_level_as(inner) {
-            let trait_last = mir_turbofish(trait_part.trim())
-                .0
-                .rsplit("::")
-                .next()
-                .unwrap_or("");
-            if trait_last == "Clone" && method == "clone" {
-                let ty_base = strip_mir_generics(ty.trim());
-                return (!ty_base.is_empty()).then_some(ParsedCalleeKind::CloneTy(ty_base));
+            if matches!(
+                trait_part.trim(),
+                "Clone" | "std::clone::Clone" | "core::clone::Clone"
+            ) && method == "clone"
+            {
+                return Some(ParsedCalleeKind::CloneTy(ty.trim().into()));
             }
             return None;
         }
@@ -1371,28 +1369,38 @@ fn parse_mir_callee_kind(callee: &str) -> Option<ParsedCalleeKind> {
         return (!ty_base.is_empty())
             .then(|| ParsedCalleeKind::Path(format!("{ty_base}::{method}")));
     }
+    if let Some(ty) = s.strip_suffix("::clone")
+        && known_rc_clone(ty)
+    {
+        return Some(ParsedCalleeKind::CloneTy(ty.into()));
+    }
     let path = strip_mir_generics(s);
     (!path.is_empty()).then_some(ParsedCalleeKind::Path(path))
 }
 
-fn is_std_arc_or_rc_clone(path: &str) -> bool {
+fn known_rc_clone(ty: &str) -> bool {
+    let (base, args) = ty.split_once('<').unwrap_or((ty, ""));
     matches!(
-        path,
-        "std::sync::Arc::clone"
-            | "alloc::sync::Arc::clone"
-            | "Arc::clone"
-            | "std::rc::Rc::clone"
-            | "alloc::rc::Rc::clone"
-            | "Rc::clone"
-    )
+        base.trim_end_matches("::"),
+        "std::sync::Arc" | "alloc::sync::Arc" | "std::rc::Rc" | "alloc::rc::Rc"
+    ) && (args.is_empty()
+        || matches!(
+            split_top_level_commas(args.strip_suffix('>').unwrap_or(args)).as_slice(),
+            [_] | [_, "std::alloc::Global" | "alloc::alloc::Global"]
+        ))
+}
+
+fn known_clone(ty: &str) -> bool {
+    ty.starts_with('&')
+        || ty.starts_with("*const ")
+        || ty.starts_with("*mut ")
+        || is_primitive(ty)
+        || matches!(ty, "()" | "std::string::String" | "alloc::string::String")
+        || known_rc_clone(ty)
 }
 
 fn is_infallible_clone_callee_standalone(callee: &str) -> bool {
-    match parse_mir_callee_kind(callee) {
-        Some(ParsedCalleeKind::CloneTy(_)) => true,
-        Some(ParsedCalleeKind::Path(p)) => is_std_arc_or_rc_clone(&p),
-        None => false,
-    }
+    matches!(parse_mir_callee_kind(callee), Some(ParsedCalleeKind::CloneTy(ty)) if known_clone(&ty))
 }
 
 /// Keys describing one parsed workspace MIR function for nounwind lookup.
@@ -1464,12 +1472,12 @@ impl NounwindSummary {
         }
         match parse_mir_callee_kind(callee) {
             Some(ParsedCalleeKind::CloneTy(ty_base)) => {
-                if matches!(ty_base.split("::").next(), Some("std" | "core" | "alloc")) {
+                if known_clone(&ty_base) {
                     return true;
                 }
                 let ty_last = ty_base.rsplit("::").next().unwrap_or(&ty_base);
                 let Some(entries) = self.clones_by_ty.get(ty_last) else {
-                    return true;
+                    return false;
                 };
                 let ty_qual = qualify_crate_path(&ty_base, caller_crate);
                 let mut matched_any = false;
@@ -1483,13 +1491,9 @@ impl NounwindSummary {
                         }
                     }
                 }
-                let _ = matched_any;
-                true
+                matched_any
             }
             Some(ParsedCalleeKind::Path(path)) => {
-                if is_std_arc_or_rc_clone(&path) {
-                    return true;
-                }
                 let qual = qualify_crate_path(&path, caller_crate);
                 if self.nounwind_paths.contains(&qual) || self.nounwind_paths.contains(&path) {
                     return true;
@@ -2745,6 +2749,29 @@ pub(crate) struct MirTypePath {
     pub(crate) segments: Vec<String>,
 }
 
+fn is_primitive(ty: &str) -> bool {
+    matches!(
+        ty,
+        "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+    )
+}
+
 /// Parses a MIR type string into its concrete owned path and optional top-level generic arguments
 /// (rejecting references, pointers, tuples, arrays/slices, `dyn`, `impl`, `fn`, closures,
 /// primitives, and `!`).
@@ -2818,28 +2845,7 @@ pub(crate) fn parse_mir_type_base_and_args(raw: &str) -> Option<(MirTypePath, Ve
     if segments.is_empty() {
         return None;
     }
-    if segments.len() == 1
-        && matches!(
-            segments[0].as_str(),
-            "bool"
-                | "char"
-                | "str"
-                | "u8"
-                | "u16"
-                | "u32"
-                | "u64"
-                | "u128"
-                | "usize"
-                | "i8"
-                | "i16"
-                | "i32"
-                | "i64"
-                | "i128"
-                | "isize"
-                | "f32"
-                | "f64"
-        )
-    {
+    if segments.len() == 1 && is_primitive(&segments[0]) {
         return None;
     }
     Some((MirTypePath { segments }, args))
@@ -7207,5 +7213,30 @@ fn connect::move_after_panicking_clone(_1: connect::Guard, _2: &connect::BadClon
             a_bad.live
         );
         assert_eq!(a_bad.live[0].path_kind, DropPathKind::UnwindOnly);
+
+        for ty in [
+            "u32",
+            "&[connect::BadClone]",
+            "std::rc::Rc<connect::BadClone>",
+        ] {
+            assert!(
+                summary.is_infallible(&format!("<{ty} as Clone>::clone"), Some("app")),
+                "{ty}"
+            );
+        }
+        for ty in [
+            "external::Missing",
+            "external::Peer",
+            "std::vec::Vec<connect::BadClone>",
+        ] {
+            let caller = &mir[mir.find("fn connect::move_after_panicking_clone").unwrap()..];
+            let caller = caller.replace("connect::BadClone", ty);
+            let fns = parse_mir_functions(&caller);
+            for summary in [Some(&summary), None] {
+                let analysis = analyze_fn_drops_with(&fns[0], summary, Some("app"));
+                assert_eq!(analysis.live.len(), 1, "{ty}");
+                assert_eq!(analysis.live[0].path_kind, DropPathKind::UnwindOnly, "{ty}");
+            }
+        }
     }
 }

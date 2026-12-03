@@ -513,7 +513,7 @@ pub fn merge_ts(backend: &mut Atlas, ts: atlas_ts::Built) {
     );
     if let Some(tests) = ts.atlas.tests {
         let dest = backend.tests.get_or_insert_with(Vec::new);
-        extend_unique(dest, tests, |t| t.name.clone());
+        extend_unique(dest, tests, |t| t.identity_key().into_owned());
     }
 }
 

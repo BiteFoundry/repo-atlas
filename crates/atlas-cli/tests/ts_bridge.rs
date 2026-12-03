@@ -186,3 +186,29 @@ fn mixed_python_fastapi_and_typescript_http_bridge_e2e() {
     check_valid(&atlas);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn same_name_tests_in_two_ts_files_survive_merge_once_per_id() {
+    let mut atlas = backend("python", "GET", "/jobs");
+    let dir = std::env::temp_dir().join(format!("atlas-ts-same-name-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["a.spec.ts", "b.spec.ts"] {
+        std::fs::write(dir.join(file), r#"it("works", () => fetch("/jobs"));"#).unwrap();
+    }
+    let ts = atlas_ts::build(&atlas_ts::Options {
+        dir: dir.clone(),
+        repo: atlas.repo.clone(),
+        commit: atlas.base.commit.clone(),
+        exclude: vec![],
+    })
+    .unwrap();
+    atlas.tests = Some(vec![ts.atlas.tests.as_ref().unwrap()[0].clone()]);
+    merge::merge_ts(&mut atlas, ts);
+    let tests = atlas.tests.unwrap();
+    assert!(tests.iter().all(|t| t.name == "works"));
+    assert_eq!(
+        tests.iter().map(|t| t.identity_key()).collect::<Vec<_>>(),
+        ["ts:a.spec.ts:0:test", "ts:b.spec.ts:0:test"]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -384,3 +384,33 @@ fn builds_readable_functions_from_mixed_input() {
             .any(|f| f.id == "tcl::legacy")
     );
 }
+
+#[test]
+fn file_join_resolves_components_from_the_sourcing_script() {
+    let dir = std::env::temp_dir().join(format!("atlas-tcl-join-{}", std::process::id()));
+    for name in ["a", "b"] {
+        let subdir = dir.join("ui").join(name);
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("handlers.tk"), "set ready 1\n").unwrap();
+    }
+    std::fs::write(
+        dir.join("ui/main.tcl"),
+        "source [file join [file dirname [info script]] a handlers.tk]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("ui/dynamic.tcl"),
+        "source [file join [file dirname [info script]] $dir handlers.tk]\nsource [file join $base a/handlers.tk]\n").unwrap();
+    let built = extract_at(dir.clone(), &[]);
+    let edges: Vec<_> = built
+        .atlas
+        .base
+        .edges
+        .iter()
+        .map(|e| (e.from.as_str(), e.to.as_str()))
+        .collect();
+    assert_eq!(
+        edges,
+        [("tcl::ui/main.tcl::<init>", "tcl::ui/a/handlers.tk::<init>")]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

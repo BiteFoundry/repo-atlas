@@ -807,9 +807,8 @@ pub(crate) fn collect_example_roots(
         }
         let d = &ix.documents[di];
         let pkg_idx = ws
-            .packages
-            .iter()
-            .position(|p| ws.package_of(&d.path).is_some_and(|q| std::ptr::eq(p, q)));
+            .package_of(&d.path)
+            .and_then(|owner| ws.packages.iter().position(|p| std::ptr::eq(p, owner)));
         let lib_name = pkg_idx.and_then(|pi| {
             ws.packages[pi]
                 .targets

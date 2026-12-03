@@ -364,13 +364,10 @@ fn write_json_value(mut writer: impl Write, value: &Value) -> std::io::Result<()
     writer.flush()
 }
 
-/// [`json_value_pretty`] and a newline, as a data file has it, without copying the text again (a
-/// large C++ repository's data is tens of MB).
-fn json_value_file(v: &Value) -> String {
-    let mut text = atlas_engine::golden::to_text(v);
-    text.truncate(text.trim_end().len());
-    text.push('\n');
-    text
+fn write_json_file(out: &Path, data: &Value) -> anyhow::Result<()> {
+    std::fs::File::create(out)
+        .and_then(|file| write_json_value(std::io::BufWriter::new(file), data))
+        .with_context(|| format!("{} 쓰기 실패", out.display()))
 }
 
 /// `build --data <파일> --statechart <폴더>`: the chart put into data made before, without indexing.
@@ -634,8 +631,7 @@ fn build_cpp(
     let build_report = built.report;
     drop(built.atlas);
     let checked = validate(&data);
-    std::fs::write(out, json_value_file(&data))
-        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    write_json_file(out, &data)?;
     if let Some(path) = report {
         let mut v = serde_json::to_value(&build_report).context("보고서 직렬화")?;
         if let Some(c) = &chart_report {
@@ -714,8 +710,7 @@ fn build_tcl(
     merge::ensure_tcl_commands(&mut built.atlas, &built.export);
     let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
     let checked = validate(&data);
-    std::fs::write(out, json_value_file(&data))
-        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    write_json_file(out, &data)?;
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let s = format!(
         "{}\nTcl 파일 {}개, 함수 {}개, 엣지 {}개, 커맨드 {}개\n{}",
@@ -807,8 +802,7 @@ fn build_python_or_ts(
     };
     let data = serde_json::to_value(&atlas).context("데이터 직렬화")?;
     let checked = validate(&data);
-    std::fs::write(out, json_value_file(&data))
-        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    write_json_file(out, &data)?;
     let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
     let s = format!(
         "{}\n{display} 파일 {files}개, 함수 {}개, 엣지 {}개, 커맨드 {}개\n{}",
@@ -924,6 +918,13 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
             stdout,
         );
     }
+    if matches!(lang, Lang::Python | Lang::Ts | Lang::Go | Lang::Tcl)
+        && (last.is_some() || commits.is_some() || append.is_some())
+    {
+        return Err(Failure::Other(anyhow::anyhow!(
+            "--last, --commits, --append는 Rust와 C/C++ 빌드에서만 지원함"
+        )));
+    }
     if matches!(lang, Lang::Python | Lang::Ts | Lang::Go) {
         let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
         return build_python_or_ts(lang, &dir, &out, name, config.as_deref(), stdout);
@@ -991,9 +992,7 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
     let chart_report = chart::report(&built.atlas)?;
     let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
     let checked = validate(&data);
-    std::fs::File::create(&out)
-        .and_then(|file| write_json_value(std::io::BufWriter::new(file), &data))
-        .with_context(|| format!("{} 쓰기 실패", out.display()))?;
+    write_json_file(&out, &data)?;
     if let Some(path) = report {
         let r = match (&chart_report, &built.atlas.index, &built.rust_analyzer) {
             (None, None, None) => serde_json::to_string_pretty(&built.report),

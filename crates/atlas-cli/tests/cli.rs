@@ -1588,6 +1588,8 @@ fn cpp_build_is_the_same_with_more_processes() {
         assert!(s.contains("함수 25 (템플릿 4)"), "{s}");
         outs.push(std::fs::read(&out).unwrap());
     }
+    let value: Value = serde_json::from_slice(&outs[0]).unwrap();
+    assert_eq!(outs[0], atlas_engine::golden::to_text(&value).as_bytes());
     assert!(outs[0] == outs[1], "jobs 1 and 3 differ");
     let o = run(&[
         OsStr::new("build"),
@@ -1683,4 +1685,32 @@ fn build_report_includes_reachability_breakdown_and_crate_counts() {
         nb["unreachedFunctions"].as_array().unwrap().len() as u64,
         nb["unreached"].as_u64().unwrap()
     );
+}
+
+#[test]
+fn standalone_history_options_fail_before_writing_a_snapshot() {
+    let dir = tmp(&format!("history-options-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for lang in ["ts", "py", "go", "tcl"] {
+        for (flag, value) in [
+            ("--last", "1"),
+            ("--commits", "A..B"),
+            ("--append", "old.json"),
+        ] {
+            let result = Command::new(env!("CARGO_BIN_EXE_repo-atlas"))
+                .current_dir(&dir)
+                .args(["build", ".", "--lang", lang, flag, value])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.code(), Some(2));
+            assert!(
+                text(&result.stderr).contains(flag),
+                "{lang}: {}",
+                text(&result.stderr)
+            );
+            assert!(!dir.join("atlas-data.json").exists());
+            assert!(!dir.join("old.json").exists());
+        }
+    }
+    std::fs::remove_dir(dir).unwrap();
 }

@@ -320,3 +320,22 @@ func main() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn interface_dispatch_excludes_incompatible_signatures() {
+    let built = fixture();
+    for (caller, target) in [
+        ("pkg/web::DispatchHandler", "pkg/web::Server.ServeHTTP"),
+        ("pkg/web::DispatchPair", "pkg/web::Fits.Pair"),
+    ] {
+        let targets: Vec<_> = built
+            .atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.from == caller && e.via.as_deref() == Some("go iface"))
+            .map(|e| e.to.as_str())
+            .collect();
+        assert_eq!(targets, [target]);
+    }
+}

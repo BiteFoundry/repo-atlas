@@ -453,3 +453,46 @@ fn builds_readable_functions_from_mixed_input() {
             .any(|f| f.id == "legacy::legacy")
     );
 }
+
+#[test]
+fn route_commands_follow_declared_http_methods() {
+    let dir = std::env::temp_dir().join(format!("atlas-py-routes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut source = String::new();
+    for (path, args) in [
+        ("refresh", ", methods=['POST']"),
+        ("multi", ", methods=['GET', 'POST']"),
+        ("tuple", ", methods=('PATCH',)"),
+        ("set", ", methods={'PUT'}"),
+        ("default", ""),
+        ("dynamic", ", methods=verbs"),
+        ("mixed", ", methods=['GET', verb]"),
+    ] {
+        source.push_str(&format!(
+            "@app.route('/{path}'{args})\ndef {path}(): pass\n"
+        ));
+    }
+    std::fs::write(dir.join("app.py"), source).unwrap();
+    let built = extract_at(dir.clone(), vec![]);
+    let routes: BTreeSet<_> = built
+        .atlas
+        .base
+        .commands
+        .iter()
+        .map(|c| (c.label.as_str(), c.verb.as_str()))
+        .collect();
+    assert_eq!(
+        routes,
+        BTreeSet::from([
+            ("/refresh", "POST"),
+            ("/multi", "GET"),
+            ("/multi", "POST"),
+            ("/tuple", "PATCH"),
+            ("/set", "PUT"),
+            ("/default", "GET"),
+            ("/dynamic", "ANY"),
+            ("/mixed", "ANY"),
+        ])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

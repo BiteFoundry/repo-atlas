@@ -94,3 +94,15 @@ func CallerB() {
 	val := wrap(0)
 	_ = val
 }
+
+type WrongHandler struct{}
+func (WrongHandler) ServeHTTP() {}
+
+type Pair interface { Pair(a, b int) (x, y int) }
+func DispatchPair(p Pair) { p.Pair(1, 2) }
+type Fits struct{}
+func (Fits) Pair(int, int) (int, int) { return 0, 0 }
+type Variadic struct{}
+func (Variadic) Pair(a int, b ...int) (int, int) { return 0, 0 }
+type SingleResult struct{}
+func (SingleResult) Pair(a, b int) int { return 0 }
