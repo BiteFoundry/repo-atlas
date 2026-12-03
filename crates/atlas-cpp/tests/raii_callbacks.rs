@@ -70,6 +70,8 @@ fn scope_guard_runs_only_its_own_constructor_callers_callback() {
 void clean_a() {}
 void clean_b() {}
 void clean_c() {}
+void clean_d() {}
+void clean_e() {}
 class Defer final {
  public:
   explicit Defer(std::function<void()>&& fn) : fn_(std::move(fn)) {}
@@ -83,6 +85,12 @@ void beta() { Defer d(clean_b); }
 void scoped(std::function<void()> f) { Defer d(std::move(f)); }
 void gamma() { scoped(clean_c); }
 void lambda() { Defer d([] { clean_a(); }); }
+// Brace-initializing a scope guard inside a function template keeps the constructor path.
+template <int N>
+void templated() { Defer d{clean_d}; }
+template <int N>
+void templated_lambda() { Defer d{[&] { clean_e(); }}; }
+void instantiate_templated() { templated<1>(); templated_lambda<1>(); }
 
 class Hook {
  public:
@@ -98,6 +106,7 @@ void delta() { Hook h(clean_a); h.set(clean_b); }
     assert_eq!(targets(&b, "alpha", "dyn"), ["clean_a"]);
     assert_eq!(targets(&b, "beta", "dyn"), ["clean_b"]);
     assert_eq!(targets(&b, "gamma", "dyn"), ["clean_c"]);
+    assert_eq!(targets(&b, "templated", "dyn"), ["clean_d"]);
     assert!(targets(&b, "Defer::~Defer", "dyn").is_empty());
     let via: Vec<_> = b
         .atlas

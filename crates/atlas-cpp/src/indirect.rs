@@ -1311,10 +1311,34 @@ impl Collect<'_> {
                     }
                     return;
                 }
-                let fields: Vec<Entity> = d
-                    .get_definition()
-                    .unwrap_or(d)
-                    .get_children()
+                let members = d.get_definition().unwrap_or(d).get_children();
+                if members.iter().any(|x| {
+                    x.get_kind() == EntityKind::Constructor
+                        || x.get_template_kind() == Some(EntityKind::Constructor)
+                }) {
+                    // Brace-initializing a class with constructors (e.g. `Defer d{[&] { … }};`
+                    // inside a function template) calls a constructor, not aggregate fields.
+                    if let Some(ctor) = members.iter().copied().find(|x| {
+                        x.get_kind() == EntityKind::Constructor
+                            && !x.is_copy_constructor()
+                            && !x.is_move_constructor()
+                            && x.get_arguments().is_some_and(|p| p.len() == kids.len())
+                    }) {
+                        let call = NamedCall {
+                            c: list,
+                            r: ctor,
+                            o: origin(ctor),
+                            kind: EntityKind::Constructor,
+                            name: ctor.get_name().unwrap_or_default(),
+                            obj: None,
+                            args: kids,
+                            at: at_of(&list),
+                        };
+                        self.repo_call(&call, self.fs.as_ref().map(|f| f.owner.clone()));
+                    }
+                    return;
+                }
+                let fields: Vec<Entity> = members
                     .into_iter()
                     .filter(|f| f.get_kind() == EntityKind::FieldDecl)
                     .collect();
