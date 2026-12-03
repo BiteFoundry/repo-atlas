@@ -1814,8 +1814,7 @@ fn resolve_template_contexts<'b>(
         .collect()
 }
 
-/// The edges between graph functions, each pair once with its first kind; counted in the
-/// report.
+/// Emit and count each graph pair once. A spawn or channel takes precedence over a call.
 fn edge_list(
     out: &[Vec<Site>],
     edge_ctxs: &HashMap<(usize, usize), Vec<EdgeContext>>,
@@ -1836,7 +1835,18 @@ fn edge_list(
             .filter(|s| s.kind == EdgeKind::Call && !s.inferred)
             .map(|s| s.to)
             .collect();
+        let concurrent: HashMap<_, _> = list
+            .iter()
+            .filter(|s| matches!(s.kind, EdgeKind::Spawn | EdgeKind::Chan))
+            .rev()
+            .map(|s| (s.to, s))
+            .collect();
         for s in list {
+            let s = if s.kind == EdgeKind::Call {
+                concurrent.get(&s.to).copied().unwrap_or(s)
+            } else {
+                s
+            };
             if !c2.graph(s.to) || !done.insert(s.to) {
                 continue;
             }
@@ -2342,7 +2352,7 @@ fn assemble(
         targets,
     };
     laps.lap("ids");
-    // 4. edges; indirect edges after the direct ones: a pair keeps its first kind
+    // 4. edges; indirect edges after the direct ones: edge_list selects the representative kind
     let mut base_cleanups = Vec::new();
     let (mut out, call_sites, edge_ctxs) =
         direct_sites(&placed, &bases, &c2, &tus, &mut base_cleanups);

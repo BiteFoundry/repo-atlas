@@ -405,3 +405,188 @@ int main(void) {
     assert_eq!(dyn_of("vec_search"), ["fallback_cmp"]);
     assert!(dyn_of("bsearch_like").is_empty());
 }
+
+#[test]
+fn windows_launchers_and_thread_containers_spawn_the_worker() {
+    let b = fixture(
+        "thread-wrapper",
+        &[
+            (
+                "thread.hpp",
+                r#"
+#include <functional>
+#ifndef _WIN32
+#define __stdcall
+#endif
+struct Runner {
+    std::function<void()> target_;
+    template<class F, class... A> Runner(F&& f, A&&... args) {
+        auto bound = std::bind(std::forward<F>(f), std::forward<A>(args)...);
+        std::function<void()> target = bound;
+        start(std::move(target));
+    }
+    void start(std::function<void()>);
+    static unsigned __stdcall trampoline(void *p) { static_cast<Runner*>(p)->target_(); return 0; }
+};
+using Thread = Runner;
+"#,
+            ),
+            (
+                "backend.cpp",
+                r#"
+#include "thread.hpp"
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+#else
+#define WINAPI
+using DWORD = unsigned long;
+extern void _beginthreadex(void*, unsigned, unsigned (*)(void*), void*, unsigned, unsigned*);
+extern void CreateThread(void*, unsigned, DWORD (*)(void*), void*, unsigned, DWORD*);
+#endif
+void Runner::start(std::function<void()> f) { target_ = std::move(f); _beginthreadex(0, 0, &trampoline, this, 0, 0); }
+DWORD WINAPI win_proc(void*) { return 0; }
+void win_launch() { CreateThread(0, 0, &win_proc, 0, 0, 0); }
+struct Observer {
+    Observer(void (*notify)()) { notify(); start(); }
+    void start() { CreateThread(0, 0, &win_proc, 0, 0, 0); }
+};
+void observe() {}
+void observe_start() { Observer o(observe); }
+struct Stored {
+    void (*fn)();
+    Stored(void (*f)()) : fn(f) { start(); }
+    void start() { CreateThread(0, 0, &entry, this, 0, 0); }
+    static DWORD WINAPI entry(void *p) { static_cast<Stored*>(p)->fn(); return 0; }
+};
+void stored_start() { Stored s(observe); }
+"#,
+            ),
+            (
+                "launch.cpp",
+                r#"
+#include "thread.hpp"
+#include <thread>
+#include <vector>
+#include <memory>
+void work() {}
+struct Job { void go() {} };
+void launch(Job *job) { Thread t(&Job::go, job); }
+void owned(Job *job) { auto t = std::make_unique<Thread>(&Job::go, job); }
+void wrapped(std::vector<Thread>& workers) { workers.emplace_back([] { work(); }); }
+void standard(std::vector<std::thread>& workers) { work(); workers.emplace_back([] { work(); }); }
+struct Sync { template<class F> Sync(F f) { f(); } };
+void sync(std::vector<Sync>& v) { v.emplace_back([] { work(); }); }
+"#,
+            ),
+        ],
+        false,
+    );
+    for (caller, entry) in [
+        ("Runner::start", "Runner::trampoline"),
+        ("win_launch", "win_proc"),
+        ("stored_start", "observe"),
+        ("launch", "Job::go"),
+        ("owned", "Job::go"),
+        ("wrapped", "work"),
+        ("standard", "work"),
+    ] {
+        assert_eq!(targets(&b, caller, "spawn"), [entry], "{caller}");
+        assert!(!targets(&b, caller, "call").contains(&entry));
+    }
+    assert!(targets(&b, "observe_start", "spawn").is_empty());
+    assert!(targets(&b, "sync", "spawn").is_empty());
+    assert!(targets(&b, "sync", "call").contains(&"work"));
+}
+
+#[test]
+fn registered_array_entries_reach_direct_and_atomic_readers() {
+    let b = fixture(
+        "shutdown",
+        &[(
+            "runtime.c",
+            r#"
+typedef void (*hook)(void);
+#include <stdatomic.h>
+static hook hooks[8], other[8];
+static _Atomic(hook) atomic_hooks[8];
+void atomic_add(hook cb, int i) { atomic_hooks[i] = cb; }
+void standard_take(int i) { hook cb = atomic_exchange(&atomic_hooks[i], 0); cb(); }
+void add(hook cb, int i) { hooks[i] = cb; }
+void first(void) {}
+void second(void) {}
+void unrelated(void) {}
+void setup(void) { atomic_add(second, 2); add(first, 1); hooks[2] = second; other[0] = unrelated; }
+hook read_hook(int i) { return hooks[i]; }
+void direct(int i) { hook cb = read_hook(i); cb(); }
+#define TAKE(x) __atomic_exchange_n(&(x), 0, __ATOMIC_SEQ_CST)
+void macro_take(int i) { hook cb = TAKE(hooks[i]); cb(); }
+void builtin(int i) { hook cb = __atomic_exchange_n(&hooks[i], 0, __ATOMIC_SEQ_CST); cb(); }
+#ifdef _WIN32
+#include <intrin.h>
+#else
+extern void *_InterlockedExchangePointer(void *volatile *, void *);
+#endif
+static void *swap(void *volatile *p, void *v) { return _InterlockedExchangePointer(p,v); }
+#define SWAP(v, n) swap((void *volatile *)&(v), n)
+void drain_other(int i) { hook cb = SWAP(other[i], 0); cb(); }
+void shutdown(int i) { hook cb; cb = SWAP(hooks[i], 0); if (cb) cb(); }
+"#,
+        )],
+        false,
+    );
+    assert_eq!(targets(&b, "standard_take", "dyn"), ["second"]);
+    assert_eq!(targets(&b, "drain_other", "dyn"), ["unrelated"]);
+    for caller in ["direct", "builtin", "macro_take", "shutdown"] {
+        assert_eq!(targets(&b, caller, "dyn"), ["first", "second"], "{caller}");
+    }
+}
+
+#[test]
+fn field_dispatch_requires_initialization_from_every_caller() {
+    let b = fixture(
+        "comparators",
+        &[
+            ("include/api.h", "struct Vec; int api(struct Vec *);"),
+            (
+                "vector.c",
+                r#"
+#include "api.h"
+typedef int (*cmp)(void);
+struct Vec { cmp compare; };
+int a(void) { return 1; }
+int b(void) { return 2; }
+int other(void) { return 3; }
+int fallback(void) { return 4; }
+void init(struct Vec *v, cmp fn) { v->compare = fn; }
+int uniq(struct Vec *v) { cmp fn; fn = v->compare ? v->compare : fallback; return fn(); }
+int unknown(struct Vec *v) { return v->compare(); }
+struct Box { struct Vec v; };
+int nested(struct Vec *v) { return v->compare(); }
+int nested_uses(void) { struct Box x={{a}}, y; init(&y.v,b); return nested(&x.v) + nested(&y.v); }
+int copied(struct Vec *v) { return v->compare(); }
+int modified(struct Vec *v) { return v->compare(); }
+void external_mutator(struct Vec *);
+int api(struct Vec *v) { return v->compare(); }
+int escaped(struct Vec *v) { return v->compare(); }
+int (*entry)(struct Vec *) = escaped;
+int nullable(struct Vec *v) { cmp fn = v->compare ? v->compare : fallback; return fn(); }
+int use_a(void) { struct Vec x; init(&x,a); return uniq(&x) + unknown(&x) + api(&x) + escaped(&x); }
+int use_b(void) { struct Vec x; x.compare=b; return uniq(&x); }
+int copy(struct Vec *v) { struct Vec x; init(&x,a); x = *v; return copied(&x); }
+int mutate(void) { struct Vec x; init(&x,a); external_mutator(&x); return modified(&x); }
+int opaque(struct Vec *v) { return unknown(v); }
+int use_null(void) { struct Vec x; init(&x,0); return nullable(&x); }
+void unrelated(void) { struct Vec x; init(&x,other); }
+"#,
+            ),
+        ],
+        false,
+    );
+    assert_eq!(targets(&b, "uniq", "dyn"), ["a", "b"]);
+    assert_eq!(targets(&b, "nested", "dyn"), ["a", "b"]);
+    assert_eq!(targets(&b, "nullable", "dyn"), ["fallback"]);
+    for caller in ["unknown", "api", "escaped", "copied", "modified"] {
+        assert_eq!(targets(&b, caller, "dyn"), ["a", "b", "other"], "{caller}");
+    }
+}
