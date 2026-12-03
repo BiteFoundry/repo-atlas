@@ -1,0 +1,259 @@
+//! Call-site return types bound virtual receivers, and a program's RTA denies concrete
+//! subclasses no unit constructs.
+use atlas_engine::View;
+use atlas_extract::config::Config;
+use atlas_model::{
+    Atlas, History,
+    schema::{BaseCommit, EdgeKind, Repo},
+};
+use serde_json::json;
+use std::{collections::BTreeSet, fs};
+
+fn build(name: &str, sources: &[(&str, &str)]) -> Atlas {
+    atlas_cpp::libclang_available().expect("libclang");
+    let dir = std::env::temp_dir().join(format!("atlas-poly-rta-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("include")).unwrap();
+    let dir = atlas_cpp::paths::simplify(dir.canonicalize().unwrap());
+    let mut entries = Vec::new();
+    for &(file, code) in sources {
+        let path = dir.join(file);
+        fs::write(&path, code).unwrap();
+        if file.ends_with(".cpp") {
+            entries.push(
+                json!({"directory":dir,"file":path,"arguments":["clang++","-std=c++17","-c",path]}),
+            );
+        }
+    }
+    let cc = dir.join("compile_commands.json");
+    fs::write(&cc, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let built = atlas_cpp::build(&atlas_cpp::Options {
+        dir: dir.clone(),
+        compile_commands: Some(cc),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: name.into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &Config::default(),
+    })
+    .unwrap();
+    assert_eq!(
+        built.report.units_with_errors, 0,
+        "{:?}",
+        built.report.errors
+    );
+    let report = atlas_model::validate(&serde_json::to_value(&built.atlas).unwrap());
+    assert!(report.ok(), "{:?}", report.errors);
+    fs::remove_dir_all(dir).unwrap();
+    built.atlas
+}
+
+#[test]
+fn template_factories_bound_receivers_by_the_call_return_type() {
+    let atlas = build(
+        "narrow",
+        &[
+            (
+                "iter.h",
+                r#"#pragma once
+#include <memory>
+struct Iter { virtual ~Iter() {} virtual int key() = 0; };
+struct LeafIter final : Iter { int key() override; };
+struct OpenIter : Iter { int key() override; };
+struct MidIter : Iter { int key() override; };
+struct SubIter : MidIter { int key() override; };
+struct Other : Iter { int key() override; };
+template <class T> T* MakeIter() { return new T; }
+template <class T> T* Pick();
+template <> MidIter* Pick<MidIter>();
+template <> Other* Pick<Other>();
+struct Table { template <class T> T* NewIter() const { return new T; } };
+"#,
+            ),
+            (
+                "include/pub.h",
+                r#"#pragma once
+struct PubIter : Iter { int key() override; };
+"#,
+            ),
+            (
+                "lib.cpp",
+                r#"#include "iter.h"
+#include "include/pub.h"
+int LeafIter::key() { return 1; } int OpenIter::key() { return 2; } int MidIter::key() { return 3; }
+int SubIter::key() { return 4; } int Other::key() { return 5; } int PubIter::key() { return 6; }
+template <> MidIter* Pick<MidIter>() { return new SubIter; }
+template <> Other* Pick<Other>() { return new Other; }
+"#,
+            ),
+            (
+                "callers.cpp",
+                r#"#include "iter.h"
+#include "include/pub.h"
+int final_leaf() { std::unique_ptr<Iter> it; it.reset(MakeIter<LeafIter>()); return it->key(); }
+int member_leaf(const Table& t) { std::unique_ptr<Iter> it(t.NewIter<LeafIter>()); return it->key(); }
+int internal_leaf() { std::unique_ptr<Iter> it; it.reset(MakeIter<OpenIter>()); return it->key(); }
+int sibling() { std::unique_ptr<Iter> it(Pick<MidIter>()); return it->key(); }
+int public_leaf() { std::unique_ptr<Iter> it; it.reset(MakeIter<PubIter>()); return it->key(); }
+int open_parent() { std::unique_ptr<Iter> it; it.reset(MakeIter<MidIter>()); return it->key(); }
+int main() {
+    return final_leaf() + member_leaf(Table()) + internal_leaf() + sibling() + public_leaf()
+        + open_parent();
+}
+"#,
+            ),
+        ],
+    );
+    let all = &[
+        "LeafIter::key",
+        "MidIter::key",
+        "OpenIter::key",
+        "Other::key",
+        "PubIter::key",
+        "SubIter::key",
+    ][..];
+    for (caller, want) in [
+        ("final_leaf", &["LeafIter::key"][..]),
+        ("member_leaf", &["LeafIter::key"][..]),
+        ("internal_leaf", &["OpenIter::key"][..]),
+        // Pick's summary merges both specializations; the call's type keeps its own.
+        ("sibling", &["SubIter::key"][..]),
+        // Library users may derive from a public class, and MidIter has a subclass.
+        ("public_leaf", all),
+        ("open_parent", all),
+    ] {
+        let got: BTreeSet<_> = atlas
+            .base
+            .edges
+            .iter()
+            .filter(|e| e.from.ends_with(&format!("::{caller}")) && e.kind == EdgeKind::Dyn)
+            .filter_map(|e| e.to.split_once("::").map(|(_, name)| name))
+            .collect();
+        assert_eq!(got, want.iter().copied().collect(), "{caller}");
+    }
+}
+
+#[test]
+fn programs_deny_concrete_subclasses_no_unit_constructs() {
+    let atlas = build(
+        "rta",
+        &[
+            (
+                "sink.h",
+                r#"#pragma once
+#include <memory>
+#include <new>
+#include <vector>
+struct Sink { virtual ~Sink() {} virtual int put() = 0; };
+struct FileSink : Sink { int put() override; };
+struct StringSink : Sink { int put() override; };
+struct TplSink : Sink { int put() override; };
+struct MemberTplSink : Sink { int put() override; };
+struct HeldSink : Sink { int put() override; };
+struct FieldSink : Sink { int put() override; };
+struct PlacedSink : Sink { int put() override; };
+struct VecSink : Sink { int put() override; };
+template <class T> struct Wrapped : Sink { int put() override { return sizeof(T); } };
+struct BaseSink : Sink { int put() override; };
+template <class T> struct Tagged : BaseSink {};
+struct Keeper { Tagged<int> tagged; };
+struct ClassTplSink : Sink { int put() override; };
+struct CastSink : Sink { int put() override; };
+template <class T> struct Maker { static Sink* Create() { return new T; } };
+template <class D, class S> D* checked_cast(S* s) { return static_cast<D*>(s); }
+struct Root { virtual ~Root() {} virtual int id(); };
+struct LonelyRoot : Root { int id() override; };
+template <class T> Sink* Make() { return new T; }
+struct Factory { template <class T> Sink* Make() { return new T; } };
+template <class T> struct Holder { T value; };
+template <class T> Sink* Wrap() { return new Wrapped<T>; }
+struct Owner { std::unique_ptr<Sink> sink = std::make_unique<FieldSink>(); };
+Sink* unknown();
+Root* unknown_root();
+int use(Sink* s);
+int use_root(Root* r);
+"#,
+            ),
+            (
+                "lib.cpp",
+                r#"#include "sink.h"
+int FileSink::put() { return 1; } int StringSink::put() { return 2; } int TplSink::put() { return 3; }
+int MemberTplSink::put() { return 4; } int HeldSink::put() { return 5; } int FieldSink::put() { return 6; }
+int PlacedSink::put() { return 7; } int VecSink::put() { return 8; } int BaseSink::put() { return 9; }
+int ClassTplSink::put() { return 10; } int CastSink::put() { return 11; }
+int Root::id() { return 0; } int LonelyRoot::id() { return 1; }
+int use(Sink* s) { return s->put(); }
+int use_root(Root* r) { return r->id(); }
+"#,
+            ),
+            (
+                "app.cpp",
+                r#"#include "sink.h"
+int main() {
+    FileSink file;
+    std::unique_ptr<Sink> tpl(Make<TplSink>());
+    std::unique_ptr<Sink> member(Factory().Make<MemberTplSink>());
+    Holder<HeldSink> held;
+    Owner owner;
+    alignas(PlacedSink) unsigned char buf[sizeof(PlacedSink)];
+    new (buf) PlacedSink;
+    std::vector<VecSink> sinks;
+    sinks.emplace_back();
+    std::unique_ptr<Sink> wrapped(Wrap<int>());
+    Keeper keeper;
+    std::unique_ptr<Sink> class_tpl(Maker<ClassTplSink>::Create());
+    // A cast names a class without constructing it.
+    checked_cast<CastSink>(unknown());
+    return use(unknown()) + use_root(unknown_root());
+}
+"#,
+            ),
+        ],
+    );
+    let history = History::new(&atlas);
+    let view = View::new(history.snapshot(0));
+    let node = |name: &str| {
+        let f = atlas
+            .base
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing function {name}"));
+        view.graph.node(&f.id).unwrap()
+    };
+    let program = view.shortest("bin:app").unwrap();
+    for made in [
+        "FileSink::put",
+        "TplSink::put",
+        "MemberTplSink::put",
+        "HeldSink::put",
+        "FieldSink::put",
+        "PlacedSink::put",
+        "VecSink::put",
+        "Wrapped::put",
+        // Constructed only as the base of a held instantiation.
+        "BaseSink::put",
+        "ClassTplSink::put",
+        // A root class is not a concrete subclass; it stays open when no unit constructs it.
+        "Root::id",
+    ] {
+        assert!(program.has(node(made)), "bin:app -> {made}");
+    }
+    for never in ["StringSink::put", "CastSink::put", "LonelyRoot::id"] {
+        assert!(!program.has(node(never)), "bin:app -> {never}");
+    }
+    // Library callers keep every override.
+    assert!(view.graph.bfs(node("use")).has(node("StringSink::put")));
+    assert!(view.graph.bfs(node("use_root")).has(node("LonelyRoot::id")));
+}

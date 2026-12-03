@@ -87,6 +87,8 @@ pub(super) fn apply(
         }
     }
     let receivers = poly::receiver_blocks(tus, p.merged, bases);
+    // A concrete subclass no unit constructs is outside the universe, yet still never made.
+    let concrete = poly::concrete(tus);
     let mut classes = Vec::new();
     let mut ordinary = Vec::new();
     for (e, &(u, v)) in edges.iter().zip(&pairs) {
@@ -94,7 +96,11 @@ pub(super) fn apply(
             e.kind == EdgeKind::Dyn && e.via.is_none() && !independent.contains(&(u, v));
         ordinary.push(virtual_edge);
         let class = methods.get(&p.merged[v].def.usr).map(|m| &m.class);
-        classes.push(class.filter(|c| virtual_edge && universe.contains(c)));
+        classes.push(
+            class.filter(|c| {
+                virtual_edge && (universe.contains(c) || concrete.contains(c.as_str()))
+            }),
+        );
     }
     // Both the maker fixed point and the final traversal must follow the same receiver paths.
     let entries = |i: usize, caller: Option<usize>, template: Option<&str>| {

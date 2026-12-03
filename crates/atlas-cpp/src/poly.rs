@@ -2,7 +2,8 @@
 use crate::indirect::{binop, call_parts, std_class, std_name, tokens};
 use crate::parse::{Receiver, Tu, origin};
 use clang::{
-    Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, Type, TypeKind as T,
+    Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, TemplateArgument, Type,
+    TypeKind as T,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -23,9 +24,21 @@ pub enum Slot {
 pub enum Origin {
     Slot(Slot),
     Concrete(String),
-    Ret { usr: String, dynamic: bool },
-    Out { usr: String, index: usize },
-    Written { usr: String, index: usize },
+    Ret {
+        usr: String,
+        dynamic: bool,
+        // The call's static class, when no code outside the repository derives from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
+    },
+    Out {
+        usr: String,
+        index: usize,
+    },
+    Written {
+        usr: String,
+        index: usize,
+    },
     Empty,
     OpenEntry,
     Top,
@@ -77,6 +90,9 @@ enum Shape {
 pub(crate) struct Collect<'tu> {
     pub(crate) facts: Facts,
     classes: HashMap<Entity<'tu>, Option<String>>,
+    // Classes only the repository can derive from: internal concrete ones and `final` ones.
+    closed: HashSet<String>,
+    built: HashMap<Entity<'tu>, u64>,
 }
 
 fn usr(e: Entity) -> Option<String> {
@@ -88,7 +104,10 @@ fn children(e: Entity) -> impl Iterator<Item = Entity> {
 }
 
 fn public_api(e: Entity) -> bool {
-    let declaration = e.get_canonical_entity();
+    exported(e.get_canonical_entity())
+}
+
+fn exported(declaration: Entity) -> bool {
     declaration
         .get_location()
         .and_then(|l| l.get_file_location().file)
@@ -101,6 +120,27 @@ fn public_api(e: Entity) -> bool {
             .get_children()
             .iter()
             .any(|a| a.get_kind() == E::DllExport)
+}
+
+fn pointer(t: Type) -> bool {
+    std_class(t).is_some_and(|s| matches!(s.as_str(), "unique_ptr" | "shared_ptr" | "weak_ptr"))
+}
+
+// Bits of the `params` `t` holds by value, by name: libclang gives their types no entity.
+fn mentions(t: Type, params: &[Entity]) -> u64 {
+    let name = t.get_display_name();
+    let name = name.trim_start_matches("const ");
+    if let Some(i) = params
+        .iter()
+        .position(|p| p.get_name().as_deref() == Some(name))
+    {
+        return 1 << i.min(63);
+    }
+    if pointer(t) {
+        return 0;
+    }
+    let args = t.get_template_argument_types().into_iter().flatten();
+    args.flatten().fold(0, |bits, a| bits | mentions(a, params))
 }
 
 fn indirect_type(t: Type) -> bool {
@@ -133,6 +173,7 @@ impl<'tu> Collect<'tu> {
         {
             bases.extend(self.class(primary));
         }
+        let exact = children.iter().any(|c| c.get_kind() == E::FinalAttr);
         let mut methods = children
             .into_iter()
             .filter(|e| e.is_virtual_method())
@@ -140,6 +181,16 @@ impl<'tu> Collect<'tu> {
         let class = (!bases.is_empty() || methods.peek().is_some()).then_some(key);
         self.classes.insert(e, class.clone());
         if let Some(key) = &class {
+            // Only a public header's class gains subclasses elsewhere. A specialization's
+            // subclasses through a template (`D<T> : B<T>`) record only the primary as a base.
+            if exact
+                || (matches!(e.get_kind(), E::ClassDecl | E::StructDecl)
+                    && e.get_template().is_none()
+                    && !e.is_abstract_record()
+                    && !exported(e))
+            {
+                self.closed.insert(key.clone());
+            }
             self.facts
                 .contains
                 .entry(key.clone())
@@ -164,14 +215,59 @@ impl<'tu> Collect<'tu> {
     pub(crate) fn record(&mut self, e: Entity<'tu>) {
         self.class(e);
         let Some(outer) = usr(e) else { return };
-        let fields = e
-            .get_children()
-            .into_iter()
-            .filter(|c| matches!(c.get_kind(), E::FieldDecl | E::BaseSpecifier))
-            .filter_map(|c| Self::object(c.get_type()?, true));
-        let mut fields = fields.peekable();
-        if fields.peek().is_some() {
+        let mut fields = Vec::new();
+        for c in e.get_children() {
+            if matches!(c.get_kind(), E::FieldDecl | E::BaseSpecifier)
+                && let Some(t) = c.get_type()
+            {
+                fields.extend(Self::object(t, true));
+                self.arguments(t, &mut fields);
+            }
+        }
+        if !fields.is_empty() {
             self.facts.contains.entry(outer).or_default().extend(fields);
+        }
+    }
+
+    // Classes a template holds by value (`Holder<T>`, `optional<T>`, a mixin `M<T> : T`).
+    fn arguments(&mut self, t: Type<'tu>, out: &mut Vec<String>) {
+        let t = t.get_canonical_type();
+        let args = t.get_template_argument_types().filter(|_| !pointer(t));
+        for arg in args.into_iter().flatten().flatten() {
+            let arg = arg.get_canonical_type();
+            if arg.get_kind() == T::Record
+                && std_class(arg).is_none()
+                && let Some(d) = arg.get_declaration()
+            {
+                self.class(d);
+                out.extend(usr(d));
+            }
+            self.arguments(arg, out);
+        }
+    }
+
+    fn made(&mut self, t: Type<'tu>, owner: &str) {
+        let decl = t
+            .get_canonical_type()
+            .get_declaration()
+            .filter(|_| std_class(t).is_none());
+        // A template body constructs its own instantiations (`new Impl<T>`): the template.
+        let template = decl.filter(|d| d.get_kind() == E::ClassTemplate);
+        let mut classes: Vec<_> = Self::object(t, false)
+            .or_else(|| usr(template?))
+            .into_iter()
+            .collect();
+        // Relate a constructed specialization to its template's methods.
+        if let Some(d) = decl {
+            self.class(d);
+        }
+        self.arguments(t, &mut classes);
+        if !classes.is_empty() {
+            self.facts
+                .makers
+                .entry(owner.into())
+                .or_default()
+                .extend(classes);
         }
     }
 
@@ -203,35 +299,106 @@ impl<'tu> Collect<'tu> {
     }
 
     fn maker(&mut self, e: Entity<'tu>, owner: &str) {
+        let mut factory = Vec::new();
         let ty = match e.get_kind() {
             E::VarDecl if e.is_definition() => e.get_type(),
             E::NewExpr => e.get_type().and_then(|t| t.get_pointee_type()),
             E::CallExpr => e.get_reference().and_then(|r| {
+                let std = std_name(&r);
                 if r.get_kind() == E::Constructor {
                     e.get_type()
-                } else if std_name(&r).is_some_and(|s| {
-                    matches!(
-                        s.as_str(),
-                        "make_unique" | "make_shared" | "allocate_shared"
-                    )
-                }) {
+                } else if std
+                    .as_deref()
+                    .is_some_and(|s| matches!(s, "make_unique" | "make_shared" | "allocate_shared"))
+                {
                     e.get_type()?
                         .get_template_argument_types()?
                         .into_iter()
                         .next()?
                 } else {
+                    // A repository template factory constructs the types it names: `Make<T>()`.
+                    let built = r.get_template().filter(|_| std.is_none());
+                    let built = built.map_or(0, |t| self.built(t));
+                    match r.get_template_arguments() {
+                        _ if built == 0 => {}
+                        Some(args) => factory.extend(args.into_iter().enumerate().filter_map(
+                            |(i, a)| match a {
+                                TemplateArgument::Type(t) if built >> i.min(63) & 1 == 1 => Some(t),
+                                _ => None,
+                            },
+                        )),
+                        // libclang lists none for a method; read those written at the call.
+                        None => {
+                            let mut callee = e.get_children().into_iter().next();
+                            while let Some(c) = callee.filter(|c| c.get_kind() == E::UnexposedExpr)
+                            {
+                                callee = c.get_children().into_iter().next();
+                            }
+                            factory.extend(
+                                callee
+                                    .into_iter()
+                                    .flat_map(|c| c.get_children())
+                                    .filter(|k| k.get_kind() == E::TypeRef)
+                                    .filter_map(|k| k.get_type()),
+                            );
+                        }
+                    }
                     None
                 }
             }),
             _ => None,
         };
-        if let Some(class) = ty.and_then(|t| Self::object(t, false)) {
-            self.facts
-                .makers
-                .entry(owner.into())
-                .or_default()
-                .insert(class);
+        for t in ty.into_iter().chain(factory) {
+            self.made(t, owner);
         }
+    }
+
+    // Bits of the template parameters a template's body constructs or hands to another
+    // template (`new T`, `T x;`, `std::vector<T>`, `Make<T>()`); every bit when unseen here.
+    fn built(&mut self, template: Entity<'tu>) -> u64 {
+        let Some(t) = template.get_definition() else {
+            return u64::MAX;
+        };
+        if let Some(&bits) = self.built.get(&t) {
+            return bits;
+        }
+        let parameters = |e: Entity<'tu>| {
+            e.get_children().into_iter().filter(|c| {
+                matches!(
+                    c.get_kind(),
+                    E::TemplateTypeParameter
+                        | E::NonTypeTemplateParameter
+                        | E::TemplateTemplateParameter
+                )
+            })
+        };
+        // A member of a class template constructs the class's parameters.
+        let params: Vec<_> = parameters(t)
+            .chain(t.get_semantic_parent().into_iter().flat_map(parameters))
+            .collect();
+        let mut bits = 0;
+        t.visit_children(|e, parent| {
+            let ty = match e.get_kind() {
+                E::NewExpr => e.get_type().and_then(|t| t.get_pointee_type()),
+                E::VarDecl | E::CallExpr => e.get_type(),
+                E::TypeRef
+                    if matches!(
+                        parent.get_kind(),
+                        E::DeclRefExpr | E::MemberRefExpr | E::OverloadedDeclRef
+                    ) && parent
+                        .get_reference()
+                        .and_then(|r| std_name(&r))
+                        .is_none_or(|s| s.starts_with("make_") || s == "allocate_shared") =>
+                {
+                    e.get_type()
+                }
+                _ => None,
+            };
+            bits |= ty.map_or(0, |ty| mentions(ty, &params));
+            Visit::Recurse
+        });
+        self.built.insert(t, bits);
+        bits
     }
 
     fn typed(&mut self, ty: Type<'tu>) -> Option<(Shape, String)> {
@@ -294,6 +461,13 @@ impl<'tu> Collect<'tu> {
             && var.is_definition()
         {
             self.maker(var, "");
+            var.visit_children(|e, _| {
+                self.maker(e, "");
+                Visit::Recurse
+            });
+        }
+        // No constructor shows a default member initializer; it counts at namespace scope.
+        if var.get_kind() == E::FieldDecl {
             var.visit_children(|e, _| {
                 self.maker(e, "");
                 Visit::Recurse
@@ -391,9 +565,12 @@ impl<'tu> Collect<'tu> {
         let Some(usr) = usr(origin(r)) else {
             return Origin::Top;
         };
+        // The call's own type bounds a summary shared by instantiations (`Make<Leaf>()`).
+        let class = self.typed(ty).map(|(_, c)| c);
         Origin::Ret {
             usr,
             dynamic: e.is_dynamic_call() && r.is_virtual_method(),
+            class: class.filter(|c| self.closed.contains(c)),
         }
     }
 
@@ -644,6 +821,7 @@ pub(crate) struct Origins<'a> {
     ancestors: HashMap<&'a str, HashSet<&'a str>>,
     methods: HashMap<&'a str, &'a Method>,
     defined: HashSet<&'a str>,
+    derived: HashSet<&'a str>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -696,6 +874,8 @@ impl<'a> Origins<'a> {
                     stack.extend(bases.iter().map(String::as_str));
                 }
             }
+            out.derived
+                .extend(ancestors.iter().filter(|&&a| a != class));
             out.ancestors.insert(class, ancestors);
         }
         for Flow(to, _) in &flows {
@@ -741,7 +921,7 @@ impl<'a> Origins<'a> {
             Origin::Slot(slot) => visit(slot),
             Origin::Written { usr, index } => visit(&Slot::Written(usr.clone(), *index)),
             Origin::Out { usr, index } => visit(&Slot::Param(usr.clone(), *index)),
-            Origin::Ret { usr, dynamic } => {
+            Origin::Ret { usr, dynamic, .. } => {
                 let candidates = if *dynamic { overrides(usr) } else { &[] };
                 for method in std::iter::once(usr.as_str()).chain(candidates.iter().copied()) {
                     if !(*dynamic && self.methods.get(method).is_some_and(|m| m.pure)) {
@@ -768,11 +948,25 @@ impl<'a> Origins<'a> {
             {
                 Val::Top
             }
+            // Nothing derives from an internal concrete class: the call returns exactly it.
+            Origin::Ret { class: Some(c), .. } if !self.derived.contains(c.as_str()) => {
+                Val::Set(BTreeSet::from([c.as_str()]))
+            }
             _ => {
                 let mut value = Val::Set(BTreeSet::new());
                 self.source_slots(from, overrides, |slot| {
                     value.extend(self.value(slot));
                 });
+                // Keep the call's subclasses and those that may hide their bases (`Mixin<T> : T`).
+                if let (Origin::Ret { class: Some(c), .. }, Val::Set(set)) = (from, &mut value)
+                    && let Some(bound) = self.ancestors.get(c.as_str())
+                {
+                    set.retain(|x| {
+                        self.ancestors
+                            .get(x)
+                            .is_none_or(|a| a.contains(c.as_str()) || a.is_disjoint(bound))
+                    });
+                }
                 value
             }
         }
@@ -852,6 +1046,20 @@ impl<'a> Origins<'a> {
                 .all(|u| self.defined.contains(u) && !self.methods.get(u).is_some_and(|m| m.pure)))
         .then_some(targets)
     }
+}
+
+/// Repository subclasses not kept abstract by a pure method of their own.
+pub(super) fn concrete(tus: &[Tu]) -> HashSet<&str> {
+    let facts = || tus.iter().map(|t| &t.poly);
+    let pure: HashSet<_> = facts()
+        .flat_map(|f| f.methods.values())
+        .filter_map(|m| m.pure.then_some(m.class.as_str()))
+        .collect();
+    facts()
+        .flat_map(|f| &f.bases)
+        .filter(|(c, bases)| !bases.is_empty() && !pure.contains(c.as_str()))
+        .map(|(c, _)| c.as_str())
+        .collect()
 }
 
 /// For each direct entry, the virtual destinations excluded by all supporting sites in its callee.
