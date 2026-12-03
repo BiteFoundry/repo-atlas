@@ -360,6 +360,8 @@ struct Fs {
     built: HashMap<String, bool>,
     q: Queues,
     lambda: u32,
+    /// a `for`, `while` or `do` loop outside lambdas: what `timer_in` looks for
+    has_loop: bool,
 }
 
 struct Collect<'a> {
@@ -1035,22 +1037,23 @@ struct NamedCall<'tu> {
 
 impl Collect<'_> {
     fn file_of(&mut self, e: &Entity) -> Option<String> {
+        self.file_ref(e).map(str::to_owned)
+    }
+
+    fn file_ref(&mut self, e: &Entity) -> Option<&str> {
         let loc = e.get_location()?;
         if loc.is_in_system_header() {
             return None;
         }
         let file = loc.get_expansion_location().file?;
-        let path = file.get_path();
-        if let Some(r) = self.files.get(&path) {
-            return r.clone();
-        }
-        let r = self.scope.relative(&crate::paths::canonical(&path));
-        self.files.insert(path, r.clone());
-        r
+        self.files
+            .entry(file.get_path())
+            .or_insert_with_key(|path| self.scope.relative(&crate::paths::canonical(path)))
+            .as_deref()
     }
 
     fn in_repo(&mut self, e: &Entity) -> bool {
-        self.file_of(e).is_some()
+        self.file_ref(e).is_some()
     }
 
     fn decls(&mut self, children: &[Entity]) {
@@ -1141,6 +1144,7 @@ impl Collect<'_> {
             built: HashMap::new(),
             q: Queues::default(),
             lambda: 0,
+            has_loop: false,
         });
         // a constructor's member initializers: `field(value)`
         let kids = e.get_children();
@@ -1159,7 +1163,9 @@ impl Collect<'_> {
         for k in &kids {
             self.walk(*k);
         }
-        if let Some(period) = self.timer_in(e, false) {
+        if self.fs.as_ref().is_some_and(|fs| fs.has_loop)
+            && let Some(period) = self.timer_in(e, false)
+        {
             self.out.timers.push((owner.clone(), period));
         }
         let fs = self.fs.take().expect("function state");
@@ -1929,7 +1935,7 @@ impl Collect<'_> {
     }
 
     fn walk(&mut self, e: Entity) {
-        match e.get_kind() {
+        let kids = match e.get_kind() {
             EntityKind::LambdaExpr => {
                 if let Some(fs) = self.fs.as_mut() {
                     fs.lambda += 1;
@@ -1984,6 +1990,7 @@ impl Collect<'_> {
                         self.flow(format!("v:{}", usr_of(b)), from, None, None);
                     }
                 }
+                Some(kids)
             }
             EntityKind::ForRangeStmt => {
                 let kids = e.get_children();
@@ -2005,9 +2012,11 @@ impl Collect<'_> {
                     }
                     return;
                 }
+                Some(kids)
             }
             EntityKind::ReturnStmt => {
-                if let Some(v) = e.get_children().into_iter().find(is_expr)
+                let kids = e.get_children();
+                if let Some(v) = kids.iter().copied().find(is_expr)
                     && let Some(fs) = self.fs.as_ref()
                     && fs.lambda == 0
                 {
@@ -2029,14 +2038,14 @@ impl Collect<'_> {
                         fs.q.returns = true;
                     }
                 }
+                Some(kids)
             }
-            EntityKind::BinaryOperator => {
-                if binop(&e).as_deref() == Some("=") {
-                    let kids = e.get_children();
-                    if let (Some(l), Some(r)) = (kids.first(), kids.get(1)) {
-                        self.assign(*l, *r);
-                    }
+            EntityKind::BinaryOperator if binop(&e).as_deref() == Some("=") => {
+                let kids = e.get_children();
+                if let (Some(l), Some(r)) = (kids.first(), kids.get(1)) {
+                    self.assign(*l, *r);
                 }
+                Some(kids)
             }
             EntityKind::DeclRefExpr => {
                 if let Some(r) = e
@@ -2046,6 +2055,7 @@ impl Collect<'_> {
                 {
                     self.out.open_functions.insert(usr_of(&r));
                 }
+                None
             }
             EntityKind::CallExpr => {
                 self.call(e);
@@ -2062,11 +2072,31 @@ impl Collect<'_> {
                     }
                     return;
                 }
+                Some(kids)
             }
-            _ => {}
-        }
-        for c in e.get_children() {
-            self.walk(c);
+            EntityKind::ForStmt | EntityKind::WhileStmt | EntityKind::DoStmt => {
+                if let Some(fs) = self.fs.as_mut()
+                    && fs.lambda == 0
+                {
+                    fs.has_loop = true;
+                }
+                None
+            }
+            _ => None,
+        };
+        // the children fetched above, or a visit that allocates none
+        match kids {
+            Some(kids) => {
+                for c in kids {
+                    self.walk(c);
+                }
+            }
+            None => {
+                e.visit_children(|c, _| {
+                    self.walk(c);
+                    EntityVisitResult::Continue
+                });
+            }
         }
     }
 
@@ -2297,12 +2327,15 @@ impl Collect<'_> {
             if object.is_some() || !from.is_empty() {
                 actuals.push((i, object, from.clone()));
             }
-            self.flow(
-                format!("p:{usr}#{i}"),
-                from,
-                None,
-                dynamic.then(|| (usr.clone(), i)),
-            );
+            // a parameter slot is never local nor a field, so `flow` keeps only a value
+            if !from.is_empty() {
+                self.flow(
+                    format!("p:{usr}#{i}"),
+                    from,
+                    None,
+                    dynamic.then(|| (usr.clone(), i)),
+                );
+            }
         }
         let Some(owner) = owner else {
             self.out.open_functions.insert(usr);
