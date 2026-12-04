@@ -804,11 +804,31 @@ pub(crate) fn is_container(k: EntityKind) -> bool {
     )
 }
 
-/// Visit declarations inside nested containers in libclang's traversal order.
-pub(crate) fn visit_decls<'tu>(children: &[Entity<'tu>], mut visit: impl FnMut(Entity<'tu>)) {
+/// Visit declarations inside nested containers in libclang's traversal order,
+/// skipping system-header containers outside `scope`.
+pub(crate) fn visit_decls<'tu>(
+    children: &[Entity<'tu>],
+    scope: &Scope,
+    mut visit: impl FnMut(Entity<'tu>),
+) {
+    let mut system_in_repo: HashMap<PathBuf, bool> = HashMap::new();
     let mut enter = |e: Entity<'tu>| {
         if is_container(e.get_kind()) {
-            EntityVisitResult::Recurse
+            match e.get_location() {
+                Some(l) if l.is_in_system_header() => {
+                    let in_repo = l.get_expansion_location().file.is_some_and(|f| {
+                        *system_in_repo
+                            .entry(f.get_path())
+                            .or_insert_with_key(|p| scope.shown(&canonical(p)).is_some())
+                    });
+                    if in_repo {
+                        EntityVisitResult::Recurse
+                    } else {
+                        EntityVisitResult::Continue
+                    }
+                }
+                _ => EntityVisitResult::Recurse,
+            }
         } else {
             visit(e);
             EntityVisitResult::Continue

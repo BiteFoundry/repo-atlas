@@ -13,7 +13,7 @@
 //! that iterate it.
 use crate::cli::FnRef;
 use crate::parse::At;
-use clang::{Entity, EntityKind, EvaluationResult, TypeKind};
+use clang::{Entity, EntityKind, EntityVisitResult, EvaluationResult, TypeKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -200,7 +200,12 @@ pub(crate) fn strip(mut e: Entity) -> Entity {
     for _ in 0..16 {
         match e.get_kind() {
             EntityKind::UnexposedExpr | EntityKind::ParenExpr | EntityKind::CStyleCastExpr => {
-                match e.get_children().into_iter().last() {
+                let mut last = None;
+                e.visit_children(|c, _| {
+                    last = Some(c);
+                    EntityVisitResult::Continue
+                });
+                match last {
                     Some(c) => e = c,
                     None => break,
                 }

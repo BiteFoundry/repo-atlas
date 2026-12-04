@@ -146,7 +146,7 @@ pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
         files: HashMap::new(),
         facts: Facts::default(),
     };
-    visit_decls(children, |e| {
+    visit_decls(children, scope, |e| {
         if is_function(e.get_kind()) && e.is_definition() && reader.file_ref(&e).is_some() {
             reader.function(e);
         }
@@ -306,7 +306,10 @@ impl<'tu> Body<'_, '_, 'tu> {
     }
 
     fn param(&self, arg: Entity<'tu>) -> Option<usize> {
-        let arg = strip(arg);
+        self.param_stripped(strip(arg))
+    }
+
+    fn param_stripped(&self, arg: Entity<'tu>) -> Option<usize> {
         if arg.get_kind() != K::DeclRefExpr {
             return None;
         }
@@ -317,13 +320,22 @@ impl<'tu> Body<'_, '_, 'tu> {
     /// `target` is the callee when already looked up; otherwise it is looked up only when the
     /// call forwards parameters or passes a literal with a handler.
     fn wrapper_call(&mut self, call: Entity<'tu>, args: &[Entity<'tu>], target: Option<String>) {
-        let params: Vec<_> = args.iter().map(|arg| self.param(*arg)).collect();
-        let forward = params.iter().flatten().nth(1).is_some();
-        let literals: Vec<_> = args
-            .iter()
-            .enumerate()
-            .filter_map(|(i, arg)| Some((i, literal_arg(*arg)?)))
-            .collect();
+        let mut params = Vec::new();
+        let mut forwarded = 0usize;
+        let mut literals = Vec::new();
+        let track_params = !self.params.is_empty();
+        for (i, &arg) in args.iter().enumerate() {
+            let arg = strip(arg);
+            if track_params {
+                let param = self.param_stripped(arg);
+                forwarded += usize::from(param.is_some());
+                params.push(param);
+            }
+            if let Some(lit) = literal_arg_stripped(arg) {
+                literals.push((i, lit));
+            }
+        }
+        let forward = forwarded >= 2;
         let handlers: Vec<_> = if literals.is_empty() {
             Vec::new()
         } else {
@@ -499,8 +511,11 @@ fn operand(e: Entity) -> Option<Entity> {
 
 fn var_ref(e: Entity) -> Option<Entity> {
     let e = strip(e);
+    if e.get_kind() != K::DeclRefExpr {
+        return None;
+    }
     let var = e.get_reference()?;
-    (e.get_kind() == K::DeclRefExpr && var.get_kind() == K::VarDecl).then_some(var)
+    (var.get_kind() == K::VarDecl).then_some(var)
 }
 
 fn initializer(var: Entity) -> Option<Entity> {
@@ -544,7 +559,10 @@ fn handler_ref(e: Entity) -> Option<String> {
 }
 
 fn literal_arg(e: Entity) -> Option<String> {
-    let e = strip(e);
+    literal_arg_stripped(strip(e))
+}
+
+fn literal_arg_stripped(e: Entity) -> Option<String> {
     string_value(&e).or_else(|| {
         let var = var_ref(e)?;
         let pointee = var.get_type()?.get_canonical_type().get_pointee_type()?;

@@ -134,3 +134,72 @@ fn reads_cached_facts_from_before_wrapper_support() {
     assert!(facts.is_empty());
     assert_eq!(serde_json::to_value(facts).unwrap(), legacy);
 }
+
+#[test]
+fn resolves_deeply_parenthesized_const_name_in_wrapper() {
+    if let Err(err) = atlas_cpp::libclang_available() {
+        eprintln!("Skipping Tcl wrapper paren fixture: {err}");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("atlas-tcl-paren-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let dir = atlas_cpp::paths::simplify(fs::canonicalize(dir).unwrap());
+    fs::write(
+        dir.join("main.cpp"),
+        r#"
+struct Interp;
+using Handler = int();
+void Tcl_CreateObjCommand(Interp*, const char*, Handler*, void*, void*);
+void register_cmd(Interp* interp, const char* name, Handler* cb) {
+    Tcl_CreateObjCommand(interp, name, cb, nullptr, nullptr);
+}
+int run_cb() { return 0; }
+const char* kName = "deep_run";
+void install(Interp* interp) {
+    register_cmd(interp, ((((((((((((((((((kName)))))))))))))))))), run_cb);
+}
+"#,
+    )
+    .unwrap();
+    let db = dir.join("compile_commands.json");
+    fs::write(
+        &db,
+        serde_json::to_vec(&[json!({
+            "directory": dir,
+            "file": "main.cpp",
+            "arguments": ["clang++", "-std=c++17", "-c", "main.cpp"]
+        })])
+        .unwrap(),
+    )
+    .unwrap();
+    let options = Options {
+        dir: dir.clone(),
+        compile_commands: Some(db),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: "fixture".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &Config::default(),
+    };
+    let built = atlas_cpp::build(&options).unwrap();
+    assert_eq!(
+        built.report.units_with_errors, 0,
+        "{:?}",
+        built.report.errors
+    );
+    assert_eq!(built.tcl.commands.len(), 1);
+    assert_eq!(built.tcl.commands[0].tcl_name, "deep_run");
+    fs::remove_dir_all(dir).unwrap();
+}

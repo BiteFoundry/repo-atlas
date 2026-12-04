@@ -431,13 +431,20 @@ fn strip(mut e: Entity) -> Entity {
             | EntityKind::ReinterpretCastExpr
             | EntityKind::ConstCastExpr
             | EntityKind::FunctionalCastExpr => {
-                let kids: Vec<Entity> = e
-                    .get_children()
-                    .into_iter()
-                    .filter(|c| is_expr(c))
-                    .collect();
-                if kids.len() == 1 {
-                    e = kids[0];
+                let mut sole = None;
+                let mut more = false;
+                e.visit_children(|c, _| {
+                    if is_expr(&c) {
+                        if sole.is_some() {
+                            more = true;
+                            return EntityVisitResult::Break;
+                        }
+                        sole = Some(c);
+                    }
+                    EntityVisitResult::Continue
+                });
+                if !more && let Some(c) = sole {
+                    e = c;
                 } else {
                     return e;
                 }

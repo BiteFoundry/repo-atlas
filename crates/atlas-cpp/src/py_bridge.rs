@@ -115,7 +115,7 @@ pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
         modules: Vec::new(),
         types: Vec::new(),
     };
-    visit_decls(children, |e| {
+    visit_decls(children, scope, |e| {
         if is_function(e.get_kind()) && e.is_definition() && reader.file_ref(e).is_some() {
             reader.function(e);
         } else if e.get_kind() == K::VarDecl {

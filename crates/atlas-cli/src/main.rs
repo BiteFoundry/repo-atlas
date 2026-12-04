@@ -129,7 +129,7 @@ struct BuildArgs {
     /// 색인하지 않고 이미 있는 데이터에 --statechart만 넣는다. 출력 기본은 그 파일
     #[arg(long, requires = "statechart", conflicts_with_all = ["dir", "commits", "last", "append", "scip", "to", "config", "name", "features", "all_features", "no_default_features", "cache_dir", "no_cache"])]
     data: Option<PathBuf>,
-    /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 8까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
+    /// Rust: 히스토리(--commits, --last, --append)에서 동시에 색인할 커밋 수(기본 1). rust-analyzer 하나가 큰 저장소에서 수 GB를 씀. C/C++: 번역 단위를 동시에 파싱할 프로세스 수(기본은 코어 수, 16까지). C/C++ 히스토리는 커밋을 하나씩 차례로 색인함
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     jobs: Option<u16>,
     /// 색인할 cargo feature. 쉼표로 나누고 패키지/feature도 됨: --features self-update,uv-dev/render. rust-analyzer와 그것이 빌드 스크립트에 돌리는 cargo check에 넘기고 데이터의 index에 적음. 셋 중 하나라도 주면 atlas.toml의 [index]는 보지 않음
@@ -482,7 +482,7 @@ fn build_cpp(
         }
     });
     let jobs = jobs.map_or_else(
-        || std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+        || std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
         usize::from,
     );
     let exe = std::env::current_exe().context("실행 파일 경로")?;
