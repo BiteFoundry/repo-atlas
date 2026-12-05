@@ -784,14 +784,31 @@ pub(crate) fn tokens(e: &Entity) -> Vec<String> {
         r.get_end().get_file_location(),
     );
     match a.file {
-        Some(f) if a.file == b.file && a.offset <= b.offset => clang::source::SourceRange::new(
-            f.get_offset_location(a.offset),
-            f.get_offset_location(b.offset),
-        )
-        .tokenize()
-        .iter()
-        .map(|t| t.get_spelling())
-        .collect(),
+        Some(f) if a.file == b.file && a.offset <= b.offset => {
+            // Rebuilding a location in a header is slow (a scan of the unit's locations). When
+            // lexing starts at the file location and stops at its end, the range reads the same.
+            let s = r.get_start();
+            let plain = clang::source::SourceRange::new(s, s)
+                .tokenize()
+                .first()
+                .is_some_and(|t| t.get_location().get_file_location() == a);
+            if plain {
+                let toks = r.tokenize();
+                let n = toks.len();
+                let end = |i: usize| toks[i].get_range().get_end().get_file_location().offset;
+                if n > 0 && end(n - 1) >= b.offset && (n == 1 || end(n - 2) < b.offset) {
+                    return toks.iter().map(|t| t.get_spelling()).collect();
+                }
+            }
+            clang::source::SourceRange::new(
+                f.get_offset_location(a.offset),
+                f.get_offset_location(b.offset),
+            )
+            .tokenize()
+            .iter()
+            .map(|t| t.get_spelling())
+            .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -868,6 +885,13 @@ pub(crate) fn binop(e: &Entity) -> Option<String> {
                 .or_insert_with_key(|p| std::fs::read(p).ok());
             operator(bytes.as_ref()?.get(a.offset as usize..b.offset as usize)?)
         });
+    }
+    // A macro folds both to one span: then `e` has no token past `lhs`.
+    if let (Some(x), Some(y)) = (lhs.get_range(), e.get_range())
+        && x.get_start().get_file_location() == y.get_start().get_file_location()
+        && x.get_end().get_file_location() == y.get_end().get_file_location()
+    {
+        return None;
     }
     let n = tokens(lhs).len();
     tokens(e).into_iter().nth(n)
@@ -3428,6 +3452,8 @@ impl<'a> Bindings<'a> {
                 }
             }
         }
+        // A header's function writes the same object in every unit; what it reaches is the same.
+        let mut written = HashSet::new();
         for (unit, tu) in tus.iter().enumerate() {
             for (owner, obj, callee) in &tu.indirect.record_writes {
                 if callee
@@ -3436,7 +3462,9 @@ impl<'a> Bindings<'a> {
                 {
                     continue;
                 }
-                if let Some(f) = ix.owner(owner) {
+                if let Some(f) = ix.owner(owner)
+                    && written.insert((f, obj.as_str()))
+                {
                     for (_, _, obj, _) in b.expand(f, unit, Some(obj), None) {
                         if let Some(obj) = obj {
                             b.opaque.insert(Self::field_key(&obj, ""));
@@ -4264,6 +4292,47 @@ mod tests {
             EntityVisitResult::Recurse
         });
         assert!(seen);
+    }
+
+    #[test]
+    fn header_tokens_with_macros_at_either_end() {
+        let _guard = crate::lock();
+        let clang = clang::Clang::new().unwrap();
+        let index = clang::Index::new(&clang, false, false);
+        let header = "#define ONE 1\n#define ID(x) x\n#define B ID(b)\n\
+                      static inline int g(int a, int b) {\n\
+                      int p = a + b;\n\
+                      int q = ONE + a;\n\
+                      int r = a + ONE;\n\
+                      int s = a + B;\n\
+                      return p + q + r + s;\n\
+                      }\n";
+        let dir = std::env::temp_dir().join(format!("atlas-cpp-h-tokens-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("h.h"), header).unwrap();
+        std::fs::write(dir.join("main.c"), "#include \"h.h\"\n").unwrap();
+        let tu = index.parser(dir.join("main.c")).parse().unwrap();
+        let mut seen = Vec::new();
+        tu.get_entity().visit_children(|e, _| {
+            if e.get_kind() == EntityKind::BinaryOperator {
+                seen.push(tokens(&e).join(" "));
+            }
+            EntityVisitResult::Recurse
+        });
+        drop(tu);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            seen,
+            [
+                "a + b",
+                "ONE + a",
+                "a + ONE",
+                "a + B",
+                "p + q + r + s",
+                "p + q + r",
+                "p + q",
+            ]
+        );
     }
 
     #[test]

@@ -112,7 +112,7 @@ impl Cache {
             cache: self,
             scope,
             build,
-            local: HashMap::new(),
+            local: Mutex::new(HashMap::new()),
             stats: Stats::default(),
         }
     }
@@ -124,7 +124,7 @@ pub struct Session<'a> {
     scope: &'a Scope,
     build: Option<PathBuf>,
     /// content hashes of files in the checkout and the build folder
-    local: HashMap<PathBuf, Option<String>>,
+    local: Mutex<HashMap<PathBuf, Option<String>>>,
     pub stats: Stats,
 }
 
@@ -178,12 +178,14 @@ impl Session<'_> {
         s
     }
 
-    fn hash(&mut self, path: &Path) -> Option<String> {
+    fn hash(&self, path: &Path) -> Option<String> {
         let inside = path.starts_with(&self.scope.root)
             || self.build.as_ref().is_some_and(|b| path.starts_with(b));
         if inside {
             return self
                 .local
+                .lock()
+                .unwrap()
                 .entry(path.to_path_buf())
                 .or_insert_with(|| file_hash(path))
                 .clone();
@@ -196,7 +198,7 @@ impl Session<'_> {
     }
 
     /// The key of `unit`; none when its source file cannot be read.
-    pub fn key(&mut self, unit: &Unit) -> Option<Key> {
+    pub fn key(&self, unit: &Unit) -> Option<Key> {
         let content = self.hash(&unit.file)?;
         let mut h = Sha256::new();
         let mut put = |s: &str| {
@@ -229,7 +231,7 @@ impl Session<'_> {
     }
 
     /// The stored result of `key` whose read files all still have their content.
-    pub fn get(&mut self, key: &Key) -> Option<Tu> {
+    pub fn get(&self, key: &Key) -> Option<Tu> {
         let entry = Self::read(&key.path)?;
         let found = entry.variants.iter().find(|v| {
             v.excluded_deps
@@ -239,9 +241,7 @@ impl Session<'_> {
                     .iter()
                     .all(|(p, h)| self.hash(&self.concrete(p)).as_deref() == Some(h.as_str()))
         })?;
-        let tu: Tu = serde_json::from_str(&self.json_concrete(&found.tu)).ok()?;
-        self.stats.hits += 1;
-        Some(tu)
+        serde_json::from_str(&self.json_concrete(&found.tu)).ok()
     }
 
     /// Stores a parsed result under `key` (newest first, [`VARIANTS`] at most). Writing goes
@@ -375,35 +375,70 @@ pub(crate) fn progress(total: usize) -> impl FnMut(bool) {
 }
 
 /// The results of `units`, handed to `take` one at a time in their order (17-12): what
-/// `session` has, as it is read, and the rest from `parse` (given the units the cache lacks, in
-/// order). `parse` hands each result to its [`Done`] as soon as the unit is parsed, and the result
-/// is stored then, while the other units are parsed (C3-3).
+/// `session` has, as it is read (on up to `jobs` threads), and the rest from `parse` (given the
+/// units the cache lacks, in order). `parse` hands each result to its [`Done`] as soon as the unit
+/// is parsed, and the result is stored then, while the other units are parsed (C3-3).
 pub fn parse(
     session: &mut Session,
     units: &[Unit],
+    jobs: usize,
     take: Done,
     parse: impl FnOnce(&[Unit], Done) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut progress = progress(units.len());
     let mut order = InOrder::new(take);
-    let mut keys: Vec<Option<Key>> = Vec::with_capacity(units.len());
-    let mut misses: Vec<Unit> = Vec::new();
-    // the place in `units` of each miss
-    let mut missed: Vec<usize> = Vec::new();
-    for (i, u) in units.iter().enumerate() {
-        let key = session.key(u);
-        match key.as_ref().and_then(|k| session.get(k)) {
-            Some(tu) => {
-                progress(true);
-                order.put(i, tu);
-            }
-            None => {
-                misses.push(u.clone());
-                missed.push(i);
-            }
+    let mut keys: Vec<Option<Key>> = std::iter::repeat_with(|| None).take(units.len()).collect();
+    let mut hit = vec![false; units.len()];
+    let shared: &Session = session;
+    let lookup = |u: &Unit| {
+        let key = shared.key(u);
+        let tu = key.as_ref().and_then(|k| shared.get(k));
+        (key, tu)
+    };
+    // on this thread, whichever thread looked the unit up
+    let mut found = |i: usize, key: Option<Key>, tu: Option<Tu>| {
+        if let Some(tu) = tu {
+            hit[i] = true;
+            progress(true);
+            order.put(i, tu);
         }
-        keys.push(key);
+        keys[i] = key;
+    };
+    let threads = jobs.clamp(1, units.len().max(1));
+    if threads < 2 {
+        for (i, u) in units.iter().enumerate() {
+            let (key, tu) = lookup(u);
+            found(i, key, tu);
+        }
+    } else {
+        // reading, unzipping and decoding the entries take the time: the threads take the units
+        // from one queue and send what they found here
+        let next = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Option<Key>, Option<Tu>)>();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let (tx, next, lookup) = (tx.clone(), &next, &lookup);
+                s.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(u) = units.get(i) else { break };
+                        let (key, tu) = lookup(u);
+                        // the receiver lives until every thread has ended
+                        let _ = tx.send((i, key, tu));
+                    }
+                });
+            }
+            drop(tx);
+            for (i, key, tu) in rx {
+                found(i, key, tu);
+            }
+        });
     }
+    // the place in `units` of each miss, in their order
+    let missed: Vec<usize> = (0..units.len()).filter(|&i| !hit[i]).collect();
+    session.stats.hits += units.len() - missed.len();
+    let misses: Vec<Unit> = missed.iter().map(|&i| units[i].clone()).collect();
     if !misses.is_empty() {
         parse(&misses, &mut |j, mut tu| {
             let i = missed[j];
@@ -505,6 +540,86 @@ mod tests {
         let ka = c.session(&a, None).key(&unit).expect("key").path;
         let kb = c.session(&b, None).key(&unit).expect("key").path;
         assert_ne!(ka, kb);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookups_on_threads_hand_on_what_one_thread_does() {
+        let dir = std::env::temp_dir().join(format!("atlas-cache-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        // the last unit's source file is missing, so it has no key
+        let units: Vec<Unit> = (0..12)
+            .map(|i| {
+                let file = dir.join(format!("u{i}.c"));
+                if i < 11 {
+                    std::fs::write(&file, format!("int f{i}(void) {{ return {i}; }}\n"))
+                        .expect("write");
+                }
+                Unit {
+                    file,
+                    dir: dir.clone(),
+                    args: vec!["-c".into()],
+                }
+            })
+            .collect();
+        let scope = Scope {
+            root: dir.clone(),
+            ..scope("/unused")
+        };
+        let tu = |u: &Unit| Tu {
+            file: u
+                .file
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned(),
+            ..Tu::default()
+        };
+        let run = |jobs: usize| {
+            let c = Cache {
+                dir: dir.join(format!("cache-{jobs}")),
+                salt: String::new(),
+                outside: Mutex::new(HashMap::new()),
+            };
+            // units 2, 5, 8 and 11 are not in the cache
+            let mut fill = c.session(&scope, None);
+            for (_, u) in units[..11].iter().enumerate().filter(|(i, _)| i % 3 != 2) {
+                let key = fill.key(u).expect("key");
+                fill.put(&key, u, &mut tu(u));
+            }
+            let mut session = c.session(&scope, None);
+            let (mut taken, mut misses) = (Vec::new(), Vec::new());
+            parse(
+                &mut session,
+                &units,
+                jobs,
+                &mut |i, t| taken.push((i, t.file)),
+                |m, done| {
+                    misses = m.iter().map(|u| tu(u).file).collect();
+                    // the last first, as worker processes may hand them on
+                    for (j, u) in m.iter().enumerate().rev() {
+                        done(j, tu(u));
+                    }
+                    Ok(())
+                },
+            )
+            .expect("parse");
+            (misses, taken, session.stats)
+        };
+        let one = run(1);
+        assert_eq!(run(4), one);
+        let (misses, taken, stats) = one;
+        assert_eq!(misses, ["u2.c", "u5.c", "u8.c", "u11.c"]);
+        let all: Vec<_> = (0..12).map(|i| (i, format!("u{i}.c"))).collect();
+        assert_eq!(taken, all);
+        let expected = Stats {
+            hits: 8,
+            parsed: 4,
+            stored: 3,
+            not_stored: 1,
+        };
+        assert_eq!(stats, expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -342,8 +342,9 @@ pub fn worker_lines(
     Ok(())
 }
 
-/// Parses `units` in `jobs` worker processes. The processes take the units from one queue, the
-/// largest source files first, so that one slow process does not hold up the end (C3-3); a result
+/// Parses `units` in `jobs` worker processes. The processes take the units from one queue: the 64
+/// largest source files first, so that one slow process does not hold up the end (C3-3), then the
+/// others in their order, so that few results wait for the ones before them (`InOrder`); a result
 /// is read as soon as its unit is parsed and handed to `done` (by the unit's index, in the order
 /// the results come) on this thread while the processes go on. Which process parses a unit does
 /// not change its result.
@@ -368,6 +369,8 @@ fn parse_all(
     let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
     let mut order: Vec<usize> = (0..units.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(size(&units[i])), i));
+    let top = order.len().min(64);
+    order[top..].sort_unstable();
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     // results handed on: each unit's comes once
@@ -879,7 +882,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let cache_stats = match extra.cache {
         Some(c) => {
             let mut session = c.session(&scope, cmake_build.as_deref());
-            cache::parse(&mut session, &plain, &mut gather, |misses, done| {
+            cache::parse(&mut session, &plain, jobs, &mut gather, |misses, done| {
                 parse_all(&scope, misses, jobs, o.worker, done)
             })?;
             Some(session.stats)
@@ -2537,6 +2540,23 @@ fn assemble(
     let u = atlas_engine::View::new(history.snapshot(0)).unreached();
     report.unreached = u.library.len() + u.under_library.len() + u.nowhere.len();
     laps.lap("unreached");
+    // the build's own data is freed on another thread while the caller goes on with the result
+    std::thread::spawn(move || {
+        drop((
+            tus,
+            merged,
+            bases,
+            unit_targets,
+            target_of,
+            c2,
+            ids,
+            out,
+            edge_ctxs,
+            names,
+            adj,
+            call_sites,
+        ))
+    });
     (atlas, tcl, py, report)
 }
 

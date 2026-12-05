@@ -307,13 +307,11 @@ fn is_fn(k: EntityKind) -> bool {
     )
 }
 
-/// The tokens of an expression written in one place (not across a macro), with their offsets;
-/// none for a long or split range, so that reading them stays cheap.
-fn tokens(e: &Entity) -> Vec<(u32, String)> {
+/// The range of an expression written in one place (not across a macro); none for a long or
+/// split range, so that reading its tokens stays cheap.
+fn short_range<'tu>(e: &Entity<'tu>) -> Option<clang::source::SourceRange<'tu>> {
     const LONGEST: u32 = 2000;
-    let Some(r) = e.get_range() else {
-        return Vec::new();
-    };
+    let r = e.get_range()?;
     let (a, b) = (
         r.get_start().get_file_location(),
         r.get_end().get_file_location(),
@@ -322,9 +320,14 @@ fn tokens(e: &Entity) -> Vec<(u32, String)> {
         (Some(x), Some(y)) => x.get_path() == y.get_path(),
         _ => false,
     };
-    if !same || b.offset < a.offset || b.offset - a.offset > LONGEST {
+    (same && b.offset >= a.offset && b.offset - a.offset <= LONGEST).then_some(r)
+}
+
+/// The tokens of [`short_range`] with their offsets.
+fn tokens(e: &Entity) -> Vec<(u32, String)> {
+    let Some(r) = short_range(e) else {
         return Vec::new();
-    }
+    };
     r.tokenize()
         .into_iter()
         .map(|t| {
@@ -345,10 +348,12 @@ fn op_of(e: &Entity) -> Option<String> {
         "==", "!=", "&&", "||", "<", ">", "<=", ">=", "=", "+", "-", "*", "/", "%", "&", "|", "^",
         "<<", ">>",
     ];
-    tokens(e)
-        .into_iter()
-        .filter(|(at, _)| *at >= lhs_end)
-        .map(|(_, s)| s)
+    // Spell only the tokens after the left side: in a macro the range is lexed from its definition.
+    let toks = short_range(e)?.tokenize();
+    let i = toks.partition_point(|t| t.get_location().get_file_location().offset < lhs_end);
+    toks[i..]
+        .iter()
+        .map(|t| t.get_spelling())
         .find(|s| ops.contains(&s.as_str()))
 }
 
@@ -2562,5 +2567,46 @@ fn pick_handler(body: &[Stmt], fns: &[Option<usize>]) -> Option<usize> {
     match lets.as_slice() {
         [one] if !others => Some(*one),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clang::EntityVisitResult;
+
+    #[test]
+    fn operators_in_and_around_macros() {
+        let _guard = crate::lock();
+        let clang = clang::Clang::new().unwrap();
+        let index = clang::Index::new(&clang, false, false);
+        let src = "#define SAME(x, y) ((x) == (y))\n#define LT(x, y) x < y\n\
+                   int f(int a, int b) { return SAME(a, b) == 0 || LT(a, b) || a + 1 < b; }\n";
+        let tu = index
+            .parser("ops.c")
+            .unsaved(&[clang::Unsaved::new("ops.c", src)])
+            .parse()
+            .unwrap();
+        let mut ops = Vec::new();
+        tu.get_entity().visit_children(|e, _| {
+            if e.get_kind() == EntityKind::BinaryOperator {
+                ops.push(op_of(&e));
+            }
+            EntityVisitResult::Recurse
+        });
+        let some = |s: &str| Some(s.to_string());
+        // Inside a macro body the operator is spelled before the left side ends: none.
+        assert_eq!(
+            ops,
+            [
+                some("||"),
+                some("||"),
+                some("=="),
+                None,
+                None,
+                some("<"),
+                some("+")
+            ]
+        );
     }
 }
