@@ -1202,12 +1202,7 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
             }
             None => None,
         };
-        let commit = atlas_extract::git::commit(&o.dir, "HEAD").unwrap_or_else(|_| BaseCommit {
-            sha: "worktree".into(),
-            title: Some("커밋되지 않은 작업 트리".into()),
-            pr: None,
-            merged_at: None,
-        });
+        let commit = crate::head_commit(&o.dir);
         let (mut atlas, report, rust_analyzer) = snapshot(
             &o.dir,
             scip,

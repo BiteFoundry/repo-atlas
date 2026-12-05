@@ -1769,7 +1769,6 @@ fn collect_sites(
     }
     for (from, site) in callback::logger_edges(
         ctx,
-        ctx.defs,
         members,
         skip_doc,
         &found.skip,

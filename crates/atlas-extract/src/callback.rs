@@ -525,19 +525,17 @@ fn transitive_pkg_deps<'a>(ctx: &'a Ctx<'a>) -> HashMap<&'a str, HashSet<&'a str
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `fns` is `[emit_fn, reg_fn, log_fn]`.
 fn compatible_in_bin(
     ctx: &Ctx,
-    defs: &[Def],
     bin: &BinProg,
-    emit_fn: usize,
-    reg_fn: usize,
-    log_fn: usize,
+    fns: [usize; 3],
     resolved: Option<&ResolvedFeatures>,
     target_cfg: Option<&TargetCfg>,
     pkg_deps: &HashMap<&str, HashSet<&str>>,
 ) -> bool {
-    for f in [emit_fn, reg_fn, log_fn] {
+    let defs = ctx.defs;
+    for f in fns {
         if let Some((fp, ft)) = is_non_lib_target(ctx, defs[f].doc)
             && (fp != bin.pkg_idx || ft != bin.target_idx)
         {
@@ -553,7 +551,7 @@ fn compatible_in_bin(
         else {
             return false;
         };
-        for f in [bin.main_fn, emit_fn, reg_fn, log_fn] {
+        for f in std::iter::once(bin.main_fn).chain(fns) {
             let pkg = defs[f].sym.package.as_str();
             if !prog.linked.contains(pkg) {
                 return false;
@@ -569,28 +567,25 @@ fn compatible_in_bin(
         }
         true
     } else if let Some(linked) = pkg_deps.get(bin_pkg) {
-        [emit_fn, reg_fn, log_fn]
-            .iter()
+        fns.iter()
             .all(|&f| linked.contains(defs[f].sym.package.as_str()))
     } else {
         true
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `fns` is `[emit_fn, reg_fn, log_fn]`.
 fn compatible_any_program(
     ctx: &Ctx,
-    defs: &[Def],
-    emit_fn: usize,
-    reg_fn: usize,
-    log_fn: usize,
+    fns: [usize; 3],
     resolved: Option<&ResolvedFeatures>,
     target_cfg: Option<&TargetCfg>,
     pkg_deps: &HashMap<&str, HashSet<&str>>,
     dev_only: &HashSet<&str>,
 ) -> bool {
+    let defs = ctx.defs;
     let mut non_lib: Option<(usize, usize)> = None;
-    for f in [emit_fn, reg_fn, log_fn] {
+    for f in fns {
         if let Some(t) = is_non_lib_target(ctx, defs[f].doc) {
             if non_lib.is_some_and(|prev| prev != t) {
                 return false;
@@ -604,7 +599,7 @@ fn compatible_any_program(
             if non_lib.is_some_and(|unit| prog.unit != unit) {
                 return false;
             }
-            [emit_fn, reg_fn, log_fn].iter().all(|&f| {
+            fns.iter().all(|&f| {
                 let pkg = defs[f].sym.package.as_str();
                 if !prog.linked.contains(pkg) {
                     return false;
@@ -627,8 +622,7 @@ fn compatible_any_program(
                     return false;
                 }
                 pkg_deps.get(p.name.as_str()).is_some_and(|linked| {
-                    [emit_fn, reg_fn, log_fn]
-                        .iter()
+                    fns.iter()
                         .all(|&f| linked.contains(defs[f].sym.package.as_str()))
                 })
             })
@@ -643,10 +637,8 @@ fn compatible_any_program(
 /// Edges are inferred `dyn` (runtime registration success and active log level determine whether
 /// `Log::log` runs). Registration alone never emits an edge, and normal emission never connects
 /// to `Log::flush`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn logger_edges(
     ctx: &Ctx,
-    defs: &[Def],
     members: &HashSet<&str>,
     skip_doc: &[bool],
     skip: &HashSet<(usize, Pos)>,
@@ -654,6 +646,7 @@ pub(crate) fn logger_edges(
     resolved: Option<&ResolvedFeatures>,
     target_cfg: Option<&TargetCfg>,
 ) -> Vec<(usize, Site)> {
+    let defs = ctx.defs;
     let ExternalImpls { impls, named, .. } = collect_external_impls(ctx, defs, members);
     let log_traits: Vec<&str> = impls
         .keys()
@@ -835,23 +828,35 @@ pub(crate) fn logger_edges(
                         emit_bins.iter().any(|&bi| {
                             bins[bi].reach.contains(&reg.reg_fn)
                                 && compatible_in_bin(
-                                    ctx, defs, &bins[bi], emit_fn, reg.reg_fn, reg.log_fn,
-                                    resolved, target_cfg, &pkg_deps,
+                                    ctx,
+                                    &bins[bi],
+                                    [emit_fn, reg.reg_fn, reg.log_fn],
+                                    resolved,
+                                    target_cfg,
+                                    &pkg_deps,
                                 )
                         })
                     } else {
                         bins.iter().any(|b| {
                             b.reach.contains(&reg.reg_fn)
                                 && compatible_in_bin(
-                                    ctx, defs, b, emit_fn, reg.reg_fn, reg.log_fn, resolved,
-                                    target_cfg, &pkg_deps,
+                                    ctx,
+                                    b,
+                                    [emit_fn, reg.reg_fn, reg.log_fn],
+                                    resolved,
+                                    target_cfg,
+                                    &pkg_deps,
                                 )
                         })
                     }
                 } else {
                     compatible_any_program(
-                        ctx, defs, emit_fn, reg.reg_fn, reg.log_fn, resolved, target_cfg,
-                        &pkg_deps, &dev_only,
+                        ctx,
+                        [emit_fn, reg.reg_fn, reg.log_fn],
+                        resolved,
+                        target_cfg,
+                        &pkg_deps,
+                        &dev_only,
                     )
                 };
                 if in_same_program && seen_site.insert((emit_fn, reg.log_fn, cond.clone())) {

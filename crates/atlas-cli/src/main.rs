@@ -429,8 +429,12 @@ fn rerun_with_found_libclang() -> anyhow::Result<()> {
     std::process::exit(status.code().unwrap_or(2));
 }
 
-/// The history and cache options of a C/C++ build (C3-1).
-struct CppMore {
+/// The report, compile, chart, history and cache options of a C/C++ build (C3-1).
+struct CppMore<'a> {
+    report: Option<&'a Path>,
+    compile_commands: Option<PathBuf>,
+    jobs: Option<u16>,
+    statechart: Option<&'a Path>,
     commits: Option<String>,
     last: Option<usize>,
     /// existing data and `--to`
@@ -441,31 +445,16 @@ struct CppMore {
 }
 
 /// `build` of a C/C++ repository (docs/PLAN-cpp.md, BUILD-GUIDE 2.8).
-#[allow(clippy::too_many_arguments)]
 fn build_cpp(
     dir: &Path,
     out: &Path,
     name: Option<String>,
-    report: Option<&Path>,
     config: Option<&Path>,
-    compile_commands: Option<PathBuf>,
-    jobs: Option<u16>,
-    statechart: Option<&Path>,
     more: CppMore,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
     rerun_with_found_libclang()?;
-    let config = match config {
-        Some(p) => p.to_path_buf(),
-        None => dir.join("atlas.toml"),
-    };
-    let config = if config.exists() {
-        let text = std::fs::read_to_string(&config)
-            .with_context(|| format!("{} 읽기 실패", config.display()))?;
-        atlas_extract::config::Config::from_toml(&text).context("설정")?
-    } else {
-        atlas_extract::config::Config::default()
-    };
+    let config = load_config(dir, config)?;
     let name = match name {
         Some(n) => n,
         None => std::path::absolute(dir)
@@ -473,15 +462,8 @@ fn build_cpp(
             .file_name()
             .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned()),
     };
-    let commit = atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| {
-        atlas_model::schema::BaseCommit {
-            sha: "worktree".into(),
-            title: Some("커밋되지 않은 작업 트리".into()),
-            pr: None,
-            merged_at: None,
-        }
-    });
-    let jobs = jobs.map_or_else(
+    let commit = head_commit(dir);
+    let jobs = more.jobs.map_or_else(
         || std::thread::available_parallelism().map_or(1, |n| n.get().min(16)),
         usize::from,
     );
@@ -493,7 +475,7 @@ fn build_cpp(
     };
     let options = atlas_cpp::Options {
         dir: dir.to_path_buf(),
-        compile_commands,
+        compile_commands: more.compile_commands,
         jobs,
         worker: Some(&worker),
         repo: atlas_model::schema::Repo {
@@ -601,8 +583,8 @@ fn build_cpp(
                 }
                 atlas_cpp::history::Outcome::UpToDate { last } => {
                     let from = more.append.context("--append")?;
-                    if let Some(sc) = statechart {
-                        return chart_onto(&from, sc, Some(out), report, stdout);
+                    if let Some(sc) = more.statechart {
+                        return chart_onto(&from, sc, Some(out), more.report, stdout);
                     }
                     let mut s = format!(
                         "{}: 새 커밋 없음. 마지막 커밋 {last}이 {}와 같아 데이터를 그대로 둠\n",
@@ -622,7 +604,7 @@ fn build_cpp(
             }
         }
     };
-    if let Some(dir) = statechart {
+    if let Some(dir) = more.statechart {
         chart::attach(&mut built.atlas, dir)?;
     }
     let chart_report = chart::report(&built.atlas)?;
@@ -632,7 +614,7 @@ fn build_cpp(
     drop(built.atlas);
     let checked = validate(&data);
     write_json_file(out, &data)?;
-    if let Some(path) = report {
+    if let Some(path) = more.report {
         let mut v = serde_json::to_value(&build_report).context("보고서 직렬화")?;
         if let Some(c) = &chart_report {
             v["statechart"] = serde_json::to_value(c).context("보고서 직렬화")?;
@@ -671,65 +653,18 @@ fn load_config(
     }
 }
 
-fn build_tcl(
-    dir: &Path,
-    out: &Path,
-    name: Option<String>,
-    config_path: Option<&Path>,
-    stdout: &mut impl Write,
-) -> Result<(), Failure> {
-    let config = load_config(dir, config_path)?;
-    let name = name
-        .or_else(|| config.repo.name.clone())
-        .or_else(|| {
-            std::path::absolute(dir)
-                .ok()
-                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
-        })
-        .unwrap_or_else(|| "tcl".into());
-    let commit = atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| {
-        atlas_model::schema::BaseCommit {
-            sha: "worktree".into(),
-            title: Some("커밋되지 않은 작업 트리".into()),
-            pr: None,
-            merged_at: None,
-        }
-    });
-    let mut built = atlas_tcl::build(&atlas_tcl::Options {
-        dir: dir.to_path_buf(),
-        repo: atlas_model::schema::Repo {
-            name,
-            badge: config.repo.badge.clone(),
-            example: None,
-            version: config.repo.version.clone(),
-            lang: Some("tcl".into()),
-        },
-        commit,
-        exclude: config.exclude,
-    })?;
-    merge::ensure_tcl_commands(&mut built.atlas, &built.export);
-    let data = serde_json::to_value(&built.atlas).context("데이터 직렬화")?;
-    let checked = validate(&data);
-    write_json_file(out, &data)?;
-    let shown = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
-    let s = format!(
-        "{}\nTcl 파일 {}개, 함수 {}개, 엣지 {}개, 커맨드 {}개\n{}",
-        shown.display(),
-        built.files,
-        built.atlas.base.functions.len(),
-        built.atlas.base.edges.len(),
-        built.atlas.base.commands.len(),
-        text_report(&checked)
-    );
-    stdout.write_all(s.as_bytes()).context("출력 실패")?;
-    if checked.ok() {
-        Ok(())
-    } else {
-        Err(Failure::Data)
-    }
+/// The HEAD commit of `dir`, or a stand-in for an uncommitted work tree.
+pub(crate) fn head_commit(dir: &Path) -> atlas_model::schema::BaseCommit {
+    atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| atlas_model::schema::BaseCommit {
+        sha: "worktree".into(),
+        title: Some("커밋되지 않은 작업 트리".into()),
+        pr: None,
+        merged_at: None,
+    })
 }
 
-fn build_python_or_ts(
+/// `build` of a Tcl, TS/JS, Go or Python repository.
+fn build_script_lang(
     lang: Lang,
     dir: &Path,
     out: &Path,
@@ -739,6 +674,7 @@ fn build_python_or_ts(
 ) -> Result<(), Failure> {
     let config = load_config(dir, config_path)?;
     let (display, language) = match lang {
+        Lang::Tcl => ("Tcl", "tcl"),
         Lang::Ts => ("TS/JS", "typescript"),
         Lang::Go => ("Go", "go"),
         _ => ("Python", "python"),
@@ -751,14 +687,7 @@ fn build_python_or_ts(
                 .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
         })
         .unwrap_or_else(|| language.into());
-    let commit = atlas_extract::git::commit(dir, "HEAD").unwrap_or_else(|_| {
-        atlas_model::schema::BaseCommit {
-            sha: "worktree".into(),
-            title: Some("커밋되지 않은 작업 트리".into()),
-            pr: None,
-            merged_at: None,
-        }
-    });
+    let commit = head_commit(dir);
     let repo = atlas_model::schema::Repo {
         name,
         badge: config.repo.badge,
@@ -767,6 +696,16 @@ fn build_python_or_ts(
         lang: Some(language.into()),
     };
     let (atlas, files) = match lang {
+        Lang::Tcl => {
+            let mut built = atlas_tcl::build(&atlas_tcl::Options {
+                dir: dir.to_path_buf(),
+                repo,
+                commit,
+                exclude: config.exclude,
+            })?;
+            merge::ensure_tcl_commands(&mut built.atlas, &built.export);
+            (built.atlas, built.files)
+        }
         Lang::Ts => {
             let mut built = atlas_ts::build(&atlas_ts::Options {
                 dir: dir.to_path_buf(),
@@ -902,12 +841,12 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
             &dir,
             &out,
             name,
-            report.as_deref(),
             config.as_deref(),
-            compile_commands,
-            jobs,
-            statechart.as_deref(),
             CppMore {
+                report: report.as_deref(),
+                compile_commands,
+                jobs,
+                statechart: statechart.as_deref(),
                 commits,
                 last,
                 append,
@@ -925,13 +864,9 @@ fn run_build(args: BuildArgs, stdout: &mut impl Write) -> Result<(), Failure> {
             "--last, --commits, --append는 Rust와 C/C++ 빌드에서만 지원함"
         )));
     }
-    if matches!(lang, Lang::Python | Lang::Ts | Lang::Go) {
+    if matches!(lang, Lang::Python | Lang::Ts | Lang::Go | Lang::Tcl) {
         let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
-        return build_python_or_ts(lang, &dir, &out, name, config.as_deref(), stdout);
-    }
-    if lang == Lang::Tcl {
-        let out = out.unwrap_or_else(|| PathBuf::from("atlas-data.json"));
-        return build_tcl(&dir, &out, name, config.as_deref(), stdout);
+        return build_script_lang(lang, &dir, &out, name, config.as_deref(), stdout);
     }
     if compile_commands.is_some() {
         return Err(Failure::Other(anyhow::anyhow!(
