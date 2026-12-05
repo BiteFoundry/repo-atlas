@@ -1,9 +1,10 @@
 //! Reuse common system headers across units with the same command.
 use crate::parse::{Unit, clang_args, driver, is_c};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{borrow::Cow, fs, process::Command, sync::Arc};
+use std::sync::{Arc, Mutex};
+use std::{borrow::Cow, fs, process::Command};
 
 pub(crate) struct GroupPch<'a> {
     pub(crate) units: Cow<'a, [Unit]>,
@@ -22,11 +23,7 @@ impl Drop for GroupPch<'_> {
 impl GroupPch<'_> {
     pub(crate) fn includes(&self, i: usize, paths: &mut Vec<PathBuf>) {
         if let Some(deps) = self.deps.get(&i) {
-            paths.retain(|p| !p.starts_with(self.dir.as_ref().unwrap()));
-            paths.extend_from_slice(deps);
-            // Stable sort keeps libclang's spelling when module-file-info normalizes separators.
-            paths.sort();
-            paths.dedup();
+            apply_includes(self.dir.as_ref().unwrap(), deps, paths);
         }
     }
     fn directory(&mut self) -> Option<&Path> {
@@ -40,6 +37,24 @@ impl GroupPch<'_> {
         }
         self.dir.as_deref()
     }
+}
+
+/// A unit's included files with its PCH: none in `temp_dir`, the PCH's system inputs `deps`.
+pub(crate) fn apply_includes(temp_dir: &Path, deps: &[PathBuf], paths: &mut Vec<PathBuf>) {
+    paths.retain(|p| !p.starts_with(temp_dir));
+    paths.extend_from_slice(deps);
+    // Stable sort keeps libclang's spelling when module-file-info normalizes separators.
+    paths.sort();
+    paths.dedup();
+}
+
+/// A built PCH: its `-resource-dir`, its path, the temporary folder it is in, its system inputs.
+pub(crate) type Pch = (Option<String>, PathBuf, PathBuf, Arc<[PathBuf]>);
+
+/// Makes a unit's `args` (compiler first) load the PCH.
+pub(crate) fn use_pch(args: &mut Vec<String>, (resource, pch, ..): &Pch) {
+    args.extend(resource.iter().map(|p| format!("-resource-dir={p}")));
+    args.extend(["-include-pch".into(), pch.to_string_lossy().into_owned()]);
 }
 
 // Cache direct directives, not their closure: a header cycle can be entered from either end.
@@ -107,50 +122,86 @@ fn search_dirs(args: &[String], cwd: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+/// A file's direct `<system>` names and the `"local"` headers found for it with a group's folders.
+type Edges = (Vec<String>, Vec<PathBuf>);
+
+fn edges(path: &Path, includes: Vec<String>, dirs: &[PathBuf]) -> Option<Edges> {
+    let (mut system, mut local) = (Vec::new(), Vec::new());
+    for inc in includes {
+        let name = &inc[1..];
+        if inc.starts_with('<') {
+            if !matches!(name, "cassert" | "assert.h") {
+                system.push(name.to_owned());
+            }
+        } else if let Some(header) = std::iter::once(path.parent()?)
+            .chain(dirs.iter().map(PathBuf::as_path))
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+        {
+            local.push(crate::paths::canonical(&header));
+        }
+    }
+    Some((system, local))
+}
+
 fn candidates(
     file: &Path,
     dirs: &[PathBuf],
-    cache: &mut BTreeMap<PathBuf, Vec<String>>,
+    seen: &mut HashMap<PathBuf, Edges>,
 ) -> Option<BTreeSet<String>> {
-    let mut queue = vec![(file.to_owned(), directives(file, true)?)];
+    let (system, mut queue) = edges(file, directives(file, true)?, dirs)?;
+    let mut headers = BTreeSet::from_iter(system);
     let mut visited = BTreeSet::from([file.to_owned()]);
-    let mut headers = BTreeSet::new();
-    while let Some((path, includes)) = queue.pop() {
-        for inc in includes {
-            let name = &inc[1..];
-            if inc.starts_with('<') {
-                if !matches!(name, "cassert" | "assert.h") {
-                    headers.insert(name.to_owned());
-                }
-            } else if let Some(header) = std::iter::once(path.parent()?)
-                .chain(dirs.iter().map(PathBuf::as_path))
-                .map(|d| d.join(name))
-                .find(|p| p.is_file())
-            {
-                let header = crate::paths::canonical(&header);
-                if visited.insert(header.clone()) {
-                    let includes = cache
-                        .entry(header.clone())
-                        .or_insert_with(|| directives(&header, false).unwrap_or_default());
-                    queue.push((header, includes.clone()));
-                }
-            }
+    while let Some(header) = queue.pop() {
+        if !visited.insert(header.clone()) {
+            continue;
         }
+        let (system, local) = match seen.entry(header) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let includes = directives(e.key(), false).unwrap_or_default();
+                let direct = edges(e.key(), includes, dirs)?;
+                e.insert(direct)
+            }
+        };
+        headers.extend(system.iter().cloned());
+        queue.extend(local.iter().cloned());
     }
     Some(headers)
 }
 
+/// `units`, those that share a PCH made to load it (`build`).
 pub(crate) fn prepare(units: &[Unit]) -> GroupPch<'_> {
+    let built = Mutex::new(Vec::new());
+    let mut result = build(units, &|matches, pch| {
+        if let Some(pch) = pch {
+            built.lock().unwrap().push((matches.to_vec(), pch));
+        }
+    });
+    for (matches, pch) in built.into_inner().unwrap() {
+        for i in matches {
+            use_pch(&mut result.units.to_mut()[i].args, &pch);
+            result.deps.insert(i, pch.3.clone());
+        }
+    }
+    result
+}
+
+/// Takes the indices of units and the PCH that serves them, or none.
+pub(crate) type Publish<'a> = dyn Fn(&[usize], Option<Arc<Pch>>) + Sync + 'a;
+
+/// Builds PCHs for the groups of `units` with the same command and hands each unit to `publish`
+/// once: first those in no group; then a group's as soon as their PCH is built, its others when it
+/// has built what it can. The result owns the PCHs' folder.
+pub(crate) fn build<'a>(units: &'a [Unit], publish: &Publish) -> GroupPch<'a> {
     let mut result = GroupPch {
         units: Cow::Borrowed(units),
         dir: None,
         deps: BTreeMap::new(),
     };
-    let Some(cxx) = driver("clang++") else {
-        return result;
-    };
+    let cxx = driver("clang++");
     let mut groups: BTreeMap<_, Vec<usize>> = BTreeMap::new();
-    for (i, u) in units.iter().enumerate() {
+    for (i, u) in units.iter().enumerate().filter(|_| cxx.is_some()) {
         let args = clang_args(u);
         let incompatible = |a: &String| {
             ["-x", "-include", "-imacros"]
@@ -162,51 +213,37 @@ pub(crate) fn prepare(units: &[Unit]) -> GroupPch<'_> {
             groups.entry((&u.dir, args)).or_default().push(i);
         }
     }
-    let groups: Vec<_> = groups
+    let mut groups: Vec<_> = groups
         .into_iter()
         .filter(|(_, indices)| indices.len() >= 2)
         .collect();
-    if groups.is_empty() {
-        return result;
+    if !groups.is_empty() && result.directory().is_none() {
+        groups.clear();
     }
-    let Some(dir) = result.directory().map(Path::to_path_buf) else {
+    let grouped: BTreeSet<_> = groups.iter().flat_map(|g| g.1.iter().copied()).collect();
+    let alone: Vec<_> = (0..units.len()).filter(|i| !grouped.contains(i)).collect();
+    publish(&alone, None);
+    let (Some(cxx), Some(dir)) = (cxx, result.dir.clone()) else {
         return result;
     };
-    // the groups build at once, a run of them per core; their PCHs apply in the groups' order
+    // the groups build at once, a run of them per core
     let per = groups
         .len()
         .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()));
-    let built: Vec<Built> = std::thread::scope(|s| {
-        let runs: Vec<_> = groups
-            .chunks(per)
-            .map(|run| {
-                s.spawn(|| {
-                    run.iter()
-                        .flat_map(|((cwd, args), indices)| {
-                            prepare_group(units, &dir, cwd, args, indices, &cxx)
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        runs.into_iter()
-            .flat_map(|run| run.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    });
-    for (matches, resource, pch, deps) in built {
-        for i in matches {
-            let args = &mut result.units.to_mut()[i].args;
-            args.extend(resource.iter().map(|p| format!("-resource-dir={p}")));
-            args.extend(["-include-pch".into(), pch.to_string_lossy().into_owned()]);
-            result.deps.insert(i, deps.clone());
+    std::thread::scope(|s| {
+        for run in groups.chunks(per) {
+            let (dir, cxx) = (&dir, &cxx);
+            s.spawn(move || {
+                for ((cwd, args), indices) in run {
+                    prepare_group(units, dir, cwd, args, indices, cxx, publish);
+                }
+            });
         }
-    }
+    });
     result
 }
 
-/// A group's PCH: the units it serves, its `-resource-dir`, its path and its system inputs.
-type Built = (Vec<usize>, Option<String>, PathBuf, Arc<[PathBuf]>);
-
+/// A group's passes in order: a pass is built only after the one before it.
 fn prepare_group(
     units: &[Unit],
     dir: &Path,
@@ -214,13 +251,14 @@ fn prepare_group(
     args: &[String],
     indices: &[usize],
     cxx: &Path,
-) -> Vec<Built> {
-    let mut built = Vec::new();
+    publish: &Publish,
+) {
+    let mut rest = indices.to_vec();
     let dirs = search_dirs(args, cwd);
-    let mut cache = BTreeMap::new();
+    let mut seen = HashMap::new();
     let mut eligible: Vec<_> = indices
         .iter()
-        .filter_map(|&i| Some((i, candidates(&units[i].file, &dirs, &mut cache)?)))
+        .filter_map(|&i| Some((i, candidates(&units[i].file, &dirs, &mut seen)?)))
         .collect();
     for pass in 0..2 {
         let mut counts = BTreeMap::new();
@@ -306,10 +344,102 @@ fn prepare_group(
                 .map(PathBuf::from)
                 .collect();
             eligible.retain(|(i, _)| matches.binary_search(i).is_err());
-            built.push((matches, resource, pch, deps));
+            rest.retain(|i| matches.binary_search(i).is_err());
+            let pch = Arc::new((resource, pch, dir.to_owned(), deps));
+            publish(&matches, Some(pch));
         } else {
             break;
         }
     }
-    built
+    publish(&rest, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The walk before the group cache (8dae45c): each unit follows its own `"local"` includes.
+    fn walk(
+        file: &Path,
+        dirs: &[PathBuf],
+        cache: &mut BTreeMap<PathBuf, Vec<String>>,
+    ) -> Option<BTreeSet<String>> {
+        let mut queue = vec![(file.to_owned(), directives(file, true)?)];
+        let mut visited = BTreeSet::from([file.to_owned()]);
+        let mut headers = BTreeSet::new();
+        while let Some((path, includes)) = queue.pop() {
+            for inc in includes {
+                let name = &inc[1..];
+                if inc.starts_with('<') {
+                    if !matches!(name, "cassert" | "assert.h") {
+                        headers.insert(name.to_owned());
+                    }
+                } else if let Some(header) = std::iter::once(path.parent()?)
+                    .chain(dirs.iter().map(PathBuf::as_path))
+                    .map(|d| d.join(name))
+                    .find(|p| p.is_file())
+                {
+                    let header = crate::paths::canonical(&header);
+                    if visited.insert(header.clone()) {
+                        let includes = cache
+                            .entry(header.clone())
+                            .or_insert_with(|| directives(&header, false).unwrap_or_default());
+                        queue.push((header, includes.clone()));
+                    }
+                }
+            }
+        }
+        Some(headers)
+    }
+
+    #[test]
+    fn group_cache_finds_what_each_walk_found() {
+        let root = std::env::temp_dir().join(format!("atlas-cpp-pch-edges-{}", std::process::id()));
+        let files = [
+            // a cycle, entered from either end
+            (
+                "a.h",
+                "#include \"b.h\"\n#include <vector>\n#include <cassert>\n",
+            ),
+            ("b.h", "#include \"a.h\"\n#include <map>\n"),
+            ("cycle_a.cc", "#include \"a.h\"\n"),
+            ("cycle_b.cc", "#include \"b.h\"\n"),
+            // one name in two folders: each is found from the folder of the file that includes it
+            ("x/util.h", "#include <set>\n"),
+            ("x/one.h", "#include \"util.h\"\n"),
+            ("y/util.h", "#include <list>\n"),
+            ("y/two.h", "#include \"util.h\"\n"),
+            ("one.cc", "#include \"x/one.h\"\n"),
+            ("two.cc", "#include \"y/two.h\"\n"),
+            // -I is searched before -isystem, whatever their order in the command
+            ("inc/cfg.h", "#include <deque>\n"),
+            ("sys/cfg.h", "#include <queue>\n"),
+            ("sys/other.h", "#include \"cfg.h\"\n"),
+            ("other.cc", "#include \"other.h\"\n"),
+            ("cfg.cc", "#include \"cfg.h\"\n"),
+        ];
+        for (path, text) in files {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), text).unwrap();
+        }
+        let args = ["-isystem", "sys", "-Iinc"].map(String::from);
+        let dirs = search_dirs(&args, &root);
+        let expected: [(&str, &[&str]); 6] = [
+            ("cycle_a.cc", &["map", "vector"]),
+            ("cycle_b.cc", &["map", "vector"]),
+            ("one.cc", &["set"]),
+            ("two.cc", &["list"]),
+            ("other.cc", &["queue"]),
+            ("cfg.cc", &["deque"]),
+        ];
+        // one group: its units share the cache, in this order
+        let (mut seen, mut cache) = (HashMap::new(), BTreeMap::new());
+        for (unit, headers) in expected {
+            let file = root.join(unit);
+            let found = candidates(&file, &dirs, &mut seen);
+            assert_eq!(found, walk(&file, &dirs, &mut cache), "{unit}");
+            assert_eq!(found, Some(headers.iter().map(|h| h.to_string()).collect()));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }

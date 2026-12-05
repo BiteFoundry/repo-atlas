@@ -1,5 +1,6 @@
 //! Workspace LLVM IR evidence for calls and vtable entries.
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1153,7 +1154,7 @@ fn graph<'a>(
     registrations: &mut BTreeSet<(usize, usize)>,
 ) -> (Vec<Node<'a>>, HashSet<usize>, CppEvidence) {
     let mut cpp = CppEvidence::default();
-    let mut keys = HashMap::new();
+    let mut keys = FxHashMap::default();
     let mut nodes: Vec<Node<'_>> = Vec::new();
     // A compilation database can describe several executables, each defining main or
     // another external symbol. Distinct projected definitions cannot share outgoing arcs.
@@ -1171,7 +1172,7 @@ fn graph<'a>(
             }
         }
     }
-    let locals: Vec<HashSet<&str>> = modules
+    let locals: Vec<FxHashSet<&str>> = modules
         .iter()
         .map(|m| {
             m.definitions
@@ -1204,6 +1205,7 @@ fn graph<'a>(
 
     let mut vtable = HashSet::new();
     let mut inline_closures = HashMap::new();
+    let mut seen = FxHashSet::default();
     for (m, module) in modules.iter().enumerate() {
         let unit = &units[m];
         let mut forwarded = HashMap::<&str, HashSet<usize>>::new();
@@ -1234,7 +1236,7 @@ fn graph<'a>(
         }
         for def in &module.definitions {
             let i = keys[&key(m, def.raw.symbol.as_str())];
-            let mut seen = HashSet::new();
+            seen.clear();
             for call in &def.calls {
                 if let Frame::Workspace(owner) | Frame::Closure(owner) = def.frame
                     && call.boundary == Frame::External
@@ -1315,56 +1317,87 @@ fn graph<'a>(
         }
     }
     if lang == Lang::Cpp {
-        for (m, module) in modules.iter().enumerate() {
-            for def in &module.definitions {
-                let Frame::Workspace(from) = nodes[keys[&key(m, &def.raw.symbol)]].frame else {
-                    continue;
-                };
-                *cpp.bodies.entry(from).or_default() += 1;
-                let sites = cpp.sites.entry(from).or_default();
-                let mapped = def.frame == Frame::Workspace(from)
-                    && def.calls.iter().all(|c| c.trait_line.is_some());
-                let mut seen = HashSet::new();
-                let mut dead = HashSet::new();
-                let mut live = HashSet::new();
-                for call in &def.calls {
-                    let target = call
-                        .raw
-                        .symbol
-                        .as_deref()
-                        .and_then(|s| keys.get(&key(m, s)))
-                        .copied();
-                    if let Frame::Workspace(id) = call.boundary {
-                        live.insert(id);
-                    }
-                    if let Some(Frame::Workspace(id)) = target.map(|i| nodes[i].frame) {
-                        if units[m].dead_cleanups.contains(&call.raw.line) {
-                            dead.insert(id);
-                        } else {
-                            live.insert(id);
-                        }
-                    }
-                    let Some(line) = call
-                        .trait_line
-                        .filter(|&line| index.trait_lines.contains(&(from, line)))
-                    else {
+        // Each module's evidence on its own thread, folded in module order as one pass would.
+        let evidence = crate::par::map(
+            modules.len(),
+            |m| modules[m].definitions.len(),
+            |m| {
+                let mut local = CppEvidence::default();
+                for def in &modules[m].definitions {
+                    let Frame::Workspace(from) = nodes[keys[&key(m, &def.raw.symbol)]].frame else {
                         continue;
                     };
-                    let site = sites.entry(line).or_default();
-                    site.bodies += usize::from(mapped && seen.insert(line));
-                    site.indirect_ssa |= call.raw.symbol.is_none();
-                    match call.boundary {
-                        Frame::Workspace(id) => {
-                            site.targets.insert(index.ids[id].clone());
+                    *local.bodies.entry(from).or_default() += 1;
+                    let sites = local.sites.entry(from).or_default();
+                    let mapped = def.frame == Frame::Workspace(from)
+                        && def.calls.iter().all(|c| c.trait_line.is_some());
+                    let mut seen = HashSet::new();
+                    let mut dead = HashSet::new();
+                    let mut live = HashSet::new();
+                    for call in &def.calls {
+                        let target = call
+                            .raw
+                            .symbol
+                            .as_deref()
+                            .and_then(|s| keys.get(&key(m, s)))
+                            .copied();
+                        if let Frame::Workspace(id) = call.boundary {
+                            live.insert(id);
                         }
-                        Frame::External => {
-                            site.incomplete |= !target
-                                .is_some_and(|i| site_targets(i, &nodes, index, &mut site.targets))
+                        if let Some(Frame::Workspace(id)) = target.map(|i| nodes[i].frame) {
+                            if units[m].dead_cleanups.contains(&call.raw.line) {
+                                dead.insert(id);
+                            } else {
+                                live.insert(id);
+                            }
                         }
-                        _ => site.incomplete = true,
+                        let Some(line) = call
+                            .trait_line
+                            .filter(|&line| index.trait_lines.contains(&(from, line)))
+                        else {
+                            continue;
+                        };
+                        let site = sites.entry(line).or_default();
+                        site.bodies += usize::from(mapped && seen.insert(line));
+                        site.indirect_ssa |= call.raw.symbol.is_none();
+                        match call.boundary {
+                            Frame::Workspace(id) => {
+                                site.targets.insert(index.ids[id].clone());
+                            }
+                            Frame::External => {
+                                site.incomplete |= !target.is_some_and(|i| {
+                                    site_targets(i, &nodes, index, &mut site.targets)
+                                })
+                            }
+                            _ => site.incomplete = true,
+                        }
                     }
+                    dead.retain(|id| !live.contains(id));
+                    local
+                        .dead
+                        .entry(from)
+                        .and_modify(|old| old.retain(|id| dead.contains(id)))
+                        .or_insert(dead);
                 }
-                dead.retain(|id| !live.contains(id));
+                local
+            },
+        );
+        for local in evidence {
+            for (from, bodies) in local.bodies {
+                *cpp.bodies.entry(from).or_default() += bodies;
+            }
+            for (from, sites) in local.sites {
+                let all = cpp.sites.entry(from).or_default();
+                for (line, site) in sites {
+                    let into = all.entry(line).or_default();
+                    into.targets.extend(site.targets);
+                    into.indirect_ssa |= site.indirect_ssa;
+                    into.incomplete |= site.incomplete;
+                    into.bodies += site.bodies;
+                }
+            }
+            // A module without the function has no say; an empty set from one that has it does.
+            for (from, dead) in local.dead {
                 cpp.dead
                     .entry(from)
                     .and_modify(|old| old.retain(|id| dead.contains(id)))
@@ -1376,49 +1409,69 @@ fn graph<'a>(
 }
 
 fn contract(nodes: &[Node<'_>], lang: Lang) -> BTreeMap<(usize, usize, bool), Vec<Arc>> {
-    let mut pairs = BTreeMap::new();
-    for (start, node) in nodes.iter().enumerate() {
-        let (Frame::Workspace(from) | Frame::Closure(from)) = node.frame else {
-            continue;
-        };
-        let mut pending = VecDeque::from([start]);
-        let mut parents = HashMap::new();
-        while let Some(current) = pending.pop_front() {
-            for &arc in &nodes[current].calls {
-                let to = match arc.to {
-                    Target::Boundary(id) => id,
-                    Target::Node(next) => match nodes[next].frame {
-                        Frame::Workspace(id) => id,
-                        Frame::Closure(owner) if owner != from => continue,
-                        Frame::External | Frame::Closure(_) => {
-                            if let std::collections::hash_map::Entry::Vacant(entry) =
-                                parents.entry(next)
-                            {
-                                entry.insert((current, arc));
-                                pending.push_back(next);
+    let starts: Vec<(usize, usize)> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(start, node)| match node.frame {
+            Frame::Workspace(from) | Frame::Closure(from) => Some((start, from)),
+            _ => None,
+        })
+        .collect();
+    let found = crate::par::map(
+        starts.len(),
+        |k| nodes[starts[k].0].calls.len(),
+        |k| {
+            let (start, from) = starts[k];
+            let node = &nodes[start];
+            let mut pairs = BTreeMap::new();
+            let mut pending = VecDeque::from([start]);
+            let mut parents = HashMap::new();
+            while let Some(current) = pending.pop_front() {
+                for &arc in &nodes[current].calls {
+                    let to = match arc.to {
+                        Target::Boundary(id) => id,
+                        Target::Node(next) => match nodes[next].frame {
+                            Frame::Workspace(id) => id,
+                            Frame::Closure(owner) if owner != from => continue,
+                            Frame::External | Frame::Closure(_) => {
+                                if let std::collections::hash_map::Entry::Vacant(entry) =
+                                    parents.entry(next)
+                                {
+                                    entry.insert((current, arc));
+                                    pending.push_back(next);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        _ => continue,
-                    },
-                };
-                let direct =
-                    current == start && !arc.mediated && matches!(node.frame, Frame::Workspace(_));
-                if from == to || (lang == Lang::Rust && direct) {
-                    continue;
-                }
-                pairs.entry((from, to, direct)).or_insert_with(|| {
-                    let mut chain = vec![arc];
-                    let mut i = current;
-                    while i != start {
-                        let (parent, step) = parents[&i];
-                        chain.push(step);
-                        i = parent;
+                            _ => continue,
+                        },
+                    };
+                    let direct = current == start
+                        && !arc.mediated
+                        && matches!(node.frame, Frame::Workspace(_));
+                    if from == to || (lang == Lang::Rust && direct) {
+                        continue;
                     }
-                    chain.reverse();
-                    chain
-                });
+                    pairs.entry((from, to, direct)).or_insert_with(|| {
+                        let mut chain = vec![arc];
+                        let mut i = current;
+                        while i != start {
+                            let (parent, step) = parents[&i];
+                            chain.push(step);
+                            i = parent;
+                        }
+                        chain.reverse();
+                        chain
+                    });
+                }
             }
+            pairs
+        },
+    );
+    // The first start to reach a pair supplies its sample chain, as in one pass over the nodes.
+    let mut pairs = BTreeMap::new();
+    for local in found {
+        for (key, chain) in local {
+            pairs.entry(key).or_insert(chain);
         }
     }
     pairs
@@ -1458,10 +1511,11 @@ pub fn scan_ir_files(workspace: &Path, files: &[PathBuf], index: &DebugIndex) ->
 /// Projects each unit onto the merged Atlas function index and contracts the combined call graph.
 pub fn contract_units(units: &[UnitIr], index: &DebugIndex, lang: Lang) -> Scan {
     let start = Instant::now();
-    let modules: Vec<_> = units
-        .iter()
-        .map(|unit| project_unit(unit, index, lang))
-        .collect();
+    let modules = crate::par::map(
+        units.len(),
+        |i| units[i].definitions.len(),
+        |i| project_unit(&units[i], index, lang),
+    );
     let mut trait_calls = HashMap::new();
     let mut registrations = BTreeSet::new();
     let (nodes, vtable, mut cpp) = graph(

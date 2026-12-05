@@ -1,7 +1,7 @@
 use atlas_extract::mono_ir::{
-    DebugIndex, Lang, Scan, contract_units, parse_unit_ir, scan_ir_files,
+    DebugIndex, Lang, Scan, UnitIr, contract_units, parse_unit_ir, scan_ir_files,
 };
-use std::{env, fs, path::Path};
+use std::{collections::HashSet, env, fs, path::Path};
 
 fn scan(test: &str, parts: &[&str]) -> Scan {
     let index = DebugIndex::new([
@@ -507,4 +507,106 @@ define void @drop_glue() !dbg !4 {
         .into_iter()
         .collect()
     );
+}
+
+/// A definition in src/test.cc: symbol, internal, subprogram line, calls as (callee, IR line).
+type CppDef<'a> = (&'a str, bool, u32, &'a [(&'a str, usize)]);
+
+/// A parsed C++ unit with the given definitions and dead NRVO cleanup lines.
+fn cpp_unit(file: &str, defs: &[CppDef<'_>], dead_lines: &[usize]) -> UnitIr {
+    let definitions: Vec<_> = defs
+        .iter()
+        .enumerate()
+        .map(|(i, (symbol, local, _, calls))| {
+            let calls: Vec<_> = calls
+                .iter()
+                .map(|(callee, line)| serde_json::json!({"symbol": callee, "debug": null, "line": line}))
+                .collect();
+            serde_json::json!({"symbol": symbol, "local": local, "debug": i + 1, "calls": calls})
+        })
+        .collect();
+    let subprograms: Vec<_> = defs
+        .iter()
+        .enumerate()
+        .map(|(i, (symbol, _, line, _))| serde_json::json!([i + 1, 100, line, symbol]))
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "file": file,
+        "definitions": definitions,
+        "vtable": [],
+        "dead_cleanups": dead_lines,
+        "ssa": 0,
+        "metadata": {"files": {"100": "src/test.cc"}, "unit": null, "subprograms": subprograms,
+                     "scopes": {}, "locations": {}}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn cpp_dead_cleanups_intersect_only_units_that_define_the_function() {
+    let index = DebugIndex::new_cpp([
+        ("src/test.cc", 10, "make", "make", ""),
+        ("src/test.cc", 20, "dtor", "dtor", ""),
+        ("src/test.cc", 30, "other", "other", ""),
+    ]);
+    // `make` destroys `dtor` only on the NRVO path that never runs (IR line 3).
+    let dead = cpp_unit(
+        "a.cc",
+        &[
+            ("make", false, 10, &[("dtor", 3)]),
+            ("dtor", false, 20, &[]),
+        ],
+        &[3],
+    );
+    let absent = cpp_unit("b.cc", &[("other", false, 30, &[])], &[]);
+    let empty = cpp_unit("c.cc", &[("make", false, 10, &[])], &[]);
+    let dead_of = |units: &[UnitIr]| {
+        let scan = contract_units(units, &index, Lang::Cpp);
+        scan.dead_nrvo.get("make").cloned()
+    };
+    let only_dtor = Some(HashSet::from(["dtor".to_string()]));
+    assert_eq!(dead_of(&[dead.clone(), absent.clone()]), only_dtor);
+    assert_eq!(dead_of(&[absent, dead.clone()]), only_dtor);
+    // A definition with no dead cleanup empties the intersection, first or later.
+    assert_eq!(dead_of(&[dead.clone(), empty.clone()]), None);
+    assert_eq!(dead_of(&[empty, dead]), None);
+}
+
+#[test]
+fn cpp_pair_keeps_the_chain_of_the_first_start_that_reaches_it() {
+    let index = DebugIndex::new_cpp([
+        ("src/test.cc", 10, "helper", "helper", ""),
+        ("src/test.cc", 20, "leaf", "leaf", ""),
+        ("src/test.cc", 30, "other", "other", ""),
+    ]);
+    // Each unit has its own internal copy of `helper`; the second one has more calls.
+    let one = cpp_unit(
+        "a.cc",
+        &[
+            ("helper", true, 10, &[("leaf", 5)]),
+            ("leaf", false, 20, &[]),
+        ],
+        &[],
+    );
+    let two = cpp_unit(
+        "b.cc",
+        &[
+            ("helper", true, 10, &[("other", 6), ("leaf", 7)]),
+            ("other", false, 30, &[]),
+        ],
+        &[],
+    );
+    for (units, file, line) in [
+        ([one.clone(), two.clone()], "a.cc", 5),
+        ([two, one], "b.cc", 7),
+    ] {
+        let scan = contract_units(&units, &index, Lang::Cpp);
+        let pair = scan
+            .pairs
+            .iter()
+            .find(|p| (&*p.from, &*p.to, p.direct) == ("helper", "leaf", true))
+            .unwrap();
+        let step = &pair.sample_ir_chain[0];
+        assert_eq!((step.file.as_path(), step.line), (Path::new(file), line));
+    }
 }

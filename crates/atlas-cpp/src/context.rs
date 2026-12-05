@@ -37,22 +37,19 @@ pub(super) fn apply(
         outgoing[u].push(i);
         incoming[v].push(u);
     }
-    let owners_of = |unit: usize| {
-        p.targets
-            .by_file
-            .get(&units[unit].0)
-            .into_iter()
-            .flatten()
-            .copied()
-    };
+    // each unit's targets, every one that compiles its file
+    let unit_owners: Vec<&[usize]> = units
+        .iter()
+        .map(|(file, _)| p.targets.by_file.get(file).map_or(&[][..], Vec::as_slice))
+        .collect();
     let mut owners = Vec::new();
     let mut makers = Vec::new();
     for def in p.merged {
         owners.push(
             def.units
                 .iter()
+                .flat_map(|&unit| unit_owners[unit])
                 .copied()
-                .flat_map(owners_of)
                 .collect::<Nodes>(),
         );
         let mut made = BTreeSet::new();
@@ -125,10 +122,9 @@ pub(super) fn apply(
         .enumerate()
         .map(|(i, t)| (&t.id, i))
         .collect();
-    let mut closures = IndexSet::new();
-    let mut programs = IndexSet::new();
-    let mut mains = HashMap::new();
-    for cmd in commands.iter().filter(|c| c.id.starts_with("bin:")) {
+    // A program's linked targets, the edges it cuts and the live callers of those, each read
+    // from the shared graph alone.
+    let program = |cmd: &Command| {
         let root = ids[&cmd.root];
         let mut executables = owners[root]
             .iter()
@@ -145,12 +141,11 @@ pub(super) fn apply(
         } else {
             linked.extend(0..p.targets.list.len());
         }
-        let (lid, _) = closures.insert_full(linked);
-        let linked = &closures[lid];
-        let foreign = |v: usize| !owners[v].is_empty() && owners[v].is_disjoint(linked);
+        let foreign = |v: usize| !owners[v].is_empty() && owners[v].is_disjoint(&linked);
         let mut made = BTreeSet::new();
         for (i, tu) in tus.iter().enumerate() {
-            if owners_of(i).next().is_none() || owners_of(i).any(|t| linked.contains(&t)) {
+            let owners = unit_owners[i];
+            if owners.is_empty() || owners.iter().any(|t| linked.contains(t)) {
                 expand(&mut made, tu.poly.made_in(""), children);
             }
         }
@@ -187,15 +182,44 @@ pub(super) fn apply(
                 sensitive.push(u);
             }
         }
-        if denied.is_empty() {
-            continue;
-        }
         let mut live = Nodes::new();
-        expand(&mut live, sensitive, |v, q| {
-            q.extend(incoming[v].iter().copied().filter(|&u| !foreign(u)))
-        });
-        let (pid, _) = programs.insert_full((lid, denied, live));
-        mains.insert(root, pid);
+        if !denied.is_empty() {
+            expand(&mut live, sensitive, |v, q| {
+                q.extend(incoming[v].iter().copied().filter(|&u| !foreign(u)))
+            });
+        }
+        (root, linked, denied, live)
+    };
+    // the programs at once, a run of them per core, taken in the commands' order
+    let bin_cmds: Vec<&Command> = commands
+        .iter()
+        .filter(|c| c.id.starts_with("bin:"))
+        .collect();
+    let solved: Vec<_> = if bin_cmds.len() < 2 {
+        bin_cmds.iter().map(|c| program(c)).collect()
+    } else {
+        let per = bin_cmds
+            .len()
+            .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        std::thread::scope(|s| {
+            let runs: Vec<_> = bin_cmds
+                .chunks(per)
+                .map(|run| s.spawn(|| run.iter().map(|c| program(c)).collect::<Vec<_>>()))
+                .collect();
+            runs.into_iter()
+                .flat_map(|run| run.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        })
+    };
+    let mut closures = IndexSet::new();
+    let mut programs = IndexSet::new();
+    let mut mains = HashMap::new();
+    for (root, linked, denied, live) in solved {
+        let (lid, _) = closures.insert_full(linked);
+        if !denied.is_empty() {
+            let (pid, _) = programs.insert_full((lid, denied, live));
+            mains.insert(root, pid);
+        }
     }
     if programs.is_empty() && receivers.is_empty() {
         return;
@@ -261,4 +285,218 @@ pub(super) fn apply(
         }
         keep
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Four programs, in the commands' order: `app` cuts edges (one of them its own), `loose`
+    /// (no target compiles its file) links every target and cuts none, and `tool_a` and `tool_b`
+    /// share one executable, so one linked closure and one program. `both.cpp` is compiled by
+    /// two targets, the second of them the one `app` links.
+    #[test]
+    fn programs_follow_the_commands_order_past_an_uncut_one_and_a_shared_closure() {
+        let target = |name: &str, executable, links: &[&str]| compdb::Target {
+            name: name.into(),
+            executable,
+            id: name.into(),
+            links: links.iter().map(|l| l.to_string()).collect(),
+            ..Default::default()
+        };
+        let targets = Targets {
+            list: vec![
+                target("app", true, &["core"]),
+                target("tools", true, &["core", "other"]),
+                target("core", false, &[]),
+                target("other", false, &[]),
+            ],
+            from_cmake: true,
+            from: "cmake",
+            by_file: [
+                ("app.cpp", vec![0]),
+                ("tool_a.cpp", vec![1]),
+                ("tool_b.cpp", vec![1]),
+                ("lib.cpp", vec![2]),
+                ("other.cpp", vec![3]),
+                ("both.cpp", vec![3, 2]),
+            ]
+            .into_iter()
+            .map(|(f, t)| (f.to_string(), t))
+            .collect(),
+        };
+        let files = [
+            "app.cpp",
+            "loose.cpp",
+            "tool_a.cpp",
+            "tool_b.cpp",
+            "lib.cpp",
+            "other.cpp",
+            "both.cpp",
+        ];
+        let units: Vec<_> = files
+            .iter()
+            .map(|f| {
+                let unit = Unit {
+                    file: f.into(),
+                    dir: PathBuf::new(),
+                    args: Vec::new(),
+                };
+                (f.to_string(), unit)
+            })
+            .collect();
+        let functions: [(&str, &[usize]); 11] = [
+            ("main", &[0]),
+            ("main", &[1]),
+            ("main", &[2]),
+            ("main", &[3]),
+            ("shared", &[0, 1, 2, 3, 4]),
+            ("core_fn", &[4]),
+            ("app_hook", &[0]),
+            ("other_fn", &[5]),
+            ("both_fn", &[6]),
+            ("Impl::run", &[4]),
+            ("Extra::run", &[4]),
+        ];
+        let at = parse::At { line: 1, col: 1 };
+        let merged: Vec<_> = functions
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, units))| Merged {
+                def: Def {
+                    usr: format!("c:@{name}#{i}"),
+                    kind: FnKind::Function,
+                    template: false,
+                    scope: Vec::new(),
+                    namespaces: 0,
+                    name: name.into(),
+                    params: "()".into(),
+                    file: files[units[0]].into(),
+                    start: at,
+                    end: at,
+                    internal: false,
+                    comment: None,
+                    overrides: Vec::new(),
+                    calls: Vec::new(),
+                    implicit_dtors: Vec::new(),
+                    dead_dtors: Vec::new(),
+                    template_bindings: Vec::new(),
+                },
+                units: units.to_vec(),
+                calls: Vec::new(),
+                implicit_dtors: Vec::new(),
+                template_bindings: Vec::new(),
+            })
+            .collect();
+        let mut tus = vec![Tu::default(); files.len()];
+        // both.cpp makes an Impl and other.cpp an Extra at namespace scope; lib.cpp defines
+        // their virtual methods
+        tus[6]
+            .poly
+            .makers
+            .insert(String::new(), ["Impl".into()].into());
+        tus[5]
+            .poly
+            .makers
+            .insert(String::new(), ["Extra".into()].into());
+        for (i, class) in [(9, "Impl"), (10, "Extra")] {
+            let method = serde_json::from_value(serde_json::json!({"class": class, "pure": false}));
+            tus[4]
+                .poly
+                .methods
+                .insert(merged[i].def.usr.clone(), method.unwrap());
+        }
+        let ids: Vec<String> = (0..functions.len()).map(|i| format!("n{i}")).collect();
+        let edge = |(from, to, kind): (usize, usize, EdgeKind)| Edge {
+            from: ids[from].clone(),
+            to: ids[to].clone(),
+            kind,
+            cond: None,
+            via: None,
+            conf: None,
+            ctx: None,
+        };
+        let mut edges: Vec<Edge> = [
+            (0, 4, EdgeKind::Call),
+            (1, 4, EdgeKind::Call),
+            (2, 4, EdgeKind::Call),
+            (3, 4, EdgeKind::Call),
+            (4, 5, EdgeKind::Call),
+            (4, 7, EdgeKind::Call),
+            (5, 6, EdgeKind::Call),
+            (4, 8, EdgeKind::Call),
+            (8, 7, EdgeKind::Call),
+            (4, 9, EdgeKind::Dyn),
+            (4, 10, EdgeKind::Dyn),
+            (0, 7, EdgeKind::Call),
+        ]
+        .into_iter()
+        .map(edge)
+        .collect();
+        let mut report = BuildReport::default();
+        report.edges.insert("call".into(), 10);
+        report.edges.insert("dyn".into(), 2);
+        let commands: Vec<Command> = [("app", 0), ("loose", 1), ("tool_a", 2), ("tool_b", 3)]
+            .into_iter()
+            .map(|(name, root)| Command {
+                id: format!("bin:{name}"),
+                group: "실행 파일".into(),
+                verb: "BIN".into(),
+                label: name.into(),
+                root: ids[root].clone(),
+                desc: None,
+                reg: None,
+            })
+            .collect();
+        let p = Placed {
+            merged: &merged,
+            target_of: &[],
+            unit_targets: &[],
+            ids: &ids,
+            targets: &targets,
+        };
+        let sites: Vec<Vec<Site>> = (0..functions.len()).map(|_| Vec::new()).collect();
+        apply(
+            &p,
+            &units,
+            &tus,
+            &HashMap::new(),
+            &commands,
+            &mut edges,
+            &sites,
+            &mut report,
+        );
+        let got: Vec<String> = edges
+            .iter()
+            .map(|e| {
+                let rules = e.ctx.as_ref().map(|rules| {
+                    rules
+                        .iter()
+                        .map(|r| format!("{:?}>{:?}", r.from, r.to))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+                format!("{}>{} {}", e.from, e.to, rules.unwrap_or_default())
+            })
+            .collect();
+        // as the commands' serial loop made them (8dae45c): `tool_a` and `tool_b` enter one
+        // state, `loose` none, and `app`'s own cut edge to `other_fn` is gone
+        assert_eq!(
+            got,
+            [
+                r#"n0>n4 None>Some("cpp:0")"#,
+                "n1>n4 ",
+                r#"n2>n4 None>Some("cpp:1")"#,
+                r#"n3>n4 None>Some("cpp:1")"#,
+                r#"n4>n5 None>None Some("cpp:0")>None Some("cpp:1")>Some("cpp:3")"#,
+                r#"n4>n7 None>None Some("cpp:1")>None"#,
+                r#"n5>n6 None>None Some("cpp:open")>None"#,
+                r#"n4>n8 None>None Some("cpp:0")>Some("cpp:2") Some("cpp:1")>None"#,
+                r#"n8>n7 None>None Some("cpp:open")>None"#,
+                "n4>n9 ",
+                r#"n4>n10 None>None Some("cpp:1")>None"#,
+            ]
+        );
+        assert_eq!((report.edges["call"], report.edges["dyn"]), (9, 2));
+    }
 }

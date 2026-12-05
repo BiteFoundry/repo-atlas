@@ -347,7 +347,7 @@ pub fn worker_lines(
 /// others in their order, so that few results wait for the ones before them (`InOrder`); a result
 /// is read as soon as its unit is parsed and handed to `done` (by the unit's index, in the order
 /// the results come) on this thread while the processes go on. Which process parses a unit does
-/// not change its result.
+/// not change its result. A unit joins the queue when its PCH is built, or at once (pch.rs).
 fn parse_all(
     scope: &Scope,
     units: &[Unit],
@@ -355,51 +355,68 @@ fn parse_all(
     worker: Option<&WorkerCommand>,
     done: cache::Done,
 ) -> anyhow::Result<()> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let pch = pch::prepare(units);
-    let units = pch.units.as_ref();
-    let done: cache::Done = &mut |i, mut tu| {
-        pch.includes(i, &mut tu.includes);
-        done(i, tu);
-    };
     let jobs = jobs.clamp(1, units.len().max(1));
     let Some(start) = worker.filter(|_| jobs > 1) else {
-        return parse_here(scope, units, done);
+        let pch = pch::prepare(units);
+        return parse_here(scope, pch.units.as_ref(), &mut |i, mut tu| {
+            pch.includes(i, &mut tu.includes);
+            done(i, tu);
+        });
     };
     let size = |u: &Unit| std::fs::metadata(&u.file).map_or(0, |m| m.len());
     let mut order: Vec<usize> = (0..units.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(size(&units[i])), i));
     let top = order.len().min(64);
     order[top..].sort_unstable();
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
+    let mut rank = vec![0; units.len()];
+    for (r, &i) in order.iter().enumerate() {
+        rank[i] = r;
+    }
+    let queue = std::sync::Mutex::new(Queue {
+        ready: std::collections::VecDeque::new(),
+        pending_producers: 1,
+        stop: false,
+    });
+    let cv = std::sync::Condvar::new();
+    let publish = |lot: &[usize], pch: Option<PchPatch>| {
+        let mut lot = lot.to_vec();
+        lot.sort_unstable_by_key(|&i| rank[i]);
+        let mut q = queue.lock().unwrap();
+        q.ready.extend(lot.into_iter().map(|i| (i, pch.clone())));
+        cv.notify_all();
+    };
+    let take = || {
+        let mut q = queue.lock().unwrap();
+        while !q.stop && q.ready.is_empty() && q.pending_producers > 0 {
+            q = cv.wait(q).unwrap();
+        }
+        if q.stop { None } else { q.ready.pop_front() }
+    };
     // results handed on: each unit's comes once
     let mut got = 0;
     let scope_line = serde_json::to_string(scope)?;
-    let (next, stop, order) = (&next, &stop, &order);
+    let (queue, cv, take, scope_line) = (&queue, &cv, &take, &scope_line);
     // the threads that talk to the processes decode the results and send them here: `done`
     // (the parse cache's store) runs on this thread, one result at a time, as in a build
     // without processes
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Tu)>();
-    let results: Vec<anyhow::Result<()>> = std::thread::scope(|s| {
+    let (results, built) = std::thread::scope(|s| {
+        let producer = s.spawn(|| {
+            let _producing = ProducerGuard(queue, cv);
+            pch::build(units, &publish)
+        });
         let handles: Vec<_> = (0..jobs)
             .map(|_| {
-                let take = || {
-                    if stop.load(Ordering::Relaxed) {
-                        return None;
-                    }
-                    order.get(next.fetch_add(1, Ordering::Relaxed)).copied()
-                };
                 let tx = tx.clone();
                 let put = move |i: usize, tu: Tu| {
                     // the receiver lives until every thread has ended
                     let _ = tx.send((i, tu));
                 };
-                let (start, scope_line) = (start, &scope_line);
                 s.spawn(move || {
-                    let r = run_worker(start, scope_line, units, &take, &put);
+                    let r = run_worker(start, scope_line, units, take, &put);
                     if r.is_err() {
-                        stop.store(true, Ordering::Relaxed);
+                        queue.lock().unwrap().stop = true;
+                        cv.notify_all();
                     }
                     r
                 })
@@ -410,26 +427,50 @@ fn parse_all(
             done(i, tu);
             got += 1;
         }
-        handles
+        let results: Vec<anyhow::Result<()>> = handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|_| bail!("파싱 스레드가 멈춤")))
-            .collect()
+            .collect();
+        (results, producer.join())
     });
     for r in results {
         r?;
     }
+    // owns the PCHs' folder: every process has ended
+    let _pch = built.unwrap_or_else(|e| std::panic::resume_unwind(e));
     if got < units.len() {
         bail!("파싱 프로세스의 결과가 모자람");
     }
     Ok(())
 }
 
-/// One worker process: gives it units from `take` one at a time and hands each result to `put`.
+/// A unit's PCH in a worker process: `pch::Pch`, shared by the units it serves.
+type PchPatch = std::sync::Arc<pch::Pch>;
+
+/// The units ready for a worker process, with their PCHs, and whether more may come.
+struct Queue {
+    ready: std::collections::VecDeque<(usize, Option<PchPatch>)>,
+    pending_producers: usize,
+    stop: bool,
+}
+
+/// Ends a producer's part in the queue however it ends, so that no process waits for it.
+struct ProducerGuard<'a>(&'a std::sync::Mutex<Queue>, &'a std::sync::Condvar);
+
+impl Drop for ProducerGuard<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().pending_producers -= 1;
+        self.1.notify_all();
+    }
+}
+
+/// One worker process: gives it units from `take` one at a time, each with its PCH if it has one,
+/// and hands each result to `put` before it takes the next.
 fn run_worker(
     start: &WorkerCommand,
     scope_line: &str,
     units: &[Unit],
-    take: &dyn Fn() -> Option<usize>,
+    take: &dyn Fn() -> Option<(usize, Option<PchPatch>)>,
     put: &dyn Fn(usize, Tu),
 ) -> anyhow::Result<()> {
     use std::io::{BufRead, Read, Write};
@@ -456,14 +497,14 @@ fn run_worker(
     let mut stdout = std::io::BufReader::new(child.stdout.take().context("stdout")?);
     let mut work = || -> anyhow::Result<()> {
         writeln!(stdin, "{scope_line}").context("작업 쓰기")?;
-        let send = |stdin: &mut std::process::ChildStdin, i: usize| -> anyhow::Result<()> {
-            writeln!(stdin, "{}", serde_json::to_string(&units[i])?).context("작업 쓰기")?;
-            stdin.flush().context("작업 쓰기")
-        };
-        let Some(mut i) = take() else { return Ok(()) };
-        send(&mut stdin, i)?;
         let mut line = String::new();
-        loop {
+        while let Some((i, patch)) = take() {
+            let mut unit = std::borrow::Cow::Borrowed(&units[i]);
+            if let Some(pch) = &patch {
+                pch::use_pch(&mut unit.to_mut().args, pch);
+            }
+            writeln!(stdin, "{}", serde_json::to_string(&unit)?).context("작업 쓰기")?;
+            stdin.flush().context("작업 쓰기")?;
             line.clear();
             if stdout.read_line(&mut line).context("파싱 프로세스 출력")? == 0 {
                 bail!(
@@ -471,23 +512,13 @@ fn run_worker(
                     units[i].file.display()
                 );
             }
-            // the next unit goes to the process before this result is decoded and kept (and
-            // stored in the cache), so that the process parses meanwhile; a failure to send it
-            // counts after this result's (C3-3)
-            let next = take();
-            let sent = next.map(|n| send(&mut stdin, n));
-            put(
-                i,
-                serde_json::from_str(&line).context("파싱 프로세스 출력 형식")?,
-            );
-            match (next, sent) {
-                (Some(n), Some(r)) => {
-                    r?;
-                    i = n;
-                }
-                _ => return Ok(()),
+            let mut tu: Tu = serde_json::from_str(&line).context("파싱 프로세스 출력 형식")?;
+            if let Some((_, _, temp_dir, deps)) = patch.as_deref() {
+                pch::apply_includes(temp_dir, deps, &mut tu.includes);
             }
+            put(i, tu);
         }
+        Ok(())
     };
     let worked = work();
     drop(stdin);
@@ -949,15 +980,15 @@ struct Gather {
     /// two programs' functions of the same name (each `main`) stay two
     merged: Vec<Merged>,
     /// USR → (file, start line, merged index): looked up with the definition's own strings
-    by_key: HashMap<String, Vec<(String, u32, usize)>>,
+    by_key: rustc_hash::FxHashMap<String, Vec<(String, u32, usize)>>,
     /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`). A
     /// header function read by hundreds of units brings its calls from each; looking them up in
     /// the kept list was quadratic in a large C++ repository
-    kept_calls: HashMap<(usize, parse::At), Vec<usize>>,
+    kept_calls: rustc_hash::FxHashMap<(usize, parse::At), Vec<usize>>,
     /// (merged index, position) → kept implicit destructors there (indices into `implicit_dtors`)
-    kept_dtors: HashMap<(usize, parse::At), Vec<usize>>,
+    kept_dtors: rustc_hash::FxHashMap<(usize, parse::At), Vec<usize>>,
     /// (merged index, position) → kept template bindings there (indices into `template_bindings`)
-    kept_bindings: HashMap<(usize, parse::At), Vec<usize>>,
+    kept_bindings: rustc_hash::FxHashMap<(usize, parse::At), Vec<usize>>,
     /// virtual method → the methods it overrides directly
     bases: HashMap<String, Vec<String>>,
     /// each unit's result without its definitions, virtual methods, error lines, unresolved
@@ -973,12 +1004,12 @@ struct Gather {
 }
 
 /// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
-type Seen = HashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
+type Seen = rustc_hash::FxHashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
 
 /// A hash of `x` that finds the facts it may equal (the same in every run).
 fn hash_of(x: &impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = rustc_hash::FxHasher::default();
     x.hash(&mut h);
     h.finish()
 }
@@ -1015,6 +1046,9 @@ fn keep_new<'a, T: PartialEq + 'a>(
 
 /// Adds `overrides` to the methods `usr` overrides directly, each once.
 fn add_bases(bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[String]) {
+    if overrides.is_empty() {
+        return;
+    }
     let add = |e: &mut Vec<String>| {
         for b in overrides {
             if !e.contains(b) {
