@@ -14,14 +14,6 @@ pub enum Source {
     Cmake(PathBuf),
 }
 
-impl Source {
-    pub fn path(&self) -> &Path {
-        match self {
-            Self::File(p) | Self::Cmake(p) => p,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct Entry {
     directory: PathBuf,

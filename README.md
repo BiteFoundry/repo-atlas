@@ -283,20 +283,10 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `scripts/third-party-notices.mjs` | `THIRD-PARTY-NOTICES.md` 만들기 |
 | `docs/DATA-SCHEMA.md` | 데이터 형식 |
 | `docs/BUILD-GUIDE.md` | 실제 저장소로 만드는 방법 |
+| `docs/OS-SUPPORT.md` | 지원 OS와 플랫폼별 참고 |
 | `docs/AGENT-PROMPT.md` | 다른 에이전트에게 줄 프롬프트 |
 | `docs/skill-draft/` | 스킬 초안 |
-| `docs/PLAN-rust-1-2.md` | Rust 전환 1, 2단계 계획과 결과 |
-| `docs/RESULT-rust-3.md` | 3단계(엔진 이식) 결과 |
-| `docs/PLAN-rust-4.md`, `docs/RESULT-rust-4.md` | 4단계(WebAssembly, TypeScript) 계획과 결과 |
-| `docs/PLAN-rust-5.md`, `docs/RESULT-rust-5.md` | 5단계(실제 저장소에서 추출) 계획과 결과 |
-| `docs/PLAN-rust-6.md`, `docs/RESULT-rust-6.md` | 6단계(규모 대응) 계획과 결과 |
-| `docs/PLAN-rust-7.md`, `docs/RESULT-rust-7.md` | 7단계(터미널 앱, 데스크톱 앱) 계획과 결과 |
-| `docs/PLAN-rust-8.md`, `docs/RESULT-rust-8.md` | 8단계(검사 속도, CI 이어 붙이기, tonic과 actix-web 어댑터, 앱 마무리) 계획과 결과 |
-| `docs/PLAN-rust-9.md`, `docs/RESULT-rust-9.md` | 9단계(첫 화면 속도, 실제 저장소 감시, 주기 작업과 tonic 스트리밍, 앱 다듬기) 계획과 결과 |
-| `docs/PLAN-rust-10.md`, `docs/RESULT-rust-10.md`, `docs/RESULT-rust-10-edges.md` | 10단계(클릭 반응, 진입점과 엣지 정확도, 큰 실제 저장소 uv, 상태 차트) 계획과 결과, 엣지 판정표 |
-| `docs/PLAN-rust-11.md`, `docs/RESULT-rust-11.md` | 11단계(데스크톱 클릭과 canvas 지도, 제네릭 dyn 엣지 좁히기, 두 번째 큰 저장소 qdrant, BM25 검색, 터미널 상태 차트) 계획과 결과 |
-| `docs/PLAN-rust-12.md`, `docs/RESULT-rust-12.md` | 12단계(라이브러리가 부르는 구현 분류, feature를 켠 색인) 계획과 결과 |
-| `legacy/` | 분리 전 목업 (참고용) |
+| `docs/archive/` | 과거 개발 단계별 계획·결과·RCA 기록 |
 
 ## 템플릿을 고치면서 보기
 

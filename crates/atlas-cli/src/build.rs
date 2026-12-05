@@ -5,6 +5,7 @@ use atlas_extract::conditions::{
     BuildEnv, CargoConfigTarget, IndexSource, RequestSource, parse_cargo_config_target,
 };
 use atlas_extract::config::{Config, IndexConfig};
+use atlas_extract::git::{first_parent, is_ancestor, rev_parse, run as git};
 use atlas_extract::history::{self, Step};
 use atlas_extract::{BuildReport, Input, index::Index, workspace::Workspace};
 use atlas_model::schema::{Atlas, BaseCommit, FileChange, IndexSettings, Repo};
@@ -704,27 +705,6 @@ fn index_cached(
     }
 }
 
-/// Runs git in `dir` without the repository's hooks: a build script there may have installed some
-/// (qdrant's dev-dependency rusty-hook writes a `post-checkout` hook that runs `cargo install` and
-/// then fails when the installed tool is not on `PATH`, which fails `git worktree add`), and the
-/// history worktrees are not the user's checkouts.
-fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = std::process::Command::new("git")
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .context("git 실행 실패")?;
-    if !out.status.success() {
-        bail!(
-            "git {} 실패: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 fn load_config(o: &Options) -> anyhow::Result<Config> {
     let path = match &o.config {
         Some(p) => p.clone(),
@@ -1008,29 +988,6 @@ fn shared_target_dir(dir: &Path) -> Option<PathBuf> {
     v.get("target_directory")?.as_str().map(PathBuf::from)
 }
 
-/// Whether `a` is an ancestor of `b` (or the same commit).
-fn is_ancestor(dir: &Path, a: &str, b: &str) -> anyhow::Result<bool> {
-    let st = std::process::Command::new("git")
-        .args(["merge-base", "--is-ancestor", a, b])
-        .current_dir(dir)
-        .status()
-        .context("git 실행 실패")?;
-    match st.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => bail!("git merge-base --is-ancestor {a} {b} 실패 ({st})"),
-    }
-}
-
-fn rev_parse(dir: &Path, rev: &str) -> anyhow::Result<String> {
-    Ok(git(
-        dir,
-        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
-    )?
-    .trim()
-    .to_string())
-}
-
 /// One extracted commit; `files` is what changed since the commit before it, none for the base.
 struct Extracted {
     commit: BaseCommit,
@@ -1279,18 +1236,7 @@ pub fn run(o: &Options) -> anyhow::Result<Outcome> {
         bail!("--commits는 A..B 형식")
     };
     let base = rev_parse(&o.dir, from)?;
-    let list: Vec<String> = git(
-        &o.dir,
-        &[
-            "rev-list",
-            "--first-parent",
-            "--reverse",
-            &format!("{base}..{to}"),
-        ],
-    )?
-    .lines()
-    .map(str::to_string)
-    .collect();
+    let list = first_parent(&o.dir, &base, to)?;
     let mut shas = vec![base];
     shas.extend(list);
     let (mut list, report, rust_analyzer) = walk(o, &config, None, &shas, &mut times)?;
@@ -1355,18 +1301,7 @@ fn append(o: &Options, config: &Config, path: &Path) -> anyhow::Result<Outcome> 
             &end[..last.len().min(end.len())]
         );
     }
-    let list: Vec<String> = git(
-        &o.dir,
-        &[
-            "rev-list",
-            "--first-parent",
-            "--reverse",
-            &format!("{last_full}..{end}"),
-        ],
-    )?
-    .lines()
-    .map(str::to_string)
-    .collect();
+    let list = first_parent(&o.dir, &last_full, &end)?;
     // an ancestor reached only through a merged branch: the first-parent line skips it
     let joined = match list.first() {
         Some(first) => git(&o.dir, &["rev-parse", &format!("{first}^1")])?.trim() == last_full,

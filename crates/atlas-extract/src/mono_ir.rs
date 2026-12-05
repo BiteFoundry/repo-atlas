@@ -1,6 +1,6 @@
 //! Workspace LLVM IR evidence for calls and vtable entries.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use atlas_model::fx::{FxHashMap, FxHashSet};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};

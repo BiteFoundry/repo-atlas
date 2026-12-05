@@ -17,7 +17,7 @@
 //!
 //! Each worker reads the shapes in the functions it parses ([`scan`], into [`Facts`]); [`commands`]
 //! puts the translation units together against the graph's functions.
-use crate::parse::{At, Tu};
+use crate::parse::{At, Tu, is_function as is_fn, origin};
 use crate::tables::{self, Table, Use};
 use atlas_model::schema::Command;
 use clang::{Entity, EntityKind, EvaluationResult};
@@ -282,29 +282,6 @@ fn start_of(e: &Entity) -> At {
             line: l.line,
             col: l.column,
         })
-}
-
-/// The function template or class template member a specialization comes from.
-fn origin(mut e: Entity) -> Entity {
-    for _ in 0..8 {
-        match e.get_template() {
-            Some(t) if t != e => e = t,
-            _ => break,
-        }
-    }
-    e
-}
-
-fn is_fn(k: EntityKind) -> bool {
-    matches!(
-        k,
-        EntityKind::FunctionDecl
-            | EntityKind::Method
-            | EntityKind::Constructor
-            | EntityKind::Destructor
-            | EntityKind::ConversionFunction
-            | EntityKind::FunctionTemplate
-    )
 }
 
 /// The range of an expression written in one place (not across a macro); none for a long or

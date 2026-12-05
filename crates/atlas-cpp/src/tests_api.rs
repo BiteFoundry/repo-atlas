@@ -13,9 +13,9 @@
 //!   `sigaction()`. One `SIGNAL` command each, in the group "내부 트리거" (like Rust's TIMER: code
 //!   that starts without a caller in the repository)
 //!
-//! [`scan`] runs in the parsing process on each translation unit; [`Found`] works on the merged
-//! functions in [`crate::assemble`].
-use crate::parse::{FnKind, Scope};
+//! `scan_children` runs in the parsing process on each translation unit; [`Found`] works on the
+//! merged functions in [`crate::assemble`].
+use crate::parse::{FnKind, Scope, is_class, is_function, origin};
 use crate::{Merged, Targets};
 use atlas_model::schema::{Command, Test};
 use clang::{Accessibility, Entity, EntityKind, EntityVisitResult, Visibility};
@@ -139,11 +139,6 @@ struct Scanner<'a> {
     out: Facts,
 }
 
-/// The C2-2 facts of a parsed unit. `c_unit`: the unit is C.
-pub fn scan(root: Entity, scope: &Scope, c_unit: bool) -> Facts {
-    scan_children(&root.get_children(), scope, c_unit)
-}
-
 pub(crate) fn scan_children(children: &[Entity], scope: &Scope, c_unit: bool) -> Facts {
     let mut s = Scanner {
         scope,
@@ -156,42 +151,8 @@ pub(crate) fn scan_children(children: &[Entity], scope: &Scope, c_unit: bool) ->
     s.out
 }
 
-fn is_function(k: EntityKind) -> bool {
-    matches!(
-        k,
-        EntityKind::FunctionDecl
-            | EntityKind::Method
-            | EntityKind::Constructor
-            | EntityKind::Destructor
-            | EntityKind::ConversionFunction
-            | EntityKind::FunctionTemplate
-    )
-}
-
-fn is_class(k: EntityKind) -> bool {
-    matches!(
-        k,
-        EntityKind::ClassDecl
-            | EntityKind::StructDecl
-            | EntityKind::UnionDecl
-            | EntityKind::ClassTemplate
-            | EntityKind::ClassTemplatePartialSpecialization
-    )
-}
-
 fn usr(e: &Entity) -> Option<String> {
     e.get_usr().map(|u| u.0)
-}
-
-/// The entity a use names, mapped to its template (as parse.rs does for calls).
-fn origin<'tu>(mut e: Entity<'tu>) -> Entity<'tu> {
-    for _ in 0..8 {
-        match e.get_template() {
-            Some(t) if t != e => e = t,
-            _ => break,
-        }
-    }
-    e
 }
 
 fn plain(n: &str) -> &str {

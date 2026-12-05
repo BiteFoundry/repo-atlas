@@ -1158,6 +1158,7 @@ mod tests {
             ("c", Lang::Cpp),
             ("c++", Lang::Cpp),
             ("cxx", Lang::Cpp),
+            ("go", Lang::Go),
             ("golang", Lang::Go),
             ("py", Lang::Python),
             ("tk", Lang::Tcl),
@@ -1171,14 +1172,6 @@ mod tests {
                 matches!(cli.command, Command::Build(args) if args.lang == Some(expected)),
                 "{alias}"
             );
-        }
-    }
-
-    #[test]
-    fn go_flags_select_go() {
-        for alias in ["go", "golang"] {
-            let cli = Cli::try_parse_from(["repo-atlas", "build", ".", "--lang", alias]).unwrap();
-            assert!(matches!(cli.command, Command::Build(args) if args.lang == Some(Lang::Go)));
         }
     }
 

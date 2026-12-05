@@ -1809,7 +1809,7 @@ fn compound_always_throws(stmt: &Entity) -> bool {
     }
 }
 
-fn at_of(e: &Entity) -> At {
+pub(crate) fn at_of(e: &Entity) -> At {
     e.get_location()
         .map(|l| l.get_expansion_location())
         .map_or(At { line: 0, col: 0 }, |l| At {
@@ -2415,7 +2415,7 @@ impl<'tu> Walker<'_, 'tu> {
     }
 }
 
-fn is_class(k: EntityKind) -> bool {
+pub(crate) fn is_class(k: EntityKind) -> bool {
     matches!(
         k,
         EntityKind::ClassDecl

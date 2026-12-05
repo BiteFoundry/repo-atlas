@@ -3092,9 +3092,3 @@ impl<'c, 'a> Solver<'c, 'a> {
         (!out.is_empty() && out.len() <= SET_MAX).then_some(out)
     }
 }
-
-/// For each site, the implementations it can reach (`None`: all of `impls`).
-#[allow(dead_code)]
-pub(crate) fn narrow(input: &SiteInputs<'_, '_>, sites: &[DynSite]) -> Vec<Option<HashSet<usize>>> {
-    Solver::solve(input, &mut sites.to_vec()).1
-}

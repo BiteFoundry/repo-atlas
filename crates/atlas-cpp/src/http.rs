@@ -4,13 +4,13 @@
 //! axum, actix-web and tonic adapters make them (`HTTP API` and `gRPC` groups); client requests
 //! (`httplib::Client`, generated gRPC stubs) become `net` edges to the handler they reach.
 //!
-//! The work is in two steps because units are parsed in worker processes: [`collect`] reads one
-//! translation unit's AST into [`TuHttp`] (functions named by USR), and [`finish`] turns all units'
-//! findings into commands and edges once the functions have ids.
+//! The work is in two steps because units are parsed in worker processes: `collect_children`
+//! reads one translation unit's AST into [`TuHttp`] (functions named by USR), and [`finish`] turns
+//! all units' findings into commands and edges once the functions have ids.
 //!
 //! Frameworks are told by the qualified name of the declaration a call names (`httplib::Server`,
 //! `crow::Crow`, `drogon::HttpAppFramework`, `boost::beast::http`), not by where the header is.
-use crate::parse::Scope;
+use crate::parse::{Scope, is_function, origin};
 use atlas_model::schema::{Command, Confidence, Edge, EdgeKind, Function};
 use clang::{Entity, EntityKind, EntityVisitResult};
 use serde::{Deserialize, Serialize};
@@ -128,17 +128,6 @@ pub struct AdapterReport {
 
 const HTTPLIB_VERBS: [&str; 6] = ["Get", "Post", "Put", "Patch", "Delete", "Options"];
 
-/// The template an entity comes from (a member of `Crow<>` → the member of `Crow`).
-fn origin(mut e: Entity) -> Entity {
-    for _ in 0..8 {
-        match e.get_template() {
-            Some(t) if t != e => e = t,
-            _ => break,
-        }
-    }
-    e
-}
-
 /// The named namespaces and classes around `e` and its own name: `httplib::Server`.
 fn qualified(e: &Entity) -> String {
     let mut parts = vec![e.get_name().unwrap_or_default()];
@@ -168,18 +157,6 @@ fn class_of(method: &Entity) -> Option<String> {
     origin(*method)
         .get_semantic_parent()
         .map(|p| qualified(&origin(p)))
-}
-
-fn is_function(k: EntityKind) -> bool {
-    matches!(
-        k,
-        EntityKind::FunctionDecl
-            | EntityKind::Method
-            | EntityKind::Constructor
-            | EntityKind::Destructor
-            | EntityKind::ConversionFunction
-            | EntityKind::FunctionTemplate
-    )
 }
 
 /// A lambda's call operator (its class has no name).
@@ -392,14 +369,6 @@ struct Reader<'s> {
     libs: &'s [String],
     /// route tables read, with the verb they were read under
     seen_tables: HashSet<(String, Option<String>)>,
-}
-
-/// Reads one unit (its root entity). Cheap for units that use none of the frameworks: only
-/// calls in repository functions are looked at.
-pub fn collect(root: Entity, scope: &Scope) -> TuHttp {
-    let children = root.get_children();
-    let libs = crate::vendored::libraries_in(&children, scope);
-    collect_children(&children, scope, &libs)
 }
 
 pub(crate) fn collect_children(children: &[Entity], scope: &Scope, libs: &[String]) -> TuHttp {

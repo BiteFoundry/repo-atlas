@@ -3,11 +3,11 @@
 //! `std::thread`, `std::jthread`, `std::async` and `pthread_create` (`spawn`), queues a condition
 //! variable guards (`chan`), and functions handed to a function outside the repository (`call`).
 //!
-//! A worker collects [`Facts`] from each translation unit ([`collect`]); [`resolve`] joins them
-//! over the merged functions. Synchronous callback calls follow the supplying call and named
+//! A worker collects [`Facts`] from each translation unit (`collect_children`); [`resolve`] joins
+//! them over the merged functions. Synchronous callback calls follow the supplying call and named
 //! record instance. Calls on unknown receivers use the field's pooled values. Arrays and
 //! containers share a slot with their elements.
-use crate::parse::{At, Call, Def, Scope};
+use crate::parse::{At, Call, Def, Scope, at_of, is_function, origin};
 use atlas_model::schema::{Command, EdgeKind};
 use clang::{Entity, EntityKind, EntityVisitResult, Type, TypeKind};
 use serde::{Deserialize, Serialize};
@@ -293,11 +293,6 @@ const NOT_CALLBACK: [&str; 7] = [
     "invoke_r",
 ];
 
-/// Facts of one parsed unit. The calls in a lambda a thread starts leave `defs` for the site.
-pub fn collect(root: Entity, scope: &Scope, defs: &mut [Def]) -> Facts {
-    collect_children(&root.get_children(), scope, defs)
-}
-
 pub(crate) fn collect_children(children: &[Entity], scope: &Scope, defs: &mut [Def]) -> Facts {
     let mut c = Collect {
         scope,
@@ -371,18 +366,6 @@ struct Collect<'a> {
     fs: Option<Fs>,
 }
 
-fn is_function(k: EntityKind) -> bool {
-    matches!(
-        k,
-        EntityKind::FunctionDecl
-            | EntityKind::Method
-            | EntityKind::Constructor
-            | EntityKind::Destructor
-            | EntityKind::ConversionFunction
-            | EntityKind::FunctionTemplate
-    )
-}
-
 fn is_container(k: EntityKind) -> bool {
     matches!(
         k,
@@ -395,16 +378,6 @@ fn is_container(k: EntityKind) -> bool {
             | EntityKind::ClassTemplatePartialSpecialization
             | EntityKind::UnexposedDecl
     )
-}
-
-fn origin(mut e: Entity) -> Entity {
-    for _ in 0..8 {
-        match e.get_template() {
-            Some(t) if t != e => e = t,
-            _ => break,
-        }
-    }
-    e
 }
 
 /// Through implicit conversions, parentheses and casts.
@@ -761,15 +734,6 @@ fn object_arg(t: Type) -> Option<String> {
         .or_else(|| t.get_canonical_type().get_template_argument_types())?;
     let first = a.into_iter().next().flatten()?;
     short_type(first)
-}
-
-fn at_of(e: &Entity) -> At {
-    e.get_location()
-        .map(|l| l.get_expansion_location())
-        .map_or(At { line: 0, col: 0 }, |l| At {
-            line: l.line,
-            col: l.column,
-        })
 }
 
 /// The tokens of an expression as written in the file. The range is rebuilt from file offsets:

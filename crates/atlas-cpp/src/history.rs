@@ -18,6 +18,7 @@
 use crate::cache::{Cache, Stats};
 use crate::{BuildReport, Built, Extra, Options, compdb};
 use anyhow::{Context, bail};
+use atlas_extract::git::{first_parent, is_ancestor, rev_parse, run as git};
 use atlas_extract::history::{self, Step};
 use atlas_model::schema::{Atlas, BaseCommit, FileChange};
 use sha2::{Digest, Sha256};
@@ -94,62 +95,6 @@ pub struct HistoryBuilt {
     /// with `Append`: the data's commits after it
     pub commits_total: Option<usize>,
     pub steps: Vec<StepNote>,
-}
-
-/// Runs git in `dir` without the repository's hooks (the history worktree is not the user's
-/// checkout; see atlas-cli build.rs).
-fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = std::process::Command::new("git")
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .context("git 실행 실패")?;
-    if !out.status.success() {
-        bail!(
-            "git {} 실패: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn rev_parse(dir: &Path, rev: &str) -> anyhow::Result<String> {
-    Ok(git(
-        dir,
-        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
-    )?
-    .trim()
-    .to_string())
-}
-
-fn is_ancestor(dir: &Path, a: &str, b: &str) -> anyhow::Result<bool> {
-    let st = std::process::Command::new("git")
-        .args(["merge-base", "--is-ancestor", a, b])
-        .current_dir(dir)
-        .status()
-        .context("git 실행 실패")?;
-    match st.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => bail!("git merge-base --is-ancestor {a} {b} 실패 ({st})"),
-    }
-}
-
-fn first_parent(dir: &Path, from: &str, to: &str) -> anyhow::Result<Vec<String>> {
-    Ok(git(
-        dir,
-        &[
-            "rev-list",
-            "--first-parent",
-            "--reverse",
-            &format!("{from}..{to}"),
-        ],
-    )?
-    .lines()
-    .map(str::to_string)
-    .collect())
 }
 
 fn path_hash(p: &Path) -> anyhow::Result<u64> {

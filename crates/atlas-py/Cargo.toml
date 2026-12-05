@@ -14,9 +14,8 @@ atlas-extract.workspace = true
 ruff_python_parser = { package = "rustpython-ruff_python_parser", version = "=0.16.10" }
 ruff_python_ast = { package = "rustpython-ruff_python_ast", version = "=0.16.10" }
 serde.workspace = true
-serde_json.workspace = true
-indexmap.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
 pretty_assertions.workspace = true
+serde_json.workspace = true

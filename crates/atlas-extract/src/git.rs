@@ -41,7 +41,7 @@ pub fn commit(dir: &Path, rev: &str) -> std::io::Result<BaseCommit> {
 /// Runs git in `dir` without the repository's hooks: a build script there may have installed some
 /// (e.g. a `post-checkout` hook that fails on `git worktree add`), and temporary history worktrees
 /// are not the user's checkouts.
-fn git_no_hooks(dir: &Path, args: &[&str]) -> std::io::Result<String> {
+pub fn run(dir: &Path, args: &[&str]) -> std::io::Result<String> {
     let out = std::process::Command::new("git")
         .args(["-c", "core.hooksPath=/dev/null"])
         .args(args)
@@ -56,6 +56,48 @@ fn git_no_hooks(dir: &Path, args: &[&str]) -> std::io::Result<String> {
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Resolves `rev` to its full commit SHA in `dir`.
+pub fn rev_parse(dir: &Path, rev: &str) -> std::io::Result<String> {
+    Ok(run(
+        dir,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )?
+    .trim()
+    .to_string())
+}
+
+/// Whether `a` is an ancestor of `b` (or the same commit).
+pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> std::io::Result<bool> {
+    let st = std::process::Command::new("git")
+        .args(["merge-base", "--is-ancestor", a, b])
+        .current_dir(dir)
+        .status()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("git 실행 실패: {e}")))?;
+    match st.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(std::io::Error::other(format!(
+            "git merge-base --is-ancestor {a} {b} 실패 ({st})"
+        ))),
+    }
+}
+
+/// First-parent commits in `from..to`, oldest first.
+pub fn first_parent(dir: &Path, from: &str, to: &str) -> std::io::Result<Vec<String>> {
+    Ok(run(
+        dir,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            &format!("{from}..{to}"),
+        ],
+    )?
+    .lines()
+    .map(str::to_string)
+    .collect())
 }
 
 /// A detached temporary worktree of a Git repository; removed with `--force` on drop, also on
@@ -88,7 +130,7 @@ impl Worktree {
         fallback: &str,
         rev: &str,
     ) -> std::io::Result<Self> {
-        let _ = git_no_hooks(repo, &["worktree", "prune"]);
+        let _ = run(repo, &["worktree", "prune"]);
         let names = std::iter::once(stable.to_string())
             .chain(std::iter::once(fallback.to_string()))
             .chain((2..100).map(|n| format!("{fallback}-{n}")));
@@ -106,7 +148,7 @@ impl Worktree {
             }
             // git takes an empty folder that is already there
             let p = path.to_string_lossy().into_owned();
-            match git_no_hooks(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]) {
+            match run(repo, &["worktree", "add", "--detach", "--quiet", &p, rev]) {
                 Ok(_) => {
                     return Ok(Self {
                         repo: repo.to_path_buf(),
@@ -143,7 +185,7 @@ impl Worktree {
 impl Drop for Worktree {
     fn drop(&mut self) {
         let p = self.path.to_string_lossy().into_owned();
-        let _ = git_no_hooks(&self.repo, &["worktree", "remove", "--force", &p]);
+        let _ = run(&self.repo, &["worktree", "remove", "--force", &p]);
     }
 }
 

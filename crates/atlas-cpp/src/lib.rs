@@ -46,7 +46,7 @@ use atlas_model::schema::{
 };
 use indexmap::{IndexMap, IndexSet};
 use parse::{Call, Def, FnKind, ImplicitDtor, Scope, Sites, TemplateBinding, Tu, Unit};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -263,13 +263,6 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a worker process reads on stdin.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Job {
-    pub scope: Scope,
-    pub units: Vec<Unit>,
-}
-
 /// Section times of one step on stderr when `ATLAS_CPP_PROFILE` is set (C3-3).
 pub struct Laps {
     on: Option<(Instant, String)>,
@@ -288,15 +281,6 @@ impl Laps {
             *t = Instant::now();
         }
     }
-}
-
-/// The work of one parsing process: `input` is a [`Job`] as JSON, the result the units' [`Tu`]s as
-/// JSON, in the job's order.
-pub fn worker(input: &str) -> anyhow::Result<String> {
-    let job: Job = serde_json::from_str(input).context("작업 형식")?;
-    let mut tus = Vec::with_capacity(job.units.len());
-    parse_here(&job.scope, &job.units, &mut |_, tu| tus.push(tu))?;
-    Ok(serde_json::to_string(&tus)?)
 }
 
 /// Parses `units` in this process and hands each result to `done` in their order.
@@ -980,15 +964,15 @@ struct Gather {
     /// two programs' functions of the same name (each `main`) stay two
     merged: Vec<Merged>,
     /// USR → (file, start line, merged index): looked up with the definition's own strings
-    by_key: rustc_hash::FxHashMap<String, Vec<(String, u32, usize)>>,
+    by_key: atlas_model::fx::FxHashMap<String, Vec<(String, u32, usize)>>,
     /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`). A
     /// header function read by hundreds of units brings its calls from each; looking them up in
     /// the kept list was quadratic in a large C++ repository
-    kept_calls: rustc_hash::FxHashMap<(usize, parse::At), Vec<usize>>,
+    kept_calls: atlas_model::fx::FxHashMap<(usize, parse::At), Vec<usize>>,
     /// (merged index, position) → kept implicit destructors there (indices into `implicit_dtors`)
-    kept_dtors: rustc_hash::FxHashMap<(usize, parse::At), Vec<usize>>,
+    kept_dtors: atlas_model::fx::FxHashMap<(usize, parse::At), Vec<usize>>,
     /// (merged index, position) → kept template bindings there (indices into `template_bindings`)
-    kept_bindings: rustc_hash::FxHashMap<(usize, parse::At), Vec<usize>>,
+    kept_bindings: atlas_model::fx::FxHashMap<(usize, parse::At), Vec<usize>>,
     /// virtual method → the methods it overrides directly
     bases: HashMap<String, Vec<String>>,
     /// each unit's result without its definitions, virtual methods, error lines, unresolved
@@ -1004,12 +988,12 @@ struct Gather {
 }
 
 /// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
-type Seen = rustc_hash::FxHashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
+type Seen = atlas_model::fx::FxHashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
 
 /// A hash of `x` that finds the facts it may equal (the same in every run).
 fn hash_of(x: &impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
-    let mut h = rustc_hash::FxHasher::default();
+    let mut h = atlas_model::fx::FxHasher::default();
     x.hash(&mut h);
     h.finish()
 }
