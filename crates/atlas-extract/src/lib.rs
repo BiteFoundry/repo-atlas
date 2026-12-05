@@ -2623,20 +2623,20 @@ fn extract_compiler(
     ]
     .map(PhaseTiming::empty);
     let test_entry_ctxs = context::attach_edge_contexts(
-        &ctx,
-        &defs,
-        &ids,
-        &graph,
-        &skip_doc,
-        &out,
-        &exec,
-        &process_res,
-        &solver,
-        &chan_origins,
-        &found,
-        &dyn_sites,
+        &context::ContextInput {
+            ctx: &ctx,
+            graph: &graph,
+            skip_doc: &skip_doc,
+            out: &out,
+            exec: &exec,
+            process_res: &process_res,
+            solver: &solver,
+            chan_origins: &chan_origins,
+            found: &found,
+            dyn_sites: &dyn_sites,
+            test_targets: &test_targets,
+        },
         &mut edges,
-        &test_targets,
         &mut timings,
     );
     report.adapters = found.report;

@@ -25,9 +25,11 @@ use crate::index::{Kind, Pos};
 use crate::process;
 use crate::symbol::Symbol;
 use crate::syntax::{BindPat, BindProjection, Call, FieldWrite, Shape};
-use crate::{Ctx, Def, EdgeKind, Role, Site};
+use crate::workspace::BinaryClosures;
+use crate::{Ctx, Def, EdgeKind, PhaseTiming, Role, Site};
 use atlas_model::schema::{Edge, EdgeContext};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 /// Maximum distinct channel origins tracked for one value before widening to `Top`.
 const ORIGIN_MAX: usize = 16;
@@ -944,36 +946,126 @@ struct EdgeSources<'a> {
     chan_sites: Vec<usize>,
 }
 
+/// Borrowed analysis inputs shared by the `attach_edge_contexts` phases.
+pub(crate) struct ContextInput<'a> {
+    pub ctx: &'a Ctx<'a>,
+    pub graph: &'a [usize],
+    pub skip_doc: &'a [bool],
+    pub out: &'a [Vec<Site>],
+    pub exec: &'a crate::callable::ExecEvidence,
+    pub process_res: &'a process::ProcessResult,
+    pub solver: &'a Solver<'a, 'a>,
+    pub chan_origins: &'a ChanOrigins<'a>,
+    pub found: &'a crate::adapters::Found,
+    pub dyn_sites: &'a [generic::DynSite],
+    pub test_targets: &'a [Vec<usize>],
+}
+
+/// Graph edges indexed by endpoint defs, the call/trait/channel sites behind each edge, and the
+/// direct calls of test/test-only callers.
+struct IndexedEdges<'a> {
+    id_to_def: HashMap<&'a str, usize>,
+    has_dyn: bool,
+    main_cids: BTreeMap<usize, Option<u16>>,
+    edge_by_kind: HashMap<(usize, usize, EdgeKind), usize>,
+    sources: Vec<EdgeSources<'a>>,
+    test_calls: HashMap<(usize, usize), Vec<(usize, &'a Call)>>,
+    test_unconditional: HashSet<(usize, usize)>,
+    out_edges: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+/// Per program `(closure id, unmade dyn impls)`, the linked package sets, the functions that
+/// reach a program-dependent edge, and each binary main's program id.
+type BinaryProvenance<'a> = (
+    Vec<(Option<u16>, BTreeSet<usize>)>,
+    Vec<HashSet<&'a str>>,
+    HashSet<usize>,
+    HashMap<usize, u16>,
+);
+
+/// Evaluates the contexts calls carry along graph edges. `edges` is passed per call so phase 5
+/// can write `Edge.ctx` while phase 6 still evaluates direct calls.
+struct ContextEval<'a> {
+    input: &'a ContextInput<'a>,
+    ix: &'a IndexedEdges<'a>,
+    binary: Option<BinaryProvenance<'a>>,
+}
+
+type Group = (usize, Option<u16>);
+
+/// Phase 2 result: reachable contexts per graph function, plus the groups and test helpers whose
+/// contexts overflowed `CTX_MAX`.
+struct DiscoverResult {
+    fn_contexts: HashMap<usize, Vec<FnContext>>,
+    collapsed: HashSet<Group>,
+    helper_collapsed: HashSet<usize>,
+}
+
+/// Phases 3–4 result: per-edge transitions and the labels of contexts that survived pruning.
+struct PrunedTransitions {
+    label_of: HashMap<(usize, usize), String>,
+    useful_by_fn: HashMap<usize, Vec<(usize, String)>>,
+    base_trans: Vec<Vec<Option<usize>>>,
+    ctx_trans: HashMap<ContextKey, Vec<Option<Vec<Option<usize>>>>>,
+}
+
 /// Computes minimal call-context transition/guard annotations (`Edge.ctx`) for context-dependent
 /// shared graph functions and attaches them to `edges` in place. Also returns per-test entry
 /// context labels `(test_def, graph_entry_def) -> sorted labels` for tests that enter a graph
 /// function exclusively in specialized context(s).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn attach_edge_contexts(
-    ctx: &Ctx<'_>,
-    defs: &[Def],
-    ids: &[String],
-    graph: &[usize],
-    skip_doc: &[bool],
-    out: &[Vec<Site>],
-    exec: &crate::callable::ExecEvidence,
-    process_res: &process::ProcessResult,
-    solver: &Solver<'_, '_>,
-    chan_origins: &ChanOrigins<'_>,
-    found: &crate::adapters::Found,
-    dyn_sites: &[generic::DynSite],
+    input: &ContextInput<'_>,
     edges: &mut Vec<Edge>,
-    test_targets: &[Vec<usize>],
-    timings: &mut [crate::PhaseTiming; 3],
+    timings: &mut [PhaseTiming; 3],
 ) -> HashMap<(usize, usize), Vec<String>> {
-    use crate::PhaseTiming;
-    use std::time::Instant;
-
     let start = Instant::now();
     let [transitions_timing, prune_timing, test_timing] = timings;
     if edges.is_empty() {
         return HashMap::new();
     }
+    let (ix, closures) = prepare_and_index_edges(input, edges);
+    let eval = ContextEval {
+        input,
+        ix: &ix,
+        binary: build_binary_provenance(input, edges, &ix, closures),
+    };
+    let discovered = discover_contexts(&eval, edges);
+    if discovered.fn_contexts.values().all(Vec::is_empty) {
+        transitions_timing.wall_ms = start.elapsed().as_secs_f64() * 1000.0;
+        return HashMap::new();
+    }
+    let Some(pruned) = collect_and_prune_transitions(
+        &eval,
+        &discovered,
+        edges,
+        start,
+        transitions_timing,
+        prune_timing,
+    ) else {
+        return HashMap::new();
+    };
+    emit_edge_ctx_rules(input, &ix.out_edges, &pruned, edges);
+    compute_test_entry_contexts(&eval, &discovered, &pruned, test_timing)
+}
+
+/// Drops edges from a binary main into packages it does not link, then (phase 1) indexes every
+/// graph edge's underlying call/trait/channel sites and the direct calls of test/test-only
+/// callers for test context seeding.
+fn prepare_and_index_edges<'a>(
+    input: &ContextInput<'a>,
+    edges: &mut Vec<Edge>,
+) -> (IndexedEdges<'a>, Option<BinaryClosures<'a>>) {
+    let ContextInput {
+        ctx,
+        graph,
+        skip_doc,
+        out,
+        exec,
+        found,
+        dyn_sites,
+        ..
+    } = *input;
+    let (defs, ids) = (ctx.defs, ctx.ids);
     let id_to_def: HashMap<&str, usize> = graph.iter().map(|&i| (ids[i].as_str(), i)).collect();
     let has_dyn = edges.iter().any(|e| e.kind == EdgeKind::Dyn);
     let closures = ctx.ws.binary_closures();
@@ -1169,192 +1261,48 @@ pub(crate) fn attach_edge_contexts(
             out_edges.entry(u).or_default().push((ei, v));
         }
     }
-
-    // Helper: evaluate direct call-site bindings from `(u, u_ctx)` to `v` over `calls`.
-    let eval_direct_calls = |u: usize,
-                             v: usize,
-                             calls: &[(usize, &Call)],
-                             u_ctx: Option<&FnContext>|
-     -> Vec<Option<FnContext>> {
-        let needs_check = solver.has_type_params_or_dyn(v) || !chan_origins.ctors.is_empty();
-        if !needs_check || calls.is_empty() {
-            return vec![None];
-        }
-        let (u_chans, u_chan_owners, u_types) = match u_ctx {
-            None => (HashMap::new(), HashMap::new(), HashMap::new()),
-            Some(fc) => (
-                fc.chans
-                    .iter()
-                    .map(|(&k, s)| (k, s.clone()))
-                    .collect::<HashMap<usize, BTreeSet<u32>>>(),
-                fc.chan_owners
-                    .iter()
-                    .map(|(&k, s)| (k, s.clone()))
-                    .collect::<HashMap<usize, BTreeSet<Ty>>>(),
-                fc.types
-                    .iter()
-                    .map(|(&k, s)| (k, s.clone()))
-                    .collect::<HashMap<ParamSlot, BTreeSet<Ty>>>(),
-            ),
-        };
-        let mut results: Vec<Option<FnContext>> = Vec::new();
-        for &(di, call) in calls {
-            let ch = chan_origins.call_origin_bindings(ctx, di, Some(u), call, v, &u_chans);
-            let owners = chan_origins.call_chan_owner_bindings(
-                ctx,
-                solver,
-                di,
-                Some(u),
-                call,
-                v,
-                &u_types,
-                &u_chan_owners,
-            );
-            let ty = solver.call_type_bindings(di, call.at, Some(u), call, v, &u_types);
-            let fc = FnContext {
-                closure: None,
-                chans: ch.into_iter().collect(),
-                chan_owners: owners.into_iter().collect(),
-                types: ty.into_iter().collect(),
-            };
-            let item = (!fc.is_empty()).then_some(fc);
-            if !results.contains(&item) {
-                results.push(item);
-            }
-        }
-        if results.is_empty() {
-            results.push(None);
-        }
-        results
+    let ix = IndexedEdges {
+        id_to_def,
+        has_dyn,
+        main_cids,
+        edge_by_kind,
+        sources,
+        test_calls,
+        test_unconditional,
+        out_edges,
     };
+    (ix, closures)
+}
 
-    // Helper: evaluate call-site context passed from `(u, u_ctx)` along graph edge `ei: u -> v`.
-    let eval_bindings =
-        |u: usize, v: usize, ei: usize, u_ctx: Option<&FnContext>| -> Vec<Option<FnContext>> {
-            let src = &sources[ei];
-            if !src.direct_calls.is_empty() {
-                return eval_direct_calls(u, v, &src.direct_calls, u_ctx);
-            }
-            // Channel send back into a generic struct's `self.rx`-receiving method: preserve the
-            // concrete owner struct's type parameters when every allowed send carries concrete
-            // owner types.
-            if !src.chan_sites.is_empty()
-                && !src.has_unconditional
-                && let Some(fc) = u_ctx
-                && !fc.chan_owners.is_empty()
-                && solver.has_type_params_or_dyn(v)
-            {
-                let u_chans: HashMap<usize, BTreeSet<u32>> =
-                    fc.chans.iter().map(|(&k, s)| (k, s.clone())).collect();
-                let u_chan_owners: HashMap<usize, BTreeSet<Ty>> = fc
-                    .chan_owners
-                    .iter()
-                    .map(|(&k, s)| (k, s.clone()))
-                    .collect();
-                let u_types: HashMap<ParamSlot, BTreeSet<Ty>> =
-                    fc.types.iter().map(|(&k, s)| (k, s.clone())).collect();
-                let mut results: Vec<Option<FnContext>> = Vec::new();
-                for &ci in &src.chan_sites {
-                    let cs = &chan_sites[ci];
-                    let send_recv = ctx.syntax[cs.doc]
-                        .as_ref()
-                        .and_then(|syn| {
-                            let k = syn.calls.partition_point(|c| c.at < cs.at);
-                            syn.calls.get(k).filter(|c| c.at == cs.at)
-                        })
-                        .and_then(|c| c.recv.as_ref());
-                    let send_orig = send_recv.map_or(OriginVal::Top, |recv| {
-                        chan_origins.eval_expr_with_ctx(ctx, cs.doc, Some(u), recv, &u_chans)
-                    });
-                    if !send_orig.matches(&cs.recv_origins) {
-                        continue;
-                    }
-                    if !cs.recv_on_self {
-                        return vec![None];
-                    }
-                    let Some(recv) = send_recv else {
-                        return vec![None];
-                    };
-                    let Some(owners) = chan_origins.eval_chan_owners(
-                        ctx,
-                        solver,
-                        cs.doc,
-                        Some(u),
-                        cs.at,
-                        recv,
-                        &u_types,
-                        &u_chan_owners,
-                        0,
-                    ) else {
-                        return vec![None];
-                    };
-                    let ty = solver.bind_self_type(v, &owners);
-                    if ty.is_empty() {
-                        return vec![None];
-                    }
-                    let target = Some(FnContext {
-                        closure: None,
-                        chans: BTreeMap::new(),
-                        chan_owners: BTreeMap::new(),
-                        types: ty.into_iter().collect(),
-                    });
-                    if !results.contains(&target) {
-                        results.push(target);
-                    }
-                }
-                if !results.is_empty() {
-                    return results;
-                }
-            }
-            // Default trait method call: forward concrete `Self` receiver type(s) that inherit the
-            // default method into `v`'s `self` slot (`DynParam(0)`).
-            if !src.trait_sites.is_empty()
-                && !src.has_unconditional
-                && src.trait_sites.iter().all(|&(_, is_default)| is_default)
-            {
-                let u_types: HashMap<ParamSlot, BTreeSet<Ty>> = match u_ctx {
-                    None => HashMap::new(),
-                    Some(fc) => fc.types.iter().map(|(&k, s)| (k, s.clone())).collect(),
-                };
-                let mut results: Vec<Option<FnContext>> = Vec::new();
-                for &(ds_idx, _) in &src.trait_sites {
-                    let Some(tys) =
-                        solver.default_receiver_types_for_site(&dyn_sites[ds_idx], &u_types)
-                    else {
-                        return vec![None];
-                    };
-                    let mut types = BTreeMap::new();
-                    types.insert(ParamSlot::DynParam(0), tys);
-                    let target = Some(FnContext {
-                        closure: None,
-                        chans: BTreeMap::new(),
-                        chan_owners: BTreeMap::new(),
-                        types,
-                    });
-                    if !results.contains(&target) {
-                        results.push(target);
-                    }
-                }
-                if !results.is_empty() {
-                    return results;
-                }
-            }
-            vec![None]
-        };
-
-    // Discover the part of the graph that needs binary provenance before creating contexts.
-    // A program is a binary main's linked package set (when Cargo metadata tells them apart)
-    // and the `dyn` impls whose concrete type that main never makes.
-    let binary = (!main_cids.is_empty())
+/// Discovers the part of the graph that needs binary provenance before creating contexts.
+/// A program is a binary main's linked package set (when Cargo metadata tells them apart)
+/// and the `dyn` impls whose concrete type that main never makes.
+fn build_binary_provenance<'a>(
+    input: &ContextInput<'a>,
+    edges: &[Edge],
+    ix: &IndexedEdges<'a>,
+    closures: Option<BinaryClosures<'a>>,
+) -> Option<BinaryProvenance<'a>> {
+    let ctx = input.ctx;
+    let defs = ctx.defs;
+    let IndexedEdges {
+        id_to_def,
+        has_dyn,
+        main_cids,
+        edge_by_kind,
+        out_edges,
+        ..
+    } = ix;
+    (!main_cids.is_empty())
         .then(|| {
             let linked = closures.map(|c| c.linked).unwrap_or_default();
-            let mut unmade = if has_dyn {
+            let mut unmade = if *has_dyn {
                 unmade_impls(
                     ctx,
                     defs,
                     edges,
-                    &id_to_def,
-                    &out_edges,
+                    id_to_def,
+                    out_edges,
                     |main, pkg| {
                         main_cids[&main].is_none_or(|cid| linked[usize::from(cid)].contains(pkg))
                     },
@@ -1408,12 +1356,218 @@ pub(crate) fn attach_edge_contexts(
             }
             Some((programs, linked, reaches, mains))
         })
-        .flatten();
+        .flatten()
+}
 
-    let eval_call_targets = |u, v: usize, ei: usize, fc: Option<&FnContext>| {
+impl ContextEval<'_> {
+    /// Evaluates direct call-site bindings from `(u, u_ctx)` to `v` over `calls`.
+    fn eval_direct_calls(
+        &self,
+        u: usize,
+        v: usize,
+        calls: &[(usize, &Call)],
+        u_ctx: Option<&FnContext>,
+    ) -> Vec<Option<FnContext>> {
+        let ContextInput {
+            ctx,
+            solver,
+            chan_origins,
+            ..
+        } = *self.input;
+        let needs_check = solver.has_type_params_or_dyn(v) || !chan_origins.ctors.is_empty();
+        if !needs_check || calls.is_empty() {
+            return vec![None];
+        }
+        let (u_chans, u_chan_owners, u_types) = match u_ctx {
+            None => (HashMap::new(), HashMap::new(), HashMap::new()),
+            Some(fc) => (
+                fc.chans
+                    .iter()
+                    .map(|(&k, s)| (k, s.clone()))
+                    .collect::<HashMap<usize, BTreeSet<u32>>>(),
+                fc.chan_owners
+                    .iter()
+                    .map(|(&k, s)| (k, s.clone()))
+                    .collect::<HashMap<usize, BTreeSet<Ty>>>(),
+                fc.types
+                    .iter()
+                    .map(|(&k, s)| (k, s.clone()))
+                    .collect::<HashMap<ParamSlot, BTreeSet<Ty>>>(),
+            ),
+        };
+        let mut results: Vec<Option<FnContext>> = Vec::new();
+        for &(di, call) in calls {
+            let ch = chan_origins.call_origin_bindings(ctx, di, Some(u), call, v, &u_chans);
+            let owners = chan_origins.call_chan_owner_bindings(
+                ctx,
+                solver,
+                di,
+                Some(u),
+                call,
+                v,
+                &u_types,
+                &u_chan_owners,
+            );
+            let ty = solver.call_type_bindings(di, call.at, Some(u), call, v, &u_types);
+            let fc = FnContext {
+                closure: None,
+                chans: ch.into_iter().collect(),
+                chan_owners: owners.into_iter().collect(),
+                types: ty.into_iter().collect(),
+            };
+            let item = (!fc.is_empty()).then_some(fc);
+            if !results.contains(&item) {
+                results.push(item);
+            }
+        }
+        if results.is_empty() {
+            results.push(None);
+        }
+        results
+    }
+
+    /// Evaluates the call-site context passed from `(u, u_ctx)` along graph edge `ei: u -> v`.
+    fn eval_bindings(
+        &self,
+        u: usize,
+        v: usize,
+        ei: usize,
+        u_ctx: Option<&FnContext>,
+    ) -> Vec<Option<FnContext>> {
+        let ContextInput {
+            ctx,
+            solver,
+            chan_origins,
+            found,
+            dyn_sites,
+            ..
+        } = *self.input;
+        let chan_sites = &found.chan_sites;
+        let src = &self.ix.sources[ei];
+        if !src.direct_calls.is_empty() {
+            return self.eval_direct_calls(u, v, &src.direct_calls, u_ctx);
+        }
+        // Channel send back into a generic struct's `self.rx`-receiving method: preserve the
+        // concrete owner struct's type parameters when every allowed send carries concrete
+        // owner types.
+        if !src.chan_sites.is_empty()
+            && !src.has_unconditional
+            && let Some(fc) = u_ctx
+            && !fc.chan_owners.is_empty()
+            && solver.has_type_params_or_dyn(v)
+        {
+            let u_chans: HashMap<usize, BTreeSet<u32>> =
+                fc.chans.iter().map(|(&k, s)| (k, s.clone())).collect();
+            let u_chan_owners: HashMap<usize, BTreeSet<Ty>> = fc
+                .chan_owners
+                .iter()
+                .map(|(&k, s)| (k, s.clone()))
+                .collect();
+            let u_types: HashMap<ParamSlot, BTreeSet<Ty>> =
+                fc.types.iter().map(|(&k, s)| (k, s.clone())).collect();
+            let mut results: Vec<Option<FnContext>> = Vec::new();
+            for &ci in &src.chan_sites {
+                let cs = &chan_sites[ci];
+                let send_recv = ctx.syntax[cs.doc]
+                    .as_ref()
+                    .and_then(|syn| {
+                        let k = syn.calls.partition_point(|c| c.at < cs.at);
+                        syn.calls.get(k).filter(|c| c.at == cs.at)
+                    })
+                    .and_then(|c| c.recv.as_ref());
+                let send_orig = send_recv.map_or(OriginVal::Top, |recv| {
+                    chan_origins.eval_expr_with_ctx(ctx, cs.doc, Some(u), recv, &u_chans)
+                });
+                if !send_orig.matches(&cs.recv_origins) {
+                    continue;
+                }
+                if !cs.recv_on_self {
+                    return vec![None];
+                }
+                let Some(recv) = send_recv else {
+                    return vec![None];
+                };
+                let Some(owners) = chan_origins.eval_chan_owners(
+                    ctx,
+                    solver,
+                    cs.doc,
+                    Some(u),
+                    cs.at,
+                    recv,
+                    &u_types,
+                    &u_chan_owners,
+                    0,
+                ) else {
+                    return vec![None];
+                };
+                let ty = solver.bind_self_type(v, &owners);
+                if ty.is_empty() {
+                    return vec![None];
+                }
+                let target = Some(FnContext {
+                    closure: None,
+                    chans: BTreeMap::new(),
+                    chan_owners: BTreeMap::new(),
+                    types: ty.into_iter().collect(),
+                });
+                if !results.contains(&target) {
+                    results.push(target);
+                }
+            }
+            if !results.is_empty() {
+                return results;
+            }
+        }
+        // Default trait method call: forward concrete `Self` receiver type(s) that inherit the
+        // default method into `v`'s `self` slot (`DynParam(0)`).
+        if !src.trait_sites.is_empty()
+            && !src.has_unconditional
+            && src.trait_sites.iter().all(|&(_, is_default)| is_default)
+        {
+            let u_types: HashMap<ParamSlot, BTreeSet<Ty>> = match u_ctx {
+                None => HashMap::new(),
+                Some(fc) => fc.types.iter().map(|(&k, s)| (k, s.clone())).collect(),
+            };
+            let mut results: Vec<Option<FnContext>> = Vec::new();
+            for &(ds_idx, _) in &src.trait_sites {
+                let Some(tys) =
+                    solver.default_receiver_types_for_site(&dyn_sites[ds_idx], &u_types)
+                else {
+                    return vec![None];
+                };
+                let mut types = BTreeMap::new();
+                types.insert(ParamSlot::DynParam(0), tys);
+                let target = Some(FnContext {
+                    closure: None,
+                    chans: BTreeMap::new(),
+                    chan_owners: BTreeMap::new(),
+                    types,
+                });
+                if !results.contains(&target) {
+                    results.push(target);
+                }
+            }
+            if !results.is_empty() {
+                return results;
+            }
+        }
+        vec![None]
+    }
+
+    /// Contexts `v` is entered in along graph edge `ei: u -> v` from `fc`, carrying the binary
+    /// program `v` runs in; empty when `v` lies outside `fc`'s program.
+    fn eval_call_targets(
+        &self,
+        edges: &[Edge],
+        u: usize,
+        v: usize,
+        ei: usize,
+        fc: Option<&FnContext>,
+    ) -> Vec<Option<FnContext>> {
+        let defs = self.input.ctx.defs;
         let mut closure = None;
         let current = fc.and_then(|c| c.closure);
-        if let Some((programs, linked, reaches, mains)) = &binary
+        if let Some((programs, linked, reaches, mains)) = &self.binary
             && let Some(pid) = current.or_else(|| mains.get(&u).copied())
         {
             let edge = &edges[ei];
@@ -1428,153 +1582,28 @@ pub(crate) fn attach_edge_contexts(
                 closure = (in_program && reaches.contains(&v)).then_some(pid);
             }
         }
-        let mut targets = eval_bindings(u, v, ei, fc);
+        let mut targets = self.eval_bindings(u, v, ei, fc);
         if closure.is_some() {
             for t in &mut targets {
                 t.get_or_insert_with(FnContext::default).closure = closure;
             }
         }
         targets
-    };
-
-    // 2. Discover reachable `(fn_def, FnContext)` pairs via bounded worklist fixed-point.
-    type Group = (usize, Option<u16>);
-    let mut groups = BTreeMap::new();
-    let mut collapsed = HashSet::new();
-    let mut queue = VecDeque::new();
-
-    let register_ctx = |v: usize,
-                        mut fc: FnContext,
-                        groups: &mut BTreeMap<Group, Vec<FnContext>>,
-                        collapsed: &mut HashSet<Group>,
-                        queue: &mut VecDeque<(Group, usize)>| {
-        let group = (v, fc.closure);
-        if collapsed.contains(&group) {
-            return;
-        }
-        let list = groups.entry(group).or_default();
-        if list.contains(&fc) {
-            return;
-        }
-        if list.len() >= CTX_MAX {
-            list.clear();
-            collapsed.insert(group);
-            fc = FnContext {
-                closure: fc.closure,
-                ..Default::default()
-            };
-            if fc.is_empty() {
-                return;
-            }
-        }
-        let idx = list.len();
-        list.push(fc);
-        queue.push_back((group, idx));
-    };
-
-    // 2a. Seed from unconstrained `(u, None)` across all graph functions.
-    for &u in graph {
-        let Some(outs) = out_edges.get(&u) else {
-            continue;
-        };
-        for &(ei, v) in outs {
-            for fc in eval_call_targets(u, v, ei, None).into_iter().flatten() {
-                register_ctx(v, fc, &mut groups, &mut collapsed, &mut queue);
-            }
-        }
     }
 
-    // 2b. Seed generic/dyn/channel contexts from Role::Test and Role::TestOnly callers,
-    //     propagating through Role::TestOnly helpers so generic test helpers preserve concrete types.
-    let mut helper_contexts: HashMap<usize, Vec<FnContext>> = HashMap::new();
-    let mut helper_collapsed: HashSet<usize> = HashSet::new();
-    let mut helper_queue: VecDeque<(usize, Option<usize>)> = VecDeque::new();
-    let mut helper_seeded: HashSet<usize> = HashSet::new();
-
-    let mut test_out_targets: HashMap<usize, Vec<usize>> = HashMap::new();
-    for &(from, to) in test_calls.keys() {
-        test_out_targets.entry(from).or_default().push(to);
-    }
-    for targets in test_out_targets.values_mut() {
-        targets.sort_unstable();
-        targets.dedup();
-    }
-
-    for (f, d) in defs.iter().enumerate() {
-        if d.role != Role::Graph && test_out_targets.contains_key(&f) && helper_seeded.insert(f) {
-            helper_queue.push_back((f, None));
-        }
-    }
-
-    while let Some((f, hc_idx)) = helper_queue.pop_front() {
-        let fc_opt = hc_idx.and_then(|i| helper_contexts.get(&f)?.get(i).cloned());
-        if hc_idx.is_some() && fc_opt.is_none() {
-            continue;
-        }
-        let Some(targets) = test_out_targets.get(&f) else {
-            continue;
-        };
-        for &to in targets {
-            let Some(calls) = test_calls.get(&(f, to)) else {
-                continue;
-            };
-            let nexts = eval_direct_calls(f, to, calls, fc_opt.as_ref());
-            match defs[to].role {
-                Role::Graph => {
-                    for fc in nexts.into_iter().flatten() {
-                        register_ctx(to, fc, &mut groups, &mut collapsed, &mut queue);
-                    }
-                }
-                Role::TestOnly => {
-                    if helper_collapsed.contains(&to) {
-                        continue;
-                    }
-                    for fc in nexts.into_iter().flatten() {
-                        let list = helper_contexts.entry(to).or_default();
-                        if list.contains(&fc) {
-                            continue;
-                        }
-                        if list.len() >= CTX_MAX {
-                            list.clear();
-                            helper_collapsed.insert(to);
-                            break;
-                        }
-                        let idx = list.len();
-                        list.push(fc);
-                        helper_queue.push_back((to, Some(idx)));
-                    }
-                }
-                Role::Test => {}
-            }
-        }
-    }
-
-    while let Some((group @ (u, _), cidx)) = queue.pop_front() {
-        let Some(fc) = groups.get(&group).and_then(|l| l.get(cidx)).cloned() else {
-            continue;
-        };
-        let Some(outs) = out_edges.get(&u) else {
-            continue;
-        };
-        for &(ei, v) in outs {
-            for next_fc in eval_call_targets(u, v, ei, Some(&fc)).into_iter().flatten() {
-                register_ctx(v, next_fc, &mut groups, &mut collapsed, &mut queue);
-            }
-        }
-    }
-
-    let mut fn_contexts: HashMap<usize, Vec<FnContext>> = HashMap::new();
-    for ((u, _), contexts) in groups {
-        fn_contexts.entry(u).or_default().extend(contexts);
-    }
-    if fn_contexts.values().all(Vec::is_empty) {
-        transitions_timing.wall_ms = start.elapsed().as_secs_f64() * 1000.0;
-        return HashMap::new();
-    }
-
-    // 3. Evaluate per-context edge permissions and transitions.
-    let edge_allowed_in = |u: usize, ei: usize, fc: &FnContext| -> bool {
-        let src = &sources[ei];
+    /// Whether graph edge `ei` out of `u` can be taken in context `fc`.
+    fn edge_allowed_in(&self, edges: &[Edge], u: usize, ei: usize, fc: &FnContext) -> bool {
+        let ContextInput {
+            ctx,
+            solver,
+            chan_origins,
+            found,
+            dyn_sites,
+            ..
+        } = *self.input;
+        let chan_sites = &found.chan_sites;
+        let id_to_def = &self.ix.id_to_def;
+        let src = &self.ix.sources[ei];
         if src.has_unconditional {
             return true;
         }
@@ -1619,16 +1648,17 @@ pub(crate) fn attach_edge_contexts(
             }
         }
         false
-    };
+    }
+}
 
-    // Index transitions by edge and collect incoming links for liveness.
-    let mut useful = HashSet::<ContextKey>::new();
-    let mut reverse = HashMap::<ContextKey, Vec<ContextKey>>::new();
-    let mut ctx_trans = HashMap::new();
-    let mut base_trans = vec![Vec::new(); edges.len()];
-    let mut transitions = 0;
-
-    let lookup_ctx_idx = |v: usize, target: Option<FnContext>| -> Option<usize> {
+impl DiscoverResult {
+    /// Index of `target` among `v`'s discovered contexts (a collapsed group's single context).
+    fn lookup_ctx_idx(&self, v: usize, target: Option<FnContext>) -> Option<usize> {
+        let Self {
+            fn_contexts,
+            collapsed,
+            ..
+        } = self;
         let mut fc = target?;
         if collapsed.contains(&(v, fc.closure)) {
             fc = FnContext {
@@ -1639,16 +1669,191 @@ pub(crate) fn attach_edge_contexts(
         fn_contexts
             .get(&v)
             .and_then(|l| l.iter().position(|x| *x == fc))
+    }
+}
+
+/// Phase 2: discovers reachable `(fn_def, FnContext)` pairs via bounded worklist fixed-point.
+fn discover_contexts(eval: &ContextEval<'_>, edges: &[Edge]) -> DiscoverResult {
+    let ContextInput { ctx, graph, .. } = *eval.input;
+    let defs = ctx.defs;
+    let IndexedEdges {
+        test_calls,
+        out_edges,
+        ..
+    } = eval.ix;
+    let mut groups = BTreeMap::new();
+    let mut collapsed = HashSet::new();
+    let mut queue = VecDeque::new();
+
+    let register_ctx = |v: usize,
+                        mut fc: FnContext,
+                        groups: &mut BTreeMap<Group, Vec<FnContext>>,
+                        collapsed: &mut HashSet<Group>,
+                        queue: &mut VecDeque<(Group, usize)>| {
+        let group = (v, fc.closure);
+        if collapsed.contains(&group) {
+            return;
+        }
+        let list = groups.entry(group).or_default();
+        if list.contains(&fc) {
+            return;
+        }
+        if list.len() >= CTX_MAX {
+            list.clear();
+            collapsed.insert(group);
+            fc = FnContext {
+                closure: fc.closure,
+                ..Default::default()
+            };
+            if fc.is_empty() {
+                return;
+            }
+        }
+        let idx = list.len();
+        list.push(fc);
+        queue.push_back((group, idx));
     };
+
+    // 2a. Seed from unconstrained `(u, None)` across all graph functions.
+    for &u in graph {
+        let Some(outs) = out_edges.get(&u) else {
+            continue;
+        };
+        for &(ei, v) in outs {
+            for fc in eval
+                .eval_call_targets(edges, u, v, ei, None)
+                .into_iter()
+                .flatten()
+            {
+                register_ctx(v, fc, &mut groups, &mut collapsed, &mut queue);
+            }
+        }
+    }
+
+    // 2b. Seed generic/dyn/channel contexts from Role::Test and Role::TestOnly callers,
+    //     propagating through Role::TestOnly helpers so generic test helpers preserve concrete types.
+    let mut helper_contexts: HashMap<usize, Vec<FnContext>> = HashMap::new();
+    let mut helper_collapsed: HashSet<usize> = HashSet::new();
+    let mut helper_queue: VecDeque<(usize, Option<usize>)> = VecDeque::new();
+    let mut helper_seeded: HashSet<usize> = HashSet::new();
+
+    let mut test_out_targets: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &(from, to) in test_calls.keys() {
+        test_out_targets.entry(from).or_default().push(to);
+    }
+    for targets in test_out_targets.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+
+    for (f, d) in defs.iter().enumerate() {
+        if d.role != Role::Graph && test_out_targets.contains_key(&f) && helper_seeded.insert(f) {
+            helper_queue.push_back((f, None));
+        }
+    }
+
+    while let Some((f, hc_idx)) = helper_queue.pop_front() {
+        let fc_opt = hc_idx.and_then(|i| helper_contexts.get(&f)?.get(i).cloned());
+        if hc_idx.is_some() && fc_opt.is_none() {
+            continue;
+        }
+        let Some(targets) = test_out_targets.get(&f) else {
+            continue;
+        };
+        for &to in targets {
+            let Some(calls) = test_calls.get(&(f, to)) else {
+                continue;
+            };
+            let nexts = eval.eval_direct_calls(f, to, calls, fc_opt.as_ref());
+            match defs[to].role {
+                Role::Graph => {
+                    for fc in nexts.into_iter().flatten() {
+                        register_ctx(to, fc, &mut groups, &mut collapsed, &mut queue);
+                    }
+                }
+                Role::TestOnly => {
+                    if helper_collapsed.contains(&to) {
+                        continue;
+                    }
+                    for fc in nexts.into_iter().flatten() {
+                        let list = helper_contexts.entry(to).or_default();
+                        if list.contains(&fc) {
+                            continue;
+                        }
+                        if list.len() >= CTX_MAX {
+                            list.clear();
+                            helper_collapsed.insert(to);
+                            break;
+                        }
+                        let idx = list.len();
+                        list.push(fc);
+                        helper_queue.push_back((to, Some(idx)));
+                    }
+                }
+                Role::Test => {}
+            }
+        }
+    }
+
+    while let Some((group @ (u, _), cidx)) = queue.pop_front() {
+        let Some(fc) = groups.get(&group).and_then(|l| l.get(cidx)).cloned() else {
+            continue;
+        };
+        let Some(outs) = out_edges.get(&u) else {
+            continue;
+        };
+        for &(ei, v) in outs {
+            for next_fc in eval
+                .eval_call_targets(edges, u, v, ei, Some(&fc))
+                .into_iter()
+                .flatten()
+            {
+                register_ctx(v, next_fc, &mut groups, &mut collapsed, &mut queue);
+            }
+        }
+    }
+
+    let mut fn_contexts: HashMap<usize, Vec<FnContext>> = HashMap::new();
+    for ((u, _), contexts) in groups {
+        fn_contexts.entry(u).or_default().extend(contexts);
+    }
+    DiscoverResult {
+        fn_contexts,
+        collapsed,
+        helper_collapsed,
+    }
+}
+
+/// Phases 3–4: evaluates per-context edge permissions and transitions, keeps the contexts that
+/// reach a direct edge guard, and labels them. `None` when no context survives.
+fn collect_and_prune_transitions(
+    eval: &ContextEval<'_>,
+    discovered: &DiscoverResult,
+    edges: &[Edge],
+    start: Instant,
+    transitions_timing: &mut PhaseTiming,
+    prune_timing: &mut PhaseTiming,
+) -> Option<PrunedTransitions> {
+    let graph = eval.input.graph;
+    let out_edges = &eval.ix.out_edges;
+    let fn_contexts = &discovered.fn_contexts;
+    // 3. Evaluate per-context edge permissions and transitions.
+    // Index transitions by edge and collect incoming links for liveness.
+    let mut useful = HashSet::<ContextKey>::new();
+    let mut reverse = HashMap::<ContextKey, Vec<ContextKey>>::new();
+    let mut ctx_trans = HashMap::new();
+    let mut base_trans = vec![Vec::new(); edges.len()];
+    let mut transitions = 0;
 
     for &u in graph {
         let Some(outs) = out_edges.get(&u) else {
             continue;
         };
         for &(ei, v) in outs {
-            base_trans[ei] = eval_call_targets(u, v, ei, None)
+            base_trans[ei] = eval
+                .eval_call_targets(edges, u, v, ei, None)
                 .into_iter()
-                .map(|t| lookup_ctx_idx(v, t))
+                .map(|t| discovered.lookup_ctx_idx(v, t))
                 .collect();
         }
 
@@ -1660,14 +1865,15 @@ pub(crate) fn attach_edge_contexts(
             let mut entries = Vec::with_capacity(outs.len());
             for &(ei, v) in outs {
                 transitions += 1;
-                if !edge_allowed_in(u, ei, fc) {
+                if !eval.edge_allowed_in(edges, u, ei, fc) {
                     useful.insert(key);
                     entries.push(None);
                     continue;
                 }
-                let targets: Vec<_> = eval_call_targets(u, v, ei, Some(fc))
+                let targets: Vec<_> = eval
+                    .eval_call_targets(edges, u, v, ei, Some(fc))
                     .into_iter()
-                    .map(|t| lookup_ctx_idx(v, t))
+                    .map(|t| discovered.lookup_ctx_idx(v, t))
                     .collect();
                 if targets.is_empty() {
                     useful.insert(key);
@@ -1705,7 +1911,7 @@ pub(crate) fn attach_edge_contexts(
         &[("contextSweeps", 0), ("queuePops", queue_pops)],
     );
     if useful.is_empty() {
-        return HashMap::new();
+        return None;
     }
 
     // Assign compact deterministic context labels `"c0"`, `"c1"`, … per function for surviving
@@ -1730,7 +1936,29 @@ pub(crate) fn attach_edge_contexts(
             useful_by_fn.insert(u, kept);
         }
     }
+    Some(PrunedTransitions {
+        label_of,
+        useful_by_fn,
+        base_trans,
+        ctx_trans,
+    })
+}
 
+/// Phase 5: emits minimal `Edge.ctx` rules on each edge that introduces, forwards, or guards a
+/// useful context.
+fn emit_edge_ctx_rules(
+    input: &ContextInput<'_>,
+    out_edges: &HashMap<usize, Vec<(usize, usize)>>,
+    pruned: &PrunedTransitions,
+    edges: &mut [Edge],
+) {
+    let graph = input.graph;
+    let PrunedTransitions {
+        label_of,
+        useful_by_fn,
+        base_trans,
+        ctx_trans,
+    } = pruned;
     // Helper: deduplicated target labels for a transition list, mapping pruned contexts to `None`.
     let resolve_targets = |v: usize, raw: &[Option<usize>]| -> Vec<Option<String>> {
         let mut out: Vec<Option<String>> = Vec::new();
@@ -1749,8 +1977,6 @@ pub(crate) fn attach_edge_contexts(
         out
     };
 
-    // 5. Emit minimal `Edge.ctx` rules on each edge that introduces, forwards, or guards a useful
-    //    context.
     for &u in graph {
         let Some(outs) = out_edges.get(&u) else {
             continue;
@@ -1827,9 +2053,34 @@ pub(crate) fn attach_edge_contexts(
             edges[ei].ctx = Some(rules);
         }
     }
+}
 
-    // 6. Compute per-test entry contexts for every Role::Test reaching a graph function with
-    //    surviving useful contexts. Any unconstrained path to an entry falls back to base `None`.
+/// Phase 6: computes per-test entry contexts for every Role::Test reaching a graph function with
+/// surviving useful contexts. Any unconstrained path to an entry falls back to base `None`.
+fn compute_test_entry_contexts(
+    eval: &ContextEval<'_>,
+    discovered: &DiscoverResult,
+    pruned: &PrunedTransitions,
+    test_timing: &mut PhaseTiming,
+) -> HashMap<(usize, usize), Vec<String>> {
+    let ContextInput {
+        ctx,
+        process_res,
+        test_targets,
+        ..
+    } = *eval.input;
+    let defs = ctx.defs;
+    let IndexedEdges {
+        test_calls,
+        test_unconditional,
+        ..
+    } = eval.ix;
+    let helper_collapsed = &discovered.helper_collapsed;
+    let PrunedTransitions {
+        label_of,
+        useful_by_fn,
+        ..
+    } = pruned;
     let start = Instant::now();
     let mut entry_states = 0;
     let mut test_entry_ctxs: HashMap<(usize, usize), Vec<String>> = HashMap::new();
@@ -1867,7 +2118,7 @@ pub(crate) fn attach_edge_contexts(
                                 stack.push((to, None));
                             }
                         } else if let Some(calls) = test_calls.get(&(f, to)) {
-                            for next_fc in eval_direct_calls(f, to, calls, fc_opt.as_ref()) {
+                            for next_fc in eval.eval_direct_calls(f, to, calls, fc_opt.as_ref()) {
                                 let bounded = next_fc.filter(|_| !helper_collapsed.contains(&to));
                                 if visited.insert((to, bounded.clone())) {
                                     stack.push((to, bounded));
@@ -1886,8 +2137,9 @@ pub(crate) fn attach_edge_contexts(
                         {
                             add_entry(to, None);
                         } else if let Some(calls) = test_calls.get(&(f, to)) {
-                            for target_fc in eval_direct_calls(f, to, calls, fc_opt.as_ref()) {
-                                let lbl = lookup_ctx_idx(to, target_fc)
+                            for target_fc in eval.eval_direct_calls(f, to, calls, fc_opt.as_ref()) {
+                                let lbl = discovered
+                                    .lookup_ctx_idx(to, target_fc)
                                     .and_then(|cidx| label_of.get(&(to, cidx)).cloned());
                                 add_entry(to, lbl);
                             }
@@ -2257,20 +2509,20 @@ fn binary_spawn_resets_program_before_entering_the_child_main() {
     })
     .collect();
     attach_edge_contexts(
-        &ctx,
-        &defs,
-        &ids,
-        &[0, 1, 2, 3],
-        &skip,
-        &[vec![], vec![], vec![], vec![]],
-        &exec,
-        &Default::default(),
-        &solver,
-        &origins,
-        &found,
-        &[],
+        &ContextInput {
+            ctx: &ctx,
+            graph: &[0, 1, 2, 3],
+            skip_doc: &skip,
+            out: &[vec![], vec![], vec![], vec![]],
+            exec: &exec,
+            process_res: &Default::default(),
+            solver: &solver,
+            chan_origins: &origins,
+            found: &found,
+            dyn_sites: &[],
+            test_targets: &[vec![], vec![], vec![], vec![]],
+        },
         &mut edges,
-        &[vec![], vec![], vec![], vec![]],
         &mut Default::default(),
     );
     let edge = |u: usize, v: usize| {
