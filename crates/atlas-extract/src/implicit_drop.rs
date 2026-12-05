@@ -1820,455 +1820,507 @@ pub(crate) fn analyze_fn_drops(func: &ParsedMirFn) -> FnDropAnalysis {
     analyze_fn_drops_with(func, None, None)
 }
 
-fn analyze_fn_drops_with(
-    func: &ParsedMirFn,
-    nounwind: Option<&NounwindSummary>,
-    caller_crate: Option<&str>,
-) -> FnDropAnalysis {
-    let mut out = FnDropAnalysis::default();
+/// A typed projection `drop((p: T))` site found in a basic block terminator.
+struct ProjDropSite {
+    bb_id: u32,
+    is_cleanup: bool,
+    ty: String,
+    variant_guard: Option<(u32, u8)>,
+}
 
-    // Collect every basic block that executes a local `drop(_N)` or typed projection `drop((p: T))`.
-    struct ProjDropSite {
-        bb_id: u32,
-        is_cleanup: bool,
-        ty: String,
-        variant_guard: Option<(u32, u8)>,
-    }
-    let mut all_local_drops: Vec<(u32, bool, u32)> = Vec::new();
-    let mut all_proj_drops: Vec<ProjDropSite> = Vec::new();
-    for bb in func.blocks.values() {
-        if let Some(term) = bb.terminator {
-            if let Some(local) = parse_local_drop_terminator(term) {
-                all_local_drops.push((bb.id, bb.is_cleanup, local));
-            } else if let Some((ty, variant_guard)) = parse_typed_projection_drop_terminator(term) {
-                all_proj_drops.push(ProjDropSite {
-                    bb_id: bb.id,
-                    is_cleanup: bb.is_cleanup,
-                    ty,
-                    variant_guard,
-                });
-            }
-        }
-    }
-    if (all_local_drops.is_empty() && all_proj_drops.is_empty()) || !func.blocks.contains_key(&0) {
-        return out;
-    }
+/// Immutable per-function tracking plan for [`analyze_fn_drops_with`]: drop sites plus the
+/// interned indices of tracked `bool`, `Vec`, `&mut Vec`, struct and enum-wrap locals.
+struct DropPlan {
+    all_local_drops: Vec<(u32, bool, u32)>,
+    all_proj_drops: Vec<ProjDropSite>,
+    tracked_idx: FxHashMap<u32, usize>,
+    elem_ty_pool: Vec<String>,
+    elem_ty_idx: HashMap<String, usize>,
+    tracked_vec_idx: FxHashMap<u32, usize>,
+    vec_elem_pool: Vec<Option<usize>>,
+    tracked_ref_idx: FxHashMap<u32, usize>,
+    struct_vec_idx: FxHashMap<u32, usize>,
+    tracked_enum_ids: Vec<u32>,
+    tracked_enum_idx: FxHashMap<u32, usize>,
+    enum_wrap_kinds: Vec<EnumWrapKind>,
+    tracked_enum_ref_idx: FxHashMap<u32, usize>,
+}
 
-    // Track non-address-taken `bool` locals (never parameters).
-    let param_ids: FxHashSet<u32> = func.params.iter().map(|(id, _)| *id).collect();
-    let mut addr_taken = FxHashSet::default();
-    for bb in func.blocks.values() {
-        for stmt in &bb.stmts {
-            line_takes_addr_of_local(stmt, &mut addr_taken);
-        }
-        if let Some(term) = bb.terminator {
-            line_takes_addr_of_local(term, &mut addr_taken);
-        }
-    }
-    let mut tracked_ids: Vec<u32> = func
-        .locals
-        .iter()
-        .filter(|(id, ty)| {
-            ty.as_str() == "bool" && !param_ids.contains(id) && !addr_taken.contains(id)
-        })
-        .map(|(id, _)| *id)
-        .collect();
-    tracked_ids.sort_unstable();
-    let tracked_idx: FxHashMap<u32, usize> = tracked_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
-    let n_tracked = tracked_ids.len();
-
-    // Track non-param `Vec<Elem>` locals, `&mut Vec<Elem>` ref locals, and struct locals that
-    // receive a tracked `Vec` or have a `&mut (_N.k: Vec<Elem>)` field borrow.
-    let mut elem_ty_pool: Vec<String> = Vec::new();
-    let mut elem_ty_idx: HashMap<String, usize> = HashMap::new();
-    let mut intern_elem = |elem: &str| -> Option<usize> {
-        if let Some(&idx) = elem_ty_idx.get(elem) {
-            return Some(idx);
-        }
-        if elem_ty_pool.len() >= 64 {
-            return None;
-        }
-        let idx = elem_ty_pool.len();
-        elem_ty_pool.push(elem.to_string());
-        elem_ty_idx.insert(elem.to_string(), idx);
-        Some(idx)
-    };
-
-    let mut tracked_vec_ids: Vec<u32> = func
-        .locals
-        .iter()
-        .filter(|(id, ty)| !param_ids.contains(id) && parse_vec_elem_type(ty).is_some())
-        .map(|(id, _)| *id)
-        .collect();
-    tracked_vec_ids.sort_unstable();
-    let tracked_vec_idx: FxHashMap<u32, usize> = tracked_vec_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
-    let mut vec_elem_pool: Vec<Option<usize>> = Vec::with_capacity(tracked_vec_ids.len());
-    for &id in &tracked_vec_ids {
-        let elem = parse_vec_elem_type(&func.locals[&id]).and_then(&mut intern_elem);
-        vec_elem_pool.push(elem);
-    }
-
-    let mut tracked_ref_ids: Vec<u32> = func
-        .locals
-        .iter()
-        .filter(|(id, ty)| !param_ids.contains(id) && parse_mut_ref_vec_elem(ty).is_some())
-        .map(|(id, _)| *id)
-        .collect();
-    tracked_ref_ids.sort_unstable();
-    let tracked_ref_idx: FxHashMap<u32, usize> = tracked_ref_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
-
-    // Pre-scan for struct locals that may hold a proven-live `Vec` (either initialized via an
-    // aggregate referencing a tracked `Vec`, or mutated via `&mut (_owner.k: Vec<Elem>)`).
-    let mut struct_vec_set: FxHashSet<u32> = FxHashSet::default();
-    if !tracked_vec_ids.is_empty() || !tracked_ref_ids.is_empty() {
+impl DropPlan {
+    fn build(func: &ParsedMirFn<'_>) -> Option<(Self, DropFlowState)> {
+        // Collect every basic block that executes a local `drop(_N)` or typed projection `drop((p: T))`.
+        let mut all_local_drops: Vec<(u32, bool, u32)> = Vec::new();
+        let mut all_proj_drops: Vec<ProjDropSite> = Vec::new();
         for bb in func.blocks.values() {
-            for stmt in &bb.stmts {
-                let s = stmt.trim().trim_end_matches(';').trim();
-                let Some((lhs_raw, rhs_raw)) = s.split_once('=') else {
-                    continue;
-                };
-                let lhs = lhs_raw.trim();
-                let rhs = rhs_raw.trim();
-                if let Some(lhs_id) = parse_local_id(lhs) {
-                    if let Some((owner, elem)) = parse_struct_vec_field_mut_ref(rhs) {
-                        if !param_ids.contains(&owner)
-                            && !tracked_vec_idx.contains_key(&owner)
-                            && func.locals.contains_key(&owner)
-                        {
-                            struct_vec_set.insert(owner);
-                            let _ = intern_elem(elem);
-                        }
-                    } else if !param_ids.contains(&lhs_id)
-                        && !tracked_vec_idx.contains_key(&lhs_id)
-                        && !tracked_ref_idx.contains_key(&lhs_id)
-                        && !tracked_idx.contains_key(&lhs_id)
-                        && func.locals.contains_key(&lhs_id)
-                        && extract_aggregate_operand_locals(rhs)
-                            .iter()
-                            .any(|(op, _)| tracked_vec_idx.contains_key(op))
-                    {
-                        struct_vec_set.insert(lhs_id);
-                    }
+            if let Some(term) = bb.terminator {
+                if let Some(local) = parse_local_drop_terminator(term) {
+                    all_local_drops.push((bb.id, bb.is_cleanup, local));
+                } else if let Some((ty, variant_guard)) =
+                    parse_typed_projection_drop_terminator(term)
+                {
+                    all_proj_drops.push(ProjDropSite {
+                        bb_id: bb.id,
+                        is_cleanup: bb.is_cleanup,
+                        ty,
+                        variant_guard,
+                    });
                 }
             }
         }
-        // Include locals that receive copies/moves or outer aggregates from already-marked struct locals.
-        loop {
-            let before = struct_vec_set.len();
+        if (all_local_drops.is_empty() && all_proj_drops.is_empty())
+            || !func.blocks.contains_key(&0)
+        {
+            return None;
+        }
+
+        // Track non-address-taken `bool` locals (never parameters).
+        let param_ids: FxHashSet<u32> = func.params.iter().map(|(id, _)| *id).collect();
+        let mut addr_taken = FxHashSet::default();
+        for bb in func.blocks.values() {
+            for stmt in &bb.stmts {
+                line_takes_addr_of_local(stmt, &mut addr_taken);
+            }
+            if let Some(term) = bb.terminator {
+                line_takes_addr_of_local(term, &mut addr_taken);
+            }
+        }
+        let mut tracked_ids: Vec<u32> = func
+            .locals
+            .iter()
+            .filter(|(id, ty)| {
+                ty.as_str() == "bool" && !param_ids.contains(id) && !addr_taken.contains(id)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        tracked_ids.sort_unstable();
+        let tracked_idx: FxHashMap<u32, usize> = tracked_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id, idx))
+            .collect();
+        let n_tracked = tracked_ids.len();
+
+        // Track non-param `Vec<Elem>` locals, `&mut Vec<Elem>` ref locals, and struct locals that
+        // receive a tracked `Vec` or have a `&mut (_N.k: Vec<Elem>)` field borrow.
+        let mut elem_ty_pool: Vec<String> = Vec::new();
+        let mut elem_ty_idx: HashMap<String, usize> = HashMap::new();
+        let mut intern_elem = |elem: &str| -> Option<usize> {
+            if let Some(&idx) = elem_ty_idx.get(elem) {
+                return Some(idx);
+            }
+            if elem_ty_pool.len() >= 64 {
+                return None;
+            }
+            let idx = elem_ty_pool.len();
+            elem_ty_pool.push(elem.to_string());
+            elem_ty_idx.insert(elem.to_string(), idx);
+            Some(idx)
+        };
+
+        let mut tracked_vec_ids: Vec<u32> = func
+            .locals
+            .iter()
+            .filter(|(id, ty)| !param_ids.contains(id) && parse_vec_elem_type(ty).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        tracked_vec_ids.sort_unstable();
+        let tracked_vec_idx: FxHashMap<u32, usize> = tracked_vec_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id, idx))
+            .collect();
+        let mut vec_elem_pool: Vec<Option<usize>> = Vec::with_capacity(tracked_vec_ids.len());
+        for &id in &tracked_vec_ids {
+            let elem = parse_vec_elem_type(&func.locals[&id]).and_then(&mut intern_elem);
+            vec_elem_pool.push(elem);
+        }
+
+        let mut tracked_ref_ids: Vec<u32> = func
+            .locals
+            .iter()
+            .filter(|(id, ty)| !param_ids.contains(id) && parse_mut_ref_vec_elem(ty).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        tracked_ref_ids.sort_unstable();
+        let tracked_ref_idx: FxHashMap<u32, usize> = tracked_ref_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id, idx))
+            .collect();
+
+        // Pre-scan for struct locals that may hold a proven-live `Vec` (either initialized via an
+        // aggregate referencing a tracked `Vec`, or mutated via `&mut (_owner.k: Vec<Elem>)`).
+        let mut struct_vec_set: FxHashSet<u32> = FxHashSet::default();
+        if !tracked_vec_ids.is_empty() || !tracked_ref_ids.is_empty() {
             for bb in func.blocks.values() {
                 for stmt in &bb.stmts {
                     let s = stmt.trim().trim_end_matches(';').trim();
                     let Some((lhs_raw, rhs_raw)) = s.split_once('=') else {
                         continue;
                     };
-                    let Some(lhs_id) = parse_local_id(lhs_raw.trim()) else {
-                        continue;
-                    };
-                    if param_ids.contains(&lhs_id)
-                        || tracked_vec_idx.contains_key(&lhs_id)
-                        || tracked_ref_idx.contains_key(&lhs_id)
-                        || tracked_idx.contains_key(&lhs_id)
-                        || !func.locals.contains_key(&lhs_id)
-                    {
-                        continue;
-                    }
+                    let lhs = lhs_raw.trim();
                     let rhs = rhs_raw.trim();
-                    let from_struct = parse_copy_or_move_local(rhs)
-                        .is_some_and(|op| struct_vec_set.contains(&op))
-                        || extract_aggregate_operand_locals(rhs)
-                            .iter()
-                            .any(|(op, _)| struct_vec_set.contains(op));
-                    if from_struct {
-                        struct_vec_set.insert(lhs_id);
+                    if let Some(lhs_id) = parse_local_id(lhs) {
+                        if let Some((owner, elem)) = parse_struct_vec_field_mut_ref(rhs) {
+                            if !param_ids.contains(&owner)
+                                && !tracked_vec_idx.contains_key(&owner)
+                                && func.locals.contains_key(&owner)
+                            {
+                                struct_vec_set.insert(owner);
+                                let _ = intern_elem(elem);
+                            }
+                        } else if !param_ids.contains(&lhs_id)
+                            && !tracked_vec_idx.contains_key(&lhs_id)
+                            && !tracked_ref_idx.contains_key(&lhs_id)
+                            && !tracked_idx.contains_key(&lhs_id)
+                            && func.locals.contains_key(&lhs_id)
+                            && extract_aggregate_operand_locals(rhs)
+                                .iter()
+                                .any(|(op, _)| tracked_vec_idx.contains_key(op))
+                        {
+                            struct_vec_set.insert(lhs_id);
+                        }
                     }
                 }
             }
-            if struct_vec_set.len() == before {
-                break;
+            // Include locals that receive copies/moves or outer aggregates from already-marked struct locals.
+            loop {
+                let before = struct_vec_set.len();
+                for bb in func.blocks.values() {
+                    for stmt in &bb.stmts {
+                        let s = stmt.trim().trim_end_matches(';').trim();
+                        let Some((lhs_raw, rhs_raw)) = s.split_once('=') else {
+                            continue;
+                        };
+                        let Some(lhs_id) = parse_local_id(lhs_raw.trim()) else {
+                            continue;
+                        };
+                        if param_ids.contains(&lhs_id)
+                            || tracked_vec_idx.contains_key(&lhs_id)
+                            || tracked_ref_idx.contains_key(&lhs_id)
+                            || tracked_idx.contains_key(&lhs_id)
+                            || !func.locals.contains_key(&lhs_id)
+                        {
+                            continue;
+                        }
+                        let rhs = rhs_raw.trim();
+                        let from_struct = parse_copy_or_move_local(rhs)
+                            .is_some_and(|op| struct_vec_set.contains(&op))
+                            || extract_aggregate_operand_locals(rhs)
+                                .iter()
+                                .any(|(op, _)| struct_vec_set.contains(op));
+                        if from_struct {
+                            struct_vec_set.insert(lhs_id);
+                        }
+                    }
+                }
+                if struct_vec_set.len() == before {
+                    break;
+                }
             }
         }
-    }
-    let mut tracked_enum_ids: Vec<u32> = func
-        .locals
-        .iter()
-        .filter(|(id, ty)| !param_ids.contains(id) && parse_enum_wrap_type(ty).is_some())
-        .map(|(id, _)| *id)
-        .collect();
-    tracked_enum_ids.sort_unstable();
-    let tracked_enum_idx: FxHashMap<u32, usize> = tracked_enum_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
-    let enum_wrap_kinds: Vec<EnumWrapKind> = tracked_enum_ids
-        .iter()
-        .map(|id| parse_enum_wrap_type(&func.locals[id]).expect("tracked enum wrap"))
-        .collect();
+        let mut tracked_enum_ids: Vec<u32> = func
+            .locals
+            .iter()
+            .filter(|(id, ty)| !param_ids.contains(id) && parse_enum_wrap_type(ty).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        tracked_enum_ids.sort_unstable();
+        let tracked_enum_idx: FxHashMap<u32, usize> = tracked_enum_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id, idx))
+            .collect();
+        let enum_wrap_kinds: Vec<EnumWrapKind> = tracked_enum_ids
+            .iter()
+            .map(|id| parse_enum_wrap_type(&func.locals[id]).expect("tracked enum wrap"))
+            .collect();
 
-    let mut tracked_enum_ref_ids: Vec<u32> = func
-        .locals
-        .iter()
-        .filter(|(id, ty)| !param_ids.contains(id) && parse_mut_ref_enum_wrap(ty).is_some())
-        .map(|(id, _)| *id)
-        .collect();
-    tracked_enum_ref_ids.sort_unstable();
-    let tracked_enum_ref_idx: FxHashMap<u32, usize> = tracked_enum_ref_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
+        let mut tracked_enum_ref_ids: Vec<u32> = func
+            .locals
+            .iter()
+            .filter(|(id, ty)| !param_ids.contains(id) && parse_mut_ref_enum_wrap(ty).is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        tracked_enum_ref_ids.sort_unstable();
+        let tracked_enum_ref_idx: FxHashMap<u32, usize> = tracked_enum_ref_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id, idx))
+            .collect();
 
-    // Include `Option::take` / `Option::replace` receiver locals that hold a tracked `Vec` so
-    // `struct_vecs` transfers cleanly on `Option<Vec<T>>::take`.
-    if !struct_vec_set.is_empty() {
-        for &eid in &tracked_enum_ids {
-            if let EnumWrapKind::Option(inner) = &enum_wrap_kinds[tracked_enum_idx[&eid]]
-                && parse_vec_elem_type(inner).is_some()
-            {
-                struct_vec_set.insert(eid);
+        // Include `Option::take` / `Option::replace` receiver locals that hold a tracked `Vec` so
+        // `struct_vecs` transfers cleanly on `Option<Vec<T>>::take`.
+        if !struct_vec_set.is_empty() {
+            for &eid in &tracked_enum_ids {
+                if let EnumWrapKind::Option(inner) = &enum_wrap_kinds[tracked_enum_idx[&eid]]
+                    && parse_vec_elem_type(inner).is_some()
+                {
+                    struct_vec_set.insert(eid);
+                }
             }
         }
-    }
 
-    let mut struct_vec_ids: Vec<u32> = struct_vec_set.into_iter().collect();
-    struct_vec_ids.sort_unstable();
-    let struct_vec_idx: FxHashMap<u32, usize> = struct_vec_ids
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
+        let mut struct_vec_ids: Vec<u32> = struct_vec_set.into_iter().collect();
+        struct_vec_ids.sort_unstable();
+        let struct_vec_idx: FxHashMap<u32, usize> = struct_vec_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| (id, idx))
+            .collect();
 
-    let init_state = DropFlowState {
-        bools: vec![BoolVal::Top; n_tracked],
-        vecs: vec![false; tracked_vec_ids.len()],
-        vec_refs: vec![VecRefTarget::Unknown; tracked_ref_ids.len()],
-        struct_vecs: vec![0; struct_vec_ids.len()],
-        enum_wraps: vec![0; tracked_enum_ids.len()],
-        enum_refs: vec![LocalRefTarget::Unknown; tracked_enum_ref_ids.len()],
-    };
-    let mut in_state: FxHashMap<u32, DropFlowState> = FxHashMap::default();
-    let mut pre_term_state: FxHashMap<u32, DropFlowState> = FxHashMap::default();
-    in_state.insert(0, init_state);
-    let mut worklist: Vec<u32> = vec![0];
-
-    while let Some(bb_id) = worklist.pop() {
-        let Some(bb) = func.blocks.get(&bb_id) else {
-            continue;
+        let init_state = DropFlowState {
+            bools: vec![BoolVal::Top; n_tracked],
+            vecs: vec![false; tracked_vec_ids.len()],
+            vec_refs: vec![VecRefTarget::Unknown; tracked_ref_ids.len()],
+            struct_vecs: vec![0; struct_vec_ids.len()],
+            enum_wraps: vec![0; tracked_enum_ids.len()],
+            enum_refs: vec![LocalRefTarget::Unknown; tracked_enum_ref_ids.len()],
         };
-        let mut st = in_state[&bb_id].clone();
+        Some((
+            Self {
+                all_local_drops,
+                all_proj_drops,
+                tracked_idx,
+                elem_ty_pool,
+                elem_ty_idx,
+                tracked_vec_idx,
+                vec_elem_pool,
+                tracked_ref_idx,
+                struct_vec_idx,
+                tracked_enum_ids,
+                tracked_enum_idx,
+                enum_wrap_kinds,
+                tracked_enum_ref_idx,
+            },
+            init_state,
+        ))
+    }
 
-        // Statement transfer.
-        for stmt in &bb.stmts {
-            let s = stmt.trim().trim_end_matches(';').trim();
-            if let Some(inner) = s
-                .strip_prefix("StorageDead(")
-                .and_then(|r| r.strip_suffix(')'))
-            {
-                if let Some(id) = parse_local_id(inner.trim()) {
-                    if let Some(&idx) = tracked_idx.get(&id) {
-                        st.bools[idx] = BoolVal::Top;
-                    }
-                    if let Some(&vidx) = tracked_vec_idx.get(&id) {
-                        st.vecs[vidx] = false;
-                        for r in &mut st.vec_refs {
-                            if *r == VecRefTarget::LocalVec(vidx) {
-                                *r = VecRefTarget::Unknown;
-                            }
+    /// Applies one MIR statement to `st`.
+    fn transfer_stmt(&self, st: &mut DropFlowState, stmt: &str) {
+        let Self {
+            tracked_idx,
+            elem_ty_idx,
+            tracked_vec_idx,
+            vec_elem_pool,
+            tracked_ref_idx,
+            struct_vec_idx,
+            tracked_enum_idx,
+            enum_wrap_kinds,
+            tracked_enum_ref_idx,
+            ..
+        } = self;
+        let s = stmt.trim().trim_end_matches(';').trim();
+        if let Some(inner) = s
+            .strip_prefix("StorageDead(")
+            .and_then(|r| r.strip_suffix(')'))
+        {
+            if let Some(id) = parse_local_id(inner.trim()) {
+                if let Some(&idx) = tracked_idx.get(&id) {
+                    st.bools[idx] = BoolVal::Top;
+                }
+                if let Some(&vidx) = tracked_vec_idx.get(&id) {
+                    st.vecs[vidx] = false;
+                    for r in &mut st.vec_refs {
+                        if *r == VecRefTarget::LocalVec(vidx) {
+                            *r = VecRefTarget::Unknown;
                         }
-                    }
-                    if let Some(&ridx) = tracked_ref_idx.get(&id) {
-                        st.vec_refs[ridx] = VecRefTarget::Unknown;
-                    }
-                    if let Some(&sidx) = struct_vec_idx.get(&id) {
-                        st.struct_vecs[sidx] = 0;
-                        for r in &mut st.vec_refs {
-                            if matches!(*r, VecRefTarget::StructVecField(o, _) if o == sidx) {
-                                *r = VecRefTarget::Unknown;
-                            }
-                        }
-                    }
-                    if let Some(&eidx) = tracked_enum_idx.get(&id) {
-                        st.enum_wraps[eidx] = 0;
-                        for r in &mut st.enum_refs {
-                            if *r == LocalRefTarget::Local(eidx) {
-                                *r = LocalRefTarget::Unknown;
-                            }
-                        }
-                    }
-                    if let Some(&eridx) = tracked_enum_ref_idx.get(&id) {
-                        st.enum_refs[eridx] = LocalRefTarget::Unknown;
                     }
                 }
-                continue;
+                if let Some(&ridx) = tracked_ref_idx.get(&id) {
+                    st.vec_refs[ridx] = VecRefTarget::Unknown;
+                }
+                if let Some(&sidx) = struct_vec_idx.get(&id) {
+                    st.struct_vecs[sidx] = 0;
+                    for r in &mut st.vec_refs {
+                        if matches!(*r, VecRefTarget::StructVecField(o, _) if o == sidx) {
+                            *r = VecRefTarget::Unknown;
+                        }
+                    }
+                }
+                if let Some(&eidx) = tracked_enum_idx.get(&id) {
+                    st.enum_wraps[eidx] = 0;
+                    for r in &mut st.enum_refs {
+                        if *r == LocalRefTarget::Local(eidx) {
+                            *r = LocalRefTarget::Unknown;
+                        }
+                    }
+                }
+                if let Some(&eridx) = tracked_enum_ref_idx.get(&id) {
+                    st.enum_refs[eridx] = LocalRefTarget::Unknown;
+                }
             }
-            if let Some((lhs_raw, rhs_raw)) = s.split_once('=') {
-                let lhs = lhs_raw.trim();
-                let rhs = rhs_raw.trim();
-                if let Some(id) = parse_local_id(lhs) {
-                    if let Some(&eidx) = tracked_enum_idx.get(&id) {
-                        let is_result = matches!(enum_wrap_kinds[eidx], EnumWrapKind::Result(_, _));
-                        let live_mask = if let Some(src) = parse_copy_or_move_local(rhs)
-                            && let Some(&src_eidx) = tracked_enum_idx.get(&src)
-                        {
-                            let was = st.enum_wraps[src_eidx];
-                            if parse_move_local(rhs).is_some() {
-                                st.enum_wraps[src_eidx] = 0;
-                            }
-                            was
-                        } else {
-                            classify_enum_variant_ctor(rhs, is_result).unwrap_or(ENUM_UNKNOWN)
-                        };
-                        st.enum_wraps[eidx] = live_mask;
-                    } else if let Some(&eridx) = tracked_enum_ref_idx.get(&id) {
-                        st.enum_refs[eridx] = if let Some(e_id) = parse_mut_ref_local(rhs)
-                            && let Some(&eidx) = tracked_enum_idx.get(&e_id)
-                        {
-                            LocalRefTarget::Local(eidx)
-                        } else if let Some(src_r) =
-                            parse_copy_or_move_local(rhs).or_else(|| parse_mut_reborrow_local(rhs))
-                            && let Some(&src_eridx) = tracked_enum_ref_idx.get(&src_r)
-                        {
-                            st.enum_refs[src_eridx]
-                        } else {
-                            LocalRefTarget::Unknown
-                        };
+            return;
+        }
+        if let Some((lhs_raw, rhs_raw)) = s.split_once('=') {
+            let lhs = lhs_raw.trim();
+            let rhs = rhs_raw.trim();
+            if let Some(id) = parse_local_id(lhs) {
+                if let Some(&eidx) = tracked_enum_idx.get(&id) {
+                    let is_result = matches!(enum_wrap_kinds[eidx], EnumWrapKind::Result(_, _));
+                    let live_mask = if let Some(src) = parse_copy_or_move_local(rhs)
+                        && let Some(&src_eidx) = tracked_enum_idx.get(&src)
+                    {
+                        let was = st.enum_wraps[src_eidx];
+                        if parse_move_local(rhs).is_some() {
+                            st.enum_wraps[src_eidx] = 0;
+                        }
+                        was
                     } else {
-                        if let Some(src) = parse_move_local(rhs)
-                            && let Some(&eidx) = tracked_enum_idx.get(&src)
-                        {
+                        classify_enum_variant_ctor(rhs, is_result).unwrap_or(ENUM_UNKNOWN)
+                    };
+                    st.enum_wraps[eidx] = live_mask;
+                } else if let Some(&eridx) = tracked_enum_ref_idx.get(&id) {
+                    st.enum_refs[eridx] = if let Some(e_id) = parse_mut_ref_local(rhs)
+                        && let Some(&eidx) = tracked_enum_idx.get(&e_id)
+                    {
+                        LocalRefTarget::Local(eidx)
+                    } else if let Some(src_r) =
+                        parse_copy_or_move_local(rhs).or_else(|| parse_mut_reborrow_local(rhs))
+                        && let Some(&src_eridx) = tracked_enum_ref_idx.get(&src_r)
+                    {
+                        st.enum_refs[src_eridx]
+                    } else {
+                        LocalRefTarget::Unknown
+                    };
+                } else {
+                    if let Some(src) = parse_move_local(rhs)
+                        && let Some(&eidx) = tracked_enum_idx.get(&src)
+                    {
+                        st.enum_wraps[eidx] = 0;
+                    }
+                    for (op, moved) in extract_aggregate_operand_locals(rhs) {
+                        if moved && let Some(&eidx) = tracked_enum_idx.get(&op) {
                             st.enum_wraps[eidx] = 0;
                         }
-                        for (op, moved) in extract_aggregate_operand_locals(rhs) {
-                            if moved && let Some(&eidx) = tracked_enum_idx.get(&op) {
-                                st.enum_wraps[eidx] = 0;
+                    }
+                }
+                if let Some(&idx) = tracked_idx.get(&id) {
+                    st.bools[idx] = if rhs == "const false" {
+                        BoolVal::False
+                    } else if rhs == "const true" {
+                        BoolVal::True
+                    } else if let Some(src) = parse_copy_or_move_local(rhs) {
+                        tracked_idx
+                            .get(&src)
+                            .map_or(BoolVal::Top, |&sidx| st.bools[sidx])
+                    } else if let Some(inner) =
+                        rhs.strip_prefix("Not(").and_then(|r| r.strip_suffix(')'))
+                        && let Some(src) = parse_copy_or_move_local(inner)
+                    {
+                        tracked_idx
+                            .get(&src)
+                            .map_or(BoolVal::Top, |&sidx| st.bools[sidx].negate())
+                    } else {
+                        BoolVal::Top
+                    };
+                } else if let Some(&vidx) = tracked_vec_idx.get(&id) {
+                    let live = parse_copy_or_move_local(rhs)
+                        .and_then(|src| tracked_vec_idx.get(&src).copied())
+                        .is_some_and(|src_vidx| {
+                            let was = st.vecs[src_vidx];
+                            if parse_move_local(rhs).is_some() {
+                                st.vecs[src_vidx] = false;
                             }
+                            was
+                        });
+                    st.vecs[vidx] = live;
+                } else if let Some(&ridx) = tracked_ref_idx.get(&id) {
+                    st.vec_refs[ridx] = if let Some(v_id) = parse_mut_ref_local(rhs)
+                        && let Some(&vidx) = tracked_vec_idx.get(&v_id)
+                    {
+                        VecRefTarget::LocalVec(vidx)
+                    } else if let Some((owner, elem)) = parse_struct_vec_field_mut_ref(rhs)
+                        && let Some(&sidx) = struct_vec_idx.get(&owner)
+                        && let Some(&pidx) = elem_ty_idx.get(elem)
+                    {
+                        VecRefTarget::StructVecField(sidx, pidx)
+                    } else if let Some(src_r) =
+                        parse_copy_or_move_local(rhs).or_else(|| parse_mut_reborrow_local(rhs))
+                        && let Some(&src_ridx) = tracked_ref_idx.get(&src_r)
+                    {
+                        st.vec_refs[src_ridx]
+                    } else {
+                        VecRefTarget::Unknown
+                    };
+                } else if let Some(&sidx) = struct_vec_idx.get(&id) {
+                    if let Some(src) = parse_copy_or_move_local(rhs)
+                        && let Some(&src_sidx) = struct_vec_idx.get(&src)
+                    {
+                        let was = st.struct_vecs[src_sidx];
+                        if parse_move_local(rhs).is_some() {
+                            st.struct_vecs[src_sidx] = 0;
+                        }
+                        st.struct_vecs[sidx] = was;
+                    } else {
+                        let mut mask = 0u64;
+                        for (op, moved) in extract_aggregate_operand_locals(rhs) {
+                            if let Some(&vidx) = tracked_vec_idx.get(&op) {
+                                if st.vecs[vidx]
+                                    && let Some(pidx) = vec_elem_pool[vidx]
+                                {
+                                    mask |= 1u64 << pidx;
+                                }
+                                if moved {
+                                    st.vecs[vidx] = false;
+                                }
+                            } else if let Some(&src_sidx) = struct_vec_idx.get(&op) {
+                                mask |= st.struct_vecs[src_sidx];
+                                if moved {
+                                    st.struct_vecs[src_sidx] = 0;
+                                }
+                            }
+                        }
+                        st.struct_vecs[sidx] = mask;
+                    }
+                } else {
+                    // Moving a tracked `Vec` or struct local into any untracked destination
+                    // (e.g. a temporary before a call or return slot `_0`) transfers ownership
+                    // out of the source local.
+                    if let Some(src) = parse_move_local(rhs) {
+                        if let Some(&vidx) = tracked_vec_idx.get(&src) {
+                            st.vecs[vidx] = false;
+                        }
+                        if let Some(&sidx) = struct_vec_idx.get(&src) {
+                            st.struct_vecs[sidx] = 0;
                         }
                     }
-                    if let Some(&idx) = tracked_idx.get(&id) {
-                        st.bools[idx] = if rhs == "const false" {
-                            BoolVal::False
-                        } else if rhs == "const true" {
-                            BoolVal::True
-                        } else if let Some(src) = parse_copy_or_move_local(rhs) {
-                            tracked_idx
-                                .get(&src)
-                                .map_or(BoolVal::Top, |&sidx| st.bools[sidx])
-                        } else if let Some(inner) =
-                            rhs.strip_prefix("Not(").and_then(|r| r.strip_suffix(')'))
-                            && let Some(src) = parse_copy_or_move_local(inner)
-                        {
-                            tracked_idx
-                                .get(&src)
-                                .map_or(BoolVal::Top, |&sidx| st.bools[sidx].negate())
-                        } else {
-                            BoolVal::Top
-                        };
-                    } else if let Some(&vidx) = tracked_vec_idx.get(&id) {
-                        let live = parse_copy_or_move_local(rhs)
-                            .and_then(|src| tracked_vec_idx.get(&src).copied())
-                            .is_some_and(|src_vidx| {
-                                let was = st.vecs[src_vidx];
-                                if parse_move_local(rhs).is_some() {
-                                    st.vecs[src_vidx] = false;
-                                }
-                                was
-                            });
-                        st.vecs[vidx] = live;
-                    } else if let Some(&ridx) = tracked_ref_idx.get(&id) {
-                        st.vec_refs[ridx] = if let Some(v_id) = parse_mut_ref_local(rhs)
-                            && let Some(&vidx) = tracked_vec_idx.get(&v_id)
-                        {
-                            VecRefTarget::LocalVec(vidx)
-                        } else if let Some((owner, elem)) = parse_struct_vec_field_mut_ref(rhs)
-                            && let Some(&sidx) = struct_vec_idx.get(&owner)
-                            && let Some(&pidx) = elem_ty_idx.get(elem)
-                        {
-                            VecRefTarget::StructVecField(sidx, pidx)
-                        } else if let Some(src_r) =
-                            parse_copy_or_move_local(rhs).or_else(|| parse_mut_reborrow_local(rhs))
-                            && let Some(&src_ridx) = tracked_ref_idx.get(&src_r)
-                        {
-                            st.vec_refs[src_ridx]
-                        } else {
-                            VecRefTarget::Unknown
-                        };
-                    } else if let Some(&sidx) = struct_vec_idx.get(&id) {
-                        if let Some(src) = parse_copy_or_move_local(rhs)
-                            && let Some(&src_sidx) = struct_vec_idx.get(&src)
-                        {
-                            let was = st.struct_vecs[src_sidx];
-                            if parse_move_local(rhs).is_some() {
-                                st.struct_vecs[src_sidx] = 0;
-                            }
-                            st.struct_vecs[sidx] = was;
-                        } else {
-                            let mut mask = 0u64;
-                            for (op, moved) in extract_aggregate_operand_locals(rhs) {
-                                if let Some(&vidx) = tracked_vec_idx.get(&op) {
-                                    if st.vecs[vidx]
-                                        && let Some(pidx) = vec_elem_pool[vidx]
-                                    {
-                                        mask |= 1u64 << pidx;
-                                    }
-                                    if moved {
-                                        st.vecs[vidx] = false;
-                                    }
-                                } else if let Some(&src_sidx) = struct_vec_idx.get(&op) {
-                                    mask |= st.struct_vecs[src_sidx];
-                                    if moved {
-                                        st.struct_vecs[src_sidx] = 0;
-                                    }
-                                }
-                            }
-                            st.struct_vecs[sidx] = mask;
-                        }
-                    } else {
-                        // Moving a tracked `Vec` or struct local into any untracked destination
-                        // (e.g. a temporary before a call or return slot `_0`) transfers ownership
-                        // out of the source local.
-                        if let Some(src) = parse_move_local(rhs) {
-                            if let Some(&vidx) = tracked_vec_idx.get(&src) {
+                    for (op, moved) in extract_aggregate_operand_locals(rhs) {
+                        if moved {
+                            if let Some(&vidx) = tracked_vec_idx.get(&op) {
                                 st.vecs[vidx] = false;
                             }
-                            if let Some(&sidx) = struct_vec_idx.get(&src) {
+                            if let Some(&sidx) = struct_vec_idx.get(&op) {
                                 st.struct_vecs[sidx] = 0;
                             }
                         }
-                        for (op, moved) in extract_aggregate_operand_locals(rhs) {
-                            if moved {
-                                if let Some(&vidx) = tracked_vec_idx.get(&op) {
-                                    st.vecs[vidx] = false;
-                                }
-                                if let Some(&sidx) = struct_vec_idx.get(&op) {
-                                    st.struct_vecs[sidx] = 0;
-                                }
-                            }
-                        }
                     }
                 }
             }
         }
+    }
 
-        // Terminator transfer.
-        let Some(term) = bb.terminator else {
-            continue;
-        };
-        let term = term.trim();
-        if term.starts_with("drop(") {
-            pre_term_state.insert(bb_id, st.clone());
-        }
+    /// Applies the block terminator `term` to `st` and returns the successor edge states.
+    fn transfer_terminator<'mir>(
+        &self,
+        func: &ParsedMirFn<'mir>,
+        bb: &MirBasicBlock<'mir>,
+        nounwind: Option<&NounwindSummary>,
+        caller_crate: Option<&str>,
+        st: DropFlowState,
+        term: &'mir str,
+    ) -> Vec<(u32, DropFlowState)> {
+        let Self {
+            tracked_idx,
+            tracked_vec_idx,
+            tracked_ref_idx,
+            struct_vec_idx,
+            tracked_enum_ids,
+            tracked_enum_idx,
+            tracked_enum_ref_idx,
+            ..
+        } = self;
         let mut edges: Vec<(u32, DropFlowState)> = Vec::new();
 
         if let Some(rest) = term.strip_prefix("goto -> ") {
@@ -2543,6 +2595,243 @@ fn analyze_fn_drops_with(
                 edges.push((tgt, nst));
             }
         }
+        edges
+    }
+
+    /// Aggregates live vs dead drops from the recorded pre-`drop(` terminator states.
+    fn summarize(
+        self,
+        func: &ParsedMirFn<'_>,
+        pre_term_state: &FxHashMap<u32, DropFlowState>,
+    ) -> FnDropAnalysis {
+        let Self {
+            all_local_drops,
+            all_proj_drops,
+            elem_ty_pool,
+            tracked_vec_idx,
+            vec_elem_pool,
+            struct_vec_idx,
+            tracked_enum_idx,
+            enum_wrap_kinds,
+            ..
+        } = self;
+        let mut out = FnDropAnalysis::default();
+
+        // Aggregate live vs dead local drops.
+        let param_map: FxHashMap<u32, &str> = func
+            .params
+            .iter()
+            .map(|(id, ty)| (*id, ty.as_str()))
+            .collect();
+        let mut live_by_local: FxHashMap<u32, (bool, bool)> = FxHashMap::default();
+        let mut live_vecs_by_local: FxHashMap<u32, FxHashMap<usize, (bool, bool)>> =
+            FxHashMap::default();
+        let mut live_enums_by_local: FxHashMap<u32, [(bool, bool); 2]> = FxHashMap::default();
+        let mut dead_set: FxHashSet<u32> = FxHashSet::default();
+
+        for (bb_id, is_cleanup, local) in all_local_drops {
+            if let Some(st) = pre_term_state.get(&bb_id) {
+                let entry = live_by_local.entry(local).or_insert((false, false));
+                if is_cleanup {
+                    entry.1 = true;
+                } else {
+                    entry.0 = true;
+                }
+                if let Some(&eidx) = tracked_enum_idx.get(&local)
+                    && (st.enum_wraps[eidx] & 0b11) != 0
+                {
+                    let mask = st.enum_wraps[eidx];
+                    let slots = live_enums_by_local.entry(local).or_default();
+                    for (bit, slot) in slots.iter_mut().enumerate() {
+                        if (mask & (1u8 << bit)) != 0 {
+                            if is_cleanup {
+                                slot.1 = true;
+                            } else {
+                                slot.0 = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(&vidx) = tracked_vec_idx.get(&local)
+                    && st.vecs[vidx]
+                    && let Some(pidx) = vec_elem_pool[vidx]
+                {
+                    let ve = live_vecs_by_local
+                        .entry(local)
+                        .or_default()
+                        .entry(pidx)
+                        .or_insert((false, false));
+                    if is_cleanup {
+                        ve.1 = true;
+                    } else {
+                        ve.0 = true;
+                    }
+                }
+                if let Some(&sidx) = struct_vec_idx.get(&local)
+                    && st.struct_vecs[sidx] != 0
+                {
+                    let mask = st.struct_vecs[sidx];
+                    for pidx in 0..elem_ty_pool.len() {
+                        if (mask & (1u64 << pidx)) != 0 {
+                            let ve = live_vecs_by_local
+                                .entry(local)
+                                .or_default()
+                                .entry(pidx)
+                                .or_insert((false, false));
+                            if is_cleanup {
+                                ve.1 = true;
+                            } else {
+                                ve.0 = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                dead_set.insert(local);
+            }
+        }
+
+        let mut live_locals: Vec<u32> = live_by_local.keys().copied().collect();
+        live_locals.sort_unstable();
+        for local in live_locals {
+            let (has_normal, has_cleanup) = live_by_local[&local];
+            let (is_param, ty) = if let Some(&ty) = param_map.get(&local) {
+                (true, ty.to_string())
+            } else if let Some(ty) = func.locals.get(&local) {
+                (false, ty.clone())
+            } else {
+                continue;
+            };
+            let path_kind = match (has_normal, has_cleanup) {
+                (true, true) => DropPathKind::NormalAndUnwind,
+                (true, false) => DropPathKind::NormalOnly,
+                (false, true) => DropPathKind::UnwindOnly,
+                (false, false) => continue,
+            };
+            let mut proven_vec_elems = Vec::new();
+            if let Some(map) = live_vecs_by_local.get(&local) {
+                let mut idxs: Vec<usize> = map.keys().copied().collect();
+                idxs.sort_unstable();
+                for pidx in idxs {
+                    let (vn, vu) = map[&pidx];
+                    let vkind = match (vn, vu) {
+                        (true, true) => DropPathKind::NormalAndUnwind,
+                        (true, false) => DropPathKind::NormalOnly,
+                        (false, true) => DropPathKind::UnwindOnly,
+                        (false, false) => continue,
+                    };
+                    proven_vec_elems.push((elem_ty_pool[pidx].clone(), vkind));
+                }
+            }
+            let mut proven_enum_inners = Vec::new();
+            if let Some(slots) = live_enums_by_local.get(&local)
+                && let Some(&eidx) = tracked_enum_idx.get(&local)
+            {
+                let kind_of = |(n, u)| match (n, u) {
+                    (true, true) => Some(DropPathKind::NormalAndUnwind),
+                    (true, false) => Some(DropPathKind::NormalOnly),
+                    (false, true) => Some(DropPathKind::UnwindOnly),
+                    (false, false) => None,
+                };
+                match &enum_wrap_kinds[eidx] {
+                    EnumWrapKind::Option(inner) => {
+                        if let Some(ekind) = kind_of(slots[0]) {
+                            proven_enum_inners.push((inner.clone(), ekind));
+                        }
+                    }
+                    EnumWrapKind::Result(ok_ty, err_ty) => {
+                        if let Some(ekind) = kind_of(slots[0]) {
+                            proven_enum_inners.push((ok_ty.clone(), ekind));
+                        }
+                        if let Some(ekind) = kind_of(slots[1]) {
+                            proven_enum_inners.push((err_ty.clone(), ekind));
+                        }
+                    }
+                }
+            }
+            out.live.push(LiveLocalDrop {
+                local,
+                is_param,
+                ty,
+                path_kind,
+                proven_vec_elems,
+                proven_enum_inners,
+            });
+        }
+        let mut live_proj_by_ty: HashMap<String, (bool, bool)> = HashMap::new();
+        for proj in all_proj_drops {
+            let Some(st) = pre_term_state.get(&proj.bb_id) else {
+                continue;
+            };
+            if let Some((enum_local, bit)) = proj.variant_guard
+                && let Some(&eidx) = tracked_enum_idx.get(&enum_local)
+                && (st.enum_wraps[eidx] & (bit | ENUM_UNKNOWN)) == 0
+            {
+                continue;
+            }
+            let entry = live_proj_by_ty.entry(proj.ty).or_insert((false, false));
+            if proj.is_cleanup {
+                entry.1 = true;
+            } else {
+                entry.0 = true;
+            }
+        }
+        let mut proj_tys: Vec<String> = live_proj_by_ty.keys().cloned().collect();
+        proj_tys.sort_unstable();
+        for ty in proj_tys {
+            let (has_normal, has_cleanup) = live_proj_by_ty[&ty];
+            let path_kind = match (has_normal, has_cleanup) {
+                (true, true) => DropPathKind::NormalAndUnwind,
+                (true, false) => DropPathKind::NormalOnly,
+                (false, true) => DropPathKind::UnwindOnly,
+                (false, false) => continue,
+            };
+            out.live_projections
+                .push(LiveProjectionDrop { ty, path_kind });
+        }
+        let mut dead: Vec<u32> = dead_set
+            .into_iter()
+            .filter(|id| !live_by_local.contains_key(id))
+            .collect();
+        dead.sort_unstable();
+        out.dead_drops = dead;
+        out
+    }
+}
+
+fn analyze_fn_drops_with(
+    func: &ParsedMirFn,
+    nounwind: Option<&NounwindSummary>,
+    caller_crate: Option<&str>,
+) -> FnDropAnalysis {
+    let Some((plan, init_state)) = DropPlan::build(func) else {
+        return FnDropAnalysis::default();
+    };
+    let mut in_state: FxHashMap<u32, DropFlowState> = FxHashMap::default();
+    let mut pre_term_state: FxHashMap<u32, DropFlowState> = FxHashMap::default();
+    in_state.insert(0, init_state);
+    let mut worklist: Vec<u32> = vec![0];
+
+    while let Some(bb_id) = worklist.pop() {
+        let Some(bb) = func.blocks.get(&bb_id) else {
+            continue;
+        };
+        let mut st = in_state[&bb_id].clone();
+
+        // Statement transfer.
+        for stmt in &bb.stmts {
+            plan.transfer_stmt(&mut st, stmt);
+        }
+
+        // Terminator transfer.
+        let Some(term) = bb.terminator else {
+            continue;
+        };
+        let term = term.trim();
+        if term.starts_with("drop(") {
+            pre_term_state.insert(bb_id, st.clone());
+        }
+        let edges = plan.transfer_terminator(func, bb, nounwind, caller_crate, st, term);
 
         for (tgt, nst) in edges {
             if !func.blocks.contains_key(&tgt) {
@@ -2562,185 +2851,7 @@ fn analyze_fn_drops_with(
         }
     }
 
-    // Aggregate live vs dead local drops.
-    let param_map: FxHashMap<u32, &str> = func
-        .params
-        .iter()
-        .map(|(id, ty)| (*id, ty.as_str()))
-        .collect();
-    let mut live_by_local: FxHashMap<u32, (bool, bool)> = FxHashMap::default();
-    let mut live_vecs_by_local: FxHashMap<u32, FxHashMap<usize, (bool, bool)>> =
-        FxHashMap::default();
-    let mut live_enums_by_local: FxHashMap<u32, [(bool, bool); 2]> = FxHashMap::default();
-    let mut dead_set: FxHashSet<u32> = FxHashSet::default();
-
-    for (bb_id, is_cleanup, local) in all_local_drops {
-        if let Some(st) = pre_term_state.get(&bb_id) {
-            let entry = live_by_local.entry(local).or_insert((false, false));
-            if is_cleanup {
-                entry.1 = true;
-            } else {
-                entry.0 = true;
-            }
-            if let Some(&eidx) = tracked_enum_idx.get(&local)
-                && (st.enum_wraps[eidx] & 0b11) != 0
-            {
-                let mask = st.enum_wraps[eidx];
-                let slots = live_enums_by_local.entry(local).or_default();
-                for (bit, slot) in slots.iter_mut().enumerate() {
-                    if (mask & (1u8 << bit)) != 0 {
-                        if is_cleanup {
-                            slot.1 = true;
-                        } else {
-                            slot.0 = true;
-                        }
-                    }
-                }
-            }
-            if let Some(&vidx) = tracked_vec_idx.get(&local)
-                && st.vecs[vidx]
-                && let Some(pidx) = vec_elem_pool[vidx]
-            {
-                let ve = live_vecs_by_local
-                    .entry(local)
-                    .or_default()
-                    .entry(pidx)
-                    .or_insert((false, false));
-                if is_cleanup {
-                    ve.1 = true;
-                } else {
-                    ve.0 = true;
-                }
-            }
-            if let Some(&sidx) = struct_vec_idx.get(&local)
-                && st.struct_vecs[sidx] != 0
-            {
-                let mask = st.struct_vecs[sidx];
-                for pidx in 0..elem_ty_pool.len() {
-                    if (mask & (1u64 << pidx)) != 0 {
-                        let ve = live_vecs_by_local
-                            .entry(local)
-                            .or_default()
-                            .entry(pidx)
-                            .or_insert((false, false));
-                        if is_cleanup {
-                            ve.1 = true;
-                        } else {
-                            ve.0 = true;
-                        }
-                    }
-                }
-            }
-        } else {
-            dead_set.insert(local);
-        }
-    }
-
-    let mut live_locals: Vec<u32> = live_by_local.keys().copied().collect();
-    live_locals.sort_unstable();
-    for local in live_locals {
-        let (has_normal, has_cleanup) = live_by_local[&local];
-        let (is_param, ty) = if let Some(&ty) = param_map.get(&local) {
-            (true, ty.to_string())
-        } else if let Some(ty) = func.locals.get(&local) {
-            (false, ty.clone())
-        } else {
-            continue;
-        };
-        let path_kind = match (has_normal, has_cleanup) {
-            (true, true) => DropPathKind::NormalAndUnwind,
-            (true, false) => DropPathKind::NormalOnly,
-            (false, true) => DropPathKind::UnwindOnly,
-            (false, false) => continue,
-        };
-        let mut proven_vec_elems = Vec::new();
-        if let Some(map) = live_vecs_by_local.get(&local) {
-            let mut idxs: Vec<usize> = map.keys().copied().collect();
-            idxs.sort_unstable();
-            for pidx in idxs {
-                let (vn, vu) = map[&pidx];
-                let vkind = match (vn, vu) {
-                    (true, true) => DropPathKind::NormalAndUnwind,
-                    (true, false) => DropPathKind::NormalOnly,
-                    (false, true) => DropPathKind::UnwindOnly,
-                    (false, false) => continue,
-                };
-                proven_vec_elems.push((elem_ty_pool[pidx].clone(), vkind));
-            }
-        }
-        let mut proven_enum_inners = Vec::new();
-        if let Some(slots) = live_enums_by_local.get(&local)
-            && let Some(&eidx) = tracked_enum_idx.get(&local)
-        {
-            let kind_of = |(n, u)| match (n, u) {
-                (true, true) => Some(DropPathKind::NormalAndUnwind),
-                (true, false) => Some(DropPathKind::NormalOnly),
-                (false, true) => Some(DropPathKind::UnwindOnly),
-                (false, false) => None,
-            };
-            match &enum_wrap_kinds[eidx] {
-                EnumWrapKind::Option(inner) => {
-                    if let Some(ekind) = kind_of(slots[0]) {
-                        proven_enum_inners.push((inner.clone(), ekind));
-                    }
-                }
-                EnumWrapKind::Result(ok_ty, err_ty) => {
-                    if let Some(ekind) = kind_of(slots[0]) {
-                        proven_enum_inners.push((ok_ty.clone(), ekind));
-                    }
-                    if let Some(ekind) = kind_of(slots[1]) {
-                        proven_enum_inners.push((err_ty.clone(), ekind));
-                    }
-                }
-            }
-        }
-        out.live.push(LiveLocalDrop {
-            local,
-            is_param,
-            ty,
-            path_kind,
-            proven_vec_elems,
-            proven_enum_inners,
-        });
-    }
-    let mut live_proj_by_ty: HashMap<String, (bool, bool)> = HashMap::new();
-    for proj in all_proj_drops {
-        let Some(st) = pre_term_state.get(&proj.bb_id) else {
-            continue;
-        };
-        if let Some((enum_local, bit)) = proj.variant_guard
-            && let Some(&eidx) = tracked_enum_idx.get(&enum_local)
-            && (st.enum_wraps[eidx] & (bit | ENUM_UNKNOWN)) == 0
-        {
-            continue;
-        }
-        let entry = live_proj_by_ty.entry(proj.ty).or_insert((false, false));
-        if proj.is_cleanup {
-            entry.1 = true;
-        } else {
-            entry.0 = true;
-        }
-    }
-    let mut proj_tys: Vec<String> = live_proj_by_ty.keys().cloned().collect();
-    proj_tys.sort_unstable();
-    for ty in proj_tys {
-        let (has_normal, has_cleanup) = live_proj_by_ty[&ty];
-        let path_kind = match (has_normal, has_cleanup) {
-            (true, true) => DropPathKind::NormalAndUnwind,
-            (true, false) => DropPathKind::NormalOnly,
-            (false, true) => DropPathKind::UnwindOnly,
-            (false, false) => continue,
-        };
-        out.live_projections
-            .push(LiveProjectionDrop { ty, path_kind });
-    }
-    let mut dead: Vec<u32> = dead_set
-        .into_iter()
-        .filter(|id| !live_by_local.contains_key(id))
-        .collect();
-    dead.sort_unstable();
-    out.dead_drops = dead;
-    out
+    plan.summarize(func, &pre_term_state)
 }
 
 /// Parsed concrete owned type path from a MIR type string (top-level generics stripped).
