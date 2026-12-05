@@ -229,19 +229,23 @@ fn analyze_workspace_params_full_scan<'a>(
                                             for elems in tuples {
                                                 for (slot, elem) in elems.iter().enumerate() {
                                                     let vals = eval_param_expr(
-                                                        ctx,
-                                                        body.doc,
-                                                        syn,
+                                                        DocRef {
+                                                            ctx,
+                                                            doc: body.doc,
+                                                            syn,
+                                                        },
                                                         elem,
                                                         None,
-                                                        &local_vals,
-                                                        &local_tuple_vals,
-                                                        &body.closure_by_at,
-                                                        &|f| {
-                                                            snapshot_ws
-                                                                .passthrough_params
-                                                                .get(&f)
-                                                                .copied()
+                                                        &ParamEvalEnv {
+                                                            local_vals: &local_vals,
+                                                            local_tuple_vals: &local_tuple_vals,
+                                                            closure_idx_by_at: &body.closure_by_at,
+                                                            passthrough_params: &|f| {
+                                                                snapshot_ws
+                                                                    .passthrough_params
+                                                                    .get(&f)
+                                                                    .copied()
+                                                            },
                                                         },
                                                         0,
                                                     );
@@ -257,16 +261,23 @@ fn analyze_workspace_params_full_scan<'a>(
                                             }
                                         } else {
                                             let vals = eval_param_expr(
-                                                ctx,
-                                                body.doc,
-                                                syn,
+                                                DocRef {
+                                                    ctx,
+                                                    doc: body.doc,
+                                                    syn,
+                                                },
                                                 &b.init,
                                                 None,
-                                                &local_vals,
-                                                &local_tuple_vals,
-                                                &body.closure_by_at,
-                                                &|f| {
-                                                    snapshot_ws.passthrough_params.get(&f).copied()
+                                                &ParamEvalEnv {
+                                                    local_vals: &local_vals,
+                                                    local_tuple_vals: &local_tuple_vals,
+                                                    closure_idx_by_at: &body.closure_by_at,
+                                                    passthrough_params: &|f| {
+                                                        snapshot_ws
+                                                            .passthrough_params
+                                                            .get(&f)
+                                                            .copied()
+                                                    },
                                                 },
                                                 0,
                                             );
@@ -289,16 +300,23 @@ fn analyze_workspace_params_full_scan<'a>(
                                         }
                                         if let Some(lsym) = local_key_at(ctx, body.doc, *p) {
                                             let vals = eval_param_expr(
-                                                ctx,
-                                                body.doc,
-                                                syn,
+                                                DocRef {
+                                                    ctx,
+                                                    doc: body.doc,
+                                                    syn,
+                                                },
                                                 &b.init,
                                                 Some(slot),
-                                                &local_vals,
-                                                &local_tuple_vals,
-                                                &body.closure_by_at,
-                                                &|f| {
-                                                    snapshot_ws.passthrough_params.get(&f).copied()
+                                                &ParamEvalEnv {
+                                                    local_vals: &local_vals,
+                                                    local_tuple_vals: &local_tuple_vals,
+                                                    closure_idx_by_at: &body.closure_by_at,
+                                                    passthrough_params: &|f| {
+                                                        snapshot_ws
+                                                            .passthrough_params
+                                                            .get(&f)
+                                                            .copied()
+                                                    },
                                                 },
                                                 0,
                                             );
@@ -394,15 +412,21 @@ fn analyze_workspace_params_full_scan<'a>(
                         continue;
                     }
                     let vals = eval_param_expr(
-                        ctx,
-                        body.doc,
-                        syn,
+                        DocRef {
+                            ctx,
+                            doc: body.doc,
+                            syn,
+                        },
                         &ic.callee,
                         None,
-                        local_vals,
-                        local_tuple_vals,
-                        &body.closure_by_at,
-                        &|f| snapshot_ws.passthrough_params.get(&f).copied(),
+                        &ParamEvalEnv {
+                            local_vals,
+                            local_tuple_vals,
+                            closure_idx_by_at: &body.closure_by_at,
+                            passthrough_params: &|f| {
+                                snapshot_ws.passthrough_params.get(&f).copied()
+                            },
+                        },
                         0,
                     );
                     apply_param_vals(
@@ -429,15 +453,21 @@ fn analyze_workspace_params_full_scan<'a>(
                         && let Some(recv) = &ca.recv
                     {
                         let vals = eval_param_expr(
-                            ctx,
-                            body.doc,
-                            syn,
+                            DocRef {
+                                ctx,
+                                doc: body.doc,
+                                syn,
+                            },
                             recv,
                             None,
-                            local_vals,
-                            local_tuple_vals,
-                            &body.closure_by_at,
-                            &|f| snapshot_ws.passthrough_params.get(&f).copied(),
+                            &ParamEvalEnv {
+                                local_vals,
+                                local_tuple_vals,
+                                closure_idx_by_at: &body.closure_by_at,
+                                passthrough_params: &|f| {
+                                    snapshot_ws.passthrough_params.get(&f).copied()
+                                },
+                            },
                             0,
                         );
                         apply_param_vals(
@@ -450,9 +480,11 @@ fn analyze_workspace_params_full_scan<'a>(
                     for (arg_idx, arg_expr) in &ca.args {
                         let exec = matches!(
                             call_executes_arg(
-                                ctx,
-                                body.doc,
-                                syn,
+                                DocRef {
+                                    ctx,
+                                    doc: body.doc,
+                                    syn
+                                },
                                 found,
                                 &snapshot_ws,
                                 &doc_facts.discarded_lazy,
@@ -464,15 +496,21 @@ fn analyze_workspace_params_full_scan<'a>(
                         );
                         if exec {
                             let vals = eval_param_expr(
-                                ctx,
-                                body.doc,
-                                syn,
+                                DocRef {
+                                    ctx,
+                                    doc: body.doc,
+                                    syn,
+                                },
                                 arg_expr,
                                 None,
-                                local_vals,
-                                local_tuple_vals,
-                                &body.closure_by_at,
-                                &|f| snapshot_ws.passthrough_params.get(&f).copied(),
+                                &ParamEvalEnv {
+                                    local_vals,
+                                    local_tuple_vals,
+                                    closure_idx_by_at: &body.closure_by_at,
+                                    passthrough_params: &|f| {
+                                        snapshot_ws.passthrough_params.get(&f).copied()
+                                    },
+                                },
                                 0,
                             );
                             apply_param_vals(
@@ -493,13 +531,20 @@ fn analyze_workspace_params_full_scan<'a>(
                             continue;
                         }
                         let vals = eval_returned_param_expr(
-                            ctx,
-                            body.doc,
-                            syn,
+                            DocRef {
+                                ctx,
+                                doc: body.doc,
+                                syn,
+                            },
                             ret_expr,
-                            local_vals,
-                            &body.closure_by_at,
-                            &|f| snapshot_ws.passthrough_params.get(&f).copied(),
+                            &ParamEvalEnv {
+                                local_vals,
+                                local_tuple_vals,
+                                closure_idx_by_at: &body.closure_by_at,
+                                passthrough_params: &|f| {
+                                    snapshot_ws.passthrough_params.get(&f).copied()
+                                },
+                            },
                             0,
                         );
                         apply_param_vals(
@@ -520,15 +565,21 @@ fn analyze_workspace_params_full_scan<'a>(
                         }
                         if snapshot_ws.executed_fields.contains(fsym) {
                             let vals = eval_param_expr(
-                                ctx,
-                                body.doc,
-                                syn,
+                                DocRef {
+                                    ctx,
+                                    doc: body.doc,
+                                    syn,
+                                },
                                 value,
                                 None,
-                                local_vals,
-                                local_tuple_vals,
-                                &body.closure_by_at,
-                                &|f| snapshot_ws.passthrough_params.get(&f).copied(),
+                                &ParamEvalEnv {
+                                    local_vals,
+                                    local_tuple_vals,
+                                    closure_idx_by_at: &body.closure_by_at,
+                                    passthrough_params: &|f| {
+                                        snapshot_ws.passthrough_params.get(&f).copied()
+                                    },
+                                },
                                 0,
                             );
                             apply_param_vals(
@@ -556,9 +607,11 @@ fn analyze_workspace_params_full_scan<'a>(
                     OriginUse::Field(f) => snapshot_ws.executed_fields.contains(f),
                     OriginUse::Argument(ca, i) => matches!(
                         call_executes_arg(
-                            ctx,
-                            body.doc,
-                            syn,
+                            DocRef {
+                                ctx,
+                                doc: body.doc,
+                                syn
+                            },
                             found,
                             &snapshot_ws,
                             &doc_facts.discarded_lazy,
@@ -608,15 +661,21 @@ fn analyze_workspace_params_full_scan<'a>(
                     for (arg_idx, arg_expr) in &ca.args {
                         let idx = call_arg_to_param(ca.method, has_self[callee], *arg_idx);
                         let actuals = eval_param_expr(
-                            ctx,
-                            body.doc,
-                            syn,
+                            DocRef {
+                                ctx,
+                                doc: body.doc,
+                                syn,
+                            },
                             arg_expr,
                             None,
-                            local_vals,
-                            local_tuple_vals,
-                            &body.closure_by_at,
-                            &|f| snapshot_ws.passthrough_params.get(&f).copied(),
+                            &ParamEvalEnv {
+                                local_vals,
+                                local_tuple_vals,
+                                closure_idx_by_at: &body.closure_by_at,
+                                passthrough_params: &|f| {
+                                    snapshot_ws.passthrough_params.get(&f).copied()
+                                },
+                            },
                             0,
                         );
                         for actual in actuals {
