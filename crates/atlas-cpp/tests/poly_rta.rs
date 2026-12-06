@@ -330,6 +330,81 @@ int main() { return direct() + shared() + checksum() + swapped(); }
 }
 
 #[test]
+fn std_handle_writes_and_local_aliases_reach_the_written_handle() {
+    let atlas = build(
+        "aliases",
+        &[
+            (
+                "iter.h",
+                r#"#pragma once
+#include <memory>
+#include <utility>
+#include <vector>
+struct Base { virtual ~Base() {} virtual int f() = 0; };
+struct Leaf final : Base { int f() override; };
+struct Other final : Base { int f() override; };
+struct Third final : Base { int f() override; };
+void write_out(Base** out);
+"#,
+            ),
+            (
+                "lib.cpp",
+                r#"#include "iter.h"
+int Leaf::f() { return 1; } int Other::f() { return 2; } int Third::f() { return 3; }
+void write_out(Base** out) { Base*& r = *out; r = new Other(); }
+"#,
+            ),
+            (
+                "callers.cpp",
+                r#"#include "iter.h"
+int reset_deleter() {
+    std::shared_ptr<Base> p; p.reset(new Leaf(), std::default_delete<Base>()); return p->f();
+}
+int emplace_pair() {
+    std::vector<std::unique_ptr<Base>> v; v.emplace_back(new Leaf(), std::default_delete<Base>());
+    return v[0]->f();
+}
+int swap_left() { std::unique_ptr<Base> p(new Leaf()), q(new Other()); p.swap(q); return p->f(); }
+int swap_right() { std::unique_ptr<Base> p(new Leaf()), q(new Other()); p.swap(q); return q->f(); }
+int std_swap_left() { Base* p = new Leaf(); Base* q = new Other(); std::swap(p, q); return p->f(); }
+int std_swap_right() { Base* p = new Leaf(); Base* q = new Other(); std::swap(p, q); return q->f(); }
+int exchange_old() { Base* p = new Leaf(); Base* old = std::exchange(p, new Other()); return old->f(); }
+int exchange_new() { Base* p = new Leaf(); std::exchange(p, new Other()); return p->f(); }
+int ref_alias() { Base* p = new Leaf(); Base*& ref = p; ref = new Other(); return p->f(); }
+int addr_first() {
+    Base* p = new Leaf(); Base* q = nullptr; Base** pp = &p; pp = &q; *pp = new Other(); return p->f();
+}
+int addr_second() {
+    Base* p = new Leaf(); Base* q = nullptr; Base** pp = &p; pp = &q; *pp = new Other(); return q->f();
+}
+int out_alias() { Base* p = nullptr; write_out(&p); return p->f(); }
+int main() { return out_alias(); }
+"#,
+            ),
+        ],
+    );
+    let both = &["Leaf::f", "Other::f"][..];
+    for (caller, want) in [
+        ("reset_deleter", &["Leaf::f"][..]),
+        // Two arguments construct the element in place: the vector stays unknown.
+        ("emplace_pair", &["Leaf::f", "Other::f", "Third::f"][..]),
+        ("swap_left", both),
+        ("swap_right", both),
+        ("std_swap_left", both),
+        ("std_swap_right", both),
+        ("exchange_old", both),
+        ("exchange_new", both),
+        ("ref_alias", both),
+        ("addr_first", both),
+        ("addr_second", both),
+        ("out_alias", &["Other::f"][..]),
+    ] {
+        let want: BTreeSet<_> = want.iter().map(|s| s.to_string()).collect();
+        assert_eq!(dyn_targets(&atlas, caller), want, "{caller}");
+    }
+}
+
+#[test]
 fn programs_deny_unmade_subclasses_a_callback_reaches() {
     let atlas = build(
         "callback-rta",

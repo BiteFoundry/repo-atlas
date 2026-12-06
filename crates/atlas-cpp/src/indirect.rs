@@ -2998,6 +2998,8 @@ pub struct Graph<'a> {
     pub defs: Vec<(&'a str, &'a str, u32, usize)>,
     /// per unit: its target
     pub unit_targets: &'a [Option<usize>],
+    /// per target: the targets it links (CMake)
+    pub linked: &'a [BTreeSet<usize>],
     /// virtual method → the methods it overrides directly
     pub bases: &'a HashMap<String, Vec<String>>,
 }
@@ -3068,21 +3070,17 @@ impl<'a> Index<'a> {
             .copied()
     }
 
-    /// Like `assemble`'s pick: in the unit's target, else in the caller's file, else the first.
+    /// `assemble`'s pick, without the definitions' units.
     fn pick(&self, usr: &str, from: Option<usize>, unit: usize) -> Option<usize> {
+        let defs = &self.g.defs;
+        let near = crate::Near {
+            file: from.map(|f| defs[f].1),
+            unit: None,
+            target: self.g.unit_targets.get(unit).copied().flatten(),
+        };
+        let (file, owners) = (|i: usize| defs[i].1, |i: usize| vec![defs[i].3]);
         let list = self.by_usr.get(usr)?;
-        if list.len() == 1 {
-            return Some(list[0]);
-        }
-        let t = self.g.unit_targets.get(unit).copied().flatten();
-        list.iter()
-            .find(|&&i| Some(self.g.defs[i].3) == t)
-            .or_else(|| {
-                let f = from.map(|f| self.g.defs[f].1)?;
-                list.iter().find(|&&i| self.g.defs[i].1 == f)
-            })
-            .or(list.first())
-            .copied()
+        crate::pick_definition(list, &near, self.g.linked, file, |_| &[], owners)
     }
 
     /// A function value's definition. A pure virtual method has none: its overrides.
@@ -3695,6 +3693,15 @@ impl<'a> Bindings<'a> {
             let mut unknown = BTreeSet::new();
             if let Val::Member { object, field } = &v {
                 for (consumer, _, obj, _) in self.expand(caller, unit, Some(object), None) {
+                    // A record that holds an unknown value or went to an outside function may
+                    // hold any of the field's functions (as in `field_dispatch`): pooled ones.
+                    if obj.as_deref().is_some_and(|obj| {
+                        self.opaque.contains(&Self::field_key(obj, field))
+                            || self.opaque.contains(&Self::field_key(obj, ""))
+                    }) {
+                        unknown.insert(consumer);
+                        continue;
+                    }
                     let targets = obj.as_deref().and_then(|obj| {
                         held.get(&format!("{obj}|{field}")).or_else(|| {
                             obj.rsplit_once('|')

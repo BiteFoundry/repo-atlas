@@ -123,6 +123,26 @@ int out_param() {
     external_write(&p);
     return p->m();
 }
+struct VA { virtual int f() { return 0; } };
+struct VB : virtual VA { int f() override { return 1; } };
+struct VC : virtual VA {};
+struct VD : VB, VC {};
+int virtual_diamond() { VD d; VA* p = &d; return p->f(); }
+struct NA { virtual int f() { return 0; } };
+struct NB : NA { int f() override { return 1; } };
+struct NC : NA {};
+struct ND : NB, NC {};
+int plain_diamond() { ND d; NA* p = static_cast<NC*>(&d); return p->f(); }
+struct MA { virtual int f() { return 0; } };
+struct MB : MA { int f() override { return 1; } };
+struct MC : MA {};
+struct MD : virtual MB, virtual MC {};
+int mixed_diamond() { MD d; MA* p = static_cast<MC*>(&d); return p->f(); }
+template<class T> struct TVA { virtual int f() { return 0; } };
+template<class T> struct TVB : virtual TVA<T> { int f() override { return 1; } };
+template<class T> struct TVC : virtual TVA<T> {};
+template<class T> struct TVD : TVB<T>, TVC<T> {};
+int template_virtual_diamond() { TVD<int> d; TVA<int>* p = &d; return p->f(); }
 "#,
         ),
     ];
@@ -195,6 +215,12 @@ int out_param() {
         ("uncalled", &["A::m", "B::m"][..]),
         ("mixed", &["A::m", "B::m"][..]),
         ("out_param", &["A::m", "B::m"][..]),
+        // One shared VA: VB::f is the final overrider (concrete and class template).
+        ("virtual_diamond", &["VB::f"][..]),
+        ("template_virtual_diamond", &["TVB::f"][..]),
+        // Two NA (or MA) subobjects: the NC (MC) one runs the base method.
+        ("plain_diamond", &["NA::f", "NB::f"][..]),
+        ("mixed_diamond", &["MA::f", "MB::f"][..]),
     ] {
         let got: BTreeSet<_> = edges
             .iter()

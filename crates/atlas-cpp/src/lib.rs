@@ -709,6 +709,67 @@ impl Targets {
     fn index_of(&self, name: &str) -> Option<usize> {
         self.list.iter().position(|t| t.name == name)
     }
+
+    /// Each CMake target's link closure, itself included, through interface libraries as
+    /// `context::apply` follows it (`links` holds no `add_dependencies`); none for folders.
+    fn linked(&self) -> Vec<BTreeSet<usize>> {
+        if !self.from_cmake {
+            return Vec::new();
+        }
+        let by_id: HashMap<&str, usize> = (self.list.iter().enumerate())
+            .map(|(i, t)| (t.id.as_str(), i))
+            .collect();
+        (0..self.list.len())
+            .map(|t| {
+                let (mut set, mut stack) = (BTreeSet::new(), vec![t]);
+                while let Some(u) = stack.pop() {
+                    if set.insert(u) {
+                        stack.extend(self.list[u].links.iter().map(|id| by_id[id.as_str()]));
+                    }
+                }
+                set
+            })
+            .collect()
+    }
+}
+
+/// Where a call is, as far as its resolver knows: the caller's file, its unit (when the
+/// definitions' units are known too) and its target.
+pub(crate) struct Near<'a> {
+    pub file: Option<&'a str>,
+    pub unit: Option<usize>,
+    pub target: Option<usize>,
+}
+
+/// The definition a call reaches among `list`, which share a USR: one in the caller's file and
+/// unit (or, with no unit, its target), then one in its file or unit, one its target may own,
+/// one a target it links (`linked`) may own, else the first. `file`, `units` and `owners`
+/// give a definition's file, units and possible targets.
+pub(crate) fn pick_definition<'f>(
+    list: &[usize],
+    near: &Near,
+    linked: &[BTreeSet<usize>],
+    file: impl Fn(usize) -> &'f str,
+    units: impl Fn(usize) -> &'f [usize],
+    owners: impl Fn(usize) -> Vec<usize>,
+) -> Option<usize> {
+    if let [one] = list {
+        return Some(*one);
+    }
+    let same_file = |i| near.file == Some(file(i));
+    let same_unit = |i| near.unit.is_some_and(|u| units(i).contains(&u));
+    let same_target = |i| near.target.is_some_and(|t| owners(i).contains(&t));
+    let same_place = |i| match near.unit {
+        Some(_) => same_unit(i),
+        None => same_target(i),
+    };
+    let links = near.target.and_then(|t| linked.get(t));
+    let find = |p: &dyn Fn(usize) -> bool| list.iter().copied().find(|&i| p(i));
+    find(&|i| same_file(i) && same_place(i))
+        .or_else(|| find(&|i| same_file(i) || same_unit(i)))
+        .or_else(|| find(&same_target))
+        .or_else(|| find(&|i| links.is_some_and(|l| owners(i).iter().any(|t| l.contains(t)))))
+        .or(list.first().copied())
 }
 
 fn top_folder(rel: &str, top: &str) -> String {
@@ -1452,6 +1513,7 @@ struct Site {
 #[allow(clippy::type_complexity)]
 fn direct_sites(
     p: &Placed,
+    linked: &[BTreeSet<usize>],
     bases: &HashMap<String, Vec<String>>,
     c2: &tests_api::Found,
     tus: &[Tu],
@@ -1499,22 +1561,25 @@ fn direct_sites(
     let all_overrides = |usr: &str| descendants.get(usr).map_or(&[][..], Vec::as_slice);
     let origins = poly::Origins::solve(tus, by_usr.keys().copied(), &all_overrides);
     let template_args = tpl_inst::merged(tus.iter().map(|tu| &tu.tpl_inst));
-    // the definition a call names: one of several of the same USR in the caller's target, else
-    // in the caller's file, else the first
-    let pick = |usr: &str, from: usize, unit: usize| -> Option<usize> {
-        let list = by_usr.get(usr)?;
-        if list.len() == 1 {
-            return Some(list[0]);
+    // the definition a call names; a header's is owned by the targets of the units reading it
+    let owners = |i: usize| {
+        let mut t: Vec<usize> = (merged[i].units.iter())
+            .filter_map(|&u| p.unit_targets[u])
+            .collect();
+        if t.is_empty() {
+            t.push(p.target_of[i]);
         }
-        let t = p.unit_targets[unit];
-        list.iter()
-            .find(|&&i| Some(p.target_of[i]) == t)
-            .or_else(|| {
-                list.iter()
-                    .find(|&&i| merged[i].def.file == merged[from].def.file)
-            })
-            .or(list.first())
-            .copied()
+        t
+    };
+    let pick = |usr: &str, from: usize, unit: usize| -> Option<usize> {
+        let near = Near {
+            file: Some(&merged[from].def.file),
+            unit: Some(unit),
+            target: p.unit_targets[unit],
+        };
+        let file = |i: usize| merged[i].def.file.as_str();
+        let units = |i: usize| merged[i].units.as_slice();
+        pick_definition(by_usr.get(usr)?, &near, linked, file, units, owners)
     };
     let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
     let mut call_sites = vec![0u64; merged.len()];
@@ -2274,6 +2339,7 @@ fn program_commands(p: &Placed, c2: &tests_api::Found) -> (Vec<Command>, Vec<(us
 /// What the commands step reads besides [`Placed`].
 struct CommandInput<'a> {
     config: &'a Config,
+    linked: &'a [BTreeSet<usize>],
     tus: &'a [Tu],
     names: &'a [String],
     functions: &'a [Function],
@@ -2332,6 +2398,7 @@ fn build_commands(
             ids,
             keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
             target_of: p.target_of,
+            linked: i.linked,
             bins: &bins,
             summaries: (0..merged.len()).map(summary_of).collect(),
             graph: (0..merged.len()).map(|k| c2.graph(k)).collect(),
@@ -2440,9 +2507,10 @@ fn assemble(
     };
     laps.lap("ids");
     // 4. edges; indirect edges after the direct ones: edge_list selects the representative kind
+    let linked = targets.linked();
     let mut base_cleanups = Vec::new();
     let (mut out, call_sites, edge_ctxs) =
-        direct_sites(&placed, &bases, &c2, &tus, &mut base_cleanups);
+        direct_sites(&placed, &linked, &bases, &c2, &tus, &mut base_cleanups);
     laps.lap("edges");
     member_ptr::bind(&mut tus);
     let ind = indirect::resolve(
@@ -2454,6 +2522,7 @@ fn assemble(
                 .map(|(m, &t)| (m.def.usr.as_str(), m.def.file.as_str(), m.def.start.line, t))
                 .collect(),
             unit_targets: &unit_targets,
+            linked: &linked,
             bases: &bases,
         },
     );
@@ -2499,6 +2568,7 @@ fn assemble(
         &placed,
         CommandInput {
             config: o.config,
+            linked: &linked,
             tus: &tus,
             names: &names,
             functions: &functions,

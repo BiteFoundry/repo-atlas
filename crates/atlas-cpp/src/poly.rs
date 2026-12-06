@@ -58,6 +58,9 @@ pub struct Facts {
     #[serde(default)]
     bindings: HashMap<String, Vec<Flow>>,
     bases: HashMap<String, Vec<String>>,
+    // Direct bases inherited `virtual`: one shared subobject however many paths reach it.
+    #[serde(default)]
+    virtual_bases: HashMap<String, Vec<String>>,
     #[serde(default)]
     specs: HashMap<String, String>,
     pub(super) methods: HashMap<String, Method>,
@@ -152,6 +155,16 @@ fn indirect_type(t: Type) -> bool {
     )
 }
 
+// `&x`: the operand `x` whose address is taken.
+fn address_of(e: Entity) -> Option<Entity> {
+    let e = match e.get_kind() {
+        E::UnexposedExpr | E::ParenExpr => return address_of(children(e).next()?),
+        E::UnaryOperator if tokens(&e).first().is_some_and(|t| t == "&") => e,
+        _ => return None,
+    };
+    children(e).next()
+}
+
 impl<'tu> Collect<'tu> {
     fn class(&mut self, e: Entity<'tu>) -> Option<String> {
         let e = e.get_definition().unwrap_or(e);
@@ -162,17 +175,22 @@ impl<'tu> Collect<'tu> {
         // A recursive template base (Layer<N-1>) can point back to its primary cursor.
         self.classes.insert(e, None);
         let children = e.get_children();
+        let mut shared = Vec::new();
         let mut bases: Vec<_> = children
             .iter()
             .filter(|e| e.get_kind() == E::BaseSpecifier)
-            .filter_map(|e| {
-                e.get_type().and_then(|t| {
+            .filter_map(|b| {
+                let base = b.get_type().and_then(|t| {
                     t.get_canonical_type()
                         .get_declaration()
                         .or_else(|| t.get_declaration())
-                })
+                })?;
+                let class = self.class(base)?;
+                if b.is_virtual_base() {
+                    shared.push(class.clone());
+                }
+                Some(class)
             })
-            .filter_map(|base| self.class(base))
             .collect();
         // libclang omits members of implicit class template instantiations. Keep the
         // specialization's identity and link it to the template that declares its methods.
@@ -220,6 +238,9 @@ impl<'tu> Collect<'tu> {
                 .or_default()
                 .extend(bases.iter().cloned());
             self.facts.bases.insert(key.clone(), bases);
+            if !shared.is_empty() {
+                self.facts.virtual_bases.insert(key.clone(), shared);
+            }
             for m in methods {
                 if let Some(u) = usr(origin(m)) {
                     self.facts.methods.insert(
@@ -501,7 +522,35 @@ impl<'tu> Collect<'tu> {
             && let Some(to) = Self::slot(var)
             && let Some(init) = children(var).last()
         {
+            let reference = var.get_type().is_some_and(|t| {
+                let t = t.get_canonical_type();
+                t.get_kind() == T::LValueReference
+                    && t.get_pointee_type()
+                        .is_some_and(|p| !p.is_const_qualified())
+            });
+            // `Base*& r = p` and `Base** pp = &p` write `p` through `r` and `*pp`.
+            let target = if reference {
+                Some(init)
+            } else {
+                address_of(init)
+            };
+            if let Some(target) = target {
+                self.alias(to.clone(), target, owner);
+            }
             self.flow(to, init, owner);
+        }
+    }
+
+    // What is written through `alias` reaches the slot `target` names.
+    fn alias(&mut self, alias: Slot, target: Entity<'tu>, owner: Entity<'tu>) {
+        if let Some(slot) = self.write_slot(target, owner) {
+            self.facts.flows.push(Flow(slot, Origin::Slot(alias)));
+        }
+    }
+
+    fn store(&mut self, target: Entity<'tu>, value: Entity<'tu>, owner: Entity<'tu>) {
+        if let Some(to) = self.write_slot(target, owner) {
+            self.flow(to, value, owner);
         }
     }
 
@@ -566,7 +615,7 @@ impl<'tu> Collect<'tu> {
                 "make_unique" | "make_shared" | "allocate_shared" => self
                     .typed(ty)
                     .map_or(Origin::Top, |(_, class)| Origin::Concrete(class)),
-                "move" | "forward" => args
+                "move" | "forward" | "exchange" => args
                     .first()
                     .map_or(Origin::Top, |&arg| self.expr(arg, owner)),
                 "operator[]" | "operator*" | "operator->" | "get" | "data" => {
@@ -695,6 +744,11 @@ impl<'tu> Collect<'tu> {
                     if let Some(to) = self.write_slot(*lhs, f)
                         && binop(&e).as_deref() == Some("=")
                     {
+                        if let Slot::Local(_) = to
+                            && let Some(target) = address_of(*rhs)
+                        {
+                            self.alias(to.clone(), target, f);
+                        }
                         self.flow(to, *rhs, f);
                     }
                 }
@@ -746,6 +800,14 @@ impl<'tu> Collect<'tu> {
         if let Some(name) = std_name(&r) {
             // A defaulted argument is not written at the call: `p.reset()` stores null.
             args.retain(|a| a.get_range().is_some());
+            match (obj, name.as_str(), args.as_slice()) {
+                (None, "swap", &[a, b]) => {
+                    self.store(a, b, owner);
+                    self.store(b, a, owner);
+                }
+                (None, "exchange", &[target, value]) => self.store(target, value, owner),
+                _ => {}
+            }
             if let Some(obj) = obj
                 && let Some((shape, _)) = obj.get_type().and_then(|t| self.typed(t))
                 && let Some(to) = self.write_slot(obj, owner)
@@ -757,11 +819,20 @@ impl<'tu> Collect<'tu> {
                     pair => pair,
                 };
                 match (shape, name.as_str()) {
+                    // `reset(ptr, deleter)` stores its first argument.
+                    (Shape::Handle, "reset") if let [value, ..] = args.as_slice() => {
+                        self.flow(to, *value, owner);
+                    }
                     (Shape::Vector, "push_back" | "emplace_back")
-                    | (Shape::Handle, "operator=" | "reset")
+                    | (Shape::Handle, "operator=")
                         if let [value] = args.as_slice() =>
                     {
                         self.flow(to, *value, owner);
+                    }
+                    // Each side receives the other's handle.
+                    (Shape::Handle | Shape::Vector, "swap") if let [other] = args.as_slice() => {
+                        self.alias(to.clone(), *other, owner);
+                        self.flow(to, *other, owner);
                     }
                     (
                         Shape::Vector,
@@ -849,6 +920,7 @@ impl<'tu> Collect<'tu> {
 pub(crate) struct Origins<'a> {
     values: HashMap<&'a Slot, Val<'a>>,
     bases: HashMap<&'a str, &'a [String]>,
+    virtual_bases: HashMap<&'a str, &'a [String]>,
     specs: HashMap<&'a str, &'a str>,
     by_primary: HashMap<&'a str, Vec<&'a str>>,
     ancestors: HashMap<&'a str, HashSet<&'a str>>,
@@ -894,6 +966,12 @@ impl<'a> Origins<'a> {
             flows.extend(t.poly.bindings.values().flatten());
             out.bases
                 .extend(t.poly.bases.iter().map(|(u, b)| (u.as_str(), b.as_slice())));
+            out.virtual_bases.extend(
+                t.poly
+                    .virtual_bases
+                    .iter()
+                    .map(|(u, b)| (u.as_str(), b.as_slice())),
+            );
             out.specs
                 .extend(t.poly.specs.iter().map(|(s, p)| (s.as_str(), p.as_str())));
             out.methods
@@ -1059,19 +1137,31 @@ impl<'a> Origins<'a> {
         };
         let mut targets = BTreeSet::new();
         for class in classes {
-            let mut seen = HashSet::new();
-            let mut stack = vec![class];
-            while let Some(c) = stack.pop() {
-                // The call may name either base subobject in a repeated-base hierarchy.
-                if !seen.insert(c) {
+            // Each base reached, and whether through a virtual base edge.
+            let mut seen = HashMap::new();
+            let mut stack = vec![(class, false)];
+            while let Some((c, shared)) = stack.pop() {
+                if let Some(&before) = seen.get(c) {
+                    // Virtual bases share one subobject; any other repeated base gives the call
+                    // two, either of which it may name.
+                    if before && shared {
+                        continue;
+                    }
                     return None;
                 }
-                stack.extend(self.bases.get(c)?.iter().map(String::as_str));
+                seen.insert(c, shared);
+                let virtuals = self.virtual_bases.get(c).copied().unwrap_or_default();
+                stack.extend(
+                    self.bases
+                        .get(c)?
+                        .iter()
+                        .map(|b| (b.as_str(), virtuals.contains(b))),
+                );
             }
             let mut matches = Vec::new();
             for u in std::iter::once(method).chain(children.iter().copied()) {
                 let m = self.methods.get(u)?;
-                if seen.contains(m.class.as_str()) {
+                if seen.contains_key(m.class.as_str()) {
                     matches.push(u)
                 }
             }

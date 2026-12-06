@@ -2,7 +2,10 @@ use atlas_cpp::{Built, Options, build};
 use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn fixture(name: &str, files: &[(&str, &str)], stage: bool) -> Built {
     let tmp = std::env::temp_dir().join(format!("atlas-step2b-{}-{name}", std::process::id()));
@@ -47,8 +50,77 @@ fn fixture(name: &str, files: &[(&str, &str)], stage: bool) -> Built {
     }
     let db = build_dir.join("compile_commands.json");
     write(&db, &serde_json::to_string(&commands).unwrap());
+    let b = run(name, src, db);
+    fs::remove_dir_all(tmp).unwrap();
+    b
+}
+
+/// A CMake build of C `files` whose targets `(name, type, sources, links)` are in a File API
+/// reply next to the compile commands; a link `order:<target>` is an `add_dependencies` one.
+fn cmake_fixture(
+    name: &str,
+    files: &[(&str, &str)],
+    targets: &[(&str, &str, &[&str], &[&str])],
+) -> Built {
+    let tmp = std::env::temp_dir().join(format!("atlas-step2b-{}-{name}", std::process::id()));
+    let reply = tmp.join(".cmake/api/v1/reply");
+    fs::create_dir_all(&reply).unwrap();
+    let dir = atlas_cpp::paths::simplify(tmp.canonicalize().unwrap());
+    let write = |p: &Path, s: String| {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, s).unwrap();
+    };
+    let mut commands = Vec::new();
+    for &(path, contents) in files {
+        let file = dir.join(path);
+        write(&file, contents.into());
+        let args = if path.ends_with(".cpp") || path.ends_with(".cc") {
+            json!(["clang++", "-std=c++17", "-c", file])
+        } else {
+            json!(["clang", "-std=c11", "-c", file])
+        };
+        commands.push(json!({"directory":dir,"file":file,"arguments":args}));
+    }
+    let mut list = Vec::new();
+    for &(t, kind, sources, links) in targets {
+        let deps: Vec<_> = links
+            .iter()
+            .map(|l| match l.strip_prefix("order:") {
+                Some(id) => json!({"id":id,"backtrace":1}),
+                None => json!({"id":l,"backtrace":0}),
+            })
+            .collect();
+        let file = format!("{t}.json");
+        write(
+            &reply.join(&file),
+            json!({"name":t,"id":t,"type":kind,"dependencies":deps,
+                "sources":sources.iter().map(|s| json!({"path":s})).collect::<Vec<_>>(),
+                "backtraceGraph":{"commands":["target_link_libraries","add_dependencies"],
+                    "nodes":[{"command":0},{"command":1}]}})
+            .to_string(),
+        );
+        list.push(json!({"id":t,"jsonFile":file}));
+    }
+    write(
+        &reply.join("model.json"),
+        json!({"paths":{"source":dir},"configurations":[{"targets":list}]}).to_string(),
+    );
+    write(
+        &reply.join("index-1.json"),
+        json!({"reply":{"codemodel-v2":{"jsonFile":"model.json"}}}).to_string(),
+    );
+    let db = dir.join("compile_commands.json");
+    write(&db, serde_json::to_string(&commands).unwrap());
+    let b = run(name, dir, db);
+    fs::remove_dir_all(tmp).unwrap();
+    assert_eq!(b.report.targets_from, "cmake");
+    b
+}
+
+/// Builds the repository in `dir` with the compile commands `db`, which compile cleanly.
+fn run(name: &str, dir: PathBuf, db: PathBuf) -> Built {
     let b = build(&Options {
-        dir: src,
+        dir,
         compile_commands: Some(db),
         jobs: 1,
         worker: None,
@@ -74,8 +146,21 @@ fn fixture(name: &str, files: &[(&str, &str)], stage: bool) -> Built {
         "{:?}",
         b.report.failed_units
     );
-    fs::remove_dir_all(tmp).unwrap();
     b
+}
+
+/// The ids of the functions `from` reaches with edges of `kind`.
+fn reached<'a>(b: &'a Built, from: &str, kind: &str) -> Vec<&'a str> {
+    let mut found: Vec<_> = b
+        .atlas
+        .base
+        .edges
+        .iter()
+        .filter(|e| e.from == from && e.kind.as_str() == kind)
+        .map(|e| e.to.as_str())
+        .collect();
+    found.sort();
+    found
 }
 
 fn targets<'a>(b: &'a Built, name: &str, kind: &str) -> Vec<&'a str> {
@@ -741,4 +826,187 @@ long Write() { auto provider = [&](int id) { return Settings(id); }; return Tran
         ["Adapter::EvictionHandler"]
     );
     assert_eq!(targets(&b, "Transformer::Run", "dyn"), ["Settings"]);
+}
+
+#[test]
+fn opaque_records_pool_only_their_own_callback_consumers() {
+    let b = fixture(
+        "opaque-hof",
+        &[(
+            "hof.c",
+            r#"
+typedef int (*cmp)(void);
+struct Vec { cmp compare; };
+int a(void) { return 1; }
+int b(void) { return 2; }
+void init(struct Vec *v, cmp p) { v->compare = p; }
+void external_mutator(struct Vec *);
+int apply(cmp p) { return p(); }
+int sort_mixed(struct Vec *v) { return apply(v->compare); }
+int sort_opaque(struct Vec *v) { return apply(v->compare); }
+int known(void) { struct Vec x; init(&x, a); return sort_mixed(&x); }
+int mutated(void) { struct Vec x; init(&x, 0); external_mutator(&x); return sort_mixed(&x); }
+int only_mutated(void) { struct Vec x; init(&x, a); external_mutator(&x); return sort_opaque(&x); }
+void other(void) { struct Vec x; init(&x, b); }
+"#,
+        )],
+        false,
+    );
+    // An outside function may have stored any of the field's functions in the record.
+    assert_eq!(targets(&b, "known", "dyn"), ["a"]);
+    assert_eq!(targets(&b, "mutated", "dyn"), ["a", "b"]);
+    assert!(targets(&b, "sort_mixed", "dyn").is_empty());
+    // With every consumer's record opaque, the pooled functions stay at the caller.
+    assert_eq!(targets(&b, "sort_opaque", "dyn"), ["a", "b"]);
+    assert!(targets(&b, "only_mutated", "dyn").is_empty());
+    assert!(targets(&b, "apply", "dyn").is_empty());
+}
+
+#[test]
+fn same_usr_definitions_follow_the_callers_file_and_unit() {
+    // One folder target: the two `static` helpers share a USR, as do the two headers' functions.
+    let b = fixture(
+        "same-usr",
+        &[
+            (
+                "lib/a/util.c",
+                "static int helper(void) { return 1; }\nint run_a(void) { return helper(); }\n",
+            ),
+            (
+                "lib/b/util.c",
+                "static int helper(void) { return 2; }\nint run_b(void) { return helper(); }\n",
+            ),
+            (
+                "lib/a/inline.h",
+                "static inline int shared(void) { return 1; }\n",
+            ),
+            (
+                "lib/b/inline.h",
+                "static inline int shared(void) { return 2; }\n",
+            ),
+            (
+                "lib/a/use.c",
+                "#include \"inline.h\"\nint use_a(void) { return shared(); }\n",
+            ),
+            (
+                "lib/b/use.c",
+                "#include \"inline.h\"\nint use_b(void) { return shared(); }\n",
+            ),
+        ],
+        false,
+    );
+    for d in ["a", "b"] {
+        let helper = format!("lib::helper@lib/{d}/util.c");
+        assert_eq!(reached(&b, &format!("lib::run_{d}"), "call"), [helper]);
+        let shared = format!("lib::shared@lib/{d}/inline.h");
+        assert_eq!(reached(&b, &format!("lib::use_{d}"), "call"), [shared]);
+    }
+}
+
+const PROGRAM: &str = r#"
+typedef struct { const char *name; int (*fn)(int, char **); } cmd;
+int impl(void);
+int cb(void);
+int handler(int, char **);
+int strcmp(const char *, const char *);
+static int call(int (*f)(void)) { return f(); }
+static const cmd WORDs[] = {{"WORD", handler}};
+int main(int n, char **v) {
+    for (int i = 0; i < 1; ++i)
+        if (!strcmp(WORDs[i].name, v[1])) return WORDs[i].fn(n, v);
+    return impl() + call(cb);
+}
+"#;
+
+const LIBRARY: &str = "int impl(void) { return N; }\nint cb(void) { return N; }\nint handler(int n, char **v) { return n + N; }\n";
+
+#[test]
+fn same_usr_definitions_follow_the_programs_links() {
+    // `app2` links `libb` through an interface library and only waits for `liba`.
+    let b = cmake_fixture(
+        "links",
+        &[
+            ("liba/impl.c", &LIBRARY.replace('N', "1")),
+            ("libb/impl.c", &LIBRARY.replace('N', "2")),
+            ("app1/start.c", &PROGRAM.replace("WORD", "start")),
+            ("app2/stop.c", &PROGRAM.replace("WORD", "stop")),
+        ],
+        &[
+            ("app1", "EXECUTABLE", &["app1/start.c"], &["liba"]),
+            (
+                "app2",
+                "EXECUTABLE",
+                &["app2/stop.c"],
+                &["iface", "order:liba"],
+            ),
+            ("iface", "INTERFACE_LIBRARY", &[], &["libb"]),
+            ("liba", "STATIC_LIBRARY", &["liba/impl.c"], &[]),
+            ("libb", "STATIC_LIBRARY", &["libb/impl.c"], &[]),
+        ],
+    );
+    for (app, word, lib) in [("app1", "start", "liba"), ("app2", "stop", "libb")] {
+        let main = format!("{app}::main");
+        let call = [format!("{app}::call"), format!("{lib}::impl")];
+        assert_eq!(reached(&b, &main, "call"), call);
+        // a callback and a table entry declared in the program's unit
+        let dyns = [format!("{lib}::cb"), format!("{lib}::handler")];
+        assert_eq!(reached(&b, &main, "dyn"), dyns);
+        let label = format!("{app} {word}");
+        let command = b.atlas.base.commands.iter().find(|c| c.label == label);
+        let handler = format!("{lib}::handler");
+        assert_eq!(command.map(|c| c.root.as_str()), Some(handler.as_str()));
+    }
+}
+
+#[test]
+fn std_array_table_follows_programs_links() {
+    let program = r#"
+#include <array>
+#include <cstring>
+#include <vector>
+struct Cmd { const char *name; int (*fn)(int, char **); };
+int handler(int, char **);
+static const std::array<Cmd, 1> cmds{{ {"run", static_cast<int (*)(int, char **)>(handler)} }};
+static const std::vector<Cmd> extra{ {"status", handler} };
+int main(int n, char **v) {
+    for (size_t i = 0; i < cmds.size(); ++i)
+        if (!std::strcmp(cmds[i].name, v[1])) return cmds[i].fn(n, v);
+    for (size_t i = 0; i < extra.size(); ++i)
+        if (!std::strcmp(extra[i].name, v[1])) return extra[i].fn(n, v);
+    return 0;
+}
+"#;
+    let b = cmake_fixture(
+        "links-array",
+        &[
+            (
+                "liba/impl.cpp",
+                "int handler(int n, char **) { return n + 1; }\n",
+            ),
+            (
+                "libb/impl.cpp",
+                "int handler(int n, char **) { return n + 2; }\n",
+            ),
+            ("app/main.cpp", program),
+        ],
+        &[
+            (
+                "app",
+                "EXECUTABLE",
+                &["app/main.cpp"],
+                &["iface", "order:liba"],
+            ),
+            ("iface", "INTERFACE_LIBRARY", &[], &["libb"]),
+            ("liba", "STATIC_LIBRARY", &["liba/impl.cpp"], &[]),
+            ("libb", "STATIC_LIBRARY", &["libb/impl.cpp"], &[]),
+        ],
+    );
+    for label in ["app run", "app status"] {
+        let command = b.atlas.base.commands.iter().find(|c| c.label == label);
+        assert_eq!(
+            command.map(|c| c.root.as_str()),
+            Some("libb::handler"),
+            "{label}"
+        );
+    }
 }

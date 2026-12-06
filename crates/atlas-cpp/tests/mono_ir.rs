@@ -463,3 +463,38 @@ define void @two() !dbg !3 {
         );
     }
 }
+
+#[test]
+fn always_inline_template_callee_survives_the_ir_line() {
+    let dir = env::temp_dir().join(format!("atlas-cpp-ir-inline-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    // At -O0 `both<int>` keeps only line 3's `keep` call: `leaf<int>` is inlined and has no
+    // definition of its own, yet `both` runs its body.
+    let source = r#"int keep() { return 2; }
+template<class T> __attribute__((always_inline)) inline int leaf(T x) { return x + 1; }
+template<class T> int both(T x) { return leaf(x) + keep(); }
+int run(int x) { return both(x); }
+"#;
+    fs::write(dir.join("inline.cpp"), source).unwrap();
+    let db = dir.join("compile_commands.json");
+    fs::write(&db,json!([{"directory":dir,"file":"inline.cpp","arguments":["clang++","-std=c++17","-c","inline.cpp"]}]).to_string()).unwrap();
+    let config = Config::default();
+    let built = atlas_cpp::build(&options(&dir, db, &config)).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let report = &built.report;
+    assert_eq!(
+        (report.units_with_ir, report.units_with_errors),
+        (1, 0),
+        "{report:?}"
+    );
+    let edges = &built.atlas.base.edges;
+    let edge = |from: &str, to: &str| {
+        edges
+            .iter()
+            .any(|e| e.from.ends_with(from) && e.to.ends_with(to))
+    };
+    assert!(
+        edge("::both", "::leaf") && edge("::both", "::keep") && edge("::run", "::both"),
+        "{edges:?}"
+    );
+}

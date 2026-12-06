@@ -1764,6 +1764,8 @@ pub(crate) struct Graph<'a> {
     /// per function: its key and target
     pub keys: Vec<FnRef>,
     pub target_of: &'a [usize],
+    /// per target: the targets it links (CMake)
+    pub linked: &'a [BTreeSet<usize>],
     /// (index of a `main`, its executable's name)
     pub bins: &'a [(usize, String)],
     /// per function: the first sentence of its doc comment
@@ -1843,19 +1845,20 @@ impl<'a> Index<'a> {
         self.by_key.get(f).copied().filter(|&i| self.g.graph[i])
     }
 
-    /// The definition of a USR nearest a function: in its target, else its file, else the first.
+    /// The definition of a USR nearest a function (`crate::pick_definition`), else the first.
     fn resolve(&self, usr: &str, near: Option<usize>) -> Option<usize> {
         let g = self.g;
         let list = self.by_usr.get(usr)?;
-        if list.len() == 1 || near.is_none() {
+        let Some(near) = near else {
             return list.first().copied();
-        }
-        let near = near?;
-        list.iter()
-            .find(|&&i| g.target_of[i] == g.target_of[near])
-            .or_else(|| list.iter().find(|&&i| g.keys[i].file == g.keys[near].file))
-            .or(list.first())
-            .copied()
+        };
+        let near = crate::Near {
+            file: Some(&g.keys[near].file),
+            unit: None,
+            target: Some(g.target_of[near]),
+        };
+        let (file, owners) = (|i: usize| g.keys[i].file.as_str(), |i| vec![g.target_of[i]]);
+        crate::pick_definition(list, &near, g.linked, file, |_| &[], owners)
     }
 
     /// The executable's name for function `f`: its own `main`'s, the only one in its target or
@@ -2551,6 +2554,38 @@ fn pick_handler(body: &[Stmt], fns: &[Option<usize>]) -> Option<usize> {
 mod tests {
     use super::*;
     use clang::EntityVisitResult;
+
+    #[test]
+    fn a_shared_usr_resolves_near_its_user_else_to_the_first() {
+        let key = |usr: &str, file: &str| FnRef {
+            usr: usr.into(),
+            file: file.into(),
+            line: 1,
+        };
+        // targets: 0 the program, which links 2; 1 and 2 two libraries defining `run`
+        let linked = [
+            BTreeSet::from([0, 2]),
+            BTreeSet::from([1]),
+            BTreeSet::from([2]),
+        ];
+        let g = Graph {
+            ids: &[],
+            keys: vec![
+                key("c:@F@run", "a/run.c"),
+                key("c:@F@run", "b/run.c"),
+                key("c:@F@main", "app/main.c"),
+            ],
+            target_of: &[1, 2, 0],
+            linked: &linked,
+            bins: &[],
+            summaries: vec![None; 3],
+            graph: vec![true; 3],
+        };
+        let ix = Index::new(&g);
+        assert_eq!(ix.resolve("c:@F@run", Some(2)), Some(1));
+        // a table no function names keeps the first definition
+        assert_eq!(ix.resolve("c:@F@run", None), Some(0));
+    }
 
     #[test]
     fn operators_in_and_around_macros() {

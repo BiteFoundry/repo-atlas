@@ -1,6 +1,6 @@
 //! `{"name", function}` tables (C2-3): arrays of structs whose initializer gives each element a name
 //! string and a function (`{"add", cmd_add}`, `{"add", &Remote::add}`, ninja's `kTools`), and (C3-5)
-//! `std::map` and `std::unordered_map` variables made from such a list
+//! `std::map`, `std::unordered_map`, `std::array` and `std::vector` variables made from such a list
 //! (`std::map<std::string, Handler> kCommands = {{"push", push}}`). Elements a macro writes (an
 //! X-macro list, a `.def` file included in the initializer) are read from what the macro expands
 //! to; an element's place is where its expansion is (the `.def` file's line, the line that uses the
@@ -77,20 +77,30 @@ pub(crate) fn table_of(
             TypeKind::ConstantArray | TypeKind::IncompleteArray
         )
     });
-    if !array && !is_map(&def) {
+    let container = std_container(&def);
+    if !array && container.is_none() {
         return None;
     }
     let file = file_of(&def)?;
-    // an array's list is its child; a map's is the argument of its constructor
-    let init = first_init_list(&def)?;
+    // an array's list is its child; a map's or vector's is the argument of its constructor
+    let mut init = first_init_list(&def)?;
+    // a `std::array`'s list holds one list, its member array's: `std::array<Row, 2> a{{...}}`
+    if container.as_deref() == Some("array")
+        && let [inner] = init.get_children()[..]
+        && inner.get_kind() == EntityKind::InitListExpr
+    {
+        init = inner;
+    }
     let mut entries = Vec::new();
     for el in init.get_children() {
-        if el.get_kind() != EntityKind::InitListExpr {
+        // a row can be written `Row{"one", f}`
+        let row = strip(el);
+        if row.get_kind() != EntityKind::InitListExpr {
             continue;
         }
         let mut strings = Vec::new();
         let mut func = None;
-        for part in el.get_children() {
+        for part in row.get_children() {
             let p = strip(part);
             match p.get_kind() {
                 EntityKind::StringLiteral => {
@@ -136,15 +146,10 @@ pub(crate) fn table_of(
     })
 }
 
-/// A `std::map`, `std::unordered_map` (or the multi kinds) variable.
-fn is_map(var: &Entity) -> bool {
-    let Some(d) = var
-        .get_type()
-        .map(|t| t.get_canonical_type())
-        .and_then(|t| t.get_declaration())
-    else {
-        return false;
-    };
+/// The container a `std::map`, `std::unordered_map` (or the multi kinds), `std::array` or
+/// `std::vector` variable is, by name.
+fn std_container(var: &Entity) -> Option<String> {
+    let d = var.get_type()?.get_canonical_type().get_declaration()?;
     let d = d.get_template().unwrap_or(d);
     let std = d
         .get_semantic_parent()
@@ -152,10 +157,12 @@ fn is_map(var: &Entity) -> bool {
         || d.get_semantic_parent()
             .and_then(|p| p.get_semantic_parent())
             .is_some_and(|p| p.get_name().as_deref() == Some("std"));
-    std && matches!(
-        d.get_name().as_deref(),
-        Some("map" | "unordered_map" | "multimap" | "unordered_multimap")
-    )
+    let name = d.get_name()?;
+    (std && matches!(
+        name.as_str(),
+        "map" | "unordered_map" | "multimap" | "unordered_multimap" | "array" | "vector"
+    ))
+    .then_some(name)
 }
 
 /// The first initializer list under `e` (breadth first): an array's, or the one a map's
@@ -177,7 +184,7 @@ fn first_init_list<'tu>(e: &Entity<'tu>) -> Option<Entity<'tu>> {
     None
 }
 
-/// The function a table element names: `cmd_add`, `&Remote::add`.
+/// The function a table element names: `cmd_add`, `&Remote::add`, `&run<int>` (its template).
 fn function_ref(e: Entity) -> Option<String> {
     let mut e = e;
     if e.get_kind() == EntityKind::UnaryOperator {
@@ -187,6 +194,15 @@ fn function_ref(e: Entity) -> Option<String> {
         return None;
     }
     let r = e.get_reference()?;
+    // `&run<int>` names its template through a lookup; one with several candidates names none
+    let r = match r.get_kind() {
+        EntityKind::OverloadedDeclRef => match r.get_overloaded_declarations()?.as_slice() {
+            [only] => *only,
+            _ => return None,
+        },
+        _ => r,
+    };
+    let r = crate::parse::origin(r);
     matches!(
         r.get_kind(),
         EntityKind::FunctionDecl | EntityKind::Method | EntityKind::FunctionTemplate
@@ -195,23 +211,33 @@ fn function_ref(e: Entity) -> Option<String> {
     .flatten()
 }
 
-/// Implicit conversions, parentheses and casts taken off.
+/// Implicit conversions, parentheses and casts taken off. A C++ cast to a class stays unless it
+/// wraps a braced list (`Row{"one", f}`): it calls a converting constructor.
 pub(crate) fn strip(mut e: Entity) -> Entity {
     for _ in 0..16 {
-        match e.get_kind() {
-            EntityKind::UnexposedExpr | EntityKind::ParenExpr | EntityKind::CStyleCastExpr => {
-                let mut last = None;
-                e.visit_children(|c, _| {
-                    last = Some(c);
-                    EntityVisitResult::Continue
-                });
-                match last {
-                    Some(c) => e = c,
-                    None => break,
-                }
-            }
+        let cxx_cast = match e.get_kind() {
+            EntityKind::UnexposedExpr | EntityKind::ParenExpr | EntityKind::CStyleCastExpr => false,
+            EntityKind::StaticCastExpr
+            | EntityKind::ReinterpretCastExpr
+            | EntityKind::ConstCastExpr
+            | EntityKind::FunctionalCastExpr => true,
             _ => break,
+        };
+        // the operand is the last child, after a cast's TypeRef
+        let mut last = None;
+        e.visit_children(|c, _| {
+            last = Some(c);
+            EntityVisitResult::Continue
+        });
+        let Some(c) = last else { break };
+        if cxx_cast
+            && c.get_kind() != EntityKind::InitListExpr
+            && e.get_type()
+                .is_some_and(|t| t.get_canonical_type().get_kind() == TypeKind::Record)
+        {
+            break;
         }
+        e = c;
     }
     e
 }
@@ -323,4 +349,122 @@ pub(crate) fn resolve(
     }
     out.sort_by(|a, b| (&a.file, a.line, &a.usr).cmp(&(&b.file, b.line, &b.usr)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clang::diagnostic::Severity;
+
+    const SRC: &str = r#"
+#include <array>
+#include <map>
+#include <string>
+#include <vector>
+
+void plain(int) {}
+void second(int) {}
+void other(double) {}
+template <class T> void run(int) {}
+void pick(int) {}
+void pick(double) {}
+
+using F = void (*)(int);
+struct Row { const char* name; F fn; };
+struct Name { Name(const char*) {} };
+
+Row casts[] = {{"sc", static_cast<F>(&plain)}, {"rc", reinterpret_cast<F>(&other)}, {"fc", F(&second)}};
+std::array<Row, 2> braces{{{"one", &plain}, {"two", &second}}};
+std::array<Row, 2> typed{{Row{"one", &plain}, Row{"two", &second}}};
+std::vector<Row> vec{{"one", &plain}, {"two", &second}};
+Row single[] = {{"one", &plain}};
+std::map<std::string, F> commands = {{"push", &plain}};
+Row tpl[] = {{"one", &run<int>}, {"two", static_cast<F>(&run<int>)}};
+Row amb[] = {{"amb", &pick}};
+Name functional = Name("x");
+Name named = static_cast<Name>("x");
+"#;
+
+    type Rows = Vec<(String, String)>;
+
+    /// The tables `SRC` defines by variable name, each row as (name, function name), and the kind
+    /// `strip` leaves of each variable's initializer.
+    fn parse() -> (HashMap<String, Rows>, HashMap<String, EntityKind>) {
+        let _guard = crate::lock();
+        let clang = clang::Clang::new().unwrap();
+        let index = clang::Index::new(&clang, false, false);
+        let tu = index
+            .parser("t.cpp")
+            .arguments(&["-std=c++17"])
+            .unsaved(&[clang::Unsaved::new("t.cpp", SRC)])
+            .parse()
+            .unwrap();
+        let errors: Vec<_> = tu
+            .get_diagnostics()
+            .into_iter()
+            .filter(|d| d.get_severity() >= Severity::Error)
+            .map(|d| d.get_text())
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let top = tu.get_entity().get_children();
+        let names: HashMap<String, String> = top
+            .iter()
+            .filter_map(|e| Some((e.get_usr()?.0, e.get_name()?)))
+            .collect();
+        let (mut tables, mut stripped) = (HashMap::new(), HashMap::new());
+        for v in top.iter().filter(|e| {
+            e.get_kind() == EntityKind::VarDecl
+                && e.get_location().is_some_and(|l| l.is_in_main_file())
+        }) {
+            let name = v.get_name().unwrap();
+            if let Some(init) = v.get_children().last() {
+                stripped.insert(name.clone(), strip(*init).get_kind());
+            }
+            if let Some(t) = table_of(*v, &mut |_| Some("t.cpp".into())) {
+                let rows = t.entries.into_iter();
+                let rows = rows.map(|e| (e.name, names.get(&e.func).cloned().unwrap_or(e.func)));
+                tables.insert(name, rows.collect());
+            }
+        }
+        (tables, stripped)
+    }
+
+    fn rows(r: &[(&str, &str)]) -> Rows {
+        r.iter()
+            .map(|(n, f)| (n.to_string(), f.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn casts_around_function_pointers_come_off() {
+        let (tables, stripped) = parse();
+        let want = rows(&[("sc", "plain"), ("rc", "other"), ("fc", "second")]);
+        assert_eq!(tables["casts"], want);
+        // a cast that calls a converting constructor stays
+        assert_eq!(stripped["functional"], EntityKind::FunctionalCastExpr);
+        assert_eq!(stripped["named"], EntityKind::StaticCastExpr);
+    }
+
+    #[test]
+    fn std_array_and_vector_rows() {
+        let (tables, _) = parse();
+        let two = rows(&[("one", "plain"), ("two", "second")]);
+        assert_eq!(tables["braces"], two);
+        assert_eq!(tables["typed"], two);
+        assert_eq!(tables["vec"], two);
+    }
+
+    #[test]
+    fn a_single_row_of_an_array_or_map_stays_a_row() {
+        let (tables, _) = parse();
+        assert_eq!(tables["single"], rows(&[("one", "plain")]));
+        assert_eq!(tables["commands"], rows(&[("push", "plain")]));
+    }
+
+    #[test]
+    fn template_rows_name_the_template_and_an_overload_set_names_none() {
+        let (tables, _) = parse();
+        assert_eq!(tables["tpl"], rows(&[("one", "run"), ("two", "run")]));
+        assert!(!tables.contains_key("amb"));
+    }
 }
