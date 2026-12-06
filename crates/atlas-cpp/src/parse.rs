@@ -1109,6 +1109,17 @@ impl<'tu> Walker<'_, 'tu> {
                     col: l.column,
                 },
             );
+            // a value a call returns or a subscript reads, called (`get_fn()()`, `v[i]()`): libclang
+            // names the inner call's function
+            if reference.is_some_and(|r| r.get_kind() != EntityKind::Constructor)
+                && c.get_children().first().is_some_and(|first| {
+                    crate::indirect::strip(*first).get_kind() == EntityKind::CallExpr
+                        && pointer_callee(first)
+                })
+            {
+                sites.indirect += 1;
+                continue;
+            }
             let Some(r) = reference else {
                 let children = c.get_children();
                 // In operator syntax libclang can put the overload reference after the operand.
@@ -3513,9 +3524,12 @@ fn pointer_callee(c: &Entity) -> bool {
     }
     c.get_kind() == EntityKind::ParenExpr
         && (matches!(t.get_kind(), K::FunctionPrototype | K::FunctionNoPrototype)
-            && c.get_children()
-                .iter()
-                .any(|k| k.get_kind() == EntityKind::UnaryOperator)
+            && c.get_children().iter().any(|k| {
+                matches!(
+                    k.get_kind(),
+                    EntityKind::UnaryOperator | EntityKind::ConditionalOperator
+                )
+            })
             || c.get_children().iter().any(|k| {
                 k.get_kind() == EntityKind::BinaryOperator
                     && k.get_children()

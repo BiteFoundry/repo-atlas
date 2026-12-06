@@ -25,6 +25,8 @@ pub enum Val {
     Fn {
         usr: String,
         def: Option<(String, u32)>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dynamic: bool,
     },
     /// a slot: `v:{usr}` a variable or a field, `p:{function usr}#{index}` a parameter,
     /// `r:{function usr}` a return value
@@ -196,12 +198,13 @@ const KEPT: usize = 200;
 // collecting, in the worker
 
 /// Standard function objects: calling one calls what it holds.
-const FN_OBJECTS: [&str; 10] = [
+const FN_OBJECTS: [&str; 11] = [
     "function",
     "move_only_function",
     "copyable_function",
     "function_ref",
     "_Bind",
+    "_Binder",
     "_Bind_result",
     "__bind",
     "packaged_task",
@@ -209,7 +212,7 @@ const FN_OBJECTS: [&str; 10] = [
     "_Mem_fn",
 ];
 /// Standard containers and wrappers: one slot with what they hold.
-const CONTAINERS: [&str; 20] = [
+const CONTAINERS: [&str; 21] = [
     "vector",
     "deque",
     "list",
@@ -230,6 +233,7 @@ const CONTAINERS: [&str; 20] = [
     "optional",
     "span",
     "initializer_list",
+    "atomic",
 ];
 /// Methods that put into a container.
 const PUSH: [&str; 12] = [
@@ -283,14 +287,13 @@ const KEEP_OUTSIDE: [&str; 6] = [
 ];
 /// Functions outside that take a function but are not library callbacks of C2-1: signal handlers
 /// (C2-2) and the functions handled here.
-const NOT_CALLBACK: [&str; 7] = [
+const NOT_CALLBACK: [&str; 6] = [
     "signal",
     "sigaction",
     "sigset",
     "bsd_signal",
     "pthread_create",
     "async",
-    "invoke_r",
 ];
 
 pub(crate) fn collect_children(children: &[Entity], scope: &Scope, defs: &mut [Def]) -> Facts {
@@ -351,6 +354,8 @@ struct Fs {
     ptr_of: HashMap<String, (String, Option<String>)>,
     /// locals holding an element taken from a queue
     taken: HashSet<String>,
+    /// iterators into a container of functions (`auto it = m.find(k)`): they read its slot
+    iter_slots: HashSet<String>,
     /// local structs whose fields are set: true while every value set is a parameter
     built: HashMap<String, bool>,
     q: Queues,
@@ -394,7 +399,7 @@ fn is_null_literal(e: Entity) -> bool {
             ))
 }
 
-fn strip(mut e: Entity) -> Entity {
+pub(crate) fn strip(mut e: Entity) -> Entity {
     for _ in 0..32 {
         match e.get_kind() {
             EntityKind::UnexposedExpr
@@ -605,6 +610,18 @@ fn record_of<'tu>(t: Type<'tu>) -> Option<Entity<'tu>> {
 pub(crate) fn std_class(t: Type) -> Option<String> {
     let d = record_of(t)?;
     std_name(&origin(d)).or_else(|| std_name(&d))
+}
+
+/// A standard smart pointer, which points to one object.
+fn smart(t: Type) -> bool {
+    matches!(std_class(t).as_deref(), Some("unique_ptr" | "shared_ptr"))
+}
+
+/// The `std::atomic` a method is called on, under the conversion to the base class that declares
+/// it (MSVC's `_Atomic_storage`).
+fn atomic(obj: Entity) -> Option<Entity> {
+    let a = strip(obj);
+    (a.get_type().and_then(std_class).as_deref() == Some("atomic")).then_some(a)
 }
 
 /// Whether a value of this type can hold a function.
@@ -861,6 +878,44 @@ pub(crate) fn binop(e: &Entity) -> Option<String> {
     tokens(e).into_iter().nth(n)
 }
 
+/// The byte spans of the template arguments written after a template's name (`<int, B, &B::f>`),
+/// by position.
+fn template_args(name: &Entity) -> Option<Vec<(u32, u32)>> {
+    let end = name.get_range()?.get_end().get_file_location();
+    let path = end.file?.get_path();
+    FILE_BYTES.with_borrow_mut(|files| {
+        let bytes = files
+            .entry(path)
+            .or_insert_with_key(|p| std::fs::read(p).ok())
+            .as_ref()?;
+        let mut i = end.offset as usize;
+        while bytes.get(i)?.is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes[i] != b'<' {
+            return None;
+        }
+        let (mut spans, mut start, mut angle, mut paren) = (Vec::new(), i + 1, 0, 0);
+        for (j, &c) in bytes.iter().enumerate().skip(i + 1) {
+            match c {
+                b'(' | b'[' | b'{' => paren += 1,
+                b')' | b']' | b'}' => paren -= 1,
+                b'<' if paren == 0 => angle += 1,
+                b'>' | b',' if paren == 0 && angle == 0 => {
+                    spans.push((start as u32, j as u32));
+                    if c == b'>' {
+                        return Some(spans);
+                    }
+                    start = j + 1;
+                }
+                b'>' if paren == 0 => angle -= 1,
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
 /// The name a call is written with: the function, or what a dependent call names.
 fn callee_name(c: &Entity) -> Option<String> {
     if let Some(n) = c.get_reference().and_then(|r| r.get_name()) {
@@ -952,6 +1007,13 @@ fn callable(t: Type) -> bool {
         }
         _ => false,
     }
+}
+
+/// A standard function object (`std::function`, a bind result): calling it calls what it holds.
+fn fn_object(e: Entity) -> bool {
+    e.get_type()
+        .and_then(std_class)
+        .is_some_and(|n| FN_OBJECTS.contains(&n.as_str()))
 }
 
 /// The parts of a call: the method's object (when it has one) and the arguments.
@@ -1062,14 +1124,22 @@ impl Collect<'_> {
             if is_function(k) {
                 self.function(e);
             } else if k == EntityKind::FieldDecl {
+                if !self.in_repo(&e) {
+                    continue;
+                }
+                let kids = e.get_children();
+                self.nttp(&kids);
                 // a default member initializer: `std::function<void()> cb = f;`
-                if self.in_repo(&e)
-                    && e.get_type().is_some_and(|t| fnish(t, 0))
-                    && let Some(init) = e.get_children().into_iter().rev().find(is_expr)
+                if e.get_type().is_some_and(|t| fnish(t, 0))
+                    && let Some(init) = kids.into_iter().rev().find(is_expr)
                 {
                     self.fs = None;
                     let from = self.eval(init);
                     self.flow(format!("v:{}", usr_of(&e)), from, None, None);
+                }
+            } else if matches!(k, EntityKind::TypeAliasDecl | EntityKind::TypedefDecl) {
+                if self.in_repo(&e) {
+                    self.nttp(&e.get_children());
                 }
             } else if k == EntityKind::VarDecl {
                 if self.in_repo(&e) {
@@ -1136,6 +1206,7 @@ impl Collect<'_> {
             elem_of: HashMap::new(),
             ptr_of: HashMap::new(),
             taken: HashSet::new(),
+            iter_slots: HashSet::new(),
             built: HashMap::new(),
             q: Queues::default(),
             lambda: 0,
@@ -1220,7 +1291,9 @@ impl Collect<'_> {
         {
             fs.locals.insert(key.clone());
         }
-        let init = init.or_else(|| v.get_children().into_iter().rev().find(is_expr));
+        let kids = v.get_children();
+        self.nttp(&kids);
+        let init = init.or_else(|| kids.into_iter().rev().find(is_expr));
         let Some(init) = init else { return };
         let init = strip(init);
         self.record_alias(v, init);
@@ -1264,9 +1337,26 @@ impl Collect<'_> {
                 from.push(Val::Null);
             }
             self.write_value(key, from, init);
+        } else if self.fs.is_some()
+            && let Some(d) = record_of(t)
+            && !self.in_repo(&d)
+            && std_name(&d).is_some()
+            && init.get_kind() == EntityKind::CallExpr
+            && init
+                .get_reference()
+                .is_some_and(|m| m.get_kind() == EntityKind::Method && !self.in_repo(&m))
+        {
+            // `auto it = m.find(k)` on a container of functions: the iterator reads its slot
+            let from = self.eval(init);
+            if !from.is_empty() {
+                self.fs.as_mut().unwrap().iter_slots.insert(key.clone());
+                self.flow(key, from, None, None);
+            }
         }
+        // A smart pointer made fresh (`std::make_unique<R>()`) holds no unknown object.
         if init.get_kind() != EntityKind::InitListExpr
             && t.get_canonical_type().get_kind() == TypeKind::Record
+            && self.fresh(init).is_none()
             && let Some(fs) = &self.fs
         {
             self.out
@@ -1274,6 +1364,82 @@ impl Collect<'_> {
                 .push((fs.owner.clone(), format!("v:{}", usr_of(&v)), None));
         }
         self.walk(init);
+    }
+
+    /// A repository class template's arguments for its non-type parameters, as written
+    /// (`ManagedPtr<W, Owner, &Owner::Release>`): a member function into `nttp_pmf:`, a function
+    /// into `nttp_fn:`.
+    fn nttp(&mut self, kids: &[Entity]) {
+        for name in kids
+            .iter()
+            .filter(|k| k.get_kind() == EntityKind::TemplateRef)
+        {
+            let Some(tpl) = name
+                .get_reference()
+                .map(|t| t.get_definition().unwrap_or(t))
+            else {
+                continue;
+            };
+            if tpl.get_kind() != EntityKind::ClassTemplate || !self.in_repo(&tpl) {
+                continue;
+            }
+            let params: Vec<Entity> = tpl
+                .get_children()
+                .into_iter()
+                .filter(|p| {
+                    matches!(
+                        p.get_kind(),
+                        EntityKind::TemplateTypeParameter
+                            | EntityKind::NonTypeTemplateParameter
+                            | EntityKind::TemplateTemplateParameter
+                    )
+                })
+                .collect();
+            if !params
+                .iter()
+                .any(|p| p.get_kind() == EntityKind::NonTypeTemplateParameter)
+            {
+                continue;
+            }
+            let Some(spans) = template_args(name) else {
+                continue;
+            };
+            let file = name
+                .get_range()
+                .map(|r| r.get_end().get_file_location().file);
+            for k in kids.iter().copied().filter(is_expr) {
+                let Some(r) = k.get_range() else { continue };
+                let (a, b) = (
+                    r.get_start().get_file_location(),
+                    r.get_end().get_file_location(),
+                );
+                let Some(p) = spans
+                    .iter()
+                    .position(|&(s, e)| s <= a.offset && b.offset <= e)
+                    .filter(|_| Some(a.file) == file)
+                    .and_then(|i| params.get(i))
+                    .filter(|p| p.get_kind() == EntityKind::NonTypeTemplateParameter)
+                else {
+                    continue;
+                };
+                let mut f = strip(k);
+                if f.get_kind() == EntityKind::UnaryOperator
+                    && let Some(x) = f.get_children().into_iter().find(is_expr)
+                {
+                    f = strip(x);
+                }
+                let Some(f) = f.get_reference().filter(|f| is_function(f.get_kind())) else {
+                    continue;
+                };
+                let pmf = f.get_kind() == EntityKind::Method && !f.is_static_method();
+                let slot = if pmf { "nttp_pmf" } else { "nttp_fn" };
+                let dynamic = pmf && f.is_virtual_method();
+                let Some(v) = self.fn_val(f, dynamic) else {
+                    continue;
+                };
+                self.flow(format!("{slot}:{}", usr_of(p)), vec![v], None, None);
+            }
+        }
     }
 
     /// An initializer list into the slot `key` of type `t`: an array's elements into it, an
@@ -1421,15 +1587,23 @@ impl Collect<'_> {
                     return;
                 };
                 match r.get_kind() {
+                    // a virtual method's address calls the override of the object it is called on
                     k if is_function(k) => {
-                        if let Some(v) = self.fn_val(r) {
+                        let virt = k == EntityKind::Method && r.is_virtual_method();
+                        if let Some(v) = self.fn_val(r, virt) {
                             out.push(v);
                         }
                     }
                     // a structured binding is an unexposed declaration
                     EntityKind::VarDecl | EntityKind::UnexposedDecl => {
-                        if r.get_type().is_some_and(carries) {
-                            out.push(Val::Slot(format!("v:{}", usr_of(&r))));
+                        let key = format!("v:{}", usr_of(&r));
+                        if r.get_type().is_some_and(carries)
+                            || self
+                                .fs
+                                .as_ref()
+                                .is_some_and(|fs| fs.iter_slots.contains(&key))
+                        {
+                            out.push(Val::Slot(key));
                         } else if let Some(init) = r.get_children().into_iter().rev().find(is_expr)
                             && strip(init).get_kind() == EntityKind::LambdaExpr
                         {
@@ -1443,6 +1617,10 @@ impl Collect<'_> {
                         {
                             out.push(Val::Slot(k));
                         }
+                    }
+                    // `template <auto Fn>` called as `Fn(a)`: the functions written as its argument
+                    EntityKind::NonTypeTemplateParameter => {
+                        out.push(Val::Slot(format!("nttp_fn:{}", usr_of(&r))));
                     }
                     EntityKind::FieldDecl => {
                         if self.in_repo(&r) {
@@ -1486,7 +1664,14 @@ impl Collect<'_> {
                 match op.as_deref() {
                     Some(".*" | "->*") => {
                         if let Some(r) = kids.get(1) {
-                            self.eval_into(*r, out, depth + 1);
+                            // `(owner->*Fn)(p)` with `template <auto Fn>`: the member functions written
+                            let nttp = strip(*r)
+                                .get_reference()
+                                .filter(|p| p.get_kind() == EntityKind::NonTypeTemplateParameter);
+                            match nttp {
+                                Some(p) => out.push(Val::Slot(format!("nttp_pmf:{}", usr_of(&p)))),
+                                None => self.eval_into(*r, out, depth + 1),
+                            }
                         }
                     }
                     Some("=") | Some(",") => {
@@ -1504,25 +1689,54 @@ impl Collect<'_> {
             }
             EntityKind::CallExpr => self.eval_call(e, out, depth),
             // A lambda stands for the repository functions its body calls (as in the call graph,
-            // not copies and moves).
+            // not copies and moves) and for what the values it calls hold.
             EntityKind::LambdaExpr => {
                 let (before, mut unknown) = (out.len(), false);
-                e.visit_children(|x, _| match x.get_kind() {
-                    EntityKind::LambdaExpr => EntityVisitResult::Continue,
-                    EntityKind::CallExpr => {
-                        let r = x.get_reference();
-                        unknown |= r.is_none();
-                        if let Some(r) = r
-                            && is_function(r.get_kind())
-                            && !r.is_copy_constructor()
-                            && !r.is_move_constructor()
-                            && let Some(v) = self.fn_val(r)
-                        {
-                            out.push(v);
-                        }
-                        EntityVisitResult::Recurse
+                e.visit_children(|x, _| {
+                    match x.get_kind() {
+                        EntityKind::LambdaExpr => return EntityVisitResult::Continue,
+                        EntityKind::CallExpr => {}
+                        _ => return EntityVisitResult::Recurse,
                     }
-                    _ => EntityVisitResult::Recurse,
+                    let first = x.get_children().into_iter().next();
+                    let object = call_parts(&x).0.filter(|o| fn_object(strip(*o)));
+                    let callee = match x.get_reference() {
+                        // `sf()`: what the standard function object holds
+                        Some(r)
+                            if object.is_some()
+                                && r.get_name().as_deref() == Some("operator()") =>
+                        {
+                            object
+                        }
+                        Some(r) if is_function(r.get_kind()) => {
+                            if !r.is_copy_constructor()
+                                && !r.is_move_constructor()
+                                && let Some(v) = self.fn_val(r, x.is_dynamic_call())
+                            {
+                                out.push(v);
+                            }
+                            None
+                        }
+                        // `cb()` on a variable, a parameter or a field
+                        Some(r) => first.filter(|_| {
+                            matches!(
+                                r.get_kind(),
+                                EntityKind::VarDecl | EntityKind::ParmDecl | EntityKind::FieldDecl
+                            )
+                        }),
+                        // `(b.*pm)()`, `(*fp)()`, `tbl[i]()`; a dependent member call names no value
+                        None => {
+                            let dependent = dependent_member(&x).is_some();
+                            unknown |= dependent;
+                            first.filter(|_| !dependent)
+                        }
+                    };
+                    if let Some(callee) = callee {
+                        let n = out.len();
+                        self.eval_into(callee, out, depth + 1);
+                        unknown |= out.len() == n;
+                    }
+                    EntityVisitResult::Recurse
                 });
                 // Only calls clang names: a dependent call may still reach the repository.
                 if out.len() == before && !unknown {
@@ -1616,6 +1830,14 @@ impl Collect<'_> {
             }
             return;
         }
+        // `a.load()`, `a.exchange(f)` on a `std::atomic`: the value it holds (the old one)
+        if r.get_kind() == EntityKind::Method
+            && matches!(name.as_str(), "load" | "exchange")
+            && let Some(a) = obj.and_then(atomic)
+        {
+            self.eval_into(a, out, depth + 1);
+            return;
+        }
         if r.get_kind() == EntityKind::Method
             && ELEM.contains(&name.as_str())
             && let Some(obj) = obj
@@ -1624,7 +1846,7 @@ impl Collect<'_> {
         }
     }
 
-    fn fn_val(&mut self, r: Entity) -> Option<Val> {
+    fn fn_val(&mut self, r: Entity, dynamic: bool) -> Option<Val> {
         let o = origin(r);
         if !self.in_repo(&o) {
             return None;
@@ -1635,7 +1857,7 @@ impl Collect<'_> {
             let line = d.get_range()?.get_start().get_expansion_location().line;
             Some((file, line))
         });
-        Some(Val::Fn { usr, def })
+        Some(Val::Fn { usr, def, dynamic })
     }
 
     /// The slots a store into `e` reaches.
@@ -1678,24 +1900,100 @@ impl Collect<'_> {
     }
 
     fn record_alias(&mut self, var: Entity, rhs: Entity) {
-        if var.get_kind() == EntityKind::VarDecl
-            && var.get_type().is_some_and(|t| {
-                matches!(
-                    t.get_canonical_type().get_kind(),
-                    TypeKind::Pointer | TypeKind::LValueReference
-                ) && record_of(t).is_some()
+        let Some(t) = var
+            .get_type()
+            .filter(|_| var.get_kind() == EntityKind::VarDecl)
+        else {
+            return;
+        };
+        let record = match t.get_canonical_type().get_kind() {
+            TypeKind::Pointer | TypeKind::LValueReference => record_of(t),
+            _ if smart(t) => t
+                .get_canonical_type()
+                .get_template_argument_types()
+                .and_then(|a| a.into_iter().next().flatten())
+                .and_then(record_of),
+            _ => None,
+        };
+        let Some(record) = record else { return };
+        // A new heap object is this variable's own; a second one in the same variable is another.
+        let fresh = if self.in_repo(&record) {
+            self.fresh(rhs)
+        } else {
+            None
+        };
+        let usr = usr_of(&var);
+        let object = match fresh {
+            Some(_) => Some(format!("v:{usr}")),
+            None => self.object(rhs),
+        };
+        let Some(fs) = &mut self.fs else { return };
+        let alias = fs
+            .aliases
+            .entry(usr)
+            .and_modify(|old| {
+                if fresh.is_some() || *old != object {
+                    *old = None;
+                }
             })
+            .or_insert(object)
+            .clone();
+        // `new R{f}`, `std::make_unique<R>(f)`: an aggregate's fields, for this object too
+        let record = record.get_definition().unwrap_or(record);
+        let members = record.get_children();
+        if let Some(inits) = fresh
+            && !members
+                .iter()
+                .any(|m| m.get_kind() == EntityKind::Constructor)
         {
-            let object = self.object(rhs);
-            let Some(fs) = &mut self.fs else { return };
-            fs.aliases
-                .entry(usr_of(&var))
-                .and_modify(|old| {
-                    if *old != object {
-                        *old = None;
+            let fields = members
+                .into_iter()
+                .filter(|f| f.get_kind() == EntityKind::FieldDecl);
+            for (f, a) in fields.zip(inits) {
+                if f.get_type().is_some_and(|t| fnish(t, 0)) {
+                    let field = format!("v:{}", usr_of(&f));
+                    let from = if is_null_literal(a) {
+                        vec![Val::Null]
+                    } else {
+                        self.eval(a)
+                    };
+                    if let Some(o) = &alias {
+                        self.flow(format!("{o}|{field}"), from.clone(), None, None);
                     }
-                })
-                .or_insert(object);
+                    self.flow(field, from, None, None);
+                }
+            }
+        }
+    }
+
+    /// A new heap object: `new R{…}`, `malloc`, `calloc`, `std::make_unique<R>(…)`,
+    /// `std::make_shared<R>(…)`, or a smart pointer made from one. The values written for its fields.
+    fn fresh<'tu>(&mut self, e: Entity<'tu>) -> Option<Vec<Entity<'tu>>> {
+        let e = strip(e);
+        if e.get_kind() == EntityKind::NewExpr {
+            let list = e
+                .get_children()
+                .into_iter()
+                .find(|k| k.get_kind() == EntityKind::InitListExpr);
+            return Some(list.map_or_else(Vec::new, |l| {
+                l.get_children().into_iter().filter(is_expr).collect()
+            }));
+        }
+        let r = e
+            .get_reference()
+            .filter(|_| e.get_kind() == EntityKind::CallExpr)?;
+        if self.in_repo(&r) {
+            return None;
+        }
+        if r.get_kind() == EntityKind::Constructor {
+            return (!r.is_copy_constructor() && !r.is_move_constructor())
+                .then(|| self.fresh(*e.get_arguments()?.first()?))
+                .flatten();
+        }
+        match r.get_name()?.as_str() {
+            "make_unique" | "make_shared" => e.get_arguments(),
+            "malloc" | "calloc" => Some(Vec::new()),
+            _ => None,
         }
     }
 
@@ -1708,12 +2006,24 @@ impl Collect<'_> {
         if e.get_kind() == EntityKind::UnaryOperator {
             return self.field_object(e);
         }
+        // `u->fp`, `u.get()` on a standard smart pointer: the object it points to
+        if e.get_kind() == EntityKind::CallExpr
+            && e.get_reference()
+                .and_then(|r| r.get_name())
+                .is_some_and(|n| n == "operator->" || n == "get")
+            && let (Some(obj), _) = call_parts(&e)
+            && obj.get_type().is_some_and(smart)
+        {
+            return self.object(obj);
+        }
         let r = e.get_reference()?;
         let t = r.get_type()?.get_canonical_type();
         let usr = usr_of(&r);
         match r.get_kind() {
             EntityKind::ParmDecl if record_of(t).is_some() => param_key(&r),
-            EntityKind::VarDecl if t.get_kind() == TypeKind::Record => Some(format!("v:{usr}")),
+            EntityKind::VarDecl if t.get_kind() == TypeKind::Record && !smart(t) => {
+                Some(format!("v:{usr}"))
+            }
             EntityKind::VarDecl => self.fs.as_ref()?.aliases.get(&usr)?.clone(),
             EntityKind::FieldDecl if t.get_kind() == TypeKind::Record => {
                 match self.field_object(e) {
@@ -2052,9 +2362,15 @@ impl Collect<'_> {
                 }
                 None
             }
+            EntityKind::TypeAliasDecl | EntityKind::TypedefDecl | EntityKind::ParmDecl => {
+                let kids = e.get_children();
+                self.nttp(&kids);
+                Some(kids)
+            }
             EntityKind::CallExpr => {
                 self.call(e);
                 let kids = e.get_children();
+                self.nttp(&kids);
                 if let Some(first) = kids.first().copied().map(strip)
                     && first.get_kind() == EntityKind::DeclRefExpr
                     && first
@@ -2199,6 +2515,32 @@ impl Collect<'_> {
         let owner = self.fs.as_ref().map(|f| f.owner.clone());
         let at = at_of(&c);
         let r = c.get_reference();
+        // a value a call returns, a subscript reads or a choice gives, called: `get_fn()(x)`,
+        // `v[i]()`, `(ok ? f : g)()`, `(obj.fp)()`; the inner call is a call of its own
+        let first = c.get_children().into_iter().next();
+        if let Some(first) = first
+            && let callee = strip(first)
+            && match callee.get_kind() {
+                EntityKind::CallExpr | EntityKind::ConditionalOperator => true,
+                EntityKind::MemberRefExpr => callee
+                    .get_reference()
+                    .is_some_and(|f| f.get_kind() == EntityKind::FieldDecl),
+                _ => false,
+            }
+            && [first, callee]
+                .iter()
+                .any(|x| x.get_type().is_some_and(callable))
+            && r.is_none_or(|r| {
+                r.get_kind() != EntityKind::Constructor
+                    && r.get_name().as_deref() != Some("operator()")
+            })
+            && called_with_parens(&c)
+        {
+            if let Some(owner) = owner {
+                self.site(owner, at, SiteKind::Dyn, first, false, &c);
+            }
+            return;
+        }
         let (obj, args) = call_parts(&c);
         let Some(r) = r else {
             if let Some(owner) = owner {
@@ -2209,10 +2551,11 @@ impl Collect<'_> {
         let kind = r.get_kind();
         let name = r.get_name().unwrap_or_default();
         // a call through a function pointer variable, field or parameter
-        if matches!(
+        if (matches!(
             kind,
             EntityKind::VarDecl | EntityKind::ParmDecl | EntityKind::FieldDecl
         ) && r.get_type().is_some_and(callable)
+            || kind == EntityKind::NonTypeTemplateParameter)
             && called_with_parens(&c)
         {
             let callee = c.get_children().into_iter().next();
@@ -2226,7 +2569,9 @@ impl Collect<'_> {
         }
         let o = origin(r);
         let inside = self.in_repo(&o);
+        // `free(p)` releases the object; it does not change what its fields hold
         if kind == EntityKind::FunctionDecl
+            && name != "free"
             && let Some(owner) = &owner
             && r.get_definition().is_none()
         {
@@ -2274,7 +2619,9 @@ impl Collect<'_> {
             if self.fs.as_ref().is_some_and(|fs| fs.lambda == 0) {
                 self.out.launchers.insert(owner.usr.clone());
             }
-            self.spawn(owner.clone(), *arg, SiteKind::Spawn, &c, None);
+            // the payload is the worker's argument
+            let payload = k.args.get(index + 1..index + 2).unwrap_or_default();
+            self.spawn(owner.clone(), *arg, payload, SiteKind::Spawn, &c, None);
             return;
         }
         if inside {
@@ -2295,7 +2642,14 @@ impl Collect<'_> {
             && (strip(arg).get_kind() == EntityKind::LambdaExpr
                 || arg.get_type().is_some_and(|t| fnish(t, 0)))
         {
-            self.spawn(owner.clone(), arg, SiteKind::Spawn, c, Some(usr_of(&ctor)));
+            self.spawn(
+                owner.clone(),
+                arg,
+                &[],
+                SiteKind::Spawn,
+                c,
+                Some(usr_of(&ctor)),
+            );
         }
     }
 
@@ -2365,7 +2719,7 @@ impl Collect<'_> {
                 && !r.is_move_constructor()
                 && let Some(a) = k.args.first()
             {
-                self.spawn(owner, *a, SiteKind::Spawn, c, None);
+                self.spawn(owner, *a, &k.args[1..], SiteKind::Spawn, c, None);
             }
             return;
         }
@@ -2377,6 +2731,27 @@ impl Collect<'_> {
                 return;
             }
             let Some(obj) = k.obj else { return };
+            if let Some(a) = atomic(obj) {
+                // `a.store(f)`, `a.exchange(f)`; a compare-exchange stores `desired` or, failing,
+                // loads the value into `expected`
+                let stores = match (name, k.args.as_slice()) {
+                    ("store" | "exchange", [v, ..]) => vec![(a, *v)],
+                    (
+                        "compare_exchange_weak" | "compare_exchange_strong",
+                        [expected, desired, ..],
+                    ) => {
+                        vec![(a, *desired), (*expected, a)]
+                    }
+                    _ => Vec::new(),
+                };
+                for (to, from) in stores {
+                    let from = self.eval(from);
+                    for t in self.lhs(to) {
+                        self.flow(t, from.clone(), None, None);
+                    }
+                }
+                return;
+            }
             let ot = obj.get_type();
             let oclass = ot.and_then(std_class);
             if matches!(
@@ -2496,23 +2871,68 @@ impl Collect<'_> {
                 } else {
                     SiteKind::Spawn
                 };
-                self.spawn(owner, *a, kind, c, None);
+                self.spawn(owner, *a, &rest[1..], kind, c, None);
             }
             return;
         }
-        if std_name(&k.o).is_some_and(|n| PASS.contains(&n.as_str()))
+        let std = std_name(&k.o);
+        // passing a value on, comparing, swapping, pairing or finding it calls nothing
+        if std.as_deref().is_some_and(|n| {
+            PASS.contains(&n)
+                || matches!(
+                    n,
+                    "swap"
+                        | "exchange"
+                        | "addressof"
+                        | "make_pair"
+                        | "make_tuple"
+                        | "make_shared"
+                        | "make_unique"
+                        | "allocate_shared"
+                        | "forward_as_tuple"
+                        | "tie"
+                        | "find"
+                        | "count"
+                )
+        }) || name.starts_with("operator")
             || NOT_CALLBACK.contains(&name)
         {
             return;
         }
-        // a function handed to a function outside: called there, before it returns
-        let mut fns = Vec::new();
-        for a in args {
-            for v in self.eval(*a) {
-                if matches!(v, Val::Fn { .. }) {
-                    fns.push(v);
-                }
+        // a function handed to a function outside: called there, before it returns. The argument
+        // a known function calls takes any callable value (a variable, a field, a return value).
+        let last = args.len().saturating_sub(1);
+        let called = match (std.as_deref(), name) {
+            (Some("invoke" | "invoke_r"), _) => Some(0..=0),
+            (Some("lower_bound" | "upper_bound" | "equal_range" | "binary_search"), _) => {
+                Some(3..=3)
             }
+            (
+                Some(
+                    "sort" | "stable_sort" | "partial_sort" | "nth_element" | "min_element"
+                    | "max_element" | "minmax_element" | "for_each" | "count_if" | "find_if"
+                    | "find_if_not" | "all_of" | "any_of" | "none_of" | "remove_if"
+                    | "remove_copy_if" | "copy_if" | "partition" | "stable_partition" | "unique"
+                    | "transform",
+                ),
+                _,
+            ) => Some(last..=last),
+            (None, "qsort" | "qsort_s") => Some(3..=3),
+            (None, "qsort_r") => Some(3..=4),
+            (None, "bsearch") => Some(4..=4),
+            _ => None,
+        };
+        let mut fns = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let at = called.as_ref().map(|c| c.contains(&i));
+            if at == Some(false) {
+                continue;
+            }
+            let any = at == Some(true) && a.get_type().is_some_and(callable);
+            fns.extend(self.eval(*a).into_iter().filter(|v| {
+                matches!(v, Val::Fn { .. })
+                    || any && matches!(v, Val::Slot(_) | Val::Member { .. } | Val::Ret { .. })
+            }));
         }
         if fns.is_empty() {
             return;
@@ -2638,7 +3058,7 @@ impl Collect<'_> {
                 && let Some(a) = args.first()
             {
                 if let Some(owner) = owner {
-                    self.spawn(owner, *a, SiteKind::Spawn, c, None);
+                    self.spawn(owner, *a, &args[1..], SiteKind::Spawn, c, None);
                 }
                 return;
             }
@@ -2747,10 +3167,12 @@ impl Collect<'_> {
         });
     }
 
+    /// A thread start of `arg`, which the thread calls with `args`.
     fn spawn(
         &mut self,
         owner: Owner,
         arg: Entity,
+        args: &[Entity],
         kind: SiteKind,
         c: &Entity,
         constructor: Option<String>,
@@ -2792,6 +3214,30 @@ impl Collect<'_> {
             return;
         }
         let from = self.eval(a);
+        // A method's arguments come after its object; a `std::jthread` passes a worker that takes
+        // one its stop token first. A function object's parameters are not these positions.
+        let method = a
+            .get_type()
+            .is_some_and(|t| t.get_canonical_type().get_kind() == TypeKind::MemberPointer);
+        let entry = match a.get_kind() {
+            EntityKind::UnaryOperator => a.get_children().into_iter().find(is_expr).map(strip),
+            _ => Some(a),
+        };
+        let token = c.get_type().and_then(std_class).as_deref() == Some("jthread")
+            && entry
+                .and_then(|e| e.get_reference()?.get_arguments()?.first()?.get_type())
+                .and_then(std_class)
+                .as_deref()
+                == Some("stop_token");
+        let mut passed = Vec::new();
+        if !fn_object(a) {
+            for (i, x) in args.iter().skip(usize::from(method)).enumerate() {
+                let vals = self.eval(*x);
+                if !vals.is_empty() {
+                    passed.push((i + usize::from(token), vals));
+                }
+            }
+        }
         self.out.sites.push(Site {
             owner,
             at,
@@ -2805,7 +3251,7 @@ impl Collect<'_> {
             elem: None,
             name: None,
             callback: false,
-            args: Vec::new(),
+            args: passed,
             what: written(c),
         });
     }
@@ -2979,7 +3425,14 @@ fn usr_of(e: &Entity) -> String {
 /// parameters are the same slot).
 fn param_key(p: &Entity) -> Option<String> {
     let f = p.get_semantic_parent()?;
-    let i = f.get_arguments()?.iter().position(|a| a == p)?;
+    // a function template has no arguments to list: its parameters are its children
+    let params = f.get_arguments().unwrap_or_else(|| {
+        f.get_children()
+            .into_iter()
+            .filter(|k| k.get_kind() == EntityKind::ParmDecl)
+            .collect()
+    });
+    let i = params.iter().position(|a| a == p)?;
     let usr = origin(f).get_usr()?.0;
     Some(format!("p:{usr}#{i}"))
 }
@@ -3083,23 +3536,34 @@ impl<'a> Index<'a> {
         crate::pick_definition(list, &near, self.g.linked, file, |_| &[], owners)
     }
 
-    /// A function value's definition. A pure virtual method has none: its overrides.
+    /// A function value's definition, and its overrides when the value dispatches (a virtual
+    /// method's address) or has none (a pure virtual method).
     fn function(
         &self,
         usr: &str,
         def: &Option<(String, u32)>,
+        dynamic: bool,
         from: Option<usize>,
         unit: usize,
     ) -> Vec<usize> {
-        if let Some((f, l)) = def {
-            if let Some(&i) = self.exact.get(&(usr, f.as_str(), *l)) {
-                return vec![i];
-            }
-            if let Some(&i) = self.by_file.get(&(usr, f.as_str())) {
-                return vec![i];
-            }
+        let defined = def.as_ref().and_then(|(f, l)| {
+            let exact = self.exact.get(&(usr, f.as_str(), *l));
+            exact
+                .or_else(|| self.by_file.get(&(usr, f.as_str())))
+                .copied()
+        });
+        let mut out: Vec<usize> = defined
+            .or_else(|| self.pick(usr, from, unit))
+            .into_iter()
+            .collect();
+        if dynamic || !self.by_usr.contains_key(usr) {
+            out.extend(
+                self.overrides(usr)
+                    .into_iter()
+                    .filter_map(|o| self.pick(o, from, unit)),
+            );
         }
-        self.targets(usr, !self.by_usr.contains_key(usr), from, unit)
+        out
     }
 
     fn overrides(&self, usr: &str) -> Vec<&'a str> {
@@ -3175,8 +3639,8 @@ fn flows(
             }
             for v in &f.from {
                 match v {
-                    Val::Fn { usr, def } => {
-                        for i in ix.function(usr, def, None, unit) {
+                    Val::Fn { usr, def, dynamic } => {
+                        for i in ix.function(usr, def, *dynamic, None, unit) {
                             for t in &to {
                                 match held.get_mut(t.as_str()) {
                                     Some(h) => {
@@ -3258,8 +3722,8 @@ fn held_of(
     unit: usize,
 ) -> Vec<Reach> {
     match v {
-        Val::Fn { usr, def } => ix
-            .function(usr, def, Some(from), unit)
+        Val::Fn { usr, def, dynamic } => ix
+            .function(usr, def, *dynamic, Some(from), unit)
             .into_iter()
             .map(|i| (i, None, true))
             .collect(),
@@ -3279,10 +3743,12 @@ fn bind_args(
     held: &mut HashMap<String, Held>,
     next: &mut HashMap<String, Vec<String>>,
 ) {
+    let ctors = thread_ctors(tus);
     loop {
         let mut work = Vec::new();
         for (unit, tu) in tus.iter().enumerate() {
-            for s in tu.indirect.sites.iter().filter(|s| !s.args.is_empty()) {
+            let sites = tu.indirect.sites.iter();
+            for s in sites.filter(|s| !s.args.is_empty() && !rejected(s, &ctors)) {
                 let Some(from) = ix.owner(&s.owner) else {
                     continue;
                 };
@@ -3298,8 +3764,8 @@ fn bind_args(
                 {
                     let to = format!("p:{}#{i}", ix.g.defs[t].0);
                     for v in vals {
-                        if let Val::Fn { usr, def } = v {
-                            for f in ix.function(usr, def, Some(from), unit) {
+                        if let Val::Fn { usr, def, dynamic } = v {
+                            for f in ix.function(usr, def, *dynamic, Some(from), unit) {
                                 if held.entry(to.clone()).or_default().insert((f, None)) {
                                     work.push(to.clone());
                                 }
@@ -3321,6 +3787,23 @@ fn bind_args(
         }
         fixpoint(held, next, work);
     }
+}
+
+/// Constructors (and their records) whose methods start a thread.
+fn thread_ctors(tus: &[crate::parse::Tu]) -> HashSet<&str> {
+    let launchers: HashSet<_> = tus.iter().flat_map(|t| &t.indirect.launchers).collect();
+    tus.iter()
+        .flat_map(|t| &t.indirect.constructors)
+        .filter(|(_, _, methods)| methods.iter().any(|m| launchers.contains(m)))
+        .flat_map(|(ctor, record, _)| [ctor.as_str(), record.as_str()])
+        .collect()
+}
+
+/// A constructor's site whose constructor starts no thread: no spawn.
+fn rejected(s: &Site, thread_ctors: &HashSet<&str>) -> bool {
+    s.constructor
+        .as_deref()
+        .is_some_and(|c| !thread_ctors.contains(c))
 }
 
 /// Resolve a setter's receiver and callback against the same call, including forwarding wrappers.
@@ -3748,22 +4231,13 @@ fn site_edges(
     leafy: &HashSet<String>,
     report: &mut Report,
 ) -> (Vec<Found>, Vec<Timer>, Vec<String>) {
-    let launchers: HashSet<_> = tus.iter().flat_map(|t| &t.indirect.launchers).collect();
-    let thread_ctors: HashSet<_> = tus
-        .iter()
-        .flat_map(|t| &t.indirect.constructors)
-        .filter(|(_, _, methods)| methods.iter().any(|m| launchers.contains(m)))
-        .flat_map(|(ctor, record, _)| [ctor, record])
-        .collect();
+    let thread_ctors = thread_ctors(tus);
     let bindings = Bindings::new(tus, ix, held);
     let mut sites: Vec<(usize, usize, &Site)> = Vec::new();
     let mut seen = HashSet::new();
     for (unit, tu) in tus.iter().enumerate() {
         for s in &tu.indirect.sites {
-            if s.constructor
-                .as_ref()
-                .is_some_and(|ctor| !thread_ctors.contains(ctor))
-            {
+            if rejected(s, &thread_ctors) {
                 continue;
             }
             let Some(from) = ix.owner(&s.owner) else {
@@ -4302,6 +4776,263 @@ mod tests {
                 "p + q + r + s",
                 "p + q + r",
                 "p + q",
+            ]
+        );
+    }
+
+    /// Parses `source` as the only file of a repository with real libclang and resolves it: the
+    /// unit, and the edges of its calls through a value as `caller -> callee`.
+    fn resolved(name: &str, source: &str) -> (crate::parse::Tu, Vec<String>) {
+        crate::libclang_available().expect("libclang");
+        let dir = std::env::temp_dir().join(format!("atlas-cpp-ind-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.cpp"), source).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let file = root.join("a.cpp");
+        let scope = Scope {
+            root: root.clone(),
+            exclude: Vec::new(),
+            generated: Vec::new(),
+            public: Vec::new(),
+        };
+        let unit = crate::parse::Unit {
+            args: vec![
+                "clang++".into(),
+                "-std=c++20".into(),
+                "-c".into(),
+                file.display().to_string(),
+            ],
+            file,
+            dir: root,
+        };
+        let tu = {
+            let _guard = crate::lock();
+            crate::parse::Parser::new().unwrap().parse(&unit, &scope)
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+        let mut tus = vec![tu];
+        crate::member_ptr::bind(&mut tus);
+        let defs = &tus[0].defs;
+        let r = resolve(
+            &tus,
+            &Graph {
+                defs: defs
+                    .iter()
+                    .map(|d| (d.usr.as_str(), d.file.as_str(), d.start.line, 0))
+                    .collect(),
+                unit_targets: &[Some(0)],
+                linked: &[BTreeSet::new()],
+                bases: &HashMap::new(),
+            },
+        );
+        let name = |i: usize| {
+            [&defs[i].scope[..], std::slice::from_ref(&defs[i].name)]
+                .concat()
+                .join("::")
+        };
+        let mut edges: Vec<String> = r
+            .edges
+            .iter()
+            .filter(|e| matches!(e.kind, EdgeKind::Dyn))
+            .map(|e| format!("{} -> {}", name(e.from), name(e.to)))
+            .collect();
+        edges.sort();
+        edges.dedup();
+        let tu = tus.pop().unwrap();
+        (tu, edges)
+    }
+
+    #[test]
+    fn iterator_into_a_map_of_functions_reads_its_slot() {
+        let (tu, edges) = resolved(
+            "iter",
+            r#"
+#include <cstdint>
+#include <map>
+#include <unordered_map>
+typedef void (*Handler)(void*);
+void on_exit(void*) {}
+void unrelated(void*) {}
+struct Reg {
+  std::unordered_map<uint32_t, Handler> handler_map_;
+  std::unordered_map<uint32_t, Handler> other_;
+  void Set(uint32_t id, Handler h) { handler_map_[id] = h; }
+  void Other() { other_[2] = unrelated; }
+  Handler Get(uint32_t id) {
+    auto iter = handler_map_.find(id);
+    if (iter == handler_map_.end()) return nullptr;
+    return iter->second;
+  }
+};
+Reg reg;
+void setup() { reg.Set(1, on_exit); }
+void reclaim(void* p) {
+  Handler h = reg.Get(1);
+  if (h) h(p);
+}
+int count(std::map<int, int>& m) {
+  auto it = m.find(1);
+  return it->second;
+}
+"#,
+        );
+        assert_eq!(edges, ["reclaim -> on_exit"]);
+        let to = |end: &str| tu.indirect.flows.iter().any(|f| f.to.ends_with(end));
+        assert!(to("@iter"));
+        assert!(!to("@it"));
+    }
+
+    #[test]
+    fn atomic_function_pointers() {
+        let (_, edges) = resolved(
+            "atomic",
+            r#"
+#include <atomic>
+typedef void (*Fn)();
+void a() {}
+void b() {}
+void c() {}
+void d() {}
+void e() {}
+void z() {}
+std::atomic<Fn> s, x, w, g;
+std::atomic<int> n;
+void set_s() { s.store(a); }
+void call_s() { Fn f = s.load(); f(); }
+void swap_x() { Fn old = x.exchange(b); old(); }
+void call_x() { Fn f = x.load(); f(); }
+void cas_w() { Fn expected = nullptr; w.compare_exchange_weak(expected, c); }
+void call_w() { Fn f = w.load(); f(); }
+void set_g() { g.store(e); }
+void cas_g() { Fn expected = nullptr; g.compare_exchange_strong(expected, d); expected(); }
+void ints() { Fn f = z; n.store(n.load() + n.exchange(2)); f(); }
+"#,
+        );
+        assert_eq!(
+            edges,
+            [
+                "call_s -> a",
+                "call_w -> c",
+                "call_x -> b",
+                "cas_g -> d",
+                "cas_g -> e",
+                "ints -> z",
+                "swap_x -> b",
+            ]
+        );
+    }
+
+    #[test]
+    fn fresh_heap_objects_keep_their_own_fields() {
+        let (_, edges) = resolved(
+            "fresh",
+            r#"
+#include <cstdlib>
+#include <memory>
+typedef void (*Fn)();
+void f1() {}
+void f2() {}
+void f3() {}
+void f4() {}
+void f5() {}
+void f6() {}
+void f7() {}
+void f8() {}
+void g1() {}
+void g2() {}
+struct R { Fn fp; };
+struct S { Fn fp; };
+void use_new() {
+  R* p = new R{f1};
+  R* q = new R{f2};
+  p->fp();
+  delete q;
+  delete p;
+}
+void use_malloc() {
+  R* p = (R*)malloc(sizeof(R));
+  R* q = (R*)malloc(sizeof(R));
+  p->fp = f3;
+  q->fp = f4;
+  free(q);
+  p->fp();
+  free(p);
+}
+void use_make() {
+  auto u = std::make_unique<R>(f5);
+  auto v = std::make_shared<R>(f6);
+  u->fp();
+}
+void use_get() {
+  std::unique_ptr<R> s = std::make_unique<R>();
+  auto t = std::make_unique<R>();
+  s->fp = f7;
+  t->fp = f8;
+  s.get()->fp();
+}
+void reassign() {
+  S* p = new S{g1};
+  S* q = p;
+  p = new S{g2};
+  q->fp();
+}
+"#,
+        );
+        assert_eq!(
+            edges,
+            [
+                "reassign -> g1",
+                "use_get -> f7",
+                "use_make -> f5",
+                "use_malloc -> f3",
+                "use_new -> f1",
+            ]
+        );
+    }
+
+    #[test]
+    fn functions_written_as_template_arguments() {
+        let (_, edges) = resolved(
+            "nttp",
+            r#"
+#include <memory>
+struct B {
+  void f(int*) {}
+  void g(int*) {}
+  void h(int*) {}
+};
+void free_a(B*, int*) {}
+void free_b(B*, int*) {}
+template <typename T, typename Owner, void (Owner::*Fn)(T*)>
+struct ManagedPtr {
+  Owner* owner_;
+  T* ptr_;
+  void Free() { (owner_->*Fn)(ptr_); }
+};
+template <typename T, typename Owner, auto Fn>
+struct Cleanup {
+  Cleanup(Owner* o, T* p) : owner_(o), ptr_(p) {}
+  Owner* owner_;
+  T* ptr_;
+  void Free() { Fn(owner_, ptr_); }
+};
+using P = ManagedPtr<int, B, &B::f>;
+std::unique_ptr<ManagedPtr<int, B, &B::g>> nested;
+typedef Cleanup<int, B, free_a> C;
+Cleanup<int, B, &free_b> made(nullptr, nullptr);
+void take(B* b) { (b->*(&B::h))(nullptr); }
+"#,
+        );
+        assert_eq!(
+            edges,
+            [
+                "Cleanup::Free -> free_a",
+                "Cleanup::Free -> free_b",
+                "ManagedPtr::Free -> B::f",
+                "ManagedPtr::Free -> B::g",
+                "take -> B::h",
             ]
         );
     }

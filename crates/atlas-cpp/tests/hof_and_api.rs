@@ -1,4 +1,4 @@
-use atlas_cpp::{Built, Options, build};
+use atlas_cpp::{Built, Extra, Options, build, build_with, cache::Cache};
 use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
@@ -19,12 +19,13 @@ fn fixture(name: &str, files: &[(&str, &str)], stage: bool) -> Built {
     for &(path, contents) in files {
         let file = src.join(path);
         write(&file, contents);
-        if path.ends_with(".c") || path.ends_with(".cpp") {
-            let (cc, std) = if path.ends_with(".c") {
-                ("clang", "-std=c11")
-            } else {
-                ("clang++", "-std=c++20")
-            };
+        let compiler = match path.rsplit('.').next() {
+            Some("c") => Some(("clang", "-std=c11")),
+            Some("cpp") => Some(("clang++", "-std=c++20")),
+            Some("cc") => Some(("clang++", "-std=c++23")),
+            _ => None,
+        };
+        if let Some((cc, std)) = compiler {
             commands.push(
                 json!({"directory":src, "file":file,"arguments":[cc,std,"-Iinclude","-c",file]}),
             );
@@ -582,6 +583,11 @@ void sync(std::vector<Sync>& v) { v.emplace_back([] { work(); }); }
     assert!(targets(&b, "observe_start", "spawn").is_empty());
     assert!(targets(&b, "sync", "spawn").is_empty());
     assert!(targets(&b, "sync", "call").contains(&"work"));
+    // the template constructor's parameters carry the entry to the field the trampoline calls
+    assert_eq!(
+        targets(&b, "Runner::trampoline", "dyn"),
+        ["Job::go", "work"]
+    );
 }
 
 #[test]
@@ -1009,4 +1015,442 @@ int main(int n, char **v) {
             "{label}"
         );
     }
+}
+
+#[test]
+fn values_returned_read_or_chosen_are_called_with_the_outer_arguments() {
+    let b = fixture(
+        "outer",
+        &[(
+            "outer.cpp",
+            r#"
+#include <map>
+#include <vector>
+using Cb = void (*)();
+using Setup = void (*)(int);
+using Sink = void (*)(Cb);
+void leaf() {}
+void f1() {}
+void g1() {}
+void setup(int) {}
+void sink(Cb cb) { cb(); }
+void sink2(Cb cb) { cb(); }
+Setup saved;
+Sink factory(Setup s) { saved = s; return sink; }
+void later() { saved(1); }
+void use_ret() { factory(setup)(leaf); }
+void use_cond(bool ok) { (ok ? f1 : g1)(); }
+std::map<int, Sink> table;
+std::vector<Cb> list;
+void fill() { table[1] = sink2; list.push_back(f1); }
+void use_map(int k) { table[k](leaf); }
+void use_vec(int i) { list[i](); }
+struct Obj { Cb fp; };
+void set_obj(Obj& o) { o.fp = g1; }
+void use_field(Obj& o) { (o.fp)(); }
+template <class T> void dep(T a) { a.b()(); }
+"#,
+        )],
+        false,
+    );
+    assert_eq!(targets(&b, "use_ret", "dyn"), ["sink"]);
+    assert_eq!(targets(&b, "use_ret", "call"), ["factory"]);
+    assert_eq!(targets(&b, "sink", "dyn"), ["leaf"]);
+    // the outer argument is not the factory's
+    assert_eq!(targets(&b, "later", "dyn"), ["setup"]);
+    assert_eq!(targets(&b, "use_cond", "dyn"), ["f1", "g1"]);
+    assert_eq!(targets(&b, "use_map", "dyn"), ["sink2"]);
+    assert!(targets(&b, "use_map", "call").is_empty());
+    assert_eq!(targets(&b, "sink2", "dyn"), ["leaf"]);
+    assert_eq!(targets(&b, "use_vec", "dyn"), ["f1"]);
+    assert_eq!(targets(&b, "use_field", "dyn"), ["g1"]);
+    assert_eq!(
+        b.report.indirect.unresolved, 0,
+        "{:?}",
+        b.report.indirect.unresolved_at
+    );
+    assert_eq!(b.report.call_sites.indirect, 8, "{:?}", b.report.call_sites);
+}
+
+#[test]
+fn library_callbacks_are_called_only_at_their_position() {
+    let b = fixture(
+        "api",
+        &[(
+            "api.cc",
+            r#"
+#include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <utility>
+#include <vector>
+using Cmp = int (*)(const void*, const void*);
+using Less = bool (*)(int, int);
+int by_size(const void*, const void*) { return 0; }
+int by_name(const void*, const void*) { return 1; }
+bool less_than(int a, int b) { return a < b; }
+void task() {}
+int ret_task() { return 1; }
+void sink(void (*)()) {}
+Cmp pick_cmp() { return by_name; }
+struct Opts { Less less; };
+void c_sort(int* xs, size_t n) { Cmp cmp = by_size; qsort(xs, n, sizeof(int), cmp); }
+void ret_sort(int* xs, size_t n) { qsort(xs, n, sizeof(int), pick_cmp()); }
+void std_sort(std::vector<int>& v, Opts& o) { o.less = less_than; std::sort(v.begin(), v.end(), o.less); }
+void inv() { auto cb = task; std::invoke(cb); }
+void inv_r() { auto cb = ret_task; std::invoke_r<int>(cb); }
+void inv_sink() { auto cb = task; std::invoke(sink, cb); }
+void find_it(std::vector<void (*)()>& v) { std::find(v.begin(), v.end(), &task); }
+void cmp_null() { std::function<void()> sf = task; if (sf == nullptr) {} }
+void free_it() { auto out = (void (**)())malloc(8); *out = task; free(out); }
+void swap_it() { auto a = task; auto b = task; std::swap(a, b); }
+void pair_it() { auto p = std::make_pair(&task, 1); }
+"#,
+        )],
+        false,
+    );
+    for (caller, called) in [
+        ("c_sort", &["by_size"][..]),
+        ("ret_sort", &["by_name", "pick_cmp"]),
+        ("std_sort", &["less_than"]),
+        ("inv", &["task"]),
+        ("inv_r", &["ret_task"]),
+        ("inv_sink", &["sink"]),
+    ] {
+        assert_eq!(targets(&b, caller, "call"), called, "{caller}");
+    }
+    for f in ["find_it", "cmp_null", "free_it", "swap_it", "pair_it"] {
+        assert!(targets(&b, f, "call").is_empty(), "{f}");
+    }
+}
+
+#[test]
+fn virtual_method_addresses_reach_overrides_unless_qualified() {
+    let b = fixture(
+        "virtual",
+        &[(
+            "virt.cpp",
+            r#"
+#include <functional>
+#include <thread>
+struct Base { virtual ~Base() = default; virtual void h() {} };
+struct Derived : Base { void h() override {} };
+void via_pm(Base& b, void (Base::*pm)()) { (b.*pm)(); }
+void use_pm(Base& b) { via_pm(b, &Base::h); }
+void use_bind(Base* p) { auto b = std::bind(&Base::h, p); b(); }
+void use_thread(Base* p) { std::thread t(&Base::h, p); t.join(); }
+void run_lambda(const std::function<void()>& f) { f(); }
+void use_qualified(Base& b) { run_lambda([&b] { b.Base::h(); }); }
+void use_dynamic(Base& b) { run_lambda([&b] { b.h(); }); }
+"#,
+        )],
+        false,
+    );
+    for f in ["use_pm", "use_bind", "use_dynamic"] {
+        assert_eq!(targets(&b, f, "dyn"), ["Base::h", "Derived::h"], "{f}");
+    }
+    assert_eq!(
+        targets(&b, "use_thread", "spawn"),
+        ["Base::h", "Derived::h"]
+    );
+    assert!(targets(&b, "use_qualified", "dyn").is_empty());
+    assert_eq!(
+        targets(&b, "use_qualified", "call"),
+        ["Base::h", "run_lambda"]
+    );
+    for f in ["via_pm", "run_lambda"] {
+        assert!(targets(&b, f, "dyn").is_empty(), "{f}");
+    }
+}
+
+#[test]
+fn lambdas_stand_for_the_values_they_call() {
+    let b = fixture(
+        "lambda-values",
+        &[
+            (
+                "lam.cpp",
+                r#"
+#include <functional>
+using Cb = void (*)();
+void work() {}
+void other() {}
+void never() {}
+void run(const std::function<void()>& f) { f(); }
+void cap(Cb cb) { run([cb] { cb(); }); }
+void use_cap() { cap(work); }
+void sf_call(std::function<void()> sf) { run([sf] { sf(); }); }
+void use_sf() { sf_call(other); }
+struct S { void m() {} };
+void pm_call(S& s, void (S::*pm)()) { run([&] { (s.*pm)(); }); }
+void use_pm(S& s) { pm_call(s, &S::m); }
+void nested() { run([] { auto inner = [] { never(); }; }); }
+"#,
+            ),
+            (
+                "mixed.cpp",
+                r#"
+#include <cstdio>
+#include <functional>
+using Cb = void (*)();
+void run2(const std::function<void()>& f) { f(); }
+void unknown_cb(Cb cb) { run2([cb] { puts("x"); cb(); }); }
+"#,
+            ),
+        ],
+        false,
+    );
+    // the lambda's caller and the caller that supplies the value both reach it; `run` does not
+    for (f, to) in [
+        ("cap", "work"),
+        ("use_cap", "work"),
+        ("sf_call", "other"),
+        ("use_sf", "other"),
+        ("pm_call", "S::m"),
+        ("use_pm", "S::m"),
+    ] {
+        assert_eq!(targets(&b, f, "dyn"), [to], "{f}");
+    }
+    assert!(targets(&b, "run", "dyn").is_empty());
+    // a lambda the outer one only makes is not called
+    assert!(targets(&b, "nested", "dyn").is_empty());
+    // a lambda calling a value nobody supplies is no leaf: its site stays unresolved
+    assert_eq!(
+        b.report.indirect.unresolved_at,
+        ["mixed.cpp:5 f", "mixed.cpp:6 cb"]
+    );
+}
+
+#[test]
+fn thread_starts_pass_their_arguments_to_the_workers_parameters() {
+    let b = fixture(
+        "spawn-args",
+        &[(
+            "spawn.cpp",
+            r#"
+#include <functional>
+#include <future>
+#include <stop_token>
+#include <thread>
+#ifdef _WIN32
+#include <process.h>
+#include <windows.h>
+#else
+#define WINAPI
+#define __stdcall
+using DWORD = unsigned long;
+extern "C" unsigned long _beginthreadex(void*, unsigned, unsigned (*)(void*), void*, unsigned, unsigned*);
+extern "C" void* CreateThread(void*, unsigned long, DWORD (*)(void*), void*, unsigned long, DWORD*);
+#endif
+extern "C" int pthread_create(void*, const void*, void *(*)(void *), void *);
+using Cb = void (*)();
+void job1() {} void job2() {} void job3() {} void job4() {} void job5() {} void job6() {} void job7() {} void job8() {}
+void *p_entry(void *arg) { reinterpret_cast<Cb>(arg)(); return nullptr; }
+void p_start() { long t; pthread_create(&t, nullptr, p_entry, reinterpret_cast<void *>(job1)); }
+DWORD WINAPI w_entry(void *arg) { reinterpret_cast<Cb>(arg)(); return 0; }
+void w_start() { CreateThread(0, 0, &w_entry, reinterpret_cast<void *>(job2), 0, 0); }
+unsigned __stdcall b_entry(void *arg) { reinterpret_cast<Cb>(arg)(); return 0; }
+void b_start() { _beginthreadex(0, 0, &b_entry, reinterpret_cast<void *>(job3), 0, 0); }
+struct B { void run(Cb& cb) { cb(); } void empty() {} };
+void m_start(B& b) { Cb cb = job4; std::thread t(&B::run, &b, std::ref(cb)); t.join(); std::thread e(&B::empty, &b); e.join(); }
+void j_entry(std::stop_token st, Cb cb) { cb(); }
+void j_plain(Cb cb) { cb(); }
+void j_start() { std::jthread t(j_entry, job5); std::jthread u(j_plain, job6); }
+void a_entry(Cb cb) { cb(); }
+void a_start() { auto f = std::async(std::launch::async, a_entry, job7); }
+void h_entry(Cb cb) { cb(); }
+struct Holder { template <class F, class... A> Holder(F f, A... a) {} };
+void h_start() { Holder h(h_entry, job8); }
+"#,
+        )],
+        false,
+    );
+    for (start, entries) in [
+        ("p_start", &["p_entry"][..]),
+        ("w_start", &["w_entry"]),
+        ("b_start", &["b_entry"]),
+        ("m_start", &["B::empty", "B::run"]),
+        ("j_start", &["j_entry", "j_plain"]),
+        ("a_start", &["a_entry"]),
+    ] {
+        assert_eq!(targets(&b, start, "spawn"), entries, "{start}");
+    }
+    for (entry, job) in [
+        ("p_entry", "job1"),
+        ("w_entry", "job2"),
+        ("b_entry", "job3"),
+        ("B::run", "job4"),
+        ("j_entry", "job5"),
+        ("j_plain", "job6"),
+        ("a_entry", "job7"),
+    ] {
+        assert_eq!(targets(&b, entry, "dyn"), [job], "{entry}");
+    }
+    // a constructor that starts no thread hands nothing to the function it is given
+    assert!(targets(&b, "h_start", "spawn").is_empty());
+    assert!(targets(&b, "h_entry", "dyn").is_empty());
+    assert_eq!(b.report.indirect.unresolved_at, ["spawn.cpp:32 cb"]);
+}
+
+#[test]
+fn atomic_immediate_calls_and_make_unique_integrate_cleanly() {
+    let b = fixture(
+        "atomic_immediate",
+        &[(
+            "atom.cpp",
+            r#"
+#include <atomic>
+#include <memory>
+using Fn = void (*)();
+void f1() {}
+void f2() {}
+void f3() {}
+std::atomic<Fn> g_cb{f1};
+void call_load() { g_cb.load()(); }
+void call_exchange() { g_cb.exchange(f2)(); }
+struct Holder { Fn fp; };
+void use_make() {
+    auto h = std::make_unique<Holder>(Holder{f3});
+    h->fp();
+}
+"#,
+        )],
+        false,
+    );
+    assert_eq!(targets(&b, "call_load", "dyn"), ["f1", "f2"]);
+    assert_eq!(targets(&b, "call_exchange", "dyn"), ["f1", "f2"]);
+    assert_eq!(targets(&b, "use_make", "dyn"), ["f3"]);
+    assert!(
+        targets(&b, "use_make", "call").is_empty(),
+        "make_unique should not emit a Call edge: {:?}",
+        targets(&b, "use_make", "call")
+    );
+    assert!(b.report.indirect.unresolved_at.is_empty());
+}
+
+#[test]
+fn nttp_virtual_member_pointer_expands_overrides() {
+    let b = fixture(
+        "nttp_virtual",
+        &[(
+            "managed.cpp",
+            r#"
+struct Compressor {
+    virtual ~Compressor() = default;
+    virtual void ReleaseWorkingArea(void* p) {}
+    virtual void Keep(void* p) {}
+};
+struct LZ4Compressor : Compressor {
+    void ReleaseWorkingArea(void* p) override {}
+    void Keep(void* p) override {}
+};
+struct ZstdCompressor : Compressor {
+    void ReleaseWorkingArea(void* p) override {}
+};
+template <class T, class Owner, void (Owner::*Fn)(T*)>
+struct ManagedPtr {
+    Owner* owner_ = nullptr;
+    T* ptr_ = nullptr;
+    void Free() {
+        if (ptr_) {
+            (owner_->*Fn)(ptr_);
+        }
+    }
+};
+using CompressorArea = ManagedPtr<void, Compressor, &Compressor::ReleaseWorkingArea>;
+void use_area(CompressorArea& a) { a.Free(); }
+"#,
+        )],
+        false,
+    );
+    assert_eq!(
+        targets(&b, "ManagedPtr::Free", "dyn"),
+        [
+            "Compressor::ReleaseWorkingArea",
+            "LZ4Compressor::ReleaseWorkingArea",
+            "ZstdCompressor::ReleaseWorkingArea",
+        ]
+    );
+    assert!(b.report.indirect.unresolved_at.is_empty());
+}
+
+#[test]
+fn spawn_arguments_survive_cache_round_trip() {
+    let tmp = std::env::temp_dir().join(format!("atlas-cb-spawn-cache-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let src = tmp.join("src");
+    let cache_dir = tmp.join("cache");
+    fs::create_dir_all(&src).unwrap();
+    let file = src.join("spawn.cpp");
+    fs::write(
+        &file,
+        r#"
+#include <functional>
+#include <thread>
+using Cb = void (*)();
+void task_a() {}
+void task_b() {}
+struct Worker { void run(Cb& cb) { cb(); } };
+void start_member(Worker& w) {
+    Cb cb = task_a;
+    std::thread t(&Worker::run, &w, std::ref(cb));
+    t.join();
+}
+void j_worker(std::stop_token, Cb cb) { cb(); }
+void start_jthread() { std::jthread t(j_worker, task_b); }
+"#,
+    )
+    .unwrap();
+    let db = tmp.join("compile_commands.json");
+    fs::write(
+        &db,
+        serde_json::to_vec(&[json!({
+            "directory": src,
+            "file": file,
+            "arguments": ["clang++", "-std=c++20", "-c", file],
+        })])
+        .unwrap(),
+    )
+    .unwrap();
+    let opts = Options {
+        dir: src,
+        compile_commands: Some(db),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: "spawn_cache".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &Config::default(),
+    };
+    let cache = Cache::open(&cache_dir).unwrap();
+    let extra = Extra {
+        cache: Some(&cache),
+        ..Extra::default()
+    };
+    let cold = build_with(&opts, &extra).unwrap();
+    let warm = build_with(&opts, &extra).unwrap();
+    assert_eq!(cold.report.units_with_errors, 0, "{:?}", cold.report.errors);
+    assert_eq!(warm.report.units_with_errors, 0, "{:?}", warm.report.errors);
+    assert_eq!(cold.report.cache.as_ref().unwrap().parsed, 1);
+    assert_eq!(cold.report.cache.as_ref().unwrap().stored, 1);
+    assert_eq!(warm.report.cache.as_ref().unwrap().hits, 1);
+    assert_eq!(warm.report.cache.as_ref().unwrap().parsed, 0);
+    for built in [&cold, &warm] {
+        assert_eq!(targets(built, "start_member", "spawn"), ["Worker::run"]);
+        assert_eq!(targets(built, "Worker::run", "dyn"), ["task_a"]);
+        assert_eq!(targets(built, "start_jthread", "spawn"), ["j_worker"]);
+        assert_eq!(targets(built, "j_worker", "dyn"), ["task_b"]);
+        assert!(built.report.indirect.unresolved_at.is_empty());
+    }
+    fs::remove_dir_all(&tmp).unwrap();
 }
