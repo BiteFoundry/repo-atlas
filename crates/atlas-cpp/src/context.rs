@@ -3,7 +3,7 @@ use super::*;
 use std::collections::VecDeque;
 
 type Nodes = BTreeSet<usize>;
-type Entry<'a> = (usize, Option<usize>, Option<&'a str>); // node, receiver's caller, template key
+type Entry<'a> = (usize, Option<poly::RecvStateId>, Option<&'a str>); // node, receiver state, template key
 
 fn expand<T: Copy + Ord>(
     set: &mut BTreeSet<T>,
@@ -23,6 +23,7 @@ pub(super) fn apply(
     p: &Placed,
     units: &[(String, Unit)],
     tus: &[Tu],
+    test_units: &[bool],
     bases: &HashMap<String, Vec<String>>,
     commands: &[Command],
     edges: &mut Vec<Edge>,
@@ -37,6 +38,7 @@ pub(super) fn apply(
         outgoing[u].push(i);
         incoming[v].push(u);
     }
+    let prod = |unit: usize| !test_units.get(unit).copied().unwrap_or(false);
     // each unit's targets, every one that compiles its file
     let unit_owners: Vec<&[usize]> = units
         .iter()
@@ -44,16 +46,19 @@ pub(super) fn apply(
         .collect();
     let mut owners = Vec::new();
     let mut makers = Vec::new();
-    for def in p.merged {
+    let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, def) in p.merged.iter().enumerate() {
+        by_usr.entry(&def.def.usr).or_default().push(i);
+        // A test function keeps its test targets, which no program links.
+        let tested = def.units.iter().all(|&unit| !prod(unit));
+        let kept = def.units.iter().filter(|&&unit| tested || prod(unit));
         owners.push(
-            def.units
-                .iter()
-                .flat_map(|&unit| unit_owners[unit])
+            kept.flat_map(|&unit| unit_owners[unit])
                 .copied()
                 .collect::<Nodes>(),
         );
         let mut made = BTreeSet::new();
-        for &unit in &def.units {
+        for &unit in def.units.iter().filter(|&&unit| prod(unit)) {
             made.extend(tus[unit].poly.made_in(&def.def.usr));
         }
         makers.push(made);
@@ -62,7 +67,7 @@ pub(super) fn apply(
     let mut methods = HashMap::new();
     let mut universe = BTreeSet::new();
     let mut witnessed = Vec::new();
-    for tu in tus {
+    for (_, tu) in tus.iter().enumerate().filter(|&(i, _)| prod(i)) {
         for (u, xs) in &tu.poly.contains {
             contents.entry(u).or_default().extend(xs);
         }
@@ -84,9 +89,9 @@ pub(super) fn apply(
             }
         }
     }
-    let receivers = poly::receiver_blocks(tus, p.merged, bases);
+    let receivers = poly::ReceiverPlan::new(tus, test_units, p.merged, bases);
     // A concrete subclass no unit constructs is outside the universe, yet still never made.
-    let concrete = poly::concrete(tus);
+    let concrete = poly::concrete(tus, test_units);
     let mut classes = Vec::new();
     let mut ordinary = Vec::new();
     for (e, &(u, v)) in edges.iter().zip(&pairs) {
@@ -102,13 +107,10 @@ pub(super) fn apply(
         }));
     }
     // Both the maker fixed point and the final traversal must follow the same receiver paths.
-    let entries = |i: usize, caller: Option<usize>, template: Option<&str>| {
+    let entries = |i: usize, recv: Option<poly::RecvStateId>, template: Option<&str>| {
         let (u, v) = pairs[i];
-        let blocked = ordinary[i]
-            && caller
-                .and_then(|c| receivers.get(&(c, u)))
-                .is_some_and(|set| set.contains(&p.merged[v].def.usr));
-        let next = receivers.contains_key(&(u, v)).then_some(u);
+        let blocked = ordinary[i] && receivers.blocks(recv, &p.merged[v].def.usr);
+        let next = receivers.enter(recv, u, v);
         edges[i]
             .step_ctx(template)
             .into_iter()
@@ -122,15 +124,56 @@ pub(super) fn apply(
         .enumerate()
         .map(|(i, t)| (&t.id, i))
         .collect();
+    let executable = |t: &usize| p.targets.list[*t].executable;
+    // each executable's mains: the roots of its `bin:` commands
+    let mut mains_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for c in commands.iter().filter(|c| c.id.starts_with("bin:")) {
+        let root = ids[&c.root];
+        for &t in &owners[root] {
+            if executable(&t) {
+                mains_of.entry(t).or_default().push(root);
+            }
+        }
+    }
+    // A `bin:` main enters its program alone. A handler only executables compile runs after
+    // their mains; without a main for each, only their links narrow it. A root another kind of
+    // entry (an FFI export) also starts stays open to every consumer.
+    let after_main = |c: &Command| {
+        matches!(
+            c.group.as_str(),
+            "CLI" | "HTTP API" | "gRPC" | "내부 트리거"
+        )
+    };
+    let open: HashSet<_> = commands
+        .iter()
+        .filter(|c| !c.id.starts_with("bin:") && !after_main(c))
+        .map(|c| ids[&c.root])
+        .collect();
+    let mut entered = HashSet::new();
+    let mut jobs = Vec::new();
+    for c in commands {
+        let root = ids[&c.root];
+        let exes = &owners[root];
+        if !entered.insert(root) {
+            continue;
+        }
+        if c.id.starts_with("bin:") {
+            jobs.push((root, vec![root], true));
+        } else if !open.contains(&root) && !exes.is_empty() && exes.iter().all(executable) {
+            let mut seeds: Vec<_> = exes
+                .iter()
+                .flat_map(|t| mains_of.get(t))
+                .flatten()
+                .copied()
+                .collect();
+            seeds.push(root);
+            jobs.push((root, seeds, exes.iter().all(|t| mains_of.contains_key(t))));
+        }
+    }
     // A program's linked targets, the edges it cuts and the live callers of those, each read
     // from the shared graph alone.
-    let program = |cmd: &Command| {
-        let root = ids[&cmd.root];
-        let mut executables = owners[root]
-            .iter()
-            .copied()
-            .filter(|&t| p.targets.list[t].executable)
-            .peekable();
+    let program = |&(root, ref seeds, makes): &(usize, Vec<usize>, bool)| {
+        let mut executables = owners[root].iter().copied().filter(executable).peekable();
         let mut linked = Nodes::new();
         if executables.peek().is_some() {
             expand(&mut linked, executables, |u, q| {
@@ -143,16 +186,27 @@ pub(super) fn apply(
         }
         let foreign = |v: usize| !owners[v].is_empty() && owners[v].is_disjoint(&linked);
         let mut made = BTreeSet::new();
-        for (i, tu) in tus.iter().enumerate() {
-            let owners = unit_owners[i];
-            if owners.is_empty() || owners.iter().any(|t| linked.contains(t)) {
-                expand(&mut made, tu.poly.made_in(""), children);
+        let mut queue: Vec<Entry> = Vec::new();
+        // Without a main for each executable, what its handler's objects are is unknown.
+        if makes {
+            queue.extend(seeds.iter().map(|&s| (s, None, None)));
+            for (i, tu) in tus.iter().enumerate() {
+                let owners = unit_owners[i];
+                if prod(i) && (owners.is_empty() || owners.iter().any(|t| linked.contains(t))) {
+                    expand(&mut made, tu.poly.made_in(""), children);
+                    // what namespace-scope initializers and constructor attributes run first
+                    let init = tu
+                        .poly
+                        .init_calls
+                        .iter()
+                        .flat_map(|u| by_usr.get(u.as_str()));
+                    queue.extend(init.flatten().map(|&n| (n, None, None)));
+                }
             }
         }
         let mut waiting: HashMap<_, Vec<Entry>> = HashMap::new();
-        let mut queue = vec![(root, None, None)];
         let mut seen = HashSet::new();
-        while let Some(entry @ (u, caller, tpl)) = queue.pop() {
+        while let Some(entry @ (u, recv, tpl)) = queue.pop() {
             if !seen.insert(entry) {
                 continue;
             }
@@ -166,7 +220,7 @@ pub(super) fn apply(
                 if foreign(pairs[i].1) {
                     continue;
                 }
-                let dest = entries(i, caller, tpl);
+                let dest = entries(i, recv, tpl);
                 if let Some(c) = classes[i].filter(|c| !made.contains(c)) {
                     waiting.entry(c).or_default().extend(dest);
                 } else {
@@ -177,7 +231,8 @@ pub(super) fn apply(
         let mut denied = Nodes::new();
         let mut sensitive = Vec::new();
         for (i, &(u, v)) in pairs.iter().enumerate() {
-            if !foreign(u) && (foreign(v) || classes[i].is_some_and(|c| !made.contains(c))) {
+            let unmade = makes && classes[i].is_some_and(|c| !made.contains(c));
+            if !foreign(u) && (foreign(v) || unmade) {
                 denied.insert(i);
                 sensitive.push(u);
             }
@@ -191,20 +246,16 @@ pub(super) fn apply(
         (root, linked, denied, live)
     };
     // the programs at once, a run of them per core, taken in the commands' order
-    let bin_cmds: Vec<&Command> = commands
-        .iter()
-        .filter(|c| c.id.starts_with("bin:"))
-        .collect();
-    let solved: Vec<_> = if bin_cmds.len() < 2 {
-        bin_cmds.iter().map(|c| program(c)).collect()
+    let solved: Vec<_> = if jobs.len() < 2 {
+        jobs.iter().map(&program).collect()
     } else {
-        let per = bin_cmds
+        let per = jobs
             .len()
             .div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get()));
         std::thread::scope(|s| {
-            let runs: Vec<_> = bin_cmds
+            let runs: Vec<_> = jobs
                 .chunks(per)
-                .map(|run| s.spawn(|| run.iter().map(|c| program(c)).collect::<Vec<_>>()))
+                .map(|run| s.spawn(|| run.iter().map(&program).collect::<Vec<_>>()))
                 .collect();
             runs.into_iter()
                 .flat_map(|run| run.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
@@ -226,29 +277,31 @@ pub(super) fn apply(
     }
 
     // Start from every library base state. Carry a program only to live predecessors of a
-    // distinction. A receiver applies at the next callee, and template keys follow step_ctx.
+    // distinction and to other entries, which then keep it. A receiver applies at the next
+    // callee, and template keys follow step_ctx.
     let mut queue: VecDeque<_> = (0..ids.len())
         .map(|u| ((u, None, None), None, None::<String>))
         .collect();
     let mut states = IndexSet::new();
     let mut rules = vec![Vec::new(); edges.len()];
     let mut guarded = vec![false; edges.len()];
-    let mut remove = Nodes::new();
-    while let Some(((u, caller, tpl), program, from)) = queue.pop_front() {
+    let mut cut = Nodes::new();
+    while let Some(((u, recv, tpl), program, from)) = queue.pop_front() {
         let pid = program.or_else(|| mains.get(&u).copied());
         for &i in &outgoing[u] {
             if pid.is_some_and(|p| programs[p].1.contains(&i)) {
                 guarded[i] = true;
-                // Base always traverses a present edge. A binary main is its own program entry.
+                // Base always traverses a present edge: an entry's base cuts it, unless a
+                // specialized state still takes it.
                 if from.is_none() {
-                    remove.insert(i);
+                    cut.insert(i);
                 }
                 continue;
             }
-            let mut dest = entries(i, caller, tpl).peekable();
+            let mut dest = entries(i, recv, tpl).peekable();
             guarded[i] |= dest.peek().is_none();
             for entry @ (v, recv, tpl) in dest {
-                let program = pid.filter(|&p| programs[p].2.contains(&v));
+                let program = pid.filter(|&p| programs[p].2.contains(&v) || mains.contains_key(&v));
                 let to = (program.is_some() || recv.is_some() || tpl.is_some()).then(|| {
                     let (id, new) = states.insert_full((entry, program));
                     let label = format!("cpp:{id}");
@@ -264,6 +317,7 @@ pub(super) fn apply(
             }
         }
     }
+    let remove: Nodes = cut.into_iter().filter(|&i| rules[i].is_empty()).collect();
     for (i, (edge, mut rules)) in edges.iter_mut().zip(rules).enumerate() {
         if guarded[i] && rules.iter().all(|r| r.from.is_none()) {
             // Base-only rules are wildcards for specialized callers. An unentered source
@@ -460,6 +514,7 @@ mod tests {
             &p,
             &units,
             &tus,
+            &[],
             &HashMap::new(),
             &commands,
             &mut edges,
@@ -498,5 +553,348 @@ mod tests {
             ]
         );
         assert_eq!((report.edges["call"], report.edges["dyn"]), (9, 2));
+    }
+
+    fn usr(name: &str) -> String {
+        format!("c:@{name}")
+    }
+
+    fn make(tu: &mut Tu, owner: &str, class: &str) {
+        tu.poly
+            .makers
+            .entry(owner.into())
+            .or_default()
+            .insert(class.into());
+    }
+
+    fn method(tu: &mut Tu, name: &str, class: &str) {
+        let m = serde_json::from_value(serde_json::json!({"class": class, "pure": false}));
+        tu.poly.methods.insert(usr(name), m.unwrap());
+    }
+
+    /// Runs `apply` on functions named by their ids: targets are (name, executable, links), files
+    /// (name, owning targets), functions (name, file) and commands (id, group, root).
+    #[allow(clippy::type_complexity)]
+    fn solve(
+        targets: &[(&str, bool, &[&str])],
+        files: &[(&str, &[usize])],
+        functions: &[(&str, usize)],
+        tus: &[Tu],
+        test_units: &[bool],
+        edges: &[(&str, &str, EdgeKind)],
+        commands: &[(&str, &str, &str)],
+    ) -> Vec<Edge> {
+        let list = targets
+            .iter()
+            .map(|&(name, executable, links)| compdb::Target {
+                name: name.into(),
+                executable,
+                id: name.into(),
+                links: links.iter().map(|l| l.to_string()).collect(),
+                ..Default::default()
+            });
+        let targets = Targets {
+            list: list.collect(),
+            from_cmake: true,
+            from: "cmake",
+            by_file: files
+                .iter()
+                .map(|&(f, t)| (f.to_string(), t.to_vec()))
+                .collect(),
+        };
+        let units: Vec<_> = files
+            .iter()
+            .map(|&(f, _)| {
+                let (file, dir, args) = (f.into(), PathBuf::new(), Vec::new());
+                (f.to_string(), Unit { file, dir, args })
+            })
+            .collect();
+        let at = parse::At { line: 1, col: 1 };
+        let merged: Vec<_> = functions
+            .iter()
+            .map(|&(name, unit)| Merged {
+                def: Def {
+                    usr: usr(name),
+                    kind: FnKind::Function,
+                    template: false,
+                    scope: Vec::new(),
+                    namespaces: 0,
+                    name: name.into(),
+                    params: "()".into(),
+                    file: files[unit].0.into(),
+                    start: at,
+                    end: at,
+                    internal: false,
+                    comment: None,
+                    overrides: Vec::new(),
+                    calls: Vec::new(),
+                    implicit_dtors: Vec::new(),
+                    dead_dtors: Vec::new(),
+                    template_bindings: Vec::new(),
+                },
+                units: vec![unit],
+                calls: Vec::new(),
+                implicit_dtors: Vec::new(),
+                template_bindings: Vec::new(),
+            })
+            .collect();
+        let ids: Vec<String> = functions.iter().map(|f| f.0.into()).collect();
+        let mut edges: Vec<Edge> = edges
+            .iter()
+            .map(|&(from, to, kind)| Edge {
+                from: from.into(),
+                to: to.into(),
+                kind,
+                cond: None,
+                via: None,
+                conf: None,
+                ctx: None,
+            })
+            .collect();
+        let mut report = BuildReport::default();
+        for e in &edges {
+            *report.edges.entry(e.kind.as_str().into()).or_default() += 1;
+        }
+        let commands: Vec<_> = commands
+            .iter()
+            .map(|&(id, group, root)| Command {
+                id: id.into(),
+                group: group.into(),
+                verb: id.split(' ').next().unwrap().into(),
+                label: id.into(),
+                root: root.into(),
+                desc: None,
+                reg: None,
+            })
+            .collect();
+        let p = Placed {
+            merged: &merged,
+            target_of: &[],
+            unit_targets: &[],
+            ids: &ids,
+            targets: &targets,
+        };
+        let sites: Vec<Vec<Site>> = functions.iter().map(|_| Vec::new()).collect();
+        let bases = HashMap::new();
+        let (tus, edges_mut) = (tus, &mut edges);
+        apply(
+            &p,
+            &units,
+            tus,
+            test_units,
+            &bases,
+            &commands,
+            edges_mut,
+            &sites,
+            &mut report,
+        );
+        edges
+    }
+
+    /// The functions `root` reaches from its base state, through each edge's contexts.
+    fn reach<'e>(edges: &'e [Edge], root: &'e str, among: &[&'e str]) -> Vec<&'e str> {
+        let mut seen = HashSet::new();
+        let mut queue = vec![(root, None)];
+        while let Some((u, ctx)) = queue.pop() {
+            if seen.insert((u, ctx)) {
+                for e in edges.iter().filter(|e| e.from == u) {
+                    queue.extend(e.step_ctx(ctx).into_iter().map(|to| (e.to.as_str(), to)));
+                }
+            }
+        }
+        let names: HashSet<_> = seen.into_iter().map(|(u, _)| u).collect();
+        among
+            .iter()
+            .copied()
+            .filter(|f| names.contains(f))
+            .collect()
+    }
+
+    /// `RegisterBuiltins()` at namespace scope and a `__attribute__((constructor))` function run
+    /// before `main` in the program that links them: their objects keep its virtual edges, while a
+    /// program that does not link them stays without.
+    #[test]
+    fn linked_initializers_make_objects_for_their_program_only() {
+        use EdgeKind::{Call, Dyn};
+        let files: &[(&str, &[usize])] = &[
+            ("app.cpp", &[0]),
+            ("other.cpp", &[1]),
+            ("reg.cpp", &[2]),
+            ("ctor.cpp", &[2]),
+            ("core.cpp", &[3]),
+        ];
+        let mut tus = vec![Tu::default(); files.len()];
+        tus[2].poly.init_calls.insert(usr("RegisterBuiltins"));
+        tus[3].poly.init_calls.insert(usr("on_load"));
+        make(&mut tus[2], &usr("RegisterBuiltins"), "Builtin");
+        make(&mut tus[3], &usr("on_load"), "Loaded");
+        make(&mut tus[4], &usr("unused"), "Never");
+        for class in ["Builtin", "Loaded", "Never"] {
+            method(&mut tus[4], &format!("{class}::run"), class);
+        }
+        let runs = ["Builtin::run", "Loaded::run", "Never::run"];
+        let edges = solve(
+            &[
+                ("app", true, &["plugins", "core"]),
+                ("other", true, &["core"]),
+                ("plugins", false, &[]),
+                ("core", false, &[]),
+            ],
+            files,
+            &[
+                ("main_app", 0),
+                ("main_other", 1),
+                ("RegisterBuiltins", 2),
+                ("on_load", 3),
+                ("dispatch", 4),
+                ("unused", 4),
+                (runs[0], 4),
+                (runs[1], 4),
+                (runs[2], 4),
+            ],
+            &tus,
+            &[],
+            &[
+                ("main_app", "dispatch", Call),
+                ("main_other", "dispatch", Call),
+                ("dispatch", runs[0], Dyn),
+                ("dispatch", runs[1], Dyn),
+                ("dispatch", runs[2], Dyn),
+            ],
+            &[
+                ("bin:app", "실행 파일", "main_app"),
+                ("bin:other", "실행 파일", "main_other"),
+            ],
+        );
+        assert_eq!(reach(&edges, "main_app", &runs), runs[..2]);
+        assert_eq!(reach(&edges, "main_other", &runs), [""; 0]);
+        assert_eq!(reach(&edges, "dispatch", &runs), runs);
+    }
+
+    /// Handlers only executables compile run after their `main`: they keep what it makes and what
+    /// they make, and lose unlinked and unmade classes. A handler `main` also calls keeps main's
+    /// program; a root an FFI export or a shared library shares, and one in an executable without
+    /// a main, narrows by links alone or not at all, and no consumer's edge is deleted.
+    #[test]
+    fn handlers_start_after_their_mains_without_cutting_other_consumers() {
+        use EdgeKind::{Call, Dyn};
+        let files: &[(&str, &[usize])] = &[
+            ("app.cpp", &[0]),
+            ("tool.cpp", &[1]),
+            ("bare.cpp", &[2]),
+            ("core.cpp", &[3]),
+            ("far.cpp", &[4]),
+            ("multi.cpp", &[0, 1]),
+            ("shared.cpp", &[5]),
+        ];
+        let mut tus = vec![Tu::default(); files.len()];
+        make(&mut tus[0], &usr("main_app"), "Made");
+        make(&mut tus[0], &usr("on_get"), "Got");
+        make(&mut tus[1], &usr("main_tool"), "Other");
+        make(&mut tus[4], "", "Far");
+        let runs = ["Made::run", "Got::run", "Other::run", "Far::run"];
+        for (run, class) in runs.iter().zip(["Made", "Got", "Other"]) {
+            method(&mut tus[3], run, class);
+        }
+        method(&mut tus[4], runs[3], "Far");
+        let handlers = ["on_cli", "on_get", "on_timer", "on_signal", "on_rpc"];
+        let others = ["multi", "on_bare", "shared_entry", "exported"];
+        let mut functions = vec![("main_app", 0), ("main_tool", 1), ("dispatch", 3)];
+        functions.extend(runs.iter().zip([3, 3, 3, 4]).map(|(&r, f)| (r, f)));
+        functions.extend(handlers.map(|h| (h, 0)));
+        functions.extend(others.iter().zip([5, 2, 6, 0]).map(|(&r, f)| (r, f)));
+        let mut edges = vec![
+            ("main_app", "on_cli", Call),
+            ("main_tool", "dispatch", Call),
+        ];
+        edges.extend(runs.map(|r| ("dispatch", r, Dyn)));
+        edges.extend(
+            handlers
+                .iter()
+                .chain(&others)
+                .map(|&h| (h, "dispatch", Call)),
+        );
+        let solved = solve(
+            &[
+                ("app", true, &["core"]),
+                ("tool", true, &["core"]),
+                ("bare", true, &["core"]),
+                ("core", false, &[]),
+                ("far", false, &[]),
+                ("shlib", false, &["core"]),
+            ],
+            files,
+            &functions,
+            &tus,
+            &[],
+            &edges,
+            &[
+                ("bin:app", "실행 파일", "main_app"),
+                ("bin:tool", "실행 파일", "main_tool"),
+                ("parse", "CLI", "on_cli"),
+                ("GET /x", "HTTP API", "on_get"),
+                ("TIMER on_timer", "내부 트리거", "on_timer"),
+                ("SIGNAL on_signal", "내부 트리거", "on_signal"),
+                ("svc.Call", "gRPC", "on_rpc"),
+                ("multi", "CLI", "multi"),
+                ("bare", "CLI", "on_bare"),
+                ("shared", "CLI", "shared_entry"),
+                ("exported", "CLI", "exported"),
+                ("FFI exported", "FFI", "exported"),
+            ],
+        );
+        assert_eq!(solved.len(), edges.len());
+        for root in ["main_app", "on_cli", "on_timer", "on_signal", "on_rpc"] {
+            assert_eq!(reach(&solved, root, &runs), ["Made::run"], "{root}");
+        }
+        assert_eq!(reach(&solved, "main_app", &["on_cli"]), ["on_cli"]);
+        assert_eq!(reach(&solved, "on_get", &runs), runs[..2]);
+        assert_eq!(reach(&solved, "main_tool", &runs), ["Other::run"]);
+        assert_eq!(reach(&solved, "multi", &runs), ["Made::run", "Other::run"]);
+        assert_eq!(reach(&solved, "on_bare", &runs), runs[..3]);
+        for root in ["shared_entry", "exported", "dispatch"] {
+            assert_eq!(reach(&solved, root, &runs), runs, "{root}");
+        }
+    }
+
+    /// A test unit's objects and initializers make nothing for a program, even one that compiles
+    /// the unit's file with no target.
+    #[test]
+    fn test_units_neither_make_objects_nor_run_initializers() {
+        use EdgeKind::{Call, Dyn};
+        let files: &[(&str, &[usize])] =
+            &[("app.cpp", &[0]), ("core.cpp", &[1]), ("fixture.cpp", &[])];
+        let mut tus = vec![Tu::default(); files.len()];
+        make(&mut tus[2], "", "Impl");
+        tus[2].poly.init_calls.insert(usr("register_setup"));
+        make(&mut tus[1], &usr("register_setup"), "Setup");
+        make(&mut tus[1], &usr("unused"), "Impl");
+        make(&mut tus[1], &usr("unused"), "Setup");
+        let runs = ["Impl::run", "Setup::run"];
+        method(&mut tus[1], runs[0], "Impl");
+        method(&mut tus[1], runs[1], "Setup");
+        for (test_units, kept) in [(&[][..], &runs[..]), (&[false, false, true], &[])] {
+            let edges = solve(
+                &[("app", true, &["core"]), ("core", false, &[])],
+                files,
+                &[
+                    ("main_app", 0),
+                    ("dispatch", 1),
+                    ("register_setup", 1),
+                    ("unused", 1),
+                    (runs[0], 1),
+                    (runs[1], 1),
+                ],
+                &tus,
+                test_units,
+                &[
+                    ("main_app", "dispatch", Call),
+                    ("dispatch", runs[0], Dyn),
+                    ("dispatch", runs[1], Dyn),
+                ],
+                &[("bin:app", "실행 파일", "main_app")],
+            );
+            assert_eq!(reach(&edges, "main_app", &runs), kept, "{test_units:?}");
+        }
     }
 }

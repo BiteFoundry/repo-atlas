@@ -1,14 +1,16 @@
 //! Flow-insensitive concrete receivers for ordinary C++ virtual calls.
 use crate::indirect::{binop, call_parts, std_class, std_name, tokens};
-use crate::parse::{Receiver, Tu, origin};
+use crate::parse::{Receiver, Scope, Tu, origin};
 use clang::{
-    Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, TemplateArgument, Type,
-    TypeKind as T,
+    Accessibility, Entity, EntityKind as E, EntityVisitResult as Visit, StorageClass,
+    TemplateArgument, Type, TypeKind as T,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 
-const SET_MAX: usize = 24;
+const SET_MAX: usize = 64;
 const THIS: usize = usize::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,11 +36,18 @@ pub enum Origin {
     Out {
         usr: String,
         index: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dynamic: bool,
     },
     Written {
         usr: String,
         index: usize,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dynamic: bool,
     },
+    Either(Box<Origin>, Box<Origin>),
+    // `dynamic_cast<D*>(value)`: those of the value's classes that are `D` or derive from it.
+    Cast(Box<Origin>, String),
     Empty,
     OpenEntry,
     Top,
@@ -54,6 +63,9 @@ pub struct Facts {
     // Empty owner denotes a namespace-scope initializer in this TU.
     pub(super) makers: HashMap<String, BTreeSet<String>>,
     #[serde(default)]
+    // Functions called by namespace-scope initializers or constructor attributes in this TU.
+    pub(super) init_calls: BTreeSet<String>,
+    #[serde(default)]
     pub(super) contains: HashMap<String, BTreeSet<String>>,
     #[serde(default)]
     bindings: HashMap<String, Vec<Flow>>,
@@ -63,6 +75,8 @@ pub struct Facts {
     virtual_bases: HashMap<String, Vec<String>>,
     #[serde(default)]
     specs: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    static_locals: BTreeSet<String>,
     pub(super) methods: HashMap<String, Method>,
 }
 
@@ -91,13 +105,28 @@ enum Shape {
     Vector,
 }
 
-#[derive(Default)]
-pub(crate) struct Collect<'tu> {
+pub(crate) struct Collect<'a, 'tu> {
+    scope: &'a Scope,
     pub(crate) facts: Facts,
     classes: HashMap<Entity<'tu>, Option<String>>,
     // Classes only the repository can derive from: internal concrete ones and `final` ones.
     closed: HashSet<String>,
     built: HashMap<Entity<'tu>, u64>,
+    // A file's path relative to the repository; None outside it.
+    files: HashMap<PathBuf, Option<String>>,
+}
+
+impl<'a, 'tu> Collect<'a, 'tu> {
+    pub(crate) fn new(scope: &'a Scope) -> Self {
+        Self {
+            scope,
+            facts: Facts::default(),
+            classes: HashMap::new(),
+            closed: HashSet::new(),
+            built: HashMap::new(),
+            files: HashMap::new(),
+        }
+    }
 }
 
 fn usr(e: Entity) -> Option<String> {
@@ -108,23 +137,14 @@ fn children(e: Entity) -> impl Iterator<Item = Entity> {
     e.get_children().into_iter().filter(|e| e.is_expression())
 }
 
-fn public_api(e: Entity) -> bool {
-    exported(e.get_canonical_entity())
-}
-
-fn exported(declaration: Entity) -> bool {
-    declaration
-        .get_location()
-        .and_then(|l| l.get_file_location().file)
-        .is_some_and(|f| {
-            f.get_path()
-                .components()
-                .any(|p| p.as_os_str() == "include")
-        })
-        || declaration
-            .get_children()
-            .iter()
-            .any(|a| a.get_kind() == E::DllExport)
+// Whether `f` names the parameter `p`.
+fn named(f: Entity, p: Entity) -> bool {
+    let mut found = false;
+    f.visit_children(|e, _| {
+        found = e.get_kind() == E::DeclRefExpr && e.get_reference() == Some(p);
+        if found { Visit::Break } else { Visit::Recurse }
+    });
+    found
 }
 
 fn pointer(t: Type) -> bool {
@@ -165,7 +185,58 @@ fn address_of(e: Entity) -> Option<Entity> {
     children(e).next()
 }
 
-impl<'tu> Collect<'tu> {
+impl<'tu> Collect<'_, 'tu> {
+    // The repository-relative path of the file declaring `d`: None outside the repository.
+    fn relative(&mut self, d: Entity) -> Option<Option<String>> {
+        let file = d.get_location()?.get_file_location().file?;
+        let scope = self.scope;
+        let rel = self
+            .files
+            .entry(file.get_path())
+            .or_insert_with_key(|p| scope.relative(&crate::paths::canonical(p)));
+        Some(rel.clone())
+    }
+
+    fn public_api(&mut self, e: Entity) -> bool {
+        self.exported(e.get_canonical_entity())
+    }
+
+    // Code outside the repository sees a declaration in a public header or outside the
+    // repository, and one the binary exports (`__declspec(dllexport)`, `visibility("default")`).
+    fn exported(&mut self, declaration: Entity) -> bool {
+        let scope = self.scope;
+        let class = declaration.get_semantic_parent().filter(|p| {
+            crate::parse::is_function(declaration.get_kind())
+                && matches!(
+                    p.get_kind(),
+                    E::ClassDecl
+                        | E::StructDecl
+                        | E::ClassTemplate
+                        | E::ClassTemplatePartialSpecialization
+                )
+        });
+        self.relative(declaration)
+            .is_some_and(|rel| rel.is_none_or(|r| scope.is_public(&r)))
+            || std::iter::once(declaration)
+                .chain(class)
+                .flat_map(|d| d.get_children())
+                .any(|a| {
+                    a.get_kind() == E::DllExport
+                        || (a.get_kind() == E::VisibilityAttr
+                            && a.get_name().as_deref() == Some("default"))
+                })
+    }
+
+    // Code outside the repository may call `f`: it is public and not private, or a virtual
+    // method overriding one outside the repository or one such code may call.
+    fn called_outside(&mut self, f: Entity) -> bool {
+        (self.public_api(f) && f.get_accessibility() != Some(Accessibility::Private))
+            || f.get_overridden_methods()
+                .unwrap_or_default()
+                .into_iter()
+                .any(|b| self.relative(b).is_some_and(|r| r.is_none()) || self.called_outside(b))
+    }
+
     fn class(&mut self, e: Entity<'tu>) -> Option<String> {
         let e = e.get_definition().unwrap_or(e);
         if let Some(class) = self.classes.get(&e) {
@@ -228,7 +299,7 @@ impl<'tu> Collect<'tu> {
                 || (matches!(e.get_kind(), E::ClassDecl | E::StructDecl)
                     && e.get_template().is_none()
                     && !e.is_abstract_record()
-                    && !exported(e))
+                    && !self.exported(e))
             {
                 self.closed.insert(key.clone());
             }
@@ -469,7 +540,7 @@ impl<'tu> Collect<'tu> {
             return Some((Shape::Value, class));
         }
         let shape = match std_class(t)?.as_str() {
-            "unique_ptr" | "shared_ptr" => Shape::Handle,
+            "unique_ptr" | "shared_ptr" | "weak_ptr" => Shape::Handle,
             "vector" => Shape::Vector,
             _ => return None,
         };
@@ -507,8 +578,12 @@ impl<'tu> Collect<'tu> {
             self.maker(var, "");
             var.visit_children(|e, _| {
                 self.maker(e, "");
+                if e.get_kind() == E::InitListExpr {
+                    self.initialize(e, owner);
+                }
                 Visit::Recurse
             });
+            self.initializers(var, false);
         }
         // No constructor shows a default member initializer; it counts at namespace scope.
         if var.get_kind() == E::FieldDecl {
@@ -517,27 +592,104 @@ impl<'tu> Collect<'tu> {
                 Visit::Recurse
             });
         }
+        self.declare(var, children(var).last(), owner);
+    }
+
+    // Functions a namespace-scope initializer calls: a lambda's body only where it is called
+    // (`[] { Register(); }()`).
+    fn initializers(&mut self, e: Entity<'tu>, invoked: bool) {
+        for c in e.get_children() {
+            match c.get_kind() {
+                E::LambdaExpr if !invoked => {}
+                E::CallExpr => {
+                    let r = c.get_reference();
+                    let lambda = r.is_some_and(|r| {
+                        r.get_name().as_deref() == Some("operator()")
+                            && r.get_semantic_parent().is_some_and(|p| p.is_anonymous())
+                    });
+                    if !lambda
+                        && let Some(u) = r
+                            .filter(|r| crate::parse::is_function(r.get_kind()))
+                            .and_then(|r| usr(origin(r)))
+                    {
+                        self.facts.init_calls.insert(u);
+                    }
+                    self.initializers(c, lambda);
+                }
+                E::UnexposedExpr | E::ParenExpr => self.initializers(c, invoked),
+                _ => self.initializers(c, false),
+            }
+        }
+    }
+
+    /// `__attribute__((constructor))` runs a function before `main`.
+    pub(crate) fn constructor(&mut self, f: Entity<'tu>) {
+        if f.get_children().iter().any(|a| {
+            a.get_kind() == E::UnexposedAttr
+                && tokens(a).first().is_some_and(|t| t == "constructor")
+        }) && let Some(u) = usr(origin(f))
+        {
+            self.facts.init_calls.insert(u);
+        }
+    }
+
+    // `Holder{new A, …}`: an aggregate's bases, then its fields, in order.
+    fn initialize(&mut self, list: Entity<'tu>, owner: Entity<'tu>) {
+        let class = list
+            .get_type()
+            .filter(|t| std_class(*t).is_none())
+            .and_then(|t| t.get_canonical_type().get_declaration());
+        if let Some(class) = class {
+            self.members(class, &children(list).collect::<Vec<_>>(), owner);
+        }
+    }
+
+    fn members(&mut self, class: Entity<'tu>, values: &[Entity<'tu>], owner: Entity<'tu>) {
+        let members = class.get_definition().unwrap_or(class).get_children();
+        let members = members
+            .into_iter()
+            .filter(|m| matches!(m.get_kind(), E::BaseSpecifier | E::FieldDecl));
+        for (m, &value) in members.zip(values) {
+            if let Some(to @ Slot::Field(_)) = Self::slot(m)
+                && m.get_type()
+                    .and_then(|t| self.typed(t))
+                    .is_some_and(|(s, _)| s != Shape::Value)
+            {
+                self.flow(to, value, owner);
+            }
+        }
+    }
+
+    // `var` initialized with `init`. Typing `var` also relates a held instantiation
+    // (`Tagged<int> tagged;`) to its template's bases.
+    fn declare(&mut self, var: Entity<'tu>, init: Option<Entity<'tu>>, owner: Entity<'tu>) {
         if let Some((shape, _)) = var.get_type().and_then(|t| self.typed(t))
             && shape != Shape::Value
             && let Some(to) = Self::slot(var)
-            && let Some(init) = children(var).last()
         {
-            let reference = var.get_type().is_some_and(|t| {
-                let t = t.get_canonical_type();
-                t.get_kind() == T::LValueReference
-                    && t.get_pointee_type()
-                        .is_some_and(|p| !p.is_const_qualified())
-            });
-            // `Base*& r = p` and `Base** pp = &p` write `p` through `r` and `*pp`.
-            let target = if reference {
-                Some(init)
-            } else {
-                address_of(init)
-            };
-            if let Some(target) = target {
-                self.alias(to.clone(), target, owner);
+            if var.get_storage_class() == Some(StorageClass::Static)
+                && let Slot::Local(u) = &to
+            {
+                self.facts.static_locals.insert(u.clone());
             }
-            self.flow(to, init, owner);
+            if let Some(init) = init {
+                let reference = var.get_type().is_some_and(|t| {
+                    let t = t.get_canonical_type();
+                    t.get_kind() == T::LValueReference
+                        && t.get_pointee_type()
+                            .is_some_and(|p| !p.is_const_qualified())
+                });
+                // `Base*& r = p` and `Base** pp = &p` write `p` through `r` and `*pp`.
+                let target = if reference {
+                    Some(init)
+                } else {
+                    address_of(init)
+                };
+                if let Some(target) = target {
+                    self.alias(to.clone(), target, owner);
+                }
+                self.flow(to, init, owner);
+            }
         }
     }
 
@@ -572,7 +724,21 @@ impl<'tu> Collect<'tu> {
             }
             E::ArraySubscriptExpr => inner(self),
             E::NullPtrLiteralExpr => Origin::Empty,
-            E::InitListExpr if children(e).next().is_none() => Origin::Empty,
+            // The elements: `std::vector<Base*>{new A, new B}`, `Base* p{q}`.
+            E::InitListExpr => children(e)
+                .map(|c| self.expr(c, owner))
+                .reduce(|a, b| Origin::Either(Box::new(a), Box::new(b)))
+                .unwrap_or(Origin::Empty),
+            E::ConditionalOperator => match children(e).collect::<Vec<_>>().as_slice() {
+                &[_, a, b] => {
+                    Origin::Either(Box::new(self.expr(a, owner)), Box::new(self.expr(b, owner)))
+                }
+                _ => Origin::Top,
+            },
+            E::DynamicCastExpr => match e.get_type().and_then(|t| self.typed(t)) {
+                Some((_, class)) => Origin::Cast(Box::new(inner(self)), class),
+                None => Origin::Top,
+            },
             E::ThisExpr => Self::this(owner).map_or(Origin::Top, Origin::Slot),
             E::DeclRefExpr | E::MemberRefExpr => {
                 let Some(d) = e.get_reference() else {
@@ -582,7 +748,7 @@ impl<'tu> Collect<'tu> {
                     Some((Shape::Value, class)) => Origin::Concrete(class),
                     Some(_)
                         if d.get_kind() == E::FieldDecl
-                            && public_api(d)
+                            && self.public_api(d)
                             && d.get_accessibility() != Some(Accessibility::Private) =>
                     {
                         Origin::Top
@@ -594,6 +760,13 @@ impl<'tu> Collect<'tu> {
             E::NewExpr => match e.get_type().and_then(|t| self.typed(t)) {
                 Some((Shape::Handle, class)) => Origin::Concrete(class),
                 Some((Shape::Elements, _)) => Origin::Empty,
+                // `new Iter<Mode>` in a template: the class template its instantiations share.
+                None => e
+                    .get_type()
+                    .and_then(|t| t.get_pointee_type()?.get_declaration())
+                    .filter(|d| d.get_kind() == E::ClassTemplate)
+                    .and_then(|d| self.class(d))
+                    .map_or(Origin::Top, Origin::Concrete),
                 _ => Origin::Top,
             },
             // libclang exposes CXXConstructExpr (including direct initialization) as CallExpr.
@@ -610,15 +783,28 @@ impl<'tu> Collect<'tu> {
             return Origin::Top;
         };
         if let Some(name) = std_name(&r) {
-            let (obj, args) = call_parts(&e);
+            let (obj, mut args) = call_parts(&e);
+            // A defaulted argument is not written at the call: `vector`'s allocator.
+            args.retain(|a| a.get_range().is_some());
             return match name.as_str() {
                 "make_unique" | "make_shared" | "allocate_shared" => self
                     .typed(ty)
                     .map_or(Origin::Top, |(_, class)| Origin::Concrete(class)),
-                "move" | "forward" | "exchange" => args
+                "move"
+                | "forward"
+                | "exchange"
+                | "static_pointer_cast"
+                | "const_pointer_cast"
+                | "reinterpret_pointer_cast" => args
                     .first()
                     .map_or(Origin::Top, |&arg| self.expr(arg, owner)),
-                "operator[]" | "operator*" | "operator->" | "get" | "data" => {
+                "dynamic_pointer_cast" => match (args.first(), self.typed(ty)) {
+                    (Some(&arg), Some((_, class))) => {
+                        Origin::Cast(Box::new(self.expr(arg, owner)), class)
+                    }
+                    _ => Origin::Top,
+                },
+                "operator[]" | "operator*" | "operator->" | "get" | "data" | "lock" | "release" => {
                     obj.map_or(Origin::Top, |obj| self.expr(obj, owner))
                 }
                 _ if r.get_kind() == E::Constructor && self.typed(ty).is_some() => {
@@ -678,30 +864,65 @@ impl<'tu> Collect<'tu> {
         Some(Receiver { origin, recv_class })
     }
 
-    pub(crate) fn function(&mut self, f: Entity<'tu>) {
-        let Some(u) = usr(origin(f)) else { return };
-        let api = (public_api(f) && f.get_accessibility() != Some(Accessibility::Private))
-            || (f.get_kind() == E::FunctionDecl && f.get_mangled_name() == f.get_name())
-            || f.is_virtual_method();
-        if api {
-            for (i, p) in f
-                .get_arguments()
-                .unwrap_or_default()
-                .into_iter()
-                .enumerate()
+    /// A declaration without a body (`virtual void f(Dep*) = 0;`): what callers outside may pass.
+    pub(crate) fn declaration(&mut self, f: Entity<'tu>) {
+        if let Some(u) = usr(origin(f)) {
+            self.open(f, &u);
+        }
+    }
+
+    fn open(&mut self, f: Entity<'tu>, u: &str) {
+        if !(self.called_outside(f)
+            || (f.get_kind() == E::FunctionDecl && f.get_mangled_name() == f.get_name()))
+        {
+            return;
+        }
+        for (i, p) in f
+            .get_arguments()
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+        {
+            if p.get_type()
+                .and_then(|t| self.typed(t))
+                .is_some_and(|(s, _)| s != Shape::Value)
             {
-                if p.get_type()
-                    .and_then(|t| self.typed(t))
-                    .is_some_and(|(s, _)| s != Shape::Value)
-                {
-                    self.facts
-                        .flows
-                        .push(Flow(Slot::Param(u.clone(), i), Origin::OpenEntry));
-                }
+                self.facts
+                    .flows
+                    .push(Flow(Slot::Param(u.to_owned(), i), Origin::OpenEntry));
             }
+        }
+        // Code outside derives only from an exported class: `this` in a virtual method of
+        // another is an object of it or of a repository subclass (`Origins::value`).
+        if !f.is_virtual_method() || f.get_semantic_parent().is_some_and(|c| self.exported(c)) {
             self.facts
                 .flows
-                .push(Flow(Slot::Param(u.clone(), THIS), Origin::OpenEntry));
+                .push(Flow(Slot::Param(u.to_owned(), THIS), Origin::OpenEntry));
+        }
+    }
+
+    // `Handle* out`: the callee may store a handle through it.
+    fn written(&mut self, t: Type<'tu>) -> bool {
+        t.get_kind() == T::Pointer
+            && t.get_pointee_type()
+                .and_then(|p| self.typed(p))
+                .is_some_and(|(s, _)| s == Shape::Handle)
+    }
+
+    pub(crate) fn function(&mut self, f: Entity<'tu>) {
+        let Some(u) = usr(origin(f)) else { return };
+        self.open(f, &u);
+        let params = f.get_arguments().unwrap_or_default();
+        for (i, p) in params.into_iter().enumerate() {
+            // A formal the body never names: the call stores nothing through it.
+            if p.get_type()
+                .is_some_and(|t| self.written(t.get_canonical_type()))
+                && !named(f, p)
+            {
+                self.facts
+                    .flows
+                    .push(Flow(Slot::Written(u.clone(), i), Origin::Empty));
+            }
         }
         let ret = f
             .get_result_type()
@@ -726,10 +947,15 @@ impl<'tu> Collect<'tu> {
 
     fn body(&mut self, root: Entity<'tu>, f: Entity<'tu>, return_usr: Option<&str>) {
         let owner = usr(origin(f)).unwrap_or_default();
-        root.visit_children(|e, _| {
+        root.visit_children(|e, parent| {
             self.maker(e, &owner);
             match e.get_kind() {
+                // `for (Base* q : xs)` holds xs's elements, not its hidden iterator's.
+                E::VarDecl if parent.get_kind() == E::ForRangeStmt => {
+                    self.declare(e, children(parent).next(), f);
+                }
                 E::VarDecl => self.variable(e, f),
+                E::InitListExpr => self.initialize(e, f),
                 E::ReturnStmt
                     if let Some(u) = return_usr
                         && let Some(value) = children(e).next() =>
@@ -806,6 +1032,8 @@ impl<'tu> Collect<'tu> {
                     self.store(b, a, owner);
                 }
                 (None, "exchange", &[target, value]) => self.store(target, value, owner),
+                (None, "make_unique" | "make_shared", args)
+                | (None, "allocate_shared", [_, args @ ..]) => self.construct(c, args, owner),
                 _ => {}
             }
             if let Some(obj) = obj
@@ -838,7 +1066,7 @@ impl<'tu> Collect<'tu> {
                         Shape::Vector,
                         "operator[]" | "at" | "data" | "size" | "empty" | "reserve" | "clear",
                     )
-                    | (Shape::Handle, "reset") => {}
+                    | (Shape::Handle, "reset" | "release") => {}
                     _ if !r.is_const_method() => self.facts.flows.push(Flow(to, Origin::Top)),
                     _ => {}
                 }
@@ -858,13 +1086,59 @@ impl<'tu> Collect<'tu> {
             );
             self.bind(owner, Slot::Param(u.clone(), THIS), from);
         }
-        for (i, (p, arg)) in r
-            .get_arguments()
-            .unwrap_or_default()
-            .into_iter()
-            .zip(args)
-            .enumerate()
+        let dynamic = c.is_dynamic_call() && r.is_virtual_method();
+        self.pass(r, &u, dynamic, &args, owner);
+    }
+
+    // `std::make_unique<T>(args…)` passes its arguments to each constructor of `T` that takes
+    // as many, or in order to the bases and fields of an aggregate.
+    fn construct(&mut self, c: Entity<'tu>, args: &[Entity<'tu>], owner: Entity<'tu>) {
+        let class = c
+            .get_type()
+            .and_then(|t| t.get_template_argument_types()?.into_iter().next()?)
+            .and_then(|t| t.get_canonical_type().get_declaration());
+        let Some(class) = class.map(|c| c.get_definition().unwrap_or(c)) else {
+            return;
+        };
+        let members = class.get_children();
+        let mut ctors = members
+            .iter()
+            .filter(|m| m.get_kind() == E::Constructor)
+            .peekable();
+        if ctors.peek().is_none()
+            && !members
+                .iter()
+                .any(|m| m.get_kind() == E::FunctionTemplate && m.get_name() == class.get_name())
         {
+            return self.members(class, args, owner);
+        }
+        for &ctor in ctors {
+            let params = ctor.get_arguments().unwrap_or_default();
+            let required = params
+                .iter()
+                .take_while(|p| !p.get_children().iter().any(|d| d.is_expression()))
+                .count();
+            if args.len() >= required
+                && (args.len() <= params.len() || ctor.is_variadic())
+                && let Some(u) = usr(origin(ctor))
+            {
+                self.pass(ctor, &u, false, args, owner);
+            }
+        }
+    }
+
+    // A call of `r` (`u`) binds its arguments to the parameters, and what the callee may store
+    // through them reaches the arguments.
+    fn pass(
+        &mut self,
+        r: Entity<'tu>,
+        u: &str,
+        dynamic: bool,
+        args: &[Entity<'tu>],
+        owner: Entity<'tu>,
+    ) {
+        let params = r.get_arguments().unwrap_or_default();
+        for (i, (p, &arg)) in params.into_iter().zip(args).enumerate() {
             let Some(t) = p.get_type().map(|t| t.get_canonical_type()) else {
                 continue;
             };
@@ -874,7 +1148,7 @@ impl<'tu> Collect<'tu> {
             if shape == Shape::Value {
                 continue;
             }
-            let to = Slot::Param(u.clone(), i);
+            let to = Slot::Param(u.to_owned(), i);
             // Mutable pointer slots and container elements may also be written by the callee.
             if t.get_pointee_type().is_some_and(|p| {
                 !p.is_const_qualified()
@@ -883,19 +1157,19 @@ impl<'tu> Collect<'tu> {
                             && self.typed(p).is_some_and(|(s, _)| s == Shape::Handle)))
             }) && let Some(actual) = self.writable(arg, owner)
             {
-                let written = t.get_kind() == T::Pointer
-                    && t.get_pointee_type()
-                        .and_then(|p| self.typed(p))
-                        .is_some_and(|(s, _)| s == Shape::Handle);
+                let written = self.written(t);
+                let (usr, index) = (u.to_owned(), i);
                 let source = if written {
                     Origin::Written {
-                        usr: u.clone(),
-                        index: i,
+                        usr,
+                        index,
+                        dynamic,
                     }
                 } else {
                     Origin::Out {
-                        usr: u.clone(),
-                        index: i,
+                        usr,
+                        index,
+                        dynamic,
                     }
                 };
                 let actual = match actual {
@@ -918,7 +1192,7 @@ impl<'tu> Collect<'tu> {
 
 #[derive(Default)]
 pub(crate) struct Origins<'a> {
-    values: HashMap<&'a Slot, Val<'a>>,
+    values: HashMap<Cow<'a, Slot>, Val<'a>>,
     bases: HashMap<&'a str, &'a [String]>,
     virtual_bases: HashMap<&'a str, &'a [String]>,
     specs: HashMap<&'a str, &'a str>,
@@ -927,6 +1201,11 @@ pub(crate) struct Origins<'a> {
     methods: HashMap<&'a str, &'a Method>,
     defined: HashSet<&'a str>,
     derived: HashSet<&'a str>,
+    // Each class and its repository subclasses, without those a pure method of their own keeps
+    // abstract: the objects `this` may be in its virtual methods.
+    below: HashMap<&'a str, Val<'a>>,
+    // Class templates a specialization declaring methods of its own replaces for some arguments.
+    respecialized: HashSet<&'a str>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -953,6 +1232,7 @@ impl<'a> Val<'a> {
 impl<'a> Origins<'a> {
     pub(crate) fn solve<'o>(
         tus: &'a [Tu],
+        test_units: &[bool],
         defined: impl Iterator<Item = &'a str>,
         overrides: &impl Fn(&str) -> &'o [&'o str],
     ) -> Self {
@@ -960,10 +1240,17 @@ impl<'a> Origins<'a> {
             defined: defined.collect(),
             ..Self::default()
         };
-        let mut flows = HashSet::new();
-        for t in tus {
-            flows.extend(&t.poly.flows);
-            flows.extend(t.poly.bindings.values().flatten());
+        let mut flows: HashSet<(Cow<'a, Slot>, &'a Origin)> = HashSet::new();
+        for (i, t) in tus.iter().enumerate() {
+            if test_units.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let facts = t
+                .poly
+                .flows
+                .iter()
+                .chain(t.poly.bindings.values().flatten());
+            flows.extend(facts.map(|Flow(to, from)| (Cow::Borrowed(to), from)));
             out.bases
                 .extend(t.poly.bases.iter().map(|(u, b)| (u.as_str(), b.as_slice())));
             out.virtual_bases.extend(
@@ -977,9 +1264,26 @@ impl<'a> Origins<'a> {
             out.methods
                 .extend(t.poly.methods.iter().map(|(u, m)| (u.as_str(), m)));
         }
+        // What a call passes a virtual method reaches the overrides it may dispatch to.
+        let passed: Vec<_> = flows
+            .iter()
+            .filter_map(|(to, from)| match to.as_ref() {
+                Slot::Param(m, i) if *i != THIS => Some((overrides(m), *i, *from)),
+                _ => None,
+            })
+            .flat_map(|(methods, i, from)| {
+                methods
+                    .iter()
+                    .map(move |o| (Cow::Owned(Slot::Param((*o).to_owned(), i)), from))
+            })
+            .collect();
+        flows.extend(passed);
         for (&spec, &primary) in &out.specs {
             out.by_primary.entry(primary).or_default().push(spec);
         }
+        out.respecialized = (out.methods.values())
+            .filter_map(|m| out.specs.get(m.class.as_str()).copied())
+            .collect();
         for &class in out.bases.keys() {
             let mut ancestors = HashSet::new();
             let mut stack = vec![class];
@@ -994,13 +1298,23 @@ impl<'a> Origins<'a> {
                 .extend(ancestors.iter().filter(|&&a| a != class));
             out.ancestors.insert(class, ancestors);
         }
-        for Flow(to, _) in &flows {
-            out.values.insert(to, Val::Set(BTreeSet::new()));
+        let pure: HashSet<_> = (out.methods.values())
+            .filter_map(|m| m.pure.then_some(m.class.as_str()))
+            .collect();
+        for (&class, ancestors) in &out.ancestors {
+            for &a in ancestors.iter().filter(|_| !pure.contains(class)) {
+                (out.below.entry(a))
+                    .or_insert_with(|| Val::Set(BTreeSet::new()))
+                    .extend(Val::Set(BTreeSet::from([class])));
+            }
         }
-        let flows: Vec<&Flow> = flows.into_iter().collect();
+        for (to, _) in &flows {
+            out.values.insert(to.clone(), Val::Set(BTreeSet::new()));
+        }
+        let flows: Vec<_> = flows.into_iter().collect();
         let mut readers: HashMap<Slot, Vec<usize>> = HashMap::new();
-        for (i, Flow(_, from)) in flows.iter().enumerate() {
-            out.source_slots(from, overrides, |slot| {
+        for (i, (_, from)) in flows.iter().enumerate() {
+            out.source_slots(from, overrides, &mut |slot| {
                 readers.entry(slot.clone()).or_default().push(i)
             });
         }
@@ -1008,15 +1322,15 @@ impl<'a> Origins<'a> {
         let mut queued = vec![true; flows.len()];
         while let Some(i) = queue.pop_front() {
             queued[i] = false;
-            let Flow(to, from) = flows[i];
+            let (to, from) = &flows[i];
             let value = out.eval(from, overrides);
             if out
                 .values
-                .get_mut(to)
+                .get_mut(to.as_ref())
                 .expect("flow destination")
                 .extend(value)
             {
-                for &j in readers.get(to).into_iter().flatten() {
+                for &j in readers.get(to.as_ref()).into_iter().flatten() {
                     if !queued[j] {
                         queue.push_back(j);
                         queued[j] = true;
@@ -1031,26 +1345,56 @@ impl<'a> Origins<'a> {
         &self,
         from: &Origin,
         overrides: &impl Fn(&str) -> &'o [&'o str],
-        mut visit: impl FnMut(&Slot),
+        visit: &mut impl FnMut(&Slot),
     ) {
         match from {
             Origin::Slot(slot) => visit(slot),
-            Origin::Written { usr, index } => visit(&Slot::Written(usr.clone(), *index)),
-            Origin::Out { usr, index } => visit(&Slot::Param(usr.clone(), *index)),
-            Origin::Ret { usr, dynamic, .. } => {
-                let candidates = if *dynamic { overrides(usr) } else { &[] };
-                for method in std::iter::once(usr.as_str()).chain(candidates.iter().copied()) {
-                    if !(*dynamic && self.methods.get(method).is_some_and(|m| m.pure)) {
-                        visit(&Slot::Return(method.to_string()));
-                    }
+            Origin::Ret { usr, dynamic, .. }
+            | Origin::Out { usr, dynamic, .. }
+            | Origin::Written { usr, dynamic, .. } => {
+                for method in self.runs(usr, *dynamic, overrides(usr)) {
+                    let method = method.to_owned();
+                    visit(&match from {
+                        Origin::Out { index, .. } => Slot::Param(method, *index),
+                        Origin::Written { index, .. } => Slot::Written(method, *index),
+                        _ => Slot::Return(method),
+                    });
                 }
             }
+            Origin::Either(a, b) => {
+                self.source_slots(a, overrides, visit);
+                self.source_slots(b, overrides, visit);
+            }
+            Origin::Cast(value, _) => self.source_slots(value, overrides, visit),
             _ => {}
         }
     }
 
+    // The methods a call of `usr` runs: when dispatched, also its overrides but pure ones.
+    fn runs<'s>(
+        &'s self,
+        usr: &'s str,
+        dynamic: bool,
+        overrides: &'s [&'s str],
+    ) -> impl Iterator<Item = &'s str> {
+        let overrides = if dynamic { overrides } else { &[] };
+        std::iter::once(usr)
+            .chain(overrides.iter().copied())
+            .filter(move |m| !(dynamic && self.methods.get(m).is_some_and(|m| m.pure)))
+    }
+
     fn value(&self, slot: &Slot) -> Val<'a> {
-        self.values.get(slot).cloned().unwrap_or(Val::Top)
+        if let Some(value) = self.values.get(slot) {
+            return value.clone();
+        }
+        match slot {
+            // Only dispatch calls a virtual method code outside may not call.
+            Slot::Param(m, THIS) => (self.methods.get(m.as_str()))
+                .and_then(|m| self.below.get(m.class.as_str()))
+                .cloned()
+                .unwrap_or(Val::Top),
+            _ => Val::Top,
+        }
     }
 
     fn eval<'o>(&self, from: &'a Origin, overrides: &impl Fn(&str) -> &'o [&'o str]) -> Val<'a> {
@@ -1059,8 +1403,9 @@ impl<'a> Origins<'a> {
             Origin::Empty => Val::Set(BTreeSet::new()),
             Origin::Concrete(class) => Val::Set(BTreeSet::from([class.as_str()])),
             Origin::Slot(slot) => self.value(slot),
-            Origin::Out { usr, .. } | Origin::Written { usr, .. }
-                if !self.defined.contains(usr.as_str()) =>
+            Origin::Out { usr, dynamic, .. } | Origin::Written { usr, dynamic, .. }
+                if (self.runs(usr, *dynamic, overrides(usr)))
+                    .any(|m| !self.defined.contains(m)) =>
             {
                 Val::Top
             }
@@ -1068,9 +1413,26 @@ impl<'a> Origins<'a> {
             Origin::Ret { class: Some(c), .. } if !self.derived.contains(c.as_str()) => {
                 Val::Set(BTreeSet::from([c.as_str()]))
             }
+            Origin::Either(a, b) => {
+                let mut value = self.eval(a, overrides);
+                value.extend(self.eval(b, overrides));
+                value
+            }
+            Origin::Cast(value, class) => match self.eval(value, overrides) {
+                Val::Set(set) => Val::Set(
+                    (set.into_iter())
+                        .filter(|c| {
+                            self.ancestors
+                                .get(c)
+                                .is_none_or(|a| a.contains(class.as_str()))
+                        })
+                        .collect(),
+                ),
+                top => top,
+            },
             _ => {
                 let mut value = Val::Set(BTreeSet::new());
-                self.source_slots(from, overrides, |slot| {
+                self.source_slots(from, overrides, &mut |slot| {
                     value.extend(self.value(slot));
                 });
                 // Keep the call's subclasses and those that may hide their bases (`Mixin<T> : T`).
@@ -1137,6 +1499,9 @@ impl<'a> Origins<'a> {
         };
         let mut targets = BTreeSet::new();
         for class in classes {
+            if self.respecialized.contains(class) {
+                return None;
+            }
             // Each base reached, and whether through a virtual base edge.
             let mut seen = HashMap::new();
             let mut stack = vec![(class, false)];
@@ -1184,8 +1549,13 @@ impl<'a> Origins<'a> {
 }
 
 /// Repository subclasses not kept abstract by a pure method of their own.
-pub(super) fn concrete(tus: &[Tu]) -> HashSet<&str> {
-    let facts = || tus.iter().map(|t| &t.poly);
+pub(super) fn concrete<'a>(tus: &'a [Tu], test_units: &[bool]) -> HashSet<&'a str> {
+    let facts = || {
+        tus.iter()
+            .enumerate()
+            .filter(|&(i, _)| !test_units.get(i).copied().unwrap_or(false))
+            .map(|(_, t)| &t.poly)
+    };
     let pure: HashSet<_> = facts()
         .flat_map(|f| f.methods.values())
         .filter_map(|m| m.pure.then_some(m.class.as_str()))
@@ -1197,91 +1567,326 @@ pub(super) fn concrete(tus: &[Tu]) -> HashSet<&str> {
         .collect()
 }
 
-/// For each direct entry, the virtual destinations excluded by all supporting sites in its callee.
-pub(super) fn receiver_blocks<'a>(
-    tus: &'a [Tu],
-    defs: &'a [crate::Merged],
-    bases: &'a HashMap<String, Vec<String>>,
-) -> HashMap<(usize, usize), BTreeSet<String>> {
-    let mut descendants: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (method, parents) in bases {
-        let mut pending = parents.iter().collect::<Vec<_>>();
-        let mut seen = HashSet::new();
-        while let Some(base) = pending.pop() {
-            if seen.insert(base) {
-                descendants.entry(base).or_default().push(method);
-                pending.extend(bases.get(base).into_iter().flatten());
+/// A receiver state's index in a [`ReceiverPlan`].
+pub(super) type RecvStateId = usize;
+
+/// The classes a function's formals receive in one calling context, for the virtual calls it makes
+/// on them and on locals they reach. A direct call enters its callee's state from the caller's base
+/// state (one hop) or from the caller's own state (two hops); further hops take the base transition.
+#[derive(Default)]
+pub(super) struct ReceiverPlan {
+    // the virtual destinations each state's function cannot dispatch to
+    blocked: Vec<BTreeSet<String>>,
+    // (caller's state, caller, callee) → callee's state; `None` is the caller's base state
+    enter: HashMap<(Option<RecvStateId>, usize, usize), RecvStateId>,
+}
+
+/// A variable of one call: Clang names a function's locals by their offset in the file
+/// (`c:f.cc@120@F@g#@q`), namespace-scope variables by name alone; `static` locals persist across
+/// calls and stay global.
+fn call_local(usr: &str, static_locals: &HashSet<&str>) -> bool {
+    !static_locals.contains(usr)
+        && usr
+            .split('@')
+            .nth(1)
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn uses_own(f: &str, from: &Origin, static_locals: &HashSet<&str>) -> bool {
+    match from {
+        Origin::Slot(Slot::Param(g, _)) => g == f,
+        Origin::Slot(Slot::Local(u)) => call_local(u, static_locals),
+        Origin::Either(a, b) => uses_own(f, a, static_locals) || uses_own(f, b, static_locals),
+        Origin::Cast(v, _) => uses_own(f, v, static_locals),
+        _ => false,
+    }
+}
+
+/// One function in one calling context: the classes its narrowed formals receive, and the values of
+/// those formals and of its locals, each the union of that and every write in the function.
+struct Frame<'a, 'f> {
+    usr: &'f str,
+    formals: &'f [(usize, BTreeSet<&'a str>)],
+    static_locals: &'f HashSet<&'a str>,
+    values: indexmap::IndexMap<&'a Slot, Val<'a>>,
+}
+
+impl<'a> Frame<'a, '_> {
+    fn start(&self, slot: &Slot) -> Option<Val<'a>> {
+        match slot {
+            Slot::Param(f, i) if f == self.usr => self
+                .formals
+                .iter()
+                .find(|(j, _)| j == i)
+                .map(|(_, set)| Val::Set(set.clone())),
+            Slot::Local(u) if call_local(u, self.static_locals) => Some(Val::Set(BTreeSet::new())),
+            _ => None,
+        }
+    }
+
+    fn eval<'o>(
+        &mut self,
+        origins: &Origins<'a>,
+        overrides: &impl Fn(&str) -> &'o [&'o str],
+        from: &'a Origin,
+    ) -> Val<'a> {
+        match from {
+            Origin::Slot(slot) => {
+                if let Some(v) = self.values.get(slot) {
+                    return v.clone();
+                }
+                let Some(v) = self.start(slot) else {
+                    return origins.eval(from, overrides);
+                };
+                self.values.insert(slot, v.clone());
+                v
+            }
+            Origin::Either(a, b) => {
+                let mut v = self.eval(origins, overrides, a);
+                v.extend(self.eval(origins, overrides, b));
+                v
+            }
+            Origin::Cast(value, class) => match self.eval(origins, overrides, value) {
+                Val::Set(set) => Val::Set(
+                    (set.into_iter())
+                        .filter(|c| {
+                            origins
+                                .ancestors
+                                .get(c)
+                                .is_none_or(|a| a.contains(class.as_str()))
+                        })
+                        .collect(),
+                ),
+                top => top,
+            },
+            _ => origins.eval(from, overrides),
+        }
+    }
+
+    fn solve<'o>(
+        &mut self,
+        origins: &Origins<'a>,
+        overrides: &impl Fn(&str) -> &'o [&'o str],
+        writes: &HashMap<&'a Slot, Vec<&'a Origin>>,
+        roots: impl IntoIterator<Item = &'a Origin>,
+    ) {
+        for from in roots {
+            self.eval(origins, overrides, from);
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut k = 0;
+            while let Some((&slot, _)) = self.values.get_index(k) {
+                let mut v = self.start(slot).expect("a frame slot");
+                for &from in writes.get(slot).into_iter().flatten() {
+                    v.extend(self.eval(origins, overrides, from));
+                }
+                if self.values[k] != v {
+                    self.values[k] = v;
+                    changed = true;
+                }
+                k += 1;
             }
         }
     }
-    let overrides = |u: &str| descendants.get(u).map_or(&[][..], Vec::as_slice);
-    let mut helpers: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, d) in defs.iter().enumerate() {
-        if d.calls.iter().any(|(c, _)| {
-            c.dynamic
-                && matches!(
-                    c.recv_slot.as_ref().map(|r| &r.origin),
-                    Some(Origin::Slot(Slot::Param(..)))
-                )
-        }) {
-            helpers.entry(&d.def.usr).or_default().push(i);
+}
+
+/// Formals by index, each with the classes it receives.
+type Formals<'a> = Vec<(usize, BTreeSet<&'a str>)>;
+
+/// Each callee's formals as a caller's sites pass them, sorted by callee then formal: per formal,
+/// the union over every site, leaving out formals that may receive any class.
+fn incoming<'a>(
+    sites: &[(usize, usize, &'a Origin)],
+    keep: impl Fn(usize) -> bool,
+    mut eval: impl FnMut(&'a Origin) -> Val<'a>,
+) -> Vec<(usize, Formals<'a>)> {
+    let mut out = Vec::new();
+    for callee in sites.chunk_by(|a, b| a.0 == b.0) {
+        if !keep(callee[0].0) {
+            continue;
+        }
+        let mut formals = Vec::new();
+        for formal in callee.chunk_by(|a, b| a.1 == b.1) {
+            let mut value = Val::Set(BTreeSet::new());
+            for &(_, _, from) in formal {
+                value.extend(eval(from));
+            }
+            if let Val::Set(set) = value {
+                formals.push((formal[0].1, set));
+            }
+        }
+        if !formals.is_empty() {
+            out.push((callee[0].0, formals));
         }
     }
-    let mut blocked = HashMap::new();
-    if helpers.is_empty() {
-        return blocked;
-    }
-    let origins = Origins::solve(tus, defs.iter().map(|d| d.def.usr.as_str()), &overrides);
-    // An incoming binding cannot replace explicit writes in the callee.
-    let written: HashSet<_> = tus
-        .iter()
-        .flat_map(|t| &t.poly.flows)
-        .filter(|f| f.1 != Origin::OpenEntry)
-        .map(|f| &f.0)
-        .collect();
-    for (from, d) in defs.iter().enumerate() {
-        let mut entries: HashMap<usize, HashMap<usize, Val>> = HashMap::new();
-        for &unit in &d.units {
-            for flow in tus[unit]
-                .poly
-                .bindings
-                .get(&d.def.usr)
-                .into_iter()
+    out
+}
+
+impl ReceiverPlan {
+    pub(super) fn new<'a>(
+        tus: &'a [Tu],
+        test_units: &[bool],
+        defs: &'a [crate::Merged],
+        bases: &'a HashMap<String, Vec<String>>,
+    ) -> Self {
+        let mut descendants: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (method, parents) in bases {
+            let mut pending = parents.iter().collect::<Vec<_>>();
+            let mut seen = HashSet::new();
+            while let Some(base) = pending.pop() {
+                if seen.insert(base) {
+                    descendants.entry(base).or_default().push(method);
+                    pending.extend(bases.get(base).into_iter().flatten());
+                }
+            }
+        }
+        let overrides = |u: &str| descendants.get(u).map_or(&[][..], Vec::as_slice);
+        let prod = |unit: usize| !test_units.get(unit).copied().unwrap_or(false);
+        let prod_def = |d: &crate::Merged| d.units.is_empty() || d.units.iter().any(|&u| prod(u));
+        let static_locals: HashSet<&str> = tus
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| prod(i))
+            .flat_map(|(_, t)| t.poly.static_locals.iter().map(String::as_str))
+            .collect();
+        // a formal of `f` or a local of a call: its value may differ per calling context
+        let own = |f: &str, from: &Origin| uses_own(f, from, &static_locals);
+        let dispatches: Vec<bool> = defs
+            .iter()
+            .map(|d| {
+                prod_def(d)
+                    && d.calls.iter().any(|(c, _)| {
+                        c.dynamic
+                            && c.recv_slot
+                                .as_ref()
+                                .is_some_and(|r| own(&d.def.usr, &r.origin))
+                    })
+            })
+            .collect();
+        if !dispatches.contains(&true) {
+            return Self::default();
+        }
+        let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, d) in defs.iter().enumerate() {
+            if prod_def(d) {
+                by_usr.entry(&d.def.usr).or_default().push(i);
+            }
+        }
+        // Every write of a slot. A function's calls of itself write its formals too: the
+        // recursive entry joins the incoming one (`direct_sites` keeps no self edge).
+        let mut flows: HashSet<&Flow> = HashSet::new();
+        // each function's direct calls: (callee, formal, actual), sorted by callee then formal
+        let mut calls = Vec::with_capacity(defs.len());
+        for (i, t) in tus.iter().enumerate() {
+            if prod(i) {
+                flows.extend(&t.poly.flows);
+            }
+        }
+        for (u, d) in defs.iter().enumerate() {
+            let sites: HashSet<&Flow> = d
+                .units
+                .iter()
+                .filter(|&&unit| prod(unit))
+                .flat_map(|&unit| tus[unit].poly.bindings.get(&d.def.usr))
                 .flatten()
-            {
-                let Slot::Param(callee, i) = &flow.0 else {
+                .collect();
+            let mut out = Vec::new();
+            for flow in sites {
+                let Flow(Slot::Param(callee, i), from) = flow else {
                     continue;
                 };
-                if written.contains(&flow.0) {
-                    continue;
+                if callee == &d.def.usr {
+                    flows.insert(flow);
                 }
-                for &to in helpers.get(callee.as_str()).into_iter().flatten() {
-                    entries
-                        .entry(to)
-                        .or_default()
-                        .entry(*i)
-                        .or_insert_with(|| Val::Set(BTreeSet::new()))
-                        .extend(origins.eval(&flow.1, &overrides));
+                for &v in by_usr.get(callee.as_str()).into_iter().flatten() {
+                    if v != u {
+                        out.push((v, *i, from));
+                    }
                 }
             }
+            out.sort_by_key(|&(v, i, _)| (v, i));
+            calls.push(out);
         }
-        for (to, slots) in entries {
+        let mut writes: HashMap<&Slot, Vec<&Origin>> = HashMap::new();
+        for Flow(slot, from) in flows {
+            if *from != Origin::OpenEntry {
+                writes.entry(slot).or_default().push(from);
+            }
+        }
+        let forwards: Vec<bool> = calls
+            .iter()
+            .zip(defs)
+            .map(|(sites, d)| {
+                sites
+                    .iter()
+                    .any(|&(v, _, from)| dispatches[v] && own(&d.def.usr, from))
+            })
+            .collect();
+        let origins = Origins::solve(
+            tus,
+            test_units,
+            defs.iter()
+                .filter(|d| prod_def(d))
+                .map(|d| d.def.usr.as_str()),
+            &overrides,
+        );
+
+        // One id per (callee, formals) however many callers pass the same classes.
+        let mut states = indexmap::IndexSet::new();
+        let mut transitions = Vec::new();
+        for (u, sites) in calls.iter().enumerate() {
+            let keep = |v: usize| dispatches[v] || forwards[v];
+            for state in incoming(sites, keep, |from| origins.eval(from, &overrides)) {
+                let v = state.0;
+                let (id, _) = states.insert_full(state);
+                transitions.push((None, u, v, id));
+            }
+        }
+        let first_hop = states.len();
+        let mut blocked = Vec::new();
+        let mut k = 0;
+        while let Some((v, formals)) = states.get_index(k) {
+            let (v, formals) = (*v, formals.clone());
+            let d = &defs[v];
+            let mut frame = Frame {
+                usr: &d.def.usr,
+                formals: &formals,
+                static_locals: &static_locals,
+                values: indexmap::IndexMap::new(),
+            };
+            let receivers = d.calls.iter().filter_map(|(c, _)| {
+                c.recv_slot
+                    .as_ref()
+                    .filter(|r| c.dynamic && own(&d.def.usr, &r.origin))
+                    .map(|r| &r.origin)
+            });
+            let forwarded = calls[v].iter().map(|&(_, _, from)| from);
+            let forwarded = forwarded.filter(|_| k < first_hop);
+            frame.solve(&origins, &overrides, &writes, receivers.chain(forwarded));
             let mut excluded = BTreeSet::new();
             let mut admitted = BTreeSet::new();
-            for (c, _) in &defs[to].calls {
+            for (c, _) in &d.calls {
                 let children = overrides(&c.usr);
-                let narrowed = match c.recv_slot.as_ref().map(|r| &r.origin) {
-                    Some(Origin::Slot(Slot::Param(u, i)))
-                        if u == &defs[to].def.usr && c.dynamic =>
-                    {
-                        slots.get(i).and_then(|v| {
-                            origins.class_targets(v.clone(), &c.usr, children, &overrides)
-                        })
-                    }
-                    _ => None,
-                };
+                let base = c
+                    .recv_slot
+                    .as_ref()
+                    .filter(|_| c.dynamic)
+                    .and_then(|r| origins.targets(&r.origin, &c.usr, children, &overrides));
+                let narrowed = c
+                    .recv_slot
+                    .as_ref()
+                    .filter(|r| c.dynamic && own(&d.def.usr, &r.origin))
+                    .and_then(|r| {
+                        let value = frame.eval(&origins, &overrides, &r.origin);
+                        origins.class_targets(value, &c.usr, children, &overrides)
+                    });
                 for target in std::iter::once(c.usr.as_str())
                     .chain(children.iter().copied().filter(|_| c.dynamic))
+                    .filter(|t| {
+                        by_usr.contains_key(t) && base.as_ref().is_none_or(|b| b.contains(t))
+                    })
                 {
                     if narrowed.as_ref().is_some_and(|ts| !ts.contains(target)) {
                         excluded.insert(target);
@@ -1291,15 +1896,67 @@ pub(super) fn receiver_blocks<'a>(
                 }
             }
             excluded.retain(|u| !admitted.contains(u));
-            if !excluded.is_empty() {
-                blocked.insert(
-                    (from, to),
-                    excluded.into_iter().map(str::to_owned).collect(),
-                );
+            blocked.push(excluded.into_iter().map(str::to_owned).collect());
+            if k < first_hop {
+                let keep = |w: usize| dispatches[w];
+                let eval = |from| frame.eval(&origins, &overrides, from);
+                for state in incoming(&calls[v], keep, eval) {
+                    let w = state.0;
+                    let (id, _) = states.insert_full(state);
+                    transitions.push((Some(k), v, w, id));
+                }
+            }
+            k += 1;
+        }
+        // A state matters when its function blocks a destination or enters a state that does.
+        let mut useful: Vec<bool> = blocked
+            .iter()
+            .map(|b: &BTreeSet<_>| !b.is_empty())
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(from, _, _, to) in &transitions {
+                if let Some(s) = from
+                    && useful[to]
+                    && !useful[s]
+                {
+                    useful[s] = true;
+                    changed = true;
+                }
             }
         }
+        Self {
+            blocked,
+            enter: transitions
+                .into_iter()
+                .filter(|&(_, _, _, to)| useful[to])
+                .map(|(from, u, v, to)| ((from, u, v), to))
+                .collect(),
+        }
     }
-    blocked
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.enter.is_empty()
+    }
+
+    /// The state a direct call from `u` in `state` enters `v` with.
+    pub(super) fn enter(
+        &self,
+        state: Option<RecvStateId>,
+        u: usize,
+        v: usize,
+    ) -> Option<RecvStateId> {
+        state
+            .and_then(|s| self.enter.get(&(Some(s), u, v)))
+            .or_else(|| self.enter.get(&(None, u, v)))
+            .copied()
+    }
+
+    /// Whether the function in `state` cannot dispatch to `target`.
+    pub(super) fn blocks(&self, state: Option<RecvStateId>, target: &str) -> bool {
+        state.is_some_and(|s| self.blocked[s].contains(target))
+    }
 }
 
 #[cfg(test)]
@@ -1333,5 +1990,81 @@ mod tests {
             });
             assert_eq!(got, (!pure && defined).then(|| BTreeSet::from(["run"])));
         }
+    }
+
+    /// The facts of `source`, a repository's only file, parsed with real libclang.
+    fn facts(name: &str, source: &str) -> Facts {
+        crate::libclang_available().expect("libclang");
+        let dir = std::env::temp_dir().join(format!("atlas-poly-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.cpp"), source).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let file = root.join("a.cpp");
+        let unit = crate::parse::Unit {
+            args: vec![
+                "clang++".into(),
+                "-std=c++17".into(),
+                "-c".into(),
+                file.display().to_string(),
+            ],
+            file,
+            dir: root.clone(),
+        };
+        let scope = Scope {
+            root,
+            exclude: Vec::new(),
+            generated: Vec::new(),
+            public: Vec::new(),
+        };
+        let tu = {
+            let _guard = crate::lock();
+            crate::parse::Parser::new()
+                .expect("libclang")
+                .parse(&unit, &scope)
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+        tu.poly
+    }
+
+    #[test]
+    fn init_calls_are_what_runs_before_main() {
+        let facts = facts(
+            "init-calls",
+            r#"
+int reg_a(); int reg_b(); int reg_c(); int reg_d(); int dormant();
+static int a = (reg_a(), 0);
+struct S { static int b; };
+int S::b = reg_b();
+static int c = [] { return reg_c(); }();
+static auto lazy = [] { return dormant(); };
+__attribute__((constructor)) static void boot() {}
+__attribute__((unused)) static void spare() {}
+int f() { return reg_d(); }
+"#,
+        );
+        let names: BTreeSet<_> = facts
+            .init_calls
+            .iter()
+            .map(|u| u.rsplit_once("@F@").map_or(u.as_str(), |(_, n)| n))
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["boot#", "reg_a#", "reg_b#", "reg_c#"])
+        );
+    }
+
+    #[test]
+    fn a_set_holds_set_max_classes_and_one_more_is_top() {
+        assert_eq!(SET_MAX, 64);
+        let names: Vec<_> = (0..=SET_MAX).map(|i| format!("C{i}")).collect();
+        let mut val = Val::Set(BTreeSet::new());
+        for name in &names[..SET_MAX] {
+            val.extend(Val::Set(BTreeSet::from([name.as_str()])));
+        }
+        assert!(matches!(&val, Val::Set(s) if s.len() == SET_MAX));
+        assert!(val.extend(Val::Set(BTreeSet::from([names[SET_MAX].as_str()]))));
+        assert!(val == Val::Top);
     }
 }

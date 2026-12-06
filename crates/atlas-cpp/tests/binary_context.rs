@@ -1,3 +1,4 @@
+use atlas_cpp::{Extra, Options, build_with, cache::Cache};
 use atlas_engine::View;
 use atlas_extract::config::Config;
 use atlas_model::{
@@ -60,8 +61,16 @@ fn build(dir: &Path, sources: &[(&str, &str)]) -> Atlas {
     built.atlas
 }
 
+/// Each case's root is a command id, or else a function whose base state the walk starts from.
 fn check(atlas: &Atlas, cases: &[(&str, &[&str], &[&str])]) {
     let unpacked = packed::decode(&packed::encode(atlas).0).unwrap().0;
+    // the packed graph keeps every edge's base and specialized context rules
+    let rules = |a: &Atlas| {
+        let mut rules: Vec<_> = a.base.edges.iter().map(|e| format!("{e:?}")).collect();
+        rules.sort();
+        rules
+    };
+    assert_eq!(rules(atlas), rules(&unpacked));
     for atlas in [atlas, &unpacked] {
         let history = History::new(atlas);
         let view = View::new(history.snapshot(0));
@@ -76,11 +85,12 @@ fn check(atlas: &Atlas, cases: &[(&str, &[&str], &[&str])]) {
         };
         for &(root, yes, no) in cases {
             let walk;
-            let reached = if root.starts_with("bin:") {
-                view.shortest(root).unwrap()
-            } else {
-                walk = view.graph.bfs(node(root));
-                &walk
+            let reached = match view.shortest(root) {
+                Some(reached) => reached,
+                None => {
+                    walk = view.graph.bfs(node(root));
+                    &walk
+                }
             };
             for (targets, expected) in [(yes, true), (no, false)] {
                 for target in targets {
@@ -349,4 +359,358 @@ int main() { return first() + second() + raw() + smart(); }
             ("writes_formal", &["B::run"], &[]),
         ],
     );
+}
+
+#[test]
+fn receivers_follow_local_aliases_two_hops_every_call_site_and_recursion() {
+    let dir = fixture("multihop");
+    let atlas = build(
+        &dir,
+        &[
+            (
+                "include/api.h",
+                r#"#include <memory>
+struct Base { virtual int run() = 0; int method() { return run(); } int twice() { return method(); } };
+struct A : Base { int run() override { return 1; } };
+struct B : Base { int run() override { return 2; } };
+struct C : Base { int run() override { return 3; } };
+"#,
+            ),
+            (
+                "multihop.cpp",
+                r#"#include "include/api.h"
+int copied(Base* p) { Base* q = p; return q->run(); }
+int mixed(Base* p, bool c) { Base* q = p; if (c) q = new B; return q->run(); }
+void make_b(Base** out) { *out = new B; }
+int written(Base* p) { Base* q = p; make_b(&q); return q->run(); }
+int resets(Base* p) { std::unique_ptr<Base> q(p); q.reset(new B); return q->run(); }
+int inner(Base* x) { return x->run(); }
+int outer(Base* y) { return inner(y); }
+int helper(Base* x) { return x->run(); }
+int wrapper(Base* p) { return helper(new A) + helper(p); }
+int destroy(Base* p, int depth) { return depth ? destroy(new B, depth - 1) : p->run(); }
+int copy_a() { A a; return copied(&a); }
+int copy_c() { C c; return copied(&c); }
+int mixed_a(bool c) { A a; return mixed(&a, c); }
+int mixed_c(bool c) { C x; return mixed(&x, c); }
+int written_a() { A a; return written(&a); }
+int written_c() { C c; return written(&c); }
+int resets_a() { return resets(new A); }
+int resets_c() { return resets(new C); }
+int two_a() { A a; return outer(&a); }
+int two_b() { B b; return outer(&b); }
+int this_a() { A a; return a.twice(); }
+int this_b() { B b; return b.twice(); }
+int wrapper_c() { C c; return wrapper(&c); }
+int wrapper_b() { B b; return wrapper(&b); }
+int destroy_a() { A a; return destroy(&a, 1); }
+int destroy_c() { C c; return destroy(&c, 1); }
+int same_1() { A a; return helper(&a); }
+int same_2() { A a; return helper(&a); }
+int main() {
+  return copy_a() + copy_c() + mixed_a(true) + mixed_c(true) + written_a() + written_c()
+    + resets_a() + resets_c() + two_a() + two_b() + this_a() + this_b() + wrapper_c()
+    + wrapper_b() + destroy_a() + destroy_c() + same_1() + same_2();
+}
+"#,
+            ),
+        ],
+    );
+    let all: &[&str] = &["A::run", "B::run", "C::run"];
+    check(
+        &atlas,
+        &[
+            ("copy_a", &["A::run"], &["B::run", "C::run"]),
+            ("mixed_a", &["A::run", "B::run"], &["C::run"]),
+            ("written_a", &["A::run", "B::run"], &["C::run"]),
+            ("resets_a", &["A::run", "B::run"], &["C::run"]),
+            ("two_a", &["inner", "A::run"], &["B::run", "C::run"]),
+            ("two_b", &["inner", "B::run"], &["A::run", "C::run"]),
+            ("this_a", &["Base::method", "A::run"], &["B::run", "C::run"]),
+            ("wrapper_c", &["A::run", "C::run"], &["B::run"]),
+            ("destroy_a", &["A::run", "B::run"], &["C::run"]),
+            ("same_1", &["A::run"], &["B::run", "C::run"]),
+            ("copied", &["A::run", "C::run"], &[]),
+            ("mixed", all, &[]),
+            ("inner", &["A::run", "B::run"], &[]),
+            ("Base::method", &["A::run", "B::run"], &[]),
+            ("helper", all, &[]),
+            ("destroy", all, &[]),
+            ("bin:multihop", all, &[]),
+        ],
+    );
+    // callers passing the same classes enter one receiver state
+    let id = |name: &str| {
+        let f = atlas.base.functions.iter().find(|f| f.name == name);
+        f.unwrap().id.clone()
+    };
+    let entered = |caller: &str| {
+        let (from, to) = (id(caller), id("helper"));
+        let e = atlas
+            .base
+            .edges
+            .iter()
+            .find(|e| e.from == from && e.to == to);
+        e.unwrap().ctx.clone().unwrap()
+    };
+    assert_eq!(entered("same_1"), entered("same_2"));
+}
+
+/// Builds a fixture twice with a real `/15` parse cache, checking cold miss -> warm hit and
+/// identical edges between the two builds.
+fn build_cached(dir: &Path, sources: &[(&str, &str)]) -> (Atlas, Atlas) {
+    let mut entries = Vec::new();
+    for &(name, code) in sources {
+        let file = dir.join(name);
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&file, code).unwrap();
+        if name.ends_with(".cpp") {
+            entries.push(
+                json!({"directory":dir,"file":file,"arguments":["clang++","-std=c++17","-c",file]}),
+            );
+        }
+    }
+    let cc = dir.join("compile_commands.json");
+    fs::write(&cc, serde_json::to_vec(&entries).unwrap()).unwrap();
+    let cache = Cache::open(&dir.join("cache")).unwrap();
+    let config = Config::default();
+    let opts = Options {
+        dir: dir.into(),
+        compile_commands: Some(cc),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: "binary".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &config,
+    };
+    let extra = Extra {
+        cache: Some(&cache),
+        ..Extra::default()
+    };
+    let cold = build_with(&opts, &extra).unwrap();
+    let warm = build_with(&opts, &extra).unwrap();
+    assert_eq!(cold.report.units_with_errors, 0, "{:?}", cold.report.errors);
+    assert_eq!(warm.report.units_with_errors, 0, "{:?}", warm.report.errors);
+    let n = entries.len();
+    let c = cold.report.cache.as_ref().unwrap();
+    let w = warm.report.cache.as_ref().unwrap();
+    assert_eq!((c.hits, c.parsed, c.stored), (0, n, n));
+    assert_eq!((w.hits, w.parsed), (n, 0));
+    assert_eq!(cold.atlas.base.edges, warm.atlas.base.edges);
+    assert!(atlas_model::validate(&serde_json::to_value(&cold.atlas).unwrap()).ok());
+    fs::remove_dir_all(dir).unwrap();
+    (cold.atlas, warm.atlas)
+}
+
+#[test]
+fn global_initializers_and_constructors_seed_bin_and_cli_handlers_through_cache() {
+    let dir = fixture("c2c3-init");
+    let reply = dir.join(".cmake/api/v1/reply");
+    fs::create_dir_all(&reply).unwrap();
+    let write = |file: &str, v: Value| fs::write(reply.join(file), v.to_string()).unwrap();
+    let mut files = Vec::new();
+    for (name, kind, src, deps) in [
+        ("app", "EXECUTABLE", "app.cpp", vec!["core", "reg"]),
+        ("other", "EXECUTABLE", "other.cpp", vec!["core"]),
+        ("core", "STATIC_LIBRARY", "core.cpp", vec![]),
+        ("reg", "STATIC_LIBRARY", "reg.cpp", vec!["core"]),
+    ] {
+        let file = format!("{name}.json");
+        let id = format!("{name}::v1");
+        write(
+            &file,
+            json!({
+                "name": name, "id": id, "type": kind,
+                "artifacts": [{"path": format!("lib{name}.a")}],
+                "sources": [{"path": src}],
+                "dependencies": deps.iter().map(|d| json!({"id": format!("{d}::v1"), "backtrace": 0})).collect::<Vec<_>>(),
+                "backtraceGraph": {"commands": ["target_link_libraries"], "nodes": [{"command": 0}]}
+            }),
+        );
+        files.push(json!({"id": id, "jsonFile": file}));
+    }
+    write(
+        "model.json",
+        json!({"paths":{"source":dir,"build":dir},"configurations":[{"targets":files}]}),
+    );
+    write(
+        "index-1.json",
+        json!({"reply":{"codemodel-v2":{"jsonFile":"model.json"}}}),
+    );
+
+    let hdr = r#"#pragma once
+struct Plugin { virtual ~Plugin() {} virtual int run() = 0; };
+struct MainImpl : Plugin { int run() override; };
+struct RegImpl : Plugin { int run() override; };
+struct BootImpl : Plugin { int run() override; };
+struct DormantImpl : Plugin { int run() override; };
+struct OtherImpl : Plugin { int run() override; };
+Plugin* current_plugin();
+int dispatch();
+"#;
+    let core = r#"#include "plugin.hpp"
+int MainImpl::run() { return 1; }
+int RegImpl::run() { return 2; }
+int BootImpl::run() { return 3; }
+int DormantImpl::run() { return 4; }
+int OtherImpl::run() { return 5; }
+int dispatch() { return current_plugin()->run(); }
+"#;
+    let reg = r#"#include "plugin.hpp"
+static Plugin* register_factory() { return new RegImpl(); }
+static Plugin* register_dormant() { return new DormantImpl(); }
+static Plugin* reg_ok = register_factory();
+__attribute__((constructor)) void boot_ctor() { (void)new BootImpl(); }
+static auto dormant_lambda = []() { return register_dormant(); };
+"#;
+    let app = r#"#include <cstring>
+#include "plugin.hpp"
+int run_serve() { return dispatch(); }
+int main(int argc, char** argv) {
+    (void)new MainImpl();
+    if (argc > 1 && std::strcmp(argv[1], "serve") == 0) return run_serve();
+    return dispatch();
+}
+"#;
+    let other = r#"#include "plugin.hpp"
+int main() {
+    (void)new OtherImpl();
+    return dispatch();
+}
+"#;
+
+    let (cold, warm) = build_cached(
+        &dir,
+        &[
+            ("plugin.hpp", hdr),
+            ("core.cpp", core),
+            ("reg.cpp", reg),
+            ("app.cpp", app),
+            ("other.cpp", other),
+        ],
+    );
+    for atlas in [&cold, &warm] {
+        let cli_cmd = atlas
+            .base
+            .commands
+            .iter()
+            .find(|c| c.group == "CLI" && c.label.contains("serve"))
+            .unwrap_or_else(|| panic!("missing CLI serve command in {:?}", atlas.base.commands));
+        check(
+            atlas,
+            &[
+                (
+                    "bin:app",
+                    &["MainImpl::run", "RegImpl::run", "BootImpl::run"],
+                    &["DormantImpl::run", "OtherImpl::run"],
+                ),
+                (
+                    cli_cmd.id.as_str(),
+                    &["MainImpl::run", "RegImpl::run", "BootImpl::run"],
+                    &["DormantImpl::run", "OtherImpl::run"],
+                ),
+                (
+                    "bin:other",
+                    &["OtherImpl::run"],
+                    &[
+                        "MainImpl::run",
+                        "RegImpl::run",
+                        "BootImpl::run",
+                        "DormantImpl::run",
+                    ],
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+fn internal_virtual_this_flows_through_two_hop_receiver_plan_and_cache() {
+    let dir = fixture("c2c4-virtual-this");
+    let hdr = r#"#pragma once
+struct Base {
+    virtual ~Base() {}
+    virtual int work() = 0;
+    int helper();
+    virtual int run() = 0;
+};
+struct Derived : Base {
+    int work() override;
+    int run() override { return helper(); }
+};
+struct Other : Base {
+    int work() override;
+    int run() override { return helper(); }
+};
+struct CastBase { virtual ~CastBase() {} virtual int hit() = 0; };
+struct CastSub : CastBase { int hit() override; };
+struct CastAlt : CastBase { int hit() override; };
+int dispatch(Base* p);
+int cast_dispatch(CastBase* p);
+int static_cache(Base* p);
+"#;
+    let src = r#"#include "work.hpp"
+int Derived::work() { return 1; }
+int Other::work() { return 2; }
+int CastSub::hit() { return 3; }
+int CastAlt::hit() { return 4; }
+int dispatch(Base* p) {
+    auto* q = p;
+    return q->work();
+}
+int Base::helper() { return dispatch(this); }
+int cast_dispatch(CastBase* p) {
+    if (auto* s = dynamic_cast<CastSub*>(p)) return s->hit();
+    return 0;
+}
+int static_cache(Base* p) {
+    static Base* cached = nullptr;
+    if (!cached) cached = p;
+    return cached->work();
+}
+int call_sub() { return cast_dispatch(new CastSub()); }
+int call_alt() { return cast_dispatch(new CastAlt()); }
+int cache_a() { return static_cache(new Derived()); }
+int cache_b() { return static_cache(new Other()); }
+int main() {
+    Derived d;
+    Other o;
+    return d.run() + o.run() + call_sub() + call_alt() + cache_a() + cache_b();
+}
+"#;
+    let (cold, warm) = build_cached(&dir, &[("work.hpp", hdr), ("work.cpp", src)]);
+    for atlas in [&cold, &warm] {
+        check(
+            atlas,
+            &[
+                (
+                    "Derived::run",
+                    &["Base::helper", "dispatch", "Derived::work"],
+                    &["Other::work"],
+                ),
+                (
+                    "Other::run",
+                    &["Base::helper", "dispatch", "Other::work"],
+                    &["Derived::work"],
+                ),
+                ("dispatch", &["Derived::work", "Other::work"], &[]),
+                ("call_sub", &["CastSub::hit"], &["CastAlt::hit"]),
+                ("cache_a", &["Derived::work", "Other::work"], &[]),
+                ("cache_b", &["Derived::work", "Other::work"], &[]),
+            ],
+        );
+    }
 }

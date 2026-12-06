@@ -3455,6 +3455,8 @@ pub struct Graph<'a> {
     pub linked: &'a [BTreeSet<usize>],
     /// virtual method → the methods it overrides directly
     pub bases: &'a HashMap<String, Vec<String>>,
+    /// per unit: whether it belongs to tests (excluded from production resolution)
+    pub test_units: &'a [bool],
 }
 
 /// An edge to add, after the direct ones.
@@ -3476,6 +3478,8 @@ pub struct Timer {
 
 pub struct Resolved {
     pub edges: Vec<Found>,
+    /// every unit's sites through every unit's values, with tests: tests' entries (C-1)
+    pub test_edges: Vec<Found>,
     pub timers: Vec<Timer>,
     pub report: Report,
 }
@@ -3486,10 +3490,12 @@ struct Index<'a> {
     by_file: HashMap<(&'a str, &'a str), usize>,
     by_usr: HashMap<&'a str, Vec<usize>>,
     overriders: HashMap<&'a str, Vec<&'a str>>,
+    /// per unit: this pass reads its facts and resolves its sites
+    reads: Vec<bool>,
 }
 
 impl<'a> Index<'a> {
-    fn new(g: &'a Graph<'a>) -> Self {
+    fn new(g: &'a Graph<'a>, reads: Vec<bool>) -> Self {
         let mut exact = HashMap::new();
         let mut by_file = HashMap::new();
         let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -3514,7 +3520,16 @@ impl<'a> Index<'a> {
             by_file,
             by_usr,
             overriders,
+            reads,
         }
+    }
+
+    /// The units this pass reads, with their indices.
+    fn units<'t>(
+        &self,
+        tus: &'t [crate::parse::Tu],
+    ) -> impl Iterator<Item = (usize, &'t crate::parse::Tu)> {
+        tus.iter().enumerate().filter(|&(u, _)| self.reads[u])
     }
 
     fn owner(&self, o: &Owner) -> Option<usize> {
@@ -3622,7 +3637,7 @@ fn flows(
         Option<(&'t str, usize)>,
     );
     let mut seen_flows: HashSet<FlowKey> = HashSet::new();
-    for (unit, tu) in tus.iter().enumerate() {
+    for (unit, tu) in ix.units(tus) {
         for f in &tu.indirect.flows {
             let first = seen_flows.insert((
                 f.to.as_str(),
@@ -3746,7 +3761,7 @@ fn bind_args(
     let ctors = thread_ctors(tus);
     loop {
         let mut work = Vec::new();
-        for (unit, tu) in tus.iter().enumerate() {
+        for (unit, tu) in ix.units(tus) {
             let sites = tu.indirect.sites.iter();
             for s in sites.filter(|s| !s.args.is_empty() && !rejected(s, &ctors)) {
                 let Some(from) = ix.owner(&s.owner) else {
@@ -3829,7 +3844,7 @@ type Bound = (usize, usize, Option<String>, Option<Val>);
 impl<'a> Bindings<'a> {
     fn new(tus: &'a [crate::parse::Tu], ix: &Index, held: &mut HashMap<String, Held>) -> Self {
         let mut b = Self::default();
-        for (unit, tu) in tus.iter().enumerate() {
+        for (unit, tu) in ix.units(tus) {
             b.open
                 .extend(tu.indirect.open_functions.iter().map(String::as_str));
             b.open.extend(
@@ -3899,7 +3914,7 @@ impl<'a> Bindings<'a> {
         }
         // A header's function writes the same object in every unit; what it reaches is the same.
         let mut written = HashSet::new();
-        for (unit, tu) in tus.iter().enumerate() {
+        for (unit, tu) in ix.units(tus) {
             for (owner, obj, callee) in &tu.indirect.record_writes {
                 if callee
                     .as_ref()
@@ -4235,7 +4250,7 @@ fn site_edges(
     let bindings = Bindings::new(tus, ix, held);
     let mut sites: Vec<(usize, usize, &Site)> = Vec::new();
     let mut seen = HashSet::new();
-    for (unit, tu) in tus.iter().enumerate() {
+    for (unit, tu) in ix.units(tus) {
         for s in &tu.indirect.sites {
             if rejected(s, &thread_ctors) {
                 continue;
@@ -4250,7 +4265,7 @@ fn site_edges(
     }
     sites.sort_by_key(|(from, _, s)| (*from, s.at, s.kind));
     let mut timers_of: HashMap<usize, Option<u64>> = HashMap::new();
-    for tu in tus {
+    for (_, tu) in ix.units(tus) {
         for (o, p) in &tu.indirect.timers {
             if let Some(i) = ix.owner(o) {
                 timers_of.insert(i, *p);
@@ -4355,16 +4370,28 @@ fn site_edges(
 }
 
 pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
+    // production's sites through production's values (C-1)
+    let prod: Vec<bool> = (0..tus.len())
+        .map(|u| !g.test_units.get(u).copied().unwrap_or(false))
+        .collect();
+    let tests = prod.contains(&false);
+    let mut r = pass(tus, &Index::new(g, prod));
+    if tests {
+        r.test_edges = pass(tus, &Index::new(g, vec![true; tus.len()])).edges;
+    }
+    r
+}
+
+fn pass(tus: &[crate::parse::Tu], ix: &Index) -> Resolved {
     let mut laps = crate::Laps::new("indirect");
-    let ix = Index::new(g);
     let mut report = Report::default();
 
     // 1. slots: functions go in, slots flow into slots, to a fixed point
-    let (mut held, mut next) = flows(tus, &ix);
+    let (mut held, mut next) = flows(tus, ix);
     laps.lap("flows");
     let work = held.keys().cloned().collect();
     fixpoint(&mut held, &next, work);
-    bind_args(tus, &ix, &mut held, &mut next);
+    bind_args(tus, ix, &mut held, &mut next);
     // the slots a leaf lambda reaches: a call through them has nothing to draw
     let (mut leafy, mut work) = (HashSet::new(), vec![LEAF.to_string()]);
     while let Some(k) = work.pop() {
@@ -4378,10 +4405,10 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
     laps.lap("fixpoint");
     // 2. sites, each once, in function and source order
     let (mut edges, timers, mut unresolved_at) =
-        site_edges(tus, &ix, &mut held, &leafy, &mut report);
+        site_edges(tus, ix, &mut held, &leafy, &mut report);
     // 17-2: a set beside the list, which keeps its order
     let mut listed: HashSet<String> = unresolved_at.iter().cloned().collect();
-    for tu in tus {
+    for (_, tu) in ix.units(tus) {
         for o in &tu.indirect.outside {
             if !listed.contains(o) {
                 listed.insert(o.clone());
@@ -4394,7 +4421,7 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
 
     laps.lap("sites");
     // 3. channels
-    let (chan, channels) = channels(tus, &ix);
+    let (chan, channels) = channels(tus, ix);
     laps.lap("channels");
     report.channels = channels;
     edges.extend(chan);
@@ -4403,6 +4430,7 @@ pub fn resolve(tus: &[crate::parse::Tu], g: &Graph) -> Resolved {
     report.inline_timers.dedup();
     Resolved {
         edges,
+        test_edges: Vec::new(),
         timers,
         report,
     }
@@ -4430,7 +4458,7 @@ fn via(s: &Site, reach: &[(usize, Option<String>, bool)]) -> Option<String> {
 /// Per function: its queue uses, merged over units.
 fn queue_uses(tus: &[crate::parse::Tu], ix: &Index) -> HashMap<usize, Queues> {
     let mut q: HashMap<usize, Queues> = HashMap::new();
-    for tu in tus {
+    for (_, tu) in ix.units(tus) {
         for (o, u) in &tu.indirect.queues {
             let Some(i) = ix.owner(o) else { continue };
             let e = q.entry(i).or_default();
@@ -4468,7 +4496,7 @@ fn callers<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Callers<'t> {
         Option<usize>,
     );
     let mut seen: HashSet<FactKey> = HashSet::new();
-    for (unit, tu) in tus.iter().enumerate() {
+    for (unit, tu) in ix.units(tus) {
         let target = ix.g.unit_targets.get(unit).copied().flatten();
         for c in &tu.indirect.calls {
             if !seen.insert((
@@ -4813,7 +4841,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
         let mut tus = vec![tu];
-        crate::member_ptr::bind(&mut tus);
+        crate::member_ptr::bind(&mut tus, &[]);
         let defs = &tus[0].defs;
         let r = resolve(
             &tus,
@@ -4825,6 +4853,7 @@ mod tests {
                 unit_targets: &[Some(0)],
                 linked: &[BTreeSet::new()],
                 bases: &HashMap::new(),
+                test_units: &[],
             },
         );
         let name = |i: usize| {

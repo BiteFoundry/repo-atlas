@@ -522,7 +522,7 @@ impl Parser {
             tu: &mut tu,
             template_infos: HashMap::new(),
             base_arguments: HashMap::new(),
-            poly: crate::poly::Collect::default(),
+            poly: crate::poly::Collect::new(scope),
         };
         // Base specializations bind typed lambda parameters even without a direct caller.
         let mut functions = Vec::new();
@@ -734,7 +734,7 @@ struct Walker<'a, 'tu> {
     /// cached template receiver/forwarding metadata per primary template USR
     template_infos: HashMap<String, TemplateInfo<'tu>>,
     base_arguments: HashMap<Entity<'tu>, Vec<Entity<'tu>>>,
-    poly: crate::poly::Collect<'tu>,
+    poly: crate::poly::Collect<'a, 'tu>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -974,6 +974,9 @@ impl<'tu> Walker<'_, 'tu> {
             }
         }
         if !e.is_definition() && virtual_like(&e) {
+            if !self.tu.c {
+                self.poly.declaration(e);
+            }
             if let Some(usr) = e.get_usr() {
                 self.tu.virtuals.push(Virtual {
                     usr: usr.0,
@@ -1026,6 +1029,7 @@ impl<'tu> Walker<'_, 'tu> {
             );
         let mut calls = Vec::new();
         let mut template_bindings = Vec::new();
+        self.poly.constructor(e);
         if !self.tu.c {
             self.poly.function(e);
         }

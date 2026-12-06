@@ -343,24 +343,32 @@ pub(crate) fn dispatch(owner: Entity, call: Entity, callee: Entity, at: At) -> O
 }
 
 // Bind at the original indirect site, so the unfiltered array slot cannot add a rejected row.
-pub(super) fn bind(tus: &mut [Tu]) {
-    let mut rows = HashMap::new();
-    for fact in tus.iter().flat_map(|tu| &tu.member_ptr) {
-        if let Fact::Row { handlers, flags } = fact {
+// C-1: a production unit's site takes the rows production units register, a test unit's every row.
+pub(super) fn bind(tus: &mut [Tu], test_units: &[bool]) {
+    let test = |u: usize| usize::from(test_units.get(u).copied().unwrap_or(false));
+    let mut rows = [HashMap::new(), HashMap::new()];
+    for (u, tu) in tus.iter().enumerate() {
+        for fact in &tu.member_ptr {
+            let Fact::Row { handlers, flags } = fact else {
+                continue;
+            };
             for (field, method, dynamic) in handlers {
-                rows.entry(format!("v:{field}"))
-                    .or_insert_with(indexmap::IndexSet::new)
-                    .insert((method.clone(), *dynamic, flags.clone()));
+                for rows in &mut rows[test(u)..] {
+                    rows.entry(format!("v:{field}"))
+                        .or_insert_with(indexmap::IndexSet::new)
+                        .insert((method.clone(), *dynamic, flags.clone()));
+                }
             }
         }
     }
-    if rows.is_empty() {
+    if rows[1].is_empty() {
         return;
     }
 
     // Keep ordinary stores and aliases in their original unit. Array initializer flows have a
     // table name. A standalone aggregate emits its object-specific and pooled flows together.
-    for tu in tus.iter_mut() {
+    for (u, tu) in tus.iter_mut().enumerate() {
+        let rows = &rows[test(u)];
         let mut writes = Vec::new();
         let mut last = None;
         for flow in &tu.indirect.flows {
@@ -387,7 +395,8 @@ pub(super) fn bind(tus: &mut [Tu]) {
         }
         tu.indirect.flows.extend(writes);
     }
-    for tu in tus {
+    for (u, tu) in tus.iter_mut().enumerate() {
+        let rows = &rows[test(u)];
         let dispatches: HashMap<_, _> = tu
             .member_ptr
             .iter()
@@ -474,7 +483,7 @@ int pick(V& v, const Row& r) {
             let _guard = crate::lock();
             vec![Parser::new().unwrap().parse(&unit, &scope)]
         };
-        bind(&mut tus);
+        bind(&mut tus, &[]);
         let site = tus[0]
             .indirect
             .sites

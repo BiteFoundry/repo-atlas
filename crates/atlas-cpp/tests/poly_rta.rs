@@ -258,6 +258,40 @@ int main() {
     assert!(view.graph.bfs(node("use_root")).has(node("LonelyRoot::id")));
 }
 
+/// A receiver narrows to as many as 64 classes; with 65 it keeps every override.
+#[test]
+fn a_receiver_narrows_to_set_max_classes() {
+    let mut src = String::from(
+        "struct Wide { virtual ~Wide() {} virtual int id() = 0; };\n\
+         struct Wider { virtual ~Wider() {} virtual int id() = 0; };\n",
+    );
+    // W64 and X65 are never made.
+    for i in 0..=64 {
+        src += &format!("struct W{i} : Wide {{ int id() override {{ return {i}; }} }};\n");
+    }
+    for i in 0..=65 {
+        src += &format!("struct X{i} : Wider {{ int id() override {{ return {i}; }} }};\n");
+    }
+    for (name, class, made) in [("wide", "W", 64), ("wider", "X", 65)] {
+        let base = if class == "W" { "Wide" } else { "Wider" };
+        src += &format!("{base}* {name}(int i) {{ switch (i) {{\n");
+        for i in 0..made {
+            src += &format!("case {i}: return new {class}{i};\n");
+        }
+        src += &format!(
+            "}} return nullptr; }}\nint use_{name}(int i) {{ return {name}(i)->id(); }}\n"
+        );
+    }
+    src += "int main() { return use_wide(0) + use_wider(0); }\n";
+    let atlas = build("set-max", &[("set.cpp", &src)]);
+    let wide = dyn_targets(&atlas, "use_wide");
+    assert_eq!(wide.len(), 64);
+    assert!(!wide.contains("W64::id"));
+    let wider = dyn_targets(&atlas, "use_wider");
+    assert_eq!(wider.len(), 66);
+    assert!(wider.contains("X65::id"));
+}
+
 fn dyn_targets(atlas: &Atlas, caller: &str) -> BTreeSet<String> {
     atlas
         .base

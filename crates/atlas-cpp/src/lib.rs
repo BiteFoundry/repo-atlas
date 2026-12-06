@@ -953,7 +953,18 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         .iter()
         .map(|(r, _)| unit_target(&targets, r, &o.repo.name))
         .collect();
-    let mut gathered = Gather::new(unit_targets);
+    // the targets compiling each unit: its group (C-1)
+    let groups = {
+        let mut sets: HashMap<&[usize], usize> = HashMap::new();
+        (units.iter().zip(&unit_targets))
+            .map(|((r, _), t)| {
+                let n = sets.len();
+                let owners = targets.by_file.get(r).map_or(t.as_slice(), Vec::as_slice);
+                *sets.entry(owners).or_insert(n)
+            })
+            .collect()
+    };
+    let mut gathered = Gather::new(unit_targets, groups);
     let mut gather = |_: usize, tu: Tu| gathered.add(tu);
     let cache_stats = match extra.cache {
         Some(c) => {
@@ -1042,6 +1053,14 @@ struct Gather {
     tus: Vec<Tu>,
     /// unit → target
     unit_targets: Vec<Option<usize>>,
+    /// unit → group: the units the same targets compile, all tests or all not (C-1)
+    groups: Vec<usize>,
+    /// (merged index, list, place) → the groups of the units that showed a kept call (0),
+    /// implicit destructor (1) or template binding (2), once one of another group than the
+    /// first showed it: a test unit may come first (`production_first`)
+    witnesses: Witnesses,
+    /// virtual method → the groups of the units that declare or define it
+    base_groups: HashMap<String, Vec<u64>>,
     /// the facts kept so far that `Gather::add` drops repeats of
     seen_word_calls: Seen,
     seen_call_facts: Seen,
@@ -1050,6 +1069,29 @@ struct Gather {
 
 /// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
 type Seen = atlas_model::fx::FxHashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
+
+type Witnesses = atlas_model::fx::FxHashMap<(usize, u8, usize), Vec<u64>>;
+
+/// Group `g` in bit set `bits`.
+fn add_group(bits: &mut Vec<u64>, g: usize) {
+    if bits.len() <= g / 64 {
+        bits.resize(g / 64 + 1, 0);
+    }
+    bits[g / 64] |= 1 << (g % 64);
+}
+
+fn has_group(bits: &[u64], g: usize) -> bool {
+    bits.get(g / 64).is_some_and(|w| w >> (g % 64) & 1 == 1)
+}
+
+/// Unit `ui` showed again the fact at `key`, which unit `first` showed first.
+fn witness(w: &mut Witnesses, groups: &[usize], key: (usize, u8, usize), first: usize, ui: usize) {
+    if groups[first] != groups[ui] {
+        let bits = w.entry(key).or_default();
+        add_group(bits, groups[first]);
+        add_group(bits, groups[ui]);
+    }
+}
 
 /// A hash of `x` that finds the facts it may equal (the same in every run).
 fn hash_of(x: &impl std::hash::Hash) -> u64 {
@@ -1112,11 +1154,23 @@ fn add_bases(bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[S
 }
 
 impl Gather {
-    /// Gathers the units whose targets are `unit_targets`.
-    fn new(unit_targets: Vec<Option<usize>>) -> Self {
+    /// Gathers the units whose targets are `unit_targets` and groups are `groups`.
+    fn new(unit_targets: Vec<Option<usize>>, groups: Vec<usize>) -> Self {
         Self {
             unit_targets,
+            groups,
             ..Self::default()
+        }
+    }
+
+    /// Adds what unit `ui` says method `usr` overrides directly.
+    fn add_bases(&mut self, ui: usize, usr: &str, overrides: &[String]) {
+        if !overrides.is_empty() {
+            add_bases(&mut self.bases, usr, overrides);
+            add_group(
+                self.base_groups.entry(usr.into()).or_default(),
+                self.groups[ui],
+            );
         }
     }
 
@@ -1125,7 +1179,7 @@ impl Gather {
         let ui = self.tus.len();
         self.count(&mut tu);
         for v in std::mem::take(&mut tu.virtuals) {
-            add_bases(&mut self.bases, &v.usr, &v.overrides);
+            self.add_bases(ui, &v.usr, &v.overrides);
         }
         for d in std::mem::take(&mut tu.defs) {
             self.merge(ui, d);
@@ -1142,7 +1196,7 @@ impl Gather {
     /// - CLI calls: `cli::commands` takes a call once per (function, callee, argument, word,
     ///   branch)
     /// - call facts of the indirect edges: `indirect`'s channels take a fact once per unit
-    ///   target, so only one from a unit of the same target is dropped
+    ///   target, so only one from a unit of the same group (the targets compiling it) is dropped
     /// - classes: `tests_api::Found::new` adds a class's public members to the first of its USR;
     ///   an equal one adds none
     fn drop_repeats(&mut self, ui: usize, tu: &mut Tu) {
@@ -1155,7 +1209,8 @@ impl Gather {
             |c| hash_of(&(&c.func, &c.callee, c.arg, &c.word, c.branch)),
             |u| &tus[u].cli.calls,
         );
-        let target = self.unit_targets.get(ui).copied().flatten();
+        // a unit of the same group: a test unit's fact does not stand for a production one
+        let target = self.groups.get(ui).copied();
         tu.indirect.calls = keep_new(
             std::mem::take(&mut tu.indirect.calls),
             ui,
@@ -1210,7 +1265,7 @@ impl Gather {
     /// Merges a definition of unit `ui`. 17-2: it is moved here, not copied, and one seen
     /// again is dropped with its unit's copy.
     fn merge(&mut self, ui: usize, mut d: Def) {
-        add_bases(&mut self.bases, &d.usr, &d.overrides);
+        self.add_bases(ui, &d.usr, &d.overrides);
         let found = self.by_key.get(d.usr.as_str()).and_then(|l| {
             l.iter()
                 .find(|(f, line, _)| *f == d.file && *line == d.start.line)
@@ -1223,23 +1278,33 @@ impl Gather {
             Some(i) => {
                 let m = &mut self.merged[i];
                 m.units.push(ui);
+                let (w, groups) = (&mut self.witnesses, &self.groups);
                 for c in calls {
                     let kept = self.kept_calls.entry((i, c.at)).or_default();
-                    if !kept.iter().any(|&k| {
+                    match kept.iter().find(|&&k| {
                         let prev = &m.calls[k].0;
                         prev.usr == c.usr
                             && prev.recv_slot == c.recv_slot
                             && prev.pending == c.pending
                     }) {
-                        kept.push(m.calls.len());
-                        m.calls.push((c, ui));
+                        Some(&k) => witness(w, groups, (i, 0, k), m.calls[k].1, ui),
+                        None => {
+                            kept.push(m.calls.len());
+                            m.calls.push((c, ui));
+                        }
                     }
                 }
                 for dtor in implicit_dtors {
                     let kept = self.kept_dtors.entry((i, dtor.at)).or_default();
-                    if !kept.iter().any(|&k| m.implicit_dtors[k].0.usr == dtor.usr) {
-                        kept.push(m.implicit_dtors.len());
-                        m.implicit_dtors.push((dtor, ui));
+                    match kept
+                        .iter()
+                        .find(|&&k| m.implicit_dtors[k].0.usr == dtor.usr)
+                    {
+                        Some(&k) => witness(w, groups, (i, 1, k), m.implicit_dtors[k].1, ui),
+                        None => {
+                            kept.push(m.implicit_dtors.len());
+                            m.implicit_dtors.push((dtor, ui));
+                        }
                     }
                 }
                 for usr in d.dead_dtors {
@@ -1249,12 +1314,15 @@ impl Gather {
                 }
                 for tb in template_bindings {
                     let kept = self.kept_bindings.entry((i, tb.at)).or_default();
-                    if !kept.iter().any(|&k| {
+                    match kept.iter().find(|&&k| {
                         m.template_bindings[k].0.callee_usr == tb.callee_usr
                             && m.template_bindings[k].0.binding_key == tb.binding_key
                     }) {
-                        kept.push(m.template_bindings.len());
-                        m.template_bindings.push((tb, ui));
+                        Some(&k) => witness(w, groups, (i, 2, k), m.template_bindings[k].1, ui),
+                        None => {
+                            kept.push(m.template_bindings.len());
+                            m.template_bindings.push((tb, ui));
+                        }
                     }
                 }
             }
@@ -1284,6 +1352,59 @@ impl Gather {
             }
         }
     }
+}
+
+/// C-1: what production units show, once the tests are known. A call, implicit destructor or
+/// template binding a test unit showed first goes to the first production unit that showed it too;
+/// the bases returned are the methods production units declare or define. `kept`: each merged
+/// function's index when the witnesses were taken (`cut_code`).
+fn production_first(
+    merged: &mut [Merged],
+    (witnesses, kept): (Witnesses, &[usize]),
+    groups: &[usize],
+    test: &[bool],
+    bases: &HashMap<String, Vec<String>>,
+    base_groups: &HashMap<String, Vec<u64>>,
+) -> HashMap<String, Vec<String>> {
+    let mut now = vec![None; kept.iter().max().map_or(0, |&k| k + 1)];
+    for (i, &k) in kept.iter().enumerate() {
+        now[k] = Some(i);
+    }
+    for ((before, list, k), bits) in witnesses {
+        let Some(&Some(i)) = now.get(before) else {
+            continue;
+        };
+        let Merged {
+            units,
+            calls,
+            implicit_dtors,
+            template_bindings,
+            ..
+        } = &mut merged[i];
+        let unit = match list {
+            0 => &mut calls[k].1,
+            1 => &mut implicit_dtors[k].1,
+            _ => &mut template_bindings[k].1,
+        };
+        if test[*unit]
+            && let Some(&u) = (units.iter()).find(|&&u| !test[u] && has_group(&bits, groups[u]))
+        {
+            *unit = u;
+        }
+    }
+    let mut product = Vec::new();
+    for (u, &g) in groups.iter().enumerate() {
+        if !test[u] {
+            add_group(&mut product, g);
+        }
+    }
+    (bases.iter())
+        .filter(|(usr, _)| {
+            let bits = &base_groups[usr.as_str()];
+            bits.iter().zip(&product).any(|(a, b)| a & b != 0)
+        })
+        .map(|(usr, b)| (usr.clone(), b.clone()))
+        .collect()
 }
 
 /// The call-site counts and the first unresolved places in the report; the calls at a place
@@ -1331,38 +1452,33 @@ fn label_at(label: &str) -> Option<(&str, u32)> {
 /// Sorts the merged functions by file and start and gives each its code; functions whose text
 /// cannot be cut are left out. The functions of a file are next to each other then, so each file
 /// is read and split into lines once (17-2: splitting it again for each of its functions was
-/// most of this step).
-fn cut_code(merged: &mut Vec<Merged>, read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
-    merged.sort_by(|a, b| {
-        (a.def.file.as_str(), a.def.start).cmp(&(b.def.file.as_str(), b.def.start))
+/// most of this step). Returns the codes and each function's index before.
+fn cut_code(
+    merged: &mut Vec<Merged>,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> (Vec<String>, Vec<usize>) {
+    let mut order: Vec<usize> = (0..merged.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&merged[a].def, &merged[b].def);
+        (a.file.as_str(), a.start).cmp(&(b.file.as_str(), b.start))
     });
     let mut codes: Vec<String> = Vec::with_capacity(merged.len());
-    let mut keep = vec![false; merged.len()];
-    let mut first = 0;
-    while first < merged.len() {
-        let file = &merged[first].def.file;
-        let end = first
-            + merged[first..]
-                .iter()
-                .take_while(|m| m.def.file == *file)
-                .count();
-        if let Some(text) = read(file) {
-            let lines: Vec<&str> = text.lines().collect();
-            for (k, m) in merged.iter().enumerate().take(end).skip(first) {
-                if let Some(c) = cut_lines(&lines, m.def.start, m.def.end) {
-                    codes.push(c);
-                    keep[k] = true;
-                }
+    let mut kept = Vec::with_capacity(merged.len());
+    for run in order.chunk_by(|&a, &b| merged[a].def.file == merged[b].def.file) {
+        let Some(text) = read(&merged[run[0]].def.file) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        for &k in run {
+            if let Some(c) = cut_lines(&lines, merged[k].def.start, merged[k].def.end) {
+                codes.push(c);
+                kept.push(k);
             }
         }
-        first = end;
     }
-    let mut k = 0;
-    merged.retain(|_| {
-        k += 1;
-        keep[k - 1]
-    });
-    codes
+    let mut slots: Vec<Option<Merged>> = std::mem::take(merged).into_iter().map(Some).collect();
+    merged.extend(kept.iter().filter_map(|&k| slots[k].take()));
+    (codes, kept)
 }
 
 /// Give each function its file's target or, for a header, the nearest source target.
@@ -1514,7 +1630,7 @@ struct Site {
 fn direct_sites(
     p: &Placed,
     linked: &[BTreeSet<usize>],
-    bases: &HashMap<String, Vec<String>>,
+    [bases, prod_bases]: [&HashMap<String, Vec<String>>; 2],
     c2: &tests_api::Found,
     tus: &[Tu],
     base_cleanups: &mut Vec<(usize, Site)>,
@@ -1528,39 +1644,20 @@ fn direct_sites(
     for (i, m) in merged.iter().enumerate() {
         by_usr.entry(m.def.usr.as_str()).or_default().push(i);
     }
-    // base method → methods overriding it, directly or through others
-    let mut overriders: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (m, list) in bases {
-        for b in list {
-            overriders.entry(b.as_str()).or_default().push(m.as_str());
-        }
-    }
-    for v in overriders.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    let collect_overrides = |usr: &str| -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
-        let mut stack = vec![usr];
-        let mut seen = HashSet::from([usr]);
-        while let Some(u) = stack.pop() {
-            for &o in overriders.get(u).into_iter().flatten() {
-                if seen.insert(o) {
-                    out.push(o);
-                    stack.push(o);
-                }
-            }
-        }
-        out.sort_unstable();
-        out
-    };
-    let descendants: HashMap<_, _> = overriders
-        .keys()
-        .map(|&usr| (usr, collect_overrides(usr)))
-        .collect();
+    // tests' callers see every override; production's only those production units declare (C-1)
+    let (descendants, prod_descendants) = (descendants(bases), descendants(prod_bases));
     let all_overrides = |usr: &str| descendants.get(usr).map_or(&[][..], Vec::as_slice);
-    let origins = poly::Origins::solve(tus, by_usr.keys().copied(), &all_overrides);
-    let template_args = tpl_inst::merged(tus.iter().map(|tu| &tu.tpl_inst));
+    let prod_overrides = |usr: &str| prod_descendants.get(usr).map_or(&[][..], Vec::as_slice);
+    let test = c2.test_units();
+    let defined = (by_usr.iter())
+        .filter(|(_, list)| list.iter().any(|&k| c2.graph(k)))
+        .map(|(&usr, _)| usr);
+    let origins = poly::Origins::solve(tus, test, defined, &prod_overrides);
+    let args = |tests: bool| {
+        let units = tus.iter().zip(test).filter(|&(_, &t)| tests || !t);
+        tpl_inst::merged(units.map(|(tu, _)| &tu.tpl_inst))
+    };
+    let template_args = [args(false), args(true)];
     // the definition a call names; a header's is owned by the targets of the units reading it
     let owners = |i: usize| {
         let mut t: Vec<usize> = (merged[i].units.iter())
@@ -1584,26 +1681,34 @@ fn direct_sites(
     let mut out: Vec<Vec<Site>> = (0..merged.len()).map(|_| Vec::new()).collect();
     let mut call_sites = vec![0u64; merged.len()];
     for (from, m) in merged.iter().enumerate() {
+        // a graph function's calls are those production units show; a test's, every one
+        let graph = c2.graph(from);
+        let overrides_of = |usr: &str| {
+            if graph {
+                prod_overrides(usr)
+            } else {
+                all_overrides(usr)
+            }
+        };
         for (c, unit) in &m.calls {
-            if c.inferred && c.pending.iter().any(|p| template_args.excludes(p)) {
+            if (graph && test[*unit])
+                || c.inferred
+                    && (c.pending.iter()).any(|p| template_args[usize::from(!graph)].excludes(p))
+            {
                 continue;
             }
             // a virtual call reaches the called method's own definition only when the object's
             // class does not override it: one more `dyn` among the overrides (C3-2)
-            let overrides = if c.dynamic {
-                all_overrides(&c.usr)
-            } else {
-                &[]
-            };
+            let overrides = if c.dynamic { overrides_of(&c.usr) } else { &[] };
             let receiver = c.recv_slot.as_ref();
-            let narrowed = receiver
-                .and_then(|r| origins.targets(&r.origin, &c.usr, overrides, &all_overrides));
+            let narrowed =
+                receiver.and_then(|r| origins.targets(&r.origin, &c.usr, overrides, &overrides_of));
             let static_class = receiver.and_then(|r| r.recv_class.as_deref());
             let admits = |target: &str| {
                 narrowed.as_ref().is_none_or(|s| s.contains(target))
                     && (overrides.is_empty()
                         || static_class
-                            .is_none_or(|c| origins.compatible(c, target, all_overrides(target))))
+                            .is_none_or(|c| origins.compatible(c, target, overrides_of(target))))
             };
             if let Some(to) = pick(&c.usr, from, *unit)
                 && to != from
@@ -1647,7 +1752,8 @@ fn direct_sites(
         }
         // Implicit scope-exit destructors for automatic-storage objects whose construction can complete.
         for (dtor, unit) in &m.implicit_dtors {
-            if let Some(to) = pick(&dtor.usr, from, *unit)
+            if !(graph && test[*unit])
+                && let Some(to) = pick(&dtor.usr, from, *unit)
                 && to != from
             {
                 let site = Site {
@@ -1667,8 +1773,40 @@ fn direct_sites(
     }
 
     // Specialized template receiver bindings and per-caller call-context rules (RCA 6).
-    let edge_ctxs = resolve_template_contexts(p, &pick, &all_overrides, c2, &mut out);
+    let edge_ctxs = resolve_template_contexts(p, &pick, &prod_overrides, c2, &mut out);
     (out, call_sites, edge_ctxs)
+}
+
+/// Base method → the methods overriding it, directly or through others.
+fn descendants(bases: &HashMap<String, Vec<String>>) -> HashMap<&str, Vec<&str>> {
+    let mut overriders: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (m, list) in bases {
+        for b in list {
+            overriders.entry(b.as_str()).or_default().push(m.as_str());
+        }
+    }
+    for v in overriders.values_mut() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    let collect_overrides = |usr: &str| -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let mut stack = vec![usr];
+        let mut seen = HashSet::from([usr]);
+        while let Some(u) = stack.pop() {
+            for &o in overriders.get(u).into_iter().flatten() {
+                if seen.insert(o) {
+                    out.push(o);
+                    stack.push(o);
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    };
+    (overriders.keys())
+        .map(|&usr| (usr, collect_overrides(usr)))
+        .collect()
 }
 
 /// Resolves specialized template receiver method edges and builds `EdgeContext` transition rules
@@ -1724,6 +1862,10 @@ fn resolve_template_contexts<'b>(
             continue;
         }
         for (tb, unit) in &m.template_bindings {
+            // a binding only a test's instantiation shows is not production's (C-1)
+            if c2.test_units()[*unit] {
+                continue;
+            }
             let Some(callee) = pick(&tb.callee_usr, caller, *unit) else {
                 continue;
             };
@@ -2100,8 +2242,20 @@ fn merge_mono_ir<'a>(
         .iter()
         .map(|tu| tu.ir.as_ref().is_some_and(|ir| ir.has_body_debug()))
         .collect();
-    let covered = |from: usize| p.merged[from].units.iter().all(|&i| debug[i]);
-    let units: Vec<_> = tus.iter_mut().filter_map(|tu| tu.ir.take()).collect();
+    // production's IR only (C-1): a function is covered when production units define it, each
+    // with its body's debug lines
+    let test = c2.test_units();
+    let covered = |from: usize| {
+        let mut prod = p.merged[from]
+            .units
+            .iter()
+            .filter(|&&u| !test[u])
+            .peekable();
+        prod.peek().is_some() && prod.all(|&u| debug[u])
+    };
+    let units: Vec<_> = (tus.iter_mut().enumerate())
+        .filter_map(|(u, tu)| tu.ir.take().filter(|_| !test[u]))
+        .collect();
     let scan = (!units.is_empty()).then(|| {
         let mut index = DebugIndex::new_cpp(
             p.merged
@@ -2456,6 +2610,9 @@ fn assemble(
         bases,
         mut tus,
         unit_targets,
+        groups,
+        witnesses,
+        base_groups,
         ..
     } = gathered;
     let mut report = BuildReport {
@@ -2480,7 +2637,7 @@ fn assemble(
         && report.units_with_errors == 0;
     let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
     report.lang = lang.into();
-    let codes = cut_code(&mut merged, read);
+    let (codes, kept) = cut_code(&mut merged, read);
     laps.lap("code");
     // 2. targets
     let target_of = function_targets(targets, scope, &merged, &unit_targets, &top);
@@ -2495,6 +2652,14 @@ fn assemble(
         merged: &merged,
         target_of: &target_of,
     });
+    let prod_bases = production_first(
+        &mut merged,
+        (witnesses, &kept),
+        &groups,
+        c2.test_units(),
+        &bases,
+        &base_groups,
+    );
     laps.lap("tests_api");
     // 3. ids
     let ids = function_ids(&merged, &target_of, targets);
@@ -2509,10 +2674,16 @@ fn assemble(
     // 4. edges; indirect edges after the direct ones: edge_list selects the representative kind
     let linked = targets.linked();
     let mut base_cleanups = Vec::new();
-    let (mut out, call_sites, edge_ctxs) =
-        direct_sites(&placed, &linked, &bases, &c2, &tus, &mut base_cleanups);
+    let (mut out, call_sites, edge_ctxs) = direct_sites(
+        &placed,
+        &linked,
+        [&bases, &prod_bases],
+        &c2,
+        &tus,
+        &mut base_cleanups,
+    );
     laps.lap("edges");
-    member_ptr::bind(&mut tus);
+    member_ptr::bind(&mut tus, c2.test_units());
     let ind = indirect::resolve(
         &tus,
         &indirect::Graph {
@@ -2523,7 +2694,8 @@ fn assemble(
                 .collect(),
             unit_targets: &unit_targets,
             linked: &linked,
-            bases: &bases,
+            bases: &prod_bases,
+            test_units: c2.test_units(),
         },
     );
     laps.lap("indirect");
@@ -2539,6 +2711,16 @@ fn assemble(
         &ind.edges,
         &unresolved_at,
     );
+    // a test's calls through values stay for its entries (`Found::tests`), out of the graph
+    for e in ind.test_edges.iter().filter(|e| !c2.graph(e.from)) {
+        out[e.from].push(Site {
+            line: 0,
+            to: e.to,
+            kind: e.kind,
+            inferred: e.inferred,
+            via: e.via.clone(),
+        });
+    }
     report_sites(&mut report, &sites, unresolved_at, &recovered);
     // Partial IR may lack the base destructor definition. Keep compiler evidence first.
     for (from, site) in base_cleanups {
@@ -2582,7 +2764,8 @@ fn assemble(
         &placed,
         units,
         &tus,
-        &bases,
+        c2.test_units(),
+        &prod_bases,
         &commands,
         &mut edges,
         &out,
@@ -2634,6 +2817,7 @@ fn assemble(
             tus,
             merged,
             bases,
+            prod_bases,
             unit_targets,
             target_of,
             c2,

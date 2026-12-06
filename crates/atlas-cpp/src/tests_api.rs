@@ -892,6 +892,7 @@ pub(crate) struct Input<'a> {
 /// Roles of the merged functions, the tests, and what the commands need.
 pub(crate) struct Found {
     pub roles: Vec<Role>,
+    test_units: Vec<bool>,
     cases: Vec<Case>,
     crate_of_case: Vec<usize>,
     api: Vec<Api>,
@@ -1249,13 +1250,14 @@ fn project_target<'a>(i: &Input<'a>, t: usize) -> Option<&'a ProjectTarget> {
 
 /// Test programs (executables not installed that have tests or that ctest runs; without the
 /// File API, the units whose file holds a test body) and the role of each merged function.
-/// Returns the roles and, for each target, whether it has framework tests.
+/// Returns the roles, for each target whether it has framework tests, and for each unit whether
+/// only test programs and the libraries only they link compile its file.
 fn find_roles(
     i: &Input,
     cases: &[Case],
     bodies: &HashSet<usize>,
     report: &mut Report,
-) -> (Vec<Role>, Vec<bool>) {
+) -> (Vec<Role>, Vec<bool>, Vec<bool>) {
     let m = i.merged;
     let ntargets = i.targets.list.len();
     let mut has_cases = vec![false; ntargets];
@@ -1270,12 +1272,31 @@ fn find_roles(
                 .any(|c| p.artifacts.contains(&c.program))
         })
     };
+    let installed = |t: usize| project_target(i, t).is_some_and(|p| p.installed);
     let test_target: Vec<bool> = (0..ntargets)
         .map(|t| {
             i.project.file_api
                 && i.targets.list[t].executable
-                && !project_target(i, t).is_some_and(|p| p.installed)
+                && !installed(t)
                 && (has_cases[t] || run_by_ctest(t))
+        })
+        .collect();
+    // A library only tests link (C-1): not installed, in a test program's link closure and in no
+    // installed target's or other program's. With neither of those, the library is what the
+    // repository makes, unless its own files hold tests.
+    let linked = i.targets.linked();
+    let links = |from: usize, t: usize| linked.get(from).is_some_and(|l| l.contains(&t));
+    let product = |t: usize| installed(t) || (i.targets.list[t].executable && !test_target[t]);
+    let has_product = (0..ntargets).any(product);
+    let test_owner: Vec<bool> = (0..ntargets)
+        .map(|t| {
+            test_target[t]
+                || (i.project.file_api
+                    && !i.targets.list[t].executable
+                    && !installed(t)
+                    && (has_cases[t] || has_product)
+                    && (0..ntargets).any(|e| test_target[e] && links(e, t))
+                    && !(0..ntargets).any(|p| product(p) && links(p, t)))
         })
         .collect();
     let body_files: HashSet<&str> = bodies.iter().map(|&b| m[b].def.file.as_str()).collect();
@@ -1285,7 +1306,10 @@ fn find_roles(
         .zip(i.tus)
         .map(|(t, tu)| {
             if i.project.file_api {
-                t.is_some_and(|t| test_target[t])
+                // a file a test and the product both compile is the product's
+                let owners =
+                    (i.targets.by_file.get(tu.file.as_str())).map_or(t.as_slice(), Vec::as_slice);
+                !owners.is_empty() && owners.iter().all(|&o| test_owner[o])
             } else {
                 body_files.contains(tu.file.as_str())
             }
@@ -1308,7 +1332,7 @@ fn find_roles(
         .filter(|&t| test_target[t])
         .map(|t| i.targets.list[t].name.clone())
         .collect();
-    (roles, has_cases)
+    (roles, has_cases, test_unit)
 }
 
 /// ctest: a test program without framework tests is one test, from its main; a program that
@@ -1473,7 +1497,7 @@ impl Found {
         let mut seen_case = HashSet::new();
         cases.retain(|c| seen_case.insert((c.name.clone(), c.starts[0])));
 
-        let (roles, has_cases) = find_roles(i, &cases, &bodies, &mut report);
+        let (roles, has_cases, test_units) = find_roles(i, &cases, &bodies, &mut report);
         ctest_cases(i, &has_cases, &roles, &mut cases);
         let crate_of_case = cases.iter().map(|c| i.target_of[c.starts[0]]).collect();
         for c in &cases {
@@ -1488,6 +1512,7 @@ impl Found {
         report.signal_handlers = handlers.len();
         Self {
             roles,
+            test_units,
             cases,
             crate_of_case,
             api,
@@ -1498,6 +1523,10 @@ impl Found {
 
     pub fn graph(&self, k: usize) -> bool {
         self.roles[k] == Role::Graph
+    }
+
+    pub fn test_units(&self) -> &[bool] {
+        &self.test_units
     }
 
     /// The tests, with the graph functions each reaches first through code only tests use.
