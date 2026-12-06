@@ -5,6 +5,7 @@
 mod build;
 mod chart;
 mod diff;
+mod mcp;
 mod merge;
 mod mir;
 mod scip_cache;
@@ -61,6 +62,14 @@ enum Command {
     Tui {
         /// atlas-data JSON 파일
         file: PathBuf,
+    },
+    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_coverage)
+    Mcp {
+        /// atlas-data JSON 파일
+        file: PathBuf,
+        /// repo-atlas build --report로 만든 JSON 보고서 파일 (선택)
+        #[arg(long)]
+        report: Option<PathBuf>,
     },
     /// build가 C/C++ 번역 단위를 나눠 파싱할 때 돌리는 프로세스. 표준 입력의 작업을 파싱해 표준 출력에 씀
     #[command(hide = true)]
@@ -222,7 +231,7 @@ enum Format {
 }
 
 /// Exit codes: 0 ok, 1 the data has errors, 2 usage or I/O problem.
-enum Failure {
+pub(crate) enum Failure {
     Data,
     Other(anyhow::Error),
 }
@@ -233,7 +242,7 @@ impl From<anyhow::Error> for Failure {
     }
 }
 
-fn read_json(path: &Path) -> anyhow::Result<Value> {
+pub(crate) fn read_json(path: &Path) -> anyhow::Result<Value> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("{} 읽기 실패", path.display()))?;
     serde_json::from_str(&text).with_context(|| format!("{} JSON 형식 오류", path.display()))
@@ -775,6 +784,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
             format,
         } => run_diff(&file, base.as_deref(), head.as_deref(), format, &mut stdout),
         Command::Tui { file } => run_tui(&file),
+        Command::Mcp { file, report } => mcp::run(
+            &file,
+            report.as_deref(),
+            std::io::stdin().lock(),
+            &mut stdout,
+        ),
         Command::Pack {
             file,
             out,

@@ -1,0 +1,449 @@
+//! Synchronous JSON-RPC 2.0 / MCP (2024-11-05 & 2025-03-26 with batch) line handler.
+
+use super::{ProtocolVersion, SessionState, ToolCallResult};
+use serde_json::{Value, json};
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+type RpcError = (i64, String);
+
+/// Whether the line is a `tools/call` request, alone or inside a batch.
+pub(crate) fn line_has_tool_call(raw: &str) -> bool {
+    let is_call = |v: &Value| v.get("method").and_then(Value::as_str) == Some("tools/call");
+    match serde_json::from_str::<Value>(raw.trim()) {
+        Ok(Value::Array(items)) => items.iter().any(is_call),
+        Ok(message) => is_call(&message),
+        Err(_) => false,
+    }
+}
+
+/// Handles one stdin line; `Some` is a single-line JSON response, `None` means write nothing.
+pub(crate) fn handle_line<F>(
+    raw: &str,
+    state: &mut SessionState,
+    call_tool: &mut F,
+) -> Option<String>
+where
+    F: FnMut(&str, Value) -> ToolCallResult,
+{
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let response = match serde_json::from_str::<Value>(raw) {
+        Err(e) => Some(error(
+            Value::Null,
+            PARSE_ERROR,
+            &format!("Parse error: {e}"),
+        )),
+        Ok(Value::Array(items)) if !items.is_empty() => {
+            let responses: Vec<Value> = items
+                .into_iter()
+                .filter_map(|item| handle_message(item, state, call_tool))
+                .collect();
+            (!responses.is_empty()).then_some(Value::Array(responses))
+        }
+        Ok(message) => handle_message(message, state, call_tool),
+    };
+    response.map(|v| v.to_string())
+}
+
+fn handle_message<F>(message: Value, state: &mut SessionState, call_tool: &mut F) -> Option<Value>
+where
+    F: FnMut(&str, Value) -> ToolCallResult,
+{
+    let Value::Object(mut message) = message else {
+        let msg = "Invalid Request: expected a JSON-RPC object or a non-empty batch";
+        return Some(error(Value::Null, INVALID_REQUEST, msg));
+    };
+    let id = match message.remove("id") {
+        None => None,
+        Some(id @ (Value::String(_) | Value::Number(_) | Value::Null)) => Some(id),
+        Some(_) => {
+            let msg = "Invalid Request: id must be a string, number or null";
+            return Some(error(Value::Null, INVALID_REQUEST, msg));
+        }
+    };
+    let params = message.remove("params").unwrap_or(Value::Null);
+    let jsonrpc = message.get("jsonrpc").and_then(Value::as_str);
+    let Some(method) = message
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|_| jsonrpc == Some("2.0"))
+    else {
+        let msg = "Invalid Request: expected \"jsonrpc\": \"2.0\" and a string \"method\"";
+        return Some(error(id.unwrap_or(Value::Null), INVALID_REQUEST, msg));
+    };
+    let Some(id) = id else {
+        if method == "notifications/initialized" {
+            state.initialized = true;
+        }
+        return None;
+    };
+    let outcome = match method {
+        "initialize" => {
+            state.version = match params.get("protocolVersion").and_then(Value::as_str) {
+                Some("2024-11-05") => ProtocolVersion::V2024_11_05,
+                _ => ProtocolVersion::V2025_03_26,
+            };
+            Ok(json!({
+                "protocolVersion": state.version.as_str(),
+                "serverInfo": {"name": "repo-atlas", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": {"tools": {}},
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": super::tools::definitions(state.version)})),
+        "tools/call" => tools_call(params, call_tool),
+        other => Err((METHOD_NOT_FOUND, format!("Method not found: {other}"))),
+    };
+    Some(match outcome {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        Err((code, msg)) => error(id, code, &msg),
+    })
+}
+
+fn tools_call<F>(params: Value, call_tool: &mut F) -> Result<Value, RpcError>
+where
+    F: FnMut(&str, Value) -> ToolCallResult,
+{
+    let invalid = |msg: &str| (INVALID_PARAMS, format!("Invalid params: {msg}"));
+    let Value::Object(mut params) = params else {
+        return Err(invalid("tools/call params must be an object"));
+    };
+    let Some(Value::String(name)) = params.remove("name") else {
+        return Err(invalid("tools/call params.name must be a string"));
+    };
+    let arguments = match params.remove("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(args @ Value::Object(_)) => args,
+        Some(_) => return Err(invalid("tools/call params.arguments must be an object")),
+    };
+    match call_tool(&name, arguments) {
+        ToolCallResult::Ok(value) => {
+            Ok(json!({"content": [{"type": "text", "text": value.to_string()}]}))
+        }
+        ToolCallResult::ToolError(msg) => {
+            Ok(json!({"content": [{"type": "text", "text": msg}], "isError": true}))
+        }
+        ToolCallResult::InvalidParams(msg) => Err((INVALID_PARAMS, msg)),
+    }
+}
+
+fn error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+
+    fn fake_tool(name: &str, args: Value) -> ToolCallResult {
+        match name {
+            "echo" => ToolCallResult::Ok(json!({"args": args, "note": "line1\nline2"})),
+            "missing_fn" => ToolCallResult::ToolError("no function named Nope".into()),
+            other => ToolCallResult::InvalidParams(format!("unknown tool: {other}")),
+        }
+    }
+
+    /// Sends one line and parses the response, asserting it is a single compact line.
+    fn send(state: &mut SessionState, line: &str) -> Option<Value> {
+        let out = handle_line(line, state, &mut fake_tool)?;
+        assert!(
+            !out.contains('\n') && !out.contains('\r'),
+            "multi-line response: {out}"
+        );
+        let value: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out, value.to_string(), "response is not compact");
+        Some(value)
+    }
+
+    fn rpc_error(id: Value, code: i64) -> (Value, Value) {
+        (id, json!(code))
+    }
+
+    fn error_of(response: &Value) -> (Value, Value) {
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert!(response.get("result").is_none(), "{response}");
+        (response["id"].clone(), response["error"]["code"].clone())
+    }
+
+    fn call(state: &mut SessionState, id: Value, params: Value) -> Value {
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+        send(state, &line.to_string()).unwrap()
+    }
+
+    #[test]
+    fn initialize_echoes_known_versions_and_falls_back_to_2025_03_26() {
+        let cases = [
+            (
+                json!({"protocolVersion": "2024-11-05"}),
+                ProtocolVersion::V2024_11_05,
+            ),
+            (
+                json!({"protocolVersion": "2025-03-26"}),
+                ProtocolVersion::V2025_03_26,
+            ),
+            (
+                json!({"protocolVersion": "2099-01-01"}),
+                ProtocolVersion::V2025_03_26,
+            ),
+            (json!({}), ProtocolVersion::V2025_03_26),
+        ];
+        for (params, version) in cases {
+            let mut state = SessionState {
+                version: ProtocolVersion::V2024_11_05,
+                initialized: false,
+            };
+            let line =
+                json!({"jsonrpc": "2.0", "id": "init-1", "method": "initialize", "params": params});
+            let resp = send(&mut state, &line.to_string()).unwrap();
+            assert_eq!(state.version, version);
+            assert_eq!(
+                resp,
+                json!({"jsonrpc": "2.0", "id": "init-1", "result": {
+                    "protocolVersion": version.as_str(),
+                    "serverInfo": {"name": "repo-atlas", "version": env!("CARGO_PKG_VERSION")},
+                    "capabilities": {"tools": {}},
+                }})
+            );
+        }
+        let mut state = SessionState::default();
+        let resp = send(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["protocolVersion"], "2025-03-26");
+    }
+
+    #[test]
+    fn notifications_never_answer_and_initialized_sets_state() {
+        let mut state = SessionState::default();
+        let line = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert_eq!(send(&mut state, line), None);
+        assert!(state.initialized);
+        let mut called = false;
+        let mut tool = |_: &str, _: Value| {
+            called = true;
+            ToolCallResult::Ok(Value::Null)
+        };
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","method":"no/such/method"}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo"}}"#,
+        ] {
+            assert_eq!(handle_line(line, &mut state, &mut tool), None, "{line}");
+        }
+        assert!(!called, "a notification must not run a tool");
+    }
+
+    #[test]
+    fn ping_preserves_string_int_and_null_ids() {
+        let mut state = SessionState::default();
+        for id in [json!("abc-1"), json!(7), json!(-3), json!(null)] {
+            let line = json!({"jsonrpc": "2.0", "id": id, "method": "ping"}).to_string();
+            let resp = send(&mut state, &line).unwrap();
+            assert_eq!(resp, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
+        }
+        let resp = send(&mut state, r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#).unwrap();
+        assert!(resp["id"].is_u64(), "integer id must stay a number");
+    }
+
+    #[test]
+    fn tools_list_returns_definitions_for_negotiated_version() {
+        let mut state = SessionState::default();
+        send(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        );
+        let resp = send(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":"l","method":"tools/list"}"#,
+        )
+        .unwrap();
+        let tools = super::super::tools::definitions(ProtocolVersion::V2024_11_05);
+        assert_eq!(
+            resp,
+            json!({"jsonrpc": "2.0", "id": "l", "result": {"tools": tools}})
+        );
+    }
+
+    #[test]
+    fn tools_call_ok_wraps_compact_json_text() {
+        let mut state = SessionState::default();
+        let resp = call(
+            &mut state,
+            json!(5),
+            json!({"name": "echo", "arguments": {"q": "a\nb"}}),
+        );
+        let expected_text = json!({"args": {"q": "a\nb"}, "note": "line1\nline2"}).to_string();
+        assert_eq!(
+            resp,
+            json!({"jsonrpc": "2.0", "id": 5, "result": {"content": [{"type": "text", "text": expected_text}]}})
+        );
+        assert!(resp["result"].get("isError").is_none());
+        assert!(resp["result"].get("structuredContent").is_none());
+        for params in [
+            json!({"name": "echo"}),
+            json!({"name": "echo", "arguments": null}),
+        ] {
+            let resp = call(&mut state, json!("x"), params);
+            let text: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(text["args"], json!({}));
+        }
+    }
+
+    #[test]
+    fn tools_call_tool_error_is_result_with_is_error() {
+        let mut state = SessionState::default();
+        let resp = call(
+            &mut state,
+            json!("e"),
+            json!({"name": "missing_fn", "arguments": {}}),
+        );
+        assert_eq!(
+            resp,
+            json!({"jsonrpc": "2.0", "id": "e", "result": {
+                "content": [{"type": "text", "text": "no function named Nope"}],
+                "isError": true,
+            }})
+        );
+    }
+
+    #[test]
+    fn tools_call_invalid_params_is_32602() {
+        let mut state = SessionState::default();
+        let resp = call(&mut state, json!(9), json!({"name": "nope"}));
+        assert_eq!(
+            resp,
+            json!({"jsonrpc": "2.0", "id": 9, "error": {"code": -32602, "message": "unknown tool: nope"}})
+        );
+        for params in [
+            json!(null),
+            json!([1]),
+            json!({}),
+            json!({"name": 3}),
+            json!({"name": "echo", "arguments": []}),
+            json!({"name": "echo", "arguments": "x"}),
+        ] {
+            let resp = call(&mut state, json!(9), params.clone());
+            assert_eq!(error_of(&resp), rpc_error(json!(9), -32602), "{params}");
+        }
+    }
+
+    #[test]
+    fn accepts_lf_crlf_and_escaped_newlines_and_skips_blank_lines() {
+        let mut state = SessionState::default();
+        for ending in ["\n", "\r\n", ""] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}{ending}"#);
+            assert_eq!(send(&mut state, &line).unwrap()["result"], json!({}));
+        }
+        for blank in ["", "\n", "\r\n", "  \t \r\n"] {
+            assert_eq!(handle_line(blank, &mut state, &mut fake_tool), None);
+        }
+        let line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"q\":\"x\\ny\"}}}\r\n";
+        let resp = send(&mut state, line).unwrap();
+        let text: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text["args"]["q"], "x\ny");
+    }
+
+    #[test]
+    fn parse_error_is_32700_with_null_id_and_session_continues() {
+        let mut state = SessionState::default();
+        let resp = send(&mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\n").unwrap();
+        assert_eq!(error_of(&resp), rpc_error(json!(null), -32700));
+        assert!(resp["error"]["message"].is_string());
+        let resp = send(&mut state, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#).unwrap();
+        assert_eq!(resp, json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+    }
+
+    #[test]
+    fn invalid_requests_are_32600() {
+        let mut state = SessionState::default();
+        let cases = [
+            ("[]", json!(null)),
+            ("42", json!(null)),
+            (r#""ping""#, json!(null)),
+            ("null", json!(null)),
+            (r#"{"id":5,"method":"ping"}"#, json!(5)),
+            (r#"{"jsonrpc":"1.0","id":"s","method":"ping"}"#, json!("s")),
+            (r#"{"jsonrpc":"2.0","id":6,"method":7}"#, json!(6)),
+            (r#"{"jsonrpc":"2.0","id":6}"#, json!(6)),
+            (r#"{"jsonrpc":"2.0","method":7}"#, json!(null)),
+            (
+                r#"{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}"#,
+                json!(null),
+            ),
+            (r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#, json!(null)),
+            (
+                r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+                json!(null),
+            ),
+        ];
+        for (line, id) in cases {
+            let resp = send(&mut state, line).unwrap();
+            assert_eq!(error_of(&resp), rpc_error(id, -32600), "{line}");
+        }
+    }
+
+    #[test]
+    fn unknown_method_is_32601_with_same_id() {
+        let mut state = SessionState::default();
+        let resp = send(
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":"u","method":"resources/list"}"#,
+        )
+        .unwrap();
+        assert_eq!(error_of(&resp), rpc_error(json!("u"), -32601));
+    }
+
+    #[test]
+    fn batch_answers_requests_only_in_order() {
+        let mut state = SessionState::default();
+        let line = r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":"c","method":"tools/call","params":{"name":"missing_fn"}},{"jsonrpc":"2.0","id":2,"method":"nope"},7]"#;
+        let resp = send(&mut state, line).unwrap();
+        assert!(state.initialized);
+        let items = resp.as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0], json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        assert_eq!(items[1]["id"], "c");
+        assert_eq!(items[1]["result"]["isError"], true);
+        assert_eq!(error_of(&items[2]), rpc_error(json!(2), -32601));
+        assert_eq!(error_of(&items[3]), rpc_error(json!(null), -32600));
+    }
+
+    #[test]
+    fn batch_of_only_notifications_writes_nothing() {
+        let mut state = SessionState::default();
+        let line = r#"[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","method":"x"}]"#;
+        assert_eq!(send(&mut state, line), None);
+        assert!(state.initialized);
+    }
+
+    #[test]
+    fn line_has_tool_call_detects_single_and_batch() {
+        let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}"#;
+        assert!(line_has_tool_call(call));
+        assert!(line_has_tool_call(&format!("  {call}\r\n")));
+        assert!(line_has_tool_call(&format!(
+            r#"[{{"jsonrpc":"2.0","id":0,"method":"ping"}},{call}]"#
+        )));
+        assert!(!line_has_tool_call(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#
+        ));
+        assert!(!line_has_tool_call(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},1]"#
+        ));
+        assert!(!line_has_tool_call(r#"{"method":"tools/call""#));
+        assert!(!line_has_tool_call(""));
+        assert!(!line_has_tool_call("[]"));
+    }
+}
