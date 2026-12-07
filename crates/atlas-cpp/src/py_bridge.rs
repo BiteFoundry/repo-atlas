@@ -4,7 +4,7 @@ use crate::tables::{string_value, strip, table_of};
 use atlas_model::schema::Function;
 use clang::{Entity, EntityKind as K, EntityVisitResult as Visit, Linkage, Type, Visibility};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -13,6 +13,10 @@ pub struct Facts {
     pub pybind_defs: Vec<RawPybindDef>,
     pub c_exports: Vec<RawCExport>,
     pub embeds: Vec<RawPyEmbed>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extern_methods: Vec<RawExternMethods>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub module_passes: Vec<RawModulePass>,
 }
 
 impl Facts {
@@ -21,6 +25,8 @@ impl Facts {
             && self.pybind_defs.is_empty()
             && self.c_exports.is_empty()
             && self.embeds.is_empty()
+            && self.extern_methods.is_empty()
+            && self.module_passes.is_empty()
     }
 
     pub(crate) fn shrink(&mut self) {
@@ -52,6 +58,27 @@ pub struct RawPybindDef {
     pub target_usrs: Vec<String>,
     pub file: String,
     pub line: u32,
+    /// made on the module parameter of this helper (`void bind_sub(py::module_& m)`), whose
+    /// modules are the ones `pybind11_init_*` functions pass down to it; `module` is empty
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
+}
+
+/// A method table another unit defines (`extern PyMethodDef ext_methods[];`), by its USR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawExternMethods {
+    pub module: String,
+    pub class_name: Option<String>,
+    pub table_usr: String,
+}
+
+/// `bind_sub(m)`: `caller` passes its module to `callee`; `module` is the name when `caller` is
+/// `pybind11_init_<name>`, empty in a helper.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawModulePass {
+    pub module: String,
+    pub caller: String,
+    pub callee: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,6 +233,14 @@ impl<'tu> Reader<'_, 'tu> {
                     file: entry.file.unwrap_or_else(|| table.file.clone()),
                     line: entry.at.line,
                 }));
+        } else if var.get_definition().is_none()
+            && let Some(usr) = var.get_usr()
+        {
+            self.facts.extern_methods.push(RawExternMethods {
+                module: module.to_owned(),
+                class_name: class.map(str::to_owned),
+                table_usr: usr.0,
+            });
         }
     }
 
@@ -228,20 +263,31 @@ impl<'tu> Reader<'_, 'tu> {
                 fn_usr: usr.0.clone(),
             });
         }
-        let module = name.strip_prefix("pybind11_init_").and_then(|name| {
-            e.get_arguments()?
-                .first()
-                .copied()
-                .map(|param| (name, param))
-        });
+        // the module: `pybind11_init_<name>`'s first parameter, or a helper's module parameter
+        let params = e.get_arguments().unwrap_or_default();
+        let module = match name.strip_prefix("pybind11_init_") {
+            Some(name) => params.first().map(|p| (name.to_owned(), *p)),
+            None => params
+                .iter()
+                .find(|p| is_module(**p))
+                .map(|p| (String::new(), *p)),
+        };
         e.visit_children(|call, _| {
             if call.get_kind() == K::VarDecl {
                 self.cpython_decl(call);
             } else if call.get_kind() == K::CallExpr {
-                if let Some((name, param)) = module
-                    && let Some(binding) = self.pybind_def(name, param, call)
-                {
-                    self.facts.pybind_defs.push(binding);
+                if let Some((name, param)) = &module {
+                    if let Some(mut binding) = self.pybind_def(name, *param, call) {
+                        binding.helper = name.is_empty().then(|| usr.0.clone());
+                        self.facts.pybind_defs.push(binding);
+                    }
+                    if let Some(callee) = module_passed(call, *param) {
+                        self.facts.module_passes.push(RawModulePass {
+                            module: name.clone(),
+                            caller: usr.0.clone(),
+                            callee,
+                        });
+                    }
                 }
                 if let Some((module, attr)) = embedded_call(call)
                     && let Some((file, line)) = self.site(call)
@@ -269,7 +315,7 @@ impl<'tu> Reader<'_, 'tu> {
     }
 
     fn pybind_def(&mut self, module: &str, param: Entity, call: Entity) -> Option<RawPybindDef> {
-        let callee = named_ref(call, "def")?;
+        let callee = def_ref(call)?;
         let recv = receiver(call)?;
         let (class, ty) = if pybind_member(callee, "class_") {
             let (name, ty) = bound_class(recv, param)?;
@@ -306,8 +352,36 @@ impl<'tu> Reader<'_, 'tu> {
             target_usrs: targets,
             file,
             line,
+            helper: None,
         })
     }
+}
+
+/// A `pybind11::module_&` parameter.
+fn is_module(param: Entity) -> bool {
+    param
+        .get_type()
+        .and_then(|t| t.get_pointee_type())
+        .and_then(|t| t.get_canonical_type().get_declaration())
+        .is_some_and(|d| d.get_name().as_deref() == Some("module_") && in_pybind11(d))
+}
+
+/// The USR of the function `call` gives the module parameter `param` (`bind_sub(m)`).
+fn module_passed(call: Entity, param: Entity) -> Option<String> {
+    let callee = origin(call.get_reference()?);
+    if !is_function(callee.get_kind()) || in_pybind11(callee) {
+        return None;
+    }
+    call.get_arguments()?
+        .into_iter()
+        .any(|a| strip(a).get_reference() == Some(param))
+        .then(|| callee.get_usr().map(|u| u.0))
+        .flatten()
+}
+
+/// `def` or `def_static`.
+fn def_ref(expr: Entity) -> Option<Entity> {
+    named_ref(expr, "def").or_else(|| named_ref(expr, "def_static"))
 }
 
 fn initializer(var: Entity) -> Option<Entity> {
@@ -358,7 +432,11 @@ fn cpython_fields<'tu>(
     Some((name?, methods))
 }
 
-fn target_usr(expr: Entity) -> Option<String> {
+fn target_usr(mut expr: Entity) -> Option<String> {
+    // `py::overload_cast<int>(&f)`: the function given to its call operator
+    if named_ref(expr, "operator()").is_some_and(in_pybind11) {
+        expr = strip(*expr.get_arguments()?.last()?);
+    }
     let expr = if expr.get_kind() == K::UnaryOperator {
         strip(expr.get_child(0)?)
     } else {
@@ -398,7 +476,7 @@ fn receiver(call: Entity) -> Option<Entity> {
 }
 
 fn bound_class<'tu>(mut expr: Entity<'tu>, param: Entity<'tu>) -> Option<(String, Type<'tu>)> {
-    while let Some(def) = named_ref(expr, "def") {
+    while let Some(def) = def_ref(expr) {
         if !pybind_member(def, "class_") {
             return None;
         }
@@ -520,6 +598,29 @@ pub(crate) fn resolve<'a>(
             by_usr.entry(usr).or_default().push(f);
         }
     }
+    // method tables by variable USR, for the units that name one another unit defines
+    let mut tables = HashMap::new();
+    for t in tus.iter().flat_map(|tu| &tu.indirect.table_defs) {
+        tables.entry(t.usr.as_str()).or_insert(t);
+    }
+    // the modules each helper is given, from `pybind11_init_*` down the helpers it calls
+    let passes: Vec<&RawModulePass> = tus.iter().flat_map(|tu| &tu.py.module_passes).collect();
+    let mut given = HashMap::<&str, BTreeSet<&str>>::new();
+    let mut work: Vec<(&str, &str)> = passes
+        .iter()
+        .filter(|p| !p.module.is_empty())
+        .map(|p| (p.callee.as_str(), p.module.as_str()))
+        .collect();
+    while let Some((f, module)) = work.pop() {
+        if given.entry(f).or_default().insert(module) {
+            work.extend(
+                passes
+                    .iter()
+                    .filter(|p| p.module.is_empty() && p.caller == f)
+                    .map(|p| (p.callee.as_str(), module)),
+            );
+        }
+    }
     for (unit, tu) in tus.iter().enumerate() {
         let target = unit_target(unit);
         let find = |usr: &str, file: Option<&str>| {
@@ -534,7 +635,23 @@ pub(crate) fn resolve<'a>(
                 })
                 .map(|f| f.id.clone())
         };
-        for reg in &tu.py.cpython_methods {
+        let externs: Vec<RawPyMethod> = tu
+            .py
+            .extern_methods
+            .iter()
+            .filter_map(|r| Some((r, *tables.get(r.table_usr.as_str())?)))
+            .flat_map(|(r, t)| {
+                t.entries.iter().map(move |e| RawPyMethod {
+                    module: r.module.clone(),
+                    class_name: r.class_name.clone(),
+                    py_name: e.name.clone(),
+                    handler_usr: e.func.clone(),
+                    file: e.file.clone().unwrap_or_else(|| t.file.clone()),
+                    line: e.at.line,
+                })
+            })
+            .collect();
+        for reg in tu.py.cpython_methods.iter().chain(&externs) {
             if let Some(id) = find(&reg.handler_usr, Some(&reg.file)) {
                 out.bindings.push(PyBinding {
                     module: reg.module.clone(),
@@ -554,12 +671,24 @@ pub(crate) fn resolve<'a>(
                 .collect();
             ids.sort_unstable();
             ids.dedup();
-            if !ids.is_empty() {
+            if ids.is_empty() {
+                continue;
+            }
+            let modules: Vec<&str> = match &reg.helper {
+                None => vec![reg.module.as_str()],
+                Some(h) => given
+                    .get(h.as_str())
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect(),
+            };
+            for module in modules {
                 out.bindings.push(PyBinding {
-                    module: reg.module.clone(),
+                    module: module.to_owned(),
                     class_name: reg.class_name.clone(),
                     py_name: reg.py_name.clone(),
-                    target_ids: ids,
+                    target_ids: ids.clone(),
                     via: "pybind11".into(),
                     reg: format!("{}:{}", reg.file, reg.line),
                 });

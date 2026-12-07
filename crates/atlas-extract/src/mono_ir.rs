@@ -94,6 +94,12 @@ impl DebugIndex {
             });
             let name = cpp_short_name(name);
             let file = file.replace('\\', "/");
+            let end = line + code.lines().count().saturating_sub(1) as u32;
+            index
+                .ranges
+                .entry(file.clone())
+                .or_default()
+                .push((line, end, i));
             let keys = index.files.entry(file.clone()).or_default();
             insert_key(keys, (line, name.into()), i);
             let header = code.split_once('{').map_or(code, |(header, _)| header);
@@ -152,6 +158,31 @@ impl DebugIndex {
     /// Track source calls by the ordinal of their function in this debug index.
     pub fn track_trait_lines(&mut self, lines: impl IntoIterator<Item = CallLine>) {
         self.trait_lines.extend(lines);
+    }
+
+    /// Register AST body start lines (`CompoundStmt` / `TryStmt`) for C++ functions so header
+    /// aliases cover leading `requires` clauses or brace initializers without string scanning.
+    pub fn register_cpp_body_lines<'a>(
+        &mut self,
+        entries: impl IntoIterator<Item = (&'a str, u32, u32, &'a str, usize)>,
+    ) {
+        let mut headers = HashMap::<String, HashMap<DebugKey, Vec<usize>>>::new();
+        for (file, start_line, body_line, name, id) in entries {
+            if body_line <= start_line {
+                continue;
+            }
+            let name = cpp_short_name(name);
+            let keys = headers.entry(file.replace('\\', "/")).or_default();
+            for line in (start_line + 1)..=body_line {
+                insert_key(keys, (line, name.into()), id);
+            }
+        }
+        for (file, aliases) in headers {
+            let exact = self.files.entry(file).or_default();
+            for (key, ids) in aliases {
+                exact.entry(key).or_insert(ids);
+            }
+        }
     }
 }
 
@@ -426,6 +457,46 @@ fn rust_closure_name(name: &str) -> bool {
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with(['#', '$']))
         })
+}
+
+/// The one innermost source function whose lines hold `line`: none for a tie, nor for one
+/// starting on `line` inside another (a lambda there may sit beside it, as a local functor's).
+fn enclosing(ranges: &[(u32, u32, usize)], line: u32) -> Option<usize> {
+    let around: Vec<_> = ranges
+        .iter()
+        .filter(|r| r.0 <= line && line <= r.1)
+        .collect();
+    let inner = *around.iter().min_by_key(|r| r.1 - r.0)?;
+    let mut others = around.iter().filter(|r| r.2 != inner.2).peekable();
+    let alone = inner.0 != line || others.peek().is_none();
+    (alone && others.all(|r| r.1 - r.0 > inner.1 - inner.0)).then_some(inner.2)
+}
+
+/// Whether a C++ symbol is a lambda's call operator, and then whether a function encloses it:
+/// MSVC `??R<lambda_0>@?0??f@@...` (`??R<lambda_1>@@...` at namespace scope), Itanium
+/// `_ZZ1fvENKUlvE_clEv` / `_ZZ1fvENK3$_0clEv` (`_ZNK3$_2clEv` at namespace scope).
+fn cpp_lambda(symbol: &str) -> Option<bool> {
+    let msvc = symbol.strip_prefix("??R<lambda_").or_else(|| {
+        let generic = symbol.strip_prefix("??$?R")?;
+        generic.split_once("<lambda_").map(|(_, rest)| rest)
+    });
+    if let Some(rest) = msvc {
+        return Some(rest.split_once(">@")?.1.starts_with('?'));
+    }
+    let closure = symbol.match_indices("cl").any(|(i, _)| {
+        let before = &symbol[..i];
+        match before.strip_suffix('_') {
+            Some(b) => {
+                b.trim_end_matches(|c: char| c.is_ascii_digit())
+                    .ends_with('E')
+                    && b.contains("Ul")
+            }
+            None => before
+                .trim_end_matches(|c: char| c.is_ascii_digit())
+                .ends_with("$_"),
+        }
+    });
+    closure.then(|| symbol.starts_with("_ZZ"))
 }
 
 fn cpp_short_name(name: &str) -> &str {
@@ -915,17 +986,20 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
         if cpp && file.is_some() {
             workspace_debug.insert(*id);
         }
+        // A lambda's call operator can share its line and name with a named functor's.
+        let lambda = symbols.get(id).filter(|_| cpp).and_then(|s| cpp_lambda(s));
         let frame = if !cpp && drop_glue(name) {
             Frame::Drop
-        } else if let Some(ids) = file
-            .and_then(|file| index.files.get(file))
-            .and_then(|keys| {
-                keys.get(&(*line, name.clone())).or_else(|| {
-                    // C debug names can retain the source spelling after macro renaming.
-                    let symbol = symbols.get(id).filter(|_| cpp)?;
-                    keys.get(&(*line, (*symbol).into()))
+        } else if lambda.is_none()
+            && let Some(ids) = file
+                .and_then(|file| index.files.get(file))
+                .and_then(|keys| {
+                    keys.get(&(*line, name.clone())).or_else(|| {
+                        // C debug names can retain the source spelling after macro renaming.
+                        let symbol = symbols.get(id).filter(|_| cpp)?;
+                        keys.get(&(*line, (*symbol).into()))
+                    })
                 })
-            })
         {
             if let [only] = ids.as_slice() {
                 module.mono.insert(*only);
@@ -946,11 +1020,20 @@ fn project_unit<'a>(unit: &'a UnitIr, index: &DebugIndex, lang: Lang) -> Module<
                 })
         {
             Frame::Closure(owner)
+        } else if cpp
+            // a lambda a function encloses, or one inlined everywhere (`always_inline`)
+            && lambda.unwrap_or(!symbols.contains_key(id) && name.starts_with("operator()"))
+            && let Some(owner) = file
+                .and_then(|f| index.ranges.get(f))
+                .and_then(|ranges| enclosing(ranges, *line))
+        {
+            Frame::Closure(owner)
         } else {
             Frame::External
         };
         if cpp
             && frame == Frame::External
+            && lambda.is_none()
             && symbols.contains_key(id)
             && let Some(file) = file.filter(|f| index.files.contains_key(*f))
         {

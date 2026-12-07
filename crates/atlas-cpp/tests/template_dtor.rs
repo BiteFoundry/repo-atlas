@@ -302,17 +302,27 @@ fn destroying_a_class_runs_its_members_destructors() {
             .collect()
     };
     let set = |list: &[&str]| -> BTreeSet<String> { list.iter().map(|s| s.to_string()).collect() };
-    // an implicit destructor: value, array and exactly-deleted `unique_ptr` members, the base;
-    // not a raw pointer's, a static member's or a `unique_ptr<Iface>`'s (a subclass may run)
+    // an implicit destructor: value, array, exact and polymorphic `unique_ptr` members, the base;
+    // not a raw pointer's or a static member's
     assert_eq!(
         dtors("local_holder"),
-        set(&["Mutex::~Mutex", "Owned::~Owned", "Plain::~Plain"])
+        set(&[
+            "Iface::~Iface",
+            "Mutex::~Mutex",
+            "Owned::~Owned",
+            "Plain::~Plain",
+        ])
     );
     // a user-written destructor, in the class or out of it, and through a member whose
     // destructor is implicit
     assert_eq!(
         dtors("Outer::~Outer"),
-        set(&["Mutex::~Mutex", "Owned::~Owned", "Plain::~Plain"])
+        set(&[
+            "Iface::~Iface",
+            "Mutex::~Mutex",
+            "Owned::~Owned",
+            "Plain::~Plain",
+        ])
     );
     assert_eq!(dtors("Late::~Late"), set(&["Mutex::~Mutex"]));
 }

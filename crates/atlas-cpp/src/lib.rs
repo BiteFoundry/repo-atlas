@@ -811,7 +811,9 @@ fn select_units(
         })
         .filter_map(|u| scope.relative(&u.file).map(|r| (r, u)))
         .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|a, b| {
+        (&a.0, &a.1.args, &a.1.outputs, &a.1.dir).cmp(&(&b.0, &b.1.args, &b.1.outputs, &b.1.dir))
+    });
     let skipped = total - out.len();
     (out, skipped)
 }
@@ -949,22 +951,31 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     let plain: Vec<Unit> = units.iter().map(|(_, u)| u.clone()).collect();
     // 17-12: each result is gathered (its definitions merged) as soon as the ones before it are,
     // not after every unit is held
-    let unit_targets: Vec<Option<usize>> = units
+    let unit_owners: Vec<Vec<usize>> = units
         .iter()
-        .map(|(r, _)| unit_target(&targets, r, &o.repo.name))
+        .map(|(r, u)| unit_owners_of(&targets, &scope, r, u, &o.repo.name))
         .collect();
-    // the targets compiling each unit: its group (C-1)
+    // the targets compiling each unit variant: its group (C-1)
     let groups = {
         let mut sets: HashMap<&[usize], usize> = HashMap::new();
-        (units.iter().zip(&unit_targets))
-            .map(|((r, _), t)| {
+        unit_owners
+            .iter()
+            .map(|owners| {
                 let n = sets.len();
-                let owners = targets.by_file.get(r).map_or(t.as_slice(), Vec::as_slice);
-                *sets.entry(owners).or_insert(n)
+                *sets.entry(owners.as_slice()).or_insert(n)
             })
             .collect()
     };
-    let mut gathered = Gather::new(unit_targets, groups);
+    let mut file_counts: HashMap<&str, usize> = HashMap::new();
+    for (r, _) in &units {
+        *file_counts.entry(r.as_str()).or_default() += 1;
+    }
+    let multi_variant_files: HashSet<String> = file_counts
+        .into_iter()
+        .filter(|&(_, n)| n > 1)
+        .map(|(f, _)| f.to_string())
+        .collect();
+    let mut gathered = Gather::new(unit_owners, groups, multi_variant_files);
     let mut gather = |_: usize, tu: Tu| gathered.add(tu);
     let cache_stats = match extra.cache {
         Some(c) => {
@@ -1009,13 +1020,135 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
     })
 }
 
-/// The unit's target: the CMake target listing its file, else its top folder.
-fn unit_target(targets: &Targets, rel: &str, top: &str) -> Option<usize> {
-    targets
-        .by_file
-        .get(rel)
-        .and_then(|ts| ts.first().copied())
-        .or_else(|| targets.index_of(&top_folder(rel, top)))
+/// Macro definitions active in a unit's normalized clang arguments (`-D`/`-U` in order).
+fn active_defines(args: &[String]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        if let Some(rest) = a.strip_prefix("-D") {
+            let v = if rest.is_empty() {
+                it.next().map(String::as_str)
+            } else {
+                Some(rest)
+            };
+            if let Some(d) = v.filter(|s| !s.is_empty()) {
+                let (k, val) = d.split_once('=').unwrap_or((d, "1"));
+                out.insert(k.to_string(), val.to_string());
+            }
+        } else if let Some(rest) = a.strip_prefix("-U") {
+            let v = if rest.is_empty() {
+                it.next().map(String::as_str)
+            } else {
+                Some(rest)
+            };
+            if let Some(k) = v {
+                out.remove(k);
+            }
+        }
+    }
+    out
+}
+
+/// The owning targets of one compilation variant: matched from `unit.outputs` (`CMakeFiles/<t>.dir`),
+/// else a non-CMake output path segment, else CMake File API `compileGroups` defines, else all
+/// targets listing `rel` (or its top folder).
+fn unit_owners_of(
+    targets: &Targets,
+    scope: &Scope,
+    rel: &str,
+    unit: &Unit,
+    top: &str,
+) -> Vec<usize> {
+    let Some(cands) = targets.by_file.get(rel).filter(|v| !v.is_empty()) else {
+        return targets
+            .index_of(&top_folder(rel, top))
+            .into_iter()
+            .collect();
+    };
+    let mut deduped: Vec<usize> = Vec::with_capacity(cands.len());
+    for &t in cands {
+        if !deduped.contains(&t) {
+            deduped.push(t);
+        }
+    }
+    if deduped.len() <= 1 {
+        return deduped;
+    }
+    let mut cmake_dirs: Vec<String> = Vec::new();
+    let mut all_segs: Vec<Vec<String>> = Vec::new();
+    for out in &unit.outputs {
+        let s = out.to_string_lossy();
+        let segs: Vec<String> = s.split(['/', '\\']).map(str::to_owned).collect();
+        for pair in segs.windows(2) {
+            if pair[0] == "CMakeFiles"
+                && let Some(name) = pair[1].strip_suffix(".dir")
+            {
+                cmake_dirs.push(name.to_owned());
+            }
+        }
+        all_segs.push(segs);
+    }
+    if !cmake_dirs.is_empty() {
+        let matched: Vec<usize> = deduped
+            .iter()
+            .copied()
+            .filter(|&t| cmake_dirs.iter().any(|n| n == &targets.list[t].name))
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+    if !all_segs.is_empty() {
+        let matched: Vec<usize> = deduped
+            .iter()
+            .copied()
+            .filter(|&t| {
+                let name = &targets.list[t].name;
+                let dir = format!("{name}.dir");
+                all_segs
+                    .iter()
+                    .any(|segs| segs.iter().any(|s| s == name || s == &dir))
+            })
+            .collect();
+        if !matched.is_empty() && matched.len() < deduped.len() {
+            return matched;
+        }
+    }
+    let defs = active_defines(&unit.args);
+    let mut scored: Vec<(usize, usize)> = Vec::new();
+    let mut all_have_groups = true;
+    for &t in &deduped {
+        let target = &targets.list[t];
+        let group = target
+            .sources
+            .iter()
+            .zip(&target.source_groups)
+            .find_map(|(s, g)| (scope.relative(s).as_deref() == Some(rel)).then_some(*g))
+            .flatten();
+        let Some(t_defs) = group.and_then(|g| target.compile_defines.get(g)) else {
+            all_have_groups = false;
+            break;
+        };
+        let fits = t_defs.iter().all(|d| {
+            let (k, val) = d.split_once('=').unwrap_or((d.as_str(), "1"));
+            defs.get(k).is_some_and(|v| v == val)
+        });
+        if fits {
+            scored.push((t, t_defs.len()));
+        }
+    }
+    if all_have_groups && !scored.is_empty() {
+        let best = scored.iter().map(|&(_, n)| n).max().unwrap_or(0);
+        let matched: Vec<usize> = scored
+            .into_iter()
+            .filter(|&(_, n)| n == best)
+            .map(|(t, _)| t)
+            .collect();
+        if matched.len() < deduped.len() {
+            return matched;
+        }
+    }
+    deduped
 }
 
 /// The units' results as they come, one at a time in the units' order (17-12): what the report
@@ -1035,8 +1168,8 @@ struct Gather {
     /// definitions merged by (USR, file, line): one function seen by several units is one, and
     /// two programs' functions of the same name (each `main`) stay two
     merged: Vec<Merged>,
-    /// USR → (file, start line, merged index): looked up with the definition's own strings
-    by_key: atlas_model::fx::FxHashMap<String, Vec<(String, u32, usize)>>,
+    /// USR → (file, start line, primary-file variant unit, merged index)
+    by_key: atlas_model::fx::FxHashMap<String, Vec<DefEntry>>,
     /// C3-3: (merged index, position) → the kept calls there (indices into its `calls`). A
     /// header function read by hundreds of units brings its calls from each; looking them up in
     /// the kept list was quadratic in a large C++ repository
@@ -1051,10 +1184,12 @@ struct Gather {
     /// places and what only parsing and the cache read, and without the facts that repeat
     /// earlier ones (`Gather::add`)
     tus: Vec<Tu>,
-    /// unit → target
-    unit_targets: Vec<Option<usize>>,
+    /// unit → owning targets
+    unit_owners: Vec<Vec<usize>>,
     /// unit → group: the units the same targets compile, all tests or all not (C-1)
     groups: Vec<usize>,
+    /// source files compiled as multiple distinct units: primary-file definitions stay per-unit
+    multi_variant_files: HashSet<String>,
     /// (merged index, list, place) → the groups of the units that showed a kept call (0),
     /// implicit destructor (1) or template binding (2), once one of another group than the
     /// first showed it: a test unit may come first (`production_first`)
@@ -1066,6 +1201,9 @@ struct Gather {
     seen_call_facts: Seen,
     seen_classes: Seen,
 }
+
+/// (file, start line, primary-file variant unit, merged index).
+type DefEntry = (String, u32, Option<usize>, usize);
 
 /// Facts kept from the units so far, by (group, hash): (unit, place in its kept list).
 type Seen = atlas_model::fx::FxHashMap<(Option<usize>, u64), Vec<(usize, usize)>>;
@@ -1154,11 +1292,16 @@ fn add_bases(bases: &mut HashMap<String, Vec<String>>, usr: &str, overrides: &[S
 }
 
 impl Gather {
-    /// Gathers the units whose targets are `unit_targets` and groups are `groups`.
-    fn new(unit_targets: Vec<Option<usize>>, groups: Vec<usize>) -> Self {
+    /// Gathers the units whose owners are `unit_owners` and groups are `groups`.
+    fn new(
+        unit_owners: Vec<Vec<usize>>,
+        groups: Vec<usize>,
+        multi_variant_files: HashSet<String>,
+    ) -> Self {
         Self {
-            unit_targets,
+            unit_owners,
             groups,
+            multi_variant_files,
             ..Self::default()
         }
     }
@@ -1181,8 +1324,9 @@ impl Gather {
         for v in std::mem::take(&mut tu.virtuals) {
             self.add_bases(ui, &v.usr, &v.overrides);
         }
-        for d in std::mem::take(&mut tu.defs) {
-            self.merge(ui, d);
+        let defs = std::mem::take(&mut tu.defs);
+        for d in defs {
+            self.merge(ui, &tu.file, d);
         }
         tu.includes = Vec::new();
         tu.vendored = Vec::new();
@@ -1201,16 +1345,16 @@ impl Gather {
     ///   an equal one adds none
     fn drop_repeats(&mut self, ui: usize, tu: &mut Tu) {
         let tus = &self.tus;
+        let target = self.groups.get(ui).copied();
         tu.cli.calls = keep_new(
             std::mem::take(&mut tu.cli.calls),
             ui,
-            None,
+            target,
             &mut self.seen_word_calls,
             |c| hash_of(&(&c.func, &c.callee, c.arg, &c.word, c.branch)),
             |u| &tus[u].cli.calls,
         );
         // a unit of the same group: a test unit's fact does not stand for a production one
-        let target = self.groups.get(ui).copied();
         tu.indirect.calls = keep_new(
             std::mem::take(&mut tu.indirect.calls),
             ui,
@@ -1224,7 +1368,7 @@ impl Gather {
             ui,
             None,
             &mut self.seen_classes,
-            |c| hash_of(&(&c.usr, c.line, &c.public)),
+            |c| hash_of(&(&c.usr, c.line, c.exported, &c.public)),
             |u| &tus[u].tests_api.classes,
         );
     }
@@ -1264,12 +1408,14 @@ impl Gather {
 
     /// Merges a definition of unit `ui`. 17-2: it is moved here, not copied, and one seen
     /// again is dropped with its unit's copy.
-    fn merge(&mut self, ui: usize, mut d: Def) {
+    fn merge(&mut self, ui: usize, tu_file: &str, mut d: Def) {
         self.add_bases(ui, &d.usr, &d.overrides);
+        let variant =
+            (d.file == tu_file && self.multi_variant_files.contains(&d.file)).then_some(ui);
         let found = self.by_key.get(d.usr.as_str()).and_then(|l| {
             l.iter()
-                .find(|(f, line, _)| *f == d.file && *line == d.start.line)
-                .map(|x| x.2)
+                .find(|(f, line, v, _)| *f == d.file && *line == d.start.line && *v == variant)
+                .map(|x| x.3)
         });
         let calls = std::mem::take(&mut d.calls);
         let implicit_dtors = std::mem::take(&mut d.implicit_dtors);
@@ -1284,6 +1430,8 @@ impl Gather {
                     match kept.iter().find(|&&k| {
                         let prev = &m.calls[k].0;
                         prev.usr == c.usr
+                            && prev.dynamic == c.dynamic
+                            && prev.inferred == c.inferred
                             && prev.recv_slot == c.recv_slot
                             && prev.pending == c.pending
                     }) {
@@ -1296,10 +1444,13 @@ impl Gather {
                 }
                 for dtor in implicit_dtors {
                     let kept = self.kept_dtors.entry((i, dtor.at)).or_default();
-                    match kept
-                        .iter()
-                        .find(|&&k| m.implicit_dtors[k].0.usr == dtor.usr)
-                    {
+                    match kept.iter().find(|&&k| {
+                        let prev = &m.implicit_dtors[k].0;
+                        prev.usr == dtor.usr
+                            && prev.base_cleanup == dtor.base_cleanup
+                            && prev.dynamic == dtor.dynamic
+                            && prev.recv_slot == dtor.recv_slot
+                    }) {
                         Some(&k) => witness(w, groups, (i, 1, k), m.implicit_dtors[k].1, ui),
                         None => {
                             kept.push(m.implicit_dtors.len());
@@ -1315,8 +1466,11 @@ impl Gather {
                 for tb in template_bindings {
                     let kept = self.kept_bindings.entry((i, tb.at)).or_default();
                     match kept.iter().find(|&&k| {
-                        m.template_bindings[k].0.callee_usr == tb.callee_usr
-                            && m.template_bindings[k].0.binding_key == tb.binding_key
+                        let prev = &m.template_bindings[k].0;
+                        prev.callee_usr == tb.callee_usr
+                            && prev.binding_key == tb.binding_key
+                            && prev.targets == tb.targets
+                            && prev.steps == tb.steps
                     }) {
                         Some(&k) => witness(w, groups, (i, 2, k), m.template_bindings[k].1, ui),
                         None => {
@@ -1340,6 +1494,7 @@ impl Gather {
                 self.by_key.entry(d.usr.clone()).or_default().push((
                     d.file.clone(),
                     d.start.line,
+                    variant,
                     i,
                 ));
                 self.merged.push(Merged {
@@ -1459,8 +1614,12 @@ fn cut_code(
 ) -> (Vec<String>, Vec<usize>) {
     let mut order: Vec<usize> = (0..merged.len()).collect();
     order.sort_by(|&a, &b| {
-        let (a, b) = (&merged[a].def, &merged[b].def);
-        (a.file.as_str(), a.start).cmp(&(b.file.as_str(), b.start))
+        let (am, bm) = (&merged[a], &merged[b]);
+        (am.def.file.as_str(), am.def.start, &am.units).cmp(&(
+            bm.def.file.as_str(),
+            bm.def.start,
+            &bm.units,
+        ))
     });
     let mut codes: Vec<String> = Vec::with_capacity(merged.len());
     let mut kept = Vec::with_capacity(merged.len());
@@ -1521,8 +1680,17 @@ fn function_targets(
         .iter()
         .map(|m| {
             let f = &m.def.file;
-            if let Some(&t) = targets.by_file.get(f).and_then(|ts| ts.first()) {
-                return t;
+            if let Some(ts) = targets.by_file.get(f) {
+                if let Some(t) = m
+                    .units
+                    .iter()
+                    .find_map(|&u| unit_targets[u].filter(|t| ts.contains(t)))
+                {
+                    return t;
+                }
+                if let Some(&t) = ts.first() {
+                    return t;
+                }
             }
             if !targets.from_cmake {
                 return targets.index_of(&top_folder(f, top)).unwrap_or(0);
@@ -1608,8 +1776,10 @@ struct Placed<'a> {
     merged: &'a [Merged],
     /// merged function → target
     target_of: &'a [usize],
-    /// unit → target
+    /// unit → representative target
     unit_targets: &'a [Option<usize>],
+    /// unit → all owning targets of that compile variant
+    unit_owners: &'a [Vec<usize>],
     ids: &'a [String],
     targets: &'a Targets,
 }
@@ -1661,7 +1831,7 @@ fn direct_sites(
     // the definition a call names; a header's is owned by the targets of the units reading it
     let owners = |i: usize| {
         let mut t: Vec<usize> = (merged[i].units.iter())
-            .filter_map(|&u| p.unit_targets[u])
+            .flat_map(|&u| p.unit_owners[u].iter().copied())
             .collect();
         if t.is_empty() {
             t.push(p.target_of[i]);
@@ -1750,23 +1920,43 @@ fn direct_sites(
                 }
             }
         }
-        // Implicit scope-exit destructors for automatic-storage objects whose construction can complete.
+        // Implicit scope-exit destructors for automatic-storage objects whose construction can
+        // complete; a polymorphic handle's dispatches on the classes its slot receives.
         for (dtor, unit) in &m.implicit_dtors {
-            if !(graph && test[*unit])
-                && let Some(to) = pick(&dtor.usr, from, *unit)
-                && to != from
-            {
-                let site = Site {
-                    line: 0,
-                    to,
-                    kind: EdgeKind::Call,
-                    inferred: true,
-                    via: Some("implicit dtor".to_string()),
-                };
-                if dtor.base_cleanup {
-                    base_cleanups.push((from, site));
-                } else {
-                    out[from].push(site);
+            if graph && test[*unit] {
+                continue;
+            }
+            let overrides = if dtor.dynamic {
+                overrides_of(&dtor.usr)
+            } else {
+                &[]
+            };
+            let narrowed = (dtor.recv_slot.as_ref())
+                .and_then(|r| origins.targets(&r.origin, &dtor.usr, overrides, &overrides_of));
+            let kind = if overrides.is_empty() {
+                EdgeKind::Call
+            } else {
+                EdgeKind::Dyn
+            };
+            for usr in std::iter::once(dtor.usr.as_str()).chain(overrides.iter().copied()) {
+                if narrowed.as_ref().is_some_and(|s| !s.contains(usr)) {
+                    continue;
+                }
+                if let Some(to) = pick(usr, from, *unit)
+                    && to != from
+                {
+                    let site = Site {
+                        line: 0,
+                        to,
+                        kind,
+                        inferred: true,
+                        via: Some("implicit dtor".to_string()),
+                    };
+                    if dtor.base_cleanup {
+                        base_cleanups.push((from, site));
+                    } else {
+                        out[from].push(site);
+                    }
                 }
             }
         }
@@ -2210,6 +2400,7 @@ fn display_names(p: &Placed) -> Vec<String> {
 fn merge_mono_ir<'a>(
     tus: &mut [Tu],
     p: &Placed<'a>,
+    linked: &[BTreeSet<usize>],
     codes: &[String],
     names: &[String],
     c2: &tests_api::Found,
@@ -2217,24 +2408,21 @@ fn merge_mono_ir<'a>(
     indirect: &[indirect::Found],
     unresolved_at: &IndexMap<String, usize>,
 ) -> HashSet<(&'a str, u32)> {
-    use atlas_extract::mono_ir::{DebugIndex, Lang, contract_units};
+    use atlas_extract::mono_ir::{DebugIndex, Lang, Scan, contract_units};
 
-    // each unresolved place in the graph functions around it: (index id, function, line)
-    let mut by_file = HashMap::<&str, Vec<(usize, usize)>>::new();
-    for (id, i) in (0..p.merged.len()).filter(|&i| c2.graph(i)).enumerate() {
-        by_file
-            .entry(&p.merged[i].def.file)
-            .or_default()
-            .push((id, i));
+    // each unresolved place in the graph functions around it: (function, line)
+    let mut by_file = HashMap::<&str, Vec<usize>>::new();
+    for i in (0..p.merged.len()).filter(|&i| c2.graph(i)) {
+        by_file.entry(&p.merged[i].def.file).or_default().push(i);
     }
-    let places: Vec<(usize, usize, u32)> = unresolved_at
+    let places: Vec<(usize, u32)> = unresolved_at
         .keys()
         .filter_map(|u| label_at(u))
         .flat_map(|(file, line)| {
             let around = by_file.get(file).map_or(&[][..], Vec::as_slice);
-            around.iter().filter_map(move |&(id, i)| {
+            around.iter().filter_map(move |&i| {
                 let d = &p.merged[i].def;
-                (d.start.line <= line && line <= d.end.line).then_some((id, i, line))
+                (d.start.line <= line && line <= d.end.line).then_some((i, line))
             })
         })
         .collect();
@@ -2253,41 +2441,117 @@ fn merge_mono_ir<'a>(
             .peekable();
         prod.peek().is_some() && prod.all(|&u| debug[u])
     };
-    let units: Vec<_> = (tus.iter_mut().enumerate())
-        .filter_map(|(u, tu)| tu.ir.take().filter(|_| !test[u]))
+    let mut prod_file_counts: HashMap<&str, usize> = HashMap::new();
+    for (u, tu) in tus.iter().enumerate() {
+        if !test[u] {
+            *prod_file_counts.entry(tu.file.as_str()).or_default() += 1;
+        }
+    }
+    let multi_files: HashSet<String> = prod_file_counts
+        .into_iter()
+        .filter(|&(_, n)| n > 1)
+        .map(|(f, _)| f.to_string())
         .collect();
-    let scan = (!units.is_empty()).then(|| {
-        let mut index = DebugIndex::new_cpp(
-            p.merged
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| c2.graph(i))
-                .map(|(i, m)| {
-                    (
-                        m.def.file.as_str(),
-                        m.def.start.line,
-                        p.ids[i].as_str(),
-                        names[i].as_str(),
-                        codes[i].as_str(),
-                    )
-                }),
-        );
-        for (id, (_, sites)) in out
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| c2.graph(*i))
-            .enumerate()
-        {
+    let unit_irs: Vec<(usize, String, atlas_extract::mono_ir::UnitIr)> = tus
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(u, tu)| {
+            let ir = tu.ir.take().filter(|_| !test[u])?;
+            Some((u, tu.file.clone(), ir))
+        })
+        .collect();
+    let run_scan = |irs: &[atlas_extract::mono_ir::UnitIr], keep: &dyn Fn(usize) -> bool| -> Scan {
+        let kept_fns: Vec<usize> = (0..p.merged.len())
+            .filter(|&i| c2.graph(i) && keep(i))
+            .collect();
+        let mut index = DebugIndex::new_cpp(kept_fns.iter().map(|&i| {
+            let m = &p.merged[i];
+            (
+                m.def.file.as_str(),
+                m.def.start.line,
+                p.ids[i].as_str(),
+                names[i].as_str(),
+                codes[i].as_str(),
+            )
+        }));
+        index.register_cpp_body_lines(kept_fns.iter().enumerate().filter_map(|(id, &i)| {
+            let m = &p.merged[i];
+            let body = m.def.body_line?;
+            Some((
+                m.def.file.as_str(),
+                m.def.start.line,
+                body,
+                names[i].as_str(),
+                id,
+            ))
+        }));
+        let mut ord_of = HashMap::<usize, usize>::with_capacity(kept_fns.len());
+        for (id, &i) in kept_fns.iter().enumerate() {
+            ord_of.insert(i, id);
             index.track_trait_lines(
-                sites
+                out[i]
                     .iter()
                     .filter(|s| s.inferred && s.line != 0)
                     .map(|s| (id, s.line)),
             );
         }
-        index.track_trait_lines(places.iter().map(|&(id, _, line)| (id, line)));
-        contract_units(&units, &index, Lang::Cpp)
-    });
+        index.track_trait_lines(
+            places
+                .iter()
+                .filter_map(|&(i, line)| Some((*ord_of.get(&i)?, line))),
+        );
+        contract_units(irs, &index, Lang::Cpp)
+    };
+    let scan = if unit_irs.is_empty() {
+        None
+    } else if multi_files.is_empty() {
+        let irs: Vec<_> = unit_irs.into_iter().map(|(_, _, ir)| ir).collect();
+        Some(run_scan(&irs, &|_| true))
+    } else {
+        let mut merged_scan: Option<Scan> = None;
+        for (u, tu_file, ir) in unit_irs {
+            let part = run_scan(std::slice::from_ref(&ir), &|i| {
+                let m = &p.merged[i];
+                if !multi_files.contains(m.def.file.as_str()) {
+                    return true;
+                }
+                if m.def.file == tu_file {
+                    m.units.contains(&u)
+                } else {
+                    p.unit_owners[u]
+                        .iter()
+                        .any(|&t| linked.get(t).is_some_and(|l| l.contains(&p.target_of[i])))
+                }
+            });
+            let Some(acc) = merged_scan.as_mut() else {
+                merged_scan = Some(part);
+                continue;
+            };
+            acc.pairs.extend(part.pairs);
+            for (id, lines) in part.call_sites {
+                let dest = acc.call_sites.entry(id).or_default();
+                for (line, site) in lines {
+                    let entry = dest.entry(line).or_default();
+                    entry.targets.extend(site.targets);
+                    entry.incomplete |= site.incomplete;
+                }
+            }
+            for id in part.defined_ids {
+                let part_dead = part.dead_nrvo.get(&id);
+                if acc.defined_ids.insert(id.clone()) {
+                    if let Some(dead) = part_dead {
+                        acc.dead_nrvo.insert(id, dead.clone());
+                    }
+                } else if let Some(existing) = acc.dead_nrvo.get_mut(&id) {
+                    match part_dead {
+                        Some(dead) => existing.retain(|t| dead.contains(t)),
+                        None => existing.clear(),
+                    }
+                }
+            }
+        }
+        merged_scan
+    };
     let dead_dtor = |scan: &atlas_extract::mono_ir::Scan, from: usize, to: usize| {
         scan.dead_nrvo
             .get(&p.ids[from])
@@ -2302,8 +2566,9 @@ fn merge_mono_ir<'a>(
             let lines = scan.call_sites.get(&p.ids[from]);
             sites.retain(|site| {
                 let to = &p.ids[site.to];
+                // a virtual destructor dispatch is no call the IR shows
                 if site.via.as_deref() == Some("implicit dtor") {
-                    return !dead_dtor(scan, from, site.to);
+                    return site.kind == EdgeKind::Dyn || !dead_dtor(scan, from, site.to);
                 }
                 !site.inferred
                     || site.via.is_some()
@@ -2329,13 +2594,13 @@ fn merge_mono_ir<'a>(
     };
     let recovered = places
         .into_iter()
-        .filter(|&(_, i, line)| {
+        .filter(|&(i, line)| {
             let lines = scan.call_sites.get(&p.ids[i]);
             lines
                 .and_then(|l| l.get(&line))
                 .is_some_and(|s| !s.targets.is_empty())
         })
-        .map(|(_, i, line)| (p.merged[i].def.file.as_str(), line))
+        .map(|(i, line)| (p.merged[i].def.file.as_str(), line))
         .collect();
     let ids: HashMap<_, _> = p
         .ids
@@ -2551,6 +2816,7 @@ fn build_commands(
         &cli::Graph {
             ids,
             keys: merged.iter().map(|m| cli::FnRef::of(&m.def)).collect(),
+            units: merged.iter().map(|m| m.units.as_slice()).collect(),
             target_of: p.target_of,
             linked: i.linked,
             bins: &bins,
@@ -2609,12 +2875,13 @@ fn assemble(
         mut merged,
         bases,
         mut tus,
-        unit_targets,
+        unit_owners,
         groups,
         witnesses,
         base_groups,
         ..
     } = gathered;
+    let unit_targets: Vec<Option<usize>> = unit_owners.iter().map(|o| o.first().copied()).collect();
     let mut report = BuildReport {
         translation_units: units.len(),
         targets_from: targets.from.into(),
@@ -2647,7 +2914,7 @@ fn assemble(
         config: o.config,
         project,
         targets,
-        unit_targets: &unit_targets,
+        unit_owners: &unit_owners,
         tus: &tus,
         merged: &merged,
         target_of: &target_of,
@@ -2667,6 +2934,7 @@ fn assemble(
         merged: &merged,
         target_of: &target_of,
         unit_targets: &unit_targets,
+        unit_owners: &unit_owners,
         ids: &ids,
         targets,
     };
@@ -2692,6 +2960,7 @@ fn assemble(
                 .zip(&target_of)
                 .map(|(m, &t)| (m.def.usr.as_str(), m.def.file.as_str(), m.def.start.line, t))
                 .collect(),
+            def_units: merged.iter().map(|m| m.units.as_slice()).collect(),
             unit_targets: &unit_targets,
             linked: &linked,
             bases: &prod_bases,
@@ -2704,6 +2973,7 @@ fn assemble(
     let recovered = merge_mono_ir(
         &mut tus,
         &placed,
+        &linked,
         &codes,
         &names,
         &c2,
@@ -2762,7 +3032,6 @@ fn assemble(
     );
     context::apply(
         &placed,
-        units,
         &tus,
         c2.test_units(),
         &prod_bases,
@@ -3004,6 +3273,7 @@ mod tests {
             file: "include/pub.h".into(),
             start: at,
             end: at,
+            body_line: None,
             internal: false,
             comment: None,
             overrides: Vec::new(),
@@ -3029,6 +3299,97 @@ mod tests {
         let units = [Some(0), Some(1), Some(2), Some(2)];
         let got = function_targets(&targets, &scope, &merged, &units, "top");
         assert_eq!(targets.list[got[0]].name, "z_lib");
+    }
+
+    #[test]
+    fn listed_header_keeps_cmake_owner_and_multi_variant_splits_target() {
+        let root = PathBuf::from("/repo");
+        let target = |name: &str, executable: bool, src: &str| compdb::Target {
+            name: name.into(),
+            executable,
+            kind: if executable {
+                "EXECUTABLE"
+            } else {
+                "STATIC_LIBRARY"
+            }
+            .into(),
+            sources: vec![root.join(src)],
+            ..Default::default()
+        };
+        let targets = Targets {
+            list: vec![
+                target("cli", true, "src/cli/main.c"),
+                target("util", false, "src/util/alloc.h"),
+                target("prod_a", false, "src/shared.cpp"),
+                target("prod_b", false, "src/shared.cpp"),
+            ],
+            from_cmake: true,
+            from: "cmake",
+            by_file: [
+                ("src/cli/main.c", vec![0]),
+                ("src/util/alloc.h", vec![1]),
+                ("src/shared.cpp", vec![2, 3]),
+            ]
+            .into_iter()
+            .map(|(f, ts)| (f.to_string(), ts))
+            .collect(),
+        };
+        let mk_def = |usr: &str, file: &str, name: &str| Def {
+            usr: usr.into(),
+            kind: FnKind::Function,
+            template: false,
+            scope: Vec::new(),
+            namespaces: 0,
+            name: name.into(),
+            params: "()".into(),
+            file: file.into(),
+            start: parse::At { line: 1, col: 1 },
+            end: parse::At { line: 1, col: 1 },
+            body_line: None,
+            internal: true,
+            comment: None,
+            overrides: Vec::new(),
+            calls: Vec::new(),
+            implicit_dtors: Vec::new(),
+            dead_dtors: Vec::new(),
+            template_bindings: Vec::new(),
+        };
+        let merged = [
+            // Header listed under `util`, compiled in `cli`'s TU: must stay `util`, not `cli`.
+            Merged {
+                def: mk_def("c:@F@git__free", "src/util/alloc.h", "git__free"),
+                units: vec![0],
+                calls: Vec::new(),
+                implicit_dtors: Vec::new(),
+                template_bindings: Vec::new(),
+            },
+            // Multi-variant primary source listed under both `prod_a` and `prod_b`: follows unit.
+            Merged {
+                def: mk_def("c:@F@run", "src/shared.cpp", "run"),
+                units: vec![1],
+                calls: Vec::new(),
+                implicit_dtors: Vec::new(),
+                template_bindings: Vec::new(),
+            },
+            Merged {
+                def: mk_def("c:@F@run", "src/shared.cpp", "run"),
+                units: vec![2],
+                calls: Vec::new(),
+                implicit_dtors: Vec::new(),
+                template_bindings: Vec::new(),
+            },
+        ];
+        let scope = Scope {
+            root,
+            exclude: Vec::new(),
+            generated: Vec::new(),
+            public: Vec::new(),
+        };
+        let units = [Some(0), Some(2), Some(3)];
+        let got = function_targets(&targets, &scope, &merged, &units, "top");
+        assert_eq!(targets.list[got[0]].name, "util");
+        assert_eq!(targets.list[got[1]].name, "prod_a");
+        assert_eq!(targets.list[got[2]].name, "prod_b");
     }
 
     #[test]

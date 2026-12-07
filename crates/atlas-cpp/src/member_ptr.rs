@@ -478,6 +478,7 @@ int pick(V& v, const Row& r) {
                 "-c".into(),
                 file.display().to_string(),
             ],
+            outputs: Vec::new(),
         };
         let mut tus = {
             let _guard = crate::lock();

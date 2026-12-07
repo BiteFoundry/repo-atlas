@@ -236,37 +236,41 @@ fn tokens(e: Entity<'_>) -> String {
     })
 }
 
+/// What the candidate's declaration requires of `param`: its `std::enable_if` condition, its
+/// `requires` clauses (before and after the declarator) and the concept constraining `param` in
+/// the template parameter list (`template <std::integral U>`), all of them together.
 fn enable_pred(candidate: Entity<'_>, param: &str) -> Option<Pred> {
     // Stop at the body. A function may carry enable_if in its return type or in a parameter.
     let extent = candidate.get_range()?;
     let children = candidate.get_children();
     // A named type parameter can be deduced without using its default.
-    if children.iter().any(|p| {
+    let bypassed = children.iter().any(|p| {
         p.get_kind() == E::TemplateTypeParameter
             && p.get_name().is_some_and(|n| !n.is_empty())
             && tokens(*p).contains("std::enable_if")
-    }) {
-        return None;
-    }
+    });
     let end = children
         .into_iter()
         .find(Entity::is_statement)
         .and_then(|c| c.get_range())
         .map_or(extent.get_end(), |r| r.get_start());
-    let header: String = clang::source::SourceRange::new(extent.get_start(), end)
+    let words: Vec<String> = clang::source::SourceRange::new(extent.get_start(), end)
         .tokenize()
         .iter()
         .map(|t| t.get_spelling())
         .collect();
-    let (_, tail) = header.split_once("std::enable_if")?;
-    let (alias, tail) = tail.strip_prefix("_t").map_or((false, tail), |s| (true, s));
-    let tail = tail.strip_prefix('<')?;
-    let close = top_level(tail, ">")?;
-    if !alias && !tail[close + 1..].starts_with("::type") {
+    let header = words.concat();
+    let conditions: Vec<String> = (!bypassed)
+        .then(|| enable_if_condition(&header))
+        .flatten()
+        .map(str::to_string)
+        .into_iter()
+        .chain(requires_clauses(&words))
+        .chain(constrained(&words, param))
+        .collect();
+    if conditions.is_empty() {
         return None;
     }
-    let condition = &tail[..close];
-    let condition = &condition[..top_level(condition, ",").unwrap_or(condition.len())];
     let mut types = HashMap::new();
     candidate.visit_children(|c, _| {
         if c.is_statement() {
@@ -282,7 +286,150 @@ fn enable_pred(candidate: Entity<'_>, param: &str) -> Option<Pred> {
         }
         EntityVisitResult::Recurse
     });
-    Some(Pred::parse(condition, param, &types))
+    (conditions.iter())
+        .map(|c| Pred::parse(c, param, &types))
+        .reduce(|a, b| Pred::And(Box::new(a), Box::new(b)))
+}
+
+fn enable_if_condition(header: &str) -> Option<&str> {
+    let (_, tail) = header.split_once("std::enable_if")?;
+    let (alias, tail) = tail.strip_prefix("_t").map_or((false, tail), |s| (true, s));
+    let tail = tail.strip_prefix('<')?;
+    let close = top_level(tail, ">")?;
+    if !alias && !tail[close + 1..].starts_with("::type") {
+        return None;
+    }
+    let condition = &tail[..close];
+    Some(&condition[..top_level(condition, ",").unwrap_or(condition.len())])
+}
+
+/// The constraint of each `requires` clause in a declaration's words, joined without spaces. A
+/// clause is primaries joined by `&&` and `||`; a requires expression (`requires { … }`) in one
+/// becomes the opaque `requires_expression`.
+fn requires_clauses(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        i += 1;
+        if words[i - 1] != "requires" {
+            continue;
+        }
+        let mut clause = String::new();
+        loop {
+            i = primary(words, i, &mut clause);
+            match words.get(i).map(String::as_str) {
+                Some(op @ ("&&" | "||")) => {
+                    clause.push_str(op);
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        out.push(clause);
+    }
+    out
+}
+
+/// Appends the primary expression at `words[i]` to `out` and gives the index after it: a
+/// parenthesized expression, a requires expression, or a name (`std::integral<T>`,
+/// `std::is_integral<T>::value`).
+fn primary(words: &[String], mut i: usize, out: &mut String) -> usize {
+    match words.get(i).map(String::as_str) {
+        Some("(") => {
+            let end = balanced(words, i);
+            out.push_str(&words[i..end].concat());
+            return end;
+        }
+        Some("requires") => {
+            for open in ["(", "{"] {
+                if words.get(i + 1).is_some_and(|w| w == open) {
+                    i = balanced(words, i + 1) - 1;
+                }
+            }
+            out.push_str("requires_expression");
+            return i + 1;
+        }
+        _ => {}
+    }
+    let mut name = true;
+    while let Some(w) = words.get(i) {
+        if w == "<" && !name {
+            let end = balanced(words, i);
+            out.push_str(&words[i..end].concat());
+            i = end;
+            continue;
+        }
+        if w == "::" {
+            name = true;
+        } else if name && w.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            name = false;
+        } else {
+            break;
+        }
+        out.push_str(w);
+        i += 1;
+    }
+    i
+}
+
+/// The index after the bracket that closes `words[open]` (`(`, `{` or a template's `<`).
+fn balanced(words: &[String], open: usize) -> usize {
+    let angle = words[open] == "<";
+    let (mut depth, mut nested) = (0, 0);
+    for (i, w) in words.iter().enumerate().skip(open) {
+        match w.as_str() {
+            "(" | "{" | "[" => nested += 1,
+            ")" | "}" | "]" => nested -= 1,
+            "<" if angle && nested == 0 => depth += 1,
+            ">" if angle && nested == 0 => depth -= 1,
+            ">>" if angle && nested == 0 => depth -= 2,
+            _ => {}
+        }
+        if nested <= 0 && depth <= 0 {
+            return i + 1;
+        }
+    }
+    words.len()
+}
+
+/// `C<param>` (`C<param, X>` for `C<X>`) when a template parameter list constrains `param`
+/// with the concept `C`: `template <std::integral U>`, `template <std::same_as<int> U>`.
+fn constrained(words: &[String], param: &str) -> Option<String> {
+    let lists = (0..words.len())
+        .filter(|&i| words[i] == "template" && words.get(i + 1).is_some_and(|w| w == "<"));
+    lists.into_iter().find_map(|i| {
+        let list = &words[i + 2..(balanced(words, i + 1) - 1).max(i + 2)];
+        let mut params = Vec::new();
+        let (mut start, mut j) = (0, 0);
+        while j < list.len() {
+            match list[j].as_str() {
+                "," => {
+                    params.push(&list[start..j]);
+                    start = j + 1;
+                    j += 1;
+                }
+                "<" | "(" | "{" => j = balanced(list, j),
+                _ => j += 1,
+            }
+        }
+        params.push(&list[start..]);
+        params.into_iter().find_map(|p| {
+            let p = &p[..p.iter().position(|w| w == "=").unwrap_or(p.len())];
+            let (last, concept) = p.split_last()?;
+            let first = concept.first()?;
+            if last != param
+                || matches!(first.as_str(), "typename" | "class")
+                || concept.last()? == "..."
+            {
+                return None;
+            }
+            let concept = concept.concat();
+            Some(match concept.split_once('<') {
+                Some((name, args)) => format!("{name}<{param},{args}"),
+                None => format!("{concept}<{param}>"),
+            })
+        })
+    })
 }
 
 fn top_level(s: &str, needle: &str) -> Option<usize> {
@@ -341,7 +488,17 @@ impl Pred {
         let Some((name, args)) = s.strip_prefix("std::").and_then(|s| s.split_once('<')) else {
             return Self::Unknown;
         };
+        // the standard concepts that are the traits below: std::integral<T> is
+        // std::is_integral_v<T>, std::same_as<T, U> is std::is_same_v<T, U>
+        let concept = match name {
+            "integral" => Some("is_integral"),
+            "floating_point" => Some("is_floating_point"),
+            "same_as" => Some("is_same"),
+            _ => None,
+        };
         let args = if let Some(name) = name.strip_suffix("_v") {
+            (name, args.strip_suffix('>'))
+        } else if let Some(name) = concept {
             (name, args.strip_suffix('>'))
         } else {
             (name, args.strip_suffix(">::value"))
@@ -493,6 +650,66 @@ mod tests {
                 Class
             ),
             None
+        );
+    }
+
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn requires_clauses_and_constrained_parameters_become_conditions() {
+        let header = words(
+            "template < class U > requires std :: integral < U > && Custom < U > int f ( U ) const \
+             requires ( ! std :: floating_point < U > ) || requires ( U u ) { u . size ( ) ; } \
+             || std :: same_as < U , std :: vector < int >>",
+        );
+        assert_eq!(
+            requires_clauses(&header),
+            [
+                "std::integral<U>&&Custom<U>",
+                "(!std::floating_point<U>)||requires_expression||std::same_as<U,std::vector<int>>",
+            ]
+        );
+        let list = words(
+            "template < std :: same_as < int > U , std :: integral ... Vs , class W = int , \
+             std :: floating_point X = double > void f ( U , W , X , Vs ... )",
+        );
+        assert_eq!(
+            constrained(&list, "U").as_deref(),
+            Some("std::same_as<U,int>")
+        );
+        assert_eq!(
+            constrained(&list, "X").as_deref(),
+            Some("std::floating_point<X>")
+        );
+        assert_eq!(constrained(&list, "Vs"), None);
+        assert_eq!(constrained(&list, "W"), None);
+    }
+
+    #[test]
+    fn standard_concepts_are_their_traits_and_the_rest_unknown() {
+        use ArgClass::*;
+        assert_eq!(eval("std::integral<U>", "bool", Bool), Some(true));
+        assert_eq!(eval("std::integral<U>", "double", Floating), Some(false));
+        assert_eq!(
+            eval("(!std::floating_point<U>)", "double", Floating),
+            Some(false)
+        );
+        assert_eq!(eval("std::same_as<U,int>", "int", Integral), Some(true));
+        assert_eq!(eval("std::same_as<U,int>", "long", Integral), Some(false));
+        assert_eq!(eval("std::same_as<U,const int>", "int", Integral), None);
+        for unknown in [
+            "std::signed_integral<U>",
+            "std::unsigned_integral<U>",
+            "Custom<U>",
+            "requires_expression",
+        ] {
+            assert_eq!(eval(unknown, "MyKey", Class), None, "{unknown}");
+        }
+        assert_eq!(
+            eval("std::is_enum_v<U>&&Custom<U>", "MyKey", Class),
+            Some(false)
         );
     }
 

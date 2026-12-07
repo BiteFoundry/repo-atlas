@@ -487,16 +487,16 @@ impl Scanner<'_> {
                 _ => {}
             }
         }
-        // `class NAME_EXPORT Name`: a macro between the keyword and the name
+        // `class NAME_EXPORT Name`: an export macro (empty in a static build) right before the
+        // unqualified name; `class ALIGN_AS(64) Name` and `struct Outer::Inner` are not exports
         let name = e.get_name().unwrap_or_default();
-        let t = e.get_range().map(|r| r.tokenize()).unwrap_or_default();
-        if t.len() > 2
-            && t[1].get_kind() == clang::token::TokenKind::Identifier
-            && t[1].get_spelling() != name
-            && t.iter().skip(2).take(4).any(|x| x.get_spelling() == name)
-        {
-            exported = true;
-        }
+        let t = tokens(&e);
+        let head = t.iter().position(|x| x == "{").unwrap_or(t.len());
+        exported |= t[..head].windows(3).any(|w| {
+            matches!(w[0].as_str(), "class" | "struct" | "union")
+                && export_macro(&w[1])
+                && w[2] == name
+        });
         self.out.classes.push(Class {
             usr: u,
             file,
@@ -506,6 +506,14 @@ impl Scanner<'_> {
             public,
         });
     }
+}
+
+/// A macro named as an export marker: `TK_API`, `LEVELDB_EXPORT`, `GTEST_API_`, `EXPORT_API`.
+fn export_macro(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && s.split('_')
+            .any(|w| matches!(w, "EXPORT" | "EXPORTS" | "API" | "DLL" | "EXTERN"))
 }
 
 fn tokens(e: &Entity) -> Vec<String> {
@@ -883,7 +891,7 @@ pub(crate) struct Input<'a> {
     pub config: &'a atlas_extract::config::Config,
     pub project: &'a crate::tests_api::Project,
     pub targets: &'a Targets,
-    pub unit_targets: &'a [Option<usize>],
+    pub unit_owners: &'a [Vec<usize>],
     pub tus: &'a [crate::parse::Tu],
     pub merged: &'a [Merged],
     pub target_of: &'a [usize],
@@ -922,6 +930,7 @@ impl<'a> Gathered<'a> {
         let mut sigs: Vec<&SigCall> = Vec::new();
         let mut assigns: Vec<&SigAssign> = Vec::new();
         let mut seen = HashSet::new();
+        let mut seen_decls = HashSet::new();
         for tu in tus {
             let f = &tu.tests_api;
             for r in &f.regs {
@@ -936,6 +945,7 @@ impl<'a> Gathered<'a> {
             }
             for c in &f.classes {
                 let e = classes.entry(c.usr.as_str()).or_insert_with(|| c.clone());
+                e.exported |= c.exported;
                 // 17-2: the same class from another unit mostly has the same members
                 if e.public == c.public {
                     continue;
@@ -947,7 +957,13 @@ impl<'a> Gathered<'a> {
                 }
             }
             for d in &f.decls {
-                if seen.insert(("d", d.file.as_str(), d.line, d.usr.as_str())) {
+                if seen_decls.insert((
+                    d.file.as_str(),
+                    d.line,
+                    d.usr.as_str(),
+                    d.c,
+                    d.vis.as_deref(),
+                )) {
                     decls.push(d);
                 }
             }
@@ -1299,19 +1315,20 @@ fn find_roles(
                     && !(0..ntargets).any(|p| product(p) && links(p, t)))
         })
         .collect();
-    let body_files: HashSet<&str> = bodies.iter().map(|&b| m[b].def.file.as_str()).collect();
-    let test_unit: Vec<bool> = i
-        .unit_targets
+    let body_units: HashSet<usize> = bodies
         .iter()
-        .zip(i.tus)
-        .map(|(t, tu)| {
+        .flat_map(|&b| m[b].units.iter().copied())
+        .collect();
+    let test_unit: Vec<bool> = i
+        .unit_owners
+        .iter()
+        .enumerate()
+        .map(|(u, owners)| {
             if i.project.file_api {
-                // a file a test and the product both compile is the product's
-                let owners =
-                    (i.targets.by_file.get(tu.file.as_str())).map_or(t.as_slice(), Vec::as_slice);
+                // a compile variant owned by both a test and the product is the product's
                 !owners.is_empty() && owners.iter().all(|&o| test_owner[o])
             } else {
-                body_files.contains(tu.file.as_str())
+                body_units.contains(&u)
             }
         })
         .collect();

@@ -498,3 +498,111 @@ int run(int x) { return both(x); }
         "{edges:?}"
     );
 }
+
+#[test]
+fn standard_algorithm_callbacks_and_lambdas_recover_their_callers_through_cache() {
+    let dir = env::temp_dir().join(format!("atlas-cpp-ir-lambda-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let algo = r#"#include <algorithm>
+#include <variant>
+#include <vector>
+int hit(int x) { return x + 1; }
+int cmp_hit(int x) { return x; }
+int seen(int x) { return x * 2; }
+struct ByValue { bool operator()(int a, int b) const { return cmp_hit(a) < cmp_hit(b); } };
+struct Visitor {
+    int operator()(int x) const { return seen(x); }
+    int operator()(double) const { return 0; }
+};
+void sort_lambda(std::vector<int>& v) {
+    std::sort(v.begin(), v.end(), [](int a, int b) { return hit(a) < hit(b); });
+}
+void sort_functor(std::vector<int>& v) { std::sort(v.begin(), v.end(), ByValue{}); }
+int visit_it(std::variant<int, double> x) { return std::visit(Visitor{}, x); }
+"#;
+    // a callable stored in a container is no callback: no IR
+    let push = r#"#include <vector>
+struct Cmp { bool operator()(int a, int b) const { return a < b; } };
+void keep(std::vector<Cmp>& v) { v.push_back(Cmp{}); }
+"#;
+    let lambdas = r#"int hit(int x);
+int cmp_hit(int x);
+int seen(int x);
+struct F { int operator()() const { return hit(1); } }; int same_line() { auto l = [] { return cmp_hit(2); }; return F{}() + l(); }
+auto global_l = [](int x) { return seen(x); };
+int call_global() { return global_l(3); }
+auto make_l() { return [](int x) { return cmp_hit(x); }; }
+int call_made() { return make_l()(4); }
+template <class G> int call_it(G g) { return g(5); }
+int pass_l() { return call_it([](int x) { return seen(x); }); }
+template <class T>
+  requires(sizeof(T) > 0)
+int req(T x) {
+    auto l = [&] { return hit(x); };
+    return l();
+}
+struct Pt { int x; };
+int brace(Pt p = Pt{1}) { auto l = [=] { return seen(p.x); }; return l(); }
+int use_req() { return req(1) + brace(); }
+"#;
+    let mut entries = Vec::new();
+    for (name, source) in [
+        ("algo.cpp", algo),
+        ("push.cpp", push),
+        ("lambdas.cpp", lambdas),
+    ] {
+        fs::write(dir.join(name), source).unwrap();
+        entries.push(
+            json!({"directory":dir,"file":name,"arguments":["clang++","-std=c++20","-c",name]}),
+        );
+    }
+    let db = dir.join("compile_commands.json");
+    fs::write(&db, json!(entries).to_string()).unwrap();
+    let config = Config::default();
+    let options = options(&dir, db, &config);
+    let cache = Cache::open(&dir.join("cache")).unwrap();
+    let extra = Extra {
+        cache: Some(&cache),
+        cmake_build: None,
+    };
+    let cold = atlas_cpp::build_with(&options, &extra).unwrap();
+    let warm = atlas_cpp::build_with(&options, &extra).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(cold.atlas.base.edges, warm.atlas.base.edges);
+    assert_eq!(warm.report.cache.as_ref().unwrap().hits, 3);
+    let report = &warm.report;
+    assert_eq!(
+        (report.units_with_ir, report.units_with_errors),
+        (2, 0),
+        "{report:?}"
+    );
+    let edges = &warm.atlas.base.edges;
+    let edge = |from: &str, to: &str| {
+        edges
+            .iter()
+            .any(|e| e.from.ends_with(from) && e.to.contains(to))
+    };
+    for (from, to) in [
+        ("::sort_lambda", "::hit"),
+        ("::sort_functor", "::ByValue::operator()"),
+        ("::visit_it", "::Visitor::operator()"),
+        ("::same_line", "::cmp_hit"),
+        ("::F::operator()", "::hit"),
+        ("::call_global", "::seen"),
+        ("::make_l", "::cmp_hit"),
+        ("::pass_l", "::seen"),
+        ("::req", "::hit"),
+        ("::brace", "::seen"),
+    ] {
+        assert!(edge(from, to), "{from} -> {to}: {edges:#?}");
+    }
+    // a lambda belongs to the function around it, never to a same-line functor or its callee
+    for (from, to) in [
+        ("::F::operator()", "::cmp_hit"),
+        ("::call_it", "::seen"),
+        ("::call_made", "::cmp_hit"),
+    ] {
+        assert!(!edge(from, to), "{from} -/-> {to}: {edges:#?}");
+    }
+}

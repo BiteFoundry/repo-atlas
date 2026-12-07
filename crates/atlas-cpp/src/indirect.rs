@@ -3449,6 +3449,8 @@ fn dedup<T: Ord>(v: &mut Vec<T>) {
 pub struct Graph<'a> {
     /// per function: USR, file, start line, target
     pub defs: Vec<(&'a str, &'a str, u32, usize)>,
+    /// per function: unit indices that define it
+    pub def_units: Vec<&'a [usize]>,
     /// per unit: its target
     pub unit_targets: &'a [Option<usize>],
     /// per target: the targets it links (CMake)
@@ -3486,8 +3488,8 @@ pub struct Resolved {
 
 struct Index<'a> {
     g: &'a Graph<'a>,
-    exact: HashMap<(&'a str, &'a str, u32), usize>,
-    by_file: HashMap<(&'a str, &'a str), usize>,
+    exact: HashMap<(&'a str, &'a str, u32), Vec<usize>>,
+    by_file: HashMap<(&'a str, &'a str), Vec<usize>>,
     by_usr: HashMap<&'a str, Vec<usize>>,
     overriders: HashMap<&'a str, Vec<&'a str>>,
     /// per unit: this pass reads its facts and resolves its sites
@@ -3496,12 +3498,12 @@ struct Index<'a> {
 
 impl<'a> Index<'a> {
     fn new(g: &'a Graph<'a>, reads: Vec<bool>) -> Self {
-        let mut exact = HashMap::new();
-        let mut by_file = HashMap::new();
+        let mut exact: HashMap<(&str, &str, u32), Vec<usize>> = HashMap::new();
+        let mut by_file: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
         let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, &(u, f, l, _)) in g.defs.iter().enumerate() {
-            exact.insert((u, f, l), i);
-            by_file.entry((u, f)).or_insert(i);
+            exact.entry((u, f, l)).or_default().push(i);
+            by_file.entry((u, f)).or_default().push(i);
             by_usr.entry(u).or_default().push(i);
         }
         let mut overriders: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -3532,23 +3534,35 @@ impl<'a> Index<'a> {
         tus.iter().enumerate().filter(|&(u, _)| self.reads[u])
     }
 
-    fn owner(&self, o: &Owner) -> Option<usize> {
-        self.exact
-            .get(&(o.usr.as_str(), o.file.as_str(), o.line))
+    fn select(&self, list: &[usize], unit: usize) -> Option<usize> {
+        if let [one] = list {
+            return Some(*one);
+        }
+        let target = self.g.unit_targets.get(unit).copied().flatten();
+        list.iter()
             .copied()
+            .find(|&i| self.g.def_units.get(i).is_some_and(|u| u.contains(&unit)))
+            .or_else(|| target.and_then(|t| list.iter().copied().find(|&i| self.g.defs[i].3 == t)))
+            .or_else(|| list.first().copied())
     }
 
-    /// `assemble`'s pick, without the definitions' units.
+    fn owner(&self, o: &Owner, unit: usize) -> Option<usize> {
+        let list = self.exact.get(&(o.usr.as_str(), o.file.as_str(), o.line))?;
+        self.select(list, unit)
+    }
+
+    /// `assemble`'s pick, using the definitions' units when available.
     fn pick(&self, usr: &str, from: Option<usize>, unit: usize) -> Option<usize> {
         let defs = &self.g.defs;
         let near = crate::Near {
             file: from.map(|f| defs[f].1),
-            unit: None,
+            unit: Some(unit),
             target: self.g.unit_targets.get(unit).copied().flatten(),
         };
         let (file, owners) = (|i: usize| defs[i].1, |i: usize| vec![defs[i].3]);
+        let units = |i: usize| self.g.def_units.get(i).copied().unwrap_or(&[]);
         let list = self.by_usr.get(usr)?;
-        crate::pick_definition(list, &near, self.g.linked, file, |_| &[], owners)
+        crate::pick_definition(list, &near, self.g.linked, file, units, owners)
     }
 
     /// A function value's definition, and its overrides when the value dispatches (a virtual
@@ -3562,10 +3576,14 @@ impl<'a> Index<'a> {
         unit: usize,
     ) -> Vec<usize> {
         let defined = def.as_ref().and_then(|(f, l)| {
-            let exact = self.exact.get(&(usr, f.as_str(), *l));
-            exact
-                .or_else(|| self.by_file.get(&(usr, f.as_str())))
-                .copied()
+            self.exact
+                .get(&(usr, f.as_str(), *l))
+                .and_then(|list| self.select(list, unit))
+                .or_else(|| {
+                    self.by_file
+                        .get(&(usr, f.as_str()))
+                        .and_then(|list| self.select(list, unit))
+                })
         });
         let mut out: Vec<usize> = defined
             .or_else(|| self.pick(usr, from, unit))
@@ -3764,7 +3782,7 @@ fn bind_args(
         for (unit, tu) in ix.units(tus) {
             let sites = tu.indirect.sites.iter();
             for s in sites.filter(|s| !s.args.is_empty() && !rejected(s, &ctors)) {
-                let Some(from) = ix.owner(&s.owner) else {
+                let Some(from) = ix.owner(&s.owner, unit) else {
                     continue;
                 };
                 let called: BTreeSet<usize> = s
@@ -3901,7 +3919,7 @@ impl<'a> Bindings<'a> {
                 }
             }
             for call in &tu.indirect.calls {
-                let Some(caller) = ix.owner(&call.owner) else {
+                let Some(caller) = ix.owner(&call.owner, unit) else {
                     continue;
                 };
                 for target in ix.targets(&call.usr, call.dynamic, Some(caller), unit) {
@@ -3922,7 +3940,7 @@ impl<'a> Bindings<'a> {
                 {
                     continue;
                 }
-                if let Some(f) = ix.owner(owner)
+                if let Some(f) = ix.owner(owner, unit)
                     && written.insert((f, obj.as_str()))
                 {
                     for (_, _, obj, _) in b.expand(f, unit, Some(obj), None) {
@@ -3933,7 +3951,9 @@ impl<'a> Bindings<'a> {
                 }
             }
             for (owner, object, field, vals) in &tu.indirect.stores {
-                let Some(f) = ix.owner(owner) else { continue };
+                let Some(f) = ix.owner(owner, unit) else {
+                    continue;
+                };
                 for val in vals.iter().map(Some).chain(vals.is_empty().then_some(None)) {
                     for (caller, u, obj, v) in b.expand(f, unit, Some(object), val) {
                         let Some(obj) = obj else { continue };
@@ -4255,7 +4275,7 @@ fn site_edges(
             if rejected(s, &thread_ctors) {
                 continue;
             }
-            let Some(from) = ix.owner(&s.owner) else {
+            let Some(from) = ix.owner(&s.owner, unit) else {
                 continue;
             };
             if seen.insert((from, s.at, s.kind)) {
@@ -4265,9 +4285,9 @@ fn site_edges(
     }
     sites.sort_by_key(|(from, _, s)| (*from, s.at, s.kind));
     let mut timers_of: HashMap<usize, Option<u64>> = HashMap::new();
-    for (_, tu) in ix.units(tus) {
+    for (unit, tu) in ix.units(tus) {
         for (o, p) in &tu.indirect.timers {
-            if let Some(i) = ix.owner(o) {
+            if let Some(i) = ix.owner(o, unit) {
                 timers_of.insert(i, *p);
             }
         }
@@ -4458,9 +4478,9 @@ fn via(s: &Site, reach: &[(usize, Option<String>, bool)]) -> Option<String> {
 /// Per function: its queue uses, merged over units.
 fn queue_uses(tus: &[crate::parse::Tu], ix: &Index) -> HashMap<usize, Queues> {
     let mut q: HashMap<usize, Queues> = HashMap::new();
-    for (_, tu) in ix.units(tus) {
+    for (unit, tu) in ix.units(tus) {
         for (o, u) in &tu.indirect.queues {
-            let Some(i) = ix.owner(o) else { continue };
+            let Some(i) = ix.owner(o, unit) else { continue };
             let e = q.entry(i).or_default();
             e.push.extend(u.push.iter().cloned());
             e.pop.extend(u.pop.iter().cloned());
@@ -4508,7 +4528,7 @@ fn callers<'t>(tus: &'t [crate::parse::Tu], ix: &Index) -> Callers<'t> {
             )) {
                 continue;
             }
-            let Some(from) = ix.owner(&c.owner) else {
+            let Some(from) = ix.owner(&c.owner, unit) else {
                 continue;
             };
             for t in ix.targets(&c.usr, c.dynamic, Some(from), unit) {
@@ -4833,6 +4853,7 @@ mod tests {
             ],
             file,
             dir: root,
+            outputs: Vec::new(),
         };
         let tu = {
             let _guard = crate::lock();
@@ -4850,6 +4871,7 @@ mod tests {
                     .iter()
                     .map(|d| (d.usr.as_str(), d.file.as_str(), d.start.line, 0))
                     .collect(),
+                def_units: vec![&[0][..]; defs.len()],
                 unit_targets: &[Some(0)],
                 linked: &[BTreeSet::new()],
                 bases: &HashMap::new(),

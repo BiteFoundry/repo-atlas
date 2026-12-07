@@ -198,13 +198,24 @@ pub fn literal_text(spelling: &str) -> Option<String> {
 }
 
 /// The string an expression is when it is a literal, through implicit conversions and the
-/// constructor that makes a `std::string` or `string_view` of it. `None` for anything computed
-/// (`base + "/x"`).
+/// constructor that makes a `std::string` or `string_view` of it, or a constant's
+/// (`constexpr const char* kPath = "/v1/orders";`). `None` for anything computed (`base + "/x"`).
 fn literal(e: &Entity) -> Option<String> {
     let mut e = *e;
     for _ in 0..12 {
         match e.get_kind() {
             EntityKind::StringLiteral => return literal_text(&e.get_display_name()?),
+            // libclang evaluates the variable, not the reference to it
+            EntityKind::DeclRefExpr => {
+                let v = e.get_reference()?;
+                if v.get_kind() != EntityKind::VarDecl || !v.get_type()?.is_const_qualified() {
+                    return None;
+                }
+                return match v.evaluate()? {
+                    clang::EvaluationResult::String(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                };
+            }
             EntityKind::UnexposedExpr | EntityKind::ParenExpr => {
                 let ch = e.get_children();
                 if ch.len() != 1 {

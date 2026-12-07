@@ -792,3 +792,62 @@ int main() { return 0; }
         "{targets:?}"
     );
 }
+
+#[test]
+fn callable_static_and_smart_pointer_template_calls_keep_per_caller_contexts() {
+    let dir = temp("callable-static-smart");
+    let src = r#"#include <memory>
+extern "C" int puts(const char*);
+struct Alpha {
+    void operator()(int) const { puts("alpha call"); }
+    static int make() { return 1; }
+    virtual ~Alpha() {}
+    virtual void work() { puts("alpha work"); }
+};
+struct AlphaKid : Alpha {
+    void work() override { puts("kid work"); }
+};
+struct Beta {
+    void operator()(int) const { puts("beta call"); }
+    static int make() { return 2; }
+    void work() { puts("beta work"); }
+};
+template <class F> void apply(const F& f) { f(1); }
+template <class T> int build() { return T::make(); }
+template <class T> void run(std::unique_ptr<T> p) { p->work(); }
+void use_alpha() { apply(Alpha{}); build<Alpha>(); run(std::make_unique<Alpha>()); }
+void use_beta() { apply(Beta{}); build<Beta>(); run(std::make_unique<Beta>()); }
+int main() { use_alpha(); use_beta(); }
+"#;
+    let built = build_fixture(&dir, "tpl", &[("main.cpp", src)]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let atlas = &built.atlas;
+    let edges = &atlas.base.edges;
+    for (template, method) in [("apply", "operator()"), ("build", "make"), ("run", "work")] {
+        let (from, alpha, beta) = (
+            format!("tpl::{template}"),
+            format!("tpl::Alpha::{method}"),
+            format!("tpl::Beta::{method}"),
+        );
+        for (to, caller, other) in [
+            (&alpha, "tpl::use_alpha", &beta),
+            (&beta, "tpl::use_beta", &alpha),
+        ] {
+            let e =
+                find_edge(edges, &from, to).unwrap_or_else(|| panic!("{from} -> {to}: {edges:#?}"));
+            assert_eq!(e.via.as_deref(), Some("template receiver"), "{e:?}");
+            assert!(
+                e.ctx.is_some(),
+                "two specializations need per-caller rules: {e:?}"
+            );
+            assert!(reaches(atlas, caller, to), "{caller} -> {to}");
+            assert!(!reaches(atlas, caller, other), "{caller} -/-> {other}");
+        }
+    }
+    // a virtual method through a held `T` dispatches to its overrides too
+    for to in ["tpl::Alpha::work", "tpl::AlphaKid::work"] {
+        let e = find_edge(edges, "tpl::run", to).unwrap_or_else(|| panic!("run -> {to}"));
+        assert_eq!(e.kind, EdgeKind::Dyn, "{e:?}");
+    }
+    assert!(!reaches(atlas, "tpl::use_beta", "tpl::AlphaKid::work"));
+}

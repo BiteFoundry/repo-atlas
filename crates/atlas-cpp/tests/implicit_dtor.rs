@@ -544,3 +544,206 @@ define void @_ZN1GD1Ev(ptr %this) !dbg !2 {
         assert!(!dead(&different));
     }
 }
+
+/// Builds `files` twice through one real cache: the warm build reads every unit's facts back.
+fn build_cached(dir: &Path, files: &[(&str, &str)]) -> atlas_model::Atlas {
+    use atlas_cpp::{Extra, cache::Cache};
+    let built = build_fixture(dir, files);
+    let root = atlas_cpp::paths::simplify(std::fs::canonicalize(dir).expect("canonical dir"));
+    let config = Config::default();
+    let opts = atlas_cpp::Options {
+        dir: root.clone(),
+        compile_commands: Some(root.join("compile_commands.json")),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: "dtor-fixture".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &config,
+    };
+    let cache = Cache::open(&root.join("cache")).expect("cache");
+    let extra = Extra {
+        cache: Some(&cache),
+        ..Extra::default()
+    };
+    let cold = atlas_cpp::build_with(&opts, &extra).expect("cold build");
+    let warm = atlas_cpp::build_with(&opts, &extra).expect("warm build");
+    let units = files.iter().filter(|(f, _)| f.ends_with(".cpp")).count();
+    let (c, w) = (cold.report.cache.unwrap(), warm.report.cache.unwrap());
+    assert_eq!((c.hits, c.parsed, w.hits, w.parsed), (0, units, units, 0));
+    assert_eq!(cold.atlas.base.edges, warm.atlas.base.edges);
+    assert_eq!(built.atlas.base.edges, warm.atlas.base.edges);
+    warm.atlas
+}
+
+#[test]
+fn polymorphic_handles_delete_containers_and_temporaries() {
+    let dir = temp("poly-handles");
+    let header = r#"#pragma once
+#include <array>
+#include <map>
+#include <memory>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <variant>
+#include <vector>
+extern "C" int puts(const char*);
+struct Base { virtual ~Base(); };
+struct A : Base { ~A() override; };
+struct B : Base { ~B() override; };
+struct C : Base { ~C() override; };
+struct D : Base { ~D() override; };
+struct Plain { ~Plain(); };
+struct PlainKid : Plain { ~PlainKid(); };
+struct NoDelete { void operator()(Base*) const; };
+class Holder { std::unique_ptr<Base> held = std::make_unique<D>(); };
+struct Member { ~Member(); };
+struct Implicit : Base { Member m; };
+struct Bag { Member m; };
+struct K { ~K(); bool operator<(const K&) const { return false; } };
+struct V { ~V(); };
+struct Guard { Guard(); ~Guard(); int work() const; };
+void sink(std::unique_ptr<Base> p);
+void pass_a();
+"#;
+    let lib = r#"#include "shapes.h"
+Base::~Base() { puts("base"); }
+A::~A() { puts("a"); }
+B::~B() { puts("b"); }
+C::~C() { puts("c"); }
+D::~D() { puts("d"); }
+Plain::~Plain() { puts("plain"); }
+PlainKid::~PlainKid() { puts("kid"); }
+void NoDelete::operator()(Base*) const { puts("keep"); }
+Member::~Member() { puts("member"); }
+K::~K() { puts("k"); }
+V::~V() { puts("v"); }
+Guard::Guard() { puts("guard"); }
+Guard::~Guard() { puts("unguard"); }
+int Guard::work() const { return 1; }
+void use_ref(const Guard&) {}
+void use_val(Guard) {}
+Guard make_guard() { return Guard(); }
+void sink(std::unique_ptr<Base> p) { puts("sink"); }
+void pass_a() { sink(std::make_unique<A>()); }
+void pass_b() { sink(std::make_unique<B>()); }
+void local_c() { std::unique_ptr<Base> p = std::make_unique<C>(); }
+void reset_ab() { std::unique_ptr<Base> p(new A); p.reset(new B); }
+void hold() { Holder h; }
+void shared_kid() { std::shared_ptr<Plain> p = std::make_shared<PlainKid>(); }
+void keep(Base* b) { std::unique_ptr<Base, NoDelete> p(b); }
+std::unique_ptr<Base> make_d() { std::unique_ptr<Base> p = std::make_unique<D>(); return p; }
+void use_made() { auto h = make_d(); }
+void del(Implicit* d) { delete d; }
+void del_bags(Bag* b) { delete[] b; }
+void vec() { std::vector<V> v; }
+void ptrs() { std::vector<V*> v; }
+void opt() { std::optional<V> o; }
+void var() { std::variant<K, V> x; }
+void arr() { std::array<V, 2> a; }
+void arr0() { std::array<V, 0> a; }
+void kv() { std::map<K, V> m; }
+void two() { std::pair<K, V> p; }
+void tup() { std::tuple<K, V> t; }
+int t1() { return Guard().work(); }
+int t2() { auto n = Guard().work(); return n; }
+void t3() { use_ref(Guard()); }
+void t4() { Guard g = Guard(); }
+Guard t5() { return Guard(); }
+void t6() { use_val(Guard()); }
+void t7() { make_guard(); }
+"#;
+    // `B` is made, yet never handed to `sink` from here
+    let app = r#"#include "shapes.h"
+int main() {
+    pass_a();
+    Base* leak = new B;
+    (void)leak;
+    return 0;
+}
+"#;
+    let atlas = build_cached(
+        &dir,
+        &[("shapes.h", header), ("lib.cpp", lib), ("app.cpp", app)],
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let id = |name: &str| {
+        let f = (atlas.base.functions.iter()).find(|f| f.name == name);
+        f.unwrap_or_else(|| panic!("missing function {name}"))
+            .id
+            .clone()
+    };
+    let edge = |from: &str, to: &str| find_edge(&atlas.base.edges, &id(from), &id(to));
+    let has = |from: &str, tos: &[&str]| {
+        for to in tos {
+            assert!(edge(from, to).is_some(), "{from} -> {to}");
+        }
+    };
+    let lacks = |from: &str, tos: &[&str]| {
+        for to in tos {
+            assert!(edge(from, to).is_none(), "{from} -/-> {to}");
+        }
+    };
+
+    // A polymorphic handle's destructor dispatches on what its slot receives.
+    let e = edge("sink", "A::~A").expect("sink -> A::~A");
+    assert_eq!(
+        (e.kind, e.via.as_deref()),
+        (EdgeKind::Dyn, Some("implicit dtor"))
+    );
+    has("sink", &["B::~B"]);
+    has("local_c", &["C::~C"]);
+    lacks("local_c", &["A::~A", "B::~B", "D::~D"]);
+    has("reset_ab", &["A::~A", "B::~B"]);
+    lacks("reset_ab", &["C::~C", "D::~D"]);
+    has("hold", &["D::~D"]);
+    lacks("hold", &["A::~A", "C::~C"]);
+    has("use_made", &["D::~D"]);
+    lacks("use_made", &["A::~A", "C::~C"]);
+    // a returned handle is the caller's to destroy
+    lacks("make_d", &["A::~A", "B::~B", "C::~C"]);
+    // a type-erased control block runs the made class's destructor
+    has("shared_kid", &["PlainKid::~PlainKid", "Plain::~Plain"]);
+    // a custom deleter runs instead of any destructor
+    has("keep", &["NoDelete::operator()"]);
+    lacks("keep", &["Base::~Base", "A::~A"]);
+    // `delete` / `delete[]` of a class without a user-provided destructor
+    has("del", &["Member::~Member", "Base::~Base"]);
+    has("del_bags", &["Member::~Member"]);
+    // containers destroy their elements only
+    for f in ["vec", "opt", "arr"] {
+        has(f, &["V::~V"]);
+    }
+    for f in ["var", "kv", "two", "tup"] {
+        has(f, &["K::~K", "V::~V"]);
+    }
+    lacks("ptrs", &["V::~V"]);
+    lacks("arr0", &["V::~V"]);
+    // a temporary dies in its full expression; one moved on does not die here
+    for f in ["t1", "t2", "t3", "t4", "t7"] {
+        has(f, &["Guard::~Guard"]);
+    }
+    lacks("t5", &["Guard::~Guard"]);
+    lacks("t6", &["Guard::~Guard"]);
+
+    // Per caller: `main` hands `sink` an `A` only, so `~B` never runs from it.
+    let history = History::new(&atlas);
+    let view = atlas_engine::View::new(history.snapshot(0));
+    let node = |name: &str| view.graph.node(&id(name)).unwrap();
+    let program = view.shortest("bin:app").expect("bin:app");
+    assert!(program.has(node("A::~A")));
+    assert!(!program.has(node("B::~B")));
+    let library = view.graph.bfs(node("sink"));
+    assert!(library.has(node("A::~A")) && library.has(node("B::~B")));
+}

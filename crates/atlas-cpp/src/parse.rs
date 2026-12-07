@@ -21,6 +21,9 @@ pub struct Unit {
     pub dir: PathBuf,
     /// the whole command line, compiler first
     pub args: Vec<String>,
+    /// object output path(s) from the compilation database before flag normalization
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<PathBuf>,
 }
 
 /// What the parser is told about the repository.
@@ -118,6 +121,12 @@ pub struct Call {
 pub struct ImplicitDtor {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) base_cleanup: bool,
+    /// a virtual destructor dispatch on a polymorphic handle (e.g. `unique_ptr<Base>`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic: bool,
+    /// static receiver and slot origin for polymorphic handle destruction
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recv_slot: Option<Receiver>,
     /// the destructor's USR (normalized via `origin`)
     pub usr: String,
     pub at: At,
@@ -179,6 +188,9 @@ pub struct Def {
     /// where the definition starts (template header, return type) and ends (after its `}`)
     pub start: At,
     pub end: At,
+    /// 1-based line where the AST body (`CompoundStmt` / `TryStmt`) begins
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_line: Option<u32>,
     /// internal linkage: `static`, or in an anonymous namespace
     pub internal: bool,
     /// the comment clang attaches to it (its own or its declaration's), as written
@@ -293,10 +305,12 @@ pub struct Tu {
 }
 
 impl Tu {
-    fn needs_ir(&self, scope: &Scope) -> bool {
+    /// `callback`: the unit hands a repository callable to a standard algorithm's template.
+    fn needs_ir(&self, scope: &Scope, callback: bool) -> bool {
         !self.missing_include
             && self.error_count == 0
-            && (self.sites.unresolved > 0
+            && (callback
+                || self.sites.unresolved > 0
                 || self.sites.dependent > 0
                 || (!self.c && self.sites.indirect > 0)
                 || self
@@ -523,6 +537,7 @@ impl Parser {
             template_infos: HashMap::new(),
             base_arguments: HashMap::new(),
             poly: crate::poly::Collect::new(scope),
+            external_template_cb: false,
         };
         // Base specializations bind typed lambda parameters even without a direct caller.
         let mut functions = Vec::new();
@@ -530,6 +545,7 @@ impl Parser {
         for f in functions {
             w.function(f);
         }
+        let callback = w.external_template_cb;
         w.tu.poly = w.poly.facts;
         prof.lap("walk");
         tu.http = crate::http::collect_children(&decls, scope, &tu.vendored);
@@ -546,7 +562,7 @@ impl Parser {
         prof.lap("includes");
         drop(parsed);
         prof.lap("dispose");
-        if tu.needs_ir(scope) {
+        if tu.needs_ir(scope, callback) {
             let driver = if tu.c {
                 &self.c_driver
             } else {
@@ -735,6 +751,8 @@ struct Walker<'a, 'tu> {
     template_infos: HashMap<String, TemplateInfo<'tu>>,
     base_arguments: HashMap<Entity<'tu>, Vec<Entity<'tu>>>,
     poly: crate::poly::Collect<'a, 'tu>,
+    /// a standard algorithm runs a repository lambda or functor: only IR shows the call
+    external_template_cb: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -751,6 +769,8 @@ struct TemplateMemberCall {
     nargs: usize,
     constant: bool,
     by_ref_or_ptr: bool,
+    /// `T::make()`: only a static method
+    static_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1066,6 +1086,7 @@ impl<'tu> Walker<'_, 'tu> {
                 line: t.line,
                 col: t.column,
             },
+            body_line: function_body(&e).map(|b| at_of(&b).line).filter(|&l| l > 0),
             internal,
             comment: e.get_comment(),
             overrides: overridden(&e),
@@ -1084,6 +1105,8 @@ impl<'tu> Walker<'_, 'tu> {
         template_bindings: &mut Vec<TemplateBinding>,
     ) {
         let mut found = Vec::new();
+        // `delete` / `delete[]` of a class without a user-provided destructor: its members' and bases'
+        let mut implicit = Vec::new();
         e.visit_children(|c, _| {
             if !self.tu.c {
                 crate::member_ptr::row(c, &mut self.tu.member_ptr);
@@ -1095,14 +1118,29 @@ impl<'tu> Walker<'_, 'tu> {
                 && let Some(class) = c.get_children().iter().find_map(|arg| {
                     owned_value_class(arg.get_type()?.get_canonical_type().get_pointee_type()?)
                 })
-                && let Some(dtor) = class_members(class)
-                    .into_iter()
-                    .find(|m| m.get_kind() == EntityKind::Destructor)
             {
-                found.push((c, Some(dtor)));
+                let dtor = class_members(class)
+                    .into_iter()
+                    .find(|m| m.get_kind() == EntityKind::Destructor);
+                if dtor.is_none_or(|d| d.is_defaulted()) {
+                    implicit.push((c, class));
+                }
+                found.extend(dtor.map(|d| (c, Some(d))));
             }
             EntityVisitResult::Recurse
         });
+        for (c, class) in implicit {
+            for (_, usr) in self.destructors_run(vec![class]).0 {
+                out.push(Call {
+                    usr,
+                    dynamic: false,
+                    inferred: false,
+                    at: at_of(&c),
+                    recv_slot: None,
+                    pending: Vec::new(),
+                });
+            }
+        }
         for (c, reference) in found {
             let sites = &mut self.tu.sites;
             sites.total += 1;
@@ -1283,6 +1321,12 @@ impl<'tu> Walker<'_, 'tu> {
             };
             if !self.in_repo(&r) {
                 self.tu.sites.external += 1;
+                if !self.tu.c
+                    && let Some(f) = algorithm_callback(&c, r)
+                    && let Some(class) = f.get_type().and_then(class_of)
+                {
+                    self.external_template_cb |= self.in_repo(&class);
+                }
                 // a virtual call to a method declared outside (a generated gRPC stub interface)
                 // can still reach the repository's overrides of it
                 if dynamic
@@ -1531,6 +1575,9 @@ impl<'tu> Walker<'_, 'tu> {
                 continue;
             }
             let mut list = members(bound.class, &tmc.method, Some(tmc.nargs), 0);
+            if tmc.static_only {
+                list.retain(|k| k.is_static_method());
+            }
             let constant = tmc.constant || bound.constant;
             if constant && list.iter().any(|k| k.is_const_method()) {
                 list.retain(|k| k.is_const_method());
@@ -1619,21 +1666,57 @@ impl<'tu> Walker<'_, 'tu> {
         let mut member_calls = Vec::new();
         let mut forwards = Vec::new();
         for c in call_exprs {
-            if c.get_reference().is_some() {
-                continue;
-            }
             let callee = c.get_children().into_iter().next();
             let nargs = call_nargs(&c, callee.as_ref());
-            // Case 1: dependent member call on a template type parameter (`h.process()`, `p->f()`).
+            // A callable parameter called (`f(x)`): its class's call operator.
+            if let Some(p) = c.get_reference() {
+                if p.get_kind() == EntityKind::ParmDecl
+                    && let Some(t) = p.get_type().filter(|&t| is_type_param(t))
+                {
+                    member_calls.push(TemplateMemberCall {
+                        source: peel_type_param_name(t).and_then(|n| lookup_tp(&n)),
+                        arg_idx: parms.iter().position(|q| *q == p),
+                        method: "operator()".into(),
+                        nargs,
+                        constant: is_const_object(t),
+                        by_ref_or_ptr: false,
+                        static_only: false,
+                    });
+                }
+                continue;
+            }
+            // `T::make()`: a static method of the class bound to `T`.
+            if let Some(k) = callee.filter(|k| k.get_kind() == EntityKind::DeclRefExpr)
+                && let Some(t) = (k.get_children().into_iter())
+                    .find(|t| t.get_kind() == EntityKind::TypeRef)
+                    .and_then(|t| t.get_type())
+                    .filter(|&t| is_type_param(t))
+                && let Some(source) = peel_type_param_name(t).and_then(|n| lookup_tp(&n))
+                && let Some(method) = sfinae::tokens(&k).last().cloned()
+            {
+                member_calls.push(TemplateMemberCall {
+                    source: Some(source),
+                    arg_idx: None,
+                    method,
+                    nargs,
+                    constant: false,
+                    by_ref_or_ptr: false,
+                    static_only: true,
+                });
+                continue;
+            }
+            // Case 1: dependent member call on a template type parameter (`h.process()`, `p->f()`),
+            // or through a `std::unique_ptr<T>` / `std::shared_ptr<T>` (`p->work()`).
             if let Some(mref) = callee.filter(|k| k.get_kind() == EntityKind::MemberRefExpr) {
                 if let Some(base) = mref.get_children().first()
                     && let Some(t) = base.get_type()
-                    && class_of(t).is_none()
-                    && is_type_param(t)
+                    && let Some((t, held)) = (class_of(t).is_none() && is_type_param(t))
+                        .then_some((t, false))
+                        .or_else(|| Some((smart_param(t, &mref)?, true)))
                     && let Some(method) = member_name(&mref)
                 {
                     let source = peel_type_param_name(t).and_then(|n| lookup_tp(&n));
-                    let arg_idx = base_param_index(base, &parms);
+                    let arg_idx = base_param_index(base, &parms).filter(|_| !held);
                     if source.is_some() || arg_idx.is_some() {
                         member_calls.push(TemplateMemberCall {
                             source,
@@ -1641,7 +1724,8 @@ impl<'tu> Walker<'_, 'tu> {
                             method,
                             nargs,
                             constant: is_const_object(t),
-                            by_ref_or_ptr: base_is_ref_or_ptr(base, t),
+                            by_ref_or_ptr: held || base_is_ref_or_ptr(base, t),
+                            static_only: false,
                         });
                     }
                 }
@@ -1697,7 +1781,7 @@ impl<'tu> Walker<'_, 'tu> {
     /// of its class's base and member subobjects.
     fn collect_implicit_dtors(
         &mut self,
-        e: Entity,
+        e: Entity<'tu>,
         out: &mut Vec<ImplicitDtor>,
         dead: &mut Vec<String>,
     ) {
@@ -1712,54 +1796,138 @@ impl<'tu> Walker<'_, 'tu> {
             .collect();
         // objects handed to a smart pointer's deleter, their exact class known
         let mut handed = Vec::new();
-        body.visit_children(|c, _| {
+        // handles `return` gives the caller, and class prvalues with their parents
+        let (mut returned, mut prvalues, mut parents) = (Vec::new(), Vec::new(), HashMap::new());
+        body.visit_children(|c, parent| {
+            if c != parent {
+                parents.entry(c).or_insert(parent);
+            }
             if is_automatic_var(&c) {
                 vars.push(c);
-            } else if c.get_kind() == EntityKind::CallExpr
-                && let Some(class) = handed_class(&c)
-            {
-                handed.push((class, c));
+            } else if c.get_kind() == EntityKind::ReturnStmt {
+                returned.extend(returned_var(c));
+            } else if c.get_kind() == EntityKind::CallExpr {
+                if let Some(class) = handed_class(&c) {
+                    handed.push((class, c));
+                }
+                let r = c.get_reference();
+                let value = r.and_then(|r| match r.get_kind() {
+                    EntityKind::Constructor => c.get_type(),
+                    _ => r.get_result_type(),
+                });
+                prvalues.extend(value.map(|t| (t, c)));
             }
             EntityVisitResult::Recurse
         });
-        let owned = vars
+        // a temporary destroyed at the end of its full expression here
+        let temporaries = prvalues
             .into_iter()
-            .filter_map(|var| Some((owned_class(var.get_type()?)?, var)));
-        for (class, var) in owned.chain(handed) {
+            .filter(|&(_, c)| temporary(c, &parents))
+            .flat_map(|(t, c)| owned_class(t).into_iter().map(move |class| (class, c)));
+        let owned = (vars.iter()).flat_map(|&var| {
+            let classes = var.get_type().map(owned_class).unwrap_or_default();
+            classes.into_iter().map(move |class| (class, var))
+        });
+        for (class, var) in owned.chain(handed).chain(temporaries) {
             let throws = std::cell::LazyCell::new(|| {
                 var.get_kind() == EntityKind::VarDecl && local_init_always_throws(&var)
             });
-            for (owner, usr) in self.destructors_run(vec![class]) {
+            let (run, handles) = self.destructors_run(vec![class]);
+            for (owner, usr) in run {
                 if !*throws {
                     out.push(ImplicitDtor {
                         usr,
                         at: at_of(&var),
                         base_cleanup: owner != class,
+                        dynamic: false,
+                        recv_slot: None,
                     });
                 } else if owner == class && !dead.contains(&usr) {
                     dead.push(usr);
                 }
             }
+            if !*throws {
+                for field in handles {
+                    out.extend(self.handle_dtor(field, at_of(&var)));
+                }
+            }
+        }
+        // a polymorphic handle (variable or by-value formal) destroys what it holds unless
+        // `return` hands it on; a `shared_ptr` formal shares it with the caller's handle
+        let shared = |v: &Entity| {
+            v.get_kind() == EntityKind::ParmDecl
+                && v.get_type()
+                    .and_then(|t| crate::indirect::std_class(t.get_canonical_type()))
+                    .as_deref()
+                    == Some("shared_ptr")
+        };
+        for var in vars
+            .into_iter()
+            .filter(|v| !returned.contains(v) && !shared(v))
+        {
+            out.extend(self.handle_dtor(var, at_of(&var)));
         }
         // after a destructor's body, its class's bases and members are destroyed
         if e.get_kind() == EntityKind::Destructor
             && let Some(class) = e.get_semantic_parent()
         {
-            for (_, usr) in self.destructors_run(subobjects(class)) {
+            let (run, mut handles) = self.destructors_run(subobjects(class));
+            for (_, usr) in run {
                 out.push(ImplicitDtor {
                     usr,
                     at: at_of(&e),
                     base_cleanup: true,
+                    dynamic: false,
+                    recv_slot: None,
                 });
+            }
+            handles.extend(handle_fields(class));
+            for field in handles {
+                out.extend(self.handle_dtor(field, at_of(&e)));
             }
         }
     }
 
+    /// What destroying a smart pointer `decl` (variable, formal or field) runs beyond an exact
+    /// class's destructor: a custom deleter's call operator, or the virtual destructor of its
+    /// polymorphic pointee, dispatched on the classes `decl` holds.
+    fn handle_dtor(&mut self, decl: Entity<'tu>, at: At) -> Option<ImplicitDtor> {
+        let t = decl.get_type()?;
+        let (dtor, dynamic) = match deleter(t) {
+            Some(d) => (
+                class_members(d)
+                    .into_iter()
+                    .find(|m| m.get_name().as_deref() == Some("operator()"))?,
+                false,
+            ),
+            None => (
+                virtual_destructor(smart_pointee(t).filter(|&b| !exact_delete(b))?)?,
+                true,
+            ),
+        };
+        let dtor = origin(dtor);
+        if !self.in_repo(&dtor) {
+            return None;
+        }
+        Some(ImplicitDtor {
+            base_cleanup: false,
+            dynamic,
+            recv_slot: if dynamic { self.poly.held(decl) } else { None },
+            usr: dtor.get_usr()?.0,
+            at,
+        })
+    }
+
     /// The user-declared destructors destroying objects of the classes in `stack` runs, with the
-    /// class each belongs to: a class's own, else (an implicit one) its bases' and members'.
-    fn destructors_run<'e>(&mut self, mut stack: Vec<Entity<'e>>) -> Vec<(Entity<'e>, String)> {
+    /// class each belongs to: a class's own, else (an implicit one) its bases' and members'; and
+    /// the smart pointer fields those implicit ones destroy.
+    #[allow(clippy::type_complexity)]
+    fn destructors_run<'e>(
+        &mut self,
+        mut stack: Vec<Entity<'e>>,
+    ) -> (Vec<(Entity<'e>, String)>, Vec<Entity<'e>>) {
         let mut seen = HashSet::new();
-        let mut found = Vec::new();
+        let (mut found, mut handles) = (Vec::new(), Vec::new());
         while let Some(owner) = stack.pop() {
             if !seen.insert(owner) {
                 continue;
@@ -1768,9 +1936,10 @@ impl<'tu> Walker<'_, 'tu> {
                 found.push((owner, usr));
             } else if self.in_repo(&owner) {
                 stack.extend(subobjects(owner));
+                handles.extend(handle_fields(owner));
             }
         }
-        found
+        (found, handles)
     }
 
     /// Finds the user-declared (non-defaulted, non-deleted) destructor declared directly on
@@ -1913,19 +2082,108 @@ fn smart_pointee<'tu>(t: clang::Type<'tu>) -> Option<Entity<'tu>> {
             crate::indirect::std_class(t).as_deref(),
             Some("unique_ptr" | "shared_ptr")
         )
+        || deleter(t).is_some()
     {
         return None;
     }
     owned_value_class(t.get_template_argument_types()?.into_iter().next()??)
 }
 
-/// The class whose destructor destroying a `t` runs: `t`'s own, or the one a
-/// `std::unique_ptr<T>` / `std::shared_ptr<T>` owns when deleting a `T*` cannot run a subclass's.
-fn owned_class(t: clang::Type) -> Option<Entity> {
-    match smart_pointee(t) {
-        Some(class) => exact_delete(class).then_some(class),
-        None => owned_value_class(t),
+/// A `std::unique_ptr<T, D>`'s deleter class `D` when it is not the standard one.
+fn deleter<'tu>(t: clang::Type<'tu>) -> Option<Entity<'tu>> {
+    let t = t.get_canonical_type();
+    if crate::indirect::std_class(t).as_deref() != Some("unique_ptr")
+        || t.get_kind() != clang::TypeKind::Record
+    {
+        return None;
     }
+    let d = t.get_template_argument_types()?.get(1).copied()??;
+    crate::indirect::std_class(d)
+        .is_none()
+        .then(|| owned_value_class(d))
+        .flatten()
+}
+
+/// The nearest virtual destructor declared in `class` or its bases.
+fn virtual_destructor(class: Entity) -> Option<Entity> {
+    fn walk(class: Entity, depth: usize) -> Option<Entity> {
+        if depth > TYPE_DEPTH {
+            return None;
+        }
+        let members = class_members(class);
+        let own = members
+            .iter()
+            .find(|m| m.get_kind() == EntityKind::Destructor && m.is_virtual_method());
+        own.copied().or_else(|| {
+            (members.into_iter())
+                .filter(|m| m.get_kind() == EntityKind::BaseSpecifier)
+                .find_map(|b| walk(class_of(b.get_type()?)?, depth + 1))
+        })
+    }
+    walk(class, 0)
+}
+
+/// The classes whose destructors destroying a `t` value runs: its own, the elements a standard
+/// container, `pair`, `tuple`, `optional` or `variant` holds (not its allocator, comparator or
+/// hash, nor a `std::array<T, 0>`'s), or the one a `std::unique_ptr<T>` / `std::shared_ptr<T>`
+/// owns when deleting a `T*` cannot run a subclass's.
+fn owned_class(t: clang::Type) -> Vec<Entity> {
+    fn walk(t: clang::Type, depth: usize) -> Vec<Entity> {
+        if depth > TYPE_DEPTH {
+            return Vec::new();
+        }
+        let mut t = t.get_canonical_type();
+        for _ in 0..TYPE_DEPTH {
+            let Some(element) = t
+                .get_element_type()
+                .filter(|_| t.get_kind() != clang::TypeKind::Record)
+            else {
+                break;
+            };
+            let next = element.get_canonical_type();
+            if next == t {
+                break;
+            }
+            t = next;
+        }
+        if let Some(class) = smart_pointee(t) {
+            return exact_delete(class).then_some(class).into_iter().collect();
+        }
+        let args = || {
+            t.get_template_argument_types()
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+        };
+        let indirect = matches!(
+            t.get_kind(),
+            clang::TypeKind::Pointer
+                | clang::TypeKind::LValueReference
+                | clang::TypeKind::RValueReference
+        );
+        let held: Vec<_> = match crate::indirect::std_class(t)
+            .filter(|_| !indirect)
+            .as_deref()
+        {
+            Some(
+                "vector" | "deque" | "list" | "forward_list" | "set" | "multiset" | "unordered_set"
+                | "unordered_multiset" | "optional",
+            ) => args().take(1).collect(),
+            Some("map" | "multimap" | "unordered_map" | "unordered_multimap") => {
+                args().take(2).collect()
+            }
+            Some("pair" | "tuple" | "variant") => args().collect(),
+            Some("array") if !t.get_display_name().trim_end_matches('>').ends_with(" 0") => {
+                args().take(1).collect()
+            }
+            Some("array") => Vec::new(),
+            _ => return owned_value_class(t).into_iter().collect(),
+        };
+        held.into_iter()
+            .flat_map(|arg| walk(arg, depth + 1))
+            .collect()
+    }
+    walk(t, 0)
 }
 
 /// The classes of the base and member subobjects of a `class` object ([`owned_class`]).
@@ -1933,12 +2191,91 @@ fn subobjects(class: Entity) -> Vec<Entity> {
     let def = class.get_definition().unwrap_or(class);
     def.get_children()
         .into_iter()
-        .filter_map(|k| match k.get_kind() {
-            EntityKind::BaseSpecifier => class_of(k.get_type()?),
-            EntityKind::FieldDecl => owned_class(k.get_type()?),
-            _ => None,
+        .flat_map(|k| match k.get_kind() {
+            EntityKind::BaseSpecifier => k.get_type().and_then(class_of).into_iter().collect(),
+            EntityKind::FieldDecl => k.get_type().map(owned_class).unwrap_or_default(),
+            _ => Vec::new(),
         })
         .collect()
+}
+
+/// A class's smart pointer fields ([`Walker::handle_dtor`]).
+fn handle_fields(class: Entity) -> impl Iterator<Item = Entity> {
+    let def = class.get_definition().unwrap_or(class);
+    def.get_children().into_iter().filter(|k| {
+        k.get_kind() == EntityKind::FieldDecl
+            && k.get_type().is_some_and(|t| {
+                matches!(
+                    crate::indirect::std_class(t.get_canonical_type()).as_deref(),
+                    Some("unique_ptr" | "shared_ptr")
+                ) && t.get_canonical_type().get_kind() == clang::TypeKind::Record
+            })
+    })
+}
+
+/// The variable `return` hands to the caller: `return p;`, `return std::move(p);`.
+fn returned_var(ret: Entity) -> Option<Entity> {
+    let mut e = ret.get_children().into_iter().find(Entity::is_expression)?;
+    for _ in 0..TYPE_DEPTH {
+        match e.get_kind() {
+            EntityKind::DeclRefExpr => return e.get_reference(),
+            EntityKind::CallExpr
+                if !e.get_reference().is_some_and(|r| {
+                    r.get_kind() == EntityKind::Constructor
+                        || crate::indirect::std_name(&r).as_deref() == Some("move")
+                }) =>
+            {
+                return None;
+            }
+            EntityKind::UnexposedExpr | EntityKind::ParenExpr | EntityKind::CallExpr => {
+                e = e.get_children().into_iter().rfind(Entity::is_expression)?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether the object a class prvalue `e` makes is a temporary of this function: it does not go
+/// on to initialize a variable (one bound by reference keeps it to the scope's end), a by-value
+/// formal, a returned or thrown value, a heap object, or a member.
+fn temporary<'tu>(e: Entity<'tu>, parents: &HashMap<Entity<'tu>, Entity<'tu>>) -> bool {
+    let mut child = e;
+    let mut seen = HashSet::new();
+    while seen.insert(child)
+        && let Some(&parent) = parents.get(&child)
+    {
+        match parent.get_kind() {
+            EntityKind::UnexposedExpr | EntityKind::ParenExpr => child = parent,
+            EntityKind::VarDecl => {
+                return parent.get_type().is_some_and(|t| {
+                    matches!(
+                        t.get_kind(),
+                        clang::TypeKind::LValueReference | clang::TypeKind::RValueReference
+                    )
+                });
+            }
+            EntityKind::ReturnStmt | EntityKind::ThrowExpr | EntityKind::NewExpr => return false,
+            EntityKind::CallExpr => {
+                let args = parent.get_arguments().unwrap_or_default();
+                let Some(i) = args.iter().position(|&a| a == child) else {
+                    return true;
+                };
+                // a by-value formal is constructed from it; a reference one borrows it
+                let formal = parent
+                    .get_reference()
+                    .and_then(|r| r.get_arguments()?.get(i)?.get_type());
+                return formal.is_none_or(|t| {
+                    matches!(
+                        t.get_canonical_type().get_kind(),
+                        clang::TypeKind::LValueReference | clang::TypeKind::RValueReference
+                    )
+                });
+            }
+            _ => return parent.is_expression() || parent.is_statement(),
+        }
+    }
+    false
 }
 
 /// Deleting a `T*` runs `T`'s own destructor: `T` is final, or no destructor of it or its bases
@@ -2078,6 +2415,19 @@ fn call_nargs(c: &Entity, callee: Option<&Entity>) -> usize {
         },
         |a| a.len(),
     )
+}
+
+/// `T` of a dependent `std::unique_ptr<T>` / `std::shared_ptr<T>` called through by `->`.
+fn smart_param<'tu>(t: clang::Type<'tu>, mref: &Entity) -> Option<clang::Type<'tu>> {
+    let tokens = sfinae::tokens(mref);
+    let arrow = tokens.len() >= 2 && tokens[tokens.len() - 2] == "->";
+    let name = t.get_canonical_type().get_display_name();
+    let name = name.trim_start_matches("const ");
+    let smart = ["std::unique_ptr<", "std::shared_ptr<"]
+        .iter()
+        .any(|p| name.starts_with(p));
+    let arg = t.get_template_argument_types()?.into_iter().next()??;
+    (arrow && smart && is_type_param(arg)).then_some(arg)
 }
 
 /// The template type parameter name peeled from a dependent type (`const Handler&` -> `"Handler"`).
@@ -3452,6 +3802,35 @@ fn is_builtin_type_word(w: &str) -> bool {
     )
 }
 
+/// The argument a standard algorithm calls back: `std::visit`'s first, `std::sort`'s,
+/// `std::for_each`'s, `std::find_if`'s and `std::transform`'s last, `std::ranges::sort`'s
+/// comparator after its range or iterator pair.
+fn algorithm_callback<'tu>(c: &Entity<'tu>, r: Entity<'tu>) -> Option<Entity<'tu>> {
+    let args = c.get_arguments()?;
+    match crate::indirect::std_name(&r)?.as_str() {
+        "visit" => args.first().copied(),
+        "sort" | "for_each" | "find_if" | "transform" if args.len() >= 3 => args.last().copied(),
+        // a niebloid: the call operator of `std::ranges::_Sort_fn` / `__sort_fn` / `__sort::__fn`
+        "operator()"
+            if r.get_semantic_parent()
+                .and_then(|p| p.get_type())
+                .is_some_and(|t| {
+                    t.get_display_name().contains("ranges::")
+                        && t.get_display_name().to_lowercase().contains("sort")
+                }) =>
+        {
+            let ty = |i: usize| {
+                args.get(i)
+                    .and_then(|a| a.get_type())
+                    .map(|t| t.get_canonical_type())
+            };
+            let pair = args.len() >= 3 && ty(0) == ty(1);
+            args.get(if pair { 2 } else { 1 }).copied()
+        }
+        _ => None,
+    }
+}
+
 /// A virtual call on an object that is not a pointer or reference (`Circle c; c.area()`,
 /// a member `env_.f()` of class type): the object's own type is known, so it is not dynamic.
 /// `clang_Cursor_isDynamicCall` says true for these too.
@@ -3737,6 +4116,7 @@ mod tests {
             ],
             file,
             dir: root,
+            outputs: Vec::new(),
         };
         let tu = {
             let _guard = crate::lock();
@@ -3968,6 +4348,7 @@ int use() {
             file: PathBuf::from(file),
             dir: PathBuf::from("."),
             args: args.iter().map(|s| (*s).to_string()).collect(),
+            outputs: Vec::new(),
         }
     }
 
@@ -3983,7 +4364,8 @@ int use() {
             includes: vec!["/repo/main.cpp".into(), "/external/vendor/x.h".into()],
             ..Tu::default()
         };
-        assert!(!tu.needs_ir(&scope));
+        assert!(!tu.needs_ir(&scope, false));
+        assert!(tu.needs_ir(&scope, true));
         for sites in [
             Sites {
                 unresolved: 1,
@@ -3999,16 +4381,17 @@ int use() {
             },
         ] {
             tu.sites = sites;
-            assert!(tu.needs_ir(&scope));
+            assert!(tu.needs_ir(&scope, false));
         }
         tu.sites = Sites::default();
         tu.includes.push("/repo/vendor/adapter.hpp".into());
-        assert!(tu.needs_ir(&scope));
+        assert!(tu.needs_ir(&scope, false));
         tu.missing_include = true;
-        assert!(!tu.needs_ir(&scope));
+        assert!(!tu.needs_ir(&scope, false));
         tu.missing_include = false;
         tu.error_count = 1;
-        assert!(!tu.needs_ir(&scope));
+        assert!(!tu.needs_ir(&scope, false));
+        assert!(!tu.needs_ir(&scope, true));
     }
 
     #[test]
@@ -4098,6 +4481,7 @@ int use() {
                 "-c".into(),
                 source.display().to_string(),
             ],
+            outputs: Vec::new(),
         };
         let _guard = crate::lock();
         let parser = Parser::new().expect("libclang");
@@ -4117,6 +4501,67 @@ int use() {
         assert!(
             names.iter().any(|n| n == "demo::Box::unused_ref()"),
             "missing uninstantiated Box::unused_ref: {names:?}"
+        );
+    }
+
+    #[test]
+    fn cpp20_rewritten_comparison_temporary_terminates() {
+        let dir =
+            std::env::temp_dir().join(format!("atlas-cpp-rewritten-cmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let source = dir.join("cmp.cpp");
+        std::fs::write(
+            &source,
+            "#include <compare>\n\
+             struct Key {\n\
+               int a;\n\
+               int b;\n\
+               ~Key() {}\n\
+               auto operator<=>(const Key&) const = default;\n\
+             };\n\
+             Key make_key(int a, int b) { return Key{a, b}; }\n\
+             bool less_keys(int a, int b) { return make_key(a, b) < make_key(b, a); }\n",
+        )
+        .expect("write source");
+        let root = std::fs::canonicalize(&dir).expect("canonical");
+        let scope = Scope {
+            root: root.clone(),
+            exclude: Vec::new(),
+            generated: Vec::new(),
+            public: Vec::new(),
+        };
+        let u = Unit {
+            file: std::fs::canonicalize(&source).expect("canonical source"),
+            dir: root,
+            args: vec![
+                "clang++".into(),
+                "-std=c++20".into(),
+                "-c".into(),
+                source.display().to_string(),
+            ],
+            outputs: Vec::new(),
+        };
+        let _guard = crate::lock();
+        let parser = Parser::new().expect("libclang");
+        let tu = parser.parse(&u, &scope);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(tu.error_count, 0, "{:?}", tu.errors);
+        let dtor = tu
+            .defs
+            .iter()
+            .find(|d| d.name == "~Key")
+            .expect("~Key definition");
+        let less = tu
+            .defs
+            .iter()
+            .find(|d| d.name == "less_keys")
+            .expect("less_keys definition");
+        assert!(
+            less.implicit_dtors.iter().any(|d| d.usr == dtor.usr),
+            "expected ~Key temporary dtor in less_keys: {:?}",
+            less.implicit_dtors
         );
     }
 }

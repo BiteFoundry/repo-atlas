@@ -3,6 +3,7 @@
 use crate::parse::Unit;
 use anyhow::{Context, bail};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Where the compile commands came from, for the report.
@@ -18,6 +19,8 @@ pub enum Source {
 struct Entry {
     directory: PathBuf,
     file: PathBuf,
+    #[serde(default)]
+    output: Option<PathBuf>,
     #[serde(default)]
     arguments: Option<Vec<String>>,
     #[serde(default)]
@@ -418,8 +421,41 @@ fn macos_sdk() -> Option<String> {
     (out.status.success() && !s.is_empty()).then_some(s)
 }
 
-/// The units of a `compile_commands.json`, one per source file (the first command of a file
-/// listed twice), in the file's order. `command` strings are split as [`command_syntax`] says,
+/// The object output path from the database entry, or `-o` / `/Fo` in pre-normalization `args`.
+fn extract_output(output: Option<PathBuf>, args: &[String]) -> Option<PathBuf> {
+    if let Some(p) = output.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(p);
+    }
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
+        if a == "-o" {
+            return it.next().filter(|s| !s.is_empty()).map(PathBuf::from);
+        }
+        if let Some(rest) = a.strip_prefix("-o").filter(|s| !s.is_empty()) {
+            return Some(PathBuf::from(rest));
+        }
+        if let Some(o) = a.strip_prefix('/').or_else(|| a.strip_prefix('-')) {
+            if o == "Fo" || o == "Fo:" {
+                return it.next().filter(|s| !s.is_empty()).map(PathBuf::from);
+            }
+            if let Some(rest) = o
+                .strip_prefix("Fo:")
+                .or_else(|| o.strip_prefix("Fo"))
+                .filter(|s| !s.is_empty())
+            {
+                return Some(PathBuf::from(rest));
+            }
+        }
+    }
+    None
+}
+
+/// The units of a `compile_commands.json`, in the file's order: one per source file and
+/// [`configuration`], so a file compiled with other macros (`-DA` in one target, `-DB` in
+/// another) is one unit for each. Commands of a file with one configuration are one unit with all
+/// their outputs, and so are the commands of a CMake static and shared library pair that differ
+/// only in the shared library's export macros ([`export_pair`]). Either way the unit is the same
+/// whatever the order of the commands. `command` strings are split as [`command_syntax`] says,
 /// response files are read, MSVC commands become clang options ([`msvc_to_clang`]), and on macOS
 /// the SDK is added when the command names none.
 pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
@@ -428,8 +464,8 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
     let entries: Vec<Entry> = serde_json::from_str(&text)
         .with_context(|| format!("{} 형식 오류 (JSON compilation database)", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut seen: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    let mut files: Vec<Vec<Unit>> = Vec::new();
     let mut sdk: Option<Option<String>> = None;
     for e in entries {
         let dir = if e.directory.is_absolute() {
@@ -463,17 +499,167 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<Unit>> {
             ),
         };
         let mut args = expand_response_files(args, &dir, syntax);
+        let output = extract_output(e.output, &args);
         if is_msvc(&args) {
             args = msvc_to_clang(&args, &file);
         }
         if let Some(s) = sdk.get_or_insert_with(macos_sdk) {
             args = with_sysroot(args, s);
         }
-        if seen.insert(file.clone()) {
-            out.push(Unit { file, dir, args });
+        let unit = Unit {
+            file,
+            dir,
+            args,
+            outputs: output.into_iter().collect(),
+        };
+        match seen.get(&unit.file) {
+            Some(&i) => files[i].push(unit),
+            None => {
+                seen.insert(unit.file.clone(), files.len());
+                files.push(vec![unit]);
+            }
         }
     }
+    // the File API reply next to the commands, read only when a file has two configurations
+    let mut targets: Option<Vec<Target>> = None;
+    let mut out = Vec::new();
+    for variants in files {
+        let mut variants = merge_same(variants);
+        if variants.len() > 1 {
+            let targets = targets
+                .get_or_insert_with(|| file_api_targets(base).ok().flatten().unwrap_or_default());
+            merge_export_pairs(&mut variants, targets);
+        }
+        out.extend(variants);
+    }
     Ok(out)
+}
+
+/// What decides the code a command compiles: its folder, its options other than the output files,
+/// and the macros its `-D` and `-U` options leave defined, read in order.
+fn configuration(u: &Unit) -> (&Path, Vec<&str>, BTreeMap<&str, &str>) {
+    let (mut options, mut macros) = (Vec::new(), BTreeMap::new());
+    let mut it = u.args.iter().map(String::as_str);
+    while let Some(a) = it.next() {
+        if matches!(a, "-o" | "-MF" | "-MT" | "-MQ") {
+            it.next();
+            continue;
+        }
+        if matches!(a, "-MD" | "-MMD") || a.starts_with("-o") {
+            continue;
+        }
+        let Some(flag @ ("-D" | "-U")) = a.get(..2) else {
+            options.push(a);
+            continue;
+        };
+        let name = match &a[2..] {
+            "" => it.next().unwrap_or_default(),
+            name => name,
+        };
+        if flag == "-D" {
+            let (k, v) = name.split_once('=').unwrap_or((name, "1"));
+            macros.insert(k, v);
+        } else {
+            macros.remove(name);
+        }
+    }
+    (&u.dir, options, macros)
+}
+
+/// One unit per [`configuration`]: the one with the least arguments, with every output.
+fn merge_same(mut variants: Vec<Unit>) -> Vec<Unit> {
+    variants.sort_by(|a, b| (&a.args, &a.dir, &a.outputs).cmp(&(&b.args, &b.dir, &b.outputs)));
+    let mut out: Vec<Unit> = Vec::new();
+    for u in variants {
+        match out
+            .iter_mut()
+            .find(|o| configuration(o) == configuration(&u))
+        {
+            Some(o) => o.outputs.extend(u.outputs),
+            None => out.push(u),
+        }
+    }
+    for u in &mut out {
+        u.outputs.sort();
+        u.outputs.dedup();
+    }
+    out
+}
+
+/// Folds each shared library's unit into the static library's unit it is an [`export_pair`]
+/// with: one unit, the static library's arguments, both outputs (so both targets own it).
+fn merge_export_pairs(variants: &mut Vec<Unit>, targets: &[Target]) {
+    let mut i = 0;
+    while i < variants.len() {
+        let Some(j) = (0..variants.len())
+            .find(|&j| j != i && export_pair(&variants[i], &variants[j], targets))
+        else {
+            i += 1;
+            continue;
+        };
+        let shared = variants.remove(j);
+        if j < i {
+            i -= 1;
+        }
+        let outputs = &mut variants[i].outputs;
+        outputs.extend(shared.outputs);
+        outputs.sort();
+        outputs.dedup();
+    }
+}
+
+/// Whether `s` (a STATIC_LIBRARY's command) and `d` (a SHARED_LIBRARY's, of the same file) compile
+/// the same code: their options are the same, and every macro they disagree on is an export macro
+/// (`*_EXPORTS`, `*_EXPORT`, `*_DLL`, `*_SHARED`, `*_STATIC`) the File API's compile group of that
+/// library defines, as `rocksdb` and `rocksdb-shared` differ in `ROCKSDB_DLL`,
+/// `ROCKSDB_LIBRARY_EXPORTS` and `rocksdb_shared_EXPORTS`. A `-D_DLL` from `/MD` is no group's.
+fn export_pair(s: &Unit, d: &Unit, targets: &[Target]) -> bool {
+    let ((s_dir, s_options, s_macros), (d_dir, d_options, d_macros)) =
+        (configuration(s), configuration(d));
+    let (s_groups, d_groups) = (
+        group_defines(s, "STATIC_LIBRARY", targets),
+        group_defines(d, "SHARED_LIBRARY", targets),
+    );
+    let declared = |groups: &[&[String]], k: &str, v: &str| {
+        groups.iter().any(|g| {
+            g.iter()
+                .any(|d| d.split_once('=').unwrap_or((d, "1")) == (k, v))
+        })
+    };
+    s_dir == d_dir
+        && s_options == d_options
+        && !s_groups.is_empty()
+        && !d_groups.is_empty()
+        && (s_macros.keys().chain(d_macros.keys()))
+            .filter(|k| s_macros.get(*k) != d_macros.get(*k))
+            .all(|k| {
+                ["_EXPORTS", "_EXPORT", "_DLL", "_SHARED", "_STATIC"]
+                    .iter()
+                    .any(|x| k.ends_with(x))
+                    && s_macros.get(k).is_none_or(|v| declared(&s_groups, k, v))
+                    && d_macros.get(k).is_none_or(|v| declared(&d_groups, k, v))
+            })
+}
+
+/// The File API compile definitions of `u`'s file in each target of `kind` whose object folder
+/// (`CMakeFiles/<target>.dir`) holds one of `u`'s outputs.
+fn group_defines<'a>(u: &Unit, kind: &str, targets: &'a [Target]) -> Vec<&'a [String]> {
+    let built = |t: &Target| {
+        u.outputs.iter().any(|o| {
+            let o = o.to_string_lossy();
+            let parts: Vec<&str> = o.split(['/', '\\']).collect();
+            (parts.windows(2))
+                .any(|w| w[0] == "CMakeFiles" && w[1].strip_suffix(".dir") == Some(&t.name))
+        })
+    };
+    (targets.iter())
+        .filter(|t| t.kind == kind && built(t))
+        .filter_map(|t| {
+            let i = (t.sources.iter()).position(|s| crate::paths::simplify(s.clone()) == u.file)?;
+            let group = (*t.source_groups.get(i)?)?;
+            t.compile_defines.get(group).map(Vec::as_slice)
+        })
+        .collect()
 }
 
 /// The compile commands file to use: `given`, else `compile_commands.json` in the folder or in
@@ -594,6 +780,10 @@ pub struct Target {
     pub artifacts: Vec<String>,
     pub links: Vec<String>,
     pub sources: Vec<PathBuf>,
+    /// Per-compileGroup macro definitions (`compileGroups[i].defines[].define`).
+    pub compile_defines: Vec<Vec<String>>,
+    /// Parallel to `sources`: each source's `compileGroupIndex`.
+    pub source_groups: Vec<Option<usize>>,
 }
 
 /// The executables and libraries of the File API reply in `build`, in the code model's order
@@ -641,21 +831,34 @@ pub fn file_api_targets(build: &Path) -> anyhow::Result<Option<Vec<Target>>> {
         if !executable && !kind.ends_with("_LIBRARY") {
             continue;
         }
-        let sources = t["sources"]
+        let compile_defines: Vec<Vec<String>> = t["compileGroups"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|s| s["path"].as_str())
-            .map(|p| {
-                let p = Path::new(p);
-                let p = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    source_root.join(p)
-                };
-                std::fs::canonicalize(&p).unwrap_or(p)
+            .map(|g| {
+                g["defines"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| d["define"].as_str().map(str::to_owned))
+                    .collect()
             })
             .collect();
+        let mut sources = Vec::new();
+        let mut source_groups = Vec::new();
+        for s in t["sources"].as_array().into_iter().flatten() {
+            let Some(p) = s["path"].as_str() else {
+                continue;
+            };
+            let p = Path::new(p);
+            let p = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                source_root.join(p)
+            };
+            sources.push(std::fs::canonicalize(&p).unwrap_or(p));
+            source_groups.push(s["compileGroupIndex"].as_u64().map(|n| n as usize));
+        }
         out.push(Target {
             name: t["name"].as_str().unwrap_or("").to_string(),
             executable,
@@ -669,6 +872,8 @@ pub fn file_api_targets(build: &Path) -> anyhow::Result<Option<Vec<Target>>> {
                 .collect(),
             links: Vec::new(),
             sources,
+            compile_defines,
+            source_groups,
         });
         replies.push(t);
     }
@@ -998,6 +1203,103 @@ mod tests {
         assert!(units[0].args.iter().any(|arg| arg == "-Ia b"));
         assert_eq!(g, words(&["cc", "-Ia b", "-DZ"]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unit(args: &[&str], output: &str) -> Unit {
+        Unit {
+            file: PathBuf::from("a.cpp"),
+            dir: PathBuf::from("build"),
+            args: words(args),
+            outputs: vec![PathBuf::from(output)],
+        }
+    }
+
+    #[test]
+    fn a_file_has_one_unit_per_macro_state() {
+        // the same macros after a redefinition and a -U, other outputs: one unit with both
+        let merged = merge_same(vec![
+            unit(
+                &["cc", "-DX=2", "-DY", "-o", "t2/a.o", "-c", "a.cpp"],
+                "t2/a.o",
+            ),
+            unit(
+                &[
+                    "cc", "-DX=1", "-D", "Y", "-DX=2", "-DZ", "-UZ", "-o", "t1/a.o", "-c", "a.cpp",
+                ],
+                "t1/a.o",
+            ),
+        ]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].outputs,
+            [Path::new("t1/a.o"), Path::new("t2/a.o")]
+        );
+        // another value, standard or include folder: another unit
+        let base = ["cc", "-DX=2", "-DY", "-c", "a.cpp"];
+        for other in [
+            &["cc", "-DX=3", "-DY", "-c", "a.cpp"][..],
+            &["cc", "-DX=2", "-DY", "-std=c++17", "-c", "a.cpp"],
+            &["cc", "-DX=2", "-DY", "-Iinc", "-c", "a.cpp"],
+            &["cc", "-DX=2", "-c", "a.cpp"],
+        ] {
+            assert_eq!(
+                merge_same(vec![unit(&base, "1"), unit(other, "2")]).len(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn only_declared_export_macros_make_a_static_and_shared_pair_one_unit() {
+        let target = |name: &str, kind: &str, defines: &[&str]| Target {
+            name: name.into(),
+            kind: kind.into(),
+            sources: vec![PathBuf::from("a.cpp")],
+            source_groups: vec![Some(0)],
+            compile_defines: vec![words(defines)],
+            ..Target::default()
+        };
+        let targets = [
+            target("lib", "STATIC_LIBRARY", &["FEATURE=1"]),
+            target(
+                "lib-shared",
+                "SHARED_LIBRARY",
+                &["LIB_DLL", "lib_shared_EXPORTS", "FEATURE=2"],
+            ),
+            target("app", "EXECUTABLE", &["LIB_DLL"]),
+        ];
+        let at = |t: &str, args: &[&str]| unit(args, &format!("CMakeFiles/{t}.dir/a.cpp.obj"));
+        let s = at("lib", &["cc", "-DFEATURE=1", "-c", "a.cpp"]);
+        let pair = |t: &str, args: &[&str]| export_pair(&s, &at(t, args), &targets);
+        assert!(pair(
+            "lib-shared",
+            &[
+                "cc",
+                "-DFEATURE=1",
+                "-DLIB_DLL",
+                "-Dlib_shared_EXPORTS",
+                "-c",
+                "a.cpp"
+            ]
+        ));
+        // /MD's _DLL is no compile group's; FEATURE is no export macro; -O2 is another option
+        assert!(!pair(
+            "lib-shared",
+            &["cc", "-DFEATURE=1", "-DLIB_DLL", "-D_DLL", "-c", "a.cpp"]
+        ));
+        assert!(!pair(
+            "lib-shared",
+            &["cc", "-DFEATURE=2", "-DLIB_DLL", "-c", "a.cpp"]
+        ));
+        assert!(!pair(
+            "lib-shared",
+            &["cc", "-DFEATURE=1", "-DLIB_DLL", "-O2", "-c", "a.cpp"]
+        ));
+        // a program is not the shared library
+        assert!(!pair(
+            "app",
+            &["cc", "-DFEATURE=1", "-DLIB_DLL", "-c", "a.cpp"]
+        ));
     }
 
     #[test]

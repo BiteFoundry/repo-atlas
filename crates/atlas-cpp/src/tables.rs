@@ -275,6 +275,8 @@ pub(crate) struct TableInfo {
     pub name: String,
     pub file: String,
     pub line: u32,
+    /// units that defined this table variant
+    pub units: Vec<usize>,
     pub entries: Vec<EntryInfo>,
     /// functions (by index) that iterate it
     pub iterated_by: Vec<usize>,
@@ -282,30 +284,40 @@ pub(crate) struct TableInfo {
     pub used_by: Vec<usize>,
 }
 
-/// Every table the translation units saw, once each (by USR, file and line), with its elements'
-/// functions found through `function` (a function key) and `resolve` (a USR and the index of the
-/// function that uses the table, for the definition nearest it).
+/// Every table the translation units saw, once per distinct entry list at (USR, file, line), with
+/// its elements' functions found through `function` (a function key and its unit) and `resolve`
+/// (a USR and the index of the function that uses the table, for the definition nearest it).
 pub(crate) fn resolve(
     tus: &[crate::parse::Tu],
-    function: &dyn Fn(&FnRef) -> Option<usize>,
+    function: &dyn Fn(&FnRef, usize) -> Option<usize>,
     resolve: &dyn Fn(&str, Option<usize>) -> Option<usize>,
 ) -> Vec<TableInfo> {
     let mut out: Vec<TableInfo> = Vec::new();
-    let mut by_key: HashMap<(String, String, u32), usize> = HashMap::new();
+    let mut by_key: HashMap<(String, String, u32), Vec<usize>> = HashMap::new();
     let mut raw: Vec<&Table> = Vec::new();
-    for tu in tus {
+    for (ui, tu) in tus.iter().enumerate() {
         for t in tu.cli.tables.iter().chain(&tu.indirect.table_defs) {
             let key = (t.usr.clone(), t.file.clone(), t.line);
-            if by_key.contains_key(&key) {
+            let existing = by_key.get(&key).and_then(|idxs| {
+                idxs.iter()
+                    .copied()
+                    .find(|&idx| raw[idx].entries == t.entries)
+            });
+            if let Some(idx) = existing {
+                if !out[idx].units.contains(&ui) {
+                    out[idx].units.push(ui);
+                }
                 continue;
             }
-            by_key.insert(key, out.len());
+            let idx = out.len();
+            by_key.entry(key).or_default().push(idx);
             raw.push(t);
             out.push(TableInfo {
                 usr: t.usr.clone(),
                 name: t.name.clone(),
                 file: t.file.clone(),
                 line: t.line,
+                units: vec![ui],
                 entries: Vec::new(),
                 iterated_by: Vec::new(),
                 used_by: Vec::new(),
@@ -313,11 +325,19 @@ pub(crate) fn resolve(
         }
     }
     let mut seen: HashSet<(usize, usize, bool)> = HashSet::new();
-    for tu in tus {
+    for (ui, tu) in tus.iter().enumerate() {
         for u in &tu.cli.uses {
-            let Some(f) = function(&u.func) else { continue };
+            let Some(f) = function(&u.func, ui) else {
+                continue;
+            };
+            let has_local = out
+                .iter()
+                .any(|t| t.usr == u.table && t.units.contains(&ui));
             for (i, t) in out.iter_mut().enumerate() {
-                if t.usr != u.table || !seen.insert((i, f, u.iterates)) {
+                if t.usr != u.table || (has_local && !t.units.contains(&ui)) {
+                    continue;
+                }
+                if !seen.insert((i, f, u.iterates)) {
                     continue;
                 }
                 if !t.used_by.contains(&f) {
@@ -347,7 +367,9 @@ pub(crate) fn resolve(
         t.used_by.sort_unstable();
         t.iterated_by.sort_unstable();
     }
-    out.sort_by(|a, b| (&a.file, a.line, &a.usr).cmp(&(&b.file, b.line, &b.usr)));
+    out.sort_by(|a, b| {
+        (&a.file, a.line, &a.usr, &a.units).cmp(&(&b.file, b.line, &b.usr, &b.units))
+    });
     out
 }
 

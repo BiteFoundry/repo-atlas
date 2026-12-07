@@ -244,9 +244,20 @@ impl<'tu> Body<'_, '_, 'tu> {
     }
 
     fn call(&mut self, call: Entity<'tu>) {
-        let name = call.get_reference().and_then(|r| r.get_name());
+        // libclang refers a call through `(stubs->f)(...)` to nothing: the member is the callee
+        let name = call
+            .get_reference()
+            .or_else(|| strip(call.get_child(0)?).get_reference())
+            .and_then(|r| r.get_name());
         match name.as_deref() {
-            Some("Tcl_CreateObjCommand" | "Tcl_CreateCommand") => {
+            // Tcl 9's `Tcl_CreateObjCommand2`, also through the stubs table
+            // (`tclStubsPtr->tcl_CreateObjCommand2`)
+            Some(
+                "Tcl_CreateObjCommand"
+                | "Tcl_CreateCommand"
+                | "Tcl_CreateObjCommand2"
+                | "tcl_CreateObjCommand2",
+            ) => {
                 if let Some(args) = call.get_arguments()
                     && let [_, name, handler, ..] = args.as_slice()
                 {
@@ -291,7 +302,11 @@ impl<'tu> Body<'_, '_, 'tu> {
                     let Some(target) = self.reader.target(call) else {
                         return;
                     };
-                    targets.insert(target.clone());
+                    // SWIG's conversions (`SWIG_AsVal_int`, `SWIG_From_int`) are not the wrapped
+                    // function; Tcl's own (`Tcl_GetIntFromObj`) are never targets
+                    if !name.as_deref().is_some_and(|n| n.starts_with("SWIG_")) {
+                        targets.insert(target.clone());
+                    }
                     Some(target)
                 } else {
                     None

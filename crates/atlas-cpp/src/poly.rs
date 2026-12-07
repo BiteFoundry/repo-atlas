@@ -740,23 +740,10 @@ impl<'tu> Collect<'_, 'tu> {
                 None => Origin::Top,
             },
             E::ThisExpr => Self::this(owner).map_or(Origin::Top, Origin::Slot),
-            E::DeclRefExpr | E::MemberRefExpr => {
-                let Some(d) = e.get_reference() else {
-                    return Origin::Top;
-                };
-                match d.get_type().and_then(|t| self.typed(t)) {
-                    Some((Shape::Value, class)) => Origin::Concrete(class),
-                    Some(_)
-                        if d.get_kind() == E::FieldDecl
-                            && self.public_api(d)
-                            && d.get_accessibility() != Some(Accessibility::Private) =>
-                    {
-                        Origin::Top
-                    }
-                    Some(_) => Self::slot(d).map_or(Origin::Top, Origin::Slot),
-                    None => Origin::Top,
-                }
-            }
+            E::DeclRefExpr | E::MemberRefExpr => match e.get_reference() {
+                Some(d) => self.declared(d),
+                None => Origin::Top,
+            },
             E::NewExpr => match e.get_type().and_then(|t| self.typed(t)) {
                 Some((Shape::Handle, class)) => Origin::Concrete(class),
                 Some((Shape::Elements, _)) => Origin::Empty,
@@ -773,6 +760,32 @@ impl<'tu> Collect<'_, 'tu> {
             E::CallExpr => self.call_value(e, owner),
             _ => Origin::Top,
         }
+    }
+
+    // What a declaration holds: its own class, or what its slot receives (anything for a public
+    // field code outside may write).
+    fn declared(&mut self, d: Entity<'tu>) -> Origin {
+        match d.get_type().and_then(|t| self.typed(t)) {
+            Some((Shape::Value, class)) => Origin::Concrete(class),
+            Some(_)
+                if d.get_kind() == E::FieldDecl
+                    && self.public_api(d)
+                    && d.get_accessibility() != Some(Accessibility::Private) =>
+            {
+                Origin::Top
+            }
+            Some(_) => Self::slot(d).map_or(Origin::Top, Origin::Slot),
+            None => Origin::Top,
+        }
+    }
+
+    /// The receiver a variable, formal or field (`std::unique_ptr<Base> p`) destroys at its end.
+    pub(crate) fn held(&mut self, d: Entity<'tu>) -> Option<Receiver> {
+        let (_, class) = d.get_type().and_then(|t| self.typed(t))?;
+        Some(Receiver {
+            origin: self.declared(d),
+            recv_class: Some(class),
+        })
     }
 
     fn call_value(&mut self, e: Entity<'tu>, owner: Entity<'tu>) -> Origin {
@@ -1567,6 +1580,18 @@ pub(super) fn concrete<'a>(tus: &'a [Tu], test_units: &[bool]) -> HashSet<&'a st
         .collect()
 }
 
+/// A function's dispatches: its calls, and the destructors its polymorphic handles run at their
+/// end (`std::unique_ptr<Base>`).
+fn dispatched(d: &crate::Merged) -> impl Iterator<Item = (&str, bool, Option<&Receiver>)> {
+    let calls = d
+        .calls
+        .iter()
+        .map(|(c, _)| (c.usr.as_str(), c.dynamic, c.recv_slot.as_ref()));
+    let dtors =
+        (d.implicit_dtors.iter()).map(|(t, _)| (t.usr.as_str(), t.dynamic, t.recv_slot.as_ref()));
+    calls.chain(dtors)
+}
+
 /// A receiver state's index in a [`ReceiverPlan`].
 pub(super) type RecvStateId = usize;
 
@@ -1757,11 +1782,8 @@ impl ReceiverPlan {
             .iter()
             .map(|d| {
                 prod_def(d)
-                    && d.calls.iter().any(|(c, _)| {
-                        c.dynamic
-                            && c.recv_slot
-                                .as_ref()
-                                .is_some_and(|r| own(&d.def.usr, &r.origin))
+                    && dispatched(d).any(|(_, dynamic, recv)| {
+                        dynamic && recv.is_some_and(|r| own(&d.def.usr, &r.origin))
                     })
             })
             .collect();
@@ -1856,10 +1878,8 @@ impl ReceiverPlan {
                 static_locals: &static_locals,
                 values: indexmap::IndexMap::new(),
             };
-            let receivers = d.calls.iter().filter_map(|(c, _)| {
-                c.recv_slot
-                    .as_ref()
-                    .filter(|r| c.dynamic && own(&d.def.usr, &r.origin))
+            let receivers = dispatched(d).filter_map(|(_, dynamic, recv)| {
+                recv.filter(|r| dynamic && own(&d.def.usr, &r.origin))
                     .map(|r| &r.origin)
             });
             let forwarded = calls[v].iter().map(|&(_, _, from)| from);
@@ -1867,23 +1887,19 @@ impl ReceiverPlan {
             frame.solve(&origins, &overrides, &writes, receivers.chain(forwarded));
             let mut excluded = BTreeSet::new();
             let mut admitted = BTreeSet::new();
-            for (c, _) in &d.calls {
-                let children = overrides(&c.usr);
-                let base = c
-                    .recv_slot
-                    .as_ref()
-                    .filter(|_| c.dynamic)
-                    .and_then(|r| origins.targets(&r.origin, &c.usr, children, &overrides));
-                let narrowed = c
-                    .recv_slot
-                    .as_ref()
-                    .filter(|r| c.dynamic && own(&d.def.usr, &r.origin))
+            for (usr, dynamic, recv) in dispatched(d) {
+                let children = overrides(usr);
+                let base = recv
+                    .filter(|_| dynamic)
+                    .and_then(|r| origins.targets(&r.origin, usr, children, &overrides));
+                let narrowed = recv
+                    .filter(|r| dynamic && own(&d.def.usr, &r.origin))
                     .and_then(|r| {
                         let value = frame.eval(&origins, &overrides, &r.origin);
-                        origins.class_targets(value, &c.usr, children, &overrides)
+                        origins.class_targets(value, usr, children, &overrides)
                     });
-                for target in std::iter::once(c.usr.as_str())
-                    .chain(children.iter().copied().filter(|_| c.dynamic))
+                for target in std::iter::once(usr)
+                    .chain(children.iter().copied().filter(|_| dynamic))
                     .filter(|t| {
                         by_usr.contains_key(t) && base.as_ref().is_none_or(|b| b.contains(t))
                     })
@@ -2010,6 +2026,7 @@ mod tests {
             ],
             file,
             dir: root.clone(),
+            outputs: Vec::new(),
         };
         let scope = Scope {
             root,

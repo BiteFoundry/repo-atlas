@@ -1,6 +1,50 @@
 use atlas_extract::config::Config;
 use atlas_model::schema::{BaseCommit, Repo};
 use serde_json::json;
+use std::path::Path;
+
+/// `source` in `file` as the one unit of `dir`, built with the real libclang.
+fn build(dir: &Path, file: &Path, source: &str, std: &str) -> atlas_cpp::Built {
+    std::fs::write(file, source).unwrap();
+    let cc = dir.join("compile_commands.json");
+    std::fs::write(
+        &cc,
+        json!([{
+            "directory": dir,
+            "file": file,
+            "arguments": ["clang++", std, "-c", file],
+        }])
+        .to_string(),
+    )
+    .unwrap();
+    let built = atlas_cpp::build(&atlas_cpp::Options {
+        dir: dir.to_path_buf(),
+        compile_commands: Some(cc),
+        jobs: 1,
+        worker: None,
+        repo: Repo {
+            name: "sfinae-overload".into(),
+            badge: None,
+            example: None,
+            version: None,
+            lang: None,
+        },
+        commit: BaseCommit {
+            sha: "0000000".into(),
+            title: None,
+            pr: None,
+            merged_at: None,
+        },
+        config: &Config::default(),
+    })
+    .unwrap();
+    assert_eq!(
+        built.report.units_with_errors, 0,
+        "{:?}",
+        built.report.errors
+    );
+    built
+}
 
 #[test]
 fn dependent_overloads_keep_only_possible_bindings() {
@@ -71,44 +115,7 @@ enum class Number : int {};
 struct Output { void touch() {} };
 void instantiate() { direct_cast<char>(Output{}, Number{}); }
 "#;
-    std::fs::write(&file, source).unwrap();
-    let cc = dir.join("compile_commands.json");
-    std::fs::write(
-        &cc,
-        json!([{
-            "directory": dir,
-            "file": file,
-            "arguments": ["clang++", "-std=c++17", "-c", file],
-        }])
-        .to_string(),
-    )
-    .unwrap();
-    let built = atlas_cpp::build(&atlas_cpp::Options {
-        dir,
-        compile_commands: Some(cc),
-        jobs: 1,
-        worker: None,
-        repo: Repo {
-            name: "sfinae-overload".into(),
-            badge: None,
-            example: None,
-            version: None,
-            lang: None,
-        },
-        commit: BaseCommit {
-            sha: "0000000".into(),
-            title: None,
-            pr: None,
-            merged_at: None,
-        },
-        config: &Config::default(),
-    })
-    .unwrap();
-    assert_eq!(
-        built.report.units_with_errors, 0,
-        "{:?}",
-        built.report.errors
-    );
+    let built = build(&dir, &file, source, "-std=c++17");
     let base = &built.atlas.base;
     let find = |label: &str| {
         let marker = format!("// {label}");
@@ -152,4 +159,40 @@ void instantiate() { direct_cast<char>(Output{}, Number{}); }
         }
     }
     assert!(!is_edge("known_cast", "float_only"));
+}
+
+/// A function template outside a class template has no observed instantiations to test a C++20
+/// constraint against: every constrained overload stays.
+#[test]
+fn concepts_outside_a_class_template_keep_every_overload() {
+    let dir = std::env::temp_dir().join(format!("atlas-cpp-concepts-free-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = atlas_cpp::paths::simplify(std::fs::canonicalize(dir).unwrap());
+    let file = dir.join("free.cpp");
+    let source = r#"
+#include <concepts>
+template<std::integral U> int pick(U) { return 1; }
+template<class U> requires std::floating_point<U> int pick(const U&) { return 2; }
+template<class U> int pick(const U&, int = 0) requires (!std::integral<U>) { return 3; }
+template<class T> int caller(T t) { return pick(t); }
+int use() { return caller(1); }
+"#;
+    let built = build(&dir, &file, source, "-std=c++20");
+    let _ = std::fs::remove_dir_all(&dir);
+    let base = &built.atlas.base;
+    let id = |code: &str| {
+        (base.functions.iter())
+            .find(|f| f.code.contains(code))
+            .unwrap_or_else(|| panic!("missing {code}"))
+            .id
+            .clone()
+    };
+    let caller = id("return pick(t);");
+    for target in ["return 1;", "return 2;", "return 3;"] {
+        let to = id(target);
+        assert!(
+            base.edges.iter().any(|e| e.from == caller && e.to == to),
+            "caller should reach {target}"
+        );
+    }
 }

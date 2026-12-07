@@ -193,7 +193,16 @@ int template_virtual_diamond() { TVD<int> d; TVA<int>* p = &d; return p->f(); }
         ("names", &["Named::name", "Block::name", "Plain::name"][..]),
         (
             "shared_mixed",
-            &["Named::name", "Block::name", "Plain::name"][..],
+            // `it` destroys a `Table` at its end: `~Table` and its overrides, not `~Named` (run
+            // after `~Table` as its base) nor `Merge::~Merge` (no `Table`)
+            &[
+                "Named::name",
+                "Block::name",
+                "Plain::name",
+                "Table::~Table",
+                "Block::~Block",
+                "Plain::~Plain",
+            ][..],
         ),
         (
             "destroy_table",

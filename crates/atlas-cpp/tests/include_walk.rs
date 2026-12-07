@@ -43,6 +43,7 @@ extern "C" void setup(httplib::Server& s, void (*cb)()) { s.Get("/test", cb); cb
                     dir.join(macros).display().to_string(),
                     format!("-DACTIVE={}", u8::from(active)),
                 ],
+                outputs: Vec::new(),
             },
             &scope,
         )

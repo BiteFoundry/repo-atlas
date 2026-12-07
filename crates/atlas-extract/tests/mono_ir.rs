@@ -610,3 +610,70 @@ fn cpp_pair_keeps_the_chain_of_the_first_start_that_reaches_it() {
         assert_eq!((step.file.as_path(), step.line), (Path::new(file), line));
     }
 }
+
+#[test]
+fn cpp_lambdas_belong_to_their_enclosing_function_not_a_same_line_functor() {
+    // `owner` (lines 10-14) holds a local functor `F` and a lambda on line 11, and another lambda
+    // on line 12; a namespace-scope lambda (line 25) is called from `user`.
+    let index = DebugIndex::new_cpp([
+        (
+            "src/test.cc",
+            10,
+            "owner",
+            "owner",
+            "void owner() {\n\n\n\n}",
+        ),
+        ("src/test.cc", 11, "F::operator()", "F::operator()", ""),
+        ("src/test.cc", 20, "leaf", "leaf", ""),
+        ("src/test.cc", 21, "other", "other", ""),
+        ("src/test.cc", 30, "user", "user", ""),
+    ]);
+    let defs: &[(&str, &str, u32, &[&str])] = &[
+        (
+            "_Z5ownerv",
+            "owner",
+            10,
+            &["_ZZ5ownervENKUlvE_clEv", "_ZZ5ownervENKUlvE0_clEv"],
+        ),
+        ("_ZZ5ownervENK1FclEv", "operator()", 11, &["_Z5otherv"]),
+        ("_ZZ5ownervENKUlvE_clEv", "operator()", 11, &["_Z4leafv"]),
+        ("_ZZ5ownervENKUlvE0_clEv", "operator()", 12, &["_Z4leafv"]),
+        ("_ZNK3$_0clEv", "operator()", 25, &["_Z5otherv"]),
+        ("_Z4userv", "user", 30, &["_ZNK3$_0clEv"]),
+        ("_Z4leafv", "leaf", 20, &[]),
+        ("_Z5otherv", "other", 21, &[]),
+    ];
+    let unit: UnitIr = serde_json::from_value(serde_json::json!({
+        "file": "a.cc",
+        "definitions": defs.iter().enumerate().map(|(i, (symbol, _, line, calls))| serde_json::json!({
+            "symbol": symbol, "local": false, "debug": i + 1,
+            "calls": calls.iter().map(|c| serde_json::json!({"symbol": c, "debug": null, "line": line})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "vtable": [],
+        "dead_cleanups": [],
+        "ssa": 0,
+        "metadata": {"files": {"100": "src/test.cc"}, "unit": null, "scopes": {}, "locations": {},
+            "subprograms": defs.iter().enumerate().map(|(i, (_, name, line, _))| serde_json::json!([i + 1, 100, line, name])).collect::<Vec<_>>()}
+    }))
+    .unwrap();
+    let scan = contract_units(&[unit], &index, Lang::Cpp);
+    let pairs: Vec<_> = scan
+        .pairs
+        .iter()
+        .map(|p| (&*p.from, &*p.to, p.direct))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("F::operator()", "other", true),
+            ("owner", "leaf", false),
+            ("user", "other", false),
+        ]
+    );
+    // a lambda is no unmatched functor: `F::operator()` keeps its negative evidence
+    assert!(
+        scan.unresolved_targets.is_empty(),
+        "{:?}",
+        scan.unresolved_targets
+    );
+}

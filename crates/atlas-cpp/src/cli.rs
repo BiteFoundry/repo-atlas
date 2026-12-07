@@ -445,20 +445,65 @@ fn sides<'tu>(a: Entity<'tu>, b: Entity<'tu>) -> Option<(Entity<'tu>, Other<'tu>
     None
 }
 
-/// `strcmp(a, b)` and the like: its two arguments.
-fn compare_call<'tu>(e: &Entity<'tu>) -> Option<(Entity<'tu>, Entity<'tu>)> {
+/// `strcmp(a, b)` and the like: its two arguments. `strncmp(a, "x", n)` too when it compares the
+/// whole word: `n` counts the literal's NUL (`sizeof("x")`), or `rest` (the other side of the
+/// `&&`) checks that the word ends at `n`; a prefix (`"--file="`, `"no-"`) is not a word.
+fn compare_call<'tu>(
+    e: &Entity<'tu>,
+    rest: Option<Entity<'tu>>,
+) -> Option<(Entity<'tu>, Entity<'tu>)> {
     let e = tables::strip(*e);
     let r = called(&e)?;
-    if !COMPARE_FNS.contains(&name_of(&r).as_str()) {
-        return None;
-    }
+    let name = name_of(&r);
     let a = args_of(&e);
-    (a.len() == 2).then(|| (a[0], a[1]))
+    if COMPARE_FNS.contains(&name.as_str()) {
+        return (a.len() == 2).then(|| (a[0], a[1]));
+    }
+    let ([x, y, n], "strncmp" | "strncasecmp") = (a.as_slice(), name.as_str()) else {
+        return None;
+    };
+    let (word, lit) = match (literal(x), literal(y)) {
+        (Some(s), _) => (*y, s),
+        (_, Some(s)) => (*x, s),
+        _ => return None,
+    };
+    let n = int_value(&tables::strip(*n)).or_else(|| int_value(n))?;
+    let len = i64::try_from(lit.len()).ok()?;
+    let whole = n > len || (n == len && rest.is_some_and(|c| ends_at(c, word, n)));
+    whole.then_some((*x, *y))
+}
+
+/// `w[n] == '\0'`, `!w[n]` or `strlen(w) == n`: the word `w` ends at `n`.
+fn ends_at(check: Entity, word: Entity, n: i64) -> bool {
+    let spelled = |e: &Entity| tokens(e).into_iter().map(|t| t.1).collect::<Vec<_>>();
+    let is_word = |e: &Entity| spelled(e) == spelled(&word);
+    let value = |e: &Entity| int_value(&tables::strip(*e));
+    let char_at_n = |e: &Entity| {
+        let e = tables::strip(*e);
+        let k = e.get_children();
+        e.get_kind() == EntityKind::ArraySubscriptExpr
+            && k.len() == 2
+            && is_word(&k[0])
+            && value(&k[1]) == Some(n)
+    };
+    let strlen = |e: &Entity| {
+        let e = tables::strip(*e);
+        called(&e).is_some_and(|r| name_of(&r) == "strlen")
+            && args_of(&e).first().is_some_and(is_word)
+    };
+    let c = tables::strip(check);
+    match (c.get_kind(), c.get_children().as_slice()) {
+        (EntityKind::UnaryOperator, [x]) => first_token(&c).as_deref() == Some("!") && char_at_n(x),
+        (EntityKind::BinaryOperator, [x, y]) if op_of(&c).as_deref() == Some("==") => {
+            (char_at_n(x) && value(y) == Some(0)) || (strlen(x) && value(y) == Some(n))
+        }
+        _ => false,
+    }
 }
 
 /// A comparison of a whole string: `strcmp(w, "x") == 0`, `!strcmp(w, "x")`, `w == "x"` on
 /// `std::string` or `std::string_view`, `w.compare("x") == 0`.
-fn comparison<'tu>(e: Entity<'tu>) -> Option<(Entity<'tu>, Other<'tu>)> {
+fn comparison<'tu>(e: Entity<'tu>, rest: Option<Entity<'tu>>) -> Option<(Entity<'tu>, Other<'tu>)> {
     let e = tables::strip(e);
     match e.get_kind() {
         EntityKind::BinaryOperator => {
@@ -474,7 +519,7 @@ fn comparison<'tu>(e: Entity<'tu>) -> Option<(Entity<'tu>, Other<'tu>)> {
             } else {
                 return None;
             };
-            let found = match compare_call(&call) {
+            let found = match compare_call(&call, rest) {
                 Some((a, b)) => sides(a, b),
                 None => {
                     let call = tables::strip(call);
@@ -491,7 +536,7 @@ fn comparison<'tu>(e: Entity<'tu>) -> Option<(Entity<'tu>, Other<'tu>)> {
         }
         EntityKind::UnaryOperator => {
             let inner = e.get_children().into_iter().next()?;
-            let (a, b) = compare_call(&inner)?;
+            let (a, b) = compare_call(&inner, rest)?;
             let found = sides(a, b)?;
             (first_token(&e).as_deref() == Some("!")).then_some(found)
         }
@@ -518,16 +563,22 @@ fn comparison<'tu>(e: Entity<'tu>) -> Option<(Entity<'tu>, Other<'tu>)> {
 }
 
 /// The comparisons in a condition, through `&&`, `||` and parentheses.
-fn comparisons<'tu>(cond: Entity<'tu>, out: &mut Vec<(Entity<'tu>, Other<'tu>)>) {
+/// `rest`: the other side of the operator around `cond` (an `&&` can bound a `strncmp`).
+fn comparisons<'tu>(
+    cond: Entity<'tu>,
+    rest: Option<Entity<'tu>>,
+    out: &mut Vec<(Entity<'tu>, Other<'tu>)>,
+) {
     let c = tables::strip(cond);
-    if let Some(x) = comparison(c) {
+    if let Some(x) = comparison(c, rest) {
         out.push(x);
         return;
     }
     if c.get_kind() == EntityKind::BinaryOperator {
         let mut inner = Vec::new();
-        for k in c.get_children() {
-            comparisons(k, &mut inner);
+        if let [a, b] = c.get_children()[..] {
+            comparisons(a, Some(b), &mut inner);
+            comparisons(b, Some(a), &mut inner);
         }
         if !inner.is_empty() && matches!(op_of(&c).as_deref(), Some("&&" | "||")) {
             out.extend(inner);
@@ -914,11 +965,17 @@ impl<'tu> Scan<'_, 'tu> {
                 } else {
                     None
                 };
+                // `argv[i]` in a loop over the words (`for (int i = 1; i < argc; i++)`)
+                let counter = index.get_kind() == EntityKind::DeclRefExpr
+                    && !self.loops.is_empty()
+                    && index
+                        .get_reference()
+                        .is_some_and(|v| v.get_kind() == EntityKind::VarDecl);
                 if self.main {
                     if i != 1 {
                         return None;
                     }
-                    return match (n, optind) {
+                    return match (n, optind || counter) {
                         (Some(0), _) => Some(Word::Argv0),
                         (Some(1), _) | (_, true) => Some(Word::Argv),
                         (Some(k), _) if (2..=8).contains(&k) => {
@@ -1617,7 +1674,7 @@ impl<'tu> Scan<'_, 'tu> {
         let (block, top_end) = top.unwrap_or((self.block, end_of(&e)));
         let mut found = Vec::new();
         self.node(cond);
-        comparisons(cond, &mut found);
+        comparisons(cond, None, &mut found);
         let mut word: Option<Word> = None;
         let mut literals = Vec::new();
         // `main`'s words by place, for `argv[2]` and later: (place, string)
@@ -1658,8 +1715,9 @@ impl<'tu> Scan<'_, 'tu> {
                             if external && source.as_ref().is_none_or(|u| u.0 != table) {
                                 continue;
                             }
+                            // with `main`'s own word, another unit's table is looked up in place
                             let l = Lookup {
-                                external,
+                                external: external && argv_place(&w).is_none(),
                                 func: self.func.clone(),
                                 table,
                                 word: w.clone(),
@@ -1761,8 +1819,9 @@ fn argv_place(w: &Word) -> Option<u32> {
 /// The graph's functions, as `commands` needs them.
 pub(crate) struct Graph<'a> {
     pub ids: &'a [String],
-    /// per function: its key and target
+    /// per function: its key, units and target
     pub keys: Vec<FnRef>,
+    pub units: Vec<&'a [usize]>,
     pub target_of: &'a [usize],
     /// per target: the targets it links (CMake)
     pub linked: &'a [BTreeSet<usize>],
@@ -1825,24 +1884,33 @@ type Inline = (Vec<String>, String, u32, bool);
 /// The graph's functions by key and by USR.
 struct Index<'a> {
     g: &'a Graph<'a>,
-    by_key: HashMap<&'a FnRef, usize>,
+    by_key: HashMap<&'a FnRef, Vec<usize>>,
     by_usr: HashMap<&'a str, Vec<usize>>,
 }
 
 impl<'a> Index<'a> {
     fn new(g: &'a Graph<'a>) -> Self {
-        let mut by_key: HashMap<&FnRef, usize> = HashMap::new();
+        let mut by_key: HashMap<&FnRef, Vec<usize>> = HashMap::new();
         let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, k) in g.keys.iter().enumerate() {
-            by_key.insert(k, i);
+            by_key.entry(k).or_default().push(i);
             by_usr.entry(k.usr.as_str()).or_default().push(i);
         }
         Self { g, by_key, by_usr }
     }
 
-    /// The function with this key, if it is in the graph.
-    fn function(&self, f: &FnRef) -> Option<usize> {
-        self.by_key.get(f).copied().filter(|&i| self.g.graph[i])
+    /// The function with this key in `unit`, if it is in the graph.
+    fn function(&self, f: &FnRef, unit: usize) -> Option<usize> {
+        let list = self.by_key.get(f)?;
+        let picked = match list.as_slice() {
+            [one] => *one,
+            many => many
+                .iter()
+                .copied()
+                .find(|&i| self.g.units.get(i).is_some_and(|u| u.contains(&unit)))
+                .unwrap_or(many[0]),
+        };
+        self.g.graph[picked].then_some(picked)
     }
 
     /// The definition of a USR nearest a function (`crate::pick_definition`), else the first.
@@ -1904,7 +1972,7 @@ impl<'a> Index<'a> {
 struct Seen<'a> {
     branches: Vec<(&'a Branch, usize)>,
     calls: Vec<(&'a WordCall, usize)>,
-    lookups: Vec<(&'a Lookup, usize)>,
+    lookups: Vec<(&'a Lookup, usize, usize)>,
     cli11: Vec<(&'a Cli11, usize)>,
     fn_calls: HashMap<usize, &'a FnCalls>,
     dispatched_by: HashMap<usize, BTreeSet<String>>,
@@ -1914,63 +1982,63 @@ impl<'a> Seen<'a> {
     fn gather(tus: &'a [Tu], ix: &Index) -> Self {
         let mut branches: Vec<(&Branch, usize)> = Vec::new();
         let mut calls: Vec<(&WordCall, usize)> = Vec::new();
-        let mut lookups: Vec<(&Lookup, usize)> = Vec::new();
+        let mut lookups: Vec<(&Lookup, usize, usize)> = Vec::new();
         let mut cli11: Vec<(&Cli11, usize)> = Vec::new();
         let mut fn_calls: HashMap<usize, &FnCalls> = HashMap::new();
         let mut seen_b = HashSet::new();
         let mut seen_c = HashSet::new();
         let mut seen_l = HashSet::new();
         let mut seen_x = HashSet::new();
-        for tu in tus {
+        for (ui, tu) in tus.iter().enumerate() {
             let f = &tu.cli;
             for b in &f.branches {
-                if let Some(i) = ix.function(&b.func)
+                if let Some(i) = ix.function(&b.func, ui)
                     && seen_b.insert((i, b.at))
                 {
                     branches.push((b, i));
                 }
             }
             for c in &f.calls {
-                if let Some(i) = ix.function(&c.func)
+                if let Some(i) = ix.function(&c.func, ui)
                     && seen_c.insert((i, c.callee.as_str(), c.arg, &c.word, c.branch))
                 {
                     calls.push((c, i));
                 }
             }
             for l in &f.lookups {
-                if let Some(i) = ix.function(&l.func)
+                if let Some(i) = ix.function(&l.func, ui)
                     && seen_l.insert((i, l.table.clone(), l.at))
                 {
-                    lookups.push((l, i));
+                    lookups.push((l, i, ui));
                 }
             }
             for x in &f.cli11 {
-                if let Some(i) = ix.function(&x.func)
+                if let Some(i) = ix.function(&x.func, ui)
                     && seen_x.insert((i, x.at, x.path.clone()))
                 {
                     cli11.push((x, i));
                 }
             }
             for fc in &f.fn_calls {
-                if let Some(i) = ix.function(&fc.func) {
+                if let Some(i) = ix.function(&fc.func, ui) {
                     fn_calls.entry(i).or_insert(fc);
                 }
             }
         }
         let mut dispatched_by = HashMap::<usize, BTreeSet<String>>::new();
-        if lookups.iter().any(|(l, _)| l.external) {
+        if lookups.iter().any(|(l, _, _)| l.external) {
             let mut calls_from = HashMap::<usize, Vec<usize>>::new();
             let mut dispatches = HashMap::<usize, Vec<usize>>::new();
-            for tu in tus {
+            for (ui, tu) in tus.iter().enumerate() {
                 for (owner, lookup) in &tu.cli.dispatches {
-                    if let Some(f) = ix.function(owner)
+                    if let Some(f) = ix.function(owner, ui)
                         && let Some(to) = ix.resolve(lookup, Some(f))
                     {
                         dispatches.entry(f).or_default().push(to);
                     }
                 }
                 for c in &tu.indirect.calls {
-                    if let Some(f) = ix.function(&c.owner)
+                    if let Some(f) = ix.function(&c.owner, ui)
                         && let Some(to) = ix.resolve(&c.usr, Some(f))
                     {
                         calls_from.entry(f).or_default().push(to);
@@ -2184,8 +2252,30 @@ fn table_cands(
     known: &Known,
     cands: &mut Vec<Cand>,
 ) {
-    for (l, f) in &seen.lookups {
-        let Some(t) = tables.iter().find(|t| t.usr == l.table) else {
+    let g = ix.g;
+    for (l, f, unit) in &seen.lookups {
+        // tables sharing the USR (a C global's name): the one in the unit, the lookup's target or
+        // one it links (by the entries' functions), then one the function names
+        let mut same: Vec<usize> = (0..tables.len())
+            .filter(|&i| tables[i].usr == l.table)
+            .collect();
+        same.sort_by_key(|&i| !tables[i].used_by.contains(f));
+        let near = crate::Near {
+            file: None,
+            unit: Some(*unit),
+            target: Some(g.target_of[*f]),
+        };
+        let owners = |i: usize| -> Vec<usize> {
+            tables[i]
+                .entries
+                .iter()
+                .map(|e| g.target_of[e.func])
+                .collect()
+        };
+        let file = |i: usize| tables[i].file.as_str();
+        let units = |i: usize| tables[i].units.as_slice();
+        let picked = crate::pick_definition(&same, &near, g.linked, file, units, owners);
+        let Some(t) = picked.map(|i| &tables[i]) else {
             continue;
         };
         let paths = if l.external {
@@ -2367,7 +2457,7 @@ fn emit(g: &Graph, cands: &[Cand], inline: &[Inline]) -> Out {
 /// The CLI commands of the units' facts.
 pub(crate) fn commands(g: &Graph, tus: &[Tu]) -> Out {
     let ix = Index::new(g);
-    let function = |f: &FnRef| ix.function(f);
+    let function = |f: &FnRef, unit: usize| ix.function(f, unit);
     let resolve = |usr: &str, near: Option<usize>| ix.resolve(usr, near);
     let bin_of = |f: usize| ix.bin_of(f);
     let seen = Seen::gather(tus, &ix);
@@ -2390,7 +2480,7 @@ type BinOf<'a> = dyn Fn(usize) -> Option<String> + 'a;
 impl AppPaths {
     fn new(
         tus: &[Tu],
-        function: &dyn Fn(&FnRef) -> Option<usize>,
+        function: &dyn Fn(&FnRef, usize) -> Option<usize>,
         resolve: &Resolve,
         bin_of: &BinOf,
     ) -> Self {
@@ -2399,9 +2489,9 @@ impl AppPaths {
             rets: HashMap::new(),
         };
         let mut passes: Vec<(&AppPass, usize)> = Vec::new();
-        for tu in tus {
+        for (ui, tu) in tus.iter().enumerate() {
             for r in &tu.cli.app_rets {
-                if let Some(f) = function(&r.func) {
+                if let Some(f) = function(&r.func, ui) {
                     let list = a.rets.entry(f).or_default();
                     if !list.iter().any(|x| x.0 == r.param && x.1 == r.path) {
                         list.push((r.param, r.path.clone()));
@@ -2409,7 +2499,7 @@ impl AppPaths {
                 }
             }
             for p in &tu.cli.app_passes {
-                if let Some(f) = function(&p.func)
+                if let Some(f) = function(&p.func, ui)
                     && !passes.iter().any(|(q, g)| *g == f && *q == p)
                 {
                     passes.push((p, f));
@@ -2575,6 +2665,7 @@ mod tests {
                 key("c:@F@run", "b/run.c"),
                 key("c:@F@main", "app/main.c"),
             ],
+            units: vec![&[0], &[1], &[2]],
             target_of: &[1, 2, 0],
             linked: &linked,
             bins: &[],

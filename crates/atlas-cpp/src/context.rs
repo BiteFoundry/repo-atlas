@@ -5,6 +5,11 @@ use std::collections::VecDeque;
 type Nodes = BTreeSet<usize>;
 type Entry<'a> = (usize, Option<poly::RecvStateId>, Option<&'a str>); // node, receiver state, template key
 
+/// An edge a polymorphic handle's scope-exit destructor makes, not a callback.
+fn implicit_dtor(via: Option<&str>) -> bool {
+    via == Some("implicit dtor")
+}
+
 fn expand<T: Copy + Ord>(
     set: &mut BTreeSet<T>,
     seeds: impl IntoIterator<Item = T>,
@@ -21,7 +26,6 @@ fn expand<T: Copy + Ord>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     p: &Placed,
-    units: &[(String, Unit)],
     tus: &[Tu],
     test_units: &[bool],
     bases: &HashMap<String, Vec<String>>,
@@ -39,11 +43,7 @@ pub(super) fn apply(
         incoming[v].push(u);
     }
     let prod = |unit: usize| !test_units.get(unit).copied().unwrap_or(false);
-    // each unit's targets, every one that compiles its file
-    let unit_owners: Vec<&[usize]> = units
-        .iter()
-        .map(|(file, _)| p.targets.by_file.get(file).map_or(&[][..], Vec::as_slice))
-        .collect();
+    let unit_owners: Vec<&[usize]> = p.unit_owners.iter().map(Vec::as_slice).collect();
     let mut owners = Vec::new();
     let mut makers = Vec::new();
     let mut by_usr: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -84,7 +84,8 @@ pub(super) fn apply(
         for s in list {
             if s.kind == EdgeKind::Call && !s.inferred {
                 direct.insert((u, s.to));
-            } else if s.kind == EdgeKind::Dyn && s.via.is_some() {
+            } else if s.kind == EdgeKind::Dyn && s.via.is_some() && !implicit_dtor(s.via.as_deref())
+            {
                 callbacks.insert((u, s.to));
             }
         }
@@ -97,7 +98,10 @@ pub(super) fn apply(
     for (e, &(u, v)) in edges.iter().zip(&pairs) {
         let dispatch = e.kind == EdgeKind::Dyn && !direct.contains(&(u, v));
         // Incoming receivers bind the callee's own virtual calls, not a callback to the same target.
-        let virtual_edge = dispatch && e.via.is_none() && !callbacks.contains(&(u, v));
+        // A polymorphic handle's destructor dispatches on its receiver like a virtual call.
+        let virtual_edge = dispatch
+            && (e.via.is_none() || implicit_dtor(e.via.as_deref()))
+            && !callbacks.contains(&(u, v));
         ordinary.push(virtual_edge);
         let class = methods.get(&p.merged[v].def.usr).map(|m| &m.class);
         // A callback may bind a root's method on an outside object (`std::bind(&C::f, get())`);
@@ -200,7 +204,12 @@ pub(super) fn apply(
                         .init_calls
                         .iter()
                         .flat_map(|u| by_usr.get(u.as_str()));
-                    queue.extend(init.flatten().map(|&n| (n, None, None)));
+                    queue.extend(
+                        init.flatten()
+                            .copied()
+                            .filter(|&n| !foreign(n))
+                            .map(|n| (n, None, None)),
+                    );
                 }
             }
         }
@@ -388,16 +397,9 @@ mod tests {
             "other.cpp",
             "both.cpp",
         ];
-        let units: Vec<_> = files
+        let unit_owners: Vec<Vec<usize>> = files
             .iter()
-            .map(|f| {
-                let unit = Unit {
-                    file: f.into(),
-                    dir: PathBuf::new(),
-                    args: Vec::new(),
-                };
-                (f.to_string(), unit)
-            })
+            .map(|f| targets.by_file.get(*f).cloned().unwrap_or_default())
             .collect();
         let functions: [(&str, &[usize]); 11] = [
             ("main", &[0]),
@@ -428,6 +430,7 @@ mod tests {
                     file: files[units[0]].into(),
                     start: at,
                     end: at,
+                    body_line: None,
                     internal: false,
                     comment: None,
                     overrides: Vec::new(),
@@ -506,13 +509,13 @@ mod tests {
             merged: &merged,
             target_of: &[],
             unit_targets: &[],
+            unit_owners: &unit_owners,
             ids: &ids,
             targets: &targets,
         };
         let sites: Vec<Vec<Site>> = (0..functions.len()).map(|_| Vec::new()).collect();
         apply(
             &p,
-            &units,
             &tus,
             &[],
             &HashMap::new(),
@@ -602,13 +605,7 @@ mod tests {
                 .map(|&(f, t)| (f.to_string(), t.to_vec()))
                 .collect(),
         };
-        let units: Vec<_> = files
-            .iter()
-            .map(|&(f, _)| {
-                let (file, dir, args) = (f.into(), PathBuf::new(), Vec::new());
-                (f.to_string(), Unit { file, dir, args })
-            })
-            .collect();
+        let unit_owners: Vec<Vec<usize>> = files.iter().map(|&(_, t)| t.to_vec()).collect();
         let at = parse::At { line: 1, col: 1 };
         let merged: Vec<_> = functions
             .iter()
@@ -624,6 +621,7 @@ mod tests {
                     file: files[unit].0.into(),
                     start: at,
                     end: at,
+                    body_line: None,
                     internal: false,
                     comment: None,
                     overrides: Vec::new(),
@@ -671,6 +669,7 @@ mod tests {
             merged: &merged,
             target_of: &[],
             unit_targets: &[],
+            unit_owners: &unit_owners,
             ids: &ids,
             targets: &targets,
         };
@@ -679,7 +678,6 @@ mod tests {
         let (tus, edges_mut) = (tus, &mut edges);
         apply(
             &p,
-            &units,
             tus,
             test_units,
             &bases,
