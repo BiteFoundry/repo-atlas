@@ -56,8 +56,8 @@ fn reach(adj: &Adjacent, start: usize, through: impl Fn(usize) -> bool) -> BTree
     seen
 }
 
-/// `head` against `base`. Functions are matched by `renames`, then by (symbol or id, file, crate);
-/// several records of one key (build variants) pair in line order. An edge is its (from, to, kind);
+/// `head` against `base`. Functions are matched by `renames`, then by (symbol or id, file, crate),
+/// then by (symbol, file); several records of one key (build variants) pair in line order. An edge is its (from, to, kind);
 /// a change of `conf`, `via` or `ctx` alone is only counted. `semanticOnly` lists the functions with
 /// the same body hash whose direct (not inferred) edges in or out changed.
 ///
@@ -85,29 +85,36 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
             (of_base[i], of_head[j]) = (Some(j), Some(i));
         }
     }
-    let key = |f: &Function| {
-        (
-            f.symbol.clone().unwrap_or_else(|| f.id.clone()),
-            f.file.clone(),
-            f.krate.clone(),
-        )
-    };
-    let mut groups: FxHashMap<_, [Vec<usize>; 2]> = FxHashMap::default();
-    for (i, f) in bf.iter().enumerate().filter(|(i, _)| of_base[*i].is_none()) {
-        groups.entry(key(f)).or_default()[0].push(i);
-    }
-    for (j, f) in hf.iter().enumerate().filter(|(j, _)| of_head[*j].is_none()) {
-        groups.entry(key(f)).or_default()[1].push(j);
-    }
-    for [bs, hs] in groups.values_mut() {
-        bs.sort_by_key(|&i| bf[i].line);
-        hs.sort_by_key(|&j| hf[j].line);
-        for (&i, &j) in bs.iter().zip(hs.iter()) {
-            (of_base[i], of_head[j]) = (Some(j), Some(i));
+    // by (symbol or id, file, crate), then what is left by (symbol, file) alone: a function whose
+    // target, and with it its id, differs between two builds is still one function (A7)
+    for same_crate in [true, false] {
+        let key = |f: &'a Function| match &f.symbol {
+            Some(s) => Some((s.as_str(), f.file.as_str(), same_crate.then_some(&f.krate))),
+            None => same_crate.then_some((f.id.as_str(), f.file.as_str(), Some(&f.krate))),
+        };
+        let mut groups: FxHashMap<_, [Vec<usize>; 2]> = FxHashMap::default();
+        for (i, f) in bf.iter().enumerate().filter(|(i, _)| of_base[*i].is_none()) {
+            if let Some(k) = key(f) {
+                groups.entry(k).or_default()[0].push(i);
+            }
         }
-        let n = bs.len().max(hs.len());
-        bs.iter().for_each(|&i| b_variants[i] = n);
-        hs.iter().for_each(|&j| h_variants[j] = n);
+        for (j, f) in hf.iter().enumerate().filter(|(j, _)| of_head[*j].is_none()) {
+            if let Some(k) = key(f) {
+                groups.entry(k).or_default()[1].push(j);
+            }
+        }
+        for [bs, hs] in groups.values_mut() {
+            bs.sort_by_key(|&i| bf[i].line);
+            hs.sort_by_key(|&j| hf[j].line);
+            for (&i, &j) in bs.iter().zip(hs.iter()) {
+                (of_base[i], of_head[j]) = (Some(j), Some(i));
+            }
+            let n = bs.len().max(hs.len());
+            if n > 1 {
+                bs.iter().for_each(|&i| b_variants[i] = n);
+                hs.iter().for_each(|&j| h_variants[j] = n);
+            }
+        }
     }
 
     // nodes: a base function is its index, a head function its base function's or nb + its index,
@@ -421,6 +428,68 @@ mod tests {
         assert_eq!(
             (ids(&d["functions"]["added"]), &d["functions"]["removed"]),
             (vec!["v#z"], &json!([]))
+        );
+    }
+
+    /// `a` with every function moved to crate `krate`: its id gets the crate, its symbol stays.
+    fn moved(mut a: Atlas, krate: &str) -> Atlas {
+        let id = |old: &str| format!("{krate}::{old}");
+        for f in &mut a.base.functions {
+            (f.id, f.krate) = (id(&f.id), krate.into());
+        }
+        for e in &mut a.base.edges {
+            (e.from, e.to) = (id(&e.from), id(&e.to));
+        }
+        a
+    }
+
+    #[test]
+    fn a_function_under_another_crate_is_the_same_function() {
+        let base = moved(atlas(&BODIES, &[("f", "a", false)], &[]), "lib_a");
+        let head = moved(
+            atlas(
+                &[("f", 1, "void f() { CALL(1); }"), BODIES[1], BODIES[2]],
+                &[("f", "a", false), ("f", "b", false)],
+                &[],
+            ),
+            "lib_b",
+        );
+        let d = graph_diff(&base, &head, &GraphDiffOptions::default());
+        assert_eq!(
+            (&d["functions"]["added"], &d["functions"]["removed"]),
+            (&json!([]), &json!([]))
+        );
+        assert_eq!(
+            d["functions"]["bodyChanged"],
+            json!([{"id": "lib_b::f", "name": "f", "file": "src/a.cc", "line": 1}])
+        );
+        assert_eq!(ids(&d["functions"]["semanticOnly"]), ["lib_b::b"]);
+        assert_eq!(
+            (&d["edges"]["added"], &d["edges"]["removed"]),
+            (
+                &json!([{"from": "lib_b::f", "to": "lib_b::b", "kind": "call", "sites": [{"line": 3}]}]),
+                &json!([])
+            )
+        );
+        // the same crate first: lib_a's f stays lib_a's although lib_b's comes first in line order
+        let both = |a: &Atlas, b: &Atlas| {
+            let mut out = a.clone();
+            out.base.functions.extend(b.base.functions.iter().cloned());
+            out
+        };
+        let two = both(&head, &base);
+        let d = graph_diff(&base, &two, &GraphDiffOptions::default());
+        assert_eq!(
+            (
+                ids(&d["functions"]["added"]),
+                &d["functions"]["removed"],
+                &d["functions"]["bodyChanged"]
+            ),
+            (
+                vec!["lib_b::f", "lib_b::a", "lib_b::b"],
+                &json!([]),
+                &json!([])
+            )
         );
     }
 

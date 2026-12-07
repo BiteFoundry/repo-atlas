@@ -121,6 +121,16 @@ add('field_type_invalid (snapshot and stage1 metadata)', d => {
   F(d)[0].meta = { overrides: [{ symbol: 'u', name: 7 }] };
   d.base.edges[0].sites = [{ line: 'bad' }];
 }, ['field_type_invalid', 'field_type_invalid', 'field_type_invalid', 'field_type_invalid']);
+add('stage2a valid fields', d => {
+  d.compileConfig = { target: 'x86_64-linux-gnu', stds: ['cpp:c++17'], defines: ['NDEBUG'], defineSets: 1 };
+  F(d)[0].partial = true;
+  d.base.edges[0].candidates = 3;
+}, []);
+add('field_type_invalid (stage2a fields)', d => {
+  d.compileConfig = { defineSets: -1 };
+  F(d)[0].partial = 'yes';
+  d.base.edges[0].candidates = 'many';
+}, ['field_type_invalid', 'field_type_invalid', 'field_type_invalid']);
 // an edge added before its target exists stays in the list and is not reported as removable twice
 add('edge_to_unknown, then added', d => {
   delta(d).edges = { added: [{ from: 'w', to: 'late', kind: 'call' }] };

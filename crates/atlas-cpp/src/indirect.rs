@@ -2953,8 +2953,8 @@ impl Collect<'_> {
             lambda: false,
             inline_timer: false,
             elem: None,
-            name: None,
-            callback: false,
+            name: called.is_none().then(|| name.to_string()),
+            callback: called.is_none(),
             args: Vec::new(),
             what: written(c),
         });
@@ -3190,6 +3190,7 @@ impl Collect<'_> {
                         at: at_of(&x),
                         recv_slot: None,
                         pending: Vec::new(),
+                        macro_name: None,
                     });
                 }
                 EntityVisitResult::Recurse
@@ -4354,7 +4355,14 @@ fn site_edges(
         if s.kind == SiteKind::Dyn {
             report.sites_with_targets += 1;
         }
-        let via = (s.kind == SiteKind::Dyn).then(|| via(s, &reach)).flatten();
+        let via = match s.kind {
+            SiteKind::Dyn => via(s, &reach),
+            SiteKind::Call if s.callback => Some(format!(
+                "callback:{}",
+                s.name.as_deref().unwrap_or("external")
+            )),
+            _ => None,
+        };
         let mut pairs = Vec::new();
         if s.kind == SiteKind::Dyn && !s.in_lambda && !field_dispatch {
             for v in &s.from {
@@ -4370,7 +4378,7 @@ fn site_edges(
             let (kind, inferred) = match s.kind {
                 SiteKind::Dyn => (EdgeKind::Dyn, true),
                 SiteKind::Spawn => (EdgeKind::Spawn, !direct),
-                SiteKind::Call => (EdgeKind::Call, false),
+                SiteKind::Call => (EdgeKind::Call, s.callback),
             };
             edges.push(Found {
                 from: source,

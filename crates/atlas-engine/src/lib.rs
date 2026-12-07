@@ -12,6 +12,7 @@
 //! - [`chart_report`]: a state chart's actions against the call graph
 #![forbid(unsafe_code)]
 
+mod delta;
 mod diff;
 pub mod golden;
 mod graph;
@@ -21,6 +22,9 @@ mod search;
 mod statechart;
 mod view;
 
+pub use delta::{
+    AtlasDelta, DELTA_SCHEMA, DeltaApplyOutcome, DeltaBase, apply_delta, compute_delta,
+};
 pub use diff::{
     Change, Diff, Engine, Evidence, Impact, ImpactKind, Merged, Reason, Rule, RuleId, RuleLevel,
     SelectedTest, SkippedTest, Verdict, changes,

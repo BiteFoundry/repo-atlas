@@ -105,8 +105,8 @@ fn cmake_header_id_survives_reordered_and_missing_units() {
         };
         assert_eq!(id("src/shared.hpp"), "alpha::shared", "{names:?}");
         assert_eq!(id("src/zeta/near.hpp"), "zeta::nearest", "{names:?}");
-        let owner = names.iter().min().unwrap();
-        assert_eq!(id("root.hpp"), format!("{owner}::fallback"), "{names:?}");
+        // A7: headers near no target's sources keep their own top folder regardless of TU subset.
+        assert_eq!(id("root.hpp"), "fixture::fallback", "{names:?}");
     }
     fs::remove_dir_all(dir).unwrap();
 }

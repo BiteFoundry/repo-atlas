@@ -142,9 +142,11 @@ fn strip_unpacked(atlas: &Atlas) -> Atlas {
         f.unresolved_calls = None;
         f.indirect_calls = None;
         f.meta = None;
+        f.partial = None;
     };
     let clear_edge = |e: &mut atlas_model::schema::Edge| {
         e.sites = None;
+        e.candidates = None;
     };
     for f in &mut a.base.functions {
         clear_fn(f);
@@ -183,6 +185,12 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
         label: Some("post-fix".into()),
         tool_version: Some("0.2.0".into()),
     });
+    atlas.compile_config = Some(atlas_model::schema::CompileConfig {
+        target: Some("x86_64-linux-gnu".into()),
+        stds: Some(vec!["cpp:c++17".into()]),
+        defines: Some(vec!["NDEBUG".into()]),
+        define_sets: Some(1),
+    });
     atlas.base.functions[0].end_line = Some(42);
     atlas.base.functions[0].unresolved_calls = Some(1);
     atlas.base.functions[0].indirect_calls = Some(0);
@@ -199,12 +207,15 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
             name: "Base::f".into(),
         }]),
     });
+    atlas.base.functions[0].partial = Some(true);
     atlas.base.edges[0].sites = Some(vec![CallSite {
         line: 10,
         col: Some(5),
     }]);
+    atlas.base.edges[0].candidates = Some(3);
     let (structure, code) = encode(&atlas);
     let decoded = decode_with_code(&structure, &code).unwrap();
     assert_eq!(decoded.snapshot, atlas.snapshot);
+    assert_eq!(decoded.compile_config, atlas.compile_config);
     assert_eq!(decoded, strip_unpacked(&atlas));
 }

@@ -1627,6 +1627,7 @@ impl Flow<'_, '_> {
                     conf: inferred.then_some(Confidence::Inferred),
                     ctx: None,
                     sites: None,
+                    candidates: None,
                 },
             );
         }

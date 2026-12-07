@@ -395,7 +395,11 @@ fn test_only_libraries_leave_production_and_tests_still_find_entries() {
     // twice stays IR-covered though testutil's IR has a body without debug lines
     assert_eq!(
         calls(b, "Map::do_insert"),
-        set([("Map::hash_key(const U &) const", EdgeKind::Call, None)])
+        BTreeSet::from([(
+            "include::Map::hash_key(const U &) const".to_string(),
+            "call".to_string(),
+            None
+        )])
     );
     assert_eq!(
         calls(b, "twice"),
@@ -517,9 +521,9 @@ fn header_facts_do_not_depend_on_whether_a_test_unit_comes_first() {
         .map(|e| (e.from.as_str(), e.to.as_str()))
         .collect();
     for want in [
-        ("prod_lib::shared_work", "prod_lib::sink"),
-        ("prod_lib::shared_work", "prod_lib::Guard::~Guard"),
-        ("prod_lib::handle", "prod_lib::Alpha::process"),
+        ("include::shared_work", "prod_lib::sink"),
+        ("include::shared_work", "prod_lib::Guard::~Guard"),
+        ("include::handle", "prod_lib::Alpha::process"),
     ] {
         assert!(found.contains(&want), "{want:?} in {found:?}");
     }

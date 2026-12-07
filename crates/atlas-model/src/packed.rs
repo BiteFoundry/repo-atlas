@@ -247,6 +247,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         repo,
         index,
         snapshot,
+        compile_config,
         crates,
         base,
         commits,
@@ -304,6 +305,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         repo: repo.clone(),
         index: index.clone(),
         snapshot: snapshot.clone(),
+        compile_config: compile_config.clone(),
         crates: crates.clone(),
         base: Base {
             test_coverage: base.test_coverage.clone(),
@@ -518,6 +520,7 @@ impl<'b> Reader<'b> {
                 unresolved_calls: None,
                 indirect_calls: None,
                 meta: None,
+                partial: None,
             });
         }
         Ok(out)
@@ -573,6 +576,7 @@ impl<'b> Reader<'b> {
                 conf,
                 ctx,
                 sites: None,
+                candidates: None,
             })
             .collect())
     }

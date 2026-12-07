@@ -30,6 +30,13 @@ pub struct Atlas {
     /// explicit snapshot identity (e.g. Perforce CL), written only when requested
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<SnapshotMeta>,
+    /// compile configuration derived from compile commands (C/C++)
+    #[serde(
+        rename = "compileConfig",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub compile_config: Option<CompileConfig>,
     pub crates: Vec<Crate>,
     pub base: Base,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +172,20 @@ record!(
     }
 );
 
+record!(
+    /// Deterministic C/C++ compile configuration derived from compile-command arguments only.
+    CompileConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stds: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub defines: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub define_sets: Option<u32>,
+    }
+);
+
 record!(Crate { pub id: String, pub name: String });
 
 record!(Base {
@@ -229,6 +250,9 @@ record!(Function {
     /// optional language symbol metadata (access, qualifiers, canonical declaration, overrides)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<SymbolMeta>,
+    /// true when every translation unit defining this function had compile errors or missing headers
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<bool>,
 });
 
 record!(DeclSite {
@@ -324,6 +348,9 @@ record!(Edge {
     /// Call-site locations inside `from`'s file (sorted, deduped); absent when location is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sites: Option<Vec<CallSite>>,
+    /// Number of dynamic dispatch targets sharing this call site (minimum across sites when merged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<u32>,
 });
 
 impl Edge {

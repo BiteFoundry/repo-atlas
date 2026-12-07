@@ -1991,6 +1991,7 @@ fn net_edges(
                     conf: Some(Confidence::Inferred),
                     ctx: None,
                     sites: None,
+                    candidates: None,
                 });
             }
         }

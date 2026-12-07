@@ -113,6 +113,7 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
                         conf: inferred.then_some(Confidence::Inferred),
                         ctx: None,
                         sites: None,
+                        candidates: None,
                     },
                 );
             }
@@ -163,6 +164,7 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
                         conf: Some(Confidence::Inferred),
                         ctx: None,
                         sites: None,
+                        candidates: None,
                     },
                 );
             }
@@ -182,6 +184,7 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
                         conf: Some(Confidence::Inferred),
                         ctx: None,
                         sites: None,
+                        candidates: None,
                     },
                 );
             } else {
@@ -353,6 +356,7 @@ fn inferred_bridge(from: &str, to: &str, kind: EdgeKind, via: &str) -> Edge {
         cond: None,
         ctx: None,
         sites: None,
+        candidates: None,
     }
 }
 
@@ -599,6 +603,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
                         conf: inferred.then_some(Confidence::Inferred),
                         ctx: None,
                         sites: None,
+                        candidates: None,
                     },
                 );
             }
@@ -621,6 +626,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
                             conf: Some(Confidence::Inferred),
                             ctx: None,
                             sites: None,
+                            candidates: None,
                         },
                     );
                 }
@@ -680,6 +686,7 @@ pub fn merge_py(cpp: &mut atlas_cpp::Built, py: atlas_py::Built) {
                     conf: Some(Confidence::Inferred),
                     ctx: None,
                     sites: None,
+                    candidates: None,
                 },
             );
         }

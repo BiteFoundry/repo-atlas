@@ -231,7 +231,7 @@ fn compile_commands_made_outside_get_cmake_target_names() {
         .iter()
         .map(|c| s(c, "name"))
         .collect();
-    assert_eq!(crates, ["precise", "precise_core"]);
+    assert_eq!(crates, ["precise", "precise_core", "include"]);
     let labels: Vec<String> = data["base"]["commands"]
         .as_array()
         .expect("commands")

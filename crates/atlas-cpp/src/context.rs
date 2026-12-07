@@ -478,6 +478,7 @@ mod tests {
             conf: None,
             ctx: None,
             sites: None,
+            candidates: None,
         };
         let mut edges: Vec<Edge> = [
             (0, 4, EdgeKind::Call),
@@ -659,6 +660,7 @@ mod tests {
                 conf: None,
                 ctx: None,
                 sites: None,
+                candidates: None,
             })
             .collect();
         let mut report = BuildReport::default();

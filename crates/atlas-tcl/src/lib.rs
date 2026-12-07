@@ -76,6 +76,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             repo,
             index: None,
             snapshot: None,
+            compile_config: None,
             crates: vec![krate],
             base: Base {
                 test_coverage: None,

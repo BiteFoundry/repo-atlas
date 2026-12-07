@@ -2043,6 +2043,7 @@ fn build_functions(
             unresolved_calls: None,
             indirect_calls: None,
             meta: None,
+            partial: None,
         });
     }
     functions
@@ -2097,6 +2098,7 @@ fn build_edges(
                 conf,
                 ctx: None,
                 sites: None,
+                candidates: None,
             });
         }
     }
@@ -2686,6 +2688,7 @@ fn extract_compiler(
         repo: repo_of(input),
         index: None,
         snapshot: None,
+        compile_config: None,
         crates,
         base: Base {
             test_coverage: Some(

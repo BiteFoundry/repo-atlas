@@ -678,6 +678,7 @@ impl Flow<'_, '_> {
                     conf: (!via.is_empty()).then_some(Confidence::Inferred),
                     ctx: None,
                     sites: None,
+                    candidates: None,
                 },
             );
         }

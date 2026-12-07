@@ -462,6 +462,7 @@ impl Graph {
             cond: None,
             ctx: None,
             sites: None,
+            candidates: None,
         };
         let slot = self.edges.entry((from.into(), to.into(), kind.as_str()));
         if edge.conf.is_none() {

@@ -30,6 +30,7 @@ fn func(id: &str, krate: &str, code: &str) -> Function {
         unresolved_calls: None,
         indirect_calls: None,
         meta: None,
+        partial: None,
     }
 }
 
@@ -115,6 +116,7 @@ fn commit_scoped_test_history_preserves_historical_entries_and_same_name_identit
         },
         index: None,
         snapshot: None,
+        compile_config: None,
         crates: vec![
             Crate {
                 id: "alpha".into(),
@@ -380,6 +382,7 @@ fn non_graph_dep_changes_select_only_dependent_tests_and_emit_typed_reasons() {
         },
         index: None,
         snapshot: None,
+        compile_config: None,
         crates: vec![Crate {
             id: "core".into(),
             name: "core".into(),

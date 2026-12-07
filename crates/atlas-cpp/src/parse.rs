@@ -164,6 +164,9 @@ pub struct Call {
     pub recv_slot: Option<Receiver>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) pending: Vec<crate::tpl_inst::PendingConstraint>,
+    /// Name of the top-level macro whose expansion produced this call (A5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macro_name: Option<String>,
 }
 
 /// An automatic-storage object's scope-exit destructor candidate.
@@ -312,6 +315,29 @@ pub struct Sites {
     pub unresolved_at: Vec<String>,
 }
 
+/// Diagnostic categories counted per translation unit (A6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorCategories {
+    #[serde(default)]
+    pub missing_header: usize,
+    #[serde(default)]
+    pub undeclared: usize,
+    #[serde(default)]
+    pub other: usize,
+}
+
+impl ErrorCategories {
+    pub fn is_empty(&self) -> bool {
+        self.missing_header == 0 && self.undeclared == 0 && self.other == 0
+    }
+    pub fn add(&mut self, other: &Self) {
+        self.missing_header += other.missing_header;
+        self.undeclared += other.undeclared;
+        self.other += other.other;
+    }
+}
+
 /// The result of one translation unit.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tu {
@@ -367,22 +393,32 @@ pub struct Tu {
     /// `vendored.rs`): their functions are left out
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vendored: Vec<String>,
+    /// True when the unit needed IR (or could not evaluate eligibility) but IR emission was
+    /// skipped because of AST errors or missing includes (A6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ir_skipped: bool,
+    /// Counts of error/fatal diagnostics classified by root cause (A6).
+    #[serde(default, skip_serializing_if = "ErrorCategories::is_empty")]
+    pub error_categories: ErrorCategories,
 }
 
 impl Tu {
     /// `callback`: the unit hands a repository callable to a standard algorithm's template.
     fn needs_ir(&self, scope: &Scope, callback: bool) -> bool {
-        !self.missing_include
-            && self.error_count == 0
-            && (callback
-                || self.sites.unresolved > 0
-                || self.sites.dependent > 0
-                || (!self.c && self.sites.indirect > 0)
-                || self
-                    .includes
-                    .iter()
-                    .filter_map(|p| crate::paths::relative_to(&scope.root, p))
-                    .any(|rel| scope.excluded(&rel)))
+        !self.missing_include && self.error_count == 0 && self.wants_ir(scope, callback)
+    }
+
+    /// The unit has evidence only IR resolves, whether or not it compiled cleanly.
+    fn wants_ir(&self, scope: &Scope, callback: bool) -> bool {
+        callback
+            || self.sites.unresolved > 0
+            || self.sites.dependent > 0
+            || (!self.c && self.sites.indirect > 0)
+            || self
+                .includes
+                .iter()
+                .filter_map(|p| crate::paths::relative_to(&scope.root, p))
+                .any(|rel| scope.excluded(&rel))
     }
 
     /// Lets go of what this module's lists hold beyond their items (a list read from JSON grows
@@ -603,6 +639,21 @@ impl Parser {
             use clang::diagnostic::Severity;
             if matches!(d.get_severity(), Severity::Error | Severity::Fatal) {
                 tu.error_count += 1;
+                let text = d.get_text().to_lowercase();
+                let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+                let cats = &mut tu.error_categories;
+                if has(&["file not found", "cannot open", "no such file"]) {
+                    cats.missing_header += 1;
+                } else if has(&[
+                    "undeclared",
+                    "not declared",
+                    "unknown type name",
+                    "does not name a type",
+                ]) {
+                    cats.undeclared += 1;
+                } else {
+                    cats.other += 1;
+                }
                 if tu.errors.len() < ERRORS_KEPT {
                     let loc = d.get_location().get_file_location();
                     let at = loc
@@ -623,6 +674,10 @@ impl Parser {
         let root = parsed.get_entity();
         let mut decls = Vec::new();
         let mut directives = HashMap::new();
+        // where a macro written in a repository file starts expanding → its name (A5); the
+        // outermost of nested expansions comes first and is kept
+        let mut macro_expansions = HashMap::new();
+        let mut macro_files: HashMap<PathBuf, bool> = HashMap::new();
         for child in root.get_children() {
             match child.get_kind() {
                 EntityKind::InclusionDirective => {
@@ -634,7 +689,20 @@ impl Parser {
                         targets.push(child.get_file().map(|f| f.get_path()));
                     }
                 }
-                EntityKind::MacroDefinition | EntityKind::MacroExpansion => {}
+                EntityKind::MacroExpansion => {
+                    if let Some(exp) = child.get_location().map(|l| l.get_expansion_location())
+                        && let Some(path) = exp.file.map(|f| f.get_path())
+                        && let Some(name) = child.get_name()
+                        && *macro_files
+                            .entry(path.clone())
+                            .or_insert_with_key(|p| scope.relative(p).is_some())
+                    {
+                        macro_expansions
+                            .entry((path, exp.line, exp.column))
+                            .or_insert(name);
+                    }
+                }
+                EntityKind::MacroDefinition => {}
                 _ => decls.push(child),
             }
         }
@@ -649,6 +717,7 @@ impl Parser {
             poly: crate::poly::Collect::new(scope),
             external_template_cb: false,
             unresolved: Vec::new(),
+            macro_expansions,
         };
         // Base specializations bind typed lambda parameters even without a direct caller.
         let mut functions = Vec::new();
@@ -673,7 +742,10 @@ impl Parser {
         prof.lap("includes");
         drop(parsed);
         prof.lap("dispose");
-        if tu.needs_ir(scope, callback) {
+        if !tu.needs_ir(scope, callback) {
+            // eligibility is not known to be false when the unit did not compile cleanly
+            tu.ir_skipped = tu.missing_include || tu.error_count > 0;
+        } else {
             let driver = if tu.c {
                 &self.c_driver
             } else {
@@ -866,6 +938,8 @@ struct Walker<'a, 'tu> {
     external_template_cb: bool,
     /// where the calls of the function being read stay unresolved (`Def::unresolved_at`)
     unresolved: Vec<At>,
+    /// (file, line, column) where a macro written in the repository expands → its name (A5)
+    macro_expansions: HashMap<(PathBuf, u32, u32), String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1010,6 +1084,23 @@ impl<'tu> Walker<'_, 'tu> {
 
     fn in_repo(&mut self, e: &Entity) -> bool {
         self.file_ref(e).is_some()
+    }
+
+    /// The macro whose body wrote the call `expr`: the call starts where the macro expands. A
+    /// call written in a macro's argument (`WRAP(g())`) starts in the file instead.
+    fn macro_name_at(&self, expr: &Entity) -> Option<String> {
+        if self.macro_expansions.is_empty() || expr.get_kind() != EntityKind::CallExpr {
+            return None;
+        }
+        let loc = expr.get_location()?;
+        let (exp, fl) = (loc.get_expansion_location(), loc.get_file_location());
+        let path = exp.file?.get_path();
+        if (exp.line, exp.column) != (fl.line, fl.column) || fl.file?.get_path() != path {
+            return None;
+        }
+        self.macro_expansions
+            .get(&(path, exp.line, exp.column))
+            .cloned()
     }
 
     fn collect_tpl_inst(&mut self, e: Entity<'tu>) {
@@ -1303,6 +1394,7 @@ impl<'tu> Walker<'_, 'tu> {
                     at: at_of(&c),
                     recv_slot: None,
                     pending: Vec::new(),
+                    macro_name: None,
                 });
             }
         }
@@ -1418,6 +1510,7 @@ impl<'tu> Walker<'_, 'tu> {
                                 recv_class: class.get_usr().map(|u| u.0),
                             }),
                             pending: crate::tpl_inst::constraints(e, c, d),
+                            macro_name: None,
                         });
                     }
                 }
@@ -1506,6 +1599,7 @@ impl<'tu> Walker<'_, 'tu> {
                         at,
                         recv_slot: self.poly.receiver(c, r, e),
                         pending: Vec::new(),
+                        macro_name: self.macro_name_at(&c),
                     });
                 }
                 continue;
@@ -1522,6 +1616,7 @@ impl<'tu> Walker<'_, 'tu> {
                 at,
                 recv_slot: dynamic.then(|| self.poly.receiver(c, r, e)).flatten(),
                 pending: Vec::new(),
+                macro_name: self.macro_name_at(&c),
             });
         }
     }

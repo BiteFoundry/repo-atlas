@@ -43,8 +43,8 @@ pub mod vfs;
 use anyhow::{Context, bail};
 use atlas_extract::config::Config;
 use atlas_model::schema::{
-    Atlas, Base, BaseCommit, CallSite, Command, Confidence, Crate, Edge, EdgeContext, EdgeKind,
-    Function, Hub, Policy, Repo, SnapshotMeta,
+    Atlas, Base, BaseCommit, CallSite, Command, CompileConfig, Confidence, Crate, Edge,
+    EdgeContext, EdgeKind, Function, Hub, Policy, Repo, SnapshotMeta,
 };
 use indexmap::{IndexMap, IndexSet};
 use parse::{Call, Def, FnKind, ImplicitDtor, Scope, Sites, TemplateBinding, Tu, Unit};
@@ -72,6 +72,14 @@ pub struct Options<'a> {
 }
 
 /// Numbers about the result, for judging its quality (BUILD-GUIDE 2.8).
+/// A translation unit whose IR emission was skipped or failed (A6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IrSkipped {
+    pub unit: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildReport {
@@ -101,13 +109,25 @@ pub struct BuildReport {
     /// units with error diagnostics (their functions are still read)
     pub units_with_errors: usize,
     pub units_with_ir: usize,
+    /// Units eligible for IR emission (succeeded, failed, or skipped due to errors).
+    pub ir_eligible_units: usize,
+    /// Units skipped from IR emission because of AST errors or missing includes.
+    pub ir_skipped_for_errors: usize,
     /// Distinct selected targets with a successful IR unit.
     pub targets_collected: usize,
+    /// Uncapped count of units whose IR emission failed.
+    pub ir_error_count: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ir_errors: Vec<String>,
+    /// Units whose IR emission was skipped due to errors (capped at 50).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ir_skipped: Vec<IrSkipped>,
     /// Every eligible unit succeeded (including a clean build with no eligible units).
     /// AST failures or errors leave eligibility unknown and make this false.
     pub ir_complete: bool,
+    /// Error/fatal diagnostics broken down by category (A6).
+    #[serde(skip_serializing_if = "parse::ErrorCategories::is_empty")]
+    pub error_categories: parse::ErrorCategories,
     /// the first error messages, `unit: file:line: message`
     pub errors: Vec<String>,
     /// files with at least one function
@@ -712,6 +732,21 @@ impl Targets {
         self.list.iter().position(|t| t.name == name)
     }
 
+    /// Returns the index of target `name`, adding a non-executable synthetic target when absent
+    /// so header definitions outside any target's sources keep a stable folder target (A7).
+    fn ensure_folder_target(&mut self, name: String) -> usize {
+        if let Some(i) = self.index_of(&name) {
+            return i;
+        }
+        let i = self.list.len();
+        self.list.push(compdb::Target {
+            name,
+            executable: false,
+            ..Default::default()
+        });
+        i
+    }
+
     /// Each CMake target's link closure, itself included, through interface libraries as
     /// `context::apply` follows it (`links` holds no `add_dependencies`); none for folders.
     fn linked(&self) -> Vec<BTreeSet<usize>> {
@@ -719,6 +754,7 @@ impl Targets {
             return Vec::new();
         }
         let by_id: HashMap<&str, usize> = (self.list.iter().enumerate())
+            .filter(|(_, t)| !t.id.is_empty())
             .map(|(i, t)| (t.id.as_str(), i))
             .collect();
         (0..self.list.len())
@@ -726,7 +762,12 @@ impl Targets {
                 let (mut set, mut stack) = (BTreeSet::new(), vec![t]);
                 while let Some(u) = stack.pop() {
                     if set.insert(u) {
-                        stack.extend(self.list[u].links.iter().map(|id| by_id[id.as_str()]));
+                        stack.extend(
+                            self.list[u]
+                                .links
+                                .iter()
+                                .filter_map(|id| by_id.get(id.as_str()).copied()),
+                        );
                     }
                 }
                 set
@@ -1050,7 +1091,7 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         tool_version: Some(env!("CARGO_PKG_VERSION").into()),
     });
     let (atlas, tcl, py, mut report) = assemble(
-        o, &scope, &targets, &project, &units, gathered, &read, snapshot,
+        o, &scope, targets, &project, &units, gathered, &read, snapshot,
     );
     drop(overlay_vfs);
     report.compile_commands = cc.display().to_string();
@@ -1070,6 +1111,84 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         py,
         report,
         times,
+    })
+}
+
+/// Deterministic compile configuration derived strictly from compile-command arguments (A5).
+fn compile_config_of(units: &[(String, Unit)]) -> Option<CompileConfig> {
+    if units.is_empty() {
+        return None;
+    }
+    let mut explicit_targets: BTreeSet<String> = BTreeSet::new();
+    let mut units_with_target = 0usize;
+    let mut stds: BTreeSet<String> = BTreeSet::new();
+    let mut define_sets: BTreeSet<Vec<(String, String)>> = BTreeSet::new();
+    let mut common_defines: Option<BTreeMap<String, String>> = None;
+
+    for (_, unit) in units {
+        let mut unit_target: Option<String> = None;
+        let mut it = unit.args.iter().skip(1);
+        while let Some(arg) = it.next() {
+            if let Some(rest) = arg.strip_prefix("--target=") {
+                if !rest.is_empty() {
+                    unit_target = Some(rest.to_string());
+                }
+            } else if let Some(rest) = arg.strip_prefix("-target=") {
+                if !rest.is_empty() {
+                    unit_target = Some(rest.to_string());
+                }
+            } else if arg == "--target" || arg == "-target" {
+                if let Some(next) = it.next()
+                    && !next.is_empty()
+                {
+                    unit_target = Some(next.clone());
+                }
+            } else if let Some(std) = arg
+                .strip_prefix("-std=")
+                .or_else(|| arg.strip_prefix("--std="))
+                .or_else(|| arg.strip_prefix("/std:"))
+                && !std.is_empty()
+            {
+                stds.insert(std.to_string());
+            }
+        }
+        if let Some(t) = unit_target {
+            units_with_target += 1;
+            explicit_targets.insert(t);
+        }
+        let defs: BTreeMap<String, String> = active_defines(&unit.args).into_iter().collect();
+        define_sets.insert(defs.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        common_defines = Some(match common_defines {
+            None => defs,
+            Some(mut cur) => {
+                cur.retain(|k, v| defs.get(k) == Some(v));
+                cur
+            }
+        });
+    }
+
+    let target = (units_with_target == units.len() && explicit_targets.len() == 1)
+        .then(|| explicit_targets.into_iter().next())
+        .flatten();
+    let stds = (!stds.is_empty()).then(|| stds.into_iter().collect::<Vec<_>>());
+    let any_defines = define_sets.iter().any(|s| !s.is_empty());
+    let defines = common_defines
+        .map(|m| {
+            m.into_iter()
+                .map(|(k, v)| if v == "1" { k } else { format!("{k}={v}") })
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+    let define_sets = any_defines.then_some(define_sets.len() as u32);
+
+    if target.is_none() && stds.is_none() && defines.is_none() && define_sets.is_none() {
+        return None;
+    }
+    Some(CompileConfig {
+        target,
+        stds,
+        defines,
+        define_sets,
     })
 }
 
@@ -1237,6 +1356,8 @@ struct Gather {
     /// places and what only parsing and the cache read, and without the facts that repeat
     /// earlier ones (`Gather::add`)
     tus: Vec<Tu>,
+    /// unit → whether parsing failed, emitted error diagnostics, or missed an `#include` (A6)
+    unit_bad: Vec<bool>,
     /// unit → owning targets
     unit_owners: Vec<Vec<usize>>,
     /// unit → group: the units the same targets compile, all tests or all not (C-1)
@@ -1373,6 +1494,8 @@ impl Gather {
     /// Takes the next unit's result.
     fn add(&mut self, mut tu: Tu) {
         let ui = self.tus.len();
+        let bad = tu.failed.is_some() || tu.error_count > 0 || tu.missing_include;
+        self.unit_bad.push(bad);
         self.count(&mut tu);
         for v in std::mem::take(&mut tu.virtuals) {
             self.add_bases(ui, &v.usr, &v.overrides);
@@ -1441,6 +1564,7 @@ impl Gather {
                 }
             }
         }
+        report.error_categories.add(&tu.error_categories);
         tu.errors = Vec::new();
         let (s, sites) = (&mut tu.sites, &mut self.sites);
         sites.total += s.total;
@@ -1476,7 +1600,32 @@ impl Gather {
         match found {
             Some(i) => {
                 let m = &mut self.merged[i];
+                let incoming_clean = !self.unit_bad[ui];
+                let prev_all_bad = m.units.iter().all(|&u| self.unit_bad[u]);
                 m.units.push(ui);
+                let mut decl_site = d.decl_site;
+                let mut access = d.access;
+                if incoming_clean && prev_all_bad {
+                    // Prefer clean TU definition metadata over an earlier error TU's partial def,
+                    // while still keeping the union of calls, dtors, bindings, and qualifiers.
+                    m.def.kind = d.kind;
+                    m.def.template = d.template;
+                    m.def.scope = d.scope;
+                    m.def.namespaces = d.namespaces;
+                    m.def.name = d.name;
+                    m.def.params = d.params;
+                    m.def.start = d.start;
+                    m.def.end = d.end;
+                    m.def.body_line = d.body_line;
+                    m.def.internal = d.internal;
+                    m.def.comment = d.comment;
+                    if let Some(ds) = decl_site.take() {
+                        m.def.decl_site = Some(ds);
+                    }
+                    if let Some(acc) = access.take() {
+                        m.def.access = Some(acc);
+                    }
+                }
                 let (w, groups) = (&mut self.witnesses, &self.groups);
                 for c in calls {
                     let kept = self.kept_calls.entry((i, c.at)).or_default();
@@ -1532,11 +1681,11 @@ impl Gather {
                         }
                     }
                 }
-                if m.def.decl_site.is_none() && d.decl_site.is_some() {
-                    m.def.decl_site = d.decl_site;
+                if m.def.decl_site.is_none() && decl_site.is_some() {
+                    m.def.decl_site = decl_site;
                 }
-                if m.def.access.is_none() && d.access.is_some() {
-                    m.def.access = d.access;
+                if m.def.access.is_none() && access.is_some() {
+                    m.def.access = access;
                 }
                 for q in d.qualifiers {
                     if !m.def.qualifiers.contains(&q) {
@@ -1714,9 +1863,11 @@ fn cut_code(
     (codes, kept)
 }
 
-/// Give each function its file's target or, for a header, the nearest source target.
+/// Give each function its file's target or, for a header, the nearest source target; headers
+/// outside any target's directory (and all headers in folder mode) use their own top folder so
+/// IDs do not shift with the set of translation units (A7).
 fn function_targets(
-    targets: &Targets,
+    targets: &mut Targets,
     scope: &Scope,
     merged: &[Merged],
     unit_targets: &[Option<usize>],
@@ -1724,6 +1875,7 @@ fn function_targets(
 ) -> Vec<usize> {
     // C3-3: each target's sources made relative once, and the nearness of a target to a file
     // worked out once (a header's functions are many, and each was read by many units)
+    let cmake_count = targets.list.len();
     let rel_sources: Vec<Vec<String>> = if targets.from_cmake {
         targets
             .list
@@ -1733,67 +1885,51 @@ fn function_targets(
     } else {
         Vec::new()
     };
-    // Some compiler modes expose a header's template body only in the unit that instantiates
-    // it. Other definitions in that header still identify its including targets.
-    // header → including target → its units that read the header
-    let mut header_targets: HashMap<&str, HashMap<usize, HashSet<usize>>> = HashMap::new();
-    if targets.from_cmake {
-        for m in merged {
-            if !targets.by_file.contains_key(&m.def.file) {
-                let owners = header_targets.entry(&m.def.file).or_default();
-                for &u in &m.units {
-                    if let Some(t) = unit_targets[u] {
-                        owners.entry(t).or_default().insert(u);
-                    }
-                }
+    let mut header_owner: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(merged.len());
+    for m in merged {
+        let f = &m.def.file;
+        if let Some(ts) = targets.by_file.get(f) {
+            if let Some(t) = m
+                .units
+                .iter()
+                .find_map(|&u| unit_targets[u].filter(|t| ts.contains(t)))
+            {
+                out.push(t);
+                continue;
+            }
+            if let Some(&t) = ts.first() {
+                out.push(t);
+                continue;
             }
         }
-    }
-    let mut header_owner = HashMap::new();
-    merged
-        .iter()
-        .map(|m| {
-            let f = &m.def.file;
-            if let Some(ts) = targets.by_file.get(f) {
-                if let Some(t) = m
-                    .units
-                    .iter()
-                    .find_map(|&u| unit_targets[u].filter(|t| ts.contains(t)))
-                {
-                    return t;
-                }
-                if let Some(&t) = ts.first() {
-                    return t;
-                }
-            }
-            if !targets.from_cmake {
-                return targets.index_of(&top_folder(f, top)).unwrap_or(0);
-            }
-            *header_owner.entry(f.as_str()).or_insert_with(|| {
-                let nearest = rel_sources
-                    .iter()
-                    .enumerate()
-                    .filter(|(t, _)| targets.list[*t].kind != "INTERFACE_LIBRARY")
-                    .map(|(t, sources)| {
-                        let near = sources.iter().map(|s| shared_dirs(s, f)).max().unwrap_or(0);
-                        (near, std::cmp::Reverse(&targets.list[t].name), t)
-                    })
-                    .max();
-                match nearest {
-                    Some((near, _, t)) if near > 0 => t,
-                    // a header no target's sources are near (`include/<lib>/*.h`): a library
-                    // before a program, then the target more of whose units read it
-                    _ => header_targets[f.as_str()]
-                        .iter()
-                        .min_by_key(|&(&t, units)| {
-                            let t = &targets.list[t];
-                            (t.executable, std::cmp::Reverse(units.len()), &t.name)
-                        })
-                        .map_or(0, |(&t, _)| t),
-                }
+        if !targets.from_cmake {
+            let folder = top_folder(f, top);
+            out.push(targets.ensure_folder_target(folder));
+            continue;
+        }
+        if let Some(&t) = header_owner.get(f.as_str()) {
+            out.push(t);
+            continue;
+        }
+        let nearest = rel_sources
+            .iter()
+            .enumerate()
+            .take(cmake_count)
+            .filter(|(t, _)| targets.list[*t].kind != "INTERFACE_LIBRARY")
+            .map(|(t, sources)| {
+                let near = sources.iter().map(|s| shared_dirs(s, f)).max().unwrap_or(0);
+                (near, std::cmp::Reverse(targets.list[t].name.as_str()), t)
             })
-        })
-        .collect()
+            .max();
+        let owner = match nearest {
+            Some((near, _, t)) if near > 0 => t,
+            _ => targets.ensure_folder_target(top_folder(f, top)),
+        };
+        header_owner.insert(f.clone(), owner);
+        out.push(owner);
+    }
+    out
 }
 
 /// The functions' ids: target::namespace::class::name; overloads get their parameter types,
@@ -1866,6 +2002,7 @@ struct Site {
     kind: EdgeKind,
     inferred: bool,
     via: Option<String>,
+    macro_name: Option<String>,
 }
 
 /// The edges each function's calls make, per-edge context transition rules for specialized
@@ -1971,6 +2108,7 @@ fn direct_sites(
                     },
                     inferred: c.inferred || dynamic,
                     via: None,
+                    macro_name: c.macro_name.clone(),
                 });
                 // hubs count `call` edges, as Rust's do
                 if !dynamic {
@@ -1992,6 +2130,7 @@ fn direct_sites(
                             kind: EdgeKind::Dyn,
                             inferred: true,
                             via: None,
+                            macro_name: None,
                         });
                     }
                 }
@@ -2029,6 +2168,7 @@ fn direct_sites(
                         kind,
                         inferred: true,
                         via: Some("implicit dtor".to_string()),
+                        macro_name: None,
                     };
                     if dtor.base_cleanup {
                         base_cleanups.push((from, site));
@@ -2212,6 +2352,7 @@ fn resolve_template_contexts<'b>(
                     },
                     inferred: true,
                     via: Some("template receiver".to_string()),
+                    macro_name: None,
                 });
             }
         }
@@ -2226,6 +2367,7 @@ fn resolve_template_contexts<'b>(
                     kind: EdgeKind::Call,
                     inferred: true,
                     via: Some("template receiver".to_string()),
+                    macro_name: None,
                 });
             }
         }
@@ -2372,6 +2514,7 @@ fn edge_list(
             .map(|s| (s.to, s))
             .collect();
         let mut sites_by_to: HashMap<usize, Vec<CallSite>> = HashMap::new();
+        let mut macro_by_to: HashMap<usize, (u32, u32, &str)> = HashMap::new();
         for s in list {
             if let Some(a) = s.at
                 && a.line > 0
@@ -2381,13 +2524,27 @@ fn edge_list(
                     col: (a.col > 0).then_some(a.col),
                 });
             }
+            if s.kind == EdgeKind::Call
+                && !s.inferred
+                && let Some(name) = s.macro_name.as_deref()
+            {
+                let pos = s.at.map_or((u32::MAX, u32::MAX), |a| (a.line, a.col));
+                macro_by_to
+                    .entry(s.to)
+                    .and_modify(|cur| {
+                        if pos < (cur.0, cur.1) {
+                            *cur = (pos.0, pos.1, name);
+                        }
+                    })
+                    .or_insert((pos.0, pos.1, name));
+            }
         }
         for v in sites_by_to.values_mut() {
             v.sort_by_key(|c| (c.line, c.col.unwrap_or(0)));
             v.dedup();
         }
         for s in list {
-            let s = if s.kind == EdgeKind::Call {
+            let s = if matches!(s.kind, EdgeKind::Call | EdgeKind::Dyn) {
                 concurrent.get(&s.to).copied().unwrap_or(s)
             } else {
                 s
@@ -2397,7 +2554,14 @@ fn edge_list(
             }
             let is_certain = s.kind == EdgeKind::Call && certain.contains(&s.to);
             let inferred = s.inferred && !is_certain;
-            let via = if is_certain { None } else { s.via.clone() };
+            let mut via = if is_certain { None } else { s.via.clone() };
+            if s.kind == EdgeKind::Call
+                && !inferred
+                && via.is_none()
+                && let Some(&(_, _, name)) = macro_by_to.get(&s.to)
+            {
+                via = Some(format!("macro:{name}"));
+            }
             let ctx = edge_ctxs.get(&(from, s.to)).cloned();
             let call_sites = sites_by_to.remove(&s.to).filter(|v| !v.is_empty());
             report.inferred_edges += usize::from(inferred);
@@ -2411,10 +2575,45 @@ fn edge_list(
                 conf: inferred.then_some(Confidence::Inferred),
                 ctx,
                 sites: call_sites,
+                candidates: None,
             });
         }
     }
     edges
+}
+
+/// Populates `Edge.candidates` on final `dyn` edges after context pruning (A4).
+/// Each `dyn` edge with recorded call sites gets the minimum number of `dyn` edges sharing
+/// `(from, site)` across its sites; edges without call sites omit `candidates`.
+fn populate_dyn_candidates(edges: &mut [Edge]) {
+    let mut by_site: HashMap<(&str, u32, Option<u32>), u32> = HashMap::new();
+    for e in edges.iter() {
+        if e.kind != EdgeKind::Dyn {
+            continue;
+        }
+        let Some(sites) = e.sites.as_deref() else {
+            continue;
+        };
+        for s in sites {
+            *by_site.entry((e.from.as_str(), s.line, s.col)).or_default() += 1;
+        }
+    }
+    let counts: Vec<Option<u32>> = edges
+        .iter()
+        .map(|e| {
+            if e.kind != EdgeKind::Dyn {
+                return None;
+            }
+            let sites = e.sites.as_deref()?;
+            sites
+                .iter()
+                .filter_map(|s| by_site.get(&(e.from.as_str(), s.line, s.col)).copied())
+                .min()
+        })
+        .collect();
+    for (e, c) in edges.iter_mut().zip(counts) {
+        e.candidates = c;
+    }
 }
 
 /// The fewest plain callers that make a function a hub: the top [`HUB_SHARE`] of the called
@@ -2685,6 +2884,7 @@ fn merge_mono_ir<'a>(
             kind: e.kind,
             inferred: e.inferred,
             via: e.via.clone(),
+            macro_name: None,
         });
     }
     let Some(scan) = scan else {
@@ -2733,6 +2933,7 @@ fn merge_mono_ir<'a>(
                     kind: EdgeKind::Call,
                     inferred: !direct,
                     via: (!direct).then(|| "mono".to_string()),
+                    macro_name: None,
                 });
             }
         }
@@ -2751,6 +2952,7 @@ fn function_records(
     call_sites: &[u64],
     recovered: &HashSet<(&str, u32)>,
     unresolved_indirect: &HashMap<usize, u32>,
+    unit_bad: &[bool],
     c2: &tests_api::Found,
     report: &mut BuildReport,
 ) -> Vec<Function> {
@@ -2790,6 +2992,7 @@ fn function_records(
         let indirect_calls = unresolved_indirect.get(&i).copied().unwrap_or(0);
         let end_line = (d.end.line >= d.start.line).then_some(d.end.line);
         let meta = extract_meta::meta_of(d);
+        let partial = (!m.units.is_empty() && m.units.iter().all(|&u| unit_bad[u])).then_some(true);
         functions.push(Function {
             id: p.ids[i].clone(),
             symbol: Some(d.usr.clone()),
@@ -2809,6 +3012,7 @@ fn function_records(
             unresolved_calls: Some(unresolved_calls),
             indirect_calls: Some(indirect_calls),
             meta,
+            partial,
         });
     }
     report.files = files.len();
@@ -2975,7 +3179,7 @@ fn build_commands(
 fn assemble(
     o: &Options,
     scope: &Scope,
-    targets: &Targets,
+    mut targets: Targets,
     project: &tests_api::Project,
     units: &[(String, Unit)],
     gathered: Gather,
@@ -2997,6 +3201,7 @@ fn assemble(
         mut merged,
         bases,
         mut tus,
+        unit_bad,
         unit_owners,
         groups,
         witnesses,
@@ -3009,19 +3214,55 @@ fn assemble(
         targets_from: targets.from.into(),
         ..report
     };
+    const IR_SKIPPED_KEPT: usize = 50;
     let mut collected = HashSet::<usize>::new();
     for (tu, target) in tus.iter().zip(&unit_targets) {
         if tu.ir.is_some() {
             report.units_with_ir += 1;
+            report.ir_eligible_units += 1;
             collected.extend(target);
-        } else if let Some(err) = &tu.ir_error
-            && report.ir_errors.len() < ERRORS_KEPT
-        {
-            report.ir_errors.push(format!("{}: {err}", tu.file));
+        } else if let Some(err) = &tu.ir_error {
+            report.ir_eligible_units += 1;
+            report.ir_error_count += 1;
+            if report.ir_errors.len() < ERRORS_KEPT {
+                report.ir_errors.push(format!("{}: {err}", tu.file));
+            }
+            if report.ir_skipped.len() < IR_SKIPPED_KEPT {
+                report.ir_skipped.push(IrSkipped {
+                    unit: tu.file.clone(),
+                    reason: format!("ir_error: {err}"),
+                });
+            }
+        } else if tu.ir_skipped {
+            report.ir_eligible_units += 1;
+            report.ir_skipped_for_errors += 1;
+            if report.ir_skipped.len() < IR_SKIPPED_KEPT {
+                let reason = if tu.missing_include {
+                    "missing_include"
+                } else if tu.error_count > 0 {
+                    "ast_errors"
+                } else {
+                    "skipped"
+                };
+                report.ir_skipped.push(IrSkipped {
+                    unit: tu.file.clone(),
+                    reason: reason.into(),
+                });
+            }
+        } else if let Some(fail) = &tu.failed {
+            report.ir_eligible_units += 1;
+            report.ir_skipped_for_errors += 1;
+            if report.ir_skipped.len() < IR_SKIPPED_KEPT {
+                report.ir_skipped.push(IrSkipped {
+                    unit: tu.file.clone(),
+                    reason: format!("parse_failed: {fail}"),
+                });
+            }
         }
     }
     report.targets_collected = collected.len();
-    report.ir_complete = report.ir_errors.is_empty()
+    report.ir_complete = report.ir_error_count == 0
+        && report.ir_skipped_for_errors == 0
         && report.failed_units.is_empty()
         && report.units_with_errors == 0;
     let lang = if tus.iter().all(|t| t.c) { "c" } else { "cpp" };
@@ -3029,7 +3270,8 @@ fn assemble(
     let (codes, kept) = cut_code(&mut merged, read);
     laps.lap("code");
     // 2. targets
-    let target_of = function_targets(targets, scope, &merged, &unit_targets, &top);
+    let target_of = function_targets(&mut targets, scope, &merged, &unit_targets, &top);
+    let targets = &targets;
     laps.lap("targets");
     // tests and the code only tests use leave the graph (C2-2)
     let mut c2 = tests_api::Found::new(&tests_api::Input {
@@ -3112,6 +3354,7 @@ fn assemble(
             kind: e.kind,
             inferred: e.inferred,
             via: e.via.clone(),
+            macro_name: None,
         });
     }
     report_sites(&mut report, &sites, unresolved_at, &recovered);
@@ -3140,6 +3383,7 @@ fn assemble(
         &call_sites,
         &recovered,
         &ind.unresolved_by_owner,
+        &unit_bad,
         &c2,
         &mut report,
     );
@@ -3173,6 +3417,7 @@ fn assemble(
         &out,
         &mut report,
     );
+    populate_dyn_candidates(&mut edges);
     let used: HashSet<&str> = functions.iter().map(|f| f.krate.as_str()).collect();
     let crates: Vec<Crate> = targets
         .list
@@ -3193,6 +3438,7 @@ fn assemble(
         repo: repo_record(&o.repo, cfg, lang),
         index: None,
         snapshot,
+        compile_config: compile_config_of(units),
         crates,
         base: Base {
             test_coverage: None,
@@ -3256,8 +3502,12 @@ pub fn text(b: &Built) -> String {
     );
     if r.units_with_ir > 0 || !r.ir_complete {
         s.push_str(&format!(
-            "IR 번역 단위 {}, 타깃 {}, 수집 완료 {}\n",
-            r.units_with_ir, r.targets_collected, r.ir_complete
+            "IR 번역 단위 {}/{}, 오류 건너뜀 {}, 타깃 {}, 수집 완료 {}\n",
+            r.units_with_ir,
+            r.ir_eligible_units,
+            r.ir_skipped_for_errors,
+            r.targets_collected,
+            r.ir_complete
         ));
         if let Some(err) = r.ir_errors.first() {
             s.push_str(&format!("{err}\n"));
@@ -3301,8 +3551,17 @@ pub fn text(b: &Built) -> String {
         ));
     }
     if r.units_with_errors > 0 {
+        let cats = &r.error_categories;
+        let cat_note = if !cats.is_empty() {
+            format!(
+                " [헤더 없음 {}, 미선언 {}, 기타 {}]",
+                cats.missing_header, cats.undeclared, cats.other
+            )
+        } else {
+            String::new()
+        };
         s.push_str(&format!(
-            "오류가 난 번역 단위 {} (함수는 읽음). 처음 것: {}\n",
+            "오류가 난 번역 단위 {}{cat_note} (함수는 읽음). 처음 것: {}\n",
             r.units_with_errors,
             r.errors.first().map_or("", String::as_str)
         ));
@@ -3374,7 +3633,7 @@ mod tests {
     }
 
     #[test]
-    fn a_header_near_no_sources_goes_to_the_library_most_units_read() {
+    fn a_header_near_no_sources_uses_its_top_folder() {
         let root = std::env::temp_dir();
         let target = |name: &str, executable, source: &str| compdb::Target {
             name: name.into(),
@@ -3382,7 +3641,7 @@ mod tests {
             sources: vec![root.join(source)],
             ..Default::default()
         };
-        let targets = Targets {
+        let mut targets = Targets {
             list: vec![
                 target("a_bin", true, "tools/a.cc"),
                 target("y_lib", false, "util/y.cc"),
@@ -3434,8 +3693,8 @@ mod tests {
             ..Scope::default()
         };
         let units = [Some(0), Some(1), Some(2), Some(2)];
-        let got = function_targets(&targets, &scope, &merged, &units, "top");
-        assert_eq!(targets.list[got[0]].name, "z_lib");
+        let got = function_targets(&mut targets, &scope, &merged, &units, "top");
+        assert_eq!(targets.list[got[0]].name, "include");
     }
 
     #[test]
@@ -3453,7 +3712,7 @@ mod tests {
             sources: vec![root.join(src)],
             ..Default::default()
         };
-        let targets = Targets {
+        let mut targets = Targets {
             list: vec![
                 target("cli", true, "src/cli/main.c"),
                 target("util", false, "src/util/alloc.h"),
@@ -3526,7 +3785,7 @@ mod tests {
             ..Scope::default()
         };
         let units = [Some(0), Some(2), Some(3)];
-        let got = function_targets(&targets, &scope, &merged, &units, "top");
+        let got = function_targets(&mut targets, &scope, &merged, &units, "top");
         assert_eq!(targets.list[got[0]].name, "util");
         assert_eq!(targets.list[got[1]].name, "prod_a");
         assert_eq!(targets.list[got[2]].name, "prod_b");
@@ -3538,5 +3797,102 @@ mod tests {
         assert_eq!(shared_dirs("a/c.h", "b/d.cpp"), 0);
         assert_eq!(top_folder("src/x.c", "r"), "src");
         assert_eq!(top_folder("x.c", "r"), "r");
+    }
+
+    #[test]
+    fn compile_config_is_deterministic_from_args_only() {
+        let mk = |file: &str, args: &[&str]| {
+            (
+                file.to_string(),
+                Unit {
+                    file: PathBuf::from(file),
+                    dir: PathBuf::from("/repo"),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    outputs: Vec::new(),
+                },
+            )
+        };
+        let u1 = mk(
+            "a.cpp",
+            &[
+                "clang++",
+                "--target=x86_64-linux-gnu",
+                "-std=c++20",
+                "-DCOMMON=1",
+                "-DVER=2",
+                "-DONLY_A",
+            ],
+        );
+        let u2 = mk(
+            "b.c",
+            &[
+                "clang",
+                "-target",
+                "x86_64-linux-gnu",
+                "-std=c11",
+                "-DCOMMON",
+                "-DVER=2",
+                "-DONLY_B",
+                "-UONLY_A",
+            ],
+        );
+        let fwd = compile_config_of(&[u1.clone(), u2.clone()]).unwrap();
+        let rev = compile_config_of(&[u2, u1]).unwrap();
+        assert_eq!(fwd, rev);
+        assert_eq!(fwd.target.as_deref(), Some("x86_64-linux-gnu"));
+        assert_eq!(
+            fwd.stds.as_deref(),
+            Some(&["c++20".to_string(), "c11".to_string()][..])
+        );
+        assert_eq!(
+            fwd.defines.as_deref(),
+            Some(&["COMMON".to_string(), "VER=2".to_string()][..])
+        );
+        assert_eq!(fwd.define_sets, Some(2));
+    }
+
+    #[test]
+    fn populate_dyn_candidates_uses_min_across_sites_and_skips_siteless() {
+        let mk_edge = |from: &str, to: &str, kind: EdgeKind, sites: Option<Vec<CallSite>>| Edge {
+            from: from.into(),
+            to: to.into(),
+            kind,
+            cond: None,
+            via: None,
+            conf: Some(Confidence::Inferred),
+            ctx: None,
+            sites,
+            candidates: None,
+        };
+        let site = |line, col| CallSite {
+            line,
+            col: Some(col),
+        };
+        let mut edges = vec![
+            // site (10, 5) has 2 dyn targets (A, B); site (20, 5) has 3 dyn targets (A, B, C)
+            mk_edge(
+                "f",
+                "A",
+                EdgeKind::Dyn,
+                Some(vec![site(10, 5), site(20, 5)]),
+            ),
+            mk_edge(
+                "f",
+                "B",
+                EdgeKind::Dyn,
+                Some(vec![site(10, 5), site(20, 5)]),
+            ),
+            mk_edge("f", "C", EdgeKind::Dyn, Some(vec![site(20, 5)])),
+            // siteless dyn edge (e.g., implicit dtor) must omit candidates
+            mk_edge("f", "D", EdgeKind::Dyn, None),
+            // call edge at same site must not inflate dyn count or get candidates
+            mk_edge("f", "E", EdgeKind::Call, Some(vec![site(10, 5)])),
+        ];
+        populate_dyn_candidates(&mut edges);
+        assert_eq!(edges[0].candidates, Some(2));
+        assert_eq!(edges[1].candidates, Some(2));
+        assert_eq!(edges[2].candidates, Some(3));
+        assert_eq!(edges[3].candidates, None);
+        assert_eq!(edges[4].candidates, None);
     }
 }

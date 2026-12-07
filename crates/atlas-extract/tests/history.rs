@@ -50,6 +50,7 @@ fn changed(a: &Atlas) -> Atlas {
         conf: None,
         ctx: None,
         sites: None,
+        candidates: None,
     });
     let e = b
         .base

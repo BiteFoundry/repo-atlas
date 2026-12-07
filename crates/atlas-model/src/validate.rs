@@ -112,6 +112,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("repo", Ty::Obj("repo"), Checked),
             ("index", Ty::Obj("index"), Optional),
             ("snapshot", Ty::Obj("snapshot"), Optional),
+            ("compileConfig", Ty::Obj("compileConfig"), Optional),
             ("crates", Ty::Arr(&CRATE), Required),
             ("base", Ty::Obj("base"), Checked),
             ("commits", Ty::Arr(&COMMIT), Optional),
@@ -137,6 +138,12 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("id", STR, Required),
             ("label", STR, Optional),
             ("toolVersion", STR, Optional),
+        ],
+        "compileConfig" => &[
+            ("target", STR, Optional),
+            ("stds", Ty::Arr(&STR), Optional),
+            ("defines", Ty::Arr(&STR), Optional),
+            ("defineSets", U32, Optional),
         ],
         "crate" => &[("id", STR, Required), ("name", STR, Checked)],
         "testPackage" => &[
@@ -177,6 +184,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("unresolvedCalls", U32, Optional),
             ("indirectCalls", U32, Optional),
             ("meta", Ty::Obj("symbolMeta"), Optional),
+            ("partial", Ty::Bool, Optional),
         ],
         "symbolMeta" => &[
             ("access", STR, Optional),
@@ -200,6 +208,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("conf", STR, Checked),
             ("ctx", Ty::Arr(&EDGE_CTX), Optional),
             ("sites", Ty::Arr(&CALL_SITE), Optional),
+            ("candidates", U32, Optional),
         ],
         "edgeCtx" => &[("from", STR, Optional), ("to", STR, Optional)],
         "callSite" => &[("line", U32, Required), ("col", U32, Optional)],

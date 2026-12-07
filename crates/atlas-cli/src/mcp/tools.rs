@@ -201,6 +201,9 @@ fn head(s: &Session<'_>, atlas: &Atlas) -> Value {
     if let Some(at) = s.loaded_at {
         snapshot["loadedAt"] = json!(at);
     }
+    if let Some(overlay) = &s.overlay {
+        snapshot["overlay"] = overlay.clone();
+    }
     json!({
         "project": atlas.repo.name,
         "lang": atlas.repo.lang.as_deref().unwrap_or("rust"),
@@ -222,6 +225,10 @@ fn not_found(s: &Session<'_>, atlas: &Atlas, target: &str) -> Value {
 /// Whether the function's listed callees are all of them, for the build configuration and scope
 /// indexed.
 fn completeness(f: &Function) -> &'static str {
+    // seen only in translation units with errors: calls may be missing whatever the counts say
+    if f.partial == Some(true) {
+        return "lower_bound";
+    }
     match (f.unresolved_calls, f.indirect_calls) {
         (Some(0), Some(0)) => "exact_within_scope",
         (Some(_), Some(_)) => "lower_bound",
@@ -295,11 +302,12 @@ fn search(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
 }
 
 /// The function `target` names: its id, else the only function with that symbol (USR), else the
-/// only one with that name. None when no function has it.
-fn resolve<'a>(
+/// only one with that name. None when no function has it; the error lists the functions of one
+/// name.
+pub(crate) fn resolve<'a>(
     view: &View<'a>,
     target: &str,
-) -> Result<Option<(&'a str, &'a Function)>, ToolCallResult> {
+) -> Result<Option<(&'a str, &'a Function)>, String> {
     let functions = &view.snapshot.functions;
     if let Some((&id, &f)) = functions.get_key_value(target) {
         return Ok(Some((id, f)));
@@ -326,11 +334,11 @@ fn resolve<'a>(
                     format!("{id} ({}, {}:{}) {signature}", f.krate, f.file, f.line)
                 })
                 .collect();
-            Err(ToolCallResult::ToolError(format!(
+            Err(format!(
                 "이름이 {target}인 함수 {}개, id로 다시 호출:\n{}",
                 all.len(),
                 lines.join("\n")
-            )))
+            ))
         }
     }
 }
@@ -341,7 +349,7 @@ fn trace<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, args: &Args) -> Ou
     let direct_only = flag(args, "direct_only")?;
     let offset = count(args, "offset", 0)?;
     let limit = count(args, "limit", 50)?;
-    let Some((id, f)) = resolve(view, target)? else {
+    let Some((id, f)) = resolve(view, target).map_err(ToolCallResult::ToolError)? else {
         return Ok(not_found(s, atlas, target));
     };
     let mut t = function(f);
@@ -350,6 +358,9 @@ fn trace<'a>(s: &Session<'a>, atlas: &Atlas, view: &View<'a>, args: &Args) -> Ou
     }
     if let Some(l) = &f.lib_trait {
         t["libTrait"] = json!(l);
+    }
+    if f.partial == Some(true) {
+        t["partial"] = json!(true);
     }
     let mut out = head(s, atlas);
     let Some(command) = command else {
@@ -429,7 +440,7 @@ fn symbol(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
     let target = required(args, "target")?;
     let mut out = head(s, atlas);
     out["found"] = json!(true);
-    let Some((_, f)) = resolve(view, target)? else {
+    let Some((_, f)) = resolve(view, target).map_err(ToolCallResult::ToolError)? else {
         // a pure virtual or declared-only method has no record, only the overrides naming it
         let (Some(o), by) = overriders(view, |o| o.symbol == target || o.name == target) else {
             return Ok(not_found(s, atlas, target));
@@ -443,6 +454,12 @@ fn symbol(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
     let mut record = json!(f);
     for k in ["code", "hash", "keywords", "doc"] {
         record.as_object_mut().expect("a function").shift_remove(k);
+    }
+    if f.partial == Some(false) {
+        record
+            .as_object_mut()
+            .expect("a function")
+            .shift_remove("partial");
     }
     record["signature"] = json!(extract_signature(&f.code));
     out["function"] = record;
@@ -1523,8 +1540,8 @@ mod tests {
         assert_eq!(
             dyns,
             [
-                &json!({"to": disk, "kind": "dyn", "conf": "inferred", "sites": [{"line": 21, "col": 48}]}),
-                &json!({"to": mem, "kind": "dyn", "conf": "inferred", "sites": [{"line": 21, "col": 48}]})
+                &json!({"to": disk, "kind": "dyn", "conf": "inferred", "sites": [{"line": 21, "col": 48}], "candidates": 2}),
+                &json!({"to": mem, "kind": "dyn", "conf": "inferred", "sites": [{"line": 21, "col": 48}], "candidates": 2})
             ]
         );
         assert!(

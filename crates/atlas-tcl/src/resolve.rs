@@ -269,6 +269,7 @@ impl Graph {
             unresolved_calls: None,
             indirect_calls: None,
             meta: None,
+            partial: None,
         };
         self.functions.insert(id.clone(), function);
         id
@@ -447,6 +448,7 @@ impl Graph {
             via: via.map(str::to_owned),
             conf: via.map(|_| Confidence::Inferred),
             sites: None,
+            candidates: None,
         };
         self.edges.insert((from.into(), to.into(), kind), edge);
     }

@@ -6,10 +6,12 @@ mod build;
 mod chart;
 mod diff;
 mod diff_data;
+mod gate;
 mod mcp;
 mod merge;
 mod mir;
 mod scip_cache;
+mod update;
 
 use anyhow::Context;
 use atlas_model::{Report, validate};
@@ -87,7 +89,14 @@ enum Command {
         /// repo-atlas build --report로 만든 JSON 보고서 파일 (선택)
         #[arg(long)]
         report: Option<PathBuf>,
+        /// repo-atlas update로 만든 개인 작업 공간 delta (선택). 파일이 바뀌면 다음 호출에서 다시 읽고, 아직 없으면 기준 데이터만 보임
+        #[arg(long)]
+        delta: Option<PathBuf>,
     },
+    /// 기준 atlas-data와 지금의 C/C++ 작업 트리를 비교해 delta(repo-atlas-delta/1)를 쓴다. mcp --delta가 읽음
+    Update(update::UpdateArgs),
+    /// atlas-data와 빌드 보고서가 품질 기준을 넘는지 검사한다 (CI용). 기준 미달이면 종료 코드 1, 인자나 파일 문제면 2
+    Gate(gate::GateArgs),
     /// build가 C/C++ 번역 단위를 나눠 파싱할 때 돌리는 프로세스. 표준 입력의 작업을 파싱해 표준 출력에 씀
     #[command(hide = true)]
     CppWorker,
@@ -591,6 +600,43 @@ struct CppMore<'a> {
     cpp: CppArgs,
 }
 
+/// One C/C++ snapshot with its Tcl, Python and TS bridges merged in: what `build` writes and
+/// `update` compares.
+fn cpp_snapshot(
+    options: &atlas_cpp::Options,
+    extra: &atlas_cpp::Extra,
+) -> anyhow::Result<atlas_cpp::Built> {
+    let (dir, exclude) = (&options.dir, &options.config.exclude);
+    let mut b = atlas_cpp::build_with(options, extra)?;
+    let bridge_start = std::time::Instant::now();
+    let ran_bridge = !b.tcl.is_empty() || !b.py.is_empty() || merge::can_bridge_ts(&b.atlas);
+    if !b.tcl.is_empty() {
+        let tcl = atlas_tcl::build(&atlas_tcl::Options {
+            dir: dir.clone(),
+            repo: options.repo.clone(),
+            commit: options.commit.clone(),
+            exclude: exclude.clone(),
+        })?;
+        merge::merge_tcl(&mut b, &tcl);
+        merge::ensure_cpp_tcl_commands(&mut b, &tcl.export);
+    }
+    if !b.py.is_empty() {
+        let py = atlas_py::build(&atlas_py::Options {
+            dir: dir.clone(),
+            repo: options.repo.clone(),
+            commit: options.commit.clone(),
+            exclude: exclude.clone(),
+        })?;
+        merge::merge_py(&mut b, py);
+    }
+    merge::build_and_merge_ts(&mut b.atlas, dir, exclude)?;
+    if ran_bridge {
+        b.times
+            .push(("브리지", bridge_start.elapsed().as_secs_f64()));
+    }
+    Ok(b)
+}
+
 /// `build` of a C/C++ repository (docs/PLAN-cpp.md, BUILD-GUIDE 2.8).
 fn build_cpp(
     dir: &Path,
@@ -680,7 +726,7 @@ fn build_cpp(
     }
     let (mut built, summary) = match range {
         None => {
-            let mut b = atlas_cpp::build_with(
+            let b = cpp_snapshot(
                 &options,
                 &atlas_cpp::Extra {
                     cache: cache.as_ref(),
@@ -694,33 +740,6 @@ fn build_cpp(
                     clang_resource_dir: more.cpp.clang_resource_dir,
                 },
             )?;
-            let bridge_start = std::time::Instant::now();
-            let ran_bridge =
-                !b.tcl.is_empty() || !b.py.is_empty() || merge::can_bridge_ts(&b.atlas);
-            if !b.tcl.is_empty() {
-                let tcl = atlas_tcl::build(&atlas_tcl::Options {
-                    dir: dir.to_path_buf(),
-                    repo: options.repo.clone(),
-                    commit: options.commit.clone(),
-                    exclude: config.exclude.clone(),
-                })?;
-                merge::merge_tcl(&mut b, &tcl);
-                merge::ensure_cpp_tcl_commands(&mut b, &tcl.export);
-            }
-            if !b.py.is_empty() {
-                let py = atlas_py::build(&atlas_py::Options {
-                    dir: dir.to_path_buf(),
-                    repo: options.repo.clone(),
-                    commit: options.commit.clone(),
-                    exclude: config.exclude.clone(),
-                })?;
-                merge::merge_py(&mut b, py);
-            }
-            merge::build_and_merge_ts(&mut b.atlas, dir, &config.exclude)?;
-            if ran_bridge {
-                b.times
-                    .push(("브리지", bridge_start.elapsed().as_secs_f64()));
-            }
             let t = atlas_cpp::text(&b);
             (b, t)
         }
@@ -943,12 +962,19 @@ fn run(cli: Cli) -> Result<(), Failure> {
             &mut stdout,
         ),
         Command::Tui { file } => run_tui(&file),
-        Command::Mcp { file, report } => mcp::run(
+        Command::Mcp {
+            file,
+            report,
+            delta,
+        } => mcp::run(
             &file,
             report.as_deref(),
+            delta.as_deref(),
             std::io::stdin().lock(),
             &mut stdout,
         ),
+        Command::Update(args) => update::run(args, &mut stdout),
+        Command::Gate(args) => gate::run(&args, &mut stdout),
         Command::Pack {
             file,
             out,

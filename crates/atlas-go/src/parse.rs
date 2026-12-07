@@ -391,6 +391,7 @@ impl GoFile {
             unresolved_calls: None,
             indirect_calls: None,
             meta: None,
+            partial: None,
         }
     }
 }
