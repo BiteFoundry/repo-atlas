@@ -609,6 +609,12 @@ fn cpp_snapshot(
     let (dir, exclude) = (&options.dir, &options.config.exclude);
     let mut b = atlas_cpp::build_with(options, extra)?;
     let bridge_start = std::time::Instant::now();
+    let tcl_test_globs = options
+        .config
+        .tcl
+        .as_ref()
+        .map(|t| t.test_globs.clone())
+        .unwrap_or_default();
     let ran_bridge = !b.tcl.is_empty() || !b.py.is_empty() || merge::can_bridge_ts(&b.atlas);
     if !b.tcl.is_empty() {
         let tcl = atlas_tcl::build(&atlas_tcl::Options {
@@ -616,10 +622,12 @@ fn cpp_snapshot(
             repo: options.repo.clone(),
             commit: options.commit.clone(),
             exclude: exclude.clone(),
+            test_globs: tcl_test_globs,
         })?;
         merge::merge_tcl(&mut b, &tcl);
         merge::ensure_cpp_tcl_commands(&mut b, &tcl.export);
     }
+    merge::apply_cpp_surfaces(&mut b);
     if !b.py.is_empty() {
         let py = atlas_py::build(&atlas_py::Options {
             dir: dir.clone(),
@@ -870,11 +878,17 @@ fn build_script_lang(
     };
     let (atlas, files) = match lang {
         Lang::Tcl => {
+            let test_globs = config
+                .tcl
+                .as_ref()
+                .map(|t| t.test_globs.clone())
+                .unwrap_or_default();
             let mut built = atlas_tcl::build(&atlas_tcl::Options {
                 dir: dir.to_path_buf(),
                 repo,
                 commit,
                 exclude: config.exclude,
+                test_globs,
             })?;
             merge::ensure_tcl_commands(&mut built.atlas, &built.export);
             (built.atlas, built.files)

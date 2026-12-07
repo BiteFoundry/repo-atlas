@@ -57,6 +57,59 @@ pub struct Config {
     pub ui: Option<UiConfig>,
     pub index: Option<IndexConfig>,
     pub cpp: Option<CppConfig>,
+    pub tcl: Option<TclConfig>,
+}
+
+/// `[tcl]`: Tcl indexing and static test discovery options (C7).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TclConfig {
+    /// Glob patterns matching Tcl test scripts whose command invocations map directly into
+    /// `Test.entry` handler IDs instead of creating graph function nodes.
+    #[serde(default)]
+    pub test_globs: Vec<String>,
+}
+
+/// Custom C/C++ command registrar pattern for `[cpp.command_registrars]` (C8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandRegistrar {
+    /// Function name or glob pattern (e.g. `"register_cmd"`, `"*_register_command"`).
+    pub function: String,
+    /// 0-based argument index carrying the literal command name string.
+    pub name_arg: usize,
+    /// 0-based argument index carrying the C/C++ handler function pointer/reference.
+    pub handler_arg: usize,
+}
+
+/// Application variable registration and read patterns for `[cpp.app_vars]` (C8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppVarConfig {
+    /// Function names or glob patterns that define/register an app variable.
+    #[serde(default)]
+    pub define_fns: Vec<String>,
+    /// Function names or glob patterns that read an app variable.
+    #[serde(default)]
+    pub read_fns: Vec<String>,
+    /// 0-based argument index of the variable name literal (default: 0).
+    #[serde(default)]
+    pub name_arg: Option<usize>,
+    /// Optional 0-based argument index of a write-check callback handler on `define_fns`.
+    #[serde(default)]
+    pub check_arg: Option<usize>,
+}
+
+/// Message emission patterns for `[cpp.messages]` (C8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageConfig {
+    /// Function names or glob patterns that emit a diagnostic/user message.
+    #[serde(default)]
+    pub emit_fns: Vec<String>,
+    /// 0-based argument index of the message ID literal (default: 0).
+    #[serde(default)]
+    pub id_arg: Option<usize>,
 }
 
 /// `[cpp]`: how a C or C++ repository is indexed. Rust builds do not read it.
@@ -92,6 +145,13 @@ pub struct CppConfig {
     pub clang_resource_dir: Option<String>,
     /// optional comment labels prioritized for function summaries (e.g. `["ABSTRACT:", "PURPOSE:"]`)
     pub summary_labels: Option<Vec<String>>,
+    /// custom command registrar patterns for external surfaces (C8)
+    #[serde(default)]
+    pub command_registrars: Vec<CommandRegistrar>,
+    /// application variable definition/read patterns for external surfaces (C8)
+    pub app_vars: Option<AppVarConfig>,
+    /// message emission patterns for external surfaces (C8)
+    pub messages: Option<MessageConfig>,
 }
 
 /// `[index]`: the cargo feature options for indexing, as on cargo's command line.

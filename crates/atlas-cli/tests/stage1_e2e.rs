@@ -1,4 +1,4 @@
-//! Stage 1 end-to-end CLI + MCP 5-tool + `scripts/eval_cl.py` verification on a real C++ build.
+//! Stage 1 end-to-end CLI + MCP 7-tool + `scripts/eval_cl.py` verification on a real C++ build.
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -83,8 +83,9 @@ impl McpProc {
 }
 
 /// Test 4: Real Stage 1 C++ build (`--snapshot-id`, `--overlay`) -> `diff-data` -> `eval_cl.py` ->
-/// live `repo-atlas mcp` across all 5 tools (`atlas_search`, `atlas_trace`, `atlas_coverage`,
-/// `atlas_symbol` incl. pure-virtual `declaredOnly`, `atlas_graph_diff`).
+/// live `repo-atlas mcp` across all 7 tools (`atlas_search`, `atlas_trace`, `atlas_coverage`,
+/// `atlas_symbol` incl. pure-virtual `declaredOnly`, `atlas_graph_diff`, `atlas_impact` and
+/// `atlas_tests_for` incl. pure-virtual expansion).
 #[test]
 fn test4_stage1_cli_overlay_eval_cl_and_mcp_five_tools() {
     let root = temp_dir("mcp5");
@@ -268,7 +269,7 @@ fn test4_stage1_cli_overlay_eval_cl_and_mcp_five_tools() {
     assert_eq!(eval_val["removed"]["precision"], json!(1.0), "{eval_val}");
     assert_eq!(eval_val["removed"]["recall"], json!(1.0), "{eval_val}");
 
-    // 4. Live MCP server across all 5 tools.
+    // 4. Live MCP server across all 7 tools.
     let mut mcp = McpProc::start(&head_json);
     mcp.send(&json!({
         "jsonrpc": "2.0",
@@ -286,6 +287,13 @@ fn test4_stage1_cli_overlay_eval_cl_and_mcp_five_tools() {
         .expect("instructions");
     assert!(instr.contains("direct_only"), "{instr}");
     mcp.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    mcp.send(&json!({"jsonrpc": "2.0", "id": 20, "method": "tools/list"}));
+    let listed = mcp.recv();
+    assert_eq!(
+        listed["result"]["tools"].as_array().map(Vec::len),
+        Some(7),
+        "{listed}"
+    );
 
     // atlas_search: ~Widget, operator|=, and file_prefix
     let s_dtor = mcp.call_tool(2, "atlas_search", json!({"query": "~Widget"}));
@@ -354,6 +362,27 @@ fn test4_stage1_cli_overlay_eval_cl_and_mcp_five_tools() {
     // atlas_coverage
     let cov = mcp.call_tool(10, "atlas_coverage", json!({}));
     assert_eq!(cov["snapshot"]["id"], "P4:201");
+
+    // atlas_impact and atlas_tests_for: a concrete method, and the pure virtual it overrides
+    let widget_predict = sym["function"]["id"].clone();
+    let imp = mcp.call_tool(
+        11,
+        "atlas_impact",
+        json!({"target": "Widget::predict", "change": "signature"}),
+    );
+    assert_eq!(imp["target"]["id"], widget_predict, "{imp}");
+    assert_eq!(imp["change"], "signature", "{imp}");
+    assert!(imp["direct"].is_array() && imp["risk"]["level"].is_string());
+    for (id, tool) in [(12, "atlas_impact"), (13, "atlas_tests_for")] {
+        let pv = mcp.call_tool(
+            id,
+            tool,
+            json!({"target": "Base::predict", "change": "body"}),
+        );
+        assert_eq!(pv["target"]["declarationOnly"], true, "{pv}");
+        assert_eq!(pv["target"]["expandedTo"], json!([widget_predict]), "{pv}");
+        assert_eq!(pv["snapshot"]["id"], "P4:201", "{pv}");
+    }
 
     mcp.finish();
     let _ = fs::remove_dir_all(&root);

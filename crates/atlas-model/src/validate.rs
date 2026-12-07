@@ -97,6 +97,7 @@ const TEST: Ty = Ty::Obj("test");
 const TEST_DEP: Ty = Ty::Obj("testDep");
 const TEST_ENTRY_CTX: Ty = Ty::Obj("testEntryCtx");
 const COUPLING: Ty = Ty::Obj("coupling");
+const PUBLIC_SURFACE: Ty = Ty::Obj("publicSurface");
 const SC_VARIABLE: Ty = Ty::Obj("scVariable");
 const SC_STATE: Ty = Ty::Obj("scState");
 const SC_TRANSITION: Ty = Ty::Obj("scTransition");
@@ -113,6 +114,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("index", Ty::Obj("index"), Optional),
             ("snapshot", Ty::Obj("snapshot"), Optional),
             ("compileConfig", Ty::Obj("compileConfig"), Optional),
+            ("surfaces", Ty::Arr(&PUBLIC_SURFACE), Optional),
             ("crates", Ty::Arr(&CRATE), Required),
             ("base", Ty::Obj("base"), Checked),
             ("commits", Ty::Arr(&COMMIT), Optional),
@@ -144,6 +146,13 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("stds", Ty::Arr(&STR), Optional),
             ("defines", Ty::Arr(&STR), Optional),
             ("defineSets", U32, Optional),
+        ],
+        "publicSurface" => &[
+            ("kind", STR, Required),
+            ("name", STR, Required),
+            ("handlers", Ty::Arr(&STR), Optional),
+            ("reg", STR, Optional),
+            ("detail", STR, Optional),
         ],
         "crate" => &[("id", STR, Required), ("name", STR, Checked)],
         "testPackage" => &[

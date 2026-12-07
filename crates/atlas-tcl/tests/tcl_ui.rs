@@ -31,6 +31,7 @@ fn extract_at(dir: PathBuf, exclude: &[&str]) -> Built {
             merged_at: None,
         },
         exclude: exclude.iter().map(|path| (*path).into()).collect(),
+        test_globs: Vec::new(),
     })
     .unwrap()
 }

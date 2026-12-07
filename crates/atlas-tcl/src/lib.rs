@@ -21,6 +21,8 @@ pub struct Options {
     pub repo: Repo,
     pub commit: BaseCommit,
     pub exclude: Vec<String>,
+    /// Glob patterns matching Tcl test scripts whose command calls populate `Test.entry` (C7).
+    pub test_globs: Vec<String>,
 }
 pub struct Built {
     pub atlas: Atlas,
@@ -34,6 +36,16 @@ pub struct TclExport {
     pub scripts: HashMap<String, String>,
     pub unresolved_calls: Vec<UnresolvedCall>,
     pub unresolved_ui_commands: Vec<UnresolvedUiCommand>,
+    /// Tcl test scripts matched by `Options.test_globs`, excluded from graph nodes (C7).
+    pub test_scripts: Vec<TclTestScript>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TclTestScript {
+    pub file: String,
+    pub name: String,
+    /// Invoked `(command_name, optional_first_arg)` pairs extracted statically from the script.
+    pub commands: Vec<(String, Option<String>)>,
 }
 #[derive(Debug, Serialize)]
 pub struct UnresolvedCall {
@@ -61,7 +73,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
     };
     let mut files = BTreeMap::new();
     read_scripts(&options.dir, Path::new(""), &config, &mut files)?;
-    let graph = resolve::extract(&files);
+    let graph = resolve::extract(&files, &options.test_globs);
     let krate = Crate {
         id: "tcl".into(),
         name: "Tcl".into(),
@@ -77,6 +89,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             index: None,
             snapshot: None,
             compile_config: None,
+            surfaces: None,
             crates: vec![krate],
             base: Base {
                 test_coverage: None,

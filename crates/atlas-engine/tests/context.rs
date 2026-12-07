@@ -104,6 +104,7 @@ fn base_atlas(
         index: None,
         snapshot: None,
         compile_config: None,
+        surfaces: None,
         crates: vec![Crate {
             id: "app".into(),
             name: "app".into(),

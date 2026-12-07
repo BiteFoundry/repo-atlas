@@ -27,6 +27,7 @@
 | `snapshot` | 선택 | 이 데이터가 어느 소스 상태인지: `{id, label?, toolVersion?}`. `id`는 `build --snapshot-id`에 준 이름(`P4:14679153`, git sha 등), `label`은 `--snapshot-label`, `toolVersion`은 만든 repo-atlas의 버전. C/C++ 빌드에 `--snapshot-id`를 줄 때만 들어가고, 없는 데이터는 전과 같음. `diff-data`와 MCP 답의 머리글이 그대로 보여 줌 |
 | `index` | 선택 | `repo-atlas build`가 기본이 아닌 cargo feature로 색인했을 때 그 설정: `{features?: [이름], allFeatures?: true, noDefaultFeatures?: true}`. `features`는 `--features`(또는 `atlas.toml`의 `[index]`)에 준 이름을 정렬하고 겹친 것을 뺀 것(`["render", "self-update"]`, `uv-dev/render` 같은 이름도 그대로). 없으면 기본 feature로 색인한 데이터. 히스토리의 모든 스냅샷이 같은 설정. 화면과 엔진은 읽지 않고, `build --append`가 설정이 같은지 볼 때 씀(BUILD-GUIDE 2.7) |
 | `compileConfig` | 선택 | C/C++ 데이터가 어느 컴파일 설정으로 색인됐는지: `{target?, stds?, defines?, defineSets?}`. 컴파일 명령의 인자에서만 만들어 같은 명령이면 언제나 같음. `target`은 모든 번역 단위가 같은 `--target`을 줄 때만 그 값, `stds`는 쓰인 `-std=` 값을 정렬한 목록, `defines`는 모든 번역 단위에 공통인 매크로 정의(`NAME`, 값이 1이 아니면 `NAME=값`), `defineSets`는 서로 다른 정의 집합의 수(2 이상이면 번역 단위마다 `#if` 가지가 다를 수 있음). 해당 인자가 하나도 없으면 필드가 없고, 화면과 엔진은 읽지 않음 |
+| `surfaces` | 선택 | 저장소 밖에서 이름으로 쓰는 공개 접점(Tcl 커맨드, 앱 변수, 메시지) 목록 (13장). 없으면 전과 같고, 화면은 읽지 않음. 엔진의 영향 분석(`atlas_impact`)이 읽음 |
 | `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
 | `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands` |
 | `commits` | 선택 | 기준 이후 머지된 커밋. 오래된 것부터. 없으면 히스토리 띠와 영향 범위 탭이 숨음 |
@@ -331,3 +332,50 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 - 기준 파일과 delta 파일 모두 `tools/call`마다 수정 시각과 크기를 보고, 바뀌었거나 생기거나 없어졌으면 다시 읽음
 - delta가 JSON이 아니거나 형식이 다르면(쓰는 도중 등) 그 호출만 `isError: true`로 답하고, 그 전에 읽은 상태를 그대로 둠. 파일이 고쳐지면 다음 호출부터 다시 읽음
 - `--delta`를 주지 않은 서버의 답은 전과 같음 (`overlay` 없음)
+
+## 13. 공개 접점 (surfaces)
+
+호출 그래프의 커맨드(`base.commands`)로는 안 잡히는, 저장소 밖에서 이름으로 쓰는 계약. 함수를 고치면 어떤 이름이 영향을 받는지 답하는 데 씀. 최상위 `surfaces`는 `PublicSurface` 레코드의 배열이고, 히스토리가 있어도 마지막 스냅샷 하나의 목록임.
+
+**레코드** `{kind, name, handlers?, reg?, detail?}`
+
+| 필드 | 필수 | 내용 |
+|---|---|---|
+| `kind` | 필수 | 접점의 종류: `tcl_command`(Tcl 커맨드), `app_var`(앱 변수), `message`(메시지) |
+| `name` | 필수 | 밖에서 쓰는 이름: 커맨드 이름, 변수 이름, 메시지 식별자 |
+| `handlers` | 선택 | 이 접점에 묶인 함수 `id` 목록: 커맨드 핸들러, 변수의 write_check 콜백과 읽는 함수, 메시지를 내는 함수. 비어 있으면 쓰지 않음 |
+| `reg` | 선택 | 등록하거나 정의한 위치 `파일:줄`. 알 때만 |
+| `detail` | 선택 | 사람이 읽는 설명(역할, 등록 문맥 등) |
+
+- 모르는 필드가 있으면 읽지 않음(`unknown_field`, 8장)
+- `atlas_impact`는 바꾸는 함수에서 호출자를 거슬러 올라가 닿는 `handlers`를 찾고, 그 접점을 `{kind, name, reg?, viaHandler}`로 답함. `viaHandler`는 닿은 핸들러 함수의 `id`
+
+## 14. 커버리지 사이드카 (repo-atlas-coverage/1)
+
+테스트가 실행 중에 실제로 지나간 함수를 담는 별도 파일. 정적 호출 그래프의 `tests[].entry`가 놓치는 런타임 호출을 보정하는 데 씀(7장). atlas-data가 아니므로 atlas-data 파일에 넣지 않고, `validate`, `pack`, 뷰어는 읽지 않음.
+
+| 필드 | 필수 | 내용 |
+|---|---|---|
+| `schema` | 필수 | `"repo-atlas-coverage/1"`. 다르면 읽지 않음 |
+| `source` | 선택 | 어디서 온 커버리지인지(도구 이름, 실행 이름 등) |
+| `symbols` | 선택 | 함수 `id`(또는 USR `symbol`)를 겹치지 않게 모은 표. 없으면 빈 목록 |
+| `tests` | 선택 | 테스트마다 `{id, name?, kind?, symbolIndices}`. `symbolIndices`는 그 테스트가 지나간 함수의 `symbols` 안 위치(0부터). 없으면 빈 목록 |
+| `stats` | 선택 | 만들 때의 집계: `{totalRecords, mappedRecords, unmappedRecords, unmappedSample?}`. `unmappedSample`은 함수에 맞추지 못한 기록 몇 개 |
+
+```json
+{
+  "schema": "repo-atlas-coverage/1",
+  "source": "llvm-cov",
+  "symbols": ["app::parse", "c:@S@Widget@F@predict#I#1"],
+  "tests": [
+    {"id": "app::tests::parse_ok", "name": "parse_ok", "kind": "unit", "symbolIndices": [0]},
+    {"id": "widget_predict", "symbolIndices": [0, 1]}
+  ],
+  "stats": {"totalRecords": 3, "mappedRecords": 3, "unmappedRecords": 0}
+}
+```
+
+- 함수 이름을 테스트마다 되풀이하지 않고 `symbols` 표의 위치로 적어, 테스트와 함수가 많아도 파일이 작음
+- `symbolIndices`에 `symbols` 길이 이상인 값이 있으면 파일 전체를 읽지 않음. 모르는 필드가 있어도 읽지 않음
+- 엔진의 `tests_for`와 `impact`가 받아, 정적으로 찾은 테스트와 합침. 테스트의 `source`는 `static`(호출 그래프만), `coverage`(사이드카만), `static+coverage`(둘 다)
+- MCP `atlas_tests_for`의 `hasCoverageSidecar`는 사이드카를 읽어 답했는지를 말함. `false`면 답은 정적 도달만 본 것

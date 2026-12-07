@@ -1,5 +1,6 @@
 //! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot (`atlas_search`,
-//! `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`) with mtime+len hot reload,
+//! `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`,
+//! `atlas_tests_for`) with mtime+len hot reload,
 //! and an optional personal-workspace delta (`--delta`) applied over it in memory.
 
 pub(crate) mod protocol;

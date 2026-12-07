@@ -17,9 +17,12 @@ mod diff;
 pub mod golden;
 mod graph;
 mod graph_diff;
+mod impact;
 mod scene;
 mod search;
+mod sidecar;
 mod statechart;
+mod tests_for;
 mod view;
 
 pub use delta::{
@@ -31,7 +34,13 @@ pub use diff::{
 };
 pub use graph::{Graph, Ids, Nearest, Node, Reach, Step, Toward};
 pub use graph_diff::{GraphDiffOptions, extract_signature, graph_diff};
+pub use impact::{
+    ChangeKind, ImpactCaller, ImpactCommand, ImpactOptions, ImpactResult, ImpactSurface,
+    ImpactTest, RiskFactor, RiskScore, impact,
+};
 pub use scene::{Item, LIMIT, Region, Scene, SceneEdge, SceneNode};
 pub use search::{SearchHit, SearchIndex, search, tokens};
+pub use sidecar::{COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry};
 pub use statechart::{ChartReport, OffPath, chart_report};
+pub use tests_for::{TestMatch, TestsForResult, tests_for};
 pub use view::{Kin, NowhereReach, Reached, Unreached, View};

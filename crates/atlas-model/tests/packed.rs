@@ -191,6 +191,13 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
         defines: Some(vec!["NDEBUG".into()]),
         define_sets: Some(1),
     });
+    atlas.surfaces = Some(vec![atlas_model::schema::PublicSurface {
+        kind: "tcl_command".into(),
+        name: "report_timing".into(),
+        handlers: vec![atlas.base.functions[0].id.clone()],
+        reg: Some("src/reg.cpp:10".into()),
+        detail: None,
+    }]);
     atlas.base.functions[0].end_line = Some(42);
     atlas.base.functions[0].unresolved_calls = Some(1);
     atlas.base.functions[0].indirect_calls = Some(0);

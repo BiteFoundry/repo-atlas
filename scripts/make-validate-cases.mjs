@@ -131,6 +131,12 @@ add('field_type_invalid (stage2a fields)', d => {
   F(d)[0].partial = 'yes';
   d.base.edges[0].candidates = 'many';
 }, ['field_type_invalid', 'field_type_invalid', 'field_type_invalid']);
+add('stage2b surfaces valid', d => {
+  d.surfaces = [{ kind: 'tcl_command', name: 'report_timing', handlers: ['h'], reg: 'src/a.rs:1', detail: 'cmd' }];
+}, []);
+add('field_type_invalid (surfaces)', d => {
+  d.surfaces = [{ kind: 1, name: 'x', handlers: [2] }];
+}, ['field_type_invalid', 'field_type_invalid']);
 // an edge added before its target exists stays in the list and is not reported as removable twice
 add('edge_to_unknown, then added', d => {
   delta(d).edges = { added: [{ from: 'w', to: 'late', kind: 'call' }] };

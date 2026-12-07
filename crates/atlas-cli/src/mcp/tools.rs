@@ -1,8 +1,10 @@
 //! MCP tool schemas and handlers: `atlas_search`, `atlas_trace`, `atlas_symbol`,
-//! `atlas_graph_diff`, `atlas_coverage`.
+//! `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`.
 
 use super::{ProtocolVersion, Session, ToolCallResult};
-use atlas_engine::{GraphDiffOptions, View, extract_signature, graph_diff};
+use atlas_engine::{
+    ChangeKind, GraphDiffOptions, ImpactCaller, ImpactOptions, View, extract_signature, graph_diff,
+};
 use atlas_model::Atlas;
 use atlas_model::schema::{Edge, EdgeKind, Function, OverrideRef};
 use serde_json::{Map, Value, json};
@@ -115,6 +117,32 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
                 },
             },
         }),
+        json!({
+            "name": "atlas_impact",
+            "description": "What a change to one function touches: its direct and transitive callers (up to depth), the commands and public surfaces (Tcl commands, app variables, messages) that reach it, the tests that cover it, and a risk score with the factors behind it. change is the kind of edit: rename, signature, body, delete or move. Every answer has counts for all sections and risk; section picks the list paged by offset/limit (summary pages direct). A pure virtual or declared-only method expands to its overriders (target.declarationOnly, target.expandedTo). completeness as in atlas_trace; callers are always a lower bound. target as in atlas_trace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string"},
+                    "change": {"type": "string", "enum": ["rename", "signature", "body", "delete", "move"]},
+                    "depth": {"type": "integer", "minimum": 0, "maximum": 10, "default": 3},
+                    "direct_only": {"type": "boolean"},
+                    "section": {"type": "string", "enum": IMPACT_SECTIONS, "default": "summary"},
+                    "offset": count,
+                    "limit": count,
+                },
+                "required": ["target", "change"],
+            },
+        }),
+        json!({
+            "name": "atlas_tests_for",
+            "description": "The tests that reach one function: statically, from the tests' entry functions over the call graph, and from a coverage sidecar when one is loaded (hasCoverageSidecar). Each test has its source (static, coverage or static+coverage); counts has total, static and coverage; tests are paged by offset/limit. A pure virtual or declared-only method expands to its overriders, as in atlas_impact. target as in atlas_trace.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"target": {"type": "string"}, "offset": count, "limit": count},
+                "required": ["target"],
+            },
+        }),
     ];
     if version == ProtocolVersion::V2025_03_26 {
         for tool in &mut tools {
@@ -141,6 +169,8 @@ pub(crate) fn dispatch<'a>(
         "atlas_symbol" => symbol(s, atlas, view, &args),
         "atlas_graph_diff" => diff(s, atlas, &args),
         "atlas_coverage" => coverage(s, atlas, view, report_path, &args),
+        "atlas_impact" => impact(s, atlas, view, &args),
+        "atlas_tests_for" => tests_for(s, atlas, view, &args),
         _ => return invalid(format!("unknown tool: {name}")),
     };
     match out {
@@ -587,6 +617,127 @@ fn coverage(
     Ok(out)
 }
 
+/// What `target` names for `atlas_impact` and `atlas_tests_for`: the function ids to analyse, the
+/// `target` block of the answer, and the function when it is one. A pure virtual or declared-only
+/// method has no record of its own and stands for its overriders. An ambiguous name is a tool
+/// error, and a target nothing names answers `not_in_index`.
+fn targets<'a>(
+    s: &Session<'_>,
+    atlas: &Atlas,
+    view: &View<'a>,
+    target: &str,
+) -> Result<(Vec<String>, Value, Option<&'a Function>), ToolCallResult> {
+    if let Some((id, f)) = resolve(view, target).map_err(ToolCallResult::ToolError)? {
+        let mut t = function(f);
+        if f.partial == Some(true) {
+            t["partial"] = json!(true);
+        }
+        return Ok((vec![id.into()], t, Some(f)));
+    }
+    let by = overriders(view, |o| o.symbol == target || o.name == target).1;
+    if by.is_empty() {
+        return Err(ToolCallResult::Ok(not_found(s, atlas, target)));
+    }
+    let ids: Vec<String> = by
+        .iter()
+        .filter_map(|o| o["id"].as_str())
+        .map(String::from)
+        .collect();
+    let shown = json!({"query": target, "declarationOnly": true, "expandedTo": ids});
+    Ok((ids, shown, None))
+}
+
+const IMPACT_SECTIONS: [&str; 6] = [
+    "summary",
+    "direct",
+    "transitive",
+    "commands",
+    "surfaces",
+    "tests",
+];
+
+/// A caller row, kept short so a page holds 60 or more; `depth` only where it varies.
+fn caller(c: &ImpactCaller, depth: bool) -> Value {
+    let mut v = json!(c);
+    if !depth && let Value::Object(m) = &mut v {
+        m.shift_remove("depth");
+    }
+    v
+}
+
+fn impact(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+    let target = required(args, "target")?;
+    let change = required(args, "change")?;
+    let change = ChangeKind::parse(change).ok_or_else(|| {
+        invalid(format!(
+            "unknown change: {change} (rename | signature | body | delete | move)"
+        ))
+    })?;
+    let depth = count(args, "depth", 3)?;
+    if depth > 10 {
+        return Err(invalid(format!("`depth` is at most 10, got {depth}")));
+    }
+    let direct_only = flag(args, "direct_only")?;
+    let section = text(args, "section")?.unwrap_or("summary");
+    if !IMPACT_SECTIONS.contains(&section) {
+        let known = IMPACT_SECTIONS.join(" | ");
+        return Err(invalid(format!("unknown section: {section} ({known})")));
+    }
+    let offset = count(args, "offset", 0)?;
+    let limit = count(args, "limit", 100)?;
+    let (ids, shown, f) = targets(s, atlas, view, target)?;
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let options = ImpactOptions {
+        change,
+        depth,
+        direct_only,
+    };
+    let res = atlas_engine::impact(atlas, view, &ids, &options, None);
+    // callers of a declaration's overriders, or found through inferred edges, are candidates
+    let complete = match f {
+        Some(f) if !res.has_inferred_callers => completeness(f),
+        _ => "lower_bound",
+    };
+    let mut out = head(s, atlas);
+    out["target"] = shown;
+    out["change"] = json!(res.change);
+    out["depth"] = json!(depth);
+    out["directOnly"] = json!(direct_only);
+    out["section"] = json!(section);
+    out["completeness"] = json!(complete);
+    out["counts"] = json!({
+        "direct": res.direct.len(), "transitive": res.transitive.len(),
+        "commands": res.commands.len(), "surfaces": res.surfaces.len(), "tests": res.tests.len(),
+    });
+    out["risk"] = json!(res.risk);
+    Ok(match section {
+        "transitive" => page(out, &res.transitive, offset, limit, section, |c| {
+            caller(c, true)
+        }),
+        "commands" => page(out, &res.commands, offset, limit, section, |c| json!(c)),
+        "surfaces" => page(out, &res.surfaces, offset, limit, section, |x| json!(x)),
+        "tests" => page(out, &res.tests, offset, limit, section, |t| json!(t)),
+        // summary and direct
+        _ => page(out, &res.direct, offset, limit, "direct", |c| {
+            caller(c, false)
+        }),
+    })
+}
+
+fn tests_for(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+    let target = required(args, "target")?;
+    let offset = count(args, "offset", 0)?;
+    let limit = count(args, "limit", 100)?;
+    let (ids, shown, _) = targets(s, atlas, view, target)?;
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let res = atlas_engine::tests_for(atlas, view, &ids, None);
+    let mut out = head(s, atlas);
+    out["target"] = shown;
+    out["counts"] = json!({"total": res.tests.len(), "static": res.static_count, "coverage": res.coverage_count});
+    out["hasCoverageSidecar"] = json!(res.has_coverage_sidecar);
+    Ok(page(out, &res.tests, offset, limit, "tests", |t| json!(t)))
+}
+
 /// The `report` block's status, and the report when it reads as JSON. Read on every call: a build
 /// writes the report after the atlas.
 fn load_report(path: Option<&Path>) -> (Value, Option<Value>) {
@@ -758,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn definitions_list_five_tools_and_annotate_only_2025_03_26() {
+    fn definitions_list_seven_tools_and_annotate_only_2025_03_26() {
         for version in [ProtocolVersion::V2024_11_05, ProtocolVersion::V2025_03_26] {
             let tools = definitions(version);
             let tools = tools.as_array().expect("array");
@@ -770,7 +921,9 @@ mod tests {
                     "atlas_trace",
                     "atlas_symbol",
                     "atlas_graph_diff",
-                    "atlas_coverage"
+                    "atlas_coverage",
+                    "atlas_impact",
+                    "atlas_tests_for"
                 ]
             );
             for t in tools {
@@ -861,6 +1014,27 @@ mod tests {
                 ),
                 ("atlas_coverage", json!({"section": "all"})),
                 ("atlas_coverage", json!({"offset": "1"})),
+                ("atlas_impact", json!({"change": "body"})),
+                ("atlas_impact", json!({"target": "a"})),
+                ("atlas_impact", json!({"target": "a", "change": "edit"})),
+                (
+                    "atlas_impact",
+                    json!({"target": "a", "change": "body", "depth": 11}),
+                ),
+                (
+                    "atlas_impact",
+                    json!({"target": "a", "change": "body", "depth": -1}),
+                ),
+                (
+                    "atlas_impact",
+                    json!({"target": "a", "change": "body", "section": "all"}),
+                ),
+                (
+                    "atlas_impact",
+                    json!({"target": "a", "change": "body", "direct_only": 1}),
+                ),
+                ("atlas_tests_for", json!({})),
+                ("atlas_tests_for", json!({"target": "a", "limit": "1"})),
             ] {
                 let r = dispatch(&Session::default(), &atlas, view, None, name, args.clone());
                 assert!(
@@ -1552,6 +1726,95 @@ mod tests {
                 .all(|e| e["to"] != json!(wrapper)),
             "{out}"
         );
+    }
+
+    #[test]
+    fn impact_and_tests_for_answer_for_a_function_a_declaration_and_nothing() {
+        let atlas = override_atlas();
+        with_view(&atlas, |view| {
+            let call = |name: &str, args: Value| {
+                dispatch(&Session::default(), &atlas, view, None, name, args)
+            };
+            let overriders = json!(["Impl::run()", "Mid::run()"]);
+            for (target, shown, complete) in [
+                (
+                    "Impl::run()",
+                    json!({"id": "Impl::run()", "name": "Impl::run", "file": "src/a.cc", "line": 3, "crate": "app"}),
+                    "exact_within_scope",
+                ),
+                (
+                    "Leaf::run()",
+                    json!({"id": "Leaf::run()", "name": "Leaf::run", "file": "src/a.cc", "line": 3, "crate": "app"}),
+                    "lower_bound",
+                ),
+                (
+                    "Base::run",
+                    json!({"query": "Base::run", "declarationOnly": true, "expandedTo": overriders}),
+                    "lower_bound",
+                ),
+                (
+                    "c:@S@Base@F@run#",
+                    json!({"query": "c:@S@Base@F@run#", "declarationOnly": true, "expandedTo": overriders}),
+                    "lower_bound",
+                ),
+            ] {
+                let out = ok(call(
+                    "atlas_impact",
+                    json!({"target": target, "change": "delete", "section": "transitive", "limit": 7}),
+                ));
+                assert_eq!(
+                    pick(
+                        &out,
+                        "target change depth directOnly section completeness offset limit"
+                    ),
+                    json!([shown, "delete", 3, false, "transitive", complete, 0, 7]),
+                    "{target}"
+                );
+                assert!(out["transitive"].is_array() && out["risk"]["level"].is_string());
+                for k in ["direct", "transitive", "commands", "surfaces", "tests"] {
+                    assert!(out["counts"][k].is_u64(), "{k}: {out}");
+                }
+                let tests = ok(call("atlas_tests_for", json!({"target": target})));
+                assert_eq!(tests["target"], shown, "{target}");
+                assert_eq!(
+                    pick(&tests, "hasCoverageSidecar limit"),
+                    json!([false, 100])
+                );
+                assert!(tests["tests"].is_array() && tests["counts"]["total"].is_u64());
+            }
+            for name in ["atlas_impact", "atlas_tests_for"] {
+                let missing = ok(call(name, json!({"target": "Nope::run", "change": "body"})));
+                assert_eq!(
+                    pick(&missing, "found reason target"),
+                    json!([false, "not_in_index", "Nope::run"])
+                );
+                let ambiguous = tool_error(call(name, json!({"target": "over", "change": "body"})));
+                assert!(ambiguous.contains("over(int)") && ambiguous.contains("over(double)"));
+            }
+        });
+    }
+
+    #[test]
+    fn sixty_four_direct_callers_fit_one_page() {
+        let callers: Vec<ImpactCaller> = (0..64)
+            .map(|i| ImpactCaller {
+                id: format!("engine::Scheduler{i}::dispatch(const Task &)"),
+                file: format!("src/engine/scheduler{i}.cc"),
+                line: 1000 + i,
+                conf: None,
+                via: None,
+                sites_count: 2,
+                depth: 1,
+            })
+            .collect();
+        let p = page(json!({}), &callers, 0, 100, "direct", |c| caller(c, false));
+        assert_eq!(p["direct"].as_array().map(Vec::len), Some(64), "{p}");
+        assert_eq!(
+            p["direct"][0],
+            json!({"id": "engine::Scheduler0::dispatch(const Task &)", "file": "src/engine/scheduler0.cc",
+                   "line": 1000, "sitesCount": 2})
+        );
+        assert_eq!(caller(&callers[0], true)["depth"], 1);
     }
 
     #[test]

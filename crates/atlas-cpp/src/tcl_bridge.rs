@@ -17,6 +17,17 @@ pub struct Facts {
     pub wrappers: Vec<RawWrapper>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wrapper_calls: Vec<RawWrapperCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_vars: Vec<RawAppVar>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<RawMessage>,
+    /// configured registrations and references whose name is not a literal
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub non_literal_registrations: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Facts {
@@ -27,6 +38,9 @@ impl Facts {
             && self.evals.is_empty()
             && self.wrappers.is_empty()
             && self.wrapper_calls.is_empty()
+            && self.app_vars.is_empty()
+            && self.messages.is_empty()
+            && self.non_literal_registrations == 0
     }
 
     pub(crate) fn shrink(&mut self) {
@@ -43,7 +57,29 @@ impl Facts {
             call.literals.shrink_to_fit();
             call.handlers.shrink_to_fit();
         }
+        self.app_vars.shrink_to_fit();
+        self.messages.shrink_to_fit();
     }
+}
+
+/// A definition (`is_define`) or a read of an application variable (C8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawAppVar {
+    pub name: String,
+    pub caller_usr: String,
+    pub check_handler_usr: Option<String>,
+    pub is_define: bool,
+    pub file: String,
+    pub line: u32,
+}
+
+/// An emitted message, by its literal ID or the name of its enum constant (C8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RawMessage {
+    pub id: String,
+    pub caller_usr: String,
+    pub file: String,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,12 +143,36 @@ pub struct ResolvedTclBridge {
     pub commands: Vec<TclCommand>,
     pub subcommands: Vec<TclSubcommand>,
     pub evals: Vec<TclEval>,
+    pub app_vars: Vec<AppVarSurface>,
+    pub messages: Vec<MessageSurface>,
+    pub non_literal_registrations: usize,
 }
 
 impl ResolvedTclBridge {
     pub fn is_empty(&self) -> bool {
-        self.commands.is_empty() && self.subcommands.is_empty() && self.evals.is_empty()
+        self.commands.is_empty()
+            && self.subcommands.is_empty()
+            && self.evals.is_empty()
+            && self.app_vars.is_empty()
+            && self.messages.is_empty()
+            && self.non_literal_registrations == 0
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct AppVarSurface {
+    pub name: String,
+    pub caller_id: String,
+    pub check_handler_id: Option<String>,
+    pub is_define: bool,
+    pub reg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct MessageSurface {
+    pub id: String,
+    pub caller_id: String,
+    pub reg: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -143,6 +203,9 @@ pub struct TclEval {
 pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
     let mut reader = Reader {
         scope,
+        configured: !scope.command_registrars.is_empty()
+            || scope.app_vars.is_some()
+            || scope.messages.is_some(),
         files: HashMap::new(),
         facts: Facts::default(),
     };
@@ -156,6 +219,8 @@ pub(crate) fn collect(children: &[Entity], scope: &Scope) -> Facts {
 
 struct Reader<'a> {
     scope: &'a Scope,
+    /// the scope names registrars, app variables or messages (C8)
+    configured: bool,
     files: HashMap<PathBuf, Option<String>>,
     facts: Facts,
 }
@@ -245,10 +310,15 @@ impl<'tu> Body<'_, '_, 'tu> {
 
     fn call(&mut self, call: Entity<'tu>) {
         // libclang refers a call through `(stubs->f)(...)` to nothing: the member is the callee
-        let name = call
+        let callee = call
             .get_reference()
-            .or_else(|| strip(call.get_child(0)?).get_reference())
-            .and_then(|r| r.get_name());
+            .or_else(|| strip(call.get_child(0)?).get_reference());
+        let name = callee.and_then(|r| r.get_name());
+        if self.reader.configured
+            && let (Some(callee), Some(name)) = (callee, name.as_deref())
+        {
+            self.configured(call, callee, name);
+        }
         match name.as_deref() {
             // Tcl 9's `Tcl_CreateObjCommand2`, also through the stubs table
             // (`tclStubsPtr->tcl_CreateObjCommand2`)
@@ -316,6 +386,93 @@ impl<'tu> Body<'_, '_, 'tu> {
                 {
                     self.wrapper_call(call, &args, target);
                 }
+            }
+        }
+    }
+
+    /// Registrars, app variables and messages named in `atlas.toml` (C8).
+    fn configured(&mut self, call: Entity<'tu>, callee: Entity<'tu>, name: &str) {
+        let scope = self.reader.scope;
+        let mut qualified = None;
+        let mut is = |pattern: &String| {
+            let full = pattern.contains("::");
+            let text = if full {
+                qualified
+                    .get_or_insert_with(|| qualified_name(callee))
+                    .as_str()
+            } else {
+                name
+            };
+            glob(pattern.as_bytes(), text.as_bytes())
+        };
+        let registrar = scope.command_registrars.iter().find(|r| is(&r.function));
+        let vars = scope.app_vars.as_ref();
+        let define = vars.is_some_and(|v| v.define_fns.iter().any(&mut is));
+        let read = !define && vars.is_some_and(|v| v.read_fns.iter().any(&mut is));
+        let message = scope
+            .messages
+            .as_ref()
+            .filter(|m| m.emit_fns.iter().any(is));
+        if registrar.is_none() && !define && !read && message.is_none() {
+            return;
+        }
+        let args = call.get_arguments().unwrap_or_default();
+        let Some((file, line)) = self.location(call) else {
+            return;
+        };
+        let caller_usr = self.usr.to_owned();
+        let facts = &mut self.reader.facts;
+        if let Some(r) = registrar
+            && let Some(name) = args.get(r.name_arg)
+        {
+            match literal_arg(*name) {
+                Some(name) => {
+                    if let Some(handler_usr) = args.get(r.handler_arg).and_then(|h| handler_ref(*h))
+                    {
+                        facts.registrations.push(RawReg {
+                            tcl_name: name.trim_start_matches("::").to_owned(),
+                            handler_usr,
+                            registrar_usr: Some(caller_usr.clone()),
+                            file: file.clone(),
+                            line,
+                        });
+                    }
+                }
+                None => facts.non_literal_registrations += 1,
+            }
+        }
+        if let Some(cfg) = vars.filter(|_| define || read) {
+            match args
+                .get(cfg.name_arg.unwrap_or(0))
+                .and_then(|a| literal_arg(*a))
+            {
+                Some(name) => facts.app_vars.push(RawAppVar {
+                    name,
+                    caller_usr: caller_usr.clone(),
+                    check_handler_usr: cfg
+                        .check_arg
+                        .filter(|_| define)
+                        .and_then(|i| handler_ref(*args.get(i)?)),
+                    is_define: define,
+                    file: file.clone(),
+                    line,
+                }),
+                None => facts.non_literal_registrations += 1,
+            }
+        }
+        if let Some(cfg) = message {
+            let id = args.get(cfg.id_arg.unwrap_or(0)).and_then(|a| {
+                let a = strip(*a);
+                literal_arg_stripped(a).or_else(|| constant_name(a))
+            });
+            match id {
+                Some(id) => facts.messages.push(RawMessage {
+                    id,
+                    caller_usr,
+                    file,
+                    line,
+                }),
+                None => facts.non_literal_registrations += 1,
             }
         }
     }
@@ -520,6 +677,45 @@ impl<'tu> Body<'_, '_, 'tu> {
     }
 }
 
+/// `*` matches any run of characters.
+fn glob(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern {
+        [] => text.is_empty(),
+        [b'*', rest @ ..] => (0..=text.len()).any(|i| glob(rest, &text[i..])),
+        [c, rest @ ..] => text.first() == Some(c) && glob(rest, &text[1..]),
+    }
+}
+
+/// The name with its namespaces and classes: `app::Registry::add`.
+fn qualified_name(e: Entity) -> String {
+    let mut parts = vec![e.get_name().unwrap_or_default()];
+    let mut parent = e.get_semantic_parent();
+    while let Some(p) = parent {
+        if is_container(p.get_kind())
+            && let Some(name) = p.get_name()
+        {
+            parts.push(name);
+        }
+        parent = p.get_semantic_parent();
+    }
+    parts.reverse();
+    parts.join("::")
+}
+
+/// The name of an enum constant or of a constant variable used as a message ID.
+fn constant_name(e: Entity) -> Option<String> {
+    if e.get_kind() != K::DeclRefExpr {
+        return None;
+    }
+    let decl = e.get_reference()?;
+    let constant = match decl.get_kind() {
+        K::EnumConstantDecl => true,
+        K::VarDecl => decl.get_type()?.is_const_qualified(),
+        _ => false,
+    };
+    constant.then(|| decl.get_name()).flatten()
+}
+
 fn operand(e: Entity) -> Option<Entity> {
     strip(e).get_child(0).map(strip)
 }
@@ -696,7 +892,10 @@ pub(crate) fn resolve<'a>(
         }
     }
     let signatures = wrapper_signatures(tus);
-    let mut out = ResolvedTclBridge::default();
+    let mut out = ResolvedTclBridge {
+        non_literal_registrations: tus.iter().map(|tu| tu.tcl.non_literal_registrations).sum(),
+        ..Default::default()
+    };
     let mut subcommands = BTreeMap::<_, BTreeSet<_>>::new();
     for (unit, tu) in tus.iter().enumerate() {
         let target = unit_target(unit);
@@ -751,6 +950,29 @@ pub(crate) fn resolve<'a>(
                 }
             }
         }
+        for var in &tu.tcl.app_vars {
+            if let Some(caller) = find(&var.caller_usr, target, Some(&var.file)) {
+                let check = var.check_handler_usr.as_deref();
+                out.app_vars.push(AppVarSurface {
+                    name: var.name.clone(),
+                    caller_id: caller.id.clone(),
+                    check_handler_id: check
+                        .and_then(|usr| find(usr, Some(&caller.krate), Some(&var.file)))
+                        .map(|f| f.id.clone()),
+                    is_define: var.is_define,
+                    reg: format!("{}:{}", var.file, var.line),
+                });
+            }
+        }
+        for msg in &tu.tcl.messages {
+            if let Some(caller) = find(&msg.caller_usr, target, Some(&msg.file)) {
+                out.messages.push(MessageSurface {
+                    id: msg.id.clone(),
+                    caller_id: caller.id.clone(),
+                    reg: format!("{}:{}", msg.file, msg.line),
+                });
+            }
+        }
         for eval in &tu.tcl.evals {
             if let Some(caller) = find(&eval.caller_usr, target, Some(&eval.file)) {
                 out.evals.push(TclEval {
@@ -774,5 +996,9 @@ pub(crate) fn resolve<'a>(
     out.commands.dedup();
     out.evals.sort_unstable();
     out.evals.dedup();
+    out.app_vars.sort_unstable();
+    out.app_vars.dedup();
+    out.messages.sort_unstable();
+    out.messages.dedup();
     out
 }

@@ -37,6 +37,9 @@ pub struct Atlas {
         skip_serializing_if = "Option::is_none"
     )]
     pub compile_config: Option<CompileConfig>,
+    /// external contracts / public surfaces (Tcl commands, app vars, messages) (C8)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surfaces: Option<Vec<PublicSurface>>,
     pub crates: Vec<Crate>,
     pub base: Base,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +186,26 @@ record!(
         pub defines: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub define_sets: Option<u32>,
+    }
+);
+
+record!(
+    /// External contract / public surface entry (C8: Tcl command, app variable, or message).
+    PublicSurface {
+        /// Surface category: `"tcl_command"`, `"app_var"`, or `"message"`.
+        pub kind: String,
+        /// Public command name, variable name, or message identifier.
+        pub name: String,
+        /// Graph function IDs associated with this surface (handlers, write_check callbacks,
+        /// readers, or emitters).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub handlers: Vec<String>,
+        /// Registration or definition location (`file:line`), when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reg: Option<String>,
+        /// Optional human-readable detail (e.g. role or registration context).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub detail: Option<String>,
     }
 );
 

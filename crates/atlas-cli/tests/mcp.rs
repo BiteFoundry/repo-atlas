@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const WRAPPER_OPEN: &str = "precise::Wrapper::Open(const char *)";
-const TOOLS: [&str; 5] = [
+const TOOLS: [&str; 7] = [
     "atlas_coverage",
     "atlas_graph_diff",
+    "atlas_impact",
     "atlas_search",
     "atlas_symbol",
+    "atlas_tests_for",
     "atlas_trace",
 ];
 const INITIALIZED: &str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
@@ -377,7 +379,7 @@ fn gate3_stdio_round_trip() {
     assert_eq!(sorted(ids(&s.recv(), "id")), ["b1", "b2"]);
     s.finish();
 
-    // 2024-11-05: the same five tools without annotations
+    // 2024-11-05: the same seven tools without annotations
     let mut old = Server::start(&path, None);
     let init = old.request(json!(1), "initialize", init_params("2024-11-05"));
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");

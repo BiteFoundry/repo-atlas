@@ -1,12 +1,12 @@
 use crate::{
-    Scripts, TclExport, UnresolvedCall, UnresolvedUiCommand,
+    Scripts, TclExport, TclTestScript, UnresolvedCall, UnresolvedUiCommand,
     parse::{self, Call, Text, Word},
 };
 use atlas_model::{
     hash::body_hash,
     schema::{Command, Confidence, Edge, EdgeKind, Function},
 };
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -221,11 +221,80 @@ struct Scope<'a> {
     kind: Option<EdgeKind>,
 }
 
-pub(crate) fn extract(files: &Scripts) -> Graph {
+/// `**` crosses folders, `*` and `?` stay inside one; both sides use `/`.
+fn matches_glob(pattern: &str, path: &str) -> bool {
+    fn glob(pattern: &[u8], path: &[u8]) -> bool {
+        match pattern {
+            [] => path.is_empty(),
+            [b'*', b'*', b'/', rest @ ..] => {
+                glob(rest, path)
+                    || (0..path.len()).any(|i| path[i] == b'/' && glob(rest, &path[i + 1..]))
+            }
+            [b'*', b'*', rest @ ..] => (0..=path.len()).any(|i| glob(rest, &path[i..])),
+            [b'*', rest @ ..] => (0..=path.len())
+                .take_while(|&i| i == 0 || path[i - 1] != b'/')
+                .any(|i| glob(rest, &path[i..])),
+            [b'?', rest @ ..] => path.first().is_some_and(|c| *c != b'/') && glob(rest, &path[1..]),
+            [c, rest @ ..] => path.first() == Some(c) && glob(rest, &path[1..]),
+        }
+    }
+    glob(pattern.as_bytes(), path.as_bytes())
+}
+
+/// The commands a test script invokes, through the bodies of control flow, procs and tests.
+fn test_commands(calls: &[Call<'_>], out: &mut IndexSet<Invocation>) {
+    for call in calls {
+        let w = &call.words;
+        for word in w {
+            test_commands(&word.subs, out);
+        }
+        let name = arg(w, 0).map(normalized).unwrap_or_default();
+        let test = matches!(name, "test" | "tcltest::test");
+        if !name.is_empty() && !test && !builtin(name) {
+            out.insert((name.into(), arg(w, 1).map(str::to_owned)));
+        }
+        let mut subs = Vec::new();
+        let mut scripts = bodies(name, w, &mut subs);
+        test_commands(&subs, out);
+        let body = |i: usize| w.get(i).and_then(literal_body);
+        match name {
+            "proc" => scripts.extend(body(3)),
+            "namespace" if arg(w, 1) == Some("eval") => scripts.extend(body(3)),
+            // `test name description -setup {..} -body {..}`, or `.. ?constraints? body result`
+            _ if test && arg(w, 3).is_some_and(|s| s.starts_with('-')) => {
+                scripts.extend((3..w.len()).filter_map(|i| {
+                    matches!(arg(w, i), Some("-setup" | "-body" | "-cleanup"))
+                        .then(|| body(i + 1))
+                        .flatten()
+                }));
+            }
+            _ if test => scripts.extend(w.len().checked_sub(2).and_then(body)),
+            _ => {}
+        }
+        for script in scripts {
+            test_commands(&script.script(), out);
+        }
+    }
+}
+
+pub(crate) fn extract(files: &Scripts, test_globs: &[String]) -> Graph {
     let mut graph = Graph::default();
     let mut programs = Vec::new();
     for (file, text) in files {
         let calls = parse::parse(text);
+        if test_globs.iter().any(|glob| matches_glob(glob, file)) {
+            let mut commands = IndexSet::new();
+            test_commands(&calls, &mut commands);
+            graph.export.test_scripts.push(TclTestScript {
+                file: file.clone(),
+                name: file
+                    .rsplit_once('.')
+                    .map_or(file.as_str(), |(stem, _)| stem)
+                    .into(),
+                commands: commands.into_iter().collect(),
+            });
+            continue;
+        }
         if let Some(first) = calls.first() {
             let code = Text {
                 raw: text,
@@ -877,4 +946,70 @@ pub fn extract_snippet_commands(snippet: &str) -> Vec<(String, Option<String>)> 
         .into_iter()
         .map(|c| (c.cmd_name, c.first_arg))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_match_paths() {
+        assert!(matches_glob("tests/**/*.tcl", "tests/smoke.tcl"));
+        assert!(matches_glob("tests/**/*.tcl", "tests/a/b/smoke.tcl"));
+        assert!(matches_glob("**/*.test", "x/y.test"));
+        assert!(matches_glob("t?st/*.tcl", "test/a.tcl"));
+        assert!(!matches_glob("tests/*.tcl", "tests/a/smoke.tcl"));
+        assert!(!matches_glob("tests/**/*.tcl", "scripts/app.tcl"));
+    }
+
+    #[test]
+    fn test_scripts_keep_their_commands_out_of_the_graph() {
+        let files = Scripts::from([
+            (
+                "scripts/app.tcl".to_owned(),
+                "proc run {} { store read }\n".to_owned(),
+            ),
+            (
+                "tests/smoke.tcl".to_owned(),
+                "proc helper {} { engine_step }\n\
+                 if {[ready]} { store read }\n\
+                 foreach x {1 2} { store write; store read }\n\
+                 test t-1 {desc} -setup { boot } -body { run } -result ok\n\
+                 test t-2 {desc} { legacy } ok\n"
+                    .to_owned(),
+            ),
+        ]);
+        let graph = extract(&files, &["tests/**/*.tcl".to_owned()]);
+        assert!(
+            graph
+                .functions
+                .values()
+                .all(|f| f.file == "scripts/app.tcl")
+        );
+        assert!(!graph.export.scripts.contains_key("tests/smoke.tcl"));
+        let [script] = graph.export.test_scripts.as_slice() else {
+            panic!("one test script");
+        };
+        assert_eq!(
+            (&*script.file, &*script.name),
+            ("tests/smoke.tcl", "tests/smoke")
+        );
+        let commands: Vec<_> = script
+            .commands
+            .iter()
+            .map(|(name, arg)| format!("{name} {}", arg.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "engine_step ",
+                "ready ",
+                "store read",
+                "store write",
+                "boot ",
+                "run ",
+                "legacy "
+            ]
+        );
+    }
 }

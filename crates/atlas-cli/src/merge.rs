@@ -1,27 +1,81 @@
 //! Cross-language graph merging for native, Python, Tcl/Tk, and TS/JS code.
-use atlas_model::schema::{Atlas, Command, Confidence, Edge, EdgeKind, Function, Lang};
-use std::collections::{HashMap, HashSet};
+use atlas_model::schema::{
+    Atlas, Command, Confidence, Edge, EdgeKind, Function, Lang, PublicSurface, Test,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-/// Prefer native command registrations for extensions without an existing entry point.
-pub fn ensure_cpp_tcl_commands(cpp: &mut atlas_cpp::Built, export: &atlas_tcl::TclExport) {
-    if cpp.atlas.base.commands.is_empty() {
-        let functions = function_ids(&cpp.atlas.base.functions);
-        let commands = cpp.tcl.commands.iter().filter_map(|cmd| {
-            let root = cmd.swig_target_id.as_ref().unwrap_or(&cmd.handler_id);
-            functions.contains(root.as_str()).then(|| Command {
-                id: format!("tcl:cmd:{}:{}", cmd.tcl_name, cmd.reg),
-                group: "Tcl".into(),
-                verb: "CMD".into(),
-                label: cmd.tcl_name.clone(),
-                root: root.clone(),
-                desc: None,
-                reg: Some(cmd.reg.clone()),
-            })
-        });
-        extend_unique(&mut cpp.atlas.base.commands, commands, |c| c.id.clone());
-        ensure_tcl_commands(&mut cpp.atlas, export);
+/// Assemble external surfaces (`Atlas.surfaces`) from resolved C/C++ Tcl/app-var/message facts
+/// (C8): one entry per `(kind, name)`, with the graph functions behind it.
+pub fn apply_cpp_surfaces(cpp: &mut atlas_cpp::Built) {
+    let live = function_ids(&cpp.atlas.base.functions);
+    // (kind, name) -> (handlers, registration site, detail)
+    let mut found = BTreeMap::<_, (BTreeSet<&str>, &str, Option<&str>)>::new();
+    let tcl = &cpp.tcl;
+    for cmd in &tcl.commands {
+        let handler = cmd.swig_target_id.as_ref().unwrap_or(&cmd.handler_id);
+        let entry = found.entry(("tcl_command", cmd.tcl_name.as_str()));
+        entry
+            .or_insert((BTreeSet::new(), &cmd.reg, None))
+            .0
+            .insert(handler);
     }
+    // definitions first, so that a variable's site is where it is defined
+    let (defines, reads): (Vec<_>, Vec<_>) = tcl.app_vars.iter().partition(|v| v.is_define);
+    for var in defines.into_iter().chain(reads) {
+        let entry = found.entry(("app_var", var.name.as_str()));
+        let (handlers, _, detail) = entry.or_insert((BTreeSet::new(), &var.reg, None));
+        handlers.insert(&var.caller_id);
+        if let Some(check) = &var.check_handler_id {
+            handlers.insert(check);
+            *detail = Some("write_check");
+        }
+    }
+    for msg in &tcl.messages {
+        let entry = found.entry(("message", msg.id.as_str()));
+        let (handlers, ..) = entry.or_insert((BTreeSet::new(), &msg.reg, None));
+        handlers.insert(&msg.caller_id);
+    }
+    let surfaces: Vec<_> = found
+        .into_iter()
+        .map(|((kind, name), (handlers, reg, detail))| PublicSurface {
+            kind: kind.into(),
+            name: name.into(),
+            handlers: handlers
+                .into_iter()
+                .filter(|id| live.contains(id))
+                .map(str::to_owned)
+                .collect(),
+            reg: Some(reg.into()),
+            detail: detail.map(str::to_owned),
+        })
+        .collect();
+    if tcl.non_literal_registrations > 0 {
+        eprintln!(
+            "INFO  surfaces: 비리터럴 등록/참조 {}건은 정적 추출에서 제외됨",
+            tcl.non_literal_registrations
+        );
+    }
+    cpp.atlas.surfaces = (!surfaces.is_empty()).then_some(surfaces);
+}
+
+/// Expose native command registrations as entry points, beside `main` when there is one (C8).
+pub fn ensure_cpp_tcl_commands(cpp: &mut atlas_cpp::Built, export: &atlas_tcl::TclExport) {
+    let functions = function_ids(&cpp.atlas.base.functions);
+    let commands = cpp.tcl.commands.iter().filter_map(|cmd| {
+        let root = cmd.swig_target_id.as_ref().unwrap_or(&cmd.handler_id);
+        functions.contains(root.as_str()).then(|| Command {
+            id: format!("tcl:cmd:{}:{}", cmd.tcl_name, cmd.reg),
+            group: "Tcl".into(),
+            verb: "CMD".into(),
+            label: cmd.tcl_name.clone(),
+            root: root.clone(),
+            desc: None,
+            reg: Some(cmd.reg.clone()),
+        })
+    });
+    extend_unique(&mut cpp.atlas.base.commands, commands, |c| c.id.clone());
+    ensure_tcl_commands(&mut cpp.atlas, export);
 }
 
 /// Ensures standalone Tcl graphs without Tk registrations still have script-entry commands so
@@ -97,6 +151,31 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
                 })
                 .collect()
         };
+
+    // 0. Static Tcl test scripts -> the C/C++ handlers of the commands they invoke (C7).
+    let mut tests = Vec::new();
+    for ts in &tcl.export.test_scripts {
+        let entry: BTreeSet<_> = ts
+            .commands
+            .iter()
+            .flat_map(|(name, first_arg)| resolve_c_targets(name, first_arg.as_deref()))
+            .map(|(id, ..)| id)
+            .filter(|id| existing_fns.contains(id.as_str()))
+            .collect();
+        tests.push(Test {
+            id: None,
+            name: ts.name.clone(),
+            krate: Some("tcl".into()),
+            kind: Some("tcl".into()),
+            framework: Some("tcl".into()),
+            entry: Some(entry.into_iter().collect()),
+            deps: None,
+            entry_ctx: None,
+            input_files: Some(vec![ts.file.clone()]),
+            unresolved: None,
+            since: None,
+        });
+    }
 
     // 1. Tcl -> C/C++ command & subcommand & SWIG edges.
     for call in &tcl.export.unresolved_calls {
@@ -196,6 +275,10 @@ pub fn merge_tcl(cpp: &mut atlas_cpp::Built, tcl: &atlas_tcl::Built) {
                 }
             }
         }
+    }
+    if !tests.is_empty() {
+        let dest = cpp.atlas.tests.get_or_insert_with(Vec::new);
+        extend_unique(dest, tests, |t| t.identity_key().into_owned());
     }
     merge_connected(&mut cpp.atlas, &tcl.atlas, bridges.edges, commands);
 }

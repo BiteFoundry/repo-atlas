@@ -2689,6 +2689,7 @@ fn extract_compiler(
         index: None,
         snapshot: None,
         compile_config: None,
+        surfaces: None,
         crates,
         base: Base {
             test_coverage: Some(

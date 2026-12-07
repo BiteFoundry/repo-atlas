@@ -248,6 +248,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         index,
         snapshot,
         compile_config,
+        surfaces,
         crates,
         base,
         commits,
@@ -306,6 +307,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         index: index.clone(),
         snapshot: snapshot.clone(),
         compile_config: compile_config.clone(),
+        surfaces: surfaces.clone(),
         crates: crates.clone(),
         base: Base {
             test_coverage: base.test_coverage.clone(),

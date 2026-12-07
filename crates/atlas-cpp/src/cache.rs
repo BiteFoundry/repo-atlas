@@ -223,6 +223,18 @@ impl Session<'_> {
         }
         let resource = self.scope.clang_resource_dir.as_deref();
         put(&resource.map(|d| d.to_string_lossy()).unwrap_or_default());
+        if !self.scope.command_registrars.is_empty()
+            || self.scope.app_vars.is_some()
+            || self.scope.messages.is_some()
+        {
+            put("c8");
+            put(&serde_json::to_string(&(
+                &self.scope.command_registrars,
+                &self.scope.app_vars,
+                &self.scope.messages,
+            ))
+            .unwrap_or_default());
+        }
         put(&self.generic(&unit.file.to_string_lossy()));
         put(&self.generic(&unit.dir.to_string_lossy()));
         // the arguments clang gets, without the overlay's temporary VFS file: the overlaid

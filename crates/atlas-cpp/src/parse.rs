@@ -60,6 +60,15 @@ pub struct Scope {
     /// optional comment labels prioritized for function summaries
     #[serde(default)]
     pub summary_labels: Option<Vec<String>>,
+    /// custom C/C++ command registrar patterns (C8)
+    #[serde(default)]
+    pub command_registrars: Vec<atlas_extract::config::CommandRegistrar>,
+    /// application variable definition/read patterns (C8)
+    #[serde(default)]
+    pub app_vars: Option<atlas_extract::config::AppVarConfig>,
+    /// message emission patterns (C8)
+    #[serde(default)]
+    pub messages: Option<atlas_extract::config::MessageConfig>,
 }
 
 impl Scope {

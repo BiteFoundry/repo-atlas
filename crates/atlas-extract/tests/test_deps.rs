@@ -1231,6 +1231,7 @@ fn legacy_upgrade_never_matches_by_name_alone_handles_ambiguity_and_preserves_ol
             index: None,
             snapshot: None,
             compile_config: None,
+            surfaces: None,
             crates: vec![atlas_model::schema::Crate {
                 id: "alpha".into(),
                 name: "alpha".into(),

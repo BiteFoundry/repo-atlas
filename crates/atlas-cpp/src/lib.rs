@@ -937,6 +937,9 @@ pub fn build_with(o: &Options, extra: &Extra) -> anyhow::Result<Built> {
         vfs_overlay: overlay_vfs.yaml_path().map(Path::to_path_buf),
         clang_resource_dir,
         summary_labels: cpp.summary_labels.clone(),
+        command_registrars: cpp.command_registrars.clone(),
+        app_vars: cpp.app_vars.clone(),
+        messages: cpp.messages.clone(),
     };
     let given = o
         .compile_commands
@@ -3439,6 +3442,7 @@ fn assemble(
         index: None,
         snapshot,
         compile_config: compile_config_of(units),
+        surfaces: None,
         crates,
         base: Base {
             test_coverage: None,
