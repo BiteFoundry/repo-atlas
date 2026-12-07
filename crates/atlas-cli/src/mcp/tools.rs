@@ -1,13 +1,15 @@
 //! MCP tool schemas and handlers: `atlas_search`, `atlas_trace`, `atlas_symbol`,
-//! `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`, `atlas_hotspots`.
+//! `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`, `atlas_hotspots`,
+//! `atlas_refs`.
 
 use super::{ProtocolVersion, Session, ToolCallResult};
 use atlas_engine::{
     ChangeKind, GraphDiffOptions, HotspotOptions, HotspotSort, HotspotWeights, ImpactCaller,
-    ImpactOptions, View, extract_signature, graph_diff,
+    ImpactOptions, RefAccessFilter, RefsOptions, View, build_refs_index, extract_signature,
+    graph_diff,
 };
 use atlas_model::Atlas;
-use atlas_model::schema::{Edge, EdgeKind, Function, OverrideRef};
+use atlas_model::schema::{Edge, EdgeKind, Function, OverrideRef, RefKind};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
@@ -38,6 +40,7 @@ const CPP: &[Field] = &[
     ("unitsWithIr", "/unitsWithIr"),
     ("irComplete", "/irComplete"),
     ("unreached", "/unreached"),
+    ("refsOpUnknown", "/refsOpUnknown"),
 ];
 
 /// Rust report fields (atlas-extract `BuildReport`).
@@ -93,7 +96,7 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
         }),
         json!({
             "name": "atlas_graph_diff",
-            "description": "Compare another atlas file (basePath) with this snapshot, or with headPath: functions added, removed, bodyChanged and semanticOnly (same body, direct calls changed), edges added and removed, command reachability. items are paged by offset/limit, each with its section; counts has every section's size. renames maps a base symbol or id to its head one. expect: refactor adds refactorCheck: whether the functions kept still reach each other over direct edges.",
+            "description": "Compare another atlas file (basePath) with this snapshot, or with headPath: functions added, removed, bodyChanged and semanticOnly (same body, direct calls changed), edges added and removed, command reachability. hasSemHash: true means both sides carry semantic hashes, and the function sections then also have semChanged, depChanged and cosmeticOnly. items are paged by offset/limit, each with its section; counts has every section's size. renames maps a base symbol or id to its head one. expect: refactor adds refactorCheck: whether the functions kept still reach each other over direct edges.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -168,6 +171,21 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
                 },
             },
         }),
+        json!({
+            "name": "atlas_refs",
+            "description": "Functions that reference one non-call C/C++ repository symbol: a type, field, global, enumerator or macro. target is the symbol's key (USR or macro key), its qualified name, or a bare name when only one symbol has it. kind keeps one symbol kind; access keeps the functions that read or write a field or global (all by default). counts has the totals; refs is paged by offset/limit, each row a function with its access and the lines of the references. hasRefs: false means the atlas has no reference index (not C/C++, or built before it existed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string"},
+                    "kind": {"type": "string", "enum": REF_KINDS},
+                    "access": {"type": "string", "enum": REF_ACCESS},
+                    "offset": count,
+                    "limit": count,
+                },
+                "required": ["target"],
+            },
+        }),
     ];
     if version == ProtocolVersion::V2025_03_26 {
         for tool in &mut tools {
@@ -197,6 +215,7 @@ pub(crate) fn dispatch<'a>(
         "atlas_impact" => impact(s, atlas, view, &args),
         "atlas_tests_for" => tests_for(s, atlas, view, &args),
         "atlas_hotspots" => hotspots(s, atlas, view, &args),
+        "atlas_refs" => refs_tool(s, atlas, view, &args),
         _ => return invalid(format!("unknown tool: {name}")),
     };
     match out {
@@ -585,6 +604,9 @@ fn diff(s: &Session<'_>, atlas: &Atlas, args: &Args) -> Out {
     for k in ["base", "head", "commonFileCount", "edgeMetadataChanged"] {
         out[k] = d[k].clone();
     }
+    if let Some(v) = d.get("hasSemHash") {
+        out["hasSemHash"] = v.clone();
+    }
     out["counts"] = Value::Object(counts);
     Ok(page(out, &items, offset, limit, "items", Value::clone))
 }
@@ -850,6 +872,61 @@ fn hotspots(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out
     }))
 }
 
+const REF_KINDS: [&str; 5] = ["type", "field", "global", "enumerator", "macro"];
+const REF_ACCESS: [&str; 3] = ["all", "read", "write"];
+
+/// `atlas_refs`: the functions that reference one non-call symbol of `Atlas.refs`.
+fn refs_tool(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+    let target = required(args, "target")?;
+    let kind = match text(args, "kind")? {
+        None => None,
+        Some(k) => Some(
+            RefKind::parse(k)
+                .ok_or_else(|| invalid(format!("unknown kind: {k} ({})", REF_KINDS.join(" | "))))?,
+        ),
+    };
+    let access = match text(args, "access")? {
+        None => RefAccessFilter::All,
+        Some(a) => RefAccessFilter::parse(a)
+            .ok_or_else(|| invalid(format!("unknown access: {a} ({})", REF_ACCESS.join(" | "))))?,
+    };
+    let offset = count(args, "offset", 0)?;
+    let limit = count(args, "limit", 50)?;
+    let index = s.refs_index.get_or_init(|| build_refs_index(atlas));
+    let res = atlas_engine::refs(atlas, view, index, target, &RefsOptions { kind, access });
+    if !res.ambiguous.is_empty() {
+        let lines: Vec<String> = (res.ambiguous.iter())
+            .map(|c| {
+                let kind = c.kind.as_str();
+                format!("{} ({kind}, {}, {}:{})", c.symbol, c.name, c.file, c.line)
+            })
+            .collect();
+        return Err(ToolCallResult::ToolError(format!(
+            "이름이 {target}인 심볼 {}개, symbol이나 kind로 다시 호출:\n{}",
+            lines.len(),
+            lines.join("\n")
+        )));
+    }
+    let mut out = head(s, atlas);
+    out["hasRefs"] = json!(res.has_refs);
+    out["found"] = json!(res.found);
+    if let Some(t) = &res.target {
+        out["target"] = json!(t);
+    }
+    if !res.found {
+        out["target"] = json!(target);
+        let reason = if res.has_refs {
+            "not_in_index"
+        } else {
+            "no_refs_in_atlas"
+        };
+        out["reason"] = json!(reason);
+    }
+    out["counts"] = json!(res.counts);
+    out["total"] = json!(res.rows.len());
+    Ok(page(out, &res.rows, offset, limit, "refs", |r| json!(r)))
+}
+
 /// The `report` block's status, and the report when it reads as JSON. Read on every call: a build
 /// writes the report after the atlas.
 fn load_report(path: Option<&Path>) -> (Value, Option<Value>) {
@@ -1021,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn definitions_list_eight_tools_and_annotate_only_2025_03_26() {
+    fn definitions_list_nine_tools_and_annotate_only_2025_03_26() {
         for version in [ProtocolVersion::V2024_11_05, ProtocolVersion::V2025_03_26] {
             let tools = definitions(version);
             let tools = tools.as_array().expect("array");
@@ -1036,7 +1113,8 @@ mod tests {
                     "atlas_coverage",
                     "atlas_impact",
                     "atlas_tests_for",
-                    "atlas_hotspots"
+                    "atlas_hotspots",
+                    "atlas_refs"
                 ]
             );
             for t in tools {
@@ -1158,6 +1236,10 @@ mod tests {
                 ("atlas_hotspots", json!({"weights": {"churn": "1"}})),
                 ("atlas_hotspots", json!({"weights": {"fanIn": 1}})),
                 ("atlas_hotspots", json!({"offset": 1.5})),
+                ("atlas_refs", json!({})),
+                ("atlas_refs", json!({"target": "g", "kind": "function"})),
+                ("atlas_refs", json!({"target": "g", "access": "rw"})),
+                ("atlas_refs", json!({"target": "g", "limit": -1})),
             ] {
                 let r = dispatch(&Session::default(), &atlas, view, None, name, args.clone());
                 assert!(
@@ -1592,6 +1674,7 @@ mod tests {
                     "project": "t", "lang": "rust", "commit": "abc", "snapshot": {"commit": "abc"},
                     "scope": {"crates": ["app"]},
                     "base": side(3, 1), "head": side(4, 1), "commonFileCount": 1, "edgeMetadataChanged": 0,
+                    "hasSemHash": false,
                     "counts": {"functions.added": 1, "functions.removed": 0, "functions.bodyChanged": 0,
                                "functions.semanticOnly": 3, "edges.added": 1, "edges.removed": 1,
                                "commands.added": 0, "commands.removed": 0, "commands.reachabilityChanged": 0},
@@ -1915,6 +1998,36 @@ mod tests {
                 let ambiguous = tool_error(call(name, json!({"target": "over", "change": "body"})));
                 assert!(ambiguous.contains("over(int)") && ambiguous.contains("over(double)"));
             }
+        });
+    }
+
+    #[test]
+    fn refs_build_the_index_once_and_say_when_the_atlas_has_none() {
+        let atlas = small(&["app::a"], json!([]), &[]);
+        with_view(&atlas, |view| {
+            let session = Session::default();
+            assert!(session.refs_index.get().is_none());
+            let args = json!({"target": "g_flag", "kind": "global", "access": "write"});
+            let out = ok(dispatch(&session, &atlas, view, None, "atlas_refs", args));
+            assert!(session.refs_index.get().is_some());
+            assert_eq!(
+                pick(
+                    &out,
+                    "hasRefs found reason target total offset limit hasMore refs"
+                ),
+                json!([
+                    false,
+                    false,
+                    "no_refs_in_atlas",
+                    "g_flag",
+                    0,
+                    0,
+                    50,
+                    false,
+                    []
+                ])
+            );
+            assert_eq!(out["counts"], json!({"total": 0, "reads": 0, "writes": 0}));
         });
     }
 

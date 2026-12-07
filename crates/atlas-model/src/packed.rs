@@ -249,6 +249,7 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         snapshot,
         compile_config,
         surfaces,
+        refs: _,
         crates,
         base,
         commits,
@@ -308,6 +309,8 @@ fn without_columns(atlas: &Atlas) -> Atlas {
         snapshot: snapshot.clone(),
         compile_config: compile_config.clone(),
         surfaces: surfaces.clone(),
+        // Viewer-unused reference index is omitted from packed offline HTML bundles.
+        refs: None,
         crates: crates.clone(),
         base: Base {
             test_coverage: base.test_coverage.clone(),
@@ -523,6 +526,8 @@ impl<'b> Reader<'b> {
                 indirect_calls: None,
                 meta: None,
                 partial: None,
+                sem_hash: None,
+                dep_hash: None,
             });
         }
         Ok(out)

@@ -232,6 +232,38 @@ pub struct TemplateBinding {
     pub at: At,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+/// One repository non-call symbol observed while parsing a TU (C1, C5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawRefSymbol {
+    pub symbol: String,
+    pub name: String,
+    pub kind: atlas_model::schema::RefKind,
+    pub file: String,
+    pub line: u32,
+    /// Stable signature fingerprint for `depHash` (type spelling, enum value, macro token hash).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sig: String,
+}
+
+/// One function-body reference to a local `Tu::ref_symbols` entry (C1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawRefUse {
+    pub sym: u32,
+    /// Access bitmask for fields/globals (`0=none, 1=read, 2=write, 3=read|write`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub access: u8,
+    /// 1-based expansion line inside the function body.
+    pub line: u32,
+}
+
 /// A function or method definition in a repository file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Def {
@@ -285,6 +317,12 @@ pub struct Def {
     /// unresolved call locations inside this definition (merged across TUs by `At` set-union)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_at: Vec<At>,
+    /// non-call symbol references inside this function body (C1)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<RawRefUse>,
+    /// post-preprocessing normalized AST hash of this definition body (C5)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sem_hash: Option<String>,
 }
 
 /// A virtual method declared in a repository file and what it overrides, for the chain of
@@ -409,6 +447,12 @@ pub struct Tu {
     /// Counts of error/fatal diagnostics classified by root cause (A6).
     #[serde(default, skip_serializing_if = "ErrorCategories::is_empty")]
     pub error_categories: ErrorCategories,
+    /// Repository non-call symbols referenced by definitions in this TU (C1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ref_symbols: Vec<RawRefSymbol>,
+    /// Operator expressions whose read/write kind could not be resolved even via spelling fallback.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub refs_op_unknown: usize,
 }
 
 impl Tu {
@@ -445,7 +489,9 @@ impl Tu {
             d.implicit_dtors.shrink_to_fit();
             d.dead_dtors.shrink_to_fit();
             d.template_bindings.shrink_to_fit();
+            d.refs.shrink_to_fit();
         }
+        self.ref_symbols.shrink_to_fit();
         self.virtuals.shrink_to_fit();
         for v in &mut self.virtuals {
             v.overrides.shrink_to_fit();
@@ -687,6 +733,8 @@ impl Parser {
         // outermost of nested expansions comes first and is kept
         let mut macro_expansions = HashMap::new();
         let mut macro_files: HashMap<PathBuf, bool> = HashMap::new();
+        // every macro expansion written in a repository file, for the references (C1)
+        let mut expansions = Vec::new();
         for child in root.get_children() {
             match child.get_kind() {
                 EntityKind::InclusionDirective => {
@@ -706,6 +754,7 @@ impl Parser {
                             .entry(path.clone())
                             .or_insert_with_key(|p| scope.relative(p).is_some())
                     {
+                        expansions.push((path.clone(), exp.line, child));
                         macro_expansions
                             .entry((path, exp.line, exp.column))
                             .or_insert(name);
@@ -727,6 +776,7 @@ impl Parser {
             external_template_cb: false,
             unresolved: Vec::new(),
             macro_expansions,
+            refs: crate::refs::Refs::new(scope, expansions),
         };
         // Base specializations bind typed lambda parameters even without a direct caller.
         let mut functions = Vec::new();
@@ -736,6 +786,8 @@ impl Parser {
         }
         let callback = w.external_template_cb;
         w.tu.poly = w.poly.facts;
+        w.tu.ref_symbols = w.refs.symbols;
+        w.tu.refs_op_unknown = w.refs.op_unknown;
         prof.lap("walk");
         tu.http = crate::http::collect_children(&decls, scope, &tu.vendored);
         prof.lap("http");
@@ -949,6 +1001,8 @@ struct Walker<'a, 'tu> {
     unresolved: Vec<At>,
     /// (file, line, column) where a macro written in the repository expands → its name (A5)
     macro_expansions: HashMap<(PathBuf, u32, u32), String>,
+    /// the repository symbols the functions name, and their semantic hashes (C1, C5)
+    refs: crate::refs::Refs<'a, 'tu>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1329,6 +1383,7 @@ impl<'tu> Walker<'_, 'tu> {
             self.file_of(x).filter(|_| !crate::vendored::of(x, &libs))
         });
         self.tu.cli.append(cli);
+        let (refs, sem_hash) = self.refs.function(e, s.line, t.line);
         self.tu.defs.push(Def {
             usr: usr.0,
             kind,
@@ -1359,6 +1414,8 @@ impl<'tu> Walker<'_, 'tu> {
             decl_site,
             override_refs,
             unresolved_at,
+            refs,
+            sem_hash: Some(sem_hash),
         });
     }
 

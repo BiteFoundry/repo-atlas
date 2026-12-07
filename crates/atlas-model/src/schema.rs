@@ -40,6 +40,9 @@ pub struct Atlas {
     /// external contracts / public surfaces (Tcl commands, app vars, messages) (C8)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surfaces: Option<Vec<PublicSurface>>,
+    /// non-call repository symbol reference index (types, fields, globals, enumerators, macros) (C1)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<RefIndex>,
     pub crates: Vec<Crate>,
     pub base: Base,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -209,6 +212,89 @@ record!(
     }
 );
 
+/// Category of a non-call repository symbol in [`RefIndex`] (C1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefKind {
+    Type,
+    Field,
+    Global,
+    Enumerator,
+    Macro,
+}
+
+impl RefKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Type => "type",
+            Self::Field => "field",
+            Self::Global => "global",
+            Self::Enumerator => "enumerator",
+            Self::Macro => "macro",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "type" => Some(Self::Type),
+            "field" => Some(Self::Field),
+            "global" => Some(Self::Global),
+            "enumerator" => Some(Self::Enumerator),
+            "macro" => Some(Self::Macro),
+            _ => None,
+        }
+    }
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+record!(
+    /// Non-call repository symbol referenced by functions (C1).
+    #[derive(Eq)]
+    RefSymbol {
+        /// Stable identifier (Clang USR, or macro key `macro:<file>:<line>:<name>`).
+        pub symbol: String,
+        /// Human-readable qualified name (e.g. `Foo::bar`, `g_flag`, `LOG_ERR`).
+        pub name: String,
+        pub kind: RefKind,
+        pub file: String,
+        pub line: u32,
+    }
+);
+
+record!(
+    /// One function's reference to a symbol in [`RefIndex::symbols`] (C1).
+    #[derive(Eq)]
+    RefUse {
+        /// Index into [`RefIndex::symbols`].
+        pub sym: u32,
+        /// Access bitmask for value symbols (`field`/`global`): `0` = non-value, `1` = read,
+        /// `2` = write, `3` = read+write.
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        pub access: u8,
+        /// Sorted, deduplicated 1-based expansion line numbers inside the function body.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub lines: Vec<u32>,
+    }
+);
+
+record!(
+    /// Compact interned reference index stored on [`Atlas::refs`] (C1).
+    #[derive(Default, Eq)]
+    RefIndex {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub symbols: Vec<RefSymbol>,
+        /// Function ID -> sorted list of [`RefUse`] entries.
+        #[serde(
+            default,
+            skip_serializing_if = "std::collections::BTreeMap::is_empty"
+        )]
+        pub by_fn: std::collections::BTreeMap<String, Vec<RefUse>>,
+    }
+);
+
 record!(Crate { pub id: String, pub name: String });
 
 record!(Base {
@@ -276,6 +362,12 @@ record!(Function {
     /// true when every translation unit defining this function had compile errors or missing headers
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partial: Option<bool>,
+    /// post-preprocessing normalized AST hash (C5)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sem_hash: Option<String>,
+    /// hash of merged callees and referenced non-call symbol signatures (C5)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_hash: Option<String>,
 });
 
 record!(DeclSite {

@@ -9,6 +9,7 @@
 //! containers share a slot with their elements.
 use crate::parse::{At, Call, Def, Scope, at_of, is_function, origin};
 use atlas_model::schema::{Command, EdgeKind};
+use clang::source::{Location, SourceLocation};
 use clang::{Entity, EntityKind, EntityVisitResult, Type, TypeKind};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -805,6 +806,22 @@ impl Drop for crate::parse::Parser {
     }
 }
 
+/// Operators longer than one character, longest first; the two unary ones are last.
+const OPS: &[&str] = &[
+    "<<=", ">>=", "<=>", "->*", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=",
+    "&=", "|=", "^=", "<<", ">>", ".*", "++", "--",
+];
+
+/// `f` on the bytes of the file at `path`, read once per parser.
+pub(crate) fn with_file<T>(path: PathBuf, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    FILE_BYTES.with_borrow_mut(|files| {
+        let bytes = files
+            .entry(path)
+            .or_insert_with_key(|p| std::fs::read(p).ok());
+        f(bytes.as_ref()?)
+    })
+}
+
 fn operator(gap: &[u8]) -> Option<String> {
     // C splices physical lines before recognizing comments and operators.
     let joined;
@@ -837,10 +854,6 @@ fn operator(gap: &[u8]) -> Option<String> {
     // Longest match first. Word tokens include C++ alternatives and macro names.
     let first = *gap.first()?;
     let len = if first.is_ascii_punctuation() && first != b'_' {
-        const OPS: &[&str] = &[
-            "<<=", ">>=", "<=>", "->*", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=",
-            "%=", "&=", "|=", "^=", "<<", ">>", ".*",
-        ];
         OPS.iter()
             .find(|op| gap.starts_with(op.as_bytes()))
             .map_or(1, |op| op.len())
@@ -876,6 +889,68 @@ pub(crate) fn binop(e: &Entity) -> Option<String> {
     }
     let n = tokens(lhs).len();
     tokens(e).into_iter().nth(n)
+}
+
+/// The operator that starts the bytes from `a` to `b` of one file.
+fn operator_between(a: Location, b: Location) -> Option<String> {
+    if a.file != b.file || a.offset >= b.offset {
+        return None;
+    }
+    with_file(a.file?.get_path(), |bytes| {
+        operator(bytes.get(a.offset as usize..b.offset as usize)?)
+    })
+}
+
+/// Operator of a binary expression using already-fetched `kids`, without `clang_tokenize`.
+/// Tries file-location gap, then spelling-location gap; handles `lhs <op> MACRO` where only
+/// `rhs` is spelled in another file by checking the operator immediately after `lhs`.
+pub(crate) fn binop_kids(kids: &[Entity]) -> Option<String> {
+    let lhs = kids.first()?;
+    let rhs = kids.get(1)?;
+    let (lr, rr) = (lhs.get_range()?, rhs.get_range()?);
+    let a = lr.get_end().get_file_location();
+    let b = rr.get_start().get_file_location();
+    if let Some(op) = operator_between(a, b) {
+        return Some(op);
+    }
+    let sa = lr.get_start().get_spelling_location();
+    let sb = rr.get_start().get_spelling_location();
+    if sa.file == sb.file && sa.offset < sb.offset {
+        return with_file(sa.file?.get_path(), |bytes| {
+            let text = bytes
+                .get(sa.offset as usize..sb.offset as usize)?
+                .trim_ascii_end();
+            let long = OPS.iter().find(|op| text.ends_with(op.as_bytes()));
+            match long {
+                Some(op) if !["++", "--"].contains(op) => Some(op.to_string()),
+                _ => text
+                    .last()
+                    .filter(|c| b"=+-*/%&|^<>,".contains(c))
+                    .map(|&c| char::from(c).to_string()),
+            }
+        });
+    }
+    // `lhs` and `rhs` live in different files (e.g. `p == NULL` inside a macro): read the
+    // operator token immediately after `lhs` if it is a binary operator (not `,` or `)`).
+    let se = lr.get_end().get_spelling_location();
+    with_file(se.file?.get_path(), |bytes| {
+        let tail = bytes.get(se.offset as usize..)?;
+        let op = operator(&tail[..tail.len().min(64)])?;
+        (!matches!(op.as_str(), "," | ")" | ";" | "}" | "]")).then_some(op)
+    })
+}
+
+/// Operator of a `UnaryOperator` using already-fetched `kids`, without `clang_tokenize`.
+pub(crate) fn unop_kids(e: &Entity, kids: &[Entity]) -> Option<String> {
+    let (r, o) = (e.get_range()?, kids.first()?.get_range()?);
+    let at = SourceLocation::get_file_location;
+    operator_between(at(&r.get_start()), at(&o.get_start()))
+        .or_else(|| operator_between(at(&o.get_end()), at(&r.get_end())))
+        .or_else(|| {
+            let sp = SourceLocation::get_spelling_location;
+            operator_between(sp(&r.get_start()), sp(&o.get_start()))
+                .filter(|op| ["++", "--", "&", "*", "!", "~", "+", "-"].contains(&op.as_str()))
+        })
 }
 
 /// The byte spans of the template arguments written after a template's name (`<int, B, &B::f>`),

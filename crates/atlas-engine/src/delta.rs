@@ -1,7 +1,7 @@
 //! Personal-workspace delta patch (`repo-atlas-delta/1`): diff-based overlay computed from a
 //! warm full build against a base atlas, and applied in memory on top of the matching base.
 
-use atlas_model::schema::{Atlas, Command, Crate, Edge, Function};
+use atlas_model::schema::{Atlas, Command, Crate, Edge, Function, RefIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -36,6 +36,9 @@ pub struct AtlasDelta {
     pub edges: BTreeMap<String, Vec<Edge>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commands: Option<Vec<Command>>,
+    /// Whole replacement of `Atlas.refs` when it changed from base (empty clears `base.refs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<RefIndex>,
 }
 
 /// Result of attempting to apply an [`AtlasDelta`] onto a base [`Atlas`].
@@ -94,6 +97,11 @@ pub fn compute_delta(base: &Atlas, head: &Atlas, label: Option<String>) -> Atlas
         removed,
         edges,
         commands: (b.commands != h.commands).then(|| h.commands.clone()),
+        refs: if base.refs != head.refs {
+            Some(head.refs.clone().unwrap_or_default())
+        } else {
+            None
+        },
     }
 }
 
@@ -138,6 +146,13 @@ pub fn apply_delta(base: &Atlas, delta: &AtlasDelta) -> DeltaApplyOutcome {
         b.commands = commands.clone();
     }
     b.commands.retain(|c| live.contains(c.root.as_str()));
+    if let Some(refs) = &delta.refs {
+        out.refs = if refs.symbols.is_empty() && refs.by_fn.is_empty() {
+            None
+        } else {
+            Some(refs.clone())
+        };
+    }
     DeltaApplyOutcome::Applied {
         atlas: Box::new(out),
         functions_changed: delta.functions.len(),
@@ -333,5 +348,44 @@ mod tests {
             with(&|d| d.schema = "repo-atlas-delta/2".into()),
             "unsupported_schema:repo-atlas-delta/2"
         );
+    }
+
+    #[test]
+    fn refs_changes_and_clear_roundtrip_through_delta() {
+        use atlas_model::schema::{RefKind, RefSymbol, RefUse};
+        let mut base = base();
+        base.refs = Some(RefIndex {
+            symbols: vec![RefSymbol {
+                symbol: "c:@g".into(),
+                name: "g_flag".into(),
+                kind: RefKind::Global,
+                file: "src/a.cc".into(),
+                line: 1,
+            }],
+            by_fn: [(
+                "f".into(),
+                vec![RefUse {
+                    sym: 0,
+                    access: 1,
+                    lines: vec![2],
+                }],
+            )]
+            .into_iter()
+            .collect(),
+        });
+        assert!(compute_delta(&base, &base, None).refs.is_none());
+        let mut head = base.clone();
+        head.refs.as_mut().unwrap().by_fn.get_mut("f").unwrap()[0].access = 3;
+        let d = compute_delta(&base, &head, None);
+        assert_eq!(d.refs, head.refs);
+        let text = serde_json::to_string(&d).unwrap();
+        let back: AtlasDelta = serde_json::from_str(&text).unwrap();
+        assert_eq!(applied(&base, &back).refs, head.refs);
+        // Clearing refs in head clears base.refs too.
+        let mut cleared = base.clone();
+        cleared.refs = None;
+        let d_clear = compute_delta(&base, &cleared, None);
+        assert!(d_clear.refs.is_some());
+        assert_eq!(applied(&base, &d_clear).refs, None);
     }
 }

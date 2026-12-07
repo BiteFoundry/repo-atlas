@@ -98,6 +98,8 @@ const TEST_DEP: Ty = Ty::Obj("testDep");
 const TEST_ENTRY_CTX: Ty = Ty::Obj("testEntryCtx");
 const COUPLING: Ty = Ty::Obj("coupling");
 const PUBLIC_SURFACE: Ty = Ty::Obj("publicSurface");
+const REF_SYMBOL: Ty = Ty::Obj("refSymbol");
+const REF_KINDS: &[&str] = &["type", "field", "global", "enumerator", "macro"];
 const SC_VARIABLE: Ty = Ty::Obj("scVariable");
 const SC_STATE: Ty = Ty::Obj("scState");
 const SC_TRANSITION: Ty = Ty::Obj("scTransition");
@@ -115,6 +117,7 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("snapshot", Ty::Obj("snapshot"), Optional),
             ("compileConfig", Ty::Obj("compileConfig"), Optional),
             ("surfaces", Ty::Arr(&PUBLIC_SURFACE), Optional),
+            ("refs", Ty::Obj("refIndex"), Optional),
             ("crates", Ty::Arr(&CRATE), Required),
             ("base", Ty::Obj("base"), Checked),
             ("commits", Ty::Arr(&COMMIT), Optional),
@@ -153,6 +156,22 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("handlers", Ty::Arr(&STR), Optional),
             ("reg", STR, Optional),
             ("detail", STR, Optional),
+        ],
+        "refIndex" => &[
+            ("symbols", Ty::Arr(&REF_SYMBOL), Optional),
+            ("byFn", Ty::Obj("refByFn"), Optional),
+        ],
+        "refSymbol" => &[
+            ("symbol", STR, Required),
+            ("name", STR, Required),
+            ("kind", Ty::Enum(REF_KINDS), Required),
+            ("file", STR, Required),
+            ("line", U32, Required),
+        ],
+        "refUse" => &[
+            ("sym", U32, Required),
+            ("access", Ty::UInt(3), Optional),
+            ("lines", Ty::Arr(&U32), Optional),
         ],
         "crate" => &[("id", STR, Required), ("name", STR, Checked)],
         "testPackage" => &[
@@ -194,6 +213,8 @@ fn fields(kind: &str) -> &'static [(&'static str, Ty, Need)] {
             ("indirectCalls", U32, Optional),
             ("meta", Ty::Obj("symbolMeta"), Optional),
             ("partial", Ty::Bool, Optional),
+            ("semHash", STR, Optional),
+            ("depHash", STR, Optional),
         ],
         "symbolMeta" => &[
             ("access", STR, Optional),
@@ -357,16 +378,17 @@ fn shape_ok(v: &Value, ty: Ty) -> bool {
     }
 }
 
-fn expected(ty: Ty) -> &'static str {
+fn expected(ty: Ty) -> Cow<'static, str> {
     match ty {
-        Ty::Str => "문자열",
-        Ty::Bool => "true 또는 false",
-        Ty::UInt(max) if max == u32::MAX as u64 => "0 이상 4294967295 이하 정수",
-        Ty::UInt(_) => "0 이상 정수",
-        Ty::Any => "값",
-        Ty::Obj(_) => "객체",
-        Ty::Arr(_) => "배열",
-        Ty::Enum(_) => "const, type, helper 중 하나",
+        Ty::Str => Cow::Borrowed("문자열"),
+        Ty::Bool => Cow::Borrowed("true 또는 false"),
+        Ty::UInt(max) if max == u32::MAX as u64 => Cow::Borrowed("0 이상 4294967295 이하 정수"),
+        Ty::UInt(max) if max < u32::MAX as u64 => Cow::Owned(format!("0 이상 {max} 이하 정수")),
+        Ty::UInt(_) => Cow::Borrowed("0 이상 정수"),
+        Ty::Any => Cow::Borrowed("값"),
+        Ty::Obj(_) => Cow::Borrowed("객체"),
+        Ty::Arr(_) => Cow::Borrowed("배열"),
+        Ty::Enum(allowed) => Cow::Owned(format!("{} 중 하나", allowed.join(", "))),
     }
 }
 
@@ -605,6 +627,34 @@ impl Checker {
     /// children in table order.
     fn walk(&mut self, v: &Value, kind: &'static str, path: &Path<'_>, w: &str) {
         let Value::Object(m) = v else { return };
+        if kind == "refByFn" {
+            for (fn_id, value) in object_entries(m) {
+                if !value.is_array() {
+                    let p = path.field(fn_id);
+                    self.err(
+                        "field_type_invalid",
+                        w,
+                        Value::String(p.clone()),
+                        format!("필드 형식 오류 {p}: 배열이어야 함"),
+                    );
+                    continue;
+                }
+                for (i, item) in value.as_array().into_iter().flatten().enumerate() {
+                    if !item.is_object() {
+                        let pi = Path::Item(path, fn_id, i).text();
+                        self.err(
+                            "field_type_invalid",
+                            w,
+                            Value::String(pi.clone()),
+                            format!("필드 형식 오류 {pi}: 객체이어야 함"),
+                        );
+                        continue;
+                    }
+                    self.walk(item, "refUse", &Path::Item(path, fn_id, i), w);
+                }
+            }
+            return;
+        }
         let table = fields(kind);
         for (k, value) in object_entries(m) {
             let Some(&(_, ty, need)) = table.iter().find(|(name, _, _)| *name == k) else {
@@ -1526,6 +1576,30 @@ fn check_policy(ck: &mut Checker, d: &Value) {
     }
 }
 
+fn check_refs(ck: &mut Checker, d: &Value) {
+    let Some(refs) = get(d, "refs").filter(|r| r.is_object()) else {
+        return;
+    };
+    let sym_len = items(refs, "symbols").len() as u64;
+    let Some(by_fn) = get(refs, "byFn").and_then(Value::as_object) else {
+        return;
+    };
+    for (fn_id, list) in object_entries(by_fn) {
+        for item in array(Some(list)) {
+            if let Some(ix) = get(item, "sym").and_then(Value::as_u64)
+                && ix >= sym_len
+            {
+                ck.err(
+                    "ref_sym_unknown",
+                    "refs",
+                    Value::String(fn_id.to_string()),
+                    format!("refs.byFn.{fn_id}: 범위 밖 sym 인덱스 {ix} (symbols {sym_len}개)"),
+                );
+            }
+        }
+    }
+}
+
 /// The `ui.start` command and function must be in the base snapshot.
 fn check_ui_start(ck: &mut Checker, d: &Value, base: &Value) {
     let start = get(d, "ui")
@@ -1851,6 +1925,7 @@ fn checks<'a>(
             check_couplings(ck, d, &ids);
             check_policy(ck, d);
             check_ui_start(ck, d, base);
+            check_refs(ck, d);
 
             if let Some(sc) = get(d, "statechart").filter(|s| s.is_object()) {
                 check_statechart(ck, sc, &ids, items(d, "tests"));

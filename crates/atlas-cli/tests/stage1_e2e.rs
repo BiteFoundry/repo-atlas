@@ -83,7 +83,7 @@ impl McpProc {
 }
 
 /// Test 4: Real Stage 1 C++ build (`--snapshot-id`, `--overlay`) -> `diff-data` -> `eval_cl.py` ->
-/// live `repo-atlas mcp` across its 8 tools (`atlas_search`, `atlas_trace`, `atlas_coverage`,
+/// live `repo-atlas mcp` across its 9 tools (`atlas_search`, `atlas_trace`, `atlas_coverage`,
 /// `atlas_symbol` incl. pure-virtual `declaredOnly`, `atlas_graph_diff`, `atlas_impact` and
 /// `atlas_tests_for` incl. pure-virtual expansion).
 #[test]
@@ -269,7 +269,7 @@ fn test4_stage1_cli_overlay_eval_cl_and_mcp_five_tools() {
     assert_eq!(eval_val["removed"]["precision"], json!(1.0), "{eval_val}");
     assert_eq!(eval_val["removed"]["recall"], json!(1.0), "{eval_val}");
 
-    // 4. Live MCP server: tools/list has all 8 tools.
+    // 4. Live MCP server: tools/list has all 9 tools.
     let mut mcp = McpProc::start(&head_json);
     mcp.send(&json!({
         "jsonrpc": "2.0",
@@ -291,7 +291,7 @@ fn test4_stage1_cli_overlay_eval_cl_and_mcp_five_tools() {
     let listed = mcp.recv();
     assert_eq!(
         listed["result"]["tools"].as_array().map(Vec::len),
-        Some(8),
+        Some(9),
         "{listed}"
     );
 

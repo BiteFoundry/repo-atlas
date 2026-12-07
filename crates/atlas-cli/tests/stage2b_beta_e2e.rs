@@ -7,11 +7,12 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const TOOLS: [&str; 8] = [
+const TOOLS: [&str; 9] = [
     "atlas_coverage",
     "atlas_graph_diff",
     "atlas_hotspots",
     "atlas_impact",
+    "atlas_refs",
     "atlas_search",
     "atlas_symbol",
     "atlas_tests_for",
@@ -185,7 +186,7 @@ fn keys(v: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn tools_list_has_eight_read_only_tools_with_the_hotspots_schema() {
+fn tools_list_has_nine_read_only_tools_with_the_hotspots_schema() {
     let dir = temp_dir("list");
     let path = atlas_file(&dir);
     for version in ["2025-03-26", "2024-11-05"] {

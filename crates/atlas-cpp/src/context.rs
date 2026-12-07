@@ -443,11 +443,16 @@ mod tests {
                     decl_site: None,
                     override_refs: Vec::new(),
                     unresolved_at: Vec::new(),
+                    refs: Vec::new(),
+                    sem_hash: None,
                 },
                 units: units.to_vec(),
                 calls: Vec::new(),
                 implicit_dtors: Vec::new(),
                 template_bindings: Vec::new(),
+                refs: BTreeMap::new(),
+                clean_sem_hashes: BTreeSet::new(),
+                all_sem_hashes: BTreeSet::new(),
             })
             .collect();
         let mut tus = vec![Tu::default(); files.len()];
@@ -641,11 +646,16 @@ mod tests {
                     decl_site: None,
                     override_refs: Vec::new(),
                     unresolved_at: Vec::new(),
+                    refs: Vec::new(),
+                    sem_hash: None,
                 },
                 units: vec![unit],
                 calls: Vec::new(),
                 implicit_dtors: Vec::new(),
                 template_bindings: Vec::new(),
+                refs: BTreeMap::new(),
+                clean_sem_hashes: BTreeSet::new(),
+                all_sem_hashes: BTreeSet::new(),
             })
             .collect();
         let ids: Vec<String> = functions.iter().map(|f| f.0.into()).collect();

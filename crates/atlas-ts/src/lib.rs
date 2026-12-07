@@ -109,6 +109,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             snapshot: None,
             compile_config: None,
             surfaces: None,
+            refs: None,
             base: Base {
                 commit: options.commit.clone(),
                 functions: graph.functions.into_values().collect(),

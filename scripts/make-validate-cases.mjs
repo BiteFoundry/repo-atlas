@@ -173,6 +173,20 @@ addSc('sc_action_unmapped', s => { s.actions[1].functions = []; s.actions[1].not
 addSc('field_missing (statechart)', s => { delete s.transitions; s.bug = undefined; }, ['field_missing']);
 addSc('field_unknown (statechart)', s => { s.states[0].color = 'red'; }, ['field_unknown']);
 addSc('field_type_invalid (statechart)', s => { s.states[0].init = 'yes'; s.actions[0].functions = ['h', 3]; }, ['field_type_invalid', 'field_type_invalid'], ['sc_init_missing']);
+add('refs ok', d => {
+  d.refs = {
+    symbols: [{ symbol: 'c:@S@Foo@FI@x', name: 'Foo::x', kind: 'field', file: 'src/a.h', line: 7 }],
+    byFn: { h: [{ sym: 0, access: 3, lines: [12] }] },
+  };
+  F(d)[0].semHash = '0123456789abcdef';
+  F(d)[0].depHash = 'fedcba9876543210';
+}, []);
+add('ref_sym_unknown', d => {
+  d.refs = {
+    symbols: [],
+    byFn: { h: [{ sym: 0, access: 1, lines: [12] }] },
+  };
+}, ['ref_sym_unknown']);
 // several issues in one file, reported in check order
 add('several', d => { F(d)[2].crate = 'z'; d.base.edges[1].kind = 'jump'; d.tests[0].since = 'ccccccc'; delete d.commits[0].title; },
   ['fn_crate_unknown', 'edge_kind_invalid', 'test_since_unknown'], ['commit_title_missing']);

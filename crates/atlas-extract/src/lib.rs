@@ -2044,6 +2044,8 @@ fn build_functions(
             indirect_calls: None,
             meta: None,
             partial: None,
+            sem_hash: None,
+            dep_hash: None,
         });
     }
     functions
@@ -2690,6 +2692,7 @@ fn extract_compiler(
         snapshot: None,
         compile_config: None,
         surfaces: None,
+        refs: None,
         crates,
         base: Base {
             test_coverage: Some(

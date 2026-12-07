@@ -1,7 +1,7 @@
 //! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot (`atlas_search`,
 //! `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`,
-//! `atlas_tests_for`, `atlas_hotspots`) with mtime+len hot reload, an optional personal-workspace
-//! delta (`--delta`) applied over it in memory, and optional coverage (`--coverage`) and metrics
+//! `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`) with mtime+len hot reload, an optional
+//! personal-workspace delta (`--delta`) applied over it in memory, and optional coverage (`--coverage`) and metrics
 //! (`--metrics`) sidecars, read again whenever their files change.
 
 pub(crate) mod protocol;
@@ -11,7 +11,7 @@ use crate::Failure;
 use anyhow::{Context, bail};
 use atlas_engine::{
     AtlasDelta, CoverageSidecar, DELTA_SCHEMA, DeltaApplyOutcome, Engine, MetricsSidecar,
-    StaticMetricsIndex, View, apply_delta,
+    RefsIndex, StaticMetricsIndex, View, apply_delta,
 };
 use atlas_model::{Atlas, validate};
 use serde_json::json;
@@ -73,6 +73,9 @@ pub(crate) struct Session<'a> {
     pub(crate) overlay: Option<serde_json::Value>,
     /// every function's static metrics, computed by the first `atlas_hotspots`
     pub(crate) static_metrics: OnceCell<StaticMetricsIndex>,
+    /// reverse index of `Atlas.refs`, computed on the first `atlas_refs` call per loaded atlas
+    /// epoch
+    pub(crate) refs_index: OnceCell<RefsIndex>,
     /// the `--coverage` and `--metrics` sidecar files
     pub(crate) coverage_path: Option<PathBuf>,
     pub(crate) metrics_path: Option<PathBuf>,

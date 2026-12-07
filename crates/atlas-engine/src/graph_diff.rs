@@ -56,10 +56,20 @@ fn reach(adj: &Adjacent, start: usize, through: impl Fn(usize) -> bool) -> BTree
     seen
 }
 
+/// Whether both sides have the hash and it differs.
+fn differs(a: &Option<String>, b: &Option<String>) -> bool {
+    a.is_some() && b.is_some() && a != b
+}
+
 /// `head` against `base`. Functions are matched by `renames`, then by (symbol or id, file, crate),
 /// then by (symbol, file); several records of one key (build variants) pair in line order. An edge is its (from, to, kind);
 /// a change of `conf`, `via` or `ctx` alone is only counted. `semanticOnly` lists the functions with
 /// the same body hash whose direct (not inferred) edges in or out changed.
+///
+/// `hasSemHash` says whether some matched pair has `semHash` on both sides (C/C++ atlases of
+/// stage 3). Then `functions` also lists `semChanged` (the `semHash` differs), `depChanged` (the
+/// `depHash` differs: a callee's signature or a referenced type, macro, field or global changed)
+/// and `cosmeticOnly` (the body hash differs while `semHash` is equal and `depHash` does not differ).
 ///
 /// With `expect_refactor`, `refactorCheck` says whether every matched function reaches the same
 /// matched functions over direct edges once the paths through removed (base) or added (head)
@@ -259,6 +269,20 @@ pub fn graph_diff<'a>(base: &'a Atlas, head: &'a Atlas, o: &GraphDiffOptions) ->
             "reachabilityChanged": reach_changes(&adjacent(be.keys()), &adjacent(he.keys()), &|_| true),
         },
     });
+    let has_sem_hash = pairs().any(|(i, j)| bf[i].sem_hash.is_some() && hf[j].sem_hash.is_some());
+    out["hasSemHash"] = json!(has_sem_hash);
+    if has_sem_hash {
+        let sem = |i: usize, j: usize| differs(&bf[i].sem_hash, &hf[j].sem_hash);
+        let dep = |i: usize, j: usize| differs(&bf[i].dep_hash, &hf[j].dep_hash);
+        out["functions"]["semChanged"] = json!(listed(&sem));
+        out["functions"]["depChanged"] = json!(listed(&dep));
+        out["functions"]["cosmeticOnly"] = json!(listed(&|i, j| {
+            bf[i].hash != hf[j].hash
+                && bf[i].sem_hash.is_some()
+                && bf[i].sem_hash == hf[j].sem_hash
+                && !dep(i, j)
+        }));
+    }
     if o.expect_refactor {
         let (ba, ha) = (adjacent(bd.iter()), adjacent(hd.iter()));
         let mut violations = Vec::new();

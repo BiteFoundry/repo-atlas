@@ -392,6 +392,8 @@ impl GoFile {
             indirect_calls: None,
             meta: None,
             partial: None,
+            sem_hash: None,
+            dep_hash: None,
         }
     }
 }

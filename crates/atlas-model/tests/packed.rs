@@ -137,12 +137,15 @@ fn bodies_across_chunks() {
 
 fn strip_unpacked(atlas: &Atlas) -> Atlas {
     let mut a = atlas.clone();
+    a.refs = None;
     let clear_fn = |f: &mut atlas_model::schema::Function| {
         f.end_line = None;
         f.unresolved_calls = None;
         f.indirect_calls = None;
         f.meta = None;
         f.partial = None;
+        f.sem_hash = None;
+        f.dep_hash = None;
     };
     let clear_edge = |e: &mut atlas_model::schema::Edge| {
         e.sites = None;
@@ -215,6 +218,27 @@ fn stage1_snapshot_survives_pack_and_viewer_unused_metadata_strips() {
         }]),
     });
     atlas.base.functions[0].partial = Some(true);
+    atlas.base.functions[0].sem_hash = Some("0123456789abcdef".into());
+    atlas.base.functions[0].dep_hash = Some("fedcba9876543210".into());
+    atlas.refs = Some(atlas_model::schema::RefIndex {
+        symbols: vec![atlas_model::schema::RefSymbol {
+            symbol: "c:@S@Foo@FI@x".into(),
+            name: "Foo::x".into(),
+            kind: atlas_model::schema::RefKind::Field,
+            file: "inc/a.h".into(),
+            line: 7,
+        }],
+        by_fn: [(
+            atlas.base.functions[0].id.clone(),
+            vec![atlas_model::schema::RefUse {
+                sym: 0,
+                access: 3,
+                lines: vec![12],
+            }],
+        )]
+        .into_iter()
+        .collect(),
+    });
     atlas.base.edges[0].sites = Some(vec![CallSite {
         line: 10,
         col: Some(5),

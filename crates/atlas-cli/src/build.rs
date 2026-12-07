@@ -1766,6 +1766,7 @@ mod tests {
                 snapshot: None,
                 compile_config: None,
                 surfaces: None,
+                refs: None,
                 crates: Vec::new(),
                 base: atlas_model::schema::Base {
                     test_coverage: None,

@@ -90,6 +90,7 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             snapshot: None,
             compile_config: None,
             surfaces: None,
+            refs: None,
             crates: vec![krate],
             base: Base {
                 test_coverage: None,

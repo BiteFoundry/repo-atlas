@@ -33,6 +33,8 @@ fn func(id: &str) -> Function {
         indirect_calls: None,
         meta: None,
         partial: None,
+        sem_hash: None,
+        dep_hash: None,
     }
 }
 
@@ -105,6 +107,7 @@ fn base_atlas(
         snapshot: None,
         compile_config: None,
         surfaces: None,
+        refs: None,
         crates: vec![Crate {
             id: "app".into(),
             name: "app".into(),

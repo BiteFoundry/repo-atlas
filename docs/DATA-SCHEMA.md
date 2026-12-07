@@ -31,6 +31,7 @@
 | `index` | 선택 | `repo-atlas build`가 기본이 아닌 cargo feature로 색인했을 때 그 설정: `{features?: [이름], allFeatures?: true, noDefaultFeatures?: true}`. `features`는 `--features`(또는 `atlas.toml`의 `[index]`)에 준 이름을 정렬하고 겹친 것을 뺀 것(`["render", "self-update"]`, `uv-dev/render` 같은 이름도 그대로). 없으면 기본 feature로 색인한 데이터. 히스토리의 모든 스냅샷이 같은 설정. 화면과 엔진은 읽지 않고, `build --append`가 설정이 같은지 볼 때 씀(BUILD-GUIDE 2.7) |
 | `compileConfig` | 선택 | C/C++ 데이터가 어느 컴파일 설정으로 색인됐는지: `{target?, stds?, defines?, defineSets?}`. 컴파일 명령의 인자에서만 만들어 같은 명령이면 언제나 같음. `target`은 모든 번역 단위가 같은 `--target`을 줄 때만 그 값, `stds`는 쓰인 `-std=` 값을 정렬한 목록, `defines`는 모든 번역 단위에 공통인 매크로 정의(`NAME`, 값이 1이 아니면 `NAME=값`), `defineSets`는 서로 다른 정의 집합의 수(2 이상이면 번역 단위마다 `#if` 가지가 다를 수 있음). 해당 인자가 하나도 없으면 필드가 없고, 화면과 엔진은 읽지 않음 |
 | `surfaces` | 선택 | 저장소 밖에서 이름으로 쓰는 공개 접점(Tcl 커맨드, 앱 변수, 메시지) 목록 (13장). 없으면 전과 같고, 화면은 읽지 않음. 엔진의 영향 분석(`atlas_impact`)이 읽음 |
+| `refs` | 선택 | 호출이 아닌 저장소 심볼(타입, 필드, 전역 변수, 열거자, 매크로)을 어느 함수가 참조하는지의 색인 (17장). C/C++ 추출기가 넣음. 없으면 전과 같고, 화면은 읽지 않음. MCP `atlas_refs`가 읽음 |
 | `crates` | 필수 | `[{id, name}]`. 순서대로 색이 정해짐 (7색 반복) |
 | `base` | 필수 | 기준 스냅샷. `commit`, `functions`, `edges`, `commands` |
 | `commits` | 선택 | 기준 이후 머지된 커밋. 오래된 것부터. 없으면 히스토리 띠와 영향 범위 탭이 숨음 |
@@ -71,13 +72,16 @@
 | `unresolvedCalls` | 선택 | 이 함수 안에서 IR 복원 뒤에도 대상을 정하지 못한 호출 지점 수. C/C++ 추출기가 넣음 |
 | `indirectCalls` | 선택 | 이 함수 안의 간접 호출 지점 중 대상이 하나도 없는 것의 수. C/C++ 추출기가 넣음 |
 | `partial` | 선택 | `true`면 이 함수를 정의한 번역 단위가 전부 컴파일 오류나 못 찾은 헤더가 있던 것. 본문의 호출이 빠졌을 수 있음. C/C++ 추출기가 그럴 때만 넣음 |
+| `semHash` | 선택 | 전처리를 거친 뒤의 정규화한 AST 해시. 주석, 공백, 서식만 바뀌면 같음. C/C++ 추출기가 넣음 |
+| `depHash` | 선택 | 이 함수가 부르는 함수(병합된 피호출자)와 참조하는 비호출 심볼(17장)의 시그니처를 묶은 해시. 본문이 그대로여도 의존하는 것이 바뀌면 달라짐. C/C++ 추출기가 넣음 |
 | `meta` | 선택 | 언어 심볼 정보: `{access?, qualifiers?, declSite?, overrides?}`. 아래 |
 | `libTrait` | 선택 | 저장소 밖에 정의된 trait의 구현 메서드이면 그 trait의 경로(`core::fmt::Display`). `#[serde(...)]` 속성이 이름으로 적은 함수이면 `serde::Serialize`나 `serde::Deserialize`. 라이브러리 코드가 부르는 함수라 그래프 엣지가 닿지 않아도 됨 |
 
 - `meta.access`: `public`, `protected`, `private`. `meta.qualifiers`: `virtual`, `const`, `static` 같은 한정어 목록. `meta.declSite`: 선언 위치 `{file, line, col?}`(정의와 다른 헤더의 선언). `meta.overrides`: 이 메서드가 재정의하는 기반 메서드 `[{symbol, name}]`(`symbol`은 Clang USR, `name`은 `Base::predict`). 순수 가상 메서드처럼 본문이 없는 기반 메서드는 함수 목록에 없고 이 목록으로만 나타남(MCP `atlas_symbol`의 `declaredOnly`)
 - `unresolvedCalls`와 `indirectCalls`가 둘 다 0이면 그 함수의 나가는 엣지는 색인한 빌드 설정과 범위 안에서 전부(MCP의 `exact_within_scope`), 하나라도 0이 아니면 하한(`lower_bound`), 필드가 없으면 알 수 없음(`unknown`). 들어오는 엣지는 언제나 하한
 - `partial: true`인 함수는 `unresolvedCalls`와 `indirectCalls`가 0이어도 하한(`lower_bound`): 오류가 난 번역 단위에서는 clang이 호출 지점 자체를 못 봤을 수 있어 그 수를 믿을 수 없음. MCP `atlas_trace`의 `target`과 `atlas_symbol`의 `function`에 `partial: true`로 보이고, `false`나 없는 것은 보이지 않음
-- `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`이 없는 데이터는 전과 똑같이 읽히고 검사됨
+- `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `depHash`가 없는 데이터는 전과 똑같이 읽히고 검사됨
+- `semHash`와 `depHash`는 `hash`(5장, 본문 글자의 해시)와 따로 있음. MCP `atlas_symbol`의 `function`에 있을 때만 보이고, `atlas_graph_diff`가 두 데이터 모두에 있을 때 비교에 씀(16장)
 - 실제 데이터에서 `id`는 `symbol`에서 만든다. 같은 심볼이면 커밋이 달라도 같은 `id`
 - `repo-atlas build`의 `id`는 심볼의 경로를 `::`로 이은 것: `shop_core::validate`, `shop_core::FileStore::read_all`, trait 구현이면 `shop_core::<MemStore as Store>::get`. 같은 경로를 여러 파일이 정의하면(실행 파일마다 있는 `main` 등) 뒤에 `@파일`을 붙임. 그래도 한 파일 안에서 겹치면(두 함수 안에 따로 둔 `struct Visitor`의 같은 trait 구현 등) 둘째부터 적힌 차례대로 `#2`, `#3`을 붙임
 - `name`은 `Type::method`나 함수 이름. 같은 이름이 여럿이면 trait 메서드는 뒤에 trait을, 나머지는 앞에 모듈을 붙임(`build::execute`)
@@ -321,6 +325,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `removed` | 선택 | 없어진 함수의 `id` 목록 |
 | `edges` | 선택 | `{호출자 id: [엣지]}`. 나가는 엣지가 달라진 함수마다 그 함수의 나가는 엣지 전체(4장 형식)로 바꿈. 빈 배열이면 전부 없앰 |
 | `commands` | 선택 | 커맨드 목록이 달라졌을 때 그 전체 |
+| `refs` | 선택 | 참조 색인(17장)이 기준과 달라졌을 때 그 전체. 기준의 `refs`를 통째로 바꾸고, 빈 색인이면 기준의 것을 없앰 |
 
 모르는 필드가 있으면 읽지 않음. 비어 있는 선택 필드는 쓰지 않음.
 
@@ -460,6 +465,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `atlas_impact` | 한 함수를 바꿀 때 닿는 호출자, 커맨드, 공개 접점(13장), 테스트(`--coverage`면 사이드카 포함)와 위험 점수 |
 | `atlas_tests_for` | 한 함수에 닿는 테스트: 정적 도달과 커버리지 사이드카(14장) |
 | `atlas_hotspots` | 먼저 리팩터링할 함수 순위: 정적 복잡도, fan-in, fan-out과 지표 사이드카(15장)의 프로파일, 변경 이력을 가중 합한 점수 |
+| `atlas_refs` | 호출이 아닌 C/C++ 저장소 심볼 하나(타입, 필드, 전역 변수, 열거자, 매크로)를 참조하는 함수 (17장) |
 
 **`atlas_hotspots`**
 
@@ -468,3 +474,51 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 - `hotspots`의 행: `{id, name, file, line, crate, score, metrics, profile?, history?, owners?, factors}`. `metrics`는 `{lines, cyclomatic, maxNesting, params, fanIn, fanOut}`, `profile`과 `history`는 15장의 레코드, `factors`는 점수를 이루는 요소마다 `{name, normalized, weight, contribution}`
 - 정적 지표는 atlas-data에 저장하지 않음. 스냅샷을 읽은 뒤 첫 `atlas_hotspots`가 한 번 계산하고, 스냅샷을 다시 읽으면 다시 계산함
 - 이력은 파일 단위(15장): 같은 파일의 함수는 `churn`, `history`, `owners`가 같음. 어느 함수가 아니라 어느 파일이 자주 바뀌었는지를 말함
+
+**`atlas_refs`**
+
+- 인자: `target`(필수. 심볼의 `symbol` 키, 한정된 이름 `Foo::bar`, 또는 그 이름을 가진 심볼이 하나뿐일 때의 끝 이름), `kind`(`type`, `field`, `global`, `enumerator`, `macro` 중 하나만), `access`(`all`(기본), `read`, `write`. 필드와 전역 변수를 읽거나 쓰는 함수만), `offset`, `limit`(기본 50). 모르는 `kind`나 `access`, 빈 `target`, 타입이 틀린 값은 JSON-RPC 오류 `-32602`
+- 답: `hasRefs`(데이터에 `refs`가 있는지), `found`, `target`(찾았으면 심볼 레코드 `{symbol, name, kind, file, line}`, 못 찾았으면 준 문자열), `reason`(못 찾았을 때만: `refs`가 없으면 `no_refs_in_atlas`, 있는데 그 심볼이 없으면 `not_in_index`), `counts`(`{total, reads, writes}`), `total`(행 수), `offset`, `limit`, `hasMore`, `nextOffset`, `refs`
+- `refs`의 행: 참조하는 함수 `{id, name, file, line, crate, access?, sites?}`. `access`는 `read`, `write` 중 해당하는 것의 목록(값이 아닌 심볼이면 없음), `sites`는 함수 안에서 참조가 있는 줄
+- 같은 이름의 심볼이 여럿이면 `isError: true`로 후보마다 `symbol (kind, name, file:line)`을 적어 답함. `symbol`이나 `kind`를 주고 다시 부름
+- `hasRefs: false`는 C/C++가 아니거나 `refs`가 생기기 전에 만든 데이터. 호출자와 같이 행은 하한: 색인 밖이나 다른 빌드 설정의 참조는 보이지 않음
+- 역색인(심볼에서 함수로)은 저장하지 않음. 스냅샷을 읽은 뒤 첫 `atlas_refs`가 한 번 만들고, 스냅샷이나 `--delta`를 다시 읽으면 다시 만듦
+
+**`atlas_graph_diff`와 `semHash`**
+
+- 답의 `hasSemHash`는 비교한 두 데이터에 `semHash`가 있는지(`true`/`false`). `true`이면 함수 구획에 `functions.semChanged`(`semHash`가 달라짐: 뜻이 바뀜), `functions.depChanged`(`depHash`가 달라짐: 부르거나 참조하는 것이 바뀜), `functions.cosmeticOnly`(`hash`는 달라졌는데 `semHash`와 `depHash`는 같음: 주석이나 서식만 바뀜)가 더해지고 `counts`에 그 수가 들어감
+- `semHash`가 없는 데이터(Rust, 예전 C/C++)의 답은 전과 같음
+
+**`atlas_coverage`**: C/C++ 빌드 보고서에 `refsOpUnknown`(매크로 안의 연산자라 읽기인지 쓰기인지 정하지 못한 참조 수)이 있으면 요약에 그대로 보임. 0이면 보고서에 없음.
+
+## 17. 비호출 참조 색인 (refs)
+
+호출 그래프에 나타나지 않는 참조: 함수가 쓰는 타입, 필드, 전역 변수, 열거자, 매크로. C/C++ 추출기가 저장소 안에 정의된 심볼만 넣음. `validate`는 형식과 `sym`이 `symbols` 범위 안인지를 봄.
+
+```json
+"refs": {
+  "symbols": [
+    {"symbol": "c:@g_flag", "name": "g_flag", "kind": "global", "file": "src/a.h", "line": 3},
+    {"symbol": "macro:src/a.h:5:LIMIT", "name": "LIMIT", "kind": "macro", "file": "src/a.h", "line": 5}
+  ],
+  "byFn": {
+    "a::run": [{"sym": 0, "access": 2, "lines": [12]}, {"sym": 1, "lines": [12, 14]}]
+  }
+}
+```
+
+| 필드 | 필수 | 내용 |
+|---|---|---|
+| `symbols` | 선택 | 심볼 목록(`RefSymbol`). `byFn`이 차례 번호로 가리킴 |
+| `symbols[].symbol` | 필수 | 바뀌지 않는 키. Clang USR, 매크로는 `macro:<파일>:<줄>:<이름>` |
+| `symbols[].name` | 필수 | 한정된 이름. 예: `Foo::bar`, `g_flag`, `LOG_ERR` |
+| `symbols[].kind` | 필수 | `RefKind`: `type`, `field`, `global`, `enumerator`, `macro` |
+| `symbols[].file`, `line` | 필수 | 정의 위치 |
+| `byFn` | 선택 | `{함수 id: [RefUse]}`. 그 함수가 참조하는 심볼마다 하나 |
+| `byFn[][].sym` | 필수 | `symbols`의 차례 번호(0부터) |
+| `byFn[][].access` | 선택 | 값 심볼(`field`, `global`)의 접근 비트: `1` 읽기, `2` 쓰기, `3` 읽고 씀. `0`(값이 아닌 심볼)이면 쓰지 않음 |
+| `byFn[][].lines` | 선택 | 함수 본문에서 참조가 있는 줄(1부터, 매크로 안이면 펼쳐진 자리의 줄). 정렬하고 겹친 것을 뺌 |
+
+- 비어 있는 `symbols`와 `byFn`은 쓰지 않음. `refs`가 없는 데이터는 전과 똑같이 읽히고 검사됨
+- 개인 작업 공간 delta(12장)는 색인이 달라지면 `refs` 전체를 실음
+- MCP `atlas_refs`(16장)가 이 색인을 뒤집어(심볼에서 함수로) 답함

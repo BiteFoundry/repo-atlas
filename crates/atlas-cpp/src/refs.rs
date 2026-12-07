@@ -1,0 +1,474 @@
+//! C/C++ non-call repository symbol reference collection (C1) and post-preprocessing normalized
+//! AST `semHash` (C5). Implemented in Wave 3A Track 3A-1.
+//!
+//! One walk of a function definition gives both: the types, fields, globals and enumerators of
+//! the repository its body names (with whether a field or global is read or written), and a hash
+//! of the body's AST that a comment, a layout change or a local's new name leaves alone. The
+//! macros a body expands come from the unit's preprocessing record, by line.
+use crate::indirect::{binop_kids, unop_kids, with_file};
+use crate::parse::{RawRefSymbol, RawRefUse, Scope, origin};
+use atlas_model::schema::RefKind;
+use clang::{Entity, EntityKind as K, Type, TypeKind};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+const READ: u8 = 1;
+const WRITE: u8 = 2;
+
+/// The references of one translation unit: its symbol table and what finds a symbol again.
+pub(crate) struct Refs<'a, 'tu> {
+    scope: &'a Scope,
+    /// file path as clang gives it → relative path (None: outside the repository)
+    files: HashMap<PathBuf, Option<String>>,
+    /// file → (line, expansion) of the macros expanded in it, by line
+    macros: HashMap<PathBuf, Vec<(u32, Entity<'tu>)>>,
+    /// a referenced entity → its place in `symbols` (None: not a repository symbol)
+    targets: HashMap<Entity<'tu>, Option<u32>>,
+    /// cached canonical key (USR or name) for `semHash` reference hashing
+    ref_keys: HashMap<Entity<'tu>, String>,
+    by_symbol: HashMap<String, u32>,
+    pub(crate) symbols: Vec<RawRefSymbol>,
+    pub(crate) op_unknown: usize,
+}
+
+/// First 16 lowercase hex digits of a SHA-256, as `atlas_model::hash::body_hash` writes them.
+fn hex16(h: Sha256) -> String {
+    h.finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A canonical type as text. An unnamed type's text has where it is written, by absolute path.
+fn type_text(t: Type) -> String {
+    let s = t.get_canonical_type().get_display_name();
+    match s.find(" at ") {
+        Some(i) if s.contains('(') => s[..i].to_string(),
+        _ => s,
+    }
+}
+
+/// `ns::Class::name`: the name with its named namespaces, classes and enum.
+fn qualified(e: &Entity) -> String {
+    let mut parts = vec![e.get_name().unwrap_or_default()];
+    let mut p = e.get_semantic_parent();
+    while let Some(x) = p {
+        let named = matches!(
+            x.get_kind(),
+            K::Namespace
+                | K::ClassDecl
+                | K::StructDecl
+                | K::UnionDecl
+                | K::EnumDecl
+                | K::ClassTemplate
+                | K::ClassTemplatePartialSpecialization
+        );
+        if named
+            && !x.is_anonymous()
+            && let Some(n) = x.get_name()
+        {
+            parts.push(n);
+        }
+        p = x.get_semantic_parent();
+    }
+    parts.reverse();
+    parts.join("::")
+}
+
+fn is_record(k: K) -> bool {
+    matches!(
+        k,
+        K::StructDecl
+            | K::ClassDecl
+            | K::UnionDecl
+            | K::ClassTemplate
+            | K::ClassTemplatePartialSpecialization
+    )
+}
+
+/// What kind of repository symbol a referenced entity is, if any.
+fn kind_of(t: &Entity) -> Option<RefKind> {
+    match t.get_kind() {
+        K::EnumDecl | K::TypedefDecl | K::TypeAliasDecl => Some(RefKind::Type),
+        k if is_record(k) => Some(RefKind::Type),
+        K::FieldDecl => Some(RefKind::Field),
+        K::EnumConstantDecl => Some(RefKind::Enumerator),
+        // a static data member, or a variable of a file or a namespace; not a local
+        K::VarDecl => match t.get_semantic_parent().map(|p| p.get_kind()) {
+            Some(k) if is_record(k) => Some(RefKind::Field),
+            // a newer libclang's translation unit is a kind the clang crate does not know
+            Some(
+                K::TranslationUnit
+                | K::NotImplemented
+                | K::Namespace
+                | K::LinkageSpec
+                | K::UnexposedDecl,
+            ) => Some(RefKind::Global),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What a change of the symbol's declaration changes: its type, value or layout.
+fn sig_of(t: &Entity, kind: RefKind) -> String {
+    let ty = || t.get_type().map(type_text).unwrap_or_default();
+    match kind {
+        RefKind::Enumerator => t
+            .get_enum_constant_value()
+            .map(|(v, _)| v.to_string())
+            .unwrap_or_default(),
+        RefKind::Type if is_record(t.get_kind()) => {
+            let mut h = Sha256::new();
+            for f in t.get_children() {
+                if f.get_kind() == K::FieldDecl {
+                    h.update(format!("{}:{};", f.get_name().unwrap_or_default(), {
+                        f.get_type().map(type_text).unwrap_or_default()
+                    }));
+                }
+            }
+            format!("{}{{{}}}", ty(), hex16(h))
+        }
+        RefKind::Type => match t.get_typedef_underlying_type() {
+            Some(u) => type_text(u),
+            None => ty(),
+        },
+        _ => ty(),
+    }
+}
+
+/// Whether an argument for a parameter of type `t` can be written through it: `T&` or `T*`.
+fn writes_through(t: Type) -> bool {
+    let t = t.get_canonical_type();
+    matches!(t.get_kind(), TypeKind::LValueReference | TypeKind::Pointer)
+        && t.get_pointee_type()
+            .is_some_and(|p| !p.is_const_qualified())
+}
+
+/// The access each argument of a call gets from the parameter it is passed to.
+fn argument_access<'tu>(call: &Entity<'tu>) -> Vec<(Entity<'tu>, u8)> {
+    let (Some(args), Some(callee)) = (call.get_arguments(), call.get_reference()) else {
+        return Vec::new();
+    };
+    let params = callee
+        .get_type()
+        .and_then(|t| t.get_argument_types())
+        .unwrap_or_default();
+    // an operator written as a member takes its object as the first argument
+    let skip = usize::from(callee.get_kind() == K::Method && args.len() == params.len() + 1);
+    args.into_iter()
+        .skip(skip)
+        .zip(params)
+        .filter(|(_, p)| writes_through(*p))
+        .map(|(a, _)| (a, WRITE))
+        .collect()
+}
+
+impl<'a, 'tu> Refs<'a, 'tu> {
+    /// `macros`: the expansions written in repository files, with the file and line of each.
+    pub(crate) fn new(scope: &'a Scope, expansions: Vec<(PathBuf, u32, Entity<'tu>)>) -> Self {
+        let mut macros: HashMap<PathBuf, Vec<(u32, Entity<'tu>)>> = HashMap::new();
+        for (path, line, e) in expansions {
+            macros.entry(path).or_default().push((line, e));
+        }
+        for list in macros.values_mut() {
+            list.sort_by_key(|(line, _)| *line);
+        }
+        Self {
+            scope,
+            files: HashMap::new(),
+            macros,
+            targets: HashMap::new(),
+            ref_keys: HashMap::new(),
+            by_symbol: HashMap::new(),
+            symbols: Vec::new(),
+            op_unknown: 0,
+        }
+    }
+
+    /// Where `e` is written, when in a repository file: the relative path and the line.
+    fn place(&mut self, e: &Entity) -> Option<(String, u32)> {
+        let loc = e.get_location()?.get_expansion_location();
+        let file = self
+            .files
+            .entry(loc.file?.get_path())
+            .or_insert_with_key(|p| self.scope.relative(p))
+            .clone()?;
+        Some((file, loc.line))
+    }
+
+    fn intern(&mut self, s: RawRefSymbol) -> u32 {
+        if let Some(&i) = self.by_symbol.get(&s.symbol) {
+            return i;
+        }
+        let i = self.symbols.len() as u32;
+        self.by_symbol.insert(s.symbol.clone(), i);
+        self.symbols.push(s);
+        i
+    }
+
+    /// The symbol of the entity a reference names (or of the macro an expansion expands).
+    fn symbol(&mut self, raw: Entity<'tu>) -> Option<(u32, RefKind)> {
+        let found = match self.targets.get(&raw) {
+            Some(found) => *found,
+            None => {
+                let found = self.resolve(raw);
+                self.targets.insert(raw, found);
+                found
+            }
+        };
+        found.map(|i| (i, self.symbols[i as usize].kind))
+    }
+
+    fn resolve(&mut self, raw: Entity<'tu>) -> Option<u32> {
+        if raw.get_kind() == K::MacroDefinition {
+            let (file, line) = self.place(&raw)?;
+            let name = raw.get_name()?;
+            let r = raw.get_range()?;
+            let (a, b) = (
+                r.get_start().get_file_location(),
+                r.get_end().get_file_location(),
+            );
+            let sig = with_file(a.file?.get_path(), |bytes| {
+                let text = bytes.get(a.offset as usize..b.offset as usize)?;
+                Some(hex16(Sha256::new_with_prefix(text)))
+            })
+            .unwrap_or_default();
+            return Some(self.intern(RawRefSymbol {
+                symbol: format!("macro:{file}:{line}:{name}"),
+                name,
+                kind: RefKind::Macro,
+                file,
+                line,
+                sig,
+            }));
+        }
+        let t = origin(raw);
+        let kind = kind_of(&t)?;
+        // one declaration for every unit: a type's definition, a variable's first declaration
+        let t = match kind {
+            RefKind::Type => t.get_definition().unwrap_or(t),
+            _ => t.get_canonical_entity(),
+        };
+        let (file, line) = self.place(&t)?;
+        let name = qualified(&t);
+        let symbol = match t.get_usr() {
+            Some(u) => u.0,
+            None => format!("{}:{file}:{line}:{name}", kind.as_str()),
+        };
+        let sig = sig_of(&t, kind);
+        Some(self.intern(RawRefSymbol {
+            symbol,
+            name,
+            kind,
+            file,
+            line,
+            sig,
+        }))
+    }
+
+    /// Cached canonical hash key (USR or name) for a non-local referenced entity.
+    fn ref_key(&mut self, raw: Entity<'tu>) -> &str {
+        self.ref_keys.entry(raw).or_insert_with(|| {
+            let t = origin(raw);
+            let parameter = matches!(
+                t.get_kind(),
+                K::TemplateTypeParameter
+                    | K::NonTypeTemplateParameter
+                    | K::TemplateTemplateParameter
+            );
+            match t.get_usr().filter(|u| !parameter && !u.0.is_empty()) {
+                Some(u) => u.0,
+                None => t.get_name().unwrap_or_default(),
+            }
+        })
+    }
+
+    /// The references and the semantic hash of the function definition `e`, which is written
+    /// from line `first` to line `last` of its file.
+    pub(crate) fn function(
+        &mut self,
+        e: Entity<'tu>,
+        first: u32,
+        last: u32,
+    ) -> (Vec<RawRefUse>, String) {
+        let mut uses: BTreeMap<(u32, u32), u8> = BTreeMap::new();
+        let mut hash = Sha256::new();
+        // parameters and locals by the order they are declared in, so a new name changes nothing
+        let mut locals: HashMap<Entity<'tu>, u32> = HashMap::new();
+        // None closes the node opened before it; the access is what its place in the parent gives
+        let mut stack: Vec<Option<(Entity<'tu>, u8)>> = e
+            .get_children()
+            .into_iter()
+            .rev()
+            .map(|c| Some((c, READ)))
+            .collect();
+        while let Some(next) = stack.pop() {
+            let Some((n, access)) = next else {
+                hash.update(b")\0");
+                continue;
+            };
+            let k = n.get_kind();
+            hash.update(b"(");
+            hash.update((k as i32).to_le_bytes());
+            hash.update([0]);
+            stack.push(None);
+            let kids = n.get_children();
+            let mut given: Vec<(Entity<'tu>, u8)> = Vec::new();
+            // the access of the children no entry of `given` names
+            let mut rest = READ;
+            match k {
+                K::VarDecl | K::ParmDecl => {
+                    let ordinal = locals.len() as u32;
+                    locals.insert(n, ordinal);
+                    if let Some(t) = n.get_type() {
+                        let s = type_text(t);
+                        hash.update(s.as_bytes());
+                        hash.update([0]);
+                    }
+                }
+                K::ParenExpr | K::UnexposedExpr => rest = access,
+                K::ArraySubscriptExpr => given.extend(kids.first().map(|b| (*b, access))),
+                K::MemberRefExpr if access != READ => {
+                    // Writing `s.field = x` also mutates value struct `s`; `p->field = x` only reads `p`.
+                    if let Some(&base) = kids.first()
+                        && !base
+                            .get_type()
+                            .is_some_and(|t| t.get_canonical_type().get_kind() == TypeKind::Pointer)
+                    {
+                        given.push((base, access));
+                    }
+                }
+                K::BinaryOperator | K::CompoundAssignOperator | K::UnaryOperator => {
+                    let op = if k == K::UnaryOperator {
+                        unop_kids(&n, &kids)
+                    } else {
+                        binop_kids(&kids)
+                    };
+                    let target = match (k, op.as_deref()) {
+                        (K::CompoundAssignOperator, _) => READ | WRITE,
+                        (K::BinaryOperator, Some("=")) => WRITE,
+                        (K::UnaryOperator, Some("++" | "--")) => READ | WRITE,
+                        (K::UnaryOperator, Some("&")) => WRITE,
+                        (K::BinaryOperator | K::UnaryOperator, None) => {
+                            self.op_unknown += 1;
+                            READ
+                        }
+                        _ => READ,
+                    };
+                    given.extend(kids.first().map(|lhs| (*lhs, target)));
+                    hash.update(op.as_deref().unwrap_or("?").as_bytes());
+                    hash.update([0]);
+                }
+                K::CallExpr => given = argument_access(&n),
+                K::IntegerLiteral
+                | K::FloatingLiteral
+                | K::CharacterLiteral
+                | K::BoolLiteralExpr
+                | K::UnaryExpr => {
+                    if let Some(v) = n.evaluate()
+                        && v != clang::EvaluationResult::Unexposed
+                    {
+                        let s = format!("{v:?}");
+                        hash.update(s.as_bytes());
+                        hash.update([0]);
+                    } else if let Some(t) = n.get_type() {
+                        let s = type_text(t);
+                        hash.update(s.as_bytes());
+                        hash.update([0]);
+                    }
+                }
+                K::StringLiteral => {
+                    if let Some(s) = n.get_display_name() {
+                        hash.update(s.as_bytes());
+                        hash.update([0]);
+                    }
+                }
+                K::CStyleCastExpr
+                | K::StaticCastExpr
+                | K::DynamicCastExpr
+                | K::ReinterpretCastExpr
+                | K::ConstCastExpr
+                | K::FunctionalCastExpr => {
+                    if let Some(t) = n.get_type() {
+                        let s = type_text(t);
+                        hash.update(s.as_bytes());
+                        hash.update([0]);
+                    }
+                }
+                _ => {}
+            }
+            let ref_bearing = matches!(
+                k,
+                K::TypeRef
+                    | K::TemplateRef
+                    | K::MemberRef
+                    | K::MemberRefExpr
+                    | K::DeclRefExpr
+                    | K::CallExpr
+                    | K::OverloadedDeclRef
+                    | K::UnexposedExpr
+            );
+            if ref_bearing && let Some(t) = n.get_reference() {
+                if let Some(&ordinal) = locals.get(&t) {
+                    hash.update(b"L");
+                    hash.update(ordinal.to_le_bytes());
+                    hash.update([0]);
+                } else {
+                    let key = self.ref_key(t);
+                    hash.update(key.as_bytes());
+                    hash.update([0]);
+                    let named = matches!(
+                        k,
+                        K::TypeRef
+                            | K::TemplateRef
+                            | K::MemberRef
+                            | K::MemberRefExpr
+                            | K::DeclRefExpr
+                    );
+                    if named && let Some((sym, kind)) = self.symbol(t) {
+                        let access = match kind {
+                            RefKind::Field | RefKind::Global if k == K::MemberRef => WRITE,
+                            RefKind::Field | RefKind::Global => access,
+                            _ => 0,
+                        };
+                        let line = n
+                            .get_location()
+                            .map_or(first, |l| l.get_expansion_location().line);
+                        *uses.entry((sym, line)).or_default() |= access;
+                    }
+                }
+            }
+            for c in kids.into_iter().rev() {
+                let access = given.iter().find(|(g, _)| *g == c).map_or(rest, |g| g.1);
+                stack.push(Some((c, access)));
+            }
+        }
+        let file = e
+            .get_location()
+            .and_then(|l| l.get_expansion_location().file)
+            .map(|f| f.get_path());
+        let expanded: Vec<(u32, Entity<'tu>)> = file
+            .and_then(|f| self.macros.get(&f))
+            .map(|list| {
+                let from = list.partition_point(|(line, _)| *line < first);
+                let to = list.partition_point(|(line, _)| *line <= last);
+                list[from..to].to_vec()
+            })
+            .unwrap_or_default();
+        for (line, expansion) in expanded {
+            if let Some(definition) = expansion.get_reference()
+                && let Some((sym, _)) = self.symbol(definition)
+            {
+                uses.entry((sym, line)).or_default();
+            }
+        }
+        let uses = uses
+            .into_iter()
+            .map(|((sym, line), access)| RawRefUse { sym, access, line })
+            .collect();
+        (uses, hex16(hash))
+    }
+}

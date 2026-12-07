@@ -339,6 +339,8 @@ impl Graph {
             indirect_calls: None,
             meta: None,
             partial: None,
+            sem_hash: None,
+            dep_hash: None,
         };
         self.functions.insert(id.clone(), function);
         id

@@ -32,6 +32,7 @@ pub mod paths;
 mod pch;
 pub mod poly;
 pub mod py_bridge;
+mod refs;
 mod sfinae;
 pub mod tables;
 pub mod tcl_bridge;
@@ -44,7 +45,7 @@ use anyhow::{Context, bail};
 use atlas_extract::config::Config;
 use atlas_model::schema::{
     Atlas, Base, BaseCommit, CallSite, Command, CompileConfig, Confidence, Crate, Edge,
-    EdgeContext, EdgeKind, Function, Hub, Policy, Repo, SnapshotMeta,
+    EdgeContext, EdgeKind, Function, Hub, Policy, RefIndex, RefSymbol, RefUse, Repo, SnapshotMeta,
 };
 use indexmap::{IndexMap, IndexSet};
 use parse::{Call, Def, FnKind, ImplicitDtor, Scope, Sites, TemplateBinding, Tu, Unit};
@@ -161,6 +162,13 @@ pub struct BuildReport {
     /// what the parse cache did (C3-1); none without a cache
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<cache::Stats>,
+    /// Operator expressions whose read/write classification remained unresolved in macros (C1).
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub refs_op_unknown: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 /// The report's adapter part, with the field names of the Rust report's `adapters`.
@@ -671,6 +679,12 @@ struct Merged {
     implicit_dtors: Vec<(ImplicitDtor, usize)>,
     /// (specialized template receiver binding, unit index) in the order first seen
     template_bindings: Vec<(TemplateBinding, usize)>,
+    /// Merged non-call references keyed by `(global_sym_idx, line)` -> OR'd access mask (P0-4).
+    refs: BTreeMap<(u32, u32), u8>,
+    /// Distinct `sem_hash` values observed in clean TUs (sorted, order-independent) (P0-4).
+    clean_sem_hashes: BTreeSet<String>,
+    /// Distinct `sem_hash` values observed across all TUs (fallback when all defining TUs failed).
+    all_sem_hashes: BTreeSet<String>,
 }
 
 /// How the targets were found.
@@ -1377,6 +1391,10 @@ struct Gather {
     seen_word_calls: Seen,
     seen_call_facts: Seen,
     seen_classes: Seen,
+    /// Deduplicated global repository non-call symbol table across all gathered TUs (C1).
+    ref_symbols: Vec<parse::RawRefSymbol>,
+    /// `symbol` (Clang USR or `macro:<file>:<line>:<name>`) -> index into `ref_symbols`.
+    ref_sym_by_key: HashMap<String, u32>,
 }
 
 /// (file, start line, primary-file variant unit, merged index).
@@ -1494,17 +1512,67 @@ impl Gather {
         }
     }
 
+    fn intern_ref_symbols(&mut self, syms: Vec<parse::RawRefSymbol>) -> Vec<u32> {
+        // SHA-256("") truncated to 16 hex: empty field list on a forward-declared record.
+        const EMPTY_RECORD_SIG: &str = "{e3b0c44298fc1c14}";
+        let mut remap = Vec::with_capacity(syms.len());
+        for s in syms {
+            let ix = match self.ref_sym_by_key.get(&s.symbol) {
+                Some(&existing) => {
+                    let cur = &mut self.ref_symbols[existing as usize];
+                    // Pick canonical location deterministically across TU arrival orders.
+                    if (&s.file, s.line) < (&cur.file, cur.line) {
+                        cur.file = s.file;
+                        cur.line = s.line;
+                    }
+                    // Prefer a full definition signature over an empty/forward-decl one; break ties
+                    // by lexicographic order so depHash is independent of TU arrival order.
+                    let rank = |sig: &str| -> u8 {
+                        if sig.is_empty() {
+                            2
+                        } else if sig.ends_with(EMPTY_RECORD_SIG) {
+                            1
+                        } else {
+                            0
+                        }
+                    };
+                    if (rank(&s.sig), s.sig.as_str()) < (rank(&cur.sig), cur.sig.as_str()) {
+                        cur.sig = s.sig;
+                    }
+                    existing
+                }
+                None => {
+                    let ix = self.ref_symbols.len() as u32;
+                    self.ref_sym_by_key.insert(s.symbol.clone(), ix);
+                    self.ref_symbols.push(s);
+                    ix
+                }
+            };
+            remap.push(ix);
+        }
+        remap
+    }
+
     /// Takes the next unit's result.
     fn add(&mut self, mut tu: Tu) {
         let ui = self.tus.len();
         let bad = tu.failed.is_some() || tu.error_count > 0 || tu.missing_include;
         self.unit_bad.push(bad);
         self.count(&mut tu);
+        self.report.refs_op_unknown += tu.refs_op_unknown;
         for v in std::mem::take(&mut tu.virtuals) {
             self.add_bases(ui, &v.usr, &v.overrides);
         }
+        let ref_remap = self.intern_ref_symbols(std::mem::take(&mut tu.ref_symbols));
         let defs = std::mem::take(&mut tu.defs);
-        for d in defs {
+        for mut d in defs {
+            if !ref_remap.is_empty() {
+                for r in &mut d.refs {
+                    if let Some(&global) = ref_remap.get(r.sym as usize) {
+                        r.sym = global;
+                    }
+                }
+            }
             self.merge(ui, &tu.file, d);
         }
         tu.includes = Vec::new();
@@ -1600,10 +1668,12 @@ impl Gather {
         let calls = std::mem::take(&mut d.calls);
         let implicit_dtors = std::mem::take(&mut d.implicit_dtors);
         let template_bindings = std::mem::take(&mut d.template_bindings);
+        let refs = std::mem::take(&mut d.refs);
+        let sem_hash = d.sem_hash.take();
+        let incoming_clean = !self.unit_bad[ui];
         match found {
             Some(i) => {
                 let m = &mut self.merged[i];
-                let incoming_clean = !self.unit_bad[ui];
                 let prev_all_bad = m.units.iter().all(|&u| self.unit_bad[u]);
                 m.units.push(ui);
                 let mut decl_site = d.decl_site;
@@ -1705,6 +1775,15 @@ impl Gather {
                         m.def.unresolved_at.push(at);
                     }
                 }
+                for r in refs {
+                    *m.refs.entry((r.sym, r.line)).or_insert(0) |= r.access;
+                }
+                if let Some(h) = sem_hash {
+                    if incoming_clean {
+                        m.clean_sem_hashes.insert(h.clone());
+                    }
+                    m.all_sem_hashes.insert(h);
+                }
             }
             None => {
                 let i = self.merged.len();
@@ -1723,12 +1802,27 @@ impl Gather {
                     variant,
                     i,
                 ));
+                let mut merged_refs = BTreeMap::new();
+                for r in refs {
+                    *merged_refs.entry((r.sym, r.line)).or_insert(0) |= r.access;
+                }
+                let mut clean_sem_hashes = BTreeSet::new();
+                let mut all_sem_hashes = BTreeSet::new();
+                if let Some(h) = sem_hash {
+                    if incoming_clean {
+                        clean_sem_hashes.insert(h.clone());
+                    }
+                    all_sem_hashes.insert(h);
+                }
                 self.merged.push(Merged {
                     def: d,
                     units: vec![ui],
                     calls: calls.into_iter().map(|c| (c, ui)).collect(),
                     implicit_dtors: implicit_dtors.into_iter().map(|c| (c, ui)).collect(),
                     template_bindings: template_bindings.into_iter().map(|c| (c, ui)).collect(),
+                    refs: merged_refs,
+                    clean_sem_hashes,
+                    all_sem_hashes,
                 });
             }
         }
@@ -3016,10 +3110,127 @@ fn function_records(
             indirect_calls: Some(indirect_calls),
             meta,
             partial,
+            sem_hash: None,
+            dep_hash: None,
         });
     }
     report.files = files.len();
     functions
+}
+
+/// 16 hex digits of the SHA-256 of `lines` joined by newlines.
+fn hex16(lines: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(lines.join("\n").as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A function's `semHash` (C5): the one its clean units agree on (else all its units), or a hash
+/// of the distinct ones in sorted order, so the units' arrival order does not show.
+fn sem_hash_of(m: &Merged) -> Option<String> {
+    let chosen = if m.clean_sem_hashes.is_empty() {
+        &m.all_sem_hashes
+    } else {
+        &m.clean_sem_hashes
+    };
+    match chosen.len() {
+        0 => None,
+        1 => chosen.first().cloned(),
+        _ => Some(hex16(&chosen.iter().cloned().collect::<Vec<_>>())),
+    }
+}
+
+/// `Atlas.refs` (C1): the symbols the graph functions refer to, sorted by (kind, symbol, file,
+/// line, name), and each function's uses of them by symbol.
+fn ref_index(
+    merged: &[Merged],
+    ids: &[String],
+    graph: &dyn Fn(usize) -> bool,
+    syms: &[parse::RawRefSymbol],
+) -> Option<RefIndex> {
+    let kept = || merged.iter().enumerate().filter(|(i, _)| graph(*i));
+    let used: BTreeSet<u32> = kept()
+        .flat_map(|(_, m)| m.refs.keys().map(|k| k.0))
+        .filter(|&s| (s as usize) < syms.len())
+        .collect();
+    let mut used: Vec<u32> = used.into_iter().collect();
+    used.sort_by_key(|&s| {
+        let r = &syms[s as usize];
+        (r.kind.as_str(), &r.symbol, &r.file, r.line, &r.name)
+    });
+    let mut new_of = vec![None; syms.len()];
+    for (n, &s) in used.iter().enumerate() {
+        new_of[s as usize] = Some(n as u32);
+    }
+    let mut by_fn = BTreeMap::new();
+    for (i, m) in kept() {
+        // `m.refs` is in (symbol, line) order: each symbol's lines come sorted and once
+        let mut uses: BTreeMap<u32, RefUse> = BTreeMap::new();
+        for (&(s, line), &access) in &m.refs {
+            let Some(sym) = new_of.get(s as usize).copied().flatten() else {
+                continue;
+            };
+            let u = uses.entry(sym).or_insert(RefUse {
+                sym,
+                access: 0,
+                lines: Vec::new(),
+            });
+            u.access |= access;
+            u.lines.push(line);
+        }
+        if !uses.is_empty() {
+            by_fn.insert(ids[i].clone(), uses.into_values().collect());
+        }
+    }
+    let symbols = (used.iter().map(|&s| &syms[s as usize]))
+        .map(|r| RefSymbol {
+            symbol: r.symbol.clone(),
+            name: r.name.clone(),
+            kind: r.kind,
+            file: r.file.clone(),
+            line: r.line,
+        })
+        .collect();
+    (!by_fn.is_empty()).then_some(RefIndex { symbols, by_fn })
+}
+
+/// Each function's `depHash` (C5): its outgoing edges as (kind, callee USR, name, parameters) and
+/// the non-call symbols it refers to as (kind, symbol, signature), both sorted and once.
+fn dep_hashes(
+    merged: &[Merged],
+    ids: &[String],
+    edges: &[Edge],
+    syms: &[parse::RawRefSymbol],
+) -> Vec<String> {
+    let by_id: HashMap<&str, usize> = (ids.iter().enumerate())
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let mut callees = vec![BTreeSet::new(); merged.len()];
+    for e in edges {
+        let Some(&from) = by_id.get(e.from.as_str()) else {
+            continue;
+        };
+        let kind = e.kind.as_str();
+        callees[from].insert(match by_id.get(e.to.as_str()) {
+            Some(&to) => {
+                let d = &merged[to].def;
+                format!("{kind}\t{}\t{}\t{}", d.usr, d.name, d.params)
+            }
+            None => format!("{kind}\t{}", e.to),
+        });
+    }
+    (merged.iter().zip(callees))
+        .map(|(m, callees)| {
+            let refs: BTreeSet<String> = (m.refs.keys())
+                .filter_map(|k| syms.get(k.0 as usize))
+                .map(|r| format!("{}\t{}\t{}", r.kind.as_str(), r.symbol, r.sig))
+                .collect();
+            let mut lines: Vec<String> = callees.into_iter().collect();
+            lines.push("--refs".into());
+            lines.extend(refs);
+            hex16(&lines)
+        })
+        .collect()
 }
 
 /// One command per graph `main`, named after its executable target, else its top folder when
@@ -3209,6 +3420,7 @@ fn assemble(
         groups,
         witnesses,
         base_groups,
+        ref_symbols,
         ..
     } = gathered;
     let unit_targets: Vec<Option<usize>> = unit_owners.iter().map(|o| o.first().copied()).collect();
@@ -3378,7 +3590,7 @@ fn assemble(
     // 5. hubs and names
     report.hub_threshold = hub_threshold(&call_sites);
     // 6. records
-    let functions = function_records(
+    let mut functions = function_records(
         &placed,
         scope,
         codes,
@@ -3421,6 +3633,14 @@ fn assemble(
         &mut report,
     );
     populate_dyn_candidates(&mut edges);
+    // C1, C5: the reference index and the hashes, once the edges are final
+    let refs = ref_index(&merged, &ids, &|i| c2.graph(i), &ref_symbols);
+    let dep = dep_hashes(&merged, &ids, &edges, &ref_symbols);
+    let graph_fns = (0..merged.len()).filter(|&i| c2.graph(i));
+    for (f, i) in functions.iter_mut().zip(graph_fns) {
+        f.sem_hash = sem_hash_of(&merged[i]);
+        f.dep_hash = Some(dep[i].clone());
+    }
     let used: HashSet<&str> = functions.iter().map(|f| f.krate.as_str()).collect();
     let crates: Vec<Crate> = targets
         .list
@@ -3443,6 +3663,7 @@ fn assemble(
         snapshot,
         compile_config: compile_config_of(units),
         surfaces: None,
+        refs,
         crates,
         base: Base {
             test_coverage: None,
@@ -3683,6 +3904,8 @@ mod tests {
             decl_site: None,
             override_refs: Vec::new(),
             unresolved_at: Vec::new(),
+            refs: Vec::new(),
+            sem_hash: None,
         };
         // read by the program's unit, the first library's one and two of the second library's
         let merged = [Merged {
@@ -3691,6 +3914,9 @@ mod tests {
             calls: Vec::new(),
             implicit_dtors: Vec::new(),
             template_bindings: Vec::new(),
+            refs: BTreeMap::new(),
+            clean_sem_hashes: BTreeSet::new(),
+            all_sem_hashes: BTreeSet::new(),
         }];
         let scope = Scope {
             root: root.clone(),
@@ -3758,6 +3984,8 @@ mod tests {
             decl_site: None,
             override_refs: Vec::new(),
             unresolved_at: Vec::new(),
+            refs: Vec::new(),
+            sem_hash: None,
         };
         let merged = [
             // Header listed under `util`, compiled in `cli`'s TU: must stay `util`, not `cli`.
@@ -3767,6 +3995,9 @@ mod tests {
                 calls: Vec::new(),
                 implicit_dtors: Vec::new(),
                 template_bindings: Vec::new(),
+                refs: BTreeMap::new(),
+                clean_sem_hashes: BTreeSet::new(),
+                all_sem_hashes: BTreeSet::new(),
             },
             // Multi-variant primary source listed under both `prod_a` and `prod_b`: follows unit.
             Merged {
@@ -3775,6 +4006,9 @@ mod tests {
                 calls: Vec::new(),
                 implicit_dtors: Vec::new(),
                 template_bindings: Vec::new(),
+                refs: BTreeMap::new(),
+                clean_sem_hashes: BTreeSet::new(),
+                all_sem_hashes: BTreeSet::new(),
             },
             Merged {
                 def: mk_def("c:@F@run", "src/shared.cpp", "run"),
@@ -3782,6 +4016,9 @@ mod tests {
                 calls: Vec::new(),
                 implicit_dtors: Vec::new(),
                 template_bindings: Vec::new(),
+                refs: BTreeMap::new(),
+                clean_sem_hashes: BTreeSet::new(),
+                all_sem_hashes: BTreeSet::new(),
             },
         ];
         let scope = Scope {
@@ -3898,5 +4135,219 @@ mod tests {
         assert_eq!(edges[2].candidates, Some(3));
         assert_eq!(edges[3].candidates, None);
         assert_eq!(edges[4].candidates, None);
+    }
+
+    #[test]
+    fn gather_merge_keeps_refs_union_and_order_independent_sem_hashes() {
+        use atlas_model::schema::RefKind;
+        let mk_def = |refs: Vec<parse::RawRefUse>, sem_hash: &str| Def {
+            usr: "c:@F@hdr_fn#".into(),
+            kind: FnKind::Function,
+            template: false,
+            scope: vec![],
+            namespaces: 0,
+            name: "hdr_fn".into(),
+            params: "()".into(),
+            file: "inc/hdr.h".into(),
+            start: parse::At { line: 5, col: 1 },
+            end: parse::At { line: 10, col: 1 },
+            body_line: Some(5),
+            internal: false,
+            comment: None,
+            overrides: vec![],
+            calls: vec![],
+            implicit_dtors: vec![],
+            dead_dtors: vec![],
+            template_bindings: vec![],
+            qualifiers: vec![],
+            access: None,
+            decl_site: None,
+            override_refs: vec![],
+            unresolved_at: vec![],
+            refs,
+            sem_hash: Some(sem_hash.into()),
+        };
+        let sym_a = parse::RawRefSymbol {
+            symbol: "c:@g_a".into(),
+            name: "g_a".into(),
+            kind: RefKind::Global,
+            file: "inc/hdr.h".into(),
+            line: 1,
+            sig: "int".into(),
+        };
+        let sym_b = parse::RawRefSymbol {
+            symbol: "c:@g_b".into(),
+            name: "g_b".into(),
+            kind: RefKind::Global,
+            file: "inc/hdr.h".into(),
+            line: 2,
+            sig: "int".into(),
+        };
+        let tu1 = Tu {
+            file: "src/a.cc".into(),
+            ref_symbols: vec![sym_a.clone()],
+            defs: vec![mk_def(
+                vec![parse::RawRefUse {
+                    sym: 0,
+                    access: 1,
+                    line: 7,
+                }],
+                "aaaa1111bbbb2222",
+            )],
+            ..Tu::default()
+        };
+        let tu2 = Tu {
+            file: "src/b.cc".into(),
+            ref_symbols: vec![sym_b.clone(), sym_a.clone()],
+            defs: vec![mk_def(
+                vec![
+                    parse::RawRefUse {
+                        sym: 1,
+                        access: 2,
+                        line: 7,
+                    },
+                    parse::RawRefUse {
+                        sym: 0,
+                        access: 1,
+                        line: 8,
+                    },
+                ],
+                "cccc3333dddd4444",
+            )],
+            ..Tu::default()
+        };
+        let mut g = Gather::new(vec![vec![0], vec![0]], vec![0, 0], HashSet::new());
+        g.add(tu1);
+        g.add(tu2);
+        assert_eq!(g.ref_symbols.len(), 2);
+        assert_eq!(g.merged.len(), 1);
+        let m = &g.merged[0];
+        // sym_a at line 7 was read (1) in tu1 and written (2) in tu2 -> OR'd to 3
+        assert_eq!(m.refs.get(&(0, 7)), Some(&3));
+        // sym_b at line 8 was remapped from local 0 -> global 1
+        assert_eq!(m.refs.get(&(1, 8)), Some(&1));
+        assert_eq!(
+            m.clean_sem_hashes.iter().cloned().collect::<Vec<_>>(),
+            vec!["aaaa1111bbbb2222", "cccc3333dddd4444"]
+        );
+    }
+
+    #[test]
+    fn refs_sem_hash_and_dep_hash_do_not_depend_on_unit_order() {
+        use atlas_model::schema::RefKind;
+        let def = |name: &str, line: u32, refs: Vec<(u32, u8, u32)>, sem: &str| Def {
+            usr: format!("c:@F@{name}#"),
+            kind: FnKind::Function,
+            template: false,
+            scope: vec![],
+            namespaces: 0,
+            name: name.into(),
+            params: "()".into(),
+            file: "inc/hdr.h".into(),
+            start: parse::At { line, col: 1 },
+            end: parse::At {
+                line: line + 5,
+                col: 1,
+            },
+            body_line: Some(line),
+            internal: false,
+            comment: None,
+            overrides: vec![],
+            calls: vec![],
+            implicit_dtors: vec![],
+            dead_dtors: vec![],
+            template_bindings: vec![],
+            qualifiers: vec![],
+            access: None,
+            decl_site: None,
+            override_refs: vec![],
+            unresolved_at: vec![],
+            refs: (refs.into_iter())
+                .map(|(sym, access, line)| parse::RawRefUse { sym, access, line })
+                .collect(),
+            sem_hash: Some(sem.into()),
+        };
+        let sym = |name: &str, kind: RefKind, line: u32, sig: &str| parse::RawRefSymbol {
+            symbol: format!("c:@{name}"),
+            name: name.into(),
+            kind,
+            file: "inc/hdr.h".into(),
+            line,
+            sig: sig.into(),
+        };
+        let (g_a, g_b) = (
+            sym("g_a", RefKind::Global, 1, "int"),
+            sym("g_b", RefKind::Global, 2, ""),
+        );
+        let ty = sym("T", RefKind::Type, 3, "struct");
+        // one header's f and g seen by three units, each with its own symbol numbers
+        let units = || {
+            vec![
+                Tu {
+                    file: "src/a.cc".into(),
+                    ref_symbols: vec![g_a.clone(), ty.clone()],
+                    defs: vec![
+                        def("f", 10, vec![(0, 1, 12), (1, 0, 11)], "aaaa"),
+                        def("g", 20, vec![], "gggg"),
+                    ],
+                    ..Tu::default()
+                },
+                Tu {
+                    file: "src/b.cc".into(),
+                    ref_symbols: vec![ty.clone(), g_b.clone(), g_a.clone()],
+                    defs: vec![
+                        def("g", 20, vec![(1, 2, 22)], "gggg"),
+                        def("f", 10, vec![(2, 2, 12), (2, 1, 13), (0, 0, 11)], "bbbb"),
+                    ],
+                    ..Tu::default()
+                },
+                Tu {
+                    file: "src/c.cc".into(),
+                    ref_symbols: vec![sym("g_b", RefKind::Global, 2, "long")],
+                    defs: vec![def("g", 20, vec![(0, 1, 23)], "gggg")],
+                    ..Tu::default()
+                },
+            ]
+        };
+        let built = |order: [usize; 3]| {
+            let mut g = Gather::new(vec![vec![0]; 3], vec![0; 3], HashSet::new());
+            let mut tus: Vec<Option<Tu>> = units().into_iter().map(Some).collect();
+            for u in order {
+                g.add(tus[u].take().expect("each unit once"));
+            }
+            let ids: Vec<String> = g.merged.iter().map(|m| m.def.name.clone()).collect();
+            let edge: Edge =
+                serde_json::from_value(serde_json::json!({"from": "f", "to": "g", "kind": "call"}))
+                    .expect("an edge");
+            let refs = ref_index(&g.merged, &ids, &|_| true, &g.ref_symbols);
+            let dep = dep_hashes(&g.merged, &ids, &[edge], &g.ref_symbols);
+            let hashes: BTreeMap<String, (Option<String>, String)> = (g.merged.iter().zip(dep))
+                .map(|(m, dep)| (m.def.name.clone(), (sem_hash_of(m), dep)))
+                .collect();
+            (serde_json::to_string(&refs).expect("json"), hashes)
+        };
+        let first = built([0, 1, 2]);
+        assert_eq!(first, built([2, 1, 0]));
+        assert_eq!(first, built([1, 2, 0]));
+        let (refs, hashes) = first;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&refs).expect("json"),
+            serde_json::json!({
+                "symbols": [
+                    {"symbol": "c:@g_a", "name": "g_a", "kind": "global", "file": "inc/hdr.h", "line": 1},
+                    {"symbol": "c:@g_b", "name": "g_b", "kind": "global", "file": "inc/hdr.h", "line": 2},
+                    {"symbol": "c:@T", "name": "T", "kind": "type", "file": "inc/hdr.h", "line": 3},
+                ],
+                "byFn": {
+                    "f": [{"sym": 0, "access": 3, "lines": [12, 13]}, {"sym": 2, "lines": [11]}],
+                    "g": [{"sym": 1, "access": 3, "lines": [22, 23]}],
+                },
+            })
+        );
+        // f's units disagree: a hash of both; g's agree: theirs. Every function has a depHash
+        assert_eq!(hashes["f"].0, Some(hex16(&["aaaa".into(), "bbbb".into()])));
+        assert_eq!(hashes["g"].0.as_deref(), Some("gggg"));
+        assert!(hashes.values().all(|(_, dep)| dep.len() == 16));
+        assert_ne!(hashes["f"].1, hashes["g"].1);
     }
 }

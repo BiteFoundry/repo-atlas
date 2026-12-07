@@ -19,6 +19,7 @@ mod graph;
 mod graph_diff;
 mod hotspots;
 mod impact;
+mod refs;
 mod scene;
 mod search;
 mod sidecar;
@@ -42,6 +43,10 @@ pub use hotspots::{
 pub use impact::{
     ChangeKind, ImpactCaller, ImpactCommand, ImpactOptions, ImpactResult, ImpactSurface,
     ImpactTest, RiskFactor, RiskScore, impact,
+};
+pub use refs::{
+    RefAccessFilter, RefCallerRow, RefCounts, RefsIndex, RefsOptions, RefsResult, build_refs_index,
+    refs,
 };
 pub use scene::{Item, LIMIT, Region, Scene, SceneEdge, SceneNode};
 pub use search::{SearchHit, SearchIndex, search, tokens};
