@@ -1,12 +1,12 @@
 //! MCP tool schemas and handlers: `atlas_search`, `atlas_trace`, `atlas_symbol`,
 //! `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`, `atlas_tests_for`, `atlas_hotspots`,
-//! `atlas_refs`.
+//! `atlas_refs`, `atlas_smells`; and which snapshot of `--data NAME=PATH` a call is for.
 
-use super::{ProtocolVersion, Session, ToolCallResult};
+use super::{ActiveSlot, ProtocolVersion, Session, ToolCallResult};
 use atlas_engine::{
     ChangeKind, GraphDiffOptions, HotspotOptions, HotspotSort, HotspotWeights, ImpactCaller,
-    ImpactOptions, RefAccessFilter, RefsOptions, View, build_refs_index, extract_signature,
-    graph_diff,
+    ImpactOptions, RefAccessFilter, RefsOptions, SmellKind, SmellOptions, View, build_refs_index,
+    extract_signature, graph_diff,
 };
 use atlas_model::Atlas;
 use atlas_model::schema::{Edge, EdgeKind, Function, OverrideRef, RefKind};
@@ -103,18 +103,19 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
         }),
         json!({
             "name": "atlas_graph_diff",
-            "description": "Compare another atlas file (basePath) with this snapshot, or with headPath: functions added, removed, bodyChanged and semanticOnly (same body, direct calls changed), edges added and removed, command reachability. hasSemHash: true means both sides carry semantic hashes, and the function sections then also have semChanged, depChanged and cosmeticOnly. items are paged by offset/limit, each with its section; counts has every section's size. renames maps a base symbol or id to its head one. expect: refactor adds refactorCheck: whether the functions kept still reach each other over direct edges.",
+            "description": "Compare another atlas file (basePath) or named snapshot (baseSnapshot) with this snapshot, or with headPath or headSnapshot: functions added, removed, bodyChanged and semanticOnly (same body, direct calls changed), edges added and removed, command reachability. hasSemHash: true means both sides carry semantic hashes, and the function sections then also have semChanged, depChanged and cosmeticOnly. items are paged by offset/limit, each with its section; counts has every section's size. renames maps a base symbol or id to its head one. expect: refactor adds refactorCheck: whether the functions kept still reach each other over direct edges.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "basePath": {"type": "string"},
+                    "basePath": {"type": "string", "description": "exactly one of basePath and baseSnapshot is required"},
+                    "baseSnapshot": {"type": "string", "description": "a --data name"},
                     "headPath": {"type": "string"},
+                    "headSnapshot": {"type": "string", "description": "a --data name; not with headPath"},
                     "renames": {"type": "object", "additionalProperties": {"type": "string"}},
                     "expect": {"type": "string", "enum": ["refactor"]},
                     "offset": count,
                     "limit": count,
                 },
-                "required": ["basePath"],
             },
         }),
         json!({
@@ -193,16 +194,92 @@ pub(crate) fn definitions(version: ProtocolVersion) -> Value {
                 "required": ["target"],
             },
         }),
+        json!({
+            "name": "atlas_smells",
+            "description": "Structural smells found deterministically in the snapshot: god_function (long, complex and widely connected), hub (very high fan-in or fan-out), module_cycle (files or modules that call each other in a cycle), duplicate (functions with the same body), unreached (no command or test reaches it) and global_state (many functions write one global). Each row has its kind, severity, score, target, the reason and the metrics behind it. kind keeps one kind, scope_prefix targets in files under that path, crate one crate. counts has every kind's total; smells is paged by offset/limit, 20 by default.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": SmellKind::ALL.map(SmellKind::as_str)},
+                    "scope_prefix": {"type": "string"},
+                    "crate": {"type": "string"},
+                    "offset": count,
+                    "limit": count,
+                },
+            },
+        }),
     ];
-    if version == ProtocolVersion::V2025_03_26 {
-        for tool in &mut tools {
+    for tool in &mut tools {
+        tool["inputSchema"]["properties"]["snapshot"] = json!({"type": "string",
+            "description": "named snapshot from --data NAME=PATH (defaults to first)"});
+        if version == ProtocolVersion::V2025_03_26 {
             tool["annotations"] = json!({"readOnlyHint": true});
         }
     }
     Value::Array(tools.into())
 }
 
+/// The slot `name` picks, the first without one. A slot whose changed file could not be loaded
+/// is a tool error until the file is fixed.
+fn slot<'s, 'a>(
+    slots: &'s [ActiveSlot<'a>],
+    name: Option<&str>,
+) -> Result<&'s ActiveSlot<'a>, ToolCallResult> {
+    let found = match name {
+        None => slots.first(),
+        Some(n) => slots.iter().find(|s| s.name == Some(n)),
+    };
+    let Some(slot) = found else {
+        let names: Vec<&str> = slots.iter().filter_map(|s| s.name).collect();
+        let known = match names.as_slice() {
+            [] => "the server has no named snapshots; start it with --data NAME=PATH".into(),
+            names => names.join(" | "),
+        };
+        let name = name.unwrap_or_default();
+        return Err(invalid(format!("unknown snapshot: {name} ({known})")));
+    };
+    match &*slot.reload_err.borrow() {
+        Some(msg) => Err(ToolCallResult::ToolError(msg.clone())),
+        None => Ok(slot),
+    }
+}
+
+/// One tool call on the snapshot its `snapshot` argument names.
+pub(crate) fn call(slots: &[ActiveSlot<'_>], name: &str, args: Value) -> ToolCallResult {
+    let picked = match args.get("snapshot") {
+        None => slot(slots, None),
+        Some(Value::String(n)) => slot(slots, Some(n)),
+        Some(_) => Err(invalid("`snapshot` must be a string".into())),
+    };
+    match picked {
+        Ok(p) => run(
+            slots,
+            &p.session,
+            p.atlas,
+            &p.view,
+            p.report_path,
+            name,
+            args,
+        ),
+        Err(e) => e,
+    }
+}
+
+/// One tool call on one atlas, with no other snapshots to name.
+#[cfg(test)]
 pub(crate) fn dispatch<'a>(
+    s: &Session<'a>,
+    atlas: &Atlas,
+    view: &View<'a>,
+    report_path: Option<&Path>,
+    name: &str,
+    args: Value,
+) -> ToolCallResult {
+    run(&[], s, atlas, view, report_path, name, args)
+}
+
+fn run<'a>(
+    slots: &[ActiveSlot<'_>],
     s: &Session<'a>,
     atlas: &Atlas,
     view: &View<'a>,
@@ -217,12 +294,13 @@ pub(crate) fn dispatch<'a>(
         "atlas_search" => search(s, atlas, view, &args),
         "atlas_trace" => trace(s, atlas, view, &args),
         "atlas_symbol" => symbol(s, atlas, view, &args),
-        "atlas_graph_diff" => diff(s, atlas, &args),
+        "atlas_graph_diff" => diff(slots, s, atlas, &args),
         "atlas_coverage" => coverage(s, atlas, view, report_path, &args),
         "atlas_impact" => impact(s, atlas, view, &args),
         "atlas_tests_for" => tests_for(s, atlas, view, &args),
         "atlas_hotspots" => hotspots(s, atlas, view, &args),
         "atlas_refs" => refs_tool(s, atlas, view, &args),
+        "atlas_smells" => smells_tool(s, atlas, view, &args),
         _ => return invalid(format!("unknown tool: {name}")),
     };
     match out {
@@ -285,6 +363,9 @@ fn head(s: &Session<'_>, atlas: &Atlas) -> Value {
     }
     if let Some(overlay) = &s.overlay {
         snapshot["overlay"] = overlay.clone();
+    }
+    if let Some(name) = &s.slot_name {
+        snapshot["name"] = json!(name);
     }
     json!({
         "project": atlas.repo.name,
@@ -551,9 +632,20 @@ fn symbol(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
     Ok(out)
 }
 
-fn diff(s: &Session<'_>, atlas: &Atlas, args: &Args) -> Out {
-    let base_path = required(args, "basePath")?;
-    let head_path = text(args, "headPath")?;
+fn diff(slots: &[ActiveSlot<'_>], s: &Session<'_>, atlas: &Atlas, args: &Args) -> Out {
+    let given = |key| Ok(text(args, key)?.filter(|t| !t.is_empty()));
+    let (base_path, base_name) = (given("basePath")?, given("baseSnapshot")?);
+    let (head_path, head_name) = (given("headPath")?, given("headSnapshot")?);
+    if base_path.is_some() == base_name.is_some() {
+        let msg = "exactly one of `basePath` and `baseSnapshot` is required";
+        return Err(invalid(msg.into()));
+    }
+    if head_path.is_some() && head_name.is_some() {
+        let msg = "`headPath` and `headSnapshot` cannot both be given";
+        return Err(invalid(msg.into()));
+    }
+    let named = |name: Option<&str>| name.map(|n| slot(slots, Some(n))).transpose();
+    let (base_slot, head_slot) = (named(base_name)?, named(head_name)?);
     let renames = match args.get("renames") {
         None => Default::default(),
         Some(v) => serde_json::from_value(v.clone())
@@ -575,20 +667,27 @@ fn diff(s: &Session<'_>, atlas: &Atlas, args: &Args) -> Out {
         }
         Ok(format!("{p} {stamp:?}"))
     };
-    let head_key = head_path.map(stamp).transpose()?;
-    let key = format!(
-        "{} | {head_key:?} | {renames:?} {expect_refactor}",
-        stamp(base_path)?
-    );
+    // a file by its path and stamp; a snapshot by its name, since loading it again ends the session
+    let side = |path: Option<&str>, name: Option<&str>| match path {
+        Some(p) => stamp(p).map(Some),
+        None => Ok(name.map(|n| format!("snapshot {n}"))),
+    };
+    let (base_key, head_key) = (side(base_path, base_name)?, side(head_path, head_name)?);
+    let key = format!("{base_key:?} | {head_key:?} | {renames:?} {expect_refactor}");
     let mut last = s.diff.borrow_mut();
     if last.as_ref().is_none_or(|(k, _)| *k != key) {
         let read = |p: &str| crate::diff_data::read_atlas(Path::new(p)).map_err(fail);
-        let (base, head) = (read(base_path)?, head_path.map(read).transpose()?);
+        let (base, head) = (
+            base_path.map(read).transpose()?,
+            head_path.map(read).transpose()?,
+        );
+        let base = (base.as_ref().or(base_slot.map(|b| b.atlas))).expect("one base, checked above");
+        let head = (head.as_ref().or(head_slot.map(|h| h.atlas))).unwrap_or(atlas);
         let o = GraphDiffOptions {
             renames,
             expect_refactor,
         };
-        *last = Some((key, graph_diff(&base, head.as_ref().unwrap_or(atlas), &o)));
+        *last = Some((key, graph_diff(base, head, &o)));
     }
     let d = &last.as_ref().expect("the comparison made above").1;
     // every list as items of one paged list, each with its section
@@ -879,6 +978,33 @@ fn hotspots(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out
     }))
 }
 
+/// `atlas_smells`: the structural smells of the snapshot, one kind or all.
+fn smells_tool(s: &Session<'_>, atlas: &Atlas, view: &View<'_>, args: &Args) -> Out {
+    let kind = match text(args, "kind")? {
+        None => None,
+        Some(k) => Some(SmellKind::parse(k).ok_or_else(|| {
+            let known = SmellKind::ALL.map(SmellKind::as_str).join(" | ");
+            invalid(format!("unknown kind: {k} ({known})"))
+        })?),
+    };
+    let opts = SmellOptions {
+        kind,
+        scope_prefix: text(args, "scope_prefix")?.map(String::from),
+        krate: text(args, "crate")?.map(String::from),
+    };
+    let offset = count(args, "offset", 0)?;
+    let limit = count(args, "limit", 20)?;
+    let metrics = s
+        .static_metrics
+        .get_or_init(|| atlas_engine::compute_static_metrics(atlas, view));
+    let refs = (atlas.refs.as_ref()).map(|_| s.refs_index.get_or_init(|| build_refs_index(atlas)));
+    let res = atlas_engine::smells(atlas, view, metrics, refs, &opts);
+    let mut out = head(s, atlas);
+    out["counts"] = json!(res.counts);
+    out["total"] = json!(res.total);
+    Ok(page(out, &res.items, offset, limit, "smells", |x| json!(x)))
+}
+
 const REF_KINDS: [&str; 5] = ["type", "field", "global", "enumerator", "macro"];
 const REF_ACCESS: [&str; 3] = ["all", "read", "write"];
 
@@ -1105,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn definitions_list_nine_tools_and_annotate_only_2025_03_26() {
+    fn definitions_list_ten_tools_and_annotate_only_2025_03_26() {
         for version in [ProtocolVersion::V2024_11_05, ProtocolVersion::V2025_03_26] {
             let tools = definitions(version);
             let tools = tools.as_array().expect("array");
@@ -1121,11 +1247,13 @@ mod tests {
                     "atlas_impact",
                     "atlas_tests_for",
                     "atlas_hotspots",
-                    "atlas_refs"
+                    "atlas_refs",
+                    "atlas_smells"
                 ]
             );
             for t in tools {
                 assert_eq!(t["inputSchema"]["type"], "object");
+                assert_eq!(t["inputSchema"]["properties"]["snapshot"]["type"], "string");
                 assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
                 assert!(t.get("outputSchema").is_none() && t.get("_meta").is_none());
                 let annotations = (version == ProtocolVersion::V2025_03_26)
@@ -1247,6 +1375,22 @@ mod tests {
                 ("atlas_refs", json!({"target": "g", "kind": "function"})),
                 ("atlas_refs", json!({"target": "g", "access": "rw"})),
                 ("atlas_refs", json!({"target": "g", "limit": -1})),
+                ("atlas_smells", json!({"kind": "god"})),
+                ("atlas_smells", json!({"kind": 1})),
+                ("atlas_smells", json!({"scope_prefix": 1})),
+                ("atlas_smells", json!({"crate": false})),
+                ("atlas_smells", json!({"offset": -1})),
+                ("atlas_smells", json!({"limit": "20"})),
+                ("atlas_graph_diff", json!({})),
+                (
+                    "atlas_graph_diff",
+                    json!({"basePath": "a.json", "baseSnapshot": "a"}),
+                ),
+                (
+                    "atlas_graph_diff",
+                    json!({"basePath": "a.json", "headPath": "b.json", "headSnapshot": "b"}),
+                ),
+                ("atlas_graph_diff", json!({"baseSnapshot": "a"})),
             ] {
                 let r = dispatch(&Session::default(), &atlas, view, None, name, args.clone());
                 assert!(

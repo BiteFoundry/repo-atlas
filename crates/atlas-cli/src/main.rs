@@ -84,10 +84,13 @@ enum Command {
         #[arg(long, value_parser = ["refactor"])]
         expect: Option<String>,
     },
-    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_symbol, atlas_graph_diff, atlas_coverage, atlas_impact, atlas_tests_for, atlas_hotspots)
+    /// atlas-data를 stdio MCP 서버로 노출한다 (atlas_search, atlas_trace, atlas_symbol, atlas_graph_diff, atlas_coverage, atlas_impact, atlas_tests_for, atlas_hotspots, atlas_refs, atlas_smells)
     Mcp {
-        /// atlas-data JSON 파일
-        file: PathBuf,
+        /// atlas-data JSON 파일. --data와 함께 쓸 수 없음
+        file: Option<PathBuf>,
+        /// 이름 붙인 atlas-data (여러 번 가능). 도구의 snapshot 인자로 고르고, 첫 번째가 기본값. --report, --delta, --coverage, --metrics는 첫 번째에만 적용
+        #[arg(long = "data", value_name = "NAME=PATH")]
+        data: Vec<String>,
         /// repo-atlas build --report로 만든 JSON 보고서 파일 (선택)
         #[arg(long)]
         report: Option<PathBuf>,
@@ -1064,6 +1067,33 @@ fn build_script_lang(
     }
 }
 
+/// The atlas files of `mcp`: FILE alone, or every `--data NAME=PATH` in the order given.
+fn mcp_slots(file: Option<PathBuf>, data: Vec<String>) -> anyhow::Result<Vec<mcp::SlotSpec>> {
+    match (file, data.is_empty()) {
+        (Some(_), false) => anyhow::bail!("FILE과 --data는 함께 쓸 수 없음"),
+        (None, true) => anyhow::bail!("FILE 또는 --data NAME=PATH가 필요함"),
+        (Some(path), true) => return Ok(vec![mcp::SlotSpec { name: None, path }]),
+        (None, false) => {}
+    }
+    let mut slots: Vec<mcp::SlotSpec> = Vec::new();
+    for entry in data {
+        let named = entry
+            .split_once('=')
+            .filter(|(n, p)| !n.is_empty() && !p.is_empty());
+        let Some((name, path)) = named else {
+            anyhow::bail!("--data는 NAME=PATH 형식이어야 함: {entry}");
+        };
+        if slots.iter().any(|s| s.name.as_deref() == Some(name)) {
+            anyhow::bail!("중복된 스냅샷 이름: {name}");
+        }
+        slots.push(mcp::SlotSpec {
+            name: Some(name.into()),
+            path: path.into(),
+        });
+    }
+    Ok(slots)
+}
+
 fn run(cli: Cli) -> Result<ExitCode, Failure> {
     let mut stdout = std::io::stdout().lock();
     let done: Result<(), Failure> = match cli.command {
@@ -1097,12 +1127,13 @@ fn run(cli: Cli) -> Result<ExitCode, Failure> {
         Command::Tui { file } => run_tui(&file),
         Command::Mcp {
             file,
+            data,
             report,
             delta,
             coverage,
             metrics,
         } => mcp::run(
-            &file,
+            mcp_slots(file, data)?,
             report.as_deref(),
             delta.as_deref(),
             coverage.as_deref(),

@@ -7,13 +7,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const TOOLS: [&str; 9] = [
+const TOOLS: [&str; 10] = [
     "atlas_coverage",
     "atlas_graph_diff",
     "atlas_hotspots",
     "atlas_impact",
     "atlas_refs",
     "atlas_search",
+    "atlas_smells",
     "atlas_symbol",
     "atlas_tests_for",
     "atlas_trace",
@@ -167,7 +168,7 @@ fn assert_envelope(out: &Value) {
 }
 
 #[test]
-fn tools_list_has_nine_tools_with_the_refs_schema() {
+fn tools_list_has_ten_tools_with_the_refs_schema() {
     let path = atlas_file("list", true);
     for version in ["2025-03-26", "2024-11-05"] {
         let mut s = Server::start(&path, version);
@@ -188,7 +189,7 @@ fn tools_list_has_nine_tools_with_the_refs_schema() {
         let properties = &schema["properties"];
         assert_eq!(
             keys(properties),
-            ["access", "kind", "limit", "offset", "target"]
+            ["access", "kind", "limit", "offset", "snapshot", "target"]
         );
         assert_eq!(
             properties["kind"]["enum"],

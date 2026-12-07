@@ -1,6 +1,7 @@
-//! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot (`atlas_search`,
+//! `repo-atlas mcp`: synchronous stdio MCP server over one atlas snapshot, or over several named
+//! ones (`--data NAME=PATH`, picked per call by `snapshot`; the first is the default) (`atlas_search`,
 //! `atlas_trace`, `atlas_symbol`, `atlas_graph_diff`, `atlas_coverage`, `atlas_impact`,
-//! `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`) with mtime+len hot reload, an optional
+//! `atlas_tests_for`, `atlas_hotspots`, `atlas_refs`, `atlas_smells`) with mtime+len hot reload, an optional
 //! personal-workspace delta (`--delta`) applied over it in memory, and optional coverage (`--coverage`) and metrics
 //! (`--metrics`) sidecars, read again whenever their files change.
 
@@ -82,6 +83,34 @@ pub(crate) struct Session<'a> {
     /// each sidecar as last read, with its file's stamp then; None while the file does not exist
     pub(crate) coverage_cache: RefCell<Option<(FileStamp, CoverageSidecar)>>,
     pub(crate) metrics_cache: RefCell<Option<(FileStamp, MetricsSidecar)>>,
+    /// the snapshot's name under `--data NAME=PATH`; None when the server has one unnamed file
+    pub(crate) slot_name: Option<String>,
+}
+
+/// One atlas file the server is started with: `FILE` (no name) or one `--data NAME=PATH`.
+pub(crate) struct SlotSpec {
+    pub(crate) name: Option<String>,
+    pub(crate) path: PathBuf,
+}
+
+/// A slot's file as loaded; it outlives the epochs that serve it.
+struct LoadedSlot {
+    name: Option<String>,
+    path: PathBuf,
+    loaded: LoadedAtlas,
+}
+
+/// A slot while one epoch serves it. The first slot is the default one, and the only one with a
+/// report and sidecars.
+pub(crate) struct ActiveSlot<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) atlas: &'a Atlas,
+    pub(crate) view: View<'a>,
+    pub(crate) session: Session<'a>,
+    pub(crate) report_path: Option<&'a Path>,
+    /// why this slot's changed file could not be loaded, as of the last tool call; the calls that
+    /// pick the slot answer with it, the other slots go on
+    pub(crate) reload_err: RefCell<Option<String>>,
 }
 
 impl Session<'_> {
@@ -228,40 +257,42 @@ struct Reload {
 }
 
 /// None while neither file changed since `loaded`. An error leaves `loaded` as it is.
-fn reload(ctx: &EpochState<'_>, loaded: &LoadedAtlas) -> anyhow::Result<Option<Reload>> {
-    let base = if file_stamp(ctx.atlas_path)? == loaded.stamp {
+fn reload(
+    path: &Path,
+    delta_path: Option<&Path>,
+    loaded: &LoadedAtlas,
+) -> anyhow::Result<Option<Reload>> {
+    let base = if file_stamp(path)? == loaded.stamp {
         None
     } else {
-        let path = ctx.atlas_path.display().to_string();
-        Some(load_reload(ctx.atlas_path).context(path)?)
+        Some(load_reload(path).context(path.display().to_string())?)
     };
-    if base.is_none() && existing_stamp(ctx.delta_path)? == loaded.delta.stamp {
+    if base.is_none() && existing_stamp(delta_path)? == loaded.delta.stamp {
         return Ok(None);
     }
-    let delta = load_delta(base.as_ref().map_or(&loaded.base, |b| &b.0), ctx.delta_path)?;
+    let delta = load_delta(base.as_ref().map_or(&loaded.base, |b| &b.0), delta_path)?;
     Ok(Some(Reload { base, delta }))
 }
 
 enum EpochExit {
     Eof,
-    Reload { next: Box<Reload>, pending: String },
+    /// the slots whose files changed, by index, and the line to answer from them
+    Reload {
+        next: Vec<(usize, Reload)>,
+        pending: String,
+    },
 }
 
 struct EpochState<'p> {
-    atlas_path: &'p Path,
-    report_path: Option<&'p Path>,
     delta_path: Option<&'p Path>,
-    coverage_path: Option<&'p Path>,
-    metrics_path: Option<&'p Path>,
     session: SessionState,
     pending: Option<String>,
 }
 
-fn serve_epoch<'a>(
+fn serve_epoch(
     ctx: &mut EpochState<'_>,
-    loaded: &'a LoadedAtlas,
-    view: &View<'a>,
-    session: &Session<'a>,
+    loaded: &[LoadedSlot],
+    slots: &[ActiveSlot<'_>],
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
 ) -> anyhow::Result<EpochExit> {
@@ -277,24 +308,30 @@ fn serve_epoch<'a>(
             }
         };
 
-        let mut reload_err: Option<String> = None;
         if protocol::line_has_tool_call(&line) {
-            match reload(ctx, loaded) {
-                Ok(None) => {}
-                Ok(Some(next)) => {
-                    return Ok(EpochExit::Reload {
-                        next: Box::new(next),
-                        pending: line,
-                    });
-                }
-                Err(err) => reload_err = Some(format!("{err:#}")),
+            // each slot on its own: one that cannot be loaded keeps its last data and its error
+            let mut next = Vec::new();
+            for (i, (slot, active)) in loaded.iter().zip(slots).enumerate() {
+                let delta_path = ctx.delta_path.filter(|_| i == 0);
+                let err = match reload(&slot.path, delta_path, &slot.loaded) {
+                    Ok(None) => None,
+                    Ok(Some(r)) => {
+                        next.push((i, r));
+                        None
+                    }
+                    Err(err) => Some(format!("{err:#}")),
+                };
+                *active.reload_err.borrow_mut() = err;
+            }
+            if !next.is_empty() {
+                return Ok(EpochExit::Reload {
+                    next,
+                    pending: line,
+                });
             }
         }
 
-        let mut call_tool = |name: &str, args: serde_json::Value| match &reload_err {
-            Some(msg) => ToolCallResult::ToolError(msg.clone()),
-            None => tools::dispatch(session, loaded.atlas(), view, ctx.report_path, name, args),
-        };
+        let mut call_tool = |name: &str, args: serde_json::Value| tools::call(slots, name, args);
 
         if let Some(resp) = protocol::handle_line(&line, &mut ctx.session, &mut call_tool) {
             writeln!(stdout, "{resp}").context("표준 출력 쓰기 실패")?;
@@ -304,7 +341,7 @@ fn serve_epoch<'a>(
 }
 
 pub(crate) fn run(
-    file: &Path,
+    specs: Vec<SlotSpec>,
     report: Option<&Path>,
     delta: Option<&Path>,
     coverage: Option<&Path>,
@@ -312,44 +349,63 @@ pub(crate) fn run(
     mut stdin: impl BufRead,
     stdout: &mut impl Write,
 ) -> Result<(), Failure> {
-    let (base, stamp) = load_initial(file)?;
-    let mut loaded = LoadedAtlas {
-        delta: load_delta(&base, delta)?,
-        base,
-        stamp,
-    };
+    let mut slots = Vec::new();
+    for (i, spec) in specs.into_iter().enumerate() {
+        let (base, stamp) = load_initial(&spec.path)?;
+        let delta = load_delta(&base, delta.filter(|_| i == 0))?;
+        slots.push(LoadedSlot {
+            name: spec.name,
+            path: spec.path,
+            loaded: LoadedAtlas { base, stamp, delta },
+        });
+    }
     let mut ctx = EpochState {
-        atlas_path: file,
-        report_path: report,
         delta_path: delta,
-        coverage_path: coverage,
-        metrics_path: metrics,
         session: SessionState::default(),
         pending: None,
     };
 
     loop {
         let exit = {
-            let engine = Engine::new(loaded.atlas()).context("policy 정규식")?;
-            let last = engine.history().len().saturating_sub(1);
-            let view = engine.view(last);
+            let engines = (slots.iter())
+                .map(|s| Engine::new(s.loaded.atlas()))
+                .collect::<Result<Vec<_>, _>>()
+                .context("policy 정규식")?;
             let since = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).ok();
-            let session = Session {
-                loaded_at: loaded.stamp.modified.and_then(since).map(|d| d.as_secs()),
-                overlay: loaded.delta.overlay.clone(),
-                coverage_path: ctx.coverage_path.map(Path::to_path_buf),
-                metrics_path: ctx.metrics_path.map(Path::to_path_buf),
-                ..Session::default()
-            };
-            serve_epoch(&mut ctx, &loaded, &view, &session, &mut stdin, stdout)?
+            let active: Vec<ActiveSlot<'_>> = (slots.iter().zip(&engines).enumerate())
+                .map(|(i, (slot, engine))| {
+                    let loaded = &slot.loaded;
+                    // the report and the sidecars are the first slot's
+                    let own = |p: Option<&Path>| p.filter(|_| i == 0).map(Path::to_path_buf);
+                    ActiveSlot {
+                        name: slot.name.as_deref(),
+                        atlas: loaded.atlas(),
+                        view: engine.view(engine.history().len().saturating_sub(1)),
+                        session: Session {
+                            loaded_at: loaded.stamp.modified.and_then(since).map(|d| d.as_secs()),
+                            overlay: loaded.delta.overlay.clone(),
+                            coverage_path: own(coverage),
+                            metrics_path: own(metrics),
+                            slot_name: slot.name.clone(),
+                            ..Session::default()
+                        },
+                        report_path: report.filter(|_| i == 0),
+                        reload_err: RefCell::new(None),
+                    }
+                })
+                .collect();
+            serve_epoch(&mut ctx, &slots, &active, &mut stdin, stdout)?
         };
         match exit {
             EpochExit::Eof => return Ok(()),
             EpochExit::Reload { next, pending } => {
-                if let Some((base, stamp)) = next.base {
-                    (loaded.base, loaded.stamp) = (base, stamp);
+                for (i, r) in next {
+                    let loaded = &mut slots[i].loaded;
+                    if let Some((base, stamp)) = r.base {
+                        (loaded.base, loaded.stamp) = (base, stamp);
+                    }
+                    loaded.delta = r.delta;
                 }
-                loaded.delta = next.delta;
                 ctx.pending = Some(pending);
             }
         }

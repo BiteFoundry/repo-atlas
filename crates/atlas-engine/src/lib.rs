@@ -23,6 +23,7 @@ mod refs;
 mod scene;
 mod search;
 mod sidecar;
+mod smells;
 mod statechart;
 mod tests_for;
 mod view;
@@ -54,6 +55,7 @@ pub use sidecar::{
     COVERAGE_SCHEMA, CoverageIngestStats, CoverageSidecar, CoverageTestEntry, HistoryFileMetric,
     METRICS_SCHEMA, MetricsIngestStats, MetricsSidecar, ProfileMetric,
 };
+pub use smells::{SmellItem, SmellKind, SmellOptions, SmellSeverity, SmellsResult, smells};
 pub use statechart::{ChartReport, OffPath, chart_report};
 pub use tests_for::{TestMatch, TestsForResult, tests_for};
 pub use view::{Kin, NowhereReach, Reached, Unreached, View};

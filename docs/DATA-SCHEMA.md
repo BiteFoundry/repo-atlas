@@ -11,7 +11,7 @@
 | 비교 | `repo-atlas diff <파일> [--base <sha>] [--head <sha>]` | 판정, 영향받는 커맨드, 다시 돌릴 테스트. `--format json`은 10장 형식 |
 | 스냅샷 비교 | `repo-atlas diff-data <base 파일> <head 파일> [--format text\|json] [--renames <json>] [--expect refactor]` | 두 파일의 호출 그래프 차이: 함수(`added`, `removed`, `bodyChanged`, `semanticOnly`), 엣지, 커맨드 도달. 종료 코드 0, `--expect refactor` 위반이면 1, 못 읽으면 2 |
 | 개인 작업 공간 | `repo-atlas update <기준 파일> <저장소> --out <delta.json>` | 기준 데이터와 지금 작업 트리의 차이만 담은 delta (12장). `repo-atlas mcp <기준 파일> --delta <delta.json>`이 기준 위에 얹어 답함 |
-| MCP 서버 | `repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>]` | 에이전트가 쓰는 stdio MCP 서버. 도구 8개 (16장) |
+| MCP 서버 | `repo-atlas mcp <파일> [--report <report.json>] [--delta <delta.json>] [--coverage <coverage.json>] [--metrics <metrics.json>]`, 여러 데이터는 `repo-atlas mcp --data <이름>=<파일>…` | 에이전트가 쓰는 stdio MCP 서버. 도구 10개 (16장) |
 | 테스트 커버리지 | `repo-atlas ingest-coverage <파일> [--test <ID=PATH>]… [--input <파일\|폴더>] -o <coverage.json>` | 커버리지 사이드카 (14장). `mcp --coverage`가 읽음 |
 | 프로파일, 변경 이력 | `repo-atlas ingest-profile <파일> --input <파일> -o <metrics.json>`, `repo-atlas ingest-history <파일> --input <파일> -o <metrics.json>` | 지표 사이드카 (15장). `mcp --metrics`가 읽음 |
 | 품질 기준 | `repo-atlas gate <파일> --report <report.json> [--prev <이전 파일>] [기준 옵션…]` | 검사마다 통과 여부. 종료 코드 0, 기준 미달이면 1, 인자나 파일 문제면 2 |
@@ -42,7 +42,7 @@
 | `ui` | 선택 | 첫 화면, 검색 예시 질문, 안내 문구 |
 | `statechart` | 선택 | TLA+ 상태 차트와 action을 구현하는 함수 (11장). 있으면 뷰어에 상태 차트 탭이 생김 |
 
-**`repo.lang`**: 데이터를 만든 저장소의 언어. `rust`, `c`, `cpp` 중 하나이고 없으면 `rust`. 다른 문자열은 `repo_lang_invalid`, 문자열이 아니면 `field_type_invalid`(8장). Rust 추출기(`repo-atlas build`)는 넣지 않으므로 Rust 데이터는 이 필드가 생기기 전과 바이트 단위로 같고, 읽기, 검사, 패킹, 엔진 결과, 화면도 같음. 엔진은 읽지 않고 화면만 읽음.
+**`repo.lang`**: 데이터를 만든 저장소의 언어. `rust`, `c`, `cpp`, `python`, `tcl`, `typescript`, `javascript`, `go` 중 하나이고(`atlas_model::LANGS`) 없으면 `rust`. 다른 문자열은 `repo_lang_invalid`, 문자열이 아니면 `field_type_invalid`(8장). Rust 추출기(`repo-atlas build`)는 넣지 않으므로 Rust 데이터는 이 필드가 생기기 전과 바이트 단위로 같고, 읽기, 검사, 패킹, 엔진 결과, 화면도 같음. 엔진은 읽지 않고 화면만 읽음.
 
 `c`나 `cpp`이면 웹, 터미널, 데스크톱(웹 화면을 씀)이 이렇게 보임. 예시는 `fixtures/cpp-synth/atlas-data.json`
 
@@ -254,8 +254,8 @@ Go 추출기의 값은 `crates/atlas-go/src/resolve.rs`의 고정 문자열. 새
 - 예시 데이터: 함수 58개, 커밋 5개. 원본 62KB, 패킹해 넣은 크기 16KB
 - 1.2M줄 규모 추정은 BUILD-GUIDE 3장. 소스 코드가 대부분을 차지함
 - `pack`은 이 JSON을 그대로 넣지 않고 묶은 형식(`atlas_model::packed`)으로 넣음. 이 문서의 JSON 형식(repo-atlas/1)과 `validate`, `diff`는 그대로
-  - 묶은 형식에 일부러 넣지 않는 것: 함수의 `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`와 엣지의 `sites`. 화면이 쓰지 않는 리팩터링용 정보라서 빼며, 묶은 것을 다시 풀면 이 필드들은 없음. `snapshot`은 들어감. 이 정보가 필요한 `diff-data`와 MCP는 `atlas-data.json`을 읽음
-  - 머리글의 판 번호: 3(2에서 함수 열에 `doc`을, 3에서 `libTrait`을 더함). 페이지는 자기 엔진을 함께 담으므로 다른 판을 읽을 일이 없음
+  - 묶은 형식에 일부러 넣지 않는 것: 최상위 `refs`, 함수의 `endLine`, `unresolvedCalls`, `indirectCalls`, `meta`, `partial`, `semHash`, `depHash`, `signature`, `metrics`와 엣지의 `sites`, `candidates`. 화면이 쓰지 않는 리팩터링용 정보라서 빼며, 묶은 것을 다시 풀면 이 필드들은 없음. `snapshot`은 들어감. 이 정보가 필요한 `diff-data`와 MCP는 `atlas-data.json`을 읽음
+  - 머리글의 판 번호: 4(2에서 함수 열에 `doc`을, 3에서 `libTrait`을, 4에서 엣지 열에 `ctx`를 더함). 페이지는 자기 엔진을 함께 담으므로 다른 판을 읽을 일이 없고, `decode`는 판 3도 읽음. 판을 올리는 기준은 20장
   - 구조: 문자열 표 하나와, base와 커밋마다의 함수, 엣지, 커맨드 목록을 문자열 번호의 열 배열로. 나머지(저장소, crate, 커밋 머리, 테스트, 결합, 정책, ui)는 JSON. gzip 후 base64
   - 코드 본문: 함수 256개씩 묶어 묶음마다 gzip 후 base64. 화면은 그 묶음의 함수를 처음 보여 줄 때 풂
   - 합성 데이터 함수 5.6만 개: 원본 88,870KB, 넣은 크기 7,596KB
@@ -471,6 +471,7 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 | `atlas_tests_for` | 한 함수에 닿는 테스트: 정적 도달과 커버리지 사이드카(14장) |
 | `atlas_hotspots` | 먼저 리팩터링할 함수 순위: 정적 복잡도, fan-in, fan-out과 지표 사이드카(15장)의 프로파일, 변경 이력을 가중 합한 점수 |
 | `atlas_refs` | 호출이 아닌 C/C++ 저장소 심볼 하나(타입, 필드, 전역 변수, 열거자, 매크로)를 참조하는 함수 (17장) |
+| `atlas_smells` | 구조에서 드러나는 코드 스멜 여섯 가지: 너무 큰 함수, 허브, 모듈 순환, 중복 본문, 닿지 않는 함수, 전역 상태 |
 
 **`atlas_hotspots`**
 
@@ -488,6 +489,34 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 - 같은 이름의 심볼이 여럿이면 `isError: true`로 후보마다 `symbol (kind, name, file:line)`을 적어 답함. `symbol`이나 `kind`를 주고 다시 부름
 - `hasRefs: false`는 C/C++가 아니거나 `refs`가 생기기 전에 만든 데이터. 호출자와 같이 행은 하한: 색인 밖이나 다른 빌드 설정의 참조는 보이지 않음
 - 역색인(심볼에서 함수로)은 저장하지 않음. 스냅샷을 읽은 뒤 첫 `atlas_refs`가 한 번 만들고, 스냅샷이나 `--delta`를 다시 읽으면 다시 만듦
+
+**`atlas_smells`**
+
+- 인자(모두 선택): `kind`(아래 여섯 중 하나만), `scope_prefix`(이 경로 아래 파일의 것만), `crate`(한 crate만), `offset`, `limit`
+- 답: `counts`(종류마다 찾은 수), `total`(행 수), `smells`(`offset`, `limit`으로 나눈 행)
+- `smells`의 행: `{kind, severity, score, target, file?, line?, crate?, reason, metrics}`. `severity`는 `high`, `medium`, `low`, `target`은 그 스멜이 가리키는 것(함수 id 등), `reason`은 사람용 문장이라 바뀔 수 있고, `metrics`는 그 판정의 근거가 된 수치
+
+| `kind` | 찾는 것 |
+|---|---|
+| `god_function` | 너무 크고 복잡한 함수 |
+| `hub` | 부르는 곳이나 부르는 대상이 아주 많은 함수 |
+| `module_cycle` | 서로를 부르는 모듈의 고리 |
+| `duplicate` | 겹치는 함수 묶음 |
+| `unreached` | 어느 커맨드에서도 닿지 않는 함수. 근거로 `metrics`에 `commandCount`(그 함수에 닿는 커맨드 수)와 `reachKind`(어떻게 닿지 않는지)를 적음 |
+| `global_state` | 여러 함수가 함께 쓰는 전역 상태. `Atlas.refs`(17장)가 있으면 그것을 먼저 쓰고, 없으면 `couplings`(7장)와 `surfaces`의 `app_var`(13장)로 대신함 |
+
+- 판정은 스냅샷의 그래프, 정적 지표(`atlas_hotspots`와 같은 것), `refs`만 보므로 같은 데이터면 같은 답. 사이드카(`--coverage`, `--metrics`)는 읽지 않음
+- `unreached`와 `global_state`는 색인한 범위 안에서 본 것: 색인 밖에서 부르거나 참조하는 것은 보이지 않음
+
+**여러 데이터를 한 서버에 (`--data NAME=PATH`)**
+
+`repo-atlas mcp --data main=a.json --data rel=b.json`은 atlas 파일 여럿을 이름 붙은 슬롯으로 한 서버에 올림. `--data`는 되풀이함.
+
+- 모든 도구가 선택 인자 `snapshot`(슬롯 이름)을 받아 그 슬롯에 물음. 없으면 기본 슬롯(첫 `--data`)
+- 답의 `snapshot.name`이 어느 슬롯이 답했는지를 말함
+- 사이드카 옵션(`--report`, `--delta`, `--coverage`, `--metrics`)은 기본 슬롯에만 적용됨. 다른 슬롯은 atlas 파일만으로 답함
+- 다시 읽기와 그 오류는 슬롯마다 따로: 한 슬롯의 파일을 읽지 못해도 그 슬롯을 부른 호출만 `isError: true`이고, 다른 슬롯의 답은 영향이 없음
+- `atlas_graph_diff`: `baseSnapshot`, `headSnapshot`(슬롯 이름)으로 올려 둔 두 데이터를 비교함
 
 **`atlas_graph_diff`와 `semHash`**
 
@@ -560,3 +589,53 @@ TLA+ 명세의 상태 그래프와 그 action을 구현하는 함수. `repo-atla
 - 메모리 값은 Linux에서만 있음(`/proc/self/status`의 `VmHWM`). Windows와 macOS에서는 필드가 없음
 - `repo-atlas mcp --report`의 `atlas_coverage`가 `peakRssBytes`, `workerPeakRssBytes`를 있을 때 그대로 보임 (16장)
 - `build --shard K/N`은 atlas-data를 쓰지 않고 `--report`를 주면 이 보고서만 씀
+
+## 20. 버전, 호환성 정책과 운영 절차 (F2)
+
+형식 넷에 판 이름이 있고, 올리는 기준이 서로 다름. 회귀 시험은 `crates/atlas-model/tests/stage3_compat.rs`.
+
+| 형식 | 판 | 올리는 때 |
+|---|---|---|
+| atlas-data와 사이드카의 `schema` | `repo-atlas/1`, `repo-atlas-delta/1`, `repo-atlas-coverage/1`, `repo-atlas-metrics/1` | 이미 있는 필드의 뜻이나 형식을 바꾸거나 필수 필드를 더할 때만. 지금까지 없음 |
+| 묶은 형식(`atlas_model::packed`)의 머리글 | `RATLAS` + 판 4 | 화면(뷰어 엔진)이 읽는 열을 더하거나 바꿀 때만 |
+| C/C++ 파싱 캐시 | `repo-atlas-cpp-cache/<N>`(지금 18, `crates/atlas-cpp/src/cache.rs`의 `FORMAT`) | 캐시 항목의 배치나 열쇠의 뜻이 바뀔 때 |
+| 실행 파일 | SemVer `vX.Y.Z`(workspace `Cargo.toml`의 `version`) | 아래 "릴리스" |
+
+**`repo-atlas/1`: 더하기만 함 (additive-optional)**
+
+- 새 정보는 선택 필드로만 더함. 그 필드가 없는 데이터는 전과 바이트 단위로 같게 읽히고, 검사되고, 패킹되어야 함. Stage 3이 더한 `refs`, `noCode`, `semHash`, `depHash`, `signature`, `metrics`가 그 예이고, Stage 0~2의 fixture(`strata`, `synth-small`, `cpp-synth`)가 그대로 통과하는지를 시험이 봄
+- 새 필드는 비어 있으면 쓰지 않음(`skip_serializing_if`). 그래야 그 필드를 안 쓰는 추출기의 출력이 달라지지 않음
+- 모르는 필드는 받지 않음: 타입 있는 레코드는 모두 `deny_unknown_fields`이고 `validate`는 `field_unknown`으로 잡음(8장). 그래서 새 필드를 쓰는 데이터는 그 필드를 아는 판 이상의 repo-atlas로만 읽힘. 읽는 쪽(MCP 서버, CI의 `validate`)을 먼저 올리고 만드는 쪽(`build`)을 나중에 올릴 것
+- 필드를 더할 때 함께 고치는 것: `schema.rs`의 레코드, `validate.rs`의 허용 필드와 형식 검사, 이 문서의 표, 그리고 화면이 쓰지 않으면 `packed.rs`에서 뺀다는 것(9장 목록)
+- 뜻을 바꾸거나 필드를 없애야 하면 `repo-atlas/2`로 올림. `/1` 데이터는 다시 `build`해서 옮기고, 자동 변환은 두지 않음
+
+**묶은 형식: 판 4를 유지하는 기준**
+
+- 화면이 쓰지 않는 정보(리팩터링용 메타데이터: 9장 목록)는 패킹할 때 뺌. 그런 필드를 더하는 것은 묶은 형식을 바꾸지 않으므로 판을 올리지 않음. Stage 3의 필드는 모두 이 경우라 판 4 그대로
+- 화면이 읽을 열을 더하거나 열의 뜻을 바꿀 때만 판을 올림. 그때 `MAGIC`의 판 바이트를 올리고, 9장의 판 설명과 `viewer/dist/`(같은 엔진)를 함께 고침
+- pack HTML은 자기 엔진을 담고 있어 옛 페이지는 그대로 열림. `decode`는 바로 앞 판(3)까지 읽고, 그보다 오래된 묶음은 `atlas-data.json`에서 다시 패킹함
+
+**파싱 캐시: `repo-atlas-cpp-cache/<N>`**
+
+- `N`은 캐시 열쇠의 소금에 들어가므로, 올리면 옛 항목은 맞는 것이 없어 다시 파싱됨. 캐시 폴더를 지울 필요는 없고 결과 데이터도 캐시 유무와 상관없이 같음
+- 올리는 때: 저장하는 파싱 결과(`Tu`)의 필드나 직렬화가 바뀔 때, 열쇠에 넣는 것의 뜻이 바뀔 때, 같은 입력에서 추출기가 다른 결과를 내게 될 때(추출 규칙 수정). 헷갈리면 올림: 안 올려서 생기는 것은 조용히 틀린 데이터이고, 올려서 드는 것은 한 번의 다시 파싱
+- `build --shard K/N`으로 나눠 채우는 러너들은 같은 판의 실행 파일을 써야 함. 판이 다르면 서로의 항목을 못 씀
+
+**릴리스**
+
+- 태그는 SemVer `vX.Y.Z`이고 workspace `Cargo.toml`의 `version`과 같게 둠. 데이터의 `snapshot.toolVersion`이 이 값
+- 올리는 자리: 선택 필드, 명령, 옵션, MCP 도구를 더하면 minor(1.0 전에는 `0.Y`가 minor 구실). 데이터나 답이 달라지지 않는 수정은 patch. `schema`를 `/2`로 올리거나 명령, 옵션, MCP 답의 필드를 없애면 major
+- 릴리스 전에 `./scripts/check.sh`, `node scripts/third-party-notices.mjs --check`, 그리고 성능이 걸린 변경이면 `python -B scripts/eval_perf.py`로 앞 릴리스와 견줌
+- 릴리스 노트에 적는 것: 더한 필드와 그 필드를 읽는 데 필요한 가장 낮은 판, 파싱 캐시 판을 올렸는지(첫 빌드가 느려짐), 묶은 형식 판을 올렸는지
+
+**소유자와 이슈 접수 (초안)**
+
+- 소유자: 저장소 관리자(GitHub `Shinick-Han/repo-atlas`). 형식(이 문서)과 호환성 판단의 최종 결정을 함
+- 접수: 그 저장소의 GitHub Issues. 데이터가 틀렸다는 보고에는 `repo-atlas --version`, 데이터의 `snapshot`, `validate --format json` 결과, 가능하면 `build --report` 파일을 붙임. 소스 본문을 붙일 수 없는 저장소는 `build --no-code` 데이터로
+- 이 항목은 초안: 담당 팀과 응답 기한이 정해지면 여기에 적음
+
+**`THIRD-PARTY-NOTICES.md` 갱신**
+
+- 의존성을 더하거나, 판을 바꾸거나, 뺐으면(`Cargo.lock`, `desktop/Cargo.lock`, `viewer/package-lock.json`이 바뀜) `node scripts/third-party-notices.mjs`를 돌려 파일을 다시 만들고 lock 파일과 같은 커밋에 넣음. 손으로 고치지 않음
+- 스크립트는 lock 파일이 고정한 판을 `cargo metadata`로 읽어 실행 파일에 들어가는 일반 의존성의 라이선스를 적음. `--check`는 파일이 지금 의존성과 다르면 실패
+- 새 의존성의 라이선스가 지금 목록에 없는 종류이면(카피레프트 등) 넣기 전에 소유자에게 확인함

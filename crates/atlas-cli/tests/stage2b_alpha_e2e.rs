@@ -1,4 +1,4 @@
-//! Stage 2B-alpha MCP: `atlas_impact` and `atlas_tests_for` through the binary: the nine tool
+//! Stage 2B-alpha MCP: `atlas_impact` and `atlas_tests_for` through the binary: the ten tool
 //! definitions, parameter validation, how a target resolves (a function, an ambiguous name, nothing,
 //! a pure virtual declaration standing for its overriders) and the answer's envelope and paging.
 //! What the lists hold is the engine's (atlas-engine's own tests); here only their shape.
@@ -152,7 +152,7 @@ fn names(tools: &Value) -> Vec<&str> {
 }
 
 #[test]
-fn tools_list_has_nine_tools_with_object_schemas() {
+fn tools_list_has_ten_tools_with_object_schemas() {
     let path = atlas_file("list");
     for version in ["2025-03-26", "2024-11-05"] {
         let mut s = Server::start(&path, version);
@@ -166,6 +166,7 @@ fn tools_list_has_nine_tools_with_object_schemas() {
                 "atlas_impact",
                 "atlas_refs",
                 "atlas_search",
+                "atlas_smells",
                 "atlas_symbol",
                 "atlas_tests_for",
                 "atlas_trace"
@@ -209,7 +210,7 @@ fn tools_list_has_nine_tools_with_object_schemas() {
             .keys()
             .collect();
         keys.sort();
-        assert_eq!(keys, ["limit", "offset", "target"]);
+        assert_eq!(keys, ["limit", "offset", "snapshot", "target"]);
         s.finish();
     }
 }

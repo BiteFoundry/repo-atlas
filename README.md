@@ -185,6 +185,18 @@ cargo build --release
 
 뷰어(`viewer/template.html`, `viewer/dist/`)와 글꼴은 빌드할 때 실행 파일에 들어간다. 템플릿을 고쳤으면 `cargo build`로 다시 빌드한다.
 
+### MCP 서버 (에이전트용)
+
+```
+./target/release/repo-atlas mcp myrepo.json --report myrepo.report.json      # 데이터 하나
+./target/release/repo-atlas mcp --data main=a.json --data rel=b.json         # 여러 데이터를 이름 붙여 한 서버에
+```
+
+- stdio MCP 서버(한 줄에 JSON-RPC 메시지 하나). 도구는 읽기 전용 10개: `atlas_search`(함수 찾기), `atlas_trace`(호출자, 피호출자, 커맨드에서의 경로), `atlas_symbol`(함수 레코드), `atlas_graph_diff`(두 데이터의 그래프 차이), `atlas_coverage`(그래프 합계와 풀리지 않은 호출), `atlas_impact`(바꿀 때 닿는 범위와 위험 점수), `atlas_tests_for`(닿는 테스트), `atlas_hotspots`(먼저 리팩터링할 함수 순위), `atlas_refs`(타입, 필드, 전역 변수, 열거자, 매크로를 참조하는 함수), `atlas_smells`(구조적 코드 스멜 여섯 가지)
+- 선택 파일: `--report`(빌드 보고서), `--delta`(`update`가 만든 개인 작업 공간), `--coverage`(`ingest-coverage`), `--metrics`(`ingest-profile`, `ingest-history`). 파일이 바뀌면 다음 호출부터 다시 읽음
+- `--data NAME=PATH`를 되풀이하면 데이터마다 슬롯이 생김. 도구의 `snapshot` 인자로 슬롯을 고르고(없으면 첫 슬롯), 답의 `snapshot.name`이 답한 슬롯을 말함. 사이드카 옵션은 첫 슬롯에만 적용되고, `atlas_graph_diff`는 `baseSnapshot`, `headSnapshot`으로 두 슬롯을 비교함
+- 도구별 인자와 답, 사이드카 형식은 `docs/DATA-SCHEMA.md` 12~17장
+
 ## 데스크톱 앱 (`desktop/`)
 
 같은 웹 화면을 OS의 웹뷰(Linux WebKitGTK, macOS WKWebView, Windows WebView2)로 띄우는 Tauri 2 앱. 페이지는 `repo-atlas pack`이 만드는 것과 같고, 계산도 웹뷰 안의 WebAssembly 엔진이 한다. Tauri가 가져오는 crate가 400개가 넘어서 `desktop/`은 따로 workspace를 두고, 루트의 `cargo build`와 `check.sh`에는 들어가지 않는다.
@@ -237,7 +249,7 @@ cargo build --release --manifest-path desktop/Cargo.toml
 
 - 계산(촌수, diff, 영향 범위, 테스트 선택, 검색)의 구현은 `crates/atlas-engine` 하나. 뷰어는 같은 코드를 WebAssembly로 돌린다
 - `cargo run -p atlas-engine --example golden`: `fixtures/<이름>/golden/` 아래 정답 파일을 새로 씀. 엔진 동작을 일부러 바꿨을 때만 돌리고, 바뀐 정답은 diff로 확인한 뒤 `scripts/build-viewer.sh`로 뷰어 엔진도 다시 만듦
-- fixture는 네 개: `strata`(손으로 쓴 예시), `synth-small`(합성 함수 120개, 커밋 8개), `extract-mini`와 `extract-svc`(추출기가 만든 데이터). `synth-small`은 strata에 없는 경우를 담음: 함수 삭제, 커맨드 추가와 삭제, 공백만 바뀐 수정, 공통 유틸, 데이터 결합으로만 닿는 커맨드
+- 정답 파일이 있는 fixture는 일곱 개: `strata`(손으로 쓴 예시), `synth-small`(합성 함수 120개, 커밋 8개), `extract-mini`, `extract-svc`, `extract-chan`(추출기가 만든 데이터), `cpp-synth`(손으로 만든 C++ 데이터), `statechart-strata`(상태 차트). `synth-small`은 strata에 없는 경우를 담음: 함수 삭제, 커맨드 추가와 삭제, 공백만 바뀐 수정, 공통 유틸, 데이터 결합으로만 닿는 커맨드
 - `node scripts/make-validate-cases.mjs`: 검사 코드별 사례를 다시 만듦. 기대 코드는 이 스크립트에 손으로 적고, `cargo test`가 검사기와 대조
 - `node scripts/rehash.mjs <파일>`: 해시 규칙을 바꾼 뒤 데이터의 해시를 다시 계산
 
@@ -252,6 +264,18 @@ node scripts/scale-real.mjs --work ~/scale   # 큰 실제 저장소(uv, Rust 59�
 node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상(qdrant, actix-web와 tonic, Rust 59만 줄). protoc이 있어야 함
 ```
 
+MCP 서버의 속도와 크기:
+
+```
+python -B scripts/eval_perf.py --exe target/release/repo-atlas --atlas myrepo.json \
+    --report myrepo.report.json --iters 20 --out perf.json
+# startup=70.3ms rss=11.3MB search_p95=0.3ms trace_p95=0.2ms symbol_p95=0.2ms refs_p95=0.1ms smells=n/a ms_per_tu=n/a peak_rss=n/a
+```
+
+- 재는 것: 데이터 크기(바이트, 함수와 엣지 수, `refs`가 차지하는 비율, `noCode`), 서버 시작 시간(실행부터 `initialize`와 `tools/list`의 답까지)과 서버 프로세스의 상주 메모리(Linux `/proc`, Windows `GetProcessMemoryInfo`, 그 밖에는 없음), 서버가 `tools/list`로 알려 주는 모든 도구의 지연 시간(첫 호출 `coldMs`, 그 뒤 `p50Ms`, `p95Ms`). 도구가 9개인 예전 실행 파일에서도 됨
+- `--report`(C/C++ `build --report`)를 주면 단계별 시간, 번역 단위당 파싱 시간(`msPerTu`), 빌드의 최대 메모리도 적음
+- 한 줄 요약과 JSON을 냄. `--out`이 없으면 JSON은 stdout, 요약은 stderr. Python 3 표준 라이브러리만 씀. 종료 코드 2는 서버를 못 띄웠거나 답이 끊긴 것
+
 `scale-real.mjs`는 고정한 커밋을 이 저장소 밖에 받고 `build`, `validate`, `pack`, 히스토리와 `--append`, 터미널(`timing` example), headless Chromium, 데스크톱 앱을 차례로 재서 표를 보임. `watch/large/<대상>-expected.json`이 있으면 진입점을 그 목록과 맞춤. `--steps jobs --jobs 2`는 히스토리를 `--jobs 2`로 다시 만들어 견주고, `--steps index`는 rust-analyzer 설정마다 색인 시간과 데이터를 견줌. `--features <a,b>`는 모든 `build`에 같은 feature 옵션을 넘기고 결과를 따로 씀(`docs/BUILD-GUIDE.md` 7.6). 결과와 측정값은 `docs/RESULT-rust-10.md`의 10-3(uv)과 `docs/RESULT-rust-11.md`의 11-3(qdrant)
 
 ## 폴더
@@ -263,7 +287,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `crates/atlas-layout` | 그래프 지도의 계층 배치: 층, 교차 줄이기, crate 영역 열, 엣지 경로 |
 | `crates/atlas-extract` | 추출: SCIP 색인, `cargo metadata`, 소스(syn)에서 함수, 호출과 trait 엣지, 테스트, 공통 유틸을 만들고, 어댑터로 커맨드(axum, actix-web, tonic 단항과 스트리밍, clap, wasm_bindgen, 주기 작업 TIMER)와 경계 엣지(mw, spawn, chan, net), 조건 라벨을 붙임 |
 | `crates/atlas-cpp` | C/C++ 추출: 컴파일 명령 찾기와 CMake configure, CMake File API 타깃, libclang으로 함수, 직접 호출, 가상 호출, 본문과 해시, `main` 커맨드 |
-| `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `tui`, `pack` |
+| `crates/atlas-cli` | `repo-atlas` 실행 파일: `build`, `validate`, `diff`, `diff-data`, `tui`, `pack`, `mcp`, `update`, `gate`, `cdb`, `ingest-coverage`, `ingest-profile`, `ingest-history` |
 | `crates/atlas-pack` | 오프라인 HTML 한 장 만들기(뷰어, 엔진, 데이터, 글꼴). `pack`과 데스크톱 앱이 같이 씀 |
 | `crates/atlas-tui` | 터미널 화면(ratatui). 키 입력별 화면 정답 파일은 `tests/screens/`, 다시 쓰기는 `UPDATE_SCREENS=1 cargo test -p atlas-tui` |
 | `crates/atlas-wasm` | 뷰어용 엔진 바인딩. 결과는 데이터 안 레코드의 위치로 돌려줌 |
@@ -298,6 +322,7 @@ node scripts/scale-real.mjs --work ~/scale --target qdrant   # 두 번째 대상
 | `scripts/check-desktop.sh` | 데스크톱 앱의 형식, clippy, 빌드 |
 | `scripts/watch.mjs`, `watch/` | 실제 저장소 감시: 대상 목록, 기준 수치, 비교 스크립트 |
 | `scripts/scale-real.mjs` | 큰 실제 저장소의 단계별 시간과 메모리 측정 |
+| `scripts/eval_perf.py` | MCP 서버의 시작 시간, 메모리, 도구별 지연 시간과 데이터 크기 측정 |
 | `.github/workflows/watch.yml` | 실제 저장소 감시 CI(손으로 돌릴 때만) |
 | `vendor/` | JetBrains Mono, Space Grotesk 라틴 글꼴 (OFL-1.1, 본문은 `vendor/fonts/OFL.txt`) |
 | `THIRD-PARTY-NOTICES.md` | 라이선스 고지 (아래 "라이선스 고지") |
